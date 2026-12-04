@@ -1304,7 +1304,8 @@ def test_cold_page_v2_keeps_the_block_of_the_prompt_end_snapshot(host_lo):
 
     Default shares: the method builds a small host.hi for that block. The reuse tree's page of it carries host.hi
     as its own pressure target, leaves the GPU as it is (lossless pack) and comes back as it was written
-    (lossless unpack); the state snapshot goes gpu.hi -> host.lo as it is. The prompt is reused whole; not one
+    (lossless unpack); the state snapshot, a layer group never read in gpu.lo, goes gpu.hi -> host.hi as it is
+    and never into host.lo, which holds only the MLA pages. The prompt is reused whole; not one
     page is decoded from low precision, none is dropped from gpu.hi. With the host all low precision
     (``host_lo_fraction: 1``) there is no such level: memory pressure drops that page, and with it the only
     snapshot, so nothing of the prompt is reused. (gpu.lo's share pinned to 0.3, as in the pressure test above:
@@ -1330,18 +1331,20 @@ def test_cold_page_v2_keeps_the_block_of_the_prompt_end_snapshot(host_lo):
         ]
         if host_lo is None:
             assert names == ["gpu.hi", "gpu.lo", "host.hi", "host.lo"]
-            # host.hi only for the pages a request can still write: no state slot, a small share of the host.
-            assert skipped == [[], [state_group], [state_group], []]
-            assert set(levels[2][3]) == {mla_group} and set(levels[3][3]) == {
-                state_group,
-                mla_group,
+            # host.hi for what is never quantized (the state, and the block a request can still write); host.lo
+            # only for MLA pages.
+            assert skipped == [[], [state_group], [], [state_group]]
+            assert set(levels[2][3]) == {state_group, mla_group} and set(levels[3][3]) == {
+                mla_group
             }
             share = {row["level"]: row for row in rules["shares"]}["host.hi"]
             assert (
-                0 < share["share"] <= 0.05
+                0.5 < method.unread_share < share["share"] < 1
                 and share["source"] == "default of quantization_for_cold_page"
             ), share
             assert table[0] == [".", "P enc", "T pack", "-"] and table[2][0] == "R unpack", table
+            assert table[3] == ["-", "R copy", "-", "."], table
+            assert int(manager.impl.pressure_target(0, state_group)) == 2
             assert not any(cell.startswith(("R dec", "A dec", "P dec")) for cell in table[1]), table
         else:
             assert names == ["gpu.hi", "gpu.lo", "host.lo"] and skipped == [[], [state_group], []]
@@ -1351,6 +1354,12 @@ def test_cold_page_v2_keeps_the_block_of_the_prompt_end_snapshot(host_lo):
         dropped = _dropped(manager)
         assert len(result.prompt) == 4 * BLOCK + 17
         assert mla_ops["DECODE_LOW"] == 0 and tuple(native.device_level_moves())[1] == 0
+        if host_lo is None:
+            # Nothing of any layer group is decoded from low precision; the state never reaches host.lo.
+            assert int(native.migration_op_pages()["DECODE_LOW"]) == 0
+            assert int(native.migration_op_pages(state_group)["ENCODE_LOW"]) == 0
+            moved = [tuple(entry) for entry in native.get_level_counters()["moved"]]
+            assert not any(entry[2] == state_group and 3 in entry[:2] for entry in moved), moved
         if host_lo is not None:
             assert result.reused == 0 and result.state_pages_restored == 0
             assert dropped.get((0, mla_group), 0) >= 1

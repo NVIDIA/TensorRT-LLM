@@ -80,9 +80,10 @@ enum class TransitionKind : uint8_t
     kAlgorithm = 2, //!< an algorithm only, through the general transfer (and main's prefetch)
     kBoth = 3,      //!< memory pressure and an algorithm
     kReturn = 4,    //!< a request that needs the page back (resume, reuse), and main's prefetch
-    //! Memory pressure, only for a page that names the destination as its pressure target (Page::pressureTarget);
-    //! every other page evicted from the source takes the row's kPressure / kBoth entry. Never generated: a method
-    //! defines it (a TransitionCell).
+    //! Memory pressure, only for a page that names the destination as its pressure target (Page::pressureTarget)
+    //! or whose layer group has no slots at the row's kPressure / kBoth destination and has some at this one
+    //! (StorageManager::pressureTarget); every other page evicted from the source takes the row's kPressure /
+    //! kBoth entry. Never generated: a method defines it (a TransitionCell).
     kPagePressure = 5,
 };
 
@@ -99,7 +100,8 @@ struct Transition
 //! conversion of a pair is fixed by the two levels and cannot be set. Cells are applied in order after the base
 //! default: a kPressure / kBoth cell makes its destination the pressure successor of its source (the cell that
 //! was it is no longer defined); a cell that takes kPressure / kBoth away from the successor leaves the source
-//! without one; a kPagePressure cell adds a pressure destination that only a page that names it takes.
+//! without one; a kPagePressure cell adds a pressure destination that only a page that names it takes, or a
+//! page of a layer group that has no slots at the row's successor.
 struct TransitionCell
 {
     int src = 0;
@@ -240,8 +242,9 @@ inline void validateCacheTierPrecisions(
 //! For every ordered pair of cache levels: who may take it (TransitionKind) and what the move does to the page
 //! (MigrationOp). One per manager, the same for every life cycle; every entry is a direct transfer (one
 //! conversion, one copy). Memory pressure follows only kPressure / kBoth entries (and, for a page that names the
-//! destination as its pressure target, a kPagePressure entry), a request that needs a page back only kReturn
-//! entries, an algorithm's transfer only kAlgorithm / kBoth entries.
+//! destination as its pressure target or whose layer group has no slots at the successor, a kPagePressure
+//! entry), a request that needs a page back only kReturn entries, an algorithm's transfer only kAlgorithm /
+//! kBoth entries.
 //!
 //! THE RULE: a cell can be taken exactly when a behaviour defines it. The matrix is the BASE DEFAULT of the level
 //! list (B1 to B4), then the cells of the configured method (TransitionCell, in order). The constructor validates
@@ -530,8 +533,10 @@ public:
 
     //! V6. `holds[level][life cycle index]`: whether the life cycle has slots at the level. For every level a life
     //! cycle holds: the level ends its chain (a page nobody holds is dropped there, a held page stays), or some level
-    //! later on its chain holds the life cycle. Otherwise a held page evicted from it would have nowhere to go
-    //! and the level could never make room again. Throws std::invalid_argument naming the level and life cycle.
+    //! later on its chain holds the life cycle, or a kPagePressure destination of its row does (the life cycle's
+    //! own pressure target when the successor holds none of its pages). Otherwise a held page evicted from it would
+    //! have nowhere to go and the level could never make room again. Throws std::invalid_argument naming the level
+    //! and life cycle.
     void validateLifeCycles(TypedVec<CacheLevel, std::vector<bool>> const& holds) const
     {
         if (holds.size() != mNumLevels)
@@ -545,14 +550,17 @@ public:
             {
                 continue;
             }
+            auto const& targets = pressureTargets(level); // the successor first, then the kPagePressure destinations
             for (size_t lifeCycle = 0; lifeCycle < holds[level].size(); ++lifeCycle)
             {
                 if (!holds[level][lifeCycle])
                 {
                     continue;
                 }
-                if (std::none_of(chain.begin(), chain.end(),
-                        [&](CacheLevel next) { return lifeCycle < holds[next].size() && holds[next][lifeCycle]; }))
+                auto const holdsIt
+                    = [&](CacheLevel next) { return lifeCycle < holds[next].size() && holds[next][lifeCycle]; };
+                if (std::none_of(chain.begin(), chain.end(), holdsIt)
+                    && std::none_of(targets.begin(), targets.end(), holdsIt))
                 {
                     throw std::invalid_argument("layer group " + std::to_string(lifeCycle)
                         + " has no slots at any level its pages fall into from cache level "

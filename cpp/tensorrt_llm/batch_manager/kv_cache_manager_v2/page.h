@@ -49,12 +49,14 @@ using RetentionExpiryQueue = std::multimap<std::chrono::steady_clock::time_point
 //! Why a page changed level (the move counters of the storage manager).
 enum class MoveCause : uint8_t
 {
-    kPressure = 0,  //!< evicted along a kPressure / kBoth entry to make room
-    kAlgorithm = 1, //!< an algorithm's transfer along a kAlgorithm / kBoth entry
-    kReturn = 2,    //!< a request took it back along a kReturn entry (resume, reuse)
-    kPrefetch = 3,  //!< main's prefetch
+    kPressure = 0,    //!< evicted along a pressure entry of its level (kPressure / kBoth, or kPagePressure)
+    kAlgorithm = 1,   //!< an algorithm's transfer along a kAlgorithm / kBoth entry
+    kReturn = 2,      //!< a request took it back along a kReturn entry (resume, reuse)
+    kPrefetch = 3,    //!< main's prefetch
+    kFallThrough = 4, //!< evicted past a level of its chain that did not take it (full, or no slots of its layer
+                      //!< group): one move into the first level of the chain that did, converted once
 };
-inline constexpr size_t kNumMoveCauses = 4;
+inline constexpr size_t kNumMoveCauses = 5;
 
 //! What a general transfer did with one block (KvCache::transferBlocks). The first that applies, in this order:
 //! kNoPage, kNotAllowed, kAlreadyThere, kBusy, kNoSpace, kMoved.

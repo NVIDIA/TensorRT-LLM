@@ -374,6 +374,12 @@ def unread_return_cells(
     kinds = plan_kinds(levels, cells)
     if in_place is None or pressure_successor_of(kinds, 0) != in_place:
         return []
+    if any(
+        kind is TransitionKind.PAGE_PRESSURE and src == 0 and levels[dst].is_high
+        for (src, dst), kind in kinds.items()
+    ):
+        # They leave the GPU unquantized along that cell instead (StorageManager::pressureTarget).
+        return []
     return [
         ((spec.name, levels[0].name), TransitionKind.RETURN.value)
         for level, spec in enumerate(levels)

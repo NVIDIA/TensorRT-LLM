@@ -9,7 +9,7 @@ import json
 import os
 import time
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Callable, Iterable, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, Optional, Sequence
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.switch import (
     deployment_facts,
@@ -18,6 +18,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.switch import (
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.table import (
     COLD_PAGE_BLOB,
+    GPU_HI,
     GPU_LO,
     CacheLevelsFacts,
     CacheLevelsSettings,
@@ -30,6 +31,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.table import (
     build_level_plan,
     check_deployment,
     effective_settings,
+    level_name,
     resolve_settings,
     settings_from_config,
 )
@@ -622,6 +624,49 @@ def layer_groups_skipping_low_gpu_level(
     return skipped
 
 
+def unquantized_skips(
+    plan: LevelPlan, unread: Sequence[int], count: int, keep_read_high: bool
+) -> list:
+    """Per cache level, the layer groups with no slots there when the ``unread`` ones leave the GPU unquantized: they
+    skip every low level, the others every high level below the GPU unless ``keep_read_high`` (tails marked there).
+    Below level 0 a layer group read in place never shares a pool group with one that is not."""
+    read = [group for group in range(count) if group not in unread]
+    skipped: list = [[] for _ in plan.levels]
+    for level, spec in enumerate(plan.levels):
+        if level and spec.precision is Precision.LO:
+            skipped[level] = list(unread)
+        elif level and spec.hardware is not Hardware.GPU and not keep_read_high:
+            skipped[level] = read
+    return skipped
+
+
+def unread_host_share(native: object, plan: LevelPlan, unread: Sequence[int]) -> Optional[float]:
+    """The share of the first low level below the GPU that the built pools give the ``unread`` layer groups."""
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
+
+    level = next(
+        (
+            index
+            for index, spec in enumerate(plan.levels)
+            if spec.hardware is not Hardware.GPU and spec.precision is Precision.LO
+        ),
+        None,
+    )
+    if level is None:
+        return None
+    pool_groups = {
+        int(index)
+        for group, index in enumerate(native.get_life_cycle_pool_group_indices(CacheLevel(level)))
+        if group in unread
+    }
+    sizes = [
+        int(stats.total) * sum(int(size) for size in stats.slot_sizes)
+        for stats in native.get_storage_statistics(CacheLevel(level))
+    ]
+    total = sum(sizes)
+    return sum(sizes[index] for index in pool_groups) / total if total else None
+
+
 def with_unread_returns(plan: LevelPlan) -> LevelPlan:
     """The plan with the return cells of the layer groups that pass the low GPU level by (their pages fall from
     level 0 past it and come back from the low levels below the GPU)."""
@@ -637,19 +682,47 @@ def with_unread_returns(plan: LevelPlan) -> LevelPlan:
 def skip_unread_layer_groups(manager: "KVCacheManagerV2", config: object, native: object) -> bool:
     """Give the layer groups that are never read in the low GPU level no slots there; True when ``native`` was shut
     down and must be built again with ``config``."""
-    skipped = layer_groups_skipping_low_gpu_level(
-        native, manager._level_plan, manager._cache_levels
-    )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.hooks import matrix_cells
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
+
+    plan = manager._level_plan
+    if not isinstance(plan, LevelPlan):
+        return False
+    skipped = layer_groups_skipping_low_gpu_level(native, plan, manager._cache_levels)
     if skipped is None:
         return False
+    method = getattr(manager, "_level_method", None)
+    take = getattr(method, "take_unread_layer_groups", None)
+    cells = getattr(method, "level_transition_cells", None) or {}
+    host_hi = level_name(Hardware.HOST, Precision.HI)
+    unquantized = take is not None and str(cells.get((GPU_HI, host_hi), "")) == "page_pressure"
+    unread = list(skipped[plan.index(GPU_LO)]) if unquantized and plan.has(GPU_LO) else []
+    share = unread_host_share(native, plan, unread) if unread else None
+    count = len(native.get_life_cycle_pool_group_indices(CacheLevel(0)))
     native.shutdown()
+    pinned = any(
+        hardware == Hardware.HOST.value and source == "given" for hardware, _, source in plan.shares
+    )
+    if share and not pinned and take(share):
+        # cold_page_v2: the layer groups that skip gpu.lo leave the GPU unquantized, into host.hi, which takes the
+        # host bytes the first build gave them; the plan is built again with that share.
+        manager._level_plan = plan = level_plan(
+            manager, manager._cache_levels, list(config.cache_tiers)
+        )
+        tiers, precisions, _ = level_plan_tiers(list(config.cache_tiers), plan)
+        config.cache_tiers, config.cache_tier_precisions = tiers, precisions
+        refit = getattr(manager, "_cache_levels_refit_gpu_levels", None)
+        if refit is not None:
+            refit(config)
+            if isinstance(manager._level_plan, LevelPlan):
+                plan = manager._level_plan
+    if unread and plan.has(host_hi):
+        skipped = unquantized_skips(
+            plan, unread, count, bool(getattr(manager, "_has_recurrent_state", False))
+        )
     config.cache_tier_skipped_layer_groups = skipped
-    plan = with_unread_returns(manager._level_plan)
-    if plan is not manager._level_plan:
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.hooks import matrix_cells
-
-        manager._level_plan = plan
-        config.transition_cells = matrix_cells(plan)
+    manager._level_plan = plan = with_unread_returns(plan)
+    config.transition_cells = matrix_cells(plan)
     return True
 
 
@@ -1381,8 +1454,10 @@ def life_cycle_rules(
     reader_groups = set(int(group) for group in reader_groups)
 
     def successor(level: int, group: int) -> Optional[int]:
-        """Where a page of the group goes when ``level`` is full: the level's successor, or the next one down the
-        chain that holds the group."""
+        """Where a page of the group goes when ``level`` is full (the native manager's pressure target)."""
+        if hasattr(native, "pressure_target"):
+            following = native.pressure_target(level, group)
+            return None if following is None else int(following)
         following = native.eviction_successor(CacheLevel(level))
         while following is not None and not native.holds_layer_group(
             CacheLevel(int(following)), group

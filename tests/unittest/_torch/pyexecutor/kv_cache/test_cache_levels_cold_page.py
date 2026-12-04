@@ -1516,3 +1516,78 @@ def test_cold_page_alone_with_its_window_stores_the_window_once_with_mains_codec
         manager.free_resources(turn.second)
     finally:
         manager.shutdown()
+
+
+@needs_gpu
+@pytest.mark.parametrize("family", ["dsv4_fp8", "dsa_fp8"])
+def test_cold_page_v2_keeps_the_layer_groups_that_skip_gpu_lo_unquantized(family):
+    """Main's cold page without re-quantization (``cold_page_v2``) on the level path, under memory pressure: the
+    layer groups attention never reads in gpu.lo (DeepSeek-V4's sliding windows and compressor state) leave the GPU
+    as they are, into host.hi, and come back by the lossless unpack with the bytes written; none of their pages is
+    in host.lo, no page of any layer group is decoded from low precision, and no cell leads from a low level into
+    gpu.hi. GLM-5.2's class has no such layer group: its layout stays gpu.hi, gpu.lo, host.lo."""
+    from cache_levels_helpers import _round_trip
+
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
+
+    dtype = _cold_families()[family][2]
+    sizes = dict(max_tokens=4096, host_bytes=3 << 30) if family.startswith("dsv4") else {}
+    manager, method, _, _ = _build_cold(family, "level", {"cold_page_v2": True}, **sizes)
+    try:
+        native = manager.impl
+        groups = range(len(native.get_life_cycle_pool_group_indices(CacheLevel(0))))
+        unread = [group for group in groups if not native.is_read_in_place_layer_group(group)]
+        names = list(manager._level_plan.names)
+        table = manager._cache_levels_rules["transition_matrix"]["table"]
+        assert manager._cache_levels_rules["mode"] == "no_requant_cold_page"
+        assert not any(row[0].startswith(("R dec", "P dec", "A dec", "B dec")) for row in table), (
+            table
+        )
+        if not unread:
+            assert names == ["gpu.hi", "gpu.lo", "host.lo"], names
+            assert method.unread_share is None
+            return
+        assert names == ["gpu.hi", "gpu.lo", "host.hi", "host.lo"], names
+        assert table == [
+            [".", "P enc", "T pack", "-"],
+            ["-", ".", "-", "P copy"],
+            ["R unpack", "-", ".", "-"],
+            ["-", "R copy", "-", "."],
+        ], table
+        share = {row["level"]: row for row in manager._cache_levels_rules["shares"]}["host.hi"]
+        assert share["source"] == "default of quantization_for_cold_page", share
+        assert abs(share["share"] - method.unread_share) < 1e-6, (share, method.unread_share)
+        for group in groups:
+            holds = [bool(native.holds_layer_group(level, group)) for level in range(4)]
+            if group in unread:
+                assert holds == [True, False, True, False], (group, holds)
+                assert native.pressure_target(0, group) == 2
+            else:
+                assert holds == [True, True, False, True], (group, holds)
+                assert native.pressure_target(0, group) == 1
+        rows = {row["layer_group"]: row for row in manager._cache_levels_rules["life_cycles"]}
+        for group in unread:
+            assert [(hop["from"], hop["to"]) for hop in rows[group]["route"]][0] == (
+                "gpu.hi",
+                "host.hi",
+            )
+            assert [hop["conversion"] for hop in rows[group]["returns"]] == ["lossless unpack"]
+        result = _round_trip(manager, dtype)
+        torch.cuda.synchronize()
+        moved = [tuple(entry) for entry in native.get_level_counters()["moved"]]
+        unread_moves = [entry for entry in moved if entry[2] in unread]
+        assert any(entry[:2] == (0, 2) and entry[3] == "PRESSURE" for entry in unread_moves), moved
+        assert any(entry[:2] == (2, 0) and entry[3] == "RETURN" for entry in unread_moves), moved
+        assert not any(3 in entry[:2] or 1 in entry[:2] for entry in unread_moves), moved
+        assert not any(entry[0] in (1, 3) and entry[1] == 0 for entry in moved), moved
+        assert int(native.migration_op_pages()["DECODE_LOW"]) == 0
+        for group in unread:
+            ops = native.migration_op_pages(group)
+            assert int(ops["ENCODE_LOW"]) == 0 and int(ops["DECODE_LOW"]) == 0, (group, dict(ops))
+            assert int(ops["ENCODE_HIGH"]) > 0 and int(ops["DECODE_HIGH"]) > 0, (group, dict(ops))
+        back = [key for key in result.returned if key[0] in unread]
+        assert back, "no page of a layer group that skips gpu.lo came back"
+        for key in back:
+            assert torch.equal(result.returned[key], result.written[key]), key
+    finally:
+        manager.shutdown()

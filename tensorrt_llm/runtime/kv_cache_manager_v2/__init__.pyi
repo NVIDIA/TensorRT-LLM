@@ -2195,8 +2195,9 @@ class KVCacheManager:
         """What changed level since construction and why.
 
         Returns ``{"moved": [(src_level, dst_level, layer_group, cause, pages)], "dropped": [(level, layer_group,
-        pages)]}``; cause is "PRESSURE", "ALGORITHM", "RETURN" or "PREFETCH". A page whose return level has no room
-        is not put anywhere else (the lock fails).
+        pages)]}``; cause is "PRESSURE", "ALGORITHM", "RETURN", "PREFETCH" or "FALL_THROUGH" (memory pressure past a
+        level of the chain that did not take the page). A page whose return level has no room is not put anywhere
+        else (the lock fails).
         """
         ...
 

@@ -4077,6 +4077,17 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             { return self.storage().canMigrate(kv::CacheLevel{dstLevel}, kv::CacheLevel{srcLevel}); },
             nb::arg("dst_level"), nb::arg("src_level"), "False only between a HIGH and a LOW level below level 0.")
         .def(
+            "pressure_target",
+            [](kv::KvCacheManager& self, int level, int layerGroupId) -> std::optional<int>
+            {
+                auto const target = self.storage().pressureTarget(checkedCacheLevel(self, level, "pressure_target"),
+                    checkedLayerGroup(self, layerGroupId, "pressure_target"));
+                return target ? std::optional<int>{target->value()} : std::nullopt;
+            },
+            nb::arg("level"), nb::arg("layer_group_id"),
+            "The level a page of the layer group falls into from this level under memory pressure when it names no "
+            "target of its own, or None when it is dropped (or stays, when a request holds it).")
+        .def(
             "eviction_successor",
             [](kv::KvCacheManager& self, int level) -> std::optional<int>
             {
@@ -4220,7 +4231,9 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "get_level_counters",
             [](kv::KvCacheManager& self)
             {
-                static constexpr char const* kCauses[] = {"PRESSURE", "ALGORITHM", "RETURN", "PREFETCH"};
+                static constexpr char const* kCauses[]
+                    = {"PRESSURE", "ALGORITHM", "RETURN", "PREFETCH", "FALL_THROUGH"};
+                static_assert(std::size(kCauses) == kv::kNumMoveCauses);
                 auto const& storage = self.storage();
                 // Plain counters read without the manager lock, as migration_op_pages.
                 nb::list moved;
@@ -4255,7 +4268,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             },
             "What changed level since construction, and why (pull; nothing is called back). A dict: 'moved': "
             "[(src_level, dst_level, layer_group, cause, pages)] for every non-zero counter, cause one of "
-            "PRESSURE, ALGORITHM, RETURN, PREFETCH, the layer group the page's own; 'dropped': [(level, "
+            "PRESSURE, ALGORITHM, RETURN, PREFETCH, FALL_THROUGH (memory pressure past a level of the chain that did "
+            "not take the page), the layer group the page's own; 'dropped': [(level, "
             "layer_group, pages)] (pressure with nowhere to go, or below the offload priority). A page whose "
             "return level has no room is not put anywhere else (the lock fails), so there is nothing else to "
             "count.")

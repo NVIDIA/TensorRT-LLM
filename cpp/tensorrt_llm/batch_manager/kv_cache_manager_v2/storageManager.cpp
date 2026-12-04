@@ -781,6 +781,32 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     // Where the pages evicted from each level fall: the kPressure / kBoth entry of its row.
     mEvictNext = mTransitions.pressureSuccessors();
     mHasLiveSuccessor = computeHasLiveSuccessor(mEvictNext, TypedVec<CacheLevel, bool>(numCacheLevels(), false));
+    // A layer group that has no slots at the successor of a level takes the first kPagePressure destination of that
+    // level's row that holds it: its own pressure route, without a mark on any page (pressureTarget).
+    mLayerGroupPressureTargets = TypedVec<CacheLevel, TypedVec<LifeCycleId, std::optional<CacheLevel>>>(
+        numCacheLevels(), TypedVec<LifeCycleId, std::optional<CacheLevel>>(numLifeCycles(), std::nullopt));
+    for (CacheLevel level{0}; level < numCacheLevels(); ++level)
+    {
+        auto const& targets = mTransitions.pressureTargets(level);
+        if (!mEvictNext[level].has_value() || targets.size() < 2)
+        {
+            continue;
+        }
+        for (LifeCycleId lifeCycle{0}; lifeCycle < numLifeCycles(); ++lifeCycle)
+        {
+            if (holdsLayerGroup(*mEvictNext[level], lifeCycle))
+            {
+                continue;
+            }
+            auto const own = std::find_if(targets.begin() + 1, targets.end(),
+                [&](CacheLevel target) { return holdsLayerGroup(target, lifeCycle); });
+            if (own != targets.end())
+            {
+                mLayerGroupPressureTargets[level][lifeCycle] = *own;
+                mPressureTargetsInUse = true;
+            }
+        }
+    }
     // No chain may end in a level where a life cycle that falls into it has no slots (only a skip list can do that).
     if (std::any_of(
             mSkippedPoolGroups.begin(), mSkippedPoolGroups.end(), [](auto const& skipped) { return !skipped.empty(); }))
@@ -932,11 +958,12 @@ void StorageManager::checkColdLayoutBatching(ColdLayout const& layout) const
 void StorageManager::groupColdLayout(ColdLayout& layout)
 {
     TypedVec<LifeCycleId, PoolGroupIndex> coldGrouping(numLifeCycles());
-    // Life cycles with one reuse policy and one page size share a pool group. In the layout of a read-in-place
-    // level they also have to be of one kind, read in place or not, even when their page bytes are equal: a layer
-    // group that is not read there can then always be given no slots there (cacheTierSkippedLayerGroups) without
-    // taking a layer group that is read there with it. Without a read-in-place level the grouping is as before.
-    bool const splitByReadKind = mReadInPlaceLevel.has_value() && &layout == &coldLayout(*mReadInPlaceLevel);
+    // Life cycles with one reuse policy and one page size share a pool group. With a read-in-place level they also
+    // have to be of one kind, read in place or not, even when their page bytes are equal: at any level below the
+    // first, a layer group that is not read in place can then be given no slots (cacheTierSkippedLayerGroups) without
+    // taking a layer group that is read in place with it, and the other way round. Without a read-in-place level
+    // the grouping is as before.
+    bool const splitByReadKind = mReadInPlaceLevel.has_value();
     std::map<std::tuple<ReusePolicy, size_t, bool>, PoolGroupIndex> coldGroupByPageBytes;
     for (LifeCycleId lifeCycle{0}; lifeCycle < numLifeCycles(); ++lifeCycle)
     {
@@ -2294,6 +2321,10 @@ CacheLevel StorageManager::_inPlaceLockLevel(Page const& page) const
 
 std::optional<CacheLevel> StorageManager::pressureTarget(CacheLevel level, LifeCycleId lifeCycle) const
 {
+    if (auto const own = mLayerGroupPressureTargets.at(level).at(lifeCycle); own.has_value())
+    {
+        return own;
+    }
     for (auto next = mEvictNext.at(level); next.has_value(); next = mEvictNext.at(*next))
     {
         if (holdsLayerGroup(*next, lifeCycle))
@@ -2623,16 +2654,18 @@ std::optional<CacheLevel> StorageManager::_routeFallenPages(
         detours.waiting.at(at).at(lifeCycle).push_back(std::move(page));
         ++detours.numWaiting;
     };
-    // What is written on the page: a page evicted from this level that names a pressure entry of this level's row
-    // goes there. Nothing else is asked of the page.
+    // What is written on the page, else its layer group's own target: a page evicted from this level that names a
+    // pressure entry of this level's row goes there. Nothing else is asked of the page.
     if (successor.has_value())
     {
         for (LifeCycleId lifeCycle{0}; lifeCycle < fallenPages.size(); ++lifeCycle)
         {
             auto& pages = fallenPages.at(lifeCycle);
+            auto const layerGroupTarget = mLayerGroupPressureTargets.at(level).at(lifeCycle);
             for (auto iter = pages.begin(); iter != pages.end();)
             {
-                auto const target = (*iter)->pressureTarget();
+                auto const target
+                    = (*iter)->pressureTarget().has_value() ? (*iter)->pressureTarget() : layerGroupTarget;
                 if ((*iter)->cacheLevel == level && target.has_value() && *target != *successor
                     && mTransitions.pressureMay(level, *target))
                 {
@@ -3207,8 +3240,12 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         for (auto& [batchKey, pages] : migrationBatches)
         {
             CacheLevel const srcLevel = batchKey.first;
-            _batchedMigrate(
-                lvlId, srcLevel, pages, /*updateSrc=*/true, migrationRecorder, /*defrag=*/false, localityDomainId);
+            // A page that passed a level of its chain that did not take it moves along a pair that is not a pressure
+            // entry of the matrix: booked as such (its bytes are converted once, as along the chain).
+            MoveCause const cause
+                = mTransitions.pressureMay(srcLevel, lvlId) ? MoveCause::kPressure : MoveCause::kFallThrough;
+            _batchedMigrate(lvlId, srcLevel, pages, /*updateSrc=*/true, migrationRecorder, /*defrag=*/false,
+                localityDomainId, cause);
             // Pages that just left the device levels (with the level table off: level 0) for this level.
             bool const leftDevice = isDeviceLevel(srcLevel) && !isDeviceLevel(lvlId);
             if (mDiskWriteThrough && leftDevice)

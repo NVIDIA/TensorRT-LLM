@@ -10,7 +10,9 @@ With ``cold_page_v2`` (cold page without re-quantization: gpu.hi, gpu.lo, host.l
 committed page into gpu.lo once; a block a request can still write is never quantized. On a manager with recurrent
 state the reuse tree's page of a prompt's partly filled last block, where the prompt's recurrent-state snapshot is
 taken, carries host.hi as its own pressure target and leaves the GPU as it is, into a small high-precision host
-level built for it; without it memory pressure drops that page, and no prefix of the prompt can be reused.
+level built for it; without it memory pressure drops that page, and no prefix of the prompt can be reused. The
+layer groups attention never reads in gpu.lo (sliding windows, recurrent state) leave the GPU as they are too, into
+host.hi, which then also takes the host bytes the manager gives them; nothing of them is ever quantized.
 """
 
 from __future__ import annotations
@@ -152,6 +154,8 @@ class ColdPage(KvLevelPolicy):
         self.typical_request_tokens: Optional[int] = None
         self._default_lo: Dict[str, float] = {}
         self.planned_lo_fraction: Dict[str, float] = {}
+        #: cold_page_v2: the share of the host the layer groups that skip gpu.lo take in host.hi; None until known.
+        self.unread_share: Optional[float] = None
         self.first_blocks = 0  # blocks [0, first_blocks) hold the kept head
         self.keep_last = self.last_n  # last N plus the tail speculative decoding may take back
         self._marked_groups: Optional[List[int]] = None
@@ -256,16 +260,23 @@ class ColdPage(KvLevelPolicy):
                 )
         return typical, typical_from
 
+    def take_unread_layer_groups(self, share: float) -> bool:
+        """cold_page_v2: host.hi takes ``share`` of the host for the layer groups that skip gpu.lo; True if it
+        changed."""
+        if not self.cold_page_v2 or not share > 0 or self.unread_share == share:
+            return False
+        self.unread_share = float(share)
+        return True
+
     def plan_settings(self, settings: object, manager: "KVCacheManagerV2") -> object:
         """The settings of the level plan with the method's default shares: host.lo ``1 -`` the high part of a
         typical request (with the window its kept blocks, ``high_share``; with cold_page_v2 on a manager with
         recurrent state the block it does not quantize, ``unquantized_share``), the disk as the host; what the
         user wrote in ``kv_cache_config.cache_levels`` pins a share."""
         mode = getattr(settings, "mode", None)
+        recurrent = bool(getattr(manager, "_has_recurrent_state", False))
         if self.cold_page_v2:
-            if mode != "no_requant_cold_page" or not getattr(
-                manager, "_has_recurrent_state", False
-            ):
+            if mode != "no_requant_cold_page" or not (recurrent or self.unread_share):
                 return settings
         elif not self.has_window or mode != "cold_page":
             return settings
@@ -283,7 +294,8 @@ class ColdPage(KvLevelPolicy):
         )
         typical, typical_from = self.typical_request(manager)
         if self.cold_page_v2:
-            default = 1.0 - self.unquantized_share(per_block, typical)
+            tail = self.unquantized_share(per_block, typical) if recurrent else 0.0
+            default = (1.0 - tail) * (1.0 - (self.unread_share or 0.0))
         else:
             default = 1.0 - self.high_share(per_block, typical, rewind)
         host = given.get(Hardware.HOST, default)
@@ -291,12 +303,22 @@ class ColdPage(KvLevelPolicy):
         self._default_lo = {"host": default, "disk": host}
         if self.cold_page_v2:
             self.planned_lo_fraction = {"host": host, "disk": disk}
+            unread = (
+                f"the layer groups that skip gpu.lo leave the GPU as they are ({self.unread_share:.4f} of the host, "
+                "what the manager gives them there)"
+                if self.unread_share
+                else ""
+            )
+            tail_text = (
+                "the reuse tree's page of a prompt's partly filled last block, where its recurrent-state snapshot "
+                f"is taken, is not quantized either (one block of a typical request of {typical} tokens, "
+                f"{typical_from}, in blocks of {per_block})"
+                if recurrent
+                else ""
+            )
             logger.info(
-                "Cold page without re-quantization on a manager with recurrent state: the reuse tree's page of a "
-                "prompt's partly filled last block, where its recurrent-state snapshot is taken, is not quantized "
-                f"and leaves the GPU as it is; host.hi takes {1 - host:.4f} of the host cache for it, disk.hi "
-                f"{1 - disk:.4f} of the disk; sized for a typical request of {typical} tokens ({typical_from}) in "
-                f"blocks of {per_block}."
+                f"Cold page without re-quantization: {'; '.join(text for text in (unread, tail_text) if text)}; "
+                f"host.hi takes {1 - host:.4f} of the host cache, disk.hi {1 - disk:.4f} of the disk."
             )
         else:
             self.planned_lo_fraction = {"gpu": 0.0, "host": host, "disk": disk}

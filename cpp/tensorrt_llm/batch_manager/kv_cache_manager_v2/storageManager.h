@@ -351,9 +351,11 @@ public:
         return mTransitions.prefetchMay(srcLevel, dstLevel);
     }
 
-    //! The level a page of this life cycle falls into from `level` under pressure: the first level on the chain of
-    //! `level` where the life cycle has slots (levels it skips are passed by in the same call). nullopt: none, a
-    //! page nobody holds is dropped and a held page stays.
+    //! The level a page of this life cycle falls into from `level` under pressure: when the life cycle has no slots
+    //! at the successor of `level`, the first kPagePressure destination of the row that holds it (the life cycle's
+    //! own pressure target, which its pages take without a mark); else the first level on the chain of `level`
+    //! where the life cycle has slots (levels it skips are passed by in the same call). nullopt: none, a page
+    //! nobody holds is dropped and a held page stays. A page that names a target of its own takes that one.
     [[nodiscard]] std::optional<CacheLevel> pressureTarget(CacheLevel level, LifeCycleId lifeCycle) const;
 
     //! The level a committed full page of this life cycle at `level` is locked at when a request takes it back:
@@ -1031,8 +1033,8 @@ private:
     // Plain counters, read without the manager lock.
     std::vector<uint64_t> mMoveCounters;
     std::vector<uint64_t> mDropCounters;
-    // Whether any page was ever given a pressure target of its own. Until then the eviction path does not look
-    // for one (and is, statement by statement, the path without the feature).
+    // Whether any page was ever given a pressure target of its own, or a layer group has one (below). Until then the
+    // eviction path does not look for one (and is, statement by statement, the path without the feature).
     bool mPressureTargetsInUse{false};
     // Per level: where its evicted pages fall (the kPressure / kBoth entry of its row of mTransitions), and whether
     // some level later in that chain still takes pages (all of them, until remote levels fail).
@@ -1040,6 +1042,9 @@ private:
     TypedVec<CacheLevel, bool> mHasLiveSuccessor;
     // Per level: the pool groups that hold no pages there (cacheTierSkippedLayerGroups); an empty list = none.
     TypedVec<CacheLevel, TypedVec<PoolGroupIndex, bool>> mSkippedPoolGroups;
+    // Per level and life cycle: the kPagePressure destination its pages take from that level when the successor
+    // holds no slots of it (pressureTarget); nullopt = the chain.
+    TypedVec<CacheLevel, TypedVec<LifeCycleId, std::optional<CacheLevel>>> mLayerGroupPressureTargets;
     //! Slot floors and fixed slot counts of a level below the first: one slot at least per pool group, none at
     //! all (fixed at 0) for a skipped one. The fixed list is empty when the level skips nothing.
     [[nodiscard]] TypedVec<PoolGroupIndex, SlotCount> coldMinSlots(CacheLevel level) const;

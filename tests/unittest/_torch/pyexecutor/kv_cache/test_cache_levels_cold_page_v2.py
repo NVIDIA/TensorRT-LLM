@@ -121,6 +121,8 @@ def _check_nothing_returned(native):
     read, unread = _layer_groups(native)
     moves = _moves(native)
     assert tuple(native.device_level_moves())[1] == 0, "a page moved gpu.lo -> gpu.hi"
+    # gpu.hi -> host.lo is not a pressure entry: a page that went there directly fell through gpu.lo.
+    assert not any(key[:2] == (GPU_HI, 2) and key[3] == "PRESSURE" for key in moves), moves
     into_hot = {key: pages for key, pages in moves.items() if key[1] == GPU_HI}
     assert all(key[0] > GPU_LO and key[2] in unread for key in into_hot), into_hot
     for group in read:
@@ -588,5 +590,85 @@ def test_cold_page_pages_come_back_to_the_low_gpu_level_and_are_read_there(monke
         # The statistics the executor reads every iteration work with three levels.
         report = manager.get_iteration_stats()
         assert sorted({row["cacheLevel"] for row in report.storage_stats}) == [0, 1, 2]
+    finally:
+        manager.shutdown()
+
+
+@needs_gpu
+def test_a_page_that_falls_through_a_full_gpu_lo_is_booked_as_such_and_read_back():
+    """gpu.lo is full of pages a running request reads in place, so memory pressure on gpu.hi cannot make room there:
+    the next pages fall through it, from gpu.hi straight into host.lo, quantized once into the cold-page layout
+    gpu.lo and host.lo share. The matrix has no pressure entry gpu.hi -> host.lo: the move is booked as FALL_THROUGH,
+    never as PRESSURE. Brought back to gpu.lo by a plain copy, the pages are read there with the bytes the chain
+    (encode into gpu.lo, copy to host.lo) gives them; nothing is decoded."""
+    from cache_levels_helpers import _tree
+
+    manager = _small_dsa_manager(
+        cold_page_codec_provider=codec.CacheLevelsRecordCodecProvider(),
+        cache_levels=_layout(wiring.MODE_COLD_PAGE, low_fraction=0.1),
+    )
+    try:
+        native, mover, reader = (
+            manager.impl,
+            manager._cache_levels_mover,
+            manager.cache_levels_reader,
+        )
+        group = reader.layout.layer_group_id
+        level0 = _DsaLevel0(manager)
+        generator = torch.Generator().manual_seed(20261204)
+        start = mover.state()
+        hot, low = int(start["level0_pages_total"]), int(start["level1_pages_total"])
+        assert 4 < low <= 30, (hot, low)
+        # A reader holds every slot of gpu.lo: the pages of its prompt, brought there from wherever they went.
+        held_prompt = list(range(1000, 1000 + low * BLOCK))
+        first = _one_token_request(1, held_prompt)
+        _prefill_prompt(manager, first)
+        _commit_one(manager, first)
+        manager.free_resources(first)
+        next_id = _push_out(manager, 100, hot + low)
+        holder = _one_token_request(2, held_prompt + list(range(5000, 5040)))
+        _prefill_prompt(manager, holder)
+        table1 = reader.page_tables([2], low)[1]
+        assert (table1[0, :low] >= 0).all(), table1
+        # A prompt of four blocks with known bytes, ended; memory pressure pushes it out of gpu.hi.
+        blocks = 4
+        prompt = list(range(20000, 20000 + blocks * BLOCK))
+        third = _one_token_request(3, prompt)
+        cache = _prefill_prompt(manager, third)
+        written = _write_blocks(
+            level0, list(cache.get_base_page_indices(group))[:blocks], generator
+        )
+        _commit_one(manager, third)
+        manager.free_resources(third)
+        before = _moves(native)
+        next_id = _push_out(manager, next_id, hot + blocks)
+        moves = _check_nothing_returned(native)
+        fell = moves.get((GPU_HI, 2, group, "FALL_THROUGH"), 0) - before.get(
+            (GPU_HI, 2, group, "FALL_THROUGH"), 0
+        )
+        assert fell >= blocks, (before, moves)
+        assert not any(key[:2] == (GPU_HI, 2) and key[3] == "PRESSURE" for key in moves), moves
+        matched, info = _tree(manager, prompt, group)
+        assert matched == len(prompt) and [int(level) for level in info["level"]] == [2] * blocks, (
+            info
+        )
+        # The holder ends; a request that reuses the prompt reads its blocks in gpu.lo, copied up from host.lo.
+        _commit_one(manager, holder)
+        manager.free_resources(holder)
+        fourth = _one_token_request(4, prompt + list(range(7000, 7040)))
+        _prefill_prompt(manager, fourth)
+        table1 = reader.page_tables([4], blocks)[1]
+        assert (table1[0, :blocks] >= 0).all(), table1
+        for block in range(blocks):
+            for layer in range(LAYERS):
+                latent, _ = written[block, layer]
+                expected = codec.decode_records(codec.encode_records(latent))
+                assert torch.equal(
+                    _gather_level1(reader, int(table1[0, block]), layer), expected
+                ), (block, layer)
+        assert native.migration_op_pages()["DECODE_LOW"] == 0
+        _check_nothing_returned(native)
+        _commit_one(manager, fourth)
+        manager.free_resources(fourth)
     finally:
         manager.shutdown()

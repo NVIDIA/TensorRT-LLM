@@ -1070,6 +1070,10 @@ TEST(KvCacheManagerV2LevelTableTest, SkippedLayerGroupHasNoSlotsAndItsPagesPassT
     EXPECT_EQ(pages[1]->cacheLevel, gpuLo);
     EXPECT_EQ(pages[2]->cacheLevel, hostLo) << "straight to the host: no hop through the low GPU level";
     EXPECT_EQ(pages[3]->cacheLevel, hostLo);
+    // gpu.hi -> host.lo is not a pressure entry of the matrix: the two pages passed a level of their chain.
+    EXPECT_EQ(storage.movedPages(kHotLevel, hostLo, skippedGroup, MoveCause::kFallThrough), 2U);
+    EXPECT_EQ(storage.movedPages(kHotLevel, hostLo, skippedGroup, MoveCause::kPressure), 0U);
+    EXPECT_EQ(storage.movedPages(kHotLevel, gpuLo, kept, MoveCause::kPressure), 2U);
     EXPECT_EQ(storage.migrationOpPages(MigrationOp::kEncodeLow), 4U);
     EXPECT_EQ(storage.migrationOpPages(MigrationOp::kRawCopy), 0U);
     EXPECT_EQ(storage.migrationOpPages(MigrationOp::kRawCopy, skippedGroup), 0U);
@@ -1098,6 +1102,100 @@ TEST(KvCacheManagerV2LevelTableTest, SkippedLayerGroupHasNoSlotsAndItsPagesPassT
     EXPECT_THROW(makeManager({{}, {1}}), std::invalid_argument);
     EXPECT_THROW(makeManager({{}, {2}, {}}), std::invalid_argument);
     EXPECT_THROW(makeManager({{}, {0, 1}, {}}), std::invalid_argument);
+}
+
+TEST(KvCacheManagerV2LevelTableTest, ALayerGroupWithoutSlotsAtTheSuccessorTakesThePagePressureDestination)
+{
+    // Cold page without re-quantization with a high-precision host level (gpu.hi, gpu.lo, host.hi, host.lo):
+    // memory pressure quantizes the full-attention group into gpu.lo, where it is read. The sliding-window group is
+    // not read there and has no slots at gpu.lo nor at host.lo: it takes the cell gpu.hi -> host.hi that a page
+    // otherwise takes only with a mark, leaves the GPU as it is (lossless pack) and is never encoded.
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    std::vector<Lv> const levels{Lv::kGpuHi, Lv::kGpuLo, Lv::kHostHi, Lv::kHostLo};
+    LifeCycleId const kept{0};
+    LifeCycleId const window{1};
+    auto const makeManager = [&](std::vector<std::vector<int>> skipped)
+    {
+        KVCacheManagerConfig config;
+        config.tokensPerBlock = 4;
+        config.cacheTiers.emplace_back(GpuCacheTierConfig{16UL << 20});
+        config.cacheTiers.emplace_back(GpuCacheTierConfig{8UL << 20});
+        config.cacheTiers.emplace_back(HostCacheTierConfig{32UL << 20});
+        config.cacheTiers.emplace_back(HostCacheTierConfig{32UL << 20});
+        config.cacheTierPrecisions = {kHigh, kLow, kHigh, kLow};
+        Cells cells = noRequantColdPageCells(levels);
+        cells.push_back({0, indexOf(levels, Lv::kHostHi), TransitionKind::kPagePressure});
+        config.transitionCells = cells;
+        config.cacheTierSkippedLayerGroups = std::move(skipped);
+        for (int layerId = 0; layerId < 2; ++layerId)
+        {
+            AttentionLayerConfig layer;
+            layer.layerId = layerId;
+            if (layerId == 1)
+            {
+                layer.slidingWindowSize = 8;
+            }
+            layer.buffers.push_back(BufferConfig{"key", kPageBytes << layerId, std::nullopt});
+            config.layers.emplace_back(std::move(layer));
+        }
+        return std::make_shared<KvCacheManager>(config, nullptr, std::make_unique<HalvingColdPageCodec>());
+    };
+    CacheLevel const gpuLo{1};
+    CacheLevel const hostHi{2};
+    CacheLevel const hostLo{3};
+    auto manager = makeManager({{}, {window.value()}, {kept.value()}, {window.value()}});
+    auto& storage = manager->storage();
+    EXPECT_EQ(render(storage.transitionMatrix()),
+        (Rows{". P:enc T:pack -", "- . - P:copy", "R:unpack - . -", "- R:copy - ."}));
+    EXPECT_EQ(storage.evictionSuccessor(kHotLevel), gpuLo);
+    EXPECT_EQ(storage.pressureTarget(kHotLevel, kept), gpuLo);
+    EXPECT_EQ(storage.pressureTarget(kHotLevel, window), hostHi) << "its layer group's own pressure target";
+    EXPECT_EQ(storage.pressureTarget(gpuLo, kept), hostLo);
+    EXPECT_FALSE(storage.pressureTarget(hostHi, window).has_value()) << "host.hi ends its chain";
+
+    TypedVec<LifeCycleId, SlotCount> twoEach(LifeCycleId{2}, 2);
+    auto hotSlots = storage.newGpuSlots(twoEach);
+    std::vector<SharedPtr<CommittedPage>> pages;
+    for (LifeCycleId lifeCycle : {kept, window})
+    {
+        for (int i = 0; i < 2; ++i)
+        {
+            pages.push_back(makeCommittedPage(*manager, storage, kHotLevel, hotSlots[lifeCycle][static_cast<size_t>(i)],
+                lifeCycle, /*tokenBase=*/100 * i));
+        }
+    }
+    auto const pressure = [&](CacheLevel level)
+    {
+        TypedVec<PoolGroupIndex, SlotCount> goals(storage.numPoolGroups(level), SlotCount{0});
+        for (PoolGroupIndex pgIdx{0}; pgIdx < goals.size(); ++pgIdx)
+        {
+            goals[pgIdx] = storage.getStatistics(level, pgIdx).total;
+        }
+        storage.prepareFreeSlots(level, goals);
+    };
+    pressure(kHotLevel);
+    EXPECT_EQ(pages[0]->cacheLevel, gpuLo);
+    EXPECT_EQ(pages[1]->cacheLevel, gpuLo);
+    EXPECT_EQ(pages[2]->cacheLevel, hostHi) << "unquantized, past gpu.lo, without a mark";
+    EXPECT_EQ(pages[3]->cacheLevel, hostHi);
+    EXPECT_EQ(storage.movedPages(kHotLevel, hostHi, window, MoveCause::kPressure), 2U);
+    EXPECT_EQ(storage.movedPages(kHotLevel, hostLo, window, MoveCause::kFallThrough), 0U);
+    EXPECT_EQ(storage.migrationOpPages(MigrationOp::kEncodeLow, window), 0U);
+    EXPECT_EQ(storage.migrationOpPages(MigrationOp::kEncodeHigh, window), 2U);
+    EXPECT_EQ(storage.migrationOpPages(MigrationOp::kEncodeLow, kept), 2U);
+    pressure(gpuLo);
+    EXPECT_EQ(pages[0]->cacheLevel, hostLo);
+    EXPECT_EQ(pages[1]->cacheLevel, hostLo);
+    EXPECT_EQ(pages[2]->cacheLevel, hostHi);
+    EXPECT_EQ(storage.migrationOpPages(MigrationOp::kRawCopy, kept), 2U);
+    pages.clear();
+
+    // A layer group that no level of its route holds is refused (V6): skipped at gpu.lo, host.hi and host.lo.
+    EXPECT_THROW(makeManager({{}, {window.value()}, {window.value()}, {window.value()}}), std::invalid_argument);
+    // Held at host.lo too: the page-pressure destination still comes first; nothing changes for the read group.
+    auto both = makeManager({{}, {window.value()}, {}, {}});
+    EXPECT_EQ(both->storage().pressureTarget(kHotLevel, window), hostHi);
+    EXPECT_EQ(both->storage().pressureTarget(kHotLevel, kept), gpuLo);
 }
 
 using Rows = std::vector<std::string>;
@@ -1397,11 +1495,15 @@ TEST(KvCacheManagerV2TransitionTest, CountersSayWhatMovedAndWhy)
     { return f.storage->movedPages(src, dst, lifeCycle, cause); };
     Sequence first;
     f.write(first, 1, 6)->close();
-    // Pressure on level 0: gpu.lo takes what it has room for, the rest passes on to the host in the same call.
+    // Pressure on level 0: gpu.lo takes what it has room for, the rest passes on to the host in the same call. The
+    // matrix has no entry gpu.hi -> host.lo: those pages fell through a full level of their chain, encoded once.
     f.pressure(kHotLevel);
     uint64_t const intoGpuLo = static_cast<uint64_t>(std::min(lowSlots, 6));
     EXPECT_EQ(moved(kHotLevel, gpuLo, MoveCause::kPressure), intoGpuLo);
-    EXPECT_EQ(moved(kHotLevel, hostLo, MoveCause::kPressure), 6U - intoGpuLo);
+    EXPECT_EQ(moved(kHotLevel, hostLo, MoveCause::kFallThrough), 6U - intoGpuLo);
+    EXPECT_EQ(moved(kHotLevel, hostLo, MoveCause::kPressure), 0U);
+    EXPECT_EQ(f.storage->migrationOpPages(MigrationOp::kEncodeLow), 6U);
+    EXPECT_EQ(f.storage->migrationOpPages(MigrationOp::kRawCopy), 0U);
     f.pressure(gpuLo);
     EXPECT_EQ(moved(gpuLo, hostLo, MoveCause::kPressure), intoGpuLo);
     EXPECT_EQ(f.levelsOf(first), std::vector<int>(6, hostLo.value()));
