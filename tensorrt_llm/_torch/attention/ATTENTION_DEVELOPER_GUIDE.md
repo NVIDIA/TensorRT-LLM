@@ -641,8 +641,11 @@ The last operation for a name determines whether it is included.
 These overrides apply only to the base candidates. Legacy
 `prepended_fmha_lib_classes` remain first in either mode.
 Set `use_fmha_libs_env=False` to skip the candidate-list overrides for a layer.
-Shared metadata still reads the global setting. The `fallback` alias expands
-to the six native libraries in their default relative order in both
+Managers register the classes they instantiate in a process-wide set that
+retains entries across manager rebuilds. Shared planning and statistics use
+this set, including classes
+selected through an explicit layer list. The `fallback` alias expands to
+the six native libraries in their default relative order in both
 `fmha_libs` and `TLLM_FMHA_LIBS`. Each operation on the alias applies to all
 six members.
 
@@ -755,13 +758,14 @@ A library whose support depends on host work done once per step overrides the
 class hooks of `Fmha` instead of adding calls to the backend or the executor:
 
 - `plan_step(metadata)` runs from `TrtllmAttentionMetadata.prepare()` for every
-  enabled library that overrides it (`registry.step_planning_fmha_lib_classes`),
+  class initialized by a manager in the process that overrides it, including
+  anonymous classes supplied through `fmha_libs`. Planning runs
   ahead of every forward of the step, so under CUDA graphs it precedes both
   capture and replay. Device tables it refreshes keep fixed addresses. Plan state
   that lives across steps belongs in `metadata.fmha_plan_caches`; per-step device
   tensors that several layers of one forward share (page tables) belong in
   `metadata.fmha_step_caches`, which `prepare()` empties. An enabled planning
-  library disables `prepare_steady_decode_step`.
+  library disables `prepare_steady_decode_step` and `prepare_steady_gen_step`.
 - `selection_cache_key(metadata)` returns the plan state `is_supported` reads;
   the manager adds it to the selection cache key of the layers that have the
   library.

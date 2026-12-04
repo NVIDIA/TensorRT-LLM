@@ -18,13 +18,14 @@ from pathlib import Path
 
 import pytest
 import torch
-from fmha_test_utils import FakeFmha
+from fmha_test_utils import FakeFmha, native_batch
 
 from tensorrt_llm._torch.attention.backends.fmha import registry
 from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha
 from tensorrt_llm._torch.attention.backends.fmha.unfused import UnfusedFmha
-from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
 from tensorrt_llm._torch.attention.backends.utils import create_attention
+from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -81,10 +82,9 @@ def test_sampling_shared_prefix_is_opt_in_and_precedes_the_native_libraries(
 ) -> None:
     monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
     assert SAMPLING_SHARED_PREFIX not in registry.DEFAULT_FMHA_LIBS
-    assert not registry.is_fmha_lib_enabled(SAMPLING_SHARED_PREFIX)
+    assert SAMPLING_SHARED_PREFIX not in _enabled_names()
 
     monkeypatch.setenv("TLLM_FMHA_LIBS", f"+{SAMPLING_SHARED_PREFIX}")
-    assert registry.is_fmha_lib_enabled(SAMPLING_SHARED_PREFIX)
     enabled = _enabled_names()
     assert SAMPLING_SHARED_PREFIX in enabled
     assert enabled.index(SAMPLING_SHARED_PREFIX) < enabled.index("trtllm_gen")
@@ -272,23 +272,61 @@ def test_beam_shared_prefix_is_opt_in_and_precedes_the_native_libraries(
     assert set(NATIVE_LIBS) <= set(enabled)
 
 
-def test_only_enabled_libraries_that_plan_steps_are_planned_and_report_counters(
+def test_initialized_libraries_supply_step_planners_and_stats(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """prepare() runs ``plan_step`` of, and the executor reports ``step_stats`` of, the enabled
-    libraries that define them; with the default libraries there are none, so steady decode steps
-    stay available."""
-    monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
+    monkeypatch.setattr(registry, "INITIALIZED_FMHA_LIBS", set())
+    monkeypatch.setenv("TLLM_FMHA_LIBS", f"+{SAMPLING_SHARED_PREFIX}")
+    assert not registry.is_fmha_lib_enabled(SAMPLING_SHARED_PREFIX)
     assert registry.step_planning_fmha_lib_classes() == ()
     assert registry.step_stats_fmha_lib_classes() == ()
 
     shared_prefix = registry.FMHA_LIBS[SAMPLING_SHARED_PREFIX]
-    monkeypatch.setenv("TLLM_FMHA_LIBS", f"+{SAMPLING_SHARED_PREFIX},+flash_attn4_generation")
+    registry.INITIALIZED_FMHA_LIBS.update(
+        (shared_prefix, registry.FMHA_LIBS["flash_attn4_generation"])
+    )
+    assert registry.is_fmha_lib_enabled(SAMPLING_SHARED_PREFIX)
     assert registry.step_planning_fmha_lib_classes() == (shared_prefix,)
     assert registry.step_stats_fmha_lib_classes() == (shared_prefix,)
-    assert {name for name, cls in registry.FMHA_LIBS.items() if cls.plans_steps()} == {
-        SAMPLING_SHARED_PREFIX
-    }
+    registry.INITIALIZED_FMHA_LIBS.clear()
+    assert registry.step_planning_fmha_lib_classes() == ()
+    assert registry.step_stats_fmha_lib_classes() == ()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_prepare_refreshes_the_plan_for_an_explicit_fmha_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _AnonymousPlanner(FakeFmha):
+        def __init__(self, attn: TrtllmAttention) -> None:
+            super().__init__(attn, "anonymous", [])
+
+        @classmethod
+        def plan_step(cls, metadata: TrtllmAttentionMetadata) -> None:
+            metadata.fmha_plan_caches["anonymous"] = int(metadata.kv_lens_runtime[0].item())
+
+    monkeypatch.setattr(registry, "INITIALIZED_FMHA_LIBS", set())
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "unfused")
+    with native_batch(torch.float16, num_contexts=0, num_generations=1) as (layer, metadata, _):
+        assert metadata.support_steady_gen_step()
+        attention = create_attention(
+            "TRTLLM",
+            layer_idx=0,
+            num_heads=layer.num_heads,
+            num_kv_heads=layer.num_kv_heads,
+            head_dim=layer.head_dim,
+            fmha_libs=[_AnonymousPlanner],
+            use_fmha_libs_env=False,
+        )
+        assert isinstance(attention, TrtllmAttention)
+        assert not metadata.support_steady_gen_step()
+
+        metadata.prepare()
+        assert metadata.fmha_plan_caches["anonymous"] == 9
+
+        metadata.kv_cache_params = KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[9])
+        metadata.prepare()
+        assert metadata.fmha_plan_caches["anonymous"] == 10
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

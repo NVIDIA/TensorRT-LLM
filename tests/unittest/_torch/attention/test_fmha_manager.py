@@ -40,7 +40,7 @@ from tensorrt_llm._torch.attention.backends.sparse.params import (
     BlockSparseForwardInputs,
     SparseRuntimeParams,
 )
-from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -1248,7 +1248,10 @@ def test_fmha_cache_does_not_cache_failed_selection() -> None:
     ]
 
 
-def test_update_quant_config_replaces_manager_with_fresh_cache() -> None:
+def test_update_quant_config_replaces_manager_with_fresh_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
     events: list[tuple] = []
     quant_states_during_construction: list[bool] = []
 
@@ -1278,6 +1281,7 @@ def test_update_quant_config_replaces_manager_with_fresh_cache() -> None:
         old_manager = attn._fmha_manager
         old = old_manager.select(attn, q, None, None, metadata, forward_args)
 
+    assert fmha_registry.INITIALIZED_FMHA_LIBS == {_OldFmha}
     with patch.object(
         fmha_manager,
         "get_enabled_fmha_lib_classes",
@@ -1290,6 +1294,7 @@ def test_update_quant_config_replaces_manager_with_fresh_cache() -> None:
     assert attn._fmha_manager is not old_manager
     assert attn._fmha_manager._cache == {}
     assert isinstance(attn._fmha_manager.fmha_libs[0], _NewFmha)
+    assert fmha_registry.INITIALIZED_FMHA_LIBS == {_OldFmha, _NewFmha}
     assert quant_states_during_construction == [True]
     assert events == [("support", "old", None)]
 
@@ -1350,15 +1355,12 @@ def test_manager_resolves_prepended_library_priority(
     libraries = {name: _listed_fmha(name, True, checked) for name in ("model", "first", "second")}
     monkeypatch.setattr(fmha_registry, "FMHA_LIBS", libraries)
     monkeypatch.setattr(fmha_registry, "DEFAULT_FMHA_LIBS", ("first", "second"))
+    monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
     monkeypatch.setenv("TLLM_FMHA_LIBS", env)
     attn = FakeAttention()
     attn.prepended_fmha_lib_classes = (libraries["model"],)
 
-    try:
-        manager = FmhaManager(attn, fmha_libs=fmha_libs, use_fmha_libs_env=use_env)
-    finally:
-        fmha_registry._step_planning_classes.cache_clear()
-        fmha_registry._global_fmha_lib_classes.cache_clear()
+    manager = FmhaManager(attn, fmha_libs=fmha_libs, use_fmha_libs_env=use_env)
 
     assert [type(lib) for lib in manager.fmha_libs] == [libraries[name] for name in expected]
     assert checked == [(name, attn) for name in expected]
@@ -1380,21 +1382,21 @@ def test_manager_env_override_with_anonymous_prepend(
     anonymous = _listed_fmha("anonymous", True, checked)
     monkeypatch.setattr(fmha_registry, "FMHA_LIBS", {"first": first, "second": second})
     monkeypatch.setattr(fmha_registry, "DEFAULT_FMHA_LIBS", ("first", "second"))
+    monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
     monkeypatch.setenv("TLLM_FMHA_LIBS", env)
     attn = FakeAttention()
     attn.prepended_fmha_lib_classes = (anonymous,)
 
-    try:
-        manager = FmhaManager(attn)
-    finally:
-        fmha_registry._step_planning_classes.cache_clear()
-        fmha_registry._global_fmha_lib_classes.cache_clear()
+    manager = FmhaManager(attn)
 
     assert [type(lib).__name__ for lib in manager.fmha_libs] == expected
     assert checked == [(name, attn) for name in expected]
 
 
-def test_manager_skips_an_unavailable_prepended_library() -> None:
+def test_manager_skips_an_unavailable_prepended_library(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
     checked: list = []
     first = _listed_fmha("First", True, checked)
     attn = FakeAttention()
@@ -1404,6 +1406,7 @@ def test_manager_skips_an_unavailable_prepended_library() -> None:
 
     assert [type(lib) for lib in manager.fmha_libs] == [first]
     assert [name for name, _ in checked] == ["Prepended", "First"]
+    assert fmha_registry.INITIALIZED_FMHA_LIBS == {first}
 
 
 class _PlanningFakePhasedFmha(FakePhasedFmha):
@@ -1427,18 +1430,30 @@ class _PlanningFakePhasedFmha(FakePhasedFmha):
         return metadata.planned
 
 
-def test_fmha_cache_keys_on_the_plans_of_libraries_that_plan_steps() -> None:
-    """A selection made on a planned step is not reused on an unplanned one of the same shape."""
+def test_fmha_cache_keys_on_plans_of_model_selected_libraries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An anonymous planner participates in shared preparation and the layer cache."""
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "+")
+    monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
+    steady_metadata = cast(
+        TrtllmAttentionMetadata,
+        SimpleNamespace(
+            kv_cache_manager=object(),
+            enable_flash_mla=False,
+            enable_helix=False,
+            enable_context_mla_with_cached_kv=False,
+            fp4_mla_state=None,
+            _has_mixed_precision_staging=lambda: False,
+            mixed_precision_high_block_table=None,
+            kv_cache_params=SimpleNamespace(use_full_generation_page_table=False),
+        ),
+    )
+    assert TrtllmAttentionMetadata._steady_decode_config_supported(steady_metadata)
     attn = FakeAttention()
-    with (
-        patch.object(
-            fmha_manager, "get_enabled_fmha_lib_classes", return_value=[_PlanningFakePhasedFmha]
-        ),
-        patch.object(
-            fmha_manager, "step_planning_fmha_lib_classes", return_value=(_PlanningFakePhasedFmha,)
-        ),
-    ):
-        manager = FmhaManager(attn)
+    manager = FmhaManager(attn, fmha_libs=[_PlanningFakePhasedFmha], use_fmha_libs_env=False)
+    assert fmha_registry.step_planning_fmha_lib_classes() == (_PlanningFakePhasedFmha,)
+    assert not TrtllmAttentionMetadata._steady_decode_config_supported(steady_metadata)
     planning_fmha = manager.fmha_libs[0]
 
     def select(planned: bool):

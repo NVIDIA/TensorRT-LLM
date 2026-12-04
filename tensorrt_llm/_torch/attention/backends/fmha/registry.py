@@ -26,6 +26,8 @@ FmhaCls: TypeAlias = type[Fmha]
 _FmhaT = TypeVar("_FmhaT", bound=Fmha)
 
 FMHA_LIBS: dict[str, FmhaCls] = {}
+# Classes successfully instantiated by a manager in this process.
+INITIALIZED_FMHA_LIBS: set[FmhaCls] = set()
 # Names that expand to existing libraries in selection order.
 FMHA_LIB_GROUPS: dict[str, tuple[str, ...]] = {
     "fallback": ("trtllm_gen", "flash_mla", "xqa", "fmha_v2", "mmha", "unfused"),
@@ -163,36 +165,33 @@ def _resolve_fmha_lib_classes(
     return list(dict.fromkeys((*prepended_fmha_lib_classes, *resolved)))
 
 
-@functools.lru_cache(maxsize=8)
-def _global_fmha_lib_classes(entries: tuple[tuple[str, str], ...]) -> tuple[FmhaCls, ...]:
-    return tuple(_resolve_fmha_lib_classes(None, entries))
+def _global_fmha_lib_classes() -> tuple[FmhaCls, ...]:
+    return tuple(INITIALIZED_FMHA_LIBS)
 
 
 def is_fmha_lib_enabled(name: str) -> bool:
-    """Whether ``TLLM_FMHA_LIBS`` enables the library registered as ``name``."""
-    return FMHA_LIBS.get(name) in _global_fmha_lib_classes(_parse_fmha_libs_env())
+    """Whether a manager initialized the library registered as ``name``."""
+    return FMHA_LIBS.get(name) in _global_fmha_lib_classes()
 
 
 @functools.lru_cache(maxsize=8)
-def _step_planning_classes(entries: tuple[tuple[str, str], ...]) -> tuple[FmhaCls, ...]:
-    return tuple(cls for cls in _global_fmha_lib_classes(entries) if cls.plans_steps())
+def _step_planning_classes(classes: tuple[FmhaCls, ...]) -> tuple[FmhaCls, ...]:
+    return tuple(cls for cls in classes if cls.plans_steps())
 
 
 @functools.lru_cache(maxsize=8)
-def _step_stats_classes(entries: tuple[tuple[str, str], ...]) -> tuple[FmhaCls, ...]:
-    return tuple(
-        cls for cls in _global_fmha_lib_classes(entries) if cls.step_stats_field is not None
-    )
+def _step_stats_classes(classes: tuple[FmhaCls, ...]) -> tuple[FmhaCls, ...]:
+    return tuple(cls for cls in classes if cls.step_stats_field is not None)
 
 
 def step_planning_fmha_lib_classes() -> tuple[FmhaCls, ...]:
     """Enabled libraries that plan every step (``Fmha.plan_step``); cached, prepare() calls it."""
-    return _step_planning_classes(_parse_fmha_libs_env())
+    return _step_planning_classes(_global_fmha_lib_classes())
 
 
 def step_stats_fmha_lib_classes() -> tuple[FmhaCls, ...]:
     """Enabled libraries that keep per-step counters (``Fmha.step_stats``)."""
-    return _step_stats_classes(_parse_fmha_libs_env())
+    return _step_stats_classes(_global_fmha_lib_classes())
 
 
 def fmha_step_stats(kv_cache_manager: object) -> dict[str, dict[str, int]] | None:
@@ -217,6 +216,7 @@ __all__ = [
     "FMHA_LIBS",
     "FMHA_LIB_GROUPS",
     "FmhaCls",
+    "INITIALIZED_FMHA_LIBS",
     "fmha_lib",
     "fmha_step_stats",
     "get_enabled_fmha_lib_classes",

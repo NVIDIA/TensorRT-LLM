@@ -35,10 +35,11 @@ from tensorrt_llm._torch.attention.backends.interface import (
 from tensorrt_llm.functional import AttentionMaskType
 from tensorrt_llm.logger import logger
 
+from . import registry
 from .combined import CombinedFmha, generation_rows_uniform
 from .interface import Fmha, FmhaPhase, FmhaPrewarmConfig
 from .phased import PhasedFmha
-from .registry import get_enabled_fmha_lib_classes, step_planning_fmha_lib_classes
+from .registry import get_enabled_fmha_lib_classes
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import (
@@ -374,7 +375,7 @@ class FmhaManager:
                 defaults, and [] selects an empty base list. The layer's
                 legacy prepends are tried first.
             use_fmha_libs_env: Apply TLLM_FMHA_LIBS to the base candidates.
-                Shared metadata uses the process-wide setting.
+                Initialized classes are also registered for shared metadata.
         """
         self._cache: dict[_FmhaCacheKey, Fmha] = {}
         self._cache_inputs: dict[_FmhaCacheKey, _FmhaCacheInputs] = {}
@@ -392,15 +393,14 @@ class FmhaManager:
                 self.fmha_libs.append(fmha_cls(attn))
         # Libraries of this layer that prepare() plans every step (Fmha.plan_step): their
         # support follows that plan.
-        available = {type(fmha) for fmha in self.fmha_libs}
-        self._planning_libs = tuple(
-            fmha_cls for fmha_cls in step_planning_fmha_lib_classes() if fmha_cls in available
-        )
+        available = tuple(type(fmha) for fmha in self.fmha_libs)
+        self._planning_libs = tuple(fmha_cls for fmha_cls in available if fmha_cls.plans_steps())
         self._layer_idx = getattr(attn, "layer_idx", None)
         # Only a library that serves uniform generation rows alone makes the key check them.
         self._keys_rows_uniform = any(
             getattr(fmha, "requires_uniform_generation_rows", False) for fmha in self.fmha_libs
         )
+        registry.INITIALIZED_FMHA_LIBS.update(available)
 
     def prewarm(self, config: FmhaPrewarmConfig, attempted: set[type[Fmha]]) -> None:
         """Try each eligible library once across all local attention layers."""

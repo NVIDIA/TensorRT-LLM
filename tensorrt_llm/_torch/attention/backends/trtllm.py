@@ -2208,6 +2208,10 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             self._prepare_ragged_row_kv_lens(row_kv_lens)
             self._prepare_token_major_gen_rows(row_kv_lens)
 
+        # Refresh FMHA plans before forward, including CUDA graph capture and replay.
+        for fmha_cls in step_planning_fmha_lib_classes():
+            fmha_cls.plan_step(self)
+
     @property
     def redirects_mixed_precision_block_offsets(self) -> bool:
         """Dense attention: the block offsets of held blocks point at the high layer's blocks."""
@@ -2315,12 +2319,6 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                                 int(manager.kv_offset[pool_id]),
                                 pool_block_offsets[:, 1],
                                 out=pool_block_offsets[:, 1])
-
-        # Per-step host planning of the enabled FMHA libraries that plan steps
-        # (Fmha.plan_step). It must run here, ahead of every forward of the
-        # step, so that under CUDA graphs it precedes both capture and replay.
-        for fmha_cls in step_planning_fmha_lib_classes():
-            fmha_cls.plan_step(self)
 
     def _on_mixed_precision_kv_prepared(self, view) -> None:
         """Lay out the staging pages as TRTLLM block offsets for this batch."""
@@ -2541,7 +2539,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         ``prepare()``), no FP4-MLA state, no helix / cross attention / locality
         domains / flash-MLA / MLA cached-kv prefill handling, no mixed-precision
         KV staging or cold-page window (prepare() redirects its block offsets),
-        and a KV cache manager with a known block size.
+        no FMHA step planner, and a KV cache manager with a known block size.
         """
         return (type(self) is TrtllmAttentionMetadata
                 and self.fp4_mla_state is None
@@ -2554,7 +2552,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                 and not self._has_mixed_precision_staging()
                 and self.mixed_precision_high_block_table is None
                 and self.kv_cache_params is not None
-                and self.kv_cache_params.use_cache)
+                and self.kv_cache_params.use_cache
+                and not step_planning_fmha_lib_classes())
 
     def prepare_steady_gen_step(self, num_real: int, *,
                                 refresh_block_offsets: bool) -> None:
