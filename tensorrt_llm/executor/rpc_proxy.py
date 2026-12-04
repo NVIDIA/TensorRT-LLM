@@ -22,13 +22,12 @@ from ..llmapi.mpi_session import (MpiPoolSession, MpiSession,
 from ..llmapi.utils import logger_debug, print_colored
 from ..logger import logger
 from .executor import GenerationExecutor
-from .postproc_worker import PostprocWorkerConfig
-from .proxy import _check_collective_rpc_guard
 from .result import IterationResult
 from .rpc.rpc_common import RPCError
 from .rpc_proxy_mixin import RpcExecutorMixin
 from .rpc_worker import RpcWorker
-from .utils import create_mpi_comm_session, get_spawn_proxy_process_env
+from .utils import (PostprocWorkerConfig, _check_collective_rpc_guard,
+                    create_mpi_comm_session, get_spawn_proxy_process_env)
 
 
 class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
@@ -267,7 +266,7 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         Rank-0 RPC shim.  ``sleep`` and ``wakeup`` are allowed for
         ``model_world_size > 1``; all other methods require
         ``model_world_size == 1``.  See
-        :meth:`~tensorrt_llm.executor.proxy.GenerationExecutorProxy.collective_rpc`
+        :meth:`~tensorrt_llm.llmapi.engine_client.proxy.GenerationExecutorProxy.collective_rpc`
         for details.
 
         Args:

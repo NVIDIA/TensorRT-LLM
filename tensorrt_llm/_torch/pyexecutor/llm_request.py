@@ -14,7 +14,7 @@ import tensorrt_llm.bindings
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.bindings import executor as tllm_executor
-from tensorrt_llm.executor.result import SimpleTokenLogprobs, TokenLogprobs
+from tensorrt_llm.executor.logprobs import SimpleTokenLogprobs, TokenLogprobs
 from tensorrt_llm.inputs.multimodal import (MultimodalEncoderRequestState,
                                             MultimodalParams,
                                             get_multimodal_item_metadata)
@@ -1205,6 +1205,10 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # Destination pages are reported once per allocation. Destroying the
         # allocation clears this flag so replay can report its new pages.
         self.py_connector_allocation_reported = False
+
+        # Survives allocation resets so a failed external read cannot keep
+        # restarting the request while the store still advertises its keys.
+        self.py_connector_load_failed: bool = False
 
         # End of the prefix served from outside the manager (a KV cache
         # connector's load, or a staging fetch the request resumes from) retained

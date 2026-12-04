@@ -27,7 +27,7 @@ from tensorrt_llm.inputs.multimodal_data import AudioData
 from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 
-from .bindings import generation_pb2
+from .bindings import encoding_pb2, generation_pb2
 from .capabilities import MediaCapabilities, resolve_media_capabilities, supported_guides
 from .errors import MediaUnavailableError, UnsupportedFeatureError
 
@@ -404,7 +404,7 @@ def _metadata_from_context(
 
 
 def _base_input_from_request(
-    request: generation_pb2.GenerateRequest, llm: Any
+    request: generation_pb2.GenerateRequest | encoding_pb2.EncodeRequest, llm: Any
 ) -> str | dict[str, list[int]]:
     input_kind = request.WhichOneof("input")
     if input_kind == "prompt":
@@ -597,10 +597,11 @@ _MEDIA_HANDLERS: dict[int, _MediaHandler] = {
 }
 
 
-def media_capabilities_for_model(llm: Any) -> MediaCapabilities:
+def media_capabilities_for_model(llm: Any, *, encoder_handoff: bool = False) -> MediaCapabilities:
     return resolve_media_capabilities(
         llm,
         {handler.name for handler in _MEDIA_HANDLERS.values() if handler.runtime_available()},
+        encoder_handoff=encoder_handoff,
     )
 
 
@@ -612,14 +613,15 @@ def _modality_name(modality: int) -> str:
 
 
 def _prepare_input_from_request(
-    request: generation_pb2.GenerateRequest,
+    request: generation_pb2.GenerateRequest | encoding_pb2.EncodeRequest,
     llm: Any,
     media_capabilities: MediaCapabilities | None = None,
 ) -> _PreparedInput:
     """Validate request media without starting any fetch or decode work."""
-    media_io_kwargs = request.extra.fields.get("media_io_kwargs")
-    if media_io_kwargs is not None:
-        _validate_media_io_kwargs(media_io_kwargs.struct_value)
+    if isinstance(request, generation_pb2.GenerateRequest):
+        media_io_kwargs = request.extra.fields.get("media_io_kwargs")
+        if media_io_kwargs is not None:
+            _validate_media_io_kwargs(media_io_kwargs.struct_value)
     inputs = _base_input_from_request(request, llm)
     if not request.media:
         return _PreparedInput(inputs, (), None)

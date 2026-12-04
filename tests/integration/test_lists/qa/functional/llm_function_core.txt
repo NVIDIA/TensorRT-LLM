@@ -405,6 +405,12 @@ accuracy/modeling_v2/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__dep2ctx/test_a
 accuracy/test_llm_api_pytorch.py::TestMistralLarge3_675B::test_fp8[latency_moe_deepgemm]
 accuracy/test_llm_api_pytorch.py::TestMistralLarge3_675B::test_nvfp4_4gpus[latency_moe_trtllm]
 accuracy/test_llm_api_pytorch.py::TestMistralLarge3_675B::test_nvfp4_4gpus[latency_moe_trtllm_eagle]
+# ModelingV2 Mistral Large 4: SM103 non-speculative tp4 baseline (DSpark quick profiles run
+# in L0 pre/post-merge) and SM107 (four Rubin GPUs) tep/dep/tp quick DSpark profiles.
+accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_103__tp/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm103Tp::test_gsm8k[tp4]
+accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_107__tep/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm107Tep::test_accuracy[tep4-quick] TIMEOUT (90)
+accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm107Dep::test_accuracy[dep4-quick] TIMEOUT (90)
+accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm107Tp::test_accuracy[tp4-quick] TIMEOUT (90)
 accuracy/test_llm_api_pytorch.py::TestNemotron35Lightning::test_nvfp4_marlin_mtp3_chunked_prefill
 accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_4gpus_block_reuse[ADP4] TIMEOUT (120)
 accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_4gpus_block_reuse[ADP4_MTP] TIMEOUT (120)
@@ -472,6 +478,9 @@ accuracy/test_llm_api_pytorch_multimodal.py::TestQwen3_5_27B_VL::test_auto_dtype
 accuracy/test_llm_api_pytorch_multimodal.py::TestQwen3_5_35B_A3B_VL::test_auto_dtype
 accuracy/test_llm_api_pytorch_multimodal.py::TestQwen3_5_35B_A3B_VL::test_fp8_prequantized
 accuracy/test_llm_api_pytorch_multimodal.py::TestQwen3_8_Flash_Next_VL::test_nvfp4_1gpu_mtp3_trtllm_ple_offload
+accuracy/test_musespark_open.py::TestMuseSparkOpen::test_nvfp4_4gpus[cuda_graph] TIMEOUT (60)
+accuracy/test_musespark_open.py::TestMuseSparkOpen::test_nvfp4_4gpus[eager] TIMEOUT (60)
+accuracy/test_musespark_open.py::TestMuseSparkOpen::test_nvfp4_4gpus_sa_spec[sa2] TIMEOUT (60)
 disaggregated/test_aiperf_gate.py::test_all_cancelled_fails
 disaggregated/test_aiperf_gate.py::test_corrupt_export_fails
 disaggregated/test_aiperf_gate.py::test_empty_export_fails
