@@ -189,6 +189,12 @@ ROW_REFERENCE_MARGIN = 2.0
 # reference is exactly 1/4, which E4M3 stores without rounding.
 ROW_REFERENCE_MARGIN_FP8 = 2.0 * 0.6931471805599453
 ROW_HEADROOM_OCTAVES = 2.75
+# An E4M3 weight code is affine in the score: the weight is exact where the score falls on an
+# octave edge of the row's reference and up to 6% high in between. The rows of a tile put their
+# references at this many places inside an octave, so that this error is not the same function
+# of the score in every row: one E4M3 code (an eighth of an octave) apart, which keeps the code
+# of a row's peak exact, from 3/8 of an octave below ROW_HEADROOM_OCTAVES upwards.
+ROW_REFERENCE_PHASES = 8
 ROW_REFERENCE_MARGIN_SPLIT = ROW_HEADROOM_OCTAVES * 0.6931471805599453
 LOG2_P8_SCALE_SPLIT = 8.75
 # Added (negated) to a score to take it out of P; exp2 of it is 0 and it cannot be reached by
@@ -295,6 +301,15 @@ def _multicast_packed_kv(dst, src, full_barrier, arrival, phase, lead):
                 "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [leader]; }",
                 read_only_args=[Int32(arrival.toint())],
             )
+
+
+def _reference_top(raw_headroom, code_mult) -> Float32:
+    """Landed bits of a weight at a row's reference (its peak plus `raw_headroom`, in the units
+    of the raw scores); `code_mult` is the landed bits of one raw unit."""
+    peak_top = Float32(((LOG2_P8_SCALE_SPLIT + 7.0) * 2048.0 + 128.0) * STEP)
+    return cute.arch.fma_packed_f32x2(
+        (-raw_headroom, -raw_headroom), (code_mult, code_mult), (peak_top, peak_top)
+    )[0]
 
 
 def _select_f32(cond, if_value, else_value) -> Float32:
@@ -3856,29 +3871,22 @@ class BlackwellPlpaAttentionForwardV3:
             any_row_advanced = cute.arch.vote_ballot_sync(row_max > old_row_max) != 0
             new_row_max = Float32(0.0)
         elif cutlass.const_expr(self.direct_p_bytes and not range_path):
+            # The reference is the row's peak plus its headroom, in the units of the raw scores.
             direct_mult = octave_mult * Float32(8.0)
-            margin = Float32(ROW_HEADROOM_OCTAVES * 8.0)
-            tile_code, moved_ref = cute.arch.fma_packed_f32x2(
-                (tile_max, row_peak),
-                (direct_mult, direct_mult),
-                (Float32(0.0), margin),
-            )
             if cutlass.const_expr(prepared_step == 0):
-                row_max = moved_ref
+                row_max = row_peak + raw_headroom
             else:
-                any_row_advanced = cute.arch.vote_ballot_sync(tile_code > row_max) != 0
+                any_row_advanced = cute.arch.vote_ballot_sync(tile_max > row_max) != 0
                 if any_row_advanced:
-                    row_max = cute.arch.fmax(row_max, moved_ref)
-            offset = Float32((LOG2_P8_SCALE_SPLIT + 7.0) * 8.0) - row_max
+                    row_max = cute.arch.fmax(row_max, row_peak + raw_headroom)
+            offset = Float32((LOG2_P8_SCALE_SPLIT + 7.0) * 8.0) - row_max * direct_mult
             new_row_max = Float32(0.0)
         elif cutlass.const_expr(self.local_pv_carry and self.affine_p and range_path):
             delta_raw = row_peak - row_max
-            top = Float32(
-                ((LOG2_P8_SCALE_SPLIT + 7.0 - ROW_HEADROOM_OCTAVES) * 2048.0 + 128.0) * STEP
-            )
             if cutlass.const_expr(prepared_step == 0):
                 row_advanced = True
                 row_max = tile_max
+                top = _reference_top(raw_headroom, code_mult)
                 row_code_offset = cute.arch.fma_packed_f32x2(
                     (-row_max, -row_max), (code_mult, code_mult), (top, top)
                 )[0]
@@ -3890,6 +3898,7 @@ class BlackwellPlpaAttentionForwardV3:
                 if any_row_advanced:
                     row_advanced = row_peak > row_max
                     row_max = _select_f32(row_advanced, row_peak, row_max)
+                    top = _reference_top(raw_headroom, code_mult)
                     candidate_offset = cute.arch.fma_packed_f32x2(
                         (-row_max, -row_max), (code_mult, code_mult), (top, top)
                     )[0]
@@ -3902,7 +3911,7 @@ class BlackwellPlpaAttentionForwardV3:
                     rS[index], rS[index + 1] = cute.arch.add_packed_f32x2(
                         (rS[index], rS[index + 1]), (shift, shift)
                     )
-                offset = _select_f32(relative, top, offset)
+                offset = _select_f32(relative, _reference_top(raw_headroom, code_mult), offset)
             new_row_max = Float32(0.0)
         elif cutlass.const_expr(self.exp_free_p):
             # The reference is kept in steps (subnormals, so every operation on it is a packed
@@ -4072,7 +4081,7 @@ class BlackwellPlpaAttentionForwardV3:
                     if cutlass.const_expr(self.full_range_probability):
                         carry_octaves = (old_row_max - row_max) * octave_mult
                     elif cutlass.const_expr(self.direct_p_bytes and not range_path):
-                        carry_octaves = (old_row_max - row_max) * Float32(0.125)
+                        carry_octaves = (old_row_max - row_max) * octave_mult
                     elif cutlass.const_expr(range_path):
                         carry_octaves = _select_f32(
                             row_advanced, -delta_raw * octave_mult, Float32(0.0)
@@ -4553,7 +4562,12 @@ class BlackwellPlpaAttentionForwardV3:
             if cutlass.const_expr(self.bias_in_values):
                 row_mult = abs(row_mult)
             octave_mult = row_mult * Float32(1.0 / SCORE_STEPS)
-            raw_headroom = Float32(ROW_HEADROOM_OCTAVES * SCORE_STEPS) / row_mult
+            # The row's headroom (see ROW_REFERENCE_PHASES) in the units of the raw scores.
+            least_headroom = ROW_HEADROOM_OCTAVES - (ROW_REFERENCE_PHASES // 2 - 1) / 8.0
+            raw_headroom = (
+                Float32(least_headroom * SCORE_STEPS)
+                + Float32(lane % ROW_REFERENCE_PHASES) * Float32(SCORE_STEPS / 8.0)
+            ) / row_mult
             code_mult = Float32(0.0)
             q_mult = row_mult * Float32(1.0 / MMA_UNIT)
             if cutlass.const_expr(self.exp_free_p):
@@ -4652,6 +4666,7 @@ class BlackwellPlpaAttentionForwardV3:
                     False,
                 )
             elif cutlass.const_expr(self.local_pv_carry and self.bias_in_values):
+                reference_scale = octave_mult
                 # Linear (batch, head) indices of the query head and its KV head.
                 heads = mQ.shape[2]
                 query_head = cute.make_layout(
@@ -4673,7 +4688,6 @@ class BlackwellPlpaAttentionForwardV3:
                         False,
                     )
                 else:
-                    reference_scale = octave_mult
                     stats_args, pipeline_args_ = self.prepared_softmax_loop(
                         stage,
                         kv_tiles,
