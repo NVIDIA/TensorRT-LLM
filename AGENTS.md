@@ -38,6 +38,10 @@ Python and C++ codebase with a PyTorch execution path.
   `tensorrt_llm/usage/architecture_allowlist.py` with its exact identifier. It must be publicly
   documented by the upstream model provider or in `docs/source/models/supported-models.md`; never add
   private, customer-specific, or arbitrary user-supplied names
+- For class-based CuTe DSL kernels, use the kernel class name as the profiler-visible name.
+  When adding or updating one, pass `KernelClass.__name__` to `KernelClass.kernel.set_name_prefix`
+  with `remove_cutlass_symbol=True` and `keep_mangled_name=False`. Reviewers should check that the
+  prefix comes directly from the class name.
 - PR title format: `[JIRA/NVBUG/None][type] description` (e.g., `[TRTLLM-5516][perf] optimize cuda graph padding`)
 - Put a change's rationale and history (why it was made, what it replaces, ticket/PR references) in the PR
   description, not in code comments. Code comments should explain the code as it stands for a future reader,

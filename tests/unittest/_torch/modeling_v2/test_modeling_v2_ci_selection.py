@@ -251,6 +251,26 @@ _WAIVED_ACCURACY_TARGETS: dict[str, str] = {
         "a disaggregated Helix CP8 generation server behind a DEP16 context server (24 Rubin GPUs "
         "on six trays), which no CI stage or QA launcher can start"
     ),
+    "kimi_k3_vl/kimi_k3_nvfp4__sm_107__tp1": (
+        "disaggregated one-GPU DWDP context servers (16 Rubin GPUs on four trays) paired with a "
+        "disaggregated generation server; no CI stage or QA functional launcher starts this "
+        "deployment (multi-node perf coverage runs via qa/llm_perf_multinode.yml)"
+    ),
+    "kimi_k3_vl/kimi_k3_nvfp4__sm_107__dep16": (
+        "a disaggregated DEP16 generation server behind 16 DWDP context servers (32 Rubin GPUs "
+        "on eight trays); no CI stage or QA functional launcher starts this deployment "
+        "(multi-node perf coverage runs via qa/llm_perf_multinode.yml)"
+    ),
+    "kimi_k3_vl/kimi_k3_nvfp4__sm_107__helix8_moeep8": (
+        "a disaggregated Helix CP8 MoE EP8 generation server behind 16 DWDP context servers "
+        "(24 Rubin GPUs on six trays); no CI stage or QA functional launcher starts this "
+        "deployment (multi-node perf coverage runs via qa/llm_perf_multinode.yml)"
+    ),
+    "kimi_k3_vl/kimi_k3_nvfp4__sm_107__helix8_moetp2ep4": (
+        "a disaggregated Helix CP8 MoE TP2xEP4 generation server behind 16 DWDP context servers "
+        "(24 Rubin GPUs on six trays); no CI stage or QA functional launcher starts this "
+        "deployment (multi-node perf coverage runs via qa/llm_perf_multinode.yml)"
+    ),
 }
 
 
