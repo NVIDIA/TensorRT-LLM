@@ -675,6 +675,24 @@ class TestInlineMediaDecoding:
         params = parse_visual_gen_params(request, self._generator())
         assert params.extra_params["edge"]["control"] == b"\x00ctrl"
 
+    def test_object_value_decodes_only_its_top_level_control(self):
+        encoded = base64.b64encode(b"\x00ctrl").decode()
+        request = VideoGenerationRequest(
+            prompt="storm", extra_params={"edge": {"control": encoded, "vision": "foo bar"}}
+        )
+        params = parse_visual_gen_params(request, self._generator())
+        assert params.extra_params["edge"] == {"control": b"\x00ctrl", "vision": "foo bar"}
+        specs = self._generator().extra_param_specs
+        # Media keys below the top level of the object, and "vision", are not decoded.
+        for value in (
+            {"x": {"control": encoded}},
+            {"vision": encoded},
+            {"views": [{"control": encoded}]},
+        ):
+            extras = {"edge": value}
+            visual_gen_utils._decode_inline_media(extras, specs)
+            assert extras["edge"] is value
+
     def test_non_media_params_are_untouched(self):
         request = VideoGenerationRequest(
             prompt="storm", extra_params={"resolution": "720", "edge": True}
@@ -685,8 +703,293 @@ class TestInlineMediaDecoding:
 
     def test_malformed_base64_is_a_client_error(self):
         request = VideoGenerationRequest(prompt="storm", extra_params={"video": "not!b64!"})
-        with pytest.raises(ValueError, match="not valid base64"):
+        with pytest.raises(ValueError) as excinfo:
             parse_visual_gen_params(request, self._generator())
+        assert str(excinfo.value) == (
+            "extra_params['video'] must be base64-encoded media bytes; it is not valid base64 data."
+        )
+
+    def test_malformed_nested_control_is_a_client_error(self):
+        request = VideoGenerationRequest(prompt="storm", extra_params={"edge": {"control": "x!"}})
+        with pytest.raises(ValueError) as excinfo:
+            parse_visual_gen_params(request, self._generator())
+        assert str(excinfo.value) == (
+            "extra_params['edge'].control must be base64-encoded media bytes; "
+            "it is not valid base64 data."
+        )
+
+
+class TestInlineNestedMedia:
+    """Base64 strings under ``control`` / ``vision`` are decoded at any depth.
+
+    Applies to an extra param whose spec type accepts ``bytes``. Cosmos3 multiview
+    carries per-camera control and vision videos inside
+    ``extra_params["multiview"]["views"]``; over JSON they arrive as base64.
+    """
+
+    @staticmethod
+    def _b64(payload: bytes) -> str:
+        return base64.b64encode(payload).decode()
+
+    def _generator(self):
+        from tensorrt_llm.visual_gen import ExtraParamSchema
+
+        return _StubVisualGen(
+            extra_param_specs={
+                "multiview": ExtraParamSchema(type="dict_with_bytes"),
+                "other": ExtraParamSchema(type="dict"),
+            }
+        )
+
+    def _multiview(self, *views):
+        return {"model_mode": "image2video", "views": list(views)}
+
+    def test_control_and_vision_of_every_view_reach_the_pipeline_as_bytes(self):
+        views = [
+            {
+                "camera_key": f"cam{i}",
+                "control": self._b64(b"c%d" % i),
+                "vision": self._b64(b"v%d" % i),
+            }
+            for i in range(3)
+        ]
+        request = VideoGenerationRequest(
+            prompt="x", extra_params={"multiview": self._multiview(*views)}
+        )
+        params = parse_visual_gen_params(request, self._generator())
+        got = params.extra_params["multiview"]
+        assert got["model_mode"] == "image2video"
+        assert [(v["control"], v["vision"]) for v in got["views"]] == [
+            (b"c0", b"v0"),
+            (b"c1", b"v1"),
+            (b"c2", b"v2"),
+        ]
+        assert [v["camera_key"] for v in got["views"]] == ["cam0", "cam1", "cam2"]
+
+    def test_media_keys_are_decoded_at_any_depth(self):
+        encoded = self._b64(b"deep")
+        extras = {
+            "multiview": {
+                "control": encoded,
+                "rig": {"groups": ({"views": [{"vision": encoded}]},)},
+            }
+        }
+        visual_gen_utils._decode_inline_media(extras, self._generator().extra_param_specs)
+        got = extras["multiview"]
+        assert got["control"] == b"deep"
+        assert got["rig"]["groups"][0]["views"][0]["vision"] == b"deep"
+        # A tuple stays a tuple.
+        assert isinstance(got["rig"]["groups"], tuple)
+
+    def test_top_level_string_is_decoded_whole_only_where_the_value_may_be_bytes(self):
+        from tensorrt_llm.visual_gen import ExtraParamSchema
+
+        encoded = self._b64(b"whole")
+        specs = {
+            "video": ExtraParamSchema(type="bytes"),
+            "edge": ExtraParamSchema(type="bool_or_bytes_or_dict"),
+            "multiview": ExtraParamSchema(type="dict_with_bytes"),
+        }
+        extras = {"video": encoded, "edge": encoded, "multiview": encoded}
+        visual_gen_utils._decode_inline_media(extras, specs)
+        assert extras == {"video": b"whole", "edge": b"whole", "multiview": encoded}
+
+    def test_multiview_string_reaches_the_pipeline_validator_unchanged(self):
+        from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3_multiview import (
+            Cosmos3MultiviewPipeline,
+        )
+        from tensorrt_llm.visual_gen.params import validate_visual_gen_params
+
+        specs = Cosmos3MultiviewPipeline.extra_param_specs.fget(None)
+        # "abcd" is valid base64 too: it must not arrive as bytes.
+        for value in ("abcd", '{"model_mode": "image2video"}'):
+            request = VideoGenerationRequest(prompt="x", extra_params={"multiview": value})
+            params = parse_visual_gen_params(request, _StubVisualGen(extra_param_specs=specs))
+            assert params.extra_params["multiview"] == value
+            with pytest.raises(ValueError, match="must be an object, got str"):
+                validate_visual_gen_params(params, declared_defaults=None, extra_param_specs=specs)
+
+    def test_bytes_and_missing_media_pass_through(self):
+        views = [
+            {"camera_key": "a", "control": b"raw", "vision": self._b64(b"v")},
+            {"camera_key": "b", "vision": None},
+        ]
+        extras = {"multiview": self._multiview(*views)}
+        visual_gen_utils._decode_inline_media(extras, self._generator().extra_param_specs)
+        got = extras["multiview"]["views"]
+        assert got[0] == {"camera_key": "a", "control": b"raw", "vision": b"v"}
+        assert got[1] == {"camera_key": "b", "vision": None}
+
+    def test_containers_are_copied_not_mutated(self):
+        view = {"camera_key": "a", "control": self._b64(b"c")}
+        untouched = {"camera_key": "b"}
+        multiview = self._multiview(view, untouched)
+        views = multiview["views"]
+        extras = {"multiview": multiview}
+        visual_gen_utils._decode_inline_media(extras, self._generator().extra_param_specs)
+        # The caller's dict, its views list and the decoded view are not mutated.
+        assert extras["multiview"] is not multiview
+        assert multiview["views"] is views and views == [view, untouched]
+        assert views[0] is view and view == {"camera_key": "a", "control": self._b64(b"c")}
+        got = extras["multiview"]["views"]
+        assert got is not views and got[0] == {"camera_key": "a", "control": b"c"}
+        # An untouched view is shared, not copied.
+        assert got[1] is untouched
+
+    def test_log_line_shows_media_sizes_not_bytes(self):
+        payload = b"\x00\x01" * 1000
+        # A key other than control/vision is not decoded, so its base64 string stays a long str.
+        unlisted = self._b64(payload)
+        caption = "c" * visual_gen_utils._LOG_MAX_STR_CHARS
+        long_caption = "a car turns left at the junction " * 10
+        assert len(long_caption) > visual_gen_utils._LOG_MAX_STR_CHARS
+        views = [
+            {
+                "camera_key": "a",
+                "control": self._b64(payload),
+                "vision": None,
+                "caption": long_caption,
+            },
+            {"camera_key": "b", "control_clip": unlisted, "caption": caption},
+        ]
+        request = VideoGenerationRequest(
+            prompt="x", extra_params={"multiview": self._multiview(*views)}
+        )
+        params = parse_visual_gen_params(request, self._generator())
+        logged = str(visual_gen_utils.params_for_log(params))
+        assert "<2000 bytes>" in logged and "\\x00\\x01" not in logged
+        assert "'camera_key': 'a'" in logged and "image2video" in logged
+        assert f"<str of {len(unlisted)} chars>" in logged and unlisted[:64] not in logged
+        # Strings up to the limit are shown as they are.
+        assert f"'caption': '{caption}'" in logged
+        # Longer strings that contain whitespace (captions, prompts) are shown as they are too.
+        assert f"'caption': '{long_caption}'" in logged
+        assert params.extra_params["multiview"]["views"][1]["control_clip"] == unlisted
+        # The params themselves still carry the bytes.
+        assert params.extra_params["multiview"]["views"][0]["control"] == payload
+        plain = params.model_copy(update={"extra_params": None})
+        assert visual_gen_utils.params_for_log(plain) is plain
+
+    def test_nothing_to_decode_keeps_the_same_object(self):
+        multiview = self._multiview({"camera_key": "a", "control": b"raw"})
+        extras = {"multiview": multiview}
+        visual_gen_utils._decode_inline_media(extras, self._generator().extra_param_specs)
+        assert extras["multiview"] is multiview
+
+    def test_malformed_base64_names_the_full_path(self):
+        views = [
+            {"camera_key": "a", "vision": self._b64(b"v")},
+            {"camera_key": "b", "vision": "not!b64!"},
+        ]
+        request = VideoGenerationRequest(
+            prompt="x", extra_params={"multiview": self._multiview(*views)}
+        )
+        with pytest.raises(ValueError) as excinfo:
+            parse_visual_gen_params(request, self._generator())
+        assert str(excinfo.value) == (
+            "extra_params['multiview'].views[1].vision must be base64-encoded media bytes; "
+            "it is not valid base64 data."
+        )
+
+    def test_other_keys_and_non_bytes_params_are_not_decoded(self):
+        encoded = self._b64(b"c")
+        views = [
+            {"camera_key": encoded, "caption": encoded, "control": encoded, "extra": encoded},
+            encoded,
+        ]
+        extras = {
+            "multiview": {"views": views, "model_mode": encoded},
+            "other": {"views": [{"control": encoded, "vision": encoded}]},
+        }
+        visual_gen_utils._decode_inline_media(extras, self._generator().extra_param_specs)
+        assert extras["multiview"]["views"][0] == {
+            "camera_key": encoded,
+            "caption": encoded,
+            "control": b"c",
+            "extra": encoded,
+        }
+        # A bare string in a list sits under no media key.
+        assert extras["multiview"]["views"][1] == encoded
+        assert extras["multiview"]["model_mode"] == encoded
+        # A param whose spec type does not accept bytes is never decoded.
+        assert extras["other"] == {"views": [{"control": encoded, "vision": encoded}]}
+
+    def test_unexpected_containers_are_left_for_the_pipeline_validator(self):
+        specs = self._generator().extra_param_specs
+        for value in (7, {"views": 7}, {"views": [7]}, {"views": [{"control": 7}]}):
+            extras = {"multiview": value}
+            visual_gen_utils._decode_inline_media(extras, specs)
+            assert extras["multiview"] is value
+
+    @staticmethod
+    def _nested(container: str, levels: int, leaf: Any) -> Any:
+        """``leaf`` wrapped in ``levels`` lists or single-key dicts."""
+        value = leaf
+        for _ in range(levels):
+            value = [value] if container == "list" else {"a": value}
+        return value
+
+    @pytest.mark.parametrize("container", ["list", "dict"])
+    def test_too_deep_value_is_a_client_error(self, container):
+        # Deep enough that a recursive walk without a bound would raise RecursionError.
+        value = self._nested(container, 3000, self._b64(b"c"))
+        extras = {"multiview": value}
+        with pytest.raises(ValueError, match="levels deep"):
+            visual_gen_utils._decode_inline_media(extras, self._generator().extra_param_specs)
+        assert extras["multiview"] is value
+
+    def test_media_is_decoded_up_to_the_depth_limit(self):
+        specs = self._generator().extra_param_specs
+        limit = visual_gen_utils._MAX_EXTRA_PARAM_DEPTH
+        # ``limit`` containers in total, counting the innermost {"control": ...}.
+        value = self._nested("dict", limit - 1, {"control": self._b64(b"c")})
+        extras = {"multiview": value}
+        visual_gen_utils._decode_inline_media(extras, specs)
+        inner = extras["multiview"]
+        for _ in range(limit - 1):
+            inner = inner["a"]
+        assert inner == {"control": b"c"}
+        # One more container is rejected.
+        with pytest.raises(ValueError, match=f"nested more than {limit} levels deep"):
+            visual_gen_utils._decode_inline_media({"multiview": {"a": value}}, specs)
+
+    @pytest.mark.parametrize("container", ["list", "dict"])
+    def test_log_line_summarizes_too_deep_values(self, container):
+        params = VisualGenParams(extra_params={"other": self._nested(container, 3000, "leaf")})
+        logged = str(visual_gen_utils.params_for_log(params))
+        limit = visual_gen_utils._MAX_EXTRA_PARAM_DEPTH
+        assert f"<{container} nested more than {limit} levels deep>" in logged
+        # Values within the limit are logged as they are.
+        shallow = VisualGenParams(extra_params={"other": self._nested(container, 3, "leaf")})
+        assert "levels deep" not in str(visual_gen_utils.params_for_log(shallow))
+
+    def test_cosmos3_multiview_spec_accepts_bytes(self):
+        from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3_multiview import (
+            Cosmos3MultiviewPipeline,
+        )
+        from tensorrt_llm.visual_gen.params import validate_visual_gen_params
+
+        # The property reads no instance state; skip the checkpoint-bound constructor.
+        specs = Cosmos3MultiviewPipeline.extra_param_specs.fget(None)
+        assert "bytes" in specs["multiview"].type
+        views = [{"camera_key": "a", "control": self._b64(b"c"), "vision": self._b64(b"v")}]
+        request = VideoGenerationRequest(
+            prompt="x", extra_params={"multiview": self._multiview(*views)}
+        )
+        params = parse_visual_gen_params(request, _StubVisualGen(extra_param_specs=specs))
+        multiview = params.extra_params["multiview"]
+        assert multiview["views"][0]["control"] == b"c"
+        assert multiview["views"][0]["vision"] == b"v"
+        # The declared type does not reject the structured value. The pipeline's own
+        # validator needs real encoded video, so it is left out of this check.
+        no_validator = {
+            key: spec.model_copy(update={"validator": None}) for key, spec in specs.items()
+        }
+        validate_visual_gen_params(
+            VisualGenParams(extra_params={"multiview": multiview}),
+            declared_defaults=None,
+            extra_param_specs=no_validator,
+        )
 
 
 class TestPrepareReferenceSlots:
