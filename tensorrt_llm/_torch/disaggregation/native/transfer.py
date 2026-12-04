@@ -4973,6 +4973,8 @@ class Receiver(ReceiverBase):
                 )
                 self._registrar.validate_draft_layers_compatible(sender_info)
                 self._registrar.validate_view_head_geometry(sender_info)
+                # Replicated views, such as CSA2's SWA rows, which the head geometry check skips.
+                self._registrar.validate_replicated_region_sizes(sender_info)
             except ValueError as e:
                 msg = (
                     f"context peer at '{info_endpoint}' is incompatible: {e} "

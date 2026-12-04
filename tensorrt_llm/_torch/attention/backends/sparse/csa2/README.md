@@ -93,9 +93,10 @@ stream after the layer's MAIN publication; its storage and marks are retained an
 grow by powers of two up to 1 GiB of bank. The PrimTS workspace reservation covers
 their first 64 MiB; a phase that owns more MAIN rows allocates past it. Larger
 phases keep decoding selections in the kernel.
-With FP8 SWA rows, a tile without a MAIN bank that the native NVFP4 MAIN schedule
-serves (64 heads under the native one-CTA Keep-AB profile of an FP8 primary pool
-with an NVFP4 extra pool, see `decodes_nvfp4_main` in `_prims_ts_packed.py`) reads
+With FP8 SWA rows at a unit storage scale (below), a tile without a MAIN bank that
+the native NVFP4 MAIN schedule serves (64 heads under the native one-CTA Keep-AB
+profile of an FP8 primary pool with an NVFP4 extra pool, see `decodes_nvfp4_main`
+in `_prims_ts_packed.py`) reads
 the NVFP4 MAIN records as stored: the native loader decodes each selected record
 into the E4M3 operand stage, so nothing is decoded into or read back from a bank,
 and on one KV split its outputs are bitwise equal to the selection bank's. Below
@@ -444,10 +445,11 @@ rows must hold, and `e` is the smallest exponent with `448 * 2**e >= amax`, from
 cache, such as the context and generation workers of a disaggregated deployment, must
 set the same value: KV transfers copy the bytes. Writers divide by `2**e` before
 rounding, and native staging, the gather and the direct decode multiply it back exactly.
-PrimTS's NVFP4 MAIN kernel takes `2**e` as its FP8 SWA pool's tensor scale. Its gather
-and producer kernels instead decode MAIN into the SWA rows' domain (`decode_main_*` banks
-and `PackedKvProducer.main_scale_exponent`) and scale Q.K and the output by `2**e`. MAIN
-rows the NVFP4 MAIN kernel decodes still saturate at 448.
+PrimTS's gather and producer kernels decode MAIN into the SWA rows' domain (`decode_main_*`
+banks and `PackedKvProducer.main_scale_exponent`), where it saturates at `448 * 2**e`, and
+scale Q.K and the output by `2**e`. Its NVFP4 MAIN kernel decodes MAIN at unit scale, so
+PrimTS selects it only at `e = 0`: at any other scale every tile takes the gather or producer
+kernels, and a MAIN record decodes to the same value whatever a tile's row count.
 
 PrimTS's E4M3 Q likewise holds E4M3(q / 2**e_q) at one process-wide power-of-two scale:
 `TRTLLM_CSA2_Q_FP8_AMAX` (default 448, so `e_q = 0`) is the largest query magnitude, and

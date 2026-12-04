@@ -3876,10 +3876,11 @@ def test_prims_ts_context_reads_projected_unit_scale_query(monkeypatch, fused_co
     forward = prims_ts.CSA2PrimsTS._forward_packed
 
     def record(self, q, metadata, forward_args):
-        writes = forward_args.sparse_backend_args.state.output_mxfp8 is not None and (
-            self.writes_mxfp8_output(q.device, metadata.num_tokens, metadata.num_sparse_topk)
-        )
-        buffers.append((q.stride(0) == 0, forward_args.output.stride(0) == 0, writes))
+        offered = forward_args.sparse_backend_args.state.output_mxfp8 is not None
+        writes = self.writes_mxfp8_output(q.device, metadata.num_tokens, metadata.num_sparse_topk)
+        # Only a tile whose plan writes the grouped MXFP8 O-A input is offered its buffers.
+        assert writes or not offered
+        buffers.append((q.stride(0) == 0, forward_args.output.stride(0) == 0, offered))
         return forward(self, q, metadata, forward_args)
 
     monkeypatch.setattr(prims_ts.CSA2PrimsTS, "_forward_packed", record)
@@ -3913,6 +3914,59 @@ def test_prims_ts_context_reads_projected_unit_scale_query(monkeypatch, fused_co
         assert torch.isfinite(actual).all()
         torch.testing.assert_close(actual, written, atol=0, rtol=0)
         torch.testing.assert_close(actual, quantized, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="CSA2 PrimTS requires SM100, SM103 or SM107",
+)
+@pytest.mark.parametrize("fused_context_cache", [2], indirect=True)
+@torch.inference_mode()
+def test_prims_ts_context_offers_mxfp8_output_only_to_plans_that_write_it(
+    monkeypatch, fused_context_cache
+):
+    """16-head PrimTS context tiles, whose plans cannot write the grouped MXFP8 O-A input, get
+    no MXFP8 buffers and write the BF16 output that the O-A projection then reads."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import prims_ts
+
+    manager, requests = fused_context_cache
+    torch.manual_seed(89)
+    layers = [
+        _native_model(
+            layout=manager.layout,
+            layer_idx=layer_idx,
+            attention_heads=16,
+            num_groups=2,
+            grouped_block=128,
+            kv_cache_dtype="fp8_ds_mla",
+            max_positions=4096,
+            hidden_size=256,
+            sparse_options={"compute_backend": "prims_ts"},
+        )[0]
+        for layer_idx in range(len(manager.layout.compress_ratios))
+    ]
+    hidden = torch.randn(
+        sum(request.prompt_len for request in requests), 256, device="cuda", dtype=torch.bfloat16
+    )
+    tiles = []
+    forward = prims_ts.CSA2PrimsTS._forward_packed
+
+    def record(self, q, metadata, forward_args):
+        assert not self.writes_mxfp8_output(q.device, metadata.num_tokens, metadata.num_sparse_topk)
+        tiles.append(
+            (
+                forward_args.sparse_backend_args.state.output_mxfp8,
+                forward_args.output.stride(0),
+            )
+        )
+        return forward(self, q, metadata, forward_args)
+
+    monkeypatch.setattr(prims_ts.CSA2PrimsTS, "_forward_packed", record)
+    outputs = _prefill_outputs(layers, manager, requests, hidden)
+    assert len(tiles) == len(layers)
+    assert all(offered is None and stride != 0 for offered, stride in tiles)
+    assert all(torch.isfinite(output).all() for output in outputs)
 
 
 @skip_no_fused_context

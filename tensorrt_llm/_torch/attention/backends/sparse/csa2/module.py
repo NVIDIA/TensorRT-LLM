@@ -2193,8 +2193,9 @@ class DeepseekV41Attention(nn.Module):
         # A generation forward of the fused decode kernel or of the ``gen_fmha`` core, and a
         # context-only or generation-only PrimTS forward whose output takes the grouped MXFP8 o_a
         # projection, get that projection's input (inverse RoPE applied) straight from the
-        # attention kernel. The core's epilogue writes eight groups of 4096 channels; PrimTS then
-        # sets output_mxfp8_written where its plan can write it.
+        # attention kernel. The core's epilogue writes eight groups of 4096 channels; PrimTS gets
+        # them only for a tile whose plan can write them (writes_mxfp8_output) and then sets
+        # output_mxfp8_written.
         output_mxfp8 = None
         if (
             not self._small_m(q.shape[0])
@@ -2219,6 +2220,10 @@ class DeepseekV41Attention(nn.Module):
                     and self._compute.takes_mxfp8_output
                     and self._o_a_fp8_block128
                     and not inverse_rope_applied
+                    # Only plans whose schedule can store it get the buffers; the others write BF16.
+                    and self._compute.writes_mxfp8_output(
+                        q.device, q.shape[0], _SWA_TILE + pad_up(extra_width, 128)
+                    )
                 )
             )
         ):
@@ -2264,14 +2269,11 @@ class DeepseekV41Attention(nn.Module):
             rows_published=publish_rows,
         )
         if output_fp8 is not None or (
-            output_mxfp8 is not None
-            and 0 < attn_metadata.num_ctx_tokens == q.shape[0]
-            and self._compute.writes_mxfp8_output(
-                q.device, q.shape[0], _SWA_TILE + pad_up(extra_width, 128)
-            )
+            output_mxfp8 is not None and 0 < attn_metadata.num_ctx_tokens == q.shape[0]
         ):
             # The fused context kernel, or a PrimTS context plan offered the grouped MXFP8 O-A
-            # input, writes the O-A input instead of the BF16 output.
+            # input (only plans that write it are), writes the O-A input instead of the BF16
+            # output.
             output = _unwritten_rows(q.device, q.shape[0], q[0].numel()).view(q.shape)
         else:
             output = torch.empty_like(q, memory_format=torch.contiguous_format)
