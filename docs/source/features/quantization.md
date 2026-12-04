@@ -155,15 +155,20 @@ attention scores do not change in exact arithmetic, while the rounding error is
 spread over the head. The size and the format of the KV cache do not change. The
 switch is off by default.
 
-It applies to models with a 512 + 64 MLA latent (DeepSeek-V3 family, GLM-5) on
-the built-in model implementations. While it is set, a Modeling V2 ModelCore of
-such a model is not used: `modeling_v2: auto` falls back to the built-in
-implementation and `require` fails. The paths that apply the RoPE outside these
-kernels fail with an error instead of mixing two bases: the DeepSeek-V4 latent,
-the fused kv-norm and in-place MLA RoPE kernels, and the high pool of a
-mixed-precision KV cache. The setting changes the values stored in the KV cache,
-so servers that exchange KV caches, such as the context and generation servers
-of a disaggregated deployment, must use the same one.
+It applies to MLA layers with a 512 + 64 latent (DeepSeek-V3 family, GLM-5) of
+the built-in model implementations on the TRTLLM attention backend, with BF16 or
+FP16 activations and a BF16 or FP8 KV cache, or an NVFP4 KV cache with DSA
+sparse attention (the `fp8rope` records). While it is set, a Modeling V2
+ModelCore of such a model is not used: `modeling_v2: auto` falls back to the
+built-in implementation and `require` fails. Every other path that applies the
+MLA RoPE fails with an error instead of running without the mixing: the other
+attention backends (such as `VANILLA` and `FLASHINFER`), the `fp8_ds_mla` KV
+cache, dense FP4 MLA (an NVFP4 KV cache without sparse attention), the
+DeepSeek-V4 latent, the fused kv-norm and in-place MLA RoPE kernels, FP32
+activations, and the high pool of a mixed-precision KV cache. The setting
+changes the values stored in the KV cache, so servers that exchange KV caches,
+such as the context and generation servers of a disaggregated deployment, must
+use the same one; nothing checks this across servers.
 
 #### NVFP4_PLUS MoE from MXFP4 Checkpoints
 

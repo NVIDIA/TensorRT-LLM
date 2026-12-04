@@ -16,14 +16,16 @@
 
 The kernels read the switch once per process, so the kernel runs in two child processes on the same
 inputs, one with the switch unset and one with it set, and this process compares what they wrote.
-The child with the switch set also checks that the kernels without the mixing reject the switch and
-that the MLA attention of ``test_attention_mla`` is unchanged by it.
+The child with the switch set also checks that every other place that applies the MLA RoPE rejects
+the switch, and that MLA attention still matches the references of ``test_attention_mla`` and of the
+DSA sparse MLA test, which know nothing of the mixing, with BF16 and FP8 KV caches.
 """
 
 import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest import mock
 
 import pytest
 import torch
@@ -64,12 +66,8 @@ def _rope_table(num_positions: int) -> torch.Tensor:
     return table.to(device="cuda", dtype=torch.float32).contiguous()
 
 
-def _append(
-    q: torch.Tensor, latent: torch.Tensor, cos_sin: torch.Tensor, lora_size: int = LATENT_DIM
-) -> dict:
-    """Run the context append kernel into an fp8rope NVFP4 record cache and return what it wrote."""
-    from tensorrt_llm.quantization import QuantMode
-
+def _block_offsets() -> tuple[torch.Tensor, int, list[int]]:
+    """The page table of the requests (pages handed out in reverse), the page count and the lengths."""
     totals = [cached + new for cached, new in zip(CACHED_LENS, INPUT_LENS)]
     max_blocks = -(-max(totals) // TOKENS_PER_BLOCK)
     num_blocks = len(INPUT_LENS) * max_blocks + 1
@@ -79,6 +77,16 @@ def _append(
         .view(1, len(INPUT_LENS), 1, max_blocks)
         .repeat(1, 1, 2, 1)
     )
+    return block_offsets, num_blocks, totals
+
+
+def _append(
+    q: torch.Tensor, latent: torch.Tensor, cos_sin: torch.Tensor, lora_size: int = LATENT_DIM
+) -> dict:
+    """Run the context append kernel into an fp8rope NVFP4 record cache and return what it wrote."""
+    from tensorrt_llm.quantization import QuantMode
+
+    block_offsets, num_blocks, totals = _block_offsets()
     storage_dim = lora_size + ROPE_DIM + RECORD_RESIDUAL_DIM
     data = torch.zeros(
         (num_blocks, TOKENS_PER_BLOCK, storage_dim // 2), dtype=torch.uint8, device="cuda"
@@ -120,6 +128,77 @@ def _append(
         for position in range(cached, total)
     ]
     return {"q": q_out.cpu(), "latent": latent_out.cpu(), "records": torch.stack(records).cpu()}
+
+
+def _append_fp32(q: torch.Tensor, latent: torch.Tensor, cos_sin: torch.Tensor) -> None:
+    """Run the context append kernel on FP32 inputs into an unquantized FP32 cache."""
+    block_offsets, num_blocks, totals = _block_offsets()
+    data = torch.zeros(
+        (num_blocks, TOKENS_PER_BLOCK, LATENT_DIM + ROPE_DIM), dtype=torch.float32, device="cuda"
+    )
+    torch.ops.trtllm.mla_rope_append_paged_kv_assign_q(
+        q.float(),
+        latent.float(),
+        len(INPUT_LENS),
+        torch.tensor([0, CACHED_LENS[0], sum(CACHED_LENS)], dtype=torch.int64, device="cuda"),
+        torch.tensor([0, totals[0], sum(totals)], dtype=torch.int64, device="cuda"),
+        max(INPUT_LENS),
+        cos_sin,
+        NUM_HEADS,
+        NOPE_HEAD_DIM,
+        ROPE_DIM,
+        LATENT_DIM,
+        block_offsets,
+        torch.tensor([[[data.data_ptr(), 0], [0, 0]]], dtype=torch.int64),
+        torch.tensor([[0, 0]], dtype=torch.int32),
+        None,
+        0,
+        0,
+        TOKENS_PER_BLOCK,
+        max(totals),
+        1,
+        0,
+        None,
+    )
+
+
+def _mla_layer(attn_backend: str, kv_cache_dtype: str = "auto", fp4_kv_cache: bool = False):
+    """A one-layer MLA module of a 512 + 64 latent, without weights, on ``attn_backend``."""
+    from tensorrt_llm._torch.attention.backends.interface import (
+        PositionalEmbeddingParams,
+        RopeParams,
+    )
+    from tensorrt_llm._torch.attention.mla import MLA
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm.functional import PositionEmbeddingType
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+    from tensorrt_llm.quantization.mode import QuantAlgo
+
+    quant_config = QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4 if fp4_kv_cache else None)
+    config = ModelConfig(
+        attn_backend=attn_backend, quant_config=quant_config, skip_create_weights_in_init=True
+    )
+    config.extra_attrs["kv_cache_dtype"] = kv_cache_dtype
+    return MLA(
+        hidden_size=1024,
+        num_attention_heads=NUM_HEADS,
+        num_key_value_heads=NUM_HEADS,
+        qk_nope_head_dim=NOPE_HEAD_DIM,
+        qk_rope_head_dim=ROPE_DIM,
+        v_head_dim=NOPE_HEAD_DIM,
+        q_lora_rank=256,
+        kv_lora_rank=LATENT_DIM,
+        predicted_tokens_per_seq=1,
+        max_position_embeddings=1024,
+        bias=False,
+        pos_embd_params=PositionalEmbeddingParams(
+            type=PositionEmbeddingType.rope_gptj,
+            rope=RopeParams(dim=ROPE_DIM, theta=10000.0, max_positions=1024),
+        ),
+        layer_idx=0,
+        dtype=torch.bfloat16,
+        config=config,
+    )
 
 
 def _rejection(call) -> str:
@@ -168,23 +247,54 @@ def _child(out_path: str) -> None:
             "448 + 64 latent": _rejection(
                 lambda: _append(q, latent[:, ROPE_DIM:].contiguous(), cos_sin, lora_size=448)
             ),
+            "FP32 inputs": _rejection(lambda: _append_fp32(q, latent, cos_sin)),
+            # Backends that apply the MLA RoPE outside the mixing kernels.
+            "VANILLA backend": _rejection(lambda: _mla_layer("VANILLA")),
+            "FLASHINFER backend": _rejection(lambda: _mla_layer("FLASHINFER")),
+            "fp8_ds_mla KV cache": _rejection(lambda: _mla_layer("TRTLLM", "fp8_ds_mla")),
+            "dense FP4 MLA": _rejection(
+                lambda: _mla_layer("TRTLLM", fp4_kv_cache=True).create_weights()
+            ),
         }
+        # The mixed-precision high pool rotates the generation tokens' k_pe itself.
+        from tensorrt_llm._torch.attention.backends.sparse.mixed_precision_high_rows import (
+            store_mixed_precision_high_rows,
+        )
+
+        result["rejected"]["mixed-precision high pool"] = _rejection(
+            lambda: store_mixed_precision_high_rows(
+                mock.Mock(), mock.Mock(), latent, positions, is_generation=True
+            )
+        )
         # Fresh context and generation (with and without MTP) of a full MLA layer against the
-        # reference attention of test_attention_mla, which knows nothing of the mixing.
+        # reference attention of test_attention_mla, which knows nothing of the mixing, with every
+        # KV cache dtype that test runs on this GPU (FP8 where it runs it).
         from _torch.attention.test_attention_mla import (
             Scenario,
+            kv_cache_dtype_list,
             test_attention_mla,
             tokens_per_block,
         )
 
-        for generation_seq_len_q in (1, 4):
-            test_attention_mla(
-                Scenario(kv_cache_tokens_per_block=tokens_per_block),
-                [100, 300, 20, 10],
-                generation_seq_len_q,
-                10,
-                True,
-            )
+        for kv_cache_dtype in kv_cache_dtype_list:
+            for generation_seq_len_q in (1, 4):
+                test_attention_mla(
+                    Scenario(
+                        kv_cache_dtype=kv_cache_dtype, kv_cache_tokens_per_block=tokens_per_block
+                    ),
+                    [100, 300, 20, 10],
+                    generation_seq_len_q,
+                    10,
+                    True,
+                )
+        # The DSA sparse MLA layer (context, then sparse generation with and without MTP) against
+        # its golden, the Vanilla backend that rotates in Python, with BF16 and FP8 KV caches.
+        from _torch.attention.sparse.dsa.test_dsa_sparse_mla import scenarios as dsa_scenarios
+        from _torch.attention.sparse.dsa.test_dsa_sparse_mla import test_sparse_attention_mla
+
+        for scenario in dsa_scenarios:
+            for generation_seq_len_q in (1, 4):
+                test_sparse_attention_mla(scenario, [160], 128, generation_seq_len_q, 2)
     torch.save(result, out_path)
 
 
@@ -211,6 +321,30 @@ def _run_child(out_path: Path, switch: bool) -> dict:
 
 def _relative(error: torch.Tensor, reference: torch.Tensor) -> float:
     return float(error.double().norm() / reference.double().norm())
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "value, enabled",
+    [(None, False), ("0", False), ("true", False), ("1", True)],
+    ids=["unset", "0", "true", "1"],
+)
+def test_mla_rope_hadamard_switch_is_read_once(monkeypatch, value, enabled):
+    """Only ``1`` turns the switch on, and later changes of the environment are not seen: the
+    kernels keep the value they read first, so the Python checks must keep the same one."""
+    from tensorrt_llm._torch.attention.mla_rope_hadamard import mla_rope_hadamard_enabled
+
+    mla_rope_hadamard_enabled.cache_clear()
+    try:
+        if value is None:
+            monkeypatch.delenv(SWITCH, raising=False)
+        else:
+            monkeypatch.setenv(SWITCH, value)
+        assert mla_rope_hadamard_enabled() is enabled
+        monkeypatch.setenv(SWITCH, "0" if enabled else "1")
+        assert mla_rope_hadamard_enabled() is enabled
+    finally:
+        mla_rope_hadamard_enabled.cache_clear()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

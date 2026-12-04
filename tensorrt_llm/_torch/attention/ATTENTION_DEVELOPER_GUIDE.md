@@ -956,9 +956,10 @@ backend code for the current implementation details.
 `TRTLLM_MLA_ROPE_HADAMARD=1` stores the rotated RoPE part of the MLA keys and
 queries in a mixed basis (`mla_rope_hadamard.py`). The MLA RoPE kernels in
 `cpp/tensorrt_llm/kernels/mlaKernels.cu` that rotate both Q and K of a 512 + 64
-latent apply the mixing; the other kernels there reject the switch. A new path
-that writes or reads the RoPE part of an MLA cache with its own kernels must
-apply the same mixing or refuse to run with `mla_rope_hadamard_enabled()`.
+latent apply the mixing; the other kernels there reject the switch, and so does
+`MLA` on a layer whose RoPE runs anywhere else (another attention backend, the
+`fp8_ds_mla` cache, dense FP4 MLA). A new path that applies the MLA RoPE with
+its own kernels must apply the same mixing or call `reject_mla_rope_hadamard()`.
 
 fp8 context-MLA also stages a K/V dequant workspace sized by summed attended KV
 length; it is declared through the workspace memory-accounting contract (§2.3).

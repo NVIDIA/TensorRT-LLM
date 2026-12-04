@@ -39,7 +39,7 @@ import torch
 from pydantic import ValidationError
 from transformers import PretrainedConfig
 
-from tensorrt_llm._torch.attention.mla_rope_hadamard import MLA_ROPE_HADAMARD_ENV
+from tensorrt_llm._torch.attention import mla_rope_hadamard
 from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2 import _router_index
@@ -392,9 +392,11 @@ class _TargetWithMlaRopeHadamard:
     MLA_ROPE_HADAMARD = True
 
 
-def _mla_claimed_by(monkeypatch, target, kv_lora_rank=512):
+def _mla_claimed_by(monkeypatch, target, kv_lora_rank=512, switch=True):
     """A config with an MLA latent (none without ``kv_lora_rank``) whose architecture's ``route``
-    claims every deployment for ``target``."""
+    claims every deployment for ``target``, resolved with the switch on or off. The switch is read
+    once per process, so it is set through ``mla_rope_hadamard_enabled`` rather than the environment."""
+    monkeypatch.setattr(mla_rope_hadamard, "mla_rope_hadamard_enabled", lambda: switch)
     monkeypatch.setitem(_ROUTES, _CLAIMED_ARCH, lambda *_: target)
     fields = {} if kv_lora_rank is None else {"kv_lora_rank": kv_lora_rank}
     return _model_config(PretrainedConfig(architectures=[_CLAIMED_ARCH], **fields))
@@ -404,7 +406,6 @@ def test_mla_rope_hadamard_declines_a_target_without_the_mixing(monkeypatch):
     """The switch changes what the built-in MLA kernels store for the RoPE part of K and Q, so a
     target with RoPE kernels of its own would read and write two bases: ``auto`` keeps the built-in
     model and ``require`` says why."""
-    monkeypatch.setenv(MLA_ROPE_HADAMARD_ENV, "1")
     config = _mla_claimed_by(monkeypatch, _TargetUsedByDefault)
     assert modeling_v2_resolve(config, _llm_args("auto")) is None
     with pytest.raises(ValueError, match="TRTLLM_MLA_ROPE_HADAMARD=1 .* _TargetUsedByDefault"):
@@ -414,18 +415,13 @@ def test_mla_rope_hadamard_declines_a_target_without_the_mixing(monkeypatch):
 @pytest.mark.parametrize(
     "switch, kv_lora_rank, target",
     [
-        pytest.param(None, 512, _TargetUsedByDefault, id="switch-unset"),
-        pytest.param("0", 512, _TargetUsedByDefault, id="switch-off"),
-        pytest.param("1", None, _TargetUsedByDefault, id="no-mla-latent"),
-        pytest.param("1", 512, _TargetWithMlaRopeHadamard, id="target-implements-it"),
+        pytest.param(False, 512, _TargetUsedByDefault, id="switch-off"),
+        pytest.param(True, None, _TargetUsedByDefault, id="no-mla-latent"),
+        pytest.param(True, 512, _TargetWithMlaRopeHadamard, id="target-implements-it"),
     ],
 )
 def test_mla_rope_hadamard_keeps_every_other_target(monkeypatch, switch, kv_lora_rank, target):
-    if switch is None:
-        monkeypatch.delenv(MLA_ROPE_HADAMARD_ENV, raising=False)
-    else:
-        monkeypatch.setenv(MLA_ROPE_HADAMARD_ENV, switch)
-    config = _mla_claimed_by(monkeypatch, target, kv_lora_rank)
+    config = _mla_claimed_by(monkeypatch, target, kv_lora_rank, switch)
     assert modeling_v2_resolve(config, _llm_args("require")) is target
 
 
