@@ -76,7 +76,7 @@ perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_minimax-m3-fp4_8k1k_con30_ct
 perf/test_perf_sanity.py::test_e2e[disagg-e2e-gb300_minimax-m3-fp4_8k1k_con30_ctx1_tp4_gen2_tp4_eplb0_eagle3_ccb-NIXL]
 
 # GB300 Nemotron-Ultra-V3 FP4 aggregated
-perf/test_perf_sanity.py::test_e2e[aggr-gb300_nemotron_ultra_v3_fp4_grace_blackwell-nemotron_ultra_v3_fp4_tep4_mtp6_50k2k]
+perf/test_perf_sanity.py::test_e2e[aggr-gb300_nemotron_ultra_v3_fp4_grace_blackwell-nemotron_ultra_v3_fp4_tp4_mtp6_50k2k]
 perf/test_perf_sanity.py::test_e2e[aggr-gb300_nemotron_ultra_v3_fp4_grace_blackwell-nemotron_ultra_v3_fp4_dep4_mtp3_50k2k]
 perf/test_perf_sanity.py::test_e2e[aggr-gb300_nemotron_ultra_v3_fp4_grace_blackwell-nemotron_ultra_v3_fp4_dep4_mtp0_50k2k]
 

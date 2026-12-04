@@ -1,7 +1,22 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # Nemotron-Ultra-V3 (mixed NVFP4/FP8) — aggregated 50k/2k perf-sanity points on GB300.
 # All three run on 4 GPUs as a single trtllm-serve instance (prefill+decode colocated).
 #
-#   con1   TEP4 bs1   MTP6      81.0 tok/s/GPU   498.0 tok/s/user   min latency
+#   con1   TP4  bs1   MTP6      81.0 tok/s/GPU   498.0 tok/s/user   min latency
 #   con128 DEP4 bs32  MTP3     508.2 tok/s/GPU    19.7 tok/s/user   balanced
 #   con512 DEP4 bs128 MTP-off  539.6 tok/s/GPU     5.6 tok/s/user   max throughput
 #
@@ -28,8 +43,10 @@ metadata:
 hardware:
   gpus_per_node: 4
 server_configs:
-  # ---- min latency: TEP4 (no attention DP), batch 1, MTP6 ----
-  - name: "nemotron_ultra_v3_fp4_tep4_mtp6_50k2k"
+  # ---- min latency: TP4 with MoE EP1 (no attention DP), batch 1, MTP6 ----
+  # Named tp4, not tep4: in this repo tep<N> means TP<N> with MoE EP<N>, but the
+  # measured baseline above was taken with moe_expert_parallel_size 1.
+  - name: "nemotron_ultra_v3_fp4_tp4_mtp6_50k2k"
     server_env_var: "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3 TRTLLM_USE_MAMBA_REPLAY=1"
     model_name: "nemotron_ultra_v3_fp4"
     gpus: 4
