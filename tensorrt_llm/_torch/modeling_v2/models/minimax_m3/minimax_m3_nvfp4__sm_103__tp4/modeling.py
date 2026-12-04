@@ -4523,6 +4523,15 @@ class ModelingV2MiniMaxM3Nvfp4Sm103Tp4(
     # moe_config.tactic names, so it declares no moe_impls_honored.
     draft_moe_impls_honored = frozenset({ANY_MOE_IMPL})
 
+    # The FlashInfer JIT modules the warmup builds, made while the checkpoint loads
+    # (ModelLoader.load).
+    flashinfer_modules_to_prebuild = (
+        "sampling",
+        "trtllm_gen_fmha",
+        "trtllm_utils",
+        "mxfp8_gemm_cutlass",
+    )
+
     def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
         assert torch.cuda.get_device_capability() == _SM, (
             f"this target is built for sm_{_SM[0]}{_SM[1]}, the device is sm_"

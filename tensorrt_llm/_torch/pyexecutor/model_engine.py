@@ -1165,6 +1165,16 @@ class ModelEngine:
         with self.warmup_scope():
             self._runner.rehearse(resource_manager)
 
+    @property
+    def has_load_builds(self) -> bool:
+        """True while builds the model loader queued beside the checkpoint load go on
+        (``ModelLoader.has_load_builds``)."""
+        return self.model_loader is not None and self.model_loader.has_load_builds
+
+    def join_load_builds(self) -> None:
+        """Wait for the builds the model loader queued beside the checkpoint load."""
+        self.model_loader.join_load_builds()
+
     def load_deferred_checkpoint(self) -> None:
         """Load the checkpoint the model loader deferred, as a weight update does."""
         self.unwrap_compiled_model_for_refit()

@@ -1701,6 +1701,11 @@ def _create_py_executor(
                 model_engine.load_deferred_checkpoint()
             with _startup_timer.phase("gpu_builds"):
                 rehearsal.join()
+    elif model_engine.has_load_builds:
+        # A model that does not rehearse had builds that need no forward made
+        # while its checkpoint loaded (ModelLoader.load).
+        with _startup_timer.phase("gpu_builds"):
+            model_engine.join_load_builds()
 
     if not skip_est:
         log_memory_usage("after loading weights")

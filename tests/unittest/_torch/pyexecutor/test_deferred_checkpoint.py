@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """A checkpoint load deferred past a KernelBuilder rehearsal ends where a direct load does."""
 
+import ast
+import pathlib
+
 import pytest
 import torch
 
@@ -132,6 +135,137 @@ def test_no_deferral_where_a_module_cannot_reload_its_weights(checkpoint, monkey
     monkeypatch.setattr(LlamaForCausalLM, "supports_weight_reload", False, raising=False)
     loader, _ = _load(checkpoint, defer_checkpoint=True)
     assert not loader.has_deferred_checkpoint
+
+
+def _record_load_builds(monkeypatch, modules):
+    """List what a load queues beside its checkpoint read (``_start_load_builds``)
+    and whether the builds are held open when the checkpoint is read."""
+    from tensorrt_llm._torch import flashinfer_utils
+
+    monkeypatch.setattr(LlamaForCausalLM, "flashinfer_modules_to_prebuild", modules)
+    events = []
+    monkeypatch.setattr(
+        flashinfer_utils,
+        "queue_flashinfer_module_builds",
+        lambda names: events.append(("queued", tuple(names), KernelBuilder.get().rehearsing())),
+    )
+    read = ModelLoader._load_checkpoint_weights
+
+    def checkpoint_read(self, *args, **kwargs):
+        events.append(("checkpoint", self.has_load_builds))
+        return read(self, *args, **kwargs)
+
+    monkeypatch.setattr(ModelLoader, "_load_checkpoint_weights", checkpoint_read)
+    return events
+
+
+@cuda
+def test_a_model_that_does_not_rehearse_builds_its_flashinfer_modules_while_it_loads(
+    checkpoint, monkeypatch
+):
+    _kernel_builder(monkeypatch, rehearse=True, declared=False)
+    events = _record_load_builds(monkeypatch, ("sampling", "trtllm_utils"))
+    loader, _ = _load(checkpoint, defer_checkpoint=True)
+    assert not loader.has_deferred_checkpoint
+    # Queued in a rehearsal before the checkpoint is read, and held open beside the read.
+    assert events == [("queued", ("sampling", "trtllm_utils"), True), ("checkpoint", True)]
+    assert loader.has_load_builds
+    loader.join_load_builds()
+    assert not loader.has_load_builds
+
+
+@cuda
+@pytest.mark.parametrize(
+    "defer, rehearse, declared, modules",
+    [
+        (False, True, False, ("sampling",)),
+        (True, False, False, ("sampling",)),
+        (True, True, False, ()),
+        (True, True, True, ("sampling",)),
+    ],
+    ids=["not_deferring", "rehearsal_off", "no_modules", "rehearses_on_dummy_weights"],
+)
+def test_no_builds_beside_the_checkpoint_load(
+    checkpoint, monkeypatch, defer, rehearse, declared, modules
+):
+    _kernel_builder(monkeypatch, rehearse=rehearse, declared=declared)
+    events = _record_load_builds(monkeypatch, modules)
+    loader, _ = _load(checkpoint, defer_checkpoint=defer)
+    assert not loader.has_load_builds
+    # A model that rehearses on dummy weights defers its checkpoint instead.
+    assert loader.has_deferred_checkpoint == declared
+    assert ("queued", modules, True) not in events
+
+
+@pytest.mark.cpu_only
+def test_flashinfer_describes_every_module_a_model_can_prebuild(monkeypatch):
+    from tensorrt_llm._torch import flashinfer_utils
+
+    if not flashinfer_utils.IS_FLASHINFER_AVAILABLE:
+        pytest.skip("flashinfer is not installed")
+    queued = []
+    monkeypatch.setattr(
+        flashinfer_utils,
+        "queue_flashinfer_module_build",
+        lambda name, gen_spec: queued.append((name, gen_spec)),
+    )
+    names = list(flashinfer_utils.PREBUILDABLE_FLASHINFER_MODULES)
+    flashinfer_utils.queue_flashinfer_module_builds(names)
+    assert [name for name, _ in queued] == names
+    for name, gen_spec in queued:
+        module, function = flashinfer_utils.PREBUILDABLE_FLASHINFER_MODULES[name]
+        # A function the worker process imports by name.
+        assert callable(gen_spec) and gen_spec.__name__ == function, name
+    # A module this FlashInfer does not describe and an unknown name are left to their first
+    # use; a repeated name is queued once.
+    monkeypatch.setitem(
+        flashinfer_utils.PREBUILDABLE_FLASHINFER_MODULES, "missing", ("flashinfer.jit", "gen_none")
+    )
+    queued.clear()
+    flashinfer_utils.queue_flashinfer_module_builds(["missing", "unknown", "sampling", "sampling"])
+    assert [name for name, _ in queued] == ["sampling"]
+
+
+def _listed_flashinfer_modules():
+    """Every ``flashinfer_modules_to_prebuild`` class attribute in the model packages."""
+    from tensorrt_llm._torch import flashinfer_utils
+
+    torch_root = pathlib.Path(flashinfer_utils.__file__).parent
+    paths = sorted((torch_root / "modeling_v2" / "models").rglob("modeling.py"))
+    paths += sorted((torch_root / "models").glob("*.py"))
+    listed = {}
+    for path in paths:
+        for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            for statement in node.body:
+                if (
+                    isinstance(statement, ast.Assign)
+                    and any(
+                        isinstance(target, ast.Name)
+                        and target.id == "flashinfer_modules_to_prebuild"
+                        for target in statement.targets
+                    )
+                    and isinstance(statement.value, ast.Tuple)
+                ):
+                    listed[node.name] = tuple(
+                        element.value
+                        for element in statement.value.elts
+                        if isinstance(element, ast.Constant)
+                    )
+    return listed
+
+
+@pytest.mark.cpu_only
+def test_every_model_lists_known_flashinfer_modules():
+    from tensorrt_llm._torch import flashinfer_utils
+
+    listed = _listed_flashinfer_modules()
+    assert {"ModelingV2MiniMaxM3Nvfp4Sm103Tp4", "ModelingV2MiniMaxM3Nvfp4Sm103Tp8"} <= set(listed)
+    for class_name, names in listed.items():
+        assert names, class_name
+        unknown = set(names) - set(flashinfer_utils.PREBUILDABLE_FLASHINFER_MODULES)
+        assert not unknown, f"{class_name} lists unknown modules {sorted(unknown)}"
 
 
 @pytest.mark.cpu_only

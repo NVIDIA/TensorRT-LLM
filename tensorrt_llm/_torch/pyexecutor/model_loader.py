@@ -3,11 +3,13 @@
 
 import copy
 import os
+import sys
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Iterable, Iterator, Optional, Tuple
+from typing import (TYPE_CHECKING, Any, Callable, Iterable, Iterator, Optional,
+                    Tuple)
 
 import torch
 
@@ -67,6 +69,9 @@ from .config_utils import (is_hybrid_linear, is_minimax_m3, is_mla,
                            resolve_auto_ssm_cache_dtype,
                            supports_fp4_mla_attention, uses_fp4_mla_attention,
                            validate_kimi_kda_state_dtype)
+
+if TYPE_CHECKING:
+    from .rehearsal import Rehearsal
 
 _KV_CACHE_MAP = {
     "fp8": QuantAlgo.FP8.value,
@@ -1431,6 +1436,9 @@ class ModelLoader:
         self._gms_backend = None
         self._checkpoint_loader: Optional[BaseCheckpointLoader] = None
         self._deferred: Optional[_DeferredCheckpoint] = None
+        # The rehearsal that holds the builds `_start_load_builds` queued open
+        # until `join_load_builds`.
+        self._load_builds: Optional[Rehearsal] = None
         # Mostly weight loading and processing time metrics, updated when load() is called.
         self._metrics: dict[str, float] = {}
         self._startup_metadata: _CheckpointStartupMetadata = {}
@@ -1686,8 +1694,13 @@ class ModelLoader:
             # a weak reference; read when reporting.
             monitor_claims.claim_module_memory(model, monitor_names.WEIGHTS)
         except BaseException:
+            # The load error stays the one callers see.
+            try:
+                self._forget_load_builds()
+            except Exception as forget_error:  # noqa: BLE001 - logged
+                logger.error("Stopping the load's builds after a failed load "
+                             f"also failed: {forget_error!r}")
             if self._model_in_load is not None:
-                # The load error stays the one callers see.
                 try:
                     release_localized_moe_weights(self._model_in_load)
                 except Exception as release_error:  # noqa: BLE001 - logged
@@ -1818,6 +1831,8 @@ class ModelLoader:
 
         weights_preloaded = False
         if load_format == LoadFormat.AUTO:
+            if defer_checkpoint:
+                self._start_load_builds(model)
             weights_preloaded = self._load_checkpoint_weights(
                 checkpoint_loader,
                 checkpoint_dir,
@@ -1922,6 +1937,49 @@ class ModelLoader:
         return (KernelBuilder.get().rehearse
                 and getattr(model, "rehearses_on_dummy_weights", False)
                 and runner_rehearses(model, self.llm_args))
+
+    def _start_load_builds(self, model: DecoderModelForCausalLM) -> None:
+        """Before the checkpoint of a model that does not rehearse loads, queue
+        the builds of the FlashInfer JIT modules its warmup builds
+        (``flashinfer_modules_to_prebuild``) on the rank's worker processes,
+        inside a rehearsal that stays open until `join_load_builds`. They need
+        no forward, so the workers make them while the checkpoint loads."""
+        modules = getattr(model, "flashinfer_modules_to_prebuild", ())
+        if not modules or not KernelBuilder.get().rehearse:
+            return
+        from ..flashinfer_utils import queue_flashinfer_module_builds
+        from .rehearsal import Rehearsal
+
+        rehearsal = Rehearsal().__enter__()
+        try:
+            with KernelBuilder.get().rehearsal():
+                queue_flashinfer_module_builds(modules)
+        except BaseException:
+            rehearsal.__exit__(*sys.exc_info())
+            raise
+        self._load_builds = rehearsal
+        logger.info(f"Building FlashInfer's {', '.join(modules)} JIT modules "
+                    "while the checkpoint loads.")
+
+    @property
+    def has_load_builds(self) -> bool:
+        """True after `load` queued builds to go on while the checkpoint loaded
+        (`_start_load_builds`), until `join_load_builds`."""
+        return self._load_builds is not None
+
+    def join_load_builds(self) -> None:
+        """Wait for the builds `load` queued while the checkpoint loaded, stop
+        the workers and free the memory they held (``Rehearsal.join``)."""
+        rehearsal, self._load_builds = self._load_builds, None
+        if rehearsal is not None:
+            rehearsal.join()
+
+    def _forget_load_builds(self) -> None:
+        """Stop the workers of builds `load` queued without waiting for them, as
+        a failed rehearsal does; their modules build on first use."""
+        rehearsal, self._load_builds = self._load_builds, None
+        if rehearsal is not None:
+            rehearsal.__exit__(RuntimeError, None, None)
 
     def _load_rehearsal_weights(
         self,
@@ -2239,8 +2297,12 @@ class ModelLoader:
 
         A second call is a no-op because both handles are dropped. Cleanup is
         best effort so shutdown and destructor paths do not propagate backend
-        failures.
+        failures. Builds still queued from the load are forgotten.
         """
+        try:
+            self._forget_load_builds()
+        except Exception as exc:  # noqa: BLE001 - shutdown must remain best effort
+            logger.warning(f"Failed to stop the load's builds: {exc!r}")
         if self._gms_backend is not None:
             gms_backend = self._gms_backend
             self._gms_backend = None

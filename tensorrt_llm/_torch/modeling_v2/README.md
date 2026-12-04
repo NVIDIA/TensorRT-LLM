@@ -224,6 +224,16 @@ Targets are fine when they make the code clearer or faster. The
 its [weight loader](models/gpt_oss/gpt_oss_120b__sm_10x__default/weights.py)
 are a small example.
 
+A ModelCore lists the FlashInfer JIT modules its warmup builds in
+`flashinfer_modules_to_prebuild`, by their names in
+`flashinfer_utils.PREBUILDABLE_FLASHINFER_MODULES`. Every model's warmup builds
+the `sampling` module. A ModelCore does not rehearse its warmup on dummy
+weights, but these builds need no forward: before the model loader reads the
+checkpoint, it opens a rehearsal with no forwards, and the rank's KernelBuilder
+worker processes build the listed modules while the checkpoint loads. The
+executor waits for them before the KV cache estimation.
+`TLLM_KERNEL_BUILDER_REHEARSAL=0` leaves the builds to the warmup.
+
 ## Routing
 
 Each family's `routing.py` defines one `route` function, registered with
