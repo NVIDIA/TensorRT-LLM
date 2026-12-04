@@ -60,6 +60,7 @@ private:
     }
 
 public:
+    //! Version of the cuBLASLt linked into this wrapper's GEMMs, including static linkage.
     static int64_t getCublasLtVersion();
 
     CublasMMWrapper(std::shared_ptr<cublasHandle_t> cublasHandle, std::shared_ptr<cublasLtHandle_t> cublasLtHandle,

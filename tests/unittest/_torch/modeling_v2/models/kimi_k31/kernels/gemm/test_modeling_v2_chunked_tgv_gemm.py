@@ -50,7 +50,7 @@ def chunked_tgv(x, kinds, cta_n=16, stages=12, pdl=True):
     return [out[:, : w.shape[0]] for (w, _, _), out in zip(kinds, outs)]
 
 
-# Chunk maps checked against the GEMM they replace: (name, N, K, rows, bounds, out dtype, cta_n, stages, reference).
+# Chunk maps checked against the GEMM they replace: (name, N, K, rows, out dtype, reference).
 # The replicated Kimi K3.1 MoE head (router: dsv3_router_gemm_op, cuBLAS split-K with FP32 output; latent down:
 # k31_fused_a_gemm, cuBLAS): cuBLAS's split on GB300, at the last row of each map's range.
 def _router(x, w):

@@ -28,9 +28,9 @@ gate); MLA ``g_proj`` and the shared-expert ``gate_up`` 12288 / tp x 7168; the s
 6144 / tp; MLA ``q_b`` 18432 / tp x 1536; the indexer ``wq_b`` 4096 x 1536; the MoE latent down 3584 x 7168 and
 up 7168 x 3584 (replicated at every layout); the KDA gate pair ``[f_a | b]`` 128 + 96 / tp (padded to 8) x 7168.
 
-The exported tables retain the measured split-K choices. The plan factories prepare the strict latent-down
-projection for the linked cuBLASLt runtime before forward or CUDA-graph capture; at 17-32 rows, a runtime with a
-whole-K reduction uses the existing native path rather than an unqualified custom tactic.
+The strict latent-down entries in the exported TEP8, TEP16 and DEP16 tables describe the measured two-half
+reduction. Their plan factories query the linked cuBLASLt before forward or CUDA-graph capture and use the
+native ``_DEFAULT`` entry at 17-32 rows when ``latent_down_k_bounds`` selects a whole-K reduction.
 """
 
 from __future__ import annotations
@@ -283,7 +283,8 @@ K31_LOW_M_PLAN_TEP16_SHARED: LowMPlan = {
 
 # TEP8 up to 32 rows: only the shapes where a kernel gives the bits of the op TEP8 runs without a plan (F.linear, or
 # k31_fused_a_gemm for the MoE latent down) and beats it cold: a split-K kernel with cuBLAS's split (the chunked one
-# where cuBLAS chunks K front-heavy). Every row 1-32 was checked for bits. GB300, cold weights, us per call, cuBLAS ->
+# where cuBLAS chunks K front-heavy). The two-half plans were checked at every row 1-32; the factory adapts latent
+# down to the linked runtime. GB300, cold weights, us per call, cuBLAS ->
 # plan at 1-8 / 9-16 / 17-32 rows: MLA g_proj and shared gate_up 9.2-9.4 -> 6.7, 8.1-9.4 -> 7.0, 7.8 -> 7.1; packed DSA
 # hidden 12.0-12.8 -> 11.0-11.2, 12.2-12.4 -> 11.3-11.4, 12.6 -> 11.7-11.9; MoE latent down 11.6-11.9 -> 10.6-10.7,
 # 11.7-12.0 -> 10.8-11.0, 12.0-12.1 -> 11.3-11.5. MLA q_b and the indexer wq_b at 2-8 rows (TGV / split-K kernels that
@@ -460,7 +461,7 @@ K31_LOW_M_PLAN_DEP16: LowMPlan = {
     (67584, 7168): ((16, _DEFAULT), (32, _t(64, 32, 11, True)), (64, _t(64, 64, 9, True))),
 }
 
-#: The plans by layout name.
+#: Measured choices by layout; strict-layout factories prepare the runtime-dependent latent-down entry.
 K31_LOW_M_PLANS: dict[str, LowMPlan] = {
     "tep32": K31_LOW_M_PLAN_TEP32,
     "tep16": K31_LOW_M_PLAN_TEP16,
@@ -472,6 +473,7 @@ K31_LOW_M_PLANS: dict[str, LowMPlan] = {
 
 
 def _prepare_latent_down(plan: LowMPlan) -> LowMPlan:
+    """Prepare a strict layout's 17–32-row latent-down entry for the linked cuBLASLt."""
     if latent_down_k_bounds(32):
         return plan
     return {
@@ -483,7 +485,11 @@ def _prepare_latent_down(plan: LowMPlan) -> LowMPlan:
 
 
 def k31_low_m_plan(tp_size: int, enable_attention_dp: bool) -> Optional[LowMPlan]:
-    """Prepare a generation layout's plan for the linked runtime before forward; None for unsupported TP sizes."""
+    """Return TEP32 as measured, or prepare TEP16, TEP8 or DEP16 before forward.
+
+    Strict latent-down preparation reads the native cuBLASLt version. Unsupported
+    non-attention-DP TP sizes return None.
+    """
     if enable_attention_dp:
         return _prepare_latent_down(K31_LOW_M_PLAN_DEP16)
     if tp_size == 32:

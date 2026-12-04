@@ -144,8 +144,9 @@ class K31LowMLinear(OpWrapper):
     note = """
     Numerics: every branch accumulates in FP32 and rounds once to BF16; the kernels differ from cuBLAS (and
     from each other) only in summation order, so a plan row is not in general bitwise the cuBLAS call it
-    replaces. Up to 32 rows the TEP16 plan does give the general target's bits on every projection but the
-    packed DSA hidden ones, and on the KDA gate pair ``[f_a | b]`` wherever it plans it (``low_m_plans``).
+    replaces. Up to 32 rows the contract of the runtime-prepared TEP16 plan from ``k31_low_m_plan`` is bitwise
+    agreement with the general target on every projection but the packed DSA hidden ones, and on the KDA gate
+    pair ``[f_a | b]`` wherever it plans it (``low_m_plans``).
 
     Compilation: the CuTe DSL kernels JIT-compile on the first call per tactic (the direct kernel per M, N, K
     as well) and stay cached for the process; that first call must come before CUDA-graph capture, which the

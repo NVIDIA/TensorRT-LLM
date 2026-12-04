@@ -8,6 +8,7 @@ import zlib
 
 import pytest
 import torch
+from pytest_mock import MockerFixture
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -61,7 +62,7 @@ def test_certified_cells(cell) -> None:
 
 
 @pytest.fixture
-def latent_projection_callers(monkeypatch):
+def latent_projection_callers(monkeypatch: pytest.MonkeyPatch) -> dict[str, nn.Module]:
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm import bf16_linear
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.moe import routed_experts
 
@@ -82,7 +83,7 @@ def latent_projection_callers(monkeypatch):
         activation_situ_linear_beta=1.0,
     )
     streams = {kind: torch.cuda.current_stream() for kind in AuxStreamType}
-    callers = {}
+    callers: dict[str, nn.Module] = {}
     for layout, tp_size, attention_dp in (
         ("tep8", 8, False),
         ("tep16", 16, False),
@@ -109,7 +110,9 @@ def latent_projection_callers(monkeypatch):
 @pytest.mark.parametrize(
     "rows", (16, 17, 32), ids=["split-control", "first-runtime-map", "last-plan-row"]
 )
-def test_latent_plans_are_bitwise_to_native(rows: int, latent_projection_callers, mocker) -> None:
+def test_latent_plans_are_bitwise_to_native(
+    rows: int, latent_projection_callers: dict[str, nn.Module], mocker: MockerFixture
+) -> None:
     expected_native = rows > 16 and torch.ops.trtllm.cublaslt_get_version() >= 131000
     native = mocker.spy(torch.ops.trtllm, "dsv3_fused_a_gemm_op")
     for battery_index, (inputs, weight) in enumerate(

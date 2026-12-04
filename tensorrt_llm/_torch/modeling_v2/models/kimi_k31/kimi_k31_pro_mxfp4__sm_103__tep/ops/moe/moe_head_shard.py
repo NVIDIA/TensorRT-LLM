@@ -26,7 +26,7 @@ MAX_ROWS = 176
 
 @cache
 def _runtime_latent_bounds() -> Tuple[int, ...]:
-    """The SDK-dependent latent bounds at 33-48 rows, prepared once before capture."""
+    """Cache the SDK-dependent 33–48-row bounds; the model's head build warms this before capture."""
     return latent_down_k_bounds(48)
 
 
@@ -41,7 +41,11 @@ TILES: Tuple[Tuple[int, Tuple[int, int]], ...] = (
 
 
 def shard_config(rows: int) -> Optional[Tuple[int, int, Tuple[int, ...], Tuple[int, ...]]]:
-    """``(cta_n, stages, latent bounds, router bounds)`` of the sharded GEMM at ``rows``, or None outside the rows."""
+    """``(cta_n, stages, latent bounds, router bounds)`` at ``rows``, or None outside the range.
+
+    Bounds count 128-column K tiles. The router uses 19/19/18-tile chunks up to
+    64 rows and two equal 28-tile halves above, matching its native FP32 GEMM.
+    """
     if not MIN_ROWS <= rows <= MAX_ROWS:
         return None
     latent_bounds = _runtime_latent_bounds() if rows <= 48 else latent_down_k_bounds(rows)
