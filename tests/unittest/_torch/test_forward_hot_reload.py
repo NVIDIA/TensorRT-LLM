@@ -288,7 +288,7 @@ class SessionTests(unittest.TestCase):
         self.assertIn(candidate.module_name, sys.modules)
 
     def test_fence_during_a_callback_cannot_be_overwritten(self) -> None:
-        """A fence during reset_state keeps its error and stops the install before capture."""
+        """A fence during reset_state keeps its error and stops the install before before_warmup."""
         entered, resume = threading.Event(), threading.Event()
 
         def paused_reset():
@@ -300,7 +300,14 @@ class SessionTests(unittest.TestCase):
         self.stage(ADD)
         errors = []
         worker = threading.Thread(
-            target=lambda: errors.append(self.assertRaises(RuntimeError, self.session.install))
+            target=lambda: errors.append(
+                self.assertRaises(
+                    RuntimeError,
+                    lambda: self.session.install(
+                        before_warmup=lambda: self.core.events.append("before_warmup")
+                    ),
+                )
+            )
         )
         worker.start()
         self.assertTrue(entered.wait(2))

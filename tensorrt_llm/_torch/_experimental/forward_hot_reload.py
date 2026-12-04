@@ -373,6 +373,7 @@ class ForwardHotReload:
                 self._active.prepare(self._core)
                 self._require("INSTALLING")
             self._adapter.reset_state()
+            self._require("INSTALLING")
             if before_warmup is not None:
                 before_warmup()
             self._transition("CAPTURING")

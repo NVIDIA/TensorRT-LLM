@@ -121,6 +121,8 @@ from .error_classification import ErrorBudget
 from .executor_request_queue import (PREFIX_LOAD_COMPLETION_REQUEST_ID,
                                      ExecutorRequestQueue,
                                      RequestAdmissionState, RequestQueueItem)
+from .forward_hot_reload import (CONTROL_HANDLER,
+                                 initialize_worker_reload_control)
 from .gpu_keepalive import GpuKeepalive
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .handle_additional_outputs import HandleAdditionalOutputs
@@ -2530,15 +2532,15 @@ class PyExecutor:
                 if os.environ.get("TLLM_NUMA_AWARE_WORKER_AFFINITY") in (None,
                                                                          "1"):
                     _reapply_current_thread_affinity_to_all_threads()
-                from .forward_hot_reload import initialize_worker_reload_control
-                reload_comm = (mpi_comm() if self.dist.world_size > 1
-                               and not self._disable_mpi else None)
-                self._forward_hot_reload = initialize_worker_reload_control(
-                    self, reload_comm)
-                if self._forward_hot_reload is not None:
-                    self._control_handlers["forward_hot_reload"] = (
-                        self._run_forward_hot_reload_safe_point
-                    )
+                if not self.is_warmup:
+                    reload_comm = (mpi_comm() if self.dist.world_size > 1
+                                   and not self._disable_mpi else None)
+                    self._forward_hot_reload = initialize_worker_reload_control(
+                        self, reload_comm)
+                    if self._forward_hot_reload is not None:
+                        getattr(self, "_control_handlers",
+                                {})[CONTROL_HANDLER] = (
+                                    self._run_forward_hot_reload_safe_point)
                 if self.dist.pp_size > 1:
                     self.executed_batch_queue: Queue[BatchStatePP] = Queue(
                         maxsize=self.num_micro_batches)
@@ -3224,11 +3226,11 @@ class PyExecutor:
             _failed_forward_hot_reload_executors[id(self)] = self
             raise
         _failed_forward_hot_reload_executors.pop(id(self), None)
-        getattr(self, "_control_handlers", {}).pop("forward_hot_reload", None)
+        getattr(self, "_control_handlers", {}).pop(CONTROL_HANDLER, None)
         self._forward_hot_reload = None
 
-    def _run_forward_hot_reload_safe_point(
-            self, control_id: Optional[str]) -> None:
+    def _run_forward_hot_reload_safe_point(self,
+                                           control_id: Optional[str]) -> None:
         self._synchronize_forward_hot_reload()
         self._forward_hot_reload.execute_safe_point(control_id or "")
 
@@ -8490,9 +8492,12 @@ class PyExecutor:
         self.control_requests.pop(0)
         control_id = getattr(pending, "control_id", None)
         handler_name = getattr(pending, "control_handler", None)
-        handler = (getattr(self, "_control_handlers", {}).get(handler_name)
-                   if handler_name else None)
-        if handler is not None:
+        if handler_name is not None:
+            handler = getattr(self, "_control_handlers", {}).get(handler_name)
+            if handler is None:
+                raise RuntimeError(
+                    f"Unregistered control handler {handler_name!r} for "
+                    f"control request {control_id!r}")
             detector = getattr(self, "hang_detector", None)
             with detector.pause() if detector is not None else nullcontext():
                 handler(control_id)

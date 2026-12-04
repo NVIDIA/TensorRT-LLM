@@ -164,6 +164,52 @@ class CudaReloadTests(unittest.TestCase):
             worker.reset_forward_hot_reload_state()
         self.assertFalse(bool(worker._valid_len.any()))
         self.assertFalse(bool(worker._position_initialized.any()))
+        # DSv41DSparkWorker also clears its managed page tables, capacities, and upload caches.
+        try:
+            from tensorrt_llm._torch.speculative import dspark_v41
+        except ImportError:
+            return
+        invalidated = []
+        v41 = object.__new__(dspark_v41.DSv41DSparkWorker)
+        v41._prep_fork = ("fork",)
+        v41._win_inited = False
+        v41._kv_windows = None
+        v41._draft_page_versions = {1: 2}
+        v41._draft_page_indices = {1: 3}
+        v41._draft_prepared_batch = object()
+        v41._managed_residency = {1: True}
+        v41._chunking_ids = {1}
+        v41._private_context_history = {1: []}
+        v41._table_slots = object()
+        with torch.inference_mode():
+            v41._draft_table_storage = torch.full((4, 2), 7, dtype=torch.int32, device="cuda")
+            v41._draft_capacities = torch.full((4,), 5, dtype=torch.long, device="cuda")
+            table_ptr = v41._draft_table_storage.data_ptr()
+            cap_ptr = v41._draft_capacities.data_ptr()
+            v41._slot_upload = type("U", (), {"invalidate": lambda self: invalidated.append("s")})()
+            v41._capacity_upload = type(
+                "U", (), {"invalidate": lambda self: invalidated.append("c")}
+            )()
+            v41.reset_forward_hot_reload_state()
+        self.assertEqual(
+            (v41._draft_table_storage.data_ptr(), v41._draft_capacities.data_ptr()),
+            (table_ptr, cap_ptr),
+        )
+        self.assertTrue(bool((v41._draft_table_storage == dspark_v41.BAD_PAGE_INDEX).all()))
+        self.assertFalse(bool(v41._draft_capacities.any()))
+        self.assertEqual(invalidated, ["s", "c"])
+        self.assertEqual(
+            (
+                v41._draft_page_versions,
+                v41._draft_page_indices,
+                v41._draft_prepared_batch,
+                v41._managed_residency,
+                v41._chunking_ids,
+                v41._private_context_history,
+                v41._table_slots,
+            ),
+            ({}, {}, None, {}, set(), {}, None),
+        )
 
 
 if __name__ == "__main__":

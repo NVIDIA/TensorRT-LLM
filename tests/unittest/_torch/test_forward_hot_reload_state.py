@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """State ownership tests, runnable without a native TRT-LLM installation."""
 
+import gc
 import importlib.util
 import pathlib
 import unittest
+import weakref
 from collections import deque
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -113,6 +115,25 @@ class OwnerWalkTests(unittest.TestCase):
 
 
 class TransfersIdleTests(unittest.TestCase):
+    def test_owner_cleanup_does_not_evict_reused_id(self):
+        state = load_state()
+
+        class SimpleOwner(state.ResettableForwardState):
+            def reset_forward_hot_reload_state(self):
+                pass
+
+        old = SimpleOwner()
+        key = id(old)
+        new = SimpleOwner()
+        # Simulate id() reuse: a newer owner is stored at the same key before
+        # the old weakref cleanup callback runs.
+        new_ref = weakref.ref(new)
+        state._OWNERS[key] = new_ref
+        del old
+        gc.collect()
+        self.assertIs(state._OWNERS.get(key), new_ref)
+        self.assertIn(new, state.registered_forward_state_owners())
+
     def test_every_transfer_owner_blocks_the_drain(self):
         state = load_state()
         busy = {

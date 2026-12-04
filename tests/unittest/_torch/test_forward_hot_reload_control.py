@@ -115,6 +115,20 @@ class Collective:
                 self.condition.wait(remaining)
             return [values[i] for i in range(self.count)]
 
+    def gather(self, rank, phase, value, deadline):
+        with self.condition:
+            values = self.rounds.setdefault(phase, {})
+            values[rank] = value
+            self.condition.notify_all()
+            if rank != 0:
+                return None
+            while len(values) < self.count:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("peer absent")
+                self.condition.wait(remaining)
+            return [values[i] for i in range(self.count)]
+
 
 class Worker:
     """One rank's WorkerReloadControl; its control requests run on a separate executor thread."""
@@ -332,10 +346,20 @@ class MultiRankTests(unittest.TestCase):
         )
         exchange.start()
         self.addCleanup(exchange.stop)
+        gather = patch.object(
+            control.MPIControlTransport, "gather", lambda *args: self.gather(*args)
+        )
+        gather.start()
+        self.addCleanup(gather.stop)
         self.root.queue.enqueue_control_request = self.enqueue
 
     def exchange(self, transport, phase, value, deadline):
         return self.shared.exchange(
+            transport.rank, transport.operation_id + ":" + phase, value, deadline
+        )
+
+    def gather(self, transport, phase, value, deadline):
+        return self.shared.gather(
             transport.rank, transport.operation_id + ":" + phase, value, deadline
         )
 
@@ -483,6 +507,38 @@ def forward(core, value):
         self.assertEqual([w.adapter.captures for w in self.workers], [0] * 3)
         self.assertEqual(self.root.queue.state, "failed")
 
+    def test_pre_warmup_exchange_exception_does_not_enter_install(self):
+        phases = []
+
+        def failing_exchange(transport, phase, value, deadline):
+            phases.append(phase)
+            if phase == "pre_warmup":
+                raise TimeoutError("pre_warmup transport lost")
+            return self.exchange(transport, phase, value, deadline)
+
+        with patch.object(control.MPIControlTransport, "exchange", failing_exchange):
+            with self.assertRaisesRegex(RuntimeError, "pre_warmup transport lost"):
+                self.root.submit("op-pre-exc")
+        self.wait_for_all_failed()
+        self.assertNotIn("install", phases)
+        self.assertEqual([w.adapter.captures for w in self.workers], [0] * 3)
+
+    def test_published_status_mismatch_fences_all_ranks(self):
+        def diverged_publish(transport, phase, value, deadline):
+            result = self.exchange(transport, phase, value, deadline)
+            if phase == "published":
+                return [
+                    dict(item, state="FAILED") if rank == 1 else item
+                    for rank, item in enumerate(result)
+                ]
+            return result
+
+        with patch.object(control.MPIControlTransport, "exchange", diverged_publish):
+            with self.assertRaisesRegex(RuntimeError, "published status mismatch"):
+                self.root.submit("op-pub-mismatch")
+        self.wait_for_all_failed()
+        self.assertEqual(self.root.queue.state, "failed")
+
 
 class MailboxComm:
     def __init__(self, rank, boxes):
@@ -523,13 +579,11 @@ class StartupAndTransportTests(unittest.TestCase):
                 Dup=lambda: "duplicated",
             )
 
-        # All-disabled ranks agree on startup config and return None without factory/Dup.
+        # All-disabled ranks ignore secondary env-var skew and return None without factory/Dup.
         disabled_env = {"TLLM_FORWARD_HOT_RELOAD_STATELESS": "1"}
-        disabled_cfg = tuple(disabled_env.get(name, "") for name in control.STARTUP_ENV)
+        empty_cfg = ("",) * len(control.STARTUP_ENV)
         with patch.dict(os.environ, disabled_env, clear=True):
-            self.assertIsNone(
-                control.initialize_worker_reload_control(object(), comm(disabled_cfg))
-            )
+            self.assertIsNone(control.initialize_worker_reload_control(object(), comm(empty_cfg)))
             # Disabled rank vs enabled peer raises instead of deadlocking.
             with self.assertRaisesRegex(RuntimeError, "differs across ranks"):
                 control.initialize_worker_reload_control(object(), comm(("default", "", "", "")))
@@ -594,6 +648,31 @@ class StartupAndTransportTests(unittest.TestCase):
             timer.cancel()
             timer.join(2)
             self.assertFalse(timer.is_alive())
+
+    def test_mpi_transport_gather_delivers_to_root_only(self):
+        single = control.MPIControlTransport(None, 0, 1, "op")
+        self.assertEqual(single.gather("acked", True, time.monotonic() + 1), [True])
+        boxes = self.boxes(3)
+        results = ["unset"] * 3
+
+        def run(rank):
+            transport = control.MPIControlTransport(MailboxComm(rank, boxes), rank, 3, "op")
+            results[rank] = transport.gather("acked", rank * 10, time.monotonic() + 1)
+
+        threads = [threading.Thread(target=run, args=(rank,)) for rank in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(2)
+        self.assertEqual(results, [[0, 10, 20], None, None])
+        # Stale peer message and missing peer are bounded on root.
+        boxes = self.boxes(2)
+        boxes[0, 1, 0].put(dict(operation_id="old-op", phase="acked", value=True))
+        transport = control.MPIControlTransport(MailboxComm(0, boxes), 0, 2, "op")
+        with self.assertRaisesRegex(RuntimeError, "Stale or divergent"):
+            transport.gather("acked", True, time.monotonic() + 1)
+        with self.assertRaises(TimeoutError):
+            transport.gather("acked", True, time.monotonic() + 0.01)
 
 
 class Owner:
@@ -951,6 +1030,17 @@ class ExecutorHookTests(unittest.TestCase):
         handle(executor)
         self.assertEqual(votes, [0, 1])
         self.assertEqual(EVENTS, ["cuda", "retire", "sync", ("op", threading.get_ident())])
+        # An unregistered control handler raises instead of waiting on control_action_done.
+        executor.control_requests.append(
+            SimpleNamespace(
+                control_requires_drain=True,
+                control_id="op-missing",
+                control_strict_transfer_drain=False,
+                control_handler="unregistered_handler",
+            )
+        )
+        with self.assertRaisesRegex(RuntimeError, "Unregistered control handler"):
+            handle(executor)
 
     def test_control_action_runs_only_while_hot_reload_is_ready(self):
         action = production_method(
@@ -987,6 +1077,7 @@ class ExecutorHookTests(unittest.TestCase):
             "PyExecutor",
             "_close_forward_hot_reload",
             _failed_forward_hot_reload_executors=retained,
+            CONTROL_HANDLER=control.CONTROL_HANDLER,
         )
         release = production_method(
             PY_EXECUTOR,

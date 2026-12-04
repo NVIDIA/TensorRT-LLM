@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Forward Hot Reload (Experimental)
 
 Forward hot reload allows an opted-in PyTorch executor to replace
@@ -30,6 +35,11 @@ propagate them through `llm_args.env_overrides`):
 | `TLLM_FORWARD_HOT_RELOAD_STATELESS` | Set to `1` only when the model has no forward-state owners (e.g., standard stateless models such as TinyLlama). |
 | `TLLM_FORWARD_HOT_RELOAD_TIMEOUT_S` | Per-phase timeout in seconds (default `300`; drain and install each get `timeout_s`). |
 | `TLLM_FORWARD_HOT_RELOAD_KEEP_PREFIX_CACHE` | Set to `1` to preserve reusable KV prefix pages across installs of candidates declaring top-level `FORWARD_HOT_RELOAD_KV_COMPATIBLE = True` on `KVCacheManagerV2`. |
+
+OpenEngine-server-only variable (not part of rank-agreed `STARTUP_ENV`):
+
+| Variable | Description |
+|---|---|
 | `TLLM_EXPERIMENTAL_OPENENGINE_RELOAD_CONNECTION_DIR` | Optional absolute path for OpenEngine to publish a `0700`/`0600` local IPC `connection.json` (requires loopback host and an explicit adapter). |
 
 ## Adapter, State Ownership, and Candidate Contract

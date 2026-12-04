@@ -18,6 +18,7 @@ model has an owner is checked by the model family's ownership tests, not here.
 
 from __future__ import annotations
 
+import threading
 import weakref
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
@@ -25,6 +26,7 @@ from typing import Any
 
 # Every owner built in this process, keyed by identity so unhashable owners
 # (e.g. ordinary dataclasses with __hash__ = None) still register cleanly.
+_OWNERS_LOCK = threading.RLock()
 _OWNERS: dict[int, weakref.ref[object]] = {}
 # Callables object -> owner or None, registered by model families.
 _PROVIDERS: list[Callable[[Any], Any]] = []
@@ -44,7 +46,14 @@ class ResettableForwardState:
     def __new__(cls, *args: Any, **kwargs: Any) -> ResettableForwardState:
         owner = super().__new__(cls)
         key = id(owner)
-        _OWNERS[key] = weakref.ref(owner, lambda _ref, k=key: _OWNERS.pop(k, None))
+
+        def _cleanup(ref: weakref.ref[object], k: int = key) -> None:
+            with _OWNERS_LOCK:
+                if _OWNERS.get(k) is ref:
+                    _OWNERS.pop(k, None)
+
+        with _OWNERS_LOCK:
+            _OWNERS[key] = weakref.ref(owner, _cleanup)
         return owner
 
     def reset_forward_hot_reload_state(self) -> None:
@@ -56,13 +65,16 @@ class ResettableForwardState:
 
 def register_forward_state_provider(provider: Callable[[Any], Any]) -> None:
     """``provider(obj) -> owner or None``: the owner of state ``obj`` keeps as plain attributes."""
-    if provider not in _PROVIDERS:
-        _PROVIDERS.append(provider)
+    with _OWNERS_LOCK:
+        if provider not in _PROVIDERS:
+            _PROVIDERS.append(provider)
 
 
 def registered_forward_state_owners() -> list[object]:
     """Every live owner built in this process (reachable or not)."""
-    return [owner for ref in list(_OWNERS.values()) if (owner := ref()) is not None]
+    with _OWNERS_LOCK:
+        refs = list(_OWNERS.values())
+    return [owner for ref in refs if (owner := ref()) is not None]
 
 
 def _is_owner(obj: Any) -> bool:
@@ -123,6 +135,9 @@ def forward_state_owners(root: Any, exclude: Iterable[Any] = ()) -> list[Any]:
             found.add(id(owner))
             owners.append(owner)
 
+    with _OWNERS_LOCK:
+        providers = tuple(_PROVIDERS)
+
     stack = [root]
     while stack:
         obj = stack.pop()
@@ -131,7 +146,7 @@ def forward_state_owners(root: Any, exclude: Iterable[Any] = ()) -> list[Any]:
         seen.add(id(obj))
         if _is_owner(obj):
             add(obj)
-        for provider in _PROVIDERS:
+        for provider in providers:
             owner = provider(obj)
             if owner is not None:
                 add(owner)

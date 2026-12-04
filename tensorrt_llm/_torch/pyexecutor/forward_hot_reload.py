@@ -210,6 +210,7 @@ class RankReloadProtocol:
             def agree_pre_warmup():
                 nonlocal pre_warmup_exchanged, pre_warmup_failed
                 pre_warmup_exchanged = True
+                pre_warmup_failed = True
                 pre = exchange("pre_warmup", dict(error=None))
                 pre_errors = [
                     dict(rank=i, error=item["error"])
@@ -217,10 +218,10 @@ class RankReloadProtocol:
                     if item["error"] is not None
                 ]
                 if pre_errors:
-                    pre_warmup_failed = True
                     raise RuntimeError(
                         f"Hot reload installation failed before warmup: {pre_errors}"
                     )
+                pre_warmup_failed = False
 
             try:
                 with PHASES.phase("install"):
@@ -317,6 +318,18 @@ class MPIControlTransport:
         message["value"] = values
         for rank in range(1, self.world_size):
             self._send(message, rank, 1, deadline)
+        return values
+
+    def gather(self, phase: str, value: Any, deadline: float) -> list[Any] | None:
+        if self.world_size <= 1:
+            return [value]
+        message = dict(operation_id=self.operation_id, phase=phase, value=value)
+        if self.rank:
+            self._send(message, 0, 0, deadline)
+            return None
+        values = [value]
+        for rank in range(1, self.world_size):
+            values.append(self._recv(rank, 0, phase, deadline))
         return values
 
 
@@ -914,22 +927,34 @@ class WorkerReloadControl:
             for phase, seconds in result.get("timings", {}).items():
                 PHASES.add(f"exchange.{phase}", seconds)
             result["profile"] = PHASES.report(f"{result.get('state')} {operation_id[:24]}")
+            expected_owner = result.get("transaction_id") if result["state"] == "HELD" else None
             with self._status_lock:
                 if self.session.status()["state"] != "READY":
                     raise RuntimeError("Hot reload fenced before transaction publication")
-                self._held_transaction = (
-                    result.get("transaction_id") if result["state"] == "HELD" else None
-                )
+                self._held_transaction = expected_owner
                 self._phase = (
                     "HELD"
                     if self._held_transaction
                     else ("RELEASING" if executor.dist.rank == 0 else "READY")
                 )
-            # Publish transaction ownership on every rank, then wait for every
-            # peer's terminal receipt before rank zero acknowledges the RPC or
-            # reopens admission.
-            transport.exchange("published", self.status(), deadline)
-            transport.exchange("acked", True, deadline)
+            # Publish transaction ownership on every rank, verify all ranks
+            # agree on the published state, then gather terminal receipts
+            # before rank zero acknowledges the RPC or reopens admission.
+            published = transport.exchange("published", self.status(), deadline)
+            for rank, rank_status in enumerate(published):
+                expected_state = (
+                    "HELD"
+                    if expected_owner is not None
+                    else ("RELEASING" if rank == 0 else "READY")
+                )
+                if (
+                    rank_status.get("state") != expected_state
+                    or rank_status.get("transaction_id") != expected_owner
+                ):
+                    raise RuntimeError(
+                        f"Hot reload published status mismatch on rank {rank}: {rank_status}"
+                    )
+            transport.gather("acked", True, deadline)
             if pending:
                 pending[2]["result"] = result
         except BaseException as error:
@@ -979,7 +1004,11 @@ def initialize_worker_reload_control(executor: Any, comm: Any = None) -> WorkerR
     and enabled ranks fail cleanly on mismatch rather than stalling. No
     candidate or GPU lifecycle runs in these startup exchanges.
     """
-    config = tuple(os.environ.get(name, "") for name in STARTUP_ENV)
+    config = (
+        tuple(os.environ.get(name, "") for name in STARTUP_ENV)
+        if os.environ.get(ADAPTER_ENV)
+        else ("",) * len(STARTUP_ENV)
+    )
     if comm is not None:
         configurations = comm.allgather(config)
         if any(item != configurations[0] for item in configurations):

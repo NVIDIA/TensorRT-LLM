@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Persistent forward experiments
 
 This experimental path replaces a running worker's **complete core forward**.
@@ -132,8 +137,9 @@ All workers execute the same staged operation:
 
 ```text
 drain → validate/load → rank agreement → [KV keep-cache plan] → retire old graphs
-      → cleanup old candidate → bind new forward → prepare → reset → warmup/capture
-      → reset captured state → rank agreement → publish READY → resume admission
+      → cleanup old candidate → bind new forward → prepare → reset
+      → pre_warmup consensus → warmup/capture → reset captured state
+      → rank agreement → publish READY → published/acked receipt → resume admission
 ```
 
 Preparation rejection preserves the active version. Once installation starts, any
@@ -191,7 +197,7 @@ python -m pytest --noconftest -q \
   tests/unittest/grpc/openengine/test_reload_connection.py
 ```
 
-They are registered in the CPU CI list. CUDA lifecycle testing is a local/QA test:
+They are registered in the CPU CI list (`l0_cpu.yml`), and `test_forward_hot_reload_cuda.py` is registered in `l0_h100.yml`:
 
 ```bash
 python tests/unittest/_torch/test_forward_hot_reload_cuda.py
@@ -387,13 +393,16 @@ do not blindly retry the entire transaction or manually reopen the frontend.
 4. `PyExecutor._handle_control_request`: the original inference thread consumes
    that sentinel after drain and synchronization, then calls `execute_safe_point`.
 5. `RankReloadProtocol.run`: command/ownership agreement, candidate prepare,
-   install and ready exchanges across ranks.
+   `pre_warmup` consensus (before collective warmup/capture), install and ready
+   exchanges across ranks.
 6. `_torch/_experimental/forward_hot_reload.py::ForwardHotReload.install`:
    graph retirement, old cleanup, `MethodType` binding, candidate prepare, reset,
-   warmup/capture, reset. The adapter connects these operations to state owners.
-7. `execute_safe_point` publishes transaction ownership on all ranks, records
-   the result and signals the waiting RPC thread. `submit` either keeps HELD
-   or reopens admission, then returns the RPC response.
+   `before_warmup` (`pre_warmup` consensus), warmup/capture, reset. The adapter
+   connects these operations to state owners.
+7. `execute_safe_point` publishes transaction ownership on all ranks, validates
+   every rank's `published` status, gathers terminal `acked` receipts on rank 0,
+   records the result and signals the waiting RPC thread. `submit` either keeps
+   HELD or reopens admission, then returns the RPC response.
 
 The RPC server has an asyncio receive/dispatch thread and runs synchronous methods
 in an executor thread pool. Each rank's `PyExecutor.worker_thread` performs actual

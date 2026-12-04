@@ -2,10 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Cross-group transactions using the real worker controller on CPU."""
 
+import json
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from test_forward_hot_reload_control import Worker, load
 
@@ -49,6 +53,8 @@ class PDTests(unittest.TestCase):
                 return controller.hold(**kwargs)
             if method == "forward_hot_reload_release":
                 return controller.release(**kwargs)
+            if method == "forward_hot_reload_status":
+                return controller.status()
             if method == "forward_hot_reload_fence":
                 controller.fence(RuntimeError(kwargs["reason"]))
                 return controller.status()
@@ -194,6 +200,57 @@ class PDTests(unittest.TestCase):
         self.assertTrue(completed.wait(5))
         self.assertEqual(self.admission(), ["failed", "failed"])
         self.assertFalse(self.resumed)
+
+    def test_reply_lost_hold_is_found_and_fenced(self):
+        def lose_reply(result):
+            raise TimeoutError("hold reply lost")
+
+        self.wrap("decode", "forward_hot_reload_hold", after=lose_reply)
+        self.reload()
+        self.assertIn((1, "forward_hot_reload_status"), self.calls)
+        self.assertEqual(self.admission(), ["failed", "failed"])
+
+    def test_rpc_endpoint_close_is_nonblocking_and_rejects_post_close_calls(self):
+        entered, release = threading.Event(), threading.Event()
+        closed_clients = []
+        self.addCleanup(release.set)
+
+        class FakeClient:
+            def __init__(self):
+                self.closed = False
+
+            def slow_call(self):
+                def remote():
+                    entered.set()
+                    release.wait(5)
+                    return "ok"
+
+                return SimpleNamespace(remote=remote)
+
+            def close(self):
+                self.closed = True
+                closed_clients.append(self)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            conn_file = Path(tmpdir) / "conn.json"
+            conn_file.write_text(json.dumps({"address": "ipc://fake", "hmac_key_hex": "00"}))
+            endpoint = pd._RpcEndpoint(conn_file, timeout_s=5)
+            with patch.object(endpoint, "_connect", side_effect=FakeClient):
+                results = []
+                thread = threading.Thread(target=lambda: results.append(endpoint("slow_call")))
+                thread.start()
+                self.assertTrue(entered.wait(2))
+                start = time.monotonic()
+                endpoint.close()
+                self.assertLess(time.monotonic() - start, 0.5)
+                with self.assertRaisesRegex(RuntimeError, "closed"):
+                    endpoint("slow_call")
+                release.set()
+                thread.join(2)
+                self.assertFalse(thread.is_alive())
+            self.assertEqual(results, ["ok"])
+            self.assertEqual(len(closed_clients), 1)
+            self.assertTrue(closed_clients[0].closed)
 
 
 if __name__ == "__main__":

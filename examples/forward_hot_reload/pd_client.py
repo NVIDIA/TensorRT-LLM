@@ -213,19 +213,28 @@ def reload_pd(endpoints, ingress, candidates=None, *, operation_id=None, timeout
                 status = endpoints[name]("forward_hot_reload_status")
             except BaseException:
                 return False
-            return (
-                status.get("state") == "HELD" or status.get("control_phase") == "HELD"
-            ) and status.get("transaction_id") == operation_id
+            tx = status.get("transaction_id")
+            is_ours = tx == operation_id or (
+                tx is None
+                and status.get("operation_id") == operation_id
+                and status.get("control_phase") not in (None, "READY", "CLOSED")
+            )
+            if is_ours:
+                with hold_lock:
+                    to_fence.add(name)
+            return is_ours
 
         if unconfirmed:
             try:
-                matched = _parallel(
+                _parallel(
                     {name: lambda name=name: check_holder(name) for name in unconfirmed},
                     min(timeout_s, 30.0),
                 )
-                to_fence.update(name for name, is_ours in matched.items() if is_ours)
             except BaseException:
                 pass
+
+        with hold_lock:
+            fence_targets = sorted(to_fence)
 
         def fence(endpoint: Callable[..., Any]) -> str | None:
             try:
@@ -237,10 +246,10 @@ def reload_pd(endpoints, ingress, candidates=None, *, operation_id=None, timeout
         try:
             failures = (
                 _parallel(
-                    {name: lambda name=name: fence(endpoints[name]) for name in sorted(to_fence)},
+                    {name: lambda name=name: fence(endpoints[name]) for name in fence_targets},
                     timeout_s,
                 )
-                if to_fence
+                if fence_targets
                 else {}
             )
         except BaseException as fence_error:
@@ -259,6 +268,7 @@ class _RpcEndpoint:
         self._connection = json.loads(Path(connection_file).read_text())
         self._timeout_s = timeout_s
         self._kept: list[Any] = []
+        self._closed = False
         self._lock = threading.Lock()
 
     def _connect(self) -> Any:
@@ -271,29 +281,33 @@ class _RpcEndpoint:
         )
 
     def __call__(self, method: str, **kwargs: Any) -> Any:
-        if not self._lock.acquire(blocking=False):
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("RPC endpoint is closed")
+            client = self._kept.pop() if self._kept else None
+        if client is None:
             client = self._connect()
-            try:
-                return getattr(client, method)(**kwargs).remote()
-            finally:
-                client.close()
         try:
-            if not self._kept:
-                self._kept.append(self._connect())
-            client = self._kept[0]
-            try:
-                return getattr(client, method)(**kwargs).remote()
-            except BaseException:
-                self._kept.clear()
-                client.close()
-                raise
-        finally:
-            self._lock.release()
+            result = getattr(client, method)(**kwargs).remote()
+        except BaseException:
+            client.close()
+            raise
+        keep = False
+        with self._lock:
+            if not self._closed and not self._kept:
+                self._kept.append(client)
+                keep = True
+        if not keep:
+            client.close()
+        return result
 
     def close(self) -> None:
         with self._lock:
-            while self._kept:
-                self._kept.pop().close()
+            self._closed = True
+            clients = self._kept[:]
+            self._kept.clear()
+        for client in clients:
+            client.close()
 
     def __enter__(self) -> "_RpcEndpoint":
         return self
