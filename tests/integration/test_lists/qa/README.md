@@ -96,8 +96,10 @@ and any job defaults must use `qa/functional/llm_function_multinode.yml`, relati
 to `tests/integration/test_lists/`. Coordinate that consumer update with this
 layout change. Consumers of the former text list must also parse the YAML launch
 parameters and generate temporary single-case text lists before invoking the runner.
-Do not pass this case list to `trt-test-db`; performance selectors continue to use
-`qa/llm_perf_multinode.yml` and the `qa/` database directory.
+Do not pass this case list to `trt-test-db`; multi-node performance cases are listed in
+`qa/llm_perf_multinode.yml`. That file is not a `trt-test-db` list either: it holds
+blocks of `tests`, each with an optional `condition` that trtllm-ci evaluates (format
+in the file header).
 
 ### Performance Test Files
 - `llm_perf_full.yml` - Main performance test configuration
@@ -137,7 +139,7 @@ cd tests/integration/defs
 # Run all fp8 functional test
 pytest --no-header -vs --test-list=../test_lists/qa/functional/llm_function_core.txt -k fp8
 # Run a single test case
-pytest -vs accuracy/test_llm_api_pytorch.py::TestMinistral8BInstruct::test_auto_dtype
+pytest -vs "accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16[mtp_nextn=0-attention_dp=False-cuda_graph=False-overlap_scheduler=False-torch_compile=False-enable_chunked_prefill=False-v2_kv_cache=False]"
 ```
 
 ### Automated Execution

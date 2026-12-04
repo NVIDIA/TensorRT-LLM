@@ -35,6 +35,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
+import psutil
 import pytest
 import yaml
 from test_common.error_utils import report_error
@@ -1837,6 +1838,7 @@ COLD_START_CACHE_ENV = (
     "CUDA_CACHE_PATH",
     "TRTLLM_CACHE_DIR",
     "TRTLLM_DG_CACHE_DIR",
+    "TRTLLM_GEN_JIT_CACHE_DIR",
     "TRTLLM_CUTE_DSL_CACHE_DIR",
     "CUTE_DSL_CACHE_DIR",
     "MINFER_FMHA_CACHE_DIR",
@@ -1851,6 +1853,7 @@ COLD_START_WATCHED_HOME_PATHS = (
     ".cache/minfer",
     ".cache/tensorrt_llm",
     ".cache/torch",
+    ".cache/trtllm-gen",
     ".triton",
     ".nv/ComputeCache",
     ".deep_gemm",
@@ -1926,6 +1929,51 @@ def _cache_footprint(cold_dir: str) -> Dict[str, int]:
 
 #: Seconds a cold-start server gets to exit after SIGTERM before it is killed.
 SERVER_STOP_TIMEOUT = 300
+
+
+def _stop_procs(procs: List[psutil.Process], timeout: float = 30) -> None:
+    """Terminate ``procs``, then kill the ones still alive after ``timeout`` seconds."""
+    for proc in procs:
+        try:
+            proc.terminate()
+        except psutil.NoSuchProcess:
+            pass
+    _, alive = psutil.wait_procs(procs, timeout=timeout)
+    for proc in alive:
+        try:
+            proc.kill()
+        except psutil.NoSuchProcess:
+            pass
+    psutil.wait_procs(alive, timeout=timeout)
+
+
+def _terminate_descendants(skip_pids: set, timeout: float = 30) -> None:
+    """Terminate this process's descendants except ``skip_pids``, then kill stragglers."""
+    _stop_procs(
+        [p for p in psutil.Process().children(recursive=True) if p.pid not in skip_pids],
+        timeout,
+    )
+
+
+def _join_threads(threads: List[threading.Thread], timeout: float) -> None:
+    """Join ``threads`` within one shared ``timeout`` budget."""
+    deadline = time.monotonic() + timeout
+    for thread in threads:
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+
+
+def stop_server_tree(server_proc: subprocess.Popen, server_name: str) -> None:
+    """Stop a server like ``stop_server``, then stop every descendant it started.
+
+    The descendants are collected before the server is signaled, so the ones
+    reparented after the server exits are still stopped.
+    """
+    try:
+        descendants = psutil.Process(server_proc.pid).children(recursive=True)
+    except psutil.NoSuchProcess:
+        descendants = []
+    stop_server(server_proc, server_name)
+    _stop_procs(descendants)
 
 
 def stop_server(server_proc: subprocess.Popen, server_name: str) -> None:
@@ -3551,6 +3599,12 @@ class DisaggTestCmds(NamedTuple):
     perf_metrics_output_dir: str = ""
     # DWDP group size of the ctx side, 0 when the ctx servers are separate sruns.
     dwdp_size: int = 0
+    # True for a hardware.single_node config that no launcher assigned a role
+    # (DISAGG_SERVING_TYPE unset): run_ex then starts every role on this node
+    # through run_local().
+    local_launch: bool = False
+    # Extra env for this role's worker process, e.g. its local GPU slice.
+    role_env: Dict[str, str] = {}
 
     def _hostnames_dir(self, server_idx: int) -> str:
         """Directory the disagg tasks exchange bound addresses through.
@@ -4321,6 +4375,7 @@ class DisaggTestCmds(NamedTuple):
                 worker_env = copy.deepcopy(os.environ)
                 if worker_cfg is not None:
                     worker_env.update(worker_cfg.to_env())
+                worker_env.update(self.role_env)
                 with open(server_file_path, "w") as server_ctx:
                     launch_time = time.monotonic()
                     server_proc = subprocess.Popen(
@@ -4344,8 +4399,7 @@ class DisaggTestCmds(NamedTuple):
                         )
             finally:
                 print_info(f"Server {self.disagg_serving_type} stopped")
-                server_proc.terminate()
-                server_proc.wait()
+                stop_server_tree(server_proc, f"Server {self.disagg_serving_type}")
 
         elif self.disagg_serving_type == "DISAGG_SERVER":
             try:
@@ -4380,8 +4434,7 @@ class DisaggTestCmds(NamedTuple):
                     )
             finally:
                 print_info(f"Disagg server {self.disagg_serving_type} stopped")
-                disagg_server_proc.terminate()
-                disagg_server_proc.wait()
+                stop_server_tree(disagg_server_proc, f"Disagg server {self.disagg_serving_type}")
 
         elif self.disagg_serving_type == "BENCHMARK":
             # Perf-benchmark clients whose gen-worker device step time must be
@@ -4628,6 +4681,125 @@ class DisaggTestCmds(NamedTuple):
             )
 
         return outputs
+
+    def _run_local_role(self, server_idx: int, errors: List[Exception]) -> None:
+        """Run one non-benchmark role; GEN roles also leave the srun log sentinels."""
+        gen_log_link = gen_sentinel = None
+        if self.disagg_serving_type.startswith("GEN_"):
+            gen_idx = self.disagg_serving_type.split("_", 1)[1]
+            gen_log_link = os.path.join(self.test_output_dir, f"gen_server_{gen_idx}.log")
+            gen_sentinel = os.path.join(self.test_output_dir, f"gen_server_{gen_idx}.done")
+            for stale in (gen_log_link, gen_sentinel):
+                if os.path.lexists(stale):
+                    os.remove(stale)
+            # The device-step-time parser reads gen_server_{i}.log, which on
+            # Slurm is the gen srun's output; locally all gen ranks write to
+            # the worker's own log.
+            os.symlink(f"trtllm-serve.{self.disagg_serving_type}.{server_idx}.log", gen_log_link)
+        try:
+            self.run_cmd(server_idx)
+        except Exception as e:  # re-raised by run_local
+            errors.append(e)
+        finally:
+            if gen_sentinel:
+                open(gen_sentinel, "w").close()
+
+    def run_local(self, server_idx: int) -> List[str]:
+        """Run every role of one server index on this node and return the outputs.
+
+        Each ctx and gen worker gets its own slice of the visible GPUs. The
+        roles run the same run_cmd paths as their Slurm steps, in threads of
+        this process, and the benchmark role runs last in the calling thread.
+        """
+        ctx_cfg, gen_cfg, disagg_cfg = self.server_configs[server_idx]
+        if disagg_cfg.benchmark_mode != "e2e" or self.dwdp_size:
+            raise ValueError(
+                "Single-node disagg runs support the e2e mode without DWDP only; "
+                "other modes need the Slurm launcher."
+            )
+        workers = [(f"CTX_{i}", ctx_cfg.gpus) for i in range(self.num_ctx_servers)]
+        workers += [(f"GEN_{i}", gen_cfg.gpus) for i in range(self.num_gen_servers)]
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+        devices = (
+            [d for d in visible.split(",") if d]
+            if visible
+            else [str(i) for i in range(get_device_count())]
+        )
+        required = sum(gpus for _, gpus in workers)
+        if required > len(devices):
+            pytest.skip(f"Single-node disagg needs {required} GPUs; this node has {len(devices)}.")
+
+        shutil.rmtree(self._hostnames_dir(server_idx), ignore_errors=True)
+        benchmark_status_file = os.path.join(
+            self.test_output_dir, f"benchmark_status.{server_idx}.txt"
+        )
+        if os.path.exists(benchmark_status_file):
+            os.remove(benchmark_status_file)
+
+        preexisting_pids = {p.pid for p in psutil.Process().children(recursive=True)}
+        errors: List[Exception] = []
+        threads = []
+        role_cmds = []
+        start = 0
+        for role, gpus in workers:
+            role_cmds.append(
+                self._replace(
+                    disagg_serving_type=role,
+                    role_env={"CUDA_VISIBLE_DEVICES": ",".join(devices[start : start + gpus])},
+                )
+            )
+            start += gpus
+        role_cmds.append(self._replace(disagg_serving_type="DISAGG_SERVER"))
+        for cmds in role_cmds:
+            thread = threading.Thread(
+                target=cmds._run_local_role,
+                args=(server_idx, errors),
+                name=f"disagg-{cmds.disagg_serving_type}",
+                daemon=True,
+            )
+            thread.start()
+            threads.append(thread)
+        benchmark_result: List[List[str]] = []
+        benchmark_errors: List[Exception] = []
+
+        def run_benchmark() -> None:
+            try:
+                benchmark_result.append(
+                    self._replace(disagg_serving_type="BENCHMARK").run_cmd(server_idx)
+                )
+            except BaseException as e:  # re-raised below, incl. pytest outcomes
+                benchmark_errors.append(e)
+
+        benchmark_thread = threading.Thread(
+            target=run_benchmark, name="disagg-BENCHMARK", daemon=True
+        )
+        benchmark_thread.start()
+        try:
+            # A dead role never publishes its address, so the benchmark would
+            # sit in its readiness wait; stop as soon as any role fails.
+            while benchmark_thread.is_alive() and not errors:
+                benchmark_thread.join(timeout=5)
+        finally:
+            # Normally written by the benchmark role; stops the other roles.
+            if not os.path.exists(benchmark_status_file):
+                with open(benchmark_status_file, "w") as status_file:
+                    status_file.write("Done")
+            # After a failure, roles still waiting for a dead peer's address
+            # start no process and never see the status file; leave those
+            # daemon threads once the roles that did start processes stop.
+            # Each started role stops its server within SERVER_STOP_TIMEOUT.
+            join_timeout = 120 if errors or benchmark_errors else SERVER_STOP_TIMEOUT + 60
+            _join_threads(threads, join_timeout)
+            if benchmark_thread.is_alive() or any(t.is_alive() for t in threads):
+                # The benchmark client, a server that ignored termination, or
+                # its descendants would otherwise keep running past the test.
+                _terminate_descendants(preexisting_pids)
+                _join_threads([*threads, benchmark_thread], 120)
+        if errors:
+            raise errors[0]
+        if benchmark_errors:
+            raise benchmark_errors[0]
+        return benchmark_result[0]
 
     def get_cmd_str(self, server_idx: int) -> List[str]:
         return ["multi-node disaggregated server tests, please check config files"]
@@ -5638,6 +5810,9 @@ class PerfSanityTestConfig:
         """Get commands for disaggregated server."""
         server_cmds = []
         client_cmds = {}
+        local_launch = "DISAGG_SERVING_TYPE" not in os.environ and bool(
+            self.server_configs[0][2].hardware.get("single_node", False)
+        )
 
         for server_idx, (ctx_config, gen_config, disagg_config) in enumerate(self.server_configs):
             numa_bind = disagg_config.numa_bind
@@ -5646,7 +5821,7 @@ class PerfSanityTestConfig:
 
             # Generate ctx server command
             ctx_cmd = ctx_config.to_cmd(test_output_dir, numa_bind, "CTX")
-            if disagg_serving_type == "CTX_0":
+            if disagg_serving_type == "CTX_0" or local_launch:
                 config_content = ctx_config.generate_extra_llm_api_config(
                     self.page_cache_release_default
                 )
@@ -5658,7 +5833,7 @@ class PerfSanityTestConfig:
 
             # Generate gen server command
             gen_cmd = gen_config.to_cmd(test_output_dir, numa_bind, "GEN")
-            if disagg_serving_type == "GEN_0":
+            if disagg_serving_type == "GEN_0" or local_launch:
                 config_content = gen_config.generate_extra_llm_api_config(
                     self.page_cache_release_default
                 )
@@ -5709,6 +5884,7 @@ class PerfSanityTestConfig:
             server_configs=list(self.server_configs),
             perf_metrics_output_dir=self.time_breakdown_dir(),
             dwdp_size=disagg_config.dwdp_size,
+            local_launch=local_launch,
         )
 
     def _get_gen_only_no_context_commands(self, output_dir: str, test_output_dir: str):
@@ -5813,7 +5989,10 @@ class PerfSanityTestConfig:
         outputs = {}
         for server_idx in range(len(commands.server_cmds)):
             try:
-                server_outputs = commands.run_cmd(server_idx)
+                if getattr(commands, "local_launch", False):
+                    server_outputs = commands.run_local(server_idx)
+                else:
+                    server_outputs = commands.run_cmd(server_idx)
                 for output in server_outputs:
                     self._check_benchmark_errors(output)
                 outputs[server_idx] = server_outputs

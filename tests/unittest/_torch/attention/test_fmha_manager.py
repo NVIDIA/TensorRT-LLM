@@ -16,6 +16,7 @@
 import gc
 import weakref
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -317,6 +318,50 @@ def test_select_non_mla_fmha_pairing_requires_context_phase_support() -> None:
     manager.fmha_libs = [generation_fmha, fallback_fmha]
 
     assert _select_mixed(manager, attn) is fallback_fmha
+
+
+@pytest.mark.parametrize("with_xqa", [True, False], ids=["xqa", "fa4-only"])
+def test_select_non_mla_fmha_follows_the_fa4_mixed_kv_threshold(
+    with_xqa: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tensorrt_llm._torch.attention.backends.fmha.flash_attn4_generation import (
+        MIXED_MIN_KV_ENV,
+        FlashAttn4GenerationFmha,
+    )
+
+    class Fa4(_PairingFakePhasedFmha):
+        serves_mixed_generation_rows = FlashAttn4GenerationFmha.serves_mixed_generation_rows
+
+    monkeypatch.delenv(MIXED_MIN_KV_ENV, raising=False)
+    events: list[tuple] = []
+    attn, manager = _make_manager()
+    fa4 = Fa4(attn, {FmhaPhase.GENERATION}, "fa4", events)
+    fmha_v2 = FakePhasedFmha(attn, {FmhaPhase.CONTEXT}, "fmha_v2", events)
+    xqa = FakePhasedFmha(attn, {FmhaPhase.GENERATION}, "xqa", events)
+    manager.fmha_libs = [fa4, fmha_v2, *([xqa] if with_xqa else [])]
+
+    selected = []
+    with patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=True):
+        for mean_kv in (2047, 2048, 2047):
+            metadata = _make_metadata(num_contexts=1, num_generations=2, num_ctx_tokens=1)
+            metadata.host_total_kv_lens = torch.tensor([1, 2 * mean_kv])
+            selected.append(
+                manager.select(
+                    attn,
+                    torch.empty((9, 4)),
+                    None,
+                    None,
+                    metadata,
+                    AttentionForwardArgs(attention_input_type=AttentionInputType.mixed),
+                )
+            )
+
+    assert all(isinstance(fmha, CombinedFmha) for fmha in selected)
+    combined = cast(list[CombinedFmha], selected)
+    assert all(fmha._get_context_impl() is fmha_v2 for fmha in combined)
+    short_kv = xqa if with_xqa else fa4
+    assert [fmha._get_generation_impl() for fmha in combined] == [short_kv, fa4, short_kv]
+    assert selected[2] is selected[0]
 
 
 def test_select_non_mla_fmha_pairing_leaves_pure_batches_alone() -> None:
@@ -784,6 +829,34 @@ def test_fmha_cache_separates_block_sparse_mode(block_sparse_first: bool) -> Non
         }
 
     assert selected == {False: dense_fmha, True: block_sparse_fmha}
+    assert len(manager._cache) == 2
+
+
+@pytest.mark.parametrize("smooth_v_first", [False, True])
+def test_fmha_cache_separates_sage_v_smoothing(smooth_v_first: bool) -> None:
+    """A cached dense selection is not reused for a call that smooths V, and vice versa."""
+    events: list[tuple] = []
+    attn, manager = _make_manager()
+    dense_fmha = FakeFmha(attn, "dense", events)
+    smooth_v_fmha = FakeFmha(attn, "smooth-v", events)
+    smooth_v_fmha.supports_sage_smooth_v = True
+    manager.fmha_libs = [dense_fmha, smooth_v_fmha]
+    metadata = _make_metadata(num_contexts=1, num_generations=0, num_ctx_tokens=1)
+    q = torch.empty((1, 4))
+    by_mode = {
+        smooth_v: AttentionForwardArgs(
+            attention_input_type=AttentionInputType.context_only, sage_attn_smooth_v=smooth_v
+        )
+        for smooth_v in (False, True)
+    }
+    order = (True, False) if smooth_v_first else (False, True)
+
+    with patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=True):
+        selected = {
+            mode: manager.select(attn, q, None, None, metadata, by_mode[mode]) for mode in order
+        }
+
+    assert selected == {False: dense_fmha, True: smooth_v_fmha}
     assert len(manager._cache) == 2
 
 
