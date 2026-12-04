@@ -852,11 +852,12 @@ def refine_after_build(manager: object, config: object, native: object) -> bool:
         shares = _shares(manager, plan.choice, method)
         if gpu_share is not None:
             shares[Hardware.GPU] = (gpu_share, shares[Hardware.GPU][1])
-        plan = plan_levels(manager, plan.choice, manager._cache_levels_main_tiers, method, shares)
+        tiers = list(
+            config.cache_tiers
+        )  # as main's configuration built them (its own adjustments kept)
+        plan = plan_levels(manager, plan.choice, tiers, method, shares)
         manager._level_plan = plan
-        config.cache_tiers, config.cache_tier_precisions, _ = level_plan_tiers(
-            manager._cache_levels_main_tiers, plan
-        )
+        config.cache_tiers, config.cache_tier_precisions, _ = level_plan_tiers(tiers, plan)
         refit = getattr(manager, "_cache_levels_refit_gpu_levels", None)
         if refit is not None:
             refit(config)
@@ -880,7 +881,7 @@ def refine_after_build(manager: object, config: object, native: object) -> bool:
         plan = replace(plan, cells=plan.cells + returns)
     manager._level_plan = plan
     config.cache_tier_skipped_layer_groups = skipped
-    config.transition_cells = level_plan_tiers(manager._cache_levels_main_tiers, plan)[2]
+    config.transition_cells = level_plan_tiers(list(config.cache_tiers), plan)[2]
     return True
 
 
