@@ -263,16 +263,7 @@ with matching final-flush tokens, and the configured number of worker hosts. Ext
 PID collisions between nodes and repeated intermediate inputs cannot fill in a
 missing rank proof. The diagnostics do not feed CBTS selection.
 
-### Validation and first real-CI acceptance
-
-The CPU tests run real pytest hooks with eight live local service processes
-(one leader plus seven workers), switch across two cases, and check snapshots
-while the service ranks remain alive. Cross-host SQLite fixtures verify the
-hierarchical reducer, duplicate inputs, equal PIDs on different hosts, missing
-ranks and stale snapshots. Existing bootstrap, channel, collection-scope,
-compact-DB, coverage-tier and selector regressions cover single-node behavior.
-This simulation does not validate real MPI/GPU execution or cross-client NFS
-visibility.
+### First post-merge verification
 
 On the first official post-merge run, check all twelve stage result archives and
 the final coverage report. For every executed, successful case, require
