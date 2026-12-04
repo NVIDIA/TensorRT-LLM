@@ -13,31 +13,10 @@ import torch
 
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
     E2M1_VALUES,
-    RECORD_RESIDUAL_DIM,
     RecordPageLayout,
 )
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
 from tensorrt_llm.logger import logger
-
-__all__ = [
-    "ANNOUNCED_ATTRIBUTE",
-    "KIND_GATHER",
-    "KIND_STAGING",
-    "MANAGER_ATTRIBUTE",
-    "RECORD_RESIDUAL_DIM",
-    "LayerGroupPages",
-    "CacheLevelsRead",
-    "CacheLevelsReadLayout",
-    "CacheLevelsReader",
-    "announce_cache_levels_read",
-    "announced_cache_levels_read",
-    "attach_cache_levels_read",
-    "build_read_layout",
-    "check_step_tables",
-    "fill_page_tables",
-    "get_cache_levels_reader",
-    "span_view",
-]
 
 #: Page index of a block that has no page in a level.
 NO_PAGE = -1
@@ -53,9 +32,8 @@ KIND_STAGING = "staging"
 KIND_GATHER = "gather"
 
 
-def span_view(base: int, nbytes: int, device: Optional[torch.device] = None) -> torch.Tensor:
+def span_view(base: int, nbytes: int) -> torch.Tensor:
     """``[nbytes]`` uint8 over device memory starting at ``base`` (a pool the native manager owns)."""
-    del device  # the pointer names the device
     return convert_to_torch_tensor(TensorWrapper(base, torch.uint8, [nbytes]))
 
 
