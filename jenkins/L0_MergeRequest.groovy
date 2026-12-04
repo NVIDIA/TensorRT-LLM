@@ -331,6 +331,8 @@ def BUILD_BRANCH = "build_branch"
 @Field
 def MAINTENANCE_ENTRIES = "maintenance_entries"
 @Field
+def STORED_WHEEL_BUILD = "stored_wheel_build"
+@Field
 def BOLT_CONSUME_BUILD = "bolt_consume_build"
 // The one BOLT profile bundle every consumer in this pipeline applies. Resolved
 // once (see resolveBoltProfileRef) rather than each consumer reading the mutable
@@ -425,6 +427,14 @@ globalVars[BOLT_CONSUME_BUILD] = resolveBoltConsume(
         gitlabParamsFromBot.get(BOLT_CONSUME, false).toString() == "true"),
     globalVars[TARGET_BRANCH],
     globalVars[BOLT_PUBLISH_VARIANT])
+// Pre-merge builds pack the wheel without compression. That wheel reaches the test
+// stages only inside the build tarball, which is compressed as a whole, so deflating
+// the wheel as well only slows the build. Wheels that leave the pipeline keep the
+// default: post-merge and nightly-release builds are consumed by later jobs, and an
+// image build installs the wheel into the image.
+globalVars[STORED_WHEEL_BUILD] = !imageBuildRequested && !GEN_POST_MERGE_BUILDS_ONLY &&
+    !(env.JOB_NAME ==~ /.*PostMerge.*/) && !(env.JOB_NAME ==~ /.*BuildDockerImageSanityTest.*/) &&
+    runMode != "nightly_release"
 if (runMode == "nightly_release") {
     globalVars[TRTLLM_VERSION_OVERRIDE] = params.version
 }

@@ -234,6 +234,9 @@ def repack_wheel(root: Path, dest: Path, original_infos: dict[str, zipfile.ZipIn
     wheel ships. So carry the source archive's external_attr (mode) and timestamp
     across for every member, bolted or not; only the content differs. Members
     absent from `original_infos` were created here and have no mode to preserve.
+
+    Each member also keeps its compression, so a wheel built without compression
+    is not deflated here, which on a multi-GB wheel takes minutes on one core.
     """
     with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zf:
         for f in sorted(root.rglob("*")):
@@ -248,7 +251,7 @@ def repack_wheel(root: Path, dest: Path, original_infos: dict[str, zipfile.ZipIn
             info.external_attr = src_info.external_attr
             info.internal_attr = src_info.internal_attr
             info.create_system = src_info.create_system
-            info.compress_type = zipfile.ZIP_DEFLATED
+            info.compress_type = src_info.compress_type
             # Stream rather than read the member into memory: the bolted
             # members include multi-hundred-MB shared objects.
             with zf.open(info, "w", force_zip64=True) as dst, f.open("rb") as src:

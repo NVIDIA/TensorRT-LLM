@@ -94,6 +94,10 @@ BOLT_PINNED_BRANCH = ""
 // stated rather than inferred; see applyLatestBolt. Empty means unrestricted,
 // which is the behaviour for a job run directly instead of from the pipeline.
 BOLT_CONSUME_TRIPLES = ""
+// Whether the wheel is packed without compression, hoisted from globalVars in
+// launchStages the same way BOLT_CONSUME_ENABLED is. Only the parent pipeline
+// turns it on, for builds whose wheel reaches the tests only inside the tarball.
+STORED_WHEEL_ENABLED = false
 
 // Literals for easier access.
 @Field
@@ -179,6 +183,8 @@ def BOLT_PUBLISH_VARIANT_KEY = "bolt_publish_variant"
 def BOLT_PROFILE_BRANCH = "bolt_profile_branch"
 @Field
 def BOLT_CONSUME_TRIPLES_KEY = "bolt_consume_triples"
+@Field
+def STORED_WHEEL_BUILD = "stored_wheel_build"
 def globalVars = [
     (GITHUB_PR_API_URL): null,
     (CACHED_CHANGED_FILE_LIST): null,
@@ -196,6 +202,8 @@ def globalVars = [
     (BOLT_PUBLISH_VARIANT_KEY): false,
     (BOLT_PROFILE_BRANCH): "",
     (BOLT_CONSUME_TRIPLES_KEY): "",
+    // Pre-declared so updateMapWithJson() populates it from the parent.
+    (STORED_WHEEL_BUILD): false,
 ]
 
 // TODO: Move common variables to an unified location
@@ -630,9 +638,11 @@ def runLLMBuild(
     int buildJobs = (buildFlags[BUILD_JOBS_FOR_CONFIG] ?: BUILD_JOBS) as int
     def cppTestArgs = buildFlags[CPP_TEST_BUNDLE] ? "--extra-cmake-vars TRTLLM_BUILD_CPP_TEST_BUNDLE=ON --extra-make-targets google-tests" : ""
 
-    withEnv([
-        "TRTLLM_BUILD_SOURCE_COMMIT=${env.gitlabCommit}",
-    ]) {
+    def wheelBuildEnv = ["TRTLLM_BUILD_SOURCE_COMMIT=${env.gitlabCommit}"]
+    if (STORED_WHEEL_ENABLED) {
+        wheelBuildEnv += "EXTRA_WHEEL_BUILD_ARGS=--config-setting=--build-option=--compression=stored"
+    }
+    withEnv(wheelBuildEnv) {
         int buildRetries = 0
         while (true) {
             try {
@@ -938,6 +948,10 @@ def launchStages(pipeline, cpu_arch, enableFailFast, globalVars)
         if (globalVars[BOLT_CONSUME_TRIPLES_KEY]) {
             BOLT_CONSUME_TRIPLES = globalVars[BOLT_CONSUME_TRIPLES_KEY].toString()
             echo "[bolt-consume] scoped to ${BOLT_CONSUME_TRIPLES}"
+        }
+        if (globalVars[STORED_WHEEL_BUILD]?.toString() == "true") {
+            STORED_WHEEL_ENABLED = true
+            echo "Packing the wheel without compression (globalVars.stored_wheel_build)"
         }
         // Same reason as boltConsume directly above: boltPublishVariant is not
         // registered on the remote build jobs, so the Parameterized Remote

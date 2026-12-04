@@ -19,8 +19,8 @@ Covers the pure logic most likely to regress silently:
   profiled (explicit list) rather than the full suite declaration.
 - apply_bolt.profile_for: ELF-basename -> profile-file mapping (.yaml preferred,
   .fdata fallback, multi-dot names like the python bindings, empty/missing).
-- apply_bolt.repack_wheel: member permission bits survive the unzip/rezip round
-  trip, which zipfile does NOT give us for free.
+- apply_bolt.repack_wheel: member permission bits and compression survive the
+  unzip/rezip round trip, which zipfile does NOT give us for free.
 - apply_bolt._apply: a bolted tarball is repacked as gzip, with pigz or without.
 """
 
@@ -246,6 +246,31 @@ def test_repack_wheel_regression_plain_write_loses_exec_bit(apply_bolt, tmp_path
     with zipfile.ZipFile(naive, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.write(work / "pkg" / "runner.sh", "pkg/runner.sh")
     assert not _mode_of(naive, "pkg/runner.sh") & stat.S_IXUSR
+
+
+def test_repack_wheel_preserves_member_compression(apply_bolt, tmp_path):
+    """A wheel built without compression is not deflated by the repack."""
+    src = tmp_path / "src.whl"
+    with zipfile.ZipFile(src, "w") as zf:
+        for name, compress_type in (
+            ("pkg/lib.so", zipfile.ZIP_STORED),
+            ("pkg/meta.txt", zipfile.ZIP_DEFLATED),
+        ):
+            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.external_attr = 0o644 << 16
+            info.compress_type = compress_type
+            zf.writestr(info, "x" * 4096)
+    with zipfile.ZipFile(src) as zf:
+        infos = {i.filename: i for i in zf.infolist()}
+        zf.extractall(tmp_path / "work")
+    (tmp_path / "work" / "pkg" / "lib.so").write_text("bolted payload")
+
+    out = tmp_path / "out.whl"
+    apply_bolt.repack_wheel(tmp_path / "work", out, infos)
+    with zipfile.ZipFile(out) as zf:
+        assert zf.getinfo("pkg/lib.so").compress_type == zipfile.ZIP_STORED
+        assert zf.getinfo("pkg/meta.txt").compress_type == zipfile.ZIP_DEFLATED
+        assert zf.read("pkg/lib.so") == b"bolted payload"
 
 
 def test_repack_wheel_falls_back_for_new_members(apply_bolt, tmp_path):
