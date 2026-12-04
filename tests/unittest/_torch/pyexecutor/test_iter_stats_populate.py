@@ -2062,7 +2062,7 @@ def test_queued_scan_skips_unreadable_active_request_state():
 
 
 def test_update_iter_stats_uses_gpu_mem_usage_sampler(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``_update_iter_stats`` delegates GPU memory queries to ``_gpu_mem_usage`` when present."""
+    """``_update_iter_stats`` delegates GPU memory queries to ``_gpu_mem_usage_sampler``."""
     from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
     from tensorrt_llm._torch.pyexecutor.py_executor import (
         PyExecutor,
