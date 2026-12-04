@@ -8,13 +8,18 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.fused_a_gemm import k31_fused_a_gemm
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_linear import (
     k31_low_m_linear as op,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_linear import low_m_choice
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_plans import K31_LOW_M_PLANS
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.low_m_plans import (
+    K31_LOW_M_PLANS,
+    k31_low_m_plan,
+)
 
-__extra_import_path__ = ["../../../..", "../.."]
+__extra_import_path__ = ["../../../..", "../..", "../../kernels/gemm"]
+from _bit_battery import bit_battery
 from _k31_utils import sample_cells  # noqa: E402 — needs the path declared above
 from _validating import assert_within_ulp, validating  # noqa: E402 — needs the path declared above
 
@@ -50,3 +55,25 @@ def test_certified_cells(cell) -> None:
     ref = op.reference(x, w, plan, True)
     # One BF16 rounding of an FP32 sum taken in another order (see test_modeling_v2_fused_a_gemm).
     assert_within_ulp(out, ref, element_ulp=2.0, rms_ulp=0.5)
+
+
+@pytest.mark.parametrize(
+    "rows", (16, 17, 32), ids=["split-control", "first-runtime-map", "last-plan-row"]
+)
+def test_latent_plans_are_bitwise_to_native(rows: int) -> None:
+    plans = {
+        "tep8": k31_low_m_plan(8, False),
+        "tep16": k31_low_m_plan(16, False),
+        "dep16": k31_low_m_plan(16, True),
+    }
+    for battery_index, (inputs, weight) in enumerate(
+        bit_battery(rows, 3584, 7168, seed=rows * 131 + 3584, count=20)
+    ):
+        reference = k31_fused_a_gemm(inputs, weight.t())
+        for layout, plan in plans.items():
+            output = op(inputs, weight, plan, True)
+            assert torch.equal(output.view(torch.int16), reference.view(torch.int16)), (
+                layout,
+                rows,
+                battery_index,
+            )

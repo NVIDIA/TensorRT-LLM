@@ -4,13 +4,15 @@
 latent of every row from 1 / TP of the head weight per rank, bit for bit the replicated head's; or, with the MoE
 prologue folded into the all-gather, the routing and the quantized latent."""
 
-import ctypes
 from typing import Optional, Tuple
 
 import torch
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.fused_a_gemm import (
+    latent_down_k_bounds,
+)
 
 HIDDEN = 7168
 ROUTER_ROWS = 896
@@ -19,15 +21,6 @@ TOP_K = 16
 #: Rows the sharded head serves: above the MoE front's rows, up to the one-launch head's last (``moe_head_gemm``).
 MIN_ROWS = 33
 MAX_ROWS = 176
-_CUBLAS_13_10 = 131000
-
-
-def _latent_head_bounds() -> tuple[int, ...]:
-    """The latent projection's K-tile bounds at 33–48 rows for the loaded cuBLAS runtime."""
-    get_version = ctypes.CDLL("libcublasLt.so.13").cublasLtGetVersion
-    get_version.argtypes = []
-    get_version.restype = ctypes.c_size_t
-    return () if get_version() >= _CUBLAS_13_10 else (28,)
 
 
 #: The replicated head's K split per row range (K tiles of 128; 56 per row): the router GEMM (``dsv3_router_gemm_op``,
@@ -37,7 +30,7 @@ def _latent_head_bounds() -> tuple[int, ...]:
 #: at 65-176 rows, against the one-launch head ``moe_head_gemm``, which sums the same chunks).
 #: ``(max rows, (latent K-tile bounds, router K-tile bounds))``.
 SPLITS: Tuple[Tuple[int, Tuple[Tuple[int, ...], Tuple[int, ...]]], ...] = (
-    (48, (_latent_head_bounds(), (19, 38))),
+    (48, (latent_down_k_bounds(48), (19, 38))),
     (64, ((), (19, 38))),
     (96, ((28,), (28,))),
     (176, ((), (28,))),
@@ -150,10 +143,10 @@ class K31MoeHeadShard(OpWrapper):
             spec=dict(world=4, rows=rows),
         )
         for rows, why in (
-            (33, "the first row served; latent in two K halves"),
+            (33, "the first row served; runtime-selected latent K map"),
             (35, "B7 x 5"),
-            (48, "the last row with the latent in two K halves"),
-            (49, "the first row with the latent's whole K"),
+            (48, "the last row with the runtime-selected latent K map"),
+            (49, "the latent's whole K"),
             (60, "B12 x 5"),
             (64, "the last row of the router's three K chunks"),
             (65, "the router's two K halves; latent in two K halves"),

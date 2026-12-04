@@ -14,6 +14,13 @@ HIDDEN = 7168
 LATENT = 3584
 
 
+def latent_down_k_bounds(rows: int) -> tuple[int, ...]:
+    """K-tile bounds of the native latent-down GEMM on GB300 at 1–176 rows."""
+    if 17 <= rows <= 48 and torch.ops.trtllm.cublaslt_get_version() >= 131000:
+        return ()
+    return (28,) if rows <= 48 or 65 <= rows <= 96 else ()
+
+
 def _proj(tokens: int, k: int, n: int, why: str) -> Cell:
     return Cell(why=why, spec=dict(tokens=tokens, k=k, n=n))
 

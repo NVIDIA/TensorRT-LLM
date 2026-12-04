@@ -34,6 +34,9 @@ from __future__ import annotations
 from typing import Optional
 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.gemm.low_m_gemm import LowMPlan
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.fused_a_gemm import (
+    latent_down_k_bounds,
+)
 
 
 def _d(block_size: int, outputs_per_block: int) -> tuple:
@@ -71,6 +74,10 @@ _LATENT_DOWN = (
     (8, _s(64, 8, 2, 12)),
     (16, _s(64, 16, 2, 11)),
     (32, _s(64, 32, 2, 9)),
+)
+_LATENT_DOWN_17_32 = (
+    32,
+    _s(64, 32, 2, 9) if latent_down_k_bounds(32) else _t(64, 16, 12, True),
 )
 _D_CONVPROJ = (
     (1, _d(128, 1)),
@@ -216,7 +223,7 @@ K31_LOW_M_PLAN_TEP16: LowMPlan = {
     # indexer wq_b
     (4096, 1536): ((8, _t(64, 16, 12, True)), (16, _DEFAULT), (32, _t(64, 32, 11, True))),
     # MoE latent down / up
-    (3584, 7168): ((8, _s(64, 8, 2, 12)),) + _LATENT_DOWN[2:],
+    (3584, 7168): ((8, _s(64, 8, 2, 12)), _LATENT_DOWN[2], _LATENT_DOWN_17_32),
     (7168, 3584): (
         (1, _t(64, 16, 12, True)),
         (8, _s(64, 8, 1, 12)),
@@ -299,7 +306,7 @@ K31_LOW_M_PLAN_TEP8: LowMPlan = {
     # packed DSA hidden projection with the output gate (2272 + 12288 / 8)
     (3808, 7168): ((8, _s(64, 8, 2, 10)), (16, _s(64, 16, 2, 9)), (32, _s(64, 32, 2, 9))),
     # MoE latent down
-    (3584, 7168): ((8, _s(64, 8, 2, 10)), (16, _s(64, 16, 2, 9)), (32, _s(64, 32, 2, 9))),
+    (3584, 7168): ((8, _s(64, 8, 2, 10)), (16, _s(64, 16, 2, 9)), _LATENT_DOWN_17_32),
     # MLA q_b (12 heads x 192 per rank)
     (2304, 1536): (
         (1, _DEFAULT),
@@ -423,8 +430,8 @@ K31_LOW_M_PLAN_DEP16: LowMPlan = {
         (16, _DEFAULT),
         (64, _t(64, 32, 11, True)),
     ),
-    # MoE latent down (k31_fused_a_gemm's 2-way split from 1 row) / up
-    (3584, 7168): ((8, _s(64, 8, 2, 12)),) + _LATENT_DOWN[2:],
+    # MoE latent down / up
+    (3584, 7168): ((8, _s(64, 8, 2, 12)), _LATENT_DOWN[2], _LATENT_DOWN_17_32),
     (7168, 3584): (
         (1, _s(64, 8, 1, 12)),
         (8, _DEFAULT),
