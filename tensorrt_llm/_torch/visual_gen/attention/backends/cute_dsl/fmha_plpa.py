@@ -765,6 +765,20 @@ def _cute_view(tensor: torch.Tensor, element_type: Any = None):
     return view
 
 
+class _Views:
+    """CuTe views of the tensors of one call: a tensor handed to several launches is wrapped once."""
+
+    def __init__(self) -> None:
+        self._made: dict = {}
+
+    def __call__(self, tensor: torch.Tensor, element_type: Any = None):
+        key = (tensor.data_ptr(), tensor.dtype, element_type, tensor.numel())
+        view = self._made.get(key)
+        if view is None:
+            view = self._made[key] = _cute_view(tensor, element_type)
+        return view
+
+
 @torch.compiler.disable
 def cute_dsl_fmha_plpa_fwd(
     inputs: PlpaInputs,
@@ -791,6 +805,7 @@ def cute_dsl_fmha_plpa_fwd(
     any input.
     """
     _check_cute_runtime_available()
+    view = _Views()
     if tc_bias is None:
         tc_bias = exact_keys == 0 or exact_score_only
     batch, num_queries, heads_q, head_dim = inputs.q.shape
@@ -885,23 +900,23 @@ def cute_dsl_fmha_plpa_fwd(
     fp4 = cutlass.Float4E2M1FN
     e4m3 = cutlass.Float8E4M3FN
     launch_args = (
-        _cute_view(inputs.q4, fp4),
-        _cute_view(inputs.k4, fp4),
-        _cute_view(inputs.q_sf, e4m3),
-        _cute_view(inputs.k_sf, e4m3),
-        _cute_view(inputs.v4, e4m3 if inputs.pv_fp8 else fp4),
-        _cute_view(inputs.v_sf, e4m3),
-        _cute_view(inputs.q),
-        _cute_view(inputs.k),
-        _cute_view(inputs.v_unit),
-        _cute_view(inputs.q_mult),
-        _cute_view(inputs.q_shift),
-        _cute_view(inputs.k_bias),
-        _cute_view(inputs.q_seed),
-        _cute_view(inputs.k_bias16),
-        _cute_view(inputs.v_scale),
-        _cute_view(_sf_table(o.device)),
-        _cute_view(o),
+        view(inputs.q4, fp4),
+        view(inputs.k4, fp4),
+        view(inputs.q_sf, e4m3),
+        view(inputs.k_sf, e4m3),
+        view(inputs.v4, e4m3 if inputs.pv_fp8 else fp4),
+        view(inputs.v_sf, e4m3),
+        view(inputs.q),
+        view(inputs.k),
+        view(inputs.v_unit),
+        view(inputs.q_mult),
+        view(inputs.q_shift),
+        view(inputs.k_bias),
+        view(inputs.q_seed),
+        view(inputs.k_bias16),
+        view(inputs.v_scale),
+        view(_sf_table(o.device)),
+        view(o),
         (batch, num_queries, num_keys, heads_q, heads_k),
         cute_typing.Float32(inputs.scale),
         cuda_driver.CUstream(torch.cuda.current_stream(o.device).cuda_stream),
@@ -923,9 +938,9 @@ def cute_dsl_fmha_plpa_fwd(
         if tail is not None:
             partials = _partial_rows(o.device, tail[7] * 2 * TILE * PARTIAL_ROW_PITCH)
             merge_args = (
-                _cute_view(partials),
-                _cute_view(inputs.v_scale),
-                _cute_view(o),
+                view(partials),
+                view(inputs.v_scale),
+                view(o),
                 cute_typing.Int32(num_queries),
                 launch_args[-1],
                 query_tiles,
@@ -943,11 +958,11 @@ def cute_dsl_fmha_plpa_fwd(
         packed_qsf = inputs.packed_qsf if packed_tail else inputs.v_sf
         launch_args = (
             *launch_args[:-3],
-            _cute_view(inputs.packed_kv),
-            _cute_view(inputs.kv_bound),
-            _cute_view(partials),
-            _cute_view(packed_q4, fp4),
-            _cute_view(packed_qsf, e4m3),
+            view(inputs.packed_kv),
+            view(inputs.kv_bound),
+            view(partials),
+            view(packed_q4, fp4),
+            view(packed_qsf, e4m3),
             *launch_args[-2:],
         )
     # The third version shares each K/V tile between the two CTAs of a cluster when every pair
@@ -1203,6 +1218,7 @@ def plpa_prepare(
     placeholders).
     """
     _check_cute_runtime_available()
+    view = _Views()
     if v3 and not bias_in_values:
         raise ValueError("The third version takes inputs with the key bias in the values only.")
     # The third version always reads balanced operands.
@@ -1259,7 +1275,7 @@ def plpa_prepare(
     scale = cute_typing.Float32(HEAD_DIM**-0.5)
 
     def words(tensor):
-        return _cute_view(tensor.view(torch.int32))
+        return view(tensor.view(torch.int32))
 
     q_mean = empty((heads_q, HEAD_DIM), torch.float32)
     k_mean = empty((heads_k, HEAD_DIM), torch.float32)
@@ -1339,18 +1355,18 @@ def plpa_prepare(
         for b in range(batch):
             q_size, k_size = (num_queries, heads_q), (num_keys, heads_k)
             sampled_size = (sampled, heads_q)
-            maxima = (_cute_view(q_row_max), _cute_view(k_row_max))
-            bias = (_cute_view(key_bias), _cute_view(bias_max))
+            maxima = (view(q_row_max), view(k_row_max))
+            bias = (view(key_bias), view(bias_max))
             launches = (
                 (
                     "pair_moments",
                     (lambda: fmha_plpa_prepare.PlpaPreparePairMoments(group)) if balanced else None,
                     (
-                        _cute_view(q[b]),
-                        _cute_view(k[b]),
-                        _cute_view(pair_moments),
-                        _cute_view(basis),
-                        _cute_view(counters[:heads_k]),
+                        view(q[b]),
+                        view(k[b]),
+                        view(pair_moments),
+                        view(basis),
+                        view(counters[:heads_k]),
                         (num_queries, heads_q, num_keys, heads_k),
                         stream,
                     ),
@@ -1361,11 +1377,11 @@ def plpa_prepare(
                     if balanced
                     else (lambda: fmha_plpa_prepare.PlpaPrepareRotatedStatistics(group, balanced)),
                     (
-                        _cute_view(q[b]),
-                        _cute_view(q_stats),
-                        _cute_view(basis),
-                        _cute_view(q_head_stats),
-                        _cute_view(counters[query_counters : query_counters + heads_q]),
+                        view(q[b]),
+                        view(q_stats),
+                        view(basis),
+                        view(q_head_stats),
+                        view(counters[query_counters : query_counters + heads_q]),
                         sampled_size,
                         step,
                         query_ctas,
@@ -1373,9 +1389,9 @@ def plpa_prepare(
                     )
                     if balanced
                     else (
-                        _cute_view(q[b]),
-                        _cute_view(q_stats),
-                        _cute_view(basis),
+                        view(q[b]),
+                        view(q_stats),
+                        view(basis),
                         sampled_size,
                         step,
                         stream,
@@ -1388,9 +1404,9 @@ def plpa_prepare(
                     if balanced
                     else lambda: fmha_plpa_prepare.PlpaPrepareQueryHeadStatistics(group),
                     (
-                        _cute_view(q_stats),
-                        _cute_view(q_head_stats),
-                        _cute_view(bias_ends),
+                        view(q_stats),
+                        view(q_head_stats),
+                        view(bias_ends),
                         sampled_size,
                         stream,
                     ),
@@ -1407,18 +1423,18 @@ def plpa_prepare(
                         group, GROUP_CENTER_SHARE, balanced
                     ),
                     (
-                        _cute_view(k[b]),
-                        _cute_view(k_stats),
-                        _cute_view(bias_ends),
-                        _cute_view(q_head_stats),
-                        _cute_view(basis),
-                        _cute_view(counters[key_counters : key_counters + heads_k]),
-                        _cute_view(q_mean),
-                        _cute_view(k_mean),
+                        view(k[b]),
+                        view(k_stats),
+                        view(bias_ends),
+                        view(q_head_stats),
+                        view(basis),
+                        view(counters[key_counters : key_counters + heads_k]),
+                        view(q_mean),
+                        view(k_mean),
                         *maxima,
-                        _cute_view(bias_max),
-                        _cute_view(v_scale[b]),
-                        _cute_view(order),
+                        view(bias_max),
+                        view(v_scale[b]),
+                        view(order),
                         (sampled, heads_q, num_keys, heads_k),
                         scale,
                         0,
@@ -1427,11 +1443,11 @@ def plpa_prepare(
                     )
                     if balanced
                     else (
-                        _cute_view(k[b]),
-                        _cute_view(k_stats),
-                        _cute_view(q_head_stats),
-                        _cute_view(bias_ends),
-                        _cute_view(basis),
+                        view(k[b]),
+                        view(k_stats),
+                        view(q_head_stats),
+                        view(bias_ends),
+                        view(basis),
                         k_size,
                         sampled,
                         stream,
@@ -1446,16 +1462,16 @@ def plpa_prepare(
                         group, GROUP_CENTER_SHARE, KEY_BIAS_SPAN
                     ),
                     (
-                        _cute_view(q_head_stats),
-                        _cute_view(k_stats),
-                        _cute_view(bias_ends),
-                        _cute_view(q_mean),
-                        _cute_view(k_mean),
+                        view(q_head_stats),
+                        view(k_stats),
+                        view(bias_ends),
+                        view(q_mean),
+                        view(k_mean),
                         *maxima,
-                        _cute_view(bias_max),
-                        _cute_view(v_scale[b]),
+                        view(bias_max),
+                        view(v_scale[b]),
                         # Not written (operands of the third version are balanced).
-                        _cute_view(bias_max),
+                        view(bias_max),
                         (sampled, heads_q, num_keys, heads_k),
                         scale,
                         stream,
@@ -1465,10 +1481,10 @@ def plpa_prepare(
                     "partition_counts",
                     (lambda: fmha_plpa_prepare.PlpaPartitionCounts()) if v3 else None,
                     (
-                        _cute_view(bias_ends),
-                        _cute_view(block_counts.view(-1)),
-                        _cute_view(local_ranks.view(-1)),
-                        _cute_view(key_bias.view(-1)),
+                        view(bias_ends),
+                        view(block_counts.view(-1)),
+                        view(local_ranks.view(-1)),
+                        view(key_bias.view(-1)),
                         num_keys,
                         heads_k,
                         key_ctas,
@@ -1483,9 +1499,9 @@ def plpa_prepare(
                     "partition_order",
                     (lambda: fmha_plpa_prepare.PlpaPartitionOrder()) if v3 else None,
                     (
-                        _cute_view(block_counts.view(-1)),
-                        _cute_view(local_ranks.view(-1)),
-                        _cute_view(order.view(-1)),
+                        view(block_counts.view(-1)),
+                        view(local_ranks.view(-1)),
+                        view(order.view(-1)),
                         num_keys,
                         heads_k,
                         -(-num_keys // fmha_plpa_prepare.PARTITION_ROWS),
@@ -1508,16 +1524,16 @@ def plpa_prepare(
                         )
                     ),
                     (
-                        _cute_view(k[b]),
+                        view(k[b]),
                         # With `v3` the keys go straight to the slots of this batch element.
                         words(packed_kv.view(batch, -1)[b] if v3 else k4[b]),
-                        _cute_view(key_partials) if v3 else words(k_sf[b]),
-                        *([_cute_view(order)] if balanced else []),
+                        view(key_partials) if v3 else words(k_sf[b]),
+                        *([view(order)] if balanced else []),
                         *bias,
-                        _cute_view(k_mean),
-                        _cute_view(q_mean),
+                        view(k_mean),
+                        view(q_mean),
                         *maxima,
-                        _cute_view(basis),
+                        view(basis),
                         k_size,
                         scale,
                         side_stream,
@@ -1526,7 +1542,7 @@ def plpa_prepare(
                 (
                     "largest",
                     lambda: fmha_plpa_prepare.PlpaPrepareWeightedLargest(balanced),
-                    (_cute_view(v[b]), *bias, _cute_view(v_scale[b]), k_size, side_stream),
+                    (view(v[b]), *bias, view(v_scale[b]), k_size, side_stream),
                 ),
                 (
                     "values",
@@ -1534,23 +1550,23 @@ def plpa_prepare(
                     if v3
                     else (lambda: fmha_plpa_prepare.PlpaPrepareValueTiles(balanced)),
                     (
-                        _cute_view(v[b]),
+                        view(v[b]),
                         words(packed_kv.view(batch, -1)[b]),
-                        _cute_view(key_partials),
-                        _cute_view(order),
-                        _cute_view(kv_bound),
+                        view(key_partials),
+                        view(order),
+                        view(kv_bound),
                         *bias,
-                        _cute_view(v_scale[b]),
+                        view(v_scale[b]),
                         k_size,
                         cute_typing.Int32(b * heads_k * (keys_padded // TILE)),
                         side_stream,
                     )
                     if v3
                     else (
-                        _cute_view(v[b]),
+                        view(v[b]),
                         words(v4[b]),
                         *bias,
-                        _cute_view(v_scale[b]),
+                        view(v_scale[b]),
                         k_size,
                         side_stream,
                     ),
@@ -1563,27 +1579,27 @@ def plpa_prepare(
                     if balanced
                     else (lambda: fmha_plpa_prepare.PlpaPrepareQueries(group, seed=False)),
                     (
-                        _cute_view(q[b]),
+                        view(q[b]),
                         words(q4[b]),
                         words(q_sf[b]),
-                        _cute_view(q_mult[b]),
-                        _cute_view(q_mean),
+                        view(q_mult[b]),
+                        view(q_mean),
                         *maxima,
-                        _cute_view(basis),
+                        view(basis),
                         q_size,
                         query_pack_ctas,
                         stream,
                     )
                     if queries_on_tensor_cores
                     else (
-                        _cute_view(q[b]),
+                        view(q[b]),
                         words(q4[b]),
                         words(q_sf[b]),
-                        _cute_view(q_mult[b]),
+                        view(q_mult[b]),
                         words(unused_rows),
-                        _cute_view(q_mean),
+                        view(q_mean),
                         *maxima,
-                        _cute_view(basis),
+                        view(basis),
                         q_size,
                         stream,
                     ),
@@ -1656,33 +1672,33 @@ def plpa_prepare(
         return prepared
     for b in range(batch):
         q_size, k_size = (num_queries, heads_q), (num_keys, heads_k)
-        maxima = (_cute_view(q_row_max), _cute_view(k_row_max))
+        maxima = (view(q_row_max), view(k_row_max))
         launches = (
             (
                 "sums",
                 lambda: fmha_plpa_prepare.PlpaPrepareSums(False),
-                (_cute_view(q[b]), _cute_view(q_sums), _cute_view(q_row_max), q_size, stream),
+                (view(q[b]), view(q_sums), view(q_row_max), q_size, stream),
             ),
             (
                 "sums",
                 None,
-                (_cute_view(k[b]), _cute_view(k_sums), _cute_view(k_row_max), k_size, stream),
+                (view(k[b]), view(k_sums), view(k_row_max), k_size, stream),
             ),
             (
                 "largest",
                 lambda: fmha_plpa_prepare.PlpaPrepareSums(True),
-                (_cute_view(v[b]), _cute_view(v_max), _cute_view(k_row_max), k_size, stream),
+                (view(v[b]), view(v_max), view(k_row_max), k_size, stream),
             ),
             (
                 "means",
                 lambda: fmha_plpa_prepare.PlpaPrepareMeans(),
                 (
-                    _cute_view(q_sums),
-                    _cute_view(k_sums),
-                    _cute_view(v_max),
-                    _cute_view(q_mean),
-                    _cute_view(k_mean),
-                    _cute_view(v_scale[b]),
+                    view(q_sums),
+                    view(k_sums),
+                    view(v_max),
+                    view(q_mean),
+                    view(k_mean),
+                    view(v_scale[b]),
                     (num_queries, heads_q, num_keys, heads_k),
                     stream,
                 ),
@@ -1690,25 +1706,25 @@ def plpa_prepare(
             (
                 "row_max",
                 lambda: fmha_plpa_prepare.PlpaPrepareRowMax(),
-                (_cute_view(q[b]), _cute_view(q_mean), _cute_view(q_row_max), q_size, stream),
+                (view(q[b]), view(q_mean), view(q_row_max), q_size, stream),
             ),
             (
                 "row_max",
                 None,
-                (_cute_view(k[b]), _cute_view(k_mean), _cute_view(k_row_max), k_size, stream),
+                (view(k[b]), view(k_mean), view(k_row_max), k_size, stream),
             ),
             (
                 "queries",
                 lambda: fmha_plpa_prepare.PlpaPrepareQueries(group),
                 (
-                    _cute_view(q[b]),
+                    view(q[b]),
                     words(q4[b]),
                     words(q_sf[b]),
-                    _cute_view(q_mult[b]),
+                    view(q_mult[b]),
                     words(q_seed[b]),
-                    _cute_view(q_mean),
+                    view(q_mean),
                     *maxima,
-                    _cute_view(empty((4,), torch.float32)),
+                    view(empty((4,), torch.float32)),
                     q_size,
                     stream,
                 ),
@@ -1717,12 +1733,12 @@ def plpa_prepare(
                 "keys",
                 lambda: fmha_plpa_prepare.PlpaPrepareKeys(group, PAIR_KEY_GAIN, padded_bits),
                 (
-                    _cute_view(k[b]),
+                    view(k[b]),
                     words(k4[b]),
                     words(k_sf[b]),
                     words(k_bias16[b]),
-                    _cute_view(k_mean),
-                    _cute_view(q_mean),
+                    view(k_mean),
+                    view(q_mean),
                     *maxima,
                     k_size,
                     scale,
@@ -1732,7 +1748,7 @@ def plpa_prepare(
             (
                 "values",
                 lambda: fmha_plpa_prepare.PlpaPrepareValues(),
-                (_cute_view(v[b]), words(v4[b]), _cute_view(v_scale[b]), k_size, stream),
+                (view(v[b]), words(v4[b]), view(v_scale[b]), k_size, stream),
             ),
         )
         if kernels is None:
