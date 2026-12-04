@@ -23,13 +23,22 @@ from typing import Any
 import pytest
 import torch
 
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
+from tensorrt_llm._torch.pyexecutor.py_executor import _UNBOUNDED_PAUSE_MAX_INPUT_LEN
 from tensorrt_llm.llmapi.llm import BaseLLM
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.llmapi.thinking_budget import (
     ThinkingBudgetLogitsProcessor,
+    _ChainedLogitsProcessor,
     add_thinking_budget_logits_processor,
 )
-from tensorrt_llm.sampling_params import MAX_TOP_LOGPROBS, SamplingParams, check_logprobs_limit
+from tensorrt_llm.sampling_params import (
+    MAX_TOP_LOGPROBS,
+    LogitsProcessor,
+    SamplingParams,
+    check_logprobs_limit,
+)
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
     CompletionRequest,
@@ -521,6 +530,117 @@ def test_thinking_budget_logits_processor_continues_end_sequence_on_stale_view()
 
     # Sequence complete: no further forcing even while the view is stale.
     assert torch.equal(_run(processor, stale), torch.zeros(1, 1, 8))
+
+
+def _decoder_runner():
+    runner = object.__new__(DecoderRunner)
+    runner._mapping = SimpleNamespace(is_last_pp_rank=lambda: True, enable_attention_dp=False)
+    return runner
+
+
+def _token_forced_by_runner(runner, request, *, context):
+    """Post-process a logits row for ``request`` alone and return the token it forces, if any."""
+    requests = [request]
+    scheduled_requests = SimpleNamespace(
+        context_requests=requests if context else [],
+        generation_requests=[] if context else requests,
+        all_requests=lambda: requests,
+    )
+    logits = torch.zeros(1, 8)
+    runner._execute_logit_post_processors(scheduled_requests, {"logits": logits})
+    allowed = torch.isfinite(logits[0]).nonzero().flatten().tolist()
+    return allowed[0] if len(allowed) == 1 else None
+
+
+@pytest.mark.parametrize("chained", [False, True], ids=["alone", "chained"])
+@pytest.mark.parametrize("context_chunks", [1, 2])
+@pytest.mark.parametrize("end_ids", [[2], [2, 3]], ids=["one_token_end", "two_token_end"])
+def test_thinking_budget_logits_processor_recompute_rebuilds_end_progress(
+    end_ids, context_chunks, chained
+):
+    """A recompute derives the end-sequence progress from the tokens the request kept.
+
+    A peer rank fails on the step that forces the first end token, so that step is
+    discarded and its token never reaches the request, though the processor recorded it.
+    Each context step of the recompute must force that token again, and the step after it,
+    whose view lacks the token in flight, must not force it twice.
+    """
+    processor = ThinkingBudgetLogitsProcessor(
+        thinking_token_budget=2,
+        reasoning_start_token_ids=[1],
+        reasoning_end_token_ids=end_ids,
+    )
+    request = LlmRequest(
+        request_id=7,
+        max_new_tokens=8,
+        input_tokens=[1],
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+    )
+    request.py_logits_post_processors = [
+        _ChainedLogitsProcessor([lambda *args: None, processor]) if chained else processor
+    ]
+    for token in (5, 6):
+        request.add_new_token(token, 0)
+    runner = _decoder_runner()
+
+    # The budget is spent; the overlap scheduler's view lacks the token in flight, 7.
+    assert _token_forced_by_runner(runner, request, context=False) == end_ids[0]
+    # The failure discards this step and keeps the step in flight before it.
+    request.add_new_token(7, 0)
+    request.reset_for_recompute(_UNBOUNDED_PAUSE_MAX_INPUT_LEN)
+    for _ in range(context_chunks):
+        assert _token_forced_by_runner(runner, request, context=True) == end_ids[0]
+    # The replay's first token is in flight: the end sequence continues without repeating it.
+    expected = end_ids[1] if len(end_ids) > 1 else None
+    assert _token_forced_by_runner(runner, request, context=False) == expected
+
+
+@pytest.mark.parametrize("base", [object, LogitsProcessor], ids=["plain_callable", "subclass"])
+@pytest.mark.parametrize("chained", [False, True], ids=["alone", "chained"])
+def test_runner_does_not_call_unrelated_reset_request_on_user_processor(chained, base):
+    """A user processor's own ``reset_request`` method is not the backend's hook.
+
+    Per-request processors are any callable with the documented signature, so one may have a
+    ``reset_request(self)`` method that means something else. The runner calls ``reset_request(req_id)``
+    only on ``RequestStatefulLogitsProcessor`` instances; a name lookup would call this one
+    with a request id before its first context step and raise ``TypeError``.
+    """
+
+    class UserProcessor(base):
+        def __init__(self):
+            self.calls = 0
+            self.resets = 0
+
+        def reset_request(self):
+            self.resets += 1
+
+        def __call__(self, req_id, logits, token_ids, stream_ptr, client_id):
+            self.calls += 1
+
+    user = UserProcessor()
+    thinking = ThinkingBudgetLogitsProcessor(
+        thinking_token_budget=2,
+        reasoning_start_token_ids=[1],
+        reasoning_end_token_ids=[2],
+    )
+    request = LlmRequest(
+        request_id=7,
+        max_new_tokens=8,
+        input_tokens=[1, 5, 6],
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+    )
+    request.py_logits_post_processors = [
+        _ChainedLogitsProcessor([user, thinking]) if chained else user
+    ]
+
+    forced = _token_forced_by_runner(_decoder_runner(), request, context=True)
+
+    assert user.resets == 0
+    assert user.calls == 1
+    # The chain still resets and runs the thinking-budget processor beside the user's.
+    assert forced == (2 if chained else None)
 
 
 def test_add_thinking_budget_logits_processor_uses_reasoning_parser_tokens():
