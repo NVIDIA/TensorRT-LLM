@@ -682,6 +682,12 @@ class DFlashSpecMetadata(SpecMetadata):
             self._capture_layer_set = frozenset()
             self._layer_to_idx = {}
 
+    def requires_capture_warmup(self) -> bool:
+        """Unified-KV DFlash/DSpark drafters reseed warmup slot lengths only in an eager
+        forward of a CUDA-graph batch before stream capture."""
+        worker = getattr(self, "_dflash_worker", None)
+        return worker is not None and worker._ctx_unified_cache
+
     def prepare(self):
         assert self.request_ids is not None
 
