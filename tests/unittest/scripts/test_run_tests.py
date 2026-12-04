@@ -13,13 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import io
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -29,13 +32,22 @@ import pytest
 pytestmark = pytest.mark.cpu_only
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-# run_tests.py and the ci_test_runner package import each other and test_rerun
-# from jenkins/scripts, as they do when run_tests.py is the entry point.
-sys.path.insert(0, str(REPO_ROOT / "jenkins" / "scripts"))
-
-import run_tests  # noqa: E402
-from ci_test_runner import execution, render, results  # noqa: E402
-from ci_test_runner.execution import RunOutcome  # noqa: E402
+# Scope jenkins/scripts on sys.path to the runner imports and restore the
+# original sys.path afterward (run_tests.py also inserts jenkins/scripts) so
+# subsequent tests in the same pytest process do not resolve `cbts` to the
+# outer jenkins/scripts/cbts directory.
+_SCRIPTS_DIR = str(REPO_ROOT / "jenkins" / "scripts")
+_orig_sys_path = list(sys.path)
+sys.path.insert(0, _SCRIPTS_DIR)
+try:
+    run_tests = importlib.import_module("run_tests")
+    commands = importlib.import_module("ci_test_runner.commands")
+    execution = importlib.import_module("ci_test_runner.execution")
+    render = importlib.import_module("ci_test_runner.render")
+    results = importlib.import_module("ci_test_runner.results")
+finally:
+    sys.path[:] = _orig_sys_path
+RunOutcome = execution.RunOutcome
 
 ATTENTION_DIR = (
     "unittest/_torch/attention"
@@ -536,6 +548,35 @@ class RunPytestTest(unittest.TestCase):
         self.assertRegex(captured.getvalue(), r"collecting \.\.\. collected 1 item\b")
         self.assertGreaterEqual(len(cancelled), 1)
 
+    def _assert_pid_not_live(self, pid: int) -> None:
+        """Assert ``pid`` has exited (absent or zombie under a non-reaping PID 1)."""
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        stat_path = Path(f"/proc/{pid}/stat")
+        if stat_path.is_file():
+            try:
+                state = stat_path.read_text().rsplit(")", 1)[1].split()[0]
+            except (OSError, IndexError):
+                return
+            if state == "Z":
+                return
+            self.fail(f"process {pid} is still alive (state={state})")
+        try:
+            import psutil
+        except ImportError:
+            psutil = None
+        if psutil is not None:
+            try:
+                status = psutil.Process(pid).status()
+            except psutil.NoSuchProcess:
+                return
+            if status == psutil.STATUS_ZOMBIE:
+                return
+            self.fail(f"process {pid} is still alive (status={status})")
+        self.fail(f"process {pid} is still alive")
+
     def test_interrupt_during_stream_cleans_up_detached_process_group(self) -> None:
         # Cover both a live leader and a leader that already exited while a
         # descendant in its process group still holds stdout open.
@@ -582,14 +623,71 @@ class RunPytestTest(unittest.TestCase):
                 with mock.patch.object(execution.sys, "stdout", _InterruptOnReady()):
                     with self.assertRaises(KeyboardInterrupt):
                         execution.run_pytest(cmd, str(output_dir), collection_timeout=10.0)
-                child_pid = int(pid_file.read_text())
-                with self.assertRaises(ProcessLookupError):
-                    os.kill(child_pid, 0)
+                self._assert_pid_not_live(int(pid_file.read_text()))
+
+    def test_sigterm_to_runner_process_group_terminates_detached_pytest(self) -> None:
+        work = _tmp_dir(self)
+        pid_file = work / "inner.pid"
+        heartbeat = work / "heartbeat.log"
+        inner_script = (
+            "import os, pathlib, time\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+            f"hb = pathlib.Path({str(heartbeat)!r})\n"
+            "for i in range(500):\n"
+            "    with hb.open('a') as f:\n"
+            "        f.write(f'tick-{i}\\n')\n"
+            "        f.flush()\n"
+            "    time.sleep(0.02)\n"
+        )
+        inner_cmd = f"true && {sys.executable} -c {shlex.quote(inner_script)}"
+        runner_script = (
+            "import sys\n"
+            f"sys.path.insert(0, {_SCRIPTS_DIR!r})\n"
+            "from ci_test_runner import execution\n"
+            f"execution.run_pytest({inner_cmd!r}, {str(work)!r}, collection_timeout=30.0)\n"
+        )
+        runner = subprocess.Popen(
+            [sys.executable, "-c", runner_script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if pid_file.is_file() and heartbeat.is_file() and heartbeat.stat().st_size > 0:
+                    break
+                if runner.poll() is not None:
+                    self.fail(f"runner exited prematurely ({runner.returncode})")
+                time.sleep(0.02)
+            self.assertTrue(pid_file.is_file(), "inner process did not start in time")
+            inner_pid = int(pid_file.read_text())
+
+            os.killpg(runner.pid, signal.SIGTERM)
+            rc = runner.wait(timeout=15)
+            self.assertEqual(rc, 128 + signal.SIGTERM)
+            self._assert_pid_not_live(inner_pid)
+
+            size_after_exit = heartbeat.stat().st_size
+            time.sleep(0.25)
+            self.assertEqual(heartbeat.stat().st_size, size_after_exit)
+        finally:
+            if runner.poll() is None:
+                try:
+                    os.killpg(runner.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                runner.wait(timeout=5)
+            if runner.stdout is not None:
+                runner.stdout.close()
 
 
 class AppendTargetFilesTest(unittest.TestCase):
+    def test_module_import_does_not_leak_jenkins_scripts_onto_sys_path(self) -> None:
+        self.assertNotIn(_SCRIPTS_DIR, sys.path)
+
     def test_extract_target_files_deduplicates_maps_unittests_and_falls_back(self) -> None:
-        commands = sys.modules["ci_test_runner.commands"]
         work = _tmp_dir(self)
         (work / "test_unittests.py").write_text("")
         (work / "disaggregated").mkdir()
@@ -611,7 +709,6 @@ class AppendTargetFilesTest(unittest.TestCase):
         self.assertEqual(commands.extract_target_files(str(missing_list), str(work)), [])
 
     def test_append_target_files_handles_prefixes_options_and_existing_targets(self) -> None:
-        commands = sys.modules["ci_test_runner.commands"]
         work = _tmp_dir(self)
         outside = _tmp_dir(self)
         present_outside = outside / "present.xml"

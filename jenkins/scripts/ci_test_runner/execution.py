@@ -74,6 +74,30 @@ def _count_lines(path):
     return len([line for line in Path(path).read_text().splitlines() if line.strip()])
 
 
+def _process_group_has_live_members(pgid: int) -> bool:
+    """Return True if any non-zombie process still belongs to ``pgid``."""
+    try:
+        os.killpg(pgid, 0)
+    except OSError:
+        return False
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat = (entry / "stat").read_text()
+                fields = stat.rsplit(")", 1)[1].split()
+                state = fields[0]
+                pgrp = int(fields[2])
+            except (OSError, IndexError, ValueError):
+                continue
+            if pgrp == pgid and state != "Z":
+                return True
+        return False
+    return True
+
+
 def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
     """Request stack dumps via SIGTERM, then SIGKILL the process group and descendants."""
     children = []
@@ -119,14 +143,11 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
         pass
     if psutil is not None and children:
         psutil.wait_procs(children, timeout=5)
-    # Wait briefly for any reparented descendants in the process group to exit
-    # after SIGKILL (e.g. a worker still holding stdout after its leader exited).
+    # Wait briefly for any reparented non-zombie descendants in the process
+    # group to exit after SIGKILL (e.g. a worker still holding stdout after its
+    # leader exited), without waiting on unreaped zombies under non-reaping PID 1.
     pg_deadline = time.monotonic() + 2.0
-    while time.monotonic() < pg_deadline:
-        try:
-            os.killpg(proc.pid, 0)
-        except OSError:
-            break
+    while time.monotonic() < pg_deadline and _process_group_has_live_members(proc.pid):
         time.sleep(0.01)
 
 
@@ -204,6 +225,16 @@ def run_pytest(
         timer.daemon = True
         timer.start()
 
+    prev_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        current_handler = signal.getsignal(signal.SIGTERM)
+        if current_handler is not signal.SIG_IGN:
+
+            def _on_sigterm(signum: int, _frame: object) -> None:
+                raise SystemExit(128 + signum)
+
+            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+
     completed = False
     try:
         for line in proc.stdout:
@@ -221,15 +252,22 @@ def run_pytest(
         proc.wait()
         completed = True
     finally:
-        with collection_lock:
-            collection_done = True
-        if timer is not None:
-            timer.cancel()
-            # Always join so cancelled timers never outlive run_pytest() and
-            # timed-out timers finish _kill_process_tree() before raising.
-            timer.join(timeout=20)
-        if not completed and not collection_timed_out.is_set():
-            _kill_process_tree(proc)
+        try:
+            if prev_sigterm is not None:
+                # Defer re-entrant SIGTERM while tearing down the child group.
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            with collection_lock:
+                collection_done = True
+            if timer is not None:
+                timer.cancel()
+                # Always join so cancelled timers never outlive run_pytest() and
+                # timed-out timers finish _kill_process_tree() before raising.
+                timer.join(timeout=20)
+            if not completed and not collection_timed_out.is_set():
+                _kill_process_tree(proc)
+        finally:
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
 
     rc = proc.returncode
     elapsed = time.monotonic() - t0
