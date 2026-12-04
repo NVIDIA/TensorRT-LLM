@@ -592,6 +592,9 @@ def collectSlurmTimeoutEvidence(def pipeline, Map remote, String remoteLogPath, 
 }
 
 def uploadPhaseTimeline(String llmSrc, String timelineFile, String stageName, String executionMode, String postTag = "", List extraEnv = []) {
+    if (!llmSrc || !timelineFile) {
+        return
+    }
     try {
         withEnv(extraEnv + [
             "PHASE_TIMELINE_SCRIPT=${llmSrc}/jenkins/scripts/phase_timeline.py",
@@ -2202,6 +2205,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     // an intermediate attempt and passes on retry leaves the build UNSTABLE.
     def caughtStageError = null
     Throwable primaryError = null
+    String llmSrcLocal = ""
 
     try {
         // Run ssh command to start node in desired cluster via SLURM
@@ -2216,7 +2220,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             def llmPath = sh (script: "realpath .", returnStdout: true).trim()
             def resourcePathNode = "/tmp"
             def llmSrcNode = "${resourcePathNode}/TensorRT-LLM/src"
-            def llmSrcLocal = "${llmPath}/TensorRT-LLM/src"
+            llmSrcLocal = "${llmPath}/TensorRT-LLM/src"
             def scriptRunLocalPath = "${llmSrcLocal}/jenkins/scripts/slurm_run.sh"
             def scriptRunPathNode = "${jobWorkspace}/${jobUID}-slurm_run.sh"
             def scriptInstallLocalPath = "${llmSrcLocal}/jenkins/scripts/slurm_install.sh"

@@ -113,7 +113,7 @@ class PhaseTimelinePlugin:
             entry["outcome"] = outcome
         elif report.when == "teardown":
             final_outcome = entry["outcome"]
-            if outcome == "failed" and final_outcome in ("passed", "unknown"):
+            if outcome == "failed" and final_outcome in ("passed", "skipped", "unknown"):
                 final_outcome = "error"
             elif final_outcome == "unknown":
                 final_outcome = outcome
