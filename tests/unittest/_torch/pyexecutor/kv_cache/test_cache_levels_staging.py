@@ -388,7 +388,7 @@ def test_staged_rows_of_both_levels(low_format, dtype, cache_type, heads, head_d
     )
     try:
         torch_dtype = binding_to_torch_dtype(dtype)
-        rules = reader.life_cycle_rules()
+        rules = _life_cycle_rules(reader.manager, reader.layer_group_ids)
         assert [rule["staged"] for rule in rules] == [True]
         assert rules[0]["kind"] == "full_history" and rules[0]["read_levels"] == [
             "gpu.hi",
@@ -966,7 +966,10 @@ def test_window_life_cycle_is_not_read_at_gpu_lo(below, low_format, shape, num_l
         full = int(native.get_layer_group_id(full_layers[0]))
         window = int(native.get_layer_group_id(window_layers[0]))
         assert full != window
-        rules = {rule["layer_group"]: rule for rule in reader.life_cycle_rules()}
+        rules = {
+            rule["layer_group"]: rule
+            for rule in _life_cycle_rules(reader.manager, reader.layer_group_ids)
+        }
         low_groups = [
             int(index) for index in native.get_life_cycle_pool_group_indices(CacheLevel(1))
         ]
@@ -1089,7 +1092,7 @@ def test_four_levels_under_pressure(low_format):
     try:
         native = manager.impl
         group = reader.layout.layer_group_id
-        rules = reader.life_cycle_rules()
+        rules = _life_cycle_rules(reader.manager, reader.layer_group_ids)
         assert rules[0]["levels"] == ["gpu.hi", "gpu.lo", "host.hi", "host.lo"]
         assert rules[0]["pressure_route"] == ["gpu.hi", "host.hi"]
         assert rules[0]["return_level"] == {
@@ -1478,3 +1481,94 @@ def test_one_mapping_for_every_cold_level_is_unchanged():
         assert manager.get_iteration_stats() is not None
     finally:
         _shutdown(manager)
+
+
+# ---- the level rules of every layer group, read off the native manager ----
+
+
+def _level_names(manager: object) -> list[str]:
+    """``gpu.hi``, ``gpu.lo``, ``host.hi``, ... for the native manager's cache levels."""
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel, CachePrecision
+
+    native = manager.impl
+    names = []
+    for level, tier in enumerate(manager._stats_cache_level_tier_names()):
+        precision = native.cache_precision(CacheLevel(level))
+        names.append(f"{tier}.{'hi' if precision == CachePrecision.HIGH else 'lo'}")
+    return names
+
+
+def _life_cycle_rules(manager: object, staged_groups=()) -> list[dict]:
+    """The level rules of every layer group of the manager, as the native manager was built."""
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import AttentionLayerConfig, CacheLevel
+
+    native = manager.impl
+    names = _level_names(manager)
+    in_place = native.read_in_place_level
+    configs = {int(layer.layer_id): layer for layer in manager.kv_cache_manager_py_config.layers}
+    rules = []
+    for group, layer_ids in enumerate(native.layer_grouping):
+        layer_ids = sorted(int(layer_id) for layer_id in layer_ids)
+        config = configs.get(layer_ids[0]) if layer_ids else None
+        if not isinstance(config, AttentionLayerConfig):
+            kind = "state"
+        elif config.sliding_window_size is not None:
+            kind = "sliding_window"
+        else:
+            kind = "full_history"
+        held = [
+            level
+            for level in range(len(names))
+            if native.holds_layer_group(CacheLevel(level), group)
+        ]
+        read_in_place = in_place is not None and bool(native.is_read_in_place_layer_group(group))
+        # Pressure: from level 0 along the eviction successors; a level the group holds no pages at is passed by.
+        route, level = [0], native.eviction_successor(CacheLevel(0))
+        while level is not None:
+            level = int(level)
+            if level in held:
+                route.append(level)
+            level = native.eviction_successor(CacheLevel(level))
+        returns, hops = {}, {}
+        for src, dst in zip(route, route[1:]):
+            hops[f"{names[src]}->{names[dst]}"] = native.migration_op(
+                CacheLevel(dst), CacheLevel(src)
+            ).name
+        for level in held:
+            if level == 0:
+                continue
+            # A committed page is read at gpu.lo when it is there or comes to it by a plain copy; else at level 0.
+            target = 0
+            if read_in_place and (
+                level == in_place
+                or (
+                    native.can_migrate(CacheLevel(in_place), CacheLevel(level))
+                    and native.migration_op(CacheLevel(in_place), CacheLevel(level)).name
+                    == "RAW_COPY"
+                )
+            ):
+                target = int(in_place)
+            returns[names[level]] = names[target]
+            if level != target:
+                hops[f"{names[level]}->{names[target]}"] = native.migration_op(
+                    CacheLevel(target), CacheLevel(level)
+                ).name
+        if read_in_place and int(in_place) in held:
+            # The request's own move between two steps (the policy): level 0 -> gpu.lo.
+            hops[f"{names[0]}->{names[int(in_place)]}"] = native.migration_op(
+                CacheLevel(int(in_place)), CacheLevel(0)
+            ).name
+        rules.append(
+            {
+                "layer_group": group,
+                "layers": layer_ids,
+                "kind": kind,
+                "staged": group in staged_groups,
+                "levels": [names[level] for level in held],
+                "read_levels": [names[0]] + ([names[int(in_place)]] if read_in_place else []),
+                "pressure_route": [names[level] for level in route],
+                "return_level": returns,
+                "hops": hops,
+            }
+        )
+    return rules
