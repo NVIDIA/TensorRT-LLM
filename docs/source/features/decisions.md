@@ -39,7 +39,7 @@ curl -fsS http://localhost:8000/v1/systemone \
 
 Read the winning label from `answers.event.choice` and its distribution from `answers.event.probabilities`.
 
-System One follows the TypeSafe request rules. A request body can be up to 32 MiB, sent uncompressed or with a single `gzip`, `x-gzip` or `zstd` content encoding. The limit also applies after decompression, and a zstd window can be at most 8 MiB. The JSON must be UTF-8 without a byte order mark, contain only finite numbers, and nest at most 64 levels in `state`, `instructions` and `criteria`. The TypeSafe Python SDK compresses larger requests with zstd when zstd is available, and the service accepts them. [TypeSafe request rules](https://docs.typesafe.ai/api/errors) · [TypeSafe Python SDK](https://github.com/typesafe-ai/typesafe-sdk-python)
+System One follows the TypeSafe request rules. A request body can be up to 32 MiB, sent uncompressed or with a single `gzip`, `x-gzip` or `zstd` content encoding. The limit also applies after decompression, and a zstd window can be at most 8 MiB. For deployments exposed to untrusted clients, enforce tighter request-size and rate limits at the ingress proxy. The JSON must be UTF-8 without a byte order mark, contain only finite numbers, and nest at most 64 levels in `state`, `instructions` and `criteria`. The TypeSafe Python SDK compresses larger requests with zstd when zstd is available, and the service accepts them. [TypeSafe request rules](https://docs.typesafe.ai/api/errors) · [TypeSafe Python SDK](https://github.com/typesafe-ai/typesafe-sdk-python)
 
 ## OpenAI Decisions
 

@@ -22,7 +22,7 @@ from ..encode_batcher import QueueFullError
 from . import openai, systemone
 from .openai import OpenAIDecisionRequest, OpenAIDecisionResponse
 from .scoring import (
-    DecisionReader,
+    DecisionReadout,
     DecisionRequestError,
     ReadQuestion,
     ReadResult,
@@ -201,7 +201,7 @@ def decision_route_handler(route: APIRoute) -> Callable[[Request], Awaitable[Res
 async def _read(
     raw: Request,
     server: "OpenAIServer",
-    reader: DecisionReader,
+    reader: DecisionReadout,
     state: Any,
     questions: list[ReadQuestion],
     names: list[str],

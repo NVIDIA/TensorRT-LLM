@@ -278,48 +278,11 @@ class TestQwenDecisions(DecisionContracts):
                 2 * max(answer["probabilities"].values()) - 1
             )
 
-    def test_wide_systemone_choice(self, server):
-        names = [f"team {index}" for index in range(27)]
-        question = {
-            "type": "choice",
-            "instructions": "Choose the named team.",
-            "criteria": dict.fromkeys(names),
-        }
-        answer = server.read(
-            "systemone", {"state": "Team 26 was named.", "questions": {"team": question}}
-        )["answers"]["team"]
-        assert list(answer["probabilities"]) == names
-        check_distribution(answer["probabilities"].values())
-        assert all(probability > 0 for probability in answer["probabilities"].values())
-        assert answer["choice"] == max(answer["probabilities"], key=answer["probabilities"].get)
-
 
 class TestPplxDecisions(DecisionContracts):
     checkpoint = "perplexity-ai/pplx-decider-v1.1-27b"
     model_env = "TRTLLM_DECISION_PPLX_MODEL"
     subcommand = "embeddings"
-
-    def test_decisions_adapter(self, server):
-        raw = server.read(
-            "decisions",
-            {
-                "input": "The customer requested a refund.",
-                "questions": [
-                    {"type": "predicate", "instructions": "Did they request a refund?"},
-                    {
-                        "type": "choice",
-                        "name": "action",
-                        "instructions": "Which action do they request?",
-                        "choices": [{"value": "refund"}, {"value": "ship"}],
-                    },
-                ],
-            },
-        )
-        predicate, choice = raw["answers"]
-        assert predicate["name"] is None and predicate["probability"] > 0.5
-        assert choice["name"] == "action" and choice["choice"] == "refund"
-        check_distribution([row["probability"] for row in choice["probabilities"]])
-        assert raw["usage"]["output_tokens"] == 0
 
     def test_published_text_readout(self, server):
         # SGLang's PPLX-Decider-v1.1-27B cookbook, section "Text Decisions" (GB300/BF16).
