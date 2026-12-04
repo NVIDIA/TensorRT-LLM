@@ -796,6 +796,65 @@ def test_v2_cache_estimator_counts_ple_lifecycle_state(
     assert with_ple[1] - without_ple[1] == expected_state_slots * bytes_per_slot
 
 
+@pytest.mark.parametrize("is_draft", [False, True], ids=["target", "separate-mtp-draft"])
+def test_v2_cache_estimator_charges_the_qsa_pages(is_draft) -> None:
+    """The budget split gives the target and the separate MTP draft pool one token count from
+    these slopes. Each attention token also takes a QSA index-K page and the position page
+    (`_extra_buffers_per_layer`); a slope without them left the draft pool 12% short of the
+    target's tokens on Qwen4-35B-A3B, and its resize failed under long generations."""
+    from tensorrt_llm._torch.attention.backends.sparse.qsa.constants import (
+        QSA_INDEX_K_CACHE_DTYPE,
+        QSA_POSITION_CACHE_DTYPE,
+        QSA_POSITION_COORDINATE_AXES,
+    )
+    from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
+    from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import Qwen4ExpHybridCacheManager
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+        _get_local_mamba_cache_layout,
+    )
+    from tensorrt_llm.llmapi import QSASparseAttentionConfig
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MTPDecodingConfig
+    from tensorrt_llm.mapping import Mapping
+
+    config = Qwen4ExpTextConfig.from_dict(_text_config_dict())
+    mapping = Mapping(world_size=1, rank=0, tp_size=1, pp_size=1)
+    spec = MTPDecodingConfig(max_draft_len=3)
+    sparse = QSASparseAttentionConfig()
+    common = dict(
+        mapping=mapping,
+        max_batch_size=2,
+        kv_cache_config=KvCacheConfig(),
+        spec_config=spec,
+        is_draft=is_draft,
+        use_separate_draft_kv_cache=True,
+    )
+
+    def slope(sparse_attention_config):
+        model_config = SimpleNamespace(
+            pretrained_config=config,
+            quant_config=None,
+            sparse_attention_config=sparse_attention_config,
+        )
+        return Qwen4ExpHybridCacheManager.get_cache_size_per_token(model_config, **common)[0]
+
+    _, _, attention_layers = _get_local_mamba_cache_layout(
+        SimpleNamespace(pretrained_config=config, quant_config=None),
+        mapping,
+        spec_config=spec,
+        is_draft=is_draft,
+        use_separate_draft_kv_cache=True,
+    )
+    params = sparse.to_sparse_params(pretrained_config=config)
+    pages = (
+        attention_layers * params.index_kv_heads * params.index_head_dim
+    ) * QSA_INDEX_K_CACHE_DTYPE.itemsize + (
+        QSA_POSITION_COORDINATE_AXES * QSA_POSITION_CACHE_DTYPE.itemsize
+    )
+    assert attention_layers > 0
+    # At most one 16-byte side-plane step over a 32-token page on top of the pages themselves.
+    assert pages <= slope(sparse) - slope(None) <= pages + 1
+
+
 def test_ple_states_use_v2_lifecycle_buffers(monkeypatch) -> None:
     from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import (
         PLE_CONV_STATE,
