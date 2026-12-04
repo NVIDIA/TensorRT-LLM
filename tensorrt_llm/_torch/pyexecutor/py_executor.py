@@ -188,6 +188,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.bindings import MpiProgressThread
 
     from ..moe.fused_moe.communication.base import CheckpointableCommunication
+    from .store_host_donor import StoreHostDonor
 
 _UNBOUNDED_STATS_MAX_LEN = -1
 
@@ -944,6 +945,9 @@ class PyExecutor:
     # Turns the responses a rank gathers to the leader into what the leader's
     # consumer forwards. Set to the same callable on every rank, or on none.
     peer_response_packer: Optional[Callable[[Iterable], list]] = None
+    # Host memory this process lends to a Mooncake store pool; set by the executor
+    # creator when llm_args.store_host_donor is on and released in shutdown().
+    store_host_donor: Optional["StoreHostDonor"] = None
 
     # Minimum number of async micro batches for async PP execution.
     # This is a trade-off between memory usage and performance.
@@ -3166,12 +3170,26 @@ class PyExecutor:
         if self.draft_model_engine is not None:
             del self.draft_model_engine
 
+    def _retire_store_host_donor(self) -> None:
+        """Retire the lent host memory; on failure keep the reference to retry."""
+        if self.store_host_donor is None:
+            return
+        from .store_host_donor import close_active_donor
+        if close_active_donor():
+            self.store_host_donor = None
+        else:
+            logger.error(
+                "store_host_donor: retiring the lent host memory failed; it "
+                "stays registered with the store")
+
     def _release_execution_resources(self,
                                      *,
                                      release_model_owned_graphs: bool = False
                                      ) -> bool:
         """Stop execution and release GPU resources; retain model ownership."""
         if getattr(self, "_shutdown_runtime_complete", False):
+            # A donor whose earlier retirement failed is retried here.
+            self._retire_store_host_donor()
             return self._release_execution_pools()
         # Released whichever step below raises or returns early: a live
         # registration would keep the next executor in this process from
@@ -3218,6 +3236,9 @@ class PyExecutor:
                 self.worker_thread.join()
             if self.kv_connector_manager is not None and not self._kv_connector_failed:
                 self.kv_connector_manager.shutdown()
+            # The worker loop has exited; nothing in this process uses the
+            # lent memory, so its registrations can be retired now.
+            self._retire_store_host_donor()
             if self.dist.pp_size > 1 and self.worker_started:
                 # The worker thread has exited, so no PP traffic needs progress.
                 self._pp_mpi_progress_stop.set()

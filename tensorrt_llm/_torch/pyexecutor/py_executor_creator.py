@@ -6,12 +6,14 @@ import functools
 import gc
 import importlib
 import os
+import platform
+import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from itertools import chain
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
 import torch
 from strenum import StrEnum
@@ -27,7 +29,8 @@ from tensorrt_llm._torch.modules.dwdp.dense.manager import (
 from tensorrt_llm._torch.modules.dwdp.dense.types import DenseMode
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     BaseResourceManager, ResourceManagerType)
-from tensorrt_llm._utils import get_sm_version, normalize_disagg_role
+from tensorrt_llm._utils import (get_sm_version, local_mpi_comm, local_mpi_size,
+                                 mpi_disabled, normalize_disagg_role)
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (CacheTransceiverConfig,
                                           CapacitySchedulerPolicy,
@@ -45,6 +48,7 @@ from tensorrt_llm.tools.layer_wise_benchmarks import get_calibrator
 
 if TYPE_CHECKING:
     from tensorrt_llm.executor.ipc import IpcQueue
+    from tensorrt_llm.llmapi.llm_args import StoreHostDonorConfig
 
     from ..models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
 
@@ -85,6 +89,9 @@ from .py_executor import PyExecutor
 from .runtime_hooks import runtime_hooks_of
 from .scheduled_encoder_executor import ScheduledEncoderExecutor
 from .scheduler import gen_preemption
+from .store_host_donor import (DISABLE_ENV, StoreHostDonor, active_donor,
+                               close_active_donor, cpu_numa_nodes,
+                               node_numa_disagreement, start_store_host_donor)
 
 _MLA_KV_CACHE_REUSE_SUPPORTED_SM_VERSIONS = (90, 100, 103, 107, 120, 121)
 _MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS = (90, 100, 103, 107, 120)
@@ -697,6 +704,7 @@ def _check_scheduled_encoder_support(llm_args: TorchLlmArgs,
          is not None),
         ("enable_resource_governor", llm_args.enable_resource_governor),
         ("sleep_config", llm_args.sleep_config is not None),
+        ("store_host_donor", llm_args.store_host_donor is not None),
         ("orchestrator_type='ray'", llm_args.orchestrator_type == "ray"),
         ("enable_client_io_during_gpu_wait",
          llm_args.enable_client_io_during_gpu_wait),
@@ -1141,6 +1149,10 @@ def _create_py_executor(
 
     dist = Distributed.get(mapping)
 
+    # Registers on background threads while the model loads.
+    store_host_donor = _start_store_host_donor(llm_args.store_host_donor, dist,
+                                               mapping.rank)
+
     vm_pools = {}
     sleep_config = llm_args.sleep_config
     enable_sleep = sleep_config is not None
@@ -1537,6 +1549,13 @@ def _create_py_executor(
         )
         logger.info(f"Using Sampler: {type(sampler).__name__}")
 
+    if store_host_donor is not None:
+        # Join the startup registrations before the connector and the KV
+        # cache measure host memory, so none of them sizes from memory the
+        # donation is still taking.
+        with _startup_timer.phase("store_host_donor_startup"):
+            _fleet_vote(dist, store_host_donor.wait_startup)
+
     if kv_connector_config is not None:
         logger.info(
             f"Initializing kv connector with config: {kv_connector_config}")
@@ -1895,10 +1914,17 @@ def _create_py_executor(
         from tensorrt_llm.grpc.openengine.node import initialize_node_discovery
         initialize_node_discovery(py_executor)
     try:
+        if store_host_donor is not None:
+            with _startup_timer.phase("store_host_donor_late"):
+                _register_store_host_donor_late(py_executor, store_host_donor,
+                                                dist)
         with _startup_timer.phase("executor_start_worker",
                                   metrics=creation_metrics,
                                   metric_name="worker_start_seconds"):
             py_executor.start_worker()
+        if (store_host_donor is not None
+                and store_host_donor.late_delay_seconds > 0):
+            store_host_donor.schedule_late()
     except BaseException:
         if py_executor._openengine_node_server is not None:
             py_executor._openengine_node_server.close()
@@ -1910,6 +1936,140 @@ def _create_py_executor(
     return py_executor
 
 
+def _describe(error: BaseException) -> str:
+    """``Type: message`` of ``error`` and every cause behind it."""
+    parts = []
+    while error is not None and len(parts) < 5:
+        parts.append(f"{type(error).__name__}: {error}")
+        error = error.__cause__
+    return " <- ".join(parts)
+
+
+def _fleet_vote(dist: Distributed, step: Callable[[], None]) -> None:
+    """Run ``step`` on every rank, then fail every rank if any rank failed."""
+    error = None
+    try:
+        step()
+    except BaseException as exc:  # noqa: BLE001 - re-raised after the vote
+        # An interrupted rank still votes, or the other ranks would wait in
+        # the allgather forever.
+        error = exc
+    failures = [
+        failure for failure in dist.allgather(
+            None if error is None else f"rank {dist.rank}: {_describe(error)}")
+        if failure is not None
+    ]
+    if error is not None:
+        raise error
+    if failures:
+        raise RuntimeError("store_host_donor failed on other ranks: " +
+                           "; ".join(failures))
+
+
+def _start_store_host_donor(config: Optional["StoreHostDonorConfig"],
+                            dist: Distributed,
+                            rank: int) -> Optional[StoreHostDonor]:
+    """Start the donor on every rank, or fail every rank before model loading.
+
+    The vote runs only when the (rank-uniform) config is set, so executors
+    without a donor make no extra collective.
+    """
+    if config is None:
+        return None
+    disabled = os.environ.get(DISABLE_ENV, "0") == "1"
+    numa_nodes, detect_error = None, None
+    node_rank, node_size, node_error = 0, 1, None
+    if not mpi_disabled():
+        try:
+            # Split_type is a collective: every rank runs it here, even with
+            # the kill switch set, before anything can send some ranks
+            # straight to the vote.
+            node_size = local_mpi_size()
+            node_rank = local_mpi_comm().Get_rank() if node_size > 1 else 0
+        except BaseException as exc:  # noqa: BLE001 - raised inside the vote
+            node_error = exc
+    if not disabled and not config.numa_nodes:
+        try:
+            numa_nodes = cpu_numa_nodes()
+        except Exception as exc:  # noqa: BLE001 - raised inside the vote
+            detect_error = exc
+    # Every rank gathers, before anything that can fail: the kill switch and
+    # the detected socket lists must agree, or ranks would take different
+    # collective paths.
+    peers = dist.allgather((platform.node(), numa_nodes, disabled))
+    switch = {peer[2] for peer in peers}
+    if switch == {True}:
+        logger.warning(
+            f"{DISABLE_ENV}=1 on every rank: store_host_donor is off")
+        return None
+    started = []
+
+    def start():
+        if len(switch) > 1:
+            raise ValueError(
+                f"store_host_donor: {DISABLE_ENV} differs across ranks; set it "
+                "on all ranks or none")
+        if detect_error is not None:
+            raise detect_error
+        if node_error is not None:
+            raise node_error
+        if mpi_disabled():
+            # Without MPI the node-local rank is the CUDA device and the size
+            # is not the node's worker count, so the NUMA shares could be
+            # unowned or owned twice.
+            raise ValueError(
+                "store_host_donor needs MPI-launched workers to split each "
+                "node's sizes; it is not supported with TLLM_DISABLE_MPI=1")
+        reason = node_numa_disagreement([peer[:2] for peer in peers],
+                                        platform.node())
+        if reason is not None:
+            raise ValueError(reason)
+        # Rank and size from the same node-local communicator (taken above):
+        # the GPU-modulo local rank disagrees with it when a node runs more
+        # ranks than GPUs. Each server splits the sizes over its own ranks.
+        donor = start_store_host_donor(config,
+                                       rank=rank,
+                                       local_rank=node_rank,
+                                       local_size=node_size,
+                                       numa_nodes=numa_nodes)
+        owned = getattr(_construction_donors, "donors", None)
+        if owned is not None and donor is not None:
+            owned.append(donor)
+        started.append(donor)
+
+    _fleet_vote(dist, start)
+    return started[0]
+
+
+# Donors started by the executor construction running on this thread, so a
+# failed construction retires exactly its own donor.
+_construction_donors = threading.local()
+
+
+def _retire_owned_donor(donor: StoreHostDonor) -> None:
+    if active_donor() is donor:
+        close_active_donor()
+    else:
+        donor.close()
+
+
+def _register_store_host_donor_late(py_executor: PyExecutor,
+                                    donor: StoreHostDonor,
+                                    dist: Distributed) -> None:
+    """Finish the donor once the final executor's warmup is done everywhere.
+
+    The startup registrations were joined before KV sizing; joining again is
+    a no-op whose vote holds every rank until all have finished warmup. Then
+    (with no late delay) the late ones run, each step followed by a vote so
+    that one rank's failure fails all ranks instead of leaving them in a
+    collective.
+    """
+    py_executor.store_host_donor = donor
+    _fleet_vote(dist, donor.wait_startup)
+    if donor.late_delay_seconds == 0:
+        _fleet_vote(dist, donor.register_late)
+
+
 @functools.wraps(_create_py_executor_impl)
 def create_py_executor(
     llm_args: TorchLlmArgs,
@@ -1918,12 +2078,13 @@ def create_py_executor(
     profiling_stage_data: Optional[dict] = None,
     resource_governor_queue=None,
 ) -> PyExecutor | ScheduledEncoderExecutor:
-    """Create a PyExecutor and roll back a partially initialized DWDP runtime.
+    """Create a PyExecutor and roll back a partially initialized runtime.
 
-    On an error, a DWDP manager and a dense DWDP manager registered during the
-    construction are exited, in that order; managers registered before it are
-    left alone. Exiting the DWDP manager also exits the dense manager it
-    registered, so the second rollback finds a standalone one only.
+    On an error, the store host donor this construction started is retired,
+    then a DWDP manager and a dense DWDP manager registered during the
+    construction are exited, in that order; a donor or managers registered
+    before it are left alone. Exiting the DWDP manager also exits the dense
+    manager it registered, so the second rollback finds a standalone one only.
     """
     previous_dwdp_manager = get_global_dwdp_manager()
     previous_dense_manager = get_global_dense_dwdp_manager()
@@ -1931,6 +2092,9 @@ def create_py_executor(
     # alive; the others are built and served without it.
     monitor_token = _begin_monitor(llm_args)
     model_engine_slot: list[Optional[ModelEngine]] = [None]
+    owned_donors = []
+    outer_donors = getattr(_construction_donors, "donors", None)
+    _construction_donors.donors = owned_donors
     try:
         with monitor_providers.building_executor(
                 monitor_token), _monitor_startup_scope(
@@ -1948,6 +2112,10 @@ def create_py_executor(
     except BaseException:
         monitor_providers.end_executor(monitor_token)
         monitor_startup.set_sizing_pass(False)
+        # Retire only donors this construction started; any other active donor
+        # belongs to another executor.
+        for donor in owned_donors:
+            _retire_owned_donor(donor)
         current_dwdp_manager = get_global_dwdp_manager()
         if (current_dwdp_manager is not None
                 and current_dwdp_manager is not previous_dwdp_manager):
@@ -1973,6 +2141,8 @@ def create_py_executor(
                 "Failed to release host-resident weights after PyExecutor "
                 f"construction error\n{traceback.format_exc()}")
         raise
+    finally:
+        _construction_donors.donors = outer_donors
     py_executor._memory_monitor_token = monitor_token
     if monitor_token.monitored:
         # Armed only once startup is over: KV sizing, warmup and graph

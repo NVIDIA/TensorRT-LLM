@@ -30,14 +30,16 @@ exporting `MOONCAKE_CONFIG_PATH` for the ranks the LLM constructor spawns.
 
 import contextlib
 import json
+import math
 import os
+import shlex
 import shutil
 import socket
 import subprocess  # nosec B404
 import tempfile
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Mapping, Optional, Sequence
 
 from tensorrt_llm.logger import logger
 
@@ -59,13 +61,17 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import KvCacheConnectorConfig, MooncakeStoreConfig
 
 __all__ = [
+    "MASTER_ARGS_ENV",
     "POOL_MANIFEST_NAME",
     "PoolManifest",
     "claim_run_dir",
+    "effective_eviction_ratio",
     "local_address",
+    "master_extra_args",
     "maybe_provision_pool",
     "provision_pool",
     "resolve_device_name",
+    "resolve_donor_devices",
     "resolve_pool",
     "running_master",
     "wait_for_master",
@@ -87,6 +93,16 @@ LOG_TAIL_LINES = 20
 DEFAULT_MASTER_PORT = 50051
 DEFAULT_MASTER_METRICS_PORT = 9004
 DEFAULT_MASTER_EVICTION_RATIO = 0.05
+#: Extra `mooncake_master` flags, split like a shell command line, for the
+#: settings this launcher does not spell out: the eviction watermarks, the KV
+#: lease TTL, the allocation strategy. They are passed after the launcher's
+#: own `--eviction_ratio`, so a pass-through `--eviction_ratio` overrides it;
+#: the launcher's other options are passed after these and win.
+MASTER_ARGS_ENV = "TRTLLM_MOONCAKE_MASTER_ARGS"
+#: Flags the launcher owns: the manifest it publishes states them, so a pass-
+#: through that changed them (directly or from a file or the environment)
+#: would send every server to the wrong place.
+_RESERVED_MASTER_FLAGS = ("port", "rpc_port", "metrics_port", "flagfile", "fromenv", "tryfromenv")
 
 
 def _log_tail(path: str, lines: int = LOG_TAIL_LINES) -> str:
@@ -344,6 +360,50 @@ def _highest_rate_ib_devices(sysfs_root: Optional[str] = None) -> List[str]:
     return [device for device, rate in sorted(rated.items()) if rate == fastest]
 
 
+#: Settings that can leave a Mooncake store on tcp only: device discovery even
+#: when devices are named, and forced tcp.
+TCP_ENVS = ("MC_MS_AUTO_DISC", "MC_FORCE_TCP")
+
+
+def resolve_donor_devices(
+    configured: Optional[str],
+    setting: str,
+    environ: Optional[Mapping[str, str]] = None,
+    sysfs_root: Optional[str] = None,
+) -> str:
+    """The RDMA devices a donor registers on, with Mooncake's discovery kept off.
+
+    A donated segment must be pinned when it is registered, or the room checks
+    before it reserve nothing. Mooncake's discovery can fall back to tcp, which
+    registers metadata only, so a donor names its devices: `configured`, or the
+    fastest active InfiniBand devices when None, and refuses settings that
+    force tcp. `setting` names the option to set in errors.
+    """
+    environ = os.environ if environ is None else environ
+    for name in TCP_ENVS:
+        if environ.get(name, "") not in ("", "0"):
+            raise ValueError(
+                f"mooncake-store: {name} can register a donated segment over tcp; "
+                "unset it for the donor"
+            )
+    if configured is None:
+        detected = _highest_rate_ib_devices(sysfs_root)
+        if detected:
+            logger.warning(
+                f"mooncake-store: donating over the fastest active InfiniBand "
+                f"devices on this host: {','.join(detected)}"
+            )
+        configured = ",".join(detected)
+    devices = configured.strip()
+    if not devices or devices == "auto-discovery":
+        found = repr(devices) if devices else "no active InfiniBand device"
+        raise ValueError(
+            f"mooncake-store: a donor needs its RDMA devices named, but got {found}; "
+            f"Mooncake's own discovery can register over tcp. Set {setting}."
+        )
+    return devices
+
+
 def resolve_device_name(protocol: str, configured: str, sysfs_root: Optional[str] = None) -> str:
     """The RDMA devices to transfer over, detected if the config left it open.
 
@@ -446,6 +506,52 @@ class LaunchedMaster:
             self.process.wait()
 
 
+def master_extra_args(extra_args: Sequence[str] = ()) -> List[str]:
+    """The pass-through flags for `mooncake_master`: `$TRTLLM_MOONCAKE_MASTER_ARGS`, then `extra_args`.
+
+    gflags keeps the last value of a repeated flag, so `extra_args` override the
+    environment. Raises `ValueError` for a flag that is not `--name=value`
+    (booleans are written `--flag=true` or `--flag=false`) or that names a
+    setting the published manifest has to state.
+    """
+    args = shlex.split(os.environ.get(MASTER_ARGS_ENV, "")) + list(extra_args)
+    for arg in args:
+        if not arg.startswith("-") or "=" not in arg:
+            raise ValueError(
+                f"mooncake_master flag {arg!r} is not of the form --name=value "
+                f"(write booleans as --flag=true); check {MASTER_ARGS_ENV} and the "
+                "launcher's extra arguments"
+            )
+        name = arg.lstrip("-").split("=", 1)[0]
+        if name in _RESERVED_MASTER_FLAGS:
+            raise ValueError(
+                f"mooncake_master flag {arg!r} sets a port the pool manifest "
+                "publishes; use the launcher's own --rpc_port/--metrics_port"
+            )
+    return args
+
+
+def effective_eviction_ratio(eviction_ratio: float, args: Sequence[str]) -> float:
+    """The ratio a master started with `args` after `--eviction_ratio` runs with.
+
+    The master takes the last value a flag is given, so a pass-through
+    `--eviction_ratio` overrides the launcher's.
+    """
+    for arg in args:
+        name, sep, value = arg.lstrip("-").partition("=")
+        if name == "eviction_ratio" and sep:
+            try:
+                eviction_ratio = float(value)
+                if not math.isfinite(eviction_ratio):
+                    raise ValueError(value)
+            except ValueError:
+                raise ValueError(
+                    f"mooncake_master flag {arg!r}: the eviction ratio must be a decimal "
+                    "number the published manifest can state"
+                ) from None
+    return eviction_ratio
+
+
 def _launch_master(
     run_dir: str,
     *,
@@ -454,8 +560,14 @@ def _launch_master(
     eviction_ratio: float = DEFAULT_MASTER_EVICTION_RATIO,
     binary: str = DEFAULT_MASTER_BINARY,
     timeout: float = DEFAULT_MASTER_TIMEOUT,
+    extra_args: Sequence[str] = (),
 ) -> LaunchedMaster:
-    """Start a master on this host and wait for it to answer."""
+    """Start a master on this host and wait for it to answer.
+
+    `extra_args` and `$TRTLLM_MOONCAKE_MASTER_ARGS` are appended to the
+    master's command line; see `master_extra_args`.
+    """
+    passed = master_extra_args(extra_args)
     resolved = shutil.which(binary)
     if resolved is None:
         raise FileNotFoundError(
@@ -481,6 +593,7 @@ def _launch_master(
         f"--rpc_port={rpc_port}",
         f"--metrics_port={metrics_port}",
         f"--eviction_ratio={eviction_ratio}",
+        *passed,
     ]
 
     logger.warning(f"mooncake-store: starting {' '.join(command)} on {host}")
@@ -560,6 +673,7 @@ def running_master(
     namespace: str = DEFAULT_NAMESPACE,
     binary: str = DEFAULT_MASTER_BINARY,
     timeout: float = DEFAULT_MASTER_TIMEOUT,
+    extra_args: Sequence[str] = (),
 ) -> Iterator[LaunchedMaster]:
     """Run a master, and publish the manifest describing the pool it owns.
 
@@ -568,6 +682,8 @@ def running_master(
     placed this process. One is written to `run_dir` either way.
     """
     os.makedirs(run_dir, exist_ok=True)
+    # Checked before launch, so a ratio the manifest cannot state starts nothing.
+    published_ratio = effective_eviction_ratio(eviction_ratio, master_extra_args(extra_args))
     master = _launch_master(
         run_dir,
         rpc_port=rpc_port,
@@ -575,6 +691,7 @@ def running_master(
         eviction_ratio=eviction_ratio,
         binary=binary,
         timeout=timeout,
+        extra_args=extra_args,
     )
     manifest = PoolManifest(
         master_server_address=master.address,
@@ -582,7 +699,7 @@ def running_master(
         protocol=protocol,
         namespace=namespace,
         metrics_port=metrics_port,
-        eviction_ratio=eviction_ratio,
+        eviction_ratio=published_ratio,
     )
     try:
         with _published_manifest(manifest, _manifest_paths(run_dir, pool_file)):

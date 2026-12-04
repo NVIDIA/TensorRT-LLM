@@ -1,0 +1,1399 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Unit tests for the store host donor (host memory lent to a Mooncake pool).
+
+Runs without Mooncake, without a GPU and without NUMA hardware: the store
+client, the thread memory binding and the NUMA meminfo are injected.
+"""
+
+import contextlib
+import inspect
+import json
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from tensorrt_llm._torch.pyexecutor import store_host_donor as shd
+
+pytestmark = pytest.mark.cpu_only
+
+GIB = 1 << 30
+MIB = 1 << 20
+
+
+def _tempfile_with_gettempdir(gettempdir):
+    """A stand-in for the donor module's ``tempfile`` whose ``gettempdir`` is
+    ``gettempdir``. Patching the global ``tempfile.gettempdir`` instead also
+    redirects pytest's own capture files into a missing directory."""
+    return SimpleNamespace(NamedTemporaryFile=tempfile.NamedTemporaryFile, gettempdir=gettempdir)
+
+
+class FakeStore:
+    """Records what a donor does with a Mooncake client."""
+
+    instances = []
+
+    def __init__(self, *, can_mount=True, setup_status=0, mount_result=None):
+        self.calls = []
+        self.setup_args = None
+        self.setup_thread = None
+        self.setup_status = setup_status
+        self.mount_result = mount_result
+        self.closed = False
+        if not can_mount:
+            self.allocate_and_mount_segment = None
+        FakeStore.instances.append(self)
+
+    def setup(self, *args):
+        self.setup_args = args
+        self.setup_thread = threading.current_thread().name
+        self.calls.append(("setup", args[2]))
+        return self.setup_status
+
+    def get_hostname(self):
+        return f"{self.setup_args[0]}:{12000 + len(FakeStore.instances)}"
+
+    def allocate_and_mount_segment(self, size, protocol, location):
+        self.calls.append(("mount", size, protocol, location))
+        if self.mount_result is not None:
+            return self.mount_result
+        # Mooncake rounds a mount up to whole 16 MiB slabs.
+        allocated = -(-size // shd.SLAB_BYTES) * shd.SLAB_BYTES
+        return {"ret": 0, "allocated_size": allocated, "segment_ids": [f"seg-{location}-{size}"]}
+
+    def unmount_and_free_segment(self, ids, grace):
+        self.calls.append(("unmount", list(ids), grace))
+        return 0
+
+    def close(self):
+        self.calls.append(("close",))
+        self.closed = True
+        return 0
+
+
+@pytest.fixture(autouse=True)
+def reset(monkeypatch):
+    FakeStore.instances = []
+    monkeypatch.setattr(shd, "_ACTIVE", None)
+    # No production node lock: a live donor on the test host must not block a test.
+    monkeypatch.setattr(shd, "NODE_LOCK_PATH", None)
+    # Tests size shares far beyond the test host: no real cgroup bound by default.
+    monkeypatch.setattr(
+        shd, "_default_job_memory", lambda: {"limit": None, "nonfile": None, "path": None}
+    )
+    monkeypatch.delenv(shd.DISABLE_ENV, raising=False)
+    monkeypatch.delenv(shd.MASTER_ENV, raising=False)
+    monkeypatch.delenv(shd.CONFIG_PATH_ENV, raising=False)
+    yield
+    shd._ACTIVE = None
+
+
+@pytest.fixture
+def logs(monkeypatch):
+    lines = []
+    for level in ("info", "warning", "error"):
+        monkeypatch.setattr(
+            shd.logger, level, lambda msg, _level=level: lines.append((_level, msg))
+        )
+    return lines
+
+
+def records(lines, tag):
+    prefix = f"{shd.LOG_TAG}_{tag} "
+    return [
+        json.loads(msg[len(prefix) :].split("; ")[0]) for _, msg in lines if msg.startswith(prefix)
+    ]
+
+
+def plenty(_node):
+    return {"MemFree": 4096 * GIB, "FilePages": 0, "SReclaimable": 0}
+
+
+def make_donor(shares, *, factory=None, bound=None, meminfo=plenty, **kwargs):
+    bound = [] if bound is None else bound
+
+    def bind(node):
+        bound.append((node, threading.current_thread().name))
+
+    return shd.StoreHostDonor(
+        master="10.0.0.1:8700",
+        shares=shares,
+        rank=kwargs.pop("rank", 0),
+        local_rank=0,
+        local_size=4,
+        device_name=kwargs.pop("device_name", "mlx5_0"),
+        local_hostname="10.0.0.2",
+        store_factory=factory or FakeStore,
+        bind_thread=bind,
+        meminfo=meminfo,
+        **kwargs,
+    )
+
+
+# -- plan -------------------------------------------------------------------
+
+
+def test_plan_four_ranks_two_sockets():
+    owners = {rank: shd.plan_shares(512 * GIB, 64 * GIB, [0, 1], rank, 4) for rank in range(4)}
+    assert owners[0] == [shd.DonorShare(0, 256 * GIB, 32 * GIB)]
+    assert owners[2] == [shd.DonorShare(1, 256 * GIB, 32 * GIB)]
+    assert owners[1] == [] and owners[3] == []
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        (3, 0, [0, 1], 0, 4),
+        (2, 1, [0, 1], 0, 4),
+        (2, 2, [0, 0], 0, 4),
+        (2, 2, [], 0, 4),
+        (-2, 2, [0, 1], 0, 4),
+        (2, 2, [0, 1], 4, 4),
+    ],
+)
+def test_plan_rejects(args):
+    with pytest.raises(ValueError):
+        shd.plan_shares(*args)
+
+
+# -- topology -----------------------------------------------------------------
+
+
+def test_cpu_numa_nodes_skip_memory_only_and_disallowed(tmp_path):
+    root = tmp_path / "node"
+    for node, cpus in ((0, "0-71"), (1, "72-143"), (2, ""), (3, "\n"), (4, "144-150")):
+        (root / f"node{node}").mkdir(parents=True)
+        (root / f"node{node}" / "cpulist").write_text(cpus)
+    (root / "possible").write_text("0-4")
+    status = tmp_path / "status"
+    status.write_text("Name:\tpython\nMems_allowed_list:\t0-3\n")
+    assert shd.cpu_numa_nodes(str(root), str(status)) == [0, 1]
+    status.write_text("Name:\tpython\n")
+    assert shd.cpu_numa_nodes(str(root), str(status)) == [0, 1, 4]
+
+
+def test_host_used_counts_host_pages_only(tmp_path):
+    root = tmp_path / "node"
+
+    def node(n, cpus, **kb):
+        (root / f"node{n}").mkdir(parents=True)
+        (root / f"node{n}" / "cpulist").write_text(cpus)
+        lines = "".join(f"Node {n} {key}: {value} kB\n" for key, value in kb.items())
+        (root / f"node{n}" / "meminfo").write_text(lines)
+
+    page_cache = dict(MemTotal=1000, MemFree=100, FilePages=500, Shmem=50, SReclaimable=20)
+    node(0, "0-3", **page_cache)  # 1000 - (100 + (500 - 50) + 20) = 430
+    node(63, "4-7", **page_cache)  # not filtered by Mems_allowed
+    # A GPU memory node: the driver's device memory is not host use, host pages there are.
+    node(4, "", MemTotal=9000, MemFree=10, AnonPages=7, Shmem=3)
+    assert shd.host_used_bytes(str(root)) == (430 + 430 + 10) * 1024
+    (root / "node4" / "meminfo").write_text("Node 4 MemFree: 10 kB\n")
+    assert shd.host_used_bytes(str(root)) is None
+    assert shd.host_used_bytes(str(tmp_path / "missing")) is None
+
+
+def test_node_numa_disagreement():
+    peers = [("a", [0, 1]), ("a", [0, 1]), ("b", [0]), ("a", None)]
+    assert shd.node_numa_disagreement(peers, "a") is None
+    reason = shd.node_numa_disagreement(peers + [("a", [1])], "a")
+    assert reason is not None and reason.startswith("store_host_donor: ranks on a")
+
+
+# -- master ---------------------------------------------------------------------
+
+
+def test_resolve_master_order(tmp_path):
+    config = tmp_path / "mooncake.json"
+    config.write_text(json.dumps({"master_server_address": "10.0.0.9:50051"}))
+    env = {shd.MASTER_ENV: "10.0.0.8:8700", shd.CONFIG_PATH_ENV: str(config)}
+    assert shd.resolve_master("10.0.0.7:1", env) == "10.0.0.7:1"
+    assert shd.resolve_master(None, env) == "10.0.0.8:8700"
+    assert shd.resolve_master(None, {shd.CONFIG_PATH_ENV: str(config)}) == "10.0.0.9:50051"
+    with pytest.raises(ValueError, match="needs the Mooncake master"):
+        shd.resolve_master(None, {})
+    with pytest.raises(ValueError, match="neither host:port"):
+        shd.resolve_master("10.0.0.7", {})
+    # A manifest supplies the pool's metadata server and protocol.
+    manifest = SimpleNamespace(
+        master_server_address="10.0.0.6:50051", metadata_server="etcd://m:2379", protocol="rdma"
+    )
+    waits = []
+    pool = shd.resolve_pool_settings(
+        "file:///run/pool.json",
+        {},
+        resolve_pool=lambda _p, t: waits.append(t) or manifest,
+        timeout=5,
+    )
+    assert (pool.master, pool.metadata_server, waits) == ("10.0.0.6:50051", "etcd://m:2379", [5])
+
+    def late(_path, _timeout):
+        raise TimeoutError("Raise mooncake_store.master_timeout")
+
+    with pytest.raises(TimeoutError, match="store_host_donor.master_timeout"):
+        shd.resolve_pool_settings("file:///run/pool.json", {}, resolve_pool=late)
+    config.write_text(json.dumps({"master_server_address": "10.0.0.9:50051", "protocol": "tcp"}))
+    pool = shd.resolve_pool_settings(None, {shd.CONFIG_PATH_ENV: str(config)})
+    assert pool.protocol == "tcp" and pool.metadata_server == "P2PHANDSHAKE"
+    # A tcp pool is refused: its segments are committed only when written.
+    with pytest.raises(ValueError, match="rdma pool"):
+        shd._build_donor(
+            SimpleNamespace(
+                numa_nodes=[0],
+                startup_size_per_node=GIB,
+                late_size_per_node=0,
+                master=None,
+                protocol="rdma",
+                device_name="mlx5_0",
+                master_timeout=60.0,
+            ),
+            0,
+            0,
+            1,
+            {shd.CONFIG_PATH_ENV: str(config)},
+            None,
+            {},
+        )
+    # The file is only a fallback: an override wins even when the file is not an object.
+    config.write_text("[]")
+    env = {shd.CONFIG_PATH_ENV: str(config)}
+    assert shd.resolve_master("10.0.0.7:1", env) == "10.0.0.7:1"
+    assert shd.resolve_master(None, {**env, shd.MASTER_ENV: "10.0.0.8:8700"}) == "10.0.0.8:8700"
+    with pytest.raises(ValueError, match="needs the Mooncake master"):
+        shd.resolve_master(None, env)
+
+
+# -- lifecycle ------------------------------------------------------------------
+
+
+def test_startup_then_late_same_client_then_retire(logs):
+    bound = []
+    donor = make_donor([shd.DonorShare(1, 256 * GIB, 32 * GIB)], bound=bound)
+    donor.start_startup()
+    donor.register_late()
+    (store,) = FakeStore.instances
+    assert store.setup_args == (
+        "10.0.0.2",
+        "P2PHANDSHAKE",
+        256 * GIB,
+        GIB,
+        "rdma",
+        "mlx5_0",
+        "10.0.0.1:8700",
+    )
+    assert store.calls[1] == ("mount", 32 * GIB, "rdma", "cpu:1")
+    # Every registration ran on its own thread bound to the share's node.
+    assert [node for node, _ in bound] == [1, 1]
+    assert store.setup_thread == bound[0][1] != threading.current_thread().name
+    registered = records(logs, "REGISTERED")
+    assert [(r["phase"], r["numa_node"], r["bytes"], r["client"]) for r in registered] == [
+        ("startup", 1, 256 * GIB, "new"),
+        ("late", 1, 32 * GIB, "same"),
+    ]
+    assert registered[1]["segment_ids"] == [f"seg-cpu:1-{32 * GIB}"]
+    assert donor.summary()["registered_bytes"] == 288 * GIB
+
+    assert donor.close()
+    # Late segment unmounted before the client carrying it closes.
+    assert store.calls[2:] == [("unmount", [f"seg-cpu:1-{32 * GIB}"], 0), ("close",)]
+    assert [(r["phase"], r["ok"]) for r in records(logs, "RETIRED")] == [
+        ("late", True),
+        ("startup", True),
+    ]
+    assert donor.close()  # idempotent
+    assert len(store.calls) == 4
+
+
+def test_failed_late_unmount_keeps_parent_client_until_retry(logs):
+    donor = make_donor([shd.DonorShare(0, 8 * GIB, 2 * GIB)])
+    donor.start_startup()
+    donor.wait_startup()
+    (store,) = FakeStore.instances
+    store.mount_result = {"ret": 0, "allocated_size": 2 * GIB, "segment_ids": ["a", "b"]}
+    donor.register_late()
+    results = iter([0, -1, 0])
+    unmounted = []
+    store.unmount_and_free_segment = lambda ids, grace: (unmounted.append(ids), next(results))[1]
+    assert not donor.close()
+    # Segment b failed to unmount, so the client carrying it stays open.
+    assert not store.closed
+    assert donor.summary()["registered_bytes"] == 10 * GIB
+    (failed,) = records(logs, "RETIRE_FAILED")
+    assert failed["phase"] == "late" and failed["pending_segment_ids"] == ["b"]
+    # A later close retries only b, then closes the client.
+    assert donor.close()
+    assert unmounted == [["a"], ["b"], ["b"]]
+    assert store.closed and donor.summary()["registered_bytes"] == 0
+
+
+def test_rank_without_share_does_nothing():
+    donor = make_donor([])
+    donor.start_startup()
+    donor.register_late()
+    donor.schedule_late()
+    assert FakeStore.instances == [] and donor.close()
+
+
+@pytest.mark.parametrize(
+    "node, devices", [(1, "mlx5_2,mlx5_3"), (2, "mlx5_0,mlx5_1")], ids=["own", "none_local"]
+)
+def test_new_client_gets_devices_of_one_numa_node(node, devices):
+    # Devices on two nodes would make Mooncake split the segment over both.
+    numa = {"mlx5_0": 0, "mlx5_1": 0, "mlx5_2": 1, "mlx5_3": 1}
+    donor = make_donor(
+        [shd.DonorShare(node, GIB, 0)],
+        device_name="mlx5_0,mlx5_1,mlx5_2,mlx5_3",
+        device_numa_node=numa.get,
+    )
+    donor.start_startup()
+    donor.wait_startup()
+    assert FakeStore.instances[0].setup_args[5] == devices
+    assert donor.close()
+
+
+def test_stalled_startup_times_out_and_stays_open():
+    release = threading.Event()
+
+    class Stalled(FakeStore):
+        def setup(self, *args):
+            release.wait(30)
+            return super().setup(*args)
+
+    assert (
+        inspect.signature(shd.StoreHostDonor.wait_startup).parameters["timeout"].default
+        == shd.STARTUP_TIMEOUT_S
+    )
+    donor = make_donor([shd.DonorShare(0, GIB, 0)], factory=Stalled)
+    donor.start_startup()
+    try:
+        with pytest.raises(TimeoutError, match="still running"):
+            donor.wait_startup(0.05)
+        # Not released: the registration can still finish.
+        assert not donor._closed
+    finally:
+        release.set()
+        donor.wait_startup(30)
+        assert donor.close() and FakeStore.instances[0].closed
+
+
+def test_setup_failure_surfaces_at_wait(logs):
+    donor = make_donor([shd.DonorShare(0, 8 * GIB, 0)], factory=lambda: FakeStore(setup_status=-1))
+    donor.start_startup()
+    with pytest.raises(RuntimeError, match="startup registration failed"):
+        donor.wait_startup()
+    assert records(logs, "REGISTERED") == []
+    # The failed client is closed by the setup path itself, not by donor.close().
+    (store,) = FakeStore.instances
+    assert store.closed
+    assert donor.close()
+
+
+def test_bad_mount_receipt_is_retired_and_raised(logs):
+    bad = {"ret": 0, "allocated_size": 1, "segment_ids": ["seg-x"]}
+    donor = make_donor(
+        [shd.DonorShare(0, 8 * GIB, 2 * GIB)], factory=lambda: FakeStore(mount_result=bad)
+    )
+    donor.start_startup()
+    with pytest.raises(RuntimeError, match="allocate_and_mount_segment failed"):
+        donor.register_late()
+    (store,) = FakeStore.instances
+    assert ("unmount", ["seg-x"], 0) in store.calls
+    assert donor.close() and store.closed
+
+
+def test_mount_rounded_up_to_whole_slabs_is_accepted(logs):
+    donor = make_donor([shd.DonorShare(0, GIB, 500 * MIB)])
+    donor.start_startup()
+    donor.register_late()
+    (late,) = [r for r in records(logs, "REGISTERED") if r["phase"] == "late"]
+    assert late["bytes"] == 512 * MIB
+    assert donor.close()
+
+
+def test_headroom_counts_the_client_transfer_buffer():
+    def twelve(_node):
+        return {"MemFree": 12 * GIB, "FilePages": 0, "SReclaimable": 0}
+
+    # 8 GiB share + 16 GiB transfer buffer + 1 GiB headroom > 12 GiB on the node.
+    donor = make_donor([shd.DonorShare(0, 8 * GIB, 0)], meminfo=twelve, local_buffer_size=16 * GIB)
+    donor.start_startup()
+    with pytest.raises(RuntimeError) as failure:
+        donor.wait_startup()
+    assert "transfer buffer" in str(failure.value.__cause__ or failure.value)
+    assert FakeStore.instances == []
+
+
+def test_cgroup_room_refuses_fixed_startup_before_allocating():
+    job = {"limit": 10 * GIB, "nonfile": 3 * GIB, "path": "/job"}
+    # 8 GiB share + 1 GiB local buffer > 7 GiB room, with ample NUMA memory.
+    donor = make_donor([shd.DonorShare(0, 8 * GIB, 0)], job_memory=lambda: job)
+    donor.start_startup()
+    with pytest.raises(RuntimeError) as failure:
+        donor.wait_startup()
+    assert "memory cgroup" in str(failure.value.__cause__ or failure.value)
+    assert FakeStore.instances == []
+    job["nonfile"] = GIB // 2
+    donor = make_donor([shd.DonorShare(0, 8 * GIB, 0)], job_memory=lambda: job)
+    donor.start_startup()
+    donor.wait_startup()
+    assert len(FakeStore.instances) == 1 and donor.close()
+
+
+def test_no_node_lock_refuses_before_allocating(tmp_path, monkeypatch):
+    (tmp_path / "file").write_text("")
+    blocked = tmp_path / "file" / "node.lock"  # its directory cannot be created
+    monkeypatch.setattr(
+        shd, "tempfile", _tempfile_with_gettempdir(lambda: str(tmp_path / "also-missing"))
+    )
+    donor = make_donor([shd.DonorShare(0, 2 * GIB, 0)], node_lock=str(blocked))
+    donor.start_startup()
+    with pytest.raises(RuntimeError) as failure:
+        donor.wait_startup()
+    assert "node-local lock" in str(failure.value.__cause__ or failure.value)
+    assert FakeStore.instances == []
+
+
+def test_node_lock_owned_by_another_user_is_not_waited_on(tmp_path, monkeypatch):
+    (tmp_path / "locks").mkdir(mode=0o700)
+    lock = tmp_path / "locks" / "node.lock"
+    monkeypatch.setattr(
+        shd, "tempfile", _tempfile_with_gettempdir(lambda: str(tmp_path / "missing"))
+    )
+    # The lock directory belongs to someone else: refuse instead of blocking.
+    monkeypatch.setattr(shd.os, "getuid", lambda: lock.parent.stat().st_uid + 1)
+    donor = make_donor([shd.DonorShare(0, 2 * GIB, 0)], node_lock=str(lock))
+    donor.start_startup()
+    with pytest.raises(RuntimeError) as failure:
+        donor.wait_startup()
+    assert "owned by uid" in str(failure.value.__cause__ or failure.value)
+    assert FakeStore.instances == []
+
+
+def test_node_lock_wait_is_bounded_per_holder(tmp_path, monkeypatch):
+    fcntl = pytest.importorskip("fcntl")
+    lock = tmp_path / "locks" / "node.lock"
+    lock.parent.mkdir(mode=0o700)
+    with open(lock, "w") as holder:
+        # Another owner holds the lock and never lets go.
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        holder.write("pid 1")
+        holder.flush()
+        monkeypatch.setattr(shd, "JOIN_TIMEOUT_S", 0.3)
+        donor = make_donor([shd.DonorShare(0, 2 * GIB, 0)], node_lock=str(lock))
+        donor.start_startup()
+        with pytest.raises(RuntimeError) as failure:
+            donor.wait_startup()
+        assert "held by pid 1" in str(failure.value.__cause__)
+        # close() during a wait ends it quietly.
+        monkeypatch.setattr(shd, "JOIN_TIMEOUT_S", 60.0)
+        donor = make_donor([shd.DonorShare(0, 2 * GIB, 0)], node_lock=str(lock))
+        donor.start_startup()
+        assert donor.close()
+        donor.wait_startup()
+    assert FakeStore.instances == []
+
+
+def test_bind_failure_never_reaches_mooncake():
+    def broken_bind(_node):
+        raise OSError(22, "Invalid argument")
+
+    donor = shd.StoreHostDonor(
+        master="h:1",
+        shares=[shd.DonorShare(0, GIB, 0)],
+        rank=0,
+        local_rank=0,
+        local_size=1,
+        local_hostname="h",
+        store_factory=FakeStore,
+        bind_thread=broken_bind,
+        meminfo=plenty,
+    )
+    donor.start_startup()
+    with pytest.raises(RuntimeError):
+        donor.wait_startup()
+    assert FakeStore.instances == []
+
+
+def test_delayed_late_registers_in_background():
+    donor = make_donor([shd.DonorShare(0, GIB, GIB)], late_delay_seconds=0.05)
+    try:
+        donor.start_startup()
+        donor.schedule_late()
+        donor._late_thread.join(30)
+        assert not donor._late_thread.is_alive()
+        assert donor.summary()["registered_bytes"] == 2 * GIB
+    finally:
+        assert donor.close()
+
+
+def test_failed_late_launch_keeps_startup_releasable(monkeypatch):
+    donor = make_donor([shd.DonorShare(0, 8 * GIB, 2 * GIB)], late_delay_seconds=5)
+    donor.start_startup()
+    donor.wait_startup()
+
+    def no_thread(self):
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shd.threading.Thread, "start", no_thread)
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            donor.schedule_late()
+    (store,) = FakeStore.instances
+    assert donor.close() and store.closed
+
+
+def test_close_during_delay_skips_late():
+    donor = make_donor([shd.DonorShare(0, GIB, GIB)], late_delay_seconds=30)
+    waiting = threading.Event()
+
+    class SignallingStop(threading.Event):
+        def wait(self, timeout=None):
+            waiting.set()
+            return super().wait(timeout)
+
+    donor._stop = SignallingStop()
+    donor.start_startup()
+    donor.schedule_late()
+    # Close only once the late worker is inside its delay.
+    assert waiting.wait(30)
+    started = time.monotonic()
+    assert donor.close()
+    assert time.monotonic() - started < 5
+    (store,) = FakeStore.instances
+    assert [c[0] for c in store.calls] == ["setup", "close"]
+
+
+# -- process-wide entry point -----------------------------------------------------
+
+
+def config(**fields):
+    base = dict(
+        master=None,
+        protocol="rdma",
+        device_name="mlx5_0",
+        startup_size_per_node="512GiB",
+        late_size_per_node="64GiB",
+        numa_nodes=None,
+        local_buffer_size="1GiB",
+        local_hostname="10.0.0.2",
+        late_mode="auto",
+        late_delay_seconds=0.0,
+        late_auto=None,
+        master_timeout=60.0,
+    )
+    base.update(fields)
+    return SimpleNamespace(**base)
+
+
+def test_start_entry_point(monkeypatch, logs):
+    monkeypatch.setenv(shd.MASTER_ENV, "10.0.0.1:8700")
+    donor = shd.start_store_host_donor(
+        config(),
+        rank=6,
+        local_rank=2,
+        local_size=4,
+        numa_nodes=[0, 1],
+        store_factory=FakeStore,
+        bind_thread=lambda node: None,
+        meminfo=plenty,
+    )
+    assert donor is not None and shd.active_donor() is donor
+    assert donor.shares == [shd.DonorShare(1, 256 * GIB, 32 * GIB)]
+    (plan,) = records(logs, "PLAN")
+    assert plan["owned"][0]["numa_node"] == 1 and plan["master"] == "10.0.0.1:8700"
+    assert plan["late_per_node"] == 64 * GIB and plan["late_auto"] is None
+    donor.register_late()
+    with pytest.raises(RuntimeError, match="already active"):
+        shd.start_store_host_donor(config(), rank=6, local_rank=2, local_size=4, numa_nodes=[0, 1])
+    assert shd.close_active_donor() and shd.active_donor() is None
+    assert shd.close_active_donor()
+
+
+def test_start_refuses_unbindable_threads_and_device_discovery(monkeypatch):
+    def denied(_node):
+        raise OSError(1, "Operation not permitted")
+
+    kwargs = dict(rank=0, local_rank=0, local_size=1, numa_nodes=[0], store_factory=FakeStore)
+    # Refused at start (before model load), naming the capability; the slot is released.
+    with pytest.raises(PermissionError, match="SYS_NICE"):
+        shd.start_store_host_donor(
+            config(master="h:1"), bind_thread=denied, meminfo=plenty, **kwargs
+        )
+    assert shd._ACTIVE is None and FakeStore.instances == []
+    # Mooncake's discovery can register over tcp: refused before any store opens.
+    with pytest.raises(ValueError, match="store_host_donor.device_name"):
+        shd.start_store_host_donor(
+            config(master="h:1", device_name="auto-discovery"), bind_thread=lambda n: None, **kwargs
+        )
+    for name in ("MC_MS_AUTO_DISC", "MC_FORCE_TCP"):
+        with monkeypatch.context() as patch:
+            patch.setenv(name, "1")
+            with pytest.raises(ValueError, match=name):
+                shd.start_store_host_donor(
+                    config(master="h:1"), bind_thread=lambda n: None, **kwargs
+                )
+    assert shd._ACTIVE is None and FakeStore.instances == []
+    donor = shd.start_store_host_donor(
+        config(master="h:1"), bind_thread=lambda n: None, meminfo=plenty, **kwargs
+    )
+    donor.wait_startup()
+    assert FakeStore.instances[0].setup_args[4:6] == ("rdma", "mlx5_0")
+    assert shd.close_active_donor()
+
+
+def test_close_while_starting_fails_the_start(monkeypatch):
+    start = shd.StoreHostDonor.start_startup
+
+    def closed_meanwhile(self):
+        # A concurrent close joins the running startup and retires what it registered.
+        start(self)
+        assert shd.close_active_donor()
+
+    monkeypatch.setattr(shd.StoreHostDonor, "start_startup", closed_meanwhile)
+    with pytest.raises(RuntimeError, match="closed while it started"):
+        shd.start_store_host_donor(
+            config(master="h:1"),
+            rank=0,
+            local_rank=0,
+            local_size=1,
+            numa_nodes=[0],
+            store_factory=FakeStore,
+            bind_thread=lambda node: None,
+            meminfo=plenty,
+        )
+    assert shd._ACTIVE is None and all(store.closed for store in FakeStore.instances)
+
+
+def test_failed_start_releases_the_slot(monkeypatch):
+    with pytest.raises(ValueError, match="needs the Mooncake master"):
+        shd.start_store_host_donor(config(), rank=0, local_rank=0, local_size=1, numa_nodes=[0])
+    assert shd.active_donor() is None and shd._ACTIVE is None
+
+    # The startup thread cannot be created: the slot is freed, so a later
+    # start and close_active_donor() still work.
+    def no_thread(self):
+        raise RuntimeError("can't start new thread")
+
+    kwargs = dict(
+        rank=0,
+        local_rank=0,
+        local_size=1,
+        numa_nodes=[0],
+        store_factory=FakeStore,
+        bind_thread=lambda node: None,
+        meminfo=plenty,
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(shd.threading.Thread, "start", no_thread)
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            shd.start_store_host_donor(config(master="h:1"), **kwargs)
+    assert shd._ACTIVE is None and shd.close_active_donor()
+    donor = shd.start_store_host_donor(config(master="h:1"), **kwargs)
+    assert donor is not None and shd.active_donor() is donor
+    assert shd.close_active_donor()
+
+
+# -- late size from a planned host budget (late_size_per_node: auto) ---------------
+#
+# The budget below gives a GPU on a non-head node 256 - 192 - 24 - 2.5 =
+# 37.5 GiB and a GPU on the head node 256 - 192 - 61 - 2.5 = 0.5 GiB.
+
+
+def auto_budget(**fields):
+    base = dict(
+        host_budget_per_gpu=256 * GIB,
+        store_per_gpu=192 * GIB,
+        process_peak_per_gpu=24 * GIB,
+        head_process_peak_per_gpu=61 * GIB,
+        margin_per_gpu=2560 * MIB,
+        granularity=GIB,
+    )
+    base.update(fields)
+    return shd.LateAuto(**base)
+
+
+AMPLE = {"limit": 2000 * GIB, "nonfile": 100 * GIB}
+
+
+def auto_donor(
+    head,
+    job=None,
+    local_rank=0,
+    late_mode="auto",
+    startup_per_node=0,
+    meminfo=plenty,
+    head_role=None,
+    **auto_fields,
+):
+    nodes = [0, 1]
+    shares = shd.plan_shares(0, 0, nodes, local_rank, 2)
+    return shd.StoreHostDonor(
+        master="10.0.0.1:8700",
+        shares=shares,
+        rank=local_rank,
+        local_rank=local_rank,
+        local_size=2,
+        device_name="mlx5_0",
+        local_hostname="10.0.0.2",
+        late_auto=auto_budget(**auto_fields),
+        numa_nodes=nodes,
+        head_role=head_role or (lambda master, hosts: (head, "test")),
+        job_memory=job if callable(job) else (lambda: AMPLE if job is None else job),
+        late_mode=late_mode,
+        startup_per_node=startup_per_node,
+        store_factory=FakeStore,
+        bind_thread=lambda node: None,
+        meminfo=meminfo,
+    )
+
+
+def socket_one_has(gib):
+    def meminfo(node):
+        free = gib * GIB if node == 1 else 4096 * GIB
+        return {"MemFree": free, "FilePages": 0, "SReclaimable": 0}
+
+    return meminfo
+
+
+def test_late_auto_per_gpu_formula():
+    auto = auto_budget()
+    assert shd.late_auto_per_gpu(auto, head=False) == 256 * GIB - 192 * GIB - 24 * GIB - 2560 * MIB
+    assert shd.late_auto_per_gpu(auto, head=False) == int(37.5 * GIB)
+    assert shd.late_auto_per_gpu(auto, head=True) == GIB // 2
+    assert shd.late_auto_per_gpu(auto_budget(store_per_gpu=220 * GIB), head=True) == 0
+
+
+def test_head_node_role():
+    def route(_master):
+        return "10.0.0.5"
+
+    def resolve(host):
+        return {
+            "10.0.0.5": ["10.0.0.5"],
+            "10.0.0.9": ["10.0.0.9"],
+            "localhost": ["127.0.0.1"],
+        }[host]
+
+    assert shd.head_node_role("10.0.0.5:8700", route_to=route, resolve=resolve)[0] is True
+    assert shd.head_node_role("10.0.0.9:8700", route_to=route, resolve=resolve)[0] is False
+    assert shd.head_node_role("localhost:8700", route_to=route, resolve=resolve)[0] is True
+
+    def broken(host):
+        raise OSError("no route")
+
+    head, basis = shd.head_node_role("10.0.0.9:8700", route_to=route, resolve=broken)
+    assert head is True and "sized as head" in basis
+    assert shd.head_node_role("10.0.0.9:8700", ["host-a"], hostname="host-a.example")[0] is True
+    assert shd.head_node_role("10.0.0.9:8700", ["host-a.example"], hostname="host-b")[0] is False
+    assert shd.head_node_role("10.0.0.9:8700", ["HOST-A"], hostname="host-a.example")[0] is True
+    # The route probe is IPv4 only: an IPv6-only master is sized as head.
+    head, basis = shd.head_node_role(
+        "[fd00::1]:8700", route_to=route, resolve=lambda h: ["fd00::1"]
+    )
+    assert head is True and "no IPv4" in basis
+    dual = {"m": ["10.0.0.9", "fd00::1"]}
+    assert shd.head_node_role("m:8700", route_to=route, resolve=dual.get)[0] is False
+
+
+def test_cgroup_memory_binding_limit(tmp_path):
+    proc = tmp_path / "cgroup"
+    proc.write_text("0::/jobs/job7/step0/task0\n")
+    root = tmp_path / "fs"
+    for rel, limit in (
+        ("", None),
+        ("jobs", "max"),
+        ("jobs/job7", str(1000 * GIB)),
+        ("jobs/job7/step0", str(2000 * GIB)),
+        ("jobs/job7/step0/task0", "max"),
+    ):
+        d = root / rel
+        d.mkdir(parents=True, exist_ok=True)
+        if limit is not None:
+            (d / "memory.max").write_text(limit + "\n")
+    (root / "jobs/job7/memory.current").write_text(str(700 * GIB))
+    (root / "jobs/job7/memory.stat").write_text(
+        f"anon {500 * GIB}\nfile {200 * GIB}\nshmem {30 * GIB}\n"
+    )
+    (root / "jobs/job7/step0/memory.current").write_text(str(600 * GIB))
+    (root / "jobs/job7/step0/memory.stat").write_text(f"file {200 * GIB}\nshmem 0\n")
+    out = shd.cgroup_memory(str(proc), str(root))
+    # shmem sits inside "file" but reclaim cannot free it: 700 - 200 + 30.
+    assert out["limit"] == 1000 * GIB and out["nonfile"] == 530 * GIB
+    assert out["path"].endswith("jobs/job7")
+    assert shd.cgroup_memory(str(tmp_path / "missing"), str(root))["limit"] is None
+    # A parent with a larger limit but less room left binds.
+    (root / "jobs/memory.max").write_text(str(2000 * GIB))
+    (root / "jobs/memory.current").write_text(str(1950 * GIB))
+    (root / "jobs/memory.stat").write_text(f"file {100 * GIB}\nshmem {50 * GIB}\n")
+    out = shd.cgroup_memory(str(proc), str(root))
+    assert out["limit"] == 2000 * GIB and out["nonfile"] == 1900 * GIB
+    assert out["path"].endswith("jobs")
+    (root / "jobs/memory.max").write_text("max\n")
+    # Usage unknown at any limited level: no room is assumed.
+    (root / "jobs/job7/step0/memory.stat").write_text(f"file {200 * GIB}\n")
+    out = shd.cgroup_memory(str(proc), str(root))
+    assert out["limit"] == 1000 * GIB and out["nonfile"] is None
+    (root / "jobs/job7/step0/memory.stat").write_text(f"file {200 * GIB}\nshmem 0\n")
+    (root / "jobs/job7/memory.stat").write_text(f"anon {500 * GIB}\nfile {200 * GIB}\n")
+    assert shd.cgroup_memory(str(proc), str(root))["nonfile"] is None
+    (root / "jobs/job7/memory.max").write_text("max\n")
+    (root / "jobs/job7/step0/memory.max").write_text("max\n")
+    assert shd.cgroup_memory(str(proc), str(root))["limit"] is None
+    # Unevictable (mlocked) file pages are not reclaimable either: 700 - (200 - 30 - 160).
+    (root / "jobs/job7/memory.max").write_text(str(1000 * GIB))
+    (root / "jobs/job7/memory.stat").write_text(
+        f"anon {500 * GIB}\nfile {200 * GIB}\nshmem {30 * GIB}\nunevictable {160 * GIB}\n"
+    )
+    assert shd.cgroup_memory(str(proc), str(root))["nonfile"] == 690 * GIB
+
+
+def test_auto_late_other_node_registers_per_gpu_share(logs):
+    donor = auto_donor(head=False)
+    assert donor.has_late
+    donor.start_startup()
+    donor.register_late()
+    # 37.5 GiB per GPU x 2 GPUs = 75 GiB, rounded down to 2 x 1 GiB -> 37 GiB per socket.
+    (rec,) = records(logs, "LATE_AUTO")
+    assert rec["head"] is False and rec["worker_late"] == 74 * GIB
+    assert rec["owned"] == {"0": 37 * GIB} and rec["capped_by_job_limit"] is False
+    # The share mounts at cpu:0 on an empty client, so it cannot spill to socket 1.
+    (store,) = FakeStore.instances
+    assert store.setup_args[2] == 0
+    assert [c for c in store.calls if c[0] == "mount"] == [("mount", 37 * GIB, "rdma", "cpu:0")]
+    late = [r for r in records(logs, "REGISTERED") if r["phase"] == "late"]
+    assert [(r["numa_node"], r["bytes"], r["client"]) for r in late] == [(0, 37 * GIB, "same")]
+    assert donor.close()
+    assert len(records(logs, "RETIRED")) == 2
+
+
+def test_auto_late_leaves_room_for_the_startup_share(logs):
+    # 37.5 GiB per GPU minus a 20 GiB node startup share over 2 GPUs = 27.5 GiB per GPU.
+    donor = auto_donor(head=False, startup_per_node=20 * GIB)
+    donor.register_late()
+    (rec,) = records(logs, "LATE_AUTO")
+    assert rec["startup_per_gpu"] == 10 * GIB
+    assert rec["worker_late"] == 54 * GIB and rec["owned"] == {"0": 27 * GIB}
+    assert donor.close()
+
+
+def test_auto_late_capped_by_job_limit(logs):
+    # 1200 GiB limit, 1130 GiB held: room = 70 - 2 x (24 + 2.5) = 17 GiB -> 16 GiB.
+    job = {"limit": 1200 * GIB, "nonfile": 1130 * GIB}
+    donor = auto_donor(head=False, job=job)
+    donor.register_late()
+    (rec,) = records(logs, "LATE_AUTO")
+    assert rec["capped_by_job_limit"] is True and rec["worker_late"] == 16 * GIB
+    assert rec["owned"] == {"0": 8 * GIB}
+    logs.clear()
+    auto_donor(head=False, job=AMPLE).register_late()
+    assert records(logs, "LATE_AUTO")[0]["worker_late"] == 74 * GIB
+
+
+def test_auto_late_shrinks_to_a_short_numa_node(logs):
+    # The even split gives socket 1 37 GiB, but it holds only 20 GiB: lend
+    # 20 - 1 (headroom) - 1 x 2.5 (margin of its one rank) = 16.5 -> 16 GiB
+    # instead of refusing.
+    donor = auto_donor(head=False, local_rank=1, meminfo=socket_one_has(20))
+    donor.start_startup()
+    donor.register_late()
+    (rec,) = records(logs, "LATE_AUTO")
+    assert rec["owned"] == {"1": 37 * GIB}
+    (clamp,) = records(logs, "LATE_CLAMPED")
+    assert (clamp["numa_node"], clamp["planned"], clamp["bytes"]) == (1, 37 * GIB, 16 * GIB)
+    late = [r for r in records(logs, "REGISTERED") if r["phase"] == "late"]
+    assert [(r["numa_node"], r["bytes"], r["client"]) for r in late] == [(1, 16 * GIB, "same")]
+    (store,) = FakeStore.instances
+    assert [c for c in store.calls if c[0] == "mount"] == [("mount", 16 * GIB, "rdma", "cpu:1")]
+    assert donor.close()
+
+
+def test_auto_late_shrinks_to_cgroup_room_at_registration(logs):
+    # Room is ample when the size is resolved; others fill the host before this
+    # rank registers. The configured 1000 GiB limit (against the host's usage)
+    # binds below the observed 2000 GiB, and the peak reserve 2 x (24 + 2.5) GiB
+    # stays held: 1000 - 915 - 53 = 32 GiB (the mount adds no transfer buffer).
+    holder = []
+
+    def job():
+        if holder and holder[0].late_auto_record is not None:
+            return {"limit": 2000 * GIB, "nonfile": 915 * GIB, "host_used": 915 * GIB}
+        return dict(AMPLE, host_used=100 * GIB)
+
+    donor = auto_donor(head=False, job=job, job_memory_limit=1000 * GIB)
+    holder.append(donor)
+    donor.start_startup()
+    donor.register_late()
+    (clamp,) = records(logs, "LATE_CLAMPED")
+    assert (clamp["planned"], clamp["bytes"]) == (37 * GIB, 32 * GIB)
+    late = [r for r in records(logs, "REGISTERED") if r["phase"] == "late"]
+    assert [r["bytes"] for r in late] == [32 * GIB]
+    assert donor.close()
+
+
+def test_auto_late_new_client_fits_its_own_socket(logs):
+    # The thread binding keeps a new client on socket 0: a full socket 1 does not shrink it.
+    donor = auto_donor(head=False, late_mode="new_client", meminfo=socket_one_has(20))
+    donor.start_startup()
+    donor.register_late()
+    assert records(logs, "LATE_CLAMPED") == []
+    late = [r for r in records(logs, "REGISTERED") if r["phase"] == "late"]
+    assert [(r["numa_node"], r["bytes"], r["client"]) for r in late] == [(0, 37 * GIB, "new")]
+    assert donor.close()
+
+
+@pytest.mark.parametrize(
+    "job",
+    [
+        {"limit": None, "nonfile": None},
+        {"limit": 2000 * GIB, "nonfile": None},
+        {"limit": None, "nonfile": 100 * GIB},
+    ],
+)
+def test_auto_late_unknown_job_bound_lends_nothing(logs, job):
+    donor = auto_donor(head=False, job=job)
+    donor.register_late()
+    (rec,) = records(logs, "LATE_AUTO")
+    assert (
+        rec["job_bound_known"] is False and rec["worker_late"] == 0 and rec["capped_by_job_limit"]
+    )
+    assert records(logs, "REGISTERED") == []
+
+
+def test_auto_late_explicit_job_limit_checks_host_usage(logs):
+    # No cgroup is limited (or only a per-task one): the configured limit is
+    # checked against the host's usage, not this rank's own cgroup.
+    job = {"limit": None, "nonfile": None, "host_used": 100 * GIB}
+    auto_donor(head=False, job=job, job_memory_limit=1280 * GIB).register_late()
+    rec = records(logs, "LATE_AUTO")[0]
+    assert rec["job_bound_known"] is True and rec["job_limit_configured"] == 1280 * GIB
+    assert rec["worker_late"] > 0
+    assert len(records(logs, "REGISTERED")) == 1
+    logs.clear()
+    # A small task cgroup does not hide the other ranks' memory on the host.
+    task = {"limit": 2000 * GIB, "nonfile": 10 * GIB, "host_used": 1250 * GIB}
+    auto_donor(head=False, job=task, job_memory_limit=1280 * GIB).register_late()
+    assert records(logs, "LATE_AUTO")[0]["worker_late"] == 0
+    assert records(logs, "REGISTERED") == []
+    logs.clear()
+    # Usage grows between sizing and registration: the share is rechecked and
+    # nothing is registered.
+    FakeStore.instances = []
+    readings = iter([100 * GIB, 1250 * GIB])
+    donor = auto_donor(
+        head=False,
+        job=lambda: {"limit": None, "nonfile": None, "host_used": next(readings, 1250 * GIB)},
+        job_memory_limit=1280 * GIB,
+    )
+    donor.register_late()
+    assert records(logs, "LATE_AUTO")[0]["worker_late"] > 0
+    assert records(logs, "REGISTERED") == [] and FakeStore.instances == []
+
+
+def auto_config(**fields):
+    base = dict(
+        host_budget_per_gpu="256GiB",
+        store_per_gpu="192GiB",
+        process_peak_per_gpu="24GiB",
+        head_process_peak_per_gpu="61GiB",
+        margin_per_gpu="2560MiB",
+        granularity="1GiB",
+        head_hosts=None,
+        job_memory_limit=None,
+    )
+    base.update(fields)
+    return SimpleNamespace(**base)
+
+
+def test_start_entry_point_auto(monkeypatch, tmp_path, logs):
+    monkeypatch.setenv(shd.MASTER_ENV, "10.0.0.1:8700")
+    cfg = config(startup_size_per_node=0, late_size_per_node="auto", late_auto=auto_config())
+    kwargs = dict(
+        rank=0,
+        local_rank=0,
+        local_size=2,
+        numa_nodes=[0, 1],
+        store_factory=FakeStore,
+        bind_thread=lambda node: None,
+        meminfo=plenty,
+        head_role=lambda master, hosts: (False, "test"),
+        job_memory=lambda: AMPLE,
+    )
+    path = tmp_path / "mooncake.json"
+    path.write_text(
+        json.dumps({"master_server_address": "10.0.0.1:8700", "global_segment_size": 200 * GIB})
+    )
+    monkeypatch.setenv(shd.CONFIG_PATH_ENV, str(path))
+    with pytest.raises(ValueError, match="would not hold"):
+        shd.start_store_host_donor(cfg, **kwargs)
+    # A malformed optional file is ignored, not fatal.
+    path.write_text("[]")
+    assert shd.start_store_host_donor(cfg, **kwargs) is not None
+    assert shd.close_active_donor()
+    logs.clear()
+    path.write_text(json.dumps({"global_segment_size": 192 * GIB}))
+    # AUTO with no memory bound at all is refused at start, not silently zero.
+    with pytest.raises(ValueError, match="job_memory_limit"):
+        shd.start_store_host_donor(
+            cfg, **dict(kwargs, job_memory=lambda: {"limit": None, "nonfile": None})
+        )
+    assert shd._ACTIVE is None
+    logs.clear()
+    donor = shd.start_store_host_donor(cfg, **kwargs)
+    (plan,) = records(logs, "PLAN")
+    assert plan["late_per_node"] == "auto" and plan["late_auto"]["store_per_gpu"] == 192 * GIB
+    assert donor is not None and donor.shares == [shd.DonorShare(0, 0, 0)]
+    donor.register_late()
+    assert donor.shares == [shd.DonorShare(0, 0, 37 * GIB)]
+    assert shd.close_active_donor()
+
+
+# -- LLM args (need the full package) ------------------------------------------------
+
+LATE_AUTO = dict(
+    host_budget_per_gpu="256GiB",
+    store_per_gpu="192GiB",
+    process_peak_per_gpu="24GiB",
+    head_process_peak_per_gpu="61GiB",
+)
+
+
+def test_llm_args_config():
+    from tensorrt_llm.llmapi.llm_args import StoreHostDonorConfig
+
+    parsed = StoreHostDonorConfig(
+        startup_size_per_node="512GiB", late_size_per_node=64 * GIB, late_delay_seconds=30
+    )
+    assert parsed.protocol == "rdma" and parsed.late_mode == "auto"
+    for bad in (
+        dict(),
+        dict(startup_size_per_node="512GB"),
+        dict(startup_size_per_node="1GiB", numa_nodes=[0, 0]),
+        dict(startup_size_per_node="1GiB", numa_nodes=[]),
+        dict(startup_size_per_node="1GiB", local_buffer_size=0),
+        dict(startup_size_per_node="1GiB", late_mode="other"),
+        dict(startup_size_per_node="1GiB", late_delay_seconds=-1),
+        dict(startup_size_per_node="1GiB", unknown=1),
+    ):
+        with pytest.raises(ValueError):
+            StoreHostDonorConfig(**bad)
+    auto = dict(startup_size_per_node="1GiB", late_size_per_node="auto")
+    budget = dict(
+        host_budget_per_gpu="256GiB",
+        store_per_gpu="192GiB",
+        process_peak_per_gpu="24GiB",
+        head_process_peak_per_gpu="61GiB",
+    )
+    padded = StoreHostDonorConfig(**auto, late_auto=dict(budget, head_hosts=[" head-a "]))
+    assert padded.late_auto.head_hosts == ["head-a"]
+    for hosts in ([], [" "]):
+        with pytest.raises(ValueError, match="head_hosts"):
+            StoreHostDonorConfig(**auto, late_auto=dict(budget, head_hosts=hosts))
+
+
+def test_torch_llm_args_field():
+    from tensorrt_llm.llmapi.llm_args import StoreHostDonorConfig, TorchLlmArgs
+
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        store_host_donor={"startup_size_per_node": "512GiB", "late_size_per_node": "64GiB"},
+    )
+    assert isinstance(args.store_host_donor, StoreHostDonorConfig)
+    assert TorchLlmArgs(model="/tmp/dummy_model").store_host_donor is None
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        store_host_donor={"late_size_per_node": "auto", "late_auto": LATE_AUTO},
+    )
+    donor_config = args.store_host_donor
+    assert donor_config is not None and donor_config.late_auto is not None
+    assert donor_config.late_auto.store_per_gpu == "192GiB"
+    # The encoder executor never starts a donor: the combination is rejected.
+    with pytest.raises(ValueError, match="not supported with encode_only"):
+        TorchLlmArgs(
+            model="/tmp/dummy_model",
+            encode_only=True,
+            store_host_donor={"startup_size_per_node": "512GiB"},
+        )
+
+
+# -- executor creation and shutdown hooks (need the full package) --------------------
+
+
+class FakeDist:
+    def __init__(self, rank, others):
+        self.rank = rank
+        self.others = others
+
+    def allgather(self, obj):
+        return [obj, *self.others]
+
+
+class ScriptedDist:
+    """allgather answers from a script, one entry per call (this rank's slot is replaced)."""
+
+    def __init__(self, answers):
+        self.rank = 0
+        self.answers = list(answers)
+
+    def allgather(self, obj):
+        return [obj, *self.answers.pop(0)[1:]]
+
+
+def _creator():
+    from tensorrt_llm._torch.pyexecutor import py_executor_creator
+
+    return py_executor_creator
+
+
+def _construction_creator(monkeypatch):
+    """The creator module with the GPU memory monitor stubbed out.
+
+    These tests drive ``create_py_executor`` with no real arguments, so the
+    monitor's registration, startup scope and post-construction hooks become
+    no-ops; the donor rollback is what they check.
+    """
+    creator = _creator()
+    monkeypatch.setattr(
+        creator, "_begin_monitor", lambda llm_args: SimpleNamespace(monitored=False)
+    )
+    monkeypatch.setattr(
+        creator, "_monitor_startup_scope", lambda monitored: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(creator.monitor_providers, "end_executor", lambda token: None)
+    monkeypatch.setattr(creator.monitor_startup, "set_sizing_pass", lambda value: None)
+    monkeypatch.setattr(creator.monitor_pools, "prime", lambda: None)
+    return creator
+
+
+def test_fleet_vote_and_late_phase():
+    creator = _creator()
+    calls = []
+    donor = SimpleNamespace(
+        wait_startup=lambda: calls.append("wait"),
+        register_late=lambda: calls.append("late"),
+        late_delay_seconds=0.0,
+    )
+    executor = SimpleNamespace()
+    creator._register_store_host_donor_late(executor, donor, FakeDist(0, [None]))
+    assert calls == ["wait", "late"] and executor.store_host_donor is donor
+
+    calls.clear()
+    donor.late_delay_seconds = 5.0
+    creator._register_store_host_donor_late(executor, donor, FakeDist(0, [None]))
+    assert calls == ["wait"]
+
+    with pytest.raises(RuntimeError, match="other ranks"):
+        creator._fleet_vote(FakeDist(0, ["rank 3: boom"]), lambda: None)
+
+    def fail():
+        raise ValueError("mine")
+
+    with pytest.raises(ValueError, match="mine"):
+        creator._fleet_vote(FakeDist(0, [None]), fail)
+
+    gathered = []
+
+    class RecordingDist:
+        rank = 0
+
+        def allgather(self, obj):
+            gathered.append(obj)
+            return [obj]
+
+    def interrupted():
+        raise KeyboardInterrupt
+
+    # An interrupted rank still takes part in the vote, then re-raises.
+    with pytest.raises(KeyboardInterrupt):
+        creator._fleet_vote(RecordingDist(), interrupted)
+    assert len(gathered) == 1 and gathered[0].startswith("rank 0:")
+
+
+def test_start_vote_fails_every_rank_before_model_load(monkeypatch):
+    creator = _creator()
+    monkeypatch.setattr(creator, "mpi_disabled", lambda: False)
+    started = []
+    monkeypatch.setattr(
+        creator, "start_store_host_donor", lambda config, **kw: started.append(kw) or "donor"
+    )
+    monkeypatch.setattr(creator, "cpu_numa_nodes", lambda: [0, 1])
+    # The local rank helpers divide by the GPU count; CPU-only runners have none.
+    monkeypatch.setattr(creator, "local_mpi_size", lambda: 1)
+    host = creator.platform.node()
+    fixed = SimpleNamespace(numa_nodes=[0, 1])
+    detect = SimpleNamespace(numa_nodes=None)
+    assert creator._start_store_host_donor(None, FakeDist(0, ["unused"]), 0) is None
+    assert started == []
+    ok = ScriptedDist([[None, (host, None, False)], [None, None]])
+    assert creator._start_store_host_donor(fixed, ok, 0) == "donor"
+    # Another rank failed to start: this rank fails too instead of loading the model.
+    other = ScriptedDist([[None, (host, None, False)], [None, "rank 3: no NUMA node"]])
+    with pytest.raises(RuntimeError, match="other ranks"):
+        creator._start_store_host_donor(fixed, other, 0)
+
+    # Detected sockets: ranks on one host must agree before any rank plans.
+    started.clear()
+    agree = ScriptedDist([[None, (host, [0, 1], False), ("other", [0], False)], [None, None, None]])
+    assert creator._start_store_host_donor(detect, agree, 0) == "donor"
+    assert started[0]["numa_nodes"] == [0, 1]
+    split = ScriptedDist([[None, (host, [1], False)], [None, None]])
+    with pytest.raises(ValueError, match="different CPU NUMA nodes"):
+        creator._start_store_host_donor(detect, split, 0)
+    assert split.answers == []  # the refusal was voted on, not raised before the vote
+
+    # The node communicator split is a collective: every rank takes it before
+    # the vote, even one whose socket detection fails.
+    order = []
+
+    def size():
+        order.append("split")
+        return 1
+
+    def no_sockets():
+        raise OSError("no sysfs")
+
+    monkeypatch.setattr(creator, "local_mpi_size", size)
+    monkeypatch.setattr(creator, "cpu_numa_nodes", no_sockets)
+
+    class OrderedDist(ScriptedDist):
+        def allgather(self, obj):
+            order.append("allgather")
+            return super().allgather(obj)
+
+    broken = OrderedDist([[None, (host, None, False)], [None, None]])
+    with pytest.raises(OSError, match="no sysfs"):
+        creator._start_store_host_donor(detect, broken, 0)
+    assert order == ["split", "allgather", "allgather"] and broken.answers == []
+    monkeypatch.setattr(creator, "cpu_numa_nodes", lambda: [0, 1])
+
+    # More ranks than GPUs on a node: rank and size come from one communicator.
+    started.clear()
+    monkeypatch.setattr(creator, "local_mpi_size", lambda: 8)
+    monkeypatch.setattr(creator, "local_mpi_comm", lambda: SimpleNamespace(Get_rank=lambda: 5))
+    ok = ScriptedDist([[None, (host, None, False)], [None, None]])
+    assert creator._start_store_host_donor(fixed, ok, 5) == "donor"
+    assert (started[0]["local_rank"], started[0]["local_size"]) == (5, 8)
+
+
+def test_mpi_disabled_rank_refuses_before_planning(monkeypatch):
+    creator = _creator()
+    started = []
+    monkeypatch.setattr(creator, "start_store_host_donor", lambda config, **kw: started.append(kw))
+    monkeypatch.setattr(creator, "mpi_disabled", lambda: True)
+    host = creator.platform.node()
+    fixed = SimpleNamespace(numa_nodes=[0, 1])
+    # Node-local rank and size are not consistent without MPI: refuse before planning.
+    dist = ScriptedDist([[None, (host, None, False)], [None, None]])
+    with pytest.raises(ValueError, match="TLLM_DISABLE_MPI"):
+        creator._start_store_host_donor(fixed, dist, 0)
+    assert started == []
+
+
+def test_kill_switch_must_agree_across_ranks(monkeypatch):
+    creator = _creator()
+    monkeypatch.setattr(creator, "mpi_disabled", lambda: False)
+    started, splits = [], []
+    monkeypatch.setattr(creator, "start_store_host_donor", lambda config, **kw: started.append(kw))
+    monkeypatch.setattr(creator, "local_mpi_size", lambda: splits.append(1) or 1)
+    fixed = SimpleNamespace(numa_nodes=[0, 1])
+    host = creator.platform.node()
+    # This rank is enabled, another is disabled: every rank fails, none starts.
+    mixed = ScriptedDist([[None, (host, None, True)], [None, None]])
+    with pytest.raises(ValueError, match="differs across ranks"):
+        creator._start_store_host_donor(fixed, mixed, 0)
+    assert mixed.answers == []
+    # Disabled everywhere: every rank skips the donor, with no vote.
+    monkeypatch.setenv(shd.DISABLE_ENV, "1")
+    off = ScriptedDist([[None, (host, None, True)]])
+    assert creator._start_store_host_donor(fixed, off, 0) is None
+    assert off.answers == []
+    # The node split is collective, so a disabled rank takes it too; nothing started.
+    assert splits == [1, 1] and started == []
+
+
+def test_failed_construction_keeps_another_executors_donor(monkeypatch):
+    creator = _construction_creator(monkeypatch)
+    existing = SimpleNamespace(close=lambda: True)
+    monkeypatch.setattr(shd, "_ACTIVE", existing)
+
+    def rejected(**kwargs):
+        raise RuntimeError("store_host_donor already active")
+
+    monkeypatch.setattr(creator, "_create_py_executor_impl", rejected)
+    with pytest.raises(RuntimeError, match="already active"):
+        creator.create_py_executor(llm_args=None)
+    assert shd.active_donor() is existing
+
+    closed = []
+    started = SimpleNamespace(close=lambda: closed.append(True) or True)
+
+    def starts_then_fails(**kwargs):
+        shd._ACTIVE = started
+        creator._construction_donors.donors.append(started)
+        raise RuntimeError("model load failed")
+
+    monkeypatch.setattr(shd, "_ACTIVE", None)
+    monkeypatch.setattr(creator, "_create_py_executor_impl", starts_then_fails)
+    with pytest.raises(RuntimeError, match="model load failed"):
+        creator.create_py_executor(llm_args=None)
+    assert closed == [True] and shd.active_donor() is None
+
+
+def test_executor_shutdown_retires_donor_after_worker_join(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor import py_executor as pe
+
+    order = []
+    donor = object()
+
+    def event():
+        return SimpleNamespace(set=lambda: None, wait=lambda: None)
+
+    executor = SimpleNamespace(
+        _openengine_node_server=None,
+        executor_request_queue=SimpleNamespace(enqueue_shutdown_request=lambda: None),
+        shutdown_event=event(),
+        enable_attention_dp=False,
+        kv_connector_manager=None,
+        _kv_connector_failed=False,
+        _profile_manager=SimpleNamespace(cleanup=lambda: None),
+        hang_detector=SimpleNamespace(detected=lambda: False),
+        _pp_mpi_progress_stop=event(),
+        worker_thread=SimpleNamespace(join=lambda: order.append("join")),
+        store_host_donor=donor,
+        dist=SimpleNamespace(pp_size=1),
+        _shutdown_sleep_wakeup_listeners=lambda: None,
+        sampler=object(),
+        worker_started=True,
+        model_engine=None,
+        draft_model_engine=None,
+        kv_cache_transceiver=None,
+        resource_manager=SimpleNamespace(resource_managers={}),
+        _release_execution_pools=lambda: True,
+        _release_memory_monitor=lambda: None,
+        _shutdown_resource_managers=lambda managers: None,
+    )
+    executor._retire_store_host_donor = lambda: pe.PyExecutor._retire_store_host_donor(executor)
+    results = iter([False, True])
+    monkeypatch.setattr(shd, "close_active_donor", lambda: order.append("donor") or next(results))
+    monkeypatch.setattr(pe.torch.cuda, "is_available", lambda: False)
+    assert pe.PyExecutor._release_execution_resources(executor)
+    assert order == ["join", "donor"]
+    # A donor that could not be retired stays referenced, still registered.
+    assert executor.store_host_donor is donor
+    # A later cleanup call, after the runtime shut down, retries it.
+    executor._shutdown_runtime_complete = True
+    assert pe.PyExecutor._release_execution_resources(executor)
+    assert order == ["join", "donor", "donor"] and executor.store_host_donor is None
