@@ -602,7 +602,6 @@ class TestKimiK3(LlmapiAccuracyTestHarness):
         assert outputs[0].outputs[0].token_ids == [forced_token_id] * output_length
 
 
-@pytest.mark.timeout(3600)
 # TP8 leaves ~182 GiB of weights per GPU before any KV cache, past what a
 # 184 GiB B200/GB200 part holds. Scheduled on 2x4 GB300
 # (l0_gb300_multi_nodes_node2_gpu8).
