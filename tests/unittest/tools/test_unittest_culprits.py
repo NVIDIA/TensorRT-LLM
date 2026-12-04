@@ -12,12 +12,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for artifact names, culprit attribution and parallel-config lookup in the unittest wrapper."""
+"""Tests for artifact names, culprit attribution, parallel-config lookup and phases in the unittest wrapper."""
 
 import importlib.util
 import sys
 import types
+import warnings
 from pathlib import Path
+from subprocess import CalledProcessError
+from types import SimpleNamespace
+from xml.etree import ElementTree
 
 import pytest
 
@@ -368,3 +372,210 @@ def test_unittests_exposes_only_generic_runner() -> None:
         or (name.startswith("Test") and isinstance(value, type))
     )
     assert exported_tests == ["test_unittests_v2"]
+
+
+def _write_junit(path: str, tests: dict[str, str]) -> None:
+    cases = "".join(
+        f'<testcase classname="test_fake" name="{name}" time="0.1">'
+        + ('<failure message="failed"/>' if outcome == "failed" else "")
+        + "</testcase>"
+        for name, outcome in tests.items()
+    )
+    failures = sum(outcome == "failed" for outcome in tests.values())
+    Path(path).write_text(
+        '<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest" errors="0" '
+        f'failures="{failures}" skipped="0" tests="{len(tests)}" time="1.0">{cases}'
+        "</testsuite></testsuites>"
+    )
+
+
+def _report_outcomes(report: Path) -> dict[str, str]:
+    return {
+        case.get("name"): "failed" if case.find("failure") is not None else "passed"
+        for case in ElementTree.parse(report).getroot().iter("testcase")
+    }
+
+
+class _ScriptedVenv:
+    """Stands in for the inner pytest runs of the wrapper, one scripted run per call.
+
+    Each run may list the no_xdist node IDs a parallel phase leaves behind
+    (``serial_list``), the tests its JUnit report holds (``tests``; ``None`` writes
+    no report) and its exit code (``returncode``).
+    """
+
+    def __init__(self, runs: list[dict]) -> None:
+        self.runs = list(runs)
+        self.commands: list[list[str]] = []
+
+    def run_cmd(self, cmd, cwd=None, env=None) -> None:
+        self.commands.append(list(cmd))
+        run = self.runs.pop(0)
+        options = dict(arg.split("=", 1) for arg in cmd if arg.startswith("--") and "=" in arg)
+        if "serial_list" in run:
+            Path(options["--xdist-serial-tests"]).write_text(
+                "".join(f"{nodeid}\n" for nodeid in run["serial_list"])
+            )
+        if run.get("tests") is not None:
+            _write_junit(options["--periodic-junit-xmlpath"], run["tests"])
+        if run.get("returncode", 0):
+            raise CalledProcessError(run["returncode"], cmd)
+
+    def phases(self) -> list[str]:
+        """Name each run by its --xdist-phase, or "retry" for the serial --lf rerun."""
+        names = []
+        for cmd in self.commands:
+            phase = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--xdist-phase="))
+            names.append("retry" if "--lf" in cmd else phase)
+        return names
+
+
+def _no_nvml() -> types.ModuleType:
+    module = types.ModuleType("pynvml")
+
+    class NVMLError(Exception):
+        pass
+
+    def nvml_init() -> None:
+        raise NVMLError("no NVML in this test")
+
+    module.NVMLError = NVMLError
+    module.nvmlInit = nvml_init
+    return module
+
+
+def _run_with_two_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, venv: _ScriptedVenv
+) -> Path:
+    """Run the wrapper on a fake case with two workers and return its final report."""
+    monkeypatch.setenv("LLM_TEST_PARALLEL_OVERRIDE", "2")
+    monkeypatch.setitem(sys.modules, "pynvml", _no_nvml())
+    options = {"--run-ray": False}
+    request = SimpleNamespace(
+        config=SimpleNamespace(getoption=lambda name, default=None: options.get(name, default))
+    )
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    case = "unittest/fake"
+    with warnings.catch_warnings():
+        # The fake case has no parallel config entry; the override sets the workers.
+        warnings.filterwarnings(
+            "ignore", message="Cannot find parallel config entry", category=UserWarning
+        )
+        _TEST_UNITTESTS.test_unittests_v2(str(tmp_path), venv, case, str(output_dir), request)
+    return output_dir / f"results-sub-unittests-{_unittest_case_filename(case)}.xml"
+
+
+def test_worker_run_without_no_xdist_tests_is_one_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv([{"serial_list": [], "tests": {"t1": "passed", "t2": "passed"}}])
+
+    report = _run_with_two_workers(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel"]
+    assert venv.commands[0][venv.commands[0].index("-n") + 1] == "2"
+    assert _report_outcomes(report) == {"t1": "passed", "t2": "passed"}
+    assert not list(report.parent.glob("no-xdist-tests-*"))
+
+
+def test_no_xdist_tests_run_serially_after_the_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv(
+        [
+            {"serial_list": ["unittest/fake/test_a.py::test_alone"], "tests": {"t1": "passed"}},
+            {"tests": {"test_alone": "passed"}},
+        ]
+    )
+
+    report = _run_with_two_workers(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel", "serial"]
+    serial = venv.commands[1]
+    assert "-n" not in serial and serial[serial.index("-p") + 1] == "no:xdist"
+    assert _report_outcomes(report) == {"t1": "passed", "test_alone": "passed"}
+    assert not list(report.parent.glob("no-xdist-tests-*"))
+
+
+def test_bundle_of_only_no_xdist_tests_reports_the_serial_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Deselecting every test leaves the parallel phase with exit code 5 and no report.
+    venv = _ScriptedVenv(
+        [
+            {"serial_list": ["unittest/fake/test_a.py::test_alone"], "returncode": 5},
+            {"tests": {"test_alone": "passed"}},
+        ]
+    )
+
+    report = _run_with_two_workers(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel", "serial"]
+    assert _report_outcomes(report) == {"test_alone": "passed"}
+
+
+def test_failed_parallel_phase_retries_before_the_serial_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv(
+        [
+            {
+                "serial_list": ["unittest/fake/test_a.py::test_alone"],
+                "tests": {"t1": "passed", "t2": "failed"},
+                "returncode": 1,
+            },
+            {"tests": {"t2": "passed"}},
+            {"tests": {"test_alone": "passed"}},
+        ]
+    )
+
+    report = _run_with_two_workers(tmp_path, monkeypatch, venv)
+
+    # The retry keeps deselecting no_xdist tests, so they run once, in the serial phase.
+    assert venv.phases() == ["parallel", "retry", "serial"]
+    assert _report_outcomes(report) == {"t1": "passed", "t2": "passed", "test_alone": "passed"}
+
+
+def test_failed_serial_phase_fails_the_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv(
+        [
+            {"serial_list": ["unittest/fake/test_a.py::test_alone"], "tests": {"t1": "passed"}},
+            {"tests": {"test_alone": "failed"}, "returncode": 1},
+        ]
+    )
+
+    with pytest.raises(AssertionError, match="failure reported in unittests") as error:
+        _run_with_two_workers(tmp_path, monkeypatch, venv)
+
+    assert "FAILED test_fake::test_alone" in str(error.value)
+    assert venv.phases() == ["parallel", "serial"]
+
+
+def test_serial_phase_without_report_is_fatal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv(
+        [
+            {"serial_list": ["unittest/fake/test_a.py::test_alone"], "tests": {"t1": "passed"}},
+            {"returncode": 1},
+        ]
+    )
+
+    with pytest.raises(AssertionError, match=r"\(no_xdist phase\)"):
+        _run_with_two_workers(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel", "serial"]
+
+
+def test_parallel_phase_without_report_or_no_xdist_tests_is_fatal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv([{"serial_list": [], "returncode": 5}])
+
+    with pytest.raises(AssertionError, match=r"\(parallel phase\)"):
+        _run_with_two_workers(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel"]
