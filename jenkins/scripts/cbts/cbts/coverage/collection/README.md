@@ -31,7 +31,9 @@ PYTHONPATH=jenkins/scripts/cbts python3 -m cbts.command coverage collection pyst
 ```
 
 The post-merge coverage stage retains its ten-minute timeout; early architecture uploads retain
-their fifteen-minute timeout. AI analysis runs after artifact tasks. Normal PR CI can test the
+their fifteen-minute timeout. AI analysis remains parallel: its HTTP request runs on the agent
+through `sh`, with a 15-second connection timeout and a 540-second total request timeout inside
+the existing ten-minute AI stage budget. Normal PR CI can test the
 reporter, but collection is gated on a `PostMerge` job name, so an end-to-end Jenkins check needs
 a dedicated replay/job using the PR code and retained coverage inputs.
 
