@@ -1,6 +1,6 @@
 # MiniMax-H3 on Rubin: optimized configs and results
 
-NVIDIA VR200 (Rubin, SM 107), one node of 4 GPUs. TensorRT-LLM VisualGen. Two recipes: NVFP4 and FP8. All configurations (shipping BF16, NVFP4, and FP8) were verified out of the box at 50 sampler steps in the `feat/minimax-h3-rubin` release container (`1.4.0a0.dev202611260037`) on both VR200 (SM 107) and Blackwell GB300 (SM 103).
+NVIDIA VR200 (Rubin, SM 107), one node of 4 GPUs. TensorRT-LLM VisualGen. Two recipes: NVFP4 and FP8. All configurations (shipping BF16, NVFP4, and FP8) were verified out of the box at 50 sampler steps in the `feat/minimax-h3-rubin` release container (`1.4.0a0.dev202612031822`) on both VR200 (SM 107) and Blackwell GB300 (SM 103).
 
 ## TL;DR
 
@@ -13,7 +13,7 @@ Two recipes serve MiniMax-H3 text-to-video-with-audio on Rubin. The NVFP4 recipe
 | **Shipping BF16 (baseline)** | BF16 weights, CuTeDSL attention on one GPU and FlashAttention-4 one CTA (`FA_DISABLE_2CTA=1` measured reference) on four, `torch.compile` on, CUDA graphs off | reference |
 
 - **Workload and topology**: the 38k shape (768 × 1344, 124 frames, 5.2 s, 50 sampler steps, 38,169 tokens) on one node with 4 GPUs, defined in sections 2 and 3. One GPU is the communication-free control. The latency comparison uses one request (the shipped request JSON, seed 42); quality uses twelve prompts.
-- **One branch carries both recipes**: `feat/minimax-h3-rubin` of `NVIDIA/TensorRT-LLM`. The release container built from that branch (`nvcr.io/nvidia/tensorrt-llm/release:feat-minimax-h3-rubin-1.4.0a0.dev202611260037`) carries the wheel, cuDNN, and the deployment files, so deployment needs no build. It uses the standard serving path: `trtllm-serve` with a YAML, a request JSON, and the benchmark client that ships with TensorRT-LLM (section 0).
+- **One branch carries both recipes**: `feat/minimax-h3-rubin` of `NVIDIA/TensorRT-LLM`. The release container built from that branch (`nvcr.io/nvidia/tensorrt-llm/release:feat-minimax-h3-rubin-1.4.0a0.dev202612031822`) carries the wheel, cuDNN, and the deployment files, so deployment needs no build. It uses the standard serving path: `trtllm-serve` with a YAML, a request JSON, and the benchmark client that ships with TensorRT-LLM (section 0).
 - **Branch state**: the scenarios are on the side branch and not merged to `main` yet; section 5.5 lists what is mirrored from pull requests and what exists only on the branch.
 - **Blackwell reference**: GB300 (4 × GB300 per node), verified in the same release container with the same request and checkpoints. On one GPU and on four-GPU NVFP4, GB300 runs the family pipeline (the SM 107 scenarios require SM 107); on four-GPU FP8, GB300 runs the four-GPU static FP8 scenario (`minimax-h3-fp8-4gpu.yaml`). Both recipes are faster than shipping BF16 on GB300 as well.
 
@@ -38,7 +38,7 @@ Serve the NVFP4 or FP8 recipe on one node with 4 Rubin (VR200) GPUs, using the r
 
 ```bash
 # once: pull the image
-export IMAGE="nvcr.io/nvidia/tensorrt-llm/release:feat-minimax-h3-rubin-1.4.0a0.dev202611260037"
+export IMAGE="nvcr.io/nvidia/tensorrt-llm/release:feat-minimax-h3-rubin-1.4.0a0.dev202612031822"
 export S="/path/to/storage"   # storage root holding checkpoints and output directory
 docker pull "$IMAGE"
 
@@ -146,7 +146,7 @@ MiniMax-H3 (text-to-video-with-audio, 50-block transformer over a packed video +
 - **NVFP4**: checkpoint `nvidia/MiniMax-H3-NVFP4`, static NVFP4 on 248 block Linears, 30 Linear groups with the largest output error kept in BF16, SM 107 dense FP8 attention (`trtllm-gen-fp16sm` default, selected via `backend: CUDNN` + FP8 Q/K/V), fused step kernels, and FP8 tiled VAE decoder. One YAML key selects all of it: `pipeline_config.visual_gen_scenario: require`.
 - **FP8 (quality first)**: checkpoint `nvidia/MiniMax-H3-FP8`, a static per-tensor FP8 export keeping eight blocks' main Linears in BF16. On one SM 107 GPU, `visual_gen_scenario: require` selects `MiniMaxH3Fp8Sm107U1Pipeline` (`trtllm-gen-fp16sm` FP8 attention, fused kernels, FP8 tiled VAE decoder; requires `NVIDIA_TF32_OVERRIDE=0` from process start). On four GPUs (SM 103 or SM 107), the same key selects `MiniMaxH3Fp8U4Pipeline` (synchronous Ulysses 4 with packed FP8 exchange; `trtllm-gen-fp16sm` with Direct FP8 output on SM 107, dense `cuDNN` FP8 on SM 103).
 
-**Latency ordering.** The table gives the order on the 38k workload (768 × 1344, 124 frames, 5.2 s), verified out of the box in the `feat/minimax-h3-rubin` release container (`1.4.0a0.dev202611260037`). Latency is given as an ordering only; measure a deployment with the benchmark client of section 0.
+**Latency ordering.** The table gives the order on the 38k workload (768 × 1344, 124 frames, 5.2 s), verified out of the box in the `feat/minimax-h3-rubin` release container (`1.4.0a0.dev202612031822`). Latency is given as an ordering only; measure a deployment with the benchmark client of section 0.
 
 | Platform | Latency order, on 1 GPU and on 4 GPUs (U4) |
 | --- | --- |
@@ -190,7 +190,7 @@ Out of scope here: two GPUs on one node and eight GPUs across two nodes (the opt
 
 ## 4. Results detail
 
-**Protocol**: 50 sampler steps in the `feat/minimax-h3-rubin` release container (`1.4.0a0.dev202611260037`); one warm-up and timed generations per launch. Latency is compared as the pipeline generation time of an in-process run, with no HTTP and no video encode (section 0 step 6 for the server-side benchmark metric). Latency is given as an ordering only.
+**Protocol**: 50 sampler steps in the `feat/minimax-h3-rubin` release container (`1.4.0a0.dev202612031822`); one warm-up and timed generations per launch. Latency is compared as the pipeline generation time of an in-process run, with no HTTP and no video encode (section 0 step 6 for the server-side benchmark metric). Latency is given as an ordering only.
 
 ### 4.1 1 GPU (U1)
 
@@ -285,7 +285,7 @@ The scenario default is `fp8_scale_fusion: qkstatic` and needs no external scale
 
 | Item | Value |
 | --- | --- |
-| **Integration branch** | `feat/minimax-h3-rubin` in `NVIDIA/TensorRT-LLM`, a side branch of `main`. The release container (`1.4.0a0.dev202611260037`) is built from its tip. The merge to `main` is tracked separately. |
+| **Integration branch** | `feat/minimax-h3-rubin` in `NVIDIA/TensorRT-LLM`, a side branch of `main`. The release container (`1.4.0a0.dev202612031822`) is built from its tip. The merge to `main` is tracked separately. |
 | **Environment** | the release image as shipped, with no wheel install, no cuDNN override on `LD_LIBRARY_PATH`, and no `PYTHONPATH` overlay; `OMP_NUM_THREADS=8`; on four GPUs `NCCL_PROTO=Simple`, `NCCL_MIN_CTAS=64`, `NCCL_MAX_CTAS=64`; `NVIDIA_TF32_OVERRIDE=0` for one-GPU FP8 on SM 107. The base image omits `ffmpeg` (section 0 step 2). |
 | **Verification** | scenario device tests on the branch; out-of-the-box runs and 12-prompt LPIPS in the release container for BF16, NVFP4, and FP8 across 1-GPU and 4-GPU VR200 and GB300 (section 4); HTTP serving verified end to end (section 0). |
 | **Not on `main`** | all of it. Open pull requests mirrored on the branch include static NVFP4 checkpoint loading, FA4 2-CTA for MiniMax-H3, and cuDNN FP8 attention on SM 107. Branch-only additions include dense FP8 FMHA with strided inputs and skip-correction threshold, SM107a FP16-softmax FMHA cubins, pre-quantized FP8 attention inputs with packed Ulysses exchange, MiniMax-H3 specialization hooks, the NVFP4 and FP8 scenario packages (`minimax_h3_nvfp4__sm_107__u1_u4/`, `minimax_h3_fp8__sm_107__u1/`, `minimax_h3_fp8__sm_103_107__u4/`), mixed-precision checkpoint loading, docs, and tests. |
