@@ -550,6 +550,22 @@ def _normalize_qwen35_exclude_modules(model_config, keep_lm_head_quant=False):
     qc.exclude_modules = sorted(normalized)
 
 
+def _moe_tactic_pins_w4a16_nvfp4(model_config: ModelConfig) -> bool:
+    """Whether ``moe_config.tactic`` names W4A16_NVFP4 MoE implementations but
+    no NVFP4 (W4A4) one, e.g. ``flashinfer.cutedsl.b12x.w4a16_nvfp4``."""
+    tactic = getattr(model_config, "moe_tactic", None)
+    if tactic is None:
+        return False
+    from ..moe.fused_moe.impl_contract import canonical_quant, normalize_quant
+    from ..moe.fused_moe.moe_resolution import moe_impl_request
+
+    quants = moe_impl_request(tactic=tactic).identity_quants()
+    return (
+        normalize_quant(canonical_quant(QuantAlgo.W4A16_NVFP4)) in quants
+        and normalize_quant(canonical_quant(QuantAlgo.NVFP4)) not in quants
+    )
+
+
 def _normalize_qwen35_quant_config_dict(
     model_config: ModelConfig, keep_lm_head_quant: bool = False
 ) -> None:
@@ -569,7 +585,8 @@ def _normalize_qwen35_quant_config_dict(
     scales -- provided the checkpoint uses 16-element scale blocks. On SM120/121
     the routed experts are promoted too: the b12x NVFP4 leaf runs the
     checkpoint's calibrated W4A4 mode (CUTLASS NVFP4 takes prefill chunks),
-    while dense MLP and lm_head stay on Marlin W4A16. 32-element
+    while dense MLP and lm_head stay on Marlin W4A16, and a ``moe_config.tactic``
+    naming only W4A16_NVFP4 implementations keeps them on W4A16. 32-element
     dense weight-only exports (``group_size=32``) stay on the W4A16
     dequantization path because the W4A4 GEMMs cannot consume them. MoE expert
     entries with 32-element blocks are rejected before promotion. Dense MLP keys of
@@ -601,9 +618,12 @@ def _normalize_qwen35_quant_config_dict(
     sm_version = get_sm_version()
     # SM100/103 promote every W4A16_NVFP4 entry the W4A4 GEMMs can take
     # (routed experts, dense MLP, lm_head). SM120/121 promote only the routed
-    # experts, for the b12x NVFP4 leaf; dense MLP and lm_head keep Marlin W4A16.
+    # experts, for the b12x NVFP4 leaf, unless the MoE tactic pins W4A16; dense
+    # MLP and lm_head keep Marlin W4A16.
     convert_to_nvfp4 = sm_version in (100, 103)
-    convert_experts_to_nvfp4 = convert_to_nvfp4 or is_sm_120f(sm_version)
+    convert_experts_to_nvfp4 = convert_to_nvfp4 or (
+        is_sm_120f(sm_version) and not _moe_tactic_pins_w4a16_nvfp4(model_config)
+    )
 
     normalized = {}
     in_proj_fp8 = {}

@@ -494,23 +494,34 @@ def test_qwen35_fuses_fp8_linear_attn_in_proj_entries(
 
 
 @pytest.mark.parametrize(
-    ("sm_version", "expected_dense_algo", "expected_experts_algo"),
+    ("sm_version", "moe_tactic", "expected_dense_algo", "expected_experts_algo"),
     [
-        (90, QuantAlgo.W4A16_NVFP4, QuantAlgo.W4A16_NVFP4),
-        (100, QuantAlgo.NVFP4, QuantAlgo.NVFP4),
-        (103, QuantAlgo.NVFP4, QuantAlgo.NVFP4),
+        (90, None, QuantAlgo.W4A16_NVFP4, QuantAlgo.W4A16_NVFP4),
+        (100, None, QuantAlgo.NVFP4, QuantAlgo.NVFP4),
+        (103, None, QuantAlgo.NVFP4, QuantAlgo.NVFP4),
         # SM120/121: routed experts run the checkpoint's W4A4 mode on the b12x
         # NVFP4 leaf; dense MLP stays on Marlin W4A16.
-        (120, QuantAlgo.W4A16_NVFP4, QuantAlgo.NVFP4),
-        (121, QuantAlgo.W4A16_NVFP4, QuantAlgo.NVFP4),
+        (120, None, QuantAlgo.W4A16_NVFP4, QuantAlgo.NVFP4),
+        (121, None, QuantAlgo.W4A16_NVFP4, QuantAlgo.NVFP4),
+        # A tactic naming only the W4A16 leaf keeps the experts on W4A16.
+        (
+            120,
+            "flashinfer.cutedsl.b12x.w4a16_nvfp4",
+            QuantAlgo.W4A16_NVFP4,
+            QuantAlgo.W4A16_NVFP4,
+        ),
     ],
 )
 def test_qwen35_dense_vl_preserves_w4a16_nvfp4_behavior(
-    sm_version: int, expected_dense_algo: QuantAlgo, expected_experts_algo: QuantAlgo
+    sm_version: int,
+    moe_tactic: Optional[str],
+    expected_dense_algo: QuantAlgo,
+    expected_experts_algo: QuantAlgo,
 ) -> None:
     w4a16 = QuantConfig(quant_algo=QuantAlgo.W4A16_NVFP4, group_size=16)
     model_config = SimpleNamespace(
         pretrained_config=SimpleNamespace(num_hidden_layers=64),
+        moe_tactic=moe_tactic,
         quant_config_dict={
             "model.language_model.layers.0.mlp.gate_proj": w4a16,
             "model.language_model.layers.1.mlp.experts": w4a16,

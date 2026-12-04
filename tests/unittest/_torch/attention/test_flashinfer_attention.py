@@ -1947,13 +1947,19 @@ _PRIMS_ELIGIBLE = dict(num_heads=16,
         ({
             "head_dim": 80
         }, False),
+        ({
+            "page_size": 256
+        }, False),
     ],
-    ids=["fp8_kv", "bf16_kv", "custom_mask", "head_dim_80"])
+    ids=["fp8_kv", "bf16_kv", "custom_mask", "head_dim_80", "page_size_256"])
 def test_prims_fp8_prefill_routing(monkeypatch, plan_overrides, expected):
     """FP8-KV paged prefill moves from FA2 to cute-dsl-prims only where prims
     serves the same call."""
     monkeypatch.setattr(flashinfer_backend, "_is_sm120_prims_prefill_arch",
                         lambda: True)
-    plan_params = PlanParams(**{**_PRIMS_ELIGIBLE, **plan_overrides})
+    overrides = dict(plan_overrides)
+    page_size = overrides.pop("page_size", 32)
+    plan_params = PlanParams(**{**_PRIMS_ELIGIBLE, **overrides})
     assert flashinfer_backend._use_prims_fp8_prefill(plan_params, "fa2", "HND",
+                                                     page_size,
                                                      False) is expected

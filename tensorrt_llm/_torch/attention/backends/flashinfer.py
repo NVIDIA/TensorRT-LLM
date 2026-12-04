@@ -97,8 +97,9 @@ def _softmax_scale(head_dim: int, q_scaling: Optional[float]) -> float:
 
 
 _PRIMS_PREFILL_BACKEND = "cute-dsl-prims"
-# Head dims FlashInfer 0.7.3's cute-dsl-prims plan accepts.
+# Head dims and page sizes FlashInfer 0.7.3's cute-dsl-prims plan accepts.
 _PRIMS_PREFILL_HEAD_DIMS = (32, 64, 128, 256)
+_PRIMS_PREFILL_PAGE_SIZES = (16, 32, 64, 128)
 
 
 def _is_sm120_prims_prefill_arch() -> bool:
@@ -109,7 +110,8 @@ def _is_sm120_prims_prefill_arch() -> bool:
 
 
 def _use_prims_fp8_prefill(plan_params: "PlanParams", flashinfer_backend: str,
-                           kv_layout: str, is_cuda_graph: bool) -> bool:
+                           kv_layout: str, page_size: int,
+                           is_cuda_graph: bool) -> bool:
     """Whether paged prefill runs on FlashInfer's ``cute-dsl-prims`` backend.
 
     Only taken when the KV cache is already FP8: its dtype comes from
@@ -118,14 +120,16 @@ def _use_prims_fp8_prefill(plan_params: "PlanParams", flashinfer_backend: str,
     default FA2 prefill upcasts those FP8 K/V to BF16; ``cute-dsl-prims``
     computes QK^T and PV in FP8 instead (Q is cast to the cache dtype in
     ``forward``, output stays in Q's dtype). It replaces FA2 only where it
-    serves the same call: an HND cache, a head dim prims supports, a plain
-    causal or full mask (no custom mask, no sliding window) and an eager plan.
+    serves the same call: an HND cache, a head dim and page size prims
+    supports, a plain causal or full mask (no custom mask, no sliding window)
+    and an eager plan.
     """
     return (flashinfer_backend == "fa2" and not is_cuda_graph
             and kv_layout == "HND"
             and plan_params.kv_dtype == torch.float8_e4m3fn
             and plan_params.q_dtype in (torch.bfloat16, torch.float16)
             and plan_params.head_dim in _PRIMS_PREFILL_HEAD_DIMS
+            and page_size in _PRIMS_PREFILL_PAGE_SIZES
             and plan_params.attention_mask_data is None
             and (plan_params.window_left is None or plan_params.window_left < 0)
             and _is_sm120_prims_prefill_arch())
@@ -2521,6 +2525,7 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             use_prims_prefill = _use_prims_fp8_prefill(plan_params,
                                                        flashinfer_backend,
                                                        self.kv_layout,
+                                                       self.page_size,
                                                        self.is_cuda_graph)
         else:
             use_prims_prefill = (
