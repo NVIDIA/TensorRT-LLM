@@ -93,7 +93,8 @@ request says how it is served: no agent then writes serving or test code, and th
 for every model. It needs an anchor row for the disagg unit and its benchmark's data where the gates
 run (`accuracy.dataset_path` or the offline caches); the benchmark runs under `evaluator_kwargs`,
 which reach `trtllm-eval` as flags, and is held to `accuracy_core`'s threshold against its
-references row.
+references row. The deployment proxy scores text completions. For MMMU, select a multimodal
+benchmark test with `pytest:`.
 
 `verification.disagg.<test>.pytest` is the other way: the flow deploys nothing of its own and runs
 the named in-tree pytest node. The test file, class and function must already exist in the tree

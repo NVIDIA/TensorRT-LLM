@@ -22,7 +22,7 @@ from typing import Any, Mapping
 
 #: The tree's accuracy tasks: each states its hypothesis test's constants as class attributes.
 ACCURACY_CORE = "tests/integration/defs/accuracy/accuracy_core.py"
-_TEST_CONSTANTS = ("ALPHA", "SIGMA", "NUM_SAMPLES", "HIGHER_IS_BETTER", "NUM_SUBJECTS")
+_TEST_CONSTANTS = ("ALPHA", "SIGMA", "NUM_SAMPLES", "HIGHER_IS_BETTER")
 
 
 @dataclass(frozen=True)
@@ -119,34 +119,6 @@ def hypothesis_threshold(
     return Threshold(value, reference, alpha, sigma, samples, higher, explicit=explicit is not None)
 
 
-def _num_subjects(repo: str | Path, task: str) -> int:
-    """How many subjects ``task`` applies its evaluator's ``num_samples`` limit to (1 if flat)."""
-    subjects = task_constants(repo, task).get("NUM_SUBJECTS")
-    if isinstance(subjects, int) and not isinstance(subjects, bool) and subjects > 1:
-        return subjects
-    return 1
-
-
-def evaluator_num_samples(repo: str | Path, task: str, total_samples: int) -> int:
-    """Convert a reference row's total sample count into the evaluator's ``--num_samples`` limit.
-
-    Matches ``AccuracyTask.evaluator_num_samples`` (e.g. ``MMMU`` divides by ``NUM_SUBJECTS``).
-    """
-    subjects = _num_subjects(repo, task)
-    if subjects == 1:
-        return total_samples
-    if total_samples != 1 and total_samples % subjects != 0:
-        raise ValueError(
-            f"{task} num_samples={total_samples} must split evenly across {subjects} subjects"
-        )
-    return max(total_samples // subjects, 1)
-
-
-def total_num_samples(repo: str | Path, task: str, evaluator_samples: int) -> int:
-    """Convert an explicit evaluator ``num_samples`` limit into total expected questions."""
-    return evaluator_samples * _num_subjects(repo, task)
-
-
 def eval_arguments(evaluator_kwargs: Mapping[str, Any] | None) -> list[str]:
     """``trtllm-eval``'s flags for ``accuracy.evaluator_kwargs``, the protocol ``accuracy_core`` passes.
 
@@ -201,9 +173,7 @@ __all__ = [
     "ACCURACY_CORE",
     "Threshold",
     "eval_arguments",
-    "evaluator_num_samples",
     "hypothesis_threshold",
     "judge_score",
     "task_constants",
-    "total_num_samples",
 ]

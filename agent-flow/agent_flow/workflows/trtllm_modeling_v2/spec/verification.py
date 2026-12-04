@@ -548,11 +548,8 @@ def apply(flow: list[Test], data: Mapping[str, Any]) -> list[Test]:
                 problems.append(
                     f"'{where}' needs 'deployment' (`config`, `context`, `generation`) or 'pytest'"
                 )
-            elif len(test.datasets) != 1 or test.datasets[0] not in BENCHMARKS:
-                problems.append(
-                    f"'{where}' serves a disaggregated deployment and scores one benchmark "
-                    f"from {sorted(BENCHMARKS)}, not {list(test.datasets)}"
-                )
+            elif problem := deployment_dataset_error(test.datasets):
+                problems.append(f"'{where}.datasets' {problem}")
         if (test.prompt is not None or test.max_tokens is not None) and test.runner != RUN_SERVE:
             problems.append(f"'{where}' sets 'prompt'/'max_tokens', which only a serve test reads")
         if test.gang_nodes > 1 and (test.runner != RUN_PYTEST or test.members):
@@ -585,6 +582,14 @@ def apply(flow: list[Test], data: Mapping[str, Any]) -> list[Test]:
     if problems:
         raise ValueError("; ".join(problems))
     return out
+
+
+def e2e_control_env(name: str) -> bool:
+    """Whether the launcher owns this variable for dataset selection or scoring."""
+    return name.startswith("MV2FLOW_E2E_") or name in (
+        "INTEGRATION_TEST",
+        "TRTLLM_ACCURACY_NO_REFERENCE",
+    )
 
 
 def validate(
@@ -749,6 +754,8 @@ def _validate_entry(
                     errors.append(
                         f"'{where}.env' names {var!r}, which is not a shell variable name"
                     )
+                elif e2e_control_env(var):
+                    errors.append(f"'{where}.env.{var}' is controlled by the test launcher")
                 elif var in HANDOVER_ENV:
                     errors.append(f"'{where}.env.{var}' is set by the flow for a whole-model test")
                 if not isinstance(value, (str, int, float, bool)):
@@ -807,12 +814,19 @@ def _validate_deployment(
     if entry.get("extra_checks") is not None:
         errors.append(f"'{where}.extra_checks' apply to the tree's e2e runner, not 'deployment'")
     datasets = entry.get("datasets")
-    if datasets is not None and isinstance(datasets, list):
-        if len(datasets) != 1 or not isinstance(datasets[0], str) or datasets[0] not in BENCHMARKS:
-            errors.append(
-                f"'{where}.datasets' with 'deployment' must name one benchmark from "
-                f"{sorted(BENCHMARKS)}"
-            )
+    if isinstance(datasets, list) and (problem := deployment_dataset_error(datasets)):
+        errors.append(f"'{where}.datasets' {problem}")
+
+
+def deployment_dataset_error(datasets: Sequence[Any]) -> str:
+    """Explain why a dataset selection cannot be scored through the text endpoint."""
+    if len(datasets) == 1 and datasets[0] == "mmmu":
+        return "cannot run mmmu on the text completion endpoint. Use 'pytest:' for multimodal deployments"
+    if len(datasets) != 1 or not isinstance(datasets[0], str) or datasets[0] not in BENCHMARKS:
+        return (
+            f"with 'deployment' must name one benchmark from {sorted(BENCHMARKS.keys() - {'mmmu'})}"
+        )
+    return ""
 
 
 def _validate_nodes(
@@ -905,13 +919,18 @@ def extra_check_function(
         function = next(
             (
                 n
-                for n in tree.body
+                for n in reversed(tree.body)
                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name
             ),
             None,
         )
         if function is None:
             continue
+        if isinstance(function, ast.AsyncFunctionDef):
+            return (
+                None,
+                f"{file}::{name} must be a synchronous function (async def cannot judge a case)",
+            )
         spec = function.args
         parameters = [*spec.posonlyargs, *spec.args]
         if len(parameters) != 1 or spec.defaults or spec.vararg or spec.kwonlyargs or spec.kwarg:
@@ -1073,6 +1092,8 @@ __all__ = [
     "changes",
     "declared",
     "defined",
+    "deployment_dataset_error",
+    "e2e_control_env",
     "entries",
     "estimate_run_minutes",
     "module_member",

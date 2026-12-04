@@ -14,6 +14,7 @@ import os
 import shlex
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,7 +22,7 @@ import pytest
 import yaml
 
 from agent_flow.workflows.trtllm_modeling_v2.checks import accuracy as accuracy_checks
-from agent_flow.workflows.trtllm_modeling_v2.checks import e2e, user_tests
+from agent_flow.workflows.trtllm_modeling_v2.checks import check_config, e2e, user_tests
 from agent_flow.workflows.trtllm_modeling_v2.infra.compute.commands import CommandResult
 from agent_flow.workflows.trtllm_modeling_v2.infra.compute.environment import RunEnvironment
 from agent_flow.workflows.trtllm_modeling_v2.infra.git import CommitPolicy, audit_commits
@@ -124,6 +125,21 @@ def test_the_flow_derives_its_tests_and_the_spec_adds_its_own(tmp_path):
     assert all(c.inputs for c in contract.checks)
     tests = {(t.feature, t.name): t for t in contract_mod.run_tests(data, world_size=4)}
     assert tests[("core", "e2e")].datasets == ("generate", "gsm8k")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "MV2FLOW_E2E_REFERENCES",
+        "MV2FLOW_E2E_CUSTOM",
+        "INTEGRATION_TEST",
+        "TRTLLM_ACCURACY_NO_REFERENCE",
+    ],
+)
+def test_spec_refuses_test_env_that_controls_scoring(tmp_path, name):
+    spec = _spec(tmp_path, {"core": {"e2e": {"env": {name: "1"}}}})
+    with pytest.raises(task_schema.TaskSchemaError, match=rf"core\.e2e\.env\.{name}.*controlled"):
+        _load(tmp_path, spec)
 
 
 def test_an_entry_named_like_a_flow_test_changes_it_and_enabled_false_drops_it(tmp_path):
@@ -422,13 +438,35 @@ def _hooks(repo: Path) -> tuple[str, str]:
 
 def test_an_extra_check_is_found_by_name_in_the_targets_file_then_the_shared_one(tmp_path):
     target_file, shared_file = _hooks(tmp_path)
+    with (tmp_path / target_file).open("a") as source:
+        source.write("async def later(result):\n    assert False\n")
     found, problems = e2e.resolve_extra_checks(
-        tmp_path, FAMILY, TARGET, ["own", "shared", "both", "takes_args", "gone"]
+        tmp_path, FAMILY, TARGET, ["own", "shared", "both", "takes_args", "gone", "later"]
     )
+    assert any("later must be a synchronous function" in problem for problem in problems)
     assert found == {"own": f"{target_file}::own", "shared": f"{shared_file}::shared"}
     assert any("both is defined in" in p and "one name, one check" in p for p in problems)
     assert any("takes_args is not f(result)" in p for p in problems)
     assert any("gone is defined in none of" in p for p in problems)
+
+
+def test_judge_digest_before_generation_follows_module_level_definitions(tmp_path):
+    target, shared = _hooks(tmp_path)
+    path = tmp_path / target
+    path.write_text('"""\ndef shared(result): pass\n"""\n')
+
+    def digest():
+        return e2e.extra_checks_digest(tmp_path, FAMILY, TARGET, ["shared"])
+
+    original = digest()
+    path.write_text(path.read_text() + "# not a definition\n")
+    assert digest() == original
+    shared_path = tmp_path / shared
+    shared_path.write_text(shared_path.read_text().replace("def shared(", "def  shared("))
+    assert digest() != original
+    changed = digest()
+    shared_path.write_text(shared_path.read_text() + "# revised judge\n")
+    assert digest() != changed
 
 
 def test_preflight_holds_an_extra_check_to_what_the_tree_defines(tmp_path):
@@ -574,6 +612,55 @@ def test_a_case_is_the_features_configuration_at_the_member_and_its_datasets(tmp
     assert acceptance["workload"]["prompts"] == ["Count to ten."] * 4
     document = e2e.build_cases(data, "Qwen/Qwen3-8B", [case])
     assert document["model_dir"] == "${LLM_MODELS_ROOT}/Qwen3-8B" and document["version"] == 1
+
+
+@pytest.mark.parametrize("ranks, limit", [(4, 16), (16, 4)])
+def test_dep_case_shares_global_engine_and_capture_batches_once(tmp_path, ranks, limit):
+    member = f"dep{ranks}"
+    batches = [1, 2, 4, 8, 16, 32, 64]
+    graphs = {"max_batch_size": 64, "batch_sizes": batches, "enable_padding": True}
+    data = _spec(
+        tmp_path,
+        members=[member],
+        variants={"capture": {"llm_api_options": {"cuda_graph_config": graphs}}},
+    )
+    data["accuracy"]["max_batch_size"] = 64
+    spec = check_config.variant_spec(data, "capture", world_size=ranks)
+    test = _test(data, "capture", "e2e")
+    llm = e2e.build_case(_environment(ranks), spec, test, member, [])["llm"]
+    assert llm["max_batch_size"] == limit
+    assert llm["cuda_graph_config"] == {
+        "max_batch_size": limit,
+        "batch_sizes": [b for b in batches if b <= limit],
+        "enable_padding": True,
+    }
+    assert spec["variants"]["capture"]["llm_api_options"]["cuda_graph_config"] == graphs
+
+
+def test_chunk_probe_uses_final_accuracy_and_test_limits(tmp_path):
+    data = _spec(
+        tmp_path,
+        variants={
+            "chunked": {
+                "runtime": {"chunked_prefill": True},
+                "llm_api_options": {"max_num_tokens": 512},
+            }
+        },
+    )
+    data["accuracy"]["max_seq_len"] = 1024
+    spec = check_config.variant_spec(data, "chunked", world_size=4)
+    test = _test(data, "chunked", "e2e")
+
+    def case(entry):
+        return e2e.build_case(_environment(), spec, entry, "tep4", [])
+
+    assert case(test)["datasets"][0]["chunk_probe_tokens"] == 1022
+    limited = case(replace(test, config={"max_seq_len": 515}))
+    assert limited["llm"]["max_seq_len"] == 515
+    assert limited["datasets"][0]["chunk_probe_tokens"] == 513
+    spec["accuracy"]["max_seq_len"] = 512
+    with pytest.raises(ValueError, match="max_seq_len 512.*leave no room"):
+        case(test)
 
 
 def _tree_runner(repo: Path = Path(__file__).resolve().parents[4]):
@@ -878,7 +965,7 @@ def test_the_generated_files_are_written_once_and_committed_as_the_run(
     assert guarded.path_problem(shared_extra) == ""
     assert guarded.path_problem(target_extra) == ""
     (repo / target_extra).write_text("def check(result):\n    return 'ok'\n", encoding="utf-8")
-    inputs = gate_inputs({}, repo)
+    inputs = gate_inputs({}, repo, target=(FAMILY, TARGET))
     assert shared_extra in inputs and target_extra in inputs
     # Modifying an extra check file on the branch surfaces a warning in the delivery report.
     base_sha = subprocess.check_output(
@@ -1295,7 +1382,8 @@ def test_a_check_runs_its_case_and_a_placeholder_row_becomes_its_first_score(tmp
     assert first.passed and first.name == "e2e" and first.measured == 88.0, first.detail
     node = e2e.node_id(FAMILY, TARGET, "core", "e2e", "tep4")
     assert node.split("/")[-1] in seen[0] and e2e.RESULTS_ENV in seen[0]
-    assert e2e.REFERENCES_ENV not in seen[0]  # the placeholder row judges the first run
+    # The placeholder row judges the first run.
+    assert f"{e2e.REFERENCES_ENV}=" in shlex.split(seen[0])
     assert "gsm8k passed (88" in first.detail
     second = CheckRunner(workflow)._gate_call(check)(shell)
     assert '{"gsm8k": 88.0}' in seen[1] and "replaced the placeholder 10" in second.detail
@@ -1484,13 +1572,18 @@ def test_the_check_runner_runs_a_pytest_test_as_its_check(tmp_path):
 
 
 def test_what_a_test_reads_counts_as_a_check_input(tmp_path):
-    from agent_flow.workflows.trtllm_modeling_v2.run.workflow import gate_inputs, gate_relevant
+    from agent_flow.workflows.trtllm_modeling_v2.run.workflow import gate_relevant
 
     data = _load(tmp_path, _spec(tmp_path, _tests()))
     repo = Path(data["trtllm_repo_path"])
     _tree(repo)
-    e2e.write_generated(repo, FAMILY, TARGET, {"version": 1, "cases": []})
-    keep = gate_inputs(data, data["trtllm_repo_path"])
+    # The current target's paths count even before generation. Another target's
+    # uncommitted manifest in the same checkout does not affect this run.
+    other = e2e.generated_paths(FAMILY, "other")[1]
+    (repo / other).parent.mkdir(parents=True)
+    (repo / other).write_text("cases: []")
+    keep = _workflow(tmp_path, data)._gate_inputs(repo)
+    assert not gate_relevant(other, keep=keep)
     # Under tests/, which no check reads otherwise: a change to one changes what a test measures.
     assert {"tests/x/test_a.py", "tests/x/test_b.py", e2e.RUNNER_MODULE} <= keep
     assert set(e2e.generated_paths(FAMILY, TARGET)) <= keep
@@ -1869,14 +1962,18 @@ def test_official_e2e_requires_every_score_even_if_pytest_passes(
 
     monkeypatch.setenv(e2e.DATASETS_ENV, "generate")
     spec = _spec(tmp_path, members=["tp1"])
-    spec["environment"]["env"][e2e.DATASETS_ENV] = "generate"
-    spec["variants"] = {
-        "compact": {"env": {e2e.DATASETS_ENV: "generate", "ENGINE_FLAG": "variant"}}
+    inherited = {
+        e2e.DATASETS_ENV: "generate",
+        e2e.REFERENCES_ENV: '{"gsm8k":1}',
+        "INTEGRATION_TEST": "1",
+        "TRTLLM_ACCURACY_NO_REFERENCE": "1",
     }
+    spec["environment"]["env"].update(inherited)
+    spec["variants"] = {"compact": {"env": {**inherited, "ENGINE_FLAG": "variant"}}}
     spec["verification"] = {
         "compact": {
             "e2e": {
-                "env": {e2e.DATASETS_ENV: "generate", "ENGINE_FLAG": "test", "ENGINE_LOCAL": "1"},
+                "env": {"ENGINE_FLAG": "test", "ENGINE_LOCAL": "1"},
                 "datasets": ["generate", "gsm8k", "mmlu"],
                 "extra_checks": ["shared"],
             }
@@ -1896,6 +1993,8 @@ def test_official_e2e_requires_every_score_even_if_pytest_passes(
 
     def shell(command, _env, _timeout):
         flags = dict(token.split("=", 1) for token in shlex.split(command) if "=" in token)
+        assert flags["INTEGRATION_TEST"] == flags["TRTLLM_ACCURACY_NO_REFERENCE"] == "0"
+        assert flags[e2e.REFERENCES_ENV] == ""
         seen.append(flags[e2e.DATASETS_ENV])
         response = e2e_answer(command)
         lines = [{"kind": "generate", "dataset": "generate", "passed": True}, *score_lines]

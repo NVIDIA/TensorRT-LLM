@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -546,6 +547,58 @@ def test_a_check_another_answers_takes_its_pass_on_the_same_tree(tmp_path):
     answered = status.latest()["mtp:gsm8k@tp1"]
     assert answered.passed and answered.marker == "m1"
     assert answered.detail.startswith("answered by mtp:e2e@tp1's pass on this tree")
+
+
+@pytest.mark.parametrize("answer_passes", [True, False])
+def test_same_stage_superset_runs_first_and_answers_only_on_success(tmp_path, answer_passes):
+    task = {
+        "parallel": "tp1",
+        "checkpoint_path": "/ckpt/model",
+        "verification": {
+            "core": {
+                "full": {"purpose": "full score", "datasets": ["generate", "gsm8k", "mmlu"]},
+            }
+        },
+    }
+    contract = c.compile_contract(task, world_size=1)
+    subset, full = contract.checks
+    assert subset.answered_by == full.key and subset.stage == full.stage
+    services = _services(_plan_once())
+    ran = []
+
+    def can_acquire_answer_lock():
+        lock = orch._check_lock(full.key)
+        if not lock.acquire(blocking=False):
+            return False
+        lock.release()
+        return True
+
+    def measure(check):
+        ran.append(check.key)
+        if check == subset:
+            # A different landing can start the full check during this fallback.
+            with ThreadPoolExecutor(max_workers=1) as other:
+                assert other.submit(can_acquire_answer_lock).result()
+        return SimpleNamespace(
+            name=check.gate,
+            member=check.member,
+            passed=answer_passes or check == subset,
+            measured=80.0,
+            benchmark_scores={name: 80.0 for name in check.benchmarks},
+            detail="measured",
+            tree_state="m1",
+        )
+
+    services.check = measure
+    services.marker = lambda: "m1"
+    status = c.ContractStatus.load(tmp_path)
+    orch = GraphOrchestrator(services, contract, status, tmp_path, max_parallel_checks=2)
+    failed = orch._run_checks([subset.key, full.key])
+    assert failed == ([] if answer_passes else [full.key])
+    assert ran == ([full.key] if answer_passes else [full.key, subset.key])
+    verdict = status.latest()[subset.key]
+    assert verdict.passed and verdict.benchmark_scores["gsm8k"] == 80.0
+    assert (f"answered by {full.key}" in verdict.detail) == answer_passes
 
 
 def test_a_check_another_answers_runs_itself_where_that_one_has_not_passed(tmp_path):

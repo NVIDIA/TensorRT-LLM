@@ -162,7 +162,7 @@ class Evaluator(ABC):
         return score
 
     @staticmethod
-    def command(ctx, *args, **kwargs) -> None:
+    def command(ctx, *args, **kwargs) -> Optional[tuple[float, Optional[int]]]:
         raise NotImplementedError()
 
 

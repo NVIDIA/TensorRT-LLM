@@ -1111,78 +1111,72 @@ def test_explicit_threshold_forwards_row_sample_limit_without_a_task_constant(
     assert eval_score.hypothesis_threshold(repo, "GSM8K", 73.0, row=row).samples == 16
 
 
-def test_mmmu_disagg_converts_reference_total_but_keeps_explicit_per_subject_limit(
-    site, tmp_path: Path
-) -> None:
-    repo = Path(site["trtllm_repo_path"])
-    (repo / eval_score.ACCURACY_CORE).write_text(
-        "class MMMU:\n    ALPHA = 0.05\n    SIGMA = 50\n    NUM_SAMPLES = 900\n    NUM_SUBJECTS = 30\n"
-    )
-    ref_dir = repo / "tests/integration/defs/accuracy/references"
-    ref_dir.mkdir(parents=True, exist_ok=True)
-    (ref_dir / "mmmu.yaml").write_text(
-        yaml.safe_dump({"org/model": [{"accuracy": 70.0, "num_samples": 90}]})
-    )
-    dep = _deployment(tmp_path / "mmmu", (1, 1), (1, 1))
-    task = {
-        **site,
-        "accuracy": {},
-        "verification": {
-            "disagg": {
-                "mmmu_row": {
-                    "purpose": "MMMU from reference row total",
-                    "deployment": dep,
-                    "datasets": ["mmmu"],
-                },
-                "mmmu_explicit": {
-                    "purpose": "MMMU with explicit per-subject limit",
-                    "deployment": dep,
-                    "datasets": ["mmmu"],
-                    "evaluator_kwargs": {"num_samples": 2},
-                },
-            }
-        },
-    }
-    tests = {(t.feature, t.name): t for t in contract_mod.run_tests(task, 4)}
-    env = replace(resolve_environment(task, world_size=4), kind="local")
+def test_longbench_text_passes_use_endpoint_token_ids_in_order():
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
 
-    # Reference row num_samples=90 (total) -> --num_samples 3 (per subject).
-    res_row = disagg.run_disagg_gate(
-        env,
+    received = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            received.append((self.path, request))
+            ids = [request["prompt"][0]]
+            body = json.dumps({"choices": [{"index": 0, "token_ids": ids, "text": ""}]}).encode()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+
+    tokenizer = SimpleNamespace(
+        encode=lambda text: list(text.encode()), decode=lambda ids, **kwargs: bytes(ids).decode()
+    )
+    with HTTPServer(("127.0.0.1", 0), Proxy) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        llm = disagg.disagg_driver.EndpointLLM(
+            f"http://127.0.0.1:{server.server_port}", "model", tokenizer, token_ids=True
+        )
+        try:
+            first = llm.generate_async("reason").result(timeout=10)
+            answers = llm.generate(["answer", "next"])
+        finally:
+            llm.shutdown()
+            server.shutdown()
+            thread.join()
+    assert first.prompt_token_ids == list(b"reason")
+    assert [(out.outputs[0].text, out.outputs[0].token_ids) for out in [first, *answers]] == [
+        ("r", [ord("r")]),
+        ("a", [ord("a")]),
+        ("n", [ord("n")]),
+    ]
+    assert len(received) == 3
+    assert all(path == "/v1/completions" and req["detokenize"] is False for path, req in received)
+
+
+def test_mmmu_deployment_requires_a_multimodal_pytest(task_file, tmp_path: Path) -> None:
+    task = yaml.safe_load(task_file.read_text())
+    task["features"] = ["disagg"]
+    entry = {"deployment": _deployment(tmp_path / "mmmu", (1, 1), (1, 1)), "datasets": ["gsm8k"]}
+    task["verification"] = {"disagg": {"e2e": entry}}
+    task_schema.validate_task(task, task_file)
+    supported = _disagg_test(task)
+
+    entry["datasets"] = ["mmmu"]
+    with pytest.raises(task_schema.TaskSchemaError, match="mmmu.*pytest:"):
+        task_schema.validate_task(task, task_file)
+    with pytest.raises(task_schema.TaskSchemaError, match="mmmu.*pytest:"):
+        contract_mod.compile_contract(task, world_size=4)
+    verdict = disagg.run_disagg_gate(
+        resolve_environment(task, world_size=4),
         task_data=task,
         workdir=tmp_path / "gates",
-        runner=_answers(_measurement(71.0, 90)),
+        runner=lambda *_: pytest.fail("an unsupported deployment started a job"),
         unit="disagg",
-        member="tep4",
-        test=tests[("disagg", "mmmu_row")],
+        member="tp1",
+        test=replace(supported, datasets=("mmmu",)),
     )
-    assert res_row.passed and res_row.samples == 90, res_row.detail
-    assert " mmmu --num_samples 3'" in _lines(tmp_path / "gates" / "mmmu_row.disagg.tep4")[-1]
+    assert not verdict.passed and "pytest:" in verdict.detail
 
-    # Explicit evaluator_kwargs.num_samples=2 (per subject) -> --num_samples 2 unchanged.
-    res_exp = disagg.run_disagg_gate(
-        env,
-        task_data=task,
-        workdir=tmp_path / "gates",
-        runner=_answers(_measurement(71.0, 60)),
-        unit="disagg",
-        member="tep4",
-        test=tests[("disagg", "mmmu_explicit")],
-    )
-    assert res_exp.passed and res_exp.samples == 60, res_exp.detail
-    assert " mmmu --num_samples 2'" in _lines(tmp_path / "gates" / "mmmu_explicit.disagg.tep4")[-1]
-
-    # Non-divisible reference row num_samples=100 fails before launching servers.
-    (ref_dir / "mmmu.yaml").write_text(
-        yaml.safe_dump({"org/model": [{"accuracy": 70.0, "num_samples": 100}]})
-    )
-    res_bad = disagg.run_disagg_gate(
-        env,
-        task_data=task,
-        workdir=tmp_path / "gates",
-        runner=lambda *_: pytest.fail("indivisible MMMU num_samples launched an engine"),
-        unit="disagg",
-        member="tep4",
-        test=tests[("disagg", "mmmu_row")],
-    )
-    assert not res_bad.passed and "30 subjects" in res_bad.detail
+    task["verification"]["disagg"]["e2e"] = {"pytest": "tests/test_mmmu.py::test_deployment"}
+    task_schema.validate_task(task, task_file)
+    assert _disagg_test(task).runner == verification.RUN_PYTEST

@@ -36,16 +36,11 @@ from ..spec.verification import (
     RUN_DISAGG,
     RUN_PYTEST,
     Test,
+    deployment_dataset_error,
 )
 from . import check_config
 from .check_runtime import MODE_REQUIRE, ShellRunner, default_shell_runner, gate_workdir, with_mode
-from .eval_score import (
-    eval_arguments,
-    evaluator_num_samples,
-    hypothesis_threshold,
-    judge_score,
-    total_num_samples,
-)
+from .eval_score import eval_arguments, hypothesis_threshold, judge_score
 from .harness import disagg_driver, workload_io
 from .verdict import GateResult, inspect_tree, lost_session, verdict_factory
 
@@ -226,6 +221,8 @@ def run_served_gate(
     protocol = check_config.evaluator_kwargs(task_data, test.evaluator_kwargs if test else None)
     gate_name = test.gate if test is not None else GATE_NAME
     common: dict[str, Any] = dict(name=gate_name, member=member)
+    if problem := deployment_dataset_error(test.datasets if test else (benchmark,)):
+        return _verdict(passed=False, detail=problem, **common)
     try:  # before any load
         row = lookup_reference_row(
             task_data,
@@ -249,7 +246,7 @@ def run_served_gate(
                 or explicit_limit < 1
             ):
                 raise ValueError(f"num_samples must be a positive integer, got {explicit_limit!r}")
-            effective_row["num_samples"] = total_num_samples(repo, task, explicit_limit)
+            effective_row["num_samples"] = explicit_limit
         threshold = hypothesis_threshold(repo, task, reference, row=effective_row)
     except ValueError as exc:
         return _verdict(passed=False, detail=str(exc), **common)
@@ -257,11 +254,7 @@ def run_served_gate(
         return _verdict(
             passed=False, detail=f"missing hypothesis test constants for {task}", **common
         )
-    if explicit_limit is None:
-        try:
-            protocol["num_samples"] = evaluator_num_samples(repo, task, threshold.samples)
-        except ValueError as exc:
-            return _verdict(passed=False, detail=str(exc), **common)
+    protocol["num_samples"] = threshold.samples
     arguments = eval_arguments(protocol)
     common["reference"] = reference
     model = str(task_data["checkpoint_path"])
@@ -290,7 +283,6 @@ def run_served_gate(
     where = [f"--dataset_path={accuracy['dataset_path']}"] if accuracy.get("dataset_path") else []
     client = shlex.join(
         [
-            # Offline, as for `trtllm-eval` (`eval_harness_command`).
             *("env", "HF_DATASETS_OFFLINE=1", "HF_HUB_OFFLINE=1", env.python, str(DISAGG_DRIVER)),
             *("--directory", str(directory), "--config", spec.config, "--model", model),
             *("--servers", ",".join(w.name for w in worlds), "--timeout", str(spec.timeout)),

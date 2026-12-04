@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -580,6 +581,31 @@ def test_the_planner_hears_why_an_assembler_blocked_and_a_macros_rows(tmp_path):
     assert "`gemm/a` (tier 1); `norm/b` (tier 2)" in rows
 
 
+def test_snapshot_spec_preserves_host_paths_and_pins_repository_inputs(tmp_path: Path) -> None:
+    repo, snapshot = tmp_path / "repo", tmp_path / "snapshot"
+    python = repo / ".venv/bin/python"
+    environment = {
+        "python": str(python),
+        "spool": str(repo / "spool"),
+        "sessions": [{"name": "gate", "spool": str(repo / "gate-spool")}],
+        "env": {
+            key: str(repo / key) for key in ("TMPDIR", "CLAUDE_CODE_TMPDIR", "TRITON_CACHE_DIR")
+        },
+    }
+    spec = {
+        "trtllm_repo_path": str(repo),
+        "checkpoint_path": str(repo / "model"),
+        "environment": environment,
+        "accuracy": {"llm_api_options": str(repo / "configs/options.yaml")},
+    }
+    pinned = snapshots_mod.CheckTree(commit="a" * 40, tree=snapshot).spec(spec)
+    assert pinned["environment"] == environment
+    assert pinned["environment"]["python"] == str(python)
+    assert pinned["checkpoint_path"] == str(repo / "model")
+    assert pinned["accuracy"] == {"llm_api_options": str(snapshot / "configs/options.yaml")}
+    assert spec["accuracy"]["llm_api_options"] == str(repo / "configs/options.yaml")
+
+
 def test_gate_cli_pins_before_sizing_and_rejects_checkout_only_inputs(
     tmp_path: Path, snapshot_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -598,10 +624,13 @@ def test_gate_cli_pins_before_sizing_and_rejects_checkout_only_inputs(
     for role in ("context", "generation"):
         _snapshots_commit(repo, f"configs/{role}.yaml", "tensor_parallel_size: 1\n")
 
-    checkpoint = tmp_path / "checkpoint"
+    checkpoint = repo / "checkpoint"
     checkpoint.mkdir()
-    spool = tmp_path / "spool"
+    spool = repo / "spool"
     spool.mkdir()
+    python = repo / ".venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
     task = {
         "trtllm_repo_path": str(repo),
         "checkpoint_path": str(checkpoint),
@@ -614,7 +643,7 @@ def test_gate_cli_pins_before_sizing_and_rejects_checkout_only_inputs(
         "environment": {
             "kind": "session_spool",
             "spool": str(spool),
-            "python": "/usr/bin/python3",
+            "python": str(python),
             "gpus_per_node": 4,
             "env": {"TMPDIR": "/scratch/tmp", "CLAUDE_CODE_TMPDIR": "/scratch/tmp"},
         },
@@ -643,6 +672,10 @@ def test_gate_cli_pins_before_sizing_and_rejects_checkout_only_inputs(
     monkeypatch.setattr(gate_cli, "shell_runner_for", capture)
 
     def inspect(self, test, spec, member, features):
+        assert self.environment.python == str(python)
+        assert Path(self.environment.python).is_file()
+        assert spec["checkpoint_path"] == str(checkpoint)
+        assert spec["environment"]["spool"] == str(spool)
         generation = Path(test.deployment["generation"])
         assert repo not in generation.parents
         assert yaml.safe_load(generation.read_text())["tensor_parallel_size"] == 4

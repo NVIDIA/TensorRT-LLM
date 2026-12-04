@@ -96,13 +96,12 @@ and logs "Disabling KV cache block reuse for the hybrid Mamba model".
   `TRTLLM_KV_GUARD_PAGE=nan` (diagnostic only) make a read of a page the
   request does not own visible instead of returning another request's KV.
 
-**Flow proof.** A boot and an acceptance load run the reuse probe
-(`checks/harness/reuse_probe.py`: one prompt sent twice on the same cache,
-pinned to attention-DP rank 0). With reuse on, the gate fails when the second
-response reports zero `cached_tokens`; boot, accuracy and acceptance fail when
-the engine logs that it turned reuse off. A probe that cannot run fails
-nothing. A `reuse` variant with `gates: [accuracy]` runs no probe: report it
-as configured, not verified.
+**Flow proof.** With block reuse enabled, the `generate` dataset calls
+`run_reuse_probe` in `tests/integration/defs/accuracy/modeling_v2/_e2e.py`.
+It sends the same prompt twice with a fresh cache salt, pinning both requests
+to rank 0 under attention DP. Zero `cached_tokens` on the second response
+fails the dataset. A skipped probe or a dataset without `generate` provides
+no evidence of a cache hit.
 
 **Blind spots.** The probe shows that blocks matched, not that the forward
 over the cached prefix is right; that rests on the benchmark, whose few-shot

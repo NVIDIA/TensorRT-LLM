@@ -1529,12 +1529,12 @@ class GSM8KInferenceX(LmEvalEvaluator):
                   help="Directory to save the task infos.")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
         if kwargs.get("fewshot_as_multiturn", False):
             assert kwargs.get(
                 "apply_chat_template", False
             ), "apply_chat_template must be True when fewshot_as_multiturn is True"
-        GSM8KInferenceX.command_harness(ctx, **kwargs)
+        return GSM8KInferenceX.command_harness(ctx, **kwargs)
 
 
 class GPQADiamond(LmEvalEvaluator):
@@ -1693,8 +1693,8 @@ class GPQAMain(LmEvalEvaluator):
                   "(per-request; does not affect dataset order).")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
-        GPQAMain.command_harness(ctx, **kwargs)
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
+        return GPQAMain.command_harness(ctx, **kwargs)
 
 
 class GPQAExtended(LmEvalEvaluator):
@@ -1773,8 +1773,8 @@ class GPQAExtended(LmEvalEvaluator):
                   "(per-request; does not affect dataset order).")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
-        GPQAExtended.command_harness(ctx, **kwargs)
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
+        return GPQAExtended.command_harness(ctx, **kwargs)
 
 
 class MMMUPro(LmEvalEvaluator):
@@ -1880,14 +1880,14 @@ class MMMUPro(LmEvalEvaluator):
                   help="Directory to save the task infos.")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
         kwargs["is_multimodal"] = True
         kwargs["apply_chat_template"] = True
         kwargs["stop"] = "<|endoftext|>"
-        MMMUPro.command_harness(ctx, **kwargs)
+        return MMMUPro.command_harness(ctx, **kwargs)
 
     @classmethod
-    def command_harness(cls, ctx, **kwargs):
+    def command_harness(cls, ctx, **kwargs) -> tuple[float, Optional[int]]:
         llm = ctx.obj
         subset = kwargs.pop("subset", "standard_10")
 
@@ -1925,10 +1925,11 @@ class MMMUPro(LmEvalEvaluator):
             truncate_prompt_tokens=kwargs.pop("max_input_length"),
             stop=kwargs.pop("stop", None),
             **sp_kwargs)
-        evaluator.evaluate(llm,
-                           sampling_params,
-                           sampling_override=sampling_override)
+        score = evaluator.evaluate(llm,
+                                   sampling_params,
+                                   sampling_override=sampling_override)
         llm.shutdown()
+        return float(score), evaluator.evaluated_samples
 
 
 class MMMU(LmEvalEvaluator):
@@ -2312,12 +2313,12 @@ class AIME2026(LmEvalEvaluator):
                   help="Directory to save the task infos.")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
         if kwargs.get("fewshot_as_multiturn", False):
             assert kwargs.get(
                 "apply_chat_template", False
             ), "apply_chat_template must be True when fewshot_as_multiturn is True"
-        AIME2026.command_harness(ctx, **kwargs)
+        return AIME2026.command_harness(ctx, **kwargs)
 
 
 class AIME2025(LmEvalEvaluator):
@@ -2429,9 +2430,9 @@ class AIME2025(LmEvalEvaluator):
                   help="Directory to save the task infos.")
     @click.pass_context
     @staticmethod
-    def command(ctx, **kwargs) -> None:
+    def command(ctx, **kwargs) -> tuple[float, Optional[int]]:
         if kwargs.get("fewshot_as_multiturn", False):
             assert kwargs.get(
                 "apply_chat_template", False
             ), "apply_chat_template must be True when fewshot_as_multiturn is True"
-        AIME2025.command_harness(ctx, **kwargs)
+        return AIME2025.command_harness(ctx, **kwargs)

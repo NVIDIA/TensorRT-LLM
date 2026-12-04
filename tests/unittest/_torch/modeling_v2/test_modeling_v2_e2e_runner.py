@@ -812,6 +812,30 @@ def test_extra_checks_run_in_order_and_each_fails_or_passes_on_its_own(capfd):
         e2e.assert_all_passed("core-sparse-tp1", lines)
 
 
+def test_extra_check_returning_a_coroutine_is_closed_and_fails():
+    async def check(result):
+        raise AssertionError("must not run asynchronously")
+
+    result = _case_result(("generate", []))
+    coroutine = check(result)
+    lines = e2e.run_extra_checks(
+        result,
+        [{"name": "check", "check": "checks.py::check"}],
+        load=lambda _: lambda result: coroutine,
+    )
+    assert coroutine.cr_frame is None
+    assert not lines[0]["passed"] and "returned a coroutine" in lines[0]["detail"]
+
+
+def test_loader_explains_how_to_render_without_hf_config(tmp_path):
+    image = tmp_path / "image.png"
+    image.write_bytes(b"image")
+    with pytest.raises(FileNotFoundError, match=r"loader requires .*config\.json.*render: raw"):
+        e2e._make_input(
+            None, {"prompt": "question", "images": [image], "render": "loader"}, str(tmp_path)
+        )
+
+
 def test_an_extra_check_is_loaded_from_its_file_in_the_tree(tmp_path):
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests" / "checks.py").write_text("def seen(result):\n    return 'seen'\n")
