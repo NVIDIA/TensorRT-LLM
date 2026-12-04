@@ -9,7 +9,12 @@ from tensorrt_llm._torch.visual_gen.attention.backends.trtllm import TrtllmAtten
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.trtllm_attention import (
     H3TrtllmAttention,
 )
-from tensorrt_llm.visual_gen.args import AttentionConfig, QuantAttentionConfig
+from tensorrt_llm.visual_gen.args import (
+    AttentionConfig,
+    QuantAttentionConfig,
+    SageQuantAttentionConfig,
+    VCQuantAttentionConfig,
+)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
@@ -45,12 +50,11 @@ def test_h3_sage_key_smoothing():
     ]
     # A common offset changes quantization error while preserving the ideal attention weights.
     k += 32 * torch.randn((1, 1, heads, dim), device=k.device, dtype=k.dtype)
-    cfg = QuantAttentionConfig(
+    cfg = SageQuantAttentionConfig(
         qk_dtype="fp8",
         v_dtype="fp8",
         q_block_size=1,
         k_block_size=16,
-        v_block_size=1,
         smooth_k=True,
     )
     args = dict(num_heads=heads, num_kv_heads=heads, head_dim=dim, dtype=q.dtype)
@@ -82,7 +86,7 @@ def _attention_pair(config, num_heads=1, *, v1_sparse=None, v2_sparse=None):
     return v1, v2
 
 
-def test_h3_primts_unavailable_keeps_native_sage_fallback(monkeypatch):
+def test_h3_primts_unavailable_rejects_sage_smooth_v(monkeypatch):
     from tensorrt_llm._torch.attention.backends.fmha.prims_ts import PrimsTSFmha
     from tensorrt_llm._torch.attention.backends.sparse.params import (
         BlockSparseForwardInputs,
@@ -96,12 +100,11 @@ def test_h3_primts_unavailable_keeps_native_sage_fallback(monkeypatch):
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
     # The PrimTS availability probe requires this binding. Native context attention uses run_context.
     monkeypatch.delattr(thop, "trtllm_gen_generation_preprocess", raising=False)
-    recipe = QuantAttentionConfig(
+    recipe = SageQuantAttentionConfig(
         qk_dtype="fp8",
         v_dtype="fp8",
         q_block_size=1,
         k_block_size=16,
-        v_block_size=1,
         smooth_v=True,
     )
     v1, v2 = _attention_pair(AttentionConfig(backend="TRTLLM", quant_attention_config=recipe))
@@ -112,10 +115,9 @@ def test_h3_primts_unavailable_keeps_native_sage_fallback(monkeypatch):
         for _ in range(3)
     ]
     inputs = dict(batch_size=1, seq_len=128)
-    expected = v1.forward(q, k, v, **inputs)
-    actual = v2.forward(q, k, v, **inputs)
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    assert v2.state["h3_thop"]
+    for attention in (v1, v2):
+        with pytest.raises(RuntimeError, match="SageAttention V smoothing needs the PrimTS"):
+            attention.forward(q, k, v, **inputs)
     routes = PrimsRoutes(
         q_block_size=128,
         kv_block_size=128,
@@ -123,7 +125,7 @@ def test_h3_primts_unavailable_keeps_native_sage_fallback(monkeypatch):
         block_indptr=torch.tensor([[[0, 1]]], dtype=torch.int32, device=q.device),
         block_indices=torch.tensor([0], dtype=torch.int32, device=q.device),
     )
-    with pytest.raises(RuntimeError, match="No TRT-LLM attention FMHA library"):
+    with pytest.raises(RuntimeError, match="SageAttention V smoothing needs the PrimTS"):
         v1.forward(
             q,
             k,
@@ -174,9 +176,7 @@ def test_h3_per_tensor_fp8_dense_and_routed(monkeypatch, qk_dtype):
 @pytest.mark.parametrize("qk_dtype", ["bf16", "fp8"])
 def test_h3_vc_repair_matches_v1(monkeypatch, qk_dtype):
     monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
-    recipe = QuantAttentionConfig(
-        qk_dtype=qk_dtype, v_dtype="fp8", vc_attention=True, vc_repair_budget=0.25
-    )
+    recipe = VCQuantAttentionConfig(qk_dtype=qk_dtype, v_dtype="fp8", repair_budget=0.25)
     v1, v2 = _attention_pair(AttentionConfig(backend="TRTLLM", quant_attention_config=recipe), 2)
     for length in (256, 265):
         q = torch.zeros(1, length, 2, 128, dtype=torch.bfloat16, device="cuda")
@@ -195,12 +195,11 @@ def test_h3_sage_smoothing_with_skip_softmax_phases(monkeypatch, skip_first):
     from tensorrt_llm.visual_gen.sparse_attention import SkipSoftmaxAttentionConfig
 
     monkeypatch.setenv("TLLM_FMHA_LIBS", "prims_ts_block_sparse,fallback")
-    recipe = QuantAttentionConfig(
+    recipe = SageQuantAttentionConfig(
         qk_dtype="fp8",
         v_dtype="fp8",
         q_block_size=1,
         k_block_size=16,
-        v_block_size=1,
         smooth_v=True,
     )
     skip = SkipSoftmaxAttentionConfig(threshold_scale_factor=8.0, disabled_until_timestep=0.6)
@@ -215,15 +214,19 @@ def test_h3_sage_smoothing_with_skip_softmax_phases(monkeypatch, skip_first):
     q[..., 0] = 128**0.5
     k[:, 128:256, :, 0], k[:, 256:384, :, 0], k[:, 384:, :, 0] = -4, -5, -9
     v[:, 128:256], v[:, 256:384], v[:, 384:] = 1, 8, 64
-    results = {}
     for active in (skip_first, not skip_first, skip_first):
         timestep = torch.tensor([0.4 if active else 0.8], device=q.device)
         inputs = dict(batch_size=1, seq_len=512, timestep=timestep)
-        expected = v1.forward(q, k, v, **inputs)
-        actual = v2.forward(q, k, v, **inputs)
-        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-        results[active] = actual
-    assert not torch.equal(results[True], results[False])
+        if active:
+            for attention in (v1, v2):
+                with pytest.raises(
+                    RuntimeError, match="SageAttention V smoothing needs the PrimTS"
+                ):
+                    attention.forward(q, k, v, **inputs)
+        else:
+            expected = v1.forward(q, k, v, **inputs)
+            actual = v2.forward(q, k, v, **inputs)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 def test_sol_trtllm_predictor_and_dense_prefix():
