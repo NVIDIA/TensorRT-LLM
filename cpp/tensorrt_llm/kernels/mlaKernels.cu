@@ -363,7 +363,9 @@ bool mlaRopeMixEnabledFor()
 // threadIdx.x are v; coordinates {j, j + 8, ..., j + 56} are combined with an 8 x 8 Hadamard matrix
 // scaled by 1 / sqrt(8). Q and K take the same matrix, so in exact arithmetic their dot product is
 // unchanged (the mixed values are rounded back to T), while the energy of the low-frequency pairs is
-// spread over the head before the values are rounded to E4M3. Every lane of the warp has to call it.
+// spread over the head before the values are rounded to E4M3. A mixed value can reach sqrt(8) times
+// the largest |value| of its group, which the stored format has to hold: 448 for E4M3, the KV cache
+// amax for the NVFP4 residual layout. Every lane of the warp has to call it.
 template <typename T>
 inline __device__ void mixMlaRopeAcrossLanes(typename VecType<T>::Type& vec)
 {
