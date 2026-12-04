@@ -341,18 +341,24 @@ def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls
 
 
 @pytest.mark.parametrize(
-    "pv_options",
-    [{}, {"v_dtype": None}, {"v_dtype": "fp8"}, {"v_dtype": "nvfp4"}],
+    "recipe_fields",
+    [
+        {},
+        {"v_dtype": None, "basis": "shared"},
+        {"v_dtype": "fp8", "basis": "separate"},
+        {"v_dtype": "nvfp4"},
+    ],
     ids=["omitted", "null", *V_DTYPES],
 )
 def test_deco_recipe_uses_the_requested_or_default_pv(
-    require_deco_kernels, kernel_inputs: list, pv_options: dict[str, str | None]
+    require_deco_kernels, kernel_inputs: list, recipe_fields: dict[str, str | None]
 ) -> None:
-    """An algorithm-only YAML recipe and explicit PV overrides reach the expected kernel
-    with separate bases and the modality-weighted Grams of valid tokens."""
-    expected_pv = pv_options.get("v_dtype") or "fp8"
+    """The algorithm-only recipe uses FP8 PV and a shared basis. Explicit PV and basis
+    choices reach the matching kernel with the same modality-weighted Grams."""
+    expected_pv = recipe_fields.get("v_dtype") or "fp8"
+    expected_basis = recipe_fields.get("basis") or "shared"
     device = require_deco_kernels(expected_pv)
-    recipe = {"algorithm": "deco_attention", **pv_options}
+    recipe = {"algorithm": "deco_attention", **recipe_fields}
     config = AttentionConfig.model_validate(
         {"backend": "CUTEDSL", "quant_attention_config": recipe}
     )
@@ -375,7 +381,7 @@ def test_deco_recipe_uses_the_requested_or_default_pv(
     )
     torch.testing.assert_close(grams, expected_grams, rtol=0, atol=0)
     expected = _kernels(
-        q, k, v, expected_pv, grams=expected_grams, bases="separate", valid_seq_lens=lengths
+        q, k, v, expected_pv, grams=expected_grams, bases=expected_basis, valid_seq_lens=lengths
     )
     assert torch.equal(actual, expected)
     assert not expected[:, valid:].any()

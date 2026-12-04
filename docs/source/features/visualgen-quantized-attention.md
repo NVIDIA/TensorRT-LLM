@@ -325,7 +325,7 @@ attention_config:
 
 | Operand | Preparation |
 |---------|-------------|
-| Q, K | Rotated with a fixed sign-randomized Hadamard matrix and quantized to NVFP4. Two compensation terms follow the 128 rotated channels: the Q-residual term carries the rounding residual of Q on `q_channels` directions per head, the K-residual term that of K on `k_channels` directions. The directions are the leading eigenvectors of the Gram matrices of Q and K, estimated on a sample of the tokens. BMM1 is one NVFP4 product over 192 channels, or over 256 channels with more than 64 compensation channels. |
+| Q, K | Rotated with a fixed sign-randomized Hadamard matrix and quantized to NVFP4. Two compensation terms follow the 128 rotated channels. The Q-residual term carries the rounding residual of Q on `q_channels` directions per head, the K-residual term that of K on `k_channels` directions. DeCo estimates these directions from sampled Q and K rows. BMM1 is one NVFP4 product over 192 channels, or over 256 channels with more than 64 compensation channels. |
 | V | Smoothed: the means of V over blocks of keys are subtracted before quantization and added back weighted by the attention weights. `v_dtype: fp8` stores E4M3 with 128-key blocks, `v_dtype: nvfp4` stores NVFP4 with 16-key blocks; BMM2 runs in the format of V. |
 
 **Requirements and behavior.**
@@ -348,7 +348,7 @@ The two terms share the compensation channels that the kernels of the GPU offer:
 | SM100, SM103, SM120 | at most 64 | `32` / `32` |
 | SM107 | at most 128 | `64` / `64` |
 
-- **Channels and bases.** Each residual uses a multiple of 16 channels. Set either count to zero to drop that term. By default the two terms use separate bases. The Q residual uses the leading directions of the K Gram matrix, and the K residual uses those of Q.
+- **Channels and bases.** Each residual uses a multiple of 16 channels. Set either count to zero to drop that term. The default `basis: shared` uses one eigendecomposition of the sum of the trace-normalized Q and K Gram matrices for both residuals. With `basis: separate`, each residual uses the leading directions of the other operand's Gram matrix. Using two bases often improved video fidelity in the ablation and requires a second eigendecomposition when both terms are active.
 - **Sampling.** For a padded sequence of length `S`, the default budget is `min(S, max(1024, floor(S / 64)))`. For example, with 65,536 positions, 200 valid text or audio tokens and sufficient visual tokens, each Gram matrix uses 1,024 visual rows and all 200 text or audio rows. Padding is excluded from both groups.
 
 **Configuration.**

@@ -822,7 +822,7 @@ def test_visual_gen_deco_schema_defaults(schemas: dict[str, dict]) -> None:
     runtime = DeCoQuantAttentionConfig()
     for field, expected in {
         "v_dtype": "fp8",
-        "basis": "separate",
+        "basis": "shared",
         "visual_weight": 0.7,
         "q_sample_rate": 1 / 64,
         "k_sample_rate": 1 / 64,

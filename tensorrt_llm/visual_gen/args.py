@@ -315,13 +315,13 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         ),
     )
     basis: Literal["shared", "separate"] = Field(
-        "separate",
+        "shared",
         status="prototype",
         description=(
-            "Bases of the two compensation terms. shared takes both from the leading "
-            "eigenvectors of the sum of the trace-normalized Q and K Gram matrices. "
-            "separate takes the basis of the Q-residual term from the leading eigenvectors "
-            "of the K Gram matrix and that of the K-residual term from the Q Gram matrix."
+            "The shared basis uses one eigensolve on the sum of the trace-normalized Q and K "
+            "Gram matrices. With both terms active, separate uses the K Gram matrix for the "
+            "Q-residual basis and the Q Gram matrix for the K-residual basis. This requires "
+            "a second eigensolve and often improves video fidelity in our tests."
         ),
     )
     visual_weight: float = Field(

@@ -631,7 +631,7 @@ class TestAttentionConfigQuantValidation:
         assert (sage.smooth_k, sage.smooth_v) == (False, False)
         assert (deco.qk_dtype, deco.v_dtype) == ("nvfp4", "fp8")
         assert (deco.q_channels, deco.k_channels, deco.min_sample_rows) == (None, None, 1024)
-        assert deco.basis == "separate"
+        assert deco.basis == "shared"
         assert (deco.q_sample_rate, deco.k_sample_rate) == (1 / 64, 1 / 64)
         assert (vc.qk_dtype, vc.v_dtype, vc.repair_budget) == ("bf16", "fp8", 0.0)
 
