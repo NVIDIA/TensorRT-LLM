@@ -36,7 +36,14 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..deepseek_v4.module import project_sparse_attn_output
 from .compressor import CSA2Compressor, bf16_projection
-from .metadata import PREFETCH_STREAM, ROW_PUBLISH_STREAM, CSA2TrtllmMetadata, csa2_side_stream
+from .compute import NATIVE_COMPUTE, CSA2ComputeCapabilities
+from .metadata import (
+    _SWA_TILE,
+    PREFETCH_STREAM,
+    ROW_PUBLISH_STREAM,
+    CSA2TrtllmMetadata,
+    csa2_side_stream,
+)
 from .params import (
     CSA2BackendForwardArgs,
     CSA2ForwardState,
@@ -44,6 +51,7 @@ from .params import (
     CSA2Mode,
     CSA2Params,
     RowTransform,
+    q_fp8_scale_exponent,
 )
 
 # GB300, cold L2: the dense CuTe DSL GEMM beats every native config of O-B (5120 x 8192) from
@@ -63,6 +71,12 @@ _DECODE_MAX_SPLITS = 8
 # ``lowm_tiles``; one tile per CTA above 8 rows keeps more weight loads in flight.
 _LOWM_QUERY_TILES = 2
 _LOWM_TWO_TILE_MIN_ROWS = 16
+
+# PrimTS decode steps below the fused FP8 Q projection's size take the small-step query paths
+# (_prims_ts_small_step) up to this many heads per rank. Wider steps, such as 64-head DEP
+# steps, keep the RoPE and PrimTS's query staging, as the selection bank and native plans
+# they run read it.
+_PRIMS_TS_SMALL_STEP_HEADS = 32
 
 
 def _lowm_tiles(n: int, rows: int) -> int:
@@ -210,6 +224,7 @@ class DeepseekV41Attention(nn.Module):
         self._touch_done = torch.cuda.Event() if aux_stream is not None else None
         self._qkv_done = torch.cuda.Event() if aux_stream is not None else None
         self._rows_done = torch.cuda.Event() if aux_stream is not None else None
+        self._selection_start = torch.cuda.Event() if aux_stream is not None else None
         self._touch_sink = None
         # The caller's all-reduce parameters for O-B's TP reduction, set for one forward.
         self.o_b_all_reduce_params = None
@@ -277,19 +292,19 @@ class DeepseekV41Attention(nn.Module):
             head_dim,
             num_kv_heads=1,
             sparse_params=sparse_params,
-            # The backend derives the staging dtype; the persistent CSA2 cache
-            # formats are fixed and never requantized.
+            # The raw dtype selects persistent SWA separately from compute staging.
             kv_cache_dtype=kv_cache_dtype,
         )
         from .backend import CSA2FlashInfer, CSA2FlashMLA
+        from .prims_ts import CSA2PrimsTS
 
-        self._flash_attention = (
-            CSA2FlashMLA(self.backend)
-            if self.backend.compute_backend == "flash_mla"
-            else CSA2FlashInfer(self.backend)
-            if self.backend.compute_backend == "flashinfer"
-            else None
-        )
+        helpers = {
+            "prims_ts": CSA2PrimsTS,
+            "flash_mla": CSA2FlashMLA,
+            "flashinfer": CSA2FlashInfer,
+        }
+        helper = helpers.get(self.backend.compute_backend)
+        self._compute_helper = None if helper is None else helper(self.backend)
         self.index_heads = index_heads
         self.index_head_dim = index_head_dim
         self.wq_a = Linear(
@@ -315,7 +330,8 @@ class DeepseekV41Attention(nn.Module):
         self._fuse_prefill_projection = True
         self._fuse_q_norm_quant = True
         self._fuse_q_rope_projection = True
-        # A context-only batch run by the fused context kernel projects Q to unit-scale E4M3 only.
+        # A context-only batch run by PrimTS or the fused context kernel projects Q to
+        # unit-scale E4M3 only.
         self._unit_scale_context_query = True
         # The fused context Q projection hands the index-Q projection its MXFP8 latent.
         self._mxfp8_query_latent = True
@@ -421,16 +437,7 @@ class DeepseekV41Attention(nn.Module):
         The CED model owns layer execution and passes its text_config here;
         this does not register the incomplete multimodal model with AutoModel.
         """
-        layout = CSA2Layout(
-            tuple(config.compress_ratios),
-            tuple(config.kv_source_layer_ids),
-            tuple(config.index_source_layer_ids),
-            config.candidate_source_layer_id,
-            config.candidate_topk_blocks,
-            config.candidate_block_size,
-            config.index_topk,
-            config.sliding_window,
-        )
+        layout = CSA2Layout.from_hf_config(config)
         rope = RopeParams.from_config(config)
         if layout.layer(layer_idx).compress_ratio:
             rope.theta = config.compress_rope_theta
@@ -895,33 +902,44 @@ class DeepseekV41Attention(nn.Module):
         return qr, q
 
     def _fp8_query_request(
-        self, hidden_states: torch.Tensor, positions: torch.Tensor, attn_metadata
+        self, hidden_states: torch.Tensor, positions: torch.Tensor, attn_metadata, direct: bool
     ) -> _FP8Query | None:
-        """Ask the decode Q projection of an FP8-staging backend for the E4M3 Q that staging or
-        the fused decode kernel consumes.
+        """Ask the decode Q projection of an FP8-staging backend for the E4M3 Q that staging, the
+        fused decode kernel or PrimTS consumes.
 
-        Staging also takes Q's amax word; the fused decode kernel reads the unit-scale Q as is.
+        Staging also takes Q's amax word; the fused decode kernel and PrimTS read the unit-scale
+        Q as is, which is what PrimTS's own query quantization makes of the RoPE'd BF16 Q. A
+        direct-decode forward reads the BF16 Q before its RoPE instead.
         """
         if not (
-            getattr(self, "_fp8_q_projection", False)
+            not direct
+            and getattr(self, "_fp8_q_projection", False)
             and attn_metadata.num_ctx_tokens == 0
             and hidden_states.shape[0] >= self._fp8_q_min_tokens
             and self.projection_quantization == "mxfp8"
             and self.qk_head_dim == 512
             and self.qk_rope_head_dim == 64
             and not self.rotary_emb.is_neox
-            and self.backend.compute_backend == "trtllm"
-            and self.backend.native_fp8
-            and not self.backend.sparse_params.use_packed_sparse_attention
-            and self._flash_attention is None
+            and (
+                (
+                    self.backend.native_fp8
+                    and not self.backend.sparse_params.use_packed_sparse_attention
+                )
+                or (
+                    self._compute.reads_e4m3_query
+                    # The projection's E4M3 Q is unit-scale; a Q scale needs the BF16 Q.
+                    and q_fp8_scale_exponent() == 0
+                )
+            )
             and positions.dtype in (torch.int32, torch.int64)
             and positions.is_contiguous()
             and is_sm_100f()
         ):
             return None
         word = None
-        if not self.backend.fused_decode or self._gen_fmha_decode(
-            hidden_states.shape[0], attn_metadata
+        if self.backend.native_fp8 and (
+            not self.backend.fused_decode
+            or self._gen_fmha_decode(hidden_states.shape[0], attn_metadata)
         ):
             word = self._q_amax_word(hidden_states.device)
             if word is None:
@@ -940,6 +958,31 @@ class DeepseekV41Attention(nn.Module):
             table = self.rotary_emb.rotary_cos_sin.view(-1, self.qk_rope_head_dim)
             rope = (positions.reshape(-1).int(), table, self.qk_rope_head_dim)
         return RowTransform(norm=norm, rope=rope)
+
+    def _prims_ts_small_step(self, q: torch.Tensor, positions: torch.Tensor, attn_metadata) -> bool:
+        """Whether this forward is a PrimTS decode step below the fused FP8 Q projection's size,
+        of at most ``_PRIMS_TS_SMALL_STEP_HEADS`` heads per rank.
+
+        Such a step's attention reads only the unit-scale E4M3 Q that
+        ``gptj_rope_e4m3_small_m`` writes from the BF16 Q, in place of the RoPE and PrimTS's
+        query staging.
+        """
+        rows = q.shape[0]
+        return (
+            self._compute.reads_e4m3_query
+            and not self.backend.sparse_params.use_packed_sparse_attention
+            and attn_metadata.num_ctx_tokens == 0
+            and 0 < rows < getattr(self, "_fp8_q_min_tokens", 0)
+            and self.num_heads_tp <= _PRIMS_TS_SMALL_STEP_HEADS
+            and not self.rotary_emb.is_neox
+            and self.qk_rope_head_dim == 64
+            and self.qk_head_dim == 512
+            and q.dtype == torch.bfloat16
+            and q.is_contiguous()
+            and positions.dtype in (torch.int32, torch.int64)
+            and positions.is_contiguous()
+            and is_sm_100f()
+        )
 
     def _rope_query(
         self, q: torch.Tensor, positions: torch.Tensor, amax: torch.Tensor | None = None
@@ -1052,11 +1095,9 @@ class DeepseekV41Attention(nn.Module):
         """Whether this forward's only tile is a generation tile on native FP8 staging."""
         return (
             attn_metadata.num_ctx_tokens == 0
-            and self.backend.compute_backend == "trtllm"
             and self.backend.native_fp8
             and not self.backend.fused_decode
             and not self.backend.sparse_params.use_packed_sparse_attention
-            and self._flash_attention is None
         )
 
     def _rope(self, x: torch.Tensor, positions: torch.Tensor, heads: int) -> torch.Tensor:
@@ -1428,10 +1469,11 @@ class DeepseekV41Attention(nn.Module):
         )
         return self._reduce_o_b(projected)
 
-    def _project_output_mxfp8(self, output, positions, prequantized=None):
+    def _project_output_mxfp8(self, output, positions, prequantized=None, out=None):
         """O-A as MXFP8 GEMMs with inverse RoPE fused into quantization, then O-B; else None.
 
         ``prequantized`` is the MXFP8 O-A input already made of ``output`` (which is then not read).
+        O-B writes into ``out`` on the CuTe DSL route.
         """
         rows = output.shape[0]
         positions = positions.reshape(-1)
@@ -1479,6 +1521,7 @@ class DeepseekV41Attention(nn.Module):
             *o_lora,
             cute_min_rows=_DENSE_O_B_MIN_ROWS,
             allowed_backends=projection_backends(rows, linear.mxfp8_allowed_backends),
+            out=out,
         )
 
     def _project_prequantized_output(self, data, scale, out=None):
@@ -1591,11 +1634,20 @@ class DeepseekV41Attention(nn.Module):
         return self._o_b(torch.cat(projections, dim=-1))
 
     @property
+    def _compute(self) -> CSA2ComputeCapabilities:
+        """The capabilities of this layer's compute provider: its helper, or the native one."""
+        helper = self._compute_helper
+        return NATIVE_COMPUTE if helper is None else helper
+
+    @property
     def supports_row_split(self) -> bool:
-        """Whether ``project_rows`` and ``attend_rows`` reproduce ``forward`` (native path only)."""
+        """Whether ``project_rows`` and ``attend_rows`` reproduce ``forward``.
+
+        The native path and the PrimTS helper do; both attend the projected BF16 query rows.
+        """
         return (
             not self.backend.sparse_params.use_packed_sparse_attention
-            and self._flash_attention is None
+            and self._compute.supports_row_split
         )
 
     def project_rows(
@@ -1637,7 +1689,9 @@ class DeepseekV41Attention(nn.Module):
         """Sparse attention of the first ``rows`` projected rows into ``output``; zero the rest.
 
         The metadata-driven remainder of ``forward``, including a Full layer's own global
-        projection when it was not precomputed.
+        projection when it was not precomputed, through the attention ``forward`` uses for the
+        same rows (``_direct_decode``): the direct decode, the PrimTS helper over packed KV, or
+        the native backend.
         """
         if rows:
             layer_idx = self.layer.layer_idx
@@ -1682,17 +1736,13 @@ class DeepseekV41Attention(nn.Module):
             )
 
             num_ctx = attn_metadata.num_ctx_tokens
+            # The projected query is already rotated, so the direct decode leaves it as is.
+            direct = self._direct_decode(rows, attn_metadata, q.device)
             for start, end in ((0, num_ctx), (num_ctx, rows)):
                 if start == end:
                     continue
                 tile = q[start:end]
-                metadata = attn_metadata.get_query_tile_metadata(
-                    tile,
-                    0 if self.layer.mode == CSA2Mode.SWA else self.layout.index_topk,
-                    query_start=start,
-                    staging_dtype=self.backend.staging_dtype,
-                    layer_idx=layer_idx,
-                )
+                metadata = self._tile_metadata(attn_metadata, tile, start)
                 args = AttentionForwardArgs(
                     attention_input_type=(
                         AttentionInputType.context_only
@@ -1701,11 +1751,56 @@ class DeepseekV41Attention(nn.Module):
                     ),
                     attention_sinks=self.attn_sink,
                     output=output[start:end].flatten(1),
-                    sparse_backend_args=CSA2BackendForwardArgs(state=state, query_start=start),
+                    sparse_backend_args=CSA2BackendForwardArgs(
+                        swa_cache_format=self.backend.swa_cache_format,
+                        state=state,
+                        query_start=start,
+                    ),
                 )
-                self.backend.forward(tile.flatten(1), None, None, metadata, forward_args=args)
+                if (
+                    self._compute_helper is not None
+                    and not direct
+                    and not self.backend.runs_fused_context(metadata)
+                ):
+                    compute = (
+                        self._compute_helper.forward_context
+                        if metadata.num_contexts
+                        else self._compute_helper.forward_generation
+                    )
+                    compute(tile.flatten(1), metadata, args)
+                else:
+                    self.backend.forward(tile.flatten(1), None, None, metadata, forward_args=args)
         if rows < output.shape[0]:
             output[rows:].zero_()
+
+    def _direct_decode(
+        self, rows: int, attn_metadata: CSA2TrtllmMetadata, device: torch.device
+    ) -> bool:
+        """Whether a forward of ``rows`` rows attends with the direct decode, which reads the
+        packed pools without staging, compaction or a split-KV reduction and can apply the
+        query RoPE in its launch: the generation-only forwards of the native provider and PrimTS
+        that the backend admits."""
+        extra_width = 0 if self.layer.mode == CSA2Mode.SWA else self.layout.index_topk
+        return (
+            attn_metadata.num_ctx_tokens == 0
+            and self._compute.serves_direct_decode
+            and not self.rotary_emb.is_neox
+            and self.qk_rope_head_dim == 64
+            and self.backend.direct_decode_serves(rows, 0, pad_up(extra_width, 128), device)
+        )
+
+    def _tile_metadata(
+        self, attn_metadata: CSA2TrtllmMetadata, tile: torch.Tensor, start: int
+    ) -> CSA2TrtllmMetadata:
+        """Compute metadata of this layer's query tile ``tile`` ([rows, heads, 512]) from row
+        ``start`` (``CSA2TrtllmAttention.query_tile_metadata``)."""
+        return self.backend.query_tile_metadata(
+            attn_metadata,
+            tile,
+            0 if self.layer.mode == CSA2Mode.SWA else self.layout.index_topk,
+            query_start=start,
+            layer_idx=self.layer.layer_idx,
+        )
 
     def forward(
         self,
@@ -1747,6 +1842,23 @@ class DeepseekV41Attention(nn.Module):
             and do_multi_stream()
             and self.layer.mode in (CSA2Mode.FULL, CSA2Mode.REINDEX)
         )
+        # A decode layer that runs no indexer and writes no MAIN rows has final
+        # selections already; PrimTS compacts them beside the projections. A
+        # single generation tile keeps the shared PrimTS arena serial.
+        early_selection = (
+            self.aux_stream is not None
+            and do_multi_stream()
+            and self.layer.mode in (CSA2Mode.SWA, CSA2Mode.REUSE)
+            and attn_metadata.num_ctx_tokens == 0
+            and hidden_states.shape[0] > 0
+            and self._compute.prepares_early_selection
+            and not self.backend.sparse_params.use_packed_sparse_attention
+        )
+        if early_selection:
+            # The side-stream compaction reads this forward's SWA slots; the first layer
+            # would otherwise resolve them later, at enter_layer, on this stream only.
+            attn_metadata.resolve_swa_slots()
+            self._selection_start.record()
         weights_stream = None
         index_ready = None
         if overlap:
@@ -1816,16 +1928,16 @@ class DeepseekV41Attention(nn.Module):
             and hidden_states.shape[0] > 0
             and _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE.get()
             and self.takes_mxfp8_input
-            and self.backend.compute_backend == "trtllm"
+            and self._compute.waits_query_ready
             and not self.backend.sparse_params.use_packed_sparse_attention
         )
         # Full/Reindex decode projects the attention query on the auxiliary stream after the
-        # indexer inputs; staging waits for it.
+        # indexer inputs; staging (or PrimTS Q preparation) waits for it.
         late_query = (
             overlap
             and attn_metadata.num_ctx_tokens == 0
             and hidden_states.shape[0] > 0
-            and self.backend.compute_backend == "trtllm"
+            and self._compute.waits_query_ready
             and not self.backend.sparse_params.use_packed_sparse_attention
         )
         # Captured context tiles use generation FMHA instead of the shared Q/KV context scale.
@@ -1840,24 +1952,21 @@ class DeepseekV41Attention(nn.Module):
             and self.wq_a.weight.shape[0] % 128 == 0
             and self.wq_a.weight.shape[0] <= 8192
             and self._fuse_q_norm_quant
-            and self.backend.compute_backend == "trtllm"
-            and self.backend.native_fp8
-            and not self.backend.sparse_params.use_packed_sparse_attention
+            # Native FP8 staging rescales the unit-scale E4M3 Q; PrimTS reads it as is.
+            and (
+                self._compute.reads_e4m3_query
+                or (
+                    self.backend.native_fp8
+                    and not self.backend.sparse_params.use_packed_sparse_attention
+                )
+            )
             and self._can_fuse_prefill_projection(hidden_states)
             and not torch.cuda.is_current_stream_capturing()
             and is_sm_100f()
         )
         # A direct-decode forward leaves the query RoPE to its attention launch.
         extra_width = 0 if self.layer.mode == CSA2Mode.SWA else self.layout.index_topk
-        direct = (
-            attn_metadata.num_ctx_tokens == 0
-            and self._flash_attention is None
-            and not self.rotary_emb.is_neox
-            and self.qk_rope_head_dim == 64
-            and self.backend.direct_decode_serves(
-                hidden_states.shape[0], 0, pad_up(extra_width, 128), hidden_states.device
-            )
-        )
+        direct = self._direct_decode(hidden_states.shape[0], attn_metadata, hidden_states.device)
         # The query projections overlap the decode they release; at its split they can share SMs.
         projection_carveout = (
             self.backend.direct_decode_carveout(pad_up(extra_width, 128), hidden_states.device)
@@ -1877,25 +1986,37 @@ class DeepseekV41Attention(nn.Module):
         if publish_rows:
             # On this stream: a slot resolution it may launch precedes the side stream's fork.
             attn_metadata.enter_layer(self.layer)
+        # A context-only batch whose tile the fused context kernel serves, under either provider:
+        # it writes the grouped128 FP8 O-A input (``output_fp8``), never PrimTS's MXFP8 one.
+        rows = hidden_states.shape[0]
+        native_context = (
+            0 < attn_metadata.num_ctx_tokens == rows
+            and getattr(self.backend, "fused_context", False)
+            and self.backend.runs_fused_context(
+                self._tile_metadata(
+                    attn_metadata,
+                    _unwritten_rows(
+                        hidden_states.device, rows, self.num_heads_tp * self.qk_head_dim
+                    ).view(rows, self.num_heads_tp, self.qk_head_dim),
+                    0,
+                )
+            )
+        )
         quant_q = q_amax = None
         unit_q = touched = False
         if fused_query:
             shape = (hidden_states.shape[0], self.num_heads_tp * self.qk_head_dim)
             quant_q = torch.empty(shape, dtype=torch.float8_e4m3fn, device=hidden_states.device)
             unwritten = _unwritten_rows(hidden_states.device, *shape)
-            # A context-only batch run by the fused context kernel reads only the E4M3 Q, which
-            # then stays at unit scale; the BF16 Q is never written.
+            # A context-only batch run by PrimTS or the fused context kernel reads only the
+            # E4M3 Q, which then stays at unit scale; the BF16 Q is never written. PrimTS
+            # with a Q scale (``q_fp8_scale_exponent``) rounds its BF16 Q itself instead.
             unit_q = (
                 getattr(self, "_unit_scale_context_query", False)
                 and attn_metadata.num_ctx_tokens == shape[0]
-                and self.backend.runs_fused_context(
-                    attn_metadata.get_query_tile_metadata(
-                        unwritten.view(shape[0], self.num_heads_tp, self.qk_head_dim),
-                        0 if self.layer.mode == CSA2Mode.SWA else self.layout.index_topk,
-                        query_start=0,
-                        staging_dtype=self.backend.staging_dtype,
-                        layer_idx=self.layer.layer_idx,
-                    )
+                and (
+                    native_context
+                    or (self._compute.reads_e4m3_query and q_fp8_scale_exponent() == 0)
                 )
             )
             q = (
@@ -1913,10 +2034,7 @@ class DeepseekV41Attention(nn.Module):
                 latent_mxfp8=getattr(self, "_mxfp8_query_latent", False),
             )
         else:
-            # The direct decode attends the BF16 Q and applies its RoPE itself.
-            fp8_query = (
-                None if direct else self._fp8_query_request(hidden_states, positions, attn_metadata)
-            )
+            fp8_query = self._fp8_query_request(hidden_states, positions, attn_metadata, direct)
             qr, q, swa = self._project_query_and_swa(
                 hidden_states,
                 decode_only=attn_metadata.num_ctx_tokens == 0,
@@ -1934,10 +2052,35 @@ class DeepseekV41Attention(nn.Module):
                 quant_q = fp8_query.quant_q
                 q_amax = fp8_query.word
                 q = torch.empty(quant_q.shape, dtype=self.dtype, device=quant_q.device)
+        # A small PrimTS decode step reads only the unit-scale E4M3 Q, which one launch rotates
+        # and converts; the BF16 Q stays as projected.
+        small_step = not (
+            fused_query or quant_q is not None or direct
+        ) and self._prims_ts_small_step(q, positions, attn_metadata)
+        small_q = (
+            torch.empty(
+                (q.shape[0], self.num_heads_tp * self.qk_head_dim),
+                dtype=torch.float8_e4m3fn,
+                device=q.device,
+            )
+            if small_step
+            else None
+        )
         # CSA2 never applies V4's projected-Q per-head normalization.
         with torch.cuda.stream(self.aux_stream if query_overlap or late_query else None):
             q = q.reshape(-1, self.num_heads_tp, self.qk_head_dim)
-            if not fused_query and quant_q is None and not direct:
+            if small_q is not None:
+                from .projection import gptj_rope_e4m3_small_m
+
+                gptj_rope_e4m3_small_m(
+                    q,
+                    positions.reshape(-1),
+                    self.rotary_emb.rotary_cos_sin,
+                    small_q,
+                    scale_exponent=q_fp8_scale_exponent(),
+                )
+                quant_q = small_q
+            elif not fused_query and quant_q is None and not direct:
                 word = (
                     self._q_amax_word(q.device)
                     if self._stages_native_fp8_generation(attn_metadata)
@@ -2003,11 +2146,10 @@ class DeepseekV41Attention(nn.Module):
         # projection input straight from that kernel (data, scale, positions, cos/sin).
         output_fp8 = None
         if (
-            getattr(self.backend, "fused_context", False)
+            native_context
             and self._o_a_fp8_block128
             and self.o_a_proj.dtype == torch.float8_e4m3fn
             and not self.inverse_rotary_emb.is_neox
-            and attn_metadata.num_ctx_tokens == q.shape[0]
         ):
             from tensorrt_llm._torch.attention.mla import _is_cute_dsl_fp8_bmm_available
 
@@ -2018,22 +2160,42 @@ class DeepseekV41Attention(nn.Module):
                     positions.reshape(-1),
                     self.inverse_rotary_emb.rotary_cos_sin,
                 )
-        # A generation forward of the fused decode kernel or of the ``gen_fmha`` core gets the grouped
-        # MXFP8 o_a projection's input (inverse RoPE applied) straight from that kernel; the core's
-        # epilogue writes eight groups of 4096 channels.
+        # A generation forward of the fused decode kernel or of the ``gen_fmha`` core, and a
+        # context-only or generation-only PrimTS forward whose output takes the grouped MXFP8 o_a
+        # projection, get that projection's input (inverse RoPE applied) straight from the
+        # attention kernel. The core's epilogue writes eight groups of 4096 channels; PrimTS gets
+        # them only for a tile whose plan can write them (writes_mxfp8_output) and then sets
+        # output_mxfp8_written.
         output_mxfp8 = None
         if (
-            attn_metadata.num_ctx_tokens == 0
-            and not direct
-            and (
-                self.backend.fused_decode
-                if not gen_fmha
-                else self.n_local_groups == 8 and positions.is_contiguous()
-            )
-            and not self._small_m(q.shape[0])
+            not self._small_m(q.shape[0])
             and getattr(self, "_o_a_mxfp8_scale", None) is not None
             and not self.inverse_rotary_emb.is_neox
             and positions.dtype == torch.int32
+            and (
+                (
+                    attn_metadata.num_ctx_tokens == 0
+                    and not direct
+                    and (
+                        self.backend.fused_decode
+                        if not gen_fmha
+                        else self.n_local_groups == 8 and positions.is_contiguous()
+                    )
+                )
+                or (
+                    (
+                        (0 < attn_metadata.num_ctx_tokens == q.shape[0] and not native_context)
+                        or (attn_metadata.num_ctx_tokens == 0 and positions.is_contiguous())
+                    )
+                    and self._compute.takes_mxfp8_output
+                    and self._o_a_fp8_block128
+                    and not inverse_rope_applied
+                    # Only plans whose schedule can store it get the buffers; the others write BF16.
+                    and self._compute.writes_mxfp8_output(
+                        q.device, q.shape[0], _SWA_TILE + pad_up(extra_width, 128)
+                    )
+                )
+            )
         ):
             groups, _, depth = self.o_a_proj.shape
             output_mxfp8 = (
@@ -2076,13 +2238,17 @@ class DeepseekV41Attention(nn.Module):
             decode_start=self._prefetch_events[0] if prefetch_ctas else None,
             rows_published=publish_rows,
         )
-        if unit_q and output_fp8 is not None:
-            # The fused context kernel writes the O-A input instead of the BF16 output.
+        if output_fp8 is not None or (
+            output_mxfp8 is not None and 0 < attn_metadata.num_ctx_tokens == q.shape[0]
+        ):
+            # The fused context kernel, or a PrimTS context plan offered the grouped MXFP8 O-A
+            # input (only plans that write it are), writes the O-A input instead of the BF16
+            # output.
             output = _unwritten_rows(q.device, q.shape[0], q[0].numel()).view(q.shape)
         else:
             output = torch.empty_like(q, memory_format=torch.contiguous_format)
-        # One complete call per real phase; shared KV staging removes the
-        # per-query expansion that previously imposed an artificial chunk cap.
+        # One complete call per real phase. PrimTS reads persistent packed KV;
+        # native context can share converted rows rather than expand per query.
         for start, end in (
             (0, attn_metadata.num_ctx_tokens),
             (attn_metadata.num_ctx_tokens, q.shape[0]),
@@ -2098,17 +2264,7 @@ class DeepseekV41Attention(nn.Module):
                 and not gen_fmha
                 and self.backend.fused_decode
             )
-            metadata = (
-                None
-                if fused
-                else attn_metadata.get_query_tile_metadata(
-                    tile,
-                    extra_width,
-                    query_start=start,
-                    staging_dtype=self.backend.staging_dtype,
-                    layer_idx=self.layer.layer_idx,
-                )
-            )
+            metadata = None if fused else self._tile_metadata(attn_metadata, tile, start)
             args = AttentionForwardArgs(
                 attention_input_type=(
                     AttentionInputType.context_only
@@ -2118,6 +2274,7 @@ class DeepseekV41Attention(nn.Module):
                 attention_sinks=self.attn_sink,
                 output=output[start:end].flatten(1),
                 sparse_backend_args=CSA2BackendForwardArgs(
+                    swa_cache_format=self.backend.swa_cache_format,
                     state=state,
                     query_start=start,
                     query_ready=(
@@ -2128,6 +2285,7 @@ class DeepseekV41Attention(nn.Module):
                         else None
                     ),
                     late_query_ready=query_overlap,
+                    selection_ready=self._selection_start if early_selection else None,
                     projected_quant_q=(
                         quant_q[start:end] if quant_q is not None and start == 0 else None
                     ),
@@ -2139,11 +2297,16 @@ class DeepseekV41Attention(nn.Module):
                 self.backend.forward_fused_decode(tile, args)
             elif self.backend.sparse_params.use_packed_sparse_attention:
                 self.backend.forward_packed(tile.flatten(1), metadata, args)
-            elif self._flash_attention is not None:
+            elif (
+                self._compute_helper is not None
+                and not direct
+                # A context tile the fused context kernel serves runs it under PrimTS too.
+                and not self.backend.runs_fused_context(metadata)
+            ):
                 compute = (
-                    self._flash_attention.forward_context
+                    self._compute_helper.forward_context
                     if metadata.num_contexts
-                    else self._flash_attention.forward_generation
+                    else self._compute_helper.forward_generation
                 )
                 compute(tile.flatten(1), metadata, args)
             else:
@@ -2154,8 +2317,11 @@ class DeepseekV41Attention(nn.Module):
             projected = self._project_output(
                 output, positions, prequantized=output_fp8[:2], out=out
             )
-        elif output_mxfp8 is not None:
-            projected = self._project_output_mxfp8(output, positions, prequantized=output_mxfp8[:2])
+        # Every writer of the MXFP8 input says so; otherwise the attention wrote the BF16 output.
+        elif output_mxfp8 is not None and state.output_mxfp8_written:
+            projected = self._project_output_mxfp8(
+                output, positions, prequantized=output_mxfp8[:2], out=out
+            )
             if projected is None:
                 raise RuntimeError(
                     "Warm up the CSA2 grouped o_a projection before CUDA Graph capture"
