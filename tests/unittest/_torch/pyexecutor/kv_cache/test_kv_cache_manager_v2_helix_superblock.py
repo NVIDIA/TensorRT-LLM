@@ -606,7 +606,11 @@ def test_disagg_helix_allocation_failure_closes_deferred_releases_first(
     mgr._deferred_closes = deque([(9, SimpleNamespace(close=lambda: closed.append(9)))])
     mgr._sharing = None
     mgr.impl = SimpleNamespace(clear_stats_excluded=lambda request_id: None)
-    mgr.flush_deferred_closes = types.MethodType(KVCacheManagerV2.flush_deferred_closes, mgr)
+    # No host helper: the flush closes on this thread.
+    mgr._host_helper = None
+    mgr._helper_releases = False
+    for name in ("flush_deferred_closes", "_flush_deferred_closes_here", "_close_deferred"):
+        setattr(mgr, name, types.MethodType(getattr(KVCacheManagerV2, name), mgr))
     mgr.try_allocate_generation = lambda req: fits_after_close and bool(closed)
 
     if fits_after_close:

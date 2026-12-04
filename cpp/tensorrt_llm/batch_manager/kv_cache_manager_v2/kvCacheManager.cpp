@@ -22,7 +22,9 @@
 #include "kv_cache_manager_v2/sparseCacheKernels.h"
 #include "kv_cache_manager_v2/storage/config.h"
 #include "kv_cache_manager_v2/storage/core.h"
+#include "kv_cache_manager_v2/utils/copyUtils.h"
 #include "kv_cache_manager_v2/utils/cudaContextScope.h"
+#include "kv_cache_manager_v2/utils/cudaEvent.h"
 #include "kv_cache_manager_v2/utils/math.h"
 
 #include "tensorrt_llm/common/assert.h"
@@ -137,6 +139,11 @@ KvCacheManager::KvCacheManager(KVCacheManagerConfig const& config, std::shared_p
     , mAvgPromptLength(config.poolRebalance.movingAverageDecay)
 {
     mConfig.validate();
+    // Before anything else changes process state, so a refused pair leaves it as it was. The busy skip is only
+    // reserved here; the end of the constructor sets it.
+    mDeepPageStagingHold = configureCopyStreams(
+        static_cast<size_t>(mConfig.copyStreamBusySkip), static_cast<size_t>(mConfig.pageStagingDepth));
+    configureHostCopyThreads(static_cast<size_t>(mConfig.hostCopyThreads)); // validate() bounds it
 
     mRadixTree = std::make_shared<BlockRadixTree>(mLifeCycles, mConfig.tokensPerBlock, mEventSink);
 
@@ -161,6 +168,8 @@ KvCacheManager::KvCacheManager(KVCacheManagerConfig const& config, std::shared_p
     _resetIterationPeakNumBlocks();
 
     mLastAdjustmentTime = nowSeconds();
+    // Last: the skip is process-wide and permanent, so only a manager that started sets it.
+    mDeepPageStagingHold.commitBusySkip();
 }
 
 KvCacheManager::~KvCacheManager()
@@ -508,6 +517,7 @@ void KvCacheManager::shutdown()
 
     mStorage->destroy();
     mShutDown = true;
+    mDeepPageStagingHold.release();
 }
 
 void KvCacheManager::clearReusableBlocks()

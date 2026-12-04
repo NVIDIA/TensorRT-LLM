@@ -22,6 +22,7 @@
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCache.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/kvCacheManager.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/storageManager.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/cudaEvent.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/funcGuard.h"
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/hostMem.h"
 #include "tensorrt_llm/common/tllmException.h"
@@ -1605,6 +1606,30 @@ TEST(KvCacheManagerV2ColdPageTest, MaxQuotaBelowTheStructuralMinimumIsRejected)
     // Controls: enough for both groups, and no maximum at all.
     EXPECT_NO_THROW(build(2 * kOneUnit));
     EXPECT_NO_THROW(build(std::nullopt));
+}
+
+//! Busy-stream skipping is process-wide and permanent once set, so a manager that asks for it but fails while its
+//! storage is built (here: a host maximum below the two pool groups' minimum) must not leave it set or reserved;
+//! otherwise a later manager with pageStagingDepth > 1 would be refused.
+TEST(KvCacheManagerV2ColdPageTest, FailedConstructionLeavesNoBusyStreamSkip)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    if (busyStreamSkip() != 0)
+    {
+        GTEST_SKIP() << "busy-stream skipping is already set in this process";
+    }
+    size_t const kOneUnit = HostMem::sizeGranularity();
+    auto config = makeSplitColdGroupingConfig();
+    config.cacheTiers[1] = HostCacheTierConfig{kOneUnit, kOneUnit};
+    config.copyStreamBusySkip = 8;
+    EXPECT_THROW((KvCacheManager{config, nullptr, std::make_unique<SplitColdPageCodec>()}), std::invalid_argument);
+    EXPECT_EQ(busyStreamSkip(), 0U) << "a manager that failed to start set the process-wide skip";
+    // Nor is the skip still reserved: a registration with pageStagingDepth > 1 is accepted, and released again.
+    {
+        auto hold = configureCopyStreams(0, 2);
+        EXPECT_EQ(deepPageStagingManagersForTesting(), 1U);
+    }
+    EXPECT_EQ(deepPageStagingManagersForTesting(), 0U);
 }
 
 TEST(KvCacheManagerV2ColdPageTest, FallenPagesRetainHighestPriorityAcrossLifecycleQueues)
