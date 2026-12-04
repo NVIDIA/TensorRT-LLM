@@ -134,7 +134,11 @@ class TrtllmTrtllmGenW4a8Mxfp4Mxfp8Impl(TRTLLMGenW4a8Mxfp4Mxfp8Base):
 
         rows = x.shape[0]
         local_experts = tiles = None
-        if self._builds_routing_tables and can_build_draft_routing_tables(rows, routing.top_k):
+        if (
+            self._builds_routing_tables
+            and self.expert_size_per_partition > routing.top_k
+            and can_build_draft_routing_tables(rows, routing.top_k)
+        ):
             local_experts = (self.slot_start, self.expert_size_per_partition)
             # A size that already ran on tables needs only the table of the tile it used.
             tile = self._table_tile_by_rows.get(rows)

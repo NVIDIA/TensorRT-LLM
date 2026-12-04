@@ -278,9 +278,10 @@ std::vector<torch::Tensor> run_mxe2m1_block_scale_moe(torch::optional<torch::Ten
                 ". Expected Bfloat16/Fp16/Fp32.");
         }
     }();
-    at::Tensor expert_weights = topk_weights.has_value() ? topk_weights.value()
-                                                         : at::detail::empty_cuda({args.num_tokens, args.top_k},
-                                                             expert_weights_scalar_type, routing_device, std::nullopt);
+    at::Tensor expert_weights = topk_weights.has_value()
+        ? topk_weights.value()
+        : at::Tensor(at::detail::empty_cuda(
+            {args.num_tokens, args.top_k}, expert_weights_scalar_type, routing_device, std::nullopt));
     at::Tensor expert_indexes
         = at::detail::empty_cuda({args.num_tokens, args.top_k}, at::ScalarType::Int, routing_device, std::nullopt);
 

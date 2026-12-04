@@ -685,8 +685,9 @@ def test_mx_cute_fc2_matches_the_fc2_cubin(inter, valid_inter, monkeypatch):
 
 
 @_datacenter_fc2
+@pytest.mark.parametrize("local_experts", [2, 3, 16])
 @torch.no_grad()
-def test_mx_moe_ext_schema_and_offset_routing_tables(monkeypatch):
+def test_mx_moe_ext_schema_and_offset_routing_tables(monkeypatch, local_experts):
     from tensorrt_llm._torch.attention.kernels.blackwell.dspark.draft_routing import (
         dspark_draft_route_mxfp8,
     )
@@ -697,7 +698,7 @@ def test_mx_moe_ext_schema_and_offset_routing_tables(monkeypatch):
 
     monkeypatch.setenv("TLLM_USE_FINE_GRAINED_SYNC", "0")
     m, offset = 5, 16
-    shape = _MX._replace(num_experts=128, local=16, inter=512, top_k=3)
+    shape = _MX._replace(num_experts=128, local=local_experts, inter=512, top_k=3)
     inputs = _mx_inputs(m, shape)
     logits = torch.full((m, shape.num_experts), -12.0, device="cuda", dtype=torch.float32)
     # Deliberately route position 0 to a remote expert for every token.
@@ -734,6 +735,10 @@ def test_mx_moe_ext_schema_and_offset_routing_tables(monkeypatch):
     expected_local = (ids >= offset) & (ids < offset + shape.local)
     assert expected_local.any() and not expected_local.all()
     assert torch.equal(native[2] >= 0, expected_local)
+    if local_experts <= shape.top_k:
+        assert torch.equal(tabled[2], native[2])
+    else:
+        assert tabled[2].shape == (0, _TILE)
     _assert_same_table_rows(tabled, native, table_kwargs, m, shape.top_k)
     for result in (native, tabled):
         assert torch.equal(result[1], weights)
@@ -742,6 +747,9 @@ def test_mx_moe_ext_schema_and_offset_routing_tables(monkeypatch):
         torch.library.opcheck(op, (*args, False), routes | kwargs, test_utils=("test_faketensor",))
 
     (expected,) = op(*args, True, **routes)
+    if local_experts <= shape.top_k:
+        (fallback,) = op(*args, True, **routes, **table_kwargs)
+        torch.testing.assert_close(fallback, expected, rtol=0, atol=0)
     output = torch.full_like(expected, float("nan"))
     buffered = routes | dict(output=output)
     torch.library.opcheck(op, (*args, True), buffered, test_utils=("test_schema",))
