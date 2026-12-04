@@ -57,14 +57,18 @@ class PDTests(unittest.TestCase):
 
         return call
 
-    def wrap(self, name, method, before=None, after=None):
+    def wrap(self, name, method, before=None, after=None, finally_=None):
         original = self.endpoints[name]
 
         def call(called, **kwargs):
-            if called == method and before:
-                before()
-            result = original(called, **kwargs)
-            return after(result) if called == method and after else result
+            try:
+                if called == method and before:
+                    before()
+                result = original(called, **kwargs)
+                return after(result) if called == method and after else result
+            finally:
+                if called == method and finally_:
+                    finally_()
 
         self.endpoints[name] = call
 
@@ -119,43 +123,58 @@ class PDTests(unittest.TestCase):
         self.assertEqual(self.admission(), ["failed", "failed"])
 
     def test_phase_timeout_is_bounded(self):
-        finish = threading.Event()
+        finish, completed = threading.Event(), threading.Event()
         self.addCleanup(finish.set)
-        self.wrap("decode", "forward_hot_reload_install", before=lambda: finish.wait(2))
+        self.wrap(
+            "decode",
+            "forward_hot_reload_install",
+            before=lambda: finish.wait(5),
+            finally_=completed.set,
+        )
         start = time.monotonic()
         self.reload(timeout_s=0.1)
         self.assertLess(time.monotonic() - start, 1)
         self.assertEqual(self.admission(), ["failed", "failed"])
         finish.set()  # the late install completes into a fenced group
-        time.sleep(0.1)
+        self.assertTrue(completed.wait(5))
+        self.assertEqual(self.admission(), ["failed", "failed"])
         self.assertFalse(self.resumed)
 
     def test_ingress_drains_admitted_requests_before_any_hold(self):
-        gate = pd.ExperimentIngress(timeout_s=2)
+        gate = pd.ExperimentIngress(timeout_s=5)
         entered, finish = threading.Event(), threading.Event()
 
         def request():
             with gate.request():
                 entered.set()
-                finish.wait(2)  # P finished, but D/frontend completion has not.
+                finish.wait()  # P finished, but D/frontend completion has not.
 
         client = threading.Thread(target=request)
-        client.start()
-        self.addCleanup(finish.set)
-        self.assertTrue(entered.wait(1))
         results = []
         reload = threading.Thread(
             target=lambda: results.append(pd.reload_pd(self.endpoints, gate, self.sources))
         )
+
+        def cleanup():
+            finish.set()
+            if client.is_alive():
+                client.join(5)
+            if reload.is_alive():
+                reload.join(5)
+
+        self.addCleanup(cleanup)
+        client.start()
+        self.assertTrue(entered.wait(5))
         reload.start()
-        self.assertTrue(gate.closed.wait(1))
-        time.sleep(0.2)
+        self.assertTrue(gate.closed.wait(5))
         self.assertEqual(self.calls, [])  # no group is held while a request is admitted
         with self.assertRaises(RuntimeError), gate.request():
             pass
         finish.set()
-        client.join(3)
-        reload.join(3)
+        client.join(5)
+        reload.join(5)
+        self.assertFalse(client.is_alive())
+        self.assertFalse(reload.is_alive())
         self.assertEqual(results[0]["state"], "READY")
         with gate.request():
             pass

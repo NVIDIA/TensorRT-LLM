@@ -145,7 +145,7 @@ class KeepCacheScopeTests(unittest.TestCase):
         self.assertEqual(zeroed(300, 1, 2), [5])  # slot 9 is past the pool: ignored
         # Bytes between a slot's size and the stride are not part of the page.
         self.assertEqual(int((self.buffers[100] == 0).sum()), 2 * 2)
-        self.assertEqual(report["zeroed_pages"], 5)
+        self.assertEqual(report["zeroed_pages"], 4)
 
 
 class KeepCacheSupportTests(unittest.TestCase):

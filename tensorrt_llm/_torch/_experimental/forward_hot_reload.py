@@ -170,6 +170,29 @@ def _check_signature(baseline: inspect.Signature, replacement: inspect.Signature
         if item.kind in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
             if item.kind not in replacement_kinds:
                 raise ValueError("Candidate forward must preserve baseline variadic arguments")
+    has_var_positional = any(item.kind == parameter.VAR_POSITIONAL for item in original)
+    has_var_keyword = any(item.kind == parameter.VAR_KEYWORD for item in original)
+    baseline_positional_count = sum(
+        item.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
+        for item in original
+    )
+    if has_var_positional and has_var_keyword:
+        extra_positional = [
+            item
+            for index, item in enumerate(replacement.parameters.values())
+            if item.kind == parameter.POSITIONAL_OR_KEYWORD and index >= baseline_positional_count
+        ]
+        if extra_positional:
+            probe_args = [
+                object() for _ in range(baseline_positional_count + len(extra_positional))
+            ]
+            for item in extra_positional:
+                try:
+                    replacement.bind(*probe_args, **{item.name: object()})
+                except TypeError as error:
+                    raise ValueError(
+                        "Candidate forward introduces a positional parameter before *args that collides with **kwargs"
+                    ) from error
     for include_optional in (False, True):
         selected = [
             item
@@ -291,7 +314,7 @@ class ForwardHotReload:
             self._pending_descriptor = None
             self._transition("READY")
 
-    def install(self) -> Candidate:
+    def install(self, *, before_warmup: Callable[[], None] | None = None) -> Candidate:
         """Retire graphs, bind staged code, prepare, reset and warm up/capture.
 
         Call only after all ranks successfully prepare. Completion deliberately
@@ -341,6 +364,8 @@ class ForwardHotReload:
                 self._active.prepare(self._core)
                 self._require("INSTALLING")
             self._adapter.reset_state()
+            if before_warmup is not None:
+                before_warmup()
             self._transition("CAPTURING")
             self._adapter.warmup_and_capture()
             self._require("CAPTURING")

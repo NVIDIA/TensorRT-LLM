@@ -516,6 +516,7 @@ class _ForwardHotReloadKeepCacheScope:
     def finish(self) -> Dict[str, object]:
         """Zero every recorded slot in every buffer region of its layer group, then synchronize."""
         zeroed_ranges = 0
+        zeroed_page_keys: set[tuple[int, int]] = set()
         for layer_group_id, base, size, stride, num_slots in self._regions():
             slots = sorted(p for p in self.pages[layer_group_id] if p < num_slots)
             if not slots or size <= 0:
@@ -527,9 +528,10 @@ class _ForwardHotReloadKeepCacheScope:
             index = torch.as_tensor(slots, dtype=torch.long, device=view.device)
             view.index_fill_(0, index, 0)
             zeroed_ranges += len(slots)
+            zeroed_page_keys.update((layer_group_id, p) for p in slots)
         torch.cuda.synchronize()
         report: Dict[str, object] = dict(
-            zeroed_pages=sum(len(pages) for pages in self.pages.values()),
+            zeroed_pages=len(zeroed_page_keys),
             zeroed_ranges=zeroed_ranges,
             refused_dummy_allocations=self.refused,
         )

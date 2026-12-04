@@ -231,7 +231,15 @@ class ControllerTests(unittest.TestCase):
         w = self.worker
         w.queue.enqueue_control_request = lambda **kw: None  # behind the shutdown sentinel
         w.controller.comm = SimpleNamespace(Free=lambda: w.executor_fences.append("free"))
-        thread = threading.Thread(target=lambda: self.assertRaises(RuntimeError, w.submit))
+        outcomes = []
+
+        def run_submit():
+            try:
+                outcomes.append(("result", w.submit()))
+            except BaseException as exc:
+                outcomes.append(("error", exc))
+
+        thread = threading.Thread(target=run_submit)
         thread.start()
         deadline = time.monotonic() + 2
         while w.controller._pending is None:
@@ -241,6 +249,10 @@ class ControllerTests(unittest.TestCase):
         w.controller.close()
         thread.join(1)
         self.assertFalse(thread.is_alive())
+        self.assertEqual(len(outcomes), 1)
+        self.assertEqual(outcomes[0][0], "error")
+        self.assertIsInstance(outcomes[0][1], RuntimeError)
+        self.assertRegex(str(outcomes[0][1]), "closed")
         self.assertRegex(pending_record["error"], "closed")
         self.assertEqual(w.controller.status()["state"], "CLOSED")
         self.assertEqual(w.executor_fences, ["free"])
@@ -426,19 +438,50 @@ class MultiRankTests(unittest.TestCase):
                 finish.wait(2)
             return result
 
+        outcomes = []
+
+        def run_release():
+            try:
+                outcomes.append(("result", self.root.controller.release("pd", "baseline")))
+            except BaseException as exc:
+                outcomes.append(("error", exc))
+
         with patch.object(control.MPIControlTransport, "exchange", exchange):
-            thread = threading.Thread(
-                target=lambda: self.assertRaises(
-                    RuntimeError, self.root.controller.release, "pd", "baseline"
-                )
-            )
+            thread = threading.Thread(target=run_release)
             thread.start()
             self.assertTrue(entered.wait(1))
             self.root.controller.fence(RuntimeError("coordinator failed"))
             finish.set()
             thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(outcomes), 1)
+        self.assertEqual(outcomes[0][0], "error")
+        self.assertIsInstance(outcomes[0][1], RuntimeError)
         self.assertEqual((self.root.reopens, self.root.queue.state), (0, "failed"))
         self.assertEqual(self.root.controller.status()["state"], "FAILED")
+
+    def test_one_rank_prepare_failure_skips_collective_warmup_and_fences_all_ranks(self):
+        bad_source = b"""
+def prepare(core):
+    if core.fail_prepare:
+        raise RuntimeError("rank-local prepare failed")
+
+def forward(core, value):
+    return value * 3
+"""
+        self.workers[0].adapter.core.fail_prepare = False
+        self.workers[1].adapter.core.fail_prepare = True
+        self.workers[2].adapter.core.fail_prepare = False
+        with self.assertRaisesRegex(RuntimeError, "failed before warmup"):
+            self.root.controller.submit(
+                "install",
+                "op-prep-fail",
+                source=bad_source,
+                sha256=hashlib.sha256(bad_source).hexdigest(),
+            )
+        self.wait_for_all_failed()
+        self.assertEqual([w.adapter.captures for w in self.workers], [0] * 3)
+        self.assertEqual(self.root.queue.state, "failed")
 
 
 class MailboxComm:
@@ -464,6 +507,11 @@ class StartupAndTransportTests(unittest.TestCase):
             control.propagate_startup_environment(args)
         # Every startup option is carried, but an explicit worker override wins.
         self.assertEqual(args.env_overrides, dict(values, OTHER="x", **{control.ADAPTER_ENV: ""}))
+        # Absent startup options are explicitly cleared to "" so reused MPI workers drop stale opt-in.
+        clean_args = SimpleNamespace(env_overrides=None)
+        with patch.dict(os.environ, {}, clear=True):
+            control.propagate_startup_environment(clean_args)
+        self.assertEqual(clean_args.env_overrides, {name: "" for name in control.STARTUP_ENV})
 
     def test_startup_collectives(self):
         """Disabled ranks run no collective; enabled ranks agree on config and factory outcome."""
@@ -488,10 +536,11 @@ class StartupAndTransportTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "differs across ranks"):
                 control.initialize_worker_reload_control(object(), comm(("",) * len(config)))
             factory.assert_not_called()
-            # A factory failure on any rank fails every rank before the Dup.
-            factory.side_effect = ValueError("missing dependency")
-            with self.assertRaisesRegex(RuntimeError, "missing dependency"):
-                control.initialize_worker_reload_control(object(), comm(config, None))
+            # A factory failure (including SystemExit) on any rank fails every rank before the Dup.
+            for exc in (ValueError("missing dependency"), SystemExit("missing tool")):
+                factory.side_effect = exc
+                with self.assertRaisesRegex(RuntimeError, str(exc)):
+                    control.initialize_worker_reload_control(object(), comm(config, None))
             factory.side_effect, factory.return_value = None, SimpleNamespace(comm=None)
             with self.assertRaisesRegex(RuntimeError, r"\[None, 'peer failed'\]"):
                 control.initialize_worker_reload_control(object(), comm(config, "peer failed"))

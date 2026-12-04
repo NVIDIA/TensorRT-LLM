@@ -594,7 +594,11 @@ def launch_server(
             await server.start()
             connection_dir = os.environ.get("TLLM_EXPERIMENTAL_OPENENGINE_RELOAD_CONNECTION_DIR")
             if connection_dir and not mode.is_attached_frontend:
-                if not _is_loopback(host) or not os.environ.get("TLLM_FORWARD_HOT_RELOAD_ADAPTER"):
+                if (
+                    not host
+                    or not _is_loopback(host)
+                    or not os.environ.get("TLLM_FORWARD_HOT_RELOAD_ADAPTER")
+                ):
                     raise ValueError(
                         "OpenEngine reload connection requires loopback serving "
                         "and an explicit hot-reload adapter"

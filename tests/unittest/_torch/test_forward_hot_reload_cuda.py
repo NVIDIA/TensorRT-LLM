@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Real CUDA capture/replay tests; no TRT native library or checkpoint needed."""
+"""Real CUDA capture/replay tests (the DSpark reset case needs the built TensorRT-LLM package)."""
 
 import hashlib
 import importlib.util
@@ -97,7 +97,7 @@ class CudaReloadTests(unittest.TestCase):
         try:
             from tensorrt_llm._torch.speculative import dspark
             from tensorrt_llm._torch.speculative.dspark_verify import DSparkVerifyPlanner
-        except Exception as error:  # needs the built TensorRT-LLM package
+        except ImportError as error:  # needs the built TensorRT-LLM package
             self.skipTest(f"tensorrt_llm DSpark import unavailable: {error}")
         slots = 4
         worker = object.__new__(dspark.DSv4DSparkWorker)
@@ -118,8 +118,14 @@ class CudaReloadTests(unittest.TestCase):
         planner = object.__new__(DSparkVerifyPlanner)
         planner._snapshot_valid = planner._prev_valid = True
         worker.verify_planner = planner
-        tensors = (worker._kv_windows, worker._ctx_len, worker._batch_to_slot)
-        pointers = [t.data_ptr() for t in tensors]
+        pointers = [
+            worker._kv_windows.data_ptr(),
+            worker._ctx_len.data_ptr(),
+            worker._valid_len.data_ptr(),
+            worker._batch_to_slot.data_ptr(),
+            worker._confidence_logits.data_ptr(),
+            worker._confidence_stamp.data_ptr(),
+        ]
         graph = torch.cuda.CUDAGraph()
         with torch.inference_mode():
             stream = torch.cuda.Stream()
@@ -132,15 +138,31 @@ class CudaReloadTests(unittest.TestCase):
             worker.reset_forward_hot_reload_state()
             graph.replay()
         torch.cuda.synchronize()
-        # The captured graph reads the cleared state at the same addresses.
-        self.assertEqual(pointers, [t.data_ptr() for t in tensors])
+        # The captured graph reads the cleared state at the same live addresses.
+        live_pointers = [
+            worker._kv_windows.data_ptr(),
+            worker._ctx_len.data_ptr(),
+            worker._valid_len.data_ptr(),
+            worker._batch_to_slot.data_ptr(),
+            worker._confidence_logits.data_ptr(),
+            worker._confidence_stamp.data_ptr(),
+        ]
+        self.assertEqual(pointers, live_pointers)
         self.assertEqual(float(output), 0.0)
         self.assertEqual((worker._req_to_slot, list(worker._free_slots)), ({}, list(range(slots))))
         self.assertTrue(bool((worker._batch_to_slot == slots).all()))
+        self.assertFalse(bool(worker._valid_len.any()))
         self.assertFalse(bool(worker._position_initialized.any()))
         self.assertTrue(bool((worker._confidence_logits == dspark._NEUTRAL_CONFIDENCE_LOGIT).all()))
         self.assertFalse(bool(worker._confidence_stamp.any()))
         self.assertEqual((planner._snapshot_valid, planner._prev_valid), (False, False))
+        # Workers with managed draft pages have _kv_windows = None and must still reset cleanly.
+        worker._kv_windows = None
+        worker._valid_len.fill_(3)
+        worker._position_initialized.fill_(True)
+        worker.reset_forward_hot_reload_state()
+        self.assertFalse(bool(worker._valid_len.any()))
+        self.assertFalse(bool(worker._position_initialized.any()))
 
 
 if __name__ == "__main__":

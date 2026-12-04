@@ -33,11 +33,14 @@ def publish_reload_connection(llm: _LLMOwner, directory: Path) -> Iterator[Path]
         raise ValueError("OpenEngine reload connection directory must be absolute")
     directory.mkdir(mode=0o700)
     path = directory / "connection.json"
+    tmp_path = directory / ".connection.json.tmp"
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as stream:
             json.dump({"address": address, "hmac_key_hex": key.hex()}, stream)
+        os.replace(tmp_path, path)
         yield path
     finally:
+        tmp_path.unlink(missing_ok=True)
         path.unlink(missing_ok=True)
         directory.rmdir()

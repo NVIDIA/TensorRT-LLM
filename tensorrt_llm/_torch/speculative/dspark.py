@@ -800,7 +800,8 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         self._free_slots = deque(range(self._scratch_slot))
         self._host_batch_to_slot = []
         self._batch_to_slot.fill_(self._scratch_slot)
-        self._kv_windows.zero_()
+        if self._kv_windows is not None:
+            self._kv_windows.zero_()
         self._ctx_len.zero_()
         self._valid_len.zero_()
         self._position_initialized.zero_()

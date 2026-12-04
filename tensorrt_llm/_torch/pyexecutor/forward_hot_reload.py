@@ -107,8 +107,8 @@ def propagate_startup_environment(llm_args):
     overrides = dict(llm_args.env_overrides or {})
     added = False
     for name in STARTUP_ENV:
-        if name not in overrides and name in os.environ:
-            overrides[name] = os.environ[name]
+        if name not in overrides:
+            overrides[name] = os.environ.get(name, "")
             added = True
     if added:
         llm_args.env_overrides = overrides
@@ -202,13 +202,41 @@ class RankReloadProtocol:
                 exchange("abort", True)
                 raise ReloadRejected(f"Hot reload prepare rejected: {errors}; versions={versions}")
             error = None
+            pre_warmup_exchanged = False
+            pre_warmup_failed = False
+
+            def agree_pre_warmup():
+                nonlocal pre_warmup_exchanged, pre_warmup_failed
+                pre_warmup_exchanged = True
+                pre = exchange("pre_warmup", dict(error=None))
+                pre_errors = [
+                    dict(rank=i, error=item["error"])
+                    for i, item in enumerate(pre)
+                    if item["error"] is not None
+                ]
+                if pre_errors:
+                    pre_warmup_failed = True
+                    raise RuntimeError(
+                        f"Hot reload installation failed before warmup: {pre_errors}"
+                    )
+
             try:
                 with PHASES.phase("install"):
-                    self.session.install()
+                    self.session.install(before_warmup=agree_pre_warmup)
             except BaseException as exc:
                 # Trusted candidate code can raise SystemExit/KeyboardInterrupt;
                 # every peer must still receive this rank's phase outcome.
                 error = f"{type(exc).__name__}: {exc}"
+            if not pre_warmup_exchanged:
+                pre = exchange("pre_warmup", dict(error=error))
+                pre_errors = [
+                    dict(rank=i, error=item["error"])
+                    for i, item in enumerate(pre)
+                    if item["error"] is not None
+                ]
+                raise RuntimeError(f"Hot reload installation failed before warmup: {pre_errors}")
+            if pre_warmup_failed:
+                raise RuntimeError(error)
             installed = exchange("install", dict(error=error, status=self.session.status()))
             errors = [
                 dict(rank=i, error=item["error"])
@@ -643,7 +671,7 @@ class WorkerReloadControl:
             runtime_factory = ForwardHotReload
         self.executor = executor
         self.session = runtime_factory(adapter)
-        self.timeout_s = float(os.environ.get("TLLM_FORWARD_HOT_RELOAD_TIMEOUT_S", "300"))
+        self.timeout_s = float(os.environ.get("TLLM_FORWARD_HOT_RELOAD_TIMEOUT_S") or "300")
         if not 0 < self.timeout_s < 86400:
             raise ValueError("Hot reload timeout must be between 0 and 86400 seconds")
         self.comm = None
@@ -956,7 +984,7 @@ def initialize_worker_reload_control(executor, comm=None):
     control, error = None, None
     try:
         control = create_worker_reload_control(executor)
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
         error = f"{type(exc).__name__}: {exc}"
     errors = comm.allgather(error) if comm is not None else [error]
     if any(item is not None for item in errors):
