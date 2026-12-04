@@ -3095,18 +3095,20 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
         # while keeping FlashInfer for decode and all other cases.
         # Per-query variable windows also use Triton to avoid dense mask materialization.
         # KV-shared layers (k is None) keep the causal fallback below.
-        use_triton_prefill = (not xqa_target_decode
-                              and (has_variable_window or
-                                   (self.flashinfer_backend == "trtllm-gen"
-                                    and attention_mask_data is not None
-                                    and num_contexts > 0 and k is not None)))
+        use_triton_prefill = (has_variable_window
+                              or (self.flashinfer_backend == "trtllm-gen"
+                                  and attention_mask_data is not None
+                                  and num_contexts > 0 and k is not None))
+        assert not (use_triton_prefill and xqa_target_decode)
 
         # For trtllm-gen + FP8 KV cache: cast Q to FP8 so context cubins
         # (QkvE4m3OBfloat16) can be used.  trtllm-gen context cubins
-        # require same Q/KV dtype; only decode cubins support mixed dtypes.
-        # Guard on flashinfer_backend to avoid affecting fa2/fa3 paths, and
-        # preserve compute-dtype Q for Triton prefill (which expects compute-dtype
-        # Q/K/V and casts only cached FP8 prefix tiles).
+        # require same Q/KV dtype; decode cubins support mixed dtypes, but we
+        # still cast decode rows to FP8 here so decode keeps using the same
+        # FP8-Q kernels it used before.  Guard on flashinfer_backend to avoid
+        # affecting fa2/fa3 paths, and preserve compute-dtype Q for Triton
+        # prefill (which expects compute-dtype Q/K/V and casts only cached FP8
+        # prefix tiles).
         q_decode = None
         if (self.flashinfer_backend == "trtllm-gen" and self.has_fp8_kv_cache
                 and q.dtype != kv_cache.dtype):
