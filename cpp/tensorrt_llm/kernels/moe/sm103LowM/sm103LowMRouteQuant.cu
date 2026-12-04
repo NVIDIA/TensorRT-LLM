@@ -17,13 +17,14 @@
 
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/common/envUtils.h"
+#include "tensorrt_llm/kernels/moe/cuteDsl/megaMoeStageRoutes.h"
 #include "tensorrt_llm/kernels/moe/sm103LowM/sm103LowMMoe.h"
 #include "tensorrt_llm/kernels/moe/sm103LowM/sm103LowMMoePtx.cuh"
 
 #include <cmath>
 #include <cstdint>
 #include <cuda_bf16.h>
-#include <type_traits>
 
 TRTLLM_NAMESPACE_BEGIN
 
@@ -45,7 +46,7 @@ constexpr uint32_t kRqReplicas = 1U << 3;
 constexpr uint32_t kRqHasCount = 1U << 4;
 constexpr uint32_t kRqCountMask = 1U << 5;
 constexpr uint32_t kRqWeightsBf16 = 1U << 6;
-constexpr uint32_t kRqHasUnrouted = 1U << 7;
+constexpr uint32_t kRqHasLiveWord = 1U << 7;
 
 struct alignas(32) U32x8
 {
@@ -73,13 +74,6 @@ __device__ __forceinline__ U32x8 ldgV8(void const* ptr)
     return r;
 }
 
-__device__ __forceinline__ float rcpApproxFtz(float x)
-{
-    float r = 0.0F;
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
-    return r;
-}
-
 __device__ __forceinline__ int32_t warpReduxMaxS32(int32_t v)
 {
     int32_t r = 0;
@@ -92,25 +86,6 @@ __device__ __forceinline__ int32_t orderedF32(float v)
     uint32_t const bits = __float_as_uint(v);
     int32_t const mask = static_cast<int32_t>(bits) >> 31;
     return static_cast<int32_t>(bits ^ (static_cast<uint32_t>(mask) & 0x7FFFFFFFU));
-}
-
-__device__ __forceinline__ uint32_t f32ToE4m3U32(float v)
-{
-    uint32_t r = 0U;
-    asm("{\n.reg .b16 pair;\ncvt.rn.satfinite.e4m3x2.f32 pair, 0f00000000, %1;\ncvt.u32.u16 %0, pair;\n}"
-        : "=r"(r)
-        : "f"(v));
-    return r & 0xFFU;
-}
-
-__device__ __forceinline__ float e4m3U32ToF32(uint32_t code)
-{
-    float r = 0.0F;
-    asm("{\n.reg .b16 pair, lo, hi;\n.reg .b32 halves;\ncvt.u16.u32 pair, %1;\n"
-        "cvt.rn.f16x2.e4m3x2 halves, pair;\nmov.b32 {lo, hi}, halves;\ncvt.f32.f16 %0, lo;\n}"
-        : "=f"(r)
-        : "r"(code));
-    return r;
 }
 
 __device__ __forceinline__ uint32_t f32x8ToE2m1x8(
@@ -170,8 +145,7 @@ __device__ __forceinline__ float dsv4SoftplusSqrt(float logit)
 }
 
 __device__ __forceinline__ void dsv4QuantGroup16(nv_bfloat16 const* __restrict__ xRow, float scale, float rcpScale,
-    uint32_t* __restrict__ xFp4Row, uint8_t* __restrict__ xSfRow, uint8_t* __restrict__ xSf8, int64_t row, int group,
-    int64_t nv4KAtoms, int lane)
+    uint32_t* __restrict__ xFp4Row, uint8_t* __restrict__ xSfRow, int group, int lane)
 {
     U32x8 const u = ldgV8(xRow + group * 16);
     uint32_t const a0 = bf16x2Absmax4(u.v[0], u.v[1], u.v[2], u.v[3]);
@@ -181,12 +155,12 @@ __device__ __forceinline__ void dsv4QuantGroup16(nv_bfloat16 const* __restrict__
     float el[16];
     unpackBf16x16(u, el);
 
-    float const rcp6 = rcpApproxFtz(6.0F);
-    uint32_t const code = f32ToE4m3U32(__fmul_rn(scale, __fmul_rn(amax, rcp6)));
+    float const rcp6 = detail::rcpApproxFtz(6.0F);
+    uint32_t const code = detail::f32ToE4m3Byte(__fmul_rn(scale, __fmul_rn(amax, rcp6)));
     float outScale = 0.0F;
     if (__float_as_uint(amax) != 0U)
     {
-        outScale = rcpApproxFtz(__fmul_rn(e4m3U32ToF32(code), rcpScale));
+        outScale = detail::rcpApproxFtz(__fmul_rn(detail::e4m3ByteToF32(code), rcpScale));
     }
 
     uint32_t const w0 = f32x8ToE2m1x8(__fmul_rn(el[0], outScale), __fmul_rn(el[1], outScale),
@@ -205,31 +179,24 @@ __device__ __forceinline__ void dsv4QuantGroup16(nv_bfloat16 const* __restrict__
     {
         uint32_t const p4 = code | (c1 << 8) | (c2 << 16) | (c3 << 24);
         *reinterpret_cast<uint32_t*>(xSfRow + group) = p4;
-        if (xSf8 != nullptr)
-        {
-            int64_t const swzOff
-                = (row >> 7) * (nv4KAtoms * 512LL) + (group >> 2) * 512LL + (row & 31) * 16LL + ((row >> 5) & 3) * 4LL;
-            *reinterpret_cast<uint32_t*>(xSf8 + swzOff) = p4;
-        }
     }
 }
 
 #endif // defined(__CUDA_ARCH__)
 
-//! M-way parallel Split-K Route+Quant with safe PDL wait semantics (no global input/output reads or
-//! writes before pdlWait, and CTA-synchronized pdlLaunchDependents).
-//! kExpertsPerLane == 12 provides a register-pinned fast path for E = 384 (<= 48 regs, 0 spills);
+//! M-way parallel Split-K Route+Quant kernel. All global reads and writes execute after pdlWait,
+//! and pdlLaunchDependents fires after CTA synchronization.
+//! kExpertsPerLane == 12 holds keys in registers for E = 384;
 //! kExpertsPerLane == 0 handles any E in [32, 1024] divisible by 32 via shared memory.
 template <int kSplits, int kExpertsPerLane, bool kUsePdl>
-__global__ void __launch_bounds__(kThreads, 4)
-    sm103LowMRouteQuantKernel(float const* __restrict__ parts, int64_t splitStride, int64_t rowStride,
-        float const* __restrict__ bias, nv_bfloat16 const* __restrict__ x, float const* __restrict__ globalScale,
-        int32_t* __restrict__ ids, void* __restrict__ weights, uint32_t* __restrict__ xFp4, uint8_t* __restrict__ xSf,
-        void* __restrict__ stagedIds, int32_t const* __restrict__ slotOfExpert, int32_t* __restrict__ countHist,
-        int32_t const* __restrict__ countFlag, int32_t const* __restrict__ countBound,
-        int8_t const* __restrict__ countRows, int32_t countRowOffset, int64_t countRowsLen, uint8_t* __restrict__ xSf8,
-        uint8_t const* __restrict__ unrouted, int32_t numRows, int32_t bucketRows, int32_t numExperts, int32_t topK,
-        int32_t hiddenSize, float routedScalingFactor, uint32_t rqFlags)
+__global__ void __launch_bounds__(kThreads, 4) sm103LowMRouteQuantKernel(float const* __restrict__ parts,
+    int64_t splitStride, int64_t rowStride, float const* __restrict__ bias, nv_bfloat16 const* __restrict__ x,
+    float const* __restrict__ globalScale, int32_t* __restrict__ ids, void* __restrict__ weights,
+    uint32_t* __restrict__ xFp4, uint8_t* __restrict__ xSf, void* __restrict__ stagedIds,
+    int32_t const* __restrict__ slotOfExpert, int32_t* __restrict__ countHist, int32_t const* __restrict__ countFlag,
+    int32_t const* __restrict__ countBound, int8_t const* __restrict__ countRows, int32_t countRowOffset,
+    int64_t countRowsLen, int32_t const* __restrict__ liveRowWord, int32_t numRows, int32_t bucketRows,
+    int32_t numExperts, int32_t topK, int32_t hiddenSize, float routedScalingFactor, uint32_t rqFlags)
 {
 #if defined(__CUDA_ARCH__)
     extern __shared__ uint8_t smemRaw[];
@@ -244,19 +211,6 @@ __global__ void __launch_bounds__(kThreads, 4)
 
     int const numPairs = numExperts >> 1;
     int const numGroups = hiddenSize >> 4;
-    int64_t const nv4KAtoms = hiddenSize >> 6;
-
-    // Preload immutable parameters before the PDL wait.
-    float const scale = __ldg(globalScale);
-    float const rcpScale = rcpApproxFtz(scale);
-    float b0 = 0.0F;
-    float b1 = 0.0F;
-    if (tid < numPairs && tid < kPhase1ScoreThreads)
-    {
-        float2 const bv = *reinterpret_cast<float2 const*>(bias + tid * 2);
-        b0 = bv.x;
-        b1 = bv.y;
-    }
 
     if constexpr (kUsePdl)
     {
@@ -304,26 +258,47 @@ __global__ void __launch_bounds__(kThreads, 4)
         return;
     }
 
+    float const scale = __ldg(globalScale);
+    float const rcpScale = detail::rcpApproxFtz(scale);
+
     nv_bfloat16 const* xRow = x + row * hiddenSize;
     uint32_t* fp4Row = xFp4 + row * (hiddenSize >> 3);
     uint8_t* sfRow = xSf + row * numGroups;
-
-    bool skip = false;
-    if ((rqFlags & kRqHasUnrouted) != 0U)
-    {
-        skip = (unrouted[row] != 0U);
-    }
 
     // Phase 1: warps 0..5 sum Split-K partials + softplus_sqrt + bias while warps 6..7 quantize groups 0..63.
     if (tid < kPhase1ScoreThreads)
     {
         int nz = 0;
-        if (!skip)
+        uint64_t const ef = detail::evictFirstPolicy();
+        if constexpr (kExpertsPerLane == 12)
         {
-            uint64_t const ef = detail::evictFirstPolicy();
-            if constexpr (kExpertsPerLane == 12)
+            float2 const bv = *reinterpret_cast<float2 const*>(bias + tid * 2);
+            float const* baseP = parts + row * rowStride + tid * 2;
+            float2 acc = ldgL2efF2(baseP, ef);
+#pragma unroll
+            for (int s = 1; s < kSplits; ++s)
             {
-                float const* baseP = parts + row * rowStride + tid * 2;
+                float2 const v = ldgL2efF2(baseP + s * splitStride, ef);
+                acc.x = __fadd_rn(acc.x, v.x);
+                acc.y = __fadd_rn(acc.y, v.y);
+            }
+            if ((rqFlags & kRqHasCount) != 0U)
+            {
+                nz = (acc.x != 0.0F || acc.y != 0.0F) ? 1 : 0;
+            }
+            float const sc0 = dsv4SoftplusSqrt(acc.x);
+            float const sc1 = dsv4SoftplusSqrt(acc.y);
+            sScores[tid * 2] = sc0;
+            sScores[tid * 2 + 1] = sc1;
+            sKeys[tid * 2] = orderedF32(__fadd_rn(sc0, bv.x));
+            sKeys[tid * 2 + 1] = orderedF32(__fadd_rn(sc1, bv.y));
+        }
+        else
+        {
+            for (int idx = tid; idx < numPairs; idx += kPhase1ScoreThreads)
+            {
+                float2 const bv = *reinterpret_cast<float2 const*>(bias + idx * 2);
+                float const* baseP = parts + row * rowStride + idx * 2;
                 float2 acc = ldgL2efF2(baseP, ef);
 #pragma unroll
                 for (int s = 1; s < kSplits; ++s)
@@ -332,43 +307,16 @@ __global__ void __launch_bounds__(kThreads, 4)
                     acc.x = __fadd_rn(acc.x, v.x);
                     acc.y = __fadd_rn(acc.y, v.y);
                 }
-                if ((rqFlags & kRqHasCount) != 0U)
+                if ((rqFlags & kRqHasCount) != 0U && (acc.x != 0.0F || acc.y != 0.0F))
                 {
-                    nz = (acc.x != 0.0F || acc.y != 0.0F) ? 1 : 0;
+                    nz = 1;
                 }
                 float const sc0 = dsv4SoftplusSqrt(acc.x);
                 float const sc1 = dsv4SoftplusSqrt(acc.y);
-                sScores[tid * 2] = sc0;
-                sScores[tid * 2 + 1] = sc1;
-                sKeys[tid * 2] = orderedF32(__fadd_rn(sc0, b0));
-                sKeys[tid * 2 + 1] = orderedF32(__fadd_rn(sc1, b1));
-            }
-            else
-            {
-                for (int idx = tid; idx < numPairs; idx += kPhase1ScoreThreads)
-                {
-                    float const* baseP = parts + row * rowStride + idx * 2;
-                    float2 acc = ldgL2efF2(baseP, ef);
-#pragma unroll
-                    for (int s = 1; s < kSplits; ++s)
-                    {
-                        float2 const v = ldgL2efF2(baseP + s * splitStride, ef);
-                        acc.x = __fadd_rn(acc.x, v.x);
-                        acc.y = __fadd_rn(acc.y, v.y);
-                    }
-                    if ((rqFlags & kRqHasCount) != 0U && (acc.x != 0.0F || acc.y != 0.0F))
-                    {
-                        nz = 1;
-                    }
-                    float const sc0 = dsv4SoftplusSqrt(acc.x);
-                    float const sc1 = dsv4SoftplusSqrt(acc.y);
-                    float const lb0 = (idx == tid) ? b0 : bias[idx * 2];
-                    float const lb1 = (idx == tid) ? b1 : bias[idx * 2 + 1];
-                    sScores[idx * 2] = sc0;
-                    sScores[idx * 2 + 1] = sc1;
-                    sKeys[idx * 2] = orderedF32(__fadd_rn(sc0, lb0));
-                    sKeys[idx * 2 + 1] = orderedF32(__fadd_rn(sc1, lb1));
-                }
+                sScores[idx * 2] = sc0;
+                sScores[idx * 2 + 1] = sc1;
+                sKeys[idx * 2] = orderedF32(__fadd_rn(sc0, bv.x));
+                sKeys[idx * 2 + 1] = orderedF32(__fadd_rn(sc1, bv.y));
             }
         }
         if ((rqFlags & kRqHasCount) != 0U)
@@ -385,7 +333,7 @@ __global__ void __launch_bounds__(kThreads, 4)
         int const g = tid - kPhase1ScoreThreads;
         if (g < numGroups)
         {
-            dsv4QuantGroup16(xRow, scale, rcpScale, fp4Row, sfRow, xSf8, row, g, nv4KAtoms, lane);
+            dsv4QuantGroup16(xRow, scale, rcpScale, fp4Row, sfRow, g, lane);
         }
     }
 
@@ -394,175 +342,157 @@ __global__ void __launch_bounds__(kThreads, 4)
     // Phase 2: warp 0 selects top-K via redux.sync.max.s32 while warps 1..7 quantize remaining groups.
     if (warp == 0)
     {
-        if (skip)
+        int32_t myPickExpert = 0;
+        if constexpr (kExpertsPerLane == 12)
         {
-            if (lane < topK)
+            int32_t keys[12];
+#pragma unroll
+            for (int v = 0; v < 12; ++v)
             {
-                ids[row * topK + lane] = -1;
-                if ((rqFlags & kRqHasStaged) != 0U)
+                keys[v] = sKeys[lane + v * 32];
+            }
+
+            for (int k = 0; k < topK; ++k)
+            {
+                int32_t best = keys[0];
+                int32_t bestE = lane;
+#pragma unroll
+                for (int v = 1; v < 12; ++v)
                 {
-                    if ((rqFlags & kRqStagedI32) != 0U)
+                    if (keys[v] > best)
                     {
-                        static_cast<int32_t*>(stagedIds)[row * topK + lane] = -1;
-                    }
-                    else
-                    {
-                        static_cast<int64_t*>(stagedIds)[row * topK + lane] = -1LL;
+                        best = keys[v];
+                        bestE = lane + v * 32;
                     }
                 }
-                if ((rqFlags & kRqWeightsBf16) != 0U)
+                int32_t const top = warpReduxMaxS32(best);
+                int32_t const rem = (best == top) ? (numExperts - bestE) : 0;
+                int32_t const chosenE = numExperts - warpReduxMaxS32(rem);
+                if (lane == k)
                 {
-                    static_cast<nv_bfloat16*>(weights)[row * topK + lane] = __float2bfloat16_rn(0.0F);
+                    myPickExpert = chosenE;
                 }
-                else
+#pragma unroll
+                for (int v = 0; v < 12; ++v)
                 {
-                    static_cast<float*>(weights)[row * topK + lane] = 0.0F;
+                    if (lane + v * 32 == chosenE)
+                    {
+                        keys[v] = static_cast<int32_t>(0x80000000U);
+                    }
                 }
             }
         }
         else
         {
-            int32_t myPickExpert = 0;
-            if constexpr (kExpertsPerLane == 12)
+            int const expertsPerLane = numExperts >> 5;
+            for (int k = 0; k < topK; ++k)
             {
-                int32_t keys[12];
-#pragma unroll
-                for (int v = 0; v < 12; ++v)
+                int32_t best = sKeys[lane];
+                int32_t bestE = lane;
+                for (int v = 1; v < expertsPerLane; ++v)
                 {
-                    keys[v] = sKeys[lane + v * 32];
+                    int32_t const cand = sKeys[lane + v * 32];
+                    if (cand > best)
+                    {
+                        best = cand;
+                        bestE = lane + v * 32;
+                    }
                 }
-
-                for (int k = 0; k < topK; ++k)
+                int32_t const top = warpReduxMaxS32(best);
+                int32_t const rem = (best == top) ? (numExperts - bestE) : 0;
+                int32_t const chosenE = numExperts - warpReduxMaxS32(rem);
+                if (lane == k)
                 {
-                    int32_t best = keys[0];
-                    int32_t bestE = lane;
-#pragma unroll
-                    for (int v = 1; v < 12; ++v)
-                    {
-                        if (keys[v] > best)
-                        {
-                            best = keys[v];
-                            bestE = lane + v * 32;
-                        }
-                    }
-                    int32_t const top = warpReduxMaxS32(best);
-                    int32_t const rem = (best == top) ? (numExperts - bestE) : 0;
-                    int32_t const chosenE = numExperts - warpReduxMaxS32(rem);
-                    if (lane == k)
-                    {
-                        myPickExpert = chosenE;
-                    }
-#pragma unroll
-                    for (int v = 0; v < 12; ++v)
-                    {
-                        if (lane + v * 32 == chosenE)
-                        {
-                            keys[v] = static_cast<int32_t>(0x80000000U);
-                        }
-                    }
+                    myPickExpert = chosenE;
+                }
+                if ((chosenE & 31) == lane)
+                {
+                    sKeys[chosenE] = static_cast<int32_t>(0x80000000U);
                 }
             }
-            else
+        }
+
+        float const myPickScore = (lane < topK) ? sScores[myPickExpert] : 0.0F;
+        float total = myPickScore;
+        total = __fadd_rn(total, __shfl_xor_sync(0xFFFFFFFFU, total, 16));
+        total = __fadd_rn(total, __shfl_xor_sync(0xFFFFFFFFU, total, 8));
+        total = __fadd_rn(total, __shfl_xor_sync(0xFFFFFFFFU, total, 4));
+        total = __fadd_rn(total, __shfl_xor_sync(0xFFFFFFFFU, total, 2));
+        total = __fadd_rn(total, __shfl_xor_sync(0xFFFFFFFFU, total, 1));
+
+        int32_t counted = 0;
+        if ((rqFlags & kRqHasCount) != 0U)
+        {
+            counted = sWarpNz[0] | sWarpNz[1] | sWarpNz[2] | sWarpNz[3] | sWarpNz[4] | sWarpNz[5];
+            if (countFlag[0] == 0)
             {
-                int const expertsPerLane = numExperts >> 5;
-                for (int k = 0; k < topK; ++k)
-                {
-                    int32_t best = sKeys[lane];
-                    int32_t bestE = lane;
-                    for (int v = 1; v < expertsPerLane; ++v)
-                    {
-                        int32_t const cand = sKeys[lane + v * 32];
-                        if (cand > best)
-                        {
-                            best = cand;
-                            bestE = lane + v * 32;
-                        }
-                    }
-                    int32_t const top = warpReduxMaxS32(best);
-                    int32_t const rem = (best == top) ? (numExperts - bestE) : 0;
-                    int32_t const chosenE = numExperts - warpReduxMaxS32(rem);
-                    if (lane == k)
-                    {
-                        myPickExpert = chosenE;
-                    }
-                    if ((chosenE & 31) == lane)
-                    {
-                        sKeys[chosenE] = static_cast<int32_t>(0x80000000U);
-                    }
-                }
+                counted = 0;
             }
-
-            float const myPickScore = (lane < topK) ? sScores[myPickExpert] : 0.0F;
-            float total = myPickScore;
-            total = __fadd_rn(total, __shfl_xor_sync(0xFFFFFFFFU, total, 16));
-            total = __fadd_rn(total, __shfl_xor_sync(0xFFFFFFFFU, total, 8));
-            total = __fadd_rn(total, __shfl_xor_sync(0xFFFFFFFFU, total, 4));
-            total = __fadd_rn(total, __shfl_xor_sync(0xFFFFFFFFU, total, 2));
-            total = __fadd_rn(total, __shfl_xor_sync(0xFFFFFFFFU, total, 1));
-
-            int32_t counted = 0;
-            if ((rqFlags & kRqHasCount) != 0U)
+            int64_t const g = row + static_cast<int64_t>(countRowOffset);
+            int32_t const bound = countBound[0];
+            if (bound >= 0 && g >= static_cast<int64_t>(bound))
             {
-                counted = sWarpNz[0] | sWarpNz[1] | sWarpNz[2] | sWarpNz[3] | sWarpNz[4] | sWarpNz[5];
-                if (countFlag[0] == 0)
+                counted = 0;
+            }
+            if ((rqFlags & kRqCountMask) != 0U)
+            {
+                if (g < 0 || g >= countRowsLen || countRows[g] == 0)
                 {
                     counted = 0;
                 }
-                int64_t const g = row + static_cast<int64_t>(countRowOffset);
-                int32_t const bound = countBound[0];
-                if (bound >= 0 && g >= static_cast<int64_t>(bound))
-                {
-                    counted = 0;
-                }
-                if ((rqFlags & kRqCountMask) != 0U)
-                {
-                    if (g < 0 || g >= countRowsLen || countRows[g] == 0)
-                    {
-                        counted = 0;
-                    }
-                }
             }
+        }
 
-            if (lane < topK)
+        bool const dropped
+            = ((rqFlags & kRqHasLiveWord) != 0U) && (row >= kernels::megaMoeLiveRows(liveRowWord[0], numRows));
+
+        if (lane < topK)
+        {
+            ids[row * topK + lane] = myPickExpert;
+            if ((rqFlags & kRqHasCount) != 0U && counted != 0)
             {
-                ids[row * topK + lane] = myPickExpert;
-                if ((rqFlags & kRqHasCount) != 0U && counted != 0)
+                atomicAdd(countHist + myPickExpert, 1);
+            }
+            if ((rqFlags & kRqHasStaged) != 0U)
+            {
+                int32_t bidE = myPickExpert;
+                if ((rqFlags & kRqReplicas) != 0U)
                 {
-                    atomicAdd(countHist + myPickExpert, 1);
+                    int32_t const meta = __ldg(slotOfExpert + myPickExpert);
+                    int32_t const copies = meta >> 16;
+                    uint64_t const hashed = (static_cast<uint64_t>(row) * 0x9E3779B1ULL) & 0xFFFFFFFFULL;
+                    int32_t const copy = static_cast<int32_t>((hashed >> 16) % static_cast<uint64_t>(copies));
+                    bidE = __ldg(slotOfExpert + numExperts + (meta & 0xFFFF) + copy);
                 }
-                if ((rqFlags & kRqHasStaged) != 0U)
+                else if ((rqFlags & kRqRemap) != 0U)
                 {
-                    int32_t bidE = myPickExpert;
-                    if ((rqFlags & kRqReplicas) != 0U)
-                    {
-                        int32_t const meta = __ldg(slotOfExpert + myPickExpert);
-                        int32_t const copies = meta >> 16;
-                        uint64_t const hashed = (static_cast<uint64_t>(row) * 0x9E3779B1ULL) & 0xFFFFFFFFULL;
-                        int32_t const copy = static_cast<int32_t>((hashed >> 16) % static_cast<uint64_t>(copies));
-                        bidE = __ldg(slotOfExpert + numExperts + (meta & 0xFFFF) + copy);
-                    }
-                    else if ((rqFlags & kRqRemap) != 0U)
-                    {
-                        bidE = __ldg(slotOfExpert + myPickExpert);
-                    }
-                    if ((rqFlags & kRqStagedI32) != 0U)
-                    {
-                        static_cast<int32_t*>(stagedIds)[row * topK + lane] = bidE;
-                    }
-                    else
-                    {
-                        static_cast<int64_t*>(stagedIds)[row * topK + lane] = static_cast<int64_t>(bidE);
-                    }
+                    bidE = __ldg(slotOfExpert + myPickExpert);
                 }
-                float const w = __fmul_rn(__fdiv_rn(myPickScore, __fadd_rn(total, 1e-20F)), routedScalingFactor);
-                if ((rqFlags & kRqWeightsBf16) != 0U)
+                if (dropped)
                 {
-                    static_cast<nv_bfloat16*>(weights)[row * topK + lane] = __float2bfloat16_rn(w);
+                    bidE = -1;
+                }
+                if ((rqFlags & kRqStagedI32) != 0U)
+                {
+                    static_cast<int32_t*>(stagedIds)[row * topK + lane] = bidE;
                 }
                 else
                 {
-                    static_cast<float*>(weights)[row * topK + lane] = w;
+                    static_cast<int64_t*>(stagedIds)[row * topK + lane] = static_cast<int64_t>(bidE);
                 }
+            }
+            float w = __fmul_rn(__fdiv_rn(myPickScore, __fadd_rn(total, 1e-20F)), routedScalingFactor);
+            if (dropped)
+            {
+                w = 0.0F;
+            }
+            if ((rqFlags & kRqWeightsBf16) != 0U)
+            {
+                static_cast<nv_bfloat16*>(weights)[row * topK + lane] = __float2bfloat16_rn(w);
+            }
+            else
+            {
+                static_cast<float*>(weights)[row * topK + lane] = w;
             }
         }
     }
@@ -570,7 +500,7 @@ __global__ void __launch_bounds__(kThreads, 4)
     {
         for (int g = kPhase1QuantGroups + (tid - 32); g < numGroups; g += kPhase2QuantThreads)
         {
-            dsv4QuantGroup16(xRow, scale, rcpScale, fp4Row, sfRow, xSf8, row, g, nv4KAtoms, lane);
+            dsv4QuantGroup16(xRow, scale, rcpScale, fp4Row, sfRow, g, lane);
         }
     }
 
@@ -589,25 +519,13 @@ template <int kSplits, int kExpertsPerLane, bool kUsePdl>
 void launchRouteQuantImpl(LowMRouteQuantParams const& params, uint32_t rqFlags, int32_t gridX, cudaStream_t stream)
 {
     size_t const smemBytes = static_cast<size_t>(params.numExperts) * (sizeof(int32_t) + sizeof(float));
-    cudaLaunchConfig_t cfg{};
-    cfg.gridDim = dim3(static_cast<uint32_t>(gridX), 1U, 1U);
-    cfg.blockDim = dim3(kThreads, 1U, 1U);
-    cfg.dynamicSmemBytes = smemBytes;
-    cfg.stream = stream;
-    cudaLaunchAttribute attrs[1]{};
-    if constexpr (kUsePdl)
-    {
-        attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-        attrs[0].val.programmaticStreamSerializationAllowed = 1;
-        cfg.attrs = attrs;
-        cfg.numAttrs = 1;
-    }
-    TLLM_CUDA_CHECK(cudaLaunchKernelEx(&cfg, sm103LowMRouteQuantKernel<kSplits, kExpertsPerLane, kUsePdl>, params.parts,
+    common::launchWithPdl("sm103LowMRouteQuant", kUsePdl, sm103LowMRouteQuantKernel<kSplits, kExpertsPerLane, kUsePdl>,
+        dim3(static_cast<uint32_t>(gridX), 1U, 1U), dim3(kThreads, 1U, 1U), smemBytes, stream, params.parts,
         params.splitStride, params.rowStride, params.bias, static_cast<nv_bfloat16 const*>(params.xBf16),
         params.globalScale, params.ids, params.weights, params.xFp4, params.xSf, params.stagedIds, params.slotOfExpert,
         params.countHist, params.countFlag, params.countBound, params.countRows, params.countRowOffset,
-        params.countRowsLen, params.sharedNvfp4Sf, params.unrouted, params.numRows, params.bucketRows,
-        params.numExperts, params.topK, params.hiddenSize, params.routedScalingFactor, rqFlags));
+        params.countRowsLen, params.liveRowWord, params.numRows, params.bucketRows, params.numExperts, params.topK,
+        params.hiddenSize, params.routedScalingFactor, rqFlags);
 }
 
 template <int kSplits>
@@ -685,9 +603,9 @@ void runLowMRouteQuant(LowMRouteQuantParams const& params, cudaStream_t stream)
     {
         rqFlags |= kRqWeightsBf16;
     }
-    if (params.unrouted != nullptr)
+    if (params.liveRowWord != nullptr)
     {
-        rqFlags |= kRqHasUnrouted;
+        rqFlags |= kRqHasLiveWord;
     }
 
     int32_t const tailCtas = (params.bucketRows > params.numRows && (rqFlags & kRqHasStaged) != 0U)

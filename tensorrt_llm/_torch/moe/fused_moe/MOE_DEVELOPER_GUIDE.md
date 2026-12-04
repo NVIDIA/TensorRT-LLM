@@ -369,8 +369,9 @@ semantic directories compile into `kernels_src`.
 | `cpp/tensorrt_llm/kernels/moe/communication/` | MoE all-to-all, all-reduce fusion, fused-comm and prepare kernels | `kernels_src` |
 | `cpp/tensorrt_llm/kernels/moe/loadBalance/` | EPLB device kernels (host side: `runtime/moeLoadBalancer/`) | `kernels_src` |
 | `cpp/tensorrt_llm/kernels/moe/routing/` | Custom routing kernels | `kernels_src` |
+| `cpp/tensorrt_llm/kernels/moe/sm103LowM/` | SM103-only (`103a-real`) low-M tcgen05 FC1/FC2, tile-8 table builder, Split-K route-quant, and swap-AB shared-expert FC1 kernels (placeholder on non-SM103 builds) | `moe_sm103_lowm_src` (in `kernels_src`) |
 | `cpp/tensorrt_llm/kernels/moe/utils/` | `moe_align_block_size` and other small helpers | `kernels_src` |
-| `cpp/tensorrt_llm/thop/moe/{cutlass,trtllmGen,cuteDsl,marlin}/` | `torch.ops.trtllm` MoE ops grouped by the backend they serve; `cutlass/moeOp.cpp` holds the primary `TORCH_LIBRARY(trtllm)` block. `marlin/` exists only here: the op is MoE-only, its kernel stays in `kernels/marlin/` | `th_common` |
+| `cpp/tensorrt_llm/thop/moe/{cutlass,trtllmGen,cuteDsl,marlin,sm103LowM}/` | `torch.ops.trtllm` MoE ops grouped by the backend they serve; `cutlass/moeOp.cpp` holds the primary `TORCH_LIBRARY(trtllm)` block. `marlin/` exists only here: the op is MoE-only, its kernel stays in `kernels/marlin/` | `th_common` |
 | `cpp/tensorrt_llm/thop/moe/{communication,loadBalance,routing,utils}/` | `torch.ops.trtllm` MoE ops grouped by role, same names as the `kernels/moe/` directories they wrap | `th_common` |
 | `cpp/tensorrt_llm/runtime/moeLoadBalancer/`, `nanobind/runtime/moeBindings.*` | EPLB host runtime and its Python binding | `runtime_src`, nanobind module |
 | `cpp/tests/unit_tests/kernels/moe/` | gtests (`mixtureOfExpertsTest`, `routingKernelsTest`, ...) | per-test executables |

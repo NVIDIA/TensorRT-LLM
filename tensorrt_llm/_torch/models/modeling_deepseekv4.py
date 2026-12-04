@@ -1761,16 +1761,16 @@ def full_tp_shared_expert_forward(
         x.shape[0], x.shape[1], w13, swiglu_limit
     ):
         if (
-            sm103_lowm_moe_supported(x.device)
-            and 1 <= x.shape[0] <= 8
+            1 <= x.shape[0] <= 8
             and x.shape[1] == 5120
+            and w13.shape[0] % 16 == 0
+            and sm103_lowm_moe_supported(x.device)
             and x.dtype == torch.bfloat16
             and x.is_contiguous()
             and x.data_ptr() % 16 == 0
             and w13.dtype == torch.float8_e4m3fn
             and w13.is_contiguous()
             and w13.data_ptr() % 16 == 0
-            and w13.shape[0] % 16 == 0
             and s13.dtype == torch.uint8
             and s13.is_contiguous()
             and s13.shape == (w13.shape[0], 160)
@@ -1785,7 +1785,6 @@ def full_tp_shared_expert_forward(
                 float(swiglu_limit),
                 hidden,
                 enable_pdl=bool(get_env_enable_pdl()),
-                release_after_wait=True,
             )
             return mxfp8_lowm_linear(hidden, w2, s2, mma_options=mma_options)
         # Dependents wait before reading hidden; SM107 lets their weight loads start earlier.

@@ -673,31 +673,23 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
                 do_finalize=self.do_finalize,
                 output=output)
             if tile_k is not None:
-                if decode_moe.sm103_lowm_fc1_applies(
-                        args,
-                        self.act_type,
-                        top_k=self.top_k,
-                        local_num_experts=local_num_experts,
-                        routing_tables=routing_tables,
-                        routing_tiles=routing_tiles,
-                        prerouted=prerouted,
-                        use_dp=self.use_dp,
-                        do_finalize=self.do_finalize,
-                        output=output):
-                    fc1_outputs = decode_moe.run_sm103_lowm_fc1(
-                        args,
-                        top_k=self.top_k,
-                        local_expert_offset=self.local_expert_offset,
-                        local_num_experts=local_num_experts,
-                        routing_tables=routing_tables,
-                        routing_tiles=routing_tiles,
-                        routing_max_ctas=routing_max_ctas,
-                        prerouted=prerouted,
-                        lamport_out=lamport_out)
-                else:
-                    fc1 = getattr(kernel_runner, entry + "_fc1")
-                    fc1_outputs = fc1(*decode_moe.fc1_only_args(run_args),
-                                      *table_args)
+                fc1_outputs = decode_moe.run_fc1_for_cute_fc2(
+                    args,
+                    self.act_type,
+                    top_k=self.top_k,
+                    local_expert_offset=self.local_expert_offset,
+                    local_num_experts=local_num_experts,
+                    routing_tables=routing_tables,
+                    routing_tiles=routing_tiles,
+                    routing_max_ctas=routing_max_ctas,
+                    prerouted=prerouted,
+                    use_dp=self.use_dp,
+                    do_finalize=self.do_finalize,
+                    output=output,
+                    lamport_out=lamport_out,
+                    fallback_fc1=lambda: getattr(kernel_runner, entry + "_fc1")
+                    (*decode_moe.fc1_only_args(run_args), *table_args),
+                )
                 return decode_moe.run_cute_fc2(fc1_outputs,
                                                args,
                                                lamport_out,
@@ -774,31 +766,25 @@ class FP4BlockScaleMoERunner(_TrtllmGenMoERunner):
         if kernel == decode_moe.DecodeKernel.CUTE_FC2:
             cubin_tile_k = decode_moe.fc2_cubin_tile_k(kernel_runner,
                                                        self.act_type, tactic)
-            if decode_moe.sm103_lowm_fc1_applies(
-                    args,
-                    self.act_type,
-                    top_k=self.top_k,
-                    local_num_experts=self.local_num_experts,
-                    routing_tables=None,
-                    routing_tiles=(),
-                    prerouted=prerouted,
-                    use_dp=self.use_dp,
-                    do_finalize=self.do_finalize,
-                    output=output):
-                fc1_outputs = decode_moe.run_sm103_lowm_fc1(
-                    args,
-                    top_k=self.top_k,
-                    local_expert_offset=self.local_expert_offset,
-                    local_num_experts=self.local_num_experts,
-                    routing_tables=None,
-                    routing_tiles=(),
-                    routing_max_ctas=0,
-                    prerouted=prerouted,
-                    lamport_out=lamport_out)
-            else:
-                fc1 = (kernel_runner.run_moe_prerouted_fc1
-                       if prerouted is not None else kernel_runner.run_moe_fc1)
-                fc1_outputs = fc1(*decode_moe.fc1_only_args(run_args))
+            fc1_entry = (kernel_runner.run_moe_prerouted_fc1 if prerouted
+                         is not None else kernel_runner.run_moe_fc1)
+            fc1_outputs = decode_moe.run_fc1_for_cute_fc2(
+                args,
+                self.act_type,
+                top_k=self.top_k,
+                local_expert_offset=self.local_expert_offset,
+                local_num_experts=self.local_num_experts,
+                routing_tables=None,
+                routing_tiles=(),
+                routing_max_ctas=0,
+                prerouted=prerouted,
+                use_dp=self.use_dp,
+                do_finalize=self.do_finalize,
+                output=output,
+                lamport_out=lamport_out,
+                fallback_fc1=lambda: fc1_entry(*decode_moe.fc1_only_args(
+                    run_args)),
+            )
             return decode_moe.run_cute_fc2(fc1_outputs, args, lamport_out,
                                            cubin_tile_k)
         return run(*run_args)
@@ -1145,14 +1131,12 @@ def _run_fp4_block_scale_moe(routing_logits: Optional[torch.Tensor],
         if not do_finalize:
             result = result[:1]
     else:
-        from ..moe.fused_moe.trtllm_gen import decode_moe
-        with decode_moe.outer_moe_tuning_guard():
-            kernel_runner, best_tactic = tuner.choose_one(
-                "trtllm::fp4_block_scale_moe_runner",
-                [kernel_runner],
-                tuning_config_with_hook,
-                input_tensors_for_tuner,
-            )
+        kernel_runner, best_tactic = tuner.choose_one(
+            "trtllm::fp4_block_scale_moe_runner",
+            [kernel_runner],
+            tuning_config_with_hook,
+            input_tensors_for_tuner,
+        )
         table_kwargs = {}
         if routing_tables is not None:
             table_kwargs = dict(routing_tables=routing_tables,

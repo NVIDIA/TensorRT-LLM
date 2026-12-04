@@ -10,11 +10,11 @@ The logits change only in summation order; the sum is deterministic.
 
 from __future__ import annotations
 
-from typing import List, Optional, Sequence
+from typing import List, Sequence
 
 import torch
 
-from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter
+from tensorrt_llm._utils import is_blackwell_datacenter
 
 # Token counts served by partials (up to the hi GEN batch, 320 requests x 4 rows); the router GEMM keeps its
 # other paths outside them.
@@ -51,16 +51,9 @@ class RouterLogitPartials:
         return [RouterLogitPartials(p) for p in self.parts.split(list(sizes), dim=1)]
 
 
-def num_splits(num_tokens: int, num_experts: int, hidden_size: Optional[int] = None) -> int:
+def num_splits(num_tokens: int, num_experts: int) -> int:
     """K chunks: the fastest strided-batched GEMM plus route+quant on GB300 for K = 5120; fewer as the logits
     grow, since route+quant reads all ``S x M x N`` partials."""
-    if (
-        get_sm_version() == 103
-        and num_experts == 384
-        and num_tokens <= 256
-        and (hidden_size is None or hidden_size % 10 == 0)
-    ):
-        return 8 if 32 < num_tokens <= 64 else 10
     num_logits = num_tokens * num_experts
     return 8 if num_logits <= 256 * 384 else 4 if num_logits <= 768 * 384 else 2
 
@@ -78,7 +71,7 @@ def applies(x: torch.Tensor, weight: torch.Tensor, small_m: bool = False) -> boo
         and x.stride(1) == 1
         and weight.is_contiguous()
         and weight.shape[1] == hidden
-        and hidden % num_splits(num_tokens, weight.shape[0], hidden) == 0
+        and hidden % num_splits(num_tokens, weight.shape[0]) == 0
     )
 
 
@@ -86,7 +79,7 @@ def router_logit_partials(x: torch.Tensor, weight: torch.Tensor) -> RouterLogitP
     """``x @ weight.T`` (BF16 ``[M, K]`` and ``[N, K]``) as FP32 K-chunk partials, one launch."""
     num_tokens, hidden = x.shape
     num_experts = weight.shape[0]
-    splits = num_splits(num_tokens, num_experts, hidden)
+    splits = num_splits(num_tokens, num_experts)
     chunk = hidden // splits
     a = x.as_strided((splits, num_tokens, chunk), (chunk, x.stride(0), 1))
     b = weight.as_strided((splits, chunk, num_experts), (chunk, 1, hidden))
