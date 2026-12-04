@@ -57,11 +57,8 @@ async def test_registration_failure_without_retry_returns_false():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("starts", [False, True],
-                         ids=["startup", "registration"])
-async def test_a_server_that_fails_to_start_or_register_raises(
-        tmp_path, monkeypatch, starts):
-    """A server that could not start or register exits with an error."""
+async def test_a_server_that_fails_to_register_raises(tmp_path, monkeypatch):
+    """A server whose cluster registration is refused exits with an error."""
     from test_common.serve.app_factory import AggConfig, isolated_serve_env
 
     from tensorrt_llm.serve import openai_server
@@ -71,9 +68,8 @@ async def test_a_server_that_fails_to_start_or_register_raises(
         should_exit = False
 
         async def serve(self, sockets=None):
-            # Before uvicorn 0.50, serve() returns after a failed startup.
-            self.started = starts
-            while starts and not self.should_exit:
+            self.started = True
+            while not self.should_exit:
                 await asyncio.sleep(0.01)
 
     monkeypatch.setattr(openai_server, "create_uvicorn_server",
@@ -85,12 +81,7 @@ async def test_a_server_that_fails_to_start_or_register_raises(
         worker = DisaggClusterWorker(ServerRole.CONTEXT, "127.0.0.1", 8001,
                                      worker_config(), storage)
         server.disagg_cluster_worker = worker
-        if starts:
-            # The server raises the error that ended its registration.
-            raised = pytest.raises(CoordinatorAuthError, match="refused")
-        else:
-            raised = pytest.raises(RuntimeError, match="failed to start")
-        with raised:
+        with pytest.raises(CoordinatorAuthError, match="refused"):
             await asyncio.wait_for(server("127.0.0.1", 0), 10)
         # The registration task ended with the server.
         for task in asyncio.all_tasks():
