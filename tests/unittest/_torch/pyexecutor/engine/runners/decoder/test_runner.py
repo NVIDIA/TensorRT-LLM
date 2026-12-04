@@ -1107,6 +1107,7 @@ def test_prefill_compile_scopes_whole_model_forward(
         _model_caller=ModelCaller(model, prefill_compile_only=prefill_only),
         _eager_workspace_reclaimer=None,
         _moe_workspace_reclaimer=None,
+        _inputs=SimpleNamespace(moe_graph_padding=None),
     )
     monkeypatch.setattr(model_call_module, "get_model_extra_attrs", lambda: {})
     monkeypatch.setattr(
@@ -1127,6 +1128,37 @@ def test_prefill_compile_scopes_whole_model_forward(
         assert is_torch_compiling()
     expected = eligible if prefill_only else True
     assert observed == [expected] * (1 if raises else 2)
+
+
+@pytest.mark.cpu_only
+def test_model_forward_publishes_and_clears_moe_padding() -> None:
+    padding = torch.tensor([False, True])
+    observed = []
+    metadata = Mock()
+
+    def forward(*, attn_metadata: object) -> None:
+        assert attn_metadata is metadata
+        observed.append(model_call_module.get_model_extra_attrs()["moe_graph_padding"])
+
+    model = SimpleNamespace(
+        model_config=SimpleNamespace(extra_attrs={"moe_graph_padding": padding}),
+        forward=forward,
+    )
+    caller = ModelCaller(model)
+    inputs_holder = SimpleNamespace(moe_graph_padding=padding)
+    engine = SimpleNamespace(
+        _model_caller=caller,
+        _eager_workspace_reclaimer=None,
+        _moe_workspace_reclaimer=None,
+        _inputs=inputs_holder,
+    )
+    with model_extra_attrs({}):
+        DecoderRunner._model_forward(engine, is_dummy=False, attn_metadata=metadata)
+        inputs_holder.moe_graph_padding = None
+        DecoderRunner._model_forward(engine, is_dummy=False, attn_metadata=metadata)
+        caller(attn_metadata=metadata)
+    assert observed[0] is padding
+    assert observed[1:] == [None, None]
 
 
 @pytest.mark.cpu_only

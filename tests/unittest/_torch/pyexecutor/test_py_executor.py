@@ -4104,9 +4104,7 @@ def _run_non_adp_fetch(active_requests, *, exclude_retiring_requests, max_num_ac
         _num_embeddings=1234,
     )
     seen = {}
-    stub._cancel_queued_context_requests = types.MethodType(
-        PyExecutor._cancel_queued_context_requests, stub
-    )
+    stub._cancel_queued_requests = types.MethodType(PyExecutor._cancel_queued_requests, stub)
     stub._stage_postlaunch_items = types.MethodType(PyExecutor._stage_postlaunch_items, stub)
     stub._fetch_and_enqueue_requests = lambda waiting_queue, live, **kw: seen.update(live=live)
 
@@ -4201,7 +4199,7 @@ def test_non_adp_fetch_pops_a_full_batch_beside_retiring_requests(
     for name in (
         "_get_request_admission_capacity",
         "_pop_from_waiting_queue",
-        "_cancel_queued_context_requests",
+        "_cancel_queued_requests",
         "_stage_postlaunch_items",
     ):
         setattr(stub, name, types.MethodType(getattr(PyExecutor, name), stub))
