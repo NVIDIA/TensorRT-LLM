@@ -30,6 +30,9 @@ try:
 except ImportError:
     from cuda import cudart
 
+from tensorrt_llm._profiler import (MetadataValue, custom_region_enabled,
+                                    record_function_metadata_scope,
+                                    record_workflow_scope)
 from tensorrt_llm._startup import _StartupTimer
 from tensorrt_llm._utils import (CUASSERT, CudaStreamScope, current_cuda_stream,
                                  customized_gc_thresholds,
@@ -137,11 +140,11 @@ from .kv_cache_load import KvLoadTracker, aggregate_load
 from .kv_cache_stats import (ConversationActivityStats,
                              append_kv_cache_iteration_stats)
 # yapf: disable
-from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, ExecutorRequest,
-                          LlmRequest, LlmRequestState, LlmResponse,
-                          MultimodalEncoderRequestError, get_draft_token_length,
-                          get_mm_context_chunk_start, get_mm_items_for_chunk,
-                          get_mm_pending_items,
+from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, REQUEST_TYPE_MAPPING,
+                          ExecutorRequest, LlmRequest, LlmRequestState,
+                          LlmResponse, MultimodalEncoderRequestError,
+                          get_draft_token_length, get_mm_context_chunk_start,
+                          get_mm_items_for_chunk, get_mm_pending_items,
                           initialize_multimodal_encoder_request,
                           is_mm_context_chunk_ready,
                           needs_multimodal_item_encoding,
@@ -361,6 +364,30 @@ PROFILE_TRACE_ENV_VAR_NAME = "TLLM_TORCH_PROFILE_TRACE"
 _failed_kv_connector_executors: dict[int, "PyExecutor"] = {}
 
 
+def _validate_connector_admission(connector: Optional[KvCacheConnectorManager],
+                                  request: LlmRequest) -> None:
+    """Refuse a request a speculative-prefill-only KV connector cannot serve.
+
+    Such a connector serves context-only requests alone. Refusing at admission
+    fails just this request (e.g. a /health_generate probe sent to a context
+    server) rather than raising in resource preparation, which takes the
+    executor down.
+
+    Args:
+        connector: The executor's connector manager, or None.
+        request: The request being admitted.
+
+    Raises:
+        ValueError: When a KV-moving connector in that mode gets a request
+            that is not context-only.
+    """
+    if connector is not None and connector.refuses(request):
+        raise ValueError(
+            "This server's KV cache connector runs next to one-model "
+            "speculative decoding and accepts context-only "
+            "(disaggregated prefill) requests only.")
+
+
 @dataclasses.dataclass
 class _KvConnectorTransferDeadline:
     expires_at: float
@@ -578,6 +605,96 @@ def _recv_sleep_wakeup_ack(comm, source: int, timeout_s: float) -> dict:
     """Receive a sleep/wakeup ACK with a bounded nonblocking poll loop."""
     return _recv_sleep_wakeup_ack_until(comm, source,
                                         time.monotonic() + timeout_s)
+
+
+def _scheduled_context_tokens(requests: list[LlmRequest]) -> int:
+    """Count decoder chunks and encoder rows restored for this forward."""
+    from .ced_replay import encoder_replay_tokens
+    return sum(req.context_chunk_size + encoder_replay_tokens(req)
+               for req in requests)
+
+
+def _forward_workflow_metadata(
+        executor: "PyExecutor",
+        scheduled_requests: ScheduledRequests,
+        new_tensors_device: Optional[SampleStateTensors] = None,
+        *,
+        microbatch_id: int | None = None,
+        **_kwargs: object) -> dict[str, MetadataValue]:
+    """Observe host scheduling state before model-engine graph padding."""
+    contexts = scheduled_requests.context_requests
+    generations = scheduled_requests.generation_requests
+    live_contexts = [req for req in contexts if not req.is_dummy]
+    live_generations = [req for req in generations if not req.is_dummy]
+    num_context_tokens = _scheduled_context_tokens(contexts)
+    fields: dict[str, MetadataValue] = {
+        "workflow.phase":
+        _forward_phase_scope_name(num_context_tokens,
+                                  len(generations)).removeprefix("trtllm::"),
+        "workflow.executor.iteration":
+        executor.iter_counter,
+        "workflow.batch.scheduled_context_requests":
+        len(contexts),
+        "workflow.batch.scheduled_generation_requests":
+        len(generations),
+        "workflow.batch.live_context_requests":
+        len(live_contexts),
+        "workflow.batch.live_generation_requests":
+        len(live_generations),
+        "workflow.batch.live_requests":
+        len(live_contexts) + len(live_generations),
+        "workflow.batch.scheduled_context_tokens":
+        num_context_tokens,
+        "workflow.batch.live_context_tokens":
+        _scheduled_context_tokens(live_contexts),
+        "workflow.batch.attention_dp_dummy_requests":
+        sum(
+            bool(req.is_attention_dp_dummy)
+            for req in (*contexts, *generations)),
+        "workflow.batch.cuda_graph_dummy_requests":
+        sum(bool(req.is_cuda_graph_dummy) for req in (*contexts, *generations)),
+        "workflow.batch.generic_dummy_requests":
+        sum(bool(req.is_dummy_request) for req in (*contexts, *generations)),
+    }
+    fields["workflow.executor.is_warmup"] = executor.is_warmup
+    fields["workflow.attention_dp_enabled"] = executor.enable_attention_dp
+    mapping = executor.dist.mapping
+    for name, value in (
+        ("rank", mapping.rank),
+        ("world_size", mapping.world_size),
+        ("tp_rank", mapping.tp_rank),
+        ("tp_size", mapping.tp_size),
+        ("pp_rank", mapping.pp_rank),
+        ("pp_size", mapping.pp_size),
+        ("cp_rank", mapping.cp_rank),
+        ("cp_size", mapping.cp_size),
+        ("moe_ep_rank", mapping.moe_ep_rank),
+        ("moe_ep_size", mapping.moe_ep_size),
+    ):
+        fields[f"workflow.{name}"] = value
+    if microbatch_id is None and mapping.pp_size == 1:
+        microbatch_id = 0
+    if microbatch_id is not None:
+        fields["workflow.executor.microbatch_slot"] = microbatch_id
+    return fields
+
+
+def _forward_phase_scope_name(num_context_tokens: int,
+                              num_generation_requests: int) -> str:
+    """Return the workflow phase from the current scheduled work.
+
+    Args:
+        num_context_tokens: Context tokens in the scheduled chunks, not prompts.
+        num_generation_requests: Scheduled generation-request count.
+
+    Returns:
+        The prefill, decode, or mixed user-scope name. Empty work uses decode.
+    """
+    if num_context_tokens > 0 and num_generation_requests > 0:
+        return "trtllm::mixed"
+    if num_context_tokens > 0:
+        return "trtllm::prefill"
+    return "trtllm::decode"
 
 
 @dataclasses.dataclass
@@ -1971,9 +2088,6 @@ class PyExecutor:
 
         A capacity-only connector transfers nothing, so both its hooks and the
         executor work surrounding them are no-ops.
-
-        Read through `getattr` because some callers also run on the minimal
-        executors unit tests assemble.
         """
         connector = getattr(self, "kv_connector_manager", None)
         return connector is not None and not connector.capacity_only
@@ -2003,6 +2117,12 @@ class PyExecutor:
             raise ValueError(
                 "pass dense_dwdp_manager only without DWDP: with dwdp_manager, "
                 "DwdpManager drives dense DWDP")
+
+    @property
+    def _kv_connector_reports_failed_loads(self) -> bool:
+        """Whether the connector hands failed prefix loads back for a restart."""
+        connector = getattr(self, "kv_connector_manager", None)
+        return connector is not None and connector.reports_failed_loads
 
     def _maybe_init_kv_connector_manager(self) -> None:
         if self.kv_connector_manager is not None:
@@ -2034,13 +2154,28 @@ class PyExecutor:
 
             is_kv_cache_manager_v2 = isinstance(self.kv_cache_manager,
                                                 KVCacheManagerV2)
+            speculative_prefill_only = self.kv_connector_manager.speculative_prefill_only
+
+            if speculative_prefill_only and not capacity_only and not is_kv_cache_manager_v2:
+                raise NotImplementedError(
+                    "KV connector speculative-prefill-only mode requires "
+                    "KVCacheManagerV2; disable the incompatible SleepConfig "
+                    "that selects V1.")
 
             if self.enable_attention_dp and not is_kv_cache_manager_v2:
                 raise NotImplementedError(
                     "KV connector attention data parallelism requires KVCacheManagerV2. "
                     "Set kv_cache_config.use_kv_cache_manager_v2=True.")
 
-            if is_kv_cache_manager_v2 and self.max_draft_len > 0:
+            if (self._kv_connector_reports_failed_loads
+                    and not is_kv_cache_manager_v2):
+                raise NotImplementedError(
+                    "A KV connector that reports failed prefix loads requires "
+                    "KVCacheManagerV2, which restarts the affected requests. "
+                    "Set kv_cache_config.use_kv_cache_manager_v2=True.")
+
+            if (is_kv_cache_manager_v2 and self.max_draft_len > 0
+                    and not capacity_only and not speculative_prefill_only):
                 raise NotImplementedError(
                     "KV Cache Connector is not supported with speculative "
                     "decoding. Rejected draft tokens "
@@ -2048,7 +2183,10 @@ class PyExecutor:
                     "whichever request allocates next. The connector is only "
                     "told about pages appended since the last report, so it "
                     "would keep addressing a slot another request now owns. "
-                    "Disable speculative decoding to run a connector.")
+                    "One-model MTP or EAGLE3 is supported on a disaggregated "
+                    "context server when the connector scheduler and worker "
+                    "both declare supports_speculative_prefill=True. Otherwise "
+                    "disable speculative decoding to run a connector.")
 
             scheduler_config = getattr(self.llm_args, 'scheduler_config', None)
             capacity_scheduler_policy = getattr(scheduler_config,
@@ -2107,6 +2245,17 @@ class PyExecutor:
                     "per-layer load/save hooks have nothing meaningful to "
                     "transfer for those layers.")
 
+            # Backstop: the creator keeps one-model draft layers in the target
+            # pool on a disaggregated server.
+            if (speculative_prefill_only and getattr(
+                    self, "draft_kv_cache_manager", None) is not None):
+                raise NotImplementedError(
+                    "KV Cache Connector with one-model speculative prefill "
+                    "requires the draft layers to share the target KV cache. "
+                    "A separate draft KV cache is not registered with the "
+                    "connector, so a restored prefix would carry stale draft "
+                    "KV.")
+
             self.kv_connector_manager.configure_prefix_reservations(
                 is_kv_cache_manager_v2
                 and (scheduler_config is None
@@ -2142,12 +2291,15 @@ class PyExecutor:
             # A capacity-only connector has no per-layer work, so it is spared
             # a hook on every layer of every forward pass.
             if not capacity_only:
+                load_layers = []
                 for _name, module in self.model_engine.model.named_modules():
                     if isinstance(module, DecoderLayer):
                         module.register_forward_pre_hook(
                             self.kv_connector_manager.layer_pre_hook)
                         module.register_forward_hook(
                             self.kv_connector_manager.layer_post_hook)
+                        load_layers.append(module.layer_idx)
+                self.kv_connector_manager.register_load_layers(load_layers)
 
             self.kv_connector_manager.wait_for_initialization()
 
@@ -4894,10 +5046,20 @@ class PyExecutor:
             )
 
     def _executor_loop_pp(self):
+        """Drive pipeline-parallel batches through their microbatch slots."""
         logger.debug(f"Starting executor loop for pp_rank {self.dist.pp_rank}")
         torch.cuda.set_device(self.device_id)
         # ensure the context is created, otherwise, some MPI calls will fail.
         CUASSERT(cudart.cudaSetDevice(self.device_id))
+        # Ranks receiving a schedule run their scheduler outside the traced _schedule.
+        schedule_local = traced_schedule = None
+        if not self._pp_rank_schedules():
+            assert self.scheduler is not None
+            schedule_local = self.scheduler.schedule_request
+            if custom_region_enabled("workflow"):
+                traced_schedule = record_workflow_scope("trtllm::schedule")(
+                    schedule_local)
+        profiler_enabled = torch.autograd._profiler_enabled
         microbatch_id = 0
         with self._profiler() as profile_step, self.hang_detector:
             iter_start_time = time.time()
@@ -4941,15 +5103,18 @@ class PyExecutor:
                 # Stage 0: first PP rank schedules requests and propagates the result to all other PP ranks.
                 (scheduled_batch, fitting_disagg_gen_init_requests, _,
                  _) = self._pp_schedule_and_propagate(microbatch_id)
-                if not self._pp_rank_schedules():
+                if schedule_local is not None:
                     # Retry until current rank can run first PP's schedule result.
                     self._pp_retry_until_can_schedule(scheduled_batch)
                     # Run scheduler locally because scheduler may change llm requests' state.
                     if self.kv_cache_manager is not None:
                         self.kv_cache_manager.prepare_expect_snapshot_points(
                             self.active_requests)
-                    local_scheduler_output = self.scheduler.schedule_request(
-                        self.active_requests, self.inflight_req_ids)
+                    schedule = schedule_local
+                    if traced_schedule is not None and profiler_enabled():
+                        schedule = traced_schedule
+                    local_scheduler_output = schedule(self.active_requests,
+                                                      self.inflight_req_ids)
                     scheduled_batch.failed_requests.extend(
                         local_scheduler_output.failed_requests)
                     local_disagg_candidates = getattr(
@@ -5062,8 +5227,10 @@ class PyExecutor:
                                 f"_forward_step_inter_pp pp_rank {self.dist.pp_rank}"
                         ), self._step_scope(scheduled_batch):
                             sample_state = self._forward_step_inter_pp(
-                                scheduled_batch, gpu_forward_start,
-                                gpu_forward_end)
+                                scheduled_batch,
+                                gpu_forward_start,
+                                gpu_forward_end,
+                                microbatch_id=microbatch_id)
                     else:
                         with torch.cuda.nvtx.range(
                                 f"_forward_step_last_pp pp_rank {self.dist.pp_rank}"
@@ -5076,7 +5243,8 @@ class PyExecutor:
                             with self.perf_manager.record_perf_events(
                                     gpu_forward_start, gpu_forward_end):
                                 batch_outputs = self._forward_step(
-                                    scheduled_batch)
+                                    scheduled_batch,
+                                    microbatch_id=microbatch_id)
 
                             if batch_outputs is None:
                                 # _forward_step hit an exception; _handle_errors
@@ -6321,12 +6489,19 @@ class PyExecutor:
         KV cache capacity of every scheduled request; give it back so it does
         not accumulate across skipped iterations, and so a context request
         rescheduled with another chunk still has capacity equal to history.
+        A KV-moving connector may already hold the pages of generation and
+        reported context allocations, so those are kept for the retry instead.
 
         Only applies to KV cache manager V2 + scheduler V2, because the V2
         scheduler allocates KV cache capacity during scheduling, before the
         can_queue check. V1 allocates in prepare_resources() after the
         can_queue check, so no revert is needed.
         """
+        if self._kv_connector_moves_kv:
+            # Loads started for the skipped forward must land before their
+            # pages can be released.
+            self.kv_connector_manager.finish_loads_of_skipped_forward(
+                torch.cuda.current_stream())
         if not self._is_kv_manager_v2:
             return
         managers = [self.kv_cache_manager]
@@ -6338,15 +6513,27 @@ class PyExecutor:
             if getattr(req, "py_skip_gen_alloc_revert", False):
                 continue
             for manager in managers:
-                manager.revert_allocate_generation(req)
+                if self._kv_connector_moves_kv:
+                    # Published pages and pending saves keep their owner; the
+                    # next scheduling attempt reuses this allocation.
+                    manager.keep_generation_allocation(req)
+                else:
+                    manager.revert_allocate_generation(req)
+        reverted = []
         for req in scheduled_batch.context_requests:
+            retain = (self._kv_connector_moves_kv
+                      and req.py_connector_allocation_reported)
             for manager in managers:
-                manager.revert_unexecuted_context_chunk(req)
-        reverted = [
+                if retain:
+                    manager.keep_context_allocation(req)
+                else:
+                    manager.revert_unexecuted_context_chunk(req)
+            if not retain and not PyExecutor._is_stats_dummy_request(req):
+                reverted.append(req)
+        self._num_skipped_forward_ctx_chunks += len([
             req for req in scheduled_batch.context_requests
             if not PyExecutor._is_stats_dummy_request(req)
-        ]
-        self._num_skipped_forward_ctx_chunks += len(reverted)
+        ])
         self._num_reverted_ctx_tokens += sum(req.context_chunk_size
                                              for req in reverted)
 
@@ -6615,6 +6802,7 @@ class PyExecutor:
         return all(status[0] for status in all_rank_status) and any(
             status[1] for status in all_rank_status)
 
+    @record_workflow_scope("trtllm::prepare_batch")
     def _prepare_and_schedule_batch(
         self,
         defer_gen_receives: bool = False
@@ -6845,6 +7033,18 @@ class PyExecutor:
             if error is None:
                 try:
                     self._kv_connector_terminate_requests(synchronize=False)
+                    if self._kv_connector_reports_failed_loads:
+                        # A parked request whose load failed went back to the
+                        # scheduler without an allocation and must not rejoin
+                        # this batch. Its freed pages may let padding succeed.
+                        pending_before = len(loading_context)
+                        loading_context = [
+                            req for req in loading_context
+                            if not self._is_restarted_connector_load(req)
+                        ]
+                        if pending_before and not loading_context:
+                            self._pad_attention_dp_batch_emptied_by_connector(
+                                scheduled_batch)
                     # Synchronous prefix loads remain in the prepared batch.
                     # Completion can cancel them, so remove them before the
                     # status vote flushes responses and frees their KV pages.
@@ -6870,11 +7070,8 @@ class PyExecutor:
                             # Response flushing in the status vote may need to
                             # release a canceled load's slot before padding can
                             # succeed on the next iteration.
-                            self._pad_empty_attention_dp_batch(scheduled_batch)
-                            if scheduled_batch.batch_size:
-                                self.resource_manager.prepare_resources(
-                                    scheduled_batch,
-                                    publish_connector_output=False)
+                            self._pad_attention_dp_batch_emptied_by_connector(
+                                scheduled_batch)
                         waiting = scheduled_batch.batch_size == 0
                         batch_changed = not waiting
                     if batch_changed and not waiting:
@@ -6882,10 +7079,7 @@ class PyExecutor:
                         # without allocating surviving contexts' pages again.
                         self.kv_connector_manager.build_scheduler_output(
                             scheduled_batch, self.kv_cache_manager)
-                        self.kv_connector_manager.handle_metadata()
-                        self.kv_connector_manager.mark_prefix_loads_dispatched()
-                        self.kv_connector_manager.worker.start_load_kv(
-                            torch.cuda.current_stream())
+                        self._kv_connector_start_loads(scheduled_batch)
                 except Exception as exc:
                     error = f"{type(exc).__name__}: {exc}"
             phase_idle = scheduled_batch.is_attention_dp_phase_idle
@@ -6990,28 +7184,171 @@ class PyExecutor:
 
     def _kv_connector_prepare_batch(
             self, scheduled_batch: ScheduledRequests) -> list[LlmRequest]:
-        if self._kv_connector_moves_kv:
-            loading_context = ([
-                req for req in scheduled_batch.context_requests
-                if self.kv_connector_manager.has_pending_load(req)
-            ] if self.enable_attention_dp else [])
-            self.kv_connector_manager.take_scheduled_requests_pending_load(
-                scheduled_batch)
-            if self.enable_attention_dp and scheduled_batch.batch_size == 0:
-                # Async restores can empty a batch after the usual ADP padding
-                # and resource preparation. Keep ready owners computing while
-                # this owner's worker makes progress on the restore.
-                self._pad_empty_attention_dp_batch(scheduled_batch)
-                if scheduled_batch.batch_size:
-                    self.resource_manager.prepare_resources(
-                        scheduled_batch, publish_connector_output=False)
-            self.kv_connector_manager.handle_metadata()
-            self.kv_connector_manager.mark_prefix_loads_dispatched()
-            self.kv_connector_manager.worker.start_load_kv(
-                torch.cuda.current_stream())
+        if not self._kv_connector_moves_kv:
+            return []
+        loading_context = ([
+            req for req in scheduled_batch.context_requests
+            if self.kv_connector_manager.has_pending_load(req)
+        ] if self.enable_attention_dp else [])
+        self.kv_connector_manager.take_scheduled_requests_pending_load(
+            scheduled_batch)
+        self._pad_attention_dp_batch_emptied_by_connector(scheduled_batch)
+        self._kv_connector_start_loads(scheduled_batch)
+        return loading_context
 
-            return loading_context
-        return []
+    def _kv_connector_start_loads(self,
+                                  scheduled_batch: ScheduledRequests) -> None:
+        """Bind this pass's connector plan, start its loads and restart failed ones.
+
+        Args:
+            scheduled_batch: The batch the plan was built for. Requests whose
+                synchronous load failed are removed from it.
+        """
+        self.kv_connector_manager.handle_metadata()
+        self.kv_connector_manager.mark_prefix_loads_dispatched()
+        self.kv_connector_manager.worker.start_load_kv(
+            torch.cuda.current_stream())
+        self.kv_connector_manager.mark_loads_started()
+        if self._kv_connector_reports_failed_loads:
+            failed = self.kv_connector_manager.take_failed_load_requests()
+            if failed:
+                self._recover_failed_connector_loads(scheduled_batch, failed)
+
+    def _pad_attention_dp_batch_emptied_by_connector(
+            self, scheduled_batch: ScheduledRequests) -> None:
+        """Keep an attention-DP owner in the collective forward pass.
+
+        Async restores and failed-load restarts can empty a batch after the
+        usual ADP padding and resource preparation. The padding dummy is
+        prepared without reporting the batch to the connector again, which
+        would replace the plan about to be bound.
+
+        Args:
+            scheduled_batch: The batch to pad when it is empty.
+        """
+        if not self.enable_attention_dp or scheduled_batch.batch_size != 0:
+            return
+        self._pad_empty_attention_dp_batch(scheduled_batch)
+        if scheduled_batch.batch_size:
+            self.resource_manager.prepare_resources(
+                scheduled_batch, publish_connector_output=False)
+
+    def _recover_failed_connector_loads(self,
+                                        scheduled_batch: ScheduledRequests,
+                                        failed_ids: set[int]) -> None:
+        """Restart the context requests whose connector prefix could not be loaded.
+
+        The scheduler skipped these requests past a stored prefix whose pages
+        were then missing (evicted, or never fully written), so they cannot run
+        in this forward pass. They leave the batch, drop their allocation and
+        progress, and stay active for the scheduler to admit again from local
+        reuse. Restarts are rank-local, so only attention-DP owners and
+        single-rank servers report failures.
+
+        Args:
+            scheduled_batch: The batch whose loads were just started.
+            failed_ids: The request IDs the connector reported.
+
+        Raises:
+            RuntimeError: When a reported ID is not in this pass's context
+                batch.
+        """
+        batch_ids = {req.request_id for req in scheduled_batch.context_requests}
+        unknown = failed_ids - batch_ids
+        if unknown:
+            raise RuntimeError(
+                f"KV connector reported failed prefix loads for requests "
+                f"{sorted(unknown)} that are not in this pass's context batch")
+        restarted = [
+            req for req in scheduled_batch.context_requests
+            if req.request_id in failed_ids
+        ]
+        scheduled_batch.reset_context_requests([
+            req for req in scheduled_batch.context_requests
+            if req.request_id not in failed_ids
+        ])
+        restarted_ids = self._restart_failed_connector_loads(restarted)
+        if restarted_ids:
+            logger.warning_once(
+                f"KV connector: restarted {len(restarted_ids)} context request(s) "
+                f"after a failed prefix load; sample IDs: {restarted_ids[:8]}",
+                key="kv_connector_failed_prefix_restart")
+        self._pad_attention_dp_batch_emptied_by_connector(scheduled_batch)
+
+    def _restart_failed_connector_loads(
+            self, requests: list[LlmRequest]) -> list[int]:
+        """Drop bound saves, then release allocations for local recompute.
+
+        Fences the execution stream once first, since preparation may have
+        queued draft or cache work. Every request is marked failed before the
+        connector callbacks so the connector can refuse another external load.
+
+        Returns:
+            IDs restarted; a request that fails again is terminated instead.
+        """
+        if not requests:
+            return []
+        self.execution_stream.synchronize()
+        already_failed = {
+            req.request_id
+            for req in requests if req.py_connector_load_failed
+        }
+        for req in requests:
+            req.py_connector_load_failed = True
+        self.kv_connector_manager.drop_bound_saves(requests)
+        restarted_ids: list[int] = []
+        for req in requests:
+            if req.request_id in already_failed:
+                self._handle_errors(
+                    "KV connector reported another failed prefix load after recompute fallback",
+                    requests=[req],
+                    charge_budget=False)
+                continue
+            self.kv_cache_manager.drop_context_allocation(req)
+            if getattr(self, "enable_joint_kv_cache_reuse", False):
+                # The paired draft pool holds this request's allocation too.
+                self.draft_kv_cache_manager.free_resources(req)
+            spec_manager = self.resource_manager.get_resource_manager(
+                ResourceManagerType.SPEC_RESOURCE_MANAGER)
+            if spec_manager is not None:
+                spec_manager.free_resources(req)
+            restarted_ids.append(req.request_id)
+        return restarted_ids
+
+    def _recover_failed_async_loads(self) -> None:
+        """Restart the parked requests whose asynchronous prefix load came up short.
+
+        `get_finished` has just returned them to context state. As in
+        `_recover_failed_connector_loads`, their allocation and progress are
+        dropped before the scheduler can admit them.
+        """
+        requests = self.kv_connector_manager.pop_failed_async_loads()
+        restarted_ids = self._restart_failed_connector_loads(requests)
+        if restarted_ids:
+            logger.warning_once(
+                f"KV connector: restarted {len(restarted_ids)} parked context "
+                f"request(s) after a failed asynchronous prefix load; "
+                f"sample IDs: {restarted_ids[:8]}",
+                key="kv_connector_failed_async_prefix_restart")
+
+    def _is_restarted_connector_load(self, req: LlmRequest) -> bool:
+        """Whether a parked request was handed back for a restart.
+
+        Only a restarted request is in CONTEXT_INIT with `should_add_sequence`
+        True: a completed load is still in `finished_async_loading_requests`,
+        a pending one is in DISAGG_GENERATION_TRANS_IN_PROGRESS, and a
+        cancelled one is finished. Valid only when the connector reports failed
+        loads: prefix reservations are then refused, so every parked request
+        is an asynchronous load.
+
+        Args:
+            req: A request parked for an asynchronous load.
+
+        Returns:
+            True when `req` was restarted and must not rejoin the batch.
+        """
+        return (req.state == LlmRequestState.CONTEXT_INIT
+                and self.kv_connector_manager.should_add_sequence(req))
 
     def _kv_connector_terminate_requests(
             self,
@@ -7031,6 +7368,10 @@ class PyExecutor:
             for req in self.kv_connector_manager.take_finished_load_terminations(
             ):
                 self._finish_connector_load_termination(req)
+            if self._kv_connector_reports_failed_loads:
+                # Runs after the terminations, so a deferred cancellation has
+                # already finished and is not restarted.
+                self._recover_failed_async_loads()
         except Exception as exc:
             if not self.enable_attention_dp or not synchronize:
                 raise
@@ -7142,6 +7483,8 @@ class PyExecutor:
         if self._kv_connector_moves_kv:
             self.kv_connector_manager.worker.wait_for_save(
                 torch.cuda.current_stream())
+            # The forward just run waited for every load this pass started.
+            self.kv_connector_manager.mark_loads_waited()
 
     def _is_benchmark_disagg_fill_complete(
             self,
@@ -7610,7 +7953,7 @@ class PyExecutor:
             scheduled. ``bs`` is the number of extend (context) requests
             and ``toks`` is the total number of context tokens being
             processed this iteration (sum of each request's
-            ``context_chunk_size``).
+            ``context_chunk_size`` plus encoder replay rows).
 
         Exactly one bare ``step[...]`` scope is emitted per iteration, so a
         trace consumer can derive iteration boundaries by counting them.
@@ -7629,12 +7972,11 @@ class PyExecutor:
         """
         num_ctx = scheduled_batch.num_context_requests
         num_gen = scheduled_batch.num_generation_requests
-        if num_ctx == 0:
+        total_toks = _scheduled_context_tokens(scheduled_batch.context_requests)
+        scope_name = _forward_phase_scope_name(total_toks, num_gen)
+        if scope_name == "trtllm::decode":
             label = f"step[DECODE bs={num_gen}]"
         else:
-            total_toks = 0
-            for req in scheduled_batch.context_requests:
-                total_toks += int(getattr(req, "context_chunk_size", 0) or 0)
             label = f"step[EXTEND bs={num_ctx} toks={total_toks}]"
         return f"{label} {phase}" if phase else label
 
@@ -8835,6 +9177,7 @@ class PyExecutor:
             iter_start_time = time.time()
             iter_stats = None
             previous_tensors_device = None
+            forward_scope = None
             can_forward = not self.is_benchmark_disagg
             while True:
                 self.hang_detector.checkpoint()
@@ -9009,7 +9352,7 @@ class PyExecutor:
                     with self.perf_manager.record_perf_events(
                             gpu_forward_start, gpu_forward_end) as fwd_timing:
                         self._stage_mark('pre_forward')
-                        with self._step_scope(scheduled_batch):
+                        with self._step_scope(scheduled_batch) as forward_scope:
                             batch_outputs = self._forward_step(
                                 scheduled_batch, previous_tensors_device)
 
@@ -9120,7 +9463,11 @@ class PyExecutor:
                             sample_stream
                     ), self.perf_manager.record_perf_events(
                             None, gpu_sample_end) as sample_timing:
-                        with self._step_scope(scheduled_batch, phase="sample"):
+                        # Forward can consume the batch's replay rows. Keep its original label.
+                        sample_scope = (nullcontext() if forward_scope is None
+                                        else torch.profiler.record_function(
+                                            f"{forward_scope.name} sample"))
+                        with sample_scope:
                             if self.guided_decoder is not None:
                                 # add_batch must be called again to have updated new tokens.
                                 self.guided_decoder.add_batch(scheduled_batch)
@@ -9308,12 +9655,15 @@ class PyExecutor:
                 request.py_batch_idx = None
 
     def _forward_step_inter_pp(self,
-                               scheduled_batch,
-                               gpu_forward_start=None,
-                               gpu_forward_end=None) -> SampleState:
+                               scheduled_batch: ScheduledRequests,
+                               gpu_forward_start: torch.cuda.Event
+                               | None = None,
+                               gpu_forward_end: torch.cuda.Event | None = None,
+                               *,
+                               microbatch_id: int | None = None) -> SampleState:
         with self.perf_manager.record_perf_events(gpu_forward_start,
                                                   gpu_forward_end):
-            self._forward_step(scheduled_batch)
+            self._forward_step(scheduled_batch, microbatch_id=microbatch_id)
         sampler_event = torch.cuda.Event()
         sampler_event.record()
         self._update_request_states(scheduled_batch)
@@ -9585,6 +9935,9 @@ class PyExecutor:
             raise ValueError(
                 "Sparse KV offload supports generation-only requests; "
                 "route prefill to a context worker.")
+
+        _validate_connector_admission(
+            getattr(self, "kv_connector_manager", None), request)
         if getattr(self.model_engine, "_dspark_confidence_enabled", False):
             from ..speculative.dspark import validate_confidence_request
 
@@ -10769,7 +11122,7 @@ class PyExecutor:
         self._fetch_and_enqueue_requests(waiting_queue,
                                          total_num_live_requests,
                                          new_requests_hint=new_requests_hint)
-        self._cancel_queued_context_requests(waiting_queue)
+        self._cancel_queued_requests(waiting_queue)
 
         # 2b. GEN slot preemption: resume paused requests, then pause running
         # ones for at-risk waiting requests.
@@ -10867,25 +11220,25 @@ class PyExecutor:
                     self._conversation_activity_capture_time = -math.inf
         return admitted_requests
 
-    def _cancel_queued_context_requests(self,
-                                        waiting_queue: WaitingQueue) -> None:
-        """Finish cancelled CTX work before admission or rank placement.
+    def _cancel_queued_requests(self, waiting_queue: WaitingQueue) -> None:
+        """Finish cancelled queued requests before admission or rank placement.
 
-        The executor loop serializes removal with activation. Entries already
-        activated remain on the existing active-request cancellation path.
-        No model, KV, or transfer resources have been acquired for these raw
-        entries, so only a terminal response is emitted, not resource teardown.
+        Every fetch runs this before admission, so it is the only place a
+        queued entry leaves the queue on cancellation, for every request type.
+        Entries already activated remain on the active-request cancellation
+        path. Raw entries hold no model, KV, transfer or KV-connector state
+        (connectors first see a request at allocation), so only a terminal
+        response is emitted, not resource teardown.
 
         Args:
             waiting_queue: Replicated queue of accepted, unactivated requests.
         """
-        if not self.canceled_req_ids or self.kv_connector_manager is not None:
+        if not self.canceled_req_ids:
             return
         cancelled_ids = set(self.canceled_req_ids)
         cancelled_items = [
             item for item in waiting_queue
-            if item.id in cancelled_ids and item.request is not None and
-            item.request.request_type == RequestType.REQUEST_TYPE_CONTEXT_ONLY
+            if item.id in cancelled_ids and item.request is not None
         ]
         if not cancelled_items:
             return
@@ -10907,6 +11260,8 @@ class PyExecutor:
         responses = []
         for item in cancelled_items if emit_response else ():
             raw = item.request
+            assert raw is not None  # filtered above
+            inputs = ExecutorRequest.adapt(raw).inputs
             # Reuse native beam/sequence completion and result serialization,
             # without activation or copying multimodal/LoRA execution inputs.
             request = LlmRequest(
@@ -10920,8 +11275,9 @@ class PyExecutor:
                 exclude_input_from_output,
                 client_id=raw.client_id
                 if raw.client_id is not None else item.id,
-                llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+                llm_request_type=REQUEST_TYPE_MAPPING[raw.request_type],
                 return_perf_metrics=raw.output_config.return_perf_metrics,
+                arrival_time=inputs.arrival_time,
             )
             for child_id in item.child_req_ids or ():
                 request.create_child_request(child_id)
@@ -11449,7 +11805,9 @@ class PyExecutor:
         return encoder_requests
 
     @nvtx_range("_schedule")
+    @record_workflow_scope("trtllm::schedule")
     def _schedule(self):
+        """Schedule context, generation, and encoder requests for execution."""
         self._maybe_record_hang_diagnostic_phase("scheduling",
                                                  forward_completion="clear")
         if self.kv_cache_manager is not None:
@@ -13025,11 +13383,15 @@ class PyExecutor:
                 f"Cross-iter MM encoder prefetch failed; falling back to "
                 f"in-iter encode.\n{traceback.format_exc()}")
 
+    @record_workflow_scope("trtllm::forward",
+                           metadata_factory=_forward_workflow_metadata)
     def _forward_step(
-        self,
-        scheduled_requests: ScheduledRequests,
-        new_tensors_device: Optional[SampleStateTensors] = None
-    ) -> Optional[dict[str, object]]:
+            self,
+            scheduled_requests: ScheduledRequests,
+            new_tensors_device: Optional[SampleStateTensors] = None,
+            *,
+            microbatch_id: int | None = None) -> Optional[dict[str, object]]:
+        """Run a model batch with routing capture and stream ordering."""
         self._maybe_record_hang_diagnostic_phase(
             "forward_call",
             scheduled_requests,
@@ -13060,9 +13422,8 @@ class PyExecutor:
                                                   None), 'tokens_per_block', 0),
                                       shared_capacity=None if cap < 0 else cap)
 
-        from .ced_replay import encoder_replay_tokens
-        num_ctx_tokens = sum(req.context_chunk_size + encoder_replay_tokens(req)
-                             for req in scheduled_requests.context_requests)
+        num_ctx_tokens = _scheduled_context_tokens(
+            scheduled_requests.context_requests)
         adp_dummy_ctx_tokens, adp_dummy_gen_tokens = \
             self._compute_adp_dummy_tokens(scheduled_requests)
         self._iter_adp_dummy_ctx_tokens += adp_dummy_ctx_tokens
@@ -13107,8 +13468,23 @@ class PyExecutor:
                     self._stream_ordering_events[0])
             self._attach_encoder_output_to_execution_stream(scheduled_requests)
             with CudaStreamScope(self.execution_stream):
-                outputs = forward(scheduled_requests, self.resource_manager,
-                                  new_tensors_device, cache_indirection_buffer)
+                if custom_region_enabled(
+                        "workflow") and torch.autograd._profiler_enabled():
+                    # The enclosing forward scope owns batch metadata; the
+                    # nested phase only marks the measured model interval.
+                    with record_function_metadata_scope(
+                            _forward_phase_scope_name(
+                                num_ctx_tokens,
+                                scheduled_requests.num_generation_requests),
+                            "workflow"):
+                        outputs = forward(scheduled_requests,
+                                          self.resource_manager,
+                                          new_tensors_device,
+                                          cache_indirection_buffer)
+                else:
+                    outputs = forward(scheduled_requests, self.resource_manager,
+                                      new_tensors_device,
+                                      cache_indirection_buffer)
                 if isinstance(outputs, dict):
                     self.runtime_draft_len = outputs.pop(
                         "runtime_draft_len", self.runtime_draft_len)
@@ -13267,8 +13643,10 @@ class PyExecutor:
                                      self.sampler.current_sample_type)
 
     @nvtx_range("_sample_async")
+    @record_workflow_scope("trtllm::sampling")
     def _sample_async(self, scheduled_batch,
                       batch_outputs) -> SampleState | None:
+        """Handle model outputs and submit asynchronous token sampling."""
         self._maybe_record_hang_diagnostic_phase("sampling", scheduled_batch)
         try:
             if batch_outputs is not None:
@@ -13328,9 +13706,11 @@ class PyExecutor:
             self._handle_errors(error_msg)
 
     @nvtx_range("_update_requests")
+    @record_workflow_scope("trtllm::update_requests")
     def _update_requests(self,
                          sample_state: SampleState,
                          resource_manager: Optional[ResourceManager] = None):
+        """Apply sampled results and route sampling errors to the executor."""
         try:
             self.sampler.update_requests(sample_state, resource_manager)
             self._accumulate_spec_dec_stats(sample_state)
@@ -14543,7 +14923,9 @@ class PyExecutor:
         return prepare_response(request)
 
     @nvtx_range("_handle_responses")
+    @record_workflow_scope("trtllm::handle_responses")
     def _handle_responses(self, emit_first_iter: bool = True):
+        """Publish ready responses and retire completed requests."""
         new_responses = []
         requests_to_terminate = []
         # Requests terminated by the coordinator's context reap (DISAGG_CONTEXT_COMPLETE);
