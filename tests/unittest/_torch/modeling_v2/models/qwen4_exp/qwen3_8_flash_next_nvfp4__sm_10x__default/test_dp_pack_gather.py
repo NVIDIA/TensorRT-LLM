@@ -284,10 +284,11 @@ class _Dist:
 def test_build_off_ignored_and_agreed(monkeypatch):
     import tensorrt_llm._torch.distributed.communicator as comm
 
-    monkeypatch.delenv(M.DP_MOE_PACK_GATHER_ENV, raising=False)
+    monkeypatch.setenv(M.DP_MOE_PACK_GATHER_ENV, "0")
     assert M._dp_pack_build(SimpleNamespace(), "cuda") is None
     monkeypatch.setenv(M.DP_MOE_PACK_GATHER_ENV, "1")
     monkeypatch.setenv(M.DP_MOE_OWNK_ENV, "0")
+    monkeypatch.setenv(M.DP_MOE_PACK_ROUTER_ENV, "0")
     monkeypatch.setattr(M, "_dp_decode_rank", lambda core, device: True)
     monkeypatch.setattr(M.torch.cuda, "device", lambda d: contextlib.nullcontext())
     st = SimpleNamespace(tactics={24: (8, 0), 32: (16, 0), 96: (16, 0)}, fast2={})
