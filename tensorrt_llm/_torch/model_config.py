@@ -542,6 +542,10 @@ class ModelConfig(Generic[TConfig]):
         default_factory=LocalityDomainPolicy)
 
     _frozen: bool = field(default=False, init=False, repr=False)
+    _recurrent_state_spec_cache: Optional[tuple] = field(default=None,
+                                                         init=False,
+                                                         repr=False,
+                                                         compare=False)
 
     # If true, ONLY the vision encoder part of the full model is loaded/executed.
     mm_encoder_only: bool = False
@@ -2703,7 +2707,7 @@ class ModelConfig(Generic[TConfig]):
         The model class builds the declaration from the whole config, so the
         config needs the state geometry fields beside the layer pattern.
         """
-        spec = self._recurrent_state_spec()
+        spec = self.get_recurrent_state_spec()
         if spec is None:
             assert self.pretrained_config is not None
             return self.pretrained_config.num_hidden_layers
@@ -2715,17 +2719,68 @@ class ModelConfig(Generic[TConfig]):
         Counted on the model's declaration; ``get_num_attention_layers`` says
         what the config has to carry.
         """
-        spec = self._recurrent_state_spec()
+        spec = self.get_recurrent_state_spec()
         if spec is None:
             return 0
         return sum(spec.recurrent_layer_mask)
 
-    def _recurrent_state_spec(self) -> Optional["RecurrentStateSpec"]:
-        """Layer kinds that the model class of ``pretrained_config`` declares."""
+    def get_recurrent_state_spec(self) -> Optional["RecurrentStateSpec"]:
+        """Return the cached recurrent-state declaration for this config.
+
+        Resolved lazily with ``self.quant_config`` and invalidated whenever
+        ``pretrained_config`` or ``quant_config`` changes identity or mutates
+        in place on declaration-relevant fields.
+        """
+        pretrained = self.pretrained_config
+        quant = self.quant_config
+        fingerprint = _recurrent_spec_cache_fingerprint(pretrained, quant)
+        cached = getattr(self, "_recurrent_state_spec_cache", None)
+        if (cached is not None and cached[0] is pretrained
+                and cached[1] is quant and cached[2] == fingerprint):
+            return cached[3]
         # Imported lazily: the model registry imports this module.
         from tensorrt_llm._torch.models.modeling_utils import \
             resolve_recurrent_state_spec
-        return resolve_recurrent_state_spec(self.pretrained_config)
+        spec = resolve_recurrent_state_spec(pretrained, quant_config=quant)
+        object.__setattr__(self, "_recurrent_state_spec_cache",
+                           (pretrained, quant, fingerprint, spec))
+        return spec
+
+    def declares_recurrent_state(self) -> bool:
+        """Whether this model's architecture declares recurrent state."""
+        return self.get_recurrent_state_spec() is not None
+
+    def _recurrent_state_spec(self) -> Optional["RecurrentStateSpec"]:
+        """Return the cached declaration; retained for internal callers."""
+        return self.get_recurrent_state_spec()
+
+
+def _recurrent_spec_cache_fingerprint(
+    pretrained_config: Any,
+    quant_config: Optional[QuantConfig],
+) -> tuple:
+    """Value fingerprint for in-place mutations on the same config objects."""
+    if pretrained_config is None:
+        return (None, None, None, None, None, None, None)
+    text_cfg = getattr(pretrained_config, "text_config", None)
+    llm_cfg = getattr(pretrained_config, "llm_config", None)
+    inner = text_cfg if text_cfg is not None else llm_cfg
+
+    def _arch_tuple(cfg: Any) -> Optional[tuple]:
+        archs = getattr(cfg, "architectures", None) if cfg is not None else None
+        return tuple(archs) if isinstance(archs, (list, tuple)) else archs
+
+    return (
+        getattr(quant_config, "mamba_ssm_cache_dtype", None)
+        if quant_config is not None else None,
+        _arch_tuple(pretrained_config),
+        _arch_tuple(inner),
+        getattr(pretrained_config, "torch_dtype", None),
+        getattr(inner, "torch_dtype", None) if inner is not None else None,
+        getattr(pretrained_config, "num_hidden_layers", None),
+        getattr(inner, "num_hidden_layers", None)
+        if inner is not None else None,
+    )
 
 
 def _mirror_text_subconfig_attrs(

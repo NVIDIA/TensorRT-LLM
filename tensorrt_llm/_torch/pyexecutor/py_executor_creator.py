@@ -1418,7 +1418,8 @@ def _create_py_executor(
             model_engine.attn_runtime_features.chunked_prefill = False
         if fp4_mla and kv_cache_config.enable_block_reuse:
             fp4_mla_reuse_blocker = _fp4_mla_block_reuse_blocker(
-                config, enable_chunked_prefill=enable_chunked_context)
+                model_engine.model.model_config,
+                enable_chunked_prefill=enable_chunked_context)
             if fp4_mla_reuse_blocker is not None:
                 logger.warning("Disabling KV cache block reuse for FP4 MLA: "
                                f"{fp4_mla_reuse_blocker}.")
@@ -1474,7 +1475,8 @@ def _create_py_executor(
     else:
         ctx_chunk_config = None
 
-    if kv_cache_config.enable_block_reuse and declares_recurrent_state(config):
+    if kv_cache_config.enable_block_reuse and declares_recurrent_state(
+            model_engine.model.model_config):
         # Snapshot boundaries come from expect_snapshot_points.  The unit is
         # only used to align chunks shortened by the scheduling budget.
         ctx_chunk_config = (ContextChunkingPolicy.FORCE_CHUNK, tokens_per_block)
@@ -1653,8 +1655,7 @@ def _create_py_executor(
         f"[create_py_executor] Created execution_stream: {execution_stream}")
 
     is_disagg = is_disagg_enabled(cache_transceiver_config)
-    is_hybrid = declares_recurrent_state(
-        model_engine.model.model_config.pretrained_config)
+    is_hybrid = declares_recurrent_state(model_engine.model.model_config)
 
     if is_disagg and is_hybrid:
         # NOTE: TRTLLM_USE_PY_MAMBA is an agg-mode-only override and has

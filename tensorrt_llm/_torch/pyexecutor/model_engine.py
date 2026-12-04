@@ -340,7 +340,6 @@ class ModelEngine:
                 "parallel ranks and cannot be sampled in-graph."
             )
             self.enable_in_graph_sampling = False
-        pretrained_config = self.model.model_config.pretrained_config
         self.enable_overlap_headroom = should_enable_overlap_headroom(
             self.mapping,
             self.llm_args.disable_overlap_scheduler,
@@ -348,7 +347,7 @@ class ModelEngine:
                 self.llm_args.kv_cache_config,
                 self.max_beam_width,
             ),
-            is_hybrid=declares_recurrent_state(pretrained_config),
+            is_hybrid=declares_recurrent_state(self.model.model_config),
             has_mrope_delta_cache=resolve_mrope_position_deltas_cache(self.model) is not None,
         )
         from .scheduler.gen_preemption import headroom_for_args

@@ -19,6 +19,7 @@ import math
 import os
 import sys
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from dataclasses import dataclass, field, fields, replace
 from typing import TYPE_CHECKING, List, Literal, Optional, Protocol, Tuple
 
@@ -46,6 +47,8 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+    from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec, StatePlaneSpec
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 
 
@@ -74,6 +77,25 @@ class MambaLayerCache:
 
 
 @dataclass(frozen=True, kw_only=True)
+class MambaBaseGeometry:
+    """Single-rank per-layer base recurrent-state geometry derived from a declaration."""
+
+    conv_state_shape: tuple[int, ...]
+    ssm_state_shape: tuple[int, ...]
+    conv_section_dims: tuple[int, ...]
+    conv_state_dtype: torch.dtype
+    ssm_state_dtype: torch.dtype
+    global_n_groups: int
+    n_groups_per_rank: int
+    conv_bytes: int
+    ssm_bytes: int
+
+    @property
+    def base_state_bytes_per_layer(self) -> int:
+        return self.conv_bytes + self.ssm_bytes
+
+
+@dataclass(frozen=True, kw_only=True)
 class MambaStateLayout:
     """Resolved recurrent geometry; slot capacity is filled after pool allocation."""
 
@@ -91,7 +113,24 @@ class MambaStateLayout:
     slot_capacity: int | None
     spec_config: object | None
     conv_section_dims: tuple[int, ...] = field(default_factory=tuple)
-    conv_state_layout: Literal["x_b_c", "q_k_v"] = "x_b_c"
+    conv_state_layout: Literal["x_b_c", "q_k_v"] | None = "x_b_c"
+    global_n_groups: int | None = None
+
+    @property
+    def conv_bytes(self) -> int:
+        if not self.conv_state_shape:
+            return 0
+        return math.prod(self.conv_state_shape) * self.conv_state_dtype.itemsize
+
+    @property
+    def ssm_bytes(self) -> int:
+        if not self.ssm_state_shape:
+            return 0
+        return math.prod(self.ssm_state_shape) * self.ssm_state_dtype.itemsize
+
+    @property
+    def base_state_bytes_per_layer(self) -> int:
+        return self.conv_bytes + self.ssm_bytes
 
     def with_slot_capacity(self, slot_capacity: int) -> "MambaStateLayout":
         """Return the post-allocation context for tensor-view binding."""
@@ -524,6 +563,278 @@ def _mamba_regular_snapshot_interval(
     return interval
 
 
+def _extract_standard_base_planes(
+    spec: "RecurrentStateSpec",
+) -> tuple["StatePlaneSpec", "StatePlaneSpec"]:
+    """Validate and return the shared (CONV_STATE, SSM_STATE) planes of ``spec``."""
+    from tensorrt_llm._torch.recurrent_state_spec import LayerKind
+
+    recurrent_layers = [layer for layer in spec.layers if layer.kind is LayerKind.RECURRENT]
+    if not recurrent_layers:
+        raise ValueError("A declaration without a recurrent layer carries no state geometry")
+
+    def _pair(layer) -> tuple["StatePlaneSpec | None", "StatePlaneSpec | None"]:
+        by_role = {plane.role: plane for plane in layer.planes}
+        return by_role.get(MambaRole.CONV_STATE), by_role.get(MambaRole.SSM_STATE)
+
+    conv, ssm = _pair(recurrent_layers[0])
+    if conv is None or ssm is None:
+        raise ValueError("A recurrent layer declares no convolution or no SSM plane")
+    if any(_pair(layer) != (conv, ssm) for layer in recurrent_layers[1:]):
+        raise ValueError("Recurrent layers declare different convolution or SSM planes")
+    if (
+        len(conv.shape) != 2
+        or len(ssm.shape) != 3
+        or len(conv.shard.sections) != 3
+        or ssm.shape[2] < 1
+    ):
+        raise ValueError(f"Unsupported base state planes: {conv}, {ssm}")
+    return conv, ssm
+
+
+def _conv_state_layout_from_plane(
+    conv: "StatePlaneSpec",
+    ssm: "StatePlaneSpec",
+) -> Literal["x_b_c", "q_k_v"] | None:
+    """Infer ``'x_b_c'`` or ``'q_k_v'`` from the convolution plane's section sizes.
+
+    Returns ``None`` when all three sections are equal (symmetric KDA layout),
+    where the section sizes alone do not distinguish the two orders.
+    """
+    inner_dim = ssm.shape[0] * ssm.shape[1]
+    sections = conv.shard.sections
+    if len(sections) == 3:
+        is_xbc = sections[0] == inner_dim and sections[1] == sections[2]
+        is_qkv = sections[2] == inner_dim and sections[0] == sections[1]
+        if is_xbc and is_qkv:
+            return None
+        if is_xbc:
+            return "x_b_c"
+        if is_qkv:
+            return "q_k_v"
+    raise ValueError(
+        f"Cannot infer convolution state layout from sections {sections} and inner_dim {inner_dim}"
+    )
+
+
+def _resolve_base_geometry_from_planes(
+    conv: "StatePlaneSpec",
+    ssm: "StatePlaneSpec",
+    mapping: Mapping,
+    *,
+    is_disagg: bool = False,
+) -> MambaBaseGeometry:
+    """Compute single-rank per-layer base geometry from convolution and SSM planes."""
+    tp_size = _mamba_effective_tp_size(mapping)
+    conv_local_shape = conv.local_shape(tp_size)
+    ssm_local_shape = ssm.local_shape(tp_size)
+    if is_disagg and any(section % tp_size != 0 for section in conv.shard.sections):
+        raise ValueError(
+            "Disaggregated Mamba transfer requires each convolution "
+            "state section to be divisible by tp_size"
+        )
+    conv_section_dims = conv.local_sections(tp_size)
+    state_size = ssm.shape[2]
+    grouped_dim = conv.shard.sections[1]
+    if grouped_dim % state_size != 0:
+        raise ValueError(
+            f"Convolution grouped section ({grouped_dim}) is not a multiple of "
+            f"state_size ({state_size})"
+        )
+    global_n_groups = grouped_dim // state_size
+    n_groups_per_rank = global_n_groups // tp_size
+    conv_bytes = math.prod(conv_local_shape) * conv.dtype.itemsize
+    ssm_bytes = math.prod(ssm_local_shape) * ssm.dtype.itemsize
+    return MambaBaseGeometry(
+        conv_state_shape=conv_local_shape,
+        ssm_state_shape=ssm_local_shape,
+        conv_section_dims=conv_section_dims,
+        conv_state_dtype=conv.dtype,
+        ssm_state_dtype=ssm.dtype,
+        global_n_groups=global_n_groups,
+        n_groups_per_rank=n_groups_per_rank,
+        conv_bytes=conv_bytes,
+        ssm_bytes=ssm_bytes,
+    )
+
+
+def resolve_mamba_base_geometry(
+    spec: "RecurrentStateSpec",
+    mapping: Mapping,
+    *,
+    is_disagg: bool = False,
+) -> MambaBaseGeometry:
+    """Compute single-rank per-layer base state geometry from ``spec``."""
+    conv, ssm = _extract_standard_base_planes(spec)
+    return _resolve_base_geometry_from_planes(conv, ssm, mapping, is_disagg=is_disagg)
+
+
+def resolve_mamba_layer_masks(
+    spec: "RecurrentStateSpec",
+    *,
+    spec_config=None,
+    num_draft_layers: int | None = None,
+    is_draft: bool = False,
+    use_separate_draft_kv_cache: bool = False,
+) -> tuple[list[bool], list[bool]]:
+    """Return ``(mamba_layer_mask, full_attention_layer_mask)`` for one manager."""
+    if num_draft_layers is None:
+        num_draft_layers = 0
+        if spec_config is not None:
+            from tensorrt_llm._torch.speculative.utils import get_num_spec_layers
+
+            num_draft_layers = get_num_spec_layers(spec_config) or 0
+    target_mamba = list(spec.recurrent_layer_mask)
+    target_attn = list(spec.attention_layer_mask)
+    num_target = len(target_mamba)
+    draft_attn = [True] * num_draft_layers
+    if is_draft and num_draft_layers > 0:
+        return (
+            [False] * (num_target + num_draft_layers),
+            [False] * num_target + draft_attn,
+        )
+    if use_separate_draft_kv_cache:
+        return target_mamba, target_attn
+    return (
+        target_mamba + [False] * num_draft_layers,
+        target_attn + draft_attn,
+    )
+
+
+def _resolve_layout_from_base_planes(
+    conv: "StatePlaneSpec",
+    ssm: "StatePlaneSpec",
+    mapping: Mapping,
+    *,
+    mamba_layer_mask: Sequence[bool],
+    full_attention_layer_mask: Sequence[bool],
+    max_batch_size: int,
+    spec_config: Optional["DecodingBaseConfig"] = None,
+    num_reserved_index_slots: int = 0,
+    conv_state_layout: Optional[Literal["x_b_c", "q_k_v"]] = None,
+    is_disagg: bool = False,
+) -> MambaStateLayout:
+    """Build a pre-allocation :class:`MambaStateLayout` from standard base planes."""
+    inferred_conv_layout = _conv_state_layout_from_plane(conv, ssm)
+    if conv_state_layout is None:
+        resolved_conv_layout: Literal["x_b_c", "q_k_v"] | None = inferred_conv_layout
+    else:
+        if conv_state_layout not in ("x_b_c", "q_k_v"):
+            raise ValueError(f"Unsupported convolution state layout: {conv_state_layout!r}")
+        if inferred_conv_layout is not None and inferred_conv_layout != conv_state_layout:
+            raise ValueError(
+                f"Convolution plane sections {conv.shard.sections} do not match "
+                f"conv_state_layout={conv_state_layout!r}"
+            )
+        resolved_conv_layout = conv_state_layout
+    if len(mamba_layer_mask) != len(full_attention_layer_mask):
+        raise ValueError(
+            f"layer_mask length ({len(full_attention_layer_mask)}) must match "
+            f"mamba_layer_mask length ({len(mamba_layer_mask)})"
+        )
+    combined_mask = [
+        is_mamba or is_attn
+        for is_mamba, is_attn in zip(mamba_layer_mask, full_attention_layer_mask)
+    ]
+    pp_layers, _ = get_pp_layers(
+        sum(combined_mask),
+        mapping,
+        spec_config=spec_config,
+        layer_mask=combined_mask,
+    )
+    mamba_pp_layers = [idx for idx in pp_layers if mamba_layer_mask[idx]]
+    num_reserved_dummy_slots = max(
+        _get_num_cuda_graph_padding_dummy_slots(spec_config, max_batch_size)
+        + int(mapping.enable_attention_dp),
+        num_reserved_index_slots,
+    )
+    state_size = ssm.shape[2]
+    grouped_dim = conv.shard.sections[1]
+    if grouped_dim % state_size != 0:
+        raise ValueError(
+            f"Convolution grouped section ({grouped_dim}) is not a multiple of "
+            f"state_size ({state_size})"
+        )
+    global_n_groups = grouped_dim // state_size
+    if mamba_pp_layers:
+        geometry = _resolve_base_geometry_from_planes(conv, ssm, mapping, is_disagg=is_disagg)
+        conv_state_shape = geometry.conv_state_shape
+        ssm_state_shape = geometry.ssm_state_shape
+        conv_section_dims = geometry.conv_section_dims
+        n_groups_per_rank = geometry.n_groups_per_rank
+        conv_dtype = geometry.conv_state_dtype
+        ssm_dtype = geometry.ssm_state_dtype
+        global_n_groups = geometry.global_n_groups
+    else:
+        conv_state_shape = ()
+        ssm_state_shape = ()
+        conv_section_dims = ()
+        n_groups_per_rank = 0
+        conv_dtype = conv.dtype
+        ssm_dtype = ssm.dtype
+
+    return MambaStateLayout(
+        layer_mask=tuple(mamba_layer_mask),
+        pp_layers=tuple(pp_layers),
+        mamba_pp_layers=tuple(mamba_pp_layers),
+        mapping=mapping,
+        conv_state_shape=conv_state_shape,
+        ssm_state_shape=ssm_state_shape,
+        conv_state_dtype=conv_dtype,
+        ssm_state_dtype=ssm_dtype,
+        n_groups_per_rank=n_groups_per_rank,
+        max_batch_size=max_batch_size,
+        state_index_capacity=max_batch_size + num_reserved_dummy_slots,
+        slot_capacity=None,
+        spec_config=spec_config,
+        conv_section_dims=conv_section_dims,
+        conv_state_layout=resolved_conv_layout,
+        global_n_groups=global_n_groups,
+    )
+
+
+def resolve_mamba_state_layout(
+    spec: "RecurrentStateSpec",
+    mapping: Mapping,
+    *,
+    mamba_layer_mask: Sequence[bool],
+    full_attention_layer_mask: Sequence[bool],
+    max_batch_size: int,
+    spec_config: Optional["DecodingBaseConfig"] = None,
+    num_reserved_index_slots: int = 0,
+    conv_state_layout: Optional[Literal["x_b_c", "q_k_v"]] = None,
+    is_disagg: bool = False,
+) -> MambaStateLayout:
+    """Resolve the pre-allocation :class:`MambaStateLayout` for one rank from ``spec``."""
+    conv, ssm = _extract_standard_base_planes(spec)
+    return _resolve_layout_from_base_planes(
+        conv,
+        ssm,
+        mapping,
+        mamba_layer_mask=mamba_layer_mask,
+        full_attention_layer_mask=full_attention_layer_mask,
+        max_batch_size=max_batch_size,
+        spec_config=spec_config,
+        num_reserved_index_slots=num_reserved_index_slots,
+        conv_state_layout=conv_state_layout,
+        is_disagg=is_disagg,
+    )
+
+
+def _resolve_base_geometry_from_params(
+    params: "MambaKVCacheParams",
+    mapping: Mapping,
+    *,
+    conv_state_layout: Literal["x_b_c", "q_k_v"] = "x_b_c",
+    is_disagg: bool = False,
+) -> MambaBaseGeometry:
+    """Resolve single-rank base geometry from ``MambaKVCacheParams`` via the same plane path."""
+    from tensorrt_llm._torch.recurrent_state_spec import _mamba_base_planes
+
+    conv, ssm = _mamba_base_planes(params, conv_state_layout)
+    return _resolve_base_geometry_from_planes(conv, ssm, mapping, is_disagg=is_disagg)
+
+
 def _get_local_mamba_cache_layout(
     model_config,
     mapping: Mapping,
@@ -540,13 +851,17 @@ def _get_local_mamba_cache_layout(
     draft-layer count so estimation selects the same combined or per-manager
     layout as runtime.
     """
+    from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.pyexecutor.config_utils import extract_mamba_kv_cache_params
 
-    params = extract_mamba_kv_cache_params(
-        model_config.pretrained_config,
-        spec_config=spec_config,
-        quant_config=model_config.quant_config,
-    )
+    if isinstance(model_config, ModelConfig):
+        params = extract_mamba_kv_cache_params(model_config, spec_config=spec_config)
+    else:
+        params = extract_mamba_kv_cache_params(
+            model_config.pretrained_config,
+            spec_config=spec_config,
+            quant_config=model_config.quant_config,
+        )
     mamba_layer_mask, full_attention_layer_mask = params.get_layer_masks(
         is_draft=is_draft,
         use_separate_draft_kv_cache=use_separate_draft_kv_cache,
@@ -585,6 +900,7 @@ def _estimate_mamba_hybrid_cache_cost(
     attention_slope_override: Optional[int] = None,
     attention_page_bytes_override: int = 0,
     draft_scratch_tokens: int = 0,
+    use_spec_geometry: bool = False,
     **kwargs,
 ) -> Tuple[int, int]:
     """Return the hybrid cache's (bytes per token, fixed bytes) estimate.
@@ -613,7 +929,25 @@ def _estimate_mamba_hybrid_cache_cost(
             if local_attention_layers > 0
             else 0
         )
-    state_bytes_per_rank = local_mamba_layers * params.get_states_bytes_per_layer(mapping)
+    if local_mamba_layers > 0:
+        bytes_per_layer = None
+        if use_spec_geometry:
+            from tensorrt_llm._torch.models.modeling_utils import (
+                get_model_config_recurrent_state_spec,
+            )
+            from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+
+            if isinstance(params, MambaKVCacheParams):
+                spec = get_model_config_recurrent_state_spec(model_config)
+                if spec is not None:
+                    bytes_per_layer = resolve_mamba_base_geometry(
+                        spec, mapping
+                    ).base_state_bytes_per_layer
+        if bytes_per_layer is None:
+            bytes_per_layer = params.get_states_bytes_per_layer(mapping)
+        state_bytes_per_rank = local_mamba_layers * bytes_per_layer
+    else:
+        state_bytes_per_rank = 0
     state_bytes_per_rank += extra_state_bytes_per_rank
     max_resident_sequences = max_batch_size * mapping.pp_size + int(
         kwargs.get("gen_preemption_headroom", 0)
@@ -663,11 +997,15 @@ def _estimate_mamba_hybrid_cache_cost(
 # facade exposes only its compatibility surface.
 __all__ = [
     "BaseMambaCacheManager",
+    "MambaBaseGeometry",
     "MambaHybridCacheManager",
     "MambaLayerCache",
     "MambaStateLayout",
     "MambaAcceptanceBatch",
     "MambaRole",
+    "resolve_mamba_base_geometry",
+    "resolve_mamba_layer_masks",
+    "resolve_mamba_state_layout",
     "use_py_mamba_cache_manager",
     "get_tensor_size_bytes",
 ]

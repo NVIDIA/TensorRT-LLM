@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The recurrent state a model declares, against the geometry the cache managers use."""
 
+import copy
 import math
 from dataclasses import replace
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_utils import (
     MODEL_CLASS_MAPPING,
     declares_recurrent_state,
+    get_model_config_recurrent_state_spec,
     resolve_recurrent_kv_cache_manager_cls,
     resolve_recurrent_state_spec,
 )
@@ -44,8 +46,22 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
     is_hybrid_linear,
     mamba_effective_tp_size,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaRole
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    KVCacheLayerOwner,
+    KVCacheLayerSpec,
+    KVCacheManagerV2,
+    Role,
+)
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+    MambaRole,
+    resolve_mamba_base_geometry,
+    resolve_mamba_layer_masks,
+    resolve_mamba_state_layout,
+)
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import (
+    MambaHybridCacheManagerV2,
+)
+from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
 from tensorrt_llm._torch.recurrent_state_spec import (
     LayerKind,
     LayerStateSpec,
@@ -708,3 +724,329 @@ def test_manager_state_buffers_match_declaration(monkeypatch, family, mapping_kw
             )
     finally:
         manager.shutdown()
+
+
+def test_model_config_caches_recurrent_state_spec_and_invalidates_on_mutation(monkeypatch):
+    import tensorrt_llm._torch.models.modeling_utils as modeling_utils_mod
+
+    original_resolve = modeling_utils_mod.resolve_recurrent_state_spec
+    calls = 0
+
+    def counting_resolve(pretrained_config, *, quant_config=None):
+        nonlocal calls
+        calls += 1
+        return original_resolve(pretrained_config, quant_config=quant_config)
+
+    monkeypatch.setattr(modeling_utils_mod, "resolve_recurrent_state_spec", counting_resolve)
+
+    config = _text_config("nemotron")
+    model_config = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+
+    spec_first = model_config.get_recurrent_state_spec()
+    assert calls == 1
+    assert model_config.get_recurrent_state_spec() is spec_first
+    assert model_config.declares_recurrent_state() is True
+    assert declares_recurrent_state(model_config) is True
+    assert get_model_config_recurrent_state_spec(model_config) is spec_first
+    assert model_config.get_num_mamba_layers() == 2
+    assert model_config.get_num_attention_layers() == 2
+    assert extract_mamba_kv_cache_params(model_config).num_mamba_layers == 2
+    assert calls == 1
+
+    # In-place quant_config.mamba_ssm_cache_dtype mutation invalidates the cache.
+    model_config.quant_config.mamba_ssm_cache_dtype = "float32"
+    spec_fp32 = model_config.get_recurrent_state_spec()
+    assert calls == 2
+    assert spec_fp32 is not None and spec_fp32 is not spec_first
+    _, ssm_fp32 = _base_planes(spec_fp32.layers[0])
+    assert ssm_fp32.dtype == torch.float32
+
+    # In-place num_hidden_layers mutation invalidates the cache.
+    config.num_hidden_layers = 2
+    config.hybrid_override_pattern = "M*"
+    spec_shorter = model_config.get_recurrent_state_spec()
+    assert calls == 3
+    assert spec_shorter is not None and len(spec_shorter.layers) == 2
+
+    # Reassigning pretrained_config (e.g., VLM wrapper post_config) invalidates the cache.
+    new_config = _text_config("gdn")
+    model_config.pretrained_config = new_config
+    spec_gdn = model_config.get_recurrent_state_spec()
+    assert calls == 4
+    assert spec_gdn is not None and spec_gdn is not spec_shorter
+
+    # copy.copy / copy_with / dataclasses.replace do not leak stale cached specs.
+    copied = copy.copy(model_config)
+    copied.pretrained_config = _text_config("kimi")
+    spec_kimi = copied.get_recurrent_state_spec()
+    assert calls == 5
+    assert spec_kimi is not None
+    _, ssm_kimi = _base_planes(spec_kimi.layers[0])
+    assert ssm_kimi.dtype == torch.float32
+    assert model_config.get_recurrent_state_spec() is spec_gdn
+    assert calls == 5
+
+    # Changing architectures invalidates the cache (e.g., switching to a non-recurrent model).
+    new_config.architectures = ["LlamaForCausalLM"]
+    assert model_config.get_recurrent_state_spec() is None
+    assert model_config.declares_recurrent_state() is False
+    assert calls == 6
+
+
+def test_model_config_caches_none_spec_for_non_recurrent_model(monkeypatch):
+    import tensorrt_llm._torch.models.modeling_utils as modeling_utils_mod
+
+    original_resolve = modeling_utils_mod.resolve_recurrent_state_spec
+    calls = 0
+
+    def counting_resolve(pretrained_config, *, quant_config=None):
+        nonlocal calls
+        calls += 1
+        return original_resolve(pretrained_config, quant_config=quant_config)
+
+    monkeypatch.setattr(modeling_utils_mod, "resolve_recurrent_state_spec", counting_resolve)
+
+    config = SimpleNamespace(
+        architectures=["LlamaForCausalLM"],
+        model_type="llama",
+        num_hidden_layers=4,
+        torch_dtype=torch.bfloat16,
+    )
+    model_config = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    assert model_config.get_recurrent_state_spec() is None
+    assert model_config.declares_recurrent_state() is False
+    assert model_config.get_num_mamba_layers() == 0
+    assert model_config.get_num_attention_layers() == 4
+    assert calls == 1
+
+
+@pytest.mark.parametrize("family", sorted(_MANAGER_LAYOUT))
+@pytest.mark.parametrize(
+    "mapping",
+    [
+        Mapping(),
+        Mapping(world_size=2, tp_size=2),
+        Mapping(world_size=2, tp_size=2, enable_attention_dp=True),
+    ],
+    ids=["tp1", "tp2", "tp2_adp"],
+)
+def test_resolve_mamba_base_geometry_and_layout_match_params(family, mapping):
+    config = _text_config(family)
+    quant_config = QuantConfig()
+    spec = resolve_recurrent_state_spec(config, quant_config=quant_config)
+    params = _FAMILY_CACHE_PARAMS[family](config, quant_config=quant_config)
+    num_shards = mamba_effective_tp_size(mapping)
+
+    geometry = resolve_mamba_base_geometry(spec, mapping)
+    conv_dtype, ssm_dtype, layouts = _MANAGER_LAYOUT[family]
+    expected_conv_shape, expected_sections, expected_ssm_shape = layouts[num_shards]
+
+    assert geometry.conv_state_shape == expected_conv_shape
+    assert geometry.conv_section_dims == expected_sections
+    assert geometry.ssm_state_shape == expected_ssm_shape
+    assert geometry.conv_state_dtype == conv_dtype
+    assert geometry.ssm_state_dtype == ssm_dtype
+    assert geometry.global_n_groups == params.n_groups
+    assert geometry.n_groups_per_rank == params.n_groups // num_shards
+    assert geometry.base_state_bytes_per_layer == params.get_states_bytes_per_layer(mapping)
+
+    mamba_mask, attn_mask = resolve_mamba_layer_masks(spec)
+    assert (mamba_mask, attn_mask) == params.get_layer_masks()
+    layout = resolve_mamba_state_layout(
+        spec,
+        mapping,
+        mamba_layer_mask=mamba_mask,
+        full_attention_layer_mask=attn_mask,
+        max_batch_size=4,
+    )
+    assert layout.conv_state_shape == geometry.conv_state_shape
+    assert layout.ssm_state_shape == geometry.ssm_state_shape
+    assert layout.conv_section_dims == geometry.conv_section_dims
+    assert layout.conv_bytes == geometry.conv_bytes
+    assert layout.ssm_bytes == geometry.ssm_bytes
+    assert layout.base_state_bytes_per_layer == geometry.base_state_bytes_per_layer
+    assert layout.global_n_groups == params.n_groups
+    expected_conv_layout = {"nemotron": "x_b_c", "gdn": "q_k_v", "qwen4": "q_k_v"}.get(family)
+    assert layout.conv_state_layout == expected_conv_layout
+
+
+def test_v2_constructor_requires_exactly_one_of_state_layout_or_mamba_params():
+    config = _text_config("nemotron")
+    spec = resolve_recurrent_state_spec(config, quant_config=QuantConfig())
+    params = extract_mamba_kv_cache_params(config, quant_config=QuantConfig())
+    mapping = Mapping()
+    mamba_mask, attn_mask = resolve_mamba_layer_masks(spec)
+    layout = resolve_mamba_state_layout(
+        spec,
+        mapping,
+        mamba_layer_mask=mamba_mask,
+        full_attention_layer_mask=attn_mask,
+        max_batch_size=4,
+    )
+    common_kwargs = dict(
+        kv_cache_config=_kv_cache_config(),
+        kv_cache_type=CacheTypeCpp.SELF,
+        num_kv_heads=4,
+        head_dim=16,
+        tokens_per_block=64,
+        max_seq_len=2048,
+        max_batch_size=4,
+        mapping=mapping,
+        dtype=DataType.BF16,
+        layer_mask=attn_mask,
+    )
+
+    with pytest.raises(ValueError, match="exactly one of 'state_layout' or 'mamba_params'"):
+        MambaHybridCacheManagerV2(**common_kwargs)
+
+    with pytest.raises(ValueError, match="exactly one of 'state_layout' or 'mamba_params'"):
+        MambaHybridCacheManagerV2(
+            state_layout=layout,
+            mamba_params=params,
+            **common_kwargs,
+        )
+
+    with pytest.raises(ValueError, match="conv_state_layout"):
+        MambaHybridCacheManagerV2(
+            state_layout=layout,
+            conv_state_layout="q_k_v",
+            **common_kwargs,
+        )
+
+
+@skip_no_cuda
+@pytest.mark.parametrize("family", ["nemotron", "gdn", "kimi"])
+def test_v2_constructor_state_layout_matches_mamba_params(family):
+    config = _text_config(family)
+    quant_config = QuantConfig()
+    model_config = ModelConfig(pretrained_config=config, quant_config=quant_config)
+    spec = model_config.get_recurrent_state_spec()
+    params = extract_mamba_kv_cache_params(model_config)
+    mapping = Mapping()
+    mamba_mask, attn_mask = resolve_mamba_layer_masks(spec)
+    layout = resolve_mamba_state_layout(
+        spec,
+        mapping,
+        mamba_layer_mask=mamba_mask,
+        full_attention_layer_mask=attn_mask,
+        max_batch_size=4,
+    )
+    manager_cls = _FAMILY_MANAGERS[family]
+    common_kwargs = dict(
+        kv_cache_config=_kv_cache_config(),
+        kv_cache_type=CacheTypeCpp.SELF,
+        num_kv_heads=4,
+        head_dim=16,
+        tokens_per_block=64,
+        max_seq_len=2048,
+        max_batch_size=4,
+        mapping=mapping,
+        dtype=DataType.BF16,
+        layer_mask=attn_mask,
+        model_config=model_config,
+    )
+    mgr_from_layout = manager_cls(state_layout=layout, **common_kwargs)
+    mgr_from_params = manager_cls(mamba_params=params, **common_kwargs)
+    try:
+        assert mgr_from_layout._state_layout == mgr_from_params._state_layout
+        assert mgr_from_layout.conv_state_shape == mgr_from_params.conv_state_shape
+        assert mgr_from_layout.ssm_state_shape == mgr_from_params.ssm_state_shape
+        assert mgr_from_layout.conv_section_dims == mgr_from_params.conv_section_dims
+        assert mgr_from_layout.conv_bytes == mgr_from_params.conv_bytes
+        assert mgr_from_layout.ssm_bytes == mgr_from_params.ssm_bytes
+        assert mgr_from_layout._global_n_groups == mgr_from_params._global_n_groups
+        assert mgr_from_layout._n_groups_per_rank == mgr_from_params._n_groups_per_rank
+        assert isinstance(mgr_from_layout.conv_state_shape, list)
+        assert isinstance(mgr_from_layout.ssm_state_shape, list)
+        assert isinstance(mgr_from_layout.conv_section_dims, list)
+    finally:
+        mgr_from_layout.shutdown()
+        mgr_from_params.shutdown()
+
+
+@skip_no_cuda
+def test_kimi_appended_draft_layers_work_with_state_layout():
+    config = _text_config("kimi")
+    model_config = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    spec = model_config.get_recurrent_state_spec()
+    mapping = Mapping()
+    mamba_mask, attn_mask = resolve_mamba_layer_masks(spec)
+    layout = resolve_mamba_state_layout(
+        spec,
+        mapping,
+        mamba_layer_mask=mamba_mask,
+        full_attention_layer_mask=attn_mask,
+        max_batch_size=4,
+    )
+    draft_spec = KVCacheLayerSpec(
+        global_layer_id=len(mamba_mask),
+        owner=KVCacheLayerOwner.DRAFT,
+        dtype=DataType.BF16,
+        num_kv_heads=1,
+        head_dim=config.kv_lora_rank + config.qk_rope_head_dim,
+        buffer_roles=(Role.KEY,),
+    )
+    manager = KimiK3HybridCacheManager(
+        state_layout=layout,
+        kv_cache_config=_kv_cache_config(),
+        kv_cache_type=CacheTypeCpp.SELF,
+        num_kv_heads=4,
+        head_dim=16,
+        tokens_per_block=64,
+        max_seq_len=2048,
+        max_batch_size=4,
+        mapping=mapping,
+        dtype=DataType.BF16,
+        layer_mask=attn_mask,
+        model_config=model_config,
+        layer_specs=[draft_spec],
+    )
+    try:
+        assert len(manager._state_layout.layer_mask) == len(mamba_mask) + 1
+        assert manager._state_layout.layer_mask[-1] is False
+        assert manager._state_layout.mamba_pp_layers == (0, 2)
+        assert len(mamba_mask) in manager._state_layout.pp_layers
+    finally:
+        manager.shutdown()
+
+
+def test_nemotron_stochastic_rounding_reads_ssm_dtype_from_state_layout(monkeypatch):
+    config = _text_config("nemotron")
+    quant_config = QuantConfig(
+        mamba_ssm_cache_dtype="float16",
+        mamba_ssm_stochastic_rounding=True,
+    )
+    model_config = ModelConfig(pretrained_config=config, quant_config=quant_config)
+    spec = model_config.get_recurrent_state_spec()
+    mapping = Mapping()
+    mamba_mask, attn_mask = resolve_mamba_layer_masks(spec)
+    layout = resolve_mamba_state_layout(
+        spec,
+        mapping,
+        mamba_layer_mask=mamba_mask,
+        full_attention_layer_mask=attn_mask,
+        max_batch_size=4,
+    )
+    captured = {}
+    monkeypatch.setattr(
+        MambaHybridCacheManagerV2,
+        "__init__",
+        lambda self, *args, **kwargs: captured.update(kwargs),
+    )
+
+    manager = NemotronHybridCacheManager(
+        state_layout=layout,
+        kv_cache_config=_kv_cache_config(),
+        kv_cache_type=CacheTypeCpp.SELF,
+        num_kv_heads=4,
+        head_dim=16,
+        tokens_per_block=64,
+        max_seq_len=2048,
+        max_batch_size=4,
+        mapping=mapping,
+        dtype=DataType.BF16,
+        layer_mask=attn_mask,
+        model_config=model_config,
+    )
+    assert manager._mamba_ssm_stochastic_rounding is True
+    assert captured["state_layout"] is layout

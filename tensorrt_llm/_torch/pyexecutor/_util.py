@@ -68,9 +68,9 @@ from ..models.modeling_multimodal_mixin import (MultimodalModelMixin,
                                                 _active_encoder_layout,
                                                 _run_encoder_on_replica)
 from ..models.modeling_utils import (declares_recurrent_state,
+                                     get_model_config_recurrent_state_spec,
                                      resolve_model_class,
-                                     resolve_recurrent_kv_cache_manager_cls,
-                                     resolve_recurrent_state_spec)
+                                     resolve_recurrent_kv_cache_manager_cls)
 from ..modules.dwdp.dense.manager import DenseDwdpManager
 from ..nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from ..speculative import (draft_prompt_lookahead, get_draft_block_width,
@@ -103,6 +103,8 @@ from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
                                            MambaHybridCacheManagerV2,
                                            MixedMambaHybridCacheManager,
                                            use_py_mamba_cache_manager)
+from .kv_cache.mamba_cache_manager.common import (resolve_mamba_layer_masks,
+                                                  resolve_mamba_state_layout)
 from .llm_request import ExecutorResponse, LlmRequestState
 from .model_engine import ModelEngine
 from .py_executor import PyExecutor, PyExecutorResources
@@ -360,7 +362,7 @@ def get_kv_cache_manager_cls(
         # A missing declaration counts no recurrent layer, which the routes
         # below take for a model without recurrent layers.
         if (model_config.get_num_mamba_layers() == 0
-                and not declares_recurrent_state(config)):
+                and not declares_recurrent_state(model_config)):
             raise ValueError(
                 f"{family_cls.__name__} is declared for this hybrid Mamba / "
                 "linear-attention config, but its model class declares no "
@@ -1080,7 +1082,7 @@ def _derive_v2_layer_type_attention_windows(
             config, max_seq_len)
     if derived_windows is None:
         return None
-    if declares_recurrent_state(config):
+    if declares_recurrent_state(model_config):
         return None
     pool_ratio = kv_cache_config.pool_ratio
     num_layer_groups = len(set(derived_windows))
@@ -1142,7 +1144,8 @@ def _get_num_pool_groups_for_estimation(
             model_config):
         attention_windows = _derive_v2_layer_type_attention_windows(
             kv_cache_config, KVCacheManagerV2, model_config, max_seq_len)
-    if attention_windows is not None and not declares_recurrent_state(config):
+    if attention_windows is not None and not declares_recurrent_state(
+            model_config):
         normalized_windows = _normalize_attention_windows(
             attention_windows, max_seq_len)
         return 1 if normalized_windows is None else len(set(normalized_windows))
@@ -1447,7 +1450,7 @@ class KvCacheCreator:
                 self._model_engine.model).kv_cache_manager_cls is not None)
         cls = self._validate_or_fallback_kv_cache_manager_v2(
             cls, model_config, kv_cache_config)
-        is_hybrid = declares_recurrent_state(model_config.pretrained_config)
+        is_hybrid = declares_recurrent_state(model_config)
         if is_hybrid:
             logger.info_once(
                 f"Selected hybrid KV cache manager: {cls.__name__}",
@@ -1485,7 +1488,7 @@ class KvCacheCreator:
             fp4_mla = (sparse_attn_config is None and is_mla(config)
                        and quant_config is not None
                        and quant_config.quant_mode.has_fp4_kv_cache())
-            is_hybrid = declares_recurrent_state(config)
+            is_hybrid = declares_recurrent_state(model_config)
             incompat = kv_cache_manager_v2_incompatible_features(
                 self._max_beam_width)
             # Sparse attention with its own KV cache manager: ModelEngine only
@@ -5088,8 +5091,7 @@ def _create_kv_cache_manager(
     if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
         manager_extra_kwargs["is_disagg"] = is_disagg
 
-    recurrent_state_spec = resolve_recurrent_state_spec(
-        config, quant_config=quant_config)
+    recurrent_state_spec = get_model_config_recurrent_state_spec(_model_config)
     if recurrent_state_spec is not None:
         # One construction for every recurrent family. It precedes the
         # is_mla(...) route: the Kimi K3 and GLM5-next configs carry MLA
@@ -5099,27 +5101,35 @@ def _create_kv_cache_manager(
         if max_beam_width > 1:
             raise ValueError(
                 "MambaHybridCacheManager + beam search is not supported yet.")
-        mamba_params = extract_mamba_kv_cache_params(
-            config,
-            spec_config=spec_config,
-            quant_config=quant_config,
-        )
-        mamba_layer_mask, full_attention_layer_mask = (
-            _get_mamba_cache_layer_masks(
-                mamba_params,
-                mapping,
-                spec_config,
-                is_draft,
-            ))
         model = model_engine.model if model_engine is not None else None
-        # V2 family managers take MambaKVCacheParams and derive their own
-        # attention geometry and options in __init__ from model_config, model
-        # and sparse_attention_config; V1 hybrid managers resolve them in
+        # V2 family managers take a resolved MambaStateLayout and derive their
+        # own attention geometry and options in __init__ from model_config,
+        # model and sparse_attention_config; V1 hybrid managers resolve them in
         # legacy.py.
         if issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
-            kv_cache_manager = construct_manager(
-                mamba_params=mamba_params,
+            use_separate_draft_kv_cache = (
+                not mapping.enable_attention_dp
+                and should_use_separate_draft_kv_cache(spec_config))
+            mamba_layer_mask, full_attention_layer_mask = (
+                resolve_mamba_layer_masks(
+                    recurrent_state_spec,
+                    spec_config=spec_config,
+                    is_draft=is_draft,
+                    use_separate_draft_kv_cache=use_separate_draft_kv_cache,
+                ))
+            state_layout = resolve_mamba_state_layout(
+                recurrent_state_spec,
+                mapping,
                 mamba_layer_mask=mamba_layer_mask,
+                full_attention_layer_mask=full_attention_layer_mask,
+                max_batch_size=max_batch_size,
+                spec_config=spec_config,
+                num_reserved_index_slots=manager_extra_kwargs.get(
+                    "num_reserved_index_slots", 0),
+                is_disagg=is_disagg,
+            )
+            kv_cache_manager = construct_manager(
+                state_layout=state_layout,
                 kv_cache_config=kv_cache_config,
                 kv_cache_type=tensorrt_llm.bindings.internal.batch_manager.
                 CacheType.SELF,
@@ -5142,6 +5152,21 @@ def _create_kv_cache_manager(
                 **manager_extra_kwargs,
             )
         else:
+            mamba_params = (extract_mamba_kv_cache_params(
+                _model_config, spec_config=spec_config) if isinstance(
+                    _model_config, ModelConfig) else
+                            extract_mamba_kv_cache_params(
+                                config,
+                                spec_config=spec_config,
+                                quant_config=quant_config,
+                            ))
+            mamba_layer_mask, full_attention_layer_mask = (
+                _get_mamba_cache_layer_masks(
+                    mamba_params,
+                    mapping,
+                    spec_config,
+                    is_draft,
+                ))
             from .kv_cache.mamba_cache_manager.legacy import \
                 legacy_recurrent_manager_arguments
             (attention_cache_type, attention_num_kv_heads, attention_head_dim,
