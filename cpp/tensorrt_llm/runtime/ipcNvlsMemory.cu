@@ -13,11 +13,15 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "ipcNvlsMemoryImpl.h"
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/nativeMemory.h"
 #include "tensorrt_llm/runtime/ipcNvlsMemory.h"
 #include "tensorrt_llm/runtime/ipcSocket.h"
 #include "tensorrt_llm/runtime/utils/mpiUtils.h"
+#include <functional>
+#include <iterator>
+#include <sstream>
 
 #if ENABLE_NVSHMEM
 #include <nvshmem/nvshmem.h>
@@ -63,18 +67,8 @@ namespace tensorrt_llm::runtime
 using namespace tensorrt_llm::mpi;
 
 #if ENABLE_MULTI_DEVICE && !ENABLE_NVSHMEM
-union IpcMemHandle
-{
-    uint64_t fd;
-    CUmemFabricHandle fh;
-};
-
-class IpcCommunicator
-{
-public:
-    virtual ~IpcCommunicator() = default;
-    virtual void bcastMemHandle(IpcMemHandle* handle, int root) = 0;
-};
+using detail::IpcCommunicator;
+using detail::IpcMemHandle;
 
 //! McastGroupComm over a subset of the MPI session communicator. Used when the caller did not
 //! supply a collective, i.e. the process is part of an MPI job.
@@ -194,6 +188,26 @@ public:
         mGroupComm->barrier();
     }
 
+    [[nodiscard]] int getGroupRank() const override
+    {
+        return static_cast<int>(mGroupComm->getRank());
+    }
+
+    [[nodiscard]] int getGroupSize() const override
+    {
+        return static_cast<int>(mGroupComm->getSize());
+    }
+
+    [[nodiscard]] CUmemAllocationHandleType getMemHandleType() const override
+    {
+        return CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+    }
+
+    void barrier() const override
+    {
+        mGroupComm->barrier();
+    }
+
 private:
     int mGroupRank;
     std::vector<int> mGroupWorldRanks;
@@ -219,6 +233,26 @@ public:
         mGroupComm->bcast(handle, sizeof(CUmemFabricHandle), root);
     }
 
+    [[nodiscard]] int getGroupRank() const override
+    {
+        return static_cast<int>(mGroupComm->getRank());
+    }
+
+    [[nodiscard]] int getGroupSize() const override
+    {
+        return static_cast<int>(mGroupComm->getSize());
+    }
+
+    [[nodiscard]] CUmemAllocationHandleType getMemHandleType() const override
+    {
+        return CU_MEM_HANDLE_TYPE_FABRIC;
+    }
+
+    void barrier() const override
+    {
+        mGroupComm->barrier();
+    }
+
 private:
     std::shared_ptr<tensorrt_llm::runtime::McastGroupComm> mGroupComm;
 };
@@ -227,7 +261,7 @@ private:
 // allocated and exported on the current device (i.e. the fabric/IMEX plane is
 // provisioned), else CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR. Used both to pick
 // the NVLS allocation handle type and by ipcNvlsFabricUsable() to gauge usability.
-static CUmemAllocationHandleType getMemHandleType()
+CUmemAllocationHandleType detail::getIpcNvlsMemHandleType()
 {
     int device_id;
     TLLM_CUDA_CHECK(cudaGetDevice(&device_id));
@@ -328,167 +362,128 @@ static CUmemAllocationHandleType getMemHandleType()
 class NVLSCudaAllocator
 {
 public:
-    static IpcNvlsHandle* allocate(
-        size_t size, std::vector<int> ranks, std::shared_ptr<tensorrt_llm::runtime::McastGroupComm> group_comm)
+    static IpcNvlsHandle* allocate(size_t size, std::vector<int> ranks, std::shared_ptr<McastGroupComm> groupComm)
     {
-        auto nvls_handle = new IpcNvlsHandle();
-
-        // Without a caller-supplied collective, build one by splitting the MPI session
-        // communicator down to the requested ranks. This is the MPI-launched path.
-        std::shared_ptr<MpiSubgroupComm> owned_mpi_comm;
-        if (group_comm == nullptr)
+        if (groupComm == nullptr)
         {
-            owned_mpi_comm = std::make_shared<MpiSubgroupComm>(ranks);
-            group_comm = owned_mpi_comm;
+            groupComm = std::make_shared<MpiSubgroupComm>(ranks);
         }
+        TLLM_CHECK_WITH_INFO(
+            groupComm->getSize() == ranks.size(), "NVLS group communicator size must match the number of ranks");
+        std::shared_ptr<IpcCommunicator> communicator;
+        if (detail::getIpcNvlsMemHandleType() == CU_MEM_HANDLE_TYPE_FABRIC)
+        {
+            communicator = std::make_shared<IpcFabricCommunicator>(groupComm);
+        }
+        else
+        {
+            timespec ts{};
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            uint64_t const uniqueOpId = static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + ts.tv_nsec;
+            auto worldRanks = groupComm->getWorldRanks();
+            int const rank = static_cast<int>(groupComm->getRank());
+            communicator
+                = std::make_shared<IpcSocketCommunicator>(worldRanks[rank], rank, worldRanks, groupComm, uniqueOpId);
+        }
+        return allocate(size, communicator);
+    }
 
-        TLLM_CHECK_WITH_INFO(group_comm->getSize() == ranks.size(),
-            "[ipcNvlsAllocate] group communicator size (%u) does not match the number of ranks (%zu).",
-            group_comm->getSize(), ranks.size());
+    static IpcNvlsHandle* allocate(size_t size, std::shared_ptr<IpcCommunicator> const& communicator)
+    {
+        TLLM_CHECK_WITH_INFO(communicator != nullptr, "IPC communicator must not be null");
+        auto nvlsHandle = new IpcNvlsHandle();
 
-        // Globally unique process ids, used only to name the per-process IPC sockets.
-        std::vector<int> const group_world_ranks = group_comm->getWorldRanks();
-        int const group_rank = static_cast<int>(group_comm->getRank());
-        int const world_rank = group_world_ranks[group_rank];
+        int deviceId;
+        int cuDevice;
+        TLLM_CUDA_CHECK(cudaGetDevice(&deviceId));
+        CUCHECK(cuDeviceGet(&cuDevice, deviceId));
 
-        // Get runtime and driver device IDs.
-        int device_id;
-        int CU_dev;
-        TLLM_CUDA_CHECK(cudaGetDevice(&device_id));
-        CUCHECK(cuDeviceGet(&CU_dev, device_id));
+        auto const handleType = communicator->getMemHandleType();
+        auto const groupRank = communicator->getGroupRank();
+        auto const groupSize = communicator->getGroupSize();
+        TLLM_CHECK_WITH_INFO(groupSize >= 2, "NVLS allocation requires at least two ranks");
 
-        // Get handle type used to share memory handles between devices.
-        auto handle_type = getMemHandleType();
+        CUmemAccessDesc accessDesc{};
+        accessDesc.location.id = deviceId;
+        accessDesc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        accessDesc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
 
-        // Define allocation access permissions (same for unicast and multicast).
-        CUmemAccessDesc access_desc;
-        memset(&access_desc, 0, sizeof(CUmemAccessDesc));
-        access_desc.location.id = device_id;
-        access_desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        access_desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-
-        // Define unicast allocation properties.
-        CUmemAllocationProp prop;
-        memset(&prop, 0, sizeof(CUmemAllocationProp));
+        CUmemAllocationProp prop{};
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
         prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        prop.location.id = device_id;
-        prop.requestedHandleTypes = handle_type;
+        prop.location.id = deviceId;
+        prop.requestedHandleTypes = handleType;
 
-        // Define multicast allocation properties.
-        CUmulticastObjectProp mcprop;
-        memset(&mcprop, 0, sizeof(CUmulticastObjectProp));
-        mcprop.numDevices = ranks.size();
-        mcprop.handleTypes = handle_type;
-        mcprop.flags = 0;
+        CUmulticastObjectProp multicastProp{};
+        multicastProp.numDevices = groupSize;
+        multicastProp.handleTypes = handleType;
 
-        // Round up allocation size to the nearest multiple of the unicast allocation granularity.
         size_t granularity = 0;
         CUCHECK(cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
         size = ROUND_UP(size, granularity);
 
-        // Round up allocation size to the nearest multiple of the multicast allocation granularity.
-        size_t mc_granularity = 0;
-        CUCHECK(cuMulticastGetGranularity(&mc_granularity, &mcprop, CU_MULTICAST_GRANULARITY_MINIMUM));
-        size = ROUND_UP(size, mc_granularity);
-        mcprop.size = size;
-        nvls_handle->size = size;
+        size_t multicastGranularity = 0;
+        CUCHECK(cuMulticastGetGranularity(&multicastGranularity, &multicastProp, CU_MULTICAST_GRANULARITY_MINIMUM));
+        size = ROUND_UP(size, multicastGranularity);
+        multicastProp.size = size;
+        nvlsHandle->size = size;
 
-        // Allocate physical pages of memory on GPU.
-        CUCHECK(cuMemCreate(&nvls_handle->uc_handle, size, &prop, 0));
-        // Reserve unicast virtual address space for the memory.
-        CUCHECK(cuMemAddressReserve(&nvls_handle->uc_va, size, granularity, 0U, 0));
-        // Map the unicast virtual address space to the physical pages.
-        CUCHECK(cuMemMap(nvls_handle->uc_va, size, 0, nvls_handle->uc_handle, 0));
-        // Set the access permissions for the unicast memory.
-        CUCHECK(cuMemSetAccess(nvls_handle->uc_va, size, &access_desc, 1));
-        nvls_handle->uc_ptr = reinterpret_cast<uintptr_t>((void*) nvls_handle->uc_va);
+        CUCHECK(cuMemCreate(&nvlsHandle->uc_handle, size, &prop, 0));
+        CUCHECK(cuMemAddressReserve(&nvlsHandle->uc_va, size, granularity, 0U, 0));
+        CUCHECK(cuMemMap(nvlsHandle->uc_va, size, 0, nvlsHandle->uc_handle, 0));
+        CUCHECK(cuMemSetAccess(nvlsHandle->uc_va, size, &accessDesc, 1));
+        nvlsHandle->uc_ptr = reinterpret_cast<uintptr_t>((void*) nvlsHandle->uc_va);
 
-        // Setup communicator needed for multicast and unicast pointer exchange.
-        std::shared_ptr<IpcCommunicator> ipc_communicator;
-        if (handle_type == CU_MEM_HANDLE_TYPE_FABRIC)
+        IpcMemHandle ipcHandle;
+        CUCHECK(cuMemExportToShareableHandle((void*) &ipcHandle, nvlsHandle->uc_handle, handleType, 0));
+
+        nvlsHandle->ipc_uc_ptrs.resize(groupSize);
+        nvlsHandle->ipc_uc_vas.resize(groupSize);
+        nvlsHandle->ipc_uc_handles.resize(groupSize);
+
+        for (int rank = 0; rank < groupSize; ++rank)
         {
-            ipc_communicator = std::make_shared<IpcFabricCommunicator>(group_comm);
-        }
-        else
-        {
-            timespec ts;
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            unsigned long seed = ts.tv_sec * 1000000000L + ts.tv_nsec;
-            srand(seed);
-            uint64_t unique_op_id = (uint64_t) (rand()) ^ ((uint64_t) (rand()) << 32);
-            ipc_communicator = std::make_shared<IpcSocketCommunicator>(
-                world_rank, group_rank, group_world_ranks, group_comm, unique_op_id);
-        }
-
-        // Unicast pointer exchange between ranks.
-        IpcMemHandle ipc_handle;
-        CUCHECK(cuMemExportToShareableHandle((void*) &ipc_handle, nvls_handle->uc_handle, handle_type, 0 /*flags*/));
-
-        nvls_handle->ipc_uc_ptrs.resize(ranks.size());
-        nvls_handle->ipc_uc_vas.resize(ranks.size());
-        nvls_handle->ipc_uc_handles.resize(ranks.size());
-
-        for (int i = 0; i < static_cast<int>(ranks.size()); i++)
-        {
-            IpcMemHandle peer_ipc_handle = ipc_handle;
-            ipc_communicator->bcastMemHandle(&peer_ipc_handle, i);
-            if (i != group_rank)
+            IpcMemHandle peerHandle = ipcHandle;
+            communicator->bcastMemHandle(&peerHandle, rank);
+            if (rank != groupRank)
             {
-                void* os_handle
-                    = handle_type == CU_MEM_HANDLE_TYPE_FABRIC ? (void*) &peer_ipc_handle : (void*) peer_ipc_handle.fd;
-                CUCHECK(cuMemImportFromShareableHandle(&nvls_handle->ipc_uc_handles[i], os_handle, handle_type));
-                // Reserve peer unicast virtual address space for the memory.
-                CUCHECK(cuMemAddressReserve(&nvls_handle->ipc_uc_vas[i], size, granularity, 0U, 0));
-                // Map the peer unicast virtual address space to the physical pages.
-                CUCHECK(cuMemMap(nvls_handle->ipc_uc_vas[i], size, 0, nvls_handle->ipc_uc_handles[i], 0));
-                // Set the access permissions for the peer unicast memory.
-                CUCHECK(cuMemSetAccess(nvls_handle->ipc_uc_vas[i], size, &access_desc, 1));
-                nvls_handle->ipc_uc_ptrs[i] = reinterpret_cast<uintptr_t>((void*) nvls_handle->ipc_uc_vas[i]);
+                void* osHandle = handleType == CU_MEM_HANDLE_TYPE_FABRIC ? (void*) &peerHandle : (void*) peerHandle.fd;
+                CUCHECK(cuMemImportFromShareableHandle(&nvlsHandle->ipc_uc_handles[rank], osHandle, handleType));
+                CUCHECK(cuMemAddressReserve(&nvlsHandle->ipc_uc_vas[rank], size, granularity, 0U, 0));
+                CUCHECK(cuMemMap(nvlsHandle->ipc_uc_vas[rank], size, 0, nvlsHandle->ipc_uc_handles[rank], 0));
+                CUCHECK(cuMemSetAccess(nvlsHandle->ipc_uc_vas[rank], size, &accessDesc, 1));
+                nvlsHandle->ipc_uc_ptrs[rank] = reinterpret_cast<uintptr_t>((void*) nvlsHandle->ipc_uc_vas[rank]);
             }
             else
             {
-                nvls_handle->ipc_uc_ptrs[i] = nvls_handle->uc_ptr;
-                nvls_handle->ipc_uc_vas[i] = nvls_handle->uc_va;
-                nvls_handle->ipc_uc_handles[i] = nvls_handle->uc_handle;
+                nvlsHandle->ipc_uc_ptrs[rank] = nvlsHandle->uc_ptr;
+                nvlsHandle->ipc_uc_vas[rank] = nvlsHandle->uc_va;
+                nvlsHandle->ipc_uc_handles[rank] = nvlsHandle->uc_handle;
             }
         }
 
-        // Initialize multicast object for all ranks.
-        if (group_rank == 0)
+        if (groupRank == 0)
         {
-            CUCHECK(cuMulticastCreate(&nvls_handle->mc_handle, &mcprop));
-            // Export the allocation for the importing process.
-            CUCHECK(cuMemExportToShareableHandle(&ipc_handle, nvls_handle->mc_handle, handle_type, 0 /*flags*/));
-            ipc_communicator->bcastMemHandle(&ipc_handle, 0);
+            CUCHECK(cuMulticastCreate(&nvlsHandle->mc_handle, &multicastProp));
+            CUCHECK(cuMemExportToShareableHandle(&ipcHandle, nvlsHandle->mc_handle, handleType, 0));
+            communicator->bcastMemHandle(&ipcHandle, 0);
         }
         else
         {
-            ipc_communicator->bcastMemHandle(&ipc_handle, 0);
-            void* os_handle = handle_type == CU_MEM_HANDLE_TYPE_FABRIC ? (void*) &ipc_handle : (void*) ipc_handle.fd;
-            CUCHECK(cuMemImportFromShareableHandle(&nvls_handle->mc_handle, os_handle, handle_type));
+            communicator->bcastMemHandle(&ipcHandle, 0);
+            void* osHandle = handleType == CU_MEM_HANDLE_TYPE_FABRIC ? (void*) &ipcHandle : (void*) ipcHandle.fd;
+            CUCHECK(cuMemImportFromShareableHandle(&nvlsHandle->mc_handle, osHandle, handleType));
         }
 
-        // Add device to multicast object
-        CUCHECK(cuMulticastAddDevice(nvls_handle->mc_handle, CU_dev));
-        // Bind physical memory to the Multicast group.
-        // Note: It will block until all ranks have been added to the group.
-        CUCHECK(cuMulticastBindMem(nvls_handle->mc_handle, 0, nvls_handle->uc_handle, 0, size, 0));
-        // Reserve multicast virtual address space for the memory.
-        CUCHECK(cuMemAddressReserve(&nvls_handle->mc_va, size, mc_granularity, 0U, 0));
-        // Map the multicast virtual address space to the physical pages.
-        CUCHECK(cuMemMap(nvls_handle->mc_va, size, 0, nvls_handle->mc_handle, 0));
-        // Set the access permissions for the multicast memory.
-        CUCHECK(cuMemSetAccess(nvls_handle->mc_va, size, &access_desc, 1 /* count */));
-        nvls_handle->mc_ptr = reinterpret_cast<uintptr_t>((void*) nvls_handle->mc_va);
+        CUCHECK(cuMulticastAddDevice(nvlsHandle->mc_handle, cuDevice));
+        CUCHECK(cuMulticastBindMem(nvlsHandle->mc_handle, 0, nvlsHandle->uc_handle, 0, size, 0));
+        CUCHECK(cuMemAddressReserve(&nvlsHandle->mc_va, size, multicastGranularity, 0U, 0));
+        CUCHECK(cuMemMap(nvlsHandle->mc_va, size, 0, nvlsHandle->mc_handle, 0));
+        CUCHECK(cuMemSetAccess(nvlsHandle->mc_va, size, &accessDesc, 1));
+        nvlsHandle->mc_ptr = reinterpret_cast<uintptr_t>((void*) nvlsHandle->mc_va);
 
-        // No rank may return before every peer has finished binding and mapping the multicast
-        // object: callers start signalling through this memory right away (the GEMM-AllReduce
-        // kernels put their tile barriers here), and a rank still setting up would have those
-        // writes land in a region it has not initialized yet.
-        group_comm->barrier();
-
-        return nvls_handle;
+        communicator->barrier();
+        return nvlsHandle;
     }
 
     static void free(IpcNvlsHandle* nvls_handle)
@@ -594,13 +589,13 @@ bool ipcNvlsFabricUsable()
 #if !ENABLE_NVSHMEM
         // The multicast attribute is a false positive when the fabric/IMEX plane
         // is not provisioned (e.g. nvidia-imex not running): NVLS multicast
-        // cannot actually be bound there. getMemHandleType() does the real test
+        // cannot actually be bound there. detail::getIpcNvlsMemHandleType() does the real test
         // -- it resolves to FABRIC only if fabric-handle memory can be allocated
         // and exported. On any probe error, assume usable so an unrelated
         // failure never disables a healthy NVLS setup.
         try
         {
-            if (getMemHandleType() != CU_MEM_HANDLE_TYPE_FABRIC)
+            if (detail::getIpcNvlsMemHandleType() != CU_MEM_HANDLE_TYPE_FABRIC)
             {
                 TLLM_LOG_WARNING(
                     "\n"
@@ -748,6 +743,89 @@ IpcNvlsHandle* ipcNvlsAllocate(size_t size, std::set<int> group, std::shared_ptr
 #else
     TLLM_THROW("ipcNvlsAllocate needs to be compiled with ENABLE_MULTI_DEVICE");
 #endif
+}
+
+#if ENABLE_MULTI_DEVICE && !ENABLE_NVSHMEM
+IpcNvlsHandle* detail::ipcNvlsAllocateWithCommunicator(size_t size, std::shared_ptr<IpcCommunicator> communicator)
+{
+    auto* handle = NVLSCudaAllocator::allocate(size, communicator);
+    recordNvlsAllocation(handle);
+    return handle;
+}
+#endif
+
+namespace
+{
+class MpiIpcNvlsRendezvous final : public IpcNvlsRendezvous
+{
+public:
+    explicit MpiIpcNvlsRendezvous(std::set<int> ranks)
+        : mRanks(std::move(ranks))
+    {
+        TLLM_CHECK_WITH_INFO(!mRanks.empty(), "MPI NVLS rendezvous group must not be empty");
+    }
+
+    IpcNvlsHandle* allocate(size_t bytes) const override
+    {
+        return ipcNvlsAllocate(bytes, mRanks);
+    }
+
+    void barrier() const override
+    {
+        if (mRanks.size() > 1)
+        {
+            MPI_group_barrier(mRanks);
+        }
+    }
+
+    [[nodiscard]] int rank() const override
+    {
+        auto const worldRank = COMM_SESSION.getRank();
+        auto const it = mRanks.find(worldRank);
+        TLLM_CHECK_WITH_INFO(it != mRanks.end(), "MPI rank %d is not in the NVLS rendezvous group", worldRank);
+        return static_cast<int>(std::distance(mRanks.begin(), it));
+    }
+
+    [[nodiscard]] int size() const override
+    {
+        return static_cast<int>(mRanks.size());
+    }
+
+    [[nodiscard]] uintptr_t identity() const override
+    {
+        uintptr_t seed = 0;
+        for (auto const rank : mRanks)
+        {
+            seed ^= std::hash<int>{}(rank) + 0x9e3779b9U + (seed << 6) + (seed >> 2);
+        }
+        return seed << 1;
+    }
+
+    [[nodiscard]] IpcNvlsRendezvousKind kind() const override
+    {
+        return IpcNvlsRendezvousKind::kMPI;
+    }
+
+    [[nodiscard]] std::string describe() const override
+    {
+        std::stringstream stream;
+        stream << "MPI[";
+        for (auto const rank : mRanks)
+        {
+            stream << rank << ',';
+        }
+        stream << ']';
+        return stream.str();
+    }
+
+private:
+    std::set<int> mRanks;
+};
+} // namespace
+
+IpcNvlsRendezvousPtr makeMpiIpcNvlsRendezvous(std::set<int> ranks)
+{
+    return std::make_shared<MpiIpcNvlsRendezvous>(std::move(ranks));
 }
 
 void ipcNvlsFree(IpcNvlsHandle* handle)

@@ -315,6 +315,8 @@ if(USING_OSS_CUTLASS_ALLREDUCE_GEMM)
   target_compile_features(ar_gemm_src PUBLIC cxx_std_20)
   set_target_properties(ar_gemm_src PROPERTIES CUDA_STANDARD 20
                                                CUDA_STANDARD_REQUIRED ON)
+  target_compile_definitions(ar_gemm_src
+                             PRIVATE USING_OSS_CUTLASS_ALLREDUCE_GEMM)
   target_include_directories(
     ar_gemm_src
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../internal_cutlass_kernels/include)

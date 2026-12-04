@@ -149,6 +149,7 @@ add_th_common_family(
   userbuffersTensor.cpp
   virtualMemoryAllocator.cpp
   fusedGemmAllreduceOp.cpp
+  ../runtime/ipcNvlsMemoryTorch.cpp
   dwdpFabricGatherOp.cpp)
 
 add_th_common_family(
@@ -208,6 +209,11 @@ if(BUILD_DEEP_GEMM)
   target_compile_definitions(th_common_decoding
                              PRIVATE TRTLLM_MHC_ENABLE_FUSED_HC)
   target_compile_definitions(th_common PRIVATE TRTLLM_MHC_ENABLE_FUSED_HC)
+endif()
+
+if(USING_OSS_CUTLASS_ALLREDUCE_GEMM)
+  set_property(SOURCE fusedGemmAllreduceOp.cpp APPEND
+               PROPERTY COMPILE_DEFINITIONS USING_OSS_CUTLASS_ALLREDUCE_GEMM)
 endif()
 
 if(USING_OSS_CUTLASS_LOW_LATENCY_GEMM)

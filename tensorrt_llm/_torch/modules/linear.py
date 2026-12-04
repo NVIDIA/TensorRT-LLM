@@ -23,9 +23,10 @@ from tensorrt_llm._torch.custom_ops.mxfp8_gemm import (MXFP8_DEFAULT_BACKENDS,
                                                        validate_mxfp8_backends)
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
     _FP8_BLOCK_SCALE_GEMM_AUTOTUNED_OP, IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE,
-    BufferKind, FP8BlockScaleGemmRunner, MXFP8QuantizeRunner,
-    fp8_block_scale_gemm_autotuned, fp8_block_scale_swiglu_prefers_bf16,
-    mxfp8_quantize_gemm_autotuned, small_m_applies_on_tuning_group)
+    BufferKind, Fp8BlockScaleGemmAllreduceRunner, FP8BlockScaleGemmRunner,
+    GemmAllreduceRunner, MXFP8QuantizeRunner, fp8_block_scale_gemm_autotuned,
+    fp8_block_scale_swiglu_prefers_bf16, mxfp8_quantize_gemm_autotuned,
+    small_m_applies_on_tuning_group)
 from tensorrt_llm._torch.peft.lora.layer import LoraLayer
 from tensorrt_llm._utils import is_device_integrated, mpi_disabled
 from tensorrt_llm.bindings import ipc_nvls_supported
@@ -904,6 +905,27 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 group=group)
         else:
             output = F.linear(input, weight, bias)
+        return output
+
+    def apply_linear_allreduce(self, module: Linear, input: torch.Tensor,
+                               bias: Optional[torch.Tensor], tp_rank: int,
+                               tp_group: List[int], *args, **kwargs):
+        process_group = module._gemm_allreduce_process_group
+        if process_group is None:
+            raise RuntimeError(
+                'TorchDist GEMM+allreduce requires mapping.tp_group_pg')
+
+        input_2d = input.reshape(-1, input.shape[-1]).contiguous()
+        runner = getattr(module, '_torch_dist_gemm_allreduce_runner', None)
+        if runner is None:
+            runner = GemmAllreduceRunner(module.dtype, process_group,
+                                         input.device)
+            module._torch_dist_gemm_allreduce_runner = runner
+
+        output = runner(input_2d, module.weight, -1)
+        output = output.reshape(*input.shape[:-1], module.weight.shape[0])
+        if bias is not None:
+            output = output + bias
         return output
 
     def apply_slice(self, module: Linear, input: torch.Tensor, start: int,
@@ -1797,6 +1819,36 @@ class FP8BlockScalesLinearMethod(UnquantizedLinearMethod):
         if len(original_shape) > 2:
             output = output.reshape(*original_shape[:-1], output.shape[-1])
 
+        if bias is not None:
+            output = output + bias
+        return output
+
+    def apply_linear_allreduce(self, module: Linear, input: torch.Tensor,
+                               bias: Optional[torch.Tensor], tp_rank: int,
+                               tp_group: List[int], *args, **kwargs):
+        process_group = module._gemm_allreduce_process_group
+        if process_group is None:
+            raise RuntimeError(
+                'FP8 block-scale GEMM+allreduce requires mapping.tp_group_pg')
+
+        original_shape = input.shape
+        input_2d = input.reshape(-1, input.shape[-1])
+        if input_2d.dtype == torch.float8_e4m3fn:
+            input_2d = input_2d.to(torch.bfloat16) * module.input_scale
+        assert input_2d.dtype == torch.bfloat16
+
+        act_fp8, act_scale = torch.ops.trtllm.fp8_quantize_1x128(input_2d)
+        runner = getattr(module,
+                         '_torch_dist_fp8_blockscale_gemm_allreduce_runner',
+                         None)
+        if runner is None:
+            runner = Fp8BlockScaleGemmAllreduceRunner(module.dtype,
+                                                      process_group,
+                                                      input.device)
+            module._torch_dist_fp8_blockscale_gemm_allreduce_runner = runner
+
+        output = runner(act_fp8, module.weight, act_scale, module.weight_scale)
+        output = output.reshape(*original_shape[:-1], module.weight.shape[0])
         if bias is not None:
             output = output + bias
         return output
@@ -4913,9 +4965,18 @@ class Linear(nn.Module):
             return
 
         # Mixed-precision loading may replace quant_config after __init__.
-        # Weight-only W4A16 must not retain the activation-quantized fused path.
-        if not quant_config_has_nvfp4_activation_quantization(
-                self.quant_config):
+        # Keep fusion for either the existing activation-quantized MPI path or
+        # the unquantized TorchDist path. Weight-only methods support neither.
+        has_nvfp4_activation_quantization = quant_config_has_nvfp4_activation_quantization(
+            self.quant_config)
+        is_unquantized = self.quant_config is None or self.quant_config.quant_algo is None
+        is_fp8_block_scaled = (self.quant_config is not None
+                               and self.quant_config.quant_algo
+                               == QuantAlgo.FP8_BLOCK_SCALES)
+        has_torch_dist_rendezvous = self._gemm_allreduce_process_group is not None
+        if not has_nvfp4_activation_quantization and not (
+            (is_unquantized or is_fp8_block_scaled)
+                and has_torch_dist_rendezvous):
             self.use_fused_gemm_allreduce = False
 
         self.rebuild_tensor_metadata = {}
@@ -5299,16 +5360,29 @@ class Linear(nn.Module):
         """Recompute the fused GEMM/all-reduce gate from final quantization."""
         quant_valid = quant_config_has_nvfp4_activation_quantization(
             self.quant_config)
+        self._gemm_allreduce_process_group = None
+        if mpi_disabled():
+            self._gemm_allreduce_process_group = getattr(
+                self.mapping, 'tp_group_pg', None)
+        unquantized = self.quant_config is None or self.quant_config.quant_algo is None
+        fp8_block_scaled = (self.quant_config is not None
+                            and self.quant_config.quant_algo
+                            == QuantAlgo.FP8_BLOCK_SCALES)
+        mpi_fusion = not mpi_disabled() and quant_valid and get_sm_version(
+        ) >= 100
+        torch_dist_fusion = (
+            mpi_disabled() and self._gemm_allreduce_process_group is not None
+            and get_sm_version() == 90
+            and (unquantized or
+                 (fp8_block_scaled and self.dtype == torch.bfloat16)))
         enabled = all([
             self.reduce_output,
-            not mpi_disabled(),
             self.dtype in (torch.float16, torch.bfloat16),
             self.in_features % 128 == 0,
             self.out_features % 64 == 0,
             self.tp_mode == TensorParallelMode.ROW,
             self.tp_size > 1,
-            quant_valid,
-            get_sm_version() >= 100,
+            mpi_fusion or torch_dist_fusion,
             self._enable_gemm_allreduce_fusion,
             os.environ.get("TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED", "0") == "1",
         ])
