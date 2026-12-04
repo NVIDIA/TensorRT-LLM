@@ -487,7 +487,7 @@ class SparseOffloadCacheMixin(_SparseOffloadManagerBase):
         self._sparse_batch = None
         self._sparse_batch_members: dict[int, _SparseBatchMember] = {}
         self._sparse_batch_prepared = False
-        self._sparse_settlement = _SparseSettlement()
+        self._sparse_settlement = _SparseSettlement() if enabled else None
 
     def allocate_sparse_offload_state(
         self,

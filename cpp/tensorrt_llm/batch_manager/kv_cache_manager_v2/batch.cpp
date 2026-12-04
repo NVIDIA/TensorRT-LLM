@@ -427,6 +427,7 @@ Batch::LayoutGenerator Batch::_layoutStepScratch()
 
     mCounters = base;
     mFetchResolved.assign(mCounterElements, 0);
+    mFetchCaptures = TypedVec<LifeCycleId, FetchCapture>(mManager->numLifeCycles());
     auto* counter = base;
     auto* cursor = base + mCounterElements;
     for (auto& [lcId, leaf] : leaves)
@@ -436,6 +437,7 @@ Batch::LayoutGenerator Batch::_layoutStepScratch()
         // The fetch takes one counter per selection against its single list, so a resolve
         // names its own by offsetting this; the write-back's counters match its lists one
         // to one.
+        mFetchCaptures[lcId].resolved.resize(layers);
         scratch.fetchWork.total = counter;
         counter += layers;
         scratch.flushWork.total = counter;
@@ -2378,19 +2380,38 @@ void Batch::resolveSparseSelection(std::vector<BufferId> const& buffers, int32_t
     // Every row adds its own hits and misses as it resolves them, and raises the peak.
     resolve.hitMiss = scratch.hitMiss;
     resolve.peakUse = scratch.peakUse;
-    _clearRepeatedFetchCount(resolve.work.total, stream);
+    _clearRepeatedFetchCount(lcId, span.selectionSlot, stream);
     launchSparseResolve(resolve, stream);
 }
 
-void Batch::_clearRepeatedFetchCount(int32_t* counter, CUstream stream)
+void Batch::_clearRepeatedFetchCount(LifeCycleId lifeCycle, int32_t selectionSlot, CUstream stream)
 {
-    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-    TLLM_CUDA_CHECK(cudaStreamIsCapturing(reinterpret_cast<cudaStream_t>(stream), &capture));
+    auto const& scratch = mScratch[lifeCycle];
+    auto* const counter = scratch.fetchWork.total + selectionSlot;
     auto& resolved = mFetchResolved[static_cast<size_t>(counter - mCounters)];
-    if (resolved || capture == cudaStreamCaptureStatusActive)
+    cudaStreamCaptureStatus status{};
+    unsigned long long captureId{};
+    TLLM_CUDA_CHECK(cudaStreamGetCaptureInfo(reinterpret_cast<cudaStream_t>(stream), &status, &captureId));
+
+    if (status == cudaStreamCaptureStatusActive)
     {
-        // On the resolve's stream, behind the copies that read the previous resolve's list:
-        // the caller orders those before this resolve, which overwrites the list anyway.
+        auto& capture = mFetchCaptures[lifeCycle];
+        auto const slot = static_cast<size_t>(selectionSlot);
+        if (capture.id != captureId)
+        {
+            cuCheck(cuMemsetD32Async(
+                reinterpret_cast<CUdeviceptr>(scratch.fetchWork.total), 0U, capture.resolved.size(), stream));
+            std::fill(capture.resolved.begin(), capture.resolved.end(), uint8_t{0});
+            capture.id = captureId;
+        }
+        else if (capture.resolved[slot])
+        {
+            cuCheck(cuMemsetD32Async(reinterpret_cast<CUdeviceptr>(counter), 0U, 1, stream));
+        }
+        capture.resolved[slot] = 1;
+    }
+    else if (resolved)
+    {
         cuCheck(cuMemsetD32Async(reinterpret_cast<CUdeviceptr>(counter), 0U, 1, stream));
     }
     resolved = 1;

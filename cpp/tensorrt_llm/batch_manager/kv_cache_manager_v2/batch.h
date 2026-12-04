@@ -987,9 +987,9 @@ private:
         return work;
     }
 
-    //! Clear a fetch counter on `stream` when an earlier resolve has raised
-    //! it since publish(), then record this resolve. See mFetchResolved.
-    void _clearRepeatedFetchCount(int32_t* counter, CUstream stream);
+    //! Clear a life cycle's fetch counters together on first use in a capture. After that
+    //! only a repeated selection needs a clear. Eager resolves track use since publish().
+    void _clearRepeatedFetchCount(LifeCycleId lifeCycle, int32_t selectionSlot, CUstream stream);
 
     //! This life cycle's arena of GPU cells, from which a member takes its lease when it
     //! joins. Empty when the life cycle has no sparse fetch path configured.
@@ -1065,10 +1065,18 @@ private:
     int32_t* mCounters = nullptr;
     size_t mCounterElements = 0;
 
-    //! A counter already used since publish must be cleared before its next resolve.
-    //! Captured resolves record their own clear because replay may follow warmup or
-    //! another replay without an intervening publish.
+    //! Eager use since publish(), including resolves recorded for replay.
     std::vector<uint8_t> mFetchResolved;
+
+    //! A replay can follow warmup or another replay without publish(). Its first resolve
+    //! clears this life cycle's fetch counters, leaving outstanding flush counts alone.
+    struct FetchCapture
+    {
+        std::optional<unsigned long long> id;
+        std::vector<uint8_t> resolved;
+    };
+
+    TypedVec<LifeCycleId, FetchCapture> mFetchCaptures;
 
     //! Per life cycle, fixed at construction. Only scratch-slot substitution can make one
     //! layer's indices differ from another's in the same life cycle, so a life cycle that

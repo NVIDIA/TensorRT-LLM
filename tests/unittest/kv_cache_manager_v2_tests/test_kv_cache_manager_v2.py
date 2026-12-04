@@ -4703,6 +4703,59 @@ class TestSparseSelectionSharing(unittest.TestCase):
             del batch
             manager.shutdown()
 
+    def test_capture_clears_fetch_counters_once_per_life_cycle_and_again_for_a_repeat(self):
+        try:
+            import torch
+            from cuda.bindings import runtime as rt
+        except ImportError:  # pragma: no cover - fast mode without torch
+            raise unittest.SkipTest("torch and the CUDA bindings are needed to inspect a graph")
+
+        manager = self._manager()
+        try:
+            with TemporaryCudaStream([]) as stream:
+                batch = Batch(
+                    manager,
+                    cast(CudaStream, stream.handle),
+                    max_batch_size=1,
+                    max_blocks_per_seq=4,
+                    index_tables=manager.sparse_index_table_specs(),
+                )
+                selected = torch.full((1, self.SELECTED), -1, dtype=torch.int32, device="cuda")
+                batch.publish()
+                torch.cuda.synchronize()
+                for _ in range(2):
+                    graph = torch.cuda.CUDAGraph(keep_graph=True)
+                    with torch.cuda.graph(graph):
+                        handle = CudaStream(torch.cuda.current_stream().cuda_stream)
+                        for layer in (1, 0, 1):
+                            batch.resolve_sparse_selection(
+                                [BufferId(layer, "key")], selected, handle
+                            )
+                    raw = rt.cudaGraph_t(init_value=graph.raw_cuda_graph())
+                    err, _, count = rt.cudaGraphGetNodes(raw, 0)
+                    self.assertEqual(int(err), 0)
+                    err, nodes, count = rt.cudaGraphGetNodes(raw, count)
+                    self.assertEqual(int(err), 0)
+                    clears = []
+                    for node in nodes[:count]:
+                        err, kind = rt.cudaGraphNodeGetType(node)
+                        self.assertEqual(int(err), 0)
+                        if kind == rt.cudaGraphNodeType.cudaGraphNodeTypeMemset:
+                            err, params = rt.cudaGraphMemsetNodeGetParams(node)
+                            self.assertEqual(int(err), 0)
+                            clears.append((int(params.dst), params.width * params.elementSize))
+                    # The second selection is visited first: the bulk clear must still
+                    # start at slot zero, and only slot one needs a second clear.
+                    self.assertEqual(len(clears), 2)
+                    (base, bulk_bytes), (repeated, repeat_bytes) = sorted(clears)
+                    self.assertEqual((bulk_bytes, repeat_bytes, repeated - base), (8, 4, 4))
+                    graph.replay()
+                    torch.cuda.synchronize()
+                    del graph
+                del batch
+        finally:
+            manager.shutdown()
+
     def test_layers_naming_one_selection_keep_one_resident_set(self):
         """One resolve, one metadata row, and each layer's own mirror of its entries."""
         try:

@@ -664,10 +664,18 @@ class _HistoryCache:
         self.calls: list[tuple[int | None, int | None]] = []
         self.fail_resize = False
 
+    def suspend(self) -> None:
+        self.is_active = False
+
+    def resume(self, stream: int) -> bool:
+        self.cuda_stream = stream
+        self.is_active = True
+        return True
+
     def resize(
         self,
         capacity: int | None,
-        history_length: int | None,
+        history_length: int | None = None,
         *,
         complete_optional_recovery: bool = False,
     ) -> bool:
@@ -1619,6 +1627,35 @@ def test_non_offload_history_still_follows_sampling() -> None:
     manager.update_resources(batch)
     assert cache.history_length == request.max_beam_num_tokens - 1
     manager._stream.wait_stream.assert_not_called()
+
+
+@pytest.mark.cpu_only
+def test_resident_request_keeps_its_history_on_rebalance_after_a_suspended_step() -> None:
+    manager, cache, request, batch = _history_case()
+    manager._init_sparse_offload(enabled=False, topk=None)
+    manager._sparse_history_follows_acceptance = True
+    manager._on_allocation_stream = set()
+    manager._windowed_layer_group_sizes = {}
+    manager._fresh_page_fill = None
+    request.py_beam_width = 1
+    request.py_draft_tokens = [7, 8, 9]
+    request.py_rewind_len = len(request.py_draft_tokens)
+    batch.context_requests, batch.generation_requests = [], [request]
+    manager._inflight_draft_lens[request.py_request_id] = [len(request.py_draft_tokens)]
+
+    with patch.object(manager, "_restore_page_index_bufs"):
+        manager.suspend_request(request)
+        manager.update_resources(batch)
+        assert manager.try_allocate_generation(request)
+        request.max_beam_num_tokens += 1
+        manager.update_resources(batch)
+        assert cache.history_length == request.max_beam_num_tokens - 1
+
+        # Pool rebalance suspends and resumes the active request a second time.
+        manager.suspend_request(request)
+        assert manager.resume_request(request)
+    assert cache.history_length == request.max_beam_num_tokens - 1
+    assert manager._sparse_settlement is None or not manager._sparse_settlement.suspended
 
 
 # A step of one-engine speculative decoding: one input token and DRAFT_SLOTS drafts per
