@@ -4174,6 +4174,41 @@ class TestQwen3_8_Flash_Next(LlmapiAccuracyTestHarness):
                         enable_nvmmh=True)
 
 
+class TestQwen4_35B_A3B(LlmapiAccuracyTestHarness):
+    """Qwen4-35B-A3B on the built-in implementation, the one RTX PRO 6000 runs.
+
+    GSM8K under the harness's default protocol, the one the references were
+    measured under. ``modeling_v2="off"`` keeps the case on the built-in
+    implementation; the Modeling V2 cases, on sm_103, are in
+    accuracy/modeling_v2/qwen4_exp/.
+    """
+
+    MODEL_NAME = "Qwen/Qwen4-35B-A3B"
+    MODEL_PATH = f"{llm_models_root()}/qwen4_35b_a3b_fp8"
+
+    @skip_no_sm120
+    def test_fp8_mtp3(self):
+        """The FP8 checkpoint with qwen4-35b-a3b-fp8-rtx-pro-6000.yaml's engine.
+
+        Three MTP drafts and chunked prefill on one GPU, against the FP8 MTP
+        row of references/gsm8k.yaml.
+        """
+        with LLM(self.MODEL_PATH,
+                 trust_remote_code=True,
+                 max_batch_size=16,
+                 enable_chunked_prefill=True,
+                 encoder_max_batch_size=8,
+                 encoder_max_num_tokens=16384,
+                 cuda_graph_config=CudaGraphConfig(enable_padding=True,
+                                                   max_batch_size=16),
+                 kv_cache_config=KvCacheConfig(free_gpu_memory_fraction=0.5),
+                 speculative_config=MTPDecodingConfig(max_draft_len=3),
+                 modeling_v2="off") as llm:
+            assert llm.args.quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
+            task = GSM8K(self.MODEL_NAME)
+            task.evaluate(llm)
+
+
 @skip_pre_blackwell
 @pytest.mark.skip_less_device_memory(183000)
 @pytest.mark.timeout(28800)

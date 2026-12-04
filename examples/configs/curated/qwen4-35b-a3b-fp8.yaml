@@ -1,0 +1,30 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Aggregated serving of the Qwen4-35B-A3B FP8 (block-scaled) checkpoint on one GB300 GPU: text and
+# image input, MTP speculative decoding with draft length 3, chunked prefill and prefix caching.
+# modeling_v2 (default auto) serves it with the ModelCore qwen4_35b_a3b_fp8__sm_103__default.
+# Options the same ModelCore also runs (validated on GB300):
+#   kv_cache_config.dtype: fp8 or nvfp4
+#   speculative_config.max_draft_len: 1 to 7
+#   sparse_attention_config: {algorithm: qsa, index_share_for_mtp_iteration: true}
+#   prefill_cuda_graph_backend: breakable
+trust_remote_code: true
+max_batch_size: 16
+enable_chunked_prefill: true
+# The vision encoder runs on a separate budget from the decoder.
+encoder_max_batch_size: 8
+encoder_max_num_tokens: 65536
+cuda_graph_config:
+  enable_padding: true
+  max_batch_size: 16
+kv_cache_config:
+  free_gpu_memory_fraction: 0.5
+  # Prefix caching. The architecture defaults to no block reuse; reuse needs recurrent-state
+  # snapshots, without an interval the engine turns it off again.
+  enable_block_reuse: true
+  mamba_state_config:
+    periodic_snapshot_interval: 256
+speculative_config:
+  decoding_type: MTP
+  max_draft_len: 3

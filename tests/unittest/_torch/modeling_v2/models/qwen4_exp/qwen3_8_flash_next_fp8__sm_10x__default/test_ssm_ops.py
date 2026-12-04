@@ -1,27 +1,30 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""GPU tests for the FP8 target's Gated-DeltaNet entries over their certified cells, and
-for launches no cell reaches. Engine-sized state pools are reserved virtual ranges mapped under
+"""GPU tests for the FP8 target's Gated-DeltaNet verify: `_gdn_verify` and its launches against
+the plain calls, and the certified cells of `gdn_in_proj_conv__verify`, the entry only this
+ModelCore runs. Engine-sized state pools are reserved virtual ranges mapped under
 the touched slots only (`_SparsePage`); every other byte of their pages is checked unchanged."""
 
 from __future__ import annotations
 
 import math
 import types
-import warnings
 import zlib
 
 import cuda.bindings.driver as cuda_drv
 import pytest
 import torch
 import torch.nn.functional as F
-from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import should_use_cp_host
-from flashinfer.utils import get_compute_capability, get_device_name, get_device_sm_count
 
-import tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.ssm.causal_conv1d_token_major__verify as ctm  # noqa: E501
-import tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.ssm.gdn_cached_replay_cute__verify as cr  # noqa: E501
+import tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_cached_replay_cute__verify as cr  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.low_m_bf16_mm__decode import (  # noqa: E501
+    low_m_bf16_mm,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.norm.rms_norm_gated_token_major import (  # noqa: E501
     rms_norm_gated_token_major,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.causal_conv1d_token_major__verify import (  # noqa: E501
+    causal_conv1d_token_major,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_prefill_conv_post import (  # noqa: E501
     HEAD_K_DIM,
@@ -31,16 +34,6 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_prefill_conv_p
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default import (  # noqa: E501
     modeling as _m,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.gemm.low_m_bf16_mm__decode import (  # noqa: E501
-    low_m_bf16_mm,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.ssm.causal_conv1d_token_major__verify import (  # noqa: E501
-    causal_conv1d_token_major,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.ssm.flashinfer_chunk_gated_delta_rule import (  # noqa: E501
-    INPLACE_MAX_TOKENS,
-    flashinfer_chunk_gated_delta_rule,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_10x__default.ops.ssm.gdn_in_proj_conv__verify import (  # noqa: E501
     fused_tactic,
@@ -165,294 +158,14 @@ class _SparsePage:
         _check(cuda_drv.cuMemAddressFree(cuda_drv.CUdeviceptr(self.va), self.size))
 
 
-class _EnginePool:
-    """The stock manager's coalesced state page (`layers` `[v_heads, head_v, head_k]` states a
-    slot), viewed at the last layer's sub-page. Mapped under each touched slot's page plus the next
-    slot's first layer, and under the view's base (torch reads the device off it)."""
-
-    def __init__(self, slots, layers, used, v_heads, head_v, head_k, dtype, init):
-        layer = v_heads * head_v * head_k
-        stride = layers * layer
-        total = slots * stride
-        base = (layers - 1) * layer
-        self.used = sorted(set(used))
-        self.spans = [(s * stride, min((s + 1) * stride + layer, total)) for s in self.used]
-        self.page = _SparsePage(total, [*self.spans, (base, base + layer)], dtype)
-        self.own, self.layer = base, layer
-        self.pool = self.page.view(
-            base, (slots, v_heads, head_v, head_k), (stride, head_v * head_k, head_k, 1)
-        )
-        self.flat = [self.page.view(lo, (hi - lo,), (1,)) for lo, hi in self.spans]
-        for f in self.flat:
-            init(f)
-        torch.cuda.synchronize()
-        self.before = [f.clone() for f in self.flat]
-
-    def dense(self, slots: torch.Tensor):
-        """A dense copy of the touched slots and `slots` renumbered into it (-1 stays)."""
-        index = {s: i for i, s in enumerate(self.used)}
-        compact = torch.stack([self.pool[s] for s in self.used]).contiguous()
-        renamed = [index[s] if s >= 0 else -1 for s in slots.tolist()]
-        return compact, torch.tensor(renamed, dtype=slots.dtype, device=DEV)
-
-    def touched(self) -> torch.Tensor:
-        return torch.stack([self.pool[s] for s in self.used])
-
-    def assert_rest_unchanged(self) -> None:
-        """Every mapped byte outside this layer's state of each touched slot is unchanged."""
-        torch.cuda.synchronize()
-        lo, hi = self.own, self.own + self.layer
-        for f, b, s in zip(self.flat, self.before, self.used):
-            assert torch.equal(f[:lo], b[:lo]) and torch.equal(f[hi:], b[hi:]), (
-                f"slot {s}: the call wrote outside its state"
-            )
-
-    def close(self) -> None:
-        del self.pool, self.flat
-        self.page.close()
-
-
-# ------------------------------------------------ flashinfer_chunk_gated_delta_rule ---
-
-#: The Triton chunk op's band (rtol bf16 default; atol 2e-3 on `o`, 2e-2 on states): this op is
-#: the same class of sum against fp64; a value head reading the wrong key head lands far outside.
-CHUNK_RTOL, CHUNK_ATOL_OUTPUT, CHUNK_ATOL_STATE = 1.6e-2, 2e-3, 2e-2
-#: Rows past `out[:, :num_tokens]` in a `slice` cell's wider output buffer; they must not change.
-_CHUNK_OUTPUT_TAIL = 16
-
-
-def _chunk_compare(out: tuple, ref: tuple) -> None:
-    """`(o, final_state, pool)` against `reference`'s triple; `None` must match."""
-    for got, want, atol in zip(out, ref, (CHUNK_ATOL_OUTPUT, CHUNK_ATOL_STATE, CHUNK_ATOL_STATE)):
-        assert (got is None) == (want is None), (got is None, want is None)
-        if got is None:
-            continue
-        assert got.dtype == want.dtype and got.shape == want.shape, (
-            (got.dtype, got.shape),
-            (want.dtype, want.shape),
-        )
-        assert torch.isfinite(got).all()
-        torch.testing.assert_close(got.float(), want.float(), rtol=CHUNK_RTOL, atol=atol)
-
-
-def _flashinfer_path(spec) -> str:
-    """The FlashInfer kernel the call reaches: `inplace` for a `has_initial_state` call of at most
-    `INPLACE_MAX_TOKENS` tokens, else `cp` when FlashInfer's heuristic picks it, else `chunked`."""
-    if "initial" in spec and sum(spec["seqlens"]) <= INPLACE_MAX_TOKENS:
-        return "inplace"
-    device = torch.device(DEV)
-    cp = should_use_cp_host(
-        len(spec["seqlens"]) * spec["geometry"][1],
-        get_device_sm_count(device),
-        get_device_name(device),
-        device_capability=get_compute_capability(device),
-    )
-    return "cp" if cp else "chunked"
-
-
-def _certified_path(spec) -> str:
-    """The pipeline the cell recorded for this GPU (FlashInfer picks it by SM count)."""
-    path = spec["fi_path"]
-    return path if isinstance(path, str) else path[torch.cuda.get_device_capability()]
-
-
-def _chunk_build(spec, seed):
-    """`(args, engine)`: inputs in a GDN post-conv step's domain (unit-norm q/k, g < 0 in log
-    space, beta a sigmoid), and the `_EnginePool` behind the pool or None."""
-    gen = torch.Generator(device=DEV).manual_seed(seed)
-    num_k_heads, num_v_heads, head_k_dim, head_v_dim = spec["geometry"]
-    seqlens = spec["seqlens"]
-    total = sum(seqlens)
-    q = torch.randn(1, total, num_k_heads, head_k_dim, generator=gen, device=DEV)
-    k = torch.randn(1, total, num_k_heads, head_k_dim, generator=gen, device=DEV)
-    q = q / torch.sqrt(q.pow(2).sum(-1, keepdim=True) + 1e-6)
-    k = k / torch.sqrt(k.pow(2).sum(-1, keepdim=True) + 1e-6)
-    q, k = q.bfloat16(), k.bfloat16()
-    v = torch.randn(
-        1, total, num_v_heads, head_v_dim, generator=gen, device=DEV, dtype=torch.bfloat16
-    )
-    a_log = torch.log(torch.rand(num_v_heads, generator=gen, device=DEV) * 15 + 1)
-    x = torch.randn(1, total, num_v_heads, generator=gen, device=DEV) + torch.randn(
-        num_v_heads, generator=gen, device=DEV
-    )
-    g = (-torch.exp(a_log) * torch.nn.functional.softplus(x)).float()
-    beta = torch.rand(1, total, num_v_heads, generator=gen, device=DEV).sigmoid().float()
-    engine = None
-    if spec.get("page_layers"):
-        engine = _EnginePool(
-            spec["slots"],
-            spec["page_layers"],
-            spec["indices"],
-            num_v_heads,
-            head_v_dim,
-            head_k_dim,
-            torch.bfloat16,
-            lambda f: f.copy_(torch.randn(f.numel(), generator=gen, device=DEV) * 0.1),
-        )
-        pool = engine.pool
-    else:
-        pool = (
-            torch.randn(
-                spec["slots"], num_v_heads, head_v_dim, head_k_dim, generator=gen, device=DEV
-            )
-            * 0.1
-        ).to(spec.get("pool_dtype", torch.float32))
-    cu = torch.tensor([0] + torch.tensor(seqlens).cumsum(0).tolist(), dtype=torch.long, device=DEV)
-    indices = torch.tensor(spec["indices"], dtype=torch.int32, device=DEV)
-    output = None
-    if spec.get("output") == "buffer":
-        output = torch.full(
-            (1, total, num_v_heads, head_v_dim), -7.0, device=DEV, dtype=torch.bfloat16
-        )
-    elif spec.get("output") == "slice":
-        output = torch.full(
-            (1, total + _CHUNK_OUTPUT_TAIL, num_v_heads, head_v_dim),
-            -7.0,
-            device=DEV,
-            dtype=torch.bfloat16,
-        )[:, :total]
-    extra = {}
-    if "initial" in spec:
-        extra["has_initial_state"] = torch.tensor(spec["initial"], dtype=torch.bool, device=DEV)
-    if spec.get("linear_gate"):
-        extra["linear_gate"] = True
-        g = torch.exp(g)
-    args = dict(
-        **extra,
-        q=q,
-        k=k,
-        v=v,
-        g=g,
-        beta=beta,
-        scale=None,
-        initial_state=pool,
-        initial_state_indices=indices,
-        inplace_indexed_state_update=True,
-        output_final_state=False,
-        cu_seqlens=cu,
-        head_first=False,
-        use_qk_l2norm_in_kernel=False,
-        output=output,
-        state_workspace=None,
-    )
-    return args, engine
-
-
-def _check_flashinfer_chunk_gated_delta_rule(cell) -> None:
-    args, engine = _chunk_build(cell.spec, seed=zlib.crc32(cell.why.encode()))
-    pool = pool_before = None
-    try:
-        if engine is None:
-            pool = args["initial_state"]
-            pool_before = pool.clone()
-            ref = flashinfer_chunk_gated_delta_rule.reference(**args)
-        else:
-            compact, renamed = engine.dense(args["initial_state_indices"])
-            ref = flashinfer_chunk_gated_delta_rule.reference(
-                **dict(args, initial_state=compact, initial_state_indices=renamed)
-            )
-        output = args["output"]
-        full = None if output is None else output._base
-        tail_before = None if full is None else full[:, output.shape[1] :].clone()
-
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            o, final_state = flashinfer_chunk_gated_delta_rule(**args)
-        # FlashInfer falls back from a CP heuristic match with a RuntimeWarning, so a CP
-        # cell certifies the CP pipeline only if none was raised.
-        fallback = [str(w.message) for w in caught if "falling back to non-CP" in str(w.message)]
-        path = "chunked" if fallback else _flashinfer_path(cell.spec)
-
-        got_pool = pool if engine is None else engine.touched()
-        _chunk_compare((o, final_state, got_pool), ref)
-        if "fi_path" in cell.spec:
-            assert path == _certified_path(cell.spec), (path, fallback)
-        if output is not None:
-            assert o.data_ptr() == output.data_ptr(), "output= must be written in place"
-        if tail_before is not None:
-            assert torch.equal(full[:, output.shape[1] :], tail_before), "rows past output written"
-        if engine is None:
-            named = set(args["initial_state_indices"].tolist())
-            unnamed = [s for s in range(pool.shape[0]) if s not in named]
-            assert torch.equal(pool[unnamed], pool_before[unnamed]), "unnamed slots written"
-        else:
-            engine.assert_rest_unchanged()
-    finally:
-        if engine is not None:
-            engine.close()
-
-
 # ------------------------------------------------------- the cached-replay test harness ---
 
 #: `replay_history_size` = max(MIN_REPLAY_HISTORY_SIZE, T): the minimum at every T <= 8.
 HIST = MIN_REPLAY_HISTORY_SIZE
-BF16_ULP = ULP[torch.bfloat16]
 
 #: This checkpoint's GDN `A_log` / `dt_bias` statistics: mean, standard deviation, range.
 A_LOG_STATS = (1.006, 1.487, (-7.125, 5.0625))
 DT_BIAS_STATS = (-4.411, 1.732, (-11.4375, 2.53125))
-
-#: Element gate of the bf16 members (output, old_u, old_k), in bf16 ulps of their block's absmax:
-#: the kernel rounds q, k and the history-mixing coefficients to bf16 before its dots.
-_ELEMENT_ULPS = 4.0
-#: Relative-RMS gate of the output, in bf16 ulps.
-_OUTPUT_RMS_ULPS = 1.5
-#: Element gate of an fp32 checkpoint state, relative to its (slot, head) absmax: the commit
-#: splits each history term into bf16 hi and lo parts (~16 bits), up to 16 terms within 2^-17.
-_STATE_TOL = 2.0**-13
-#: Element gate of a bf16 checkpoint state: that fp32 commit rounded once, as the reference's is,
-#: so the two are equal or adjacent, at most 2 ulps of the head's absmax apart.
-_BF16_STATE_ULPS = 2.0
-#: Gate of the log-decays, |dG| <= atol + rtol * |G|: G enters only as exp(G_t - G_j), atol is an
-#: eighth of a bf16 ulp of the u it scales, rtol covers the cumsum where |G| reaches thousands.
-_G_ATOL, _G_RTOL = 2.0**-11, 2.0**-18
-
-
-def _gate(name, got, want, element, rms=None):
-    """Every element of `got` within `element` of its block's absmax in `want` (a block is the
-    last two dims, so a near-silent element's rounding does not read as relative noise)."""
-    block = got.shape[-2] * got.shape[-1]
-    g, w = got.float().reshape(-1, block), want.float().reshape(-1, block)
-    keep = ~torch.isnan(w).any(1)
-    g, w = g[keep], w[keep]
-    scale = w.abs().amax(1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
-    ratio = ((g - w).abs() / scale).nan_to_num(nan=float("inf"))
-    worst = ratio.max().item() if ratio.numel() else 0.0
-    assert worst <= element, (
-        f"{name}: an element is {worst:.3e} of its block's absmax from the reference "
-        f"(gate {element:.3e})"
-    )
-    if rms is not None and w.numel():
-        rel = ((g - w).pow(2).mean().sqrt() / w.pow(2).mean().sqrt().clamp_min(1e-30)).item()
-        assert rel <= rms, f"{name}: relative RMS {rel:.3e} exceeds {rms:.3e}"
-
-
-def _replay_compare(out: tuple, ref: tuple) -> None:
-    """`(returned, ssm_states, old_u, old_k, old_G)` against `reference`'s five by the gates above;
-    a member `None` on both sides is skipped (the exact twin compares the output alone)."""
-    names = ("output", "ssm_states", "old_u", "old_k", "old_G")
-    assert len(out) == len(ref) == len(names)
-    for name, got, want in zip(names, out, ref):
-        assert (got is None) == (want is None), f"{name}: present on one side only"
-        if got is None:
-            continue
-        assert got.dtype == want.dtype and got.shape == want.shape, (
-            name,
-            (got.dtype, tuple(got.shape)),
-            (want.dtype, tuple(want.shape)),
-        )
-        if name == "old_G":
-            torch.testing.assert_close(got, want, rtol=_G_RTOL, atol=_G_ATOL, msg=name)
-        elif name == "ssm_states":
-            bf16 = got.dtype == torch.bfloat16
-            _gate(name, got, want, _BF16_STATE_ULPS * BF16_ULP if bf16 else _STATE_TOL)
-        else:
-            rms = _OUTPUT_RMS_ULPS * BF16_ULP if name == "output" else None
-            _gate(name, got, want, _ELEMENT_ULPS * BF16_ULP, rms)
-
-
-def _seed(why):
-    return zlib.crc32(why.encode())
 
 
 def _gating(gen, layers, hv=HV):
@@ -770,169 +483,6 @@ def _grc_gates(bench, act, strided):
     a, b = a.reshape(n, t, hv), b.reshape(n, t, hv)
     assert a.stride() == (t * proj.shape[1], proj.shape[1], 1), a.stride()
     return a, b
-
-
-def _grc_reference(bench, kw):
-    """The entry's `reference` on a call's arguments, every per-slot buffer through `compact`."""
-    if bench.idx is None:
-        return _grc_op.reference(**kw)
-    per_slot = (
-        "ssm_states",
-        "old_u",
-        "old_k",
-        "old_G",
-        "old_beta",
-        "cache_buf_idx",
-        "prev_num_accepted_tokens",
-    )
-    compact = {name: bench.compact(kw[name]) for name in per_slot}
-    return _grc_op.reference(
-        **dict(kw, **compact, state_indices=bench.compact_indices(kw["state_indices"]))
-    )
-
-
-def _grc_drive(cell, bench) -> None:
-    strided = cell.spec.get("strided_gates", False)
-    wraps = appends = 0
-    for _ in range(bench.steps):
-        mask, wrapped, _ = bench.writes()
-        wraps += wrapped.numel()
-        appends += bench.live.numel() - wrapped.numel()
-        bench.prepare()
-        after_commit = []
-        for layer in range(bench.layers):
-            act = bench.inputs()
-            kw = bench.kwargs(layer, act)
-            kw["g"], kw["beta"] = _grc_gates(bench, act, strided)
-            _, u, k, G = bench.state(layer)
-            before = dict(u=u.clone(), k=k.clone(), G=G.clone(), dA=bench.old_dA[layer].clone())
-            ref = _grc_reference(bench, kw)
-            exact = _grc_op.reference(**bench.exact_kwargs(layer, kw))
-            committed = None
-            if bench.path == "all_layer":
-                committed = _grc_reference(
-                    bench,
-                    dict(kw, replay_work_items=None, n_writes=None, use_all_layer_commit=False),
-                )
-            got = _grc_op(**kw)
-            _replay_compare((got, *bench.observed(layer)), ref)
-            _, u, k, G = bench.state(layer)
-            assert torch.equal(bench.old_dA[layer], before["dA"]), "old_beta is never written"
-            assert torch.equal(u[~mask], before["u"][~mask]), "old_u written outside the append"
-            assert torch.equal(k[~mask], before["k"][~mask]), "old_k written outside the append"
-            Gt, Gt0 = G.transpose(-1, -2), before["G"].transpose(-1, -2)
-            assert torch.equal(Gt[~mask], Gt0[~mask]), "old_G written outside the append"
-            bench.adopt_exact(layer, exact)
-            after_commit.append((got, exact, committed))
-        bench.commit()
-        for layer, (got, exact, committed) in enumerate(after_commit):
-            if committed is not None:
-                # The partitioned call plus the manager's commit equals the in-kernel commit.
-                _replay_compare((got, *bench.observed(layer)), committed)
-            _replay_compare((got, None, None, None, None), (exact[0], None, None, None, None))
-        if bench.page is not None:
-            bench.page.assert_rest_unchanged()
-        bench.accept(bench.draw_acceptance())
-    assert wraps > 0 and appends > 0, f"the cell never wrapped or appended ({wraps}, {appends})"
-
-
-def _grc_drive_padding(cell) -> None:
-    """Trailing rows sharing one slot, as CUDA-graph padding does: the unique rows and every
-    other slot match the reference run on the unique rows alone."""
-    spec = {k_: v_ for k_, v_ in cell.spec.items() if k_ not in ("page_layers",)}
-    spec["slots"] = 24
-    bench = _ReplayBench(spec, seed=_seed(cell.why), exact=False)
-    dup = spec["dup"]
-    unique = bench.n - len(dup)
-    shared = int(bench.state_indices[unique])
-    others = torch.ones(bench.slots, dtype=torch.bool, device=DEV)
-    others[shared] = False
-    for _ in range(bench.steps):
-        for layer in range(bench.layers):
-            act = bench.inputs()
-            kw = bench.kwargs(layer, act)
-            kw["g"], kw["beta"] = _grc_gates(bench, act, spec.get("strided_gates", False))
-            alone = dict(
-                kw,
-                q=kw["q"][:unique],
-                k=kw["k"][:unique],
-                v=kw["v"][:unique],
-                g=kw["g"][:unique],
-                beta=kw["beta"][:unique],
-                state_indices=kw["state_indices"][:unique],
-                packed_qkv=act["packed"][: unique * bench.t],
-            )
-            ref = _grc_op.reference(**alone)
-            got = _grc_op(**kw)
-            pool, u, k, G = bench.state(layer)
-            _replay_compare(
-                (got[:unique], pool[others], u[others], k[others], G[others]),
-                (ref[0], *(x[others] for x in ref[1:])),
-            )
-        bench.accept(bench.draw_acceptance())
-
-
-def _check_gdn_cached_replay_cute(cell) -> None:
-    if "dup" in cell.spec:
-        _grc_drive_padding(cell)
-    else:
-        bench = _ReplayBench(cell.spec, seed=_seed(cell.why))
-        try:
-            _grc_drive(cell, bench)
-        finally:
-            bench.close()
-
-
-#: The geometries the target calls the entry at: a tp4/tep4 rank's heads, a dep4 rank's.
-_GRC_GEOMETRIES = {"tep4": (cr.RANK_K_HEADS, cr.RANK_V_HEADS), "dep4": (16, 48)}
-
-
-def _grc_rank_spec(geometry, **spec):
-    h, hv = _GRC_GEOMETRIES[geometry]
-    return dict(state_dtype=torch.bfloat16, H=h, HV=hv, **spec)
-
-
-def _variant_replay_graph(n, path, geometry, pdl) -> None:
-    """Two replay layers (and the all-layer commit when partitioned) captured once and replayed on
-    new activations with acceptance between: bitwise the same steps run eagerly on twin state."""
-    t = 4
-    spec = _grc_rank_spec(geometry, path=path, n=n, t=t, layers=2, slots=40)
-    seed = 9100 + n
-    eager, graph, warm = (_ReplayBench(spec, seed, exact=False) for _ in range(3))
-    acts = [warm.inputs() for _ in range(2)]
-    gates = [_grc_gates(warm, act, True) for act in acts]
-
-    def step(b):
-        b.prepare()
-        outs = []
-        for layer in range(2):
-            kw = b.kwargs(layer, acts[layer])
-            kw["g"], kw["beta"] = gates[layer]
-            kw["launch_with_pdl"] = pdl
-            outs.append(_grc_op(**kw))
-        b.commit()
-        return outs
-
-    step(warm)
-    torch.cuda.synchronize()
-    captured = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(captured):
-        outs_graph = step(graph)
-    refill = torch.Generator(device=DEV).manual_seed(seed + 1)
-    for _ in range(3):
-        for act, (a, b) in zip(acts, gates):
-            for x in (act["packed"], a, b):
-                x.copy_(torch.randn(x.shape, generator=refill, device=DEV, dtype=x.dtype))
-        outs_eager = step(eager)
-        captured.replay()
-        torch.cuda.synchronize()
-        for e, g in zip(outs_eager, outs_graph):
-            assert torch.equal(e, g), "replayed output differs from eager"
-        for name in ("backing", "old_x", "old_B", "old_dt", "pnat", "buf"):
-            assert torch.equal(getattr(eager, name), getattr(graph, name)), f"{name} differs"
-        accepted = eager.draw_acceptance()
-        eager.accept(accepted)
-        graph.accept(accepted)
 
 
 def _variant_ht_verify(n) -> None:
@@ -1379,82 +929,6 @@ def _rs_spec(heads, path, n, t):
     )
 
 
-#: Replay-slot runs: requests and the work-item width the kernel is handed (None: no work
-#: items, the small path, the kernel commits wrapping rows itself).
-_REPLAY_SLOT_RUNS = {
-    "small_n1": (1, None),
-    "small_n4": (4, None),
-    "w4_all_layer": (CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE, 4),
-    "w5_all_layer": (32, REPLAY_WORK_ITEM_WIDTH),
-}
-
-
-@pytest.mark.parametrize("heads", cr.GEOMETRIES, ids=[f"{h}x{hv}" for h, hv in cr.GEOMETRIES])
-@pytest.mark.parametrize("n,width", list(_REPLAY_SLOT_RUNS.values()), ids=list(_REPLAY_SLOT_RUNS))
-def test_separate_replay_slots_match_coupled(n, width, heads, certifying) -> None:  # noqa: F811
-    """Replay slots that differ from the checkpoint slots give, bit for bit, the coupled run.
-
-    The coupled side is `_ReplayBench`: history and bookkeeping at the checkpoint slots. The
-    other (`_ReplaySlotBench`) keeps the same history and bookkeeping at a permuted set of
-    replay slots past the checkpoint pool's, in pages holding every layer's rows (a slot stride
-    of the whole page, the bookkeeping as strided int32 fields of it), 0xFF elsewhere. Both run
-    verify steps through this entry -- strided a / b and PDL, as the target hands them over --
-    with checkpoint wraps committed in-kernel (no work items) or by the manager's all-layer
-    commit, the kernel handed the work items at `width` fields (4: the replay slot from
-    `replay_indices`; 5: from the items' fifth field), then advance their bookkeeping with the
-    same acceptance. Each replay-slot call is also held to this entry's `reference` given the
-    same `replay_indices`, and no byte of the pages outside the rows' replay slots is written.
-    """
-    certifying(_grc_op)
-    t = 4
-    path = "small" if width is None else "all_layer"
-    spec = _rs_spec(heads, path, n, t)
-    seed = 31 + n
-    coupled = _ReplayBench(spec, seed, exact=False)
-    paged = _ReplaySlotBench(spec, seed, width or REPLAY_WORK_ITEM_WIDTH)
-    sides = (coupled, paged)
-    rows = paged.replay_indices.long()
-    assert not torch.isin(rows, coupled.state_indices.long()).any()
-    wraps = appends = 0
-    for step in range(coupled.steps):
-        wrapped = coupled.writes()[1].numel()
-        wraps += wrapped
-        appends += n - wrapped
-        for side in sides:
-            side.prepare()
-        if width is not None:
-            assert torch.equal(coupled.n_writes, paged.n_writes)
-        for layer in range(coupled.layers):
-            act = coupled.inputs()
-            a, b = _grc_gates(coupled, act, True)
-            outs = []
-            ref = None
-            for side in sides:
-                kw = dict(side.kwargs(layer, act), g=a, beta=b, launch_with_pdl=True)
-                if side is paged:
-                    ref = _grc_op.reference(**kw)
-                outs.append(_grc_op(**kw))
-            pool, u, k, G = paged.state(layer)
-            _replay_compare(
-                (outs[1], pool, u[rows], k[rows], G[rows]),
-                (ref[0], ref[1], ref[2][rows], ref[3][rows], ref[4][rows]),
-            )
-            assert torch.equal(outs[0], outs[1]), f"step {step} layer {layer}: outputs differ"
-        for side in sides:
-            side.commit()
-        accepted = coupled.draw_acceptance()
-        for side in sides:
-            side.accept(accepted)
-        for name, x, y in zip(_SLOT_STATE, _slot_state(coupled), _slot_state(paged)):
-            assert torch.equal(x, y), f"step {step}: {name} differs"
-    assert wraps > 0 and appends > 0, f"the run never wrapped or appended ({wraps}, {appends})"
-    pages = paged.pages
-    elsewhere = torch.ones(pages.data.shape[0], dtype=torch.bool, device=DEV)
-    elsewhere[rows] = False
-    assert (pages.data[elsewhere] == 0xFF).all(), "a page outside the rows' replay slots moved"
-    assert (pages.data[:, pages.tail :] == 0xFF).all(), "a page's bytes past its rows moved"
-
-
 #: Context rows ahead of the generation rows in the dispatch test's mixed-step metadata.
 _DISPATCH_PREFILLS = 3
 
@@ -1510,7 +984,13 @@ def _dispatch_core(bench, separate):
     return core, mm
 
 
-@pytest.mark.parametrize("heads", cr.GEOMETRIES, ids=[f"{h}x{hv}" for h, hv in cr.GEOMETRIES])
+#: This ModelCore's GDN (key, value) heads a rank: tp1 and attention DP, tp2/tep2, tp4/tep4.
+_GDN_RANK_GEOMETRIES = ((16, 48), (8, 24), (4, 12))
+
+
+@pytest.mark.parametrize(
+    "heads", _GDN_RANK_GEOMETRIES, ids=[f"{h}x{hv}" for h, hv in _GDN_RANK_GEOMETRIES]
+)
 @pytest.mark.parametrize("separate", [False, True], ids=["coupled", "replay_slots"])
 @pytest.mark.parametrize("n,t", [(1, 4), (4, 4), (32, 4), (5, 3)])
 def test_target_dispatch_matches_the_plain_call(n, t, separate, heads) -> None:
@@ -1577,77 +1057,6 @@ def test_target_dispatch_matches_the_plain_call(n, t, separate, heads) -> None:
             for name, x, y in zip(_SLOT_STATE, _slot_state(disp), _slot_state(plain)):
                 assert torch.equal(x, y), f"step {step}: {name} differs"
     assert wraps > 0, "no history wrapped: no checkpoint commit was exercised"
-
-
-# ------------------------------------------- causal_conv1d_token_major__verify ---
-
-
-def _ctm_build(rows, p, seed):
-    """A tep4 rank's verify conv operands: the q|k|v column view of a [rows * p, 4128]
-    projection, one layer's view of a 36-layer conv page, the snapshot buffer."""
-    g = torch.Generator(device=DEV).manual_seed(seed)
-    bf = torch.bfloat16
-    conv_dim, width, slots = 2560, 4, rows + 5
-    proj = torch.randn(rows * p, 4128, generator=g, device=DEV).to(bf)
-    page = torch.randn(slots, 36, conv_dim, width - 1, generator=g, device=DEV).to(bf)
-    weight = (torch.randn(conv_dim, width, generator=g, device=DEV) * 0.3).to(bf)
-    window = torch.zeros(rows + 2, p, conv_dim, width - 1, device=DEV, dtype=bf)
-    slot_ids = torch.arange(2, rows + 2, dtype=torch.int32, device=DEV)
-    window_rows = torch.arange(rows, dtype=torch.int32, device=DEV)
-    return proj, page, weight, window, slot_ids, window_rows
-
-
-def _check_causal_conv1d_token_major(cell) -> None:
-    rows, p, wait = cell.spec["rows"], cell.spec["p"], cell.spec.get("wait", False)
-    proj, page, weight, window, slot_ids, window_rows = _ctm_build(rows, p, _seed(cell.why))
-    page_ref, window_ref = page.clone(), window.clone()
-    x = proj[:, :2560]
-    causal_conv1d_token_major.is_valid(x, rows, page[:, 7], weight, slot_ids, window, window_rows)
-    out = causal_conv1d_token_major(
-        x, rows, page[:, 7], weight, slot_ids, window, window_rows, -1, True, wait
-    )
-    ref = causal_conv1d_token_major.reference(
-        x, rows, page_ref[:, 7], weight, slot_ids, window_ref, window_rows, -1
-    )
-    torch.cuda.synchronize()
-    assert out.is_contiguous() and out.shape == (rows * p, 2560)
-    assert torch.equal(out, ref), "output"
-    assert torch.equal(page, page_ref), "the advanced pool"
-    assert torch.equal(window, window_ref), "the snapshots"
-
-
-def _variant_conv_seqs(rows, p, monkeypatch) -> None:
-    """The verify conv's multi-sequence kernel (`_AUTO_SEQS` sequences a program, a tep2 rank's
-    large batches) bitwise the one-sequence launch, with a pad slot and a ragged sequence count."""
-    seqs = ctm._AUTO_SEQS
-    g = torch.Generator(device=DEV).manual_seed(rows * 31 + p * 7 + seqs)
-    bf = torch.bfloat16
-    conv_dim, slots_n = 5120, rows + 7
-    proj = torch.randn(rows * p, 8240, generator=g, device=DEV).to(bf)
-    page = torch.randn(slots_n, 12, conv_dim, 3, generator=g, device=DEV).to(bf)
-    weight = (torch.randn(conv_dim, 4, generator=g, device=DEV) * 0.3).to(bf)
-    window = torch.randn(rows + 3, p, conv_dim, 3, generator=g, device=DEV).to(bf)
-    slot_ids = torch.randperm(slots_n, generator=g, device=DEV)[:rows].to(torch.int32)
-    slot_ids[rows // 2] = -1  # a padded sequence: nothing of it is read or written
-    window_rows = torch.randperm(rows + 3, generator=g, device=DEV)[:rows].to(torch.int32)
-    x = proj[:, :conv_dim]
-
-    def run(n_seqs, pg, win):
-        monkeypatch.setattr(ctm, "_SEQS", n_seqs)
-        return ctm.causal_conv1d_token_major(
-            x, rows, pg[:, 5], weight, slot_ids, win, window_rows, -1, True, _m._GDN_CONV_PDL_WAIT
-        )
-
-    # a padded sequence's output rows are never written (torch.empty): compare the live ones
-    keep = torch.repeat_interleave(slot_ids != -1, p)
-    page_ref, win_ref = page.clone(), window.clone()
-    ref = run(1, page_ref, win_ref)
-    page_new, win_new = page.clone(), window.clone()
-    out = run(seqs, page_new, win_new)
-    torch.cuda.synchronize()
-    assert torch.equal(out[keep], ref[keep]), "output"
-    assert torch.equal(page_new, page_ref), "the advanced pool"
-    assert torch.equal(win_new, win_ref), "the snapshots"
 
 
 # ------------------------------------------------- gdn_in_proj_conv__verify / norm_out_proj ---
@@ -1726,12 +1135,7 @@ def _check_gdn_in_proj_conv(cell) -> None:
 # ------------------------------------------------------------------------------ the tests ---
 
 #: Every Gated-DeltaNet entry of the target with its checker: `CASES` is each (entry, cell).
-_ENTRIES = (
-    (flashinfer_chunk_gated_delta_rule, _check_flashinfer_chunk_gated_delta_rule),
-    (_grc_op, _check_gdn_cached_replay_cute),
-    (causal_conv1d_token_major, _check_causal_conv1d_token_major),
-    (gdn_in_proj_conv, _check_gdn_in_proj_conv),
-)
+_ENTRIES = ((gdn_in_proj_conv, _check_gdn_in_proj_conv),)
 CASES = [(op, check, cell) for op, check in _ENTRIES for cell in op.CELLS]
 
 
@@ -1741,39 +1145,16 @@ CASES = [(op, check, cell) for op, check in _ENTRIES for cell in op.CELLS]
     ids=[f"{type(op).__name__}-{i}" for op, _ in _ENTRIES for i in range(len(op.CELLS))],
 )
 def test_certified_cells(entry, check, cell, certifying) -> None:  # noqa: F811 — fixture by name
-    """Every certified cell of every entry against the entry's own reference."""
+    """Every certified cell of the entry only this ModelCore runs, against its reference."""
     certifying(entry)
     check(cell)
 
 
-@pytest.mark.parametrize("t", range(2, _m._MAX_VERIFY_WIDTH + 1), ids=lambda t: f"T{t}")
-def test_gdn_cached_replay_every_verify_width_is_the_recurrence(t) -> None:
-    """The cached replay at every verify width over consecutive steps from warm histories with
-    random acceptance, against its reference and the exact twin."""
-    spec = _grc_rank_spec(
-        "tep4", path="small", n=2, t=t, steps=6, layers=1, slots=24, strided_gates=True
-    )
-    cell = types.SimpleNamespace(why=f"tep4 small n=2 T={t}", spec=spec)
-    bench = _ReplayBench(spec, seed=_seed(cell.why))
-    try:
-        _grc_drive(cell, bench)
-    finally:
-        bench.close()
-
-
 #: `(id, helper, args)`: a launch the cells do not reach, against its plain launch.
-_VARIANTS = (
-    [("replay_graph-tep4-n1-pdl", _variant_replay_graph, (1, "small", "tep4", True))]
-    + [("replay_graph-dep4-n16", _variant_replay_graph, (16, "all_layer", "dep4", False))]
-    + [(f"ht_verify-n{n}", _variant_ht_verify, (n,)) for n in (16, 24, 32, 64, 128)]
-    + [(f"conv_seqs-{r}x{p}", _variant_conv_seqs, (r, p)) for r, p in ((37, 4), (128, 3))]
-)
+_VARIANTS = [(f"ht_verify-n{n}", _variant_ht_verify, (n,)) for n in (16, 24, 32, 64, 128)]
 
 
 @pytest.mark.parametrize("helper,args", [v[1:] for v in _VARIANTS], ids=[v[0] for v in _VARIANTS])
-def test_launch_variants_are_bitwise_the_plain_launch(helper, args, monkeypatch) -> None:
+def test_launch_variants_are_bitwise_the_plain_launch(helper, args) -> None:
     """Launches no cell reaches, each bitwise its plain counterpart."""
-    if helper is _variant_conv_seqs:
-        helper(*args, monkeypatch=monkeypatch)
-    else:
-        helper(*args)
+    helper(*args)

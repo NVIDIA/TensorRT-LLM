@@ -9,6 +9,7 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.catalog.activation.flashinfer_silu_and_mul import (  # noqa: E501
     flashinfer_silu_and_mul,
 )
@@ -17,6 +18,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.activation.silu_and_mu
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "silu_and_mul_rows requires a CUDA device"
@@ -26,22 +28,48 @@ INTER = 640
 
 def _build(spec, seed):
     g = torch.Generator(device="cuda").manual_seed(seed)
-    rows, width = spec["rows"], 2 * INTER + 8
+    rows, width = spec["rows"], 2 * spec.get("inter", INTER) + 8
     x = (torch.randn(rows, width, generator=g, device="cuda") * 3.0).to(torch.bfloat16)
     if rows:
         x[0, :4] = torch.tensor([0.0, -0.0, 88.0, -100.0], device="cuda").to(torch.bfloat16)
     return x
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+#: The Qwen4 ModelCores' calls: the shared expert's fused `[gate | up | gate logit | pad]` row at
+#: intermediate 512, 2 * 512 + 8 = 1032 wide, replicated at every layout (the FP8 and the BF16
+#: ModelCore make the same calls).
+_QWEN4_CELLS = tuple(
+    Cell(
+        why=f"Qwen4 every layout, {why}: inter 512 on the 1032-wide row",
+        spec=dict(rows=rows, inter=512),
+    )
+    for rows, why in (
+        (1, "decode, one request"),
+        (64, "MTP3 verify, 16 requests x 4 rows"),
+        (8192, "prefill chunk at max_num_tokens 8192"),
+        (32768, "prefill step at max_num_tokens 32768"),
+    )
+)
+
+#: The shapes each ModelCore calls this entry with beyond its own cells, by ModelCore directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
     certifying(op)
+    inter = cell.spec.get("inter", INTER)
     x = _build(cell.spec, zlib.crc32(cell.why.encode()))
-    out = op(x, INTER)
-    assert out.shape == (x.shape[0], INTER) and out.is_contiguous()
-    torch.testing.assert_close(out, op.reference(x, INTER))
+    out = op(x, inter)
+    assert out.shape == (x.shape[0], inter) and out.is_contiguous()
+    torch.testing.assert_close(out, op.reference(x, inter))
     if x.shape[0]:
-        assert torch.equal(out, flashinfer_silu_and_mul(x[:, : 2 * INTER].contiguous()))
+        assert torch.equal(out, flashinfer_silu_and_mul(x[:, : 2 * inter].contiguous()))
 
 
 @pytest.mark.parametrize("rows", [1, 32, 128])

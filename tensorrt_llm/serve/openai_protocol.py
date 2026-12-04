@@ -48,8 +48,9 @@ from openai.types.responses.tool import Tool
 from openai.types.shared import Metadata, Reasoning
 from openai_harmony import ReasoningEffort
 from pydantic import (AliasChoices, BaseModel, ConfigDict, Field,
-                      NonNegativeInt, PositiveInt, PrivateAttr, field_validator,
-                      model_serializer, model_validator)
+                      NonNegativeInt, PositiveInt, PrivateAttr, StrictFloat,
+                      StrictInt, field_validator, model_serializer,
+                      model_validator)
 from typing_extensions import Annotated, Required, TypeAlias, TypedDict
 
 from tensorrt_llm.executor.request import LoRARequest
@@ -1236,6 +1237,12 @@ class ChatCompletionNamedToolChoiceParam(OpenAIBaseModel):
     type: Literal["function"] = "function"
 
 
+# A reasoning effort given as a fraction of the most effort, for clients that
+# send a number (0 turns thinking off). Strict types keep JSON true/false out.
+ReasoningEffortFraction: TypeAlias = Annotated[Union[StrictInt, StrictFloat],
+                                               Field(ge=0, le=1)]
+
+
 class ChatCompletionThinkingParam(OpenAIBaseModel):
     """Kimi/Moonshot `thinking` extension controlling reasoning output.
 
@@ -1304,7 +1311,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
     parallel_tool_calls: Optional[bool] = None
     user: Optional[str] = None
     reasoning_effort: Optional[ReasoningEffort | Literal[
-        "minimal", "low", "medium", "high", "xhigh", "max", "none"]] = Field(
+        "minimal", "low", "medium", "high", "xhigh", "max", "none", "off",
+        "ultra"] | ReasoningEffortFraction] = Field(
             default=ReasoningEffort.LOW,
             description=(
                 "The level of reasoning effort to use. Controls how much "
@@ -1312,7 +1320,11 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 "'low', 'medium', 'high' (harmony/gpt-oss), 'max' and "
                 "'none' for models with Kimi-style thinking control, plus "
                 "'minimal' and 'xhigh' for models whose chat template "
-                "supports the extended effort scale."),
+                "supports the extended effort scale. 'off', 'ultra' and a "
+                "number in [0, 1] (0 turns thinking off, 1 is the most "
+                "effort) are accepted for models that map them, such as "
+                "Qwen4; other models treat them as their nearest level or "
+                "reject them."),
         )
     # Kimi/Moonshot extension: structured control of reasoning output. The
     # serving layer maps it into the chat-template kwargs for models whose

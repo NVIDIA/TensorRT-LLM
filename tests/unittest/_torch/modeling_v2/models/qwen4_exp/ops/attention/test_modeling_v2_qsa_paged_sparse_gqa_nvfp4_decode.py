@@ -21,6 +21,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import triton_qsa_paged_sparse_gqa
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention import (
     qsa_paged_sparse_gqa_nvfp4 as _nvfp4_module,
 )
@@ -29,6 +30,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_paged_sp
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "qsa_paged_sparse_gqa_nvfp4_decode requires a CUDA device"
@@ -231,9 +233,39 @@ def _marks(cell):
     return (pytest.mark.high_cuda_memory,) if cell.spec.get("large") else ()
 
 
-@pytest.mark.parametrize(
-    "cell", [pytest.param(c, marks=_marks(c), id=c.why[:44]) for c in op.CELLS]
+#: Qwen4's tp1 rank under NVFP4 KV: 16 q heads over 2 KV heads (8 a KV head), max_batch_size 160
+#: and an 8196-page table (max_seq_len 262144), the call ungated.
+_QWEN4 = dict(slots=160, pages=8196, q_heads=16, kv_heads=2)
+
+#: The shapes both Qwen4 ModelCores call this entry with under NVFP4 KV (dep2 / dep4 ranks have
+#: tp1's heads).
+_QWEN4_CELLS = (
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 NVFP4-KV decode: 1 row at position 262143, 16 q over 2 KV heads",
+        spec=dict(segments=((262143, 1),), **_QWEN4),
+    ),
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 NVFP4-KV MTP3 verify: 4 requests x 4 rows, 16 q over 2 KV heads",
+        spec=dict(segments=((262140, 4), (30000, 4), (2044, 4), (9000, 4)), **_QWEN4),
+    ),
+    Cell(
+        why="Qwen4 tp1/dep2/dep4 NVFP4-KV MTP3 verify: 160 requests x 4 = 640 rows, 16 q over 2 KV "
+        "heads",
+        spec=dict(segments=tuple((29 + 199 * r, 4) for r in range(160)), **_QWEN4),
+    ),
 )
+
+#: The shapes each Qwen4 ModelCore calls this entry with beyond its own cells, by ModelCore
+#: directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", [pytest.param(c, marks=_marks(c), id=c.why[:44]) for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture
     certifying(op)
     seed = zlib.crc32(cell.why.encode()) % (2**31)

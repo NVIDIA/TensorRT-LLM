@@ -141,6 +141,17 @@ class ServingExtension:
         ``model_type`` this extension is registered for.
         """
 
+    def apply_chat_extensions_with_resources(self, request, res: Any) -> None:
+        """Preprocess a ``ChatCompletionRequest`` with the render resources at hand.
+
+        For a model type whose checkpoints render chats differently (one with a
+        Jinja template, another with its tokenizer's own renderer), the
+        derivation depends on the renderer that ``res`` (a ``RenderResources``)
+        describes. The chat route and the KV-cache governor call this hook; the
+        default runs :meth:`apply_chat_extensions`.
+        """
+        self.apply_chat_extensions(request)
+
     def required_tool_choice_mode(self) -> Optional[RequiredToolChoiceMode]:
         """Return the required-tool policy; boolean permission selects template enforcement."""
         return "template" if self.allows_required_tool_choice() else None

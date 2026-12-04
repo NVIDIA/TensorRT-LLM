@@ -13,6 +13,7 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.quantization.fp8_quantize_1x128 import (  # noqa: E501
     SCALE_ULP_GATE,
     block_scales,
@@ -22,6 +23,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.quantization.fp8_quant
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "fp8_quantize_1x128 requires a CUDA device"
@@ -144,8 +146,29 @@ def _check_cell(label, x, use_ue8m0, data, scales) -> None:
 
 # ── the certified cells ───────────────────────────────────────────────────
 
+#: The shapes each Qwen4 ModelCore calls this entry with, by ModelCore directory: the Qwen4 FP8
+#: ModelCore quantizes its hidden-2048 rows for the FP8 experts; the BF16 ModelCore never calls it.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": (
+        Cell(
+            why="Qwen4 tp1/tp2/tp4 decode, 1 row at hidden 2048",
+            spec=dict(tokens=1, hidden=2048, use_ue8m0=False),
+        ),
+        Cell(
+            why="Qwen4 decode, 16 rows == H/128 at hidden 2048: the scale buffer is square",
+            spec=dict(tokens=16, hidden=2048, use_ue8m0=False),
+        ),
+        Cell(
+            why="Qwen4 tp1/tp4/dep2/dep4 prefill step, 8192 rows at hidden 2048",
+            spec=dict(tokens=8192, hidden=2048, use_ue8m0=False),
+        ),
+    ),
+}
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying):  # noqa: F811 — pytest resolves the fixture by this name
     certifying(op)
     spec = cell.spec

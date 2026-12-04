@@ -1971,9 +1971,22 @@ def _create_usage_info(num_prompt_tokens,
 
 def maybe_transform_reasoning_effort(
     reasoning_effort: ReasoningEffort
-    | Literal["minimal", "low", "medium", "high", "xhigh", "max", "none"]
+    | Literal["minimal", "low", "medium", "high", "xhigh", "max", "none", "off",
+              "ultra"]
+    | int
+    | float
     | None
 ) -> ReasoningEffort | None:
+    if isinstance(reasoning_effort,
+                  (int, float)) and not isinstance(reasoning_effort, bool):
+        # A fraction of the most effort (the schema bounds it to [0, 1]);
+        # 0 asks for no explicit effort, as "none" does.
+        if reasoning_effort <= 0:
+            return None
+        if reasoning_effort < 1 / 3:
+            return ReasoningEffort.LOW
+        return (ReasoningEffort.MEDIUM if reasoning_effort < 2 /
+                3 else ReasoningEffort.HIGH)
     str_to_effort = {
         "low": ReasoningEffort.LOW,
         "medium": ReasoningEffort.MEDIUM,
@@ -1987,6 +2000,8 @@ def maybe_transform_reasoning_effort(
         # the nearest harmony level so harmony deployments keep working.
         "minimal": ReasoningEffort.LOW,
         "xhigh": ReasoningEffort.HIGH,
+        "off": None,
+        "ultra": ReasoningEffort.HIGH,
     }
     if reasoning_effort and not isinstance(reasoning_effort, ReasoningEffort):
         return str_to_effort[reasoning_effort]

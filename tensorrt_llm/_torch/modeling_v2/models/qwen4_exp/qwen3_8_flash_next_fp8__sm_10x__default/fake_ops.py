@@ -13,38 +13,6 @@ from tensorrt_llm._torch.modeling_v2._native import namespace_of
 _NS = namespace_of(__name__)
 
 
-def _host_query(qualname: str):
-    """Ops without tensor arguments answer a host-side question at setup; tracing never runs them."""
-
-    def fake(*args, **kwargs):
-        raise NotImplementedError(f"{qualname} is a setup-time query; call it outside tracing")
-
-    return torch.library.register_fake(qualname)(fake)
-
-
-_host_query(f"{_NS}::fp8_block_moe_tpb_workspace_bytes")
-
-
-@torch.library.register_fake(f"{_NS}::fp8_block_moe_tpb")
-def _(
-    logits,
-    xq,
-    xsf,
-    w1,
-    s1,
-    w2,
-    s2,
-    rank,
-    workspace,
-    enable_pdl=False,
-    sh_x=None,
-    sh_gu=None,
-    sh_gl=None,
-    sh_dn=None,
-):
-    return logits.new_empty((logits.shape[0], xq.shape[1]))
-
-
 @torch.library.register_fake(f"{_NS}::hc_allreduce_inject_norm")
 def _(
     partial,

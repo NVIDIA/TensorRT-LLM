@@ -432,13 +432,61 @@ class TestPythonChatTemplate:
 
         assert result == expected
         captured_conversation, captured_kwargs = inner_tokenizer.captured
-        assert captured_conversation == conversation
+        assert captured_conversation == [{"role": "user", "content": "hello"}]
         assert captured_kwargs == {
             "tools": tools,
             "tokenize": enable_tokenize,
             "add_generation_prompt": True,
             "thinking_effort": "high",
         }
+
+    # Guards a native renderer that deep-copies its input: it gets plain messages without the media.
+    def test_native_renderer_gets_messages_it_can_deep_copy(self):
+        import copy
+
+        class DeepCopyingTokenizer:
+            chat_template = None
+
+            def __init__(self):
+                self.captured = None
+
+            def apply_chat_template(self, conversation, **kwargs):
+                # A native renderer that copies its input, as Qwen4's does.
+                self.captured = copy.deepcopy(conversation)
+                return "native-rendered"
+
+        async def pending_image():
+            return None
+
+        image = pending_image()
+        placeholder = "<|vision_start|><|image_pad|><|vision_end|>"
+        conversation = [
+            ConversationMessage(
+                role="user",
+                content=placeholder + "What is in this image?",
+                media=[{"modality": "image", "data": image, "is_embedding": False}],
+                content_parts=[{"type": "image"}, "What is in this image?"],
+            )
+        ]
+        inner_tokenizer = DeepCopyingTokenizer()
+        try:
+            result = apply_chat_template(
+                model_type="kimi_linear",
+                tokenizer=TransformersTokenizer(inner_tokenizer),
+                processor=None,
+                conversation=conversation,
+                add_generation_prompt=True,
+                mm_placeholder_counts=[{placeholder: 1}],
+            )
+        finally:
+            image.close()
+
+        assert result == "native-rendered"
+        assert inner_tokenizer.captured == [
+            {"role": "user", "content": placeholder + "What is in this image?"}
+        ]
+        # The caller's conversation still holds its media for the input processor.
+        assert conversation[0]["media"][0]["data"] is image
 
     def test_explicit_jinja_template_takes_precedence(self):
         class NativeTokenizer:

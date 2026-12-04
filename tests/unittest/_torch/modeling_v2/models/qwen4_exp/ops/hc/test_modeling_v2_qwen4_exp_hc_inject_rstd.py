@@ -15,6 +15,7 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_inject_norm import (  # noqa: E501
     qwen4_exp_hc_inject_norm,
 )
@@ -23,6 +24,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_inject
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "qwen4_exp_hc_inject_rstd requires a CUDA device"
@@ -36,6 +38,32 @@ GAMMA_RMS = 0.477
 GAMMA_ABSMAX = 6.625
 #: rstd band, relative: an fp32 2560-term sum of squares and an fp32 rsqrt.
 RSTD_RTOL = 2.0**-16
+
+#: The Qwen4 ModelCores' sites from 4096 rows up, over 4 streams of 2048, at every layout (the
+#: residual is whole on every rank): after an attention / GDN block, after a MoE block
+#: (combine), and the statistic alone.
+_QWEN4_CELLS = tuple(
+    Cell(
+        why=f"Qwen4 {rows} rows, {why}: 4 x 2048, every layout",
+        spec=dict(rows=rows, hidden=2048, moe=moe, inject=inject),
+    )
+    for rows, moe, inject, why in (
+        (4096, False, True, "after an attention / GDN block, the smallest step"),
+        (32768, False, True, "after an attention / GDN block, a 32768-row prefill step"),
+        (4096, True, True, "after a MoE block, the smallest step"),
+        (32768, True, True, "after a MoE block, a 32768-row prefill step"),
+        (4096, False, False, "statistic only, the smallest step"),
+        (32768, False, False, "statistic only, a 32768-row prefill step"),
+    )
+)
+
+#: The shapes each ModelCore calls this entry with beyond its own cells, by ModelCore directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
 
 
 def _ulp_ratio(out: torch.Tensor, ref: torch.Tensor) -> float:
@@ -88,17 +116,18 @@ def _gamma(seed):
 
 def _build(spec, seed):
     rows, dtype = spec["rows"], torch.bfloat16
-    width = HC_COUNT * HIDDEN
+    hidden = spec.get("hidden", HIDDEN)
+    width = HC_COUNT * hidden
     g = torch.Generator(device=DEV).manual_seed(seed)
     hyper_input = (torch.randn(rows, width, generator=g, device=DEV) * 3.0).to(dtype)
     block_out = inject = shared = gate_logits = None
     if spec.get("inject", True):
-        block_out = (torch.randn(rows, HIDDEN, generator=g, device=DEV) * 2.0).to(dtype)
+        block_out = (torch.randn(rows, hidden, generator=g, device=DEV) * 2.0).to(dtype)
         inject = (2.0 * torch.sigmoid(torch.randn(rows, HC_COUNT, generator=g, device=DEV))).to(
             dtype
         )
     if spec.get("moe", False):
-        shared = (torch.randn(rows, HIDDEN, generator=g, device=DEV) * 2.0).to(dtype)
+        shared = (torch.randn(rows, hidden, generator=g, device=DEV) * 2.0).to(dtype)
         gate_logits = (torch.randn(rows, 1, generator=g, device=DEV) * 2.0).to(dtype)
     return hyper_input, block_out, inject, EPS, HC_COUNT, shared, gate_logits
 
@@ -107,7 +136,7 @@ def _seed(cell) -> int:
     return zlib.crc32(cell.why.encode()) % (2**31)
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
     certifying(op)
     args = _build(cell.spec, seed=_seed(cell))

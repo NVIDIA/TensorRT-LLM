@@ -25,7 +25,17 @@ Submodules may import ``openai_protocol`` (request/response types), which in
 turn imports the registry module. Nothing here may import ``openai_server``.
 """
 
-from . import beam, deepseek_v41, gpt_oss, kimi_k3, kimi_k31, mistral_native, musespark, nemotron
+from . import (
+    beam,
+    deepseek_v41,
+    gpt_oss,
+    kimi_k3,
+    kimi_k31,
+    mistral_native,
+    musespark,
+    nemotron,
+    qwen4,
+)
 
 __all__ = [
     "beam",
@@ -36,4 +46,5 @@ __all__ = [
     "mistral_native",
     "musespark",
     "nemotron",
+    "qwen4",
 ]

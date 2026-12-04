@@ -1,0 +1,22 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Aggregated serving of the Qwen4-35B-A3B BF16 checkpoint on one GB300 GPU: text and image input,
+# MTP speculative decoding with draft length 3. modeling_v2 (default auto) serves it with the ModelCore
+# qwen4_35b_a3b_bf16__sm_103__default. Each prompt is prefilled whole, up to max_num_tokens, without KV
+# block reuse (the architecture's default); the same ModelCore also runs chunked prefill and block reuse.
+# For the FP8 checkpoint use qwen4-35b-a3b-fp8.yaml.
+trust_remote_code: true
+max_batch_size: 16
+max_num_tokens: 32768
+# The vision encoder runs on a separate budget from the decoder.
+encoder_max_batch_size: 8
+encoder_max_num_tokens: 65536
+cuda_graph_config:
+  enable_padding: true
+  max_batch_size: 16
+kv_cache_config:
+  free_gpu_memory_fraction: 0.5
+speculative_config:
+  decoding_type: MTP
+  max_draft_len: 3

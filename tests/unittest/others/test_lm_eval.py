@@ -2065,3 +2065,35 @@ def test_dump_inference_results_keeps_token_id_prompts(tmp_path, prompt):
     assert record["input_ids"] == ([1, 3, 10, 13, 4] if prompt is None else [7, 8])
     if prompt is not None:
         tokenizer.encode.assert_called_once_with(prompt)
+
+
+# Guards renderers that reject unknown arguments: continue_final_message is passed only when true.
+@pytest.mark.parametrize("add_generation_prompt", [True, False])
+def test_chat_rendering_passes_continue_final_message_only_when_true(add_generation_prompt):
+    """False is the default, and a tokenizer's own renderer may reject the argument."""
+    from tensorrt_llm.evaluate.lm_eval import LmEvalWrapper
+
+    fake_llm = MagicMock()
+    wrapper = LmEvalWrapper(fake_llm)
+    wrapper.apply_chat_template([{"role": "user", "content": "hello"}],
+                                add_generation_prompt=add_generation_prompt)
+    kwargs = fake_llm.tokenizer.apply_chat_template.call_args.kwargs
+    expected = {} if add_generation_prompt else {"continue_final_message": True}
+    assert {k: v for k, v in kwargs.items() if k == "continue_final_message"} == expected
+
+    captured = {}
+
+    def _fake_trtllm_apply(**kwargs):
+        captured.update(kwargs)
+        return "<stub>"
+
+    mm_wrapper = _make_multimodal_wrapper()
+    with (
+        patch("tensorrt_llm.evaluate.lm_eval.resolve_hf_chat_template", return_value="<stub-template>"),
+        patch("tensorrt_llm.evaluate.lm_eval._resolve_content_format", return_value=ContentFormat.STRING),
+        patch("tensorrt_llm.evaluate.lm_eval.trtllm_apply_chat_template", _fake_trtllm_apply),
+    ):
+        mm_wrapper.apply_chat_template([{"role": "user", "content": "hello"}],
+                                       add_generation_prompt=add_generation_prompt)
+    mm_kwargs = captured["chat_template_kwargs"]
+    assert {k: v for k, v in mm_kwargs.items() if k == "continue_final_message"} == expected

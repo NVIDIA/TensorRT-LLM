@@ -43,6 +43,8 @@ from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.multimodal_data import \
     BaseModalityData as BaseModalityData
 from tensorrt_llm.inputs.multimodal_data import VideoData as VideoData
+from tensorrt_llm.inputs.qwen4_thinking import (
+    is_qwen4_tokenizer, normalize_qwen4_chat_template_kwargs)
 from tensorrt_llm.inputs.registry import (MULTIMODAL_PLACEHOLDER_REGISTRY,
                                           MultimodalPlaceholderPlacement)
 from tensorrt_llm.llmapi.llm_utils import ModelLoader
@@ -1462,10 +1464,22 @@ def apply_chat_template(
     tokenizer = dispatch.tokenizer
     if dispatch.kind == "native":
         native_kwargs = dict(chat_template_kwargs or {})
+        if is_qwen4_tokenizer(tokenizer):
+            # The Qwen4 renderer rejects effort names and kwargs it does not
+            # know; map them onto the three controls it reads.
+            native_kwargs = normalize_qwen4_chat_template_kwargs(native_kwargs)
         if documents is not None:
             native_kwargs["documents"] = documents
+        # A native renderer may deep-copy the messages, and a message's pending
+        # media coroutines cannot be copied. The content keeps the placeholders
+        # inserted for the model's content format.
+        messages = [{
+            key: value
+            for key, value in message.items()
+            if key not in ("media", "content_parts")
+        } for message in conversation]
         return tokenizer.apply_chat_template(
-            conversation,
+            messages,
             tools=tools,
             tokenize=enable_tokenize,
             add_generation_prompt=add_generation_prompt,

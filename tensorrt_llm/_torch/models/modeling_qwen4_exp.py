@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 import torch
 from torch import nn
 from transformers import PretrainedConfig
+from transformers.image_utils import make_flat_list_of_images
+from transformers.video_utils import make_batched_videos
 
 if TYPE_CHECKING:
     from ...models.modeling_utils import QuantConfig
@@ -1284,10 +1286,67 @@ _QWEN4_EXP_VL_PLACEHOLDER_METADATA = MultimodalPlaceholderMetadata(
 )
 
 
+class _ProcessorMixinHelpers:
+    """``ProcessorMixin`` members of transformers 5.8 that older releases lack.
+
+    A checkpoint's own processor (remote code) may be written against transformers 5.8: the
+    Qwen4-35B-A3B processor calls ``_process_images``, ``_process_videos``,
+    ``unused_input_names`` and ``skip_tensor_conversion``, which transformers 5.5 does not
+    have. The bodies follow transformers 5.8.
+    """
+
+    skip_tensor_conversion = ["video_metadata", "text_replacement_offsets"]
+
+    @property
+    def unused_input_names(self) -> List[str]:
+        return []
+
+    def _process_images(self, images, **kwargs):
+        processed_images = self.image_processor(images, **kwargs)
+        image_replacements = []
+        if getattr(self, "image_token", None) is not None:
+            for idx in range(len(make_flat_list_of_images(images))):
+                image_replacements.append(
+                    self.replace_image_token(processed_images, image_idx=idx, **kwargs)
+                )
+        return processed_images, image_replacements
+
+    def _process_videos(self, videos, **kwargs):
+        processed_videos = self.video_processor(videos, **kwargs)
+        video_replacements = []
+        if getattr(self, "video_token", None) is not None:
+            for idx in range(len(make_batched_videos(videos))):
+                video_replacements.append(
+                    self.replace_video_token(processed_videos, video_idx=idx, **kwargs)
+                )
+        return processed_videos, video_replacements
+
+
+def _add_processor_mixin_helpers(processor_cls: type) -> None:
+    """Give a checkpoint's processor class the ``_ProcessorMixinHelpers`` members it lacks.
+
+    Only a class loaded from the checkpoint (remote code) changes, and only by members that
+    neither it nor the installed transformers defines: with transformers 5.8 nothing changes.
+    """
+    if not processor_cls.__module__.startswith("transformers_modules."):
+        return
+    for name, member in vars(_ProcessorMixinHelpers).items():
+        if not name.startswith("__") and not hasattr(processor_cls, name):
+            setattr(processor_cls, name, member)
+
+
+class Qwen4ExpInputProcessor(Qwen3VLInputProcessorBase):
+    """Qwen3-VL input processing; the checkpoint's processor gets the helpers it lacks."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _add_processor_mixin_helpers(type(self.processor))
+
+
 @register_vision_encoder(Qwen3VisionModelBase, vlm_base_model=Qwen3VisionModel)
 @register_auto_model("Qwen4ExpForConditionalGeneration")
 @register_input_processor(
-    Qwen3VLInputProcessorBase,
+    Qwen4ExpInputProcessor,
     model_type="qwen4_exp",
     placeholder_metadata=_QWEN4_EXP_VL_PLACEHOLDER_METADATA,
 )

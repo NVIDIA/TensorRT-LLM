@@ -1,0 +1,19 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Qwen4-35B-A3B FP8, disaggregated serving: generation (decode) worker, one GB300 GPU.
+# Pair with qwen4-35b-a3b-fp8-disagg-ctx.yaml. MTP runs here only, not on the context worker.
+trust_remote_code: true
+max_batch_size: 16
+cuda_graph_config:
+  enable_padding: true
+  max_batch_size: 16
+kv_cache_config:
+  free_gpu_memory_fraction: 0.5
+  mamba_ssm_cache_dtype: bfloat16
+cache_transceiver_config:
+  backend: NIXL
+  transceiver_runtime: PYTHON
+speculative_config:
+  decoding_type: MTP
+  max_draft_len: 3

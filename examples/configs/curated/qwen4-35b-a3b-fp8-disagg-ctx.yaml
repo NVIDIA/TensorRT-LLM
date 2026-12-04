@@ -1,0 +1,18 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Qwen4-35B-A3B FP8, disaggregated serving: context (prefill) worker, one GB300 GPU.
+# Pair with qwen4-35b-a3b-fp8-disagg-gen.yaml. The handoff carries recurrent and PLE state:
+# both workers set cache_transceiver_config.transceiver_runtime to PYTHON and the same
+# mamba_ssm_cache_dtype. NIXL over UCX needs the CUDA transports: if the image sets UCX_TLS,
+# include cuda_copy and cuda_ipc in it.
+trust_remote_code: true
+max_batch_size: 16
+enable_chunked_prefill: true
+disable_overlap_scheduler: true
+kv_cache_config:
+  free_gpu_memory_fraction: 0.5
+  mamba_ssm_cache_dtype: bfloat16
+cache_transceiver_config:
+  backend: NIXL
+  transceiver_runtime: PYTHON

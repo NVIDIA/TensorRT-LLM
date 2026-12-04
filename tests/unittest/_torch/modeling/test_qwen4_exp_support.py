@@ -159,6 +159,66 @@ def test_composite_config_preserves_vision_without_remote_code(tmp_path) -> None
     assert config.vision_config.out_hidden_size == config.text_config.hidden_size
 
 
+# Guards that a config.json of the release architecture (qwen4_moe) loads as the qwen4_exp configs.
+@pytest.mark.parametrize("language_model_only", [False, True])
+def test_qwen4_moe_release_config_loads_as_qwen4_exp(tmp_path, language_model_only) -> None:
+    """The release checkpoints name the architecture qwen4_moe / Qwen4MoeForConditionalGeneration."""
+    from tensorrt_llm._torch.configs import Qwen4ExpConfig, Qwen4ExpTextConfig
+    from tensorrt_llm._torch.pyexecutor.config_utils import (
+        canonical_model_type,
+        canonicalize_config_dict,
+        load_pretrained_config,
+    )
+
+    text_config = {**_text_config_dict(), "model_type": "qwen4_moe_text"}
+    text_config.pop("architectures")
+    config_dict = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "language_model_only": language_model_only,
+        "text_config": text_config,
+        "vision_config": {
+            "model_type": "qwen4_moe_vision",
+            "depth": 2,
+            "hidden_size": 64,
+            "num_heads": 4,
+            "out_hidden_size": text_config["hidden_size"],
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config_dict))
+
+    config = load_pretrained_config(str(tmp_path))
+
+    if language_model_only:
+        assert isinstance(config, Qwen4ExpTextConfig)
+        assert config.architectures == ["Qwen4ExpForCausalLM"]
+    else:
+        assert isinstance(config, Qwen4ExpConfig)
+        assert config.architectures == ["Qwen4ExpForConditionalGeneration"]
+        assert config.vision_config.model_type == "qwen4_exp_vision"
+    canonical = canonicalize_config_dict(config_dict)
+    assert canonical["model_type"] == "qwen4_exp"
+    assert canonical["text_config"]["model_type"] == "qwen4_exp_text"
+    assert config_dict["model_type"] == "qwen4_moe"  # the input is not modified
+    assert canonicalize_config_dict({"model_type": "llama"}) == {"model_type": "llama"}
+    assert canonical_model_type("qwen4_moe") == "qwen4_exp"
+    assert canonical_model_type("llama") == "llama"
+
+
+# Guards the image placeholders for callers that pass the config.json model type (qwen4_moe).
+def test_qwen4_moe_model_type_resolves_the_multimodal_placeholders() -> None:
+    """Callers that pass the config.json model type (qwen4_moe) get the qwen4_exp placeholders."""
+    from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY as registry
+
+    assert registry.is_valid("qwen4_moe", "image")
+    assert registry.get_placeholder("qwen4_moe", "image") == registry.get_placeholder(
+        "qwen4_exp", "image"
+    )
+    assert registry.get_registered_modalities("qwen4_moe") == registry.get_registered_modalities(
+        "qwen4_exp"
+    )
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("language_model_only", [False, True])
 def test_fp8_config_preserves_mtp_exclusions(tmp_path: Path, language_model_only: bool) -> None:
@@ -1749,3 +1809,43 @@ def test_pp2_stage_ownership_and_handoff_width(
         skipped_embedding = model.model.embed_tokens.skip_forward(torch.arange(3, device="cuda:0"))
         handoff = skipped_embedding.new_empty(skipped_embedding.shape[0], model.model.hc_dim)
         assert handoff.shape == (3, config.hc_count * config.hidden_size)
+
+
+# Guards a checkpoint processor written for a newer transformers: it gets only the helpers it lacks.
+def test_checkpoint_processor_gets_only_the_helpers_it_lacks() -> None:
+    import numpy as np
+
+    from tensorrt_llm._torch.models.modeling_qwen4_exp import _add_processor_mixin_helpers
+
+    class ImageProcessor:
+        def __call__(self, images, **kwargs):
+            return {"image_grid_thw": [(1, 2, 2 * (i + 1)) for i in range(len(images))]}
+
+    def processor_class(module: str) -> type:
+        class Processor:
+            image_token = "<pad>"
+            image_processor = ImageProcessor()
+
+            def replace_image_token(self, image_inputs, image_idx, **kwargs):
+                t, h, w = image_inputs["image_grid_thw"][image_idx]
+                return self.image_token * (t * h * w // 4)
+
+            @property
+            def unused_input_names(self):
+                return ["kept"]
+
+        Processor.__module__ = module
+        return Processor
+
+    remote = processor_class("transformers_modules.checkpoint.processing")
+    _add_processor_mixin_helpers(remote)
+    images = [np.zeros((8, 8, 3), dtype=np.uint8)] * 2
+    _, replacements = remote()._process_images(images)
+    assert replacements == ["<pad>", "<pad><pad>"]
+    assert remote.skip_tensor_conversion == ["video_metadata", "text_replacement_offsets"]
+    # A member the class defines itself stays.
+    assert remote().unused_input_names == ["kept"]
+
+    library = processor_class("transformers.models.checkpoint.processing")
+    _add_processor_mixin_helpers(library)
+    assert not hasattr(library, "_process_images")

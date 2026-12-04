@@ -4,9 +4,10 @@
 
 ``_First2`` receives data from the peer CTAs of its cluster through shared-memory mailboxes
 credited with ``st.async``: the family kernel receives the K half's block rows (``bbar``, folded
-sites only) and the cluster's row partials (``rbar``); the FP8 target's copy receives the row
-partials (``rbar``). ``st.async``'s complete-tx releases at cluster scope, so the receiver's
-mailbox reads must be ordered by a cluster-scope acquire; ``cute.arch.mbarrier_wait`` and an
+sites only) and the cluster's row partials (``rbar``); the FP8 ModelCores' copy
+(``qwen4_exp_hc_decode_rows_tc__decode``) receives the row partials (``rbar``). ``st.async``'s
+complete-tx releases at cluster scope, so the receiver's mailbox reads must be ordered by a
+cluster-scope acquire; ``cute.arch.mbarrier_wait`` and an
 inline ``mbarrier.try_wait`` without a scope acquire at CTA scope only. Both kernels use a relaxed
 cluster-scope try-wait followed by ``fence.acquire.sync_restrict::shared::cluster.cluster`` at
 every mailbox wait, which orders the reads without the L1 invalidation an acquire-qualified
@@ -26,13 +27,7 @@ _QWEN4_EXP = Path(tensorrt_llm.__file__).parent.joinpath(
     "_torch", "modeling_v2", "models", "qwen4_exp"
 )
 _FAMILY = _QWEN4_EXP / "ops" / "hc" / "qwen4_exp_hc_decode_rows_tc.py"
-_FP8_TARGET = (
-    _QWEN4_EXP
-    / "qwen3_8_flash_next_fp8__sm_10x__default"
-    / "ops"
-    / "hc"
-    / "qwen4_exp_hc_decode_rows_tc__decode.py"
-)
+_FP8_TARGET = _QWEN4_EXP / "ops" / "hc" / "qwen4_exp_hc_decode_rows_tc__decode.py"
 _WAIT = "prims.mbarrier_try_wait_parity"
 _FENCE = "prims.fence_sync_restrict"
 

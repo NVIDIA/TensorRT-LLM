@@ -147,12 +147,14 @@ def _qwen4_exp_config(text_overrides=None, **vision_overrides):
 
 
 def _model_config(spec_config=None, pretrained_config=None, **mapping_kwargs) -> ModelConfig:
-    """The loaded config; the checkpoint's own KV is bf16 (no KV-cache algorithm)."""
+    """The loaded config: the NVFP4 export's weight quantization as the engine resolves it
+    (MIXED_PRECISION; `qwen4_exp` routes unquantized weights for Qwen4-35B-A3B only), and its
+    own KV in bf16 (no KV-cache algorithm)."""
     return ModelConfig(
         pretrained_config=pretrained_config or _qwen4_exp_config(),
         mapping=Mapping(**mapping_kwargs),
         spec_config=spec_config,
-        quant_config=QuantConfig(kv_cache_quant_algo=None),
+        quant_config=QuantConfig(quant_algo=QuantAlgo.MIXED_PRECISION, kv_cache_quant_algo=None),
     )
 
 
