@@ -130,6 +130,9 @@ class FakeLlmArgs:
     prometheus_metrics_config: Any = None
     quant_config: Any = None
     max_seq_len: Optional[int] = None
+    max_num_tokens: Optional[int] = 8192
+    enable_chunked_prefill: bool = False
+    context_parallel_size: int = 1
     max_batch_size: Optional[int] = 2048  # get_server_info reads it
     parallel_config: Any = field(
         default_factory=lambda: SimpleNamespace(
