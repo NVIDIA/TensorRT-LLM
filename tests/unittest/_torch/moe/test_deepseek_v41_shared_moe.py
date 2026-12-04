@@ -14,8 +14,11 @@
 # limitations under the License.
 """Quantized DS-V4.1 routed/shared MoE parity with real MPI reductions."""
 
+import os
 import pickle
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from itertools import repeat
 from typing import NamedTuple
 
@@ -155,6 +158,19 @@ def _nvfp4_input(x: torch.Tensor, scale: torch.Tensor) -> Fp4QuantizedTensor:
     return Fp4QuantizedTensor(*mhc_boundary.nvfp4_quantize(x, scale.view(1)), is_sf_swizzled=False)
 
 
+@contextmanager
+def _preserve_env_var(name: str) -> Iterator[None]:
+    """Restore ``os.environ[name]`` on exit, removing it if originally unset."""
+    previous = os.environ.get(name)
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = previous
+
+
 def _run_shared_moe(
     ep_size: int,
     attention_dp: bool,
@@ -212,6 +228,9 @@ def _run_shared_moe(
         torch.device(f"cuda:{local_rank}"),
         torch.inference_mode(),
         pytest.MonkeyPatch.context() as env,
+        _preserve_env_var("NVSHMEM_QP_DEPTH")
+        if comm_method == "DEEPEPLOWLATENCY"
+        else nullcontext(),
     ):
         env.setenv("TRTLLM_FORCE_COMM_METHOD", comm_method)
         torch.manual_seed(1701)
