@@ -531,12 +531,14 @@ later need etcd discovery instead. Each worker must advertise an address the fro
 
 ```bash
 # first node: prefill worker
+export TRTLLM_DISAGG_SHARED_DRAFT_KV=1
 DYN_TCP_RPC_HOST=<FIRST_NODE_ADDRESS> <DYNAMO_VENV>/bin/python3 -m dynamo.trtllm --model-path <TARGET_CHECKPOINT> \
   --served-model-name beam-nvfp4 --extra-engine-args beam-dynamo-disagg-ctx.yaml \
   --disaggregation-mode prefill --dyn-reasoning-parser beam --dyn-tool-call-parser beam \
   --custom-jinja-template <TARGET_CHECKPOINT>/chat_template.jinja &
 
 # second node: decode worker
+export TRTLLM_DISAGG_SHARED_DRAFT_KV=1
 DYN_TCP_RPC_HOST=<SECOND_NODE_ADDRESS> <DYNAMO_VENV>/bin/python3 -m dynamo.trtllm --model-path <TARGET_CHECKPOINT> \
   --served-model-name beam-nvfp4 --extra-engine-args beam-dynamo-disagg-gen.yaml \
   --disaggregation-mode decode --dyn-reasoning-parser beam --dyn-tool-call-parser beam \
