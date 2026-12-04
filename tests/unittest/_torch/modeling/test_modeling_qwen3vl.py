@@ -1783,7 +1783,9 @@ def test_qwen2_5_image_and_video_embeddings_match_processor_path() -> None:
     "make,error",
     [
         (lambda shape: torch.full(shape, float("nan"), dtype=torch.float16), "finite"),
+        (lambda shape: torch.full(shape, float("inf")), "finite"),
         (lambda shape: torch.ones(shape, dtype=torch.int32), "dtype"),
+        (lambda shape: torch.ones(shape, dtype=torch.float64), "dtype"),
         (
             lambda shape: torch.full(shape, -_MAX_EMBEDDING_MAGNITUDE * 1.01, dtype=torch.bfloat16),
             "magnitude",
@@ -1794,16 +1796,31 @@ def test_qwen2_5_image_and_video_embeddings_match_processor_path() -> None:
         ),
         (lambda shape: torch.ones(shape).to_sparse(), "dense tensor"),
         (lambda shape: torch.ones(shape, device="meta"), "dense tensor"),
+        # An undecoded payload given as the modality's whole value.
+        (lambda shape: "AAAA", "tensor or a sequence of items"),
     ],
-    ids=["nan", "integer", "below-minimum", "bf16-maximum", "sparse", "meta"],
+    ids=[
+        "nan",
+        "inf",
+        "integer",
+        "float64",
+        "below-minimum",
+        "bf16-maximum",
+        "sparse",
+        "meta",
+        "string",
+    ],
 )
 def test_invalid_embedding_rejects_only_its_request(make, error) -> None:
     processor, width = _make_qwen_vl_embedding_processor("qwen3", [11, 12, 13])
 
-    def attach(tensor: torch.Tensor):
+    def attach(embedding):
+        items = embedding
+        if isinstance(embedding, torch.Tensor):
+            items = [{"mm_embeddings": embedding, "image_grid_thw": [1, 2, 2]}]
         return processor.attach_multimodal_embeddings(
             {"prompt": "<|vision_start|><|image_pad|><|vision_end|>Describe."},
-            {"image": [{"mm_embeddings": tensor, "image_grid_thw": [1, 2, 2]}]},
+            {"image": items},
             SamplingParams(),
         )
 
@@ -1811,6 +1828,7 @@ def test_invalid_embedding_rejects_only_its_request(make, error) -> None:
         attach(make((1, width)))
     good = torch.arange(2 * width, dtype=torch.float32)[::2].unsqueeze(0)
     good[0, 0] = _MAX_EMBEDDING_MAGNITUDE
+    good[0, 1] = -_MAX_EMBEDDING_MAGNITUDE
     good.requires_grad_()
     ids, extra = attach(good)
     assert ids == [11, 12, 13]
