@@ -352,6 +352,22 @@ def test_radio_blocks_cuda_graph_matches_eager_multi_context(tiny_vit_config):
     expected_pos = torch.cat([patch_gen.get_pos_enc(input_size=s) for s in image_sizes], dim=1)
     torch.testing.assert_close(full_pos, expected_pos, rtol=0, atol=0)
     torch.testing.assert_close(out_patches, embedded + expected_pos, rtol=0, atol=0)
+    # Trailing-patch fallback (patches.shape[1] > pos_len): only the prefix rows
+    # receive positional encodings, trailing rows stay untouched, and two
+    # torch.cat calls occur (one for full_pos_enc, one for the padded output).
+    trailing = torch.randn(1, 2, embedded.shape[-1], device=device, dtype=dtype)
+    padded_embedded = torch.cat([embedded, trailing], dim=1)
+    with torch.no_grad():
+        with mock.patch.object(torch, "cat", wraps=torch.cat) as pad_cat_spy:
+            pad_out, pad_full_pos = patch_gen.apply_pos_enc_dynamic(padded_embedded, image_sizes)
+    assert pad_cat_spy.call_count == 2
+    assert pad_full_pos is not None
+    assert pad_full_pos.shape[1] == embedded.shape[1]
+    torch.testing.assert_close(pad_full_pos, expected_pos, rtol=0, atol=0)
+    torch.testing.assert_close(
+        pad_out[:, : embedded.shape[1], :], embedded + expected_pos, rtol=0, atol=0
+    )
+    torch.testing.assert_close(pad_out[:, embedded.shape[1] :, :], trailing, rtol=0, atol=0)
     # Empty image_sizes should return patches untouched without allocating.
     empty_out, empty_pos = patch_gen.apply_pos_enc_dynamic(embedded, [])
     assert empty_out is embedded
