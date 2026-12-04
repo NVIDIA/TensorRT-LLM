@@ -10,6 +10,36 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 
 
+def _gpu_lo_cut(
+    manager: "KVCacheManagerV2", kv_cache: object, reused: int, per_block: int
+) -> Optional[int]:
+    """A reused history whose pages are locked in gpu.lo (read where they are) must fit it: the tokens of the blocks
+    that fit (with a tenth of it left to the other requests), or None when the whole reuse fits."""
+    capacity = getattr(manager, "_cache_levels_capacity", None)
+    if capacity is None:
+        return None
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
+
+    native, level1 = manager.impl, CacheLevel(capacity.level1)
+    pools = native.get_life_cycle_pool_group_indices(level1)
+    stats = native.get_storage_statistics(level1)
+    for layer_group in range(len(pools)):
+        if not native.is_read_in_place_layer_group(layer_group):
+            continue
+        total = int(stats[int(pools[layer_group])].total)
+        limit = max(1, total - max(1, total // 10))
+        levels = kv_cache.get_page_info(layer_group)["level"][: -(-reused // per_block)]
+        in_gpu_lo = [
+            block
+            for block, level in enumerate(levels)
+            if int(level) > 0
+            and int(native.return_level(CacheLevel(int(level)), layer_group)) == capacity.level1
+        ]
+        if len(in_gpu_lo) > limit:
+            return in_gpu_lo[limit] * per_block
+    return None
+
+
 def reuse_cut(manager: "KVCacheManagerV2", kv_cache: object) -> Optional[int]:
     """The number of tokens the reuse of ``kv_cache`` has to be cut to, or None when it may stay as it is."""
     native = manager.impl
@@ -17,6 +47,10 @@ def reuse_cut(manager: "KVCacheManagerV2", kv_cache: object) -> Optional[int]:
         return None
     reused = int(kv_cache.num_committed_tokens)
     per_block = int(manager.tokens_per_block)
+    if reused > 0:
+        cut = _gpu_lo_cut(manager, kv_cache, reused, per_block)
+        if cut is not None:
+            return cut
     if reused <= 0 or reused % per_block == 0:
         return None  # the reuse ends at a block boundary: no reused block is written into
     from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel, CachePrecision, TransitionKind

@@ -307,3 +307,34 @@ def test_the_gpu_levels_take_the_gpu_budget_of_main():
         split = level_bytes(b.manager, 0) + level_bytes(b.manager, 1)
     assert split == pytest.approx(mains, rel=0.05)
     torch.cuda.synchronize()
+
+
+def test_a_reused_history_read_in_gpu_lo_is_cut_to_what_gpu_lo_holds():
+    """cold_page_v2: a reused history comes back into gpu.lo, where it is read. A reuse longer than gpu.lo holds is
+    cut to the blocks that fit (a tenth of gpu.lo stays for the other requests; the rest is computed again) instead
+    of a request that is never admitted."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.reuse import reuse_cut
+
+    native = SimpleNamespace(
+        has_virtual_levels=True,
+        get_life_cycle_pool_group_indices=lambda level: [0],
+        get_storage_statistics=lambda level: [SimpleNamespace(total=20)],
+        is_read_in_place_layer_group=lambda group: True,
+        return_level=lambda level, group: 1,  # host.lo (level 2) comes back into gpu.lo (level 1)
+    )
+    manager = SimpleNamespace(
+        impl=native, tokens_per_block=32, _cache_levels_capacity=SimpleNamespace(level1=1)
+    )
+
+    def cache(blocks):
+        return SimpleNamespace(
+            num_committed_tokens=blocks * 32,
+            get_page_info=lambda group: {"level": np.full(blocks, 2)},
+        )
+
+    assert reuse_cut(manager, cache(40)) == 18 * 32
+    assert reuse_cut(manager, cache(10)) is None
