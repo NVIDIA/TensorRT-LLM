@@ -15,11 +15,15 @@
 """trtllm::fmha_paged_context_fp8: causal FP8 paged-KV context attention through the trtllm-gen runner."""
 
 import math
+import os
+import pathlib
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
-from utils.util import skip_pre_blackwell
+from utils.util import skip_pre_blackwell, stage_headerless_trtllm_package
 
 import tensorrt_llm  # noqa: F401  (loads the trtllm ops)
 
@@ -391,6 +395,67 @@ def test_fmha_paged_context_fp8_stage256_runs_precompiled_kernel():
         torch.cuda.synchronize()
     names = {e.key for e in prof.key_averages()}
     assert any(n.endswith("ContextStageKv256E4") for n in names), names
+
+
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="stage-256 cubins exist for SM100 / SM103",
+)
+def test_fmha_paged_context_fp8_precompiled_without_jit_headers(tmp_path):
+    """Precompiled FMHA runs without JIT headers or pip when JIT disk cache is off."""
+    shadow_site, shadow_pkg, fake_bin = stage_headerless_trtllm_package(tmp_path)
+    tests_unittest_dir = pathlib.Path(__file__).resolve().parents[2]
+
+    expected_missing = str(shadow_pkg / "include" / "trtllm_gen_kernels" / "fmha")
+    check_code = (
+        "import pathlib, sys, torch, tensorrt_llm\n"
+        "shadow_pkg = pathlib.Path(sys.argv[1]).resolve()\n"
+        "expected_missing = sys.argv[2]\n"
+        "assert pathlib.Path(tensorrt_llm.__file__).parent.resolve() == shadow_pkg\n"
+        "from _torch.attention.test_fmha_paged_context_fp8 import _HEAD_DIM, _make_case\n"
+        "q_lens, kv_lens = [300, 77], [428, 77]\n"
+        "num_heads_q, num_heads_kv = 16, 1\n"
+        "q, pool, block_tables, seq_lens, cu_q, cu_kv, scale_bmm1, _ = _make_case(\n"
+        "    q_lens, kv_lens, num_heads_q, num_heads_kv\n"
+        ")\n"
+        "scale_out = torch.ones(1, dtype=torch.float32, device='cuda')\n"
+        "out = torch.full(\n"
+        "    (q.shape[0], num_heads_q * _HEAD_DIM), 7.0, dtype=torch.bfloat16, device='cuda'\n"
+        ")\n"
+        "assert torch.ops.trtllm.fmha_paged_context_fp8(\n"
+        "    q, pool, block_tables, seq_lens, cu_q, cu_kv, out, scale_bmm1, scale_out,\n"
+        "    max(q_lens), max(kv_lens), _HEAD_DIM,\n"
+        ")\n"
+        "torch.cuda.synchronize()\n"
+        "assert torch.isfinite(out).all() and not (out == 7.0).all()\n"
+        "try:\n"
+        "    torch.ops.trtllm.fmha_paged_context_fp8(\n"
+        "        q, pool, block_tables, seq_lens, cu_q, cu_kv, out, scale_bmm1, scale_out,\n"
+        "        max(q_lens), max(kv_lens), 128, True,\n"
+        "    )\n"
+        "except RuntimeError as exc:\n"
+        "    msg = str(exc)\n"
+        "    assert 'FMHA NVRTC kernel headers (KernelParams.h, KernelParamsDecl.h) not found' in msg, msg\n"
+        "    assert expected_missing in msg, msg\n"
+        "else:\n"
+        "    raise AssertionError('Expected RuntimeError on NVRTC path when FMHA headers are absent')\n"
+    )
+    check_env = os.environ.copy()
+    check_env["PATH"] = f"{fake_bin}{os.pathsep}{check_env.get('PATH', '')}"
+    py_paths = [str(shadow_site), str(tests_unittest_dir)]
+    if check_env.get("PYTHONPATH"):
+        py_paths.append(check_env["PYTHONPATH"])
+    check_env["PYTHONPATH"] = os.pathsep.join(py_paths)
+    check_env["TRTLLM_TG_JIT_CACHE_ENABLE"] = "0"
+    check_res = subprocess.run(
+        [sys.executable, "-c", check_code, str(shadow_pkg), expected_missing],
+        capture_output=True,
+        text=True,
+        cwd=str(shadow_site),
+        env=check_env,
+        timeout=300,
+    )
+    assert check_res.returncode == 0, check_res.stdout + check_res.stderr
 
 
 @pytest.mark.skipif(
