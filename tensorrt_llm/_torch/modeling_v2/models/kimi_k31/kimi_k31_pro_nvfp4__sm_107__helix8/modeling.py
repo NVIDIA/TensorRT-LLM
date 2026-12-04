@@ -175,7 +175,6 @@ _DRAFT_HISTORY_DTYPE = torch.float8_e4m3fn
 _K31 = MappingProxyType(
     {
         "hidden_size": 7168,
-        "num_hidden_layers": 93,
         "vocab_size": 163840,
         "num_attention_heads": 96,
         "q_lora_rank": 1536,
