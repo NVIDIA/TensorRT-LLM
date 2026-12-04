@@ -308,15 +308,24 @@ def test_fused_qk_norm_rope(
         position_ids,
     )
 
-    # Compare outputs from custom kernel vs reference implementation
+    rtol, atol = (1e-3, 2e-2) if dtype == torch.float16 else (5e-2, 1e-1)
     torch.testing.assert_close(
         output,
         ref_output,
-        rtol=5e-2,
-        atol=1e-1,
+        rtol=rtol,
+        atol=atol,
     )
     v_offset = (num_heads_q + num_heads_k) * head_dim
     torch.testing.assert_close(output[:, v_offset:], qkv_copy[:, v_offset:], rtol=0, atol=0)
+
+    if dtype == torch.float16:
+        # Check aggregate Q/K precision separately from per-element error near zero.
+        reference_qk = ref_output[:, :v_offset].float()
+        qk_error = output[:, :v_offset].float() - reference_qk
+        relative_rms_error = torch.linalg.vector_norm(qk_error) / torch.linalg.vector_norm(
+            reference_qk
+        )
+        assert relative_rms_error.item() <= torch.finfo(dtype).eps
 
 
 @pytest.mark.parametrize("is_neox", [False, True])
@@ -329,6 +338,21 @@ def test_fused_qk_norm_rope_fp16_head_dim_256(is_neox: bool) -> None:
         partial_rotary_factor=1.0,
         is_neox=is_neox,
         dtype=torch.float16,
+    )
+
+
+@pytest.mark.parametrize("dtype", dtypes)
+@pytest.mark.parametrize("rotary_dim", [32, 48])
+def test_fused_qk_norm_rope_neox_partial_rotary(dtype: torch.dtype, rotary_dim: int) -> None:
+    """Check NeoX pairing for rotary halves that span 8 or 12 lanes."""
+    head_dim = 64
+    test_fused_qk_norm_rope(
+        head_dim=head_dim,
+        num_heads_group=(8, 1, 1),
+        num_tokens=3,
+        partial_rotary_factor=rotary_dim / head_dim,
+        is_neox=True,
+        dtype=dtype,
     )
 
 

@@ -319,17 +319,19 @@ __device__ __forceinline__ void fusedQKNormRopeHead(vec_T vec, OutT* qkv_out, in
     {
         // Before data exchange with in warp, we need to sync.
         __syncwarp();
-        int pairOffset = (rotary_dim / 2) / numElemsPerThread;
-        // Get the data from the other half of the warp.
+        int const pairOffset = (rotary_dim / 2) / numElemsPerThread;
+        bool const isFirstRotaryHalf = laneId < pairOffset;
+        // The rotary halves can span a non-power-of-two number of lanes.
+        int const partnerLane = isFirstRotaryHalf ? laneId + pairOffset : laneId - pairOffset;
         for (int i = 0; i < numElemsPerThread; i++)
         {
-            elements2[i] = __shfl_xor_sync(0xffffffff, elements[i], pairOffset);
-            if (laneId < pairOffset)
+            elements2[i] = __shfl_sync(0xffffffff, elements[i], partnerLane);
+            if (isFirstRotaryHalf)
             {
                 elements2[i] = -elements2[i];
             }
         }
-        // __shfl_xor_sync does not provide memfence. Need to sync again.
+        // __shfl_sync does not imply a memory barrier.
         __syncwarp();
     }
 
