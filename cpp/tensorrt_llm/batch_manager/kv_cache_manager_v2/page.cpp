@@ -72,22 +72,31 @@ Page::~Page()
                 if (manager->lockStepDiskIo())
                 {
                     diskIoTicket.reset();
+                    diskBackgroundWrite.reset();
                     pendingWriteOutTicket.reset();
                     manager->releaseSlot(lifeCycle, cacheLevel, std::move(s));
                 }
                 else
                 {
                     auto holdTicket = std::move(diskIoTicket);
+                    auto bgWrite = diskBackgroundWrite.lock();
+                    diskBackgroundWrite.reset();
                     if (pendingWriteOutTicket && pendingWriteOutTicket->query() == DiskReadStatus::kPending)
                     {
                         if (holdTicket && holdTicket->query() == DiskReadStatus::kPending
                             && holdTicket != pendingWriteOutTicket)
                         {
+                            if (bgWrite)
+                            {
+                                promoteBackgroundDiskWrites(*bgWrite);
+                            }
                             static_cast<void>(holdTicket->wait());
                         }
                         holdTicket = std::move(pendingWriteOutTicket);
+                        bgWrite.reset();
                     }
-                    manager->releaseSlot(lifeCycle, cacheLevel, std::move(s), std::move(holdTicket));
+                    manager->releaseSlot(
+                        lifeCycle, cacheLevel, std::move(s), std::move(holdTicket), std::move(bgWrite));
                 }
             }
         });
@@ -287,7 +296,9 @@ SharedPtr<CommittedPage> UncommittedPage::convertToCommitted(
     committed->ioFailed = ioFailed;
     bool const hadDiskTickets = diskIoTicket != nullptr || pendingWriteOutTicket != nullptr;
     committed->diskIoTicket = std::move(diskIoTicket);
+    committed->diskBackgroundWrite = std::move(diskBackgroundWrite);
     committed->pendingWriteOutTicket = std::move(pendingWriteOutTicket);
+    diskBackgroundWrite.reset();
     if (hadDiskTickets)
     {
         manager->rebindPageInDiskBatches(this, committed);

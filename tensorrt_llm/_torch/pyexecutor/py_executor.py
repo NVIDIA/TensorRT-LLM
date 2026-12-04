@@ -137,6 +137,7 @@ from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
                                            MixedMambaHybridCacheManager)
 from .kv_cache_load import KvLoadTracker, aggregate_load
 from .kv_cache_stats import (ConversationActivityStats,
+                             KVCacheV2IterationStatsReport,
                              append_kv_cache_iteration_stats)
 # yapf: disable
 from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, ExecutorRequest,
@@ -4121,7 +4122,8 @@ class PyExecutor:
                     and self._last_kv_iter_stats_fetch_iter != stats.iter):
                 self._latest_kv_iter_stats = kv_cache_manager.get_iteration_stats(
                 )
-                if (self._latest_kv_iter_stats is not None and
+                if (isinstance(self._latest_kv_iter_stats,
+                               KVCacheV2IterationStatsReport) and
                         self._latest_kv_iter_stats.disk_io_stats is not None):
                     target_disk = self._latest_kv_iter_stats.disk_io_stats
                     cross_kv_cache_manager = (
@@ -4166,13 +4168,6 @@ class PyExecutor:
         }
         append_kv_cache_iteration_stats(rank_metrics,
                                         self._latest_kv_iter_stats)
-        if (not consume_deltas and "iterDiskIo" not in rank_metrics
-                and self._is_kv_manager_v2):
-            gauge_snapshot = cast(
-                KVCacheManagerV2,
-                kv_cache_manager).get_disk_io_gauge_snapshot()
-            if gauge_snapshot is not None:
-                rank_metrics["iterDiskIo"] = gauge_snapshot
 
         paused_requests = (scheduled_batch.paused_requests +
                            scheduled_batch.recompute_paused_requests)
@@ -5333,7 +5328,6 @@ class PyExecutor:
                     # its record.
                     self._process_close_out_iter_stats(iter_stats,
                                                        iter_start_time)
-                    self._maintain_kv_disk_tier()
                     self._maybe_emit_quiescent_stats(engine_idle=False)
                     self.disagg.pace_idle()
 
@@ -6629,6 +6623,14 @@ class PyExecutor:
             return
         kv_cache_manager.maintain_host_reserve()
         kv_cache_manager._maybe_log_disk_io()
+
+    def _pace_idle_for_disk_onboards(self, slept: bool) -> None:
+        """Sleep briefly on idle passes while requests are waiting on disk onboarding."""
+        if (not slept and self._is_kv_manager_v2 and getattr(
+                self.kv_cache_manager, "_disk_tier_enabled", False) is True
+                and cast(KVCacheManagerV2,
+                         self.kv_cache_manager).num_context_onboards > 0):
+            time.sleep(0.001)
 
     def _commit_kv_cache_stats(self,
                                scheduled_batch: ScheduledRequests) -> None:
@@ -8334,12 +8336,8 @@ class PyExecutor:
                 self._flush_iter_stats_synced()
 
                 if not can_queue:
-                    self.disagg.pace_idle()
-                    if (self._is_kv_manager_v2
-                            and self.kv_cache_transceiver is None
-                            and getattr(self.kv_cache_manager,
-                                        "num_context_onboards", 0) > 0):
-                        time.sleep(0.001)
+                    self._pace_idle_for_disk_onboards(
+                        bool(self.disagg.pace_idle()))
 
                 self.iter_counter += 1
 
@@ -8893,11 +8891,14 @@ class PyExecutor:
             mgr.flush_deferred_closes()
         if getattr(mgr, "_disk_tier_enabled", False) is True:
             # Cancel in-flight onboards before adjust() shrinks pools so onboarding caches
-            # do not hold disk/host pages across rebalance.
-            mgr.cancel_all_context_onboards()
+            # do not hold disk/host pages across rebalance, and let cancelled requests re-onboard.
+            for cancelled_req in mgr.cancel_all_context_onboards():
+                self._prefetched_request_ids.discard(
+                    cancelled_req.py_request_id)
             for req in self.active_requests:
                 if getattr(req, "py_kv_onboard_pending", False) is True:
                     req.py_kv_onboard_pending = False
+                    self._prefetched_request_ids.discard(req.py_request_id)
 
         paused: List[LlmRequest] = []
         for req in self.active_requests:
@@ -8906,19 +8907,15 @@ class PyExecutor:
                 paused.append(req)
         paused_dummies = self._suspend_padding_dummies_for_rebalance(mgr)
 
-        if getattr(mgr.impl, "has_held_failed_disk_page", False) is True:
-            if not getattr(self.scheduler, "recover_lost_kv_per_rank", True):
-                raise DiskIoError(
-                    "KV pool rebalance encountered a held failed disk page on a "
-                    "lock-step rank; stopping the executor")
+        try:
+            mgr.impl.adjust()
+        except OutOfPagesError as e:
+            logger.warning(f"KV pool adjust() failed: {e!r}")
+        except DiskIoError as e:
+            if getattr(mgr, "_lock_step_disk_io", False) is True:
+                raise
             logger.warning(
-                "Skipping KV pool adjust() while a held page carries a disk I/O failure"
-            )
-        else:
-            try:
-                mgr.impl.adjust()
-            except OutOfPagesError as e:
-                logger.warning(f"KV pool adjust() failed: {e!r}")
+                f"KV pool adjust() skipped due to held failed disk page: {e!r}")
 
         remote_tail_adp = getattr(self, "_enable_remote_tail_adp", False)
         if remote_tail_adp:
@@ -9598,7 +9595,8 @@ class PyExecutor:
                     self._maintain_kv_disk_tier()
                     if self.previous_batch is None:
                         self._maybe_emit_quiescent_stats(engine_idle=False)
-                    self.disagg.pace_idle()
+                    self._pace_idle_for_disk_onboards(
+                        bool(self.disagg.pace_idle()))
 
                 self._stage_mark('tail')
                 self._stage_end(can_queue)

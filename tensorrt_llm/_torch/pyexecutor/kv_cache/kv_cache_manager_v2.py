@@ -2443,6 +2443,9 @@ class KVCacheManagerV2(BaseResourceManager):
     # Filled lazily by _cold_pool_group_membership(); the grouping is fixed after construction.
     # Declared on the class so it is present even when an instance is built without running __init__.
     _cold_pool_group_membership_cache: Optional[tuple[tuple[int, frozenset[int]], ...]] = None
+    # True only for the primary target self-KV manager; secondary draft/cross managers leave process-wide
+    # DiskIoPool counters untouched and report only their manager-local page counters.
+    _owns_disk_pool_stats: bool = True
     # Per-request (served, recomputed) alignment forfeits awaiting the request's first
     # forward. Created on first use; declared on the class like the cache above.
     _pending_alignment_forfeits: Optional[dict[int, tuple[int, int]]] = None
@@ -2723,6 +2726,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 raise ValueError(f"layer-spec global layer ids must be unique: {self.pp_layers}")
             self.num_layers = max(num_layers, max(self.pp_layers, default=-1) + 1)
         self.is_draft = is_draft
+        self._owns_disk_pool_stats = not is_draft and kv_cache_type != CacheTypeCpp.CROSS
         # Draft layers follow the model's own layers; under a layer_mask only the model config tells
         # where they start.
         first_draft_layer = (
@@ -7049,7 +7053,11 @@ class KVCacheManagerV2(BaseResourceManager):
             if not kv_cache.resume(self._stream.cuda_stream):
                 return False
             if self._disk_tier_enabled:
-                self._check_resumed_disk_reads(req.py_request_id, kv_cache)
+                try:
+                    self._check_resumed_disk_reads(req.py_request_id, kv_cache)
+                except DiskIoError:
+                    kv_cache.suspend()
+                    raise
             self._restore_page_index_bufs(req.py_request_id, kv_cache)
 
         if not self._ensure_generation_beam_width(req, kv_cache):
@@ -7321,7 +7329,11 @@ class KVCacheManagerV2(BaseResourceManager):
         ):
             return False
         if self._disk_tier_enabled:
-            self._check_resumed_disk_reads(req_id, kv_cache)
+            try:
+                self._check_resumed_disk_reads(req_id, kv_cache)
+            except DiskIoError:
+                kv_cache.suspend()
+                raise
         self._restore_page_index_bufs(req_id, kv_cache)
         return True
 
@@ -9895,7 +9907,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def _drain_disk_io_stats(self) -> DiskIoIterationStats:
         """Disk tier counters for this iteration window."""
-        self._collect_disk_io_stats(include_pool_stats=not self.is_draft)
+        self._collect_disk_io_stats(include_pool_stats=self._owns_disk_pool_stats)
         stats = self._disk_io_stats_window
         self._disk_io_stats_window = None
         assert stats is not None
@@ -9905,22 +9917,10 @@ class KVCacheManagerV2(BaseResourceManager):
         """Drain manager-local disk page stats without touching process-wide DiskIoPool counters."""
         if not self._disk_tier_enabled:
             return None
-        io = self.impl.get_and_reset_disk_io_stats(include_pool_stats=False)
-        return DiskIoIterationStats(
-            reserve_evicted_pages=int(io.reserve_evicted_pages),
-            reserve_deferred_pages=int(io.reserve_deferred_pages),
-            failed_pages=int(io.failed_pages),
-            retained_copies=self._current_disk_retained_copies(),
-        )
-
-    def get_disk_io_gauge_snapshot(self) -> Optional[dict[str, int]]:
-        """Read-only snapshot of disk gauges for quiescent/heartbeat stats without draining deltas."""
-        if not self._disk_tier_enabled:
-            return None
-        return {
-            "retainedCopies": self._current_disk_retained_copies(),
-            "onboardsInFlight": len(self._context_onboards),
-        }
+        self._collect_disk_io_stats(include_pool_stats=False)
+        stats = self._disk_io_stats_window
+        self._disk_io_stats_window = None
+        return stats
 
     def _collect_disk_io_stats(self, *, include_pool_stats: bool = True) -> None:
         """Move the native disk tier counters into both reporting windows."""
@@ -9967,13 +9967,23 @@ class KVCacheManagerV2(BaseResourceManager):
         elapsed = now - self._disk_io_log_start
         if elapsed < _DISK_IO_LOG_INTERVAL_S:
             return
-        self._collect_disk_io_stats(include_pool_stats=not self.is_draft)
+        self._collect_disk_io_stats(include_pool_stats=self._owns_disk_pool_stats)
         window = self._disk_io_log_window
         peak_pending = self._disk_io_log_peak_pending_write_bytes
         self._disk_io_log_window = None
         self._disk_io_log_peak_pending_write_bytes = 0
         self._disk_io_log_start = now
         assert window is not None
+        if not self._owns_disk_pool_stats:
+            role = "draft" if self.is_draft else "cross"
+            logger.info(
+                f"KV cache manager v2 ({role}) disk tier, last {elapsed:.0f} s: "
+                f"host reserve moved {window.reserve_evicted_pages} pages "
+                f"(current deferred shortfall {window.reserve_deferred_pages}); "
+                f"failed {window.failed_pages} pages; "
+                f"retained copies {window.retained_copies}"
+            )
+            return
         gib = float(1 << 30)
         logger.info(
             f"KV cache manager v2 disk tier, last {elapsed:.0f} s: "
@@ -12295,12 +12305,15 @@ class KVCacheManagerV2(BaseResourceManager):
             onboard.kv_cache.close()
             onboard.request.py_kv_onboard_pending = False
 
-    def cancel_all_context_onboards(self) -> None:
-        """Close every in-flight context onboarding cache and clear its pending flag."""
+    def cancel_all_context_onboards(self) -> list[LlmRequest]:
+        """Close every in-flight context onboarding cache, clear its pending flag, and return cancelled requests."""
+        cancelled: list[LlmRequest] = []
         for onboard in self._context_onboards.values():
             onboard.kv_cache.close()
             onboard.request.py_kv_onboard_pending = False
+            cancelled.append(onboard.request)
         self._context_onboards.clear()
+        return cancelled
 
     def reset_reuse_state(
         self,

@@ -1333,8 +1333,8 @@ class TestLogIterationStatsKvCacheIteration:
             {**collector.labels, "dp_rank": "0", "cache_level": "", "cache_tier": "connector"},
         )
 
-    def test_disk_io_metrics_per_dp_rank(self):
-        """IterDiskIo counters accumulate and gauges update independently per dp_rank."""
+    def test_disk_io_metrics_accumulation_and_gauges(self):
+        """IterDiskIo counters accumulate and gauges refresh on sampled dp_rank=0 records."""
         collector = _make_kv_iter_collector()
         disk_io_r0 = DiskIoIterationStats(
             read_bytes=1 << 19,
@@ -1378,31 +1378,6 @@ class TestLogIterationStatsKvCacheIteration:
                 },
             }
         )
-        collector.log_iteration_stats(
-            {
-                "attentionDpRank": 1,
-                "iterDiskIo": {
-                    "readBytes": 1 << 17,
-                    "writeBytes": 1 << 18,
-                    "requiredWriteBytes": 1 << 16,
-                    "backgroundWriteBytes": 3 << 16,
-                    "readOps": 1,
-                    "writeOps": 2,
-                    "readErrors": 0,
-                    "writeErrors": 0,
-                    "busyTimeMs": 250.0,
-                    "queueDepth": 7,
-                    "pendingWriteBytes": 8192,
-                    "reserveEvictedPages": 1,
-                    "reserveDeferredPages": 2,
-                    "failedPages": 0,
-                    "onboardedRequests": 3,
-                    "onboardFailures": 0,
-                    "retainedCopies": 4,
-                    "onboardsInFlight": 1,
-                },
-            }
-        )
 
         # Rank 0 counters accumulated across both calls; gauges reflect latest values.
         assert _get_counter_value(collector, "kv_cache_disk_read_bytes_total", dp_rank=0) == 1 << 20
@@ -1438,40 +1413,6 @@ class TestLogIterationStatsKvCacheIteration:
         assert _get_gauge_value(collector, "kv_cache_disk_queue_depth", dp_rank=0) == 0
         assert _get_gauge_value(collector, "kv_cache_disk_retained_copies", dp_rank=0) == 12
         assert _get_gauge_value(collector, "kv_cache_disk_onboards_in_flight", dp_rank=0) == 0
-
-        # Rank 1 series are tracked independently under dp_rank="1".
-        assert _get_counter_value(collector, "kv_cache_disk_read_bytes_total", dp_rank=1) == 1 << 17
-        assert (
-            _get_counter_value(collector, "kv_cache_disk_write_bytes_total", dp_rank=1) == 1 << 18
-        )
-        assert (
-            _get_counter_value(collector, "kv_cache_disk_required_write_bytes_total", dp_rank=1)
-            == 1 << 16
-        )
-        assert (
-            _get_counter_value(collector, "kv_cache_disk_background_write_bytes_total", dp_rank=1)
-            == 3 << 16
-        )
-        assert _get_counter_value(collector, "kv_cache_disk_read_ops_total", dp_rank=1) == 1
-        assert _get_counter_value(collector, "kv_cache_disk_write_ops_total", dp_rank=1) == 2
-        assert _get_counter_value(collector, "kv_cache_disk_read_errors_total", dp_rank=1) == 0
-        assert _get_counter_value(collector, "kv_cache_disk_write_errors_total", dp_rank=1) == 0
-        assert _get_counter_value(
-            collector, "kv_cache_disk_busy_seconds_total", dp_rank=1
-        ) == pytest.approx(0.25)
-        assert _get_counter_value(collector, "kv_cache_disk_failed_pages_total", dp_rank=1) == 0
-        assert (
-            _get_counter_value(collector, "kv_cache_host_reserve_moved_pages_total", dp_rank=1) == 1
-        )
-        assert _get_gauge_value(collector, "kv_cache_host_reserve_deferred_pages", dp_rank=1) == 2
-        assert (
-            _get_counter_value(collector, "kv_cache_disk_onboarded_requests_total", dp_rank=1) == 3
-        )
-        assert _get_counter_value(collector, "kv_cache_disk_onboard_failures_total", dp_rank=1) == 0
-        assert _get_gauge_value(collector, "kv_cache_disk_pending_write_bytes", dp_rank=1) == 8192
-        assert _get_gauge_value(collector, "kv_cache_disk_queue_depth", dp_rank=1) == 7
-        assert _get_gauge_value(collector, "kv_cache_disk_retained_copies", dp_rank=1) == 4
-        assert _get_gauge_value(collector, "kv_cache_disk_onboards_in_flight", dp_rank=1) == 1
 
     def test_connector_cached_tokens_logged_as_connector_tier(self):
         collector = _make_kv_iter_collector()

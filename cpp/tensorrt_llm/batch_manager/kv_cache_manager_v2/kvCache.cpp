@@ -1175,6 +1175,7 @@ DiskReadStatus KvCache::pollDiskReads(bool wait) const
         else if (status == DiskReadStatus::kOk)
         {
             page->diskIoTicket.reset();
+            page->diskBackgroundWrite.reset();
         }
         else
         {

@@ -191,7 +191,8 @@ public:
     // Release a slot back to its pool.
     void releaseSlot(LifeCycleId lc, CacheLevel level, Slot slot);
     // Release a slot once `ticket`, the unfenced disk transfer still using it, completes.
-    void releaseSlot(LifeCycleId lc, CacheLevel level, Slot slot, std::shared_ptr<DiskIoTicket> ticket);
+    void releaseSlot(LifeCycleId lc, CacheLevel level, Slot slot, std::shared_ptr<DiskIoTicket> ticket,
+        std::shared_ptr<BackgroundDiskWrites const> backgroundWrite = nullptr);
     // Locality domain whose memory backs a slot of this life cycle at this level; nullopt when not localized.
     [[nodiscard]] std::optional<LocalityDomainId> localityDomainOf(CacheLevel level, LifeCycleId lc, SlotId slot) const;
 
@@ -674,7 +675,6 @@ private:
     void recordDiskBatch(std::vector<SharedPtr<Page>> const& pages,
         std::vector<std::shared_ptr<DiskIoTicket>> const& pageTickets, bool isRead,
         std::shared_ptr<BackgroundDiskWrites const> backgroundWrite = nullptr);
-    void promoteBackgroundWriteForTicket(std::shared_ptr<DiskIoTicket> const& ticket) const noexcept;
     void flushDeferredReleases(CacheLevel lvlId, PoolGroupIndex pgIdx);
     void detachFailedPage(SharedPtr<Page> const& page);
     size_t evictForHostReserve(CacheLevel level, TypedVec<PoolGroupIndex, SlotCount> const& numPages);
@@ -880,6 +880,7 @@ private:
     std::vector<DiskBatchRecord> mInflightDiskBatches;
     std::vector<DeferredRelease> mDeferredReleases;
     mutable std::vector<WeakPtr<Page>> mFailedHeldPages;
+    size_t mFailedHeldPagesPruneThreshold{16};
     bool mUnfencedDiskReads{false};
     bool mUnfencedDiskWrites{false};
     bool mBackgroundDiskWrites{false};

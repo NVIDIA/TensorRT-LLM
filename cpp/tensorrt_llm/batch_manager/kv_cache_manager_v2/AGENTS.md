@@ -505,7 +505,9 @@ physically duplicate the whole prompt; ownership splits at the prompt tail:
   and abandon on sticky CUDA errors so teardown never deadlocks. Failed disk
   tickets bump the monotonic `diskFailureCount()`, mark `Page::ioFailed`,
   unlink committed pages from the radix tree, and raise `DiskIoError` if a
-  request tries to lock or resume an affected page.
+  request tries to lock or resume an affected page (and from `KvCacheManager::adjust()`
+  after flushing disk I/O if any held page carries `ioFailed`, stamping
+  `mLastAdjustmentTime` for backoff).
 
 ### Remote cache levels
 

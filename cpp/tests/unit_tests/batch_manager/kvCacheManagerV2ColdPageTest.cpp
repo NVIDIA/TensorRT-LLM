@@ -2234,4 +2234,99 @@ TEST_F(KvCacheManagerV2DiskIoTest, MaintainHostReserveCapAndKeepOnReadZeroWriteE
     setDiskIoPausedForTesting(false);
 }
 
+TEST_F(KvCacheManagerV2DiskIoTest, AdjustFlushesDiskIoThrowsOnHeldFailedPageAndStampsCooldown)
+{
+    auto config = makeConfig();
+    config.cacheTiers[0] = GpuCacheTierConfig{16 << 20};
+    config.cacheTiers.emplace_back(HostCacheTierConfig{16 << 20});
+    DiskCacheTierConfig disk{16 << 20, "/tmp"};
+    disk.numIoThreads = 4;
+    config.cacheTiers.emplace_back(std::move(disk));
+    auto swaLayer = std::get<AttentionLayerConfig>(config.layers.front());
+    swaLayer.layerId = 1;
+    swaLayer.slidingWindowSize = 4;
+    swaLayer.buffers.front().size = 8192;
+    config.layers.emplace_back(std::move(swaLayer));
+    config.initialPoolRatio = std::vector<float>{0.8F, 0.2F};
+    config.poolRebalance.minSampledKvCaches = 2;
+    config.poolRebalance.cooldownSecs = 60.0;
+    config.poolRebalance.targetRatioUpdateInterval = 100;
+
+    mManager = std::make_shared<KvCacheManager>(config);
+    mLifeCycle = mManager->getLayerGroupId(LayerId{0});
+    ASSERT_EQ(storage().numPoolGroups(kHotLevel), PoolGroupIndex{2});
+
+    auto captureTotals = [&](CacheLevel level)
+    {
+        std::vector<SlotCount> totals;
+        auto const numGroups = storage().numPoolGroups(level);
+        totals.reserve(static_cast<size_t>(numGroups.value()));
+        for (PoolGroupIndex pg{0}; pg < numGroups; ++pg)
+        {
+            totals.push_back(storage().getStatistics(level, pg).total);
+        }
+        return totals;
+    };
+    auto const hotBefore = captureTotals(kHotLevel);
+    auto const hostBefore = captureTotals(kHostLevel);
+
+    // Commit a block and evict all pool groups from GPU -> Host -> Disk.
+    std::vector<TokenIdExt> tokens;
+    auto const tokenSpan = makeTokenSpan(tokens, 4, /*firstToken=*/1100);
+    auto src = mManager->createKvCache({}, {}, mNextCacheId++);
+    ASSERT_TRUE(src->resume(reinterpret_cast<CUstream>(mStream)));
+    ASSERT_TRUE(src->resize(4));
+    src->commit(tokenSpan);
+    src->close();
+    {
+        auto const apiLock = mManager->lockExclusive();
+        for (CacheLevel lvl : {kHotLevel, kHostLevel})
+        {
+            auto const numGroups = storage().numPoolGroups(lvl);
+            TypedVec<PoolGroupIndex, SlotCount> goals(numGroups, SlotCount{0});
+            for (PoolGroupIndex pg{0}; pg < numGroups; ++pg)
+            {
+                goals[pg] = storage().getStatistics(lvl, pg).total;
+            }
+            storage().prepareFreeSlots(lvl, goals);
+        }
+        storage().flushDiskIo();
+    }
+
+    // Skew the target GPU pool ratio and expire the constructor cooldown so adjust() wants to rebalance.
+    KvCacheIntrospection::setNumSampledKvCaches(*mManager, 4);
+    KvCacheIntrospection::setTargetRatioListGpu(
+        *mManager, TypedVec<PoolGroupIndex, float>{std::vector<float>{0.2F, 0.8F}});
+    KvCacheIntrospection::setLastAdjustmentTime(*mManager, 0.0);
+    ASSERT_TRUE(mManager->needAdjustment());
+
+    // Hold the committed disk page in a suspended cache, then start an async onboarding read that fails only when
+    // adjust() calls flushDiskIo().
+    auto holder = mManager->createKvCache({}, tokenSpan, mNextCacheId++);
+    ASSERT_EQ(holder->status(), KvCache::Status::SUSPENDED);
+    setDiskIoPausedForTesting(true);
+    injectDiskIoFaultsForTesting(/*readFailures=*/1ULL << 20, /*writeFailures=*/0);
+    auto [onboard, migrated] = mManager->startPrefetchReuse({}, tokenSpan, kHostLevel);
+    ASSERT_NE(onboard, nullptr);
+    EXPECT_GT(migrated, 0);
+    onboard->close();
+
+    std::thread unpauseThread(
+        []()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            setDiskIoPausedForTesting(false);
+        });
+    auto joinThread = FuncGuard([&]() { unpauseThread.join(); });
+    EXPECT_THROW(mManager->adjust(), DiskIoError);
+    joinThread.run();
+    injectDiskIoFaultsForTesting(0, 0);
+
+    // Pool sizes must remain unchanged and mLastAdjustmentTime must be stamped so needAdjustment() backs off.
+    EXPECT_EQ(captureTotals(kHotLevel), hotBefore);
+    EXPECT_EQ(captureTotals(kHostLevel), hostBefore);
+    EXPECT_FALSE(mManager->needAdjustment());
+    holder->close();
+}
+
 } // namespace

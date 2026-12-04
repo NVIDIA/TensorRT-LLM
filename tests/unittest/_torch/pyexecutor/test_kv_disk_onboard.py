@@ -72,12 +72,20 @@ class _FakeKvCache:
         self.prefetch_targets = []
         self.poll_wait_args = []
         self.closed = False
+        self.suspended = False
         self.is_active = is_active
         self.resume_result = True
         self.blocks_migrated = blocks_migrated
 
     def resume(self, stream):
+        if self.resume_result:
+            self.is_active = True
+            self.suspended = False
         return self.resume_result
+
+    def suspend(self):
+        self.is_active = False
+        self.suspended = True
 
     def prefetch(self, target):
         self.prefetch_targets.append(target)
@@ -160,7 +168,6 @@ def _manager(
         cache_tier_list=list(cache_tier_list),
         any_remote_level_failed=False,
         disk_failure_count=0,
-        has_held_failed_disk_page=False,
         create_kv_cache=Mock(side_effect=list(kv_caches)),
         start_prefetch_reuse=Mock(side_effect=_start_prefetch_reuse),
         prefetch_reuse=Mock(return_value=True),
@@ -289,6 +296,8 @@ def test_try_allocate_generation_rejects_failed_resumed_disk_read():
     with pytest.raises(DiskIoError, match="disk read failed for request 5"):
         manager.try_allocate_generation(_request(5))
     assert failed_cache.poll_wait_args == [False, True]
+    assert failed_cache.suspended is True
+    assert failed_cache.is_active is False
     manager._restore_page_index_bufs.assert_not_called()
 
     # KVCacheV2Scheduler._try_allocate_generation must catch DiskIoError into _lost_kv_error
@@ -851,23 +860,25 @@ def test_lockstep_scheduler_raises_disk_io_error_when_disk_failure_count_advance
         sched.schedule_request([], set())
 
 
-def test_rebalance_cancels_onboards_skips_held_failed_page_and_catches_disk_io_error():
-    """Pool rebalance must cancel onboards, skip adjust() on held failed pages, and catch DiskIoError."""
+def test_rebalance_cancels_onboards_catches_disk_io_error_and_reraises_on_lockstep():
+    """Pool rebalance cancels onboards, discards prefetch ids, catches DiskIoError (re-raising on lock-step)."""
     req_paused = _request(1)
     req_pending = _request(2)
     req_pending.py_kv_onboard_pending = True
 
     mgr = Mock()
     mgr._disk_tier_enabled = True
+    mgr._lock_step_disk_io = False
+    mgr.cancel_all_context_onboards.return_value = [req_pending]
     mgr.is_request_active.side_effect = lambda rid: rid == 1
     mgr.resume_request.side_effect = DiskIoError("rebalance disk read failed")
-    mgr.impl = SimpleNamespace(has_held_failed_disk_page=True, adjust=Mock())
+    mgr.impl = SimpleNamespace(adjust=Mock(side_effect=DiskIoError("held failed page")))
 
     executor = SimpleNamespace(
         kv_cache_manager=mgr,
         _defer_generation_only_release=False,
         active_requests=[req_paused, req_pending],
-        scheduler=SimpleNamespace(recover_lost_kv_per_rank=True),
+        _prefetched_request_ids={req_pending.py_request_id},
         _suspend_padding_dummies_for_rebalance=Mock(return_value=[]),
         _resume_padding_dummies_after_rebalance=Mock(),
         _read_kv_cache_capacity=Mock(return_value=16),
@@ -876,8 +887,67 @@ def test_rebalance_cancels_onboards_skips_held_failed_page_and_catches_disk_io_e
     PyExecutor._rebalance_kv_pools_now(executor)
     mgr.cancel_all_context_onboards.assert_called_once_with()
     assert req_pending.py_kv_onboard_pending is False
-    mgr.impl.adjust.assert_not_called()
+    assert req_pending.py_request_id not in executor._prefetched_request_ids
+    mgr.impl.adjust.assert_called_once_with()
     mgr.resume_request.assert_called_once_with(req_paused)
+
+    # On lock-step ranks, adjust() DiskIoError must propagate to stop the executor.
+    mgr._lock_step_disk_io = True
+    mgr.impl.adjust.reset_mock()
+    with pytest.raises(DiskIoError, match="held failed page"):
+        PyExecutor._rebalance_kv_pools_now(executor)
+
+
+def test_secondary_manager_does_not_drain_pool_stats_and_preserves_page_window():
+    """Cross/draft managers with _owns_disk_pool_stats=False never drain process-wide pool counters."""
+    manager = _manager()
+    manager._owns_disk_pool_stats = False
+    manager.is_draft = False
+    manager._disk_io_log_start = 0.0
+    sample_a = SimpleNamespace(
+        read_bytes=0,
+        write_bytes=0,
+        required_write_bytes=0,
+        background_write_bytes=0,
+        read_ops=0,
+        write_ops=0,
+        read_errors=0,
+        write_errors=0,
+        busy_time_ns=0,
+        queue_depth=0,
+        pending_write_bytes=0,
+        reserve_evicted_pages=2,
+        reserve_deferred_pages=1,
+        failed_pages=3,
+    )
+    sample_b = SimpleNamespace(
+        read_bytes=0,
+        write_bytes=0,
+        required_write_bytes=0,
+        background_write_bytes=0,
+        read_ops=0,
+        write_ops=0,
+        read_errors=0,
+        write_errors=0,
+        busy_time_ns=0,
+        queue_depth=0,
+        pending_write_bytes=0,
+        reserve_evicted_pages=4,
+        reserve_deferred_pages=0,
+        failed_pages=1,
+    )
+    manager.impl.get_and_reset_disk_io_stats = Mock(side_effect=[sample_a, sample_b])
+
+    # Periodic log runs first with include_pool_stats=False and preserves stats in _disk_io_stats_window.
+    manager._maybe_log_disk_io()
+    stats = manager.drain_secondary_disk_page_stats()
+    assert stats is not None
+    assert stats.reserve_evicted_pages == 6
+    assert stats.failed_pages == 4
+    assert [
+        call.kwargs["include_pool_stats"]
+        for call in manager.impl.get_and_reset_disk_io_stats.call_args_list
+    ] == [False, False]
 
 
 def test_disk_host_reserve_fraction_policy():
@@ -922,3 +992,24 @@ def test_zero_claim_limit_skips_disk_probe_and_onboard():
     manager.impl.has_disk_resident_prefix.assert_not_called()
     manager.impl.create_kv_cache.assert_not_called()
     assert manager.num_context_onboards == 0
+
+
+def test_pace_idle_for_disk_onboards(monkeypatch):
+    """Idle pacing sleeps only when disagg did not sleep and disk onboards are in flight."""
+    slept_calls: list[float] = []
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.py_executor.time.sleep",
+        lambda sec: slept_calls.append(sec),
+    )
+
+    mgr = SimpleNamespace(_disk_tier_enabled=True, num_context_onboards=1)
+    exe = SimpleNamespace(_is_kv_manager_v2=True, kv_cache_manager=mgr)
+
+    PyExecutor._pace_idle_for_disk_onboards(exe, slept=False)
+    assert slept_calls == [0.001]
+
+    # Already paced by disagg.pace_idle(), or no in-flight onboards: must not sleep again.
+    PyExecutor._pace_idle_for_disk_onboards(exe, slept=True)
+    mgr.num_context_onboards = 0
+    PyExecutor._pace_idle_for_disk_onboards(exe, slept=False)
+    assert slept_calls == [0.001]

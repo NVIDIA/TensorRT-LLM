@@ -4063,8 +4063,6 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def_prop_ro("disk_failure_count",
             // Monotonic count of disk I/O failures observed by this manager; lock-free atomic read.
             &kv::KvCacheManager::diskFailureCount)
-        .def_prop_ro("has_held_failed_disk_page", &kv::KvCacheManager::hasHeldFailedDiskPage,
-            nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("all_buffer_ids", &kv::KvCacheManager::allBufferIds)
         .def_prop_ro("pool_group_descs",
             [](kv::KvCacheManager const& self)

@@ -1716,13 +1716,6 @@ uint64_t KvCacheManager::diskFailureCount() const noexcept
     return mStorage ? mStorage->diskFailureCount() : 0;
 }
 
-bool KvCacheManager::hasHeldFailedDiskPage() const
-{
-    KVCM2_REJECT_IF_POISONED();
-    auto const apiLock = lockShared();
-    return mStorage && mStorage->hasHeldFailedDiskPage();
-}
-
 void KvCacheManager::commitCachedTokensByLevel(CountsByLevel const& counts)
 {
     TLLM_CHECK_DEBUG(std::all_of(counts.begin(), counts.end(), [](int64_t count) { return count >= 0; }));
@@ -2176,6 +2169,25 @@ void KvCacheManager::adjust()
             "defragment, which relocates pages and invalidates indices an ACTIVE cache holds");
 
     CacheLevel numLevels = mStorage->numCacheLevels();
+    bool anyLevelNeedsAdjustment = false;
+    for (CacheLevel level{0}; level < numLevels; ++level)
+    {
+        if (_needAdjustment(level))
+        {
+            anyLevelNeedsAdjustment = true;
+            break;
+        }
+    }
+    if (anyLevelNeedsAdjustment && mStorage->hasDiskLevel())
+    {
+        mStorage->flushDiskIo();
+        if (mStorage->hasHeldFailedDiskPage())
+        {
+            // Stamp cooldown so callers back off instead of retrying rebalance every check interval.
+            mLastAdjustmentTime = nowSeconds();
+            throw DiskIoError("Cannot adjust KV pools while a held page carries a disk I/O failure");
+        }
+    }
     for (CacheLevel level{0}; level < numLevels; ++level)
     {
         if (_needAdjustment(level))

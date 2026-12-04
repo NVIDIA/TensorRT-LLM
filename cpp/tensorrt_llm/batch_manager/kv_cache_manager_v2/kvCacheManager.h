@@ -429,8 +429,6 @@ public:
     DiskIoStats getAndResetDiskIoStats(bool includePoolStats = true);
     // Monotonic count of disk I/O failures observed by this manager (lock-free, not reset by stats drains).
     [[nodiscard]] uint64_t diskFailureCount() const noexcept;
-    // Whether any live HELD/LOCKED page carries ioFailed (shrinkPoolGroup cannot evict it).
-    [[nodiscard]] bool hasHeldFailedDiskPage() const;
     // Accumulate a request's initial current-residency cached-token attribution, indexed by cache
     // level, into the current iteration window. Committed alongside the scalar iteration stats so
     // both views cover exactly the same requests.

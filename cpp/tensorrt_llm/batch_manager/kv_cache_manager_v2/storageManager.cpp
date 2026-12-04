@@ -1635,13 +1635,15 @@ void StorageManager::releaseSlot(LifeCycleId lc, CacheLevel level, Slot slot)
     mLevels.at(level).storage->release(pg, std::move(slot));
 }
 
-void StorageManager::releaseSlot(LifeCycleId lc, CacheLevel level, Slot slot, std::shared_ptr<DiskIoTicket> ticket)
+void StorageManager::releaseSlot(LifeCycleId lc, CacheLevel level, Slot slot, std::shared_ptr<DiskIoTicket> ticket,
+    std::shared_ptr<BackgroundDiskWrites const> backgroundWrite)
 {
     PoolGroupIndex const pg = getPoolGroupIndex(level, lc);
     if (!mLockStepDiskIo && mLevels.at(level).cacheTier != CacheTier::GPU_MEM && ticket
         && ticket->query() == DiskReadStatus::kPending)
     {
-        mDeferredReleases.push_back(DeferredRelease{level, pg, std::move(slot), std::move(ticket), nullptr});
+        mDeferredReleases.push_back(
+            DeferredRelease{level, pg, std::move(slot), std::move(ticket), std::move(backgroundWrite)});
         return;
     }
     mLevels.at(level).storage->release(pg, std::move(slot));
@@ -3108,6 +3110,7 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                         mDeferredReleases.push_back(
                             DeferredRelease{srcLevel, srcPgIdx, std::move(srcSlot), pendingTicket, nullptr});
                         srcPages.at(i)->diskIoTicket = pendingTicket;
+                        srcPages.at(i)->diskBackgroundWrite.reset();
                         ioPages.push_back(srcPages.at(i));
                         ioTickets.push_back(std::move(pendingTicket));
                     }
@@ -3115,6 +3118,7 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                     {
                         srcPoolGroup.release(std::move(srcSlot));
                         srcPages.at(i)->diskIoTicket = pendingTicket;
+                        srcPages.at(i)->diskBackgroundWrite.reset();
                         ioPages.push_back(srcPages.at(i));
                         ioTickets.push_back(std::move(pendingTicket));
                     }
@@ -3122,6 +3126,7 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                     {
                         srcPoolGroup.release(std::move(srcSlot));
                         srcPages.at(i)->diskIoTicket.reset();
+                        srcPages.at(i)->diskBackgroundWrite.reset();
                     }
                 }
                 else
@@ -3163,10 +3168,12 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                         // Retain the ticket for reads and both fenced/unfenced writes so waitForPageIo() validates
                         // transfer completion and error status before any later restore reads the slot.
                         srcPages.at(i)->diskIoTicket = std::move(ticket);
+                        srcPages.at(i)->diskBackgroundWrite = batchBackgroundWrite;
                     }
                     else
                     {
                         srcPages.at(i)->diskIoTicket.reset();
+                        srcPages.at(i)->diskBackgroundWrite.reset();
                     }
                 }
                 if (emitCacheLevelUpdates && srcPages.at(i)->isCommitted())
@@ -3406,30 +3413,6 @@ bool StorageManager::hasHeldFailedDiskPage() const noexcept
     return !mFailedHeldPages.empty();
 }
 
-void StorageManager::promoteBackgroundWriteForTicket(std::shared_ptr<DiskIoTicket> const& ticket) const noexcept
-{
-    if (!ticket)
-    {
-        return;
-    }
-    for (auto const& record : mInflightDiskBatches)
-    {
-        if (record.backgroundWrite
-            && std::find(record.uniqueTickets.begin(), record.uniqueTickets.end(), ticket)
-                != record.uniqueTickets.end())
-        {
-            promoteBackgroundDiskWrites(*record.backgroundWrite);
-        }
-    }
-    for (auto const& release : mDeferredReleases)
-    {
-        if (release.backgroundWrite && release.ticket == ticket)
-        {
-            promoteBackgroundDiskWrites(*release.backgroundWrite);
-        }
-    }
-}
-
 void StorageManager::flushDeferredReleases(CacheLevel lvlId, PoolGroupIndex pgIdx)
 {
     std::vector<std::shared_ptr<DiskIoTicket>> pendingTickets;
@@ -3468,6 +3451,17 @@ void StorageManager::detachFailedPage(SharedPtr<Page> const& page)
     ++mFailedPages;
     if (page->status() != PageStatus::DROPPABLE)
     {
+        if (mFailedHeldPages.size() >= mFailedHeldPagesPruneThreshold)
+        {
+            mFailedHeldPages.erase(std::remove_if(mFailedHeldPages.begin(), mFailedHeldPages.end(),
+                                       [](WeakPtr<Page> const& wp)
+                                       {
+                                           auto p = wp.lock();
+                                           return !p || !p->ioFailed || p->status() == PageStatus::DROPPABLE;
+                                       }),
+                mFailedHeldPages.end());
+            mFailedHeldPagesPruneThreshold = std::max<size_t>(16U, mFailedHeldPages.size() * 2U);
+        }
         mFailedHeldPages.emplace_back(page);
     }
     if (auto const it = mRetainedByPage.find(page.get()); it != mRetainedByPage.end())
@@ -3501,15 +3495,20 @@ void StorageManager::waitForPageIo(Page& page)
     {
         return;
     }
-    promoteBackgroundWriteForTicket(page.diskIoTicket);
+    if (auto bgWrite = page.diskBackgroundWrite.lock())
+    {
+        promoteBackgroundDiskWrites(*bgWrite);
+    }
     if (page.diskIoTicket->wait() == DiskReadStatus::kOk)
     {
         page.diskIoTicket.reset();
+        page.diskBackgroundWrite.reset();
     }
     else
     {
         // Mark and detach this page immediately so callers observe ioFailed even if another ticket in the same
         // DiskBatchRecord is still pending.
+        page.diskBackgroundWrite.reset();
         recordDiskFailure();
         detachFailedPage(page.sharedFromThis());
         reapDiskIo();

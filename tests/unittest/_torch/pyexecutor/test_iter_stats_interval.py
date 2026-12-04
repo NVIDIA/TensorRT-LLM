@@ -492,6 +492,47 @@ def test_queue_snapshot_leaves_kv_iteration_stats_to_measured_records():
     fake._take_scheduling_counters.assert_called_once()
 
 
+def test_v2_report_folds_secondary_draft_disk_page_stats():
+    """V2 reports fold secondary draft/cross page counters without affecting V1 dict reports."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.kv_cache_stats import (
+        DiskIoIterationStats,
+        KVCacheV2IterationStatsReport,
+    )
+    from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+
+    fake, kv_cache_manager = _kv_update_fake(kv_interval=1)
+    fake.iter_counter = 0
+    kv_cache_manager.get_iteration_stats.return_value = KVCacheV2IterationStatsReport(
+        by_window_size={},
+        by_pool_group={},
+        disk_io_stats=DiskIoIterationStats(failed_pages=2, retained_copies=3),
+    )
+
+    draft_mgr = object.__new__(KVCacheManagerV2)
+    draft_mgr.drain_secondary_disk_page_stats = MagicMock(
+        return_value=DiskIoIterationStats(
+            reserve_evicted_pages=4,
+            reserve_deferred_pages=1,
+            failed_pages=5,
+            retained_copies=6,
+        )
+    )
+    fake.draft_kv_cache_manager = draft_mgr
+    fake.resource_manager.get_resource_manager.side_effect = (
+        lambda key: None if key == ResourceManagerType.CROSS_KV_CACHE_MANAGER else kv_cache_manager
+    )
+
+    report = _update(fake, 0)
+    assert isinstance(report, KVCacheV2IterationStatsReport)
+    assert report.disk_io_stats is not None
+    assert report.disk_io_stats.failed_pages == 7
+    assert report.disk_io_stats.reserve_evicted_pages == 4
+    assert report.disk_io_stats.reserve_deferred_pages == 1
+    assert report.disk_io_stats.retained_copies == 9
+    assert fake._perf_metrics.latest_rank["iterDiskIo"]["failedPages"] == 7
+
+
 @pytest.mark.parametrize("consume_deltas", [True, False])
 def test_page_table_counters_are_taken_only_by_measured_records(consume_deltas):
     """Reading the page-table counters resets them; the slab size is a plain gauge."""

@@ -70,6 +70,8 @@ public:
     //! complete. When unfenced, no GPU stream waits on it: readers wait on the ticket on the CPU (waitForPageIo) and
     //! slot release is deferred until the ticket completes.
     std::shared_ptr<DiskIoTicket> diskIoTicket;
+    //! Background write handle for diskIoTicket when it came from a host-reserve batch (O(1) promotion on wait).
+    std::weak_ptr<BackgroundDiskWrites const> diskBackgroundWrite;
     //! An in-flight write-through copy still reading this host slot after its retained copy was removed.
     std::shared_ptr<DiskIoTicket> pendingWriteOutTicket;
     //! A disk transfer for this page failed; its data is unusable and it has left the radix tree.
