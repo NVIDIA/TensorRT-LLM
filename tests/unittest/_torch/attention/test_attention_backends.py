@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unified, detailed test suite for the PyTorch attention backends.
 
-Every case runs the VanillaAttention golden plus each supported backend
-(TRTLLM, FlashInfer) through a real KVCacheManager and asserts they match.
+Every case runs the VanillaAttention golden plus the TRTLLM backend through a
+real KVCacheManager and asserts they match.
 
 The breadth sweep is **model-derived**: it enumerates the distinct attention
 configurations actually used by the supported models (``model_attn_config.py``), so
@@ -21,12 +21,6 @@ Gen-only batches are also replayed through a captured CUDA graph; backends that
 cannot serve a case (dtype/layout/feature) are skipped via the capability matrix
 (``unsupported_reason``), which also gates sm-dependent dtypes.
 """
-
-import os
-import threading
-import warnings
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import backend_case
 import pytest
@@ -46,7 +40,6 @@ from backend_case import (
 from model_attn_config import MODEL_CONFIGS, ModelAttnConfig
 from utils.util import getSMVersion
 
-from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from tensorrt_llm._utils import get_sm_version, is_sm_120f
 
 # Precision variants as (dtype, kv_dtype): bf16/fp16 are compute-only; fp8 is an
@@ -287,222 +280,6 @@ def _model_cases():
 MODEL_CASES = _model_cases()
 
 
-def _flashinfer_jit_specs() -> list:
-    """The FlashInfer JIT modules that the tests in this file load on SM100 and SM103.
-
-    The FlashInfer backend plans paged prefill with FA2. Its decode wrapper runs
-    the same prefill module on tensor cores for an FP8 KV cache or for at least
-    four query heads per KV head; any other decode loads a split-K decode
-    module. MLA generation loads the MLA decode module, KV-cache appends load
-    the page module, the sparse cases' indexer loads the RoPE module, and the
-    TRTLLM backend loads the trtllm-gen FMHA module.
-    """
-    from flashinfer import jit
-    from flashinfer.aot import gen_fa2
-    from flashinfer.jit.page import gen_page_module
-    from flashinfer.jit.rope import gen_rope_module
-
-    bf16, fp16, fp8 = torch.bfloat16, torch.float16, torch.float8_e4m3fn
-    # Paged prefill as (Q dtype, KV dtype, head dim, sliding window).
-    prefill = [
-        (bf16, kv_dtype, head_dim, sliding)
-        for kv_dtype in (bf16, fp8)
-        for head_dim in (64, 128, 256)
-        for sliding in (False, True)
-    ]
-    prefill += [(fp16, fp16, 128, False), (fp16, fp16, 256, False)]
-    # Split-K decode as (dtype, head dim, sliding window).
-    decode = [
-        (bf16, 64, False),
-        (bf16, 128, False),
-        (bf16, 256, False),
-        (bf16, 128, True),
-        (bf16, 256, True),
-        (fp16, 128, False),
-    ]
-
-    specs = []
-    for dtype, kv_dtype, head_dim, sliding in prefill:
-        # FlashInfer's AOT generator yields the FA2 prefill module that plan() loads.
-        specs += gen_fa2(
-            dtype,
-            kv_dtype,
-            head_dim,
-            head_dim,
-            use_sliding_window=sliding,
-            use_logits_soft_cap=False,
-            prefill_only=True,
-        )
-    for dtype, head_dim, sliding in decode:
-        specs.append(
-            jit.gen_batch_decode_module(
-                dtype_q=dtype,
-                dtype_kv=dtype,
-                dtype_o=dtype,
-                dtype_idx=torch.int32,
-                head_dim_qk=head_dim,
-                head_dim_vo=head_dim,
-                pos_encoding_mode=0,
-                use_sliding_window=sliding,
-                use_logits_soft_cap=False,
-            )
-        )
-    specs += [
-        jit.gen_batch_mla_module(
-            "fa2",
-            bf16,
-            bf16,
-            bf16,
-            torch.int32,
-            head_dim_ckv=512,
-            head_dim_kpe=64,
-            use_profiler=False,
-        ),
-        gen_page_module(),
-        gen_rope_module(),
-        jit.gen_trtllm_gen_fmha_module(),
-    ]
-    return specs
-
-
-def _flashinfer_prewarm_job_budget() -> int:
-    """The number of compile jobs that the prewarm runs at once, across all modules.
-
-    FlashInfer passes MAX_JOBS to the ninja of each module it builds; the
-    prewarm applies it to all of its ninjas together. Without MAX_JOBS, the
-    budget is the number of CPUs that this process may run on, further
-    limited by the cgroup CPU quota, which is how a container CPU limit
-    applies and which the affinity mask does not show.
-    """
-    max_jobs = os.environ.get("MAX_JOBS", "")
-    if max_jobs.isdigit() and int(max_jobs) > 0:
-        return int(max_jobs)
-    cpus = len(os.sched_getaffinity(0))
-    try:
-        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
-    except (OSError, ValueError):
-        return cpus
-    if quota == "max":
-        return cpus
-    return max(1, min(cpus, int(quota) // int(period)))
-
-
-def _build_flashinfer_modules(specs: list, budget: int) -> None:
-    """Build ``specs`` concurrently, with at most ``budget`` compile jobs at once.
-
-    Each module builds as FlashInfer's JitSpecNvcc.build does: under the
-    module's file lock, with its own ninja in its own build directory, so that
-    the module's ninja log records the build and the tests' loads find the
-    module up to date. A module holds one job slot per source, up to
-    ``budget``, while its ninja runs, and its ninja runs at most that many
-    jobs. Modules start one after another in decreasing order of their slot
-    count, each once enough slots are free. Each build is a ninja subprocess,
-    so threads are enough.
-    """
-    from filelock import FileLock
-    from flashinfer.jit.cpp_ext import run_ninja
-
-    slots = threading.Semaphore(budget)
-
-    def build(spec, jobs: int) -> None:
-        try:
-            with FileLock(spec.lock_path, thread_local=False):
-                spec.write_ninja()
-                run_ninja(spec.build_dir, spec.ninja_path, verbose=False, max_jobs=jobs)
-        finally:
-            slots.release(jobs)
-
-    with ThreadPoolExecutor(max_workers=len(specs)) as pool:
-        futures = []
-        for spec in sorted(specs, key=lambda spec: len(spec.sources), reverse=True):
-            jobs = min(len(spec.sources), budget)
-            # Only this thread acquires slots, so taking them one at a time
-            # cannot leave two modules each holding part of what it needs.
-            for _ in range(jobs):
-                slots.acquire()
-            futures.append(pool.submit(build, spec, jobs))
-        for future in futures:
-            future.result()
-
-
-def _selects_model_sweep(session: pytest.Session) -> bool:
-    """Whether ``session`` runs every case of test_attention_backend."""
-    selected = sum(
-        getattr(item, "function", None) is test_attention_backend for item in session.items
-    )
-    return selected == len(MODEL_CASES)
-
-
-@pytest.fixture(scope="module", autouse=True)
-def flashinfer_modules_prewarmed(request: pytest.FixtureRequest):
-    """Compile the model sweep's FlashInfer JIT modules before its tests run.
-
-    FlashInfer compiles a missing module when a test first loads it, one
-    module at a time, and a cold module spends 20-50 s in nvcc. When the
-    session runs every test_attention_backend case, this fixture builds all
-    of the modules in _flashinfer_jit_specs concurrently instead, within the
-    compile-job budget of _flashinfer_prewarm_job_budget. A narrower
-    selection loads only some of them, so it compiles each on first use.
-    Modules that the JIT cache or flashinfer-jit-cache already holds are not
-    rebuilt.
-
-    pytest-xdist workers share the JIT cache, so one process at a time runs
-    the prewarm: the first builds the modules, and the others wait for it and
-    then find every module up to date.
-
-    On teardown, warns about any JIT module the tests loaded that this fixture
-    did not build, so that _flashinfer_jit_specs keeps up with the tests.
-    """
-    if (
-        not IS_FLASHINFER_AVAILABLE
-        or get_sm_version() not in (100, 103)
-        or os.environ.get("FLASHINFER_DISABLE_JIT")
-        or not _selects_model_sweep(request.session)
-    ):
-        yield
-        return
-    from filelock import FileLock
-    from flashinfer import jit
-    from flashinfer.jit.core import get_tmpdir
-
-    registered_before = set(jit.jit_spec_registry.get_all_specs())
-    try:
-        specs = _flashinfer_jit_specs()
-        jit_specs = [spec for spec in specs if not spec.is_aot]
-        if jit_specs:
-            prewarm_lock = get_tmpdir() / "test_attention_backends_prewarm.lock"
-            with FileLock(prewarm_lock, thread_local=False):
-                _build_flashinfer_modules(jit_specs, _flashinfer_prewarm_job_budget())
-    except RuntimeError as error:
-        # FlashInfer raises RuntimeError for a failed build and for an artifact
-        # it may not download. The tests that load the module hit the same
-        # error, so only they fail.
-        summary = str(error).partition("\n")[0]
-        warnings.warn(
-            "FlashInfer prewarm failed; the tests compile the modules it did not "
-            f"build on first use: {summary}",
-            stacklevel=1,
-        )
-        yield
-        return
-    yield
-    known = registered_before | {spec.name for spec in specs}
-    missed = sorted(
-        name
-        for name, spec in jit.jit_spec_registry.get_all_specs().items()
-        if name not in known
-        and isinstance(spec, jit.JitSpecNvcc)
-        and not spec.is_aot
-        and spec.is_compiled
-    )
-    if missed:
-        warnings.warn(
-            f"FlashInfer JIT modules {missed} were not prewarmed; add them to "
-            "_flashinfer_jit_specs so that a cold run compiles them concurrently.",
-            stacklevel=1,
-        )
-
-
 @pytest.mark.parametrize("name", list(MODEL_CASES), ids=lambda n: n)
 def test_attention_backend(name):
     case = MODEL_CASES[name]
@@ -627,7 +404,6 @@ def test_trtllm_mla_kimi_k3_h96(
         qk_nope_head_dim=128,
         qk_rope_head_dim=64,
     )
-    monkeypatch.setattr(backend_case, "BACKENDS_UNDER_TEST", ("TRTLLM",))
     monkeypatch.setenv("TLLM_FMHA_LIBS", "flashinfer_trtllm_gen,fallback")
     backend_case.run_case(case)
 
