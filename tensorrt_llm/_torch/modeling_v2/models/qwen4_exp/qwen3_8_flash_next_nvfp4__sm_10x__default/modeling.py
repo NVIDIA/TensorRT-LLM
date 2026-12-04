@@ -1339,7 +1339,7 @@ _HC_UP2_ROWS = (65, 128)  # capacity: fixed: dispatch thresholds
 #: rank's weights at every compiled row count and keeps the switch only when every element is
 #: equal (fp32 accumulation of K in order and one rounding on both sides at these shapes; GB300:
 #: 0 of 2.1e7..1.7e8 elements a row count differ at 28..224 rows on the checkpoint's weights).
-#: GB300 dep4 trunk-loop micro, with the GDN forms of `DP_GDN_LEAN_ENV`: -0.47..-0.49 ms a step at
+#: GB300 dep4 trunk-loop micro, with the lean GDN conv/norm forms: -0.47..-0.49 ms a step at
 #: 7..56 requests a rank. `0` keeps the stock entry and the up kernel's end-of-kernel release.
 #: Read once, when the target is built.
 DP_INPROJ_RELEASE_ENV = "TRTLLM_QWEN4_EXP_DP_INPROJ_RELEASE"
@@ -4604,24 +4604,35 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
     from tensorrt_llm._torch.distributed.initialization import ensure_cutedsl_torch_distributed
 
     rank = core.mapping.tp_rank
-    ensure_cutedsl_torch_distributed(_TEP_FINAR.WORLD)
-    if not dist.is_initialized() or dist.get_world_size() != _TEP_FINAR.WORLD:
-        raise RuntimeError(f"{TEP_FINAR_ENV} found no {_TEP_FINAR.WORLD}-rank torch group")
-    if dist.get_rank() != rank:
-        raise RuntimeError(f"{TEP_FINAR_ENV}: the torch WORLD rank order differs from the TP one")
-    with torch.cuda.device(device):
-        op = tep_finar_build(rank, get_env_enable_pdl(), early=mode == "early")
-        verdicts = [
-            _tep_finar_selfcheck(core, op, device, r, i % _TEP_FINAR.SLOTS)
-            for i, r in enumerate(rows)
-        ]
-        ok = torch.tensor([int(all(v[0] for v in verdicts))], dtype=torch.int32, device=device)
-        dist.all_reduce(ok, op=dist.ReduceOp.MIN)
-    if not int(ok.item()):
-        raise RuntimeError(
-            f"{TEP_FINAR_ENV}: the fused finalize all-reduce failed its build check on a rank "
-            f"(this rank, rows {list(rows)}: {[v[0] for v in verdicts]}); unset the switch"
-        )
+    try:
+        ensure_cutedsl_torch_distributed(_TEP_FINAR.WORLD)
+        if not dist.is_initialized() or dist.get_world_size() != _TEP_FINAR.WORLD:
+            raise RuntimeError(
+                f"{TEP_FINAR_ENV} found no {_TEP_FINAR.WORLD}-rank torch group"
+            )
+        if dist.get_rank() != rank:
+            raise RuntimeError(
+                f"{TEP_FINAR_ENV}: the torch WORLD rank order differs from the TP one"
+            )
+        with torch.cuda.device(device):
+            op = tep_finar_build(rank, get_env_enable_pdl(), early=mode == "early")
+            verdicts = [
+                _tep_finar_selfcheck(core, op, device, r, i % _TEP_FINAR.SLOTS)
+                for i, r in enumerate(rows)
+            ]
+            ok = torch.tensor(
+                [int(all(v[0] for v in verdicts))], dtype=torch.int32, device=device
+            )
+            dist.all_reduce(ok, op=dist.ReduceOp.MIN)
+        if not int(ok.item()):
+            raise RuntimeError(
+                f"{TEP_FINAR_ENV}: the fused finalize all-reduce failed its build check on a rank "
+                f"(this rank, rows {list(rows)}: {[v[0] for v in verdicts]}); set "
+                f"{TEP_FINAR_ENV}=0 to opt out"
+            )
+    except Exception as exc:  # noqa: BLE001 - fall back to stock core.tp_sum cleanly
+        logger.warning(f"{TEP_FINAR_ENV}: falling back to stock tp_sum ({exc})")
+        return None
     logger.info(
         f"MoE finalize all-reduce ({TEP_FINAR_ENV}={mode}): rank {rank} of {_TEP_FINAR.WORLD}, "
         f"rows {list(rows)}, {op.workspace_bytes / (1 << 20):.2f} MiB, lanes that differ from "

@@ -521,14 +521,23 @@ def build(rank: int, use_pdl: bool, early: bool = False, chunk: int = CHUNK) -> 
     handle = symm_mem.rendezvous(buffer, group=getattr(group, "group_name", group))
     peer_buffers = [handle.get_buffer(p, buffer.shape, buffer.dtype) for p in range(WORLD)]
     peers = tuple(int(b.data_ptr()) for b in peer_buffers)
-    assert all(p % 16 == 0 for p in peers), peers
     state = torch.zeros(4, dtype=torch.int32, device=dev)
-    fn = _compile(rank, chunk, use_pdl, early)
-    torch.cuda.synchronize(dev)
+    err = None
+    fn = None
+    try:
+        assert all(p % 16 == 0 for p in peers), peers
+        fn = _compile(rank, chunk, use_pdl, early)
+        torch.cuda.synchronize(dev)
+    except Exception as exc:  # noqa: BLE001 - reduce ok before raising so no peer hangs
+        err = exc
     # Every rank holds its buffers and the launch before any of them exchanges a row.
-    ok = torch.ones(1, dtype=torch.int32, device=dev)
+    ok = torch.tensor([int(err is None)], dtype=torch.int32, device=dev)
     dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
     torch.cuda.synchronize(dev)
+    if err is not None:
+        raise err
+    if not int(ok.item()):
+        raise RuntimeError("tep_finalize_allreduce.build failed on a peer rank")
     early = bool(use_pdl) and bool(early)
     empty_fc2 = torch.zeros((1, HIDDEN), dtype=torch.bfloat16, device=dev)
     return TepFinar(
