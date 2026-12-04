@@ -6958,7 +6958,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # (e.g. CUDA graph warmup) don't exceed the GPU pool.
         if self._gpu_max_tokens is not None:
             clamped = min(clamped, self._gpu_max_tokens - extra_tokens)
-        scope = self._fhr_keep_cache_scope
+        scope = getattr(self, "_fhr_keep_cache_scope", None)
         if scope is not None and scope.armed:
             # Hot reload keeping the prefix cache: size warmups to free slots only.
             # Two blocks below the free budget: a dummy sized to this bound still
@@ -6974,7 +6974,7 @@ class KVCacheManagerV2(BaseResourceManager):
         """Estimate warmup block capacity, clamped to truly free slots while a
         forward hot reload keeps the prefix cache."""
         blocks = self._get_num_free_blocks_unclamped()
-        scope = self._fhr_keep_cache_scope
+        scope = getattr(self, "_fhr_keep_cache_scope", None)
         if scope is not None and scope.armed:
             blocks = min(blocks, scope.available_blocks())
         return blocks
@@ -10038,7 +10038,7 @@ class KVCacheManagerV2(BaseResourceManager):
         )
 
         beam_width = max_beam_width
-        keep_cache_scope = self._fhr_keep_cache_scope
+        keep_cache_scope = getattr(self, "_fhr_keep_cache_scope", None)
         if keep_cache_scope is not None and not keep_cache_scope.admit(
             token_nums,
             len(request_ids),
@@ -10493,7 +10493,7 @@ class KVCacheManagerV2(BaseResourceManager):
         return True
 
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):
-        keep_cache_scope = self._fhr_keep_cache_scope
+        keep_cache_scope = getattr(self, "_fhr_keep_cache_scope", None)
         if keep_cache_scope is not None and request.is_dummy:
             # Record the dummy's pages before they return to the free pool.
             keep_cache_scope.record_request(request)
