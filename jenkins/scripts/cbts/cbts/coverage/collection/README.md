@@ -22,6 +22,14 @@ Keep both members and their paths: the selector reads `cbts_touchmap.sqlite`; tr
 the index for web publication, and forest reads it for coverage history. The publisher generates
 its own per-file pages from SQLite, so those pages need not be generated in L0 too.
 
+Both trt_jenkins and forest parse these lines as plain text after stripping HTML tags:
+
+- `N tests · M product files touched · K data files merged.` gives the test, touched-file,
+  and merged data-file counts.
+- `coverage rate: files A/B (P%), functions C/D (Q%)` gives the covered and total counts
+  for files and functions. Keep the percentages in the line; trt_jenkins also stores them.
+  The reporter emits this line when `--source-root` is set, as it is for the final Jenkins archive.
+
 Full HTML remains available on demand:
 
 ```bash
@@ -33,9 +41,9 @@ PYTHONPATH=jenkins/scripts/cbts python3 -m cbts.command coverage collection pyst
 The post-merge coverage stage retains its ten-minute timeout; early architecture uploads retain
 their fifteen-minute timeout. AI analysis remains parallel: its HTTP request runs on the agent
 through `sh`, with a 15-second connection timeout and a 540-second total request timeout inside
-the existing ten-minute AI stage budget. Normal PR CI can test the
-reporter, but collection is gated on a `PostMerge` job name, so an end-to-end Jenkins check needs
-a dedicated replay/job using the PR code and retained coverage inputs.
+the existing ten-minute AI stage budget. Normal PR CI can test the reporter, but collection is
+gated on a `PostMerge` job name. An end-to-end Jenkins check needs a dedicated replay/job using
+the PR code and retained coverage inputs.
 
 ## Files
 
