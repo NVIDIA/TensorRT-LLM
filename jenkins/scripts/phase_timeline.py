@@ -26,11 +26,7 @@ import sys
 import time
 from typing import Any
 
-from open_search_db import (
-    PHASE_TIMELINE_PROJECT_NAME,
-    PHASE_TIMELINE_TEST_PROJECT_NAME,
-    OpenSearchDB,
-)
+from open_search_db import PHASE_TIMELINE_PROJECT_NAME, OpenSearchDB
 
 __all__ = [
     "DEFAULT_BATCH_SIZE",
@@ -288,7 +284,7 @@ def _default_project() -> str:
         return explicit
     hint = f"{os.getenv('JENKINS_URL', '')} {os.getenv('JOB_NAME', '')}".lower()
     if "github-dev" in hint or "sandbox" in hint:
-        return PHASE_TIMELINE_TEST_PROJECT_NAME
+        return ""
     return PHASE_TIMELINE_PROJECT_NAME
 
 
@@ -311,6 +307,9 @@ def main(argv: list[str] | None = None) -> int:
     up.add_argument("--max-duration-sec", type=float, default=DEFAULT_MAX_UPLOAD_SECONDS)
     args = parser.parse_args(argv)
     if args.command == "upload":
+        if not args.project:
+            logger.info("[PhaseTimeline] Skipping OpenSearch upload on dev/sandbox build")
+            return 0
         upload_phase_timeline(
             args.timeline_file,
             slurm_cluster=args.cluster,
