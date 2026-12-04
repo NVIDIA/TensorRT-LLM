@@ -15,8 +15,8 @@
 """DeCo-Attention for VisualGen diffusion self-attention.
 
 The CuTe DSL kernels take BF16 Q/K/V in [B, S, H, 128] layout. VisualGen routes
-cross-attention layers to VANILLA. Here, matching Q/K/V shapes denote self-attention.
-Both paths interpret a key padding mask as one valid prefix per sample.
+cross-attention layers to VANILLA. Self-attention interprets a key padding mask as
+one valid prefix per sample, including GQA layers that delegate to VANILLA.
 
 Tagged Q/K Grams weight the mean outer products of sampled visual rows by visual_weight
 and those of all valid text/audio rows by the remaining weight. A single valid group gets
@@ -56,15 +56,17 @@ def supported_v_dtypes() -> tuple[str, ...]:
         return ()
 
 
-def _compensation_rank(config: DeCoQuantAttentionConfig, max_channels: int) -> tuple[int, int]:
-    half = max_channels // 2
-    q_channels = half if config.q_channels is None else config.q_channels
-    k_channels = half if config.k_channels is None else config.k_channels
+def _compensation_rank(config: DeCoQuantAttentionConfig) -> tuple[int, int]:
+    assert deco_attention is not None
+    default_rank = deco_attention.target.default_rank()
+    max_channels = deco_attention.max_comp_channels()
+    q_channels = default_rank if config.q_channels is None else config.q_channels
+    k_channels = default_rank if config.k_channels is None else config.k_channels
     if q_channels + k_channels > max_channels:
         raise ValueError(
             f"DeCo-Attention has {max_channels} compensation channels on this GPU, got "
             f"q_channels={q_channels} and k_channels={k_channels}; a term the config "
-            f"leaves open takes {half}."
+            f"leaves open takes {default_rank}."
         )
     return q_channels, k_channels
 
@@ -124,7 +126,7 @@ class DeCoAttention(AttentionBackend):
         self.num_kv_heads = num_kv_heads
         self.dtype = dtype
         self.quant_attention_config = quant_attention_config
-        self._rank = _compensation_rank(quant_attention_config, deco_attention.max_comp_channels())
+        self._rank = _compensation_rank(quant_attention_config)
 
         kernel_head_dim = deco_attention.constants.HEAD_DIM
         self._has_kernel_geometry = head_dim == kernel_head_dim and num_kv_heads == num_heads
@@ -154,25 +156,31 @@ class DeCoAttention(AttentionBackend):
     ) -> torch.Tensor:
         """Return attention over Q/K/V in [B, S, H, D] layout."""
         key_padding_mask = kwargs.get("key_padding_mask")
-        if key_padding_mask is not None and key_padding_mask.dtype != torch.bool:
-            key_padding_mask = key_padding_mask.bool()
-            kwargs["key_padding_mask"] = key_padding_mask
+        if key_padding_mask is not None and key_padding_mask.shape != k.shape[:2]:
+            raise ValueError(
+                f"key_padding_mask must have shape {tuple(k.shape[:2])}, got "
+                f"{tuple(key_padding_mask.shape)}."
+            )
 
-        same_shape = q.shape == k.shape == v.shape
         if self._has_kernel_geometry:
             attention_mask = kwargs.get("attention_mask", PredefinedAttentionMask.FULL)
-            reason = self._fallback_reason(q, k, v, same_shape, attention_mask)
+            reason = self._fallback_reason(q, k, v, attention_mask)
             if reason is None:
                 return self._launch(q, k, v, key_padding_mask, kwargs.get("token_tags"))
             if not self._noted_unquantized:
                 self._note_unquantized(reason)
-        return self._delegate(q, k, v, same_shape, **kwargs)
+        if q.is_cuda and not torch.compiler.is_compiling():
+            assert deco_attention is not None
+            deco_attention.inputs._capture_graph(q.device)
+        if key_padding_mask is not None:
+            kwargs["key_padding_mask"] = key_padding_mask.to(device=q.device, dtype=torch.bool)
+        return self._delegate(q, k, v, **kwargs)
 
     @staticmethod
     def _fallback_reason(
-        q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, same_shape: bool, attention_mask: Any
+        q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, attention_mask: Any
     ) -> str | None:
-        if not same_shape:
+        if not (q.shape == k.shape == v.shape):
             return "cross-attention (q and k of different shapes)"
         if not q.is_cuda:
             return "inputs that are not on a CUDA device"
@@ -188,12 +196,12 @@ class DeCoAttention(AttentionBackend):
         return None
 
     def _delegate(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, same_shape: bool, **kwargs: Any
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any
     ) -> torch.Tensor:
         """Run VANILLA in its native HND layout and zero padded self-attention outputs."""
         mask = kwargs.get("key_padding_mask")
         padded = None
-        if same_shape and mask is not None:
+        if mask is not None and q.shape[1] == k.shape[1] == v.shape[1]:
             lengths = mask.sum(dim=1, dtype=torch.int32)
             valid = _valid_prefix(lengths, q.shape[1])
             kwargs["key_padding_mask"] = valid
@@ -283,12 +291,8 @@ class DeCoAttention(AttentionBackend):
         """Prepare operands and launch attention outside the compiled caller."""
         kernels = deco_attention
         assert kernels is not None
+        kernels.inputs._capture_graph(q.device)
         batch_size, seq_len, num_heads, _ = q.shape
-        if key_padding_mask is not None and key_padding_mask.shape != (batch_size, seq_len):
-            raise ValueError(
-                f"key_padding_mask must have shape {(batch_size, seq_len)}, got "
-                f"{tuple(key_padding_mask.shape)}."
-            )
         if token_tags is not None and token_tags.numel() != seq_len:
             raise ValueError(
                 f"DeCo-Attention got {token_tags.numel()} token tags for a sequence of "
@@ -296,7 +300,7 @@ class DeCoAttention(AttentionBackend):
             )
         valid_lengths = None
         if key_padding_mask is not None:
-            key_padding_mask = key_padding_mask.to(q.device)
+            key_padding_mask = key_padding_mask.to(device=q.device, dtype=torch.bool)
             valid_lengths = key_padding_mask.sum(dim=1, dtype=torch.int32)
 
         q, k, v = map(_as_kernel_input, (q, k, v))

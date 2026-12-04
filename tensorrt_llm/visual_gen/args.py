@@ -261,6 +261,9 @@ class VCQuantAttentionConfig(BaseQuantAttentionConfig):
     )
 
 
+_DECO_MAX_COMPENSATION_CHANNELS = 128
+
+
 class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
     """DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).
 
@@ -340,6 +343,7 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         1 / 64,
         gt=0.0,
         le=1.0,
+        strict=True,
         status="prototype",
         description=(
             "Fraction of the full sequence length, including padding, used to set the Q Gram "
@@ -350,6 +354,7 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         1 / 64,
         gt=0.0,
         le=1.0,
+        strict=True,
         status="prototype",
         description=(
             "Fraction of the full sequence length, including padding, used to set the K Gram "
@@ -367,11 +372,23 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         ),
     )
 
+    @field_validator("q_channels", "k_channels", "min_sample_rows", mode="before")
+    @classmethod
+    def _require_integer_number(cls, value: object) -> object:
+        # JSON Schema accepts whole numbers such as 32.0 as integers.
+        if isinstance(value, (bool, str, bytes, bytearray)):
+            raise ValueError("expected an integer")
+        return value
+
     @model_validator(mode="after")
     def _validate_deco_attention(self) -> "DeCoQuantAttentionConfig":
-        if (self.q_channels or 0) + (self.k_channels or 0) > 128:
+        half = _DECO_MAX_COMPENSATION_CHANNELS // 2
+        q_channels = half if self.q_channels is None else self.q_channels
+        k_channels = half if self.k_channels is None else self.k_channels
+        if q_channels + k_channels > _DECO_MAX_COMPENSATION_CHANNELS:
             raise ValueError(
-                "DeCo-Attention takes at most 128 compensation channels, got "
+                f"DeCo-Attention takes at most {_DECO_MAX_COMPENSATION_CHANNELS} compensation "
+                f"channels. An unset term takes {half} on the widest supported GPU. Got "
                 f"q_channels={self.q_channels} and k_channels={self.k_channels}."
             )
         return self

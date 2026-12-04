@@ -38,7 +38,7 @@ TMEM columns of a CTA:
         - "ring": three slots of D_SLOT columns, a term per slot, where two such buffers do not fit: the MMA warp
           reuses a slot once the compensation warps loaded the term in it;
         - "single": one buffer, where a term is wider than a slot; the MMA warp reuses it once those warps loaded it.
-    * The CTA allocates 512 columns, or all of the target's when the projections reach beyond them.
+    * The CTA allocates at least 512 columns. Wider layouts on SM107 use an exclusive allocation of 544 or 576.
 
 Kernel body (qk_kernel): the setup of the CTA and one role per warp, each a function of this module.
     * A CTA takes a contiguous range of tiles in the order (batch, head), 128-token block, q then k; every role walks
@@ -118,7 +118,7 @@ QK_NBARS = 2 * X_STAGES + 14
 B_RFULL, B_REMPTY, QK_RING_NBARS = QK_NBARS, QK_NBARS + 3, QK_NBARS + 6
 
 
-def _d_layout(rank, columns):
+def _d_layout(rank: tuple[int, int], columns: int) -> str:
     """Return the layout of the projections of a tile in the TMEM columns from TM_D on, of the `columns` columns a
     CTA can allocate (module docstring: TMEM columns): "pair" where two buffers of all projected channels fit;
     "ring" where three slots of D_SLOT columns fit and each of the two terms fits a slot; else "single"."""
@@ -130,7 +130,7 @@ def _d_layout(rank, columns):
     return "single"
 
 
-def _d_columns(rank, layout):
+def _d_columns(rank: tuple[int, int], layout: str) -> int:
     """Return the TMEM columns that the projections take from TM_D on in a layout of _d_layout."""
     comp = rank[0] + rank[1]
     return {"pair": 2 * comp, "ring": 3 * D_SLOT, "single": comp}[layout]
@@ -948,8 +948,7 @@ def _qk_body(
     lane = tidx % 32
 
     smem = utils.SmemAllocator()
-    # the layout of the projections in TMEM and the columns of the CTA: 512, or the target's where the projections
-    # reach beyond them
+    # The layout sets the projection footprint. CuTe emits an exclusive allocation on SM107 above 512 columns.
     d_layout = _d_layout(RANK, cute.arch.get_max_tmem_alloc_cols(target.arch_name()))
     tmem_columns = max(512, TM_D + _d_columns(RANK, d_layout))
     tmem_arch = target.arch_name() if tmem_columns > 512 else "sm_100"
@@ -960,8 +959,7 @@ def _qk_body(
         BFloat16, tma_q.smem_layout.outer, byte_alignment=1024, swizzle=tma_q.smem_layout.inner
     )
     sHT = smem.allocate_array(Uint8, 32768, byte_alignment=1024)
-    # the U operand (urows rows of 128 FP32 each per stage), and the projection buffers of comp columns after TM_D
-    # that the 512 TMEM columns hold
+    # The U operand has urows rows of 128 FP32 per stage. The projection buffers start at TM_D.
     comp = RANK[0] + RANK[1]
     urows, u_row_q, u_row_k, u_source = _u_rows(RANK, len(ut_addrs) == 2)
     ustage = urows * 512

@@ -788,6 +788,7 @@ def generate_disagg_schema() -> dict:
 def generate_visual_gen_schema() -> dict:
     """Describe the separate VisualGen engine-args YAML file."""
     from tensorrt_llm.visual_gen.args import (
+        _DECO_MAX_COMPENSATION_CHANNELS,
         DeCoQuantAttentionConfig,
         QuantAttentionConfig,
         VisualGenArgs,
@@ -802,9 +803,8 @@ def generate_visual_gen_schema() -> dict:
         if branch["$ref"].rsplit("/", 1)[-1] != QuantAttentionConfig.__name__:
             branch["required"] = ["algorithm"]
     deco = schema["$defs"][DeCoQuantAttentionConfig.__name__]
-    # A pair fits the budget if it fits at least one of the possible splits. Numeric bounds
-    # apply only to explicit ranks and allow omitted or null ranks to use the device default.
-    max_channels = 128
+    # A pair fits the widest supported GPU if it fits one of the possible rank splits.
+    max_channels = _DECO_MAX_COMPENSATION_CHANNELS
     deco["anyOf"] = [
         {
             "properties": {
@@ -813,6 +813,14 @@ def generate_visual_gen_schema() -> dict:
             }
         }
         for q_channels in range(0, max_channels + 1, 16)
+    ]
+    # An unset term takes half of the budget. A wider term needs an explicit partner.
+    deco["allOf"] = [
+        {
+            "if": _is_set_to(wide, {"type": "integer", "exclusiveMinimum": max_channels // 2}),
+            "then": _is_set_to(other, {"type": "integer"}),
+        }
+        for wide, other in (("q_channels", "k_channels"), ("k_channels", "q_channels"))
     ]
     # ModelOpt dictionaries remain extensible, but their diffusion step selector
     # has the same constraint as the typed LinearQuantConfig branch.

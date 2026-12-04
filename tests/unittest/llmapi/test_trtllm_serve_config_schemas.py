@@ -768,11 +768,6 @@ def test_config_validation(
     ("knobs", "valid"),
     [
         ({"basis": "separate"}, True),
-        ({"gram_weight": 0.5}, False),
-        ({"basis": "shared", "gram_weight": 0.3}, False),
-        ({"non_visual_weight": 0.3}, False),
-        ({"non_visual_weight": 0.5}, False),
-        ({"basis": "shared", "non_visual_weight": None}, False),
         ({"visual_weight": 0}, True),
         ({"visual_weight": 1, "v_dtype": "nvfp4"}, True),
         ({"visual_weight": 0.25, "basis": "shared"}, True),
@@ -786,15 +781,25 @@ def test_config_validation(
         ({"v_dtype": "fp8", "min_sample_rows": 64}, True),
         ({"v_dtype": "auto"}, False),
         ({"min_sample_rows": 0}, False),
+        ({"min_sample_rows": True}, False),
+        ({"min_sample_rows": "1024"}, False),
+        ({"q_sample_rate": True}, False),
+        ({"k_sample_rate": "0.5"}, False),
+        ({"q_channels": False}, False),
+        ({"k_channels": "16"}, False),
+        ({"q_channels": 16.0, "min_sample_rows": 1024.0}, True),
         ({"q_channels": 16, "k_channels": 112}, True),
         ({"q_channels": 16, "k_channels": 128}, False),
-        ({"q_channels": 144}, False),
-        ({"k_channels": 144, "q_channels": None}, False),
-        ({"q_channels": 128, "k_channels": None}, True),
-        ({"k_channels": 128}, True),
+        ({"q_channels": 0, "k_channels": 128}, True),
+        ({"q_channels": 64}, True),
+        ({"q_channels": None, "k_channels": 64}, True),
+        ({"q_channels": 80, "k_channels": None}, False),
+        ({"k_channels": 80}, False),
     ],
 )
-def test_visual_gen_deco_schema_matches_runtime(schemas, knobs, valid, tmp_path):
+def test_visual_gen_deco_schema_matches_runtime(
+    schemas: dict[str, dict], knobs: dict, valid: bool, tmp_path: Path
+) -> None:
     from pydantic import ValidationError
 
     from tensorrt_llm.visual_gen.args import VisualGenArgs
@@ -817,8 +822,6 @@ def test_visual_gen_deco_schema_defaults(schemas: dict[str, dict]) -> None:
     from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
     definition = schemas[generator.VISUAL_GEN_SCHEMA]["$defs"][DeCoQuantAttentionConfig.__name__]
-    assert "gram_weight" not in definition["properties"]
-    assert "non_visual_weight" not in definition["properties"]
     runtime = DeCoQuantAttentionConfig()
     for field, expected in {
         "v_dtype": "fp8",

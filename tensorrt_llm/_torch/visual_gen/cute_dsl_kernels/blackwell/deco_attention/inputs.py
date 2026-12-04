@@ -20,6 +20,7 @@ CUDA graph capture raises (the rule of a capture: api.py). The last two draws of
 the calls of a forward that pass the same tensors."""
 
 import functools
+from contextlib import nullcontext
 from typing import NamedTuple
 
 import torch
@@ -70,12 +71,16 @@ class Compensation(NamedTuple):
 
 def rank_pair(rank: int | tuple[int, int] | list[int] | None) -> tuple[int, int]:
     """Return the rank (r_q, r_k), the channels of the Q-residual and of the K-residual compensation term, of a rank
-    argument: None (half of the target's compensation channels each), an int r (r each) or a pair, a tuple or a list
+    argument: None (the target's default rank for each), an int r (r each) or a pair, a tuple or a list
     of two ints. ValueError for any other value, bools and floats among them, and unless both are multiples of
     QK_BLOCK from 0 up whose sum is within the target's max_comp_channels()."""
-    limit = target.family().max_comp_channels()
     if rank is None:
-        return limit // 2, limit // 2
+        default = target.default_rank()
+        return default, default
+    return _explicit_rank(rank, target.family().max_comp_channels())
+
+
+def _explicit_rank(rank: int | tuple[int, int] | list[int], limit: int | None) -> tuple[int, int]:
     r_q = r_k = None
     if type(rank) is int:
         r_q = r_k = rank
@@ -88,11 +93,13 @@ def rank_pair(rank: int | tuple[int, int] | list[int] | None) -> tuple[int, int]
         or r_k < 0
         or r_q % QK_BLOCK
         or r_k % QK_BLOCK
-        or r_q + r_k > limit
+        or (limit is not None and r_q + r_k > limit)
     ):
+        rule = f"an int or a pair of ints, multiples of {QK_BLOCK} from 0 up"
+        if limit is None:
+            raise ValueError(f"invalid rank {rank!r}: {rule}")
         raise ValueError(
-            f"rank {rank!r} is not offered on {target.arch()}: an int or a pair of ints, multiples of {QK_BLOCK} "
-            f"from 0 up, r_q + r_k at most {limit}"
+            f"rank {rank!r} is not offered on {target.arch()}: {rule}, r_q + r_k at most {limit}"
         )
     return r_q, r_k
 
@@ -110,7 +117,10 @@ def sample_count(
     * min_rows: None is twice the channels of the larger compensation term of the rank, at least MIN_SAMPLE_ROWS; an
       int from 1 up.
     """
-    r_q, r_k = rank_pair(rank)
+    return _sample_count(s, rank_pair(rank), rate, min_rows)
+
+
+def _sample_count(s: int, pair: tuple[int, int], rate: float | None, min_rows: int | None) -> int:
     if rate is None:
         rows = s // SAMPLE_FRAC
     elif type(rate) not in (float, int) or not 0.0 < rate <= 1.0:
@@ -118,7 +128,7 @@ def sample_count(
     else:
         rows = int(s * rate)
     if min_rows is None:
-        min_rows = max(2 * r_q, 2 * r_k, MIN_SAMPLE_ROWS)
+        min_rows = max(2 * max(pair), MIN_SAMPLE_ROWS)
     elif type(min_rows) is not int or min_rows < 1:
         raise ValueError(f"min_rows must be an int from 1 up, got {min_rows!r}")
     return max(rows, min_rows)
@@ -138,11 +148,30 @@ def _version(tensor: torch.Tensor | None) -> int | None:
     return None if tensor is None or tensor.is_inference() else tensor._version
 
 
+def _capture_graph(device: torch.device) -> torch.cuda.CUDAGraph | None:
+    """Get the capturing PyTorch graph that owns temporary allocations, or None in eager mode."""
+    if device.type != "cuda" or not torch.cuda.current_stream(device).is_capturing():
+        return None
+    with torch.cuda.device(device):
+        try:
+            graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
+        except RuntimeError:
+            # A CUDA runtime capture is not registered with the PyTorch allocator.
+            graph = None
+    if not isinstance(graph, torch.cuda.CUDAGraph):
+        raise RuntimeError(
+            "DeCo operations that allocate temporary tensors require torch.cuda.CUDAGraph during capture."
+        )
+    return graph
+
+
 def _on_current_stream(cached: tuple[torch.Tensor, torch.cuda.Event | None]) -> torch.Tensor:
     """Wait for a cached tensor on its consumer stream. An eager call warms it before capture."""
     tensor, ready = cached
-    if ready is not None and not torch.cuda.is_current_stream_capturing():
-        torch.cuda.current_stream(tensor.device).wait_event(ready)
+    if ready is not None:
+        stream = torch.cuda.current_stream(tensor.device)
+        if not stream.is_capturing():
+            stream.wait_event(ready)
     return tensor
 
 
@@ -187,22 +216,43 @@ def sample_rows(
       token_tags the draw takes the valid tokens in the order of the default permutation and repeats them if needed.
       With prefix=True, use the first n positions of each sample, where n is the number of True entries in its
       mask. This follows the kernels' valid prefix lengths and lets repeated calls reuse the original mask's draw.
-    * A draw with token_tags or tokens runs on the device and reads nothing back to the host: a CUDA graph can
-      capture it. Outside a capture the last _KEPT_DRAWS are reused when all supplied tensors have version counters
+    * A draw with token_tags or tokens runs on the device and reads nothing back to the host: a torch.cuda.CUDAGraph
+      can capture it. Outside a capture the last _KEPT_DRAWS are reused when all supplied tensors have version counters
       and their identities and versions match. Inference tensors have no version counter and are sampled again.
+    * The rows may be shared with later calls; clone them before writing. A CPU draw uses the requested channels
+      or the minimum sampling floor with no rank, independent of GPU architecture.
     """
     device = _indexed(device)
-    m = sample_count(s, rank, rate, min_rows)
+    graph = (
+        _capture_graph(device) if s == 0 or token_tags is not None or tokens is not None else None
+    )
+    if device.type == "cpu":
+        pair = (0, 0) if rank is None else _explicit_rank(rank, None)
+        m = _sample_count(s, pair, rate, min_rows)
+    else:
+        m = sample_count(s, rank, rate, min_rows)
+    if tokens is not None and (
+        tokens.dtype != torch.bool or tokens.dim() != 2 or tokens.shape[1] != s
+    ):
+        raise ValueError(f"tokens must be a bool tensor [B, {s}], got {tuple(tokens.shape)}")
+    if s == 0:
+        if token_tags is not None and token_tags.numel() != 0:
+            raise ValueError(f"token_tags must hold 0 tags, got {tuple(token_tags.shape)}")
+        shape = (m,) if token_tags is not None else (0,)
+        if tokens is not None:
+            shape = (tokens.shape[0], m)
+        return torch.zeros(shape, dtype=torch.int32, device=device)
     if token_tags is None and tokens is None:
         return _on_current_stream(_sample_rows(s, device, m))
-    capturing = device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    # Even a hit in the draw cache must warm the rank table needed by a subsequent capture.
+    rank_table = _permutation_ranks(s, device) if token_tags is None else None
     tag_version, token_version = _version(token_tags), _version(tokens)
-    cache_draw = (
-        not capturing
+    key = None
+    if (
+        graph is None
         and (token_tags is None or tag_version is not None)
         and (tokens is None or token_version is not None)
-    )
-    if cache_draw:
+    ):
         key = (token_tags, tokens, tag_version, token_version, s, device, m, prefix)
         for kept, rows, drawn in _token_draws:
             if kept[0] is token_tags and kept[1] is tokens and kept[2:] == key[2:]:
@@ -212,9 +262,8 @@ def sample_rows(
                     stream.wait_event(drawn)
                     rows.record_stream(stream)
                 return rows
+    token_counts = None
     if tokens is not None:
-        if tokens.dtype != torch.bool or tokens.dim() != 2 or tokens.shape[1] != s:
-            raise ValueError(f"tokens must be a bool tensor [B, {s}], got {tuple(tokens.shape)}")
         tokens = tokens.to(device)
         if token_tags is None or prefix:
             token_counts = tokens.sum(-1, keepdim=True)
@@ -223,7 +272,13 @@ def sample_rows(
     k = min(m, s)
     slot = torch.arange(m, device=device)
     if token_tags is None:
-        priority = _on_current_stream(_permutation_ranks(s, device))
+        assert rank_table is not None and token_counts is not None
+        priority = _on_current_stream(rank_table)
+        if graph is not None:
+            graph.retain_object(priority, synchronize_before_release=True)
+        elif priority.is_cuda:
+            # Eviction can precede the last consumer stream's read.
+            priority.record_stream(torch.cuda.current_stream(device))
         drawn_rows = torch.where(tokens, priority, s).topk(k, largest=False).indices
         num_drawn = token_counts.clamp(max=m)
         index = slot % num_drawn.clamp(min=1)
@@ -249,7 +304,7 @@ def sample_rows(
     # Slot j holds draw j modulo the number drawn, the video tokens first: a short draw repeats.
     rows = drawn_rows.gather(-1, index)
     rows = rows.masked_fill(num_drawn == 0, 0).to(torch.int32)
-    if cache_draw:
+    if key is not None:
         drawn = torch.cuda.current_stream(device).record_event() if device.type == "cuda" else None
         _token_draws.insert(0, (key, rows, drawn))
         del _token_draws[_KEPT_DRAWS:]
@@ -274,10 +329,13 @@ def _priorities(
 
 
 def _permutation(s: int, device: torch.device) -> torch.Tensor:
-    return torch.randperm(s, device=device, generator=torch.Generator(device=device).manual_seed(0))
+    # CUDA generator construction checks the current device's capture state.
+    with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
+        generator = torch.Generator(device=device).manual_seed(0)
+        return torch.randperm(s, device=device, generator=generator)
 
 
-@functools.cache
+@functools.lru_cache(maxsize=4)
 def _permutation_ranks(
     s: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.cuda.Event | None]:
@@ -291,12 +349,15 @@ def _permutation_ranks(
 
 
 @functools.cache
-def _sample_rows(s: int, device: torch.device, m: int) -> tuple[torch.Tensor, torch.cuda.Event]:
+def _sample_rows(
+    s: int, device: torch.device, m: int
+) -> tuple[torch.Tensor, torch.cuda.Event | None]:
     """Return the cached default draw of m rows and the event of its completion on the stream that drew it, which the
     streams of later callers wait on."""
     not_under_capture(device, f"sampled rows of sequence length {s}")
     rows = _permutation(s, device)[:m].to(torch.int32).contiguous()
-    return rows, torch.cuda.current_stream(device).record_event()
+    ready = torch.cuda.current_stream(device).record_event() if device.type == "cuda" else None
+    return rows, ready
 
 
 @functools.cache
@@ -342,25 +403,26 @@ def _sum_outer_products(
     count,
     left_channels,
     right_channels,
-    stride_s: tl.constexpr,
-    stride_d: tl.constexpr,
+    stride_s,
+    stride_d,
     tile: tl.constexpr,
     block_rows: tl.constexpr,
 ):
     gram = tl.full((tile, tile), 0, tl.float32)
+    left_offsets = left_channels.to(tl.int64) * stride_d
+    right_offsets = right_channels.to(tl.int64) * stride_d
     for block in range(tl.cdiv(count, block_rows)):
         slot = block * block_rows + tl.arange(0, block_rows)
         token = tl.load(rows + slot, mask=slot < count, other=0).to(tl.int64)
         row = x + token[:, None] * stride_s
-        left = tl.load(row + left_channels[None, :] * stride_d, mask=slot[:, None] < count, other=0)
-        right = tl.load(
-            row + right_channels[None, :] * stride_d, mask=slot[:, None] < count, other=0
-        )
+        left = tl.load(row + left_offsets[None, :], mask=slot[:, None] < count, other=0)
+        right = tl.load(row + right_offsets[None, :], mask=slot[:, None] < count, other=0)
         gram = tl.dot(tl.trans(left), right, gram)
     return gram
 
 
-@triton.jit(do_not_specialize=["visual_weight", "other_weight"])
+# Padded lengths, sampling budgets and length-dependent strides vary between requests.
+@triton.jit(do_not_specialize=["budget", "seq_len", "visual_weight", "other_weight"])
 def _modality_gram_kernel(
     x,
     row_indices,
@@ -368,13 +430,13 @@ def _modality_gram_kernel(
     valid_counts,
     out,
     budget,
-    seq_len: tl.constexpr,
+    seq_len,
     heads: tl.constexpr,
     head_dim: tl.constexpr,
-    stride_b: tl.constexpr,
-    stride_s: tl.constexpr,
-    stride_h: tl.constexpr,
-    stride_d: tl.constexpr,
+    stride_b,
+    stride_s,
+    stride_h,
+    stride_d,
     per_sample: tl.constexpr,
     visual_weight,
     other_weight,
@@ -451,6 +513,7 @@ def modality_grams(
         raise ValueError(f"tokens must be a bool tensor of shape {(batch, seq_len)}")
     if any(type(budget) is not int or budget < 0 for budget in (q_rows, k_rows)):
         raise ValueError("q_rows and k_rows must be nonnegative integer visual row budgets")
+    _capture_graph(q.device)
     shape = (2, batch, heads, dim, dim)
     if not q.numel():
         return torch.zeros(shape, dtype=torch.float32, device=q.device)
@@ -464,6 +527,7 @@ def modality_grams(
         tile = 64
         grid = (batch * heads, (dim // tile) ** 2)
         for x, budget, gram in ((q, q_rows, out[0]), (k, k_rows, out[1])):
+            stride_b, stride_s, stride_h, stride_d = x.stride()
             _modality_gram_kernel[grid](
                 x,
                 rows,
@@ -474,7 +538,10 @@ def modality_grams(
                 seq_len,
                 heads,
                 dim,
-                *x.stride(),
+                stride_b,
+                stride_s,
+                stride_h,
+                stride_d,
                 tokens is not None,
                 visual_weight,
                 other_weight,

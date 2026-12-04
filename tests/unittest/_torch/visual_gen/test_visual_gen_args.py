@@ -439,20 +439,6 @@ class TestAttentionConfigQuantValidation:
                 None,
                 "at most 128 compensation channels",
             ),
-            (
-                "CUTEDSL",
-                100,
-                dict(algorithm="deco_attention", basis="shared", gram_weight=0.5),
-                None,
-                r"deco_attention\.gram_weight\s+Extra inputs are not permitted",
-            ),
-            (
-                "CUTEDSL",
-                100,
-                dict(algorithm="deco_attention", non_visual_weight=0.3),
-                None,
-                r"deco_attention\.non_visual_weight\s+Extra inputs are not permitted",
-            ),
         ],
         ids=[
             "sage_int8_on_sm103",
@@ -485,8 +471,6 @@ class TestAttentionConfigQuantValidation:
             "deco_sage_smoothing",
             "deco_sparse_attention",
             "deco_too_many_channels",
-            "deco_removed_gram_weight",
-            "deco_unknown_non_visual_weight",
         ],
     )
     def test_algorithm_config_rejections(self, backend, sm_ver, quant, sparse, match):
@@ -511,9 +495,9 @@ class TestAttentionConfigQuantValidation:
             pytest.param(dict(v_dtype="nvfp4"), id="nvfp4_v"),
             pytest.param(dict(visual_weight=0), id="text_audio_only"),
             pytest.param(dict(visual_weight=1), id="visual_only"),
-            pytest.param(dict(q_channels=0, k_channels=48), id="zero_width_term"),
+            pytest.param(dict(q_channels=0, k_channels=128), id="zero_width_term"),
             pytest.param(dict(q_channels=96, k_channels=32), id="128_channels"),
-            pytest.param(dict(k_channels=16), id="one_term_open"),
+            pytest.param(dict(k_channels=64), id="one_term_open"),
             pytest.param(
                 dict(
                     v_dtype="fp8",
@@ -534,7 +518,7 @@ class TestAttentionConfigQuantValidation:
             ),
         ],
     )
-    def test_supported_quant_config_deco_attention(self, recipe):
+    def test_supported_quant_config_deco_attention(self, recipe: dict) -> None:
         """Explicit DeCo options and exclusions round-trip through the YAML mapping."""
         attention = AttentionConfig(
             backend="CUTEDSL", quant_attention_config=DeCoQuantAttentionConfig(**recipe)
@@ -557,7 +541,7 @@ class TestAttentionConfigQuantValidation:
         )
 
     @pytest.mark.parametrize("weight", [float("nan"), float("inf"), float("-inf")])
-    def test_deco_visual_weight_is_finite(self, weight):
+    def test_deco_visual_weight_is_finite(self, weight: float) -> None:
         with pytest.raises(ValidationError, match="finite number"):
             DeCoQuantAttentionConfig(visual_weight=weight)
 

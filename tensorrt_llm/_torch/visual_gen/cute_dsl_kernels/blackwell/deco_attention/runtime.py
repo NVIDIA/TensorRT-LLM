@@ -111,7 +111,11 @@ def current_stream(device: torch.device) -> cuda.CUstream:
 def token_pitches(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> tuple[int, ...]:
     """Return the bytes between consecutive tokens of q, k and v: 256 H for a contiguous tensor, the row of the fused
     projection for a view into one."""
-    return tuple(t.stride(1) * t.element_size() for t in (q, k, v))
+    # PyTorch ignores a size-one dimension's stride when checking contiguity.
+    packed = q.shape[2] * q.shape[3]
+    return tuple(
+        (packed if t.is_contiguous() else t.stride(1)) * t.element_size() for t in (q, k, v)
+    )
 
 
 def pdl_enabled() -> bool:
@@ -150,7 +154,7 @@ def compiled(cache: dict, key: tuple, make: Callable[[], tuple], **options: obje
 
 def not_under_capture(device: torch.device, what: str) -> None:
     """Raise when `what` is first needed while the current CUDA stream is capturing a graph."""
-    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+    if device.type == "cuda" and torch.cuda.current_stream(device).is_capturing():
         raise RuntimeError(
             f"DeCo-Attention {what} first needed during CUDA graph capture; "
             "run the call eagerly once before capturing"

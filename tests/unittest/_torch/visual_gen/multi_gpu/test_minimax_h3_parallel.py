@@ -188,10 +188,8 @@ def _logic_h3_ulysses_and_parallel_vae(
         assert sum(p.numel() for p in candidate.parameters()) < sum(
             p.numel() for p in reference.parameters()
         )
-    # Five packed rows require padding for two ranks. DeCo-Attention takes sequences of at least
-    # 8192 rows, so its sequence has 8193: the padded row is a key padding mask for the ranks, and
-    # the basis rows are drawn from the tags of the padded sequence, which the one-rank reference
-    # does not see; the two outputs then differ within the error of the quantized attention.
+    # Two ranks pad five packed tokens to six. For DeCo, use 8193 tokens to exceed the
+    # native sequence threshold and exercise the tagged Q/K Grams with one padding row.
     inputs = _inputs(device, 8191 if backend == "DECO" else 3)
     tolerance = {"rtol": 2e-3, "atol": 2e-3} if backend != "DECO" else {"rtol": 0.0, "atol": 1e-2}
     with torch.inference_mode():
@@ -201,9 +199,13 @@ def _logic_h3_ulysses_and_parallel_vae(
             from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import deco_attention
 
             prepare, calls = deco_attention.prepare, []
+            local_heads = 4 // ulysses_size
 
             def recording(q, *args, **kwargs):
-                calls.append((tuple(q.shape), kwargs["valid_seq_lens"], kwargs["rows"]))
+                assert q.shape == (1, 8194, local_heads, 128) and kwargs["rows"] is None
+                grams = kwargs["grams"]
+                assert grams.shape == (2, 1, local_heads, 128, 128) and grams.dtype == torch.float32
+                calls.append((kwargs["valid_seq_lens"], torch.isfinite(grams).all()))
                 return prepare(q, *args, **kwargs)
 
             deco_attention.prepare = recording
@@ -211,12 +213,9 @@ def _logic_h3_ulysses_and_parallel_vae(
                 actual = candidate(**inputs)
             finally:
                 deco_attention.prepare = prepare
-            # the whole padded sequence with the head shard, the mask as the valid length that excludes its
-            # last row only, and basis rows drawn from the tags
             assert len(calls) == len(candidate.transformer_blocks)
-            for shape, lens, rows in calls:
-                assert shape == (1, 8194, 4 // ulysses_size, 128)
-                assert lens.tolist() == [8193] and rows is not None and rows.numel() > 0
+            for lens, finite_grams in calls:
+                assert lens.tolist() == [8193] and finite_grams
         else:
             actual = candidate(**inputs)
     torch.testing.assert_close(actual.sample, expected.sample, **tolerance)

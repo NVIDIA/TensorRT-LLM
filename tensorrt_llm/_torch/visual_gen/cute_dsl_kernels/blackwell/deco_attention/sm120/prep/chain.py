@@ -337,7 +337,7 @@ def run(
     * q, k, v: contiguous, or views of a fused projection; the kernels read their tokens at the pitch of each tensor.
 
     * host, cache, host_buffers: the host function of the kernel package (make_host), its compile cache and the
-      buffers whose addresses it takes after q, k, v, the rows, the basis addresses and the rotation, in its order
+      workspace buffers in host argument order after Q/K/V, sampled rows, Grams, bases and the rotation
       (None: no buffer).
     * min_score_log2: log2 of the score-scale floor.
     * lens: None, or the int32 valid prefix lengths [B] on the device, which the kernels read in place: every pass

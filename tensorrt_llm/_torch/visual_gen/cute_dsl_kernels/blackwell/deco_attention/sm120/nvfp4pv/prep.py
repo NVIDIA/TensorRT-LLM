@@ -29,8 +29,7 @@ from .v_pass import V_THREADS, basis_kernel, v_kernel
 _host = chain.make_host(basis_kernel, v_kernel, V_THREADS, 2, k_image=(SK_OFF, SKSF_OFF, STAGE))
 _compiled = {}
 
-# the buffers of a call whose addresses the host function takes after q, k, v, the rows, the basis addresses and
-# the rotation, in its order
+# Workspace buffers in host argument order, after Q/K/V, sampled rows, Grams, bases and the rotation.
 _HOST_BUFFERS = (
     "q4",
     "img",

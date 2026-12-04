@@ -69,7 +69,7 @@ GMAX_Q, GMAX_K, GMAX_V, GMAX_UNIT = 0, 3, 6, 7
 
 
 @functools.cache
-def eig_directions(rank):
+def eig_directions(rank: tuple[int, int]) -> int:
     """Return the directions of the eigensolver build of a rank (r_q, r_k): the smallest of EIG_DIRECTIONS that holds
     the larger compensation term; 0 without compensation channels."""
     return next((d for d in EIG_DIRECTIONS if d >= max(rank)), 0) if any(rank) else 0
@@ -146,7 +146,7 @@ def _gram_scales(sRed, gram_weight):
 
 @cute.jit
 def _load_grams(st, grams, bh, gram_weight):
-    """Stage two trace-normalized FP32 Gram matrices from [2, B, H, 128, 128] in the eigensolver's VH layout."""
+    """Stage the weighted sum of the trace-normalized FP32 Grams from [2, B, H, 128, 128] in the VH layout."""
     matrix_bytes = 128 * 128 * 4
     qbase = Int64(grams.iterator.toint()) + Int64(bh) * matrix_bytes
     kbase = qbase + Int64(grams.shape[1]) * Int64(grams.shape[2]) * matrix_bytes
@@ -1262,9 +1262,9 @@ def _orthonormalize(st, PASSES: cutlass.Constexpr = 1):
 
     * The twisted vectors of close eigenvalues are not orthogonal to each other. A slot and the slots above it
       span what they spanned before, so the space of every leading run of directions is kept.
-    * Products: slot a forms those with the DIRECTIONS / 2 slots that follow it cyclically, shared by its
-      256 / DIRECTIONS threads -> the D- buffer [lower slot][higher slot]; the slot's own product and the three
-      before it are stored as zero.
+    * Products: each slot forms those with the next slots cyclically, up to half a turn. The lower slot owns the
+      opposite pair. Its threads write the D- buffer [lower slot][higher slot]; the slot's own product and the
+      three before it are stored as zero.
     * Rows: thread i < 128 updates row i of z in ascending slot order, four slots per step from the group of
       slot j + 1 on, so a slot reads the slots above it before they change. Norms: one thread per slot (-> the
       norm halves of the twist), then one thread per row.
@@ -1276,7 +1276,8 @@ def _orthonormalize(st, PASSES: cutlass.Constexpr = 1):
     sub = st.tidx & (st.tpe - 1)
     for _ in cutlass.range_constexpr(PASSES):
         if st.tidx < 256:
-            for o in cutlass.range(1 + sub, nslot // 2 + 1, st.tpe):
+            offset_stop = nslot // 2 + Int32(slot < nslot // 2)
+            for o in cutlass.range(1 + sub, offset_stop, st.tpe):
                 other = (slot + o) & (nslot - 1)
                 d0 = Float32(0.0)
                 d1 = Float32(0.0)
