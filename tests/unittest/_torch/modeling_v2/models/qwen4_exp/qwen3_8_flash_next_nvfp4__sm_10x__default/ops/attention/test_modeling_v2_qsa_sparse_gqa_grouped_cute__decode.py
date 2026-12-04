@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU tests for the target's request-grouped sparse GQA decode entry: every certified cell
 against the entry's `reference` over the engine's paged state (the call's pages straddle 2^31
-elements of the layer's K and V planes), twice for determinism."""
+elements of the layer's K and V planes), twice for determinism. Then the ungated plans the
+entry's first gated call compiles: a mixed step's generation rows at a decode step's geometry
+compile nothing more."""
 
 import math
 from types import SimpleNamespace
@@ -11,6 +13,9 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default.ops.attention import (  # noqa: E501
+    qsa_sparse_gqa_grouped_cute__decode as _module,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default.ops.attention.qsa_sparse_gqa_grouped_cute__decode import (  # noqa: E501
     qsa_sparse_gqa_grouped_cute as op,
 )
@@ -200,3 +205,37 @@ def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by
     assert torch.equal(out, op(**args)), "two calls on the same inputs differ"
     if spec.get("foreign"):
         assert bool((out[0] == 0).all()), "a row of no request attends nothing"
+
+
+# ---- the entry's ungated plans, compiled by its first gated call ---------------------------
+
+
+def test_first_gated_call_compiles_the_ungated_plans(monkeypatch) -> None:
+    """A one-rank decode step's verify rows (8 requests x 4, the fewest the kernel takes; q and
+    gate read off the projection row, gated), then a mixed step's generation rows at that geometry
+    (q off a wider projection buffer past its context rows, a row slice of the selection,
+    ungated): the second call compiles nothing the first did not, and both are within the band of
+    the reference."""
+    monkeypatch.setattr(_module, "_COMPILED", {})
+    monkeypatch.setattr(_module, "_PLANNED", set())
+    (spec,) = [c.spec for c in op.CELLS if c.why.startswith("tp1 MTP-3 verify: 8 x 4")]
+    rpr = spec["rows_per_request"]
+    args = _build(spec, seed=7100)
+    q, sel, rows = args["q"], args["selected_tokens"], args["q"].shape[0]
+    _gqa_compare(op(**args, rows_per_request=rpr), op.reference(**args, rows_per_request=rpr))
+    compiled = set(_module._COMPILED)
+
+    # The mixed step's projection rows, its 7 context rows first: q read where the decode step
+    # reads it, at the same strides.
+    ctx = 7
+    proj = torch.zeros(ctx + rows, q.stride(0), dtype=q.dtype, device=DEV)
+    q_gen = proj.view(ctx + rows, -1, q.shape[2])[ctx:, : q.shape[1]]
+    q_gen.copy_(q)
+    assert q_gen.stride() == q.stride(), "the decode step's geometry"
+    wide = torch.full((ctx + rows, sel.shape[1]), -1, dtype=torch.int32, device=DEV)
+    wide[ctx:] = sel
+    ungated = {k: v for k, v in args.items() if k != "output_gate"}
+    ungated.update(q=q_gen, selected_tokens=wide[ctx:])
+    gen = op(**ungated, rows_per_request=rpr)
+    assert set(_module._COMPILED) == compiled, "the mixed step's ungated call compiled a kernel"
+    _gqa_compare(gen, op.reference(**ungated, rows_per_request=rpr))

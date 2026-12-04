@@ -2766,8 +2766,9 @@ class QsaSparseGqaGroupedCute(OpWrapper):
     Source: this target's CuTe DSL kernels (`_GroupedKernel`, `_RowMergeKernel`, `_BalPlanKernel`),
     `cute.compile`d per (T, splits, launch mode); every reachable plan of a geometry is compiled on
     its first call. `serves` an e4m3 pool on SM103/SM107, 2..4 rows a request, at least
-    `MIN_GROUPS` groups, T x q heads a KV head <= 128. Graph-capturable (the row count is a
-    runtime value).
+    `MIN_GROUPS` groups, T x q heads a KV head <= 128. Called by `modeling._sparse_gqa` for verify
+    and draft-extend rows over an e4m3 pool wherever it serves them; the per-row kernels
+    otherwise. Graph-capturable (the row count is a runtime value).
 
     Numerics: K/V widened exactly to f16, q rounded to f16, f16 MMAs with fp32 accumulation, P
     rounded to f16, the softmax offset moved only past 2^8; within the decode op's band of the

@@ -75,8 +75,9 @@ normalizes it: the compression applies the norm and the rotation itself.
 **KV storage.** The paged K/V pool holds the checkpoint's bf16, fp8-e4m3 under
 `kv_cache_config.dtype: fp8` (`QM_FP8_KV_CACHE`) or NVFP4 under `nvfp4` (`QM_NVFP4_KV_CACHE`,
 e2m1 pairs with e4m3 block scales in a second pool, second-level scales 1.0). The NVFP4
-attention kernels exist for the paged-context path only. The QSA index and position planes
-keep their own types under all three.
+attention kernels exist for the paged-context path only. Over an fp8 pool the rows of a verify
+or draft-extend step, several a request, take the request-grouped sparse GQA kernel
+(`_grouped_takes`). The QSA index and position planes keep their own types under all three.
 
 **Breakable prefill CUDA graph.** With `prefill_cuda_graph_backend: breakable` the engine
 captures the core's `forward` (the body, not the shell) for a step with context rows, pads
@@ -443,6 +444,7 @@ from . import pool as _pool
 from . import vision as _vision
 from . import weights as _weights
 from .ops.attention.qsa_fp8_pages_to_bf16__prefill import qsa_fp8_pages_to_bf16
+from .ops.attention.qsa_sparse_gqa_grouped_cute__decode import qsa_sparse_gqa_grouped_cute
 from .ops.attention.qsa_sparse_gqa_rowtile__prefill import qsa_sparse_gqa_rowtile
 from .ops.attention.qwen4_exp_attn_decode_prologue__decode import qwen4_exp_attn_decode_prologue
 from .ops.hc.qwen4_exp_hc_decode_tc_first__decode import MAX_ROWS as _HC_TC_FIRST_ROWS
@@ -3171,6 +3173,22 @@ def _packed_q(core, qkv):
     return torch.reshape(qkv, [qkv.shape[0], heads, core.head_dim])[:, : core.heads_q]
 
 
+def _draft_decode_q(core, qkv, rows):
+    """Rows `rows` of the draft layer's packed `qkv` as q `[n, heads_q, head_dim]` with the
+    strides the draft decode step reads q with (the fused projection row's at one rank, the
+    packed row's elsewhere): `qsa_sparse_gqa_grouped_cute` compiles per q strides, so a call
+    reuses the kernels that step compiled."""
+    if not core.one_rank:
+        return _packed_q(core, qkv.index_select(0, rows))
+    q = torch.empty(
+        [rows.shape[0], core.attn_in_width // core.head_dim, core.head_dim],
+        dtype=qkv.dtype,
+        device=qkv.device,
+    )[:, : core.heads_q]
+    q.copy_(_packed_q(core, qkv).index_select(0, rows))
+    return q
+
+
 def _attention_rope(core, proj, index_scratch, L: _LayerWeights, pos3, pos) -> None:
     """Both planes' Gemma norm + rope. The main q/k heads in place on the fused projection
     row (interleaved mRoPE over the three position rows; everything after k is passed as v
@@ -3608,6 +3626,17 @@ def _sparse_gqa_rowtile(
     )
 
 
+def _grouped_takes(kv, q, selected, rows_per_request: int) -> bool:
+    """Whether `_sparse_gqa` sends decode rows `q`, `rows_per_request` consecutive rows a
+    request, to `qsa_sparse_gqa_grouped_cute`: over an e4m3 pool wherever it serves them (from
+    its `MIN_GROUPS` requests). Shapes only, so a per-capture constant."""
+    return (
+        kv.k_scale is None
+        and rows_per_request > 1
+        and qsa_sparse_gqa_grouped_cute.serves(q, kv.k, selected, rows_per_request)
+    )
+
+
 def _sparse_gqa(
     core,
     kv,
@@ -3624,9 +3653,24 @@ def _sparse_gqa(
     """Sparse GQA over the layer's paged pool. `query_positions` is a context row's bound on
     its scan (the prefill pair with `compress_ratio`), or None for decode rows. A context
     launch of `_ROWTILE_MIN_ROWS` rows or more over a bf16 or fp8 pool takes the row-tile
-    pass (`fp8_pages`: see `_sparse_gqa_rowtile`). Over an NVFP4 pool context rows take the
+    pass (`fp8_pages`: see `_sparse_gqa_rowtile`). Decode rows `rows_per_request` a request
+    take the request-grouped kernel where `_grouped_takes`, `output_gate` fused; the other
+    calls over a bf16 or fp8 pool are ungated. Over an NVFP4 pool context rows take the
     prefill kernel and decode rows the split-K decode kernel."""
     if kv.k_scale is None:
+        if query_positions is None and _grouped_takes(kv, q, selected, rows_per_request):
+            return qsa_sparse_gqa_grouped_cute(
+                q,
+                kv.k,
+                kv.v,
+                block_table,
+                selected,
+                request_indices,
+                tpb,
+                core.softmax_scale,
+                rows_per_request,
+                output_gate,
+            )
         if query_positions is not None and q.shape[0] >= _ROWTILE_MIN_ROWS:
             out = _sparse_gqa_rowtile(
                 core, kv, q, block_table, selected, request_indices, tpb, query_positions, fp8_pages
@@ -3925,7 +3969,7 @@ class PrefillTarget:
         ) = step.qsa
         num_tokens = step.num_tokens
         proj = proj[:num_tokens]
-        _, k_dst, v_dst = _attn_in_heads(core, proj)
+        q_row, k_dst, v_dst = _attn_in_heads(core, proj)
         if self._kv_probe is not None and not self._kv_probe.observe(i, k_dst, v_dst):
             self._kv_probe = None
         # The packed `[q | k | v]` as one compact copy: the dense op reads it flat, and the
@@ -3989,17 +4033,26 @@ class PrefillTarget:
                     step.attn["predicted_tokens_per_seq"],
                 )
                 parts = []
+            # The generation rows come `predicted_tokens_per_seq` a request. Where the grouped
+            # kernel takes them they read q as the decode step does (off the projection row at
+            # one rank): the kernel compiles per q strides, and that step's warm-up compiled it.
+            gen_p = step.attn["predicted_tokens_per_seq"]
             for lo, hi, context_rows in parts:
+                q = _packed_q(core, qkv)[lo:hi]
+                grouped = not context_rows and _grouped_takes(kv, q, selected[lo:hi], gen_p)
+                if grouped and core.one_rank:
+                    q = q_row[lo:hi]
                 out = _sparse_gqa(
                     core,
                     kv,
-                    _packed_q(core, qkv)[lo:hi],
+                    q,
                     block_table,
                     selected[lo:hi],
                     req_idx[lo:hi],
                     tokens_per_block,
                     logical[lo:hi] if context_rows else None,
                     step.fp8_pages,
+                    rows_per_request=gen_p if grouped else 1,
                 )
                 attn_out[lo:hi].copy_(torch.reshape(out, [hi - lo, core.q_width]))
         else:
@@ -4730,6 +4783,7 @@ class PrefillTarget:
                 self._capture_selection(md, topk_indices, visible_blocks, compact=True)
             q_att = _packed_q(core, qkv)[keep]
             attn = torch.empty([q_rows, core.q_width], dtype=qkv.dtype, device=qkv.device)
+            c = md.num_contexts
             if kv.k_scale is not None and core.one_rank:
                 # One row per context request, then `p` per generation request: the split-K
                 # kernel for the first, the verify kernel for the rest where it serves.
@@ -4747,6 +4801,32 @@ class PrefillTarget:
                     attn,
                     p,
                 )
+            elif _grouped_takes(kv, q_att[c:], selected[c:], p):
+                # Over an fp8 pool: each context request's last row with its scan bound, then the
+                # generation rows, `p` a request, on the grouped kernel.
+                out = _sparse_gqa(
+                    core,
+                    kv,
+                    q_att[:c],
+                    block_table,
+                    selected[:c],
+                    q_req[:c],
+                    tokens_per_block,
+                    q_logical[:c],
+                )
+                attn[:c].copy_(torch.reshape(out, [c, core.q_width]))
+                out = _sparse_gqa(
+                    core,
+                    kv,
+                    _draft_decode_q(core, qkv, keep[c:]),
+                    block_table,
+                    selected[c:],
+                    q_req[c:],
+                    tokens_per_block,
+                    None,
+                    rows_per_request=p,
+                )
+                attn[c:].copy_(torch.reshape(out, [q_rows - c, core.q_width]))
             else:
                 out = _sparse_gqa(
                     core, kv, q_att, block_table, selected, q_req, tokens_per_block, q_logical
@@ -5084,7 +5164,8 @@ class DecodeTarget:
                     topk_row_starts,
                     selected,
                 )
-            if kv.k_scale is not None:
+            # Over an fp8 pool a verify step's rows take the grouped kernel where it serves them.
+            if kv.k_scale is not None or _grouped_takes(kv, q_dst, selected, rows_per_request):
                 attn = _sparse_gqa(
                     core,
                     kv,
@@ -5163,9 +5244,10 @@ class DecodeTarget:
         main K/V append becomes this layer's own call; over a bf16 or e4m3 pool all of this up
         to the index scores is one launch (`qwen4_exp_attn_decode_prologue`), which writes the
         packed buffer and the index query itself. A verify step's rows (`stage`) come
-        `predicted_tokens_per_seq` a request, each scored and attended on its own, and their
-        index slots are staged for `SpeculativeRollback` before the store. At one rank
-        `_attention_one_rank` runs instead."""
+        `predicted_tokens_per_seq` a request, each scored on its own and attended on its own or,
+        over an e4m3 pool, request-grouped (`_grouped_takes`), and their index slots are staged
+        for `SpeculativeRollback` before the store. At one rank `_attention_one_rank` runs
+        instead."""
         core = self.core
         if core.one_rank:
             return self._attention_one_rank(x, i, L, qkv, index_scratch, attn_out, qsa, step, stage)
@@ -5249,6 +5331,7 @@ class DecodeTarget:
             if not self._kv_probe.observe(i, k_rows, v_rows):
                 self._kv_probe = None
 
+        gated = False
         if sparse:
             kv = pools.kv[i]
             if not prologue:
@@ -5279,15 +5362,21 @@ class DecodeTarget:
                 topk_row_starts,
                 selected,
             )
+            q, rows_per_request = _packed_q(core, qkv), step["predicted_tokens_per_seq"]
+            # Over an fp8 pool a verify step's rows take the grouped kernel, the gate fused, where
+            # it serves them.
+            gated = _grouped_takes(kv, q, selected, rows_per_request)
             attn = _sparse_gqa(
                 core,
                 kv,
-                _packed_q(core, qkv),
+                q,
                 block_table,
                 selected,
                 req_idx,
                 tokens_per_block,
                 None,
+                output_gate=gate if gated else None,
+                rows_per_request=rows_per_request if gated else 1,
             )
             out = torch.reshape(attn, [num_tokens, core.q_width])
         else:
@@ -5304,7 +5393,8 @@ class DecodeTarget:
                 **step,
                 **_CALL_CONSTANTS,
             )
-        fused_sigmoid_mul_inplace(out, gate)
+        if not gated:
+            fused_sigmoid_mul_inplace(out, gate)
         return core.tp_sum(_dense_mm(out, L.o, L.o8, core.decode_mm, "out", L.o_g, mid=L.o_m))
 
     def _hc_site(self, hc, block_out, inject, norm, first, up, with_inject, normed=None, moe=None):
@@ -5616,6 +5706,22 @@ class DecodeTarget:
                     tokens_per_block,
                     None,
                     output_gate=gate,
+                )
+                gated = True
+            elif _grouped_takes(kv, q_dst, selected, p):
+                # Over an fp8 pool the draft-extend step's `p` rows a request take the grouped
+                # kernel where it serves them.
+                attn = _sparse_gqa(
+                    core,
+                    kv,
+                    q_dst,
+                    block_table,
+                    selected,
+                    req_idx,
+                    tokens_per_block,
+                    None,
+                    output_gate=gate,
+                    rows_per_request=p,
                 )
                 gated = True
             else:
@@ -6281,6 +6387,7 @@ class DecodeTarget:
                 draft,
                 (req_idx, logical, block_table, tokens_per_block, pos, coords),
             )
+        gated = False
         if sparse:
             kv = draft.kv
             _store_kv(core, kv, k_dst, v_dst, req_idx, logical, block_table, tokens_per_block)
@@ -6338,16 +6445,22 @@ class DecodeTarget:
                 )
                 if share:
                     self._capture_selection(md, topk_indices, visible_blocks, gen_seqs, p)
+            q = _packed_q(core, qkv)
+            # Over an fp8 pool the draft-extend step's `p` rows a request take the grouped
+            # kernel, the gate fused, where it serves them.
+            gated = _grouped_takes(kv, q, selected, p)
             attn = torch.reshape(
                 _sparse_gqa(
                     core,
                     kv,
-                    _packed_q(core, qkv),
+                    q,
                     block_table,
                     selected,
                     req_idx,
                     tokens_per_block,
                     None,
+                    output_gate=gate if gated else None,
+                    rows_per_request=p if gated else 1,
                 ),
                 [rows, core.q_width],
             )
@@ -6365,7 +6478,8 @@ class DecodeTarget:
                 **step,
                 **_CALL_CONSTANTS,
             )
-        fused_sigmoid_mul_inplace(attn, gate)
+        if not gated:
+            fused_sigmoid_mul_inplace(attn, gate)
         return _mtp_tail(core, M, x, attn, inject, pad_rows)
 
 
