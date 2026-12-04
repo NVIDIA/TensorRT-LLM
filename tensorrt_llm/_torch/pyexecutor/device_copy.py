@@ -81,8 +81,6 @@ import triton.language as tl
 
 from tensorrt_llm._utils import prefer_pinned
 
-from .numa_pinned import numa_pinned_empty, numa_pinned_zeros
-
 CHECK_ENV = "TLLM_DEVICE_COPY_CHECK"
 #: Whether the copies' assertions are verified at runtime (``TLLM_DEVICE_COPY_CHECK=1``, or ``TLLM_DEBUG_MODE=1``), read
 #: once at import.
@@ -377,6 +375,8 @@ class _Pack:
         parallel_scatter: bool = False,
         in_graph: Optional[InGraph] = None,
     ) -> None:
+        from tensorrt_llm._torch.pyexecutor.numa_pinned import numa_pinned_empty, numa_pinned_zeros
+
         self.host = [
             numa_pinned_empty(
                 self.CAPACITY, dtype=torch.uint8, device=device, pin_memory=prefer_pinned()
