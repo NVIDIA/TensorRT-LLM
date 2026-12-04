@@ -70,6 +70,8 @@ def chunk_fwd_kernel_o(
         NT = tl.cdiv(T, BT)
         i_tg = i_b * NT + i_t
         bos, eos = i_b * T, i_b * T + T
+    # The offsets below can pass 2**31 elements in long batches.
+    bos = bos.to(tl.int64)
 
     # offset calculation
     q += (bos * Hg + i_h // (H // Hg)) * K

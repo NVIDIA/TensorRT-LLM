@@ -141,7 +141,8 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
             all = T
             seq_T = eos - bos
         else:
-            bos, eos = i_n * T, i_n * T + T
+            bos = i_n.to(tl.int64) * T
+            eos = bos + T
             all = B * T
             seq_T = T
 

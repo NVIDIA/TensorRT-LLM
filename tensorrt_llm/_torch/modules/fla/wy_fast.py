@@ -53,6 +53,8 @@ def recompute_w_u_fwd_kernel(
         T = eos - bos
     else:
         bos, eos = i_b * T, i_b * T + T
+    # The offsets below can pass 2**31 elements in long batches.
+    bos = bos.to(tl.int64)
     p_beta_offsets_0 = (i_t * BT) + tl.arange(0, BT)
     p_beta = (beta + bos * H + i_h) + p_beta_offsets_0.to(tl.int64) * (H)
     p_beta_mask_0 = (p_beta_offsets_0 >= 0) & (p_beta_offsets_0 < (T))
