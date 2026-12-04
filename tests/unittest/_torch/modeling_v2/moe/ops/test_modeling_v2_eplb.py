@@ -699,6 +699,28 @@ def test_an_alltoall_histogram_no_dispatch_carried_is_completed_empty_on_every_r
 
 
 @pytest.mark.cpu_only
+def test_an_alltoall_histogram_a_dispatch_carried_but_nothing_gathered_is_refused(no_route):
+    """A forward that raised between the dispatch that carried this rank's histogram and
+    `gathered`: the other ranks may have handed the balancer what that dispatch returned, so
+    the hand-back refuses to complete an empty histogram in its place, and later scopes are
+    refused, rather than this rank placing its slots by other data than theirs."""
+    log: list = []
+    layers = EplbLayers()
+    layer = layers.add(
+        EplbLayer(_Layer(True, log=log, name=0), _slots(), top_k=2, view=TokenView.ALLTOALL)
+    )
+    with pytest.raises(RuntimeError, match=r"gathered\(\) did not take"):
+        with layers.forward_scope():
+            _route(layer, _ids([0, 1]), last=True)
+            assert layer.local_statistic() is not None
+            raise MemoryError("the forward failed after the dispatch")
+    assert (0, "gathered") not in log and (0, "set") not in log, log
+    with pytest.raises(RuntimeError, match="could not hand every EPLB layer back"):
+        with layers.forward_scope():
+            pass
+
+
+@pytest.mark.cpu_only
 def test_rows_within_a_chunk():
     tokens = ((0, 5), (8, 13), (16, 18))
     assert rows_within(None, 0, 4) is None

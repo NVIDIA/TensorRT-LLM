@@ -514,3 +514,35 @@ def test_the_alltoall_trunk_hands_its_histogram_to_the_last_rounds_dispatch(rank
         ("gathered", gathered.tolist()),
         "set",
     ]
+
+
+@pytest.mark.parametrize(
+    "ep, mine, others, want",
+    [
+        (16, True, [True] * 15, True),
+        (16, True, [True] * 14 + [False], False),
+        (16, False, [True] * 15, False),
+        (16, False, [False] * 15, False),
+        (8, True, None, False),
+    ],
+    ids=["every_rank", "one_rank_without", "this_rank_without", "no_rank", "dep8"],
+)
+def test_the_ranks_agree_on_the_alltoall(ep, mine, others, want, monkeypatch):
+    """Every rank probes multi-node NVLink on its own; the ranks take the alltoall only if
+    every one of them has it and all gather otherwise, so no rank enters the alltoall's
+    collectives while another gathers. Below `ALLTOALL_MIN_EP` the ranks gather without
+    asking each other."""
+    gathered: list = []
+
+    def allgather(ok):
+        gathered.append(ok)
+        return [ok, *others]
+
+    monkeypatch.setattr(M.MnnvlMemory, "supports_mnnvl", staticmethod(lambda: mine))
+    monkeypatch.setattr(M, "mpi_disabled", lambda: False)
+    monkeypatch.setattr(M, "mpi_allgather", allgather)
+    mapping = SimpleNamespace(
+        enable_attention_dp=True, moe_tp_size=1, moe_ep_size=ep, world_size=ep
+    )
+    assert M._moe_alltoall(mapping) is want
+    assert gathered == ([] if others is None else [mine])

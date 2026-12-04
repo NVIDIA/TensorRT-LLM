@@ -522,9 +522,11 @@ class EplbLayer:
         # Set when the CPU stage is issued: a hand-back that raised is not issued again.
         self._releasing = False
         self._count_closed = False
-        # Alltoall: calls of this forward that ended a pass over its tokens, and
-        # whether the balancer has this forward's gathered histogram.
+        # Alltoall: calls of this forward that ended a pass over its tokens, whether a
+        # dispatch was handed this rank's histogram, and whether the balancer has the
+        # forward's gathered histogram.
         self._passes = 0
+        self._handed = False
         self._gathered = False
         # The ids each statistic of this forward read. The balancer may count them on its
         # own stream, which joins the forward's only when the layer is closed, so they
@@ -701,6 +703,7 @@ class EplbLayer:
         Every rank routes every round, so every rank gets it on the same call."""
         if not (self.online and self.alltoall and self._count_closed and not self._gathered):
             return None
+        self._handed = True
         return self.balancer_layer.get_local_statistic_tensor()
 
     def gathered(self, statistic: torch.Tensor) -> None:
@@ -723,7 +726,14 @@ class EplbLayer:
 
         Alltoall, a forward whose histogram no dispatch carried -- no rank ran the
         layer, or ran fewer passes than `repeat_count` -- completes an empty one on
-        every rank alike, rather than each rank its own."""
+        every rank alike, rather than each rank its own.
+
+        Raises:
+            RuntimeError: Alltoall, if a dispatch was handed this rank's histogram but
+                `gathered` never took what it returned, as when the forward raised in
+                between: the other ranks may have handed the balancer those histograms,
+                and an empty one here would place this rank's slots unlike theirs.
+        """
         if not self.online or self._released:
             return
         if self._releasing:
@@ -733,6 +743,13 @@ class EplbLayer:
             )
         self._take()
         if self.alltoall:
+            if self._handed and not self._gathered:
+                raise RuntimeError(
+                    "a dispatch carried this rank's EPLB histogram, but gathered() did not "
+                    "take what it returned: the other ranks may hand the balancer those "
+                    "histograms, so completing an empty one here would place this rank's "
+                    "slots unlike theirs"
+                )
             if not self._gathered:
                 if not self._count_closed:
                     first = not self._counted_ids

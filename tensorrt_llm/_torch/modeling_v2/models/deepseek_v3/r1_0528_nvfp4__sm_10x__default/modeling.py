@@ -56,6 +56,7 @@ import math
 from typing import Callable, NamedTuple, cast
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -121,7 +122,8 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flas
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.speculative import get_spec_worker, should_use_separate_draft_kv_cache
-from tensorrt_llm._utils import mpi_disabled
+from tensorrt_llm._utils import mpi_allgather, mpi_disabled
+from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..routing import ALLTOALL_MIN_EP
@@ -261,13 +263,41 @@ _MTP_MAX_T = 8192
 def _moe_alltoall(mapping) -> bool:
     """Whether the routed experts exchange tokens with an alltoall: attention DP with pure
     expert parallelism over `ALLTOALL_MIN_EP` or more ranks, on multi-node NVLink. Every
-    other layout gathers every rank's tokens."""
-    return (
+    other layout gathers every rank's tokens.
+
+    Each rank probes its own NVLink, and ranks that disagreed would split between the
+    alltoall and the gather, whose collectives then wait on each other. So the ranks agree
+    first: the alltoall only if every rank reaches the others over multi-node NVLink, the
+    gather on every rank otherwise. Routing already requires the fabric on every rank where
+    a layout needs the alltoall (wide layouts, and EPLB from `ALLTOALL_MIN_EP` on); this
+    keeps the layouts that can also gather, as dep16 without EPLB, on one exchange. A
+    collective: every rank of the layout calls it."""
+    if not (
         bool(mapping.enable_attention_dp)
         and mapping.moe_tp_size == 1
         and mapping.moe_ep_size == mapping.world_size >= ALLTOALL_MIN_EP
-        and MnnvlMemory.supports_mnnvl()
-    )
+    ):
+        return False
+    local = MnnvlMemory.supports_mnnvl()
+    every = _every_rank(local)
+    if local and not every:
+        logger.warning(
+            "modeling_v2: some ranks lack multi-node NVLink, so every rank gathers the routed "
+            "experts' tokens instead of exchanging them with an alltoall"
+        )
+    return every
+
+
+def _every_rank(ok: bool) -> bool:
+    """Whether every rank reports `ok` (a collective: every rank calls it)."""
+    if not mpi_disabled():
+        result = mpi_allgather(bool(ok))
+        return all(result) if isinstance(result, list) else bool(result)
+    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() == 1:
+        return ok
+    flag = torch.tensor([1 if ok else 0], dtype=torch.int32, device="cuda")
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+    return bool(flag.item())
 
 
 def _yarn_mscale(factor: float, mscale: float) -> float:
