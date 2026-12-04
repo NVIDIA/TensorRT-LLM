@@ -172,26 +172,31 @@ def _check_signature(baseline: inspect.Signature, replacement: inspect.Signature
                 raise ValueError("Candidate forward must preserve baseline variadic arguments")
     has_var_positional = any(item.kind == parameter.VAR_POSITIONAL for item in original)
     has_var_keyword = any(item.kind == parameter.VAR_KEYWORD for item in original)
-    baseline_positional_count = sum(
-        item.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
+    baseline_kw_names = {
+        item.name
         for item in original
-    )
-    if has_var_positional and has_var_keyword:
-        extra_positional = [
-            item
+        if item.kind in (parameter.POSITIONAL_OR_KEYWORD, parameter.KEYWORD_ONLY)
+    }
+    if has_var_keyword:
+        replacement_pos_or_kw = [
+            (index, item)
             for index, item in enumerate(replacement.parameters.values())
-            if item.kind == parameter.POSITIONAL_OR_KEYWORD and index >= baseline_positional_count
+            if item.kind == parameter.POSITIONAL_OR_KEYWORD
         ]
-        if extra_positional:
-            probe_args = [
-                object() for _ in range(baseline_positional_count + len(extra_positional))
-            ]
-            for item in extra_positional:
+        max_baseline_pos = sum(
+            item.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
+            for item in original
+        )
+        for index, item in replacement_pos_or_kw:
+            if item.name in baseline_kw_names:
+                continue
+            if index < max_baseline_pos or has_var_positional:
+                probe_args = [object() for _ in range(index + 1)]
                 try:
                     replacement.bind(*probe_args, **{item.name: object()})
                 except TypeError as error:
                     raise ValueError(
-                        "Candidate forward introduces a positional parameter before *args that collides with **kwargs"
+                        "Candidate forward introduces a positional parameter that collides with **kwargs"
                     ) from error
     for include_optional in (False, True):
         selected = [

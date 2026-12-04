@@ -158,9 +158,10 @@ class CudaReloadTests(unittest.TestCase):
         self.assertEqual((planner._snapshot_valid, planner._prev_valid), (False, False))
         # Workers with managed draft pages have _kv_windows = None and must still reset cleanly.
         worker._kv_windows = None
-        worker._valid_len.fill_(3)
-        worker._position_initialized.fill_(True)
-        worker.reset_forward_hot_reload_state()
+        with torch.inference_mode():
+            worker._valid_len.fill_(3)
+            worker._position_initialized.fill_(True)
+            worker.reset_forward_hot_reload_state()
         self.assertFalse(bool(worker._valid_len.any()))
         self.assertFalse(bool(worker._position_initialized.any()))
 

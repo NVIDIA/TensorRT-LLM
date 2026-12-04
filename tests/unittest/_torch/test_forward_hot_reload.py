@@ -169,15 +169,17 @@ class SessionTests(unittest.TestCase):
             with self.subTest(source=source), self.assertRaises(ValueError):
                 self.stage(source, session)
 
-        def variadic(core, value, *args, **kwargs):
+        def variadic(core, value, /, *args, **kwargs):
             return value
 
         self.core.forward = types.MethodType(variadic, self.core)
         var_session = runtime.ForwardHotReload(self.adapter)
-        with self.assertRaises(ValueError):
-            self.stage(
-                b"def forward(core, value, extra=0, *args, **kwargs): return value\n", var_session
-            )
+        for source in (
+            b"def forward(core, value, extra=0, *args, **kwargs): return value\n",
+            b"def forward(core, renamed=0, *args, **kwargs): return renamed\n",
+        ):
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                self.stage(source, var_session)
         self.stage(b"def forward(core, *args, **kwargs): return args[0]\n", var_session)
         var_session.abort_prepare()
         self.activate(
