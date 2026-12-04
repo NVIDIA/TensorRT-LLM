@@ -111,9 +111,8 @@ class KVCacheV2PoolGroupIterationStats:
     slot_size: tuple[int, ...]
     window_sizes: tuple[int, ...]
     stats: Any
-    # Cache levels: the cache level a row of the cold view is about, where that view has one row per level
-    # (a hardware of the manager holds a high- and a low-precision level; pool_group_id is then that level's
-    # own). None everywhere else: the row is main's and nothing is added to what is serialized.
+    # Cache levels: the cache level a row of the cold view is about, where that view has one row per level (a hardware
+    # of the manager holds a high- and a low-precision level; pool_group_id is then that level's own).
     cache_level: int | None = None
 
 
@@ -185,9 +184,8 @@ class KVCacheV2IterationStatsReport:
     # Readable tier name per cache level, in level order. Lets consumers label the level-indexed
     # counters above without hard-coding a gpu/host/disk split.
     cache_level_tiers: list[str] = field(default_factory=list)
-    # The precision ("high" / "low") per cache level, in level order: which of two levels that share a tier
-    # name is which. Empty unless a hardware holds both precisions (a level layout with gpu.hi + gpu.lo or
-    # host.hi + host.lo), so a deployment without one reports exactly what it did.
+    # The precision ("high" / "low") per cache level, in level order: which of two levels that share a tier name is
+    # which.
     cache_level_precisions: list[str] = field(default_factory=list)
     # The bytes each cache level was given, in level order. Empty under the same condition.
     allocated_bytes_by_level: list[int] = field(default_factory=list)

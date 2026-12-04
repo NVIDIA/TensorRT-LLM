@@ -1301,13 +1301,11 @@ class KvCacheCreator:
     _remote_donor: Optional["RemoteMemDonor"] = None
     # The donation handed to the final target manager (close_remote_donor).
     _handed_remote_donor: Optional["RemoteMemDonor"] = None
-    # Cache levels: whether the start-up of this executor (_declare_cache_levels_once) is still
-    # to run. The constructor sets it.
+    # Cache levels: whether the start-up of this executor (_declare_cache_levels_once) is still to run.
     _cache_levels_start_up_due: bool = False
-    # Cache levels: the KV cache manager class the cache levels of this executor run on in
-    # place of the resolved one (the class a Modeling V2 target's model class names,
-    # levels.manager.level_path_manager_cls). _export_effective_cache_levels sets it; None
-    # with nothing configured: main's resolved class is built.
+    # Cache levels: the KV cache manager class the cache levels of this executor run on in place of the resolved one
+    # (the class a Modeling V2 target's model class names, levels.manager.level_path_manager_cls).
+    # _export_effective_cache_levels sets it; None with nothing configured: main's resolved class is built.
     _level_path_manager_cls: Optional[type] = None
 
     def __init__(
@@ -1336,22 +1334,16 @@ class KvCacheCreator:
         self._model_engine = model_engine
         self._mapping = mapping
         self._kv_cache_config = kv_cache_config
-        # A level method (kv_cache_compression_config names it): its class declares the levels and
-        # the cells its layout has. The layout is derived from it and from kv_cache_config.cache_levels
-        # (the shares the user wrote, if any); no configuration object is written.
-        # An OLD configuration of main (the mixed-precision dtype, cold-page compression)
-        # runs as a level method, unless this deployment keeps main's own code for it
-        # (kv_cache/levels/methods/entries.py). None without one.
+        # A level method (kv_cache_compression_config names it): its class declares the levels and the cells its layout
+        # has.
         self._old_config_route = self._old_configuration_route(
             llm_args, model_engine)
         if self._old_config_route is not None:
             self._refuse_shares_without_levels()
-        # The level method is asked for its declarations, and the mode the model family runs
-        # is decided, by _declare_cache_levels_once(), which this creator runs itself before it
-        # estimates or builds anything: the constructor reads no field of llm_args for it
-        # (main's constructor does not read kv_cache_compression_config), and main's builder
-        # calls nothing for it. Here only what an earlier executor of this process left for
-        # its managers (deployment facts, logged start-up messages) is forgotten.
+        # The level method is asked for its declarations, and the mode the model family runs is decided, by
+        # _declare_cache_levels_once(), which this creator runs itself before it estimates or builds anything: the
+        # constructor reads no field of llm_args for it (main's constructor does not read kv_cache_compression_config),
+        # and main's builder calls nothing for it.
         self._level_method_declarations = None
         self._cache_levels_start_up_due = True
         new_executor()
@@ -1421,25 +1413,12 @@ class KvCacheCreator:
         # covers, computed in configure_kv_cache_capacity and carried to the KV manager so the scheduler
         # reads it directly instead of re-deriving it from pool layout. None until reserved (or w == 0).
         self._fp8_ctx_mla_kv_len_cap = None
-        # Cache levels: the mode this model family and deployment run (levels.table.EffectiveCacheLevels); None
-        # when the configuration asks for no cache levels. A family that cannot run the requested mode
-        # runs a narrower one; every manager this creator builds decides the same from its own
-        # arguments and the deployment facts left for it (levels.manager.resolve_cache_levels).
+        # Cache levels: the mode this model family and deployment run (levels.table.EffectiveCacheLevels); None when the
+        # configuration asks for no cache levels.
         self._cache_levels_effective = None
 
     def _declare_cache_levels_once(self) -> None:
-        """Cache levels start-up of this executor. The creator runs it itself, once, on its
-        first use after the constructor and before anything of the KV cache is estimated
-        or built: try_prepare_estimation calls it when it estimates, build_managers
-        always (the executor's builder calls these two, in this order, before anything
-        else of the creator). A no-op with nothing configured.
-
-        The level method kv_cache_compression_config names (or the method an old
-        configuration of main runs as) is asked what its class declares; when
-        kv_cache_config.cache_levels or that method asks for cache levels, the mode this model
-        family and deployment run is decided (_cache_levels_effective) before the codec
-        provider and the managers are built; then an old configuration gets its last word.
-        """
+        """Cache levels start-up of this executor."""
         if not self._cache_levels_start_up_due:
             return
         self._cache_levels_start_up_due = False
@@ -1452,10 +1431,8 @@ class KvCacheCreator:
             self._settle_old_configuration()
 
     def _asks_cache_levels(self) -> bool:
-        """Whether kv_cache_config.cache_levels, or the level method this creator hands to its
-        managers, asks for cache levels: the managers' own rule
-        (levels.manager.read_cache_levels_switch). Nothing of the levels is imported when
-        neither is there."""
+        """Whether kv_cache_config.cache_levels, or the level method this creator hands to its managers, asks for
+        cache levels: the managers' own rule (levels.manager.read_cache_levels_switch)."""
         method = getattr(self, "_level_method_declarations", None)
         if (getattr(self._kv_cache_config, "cache_levels", None) is None
                 and not getattr(type(method), "is_level_method", False)):
@@ -1467,19 +1444,16 @@ class KvCacheCreator:
                                         method) is not None
 
     def _runs_cache_levels(self) -> bool:
-        """Whether the managers this creator builds run cache levels: the mode decided for
-        the model family (_cache_levels_effective) builds a low-precision level. False with
-        nothing configured, and when the family runs every level in high precision (main's
-        tiers)."""
+        """Whether the managers this creator builds run cache levels: the mode decided for the model family
+        (_cache_levels_effective) builds a low-precision level."""
         effective = getattr(self, "_cache_levels_effective", None)
         return effective is not None and effective.mode != "offload"
 
     @staticmethod
     def _old_configuration_route(llm_args: TorchLlmArgs,
                                  model_engine: ModelEngine) -> Optional[object]:
-        """How an old configuration of main runs (levels.methods.entries.OldConfigRoute):
-        as a level method, or on main's own code with the reasons. None when the
-        arguments hold none of them (nothing of that module is imported then)."""
+        """How an old configuration of main runs (levels.methods.entries.OldConfigRoute): as a level method, or on
+        main's own code with the reasons."""
         kv_cache_config = getattr(llm_args, "kv_cache_config", None)
         mixed = (kv_cache_config.mixed_precision_kv if isinstance(
             kv_cache_config, KvCacheConfig) else None)
@@ -1499,16 +1473,9 @@ class KvCacheCreator:
             model_engine: ModelEngine,
             kv_cache_config: KvCacheConfig,
             old_config_route: Optional[object] = None) -> Optional[object]:
-        """The level method kv_cache_compression_config names, built once through main's
-        factory only to be asked what its class declares (the low-precision levels it
-        needs, the cells it defines, its default shares); None without one. It is never
-        bound: every build of the managers gets its own object
-        (_create_kv_cache_compression_manager).
-
-        An old configuration of main that runs as a level method (old_config_route, asked
-        here when it is not given) gives the object of that method, marked with the
-        configuration it was built from: first N / last N for the mixed-precision dtype,
-        the cold-page method for cold-page compression."""
+        """The level method kv_cache_compression_config names, built once through main's factory only to be asked
+        what its class declares (the low-precision levels it needs, the cells it defines, its default shares);
+        None without one."""
         if old_config_route is None:
             old_config_route = KvCacheCreator._old_configuration_route(
                 llm_args, model_engine)
@@ -1527,11 +1494,7 @@ class KvCacheCreator:
                                   kv_cache_config: KvCacheConfig,
                                   codec_provider: Optional[object] = None,
                                   effective: Optional[object] = None) -> object:
-        """The method object an old configuration runs as, marked
-        (levels.methods.entries.mark). The mixed-precision dtype: main's factory builds
-        FirstLastNPolicy from the window of the old fields. Cold-page compression: the
-        cold-page method, which carries the codec provider main's factory built from the
-        user's options (with its first N / last N window when the options ask for it)."""
+        """The method object an old configuration runs as, marked (levels.methods.entries.mark)."""
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.methods import \
             entries as old_configs
 
@@ -1554,9 +1517,7 @@ class KvCacheCreator:
         return old_configs.mark(method, old_config_route)
 
     def _settle_old_configuration(self) -> None:
-        """The last word on an old configuration, once the model family's own answer is
-        known: say once how it runs. Shares in kv_cache_config.cache_levels belong to the
-        levels of a method; with main's own code there are none."""
+        """The last word on an old configuration, once the model family's own answer is known: say once how it runs."""
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.methods import \
             entries as old_configs
 
@@ -1564,11 +1525,6 @@ class KvCacheCreator:
         old_configs.log_once(self._old_config_route)
 
     def _refuse_shares_without_levels(self) -> None:
-        """
-        Raises:
-            ValueError: kv_cache_config.cache_levels gives shares, and the old configuration
-                keeps main's own code, which has no levels.
-        """
         decided = self._old_config_route
         written = getattr(self._kv_cache_config, "cache_levels", None)
         if (not decided.level_path and written is not None
@@ -1579,17 +1535,9 @@ class KvCacheCreator:
                 "Remove cache_levels.")
 
     def _old_configuration_keeps_mains_code(self, facts: object) -> bool:
-        """Whether the model family cannot run the layout of the old configuration's
-        method as it is (the level path's own verdict, levels.manager.effective_switch:
-        no reader for a low-precision GPU level, no codec for the levels below). The old
-        configuration then keeps main's own code, as before, and nothing of the levels is
-        built or logged as a warning: an old configuration never gets a new refusal.
-
-        Raises:
-            RuntimeError: The model was already built for the level path (the sparse
-                families take another KV type under main's mixed dtype). The reasons
-                known before the load are incomplete: a defect.
-        """
+        """Whether the model family cannot run the layout of the old configuration's method as it is (the level
+        path's own verdict, levels.manager.effective_switch: no reader for a low-precision GPU level, no codec for
+        the levels below)."""
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import (
             effective_switch, read_cache_levels_switch)
 
@@ -1609,14 +1557,9 @@ class KvCacheCreator:
         return True
 
     def _take_mains_code(self, reasons: tuple) -> None:
-        """The old configuration keeps main's own code for ``reasons`` found after the
-        route was first decided (the family's answer, the manager class): the method
-        object goes, and the configuration alone asks for no levels.
-
-        Raises:
-            RuntimeError: The model was already built for the level path (see
-                _old_configuration_keeps_mains_code).
-        """
+        """The old configuration keeps main's own code for ``reasons`` found after the route was first decided (the
+        family's answer, the manager class): the method object goes, and the configuration alone asks for no
+        levels."""
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.methods import \
             entries as old_configs
 
@@ -1638,8 +1581,8 @@ class KvCacheCreator:
         self._refuse_shares_without_levels()
 
     def _method_config(self) -> Optional[object]:
-        """kv_cache_compression_config as the builder reads it: what the user wrote, or
-        the configuration of the level method main's mixed-precision dtype runs as."""
+        """kv_cache_compression_config as the builder reads it: what the user wrote, or the configuration of the
+        level method main's mixed-precision dtype runs as."""
         decided = getattr(self, "_old_config_route", None)
         if (decided is not None and decided.level_path
                 and decided.kind == "mixed_dtype"):
@@ -1650,9 +1593,9 @@ class KvCacheCreator:
             self,
             kv_cache_config: Optional[KvCacheConfig] = None
     ) -> Optional[object]:
-        """kv_cache_config.mixed_precision_kv when MAIN'S two-pool mixed precision builds
-        it; None when the old dtype runs as a level method (nothing of that machinery
-        exists then, and the questions asked about it get the answer of the method)."""
+        """kv_cache_config.mixed_precision_kv when MAIN'S two-pool mixed precision builds it; None when the old dtype
+        runs as a level method (nothing of that machinery exists then, and the questions asked about it get the
+        answer of the method)."""
         if kv_cache_config is None:
             kv_cache_config = getattr(self, "_kv_cache_config", None)
         mixed = getattr(kv_cache_config, "mixed_precision_kv", None)
@@ -1663,9 +1606,8 @@ class KvCacheCreator:
         return mixed
 
     def _export_effective_cache_levels(self) -> Optional[object]:
-        """Cache levels: decide the mode the model's KV cache manager class runs, from what is known
-        before a manager exists, and leave the deployment facts for the managers
-        (levels.manager.export_effective_cache_levels)."""
+        """Cache levels: decide the mode the model's KV cache manager class runs, from what is known before a manager
+        exists, and leave the deployment facts for the managers (levels.manager.export_effective_cache_levels)."""
         decided = getattr(self, "_old_config_route", None)
         if (not self._is_kv_cache_manager_v2 and decided is not None
                 and decided.level_path):
@@ -1689,10 +1631,8 @@ class KvCacheCreator:
             CacheLevelsFacts
 
         model_engine = self._model_engine
-        # THE ONE PLACE a model class's own cache-levels manager class is taken: the cache
-        # levels are on for this executor and the resolved class is V2. The mode is
-        # decided for that class, and _create_kv_cache_manager builds it. With nothing
-        # configured this is not reached: main's resolved class is built.
+        # THE ONE PLACE a model class's own cache-levels manager class is taken: the cache levels are on for this
+        # executor and the resolved class is V2.
         resolved_cls = self._kv_cache_manager_cls
         self._kv_cache_manager_cls = level_path_manager_cls(
             model_engine.model, resolved_cls)
@@ -1746,8 +1686,7 @@ class KvCacheCreator:
 
     def _export_effective_for(self, facts: object) -> Optional[object]:
         """The mode this model family and deployment run for these facts
-        (levels.manager.export_effective_cache_levels). An old configuration of main whose
-        method the family cannot run as it is keeps main's own code instead: None."""
+        (levels.manager.export_effective_cache_levels)."""
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import \
             export_effective_cache_levels
 
@@ -3572,14 +3511,8 @@ class KvCacheCreator:
         return None
 
     def _kv_cache_compression_changes_kv_layout(self) -> bool:
-        """Whether kv_cache_compression_config counts as "KV cache compression is on" for
-        the question whether target and draft layers can share one KV cache manager.
-
-        Main's own algorithms do (as on main). A level method does not: it never changes
-        the physical KV length and stores every layer as the manager lays it out, so it
-        gets the answer the same method gets when its layout is written in
-        kv_cache_config.cache_levels (where this field is None).
-        """
+        """Whether kv_cache_compression_config counts as "KV cache compression is on" for the question whether target
+        and draft layers can share one KV cache manager."""
         config = self._llm_args.kv_cache_compression_config
         return config is not None and not getattr(type(config),
                                                   "is_level_method", False)
@@ -4124,8 +4057,7 @@ class KvCacheCreator:
                 max_attention_window):
             max_attention_window = None
         update = {"max_attention_window": max_attention_window}
-        # (Asked through the class: main's own test calls this function with a stand-in
-        # for the creator.)
+        # (Asked through the class: main's own test calls this function with a stand-in for the creator.)
         if (KvCacheCreator._mains_mixed_precision_kv(
                 self, kv_cache_config) is not None and
                 not self._speculative_config.spec_dec_mode.is_mtp_one_model()):
@@ -4946,13 +4878,11 @@ class KvCacheCreator:
         if old_config_route is not None and not old_config_route.level_path:
             old_config_route = None
         if KvCacheCreator._runs_cache_levels(self):
-            # Cache levels (kv_cache_config.cache_levels or a level method), off by default: the pages of
-            # the low-precision levels are written by the codec of the model family's low-precision
-            # format (KVCacheManagerV2.create_cache_levels_codec_provider): the record codec, whose
-            # records attention reads in place in the low GPU level, for the DSA family and
-            # DeepSeek-V4; main's cold-page codec (with the options of kv_cache_compression_config,
-            # when that is set) for a plain KV cache. The level policy is created and bound by the
-            # manager itself.
+            # Cache levels (kv_cache_config.cache_levels or a level method), off by default: the pages of the low-
+            # precision levels are written by the codec of the model family's low-precision format
+            # (KVCacheManagerV2.create_cache_levels_codec_provider): the record codec, whose records attention reads in
+            # place in the low GPU level, for the DSA family and DeepSeek-V4; main's cold-page codec (with the options
+            # of kv_cache_compression_config, when that is set) for a plain KV cache.
             from tensorrt_llm._torch.pyexecutor.kv_cache.levels.methods import \
                 cold_page as cold_page_method
 
@@ -4962,8 +4892,7 @@ class KvCacheCreator:
                     effective.low_format if effective is not None else None,
                     self._model_engine,
                     kv_cache_config,
-                    # A level method (the mark is on its config class) is not a
-                    # cold-page codec configuration.
+                    # A level method (the mark is on its config class) is not a cold-page codec configuration.
                     None if getattr(type(config), "is_level_method", False) else
                     cold_page_method.codec_options(config, effective))
                 self._cold_page_codec_provider_built = True
@@ -4973,18 +4902,14 @@ class KvCacheCreator:
                     self._cold_page_codec_provider.cache_levels_attn_backend = getattr(
                         self._llm_args, "attn_backend", None)
             if getattr(type(config), "is_level_method", False):
-                # kv_cache_compression_config names a level method: main's factory builds
-                # the object, one per build (the estimation one is shut down). It carries
-                # the family's codec provider (unless it brought its own), which stays built once, and has both
-                # capability flags: build_managers hands it to the KV cache manager as its
-                # codec provider and registers it as the executor's compression manager.
+                # kv_cache_compression_config names a level method: main's factory builds the object, one per build (the
+                # estimation one is shut down).
                 method = create_kv_cache_compression_manager(
                     config,
                     model_engine=self._model_engine,
                     kv_cache_config=kv_cache_config)
                 if method.codec_provider is None:
-                    # By default the model family's codec provider. A method that set its
-                    # own provider in its constructor keeps it.
+                    # By default the model family's codec provider.
                     method.codec_provider = self._cold_page_codec_provider
                 if old_config_route is not None:
                     # Built from main's mixed-precision dtype: the manager that is handed
@@ -4995,20 +4920,18 @@ class KvCacheCreator:
                     mark(method, old_config_route)
                 return method
             if old_config_route is not None:
-                # Main's cold-page compression, configured alone: the cold-page method,
-                # one object per build, which carries the provider main's factory built
-                # from the user's options (above; without the window fields, which are
-                # the method's).
+                # Main's cold-page compression, configured alone: the cold-page method, one object per build, which
+                # carries the provider main's factory built from the user's options (above; without the window fields,
+                # which are the method's).
                 return self._old_configuration_method(
                     old_config_route,
                     self._model_engine,
                     kv_cache_config,
                     codec_provider=self._cold_page_codec_provider,
                     effective=self._cache_levels_effective)
-            # Main's cold-page window (mixed_precision_first_n / last_n) on the cold-page
-            # layout of the levels: the cold-page method object carries the window and the
-            # codec provider (built above without the window), one per build. None without
-            # the window: the cold-page method is then pressure only and has no object.
+            # Main's cold-page window (mixed_precision_first_n / last_n) on the cold-page layout of the levels: the
+            # cold-page method object carries the window and the codec provider (built above without the window), one
+            # per build.
             method = cold_page_method.create_cold_page_method(
                 config,
                 self._cache_levels_effective,
@@ -5109,14 +5032,11 @@ class KvCacheCreator:
                                                 "is_level_method", False) else
                                      cold_page_codec_provider)
         if self._runs_cache_levels() and cache_levels_facts_holder is not None:
-            # Cache levels: whether the draft layers of one-model speculative decoding get a KV cache
-            # manager of their own. The draft pass then runs attention on that manager with the
-            # target's metadata, which the two-level read path refuses, so the target manager is
-            # refused when it is built (levels.manager.resolve_cache_levels).
+            # Cache levels: whether the draft layers of one-model speculative decoding get a KV cache manager of their
+            # own.
             cache_levels_facts_holder.cache_levels_separate_draft_kv = has_separate_one_model_draft
-            # Whether prompts are prefilled in chunks (the finalized flag), for the deployment facts of a
-            # manager built without them (levels.manager.manager_facts). It no longer changes admission:
-            # a request must fit GPU level 0 by itself in every mode.
+            # Whether prompts are prefilled in chunks (the finalized flag), for the deployment facts of a manager built
+            # without them (levels.manager.manager_facts).
             cache_levels_facts_holder.cache_levels_chunked_prefill = bool(
                 self._model_engine.attn_runtime_features.chunked_prefill)
 
@@ -5825,10 +5745,8 @@ def create_kv_cache_compression_manager(
     """Validate, select, and construct the configured manager before KVCM."""
     if config is None:
         return None
-    # Level methods of KV cache manager v2 (kv_cache/levels/methods/level_method.py): which
-    # blocks sit in which cache level. What a level layout supports is decided when the
-    # KV cache manager is built (levels.manager.resolve_cache_levels), so these branches
-    # come before the checks of the other algorithms.
+    # Level methods of KV cache manager v2 (kv_cache/levels/methods/level_method.py): which blocks sit in which cache
+    # level.
     if config.algorithm == "first_last_n":
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.methods.first_last_n import \
             FirstLastNPolicy

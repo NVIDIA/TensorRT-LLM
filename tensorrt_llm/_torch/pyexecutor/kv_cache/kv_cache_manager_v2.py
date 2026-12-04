@@ -2392,9 +2392,7 @@ class KVCacheManagerV2(BaseResourceManager):
     # Filled lazily by _cold_pool_group_membership(); the grouping is fixed after construction.
     # Declared on the class so it is present even when an instance is built without running __init__.
     _cold_pool_group_membership_cache: Optional[tuple[tuple[int, frozenset[int]], ...]] = None
-    # Cache levels: cold pool group id -> per cold level, that level's own pool-group ids of the group's life
-    # cycles. Filled with the membership, and only when the cold levels number their pool groups differently
-    # (a level table with both precisions below level 0); None = one mapping for every cold level, as on main.
+    # Cache levels: cold pool group id -> per cold level, that level's own pool-group ids of the group's life cycles.
     _cold_pool_group_level_ids_cache: Optional[dict[int, tuple[tuple[int, ...], ...]]] = None
     # Per-request (served, recomputed) alignment forfeits awaiting the request's first
     # forward. Created on first use; declared on the class like the cache above.
@@ -2525,47 +2523,34 @@ class KVCacheManagerV2(BaseResourceManager):
     _can_evict: bool = False
     _only_remote_below_gpu: bool = False
     # Cache levels (levels/manager.py), off unless this manager's own arguments ask for it
-    # (kv_cache_config.cache_levels, or a level method handed over as cold_page_codec_provider): the switch of a
-    # manager whose cache levels have precisions, the level plan its tiers were built from, and the runtime that
-    # binds the level policy and drives it after each step. The arguments are read ONCE, when the manager is built
-    # (__init__); every hook after that asks the manager's own attributes below, and nothing of the process decides
-    # them. In front of each stands level_hooks_active() (one read of a module variable: whether ANY manager of this
-    # process runs cache levels; each of them has a hook delivery), so with nothing of the feature alive in the
-    # process none of these attributes is read.
+    # (kv_cache_config.cache_levels, or a level method handed over as cold_page_codec_provider): the switch of a manager
+    # whose cache levels have precisions, the level plan its tiers were built from, and the runtime that binds the level
+    # policy and drives it after each step.
     _cache_levels: Optional[object] = None
     _level_plan: Optional[object] = None
     _cache_levels_mover: Optional[object] = None
-    # The level method this manager was built with: a KvLevelPolicy that main's compression factory built
-    # and the executor handed over as cold_page_codec_provider (levels/methods/level_method.py). The codec
-    # provider proper is the one it carries. None unless the executor hands one over (main's mixed-precision
-    # dtype, cold-page compression).
+    # The level method this manager was built with: a KvLevelPolicy that main's compression factory built and the
+    # executor handed over as cold_page_codec_provider (levels/methods/level_method.py).
     _level_method: Optional[object] = None
-    # What the two GPU levels hold, for reports (levels.manager.CacheLevelsCapacity); None without a low GPU
-    # level. Admission does not read it: a request must fit GPU level 0 by itself, as without cache-levels.
+    # What the two GPU levels hold, for reports (levels.manager.CacheLevelsCapacity); None without a low GPU level.
     _cache_levels_capacity: Optional[object] = None
     # What was asked, the mode this manager class runs and why they differ (levels.table.EffectiveCacheLevels); set
     # when cache-levels was asked for this manager, also when it then runs with high-precision levels only.
     _cache_levels_effective: Optional[object] = None
     # The low-precision formats the class declared for this deployment (levels.table.ModelDeclaration).
     _cache_levels_declaration: Optional[object] = None
-    # The level rules of every layer group, read off the native manager at start-up
-    # (levels.manager.start_cache_levels).
+    # The level rules of every layer group, read off the native manager at start-up (levels.manager.start_cache_levels).
     _cache_levels_rules: Optional[dict] = None
-    # The delivery of the decision points to the level policies bound to this manager
-    # (levels.hooks.LevelHooks). None until cache-levels starts or a policy is bound (KvLevelPolicy), so a
-    # manager without either pays nothing.
+    # The delivery of the decision points to the level policies bound to this manager (levels.hooks.LevelHooks).
     _level_hooks: Optional[object] = None
-    # Disaggregated serving with cache levels: the requests whose hand-over to a generation server has
-    # started (hold_block_levels). The level method moves none of their blocks until they end
-    # (ManagerLevelApi.is_running / transfer). None until the first hand-over.
+    # Disaggregated serving with cache levels: the requests whose hand-over to a generation server has started
+    # (hold_block_levels).
     _cache_levels_handover: Optional[set] = None
-    # The first cache level that is not GPU memory: 1, or 2 when cache-levels built a low GPU level. Suspending a
-    # request frees GPU memory only into a level from here on (has_cache_tier_below_gpu, can_evict).
+    # The first cache level that is not GPU memory: 1, or 2 when cache-levels built a low GPU level.
     _first_level_below_gpu: int = 1
-    # Cache levels: True when the transition matrix gives level 0 no pressure successor although levels are built
-    # below the GPU (a method that moves blocks by transfer, with a host that holds low precision only: a
-    # level-0 page is never quantized by memory pressure). A suspended request's level-0 pages then stay where
-    # they are, as with a GPU only, so suspending frees nothing (has_cache_tier_below_gpu, can_evict).
+    # Cache levels: True when the transition matrix gives level 0 no pressure successor although levels are built below
+    # the GPU (a method that moves blocks by transfer, with a host that holds low precision only: a level-0 page is
+    # never quantized by memory pressure).
     _gpu_hi_ends_chain: bool = False
     # Host history pages the smallest rank's pool has for requests once dummy
     # requests are set aside, the most one request can be given; None when no
@@ -2616,17 +2601,7 @@ class KVCacheManagerV2(BaseResourceManager):
     def cache_levels_low_formats(cls, facts: object) -> tuple:
         """The low-precision page formats of this model family for a deployment, best first
         (``levels.table.LowFormat``; ``readers``: the connections that can read it on the GPU, empty: host and
-        disk levels only; ``unsupported_reason`` set: declared, but not for this deployment).
-
-        A plain KV cache (K and V, or the MLA latent) has main's NVFP4 cold-page pages (``cold_page_blob``),
-        where main's cold-page codec can write them: an FP16, BF16 or FP8 KV cache on an SM100-family GPU.
-        No kernel reads that page on the GPU. Then the NVFP4 row records of the dense staging reader
-        (``nvfp4_rows``) and the lossless ``raw``: for a class whose attention enters main's staging context
-        they are read at gpu.lo through the default connection (``readers = {"convert"}``; the row records
-        come first, ``raw`` is by name); for any other class the row records are by name and have no GPU
-        reader. A family whose layers these codecs do not take returns ``()``: its levels below the GPU then
-        all hold high precision.
-        """
+        disk levels only; ``unsupported_reason`` set: declared, but not for this deployment)."""
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import (
             COLD_PAGE_BLOB_PROVIDER,
             NVFP4_ROWS,
@@ -2666,8 +2641,7 @@ class KVCacheManagerV2(BaseResourceManager):
         compression_config: Optional[object] = None,
     ) -> Optional[object]:
         """The cold-page codec provider that writes ``low_format`` (one of ``cache_levels_low_formats``, or the
-        lossless ``raw``); None when no low-precision level is built. ``compression_config`` is the user's
-        ``kv_cache_compression_config``: main's cold-page codec takes its options from it."""
+        lossless ``raw``); None when no low-precision level is built."""
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import (
             create_default_codec_provider,
         )
@@ -2678,13 +2652,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
     @classmethod
     def cache_levels_gpu_lo_unsupported_reasons(cls, facts: object) -> list:
-        """Why this deployment cannot read a low-precision GPU level (empty: it can). With a reason, a mode
-        that asks for that level runs without it and one warning says why; nothing is refused at start-up.
-
-        The default connection of dense attention (the staging) is what this class reads it through: the
-        reasons are the declaration (a class that has not said its attention enters main's staging context)
-        and the deployment's (``levels.read.staging.dense_staging_reasons``).
-        """
+        """Why this deployment cannot read a low-precision GPU level (empty: it can)."""
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.staging import (
             dense_staging_reasons,
         )
@@ -2693,11 +2661,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def attach_cache_levels_reader(self, codec_provider: object) -> Optional[object]:
         """Attach and return the reader (``levels.read.base.CacheLevelsReader``) that lets attention read the pages
-        of the low GPU level where they are, once the native manager exists; None when the family has none.
-
-        This class attaches the dense staging reader (kind "staging", the default connection) when its
-        attention enters main's staging context; a family with a kernel path of its own overrides this.
-        """
+        of the low GPU level where they are, once the native manager exists; None when the family has none."""
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.staging import (
             attach_cache_levels_staging_reader,
             attention_enters_staging,
@@ -2713,8 +2677,7 @@ class KVCacheManagerV2(BaseResourceManager):
         )
 
     def cache_levels_layer_has_reader(self, layer_idx: int) -> bool:
-        """Whether a reader is attached that reads this (global) layer's pages in the low GPU level. False
-        without such a level."""
+        """Whether a reader is attached that reads this (global) layer's pages in the low GPU level."""
         reader = getattr(self, "cache_levels_reader", None)
         return reader is not None and reader.reads_layer(layer_idx)
 
@@ -2724,11 +2687,7 @@ class KVCacheManagerV2(BaseResourceManager):
         max_blocks: int,
         layer_group_id: Optional[int] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Return ``(lv0_slots, lv1_slots)`` page tables of shape ``(len(request_ids), max_blocks)`` int32.
-
-        An entry holds the block's unscaled slot index in that GPU cache level, or ``-1`` when the block is
-        not stored in that level. Exposed for attention kernels that read both GPU cache levels directly.
-        """
+        """Return ``(lv0_slots, lv1_slots)`` page tables of shape ``(len(request_ids), max_blocks)`` int32."""
         reader = getattr(self, "cache_levels_reader", None)
         if reader is not None:
             return reader.page_tables(request_ids, max_blocks, layer_group_id)
@@ -2748,10 +2707,7 @@ class KVCacheManagerV2(BaseResourceManager):
     def get_low_level_pool_info(
         self, layer_group_id: Optional[int] = None
     ) -> Optional[Dict[str, Any]]:
-        """Return base address and layout metadata of the low-precision GPU pool for ``layer_group_id``.
-
-        Returns ``None`` when this manager has no low-precision GPU level for that layer group.
-        """
+        """Return base address and layout metadata of the low-precision GPU pool for ``layer_group_id``."""
         reader = getattr(self, "cache_levels_reader", None)
         if reader is None:
             return None
@@ -2777,10 +2733,8 @@ class KVCacheManagerV2(BaseResourceManager):
         return None if effective is None else effective.low_format
 
     def hold_block_levels(self, request_id: int, held: bool = True) -> None:
-        """Keep the blocks of a request in the cache levels they are in (``held``), or let the level method move
-        them again. Disaggregated serving holds a request from the snapshot of its hand-over until every byte
-        is written, so that the block tables its peer was given stay true; a hold also ends with the request's
-        KV cache."""
+        """Keep the blocks of a request in the cache levels they are in (``held``), or let the level method move them
+        again."""
         if held:
             if self._cache_levels_handover is None:
                 self._cache_levels_handover = set()
@@ -3496,11 +3450,7 @@ class KVCacheManagerV2(BaseResourceManager):
             GpuCacheTierConfig(quota=int(quota), enable_locality_domains=enable_locality_domains)
         ]
         # Cache levels: this manager's own arguments ask for it, kv_cache_config.cache_levels or a level method
-        # (kv_cache_compression_config names it; main handed its object over as the codec provider). With a
-        # method the levels are the method's own layout with the shares cache_levels gives: derived from the two
-        # (levels.methods.declared.requested_cache_levels), the configuration is only read. Nothing of the levels is
-        # imported when neither is there, and nothing of the level runtime runs for a layout that builds no
-        # low-precision level (mode offload: main's tiers).
+        # (kv_cache_compression_config names it; main handed its object over as the codec provider).
         layout = None
         if (
             getattr(kv_cache_config, "cache_levels", None) is not None
@@ -3512,9 +3462,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
             layout = requested_cache_levels(kv_cache_config, self._level_method)
         if getattr(layout, "mode", None) not in (None, "offload"):
-            # The switch of this manager. Refused for what is not supported; a draft manager and the estimation
-            # build keep main's tiers. The tier list is built by main's code below (one tier per hardware) and
-            # then split into the levels of the plan (levels.manager.level_plan_tiers).
+            # The switch of this manager.
             from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import resolve_cache_levels
 
             # What the default shares of a level method divide: the GPU KV budget of this manager.
@@ -3736,8 +3684,6 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._level_plan is None or not self._level_plan.uses_level_table
             ):
                 # Cache levels was asked for and this manager runs with high-precision levels only: no codec.
-                # (A codec without a low-precision level is an error in the native manager, and without a
-                # precision list it would make every level below the GPU lossy.)
                 return None
             if (
                 self.layer_specs is not None
@@ -3786,10 +3732,7 @@ class KVCacheManagerV2(BaseResourceManager):
             cache = allocate_planned_pools()
             if self._level_plan is None:
                 return cache
-            # Cache levels: a DEFAULT share of gpu.lo must leave gpu.hi the longest request the configuration
-            # allows. Whether the planned share does is known only from the pools that were built (a pool is
-            # a whole number of allocation units); where gpu.hi is short it gets more and the pools are
-            # built again. A share the user wrote is not touched.
+            # Cache levels: a DEFAULT share of gpu.lo must leave gpu.hi the longest request the configuration allows.
             from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import fit_default_shares
 
             return fit_default_shares(
@@ -3898,9 +3841,7 @@ class KVCacheManagerV2(BaseResourceManager):
             # it does not fault in and register beside warmup, CUDA-graph capture and the first serving steps.
             self._remote_donor.wait_started()
         if self._cache_levels is not None and self._cache_levels.has_low_gpu_level:
-            # Cache levels: cache level 1 is GPU memory too. A page that goes there has not left the GPU, and it is
-            # the last level unless a host or disk level follows, so for the scheduler "a level below the GPU"
-            # starts after it (as on main with one GPU level).
+            # Cache levels: cache level 1 is GPU memory too.
             self._first_level_below_gpu = 2
         if self._level_plan is not None:
             # Level 0 without a pressure successor (the plan's transition matrix): its pages leave it only
@@ -4913,12 +4854,10 @@ class KVCacheManagerV2(BaseResourceManager):
             return []
         counts = [int(tier.quota // bytes_per_block) for tier in cache_tiers]
         if self._stats_levels_by_precision():
-            # Cache levels, only where a hardware holds both precisions (the one guard of everything the levels
-            # add to statistics, metrics and events; with nothing configured and with one precision per
-            # hardware the event is main's, byte for byte): a low-precision level holds smaller pages, and
-            # not every layer group holds pages there. A LOW level is counted with its OWN page: the bytes
-            # one block takes at that level, over the layer groups that hold slots there (0 for a level that
-            # holds none). A high level is counted as on main.
+            # Cache levels, only where a hardware holds both precisions (the one guard of everything the levels add to
+            # statistics, metrics and events; with nothing configured and with one precision per hardware the event is
+            # main's, byte for byte): a low-precision level holds smaller pages, and not every layer group holds pages
+            # there.
             from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import _page_bytes
 
             native = self.impl
@@ -7201,13 +7140,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def cache_levels_request_limit(self) -> Optional[int]:
         """The longest request (prompt and generated tokens) a manager with cache-levels serves; None for a manager
-        without cache-levels, whose behaviour does not change.
-
-        It is ``max_seq_len``, which ``__init__`` clamped to what GPU level 0 holds of one request (the native
-        clamp, every pool group counted), in every mode and whatever levels are below: a low-precision GPU level
-        adds nothing, and a policy that moves blocks there does so when it can, without anything being admitted
-        on the strength of it.
-        """
+        without cache-levels, whose behaviour does not change."""
         if self._cache_levels is None and self._cache_levels_effective is None:
             return None
         if getattr(self._level_method, "old_configuration", "") == "cold_page":
@@ -7218,14 +7151,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def cache_levels_refusal(self, req: LlmRequest) -> Optional[str]:
         """Why a manager with cache-levels can never serve ``req``, as the message of its error; None when it can
-        (and always for a manager without cache-levels, and for dummy requests).
-
-        A request must fit GPU level 0 by itself: its prompt and one generated token before it starts, the
-        tokens it has reached while it generates. One that cannot is refused directly by the scheduler
-        (``KVCacheV2Scheduler._cache_levels_refused``) instead of waiting for room that never comes, or growing
-        its KV cache past the page table of one request (which the native manager answers with an error that
-        would end the executor loop for every request).
-        """
+        (and always for a manager without cache-levels, and for dummy requests)."""
         limit = self.cache_levels_request_limit()
         if limit is None or req.is_dummy_request:
             return None
@@ -7250,14 +7176,8 @@ class KVCacheManagerV2(BaseResourceManager):
         return f"{context_length_exceeded_message(max(0, limit - 1), num_tokens)} {why}"
 
     def _cache_levels_past_page_table(self, req: LlmRequest, capacity: int) -> bool:
-        """Guard of a manager with cache-levels (False for any other): whether ``capacity`` tokens are more
-        blocks than the page table of one request holds.
-
-        The table is as wide as ``max_seq_len`` needs (``max_blocks_per_seq``), and the native resize raises
-        "User-provided base page indices is too short" past it, which would end the executor loop for every
-        request. The scheduler refuses such a request before it allocates (``cache_levels_refusal``); this is
-        the guard behind it: the allocation answers False, with one log line per request.
-        """
+        """Guard of a manager with cache-levels (False for any other): whether ``capacity`` tokens are more blocks
+        than the page table of one request holds."""
         if self._cache_levels is None and self._cache_levels_effective is None:
             return False
         if getattr(self._level_method, "old_configuration", "") == "cold_page":
@@ -7475,13 +7395,9 @@ class KVCacheManagerV2(BaseResourceManager):
             and self.max_total_draft_tokens > 0
             and not req.is_dummy_request
         ):
-            # Cache levels with speculative decoding: the attention metadata sizes a verifying row's KV as
-            # history + 2 x (1 + draft tokens) (the engine stages the step's tokens in the cached count and in
-            # the sequence length), and the two-level read path wants a page for every block below that. In
-            # steady state the previous step's allocation covers it; at the first generation step (and after a
-            # rewind that gave tokens back) it would end one step short, on a block boundary one block short
-            # (run cap-glm-mtpdp-fln1: "block 156 ... has no page in level 0 and none in the read-in-place
-            # level"). Allocate up to there; the tokens stay behind the history and are taken by later steps.
+            # Cache levels with speculative decoding: the attention metadata sizes a verifying row's KV as history + 2 x
+            # (1 + draft tokens) (the engine stages the step's tokens in the cached count and in the sequence length),
+            # and the two-level read path wants a page for every block below that.
             new_capacity = max(
                 new_capacity,
                 req.max_beam_num_tokens - 1 + 2 * (1 + self.max_total_draft_tokens),
@@ -8032,9 +7948,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 and self._level_plan.uses_level_table
                 and req.py_request_id in self._cache_levels_never_resumed
             ):
-                # Cache levels: a cache that still waits for its first resume. Memory pressure may have sent the
-                # page of the block its reuse ends in to a low-precision level since it was created; it is
-                # then created again below, with the reuse cut at the block boundary (nothing is decoded).
+                # Cache levels: a cache that still waits for its first resume.
                 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.reuse import never_resumed_cut
 
                 if never_resumed_cut(self, req.py_request_id, kv_cache):
@@ -8361,9 +8275,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     kv_cache.suspend()
                 return False
             if self._cache_levels is not None:
-                # Cache levels: a block arrives in the level it is in on the context server. The level
-                # list of its answer names the blocks whose page arrives in the low-precision GPU level;
-                # every other block arrives in level 0, as without levels.
+                # Cache levels: a block arrives in the level it is in on the context server.
                 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.transfer import (
                     incoming_in_place_blocks,
                 )
@@ -9443,13 +9355,7 @@ class KVCacheManagerV2(BaseResourceManager):
     def _cold_pool_group_membership_per_level(
         self, level_1_mapping: Sequence[int], membership: tuple[tuple[int, frozenset[int]], ...]
     ) -> tuple[tuple[int, frozenset[int]], ...]:
-        """The cold pool groups of a manager whose cold levels number their pool groups differently.
-
-        Life cycles that share a pool group at ANY cold level form one reported group (a pool group's slots
-        cannot be attributed to one of its life cycles); its id is its smallest level-1 pool-group id, and
-        ``_cold_pool_group_level_ids_cache`` keeps, per cold level, the level's own pool-group ids of its life
-        cycles. With one mapping for every cold level the result is ``membership`` and nothing is kept.
-        """
+        """The cold pool groups of a manager whose cold levels number their pool groups differently."""
         mappings = [[int(pool_group) for pool_group in level_1_mapping]]
         for level in range(2, len(self.impl.cache_tier_list)):
             mappings.append(
@@ -9508,12 +9414,7 @@ class KVCacheManagerV2(BaseResourceManager):
         return [_CACHE_TIER_NAMES.get(tier, str(tier)) for tier in self.impl.cache_tier_list]
 
     def _stats_cache_level_precisions(self) -> List[str]:
-        """The precision of each configured cache level, in level order: ``"high"`` or ``"low"``.
-
-        The second list beside ``_stats_cache_level_tier_names()``: the tier names stay the hardware (three
-        product readers find the host level by that name), and this says which of two levels of one hardware
-        is which. Without a level list every level is high.
-        """
+        """The precision of each configured cache level, in level order: ``"high"`` or ``"low"``."""
         native = self.impl
         count = len(native.cache_tier_list)
         if not getattr(native, "has_level_table", False):
@@ -9526,12 +9427,8 @@ class KVCacheManagerV2(BaseResourceManager):
         ]
 
     def _stats_levels_by_precision(self) -> bool:
-        """Whether a hardware of this manager holds a high AND a low level (gpu.hi + gpu.lo, host.hi + host.lo,
-        ...): only then do statistics, metrics and events name the precision of a level. With nothing
-        configured, and with one precision per hardware, what they report is what main reports.
-
-        A manager without a level plan (nothing configured, or a method narrowed to main's levels) answers
-        False before anything of the native manager is asked: its reporting path is main's, line by line."""
+        """Whether a hardware of this manager holds a high AND a low level (gpu.hi + gpu.lo, host.hi + host.lo, ...):
+        only then do statistics, metrics and events name the precision of a level."""
         plan = self._level_plan
         if plan is None or not plan.uses_level_table:
             return False
@@ -9843,8 +9740,7 @@ class KVCacheManagerV2(BaseResourceManager):
         cold_members = self._cold_pool_group_membership()
         if not cold_members:
             return {}
-        # Cache levels: with both precisions below level 0 every cold level is indexed with its own
-        # pool-group ids. None = one mapping for every cold level (main, and every layout without both).
+        # Cache levels: with both precisions below level 0 every cold level is indexed with its own pool-group ids.
         per_level_ids = self._cold_pool_group_level_ids_cache
         if per_level_ids is None:
             assert all(
@@ -9889,18 +9785,8 @@ class KVCacheManagerV2(BaseResourceManager):
         primary_peak_stats,
         secondary_peak_stats_by_level,
     ) -> dict[str, KVCacheV2PoolGroupIterationStats]:
-        """The cold view of a manager whose hardware holds both precisions: ONE ROW PER CACHE LEVEL BELOW THE
-        GPU and pool group of that level, each with that level's own slot size and its own block counts.
-
-        Main's cold view sums a cold pool group over all cold levels under the slot size of level 1, which is
-        right while every level below level 0 holds the same page (main: host and disk). With a level list
-        it is not: a high and a low level of one hardware hold pages of different sizes, and level 1 can be
-        the low-precision GPU level, which is GPU memory and not cold storage. So "below the GPU" starts at
-        ``_first_level_below_gpu`` (gpu.lo has no row here: its slots are rows of the storage statistics and
-        its bytes an entry of the bytes per level), and nothing is summed across levels. The key of a row is
-        ``"<cache level>.<pool group of that level>"``; the row names both (``cacheLevel``,
-        ``coldPoolGroupId``). ``secondary_stats_by_level[i]`` is cache level ``i + 1``, as everywhere.
-        """
+        """The cold view of a manager whose hardware holds both precisions: ONE ROW PER CACHE LEVEL BELOW THE GPU and
+        pool group of that level, each with that level's own slot size and its own block counts."""
         report: dict[str, KVCacheV2PoolGroupIterationStats] = {}
         for level in range(self._first_level_below_gpu, len(secondary_stats_by_level) + 1):
             level_stats = secondary_stats_by_level[level - 1]
@@ -10066,10 +9952,8 @@ class KVCacheManagerV2(BaseResourceManager):
 
         allocated_bytes = self.impl.get_quota(GPU_LEVEL)
         if level_hooks_active() and self._cache_levels_capacity is not None:
-            # Cache levels: the low-precision GPU level is GPU memory too, so the bytes this manager holds on
-            # the device are both levels. The block counts stay GPU level 0, the level a request is admitted
-            # by (as without cache-levels); the low GPU level has its own counts
-            # (get_low_gpu_level_block_counts, get_kv_cache_pool_utilization()["gpu_low"]).
+            # Cache levels: the low-precision GPU level is GPU memory too, so the bytes this manager holds on the device
+            # are both levels.
             allocated_bytes += self.impl.get_quota(CacheLevel(self._cache_levels_capacity.level1))
 
         kv_cache_stats.max_num_blocks = max_num_blocks
@@ -10105,12 +9989,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def get_low_gpu_level_block_counts(self) -> Optional[tuple[int, int]]:
         """Cache levels: used and total blocks of the low-precision GPU level (its pool groups that are read in
-        place); None for a manager without such a level.
-
-        Reported apart from the primary counts: a request is admitted, and requests are routed, by GPU level
-        0 alone, as without cache-levels. What sits in the low GPU level is extra room the level policy (or
-        memory pressure, in the cold-page modes) filled, for observation.
-        """
+        place); None for a manager without such a level."""
         if not level_hooks_active() or self._cache_levels_capacity is None:
             return None
         used, _, total = self._cache_levels_capacity.level1_counts(self.impl)
@@ -10385,9 +10264,8 @@ class KVCacheManagerV2(BaseResourceManager):
             return []
         events = event_manager.get_latest_events(timeout_ms)
         if events and self._stats_levels_by_precision():
-            # Cache levels, only where a hardware holds both precisions (gpu.hi + gpu.lo: level index 1 is GPU
-            # memory): the hardware and the precision of a level beside its index, in stored, updated and
-            # created events. Every other manager hands out the native events as they are.
+            # Cache levels, only where a hardware holds both precisions (gpu.hi + gpu.lo: level index 1 is GPU memory):
+            # the hardware and the precision of a level beside its index, in stored, updated and created events.
             from tensorrt_llm._torch.pyexecutor.kv_cache.levels.events import annotate_events
 
             return annotate_events(
@@ -10575,22 +10453,15 @@ class KVCacheManagerV2(BaseResourceManager):
         )
 
     def _cache_levels_displaced_pages(self) -> dict:
-        """``(cache level, pool group) -> pages`` that left a level because a method's transfer needed room in
-        it, since start-up (counted by the cache-levels runtime around every transfer; empty without one)."""
+        """``(cache level, pool group) -> pages`` that left a level because a method's transfer needed room in it,
+        since start-up (counted by the cache-levels runtime around every transfer; empty without one)."""
         mover = self._cache_levels_mover
         return dict(getattr(mover, "pages_displaced_by_transfers", None) or {})
 
     def _cache_levels_released_pages(self) -> dict:
-        """``(cache level, pool group) -> pages`` that left a level below level 0 WITH THEIR BLOCK, since
-        start-up: the block was dropped from the reuse tree (an earlier block of its prompt was dropped under
-        pressure, so nothing can reach it any more), and its page at this level was freed.
-
-        The native statistics count a page that is restored, evicted or dropped under pressure AT a level, not
-        these: the middle of a prompt that a method moved into the low GPU level leaves that level this way
-        when the prompt's first block is dropped from level 0. Derived from the native counters, per level
-        and pool group: pages that entered the level, minus the pages that moved on, minus the pages dropped
-        there, minus the pages it holds now. Empty without the native counters.
-        """
+        """``(cache level, pool group) -> pages`` that left a level below level 0 WITH THEIR BLOCK, since start-up:
+        the block was dropped from the reuse tree (an earlier block of its prompt was dropped under pressure, so
+        nothing can reach it any more), and its page at this level was freed."""
         native = self.impl
         counters = getattr(native, "get_level_counters", None)
         if counters is None:
@@ -10615,8 +10486,8 @@ class KVCacheManagerV2(BaseResourceManager):
         return released
 
     def get_level_allocated_bytes(self) -> List[int]:
-        """The bytes each cache level was given, in level order (``get_kv_cache_stats().allocated_bytes`` is
-        what the manager holds on the device: GPU level 0, plus the low GPU level when one is built)."""
+        """The bytes each cache level was given, in level order (``get_kv_cache_stats().allocated_bytes`` is what the
+        manager holds on the device: GPU level 0, plus the low GPU level when one is built)."""
         return [
             int(self.impl.get_quota(CacheLevel(level)))
             for level in range(len(self.impl.cache_tier_list))
@@ -12622,14 +12493,8 @@ class KVCacheManagerV2(BaseResourceManager):
         return success
 
     def _prefetch_target_levels(self) -> list:
-        """The cache levels a prefetch brings pages to: the first level below the GPU (cache level 1, or 2
-        behind cache-levels's low GPU level), as on main.
-
-        Cache levels with both precisions below the GPU (host.hi and host.lo): one target per level of that
-        hardware, each only when the transition matrix defines a cell into it from a deeper level (disk.hi ->
-        host.hi, disk.lo -> host.lo). A page keeps its precision: the native prefetch passes the pages of the
-        other precision by, so the two calls together bring every disk page of the prefix to the host.
-        """
+        """The cache levels a prefetch brings pages to: the first level below the GPU (cache level 1, or 2 behind
+        cache-levels's low GPU level), as on main."""
         first = self._first_level_below_gpu
         main_target = CACHE_LEVEL1 if first == 1 else CacheLevel(first)
         if self._level_plan is None or not self._level_plan.uses_level_table:

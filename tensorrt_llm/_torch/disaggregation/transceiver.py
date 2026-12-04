@@ -1017,8 +1017,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         )
 
     def _level_list(self, chunk: Chunk) -> bytes:
-        """The blocks of the request in gpu.lo at the snapshot, for the answer: one list per rank that holds
-        the request (every TP rank, with pages of its own, without attention DP)."""
+        """The blocks of the request in gpu.lo at the snapshot, for the answer: one list per rank that holds the
+        request (every TP rank, with pages of its own, without attention DP)."""
         own = (rank_key(self._mapping), low_runs(self._low_pools, chunk))
         per_rank = self._dist.tp_allgather(own) if self._ctx_need_tp_sync else [own]
         return encode_level_list(dict(per_rank))
@@ -1945,9 +1945,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             else:
                 extent = self._create_cache_extent(req)
                 if self._low_pools is not None:
-                    # The snapshot: the level method leaves the request's blocks where they are until
-                    # the hand-over has ended; the answer names those in gpu.lo, by which the
-                    # generation server allocates.
+                    # The snapshot: the level method leaves the request's blocks where they are until the hand-over has
+                    # ended; the answer names those in gpu.lo, by which the generation server allocates.
                     self._kv_cache_manager.hold_block_levels(req.py_request_id)
                     req.py_kv_level_list = self._level_list(extent.local)
             chunk = extent.local
@@ -3391,8 +3390,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         return True
 
     def level_method_refusal(self, req: LlmRequest) -> Optional[str]:
-        """With a low-precision GPU level the generation server allocates by the context server's
-        answer: a generation-first request is refused when it arrives."""
+        """With a low-precision GPU level the generation server allocates by the context server's answer: a
+        generation-first request is refused when it arrives."""
         params = req.py_disaggregated_params
         if self._low_pools is None or params is None:
             return None

@@ -190,8 +190,7 @@ class _PagedMixedPrecisionKV:
                     _copy_native(
                         cute.local_tile(high_row, (self.codec.group_size,), (group,)), view_tile
                     )
-                # Cache levels: a block that is in no level (no high page and no low page) is not read. A
-                # mixed-precision layer always has a low page, so nothing changes for it.
+                # Cache levels: a block that is in no level (no high page and no low page) is not read.
                 elif low_page >= 0:
                     self.codec.decode(
                         low[low_page, kv, offset, head, None],

@@ -1153,12 +1153,7 @@ class KVCacheEventSerializer:
 
     @staticmethod
     def _level_names_to_json(json_data, data, names):
-        """Add the hardware and the precision of the cache level(s) of an event.
-
-        Only an event of a manager whose cache levels have two precisions on one
-        hardware carries them (KVCacheManagerV2.get_latest_events); every other
-        event serializes exactly as before.
-        """
+        """Add the hardware and the precision of the cache level(s) of an event."""
         for name in names:
             value = getattr(data, name, None)
             if value is None:

@@ -341,11 +341,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         self._init_cache_levels(capture_graph=capture_graph)
 
     def _init_cache_levels(self, capture_graph: bool) -> None:
-        """Cache levels: set up the two-level read state when the cache manager has a second GPU level.
-
-        Asked of the manager (its attached reader), never of the process: a manager built with a low GPU
-        level reads both levels whatever another executor of the process exported since.
-        """
+        """Cache levels: set up the two-level read state when the cache manager has a second GPU level."""
         reader = get_cache_levels_reader(self.kv_cache_manager)
         if not isinstance(reader, CacheLevelsRead):
             # No low GPU level; or the reader of another piece (a staging reader has no DSA read state).
@@ -1937,9 +1933,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         )
         cache_levels = cache_levels_of(self)
         if cache_levels is not None:
-            # A block in the read-in-place level leaves this table (-1) and enters the level's own. The one
-            # host check of the step is inside (levels.read.base.check_step_tables): every block of the step
-            # has a page in one of the two levels, and no block the step writes is in the read-in-place level.
+            # A block in the read-in-place level leaves this table (-1) and enters the level's own.
             cache_levels.prepare(self, host_block_table, num_blocks_per_seq)
         # Copy to GPU
         self.block_table[: self.num_seqs, :max_blocks_used].copy_(

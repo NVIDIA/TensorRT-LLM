@@ -2423,10 +2423,10 @@ class Sender(SenderBase):
     def _low_level_fragments(
         self, task: KVSendTask, req_info: RecvReqInfo, peer_ri: RankInfo
     ) -> list[tuple[np.ndarray, np.ndarray, int, tuple[str, str]]]:
-        """The gpu.lo pages of this piece and the receiver's gpu.lo slots for them, per layer group:
-        ``(source addresses, destination addresses, page bytes, memory types)``, whole pages, paired by
-        the positional rule of level 0. A block in one level here for which the receiver prepared a page
-        in the other level fails the request; it is never skipped."""
+        """The gpu.lo pages of this piece and the receiver's gpu.lo slots for them, per layer group: ``(source
+        addresses, destination addresses, page bytes, memory types)``, whole pages, paired by the positional rule
+        of level 0. A block in one level here for which the receiver prepared a page in the other level fails the
+        request; it is never skipped."""
         src = (task._chunk.block_ids_per_layer_groups, task._chunk.low_block_ids_per_layer_groups)
         dst = (req_info.block_ids_per_layer_groups, req_info.low_block_ids_per_layer_groups)
         if src[1] is None or dst[1] is None:

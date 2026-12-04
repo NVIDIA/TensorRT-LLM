@@ -338,8 +338,7 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
     @classmethod
     def _cache_levels_record_problems(cls, facts: object) -> List[str]:
         """Why the compressed history cannot be stored as the 288-byte records of the DeepSeek-V4 record codec
-        (empty: it can). For a manager that is being built: what its constructor has set
-        (``dsv4_cache_levels_unsupported_reasons``); before one exists: the same reasons from the configuration."""
+        (empty: it can)."""
         if facts.manager is not None:
             from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.sparse_dsv4 import (
                 dsv4_cache_levels_unsupported_reasons,
@@ -366,8 +365,7 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
         if getattr(kv_cache_config, "mixed_precision_kv", None) is not None and not getattr(
             type(facts.compression_config), "is_level_method", False
         ):
-            # Main's two-pool mixed precision. (When the old dtype runs as a level method, the deployment
-            # facts name that method and nothing of the two-pool machinery is built.)
+            # Main's two-pool mixed precision.
             reasons.append(
                 "today's mixed-precision KV (a high-precision layer per compressed layer)"
             )
@@ -375,9 +373,8 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
 
     @classmethod
     def cache_levels_low_formats(cls, facts: object) -> tuple:
-        """FP8 level 0: the 288-byte ``dsv4_records`` of the compressed history, which attention reads in the
-        low GPU level. BF16 level 0 (and nothing else in the way): main's cold-page pages, host and disk
-        only. Otherwise none (the levels below the GPU hold high precision)."""
+        """FP8 level 0: the 288-byte ``dsv4_records`` of the compressed history, which attention reads in the low GPU
+        level."""
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import (
             RECORD_PROVIDER,
             RECORD_READERS,
@@ -426,12 +423,8 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
 
     @staticmethod
     def _cache_levels_read_path_reasons(facts: object) -> list:
-        """The attention paths of this family that read GPU level 0 only: with a low GPU level they would
-        drop its tokens, so the method is inactive there. Each lacks its own gather after top-k: the
-        ``gpu.lo`` table and the record decode in ``DeepSeekV4FlashMLA`` (below SM100) and in
-        ``deepseek_v4/flashinfer.py`` (``fp8_ds_mla``), whose level-0 layouts (the footer-scale and the
-        inline-scale cache) have no record format either. This family has no dense short-sequence attention
-        (``DeepSeekV4Hooks.need_dense_mha`` is False), so ``TRTLLM_MLA_SHORT_SEQ_MHA_THRESHOLD`` is no reason."""
+        """The attention paths of this family that read GPU level 0 only: with a low GPU level they would drop its
+        tokens, so the method is inactive there."""
         from tensorrt_llm._utils import get_sm_version
 
         reasons = []

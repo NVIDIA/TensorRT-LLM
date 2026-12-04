@@ -12,17 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The low-precision GPU level (gpu.lo) in the KV transfer of disaggregated serving.
-
-Two aligned servers hand a request over level by level: a block in level 0 on the context server goes into a
-level-0 slot of the generation server, a block in gpu.lo into a gpu.lo slot, as it is. For that each rank
-describes its gpu.lo pools (``RankInfo.low_pools``), and the receiver refuses a peer at first contact whose
-pages it could not use (``validate_levels_aligned``). The context server keeps the request's blocks where they
-are from the snapshot until the hand-over has ended (``KVCacheManagerV2.hold_block_levels``) and its answer
-names the blocks in gpu.lo (the level list, in ``DisaggregatedParams.opaque_state``); the generation server
-reserves their pages there before it receives (``pyexecutor/kv_cache/levels/transfer.py``). A level without
-room answers as main's GPU level does.
-"""
+"""The low-precision GPU level (gpu.lo) in the KV transfer of disaggregated serving."""
 
 from dataclasses import dataclass
 from typing import Dict, List, Optional
@@ -36,8 +26,8 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
 
 @dataclass
 class LowPool:
-    """The gpu.lo pool of one layer group: slot ``s`` holds the page of one block in the low format ``format``
-    at ``pool.base_address + s * pool.slot_stride_bytes``."""
+    """The gpu.lo pool of one layer group: slot ``s`` holds the page of one block in the low format ``format`` at
+    ``pool.base_address + s * pool.slot_stride_bytes``."""
 
     layer_group_id: int
     pool: PhysicalPool
@@ -98,11 +88,7 @@ def _page_use(rank_info) -> str:
 
 
 def validate_levels_aligned(local, peer) -> None:
-    """Refuse a peer (``RankInfo``) whose gpu.lo pages could not be used here as they are.
-
-    Raises:
-        ValueError: One sentence with what both ranks have.
-    """
+    """Refuse a peer (``RankInfo``) whose gpu.lo pages could not be used here as they are."""
     here, there = _page_use(local), _page_use(peer)
     if here != there:
         raise ValueError(

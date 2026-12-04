@@ -184,10 +184,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     # pages of a low-precision GPU level. NOT inherited: a class says it itself (``cls.__dict__``), because a
     # subclass can bring attention code of its own (a Modeling V2 target, a sparse family).
     cache_levels_attention_enters_staging = False
-    # The block reuse policies under which a level policy may move blocks to a low-precision GPU level. The
-    # manager rewrites ``all_reusable`` to ``per_request`` itself (recurrent state is reusable only at snapshot
-    # boundaries), so the policy moves what this manager commits: the prompt, at the snapshot points and at the
-    # end of the context. Generated tokens are never committed here and stay in GPU level 0.
+    # The block reuse policies under which a level policy may move blocks to a low-precision GPU level.
     cache_levels_policy_reuse_policies = ("all_reusable", "per_request")
     # The share of the attention pages' bytes that GPU level 0 keeps when a low-precision GPU level is built
     # (set per instance by _cache_levels_split_gpu_levels); 1.0 without one.
@@ -204,11 +201,11 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     @classmethod
     @override
     def cache_levels_low_formats(cls, facts: object) -> tuple:
-        """The base manager's formats: for a class whose attention enters the staging context, the formats
-        the staging reads in a low-precision GPU level have the connection ``convert`` (the piece is the
-        reader's kind, "staging"): the NVFP4 row records first (what ``auto`` takes for a mode with a low GPU
-        level), and the lossless ``raw`` by name (``levels.read.staging.dense_staging_formats``, which asks
-        the class for its own declaration)."""
+        """The base manager's formats: for a class whose attention enters the staging context, the formats the
+        staging reads in a low-precision GPU level have the connection ``convert`` (the piece is the reader's
+        kind, "staging"): the NVFP4 row records first (what ``auto`` takes for a mode with a low GPU level), and
+        the lossless ``raw`` by name (``levels.read.staging.dense_staging_formats``, which asks the class for its
+        own declaration)."""
         return tuple(super().cache_levels_low_formats(facts))
 
     @classmethod
@@ -264,8 +261,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
 
     @override
     def attach_cache_levels_reader(self, codec_provider: object) -> Optional[object]:
-        """The staging reader of the attention layers (``levels/read/staging.py``); the recurrent layers have
-        nothing in the low-precision GPU level and need no reader."""
+        """The staging reader of the attention layers (``levels/read/staging.py``); the recurrent layers have nothing
+        in the low-precision GPU level and need no reader."""
         if not type(self)._cache_levels_staging_declared():
             return super().attach_cache_levels_reader(codec_provider)
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.staging import (
@@ -277,19 +274,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     def _cache_levels_split_gpu_levels(
         self, config: KVCacheManagerConfigPy
     ) -> KVCacheManagerConfigPy:
-        """Cache levels: keep the bytes only GPU cache level 0 can hold out of the low-precision GPU level.
-
-        ``levels.manager.level_plan_tiers`` divides the GPU KV budget between cache level 0 and the
-        low-precision GPU level by ``cache_levels.gpu_lo_fraction``. Recurrent state is copied into a request
-        before use and is never read in the low level, and a region belongs to a running request: the live
-        states, the retained snapshots, the partial attention pages kept with them and the fixed regions
-        (everything of this manager's quota model that is not the attention pages of the token capacity)
-        can only be in level 0. They are taken out before the split: the low level gets its fraction of the
-        attention pages' bytes and level 0 keeps the rest. The level plan is updated to the quotas built.
-
-        Without a low-precision GPU level (the default, and every mode that builds none) the config is
-        returned as it is.
-        """
+        """Cache levels: keep the bytes only GPU cache level 0 can hold out of the low-precision GPU level."""
         switch = self._cache_levels
         precisions = list(config.cache_tier_precisions)
         plan = self._level_plan
@@ -365,9 +350,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     def _cache_levels_refit_gpu_levels(self, config: KVCacheManagerConfigPy) -> None:
         """Cache levels: divide the GPU levels of ``config`` as the first build divided them, after
         ``levels.manager.fit_default_shares`` built the level plan again with another share of the low-precision
-        GPU level: what only GPU level 0 can hold stays there (``_cache_levels_split_gpu_levels``), and the typical
-        step that splits level 0 between its pool groups follows level 0's share of the attention pages.
-        Changes ``config`` in place."""
+        GPU level: what only GPU level 0 can hold stays there (``_cache_levels_split_gpu_levels``), and the
+        typical step that splits level 0 between its pool groups follows level 0's share of the attention pages."""
         config.cache_tiers = self._cache_levels_split_gpu_levels(config).cache_tiers
         if (
             self._cache_levels_typical_request is not None
@@ -376,9 +360,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             config.typical_step = self._cache_levels_level0_typical_step()
 
     def _cache_levels_level0_typical_step(self) -> BatchDesc:
-        """Cache levels with a low-precision GPU level: the typical step GPU level 0's pools are split for. Level 0
-        holds every recurrent state and snapshot of the typical step but only its share of the attention pages
-        (the others are in the low GPU level)."""
+        """Cache levels with a low-precision GPU level: the typical step GPU level 0's pools are split for."""
         capacity, num_states = self._cache_levels_typical_request
         level0_capacity = max(num_states, int(capacity * self._cache_levels_level0_attention_share))
         dummy_requests = [
@@ -1363,13 +1345,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         self._setup_model_state()
 
     def _cache_levels_warn_state_in_low_gpu_level(self) -> None:
-        """Cache levels: warn when the recurrent-state layer group holds slots in the low-precision GPU level.
-
-        It holds none when a cache level is built below that level (its pages pass it by on their way down).
-        Without one the cache-levels wiring leaves it its slots: the native manager takes a held page (the state
-        of a suspended request) for evictable as soon as level 0 has a successor, and a layer group without
-        slots in the last level would then block every allocation of its pool group.
-        """
+        """Cache levels: warn when the recurrent-state layer group holds slots in the low-precision GPU level."""
         if self._cache_levels is None:
             return
         level = getattr(self.impl, "read_in_place_level", None)
@@ -1979,8 +1955,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                     self.conversation_manager.save_drop_plan(request, kv_cache)
                 kv_cache.enable_swa_scratch_reuse = False
         if level_hooks_active() and self._cache_levels_mover is not None:
-            # Cache levels: drive the level policy after every prefill chunk, as the base manager does. It
-            # moves what is committed: here the prompt up to the last recurrent-state snapshot point reached.
+            # Cache levels: drive the level policy after every prefill chunk, as the base manager does.
             self._cache_levels_mover.after_step(scheduled_batch.context_requests)
         elif level_hooks_active() and self._level_hooks is not None:
             # A level policy bound to a hybrid manager without the cache-levels runtime (the traditional levels).

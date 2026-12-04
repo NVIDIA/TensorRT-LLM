@@ -318,10 +318,9 @@ class KVCacheV2Scheduler(RequestScheduler):
             self.chunking_policy = ctx_chunk_config[0]
             self.chunk_unit_size = ctx_chunk_config[1]
         if level_hooks_active():
-            # Cache levels (a KV cache manager of this process runs cache levels; the manager says whether it is
-            # this one): a request that cannot fit GPU cache level 0 by itself is refused directly; see
-            # _cache_levels_refused. Nothing else of the scheduling changes: chunks, waiting, eviction and
-            # recompute are as without it.
+            # Cache levels (a KV cache manager of this process runs cache levels; the manager says whether it is this
+            # one): a request that cannot fit GPU cache level 0 by itself is refused directly; see
+            # _cache_levels_refused.
             self._cache_levels_request_limit = kv_cache_manager.cache_levels_request_limit()
             if self._cache_levels_request_limit is not None:
                 logger.info(
@@ -2680,18 +2679,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         return list(lost)
 
     def _cache_levels_refused(self, req: LlmRequest) -> bool:
-        """Cache levels: fail ``req`` now when it can never fit GPU cache level 0 by itself.
-
-        The KV cache manager says so (``KVCacheManagerV2.cache_levels_refusal``): its prompt plus one generated
-        token, or the tokens it has reached while generating, are more than level 0 holds of one request.
-        Such a request would otherwise wait for room that never comes, or run its KV cache past the page
-        table of one request. It is handed to the executor with the manager's message, on the channel of
-        ``take_lost_kv_requests``, and ends as an ordinary request error; nothing was allocated for it in
-        this pass, and the other requests are scheduled as usual.
-
-        Returns:
-            Whether the request was refused (the caller skips it).
-        """
+        """Cache levels: fail ``req`` now when it can never fit GPU cache level 0 by itself."""
         message = self.kv_cache_manager.cache_levels_refusal(req)
         if message is None:
             return False

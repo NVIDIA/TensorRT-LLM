@@ -552,13 +552,8 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
 
     @classmethod
     def cache_levels_low_formats(cls, facts: object) -> tuple:
-        """FP8 level 0: the 352-byte ``fp8rope`` records of the cache-levels record codec, which attention reads
-        in the low GPU level, and main's cold-page pages by name (host and disk only). BF16 level 0: the
-        base class's formats, none of which this family reads on the GPU (host and disk only). The
-        inline-scale ``fp8_ds_mla`` layout and NVFP4: none (the levels below the GPU hold high precision).
-        With sparse KV cache offload: none either (as DeepSeek-V4's class answers): the offloaded history
-        is a sparse buffer no low codec converts, so the manager runs main's levels and the offload works
-        as on main."""
+        """FP8 level 0: the 352-byte ``fp8rope`` records of the cache-levels record codec, which attention reads in
+        the low GPU level, and main's cold-page pages by name (host and disk only)."""
         from tensorrt_llm._torch.pyexecutor.kv_cache.levels.manager import (
             RECORD_PROVIDER,
             RECORD_READERS,
@@ -613,13 +608,8 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
 
     @classmethod
     def cache_levels_gpu_lo_unsupported_reasons(cls, facts: object) -> list:
-        """What keeps this deployment from reading a low GPU level, whatever its low format: an NVFP4 level
-        0, sparse KV cache offload, and an attention backend the family's gather is not wired into.
-
-        Which low format a level-0 dtype has is said by ``cache_levels_low_formats`` (the ``fp8rope`` records
-        need an FP8 level 0). The family's gather after top-k is wired into the TRTLLM sparse kernels
-        (``DSATrtllmAttention``); a short context takes the sparse path while the manager has a low GPU level
-        (``module.should_use_short_mha``)."""
+        """What keeps this deployment from reading a low GPU level, whatever its low format: an NVFP4 level 0, sparse
+        KV cache offload, and an attention backend the family's gather is not wired into."""
         reasons = []
         if facts.kv_dtype == DataType.NVFP4:
             reasons.append("the KV cache of level 0 is already NVFP4; there is no lower format")

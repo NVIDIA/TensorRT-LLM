@@ -407,12 +407,8 @@ class AttentionMetadata:
 
     @staticmethod
     def _cache_levels_staging_reader(manager) -> Optional[Any]:
-        """The manager's cache-levels reader when it is the staging piece (dense attention reads two
-        GPU cache levels through the staging copy), else None.
-
-        One lookup of the manager's one reader attribute (``cache_levels_reader``,
-        ``pyexecutor/kv_cache/levels/read/base.py``); asked of the manager, never of the process.
-        """
+        """The manager's cache-levels reader when it is the staging piece (dense attention reads two GPU cache levels
+        through the staging copy), else None."""
         reader = getattr(manager, "cache_levels_reader", None)
         # A mock manager's attribute is a mock, never the word.
         return reader if getattr(reader, "kind", None) == "staging" else None

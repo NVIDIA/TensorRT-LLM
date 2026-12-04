@@ -390,10 +390,7 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
 
     def _init_dsv4_cache_levels(self) -> None:
         """Cache levels: the two-level read state (`levels/read/sparse_dsv4.py`), when the cache manager keeps part
-        of the compressed history in a read-in-place GPU level; `self.cache_levels` stays None everywhere else.
-
-        Asked of the manager (the reader its cache-levels runtime attached), never of the process. A manager
-        with a read-in-place level and no reader raises in the lookup."""
+        of the compressed history in a read-in-place GPU level; `self.cache_levels` stays None everywhere else."""
         reader = get_cache_levels_reader(self.kv_cache_manager)
         if isinstance(reader, Dsv4CacheLevelsRead):
             self.cache_levels = Dsv4CacheLevelsBatch(self, reader)
@@ -820,9 +817,7 @@ class DeepseekV4TrtllmAttentionMetadata(DSAtrtllmAttentionMetadata):
         self.prepare_for_block_tables()
         cache_levels = getattr(self, "cache_levels", None)
         if cache_levels is not None:
-            # Cache levels: the page table of the blocks that are in the read-in-place level. The one host
-            # check of the step is inside (levels.read.base.check_step_tables): every block of the step has a
-            # page in one of the two levels, and no block the step writes is in the read-in-place level.
+            # Cache levels: the page table of the blocks that are in the read-in-place level.
             cache_levels.prepare(self, kv_lens)
 
         # For indexer k cache (only needed when sparse layers exist)

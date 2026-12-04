@@ -9864,8 +9864,7 @@ class PyExecutor:
                 level_hooks_active
 
             if level_hooks_active():
-                # Disaggregated serving with cache levels serves the default order only (context first). The
-                # transceiver says whether its rank has cache levels (it never refuses without them).
+                # Disaggregated serving with cache levels serves the default order only (context first).
                 refusal = self.kv_cache_transceiver.level_method_refusal(
                     request)
                 if refusal is not None:

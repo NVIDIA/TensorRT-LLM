@@ -1018,14 +1018,7 @@ class PrometheusExposure:
         return value if reset_to_zero else 0
 
     def _log_level_precisions(self, iteration_stats: dict, rank: str) -> None:
-        """Export which precision each cache level holds, and the bytes it was given.
-
-        Only reported by a deployment where one hardware backs a high- and a
-        low-precision level, so the two series that share a cache_tier name can
-        be told apart: cache_level stays the index, cache_tier the hardware, and
-        cache_precision is "high" or "low". The metrics are registered on first
-        use, so a deployment without such levels exports what it did before.
-        """
+        """Export which precision each cache level holds, and the bytes it was given."""
         precisions = iteration_stats.get("kvCacheLevelPrecisions")
         if not precisions:
             return
