@@ -38,6 +38,9 @@ import tensorrt_llm.bindings as bindings
 
 flag = bindings.BuildInfo.ENABLE_NANOBIND_PROFILING
 assert type(flag) is bool
+if flag:
+    assert bindings.QuantMode.value.fget.__name__ == "value"
+
 class TensorSubclass(torch.Tensor):
     pass
 
@@ -80,6 +83,8 @@ def check(keyword, subclass):
     assert bool(events) == enabled, (flag, selected, events)
     assert bool(nodes) == enabled, (flag, selected, nodes)
     if enabled:
+        assert sum(node['name'] == 'trtllm::nanobind::tensorrt_llm.bindings.QuantMode.value'
+                   for node in nodes) == 2
         assert events.count('trtllm::nanobind::tensorrt_llm.bindings.QuantMode.none') == 3
         assert events.count(
             'trtllm::nanobind::tensorrt_llm.bindings.executor.LoraConfig.__init__'

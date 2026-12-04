@@ -171,8 +171,9 @@ if(BUILD_PYT)
     LABELS
     "unit;common;host")
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ENABLE_NANOBIND_PROFILING)
-    set_property(TARGET profilerTest PROPERTY TRTLLM_NANOBIND_PROFILER_CONSUMER
-                                              ON)
+    target_compile_definitions(
+      profilerTest PRIVATE TRTLLM_ENABLE_NANOBIND_PROFILING=1
+                           NB_NAME_PROPERTY_ACCESSORS)
     target_link_libraries(profilerTest PRIVATE nanobind-trtllm-profiled-static
                                                Python3::Python)
   endif()

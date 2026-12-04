@@ -64,10 +64,12 @@ else()
   nanobind_add_module(${TRTLLM_NB_MODULE} ${SRCS})
 endif()
 
-set_property(TARGET ${TRTLLM_NB_MODULE}
-             PROPERTY TRTLLM_NANOBIND_PROFILER_CONSUMER ON)
 if(ENABLE_NANOBIND_PROFILING)
-  if(NOT EXISTS "${nanobind_SOURCE_DIR}/src/trtllm_pytorch_tensor_adapter.h")
+  file(STRINGS "${nanobind_SOURCE_DIR}/src/nb_func.cpp" TRTLLM_NB_HOOK
+       REGEX "^# *include NB_CALL_OBSERVER_HEADER")
+  file(STRINGS "${nanobind_SOURCE_DIR}/src/common.cpp" TRTLLM_NB_PROPERTY_HOOK
+       REGEX "^# *include NB_PROPERTY_OBSERVER_HEADER")
+  if(NOT TRTLLM_NB_HOOK OR NOT TRTLLM_NB_PROPERTY_HOOK)
     message(
       FATAL_ERROR
         "ENABLE_NANOBIND_PROFILING requires the nanobind profiler patch; apply 3rdparty/patches/nanobind_pytorch_profiler.patch to the nanobind source override"
@@ -92,8 +94,17 @@ if(ENABLE_NANOBIND_PROFILING)
   set_property(TARGET ${TRTLLM_NB_MODULE}
                PROPERTY LINK_LIBRARIES "${TRTLLM_NB_LINK_LIBRARIES}")
   target_compile_features(${TRTLLM_NB_PROFILING_RUNTIME} PRIVATE cxx_std_20)
-  set_property(TARGET ${TRTLLM_NB_PROFILING_RUNTIME}
-               PROPERTY TRTLLM_NANOBIND_PROFILER_CONSUMER ON)
+  target_sources(${TRTLLM_NB_PROFILING_RUNTIME} PRIVATE common/callObserver.cpp)
+  target_compile_definitions(
+    ${TRTLLM_NB_PROFILING_RUNTIME}
+    PRIVATE NB_CALL_OBSERVER_HEADER="callObserver.h"
+            NB_PROPERTY_OBSERVER_HEADER="callObserver.h"
+            NB_NAME_PROPERTY_ACCESSORS)
+  target_compile_definitions(${TRTLLM_NB_MODULE}
+                             PRIVATE NB_NAME_PROPERTY_ACCESSORS)
+  target_include_directories(
+    ${TRTLLM_NB_PROFILING_RUNTIME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/common"
+                                           "${nanobind_SOURCE_DIR}/src")
   target_include_directories(
     ${TRTLLM_NB_PROFILING_RUNTIME} PRIVATE ${PROJECT_SOURCE_DIR}/include
                                            ${TORCH_INCLUDE_DIRS})
@@ -140,7 +151,8 @@ target_link_libraries(
 target_compile_definitions(
   ${TRTLLM_NB_MODULE}
   PUBLIC TRTLLM_NB_MODULE=${TRTLLM_NB_MODULE} PYBIND11_DETAILED_ERROR_MESSAGES=1
-  PRIVATE TRTLLM_ENABLE_NCCL_PROFILING=$<BOOL:${ENABLE_NCCL_PROFILING}>)
+  PRIVATE TRTLLM_ENABLE_NCCL_PROFILING=$<BOOL:${ENABLE_NCCL_PROFILING}>
+          TRTLLM_ENABLE_NANOBIND_PROFILING=$<BOOL:${ENABLE_NANOBIND_PROFILING}>)
 
 if(NOT WIN32)
   set(TRTLLM_NB_MODULE_RPATH_LIST

@@ -71,11 +71,6 @@ option(ENABLE_NANOBIND_PROFILING
 option(ENABLE_NCCL_PROFILING
        "Emit PyTorch profiler regions around NcclCommunicatorOp send/recv calls"
        OFF)
-# Only the bindings and their dedicated runtime consume nanobind probes. Other
-# nanobind modules retain their ordinary runtime even in an instrumented build.
-add_compile_definitions(
-  TRTLLM_ENABLE_NANOBIND_PROFILING=$<AND:$<BOOL:${ENABLE_NANOBIND_PROFILING}>,$<BOOL:$<TARGET_PROPERTY:TRTLLM_NANOBIND_PROFILER_CONSUMER>>>
-)
 if(ENABLE_NANOBIND_PROFILING AND NOT BUILD_PYT)
   message(FATAL_ERROR "ENABLE_NANOBIND_PROFILING requires BUILD_PYT=ON")
 endif()
