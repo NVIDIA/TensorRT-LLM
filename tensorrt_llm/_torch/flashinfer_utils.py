@@ -94,6 +94,8 @@ def build_flashinfer_module(gen_spec: Callable[[], Any]) -> bool:
 PREBUILDABLE_FLASHINFER_MODULES: Dict[str, Tuple[str, str]] = {
     "sampling": ("flashinfer.jit.sampling", "gen_sampling_module"),
     "trtllm_gen_fmha": ("flashinfer.jit", "gen_trtllm_gen_fmha_module"),
+    "rope": ("flashinfer.jit.rope", "gen_rope_module"),
+    "page": ("flashinfer.jit.page", "gen_page_module"),
     "trtllm_utils": ("flashinfer.jit.tllm_utils", "gen_trtllm_utils_module"),
     "mxfp8_gemm_cutlass":
     ("flashinfer.jit.gemm.core", "gen_gemm_sm100_module_cutlass_mxfp8"),

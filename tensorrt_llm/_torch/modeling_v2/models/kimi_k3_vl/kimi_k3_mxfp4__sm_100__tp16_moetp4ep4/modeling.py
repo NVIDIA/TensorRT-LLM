@@ -1000,6 +1000,10 @@ class ModelingV2KimiK3Mxfp4Sm100Tp16Moetp4ep4(
         """The V2 hybrid manager holds the KDA states; the step contract requires it."""
         return "V2"
 
+    # The FlashInfer JIT modules the warmup builds, made while the checkpoint loads
+    # (ModelLoader.load).
+    flashinfer_modules_to_prebuild = ("sampling", "rope", "page", "trtllm_gen_fmha")
+
     def __init__(self, model_config: ModelConfig):
         config = model_config.pretrained_config
         if getattr(config, "text_config", None) is None:
