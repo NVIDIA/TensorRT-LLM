@@ -850,10 +850,13 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         return (None,)
 
     def _run_warmup(self, height: int, width: int, num_frames: int, steps: int) -> None:
-        """One request as it is served: a first frame of ``height`` x ``width``,
-        ``num_frames - 1`` all-zero action rows of the checkpoint's default embodiment,
-        forward dynamics, and a prompt that fills the text cache. The request path
-        resolves the canvas, the length and the schedule."""
+        """Two requests as they are served, each with a prompt that fills the text
+        cache. The first is forward dynamics: a first frame of ``height`` x ``width``
+        and ``num_frames - 1`` all-zero action rows of the checkpoint's default
+        embodiment. The second gives no first frame and no actions and asks for the
+        same size and length: every chunk of it carries null action rows, whose
+        forwards are CUDA graphs of their own. The request path resolves the canvas,
+        the length and the schedule."""
         sim = self.sim
         embodiment = sim.default_embodiment
         row_width = (
@@ -862,25 +865,39 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             or int(self._tf.action_dim)
         )
         rows = num_frames - 1
-        error = None
-        try:
-            with torch.no_grad():
-                self.forward(
-                    prompt=" ".join(["warmup"] * sim.text_cache_max_len),
-                    image=PIL.Image.new("RGB", (width, height)),
-                    max_sequence_length=sim.text_cache_max_len,
-                    use_guardrails=False,
-                    action_mode=ACTION_MODE_FORWARD_DYNAMICS,
-                    domain_name=embodiment,
-                    action=torch.zeros(rows, row_width),
-                    action_chunk_size=rows,
-                )
-        except Exception as raised:
-            error = raised
-        # A failure that only the decoding rank holds until its rollout ends (a chunk
-        # decode) must stop every rank here, before the next shape or the barriers
-        # that follow the warmup requests.
-        synchronize_media_prepare_status(error)
+        common = dict(
+            prompt=" ".join(["warmup"] * sim.text_cache_max_len),
+            max_sequence_length=sim.text_cache_max_len,
+            use_guardrails=False,
+        )
+        requests = (
+            dict(
+                image=PIL.Image.new("RGB", (width, height)),
+                action_mode=ACTION_MODE_FORWARD_DYNAMICS,
+                domain_name=embodiment,
+                action=torch.zeros(rows, row_width),
+                action_chunk_size=rows,
+            ),
+            # The prompt as given, like the first request's: no sentences appended.
+            dict(
+                height=height,
+                width=width,
+                num_frames=num_frames,
+                use_duration_template=False,
+                use_resolution_template=False,
+            ),
+        )
+        for request in requests:
+            error = None
+            try:
+                with torch.no_grad():
+                    self.forward(**common, **request)
+            except Exception as raised:
+                error = raised
+            # A failure that only the decoding rank holds until its rollout ends (a chunk
+            # decode) must stop every rank here, before the next request or the barriers
+            # that follow the warmup requests.
+            synchronize_media_prepare_status(error)
 
     def _run_warmup_pass(self, shapes, steps) -> None:
         """One pass over the warmup shapes on the pool that serves. Until that pool

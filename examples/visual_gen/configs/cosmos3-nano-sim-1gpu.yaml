@@ -32,8 +32,10 @@ cuda_graph_config:
   enable: true
 # Warmup sends requests as clients do, with a first frame of each size listed
 # here as [height, width]: 832x480 is the first frame of the Cosmos3 README
-# example. List the first-frame sizes clients send. A first frame of another
-# size is served, but its first request captures graphs and compiles kernels.
+# example. Each size is warmed twice: with a first frame and action rows, and
+# without either. List the first-frame sizes clients send. A first frame of
+# another size is served, but its first request captures graphs and compiles
+# kernels.
 # Without this key warmup uses the largest frame size of the checkpoint's
 # resolution tier (480p) only. The K/V cache then takes its share of the memory
 # the warmup requests' peak leaves.
