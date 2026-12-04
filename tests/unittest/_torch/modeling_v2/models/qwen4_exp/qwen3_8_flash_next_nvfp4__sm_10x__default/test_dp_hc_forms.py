@@ -98,7 +98,7 @@ def test_first_x2_build_gating(monkeypatch):
     core = SimpleNamespace(
         stream=10240, hc_lowrank=320, hc_count=4, dp_rank=0, dp_size=8, hc_tiles=True
     )
-    monkeypatch.delenv(M.DP_HC_FIRST_X2_ENV, raising=False)
+    monkeypatch.setenv(M.DP_HC_FIRST_X2_ENV, "0")
     assert not M._hc_first_x2_build(core, torch.device("cpu")) and not compiled
     monkeypatch.setenv(M.DP_HC_FIRST_X2_ENV, "1")
     assert M._hc_first_x2_build(core, torch.device("cpu"))

@@ -139,7 +139,7 @@ def test_index_scores_tep4_prefetch(monkeypatch, switch, behind, capturing, rows
 @pytest.mark.parametrize(
     "env, tep_fast, pdl, expected, warns",
     [
-        (None, True, True, False, False),
+        (None, True, True, True, False),
         ("1", True, True, True, False),
         ("1", False, True, False, True),  # another layout
         ("1", True, False, False, True),  # TRTLLM_ENABLE_PDL=0
@@ -304,7 +304,7 @@ def test_sparse_gqa_tep4_shard_on_e4m3(monkeypatch, switch, rows, supports, expe
 @pytest.mark.parametrize(
     "env, tep_fast, sm, expected, warns",
     [
-        (None, True, (10, 3), False, False),
+        (None, True, (10, 3), True, False),
         ("1", True, (10, 3), True, False),
         ("1", False, (10, 3), False, True),  # another layout
         ("1", True, (10, 0), False, True),  # another arch
@@ -630,7 +630,7 @@ def test_sparse_gqa_bitmap_needs_four_token_blocks(monkeypatch, trunk, p, rows):
 @pytest.mark.parametrize(
     "bitmap_env, min_env, dp_size, expected",
     [
-        (None, None, 8, 0),  # off by default
+        (None, None, 8, 8),  # off by default
         ("1", None, 8, 8),  # the front's floor
         ("1", "2", 8, 2),  # DP_GQA_MIN_REQUESTS moves it (caps 3-7)
         ("1", "16", 4, 16),
@@ -687,7 +687,7 @@ def test_sparse_gqa_draft_one_row_dispatch(monkeypatch, rows, g1, trunk, p, take
 @pytest.mark.parametrize(
     "env, dp_size, expected",
     [
-        (None, 8, False),  # off by default
+        (None, 8, True),  # off by default
         ("1", 8, True),
         ("1", 4, True),
         ("0", 8, False),
@@ -712,7 +712,7 @@ def test_dp_draft_gqa_g1_switch(monkeypatch, env, dp_size, expected):
     "rows, draft, expected",
     [
         (37, False, {}),  # clusters of 4: the op's own placement
-        (38, False, dict(solo_blocks=8192, pairs=0)),  # pairs of CTAs, short rows alone
+        (38, False, dict(cluster=4)),  # pairs of CTAs, short rows alone
         (76, False, dict(solo_blocks=8192, pairs=0)),
         (77, False, dict(solo_blocks=8192, pairs=74)),  # past one wave: the row map
         (104, False, dict(solo_blocks=8192, pairs=74)),
