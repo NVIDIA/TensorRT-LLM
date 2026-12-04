@@ -15,6 +15,7 @@
 """TRTLLM-gen NVFP4 MoE decode front (trtllm_gen/decode_front.py): router GEMM, route + tables, the
 one-launch fused front and the route front against reference routing, and the pre-routed MoE output."""
 
+from collections.abc import Sequence
 from types import SimpleNamespace
 
 import pytest
@@ -79,7 +80,15 @@ def _bits(t):
     return t.view(torch.int16) if t.element_size() == 2 else t
 
 
-def _check_tables(got, ref, tile, tag, token_order=False):
+def _check_tables(
+    got: Sequence[torch.Tensor],
+    ref: Sequence[torch.Tensor]
+    | tuple[torch.Tensor, None, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    tile: int,
+    tag: object,
+    token_order: bool = False,
+    padding_value: int = -1,
+) -> None:
     """Same layout up to the row order inside an expert's block (the finalize does not depend on it)."""
     e2p, p2t, cte, ctl, nct, npd = got
     r_e2p, _, r_cte, r_ctl, r_nct, r_npd = ref
@@ -105,9 +114,10 @@ def _check_tables(got, ref, tile, tag, token_order=False):
     for c in range(nt):
         lim = int(ctl_cpu[c].item())
         pad = p2t_cpu[lim : (c + 1) * tile]
-        assert pad.numel() == 0 or torch.all(pad == -1), (
+        assert pad.numel() == 0 or torch.all(pad == padding_value), (
             tag,
-            "p2t padding not -1",
+            "p2t padding",
+            padding_value,
             c,
             pad.tolist(),
         )
@@ -1109,7 +1119,7 @@ def test_front_runner_cache_separates_fill_padding_policies() -> None:
     [("route_tables", 8), ("fused_front", 8), ("route_front", 64), ("lean_route_front", 64)],
 )
 def test_decode_fronts_skip_padding_fill_when_disabled(front_name: str, num_rows: int) -> None:
-    """Skipping padding stores preserves every other table word in each compiled front."""
+    """Fill policies preserve routing, including token order for deterministic fronts."""
     num_local, local_start, tile = 64, 0, 8
     inputs, weights, global_scale = _inputs(num_rows, seed=901)
     logits = _cublas(inputs, weights)
@@ -1161,11 +1171,17 @@ def test_decode_fronts_skip_padding_fill_when_disabled(front_name: str, num_rows
     assert padding_mask.any()
     assert torch.all(token_map[padding_mask] == -7)
     assert torch.all(with_fill[1][padding_mask] == -1)
-    for table_index, (without, with_padding) in enumerate(zip(without_fill, with_fill)):
-        if table_index == 1:
-            assert torch.equal(without[~padding_mask], with_padding[~padding_mask])
-        else:
-            assert torch.equal(without, with_padding)
+    token_order = front_name != "route_tables"
+    _check_tables(with_fill, without_fill, tile, front_name, token_order=token_order)
+    _check_tables(
+        without_fill, with_fill, tile, front_name, token_order=token_order, padding_value=-7
+    )
+    inactive_rows = without_fill[0] < 0
+    assert torch.equal(without_fill[0][inactive_rows], with_fill[0][inactive_rows])
+    padded_count = int(without_fill[-1].item())
+    assert torch.equal(without_fill[1][padded_count:], with_fill[1][padded_count:])
+    for without, with_padding in zip(without_fill[2:], with_fill[2:]):
+        assert torch.equal(without, with_padding)
 
 
 def test_engine_route_decision_is_kept_per_token_count(monkeypatch: pytest.MonkeyPatch) -> None:
