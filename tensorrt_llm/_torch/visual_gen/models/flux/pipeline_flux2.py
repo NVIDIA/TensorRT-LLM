@@ -31,7 +31,6 @@ import torch
 from diffusers import FlowMatchEulerDiscreteScheduler
 from diffusers.models.autoencoders.autoencoder_kl_flux2 import AutoencoderKLFlux2
 from diffusers.pipelines.flux2.image_processor import Flux2ImageProcessor
-from diffusers.utils.torch_utils import randn_tensor
 from transformers import (
     AutoModelForCausalLM,
     AutoProcessor,
@@ -39,6 +38,11 @@ from transformers import (
     Mistral3ForConditionalGeneration,
 )
 
+from tensorrt_llm._torch.visual_gen.batching import (
+    BatchInfo,
+    has_unsupported_batch_quantization,
+    randn_tensor_for_batch,
+)
 from tensorrt_llm._torch.visual_gen.cache.teacache import (
     ExtractorConfig,
     register_extractor_from_config,
@@ -112,6 +116,19 @@ class Flux2Pipeline(BasePipeline):
 
     supports_image_edit = True
     derive_output_size_from_reference = True
+    # Text is padded to max_sequence_length, so a request uses the block graphs of the warmup
+    # run with its size, batch size and text length. Warmup runs one image with 512 text
+    # tokens and no reference image; other requests run their blocks without graphs.
+    supports_blockwise_cuda_graphs = True
+
+    @property
+    def supports_dynamic_batching(self) -> bool:
+        if self.scheduler.config.get("stochastic_sampling", False):
+            return False
+        # Inspect loaded layers so mixed per-layer quantization is covered too.
+        return not has_unsupported_batch_quantization(
+            self.transformer, self.transformer.model_config.attention
+        )
 
     # Hidden state layers per text encoder type (auto-detected at load time)
     _TEXT_ENCODER_CONFIG = {
@@ -199,11 +216,24 @@ class Flux2Pipeline(BasePipeline):
     def default_warmup_num_frames(self):
         return [1]
 
-    def warmup_cache_key(self, height: int, width: int, **kwargs) -> tuple:
+    def warmup_cache_key(
+        self, height: int, width: int, batch_size: int = 1, max_sequence_length: int = 512, **kwargs
+    ) -> tuple:
+        # Block graph keys include every block input shape; the defaults are _run_warmup's.
+        if self._uses_blockwise_cuda_graphs():
+            return (height, width, batch_size, max_sequence_length)
         return (height, width)
 
     def request_warmup_cache_key(self, req: Any) -> tuple:
-        cache_key = super().request_warmup_cache_key(req)
+        if self._uses_blockwise_cuda_graphs():
+            cache_key = self.warmup_cache_key(
+                req.params.height,
+                req.params.width,
+                batch_size=len(req.prompt) * req.params.num_images_per_prompt,
+                max_sequence_length=req.params.max_sequence_length,
+            )
+        else:
+            cache_key = super().request_warmup_cache_key(req)
         condition_images = req.prepared_inputs.get("condition_images")
         if condition_images is None:
             return cache_key
@@ -411,6 +441,7 @@ class Flux2Pipeline(BasePipeline):
             num_images_per_prompt=req.params.num_images_per_prompt,
             image=[r.content for r in refs] if refs else None,
             _condition_images=req.prepared_inputs.get("condition_images"),
+            _batch_info=getattr(req, "batch_info", None),
         )
 
     @torch.inference_mode()
@@ -432,6 +463,7 @@ class Flux2Pipeline(BasePipeline):
             ]
         ] = None,
         _condition_images: Optional[List[torch.Tensor]] = None,
+        _batch_info: Optional[BatchInfo] = None,
     ):
         """Generate image(s) from text and optional reference images.
 
@@ -488,7 +520,9 @@ class Flux2Pipeline(BasePipeline):
             condition_images = self._preprocess_reference_images(reference_images)
 
         height, width = self._resolve_target_dimensions(height, width, condition_images)
-        latents, latent_ids = self._prepare_latents(batch_size, height, width, generator)
+        latents, latent_ids = self._prepare_latents(
+            batch_size, height, width, generator, batch_info=_batch_info
+        )
         logger.info(f"Latents shape: {latents.shape}")
 
         image_latents = None
@@ -897,6 +931,7 @@ class Flux2Pipeline(BasePipeline):
         height: int,
         width: int,
         generator: torch.Generator,
+        batch_info: Optional[BatchInfo] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Prepare random latents in FLUX.2 packed format and position IDs.
 
@@ -916,8 +951,12 @@ class Flux2Pipeline(BasePipeline):
         in_channels = self.transformer.config.in_channels  # 128
         latent_shape = (batch_size, in_channels, latent_height // 2, latent_width // 2)
 
-        latents_4d = randn_tensor(
-            latent_shape, generator=generator, device=self.device, dtype=self.dtype
+        latents_4d = randn_tensor_for_batch(
+            latent_shape,
+            generator=generator,
+            device=self.device,
+            dtype=self.dtype,
+            batch_info=batch_info,
         )
 
         # Pack latents: [B, C, H, W] -> [B, H*W, C]

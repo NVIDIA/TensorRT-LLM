@@ -16,6 +16,7 @@ from test_modeling_nemotron_h import extract_decode_logprobs
 
 from tensorrt_llm import LLM
 from tensorrt_llm._torch.models import modeling_nemotron_h_multimodal as nemotron_h_multimodal
+from tensorrt_llm._torch.models.checkpoints import model_hooks
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
 from tensorrt_llm._torch.models.modeling_multimodal_utils import get_multimodal_embeddings
 from tensorrt_llm._torch.models.modeling_nemotron_h import NemotronHForCausalLM
@@ -38,15 +39,21 @@ from tensorrt_llm.inputs import (
     default_multimodal_input_loader,
     prompt_inputs,
 )
-from tensorrt_llm.inputs.multimodal import MultimodalParams, MultimodalRuntimeData
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+    MultimodalParams,
+    MultimodalRuntimeData,
+)
 from tensorrt_llm.llmapi import KvCacheConfig
+from tensorrt_llm.llmapi.llm import RequestOutput
 from tensorrt_llm.llmapi.llm_args import (
     CudaGraphConfig,
     MultimodalConfig,
     MultimodalEncoderCudaGraphConfig,
     TorchLlmArgs,
 )
-from tensorrt_llm.sampling_params import SamplingParams
+from tensorrt_llm.sampling_params import LogitsProcessor, SamplingParams
 
 MODEL_PATH = str(os.path.join(llm_models_root(), "NVIDIA-Nemotron-Nano-12B-v2-VL-BF16"))
 
@@ -84,16 +91,17 @@ def test_nemotron_nano_registers_native_multimodal_epd_components():
     assert NemotronHMultimodalModel.support_mm_disagg is True
 
 
-def _assert_nano_video_handoff(handoff):
+def _assert_nano_video_handoff(prompt_token_ids, params):
     """Shared assertions for the EPD video handoff: split runs stay grouped under one MM item."""
-    assert handoff.prompt_token_ids == [101, 30, 20, 20, 31, 55, 30, 20, 20, 31, 102]
-    assert handoff.multimodal_lengths == [8]
-    assert handoff.multimodal_positions == [1]
-    assert handoff.multimodal_embedding_lengths == [4]
-    assert handoff.multimodal_item_run_cu_offsets == [0, 2]
-    assert handoff.multimodal_run_positions == [1, 6]
-    assert handoff.multimodal_run_lengths == [4, 4]
-    assert handoff.special_token_offsets == [0, 3, 4, 7]
+    assert prompt_token_ids == [101, 30, 20, 20, 31, 55, 30, 20, 20, 31, 102]
+    assert params.multimodal_input.multimodal_lengths == [8]
+    assert params.multimodal_input.multimodal_positions == [1]
+    assert params.item_metadata.item_refs == (("video", 0),)
+    assert params.item_metadata.output_embedding_lengths == (4,)
+    assert params.multimodal_input.multimodal_item_run_cu_offsets == [0, 2]
+    assert params.multimodal_input.multimodal_run_positions == [1, 6]
+    assert params.multimodal_input.multimodal_run_lengths == [4, 4]
+    assert params.multimodal_data["special_token_offsets"] == [0, 3, 4, 7]
 
 
 @pytest.mark.parametrize(
@@ -128,6 +136,7 @@ def test_nemotron_nano_epd_handoff_preserves_non_contiguous_video_runs(
     processor._sound_context_token_id = None
     processor._sound_start_token_id = None
     processor._sound_end_token_id = None
+    processor.video_pruning_rate = 0.0
 
     processor.get_num_tokens_per_video = MagicMock(return_value=8)
     processor.expand_prompt_token_ids_for_mm = MagicMock(
@@ -135,19 +144,20 @@ def test_nemotron_nano_epd_handoff_preserves_non_contiguous_video_runs(
     )
 
     video = VideoData(frames=[object()], metadata={}, audio=None)
-    handoff = processor.build_disagg_prefill_multimodal_inputs(
+    prompt_token_ids, params = processor.build_disagg_prefill_multimodal_inputs(
         {
             input_field: input_value,
             "multi_modal_data": {"video": [video]},
         },
         [{"tensor_size": (4, 16)}],
+        mm_hashes=[[1] * 8],
     )
 
     if asserts_encode_not_called:
         processor._tokenizer.encode.assert_not_called()
         processor.expand_prompt_token_ids_for_mm.assert_called_once()
         assert processor.expand_prompt_token_ids_for_mm.call_args.args[0] == [101, 98, 102]
-    _assert_nano_video_handoff(handoff)
+    _assert_nano_video_handoff(prompt_token_ids, params)
 
 
 @pytest.mark.parametrize(
@@ -198,30 +208,6 @@ def test_nemotron_nano_multimodal_encoder_load_by_worker_role(env_value, expects
         vision_encoder_cls.assert_not_called()
 
 
-@pytest.mark.cpu_only
-def test_nemotron_nano_rejects_evs_attached_video_embeddings():
-    """EVS needs retained-token metadata that E/P attached embeddings do not carry."""
-    model = SimpleNamespace(
-        video_pruning_rate=0.5,
-        _validate_evs_context_batch=MagicMock(),
-    )
-    attn_metadata = SimpleNamespace(num_contexts=1, num_generations=0)
-    param = MultimodalParams(
-        multimodal_data={
-            "modality_type": "video",
-            "multimodal_embedding": torch.zeros(1, 4),
-        }
-    )
-
-    with pytest.raises(ValueError, match="EVS video pruning is not supported"):
-        NemotronHMultimodalModel.forward(
-            model,
-            attn_metadata,
-            input_ids=torch.tensor([[20]], dtype=torch.long),
-            multimodal_params=[param],
-        )
-
-
 def _spec_forward_stub():
     """Minimal stand-in for the VL model: only what `forward` touches."""
     llm = MagicMock()
@@ -231,6 +217,19 @@ def _spec_forward_stub():
         mm_token_ids=torch.tensor([0], dtype=torch.int32),
         video_pruning_rate=0.0,
     )
+
+
+@pytest.mark.cpu_only
+def test_nemotron_nano_delegates_draft_loading():
+    model = object.__new__(NemotronHMultimodalModel)
+    torch.nn.Module.__init__(model)
+    model.llm = MagicMock(draft_config=SimpleNamespace(), draft_model=object())
+    weights, mapper = {"mtp.layers.0.norm.weight": torch.ones(4)}, object()
+
+    assert model.draft_config is model.llm.draft_config
+    assert model.draft_model is model.llm.draft_model
+    model_hooks.call_load_weights(model.load_draft_weights, weights, mapper)
+    model.llm.load_draft_weights.assert_called_once_with(weights, weight_mapper=mapper)
 
 
 def test_nemotron_nano_forward_threads_spec_decoding_args():
@@ -304,13 +303,15 @@ def test_get_vision_encoder_cuda_graph_config():
     assert _get_vision_encoder_cuda_graph_config(mm_config) is config
 
 
-def test_get_vision_encoder_cuda_graph_config_rejects_unknown_modalities():
+def test_get_vision_encoder_cuda_graph_config_ignores_other_towers():
+    vision_config = MultimodalEncoderCudaGraphConfig(buckets=[(1280, 1)])
     mm_config = MultimodalConfig(
-        encoder_cuda_graph={"audio": MultimodalEncoderCudaGraphConfig(buckets=[(1024, 1)])}
+        encoder_cuda_graph={
+            "vision": vision_config,
+            "audio": MultimodalEncoderCudaGraphConfig(buckets=[(1024, 1)]),
+        }
     )
-
-    with pytest.raises(ValueError, match="Unsupported multimodal encoder CUDA graph modalities"):
-        _get_vision_encoder_cuda_graph_config(mm_config)
+    assert _get_vision_encoder_cuda_graph_config(mm_config) is vision_config
 
 
 @pytest.fixture(scope="function")
@@ -426,9 +427,7 @@ def test_nemotron_nano_v2_vl_input_processor(data_dict_fixture, condition, modal
     prompt_pattern = reference_results[modality][condition]["prompt_pattern"]
     assert prompt_pattern in final_prompt, f"{final_prompt=} is not expected."
 
-    prompt_token_ids, extra_processed_inputs = input_processor_with_hash(
-        inputs[0], sampling_params=None
-    )
+    prompt_token_ids, extra_processed_inputs = input_processor_with_hash(inputs[0], None)
 
     # Check the output of the input processor.
     prompt_token_ids_length = len(prompt_token_ids)
@@ -500,151 +499,132 @@ def test_nemotron_nano_v2_vl_model_sanity_check(
         print("Passed! Max difference is within tolerance")
 
 
-@pytest.mark.threadleak(enabled=False)
-def test_nemotron_nano_v2_vl_image_batch_equivalence(nano_llm_model):
-    """End-to-end equivalence check for cross-request image batching.
+class _ForceTokenScript(LogitsProcessor):
+    """Force greedy decoding onto `script`, leaving all other logits untouched.
 
-    Two distinct image+prompt requests are sent (a) together in one
-    `generate` call so the engine batches them in a single forward step
-    (and thus a single `_encode_image_group` invocation with two
-    multimodal_params), and (b) separately in two `generate` calls. With
-    greedy decoding, the resulting token IDs must be identical and the
-    logprobs must match within bf16 tolerance. This is intended to detect
-    cross-request leakage or ordering bugs introduced by a future change
-    that batches per-modality across requests inside the vision encoder.
+    The step is a call count because, under the overlap scheduler, `token_ids` lags one
+    token behind when processors run.
     """
-    nano_llm = nano_llm_model
-    test_data_root = Path(os.path.join(llm_models_root(), "multimodals", "test_data"))
-    prompts = [
-        "Describe the natural environment in the image.",
-        "Describe the object and the weather condition in the image.",
-    ]
-    media = [str(test_data_root / "seashore.png"), str(test_data_root / "inpaint.png")]
 
-    sampling_params = SamplingParams(
-        max_tokens=16,
-        temperature=0.0,
-        add_special_tokens=False,
-        return_generation_logits=True,
+    BIAS = 1.0e4
+
+    def __init__(self, script: list[int]) -> None:
+        self._script = script
+        self._step = 0
+
+    def __call__(
+        self,
+        req_id: int,
+        logits: torch.Tensor,
+        token_ids: list[list[int]],
+        stream_ptr: int | None,
+        client_id: int | None,
+    ) -> None:
+        if self._step < len(self._script):
+            logits[..., self._script[self._step]] += self.BIAS
+        self._step += 1
+
+
+def _assert_batch_equivalence(
+    nano_llm: LLM, modality: str, prompts: list[str], media: list[str]
+) -> None:
+    """Batched and separate runs of two requests must produce matching logits.
+
+    This guards against cross-request leakage or ordering bugs when the vision encoder batches
+    multimodal inputs across requests. Both runs are teacher-forced onto each request's own
+    greedy continuation, so every step is computed from the same prefix. Free-running tokens
+    are not comparable: batching shifts logits by about one bf16 ULP, which flips near-tied
+    tokens.
+    """
+    max_tokens = 16
+    # Batching noise is about one bf16 ULP (<= 0.25 at these logit magnitudes); cross-request
+    # leakage moves logits by whole units.
+    logit_tolerance = 1.0
+
+    inputs = default_multimodal_input_loader(
+        tokenizer=nano_llm.tokenizer,
+        model_dir=MODEL_PATH,
+        model_type="NemotronH_Nano_VL_V2",
+        modality=modality,
+        prompts=prompts,
+        media=media,
+        image_data_format="pt",
+        num_frames=8,
+        device="cpu",
     )
 
-    def _build_inputs(prompts_subset, media_subset):
-        return default_multimodal_input_loader(
-            tokenizer=nano_llm.tokenizer,
-            model_dir=MODEL_PATH,
-            model_type="NemotronH_Nano_VL_V2",
-            modality="image",
-            prompts=prompts_subset,
-            media=media_subset,
-            image_data_format="pt",
-            num_frames=8,
-            device="cpu",
+    def _sampling_params(script: list[int] | None = None) -> SamplingParams:
+        return SamplingParams(
+            max_tokens=max_tokens,
+            temperature=0.0,
+            ignore_eos=True,
+            add_special_tokens=False,
+            return_generation_logits=script is not None,
+            logits_processor=None if script is None else _ForceTokenScript(script),
         )
 
-    # Path A: both requests in one generate call -> engine batches them.
-    batched_inputs = _build_inputs(prompts, media)
-    batched_outputs = nano_llm.generate(batched_inputs, sampling_params)
+    def _forced_logits(label: str, output: RequestOutput, script: list[int]) -> torch.Tensor:
+        token_ids = list(output.outputs[0].token_ids)
+        assert token_ids == script, f"{label} did not follow the script: {token_ids} != {script}"
+        logits = output.outputs[0].generation_logits.float().cpu()
+        assert logits.dim() == 2 and logits.shape[0] == len(script), tuple(logits.shape)
+        # Drop the scripted column: it carries the forcing bias.
+        return logits.scatter(1, torch.tensor(script).unsqueeze(1), 0.0)
+
+    scripts = [
+        list(nano_llm.generate([inp], _sampling_params())[0].outputs[0].token_ids) for inp in inputs
+    ]
+    separate_logits = [
+        _forced_logits(
+            f"Request {i} (separate)", nano_llm.generate([inp], _sampling_params(script))[0], script
+        )
+        for i, (inp, script) in enumerate(zip(inputs, scripts, strict=True))
+    ]
+    batched_outputs = nano_llm.generate(inputs, [_sampling_params(script) for script in scripts])
     assert len(batched_outputs) == 2
 
-    # Path B: each request in its own generate call.
-    sep_outputs = []
-    for p, m in zip(prompts, media):
-        sep_inputs = _build_inputs([p], [m])
-        sep_outputs.append(nano_llm.generate(sep_inputs, sampling_params)[0])
-
-    for i, (b_out, s_out) in enumerate(zip(batched_outputs, sep_outputs)):
-        b_token_ids = list(b_out.outputs[0].token_ids)
-        s_token_ids = list(s_out.outputs[0].token_ids)
-        assert b_token_ids == s_token_ids, (
-            f"Request {i}: token_ids differ between batched and separate runs.\n"
-            f"  batched : {b_token_ids}\n"
-            f"  separate: {s_token_ids}"
-        )
-
-        b_logp = extract_decode_logprobs(b_out).cpu()
-        s_logp = extract_decode_logprobs(s_out).cpu()
-        max_diff = (b_logp - s_logp).abs().max().item()
-        # bf16 reductions in attention / layernorm produce small but
-        # nonzero diffs between batched-forward and per-request-forward
-        # even for the same input. Token IDs (greedy) are the stronger
-        # equivalence signal; logprobs use a looser tolerance, well
-        # below the 0.3 threshold used by the sanity test.
-        assert max_diff < 0.15, (
-            f"Request {i}: logprob diff too large ({max_diff:.4f}).\n"
-            f"  batched : {b_logp}\n"
-            f"  separate: {s_logp}"
+    for i, (output, script, s_logits) in enumerate(
+        zip(batched_outputs, scripts, separate_logits, strict=True)
+    ):
+        b_logits = _forced_logits(f"Request {i} (batched)", output, script)
+        per_step = (b_logits - s_logits).abs().amax(dim=1)
+        max_diff = per_step.max().item()
+        assert max_diff < logit_tolerance, (
+            f"Request {i}: batched vs separate logits differ by {max_diff:.4f} at step "
+            f"{int(per_step.argmax())}; per-step max: {[round(v, 4) for v in per_step.tolist()]}"
         )
 
 
 @pytest.mark.threadleak(enabled=False)
-def test_nemotron_nano_v2_vl_video_batch_equivalence(nano_llm_model):
-    """End-to-end equivalence check for cross-request video batching.
-
-    Mirror of `test_nemotron_nano_v2_vl_image_batch_equivalence` for
-    video: two distinct video+prompt requests sent (a) together in one
-    `generate` call (engine batches them, vision_encoder sees both
-    multimodal_params at once) and (b) separately in two `generate`
-    calls. With greedy decoding, token IDs must match and logprobs stay
-    within bf16 tolerance.
-
-    Intended to detect cross-video tubelet leakage if a future change
-    batches the temporal-video path across requests inside the vision
-    encoder.
-    """
-    nano_llm = nano_llm_model
+def test_nemotron_nano_v2_vl_image_batch_equivalence(nano_llm_model: LLM) -> None:
     test_data_root = Path(os.path.join(llm_models_root(), "multimodals", "test_data"))
-    prompts = [
-        "Describe the natural environment in the video.",
-        "Describe the scene in the video briefly.",
-    ]
-    media = [str(test_data_root / "world.mp4"), str(test_data_root / "world.mp4")]
-
-    sampling_params = SamplingParams(
-        max_tokens=16,
-        temperature=0.0,
-        add_special_tokens=False,
-        return_generation_logits=True,
+    _assert_batch_equivalence(
+        nano_llm_model,
+        "image",
+        prompts=[
+            "Describe the natural environment in the image.",
+            "Describe the object and the weather condition in the image.",
+        ],
+        media=[str(test_data_root / "seashore.png"), str(test_data_root / "inpaint.png")],
     )
 
-    def _build_inputs(prompts_subset, media_subset):
-        return default_multimodal_input_loader(
-            tokenizer=nano_llm.tokenizer,
-            model_dir=MODEL_PATH,
-            model_type="NemotronH_Nano_VL_V2",
-            modality="video",
-            prompts=prompts_subset,
-            media=media_subset,
-            image_data_format="pt",
-            num_frames=8,
-            device="cpu",
-        )
 
-    batched_inputs = _build_inputs(prompts, media)
-    batched_outputs = nano_llm.generate(batched_inputs, sampling_params)
-    assert len(batched_outputs) == 2
-
-    sep_outputs = []
-    for p, m in zip(prompts, media):
-        sep_inputs = _build_inputs([p], [m])
-        sep_outputs.append(nano_llm.generate(sep_inputs, sampling_params)[0])
-
-    for i, (b_out, s_out) in enumerate(zip(batched_outputs, sep_outputs)):
-        b_token_ids = list(b_out.outputs[0].token_ids)
-        s_token_ids = list(s_out.outputs[0].token_ids)
-        assert b_token_ids == s_token_ids, (
-            f"Request {i}: token_ids differ between batched and separate runs.\n"
-            f"  batched : {b_token_ids}\n"
-            f"  separate: {s_token_ids}"
-        )
-
-        b_logp = extract_decode_logprobs(b_out).cpu()
-        s_logp = extract_decode_logprobs(s_out).cpu()
-        max_diff = (b_logp - s_logp).abs().max().item()
-        assert max_diff < 0.15, (
-            f"Request {i}: logprob diff too large ({max_diff:.4f}).\n"
-            f"  batched : {b_logp}\n"
-            f"  separate: {s_logp}"
-        )
+@pytest.mark.threadleak(enabled=False)
+def test_nemotron_nano_v2_vl_video_batch_equivalence(nano_llm_model: LLM) -> None:
+    test_data_root = Path(os.path.join(llm_models_root(), "multimodals", "test_data"))
+    # The small clip goes second so it joins the first request's decode.
+    _assert_batch_equivalence(
+        nano_llm_model,
+        "video",
+        prompts=[
+            "Describe the scene in the video briefly.",
+            "Describe the natural environment in the video.",
+        ],
+        media=[
+            str(test_data_root / "OAI-sora-tokyo-walk.mp4"),
+            str(test_data_root / "world.mp4"),
+        ],
+    )
 
 
 @pytest.mark.cpu_only
@@ -699,6 +679,116 @@ def test_nemotron_nano_v2_vl_set_guided_decoder_reaches_inner_lm():
 
     assert model.set_guided_decoder(sentinel) is True
     assert received == [sentinel]
+
+
+@pytest.mark.cpu_only
+def test_nemotron_nano_language_model_shares_attention_registry(monkeypatch):
+    """The language model registers its attention and Mamba layers where the engine looks them up."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+
+    built = []
+
+    def from_config(config):
+        built.append(config)
+        return SimpleNamespace(config=config.pretrained_config)
+
+    monkeypatch.setattr(nemotron_h_multimodal.AutoModelForCausalLM, "from_config", from_config)
+    config = transformers.PretrainedConfig(
+        llm_config=transformers.PretrainedConfig(vocab_size=128),
+        img_context_token_id=20,
+        torch_dtype=torch.bfloat16,
+    )
+    model_config = ModelConfig(pretrained_config=config)
+
+    NemotronHMultimodalModel(model_config)
+
+    (llm_model_config,) = built
+    assert llm_model_config.extra_attrs is model_config.extra_attrs
+
+
+@pytest.mark.cpu_only
+def test_nemotron_nano_breakable_inputs_embed_text_with_language_model_tokens():
+    model = object.__new__(NemotronHMultimodalModel)
+    torch.nn.Module.__init__(model)
+    embedding = torch.nn.Embedding(16, 4)
+    model.llm = SimpleNamespace(model=SimpleNamespace(embed_tokens=embedding))
+    input_ids = torch.tensor([1, 7, 2])
+    inputs = {"input_ids": input_ids, "inputs_embeds": None, "orig_input_ids": input_ids}
+
+    prepared = model.prepare_breakable_cuda_graph_inputs(inputs)
+
+    assert prepared["input_ids"] is None
+    assert prepared["orig_input_ids"] is input_ids
+    torch.testing.assert_close(prepared["inputs_embeds"], embedding(input_ids), atol=0, rtol=0)
+
+
+@pytest.mark.cpu_only
+def test_nemotron_nano_breakable_startup_accepts_language_model():
+    from _torch.helpers import check_breakable_prefill_startup, make_stand_in_multimodal_model
+
+    check_breakable_prefill_startup(
+        make_stand_in_multimodal_model(
+            NemotronHMultimodalModel, NemotronHForCausalLM, torch.nn.Module()
+        )
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_nemotron_nano_opted_in_decoder_captures_and_refreshes():
+    """Image and text prefill replay one captured body on staged embeddings."""
+    from _torch.helpers import (
+        check_breakable_prefill_startup,
+        check_stand_in_body_replay,
+        make_breakable_prefill_runner,
+        make_stand_in_multimodal_model,
+    )
+
+    class Body(torch.nn.Module):
+        """Stand-in for NemotronHModel, with its forward signature."""
+
+        def __init__(self):
+            super().__init__()
+            self.forward_calls = 0
+            self.embed_tokens = torch.nn.Embedding(8, 4, device="cuda")
+
+        def forward(
+            self,
+            attn_metadata,
+            input_ids=None,
+            position_ids=None,
+            inputs_embeds=None,
+            spec_metadata=None,
+            lora_params=None,
+            **kwargs,
+        ):
+            self.forward_calls += 1
+            return inputs_embeds + 1
+
+    body = Body()
+    model = make_stand_in_multimodal_model(NemotronHMultimodalModel, NemotronHForCausalLM, body)
+    check_breakable_prefill_startup(model)
+    runner = make_breakable_prefill_runner(model, 4)
+    assert runner.stages_inputs
+
+    def image_step(inputs):
+        inputs["inputs_embeds"] = torch.full((4, 4), 3.0, device="cuda")
+        return torch.full((4, 4), 4.0, device="cuda")
+
+    def text_step(inputs):
+        # A text batch replays the same graph on the language model's token embeddings.
+        input_ids = torch.tensor([1, 5, 2, 7], device="cuda")
+        inputs.update(input_ids=input_ids, inputs_embeds=None, orig_input_ids=input_ids)
+        return body.embed_tokens(input_ids) + 1
+
+    # The wrapper passes fused embeddings plus the pre-fusion ids for the drafter.
+    inputs = {
+        "attn_metadata": None,
+        "position_ids": torch.arange(4, device="cuda").view(1, -1),
+        "inputs_embeds": torch.zeros((4, 4), device="cuda"),
+        "orig_input_ids": torch.tensor([3, 6, 6, 4], device="cuda"),
+    }
+    check_stand_in_body_replay(runner, body, inputs, [image_step, text_step], num_tokens=4)
 
 
 @pytest.mark.cpu_only
@@ -946,7 +1036,8 @@ class TestEncodeAudio:
             mask[i, :vl] = 1
         return {"input_audio_features": features, "feature_attention_mask": mask}
 
-    def test_batched_matches_per_input(self):
+    @pytest.mark.parametrize("precomputed_lengths", [False, True])
+    def test_batched_matches_per_input(self, precomputed_lengths):
         """Bucket output equals N singleton `_encode_audio` calls.
 
         Compares ``encode([a1, a2])`` against ``[encode([a1])[0], encode([a2])[0]]``
@@ -962,6 +1053,12 @@ class TestEncodeAudio:
         # Two inputs with different time / clip counts.
         a1 = self._make_audio_data(num_clips=2, time_len=10, valid_lens=[10, 6])
         a2 = self._make_audio_data(num_clips=1, time_len=14, valid_lens=[12])
+        if precomputed_lengths:
+            a1["audio_output_lengths"] = torch.tensor([5, 3])
+            a2["audio_output_lengths"] = torch.tensor([6])
+            model.sound_encoder.encoder._get_subsampling_output_length = mock.Mock(
+                side_effect=AssertionError("Forward must reuse host output lengths")
+            )
 
         per_input_results = [
             NemotronHMultimodalModel._encode_audio(model, [a1])[0],
@@ -970,6 +1067,7 @@ class TestEncodeAudio:
         batched_results = NemotronHMultimodalModel._encode_audio(model, [a1, a2])
 
         assert len(batched_results) == 2
+        assert [counts for _, counts in batched_results] == [[5, 3], [6]]
         for (b_emb, b_counts), (s_emb, s_counts) in zip(batched_results, per_input_results):
             assert b_counts == s_counts
             assert torch.allclose(b_emb, s_emb, atol=1e-6, rtol=1e-6)
@@ -1018,7 +1116,9 @@ class TestChunkedPrefillCaching:
             multimodal_data={
                 "modality_type": modality,
                 modality: nested,
-                "multimodal_embedding_lengths": [num_tokens],
+                MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+                    [(modality, 0)], output_embedding_lengths=[num_tokens]
+                ),
                 **extra,
             },
             multimodal_runtime=runtime,
@@ -1110,15 +1210,42 @@ class TestChunkedPrefillCaching:
         )
         assert torch.equal(result2[0], result[0])
 
-    def test_multi_request_batch_caching(self):
-        """Two image requests in one batch: both cached after a single batched call."""
+    @pytest.mark.parametrize("layout", ["fixed", "dynamic", "unknown"])
+    def test_multi_request_batch_caching(self, layout):
+        """Only images with known attention-token counts share the first encoder call."""
         model = self._make_mock_model()
         emb_a = torch.randn(5, self.HIDDEN)
         emb_b = torch.randn(3, self.HIDDEN)
-        model.vision_encoder.return_value = ([emb_a, emb_b], [None, None])
-
+        processor = object.__new__(NemotronHMultimodalInputProcessor)
+        processor.patch_size = 2
+        processor.spatial_merge_size = 4
+        processor._image_prefix_tokens = 4
         param_a = self._make_param_with_runtime("image", 5)
         param_b = self._make_param_with_runtime("image", 3)
+        for param, lengths in ((param_a, (2, 3)), (param_b, (3,))):
+            image = param.multimodal_data["image"]
+            param.multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+                [("image", i) for i in range(len(lengths))], output_embedding_lengths=lengths
+            )
+            expected_costs = None
+            if layout == "fixed":
+                image["pixel_values"] = torch.zeros(sum(lengths), 3, 4, 4)
+                expected_costs = tuple(length * 8 for length in lengths)
+            elif layout == "dynamic":
+                sizes = [(4, length * 4) for length in lengths]
+                image.update(
+                    pixel_values=[torch.zeros(3, h, w) for h, w in sizes], image_sizes=sizes
+                )
+                expected_costs = tuple(length * 4 + 4 for length in lengths)
+            metadata = processor.get_mm_item_metadata([], param.multimodal_data)
+            assert metadata.encoder_token_lengths == expected_costs
+            param.multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = metadata
+        expected_calls = 2 if layout == "unknown" else 1
+        model.vision_encoder.side_effect = (
+            [([emb_a], [None]), ([emb_b], [None])]
+            if layout == "unknown"
+            else [([emb_a, emb_b], None)]
+        )
         encoder_fn = self._make_encoder_fn(model)
 
         result = get_multimodal_embeddings(
@@ -1126,10 +1253,12 @@ class TestChunkedPrefillCaching:
             multimodal_params=[param_a, param_b],
         )
         assert len(result) == 1
-        assert result[0].shape == (8, self.HIDDEN)
-        assert model.vision_encoder.call_count == 1, (
-            "image params should be encoded in a single batched vision_encoder call"
-        )
+        assert torch.equal(result[0], torch.cat([emb_a, emb_b]))
+        assert model._vision_view.call_args_list == [
+            mock.call(param_a, "image"),
+            mock.call(param_b, "image"),
+        ]
+        assert model.vision_encoder.call_count == expected_calls
         assert "multimodal_embedding" in param_a.multimodal_data
         assert "multimodal_embedding" in param_b.multimodal_data
 
@@ -1137,7 +1266,7 @@ class TestChunkedPrefillCaching:
             encoder_forward_fn=encoder_fn,
             multimodal_params=[param_a, param_b],
         )
-        assert model.vision_encoder.call_count == 1, (
+        assert model.vision_encoder.call_count == expected_calls, (
             "`vision_encoder` was called again on the second chunk. Caching is broken."
         )
         assert torch.equal(result2[0], result[0])

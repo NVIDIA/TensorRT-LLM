@@ -25,11 +25,10 @@ from utils.llm_data import get_checkpoint
 
 from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
+from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import fill_pretrained_config
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
-    PRETRAINED_CONFIG_COMPAT_DEFAULTS,
     Cosmos3VFMTransformer,
     Qwen3VLTextRotaryEmbedding,
-    apply_pretrained_config_compat_defaults,
 )
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineComponent, PipelineLoader
 from tensorrt_llm.visual_gen.args import TorchCompileConfig, VisualGenArgs
@@ -525,6 +524,32 @@ class TestCosmos3Action:
         # A video-only request keys exactly as before: absent scalars drop out.
         assert runner.get_graph_key(fps=None, action_fps=None) == runner.get_graph_key()
 
+    def test_graph_key_separates_step_precisions(self, action_model_config):
+        """The step precision swaps quantization methods at identical shapes, so
+        an FP8 step and a 16-bit step must not replay the same graph."""
+        from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+            CUDAGraphRunner,
+            CUDAGraphRunnerConfig,
+        )
+        from tensorrt_llm._torch.visual_gen.models.cosmos3.step_precision import (
+            StepPrecisionController,
+        )
+
+        model = Cosmos3VFMTransformer(model_config=action_model_config)
+        runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+        model.register_cuda_graph_extra_key_fns(runner)
+        no_policy = runner.get_graph_key()
+
+        # Installed after the runner, as post_load_weights() does.
+        model.step_precision_controller = StepPrecisionController(first_steps=3, last_steps=3)
+        model.set_denoising_step(step_index=10, num_steps=50)
+        fp8 = runner.get_graph_key()
+        model.set_denoising_step(step_index=0, num_steps=50)
+        a16 = runner.get_graph_key()
+
+        assert fp8 != a16
+        assert no_policy not in (fp8, a16)
+
     @pytest.mark.high_cuda_memory
     def test_action_rope_table_built_once_per_request(self, action_model_config):
         """Chunk size, prompt lengths, fps and the frame offset are fixed for a
@@ -747,9 +772,11 @@ class TestConfigCompatDefaults:
 
     def test_new_schema_gets_defaults(self):
         config = SimpleNamespace(hidden_size=64, rope_axes_dim=[4, 2, 2])
-        apply_pretrained_config_compat_defaults(config)
-        for key, value in PRETRAINED_CONFIG_COMPAT_DEFAULTS.items():
-            assert getattr(config, key) == value
+        fill_pretrained_config(config)
+        assert config.position_embedding_type == "unified_3d_mrope"
+        assert config.max_position_embeddings == 262144
+        assert config.temporal_compression_factor == 4
+        assert config.temporal_compression_factor_sound == 1
 
     def test_old_schema_untouched(self):
         # Every field deliberately differs from its compat default, so an
@@ -759,16 +786,16 @@ class TestConfigCompatDefaults:
             max_position_embeddings=12345,
             temporal_compression_factor_sound=7,
         )
-        apply_pretrained_config_compat_defaults(config)
+        fill_pretrained_config(config)
         assert config.position_embedding_type == "rope_3d"
         assert config.max_position_embeddings == 12345
         assert config.temporal_compression_factor_sound == 7
 
     def test_idempotent(self):
         config = SimpleNamespace(hidden_size=64)
-        apply_pretrained_config_compat_defaults(config)
+        fill_pretrained_config(config)
         snapshot = vars(config).copy()
-        apply_pretrained_config_compat_defaults(config)
+        fill_pretrained_config(config)
         assert vars(config) == snapshot
 
     @pytest.mark.parametrize("rope_scaling", [_OMITTED, None, {}], ids=["omitted", "none", "empty"])
@@ -792,7 +819,7 @@ class TestConfigCompatDefaults:
         if rope_scaling is not _OMITTED:
             config.rope_scaling = rope_scaling
         assert hasattr(config, "rope_scaling") is (rope_scaling is not _OMITTED)
-        apply_pretrained_config_compat_defaults(config)
+        fill_pretrained_config(config)
         # Construct for real: the point is that __init__ reaches the resolver
         # instead of raising AttributeError on the missing block.
         embedding = tf.Qwen3VLTextRotaryEmbedding(SimpleNamespace(pretrained_config=config))

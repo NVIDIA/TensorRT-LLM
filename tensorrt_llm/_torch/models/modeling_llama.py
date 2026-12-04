@@ -33,7 +33,9 @@ from tensorrt_llm._torch.peft.lora.loaders import HfLoraLoader
 from tensorrt_llm._utils import get_sm_version, mpi_disabled
 from tensorrt_llm.bindings import ipc_nvls_supported
 from tensorrt_llm.functional import PositionEmbeddingType
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
+    MultimodalParams)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.convert_utils import split_matrix_tp
 
@@ -61,7 +63,8 @@ from ..utils import AuxStreamType, Fp4QuantizedTensor
 from .modeling_multimodal_utils import fuse_input_embeds
 from .modeling_speculative import SpecDecOneEngineForCausalLM
 from .modeling_utils import (DecoderModel, DecoderModelForCausalLM,
-                             EagerFusionConfig, register_auto_model)
+                             EagerFusionConfig, moe_experts_quant_config,
+                             register_auto_model)
 
 DISAGG = os.getenv('TLLM_MULTIMODAL_DISAGGREGATED', '0') == '1'
 
@@ -320,6 +323,8 @@ class Llama4MoE(nn.Module):
             overridden_tp_size=1 if self.enable_attention_dp else None,
             reduce_output=False)
 
+        self.experts_quant_config = moe_experts_quant_config(
+            model_config, f"model.layers.{layer_idx}.feed_forward.experts")
         self.experts = create_moe(
             routing_method=Llama4RenormalizeMoeRoutingMethod(top_k),
             num_experts=num_experts,
@@ -330,6 +335,7 @@ class Llama4MoE(nn.Module):
             False,  # In both low latency and max-throughput scenarios, FusedMoE needs not to do allreduce inside op.
             weight_loading_mode=MoEWeightLoadingMode.FUSED_GATE_UP_PROJ,
             model_config=model_config,
+            override_quant_config=self.experts_quant_config,
             apply_router_weight_on_input=True,
             aux_stream_dict={AuxStreamType.MoeChunkingOverlap: aux_stream},
             layer_idx=layer_idx)
@@ -1467,9 +1473,17 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
         # positions via ``torch.isin(input_ids, mm_token_ids)`` without the
         # legacy ``vocab_size + 1`` remap.
         # Concatenate all multimodal embeddings
-        multimodal_data = {}
-        multimodal_data["multimodal_embedding"] = torch.cat(mm_embeddings,
-                                                            dim=0)
+        multimodal_data = {
+            "multimodal_embedding":
+            torch.cat(mm_embeddings, dim=0),
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY:
+            MultimodalItemMetadata(
+                [("image", i) for i in range(len(mm_embeddings))],
+                output_embedding_lengths=[
+                    len(embedding) for embedding in mm_embeddings
+                ],
+            ),
+        }
         return token_ids.tolist(), {"multimodal_data": multimodal_data}
 
     @torch.inference_mode()
@@ -1482,9 +1496,9 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
 
         if mm_data and mm_data.get("image"):
             images = mm_data["image"]
-            img_type = type(mm_data["image"][0])
-            do_rescale = (img_type == Image)
-            assert all(isinstance(img, img_type) for img in mm_data["image"])
+            do_rescale = isinstance(images[0], Image)
+            img_type = Image if do_rescale else type(images[0])
+            assert all(isinstance(img, img_type) for img in images)
 
         truncate_kwargs = {}
         if sampling_params.truncate_prompt_tokens is not None:
@@ -1526,6 +1540,9 @@ class Llama4InputProcessor(BaseMultimodalInputProcessor,
     ))
 class Llama4ForConditionalGeneration(SpecDecOneEngineForCausalLM[Llama4Model,
                                                                  Llama4Config]):
+
+    # The vision encoder uses the Hugging Face implementation.
+    supported_encoder_attention_backends = {"vision": frozenset()}
 
     @classmethod
     def get_preferred_kv_cache_manager_version(

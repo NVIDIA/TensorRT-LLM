@@ -34,6 +34,9 @@ aux_stream_name_list = [
     'MlaIndexer',
     'MlaIndexerAux',
     'MlaCompressor',
+    'MoeSharedGate',
+    'MoeExpertPrefetch',
+    'MhcCoefficients',
 ]
 AuxStreamType = Enum(
     'AuxStreamType',
@@ -49,6 +52,37 @@ EventType = Enum(
 def is_gdn_replay_enabled() -> bool:
     """Return whether GDN replay is enabled (default: enabled)."""
     return os.environ.get("TRTLLM_USE_GDN_REPLAY", "1") == "1"
+
+
+def is_kda_mtp_replay_enabled() -> bool:
+    """Return whether KDA may verify drafts with the KDA MTP replay (default: enabled).
+
+    ``TRTLLM_USE_KDA_MTP_REPLAY=0`` keeps the fused KDA verify.
+    """
+    return os.environ.get("TRTLLM_USE_KDA_MTP_REPLAY", "1") == "1"
+
+
+def is_gdn_flashinfer_replay_enabled() -> bool:
+    """Return whether GDN replay may use the FlashInfer ring kernel (default: disabled)."""
+    return os.environ.get("TRTLLM_USE_GDN_FLASHINFER_REPLAY",
+                          "0") in ("1", "force")
+
+
+def is_gdn_flashinfer_replay_required() -> bool:
+    """Return whether ineligible FlashInfer GDN replay must raise instead of falling back."""
+    return os.environ.get("TRTLLM_USE_GDN_FLASHINFER_REPLAY", "0") == "force"
+
+
+# Engines of at most this many tokens per step and rank capture decode CUDA graphs at the highest of
+# PyTorch's stream priorities; captured kernels keep it, so the model stream goes ahead of the auxiliary
+# streams. Larger steps fill the GPU, and there the high priority starves the auxiliary streams.
+_DECODE_STREAM_PRIORITY_MAX_TOKENS = 256
+
+
+def decode_stream_priority(max_num_tokens: int) -> int:
+    """The stream priority of decode CUDA graphs (and DeepSeek-V4's shared expert) for an engine of
+    ``max_num_tokens`` per rank: PyTorch's highest, -3, or its default, 0."""
+    return -3 if max_num_tokens <= _DECODE_STREAM_PRIORITY_MAX_TOKENS else 0
 
 
 # IMPORTANT: Keep the same order of activation functions in this enum and the enum in
@@ -150,6 +184,16 @@ def get_model_extra_attrs():
     return getattr(_model_extra_attrs, 'attrs', None)
 
 
+MOE_TRIM_GRAPH_PADDING = os.environ.get("TLLM_MOE_TRIM_GRAPH_PADDING",
+                                        "1") == "1"
+
+
+def get_moe_graph_padding() -> Optional[torch.Tensor]:
+    """Return the live device padding mask shared by BCG MoE layers."""
+    attrs = get_model_extra_attrs()
+    return attrs.get("moe_graph_padding") if attrs is not None else None
+
+
 def is_nvfp4_marlin_supported_sm(sm_version: int | None = None) -> bool:
     """Return True on Ada Lovelace (SM89, e.g. L40S) and Hopper (SM90-99)."""
     if sm_version is None:
@@ -223,10 +267,29 @@ class Fp4QuantizedTensor:
     # dynamic NVFP4 producers for consumer GEMM alpha derivation:
     # alpha = reciprocal_scale * weight_scale_2.
     reciprocal_scale: Optional[torch.Tensor] = None
+    # The same activation as fp8_quantize_1x128_packed_ue8m0(x, False) returns it, when its
+    # producer wrote that too (E4M3 values, packed UE8M0 scales).
+    fp8_1x128: Optional[tuple[torch.Tensor, torch.Tensor]] = None
 
     @property
     def shape(self):
         return self.fp4_tensor.shape
+
+
+@dataclass
+class Fp8PerTokenQuantizedTensor:
+    """FP8 E4M3 activation with an FP32 scale per token.
+
+    ``unquantized_hidden_states`` optionally keeps the BF16/FP16 source for
+    non-FP8 consumers of the same input.
+    """
+    fp8_tensor: torch.Tensor
+    per_token_scale: torch.Tensor  # [num_tokens, 1], fp32
+    unquantized_hidden_states: Optional[torch.Tensor] = None
+
+    @property
+    def shape(self):
+        return self.fp8_tensor.shape
 
 
 @dataclass
@@ -428,11 +491,45 @@ def deep_gemm_gen_tuning_buckets(x: int):
     return buckets
 
 
-def fp4_scale_infer_shape(input_shapes: List[List[int]]) -> int:
+def deep_gemm_jit_warmup_buckets(max_m: int):
+    """M grid for the DeepGemm runners that exist only to drive JIT warmup.
+
+    DeepGemm picks its tile layout from a heuristic over M and compiles one
+    kernel per selected layout. A layout no bucket selects gets compiled
+    mid-inference instead, inside that rank's forward, so that compile stalls
+    every rank of the attention-DP group.
+
+    Step 16 is exactly the right spacing, and it is needed over the whole
+    range. In ``deepgemm/csrc/jit_kernels/heuristics/sm100.hpp`` the selection
+    depends on M only through ``ceil_div(m, block_m)``, and every candidate
+    ``block_m`` is a multiple of 16, so the choice is constant on each window
+    ``[16j + 1, 16j + 16]``: one sample per window misses nothing, and anything
+    coarser skips whole windows.
+
+    A coarse high-M band is *not* safe -- ``compare`` tie-breaks on
+    ``last_wave_util = num_blocks % num_sms``, which keeps oscillating. At
+    148 SMs and ``n=128, k=512``, ``M in [2305, 2368]`` selects a layout of its
+    own (``block_m=16``: one wave, best last-wave utilization) that a step-128
+    grid steps over, sampling 2304 and 2432.
+    """
+    # A worker whose M never leaves the low band -- a disagg GEN worker runs at
+    # batch x MTP tokens -- must not be pulled up to the 4096 floor. Measured
+    # cost of doing so: +283 s of GEN autotune, +1096 tuning-cache entries.
+    if max_m < 128:
+        return tuple(range(8, 128, 8))
+    max_m = max(min(max_m, 8192), 4096)
+    low = range(8, 128, 8)
+    dense = range(128, max_m, 16)
+    return tuple(low) + tuple(dense) + (max_m, )
+
+
+def fp4_scale_infer_shape(input_shapes: List[List[int]],
+                          sf_vec_size: int = 16) -> int:
     """Calculate the swizzled scale size for a packed FP4 input tensor."""
     unpacked_shape = list(input_shapes[0])
     unpacked_shape[-1] *= 2
-    _, scale_shape = fp4_utils.get_fp4_shape(unpacked_shape, sf_vec_size=16)
+    _, scale_shape = fp4_utils.get_fp4_shape(unpacked_shape,
+                                             sf_vec_size=sf_vec_size)
     return scale_shape
 
 

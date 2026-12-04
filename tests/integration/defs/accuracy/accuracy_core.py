@@ -27,6 +27,7 @@ import yaml
 import tensorrt_llm.evaluate
 from tensorrt_llm import LLM as PyTorchLLM
 from tensorrt_llm.evaluate.audio_asr import AudioASREvaluator
+from tensorrt_llm.evaluate.interface import Evaluator
 from tensorrt_llm.llmapi import (GuidedDecodingParams, SamplingParams,
                                  SchedulingParams)
 from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
@@ -370,13 +371,40 @@ class AccuracyTask:
                                        self.HIGHER_IS_BETTER),
             threshold=entry.get("threshold"))
 
+    def evaluator_num_samples(self, num_samples: int) -> int:
+        """The evaluator's num_samples for a total sample count."""
+        return num_samples
+
+    def create_evaluator(
+            self,
+            num_samples: int,
+            extra_evaluator_kwargs: Optional[dict] = None) -> Evaluator:
+        """Build the task evaluator, e.g. before the LLM starts.
+
+        Creating it up front loads the dataset and evaluation harness while
+        the GPUs are still idle; pass the result to `evaluate` as
+        `prepared_evaluator`. `num_samples` is the total sample count; the
+        evaluator receives `evaluator_num_samples(num_samples)`.
+        """
+        assert self.EVALUATOR_CLS is not None
+
+        evaluator_kwargs = {}
+        if self.EVALUATOR_KWARGS is not None:
+            evaluator_kwargs.update(self.EVALUATOR_KWARGS)
+        if extra_evaluator_kwargs is not None:
+            evaluator_kwargs.update(extra_evaluator_kwargs)
+        return self.EVALUATOR_CLS(
+            num_samples=self.evaluator_num_samples(num_samples),
+            **evaluator_kwargs)
+
     def evaluate(self,
                  llm: PyTorchLLM,
                  extra_acc_spec: Optional[str] = None,
                  extra_evaluator_kwargs: Optional[dict] = None,
                  sampling_params: Optional[SamplingParams] = None,
                  streaming: bool = False,
-                 is_integration_test: bool = False):
+                 is_integration_test: bool = False,
+                 prepared_evaluator: Optional[Evaluator] = None):
         assert self.EVALUATOR_CLS is not None
 
         if llm.args.speculative_config is None:
@@ -419,19 +447,25 @@ class AccuracyTask:
             if sampling_params.truncate_prompt_tokens is None:
                 sampling_params.truncate_prompt_tokens = self.MAX_INPUT_LEN
 
-        evaluator_kwargs = {}
-        if self.EVALUATOR_KWARGS is not None:
-            evaluator_kwargs.update(self.EVALUATOR_KWARGS)
-        if extra_evaluator_kwargs is not None:
-            evaluator_kwargs.update(extra_evaluator_kwargs)
-        evaluator = self.EVALUATOR_CLS(
-            num_samples=hypothesis_testing_params.num_samples,
-            **evaluator_kwargs)
+        evaluator_num_samples = self.evaluator_num_samples(
+            hypothesis_testing_params.num_samples)
+        if prepared_evaluator is None:
+            prepared_evaluator = self.create_evaluator(
+                hypothesis_testing_params.num_samples, extra_evaluator_kwargs)
+        elif (hasattr(prepared_evaluator, "num_samples")
+              and prepared_evaluator.num_samples != evaluator_num_samples):
+            # E.g. a full-size evaluator in INTEGRATION_TEST mode would run every
+            # sample while the hypothesis test assumes one. Evaluators that do
+            # not expose num_samples cannot be checked here.
+            raise ValueError(
+                f"prepared_evaluator has num_samples="
+                f"{prepared_evaluator.num_samples}, but this evaluation uses "
+                f"{evaluator_num_samples}")
         evaluate_kwargs = {}
         if hasattr(self, 'EVALUATE_KWARGS'):
             evaluate_kwargs.update(self.EVALUATE_KWARGS)
-        score = evaluator.evaluate(llm, sampling_params, streaming,
-                                   **evaluate_kwargs)
+        score = prepared_evaluator.evaluate(llm, sampling_params, streaming,
+                                            **evaluate_kwargs)
 
         logger.info(
             f"Hypothesis testing report:\n{hypothesis_testing_params.report(score)}"
@@ -492,7 +526,7 @@ class VideoMME(AccuracyTask):
 
 class CnnDailymail(AccuracyTask):
     DATASET = "cnn_dailymail"
-    DATASET_DIR = f"{llm_models_root()}/datasets/ccdv/cnn_dailymail"
+    DATASET_DIR = f"{llm_models_root()}/datasets/cnn_dailymail"
     ROUGE_DIR = f"{llm_models_root()}/rouge"
 
     ALPHA = 0.002
@@ -592,6 +626,15 @@ class GSM8K(AccuracyTask):
     EVALUATE_KWARGS = dict(scores_filter=None)
 
 
+# Evaluator settings of the aggregate Qwen3.5-4B runs that set its gsm8k.yaml
+# reference. Every Qwen3.5-4B GSM8K test uses them so its score is comparable.
+QWEN3_5_4B_GSM8K_EVALUATOR_KWARGS = dict(
+    apply_chat_template=True,
+    fewshot_as_multiturn=True,
+    chat_template_kwargs=dict(enable_thinking=False),
+)
+
+
 class GSM8KInferenceX(AccuracyTask):
     # InferenceX-protocol GSM8K, see tensorrt_llm.evaluate.GSM8KInferenceX.
     DATASET = "gsm8k_inferencex"
@@ -666,6 +709,17 @@ class MMMU(AccuracyTask):
                             apply_chat_template=True)
 
     EVALUATE_KWARGS = dict(model_type=None, is_force_single_image=False)
+
+    # mmmu_val groups 30 subjects and lm-eval applies the evaluator's
+    # num_samples to each of them; references count questions in total.
+    NUM_SUBJECTS = 30
+
+    def evaluator_num_samples(self, num_samples: int) -> int:
+        # INTEGRATION_TEST asks for one sample: one question per subject.
+        assert num_samples == 1 or num_samples % self.NUM_SUBJECTS == 0, (
+            f"MMMU num_samples={num_samples} must split evenly across "
+            f"{self.NUM_SUBJECTS} subjects")
+        return max(num_samples // self.NUM_SUBJECTS, 1)
 
 
 class PassKeyRetrieval64k(AccuracyTask):

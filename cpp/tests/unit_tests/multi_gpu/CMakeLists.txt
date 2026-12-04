@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2025 NVIDIA CORPORATION &
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION &
 # AFFILIATES. All rights reserved. SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License"); you may not
@@ -15,18 +15,81 @@
 
 add_subdirectory(kernels)
 
-add_gtest(cacheTransceiverTest cacheTransceiverTest.cpp)
-target_link_libraries(cacheTransceiverTest PRIVATE ${Python3_LIBRARIES})
+add_tllm_gtest(
+  cacheTransceiverTest
+  OWNER
+  batch-manager
+  SOURCES
+  cacheTransceiverTest.cpp
+  LINK_LIBRARIES
+  tllm::batch_cache_transceiver
+  LABELS
+  "unit;batch-manager;cache-transfer;integration;multi-gpu;gpu")
+foreach(wrapper IN ITEMS tensorrt_llm_ucx_wrapper tensorrt_llm_nixl_wrapper
+                         tensorrt_llm_mooncake_wrapper)
+  if(TARGET ${wrapper})
+    target_link_libraries(cacheTransceiverTest PRIVATE ${wrapper})
+  endif()
+endforeach()
 
-add_gtest(mpiUtilsTest mpiUtilsTest.cpp)
-add_gtest(userBufferTest userBufferTest.cpp)
-add_gtest(ncclUtilsTest ncclUtilsTest.cpp)
-target_link_libraries(ncclUtilsTest PRIVATE ${Python3_LIBRARIES})
+add_tllm_gtest(
+  kvCacheManagerV2HostMemNumaTest
+  OWNER
+  batch-manager
+  SOURCES
+  kvCacheManagerV2HostMemNumaTest.cpp
+  LINK_LIBRARIES
+  $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
+  FULL_STACK
+  LABELS
+  "unit;full-stack;batch-manager;gpu")
+target_include_directories(
+  kvCacheManagerV2HostMemNumaTest
+  PRIVATE ${PROJECT_SOURCE_DIR}/tensorrt_llm/batch_manager)
+# Queries libnuma and get_mempolicy directly to see where pages landed.
+target_link_libraries(kvCacheManagerV2HostMemNumaTest PRIVATE numa)
+
+add_tllm_gtest(
+  mpiUtilsTest
+  OWNER
+  runtime
+  SOURCES
+  mpiUtilsTest.cpp
+  LINK_LIBRARIES
+  tllm::runtime_distributed
+  tllm::runtime_buffers
+  LABELS
+  "unit;runtime;host")
+if(ENABLE_MULTI_DEVICE)
+  target_link_libraries(mpiUtilsTest PRIVATE ${NCCL_LIB})
+endif()
+add_tllm_gtest(
+  userBufferTest
+  OWNER
+  kernel
+  SOURCES
+  userBufferTest.cpp
+  LINK_LIBRARIES
+  tllm::kernel_userbuffers
+  tllm::runtime_distributed
+  LABELS
+  "unit;kernels;userbuffers;multi-gpu;gpu")
+add_tllm_gtest(
+  ncclUtilsTest
+  OWNER
+  common
+  SOURCES
+  ncclUtilsTest.cpp
+  LINK_LIBRARIES
+  tllm::common_nccl_comm
+  tllm::runtime_memory
+  LABELS
+  "unit;common;nccl;multi-gpu;gpu")
 if(BUILD_PYT)
-  target_compile_definitions(cacheTransceiverTest PUBLIC BUILD_PYT)
-  target_link_libraries(cacheTransceiverTest PUBLIC ${TORCH_LIBRARIES})
+  target_compile_definitions(cacheTransceiverTest PRIVATE BUILD_PYT)
 endif()
 if(BUILD_PYT)
-  target_compile_definitions(ncclUtilsTest PUBLIC BUILD_PYT)
-  target_link_libraries(ncclUtilsTest PUBLIC ${TORCH_LIBRARIES})
+  target_compile_definitions(ncclUtilsTest PRIVATE BUILD_PYT)
+  target_link_libraries(ncclUtilsTest PRIVATE ${TORCH_LIBRARIES}
+                                              Python3::Python)
 endif()

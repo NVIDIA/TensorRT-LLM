@@ -43,6 +43,13 @@ During each iteration of its background loop, the `PyExecutor` performs the foll
 - Output Handling: Updates the partial outputs for ongoing requests and finalizes the results for any requests that have reached completion, returning them to the user.
 
 
+## Multimodal Requests
+
+Multimodal input preparation and execution share `MultimodalParams`. The executor
+owns request cache references; encoder and LLM forwards use separate execution views.
+See the [multimodal developer guide](multimodal.md) for the data contracts,
+process boundaries, and encoder/prefill handoff.
+
 ## Runtime Optimizations
 
 TensorRT LLM enhances inference throughput and reduces latency by integrating a suite of runtime optimizations, including CUDA Graph, [Overlap Scheduler](../features/overlap-scheduler.md), [Speculative decoding](../features/speculative-decoding.md), etc.
@@ -142,6 +149,13 @@ there are no peers to strand.
 | Variable | Default | Meaning |
 |---|---|---|
 | `TLLM_RANK_CRASH_HARD_KILL_GRACE` | `10` | Seconds to wait before killing the job. `0` kills immediately. Any negative value (e.g. `-1`) **disables** the kill entirely — peers then fall back to the hang detector. Unparsable and non-finite values (`nan`, `inf`) fall back to the default. |
+| `TRTLLM_NCCL_COMM_INIT_TIMEOUT_SEC` | `120` | Per-rank polling budget, in seconds, for the pipeline-parallel NCCL communicator initialization probe. Positive integers override the budget; when unset or `<= 0`, the default applies. This is not a deadline for the whole model startup. |
+
+The NCCL probe timeout is separate from executor crash handling. Waiting for peer
+ranks can consume the probe's budget. Expiry on one rank does not coordinate
+cleanup on the other ranks, which may remain blocked. Stop and restart the entire
+distributed job before retrying. The budget also does not bound the subsequent
+blocking communicator initialization.
 
 ```bash
 # Opt out: let the hang detector handle it instead (slower, but no world kill).
@@ -185,6 +199,15 @@ export DG_JIT_BARRIER_TIMEOUT_SECONDS=300
 The value is baked into the kernels at JIT compile time and participates in the
 JIT cache key, so changing it recompiles the affected kernels rather than
 silently reusing a cached binary.
+
+TensorRT-LLM overrides this default at runtime, without recompiling. While the
+engine warms up, the barriers use `TRTLLM_MOE_COMM_WARMUP_TIMEOUT_SEC` (default
+1800 seconds), because one-time per-rank work such as kernel JIT compilation can
+delay a healthy rank by minutes. While serving, they use
+`TRTLLM_MOE_COMM_TIMEOUT_SEC` when it is set, so `DG_JIT_BARRIER_TIMEOUT_SECONDS`
+only sets the serving budget when `TRTLLM_MOE_COMM_TIMEOUT_SEC` is unset. Both
+variables apply to every MoE communication kernel; see "Communication timeouts"
+in `tensorrt_llm/_torch/moe/fused_moe/MOE_DEVELOPER_GUIDE.md`.
 
 This is primarily a diagnostic knob: raising it distinguishes a slow-but-healthy
 rendezvous (all ranks eventually arrive and the run proceeds) from a genuine

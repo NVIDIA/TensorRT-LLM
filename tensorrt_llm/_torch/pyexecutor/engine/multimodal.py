@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """MM encoder item scheduling for decoder-family multimodal engines.
 
 The second driving surface of a multimodal LLM: the executor encodes
@@ -6,30 +9,50 @@ byte budget before each decode step. This is a capability facet, orthogonal to
 the runner family axis -- it has no warmup or graph-capture phase.
 """
 
-from collections.abc import Hashable
+import sys
+import weakref
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import Any
 
 import torch
 from torch import nn
 
+from tensorrt_llm._torch.hostfunc import drain_captured_hostfuncs
 from tensorrt_llm._torch.models.modeling_multimodal_encoder import MultimodalEncoderMixin
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
     MultimodalEncoderContractError,
     MultimodalModelMixin,
+    _active_encoder_layout,
 )
+from tensorrt_llm._torch.models.modeling_multimodal_utils import _concat_embeddings
+from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
+from tensorrt_llm._torch.models.multimodal_encoder_data_parallel import (
+    EncoderDpStatus,
+    raise_shared_system_error,
+)
+from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from tensorrt_llm._torch.tensor_lru_cache import TensorLRUCache
 from tensorrt_llm._utils import prefer_pinned
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import (
+    MultimodalParams,
+    MultimodalRuntimeData,
+    _Unset,
+    get_multimodal_item_metadata,
+    strip_mm_encoder_inputs,
+)
 from tensorrt_llm.inputs.registry import (
     BaseMultimodalDummyInputsBuilder,
     BaseMultimodalInputProcessor,
     InputProcessor,
-    get_multimodal_encoder_item_metadata,
 )
-from tensorrt_llm.llmapi.llm_args import MultimodalEncoderSchedulingPolicy, TorchLlmArgs
+from tensorrt_llm.llmapi.llm_args import (
+    MultimodalEncoderCudaGraphConfig,
+    MultimodalEncoderSchedulingPolicy,
+    TorchLlmArgs,
+)
 from tensorrt_llm.logger import logger
 
-from ..llm_request import LlmRequest, MultimodalEncoderRequestError, _Unset
+from ..llm_request import LlmRequest, MultimodalEncoderRequestError, get_mm_items_for_chunk
 
 
 def resolve_mm_encoder_token_budget(base_budget: int, model_max_atomic_item_tokens: int) -> int:
@@ -44,6 +67,12 @@ def validate_mm_encoder_scheduling_compatibility(
     policy = llm_args.multimodal_config.encoder_scheduling_policy
     if not item_scheduling_enabled:
         return
+    if llm_args.pipeline_parallel_size > 1:
+        raise ValueError(
+            "MM encoder item scheduling does not yet support pipeline "
+            "parallelism; set pipeline_parallel_size=1 or "
+            "encoder_scheduling_policy=DISABLED"
+        )
     if llm_args.multimodal_config.encoder_side_stream_max_ahead > 0:
         raise ValueError(
             "MM encoder item scheduling does not yet support side-stream "
@@ -84,6 +113,53 @@ def is_multimodal(model: nn.Module, input_processor: InputProcessor) -> bool:
     return isinstance(input_processor, BaseMultimodalInputProcessor)
 
 
+def keeps_text_prefill_body(model: nn.Module, disable_mm_encoder: bool) -> bool:
+    """Whether breakable prefill graphs replay the model's text body on ``input_ids`` unchanged.
+
+    True for a text LLM and for a multimodal wrapper with ``disable_mm_encoder`` and no
+    local encoder. Other multimodal models stage their inputs through
+    ``MultimodalModelMixin.prepare_breakable_cuda_graph_inputs``. The engine's startup check
+    and the decoder runner both decide with this, so they pick the same body.
+    """
+    return isinstance(model, DecoderModelForCausalLM) or (
+        disable_mm_encoder
+        and isinstance(getattr(model, "llm", None), DecoderModelForCausalLM)
+        and getattr(model, "mm_encoder", None) is None
+    )
+
+
+def check_layer_registries_in_language_model(model: nn.Module, language_model: nn.Module) -> None:
+    """Raise if a layer registry that the custom ops read holds a layer outside ``language_model``.
+
+    Under breakable prefill graphs the custom-op path covers the whole model forward, encoders
+    included. The custom ops find their layers in ``extra_attrs["*_layers"]`` and run them with
+    the decoder's attention metadata, so an encoder layer left there (e.g. ``Attention``
+    without ``register_to_config=False``) would get the wrong metadata. The registries are
+    read as ``ModelCaller`` binds them: the model's ``extra_attrs`` updated with its
+    ``ModelConfig``'s.
+    """
+    extra_attrs = {
+        **getattr(model, "extra_attrs", {}),
+        **getattr(getattr(model, "model_config", None), "extra_attrs", {}),
+    }
+    language_model_layers = {id(module) for module in language_model.modules()}
+    for registry_name, registry in extra_attrs.items():
+        if not registry_name.endswith("_layers") or not isinstance(registry, Mapping):
+            continue
+        for layer_name, layer_ref in registry.items():
+            layer = layer_ref() if isinstance(layer_ref, weakref.ref) else None
+            if layer is None or id(layer) in language_model_layers:
+                continue
+            module_names = {id(module): name for name, module in model.named_modules()}
+            module_name = module_names.get(id(layer), "a module outside the model")
+            raise ValueError(
+                "breakable prefill CUDA graph runs the layers in "
+                f"extra_attrs[{registry_name!r}] with the language model's metadata, but layer "
+                f"{layer_name!r} ({module_name}, {type(layer).__name__}) is not in the language "
+                "model; build encoder layers with register_to_config=False"
+            )
+
+
 def mm_item_scheduling_enabled(llm_args: TorchLlmArgs, model: nn.Module) -> bool:
     """Whether the item-scheduling wiring is engaged this run.
 
@@ -93,6 +169,11 @@ def mm_item_scheduling_enabled(llm_args: TorchLlmArgs, model: nn.Module) -> bool
     below, the scheduler wrap and the executor encoder step must all agree. Both
     ``disable_mm_encoder`` and a ``DISABLED`` policy keep the capability but run only the
     base LLM scheduler.
+
+    Item scheduling does not yet support pipeline parallelism. Under PP, ``DEFAULT`` falls
+    back to inline encode with a warning; ``EAGER`` stays engaged so that
+    ``validate_mm_encoder_scheduling_compatibility`` rejects it. This keys on the policy
+    value, not ``model_fields_set``: applying model defaults marks every field as set.
     """
     mm_config = getattr(llm_args, "multimodal_config", None)
     policy = (
@@ -100,12 +181,36 @@ def mm_item_scheduling_enabled(llm_args: TorchLlmArgs, model: nn.Module) -> bool
         if mm_config is not None
         else MultimodalEncoderSchedulingPolicy.DEFAULT
     )
-    return (
+    enabled = (
         not llm_args.disable_mm_encoder
         and isinstance(model, MultimodalModelMixin)
         and model.supports_mm_encoder_item_scheduling
         and policy != MultimodalEncoderSchedulingPolicy.DISABLED
     )
+    if (
+        enabled
+        and llm_args.pipeline_parallel_size > 1
+        and policy == MultimodalEncoderSchedulingPolicy.DEFAULT
+    ):
+        logger.warning_once(
+            "MM encoder item scheduling does not yet support pipeline parallelism; "
+            "falling back to inline MM encoding. Set "
+            "multimodal_config.encoder_scheduling_policy=DISABLED to select it explicitly.",
+            key="mm_encoder_item_scheduling_pp_fallback",
+        )
+        return False
+    return enabled
+
+
+def use_mrope(model: nn.Module) -> bool:
+    """Whether the model's rope scaling is multimodal RoPE."""
+    use_mrope = False
+    try:
+        use_mrope = model.model_config.pretrained_config.rope_scaling["type"] == "mrope"
+    except Exception:
+        pass
+    logger.debug(f"Detected use_mrope: {use_mrope}")
+    return use_mrope
 
 
 def mm_encoder_cache_enabled(model: nn.Module) -> bool:
@@ -113,17 +218,59 @@ def mm_encoder_cache_enabled(model: nn.Module) -> bool:
     return isinstance(model, MultimodalModelMixin) and model.encoder_cache_active
 
 
+def setup_mm_encoder_cuda_graphs(
+    model: nn.Module,
+    graph_configs: Mapping[str, MultimodalEncoderCudaGraphConfig] | None = None,
+    *,
+    max_num_tokens: int | None = None,
+) -> None:
+    """Validate local encoder capabilities, then capture graphs before KV sizing.
+
+    Args:
+        model: Loaded model whose local encoders have already initialized their metadata.
+        graph_configs: Model-wide modality configs. Validate against all local towers together;
+            models without local encoders may delegate encoding to another process.
+        max_num_tokens: Encoder token budget before any scheduling-only increase for large items.
+            Supplies the default capture capacity for automatic configs in each tower.
+    """
+    encoders = [module for module in model.modules() if isinstance(module, MultimodalEncoderMixin)]
+    if graph_configs is not None and encoders:
+        supported_modalities = {
+            module.encoder_cuda_graph_modality
+            for module in encoders
+            if module.encoder_cuda_graph_modality is not None
+        }
+        unsupported = set(graph_configs) - supported_modalities
+        if unsupported:
+            raise ValueError(
+                f"Unsupported multimodal encoder CUDA graph modalities: {sorted(unsupported)}. "
+                f"Supported modalities: {sorted(supported_modalities)}."
+            )
+    for module in encoders:
+        module.enable_blocks_cuda_graph(max_num_tokens=max_num_tokens)
+
+
+def _set_mm_encoder_capacity(model: nn.Module, max_num_tokens: int, batch_size: int) -> None:
+    # A local encoder may own a separate model config from its wrapper.
+    for owner in (model, getattr(model, "mm_encoder", None)):
+        attrs = getattr(getattr(owner, "model_config", None), "extra_attrs", None)
+        if attrs is not None:
+            attrs.update(encoder_max_num_tokens=max_num_tokens, encoder_batch_size=batch_size)
+
+
 def setup_mm_encoder_attn_metadata(
     model: nn.Module,
     input_processor: InputProcessor,
     encoder_max_num_tokens: int,
     attention_metadata_capacity: dict[str, int] | None,
+    *,
+    encoder_batch_size: int | None = None,
 ) -> None:
     """Construct AttentionMetadata for any multimodal encoders inside the loaded model,
     using the engine's encoder token budget (``encoder_max_num_tokens``, falling back to
     the LLM-side ``max_num_tokens``).
 
-    Mirrors ``_set_up_attn_metadata`` for the LLM backbone: encoders opt in by inheriting
+    Mirrors ``DecoderMetadata.setup_attention`` for the LLM backbone: encoders opt in by inheriting
     ``MultimodalEncoderMixin``, and the engine drives the construction so the sizes match
     the resolved encoder token budget rather than being hardcoded inside each encoder's
     ``__init__``. The optional per-segment capacity combines the encoder token budget with
@@ -133,6 +280,12 @@ def setup_mm_encoder_attn_metadata(
     function rather than a ``MultimodalItemScheduler`` method: the scheduler is ``None``
     whenever item scheduling is off.
     """
+    config = getattr(model, "model_config", None)
+    if isinstance(model, MultimodalModelMixin) or getattr(config, "mm_encoder_only", False):
+        # Use the configured limits until a startup dummy has actually run.
+        if encoder_batch_size is None:
+            encoder_batch_size = getattr(config, "max_batch_size", None) or sys.maxsize
+        _set_mm_encoder_capacity(model, encoder_max_num_tokens, encoder_batch_size)
     encoders = [module for module in model.modules() if isinstance(module, MultimodalEncoderMixin)]
     if not encoders:
         return
@@ -144,10 +297,20 @@ def setup_mm_encoder_attn_metadata(
 
     for module in encoders:
         setup_kwargs: dict[str, Any] = dict(max_num_tokens=encoder_max_num_tokens)
+        encoder_max_seq_len = max_seq_len
         if attention_metadata_capacity is not None:
             setup_kwargs["attention_metadata_capacity"] = attention_metadata_capacity
+        graph_config = module.encoder_cuda_graph_config
+        if graph_config is not None:
+            graph_tokens = (
+                max(tokens for tokens, _ in graph_config.buckets)
+                if graph_config.buckets is not None
+                else graph_config.max_num_tokens
+            )
+            if graph_tokens is not None:
+                encoder_max_seq_len = max(max_seq_len, graph_tokens)
         module.setup_attn_metadata(**setup_kwargs)
-        module.set_attn_max_seq_len(max_seq_len)
+        module.set_attn_max_seq_len(encoder_max_seq_len)
 
 
 def resolve_bytes_per_mm_encoder_embedding(model: MultimodalModelMixin) -> int:
@@ -158,14 +321,21 @@ def resolve_bytes_per_mm_encoder_embedding(model: MultimodalModelMixin) -> int:
     loaded weights' dtype -- both mixin properties are optional and most VLMs implement
     neither.
     """
+    embedding_dim = None
     try:
-        return model.embedding_dim * torch.empty((), dtype=model.embedding_dtype).element_size()
-    except NotImplementedError:
+        embedding_dim = model.embedding_dim
+    except (AttributeError, NotImplementedError):
         pass
+    if embedding_dim is not None:
+        try:
+            embedding_dtype = model.embedding_dtype
+        except (AttributeError, NotImplementedError):
+            embedding_dtype = model.model_config.torch_dtype
+        return embedding_dim * torch.empty((), dtype=embedding_dtype).element_size()
     try:
         weight = model.text_embedding_layer.weight
         return weight.shape[-1] * weight.element_size()
-    except NotImplementedError:
+    except (AttributeError, NotImplementedError):
         pass
     pretrained = model.model_config.pretrained_config
     hidden_size = getattr(pretrained, "hidden_size", None)
@@ -178,7 +348,7 @@ def resolve_bytes_per_mm_encoder_embedding(model: MultimodalModelMixin) -> int:
             "text_embedding_layer, and its pretrained config exposes "
             "no (text_config.)hidden_size"
         )
-    element_size = next(model.parameters()).dtype.itemsize
+    element_size = model.model_config.torch_dtype.itemsize
     return hidden_size * element_size
 
 
@@ -196,9 +366,10 @@ def resolve_mm_encoder_output_budget(
     that embedding capacity multiplied by bytes per encoder embedding; the LLM-side
     ``max_num_tokens`` does not participate.
 
-    It caps outputs held between encode and prefill and is reserved during KV-capacity
-    estimation. It is separate from the optional reuse cache (``encoder_cache_max_bytes``).
-    A request whose total embedding exceeds this budget is rejected at admission.
+    It is the minimum capacity of the unified encoder-output cache and is reserved during
+    KV-capacity estimation. Optional reuse may make the same cache larger. Admission rejects a
+    request whose outputs that must be resident at once exceed this budget: the items in one
+    context chunk unit with chunking, its complete embedding without.
 
     The embedding capacity is validated before the model is consulted, so a processor that
     cannot report one raises regardless of what the model implements.
@@ -217,7 +388,7 @@ def resolve_mm_encoder_output_budget(
 
 
 class MultimodalItemScheduler:
-    """Encodes scheduler-selected MM items through an optional read-through cache.
+    """Encodes scheduler-selected MM items through the unified output cache.
 
     Constructed once, at engine startup, and only when item scheduling is engaged. It
     holds no reference to the engine: everything it reads is passed in.
@@ -239,15 +410,23 @@ class MultimodalItemScheduler:
         input_processor: BaseMultimodalDummyInputsBuilder | None = None,
         attention_metadata_capacity: dict[str, int] | None = None,
         encoder_max_num_tokens: int | None = None,
+        encoder_batch_size: int | None = None,
         output_budget_bytes: int | None = None,
         bytes_per_embedding: int | None = None,
+        collective: bool = False,
+        defer_encoder_input_transfer: bool = False,
     ) -> None:
         self.model = model
         self.input_processor = input_processor
         self.attention_metadata_capacity = attention_metadata_capacity
         self.encoder_max_num_tokens = encoder_max_num_tokens
+        self.encoder_batch_size = encoder_batch_size
         self.output_budget_bytes = output_budget_bytes
         self.bytes_per_embedding = bytes_per_embedding
+        # Read from the eager model: whole-model torch.compile wraps the engine's model later.
+        self.collective = collective
+        """Every TP rank must enter each encoder step to share one encoder TP pass."""
+        self._defer_encoder_input_transfer = defer_encoder_input_transfer
 
     @classmethod
     def maybe_create(
@@ -269,6 +448,29 @@ class MultimodalItemScheduler:
         multimodal config raises here exactly as it did inline.
         """
         enabled = mm_item_scheduling_enabled(llm_args, model)
+        mm_config = llm_args.multimodal_config
+        if mm_config.encoder_data_parallel_size is not None and isinstance(
+            model, MultimodalModelMixin
+        ):
+            layout = _active_encoder_layout(model)
+            if layout is None:
+                return None
+            if layout.collective and not enabled:
+                raise ValueError(
+                    "Encoder TP with attention DP requires MM encoder item scheduling."
+                )
+            if layout.distributes_items or layout.collective:
+                for name, configured in (
+                    ("encoder_cuda_graph", mm_config.encoder_cuda_graph is not None),
+                    (
+                        "encoder_side_stream_max_ahead > 0",
+                        mm_config.encoder_side_stream_max_ahead > 0,
+                    ),
+                ):
+                    if configured:
+                        raise ValueError(
+                            f"Multimodal encoder parallelism across ranks does not support {name} yet."
+                        )
         validate_mm_encoder_scheduling_compatibility(llm_args, enabled)
         if not enabled:
             return None
@@ -303,12 +505,12 @@ class MultimodalItemScheduler:
           embeddings produced by one legal encoder iteration, converted to bytes. Enforced
           by the scheduler; any capacity not materialized by warmup is reserved in
           KV-capacity estimation.
-        * (D) reuse cache bytes -- ``encoder_cache_max_bytes`` on the mixin's
-          ``TensorLRUCache``, self-bounded by LRU; unprofiled capacity is reserved on top
-          of (C) for cache-enabled models.
+        * (D) reuse cache bytes -- ``encoder_cache_max_bytes`` may make the same
+          ``TensorLRUCache`` larger than (C); it does not create a second pool.
 
-        Prefill currently waits for every item in a request, so admission rejects a request
-        whose complete MM embedding exceeds (C).
+        Prefill needs only the items in its current prompt window and releases an item after
+        consuming it, so with context chunking the items in one context chunk unit must fit
+        (C). Without chunking, admission rejects a request whose complete MM embedding exceeds (C).
         """
         if encoder_max_num_tokens is None:
             raise ValueError(
@@ -363,6 +565,7 @@ class MultimodalItemScheduler:
             input_processor, encoder_max_num_tokens, model
         )
 
+        layout = _active_encoder_layout(model)
         return cls(
             model=model,
             input_processor=input_processor,
@@ -370,49 +573,34 @@ class MultimodalItemScheduler:
             encoder_max_num_tokens=encoder_max_num_tokens,
             output_budget_bytes=output_budget_bytes,
             bytes_per_embedding=bytes_per_embedding,
+            collective=layout is not None and layout.collective,
+            # Replicated requests can select their encoder DP share on the host.
+            # With attention DP, only the request owner stages inputs for sharing.
+            defer_encoder_input_transfer=layout is not None
+            and layout.distributes_items
+            and not layout.collective,
         )
 
     @property
     def encoder_cache(self) -> TensorLRUCache[Any] | None:
-        """The encoder cache the item path reads through, or ``None``.
+        """The one model-owned encoder-output cache used by item scheduling."""
+        return self.model._multimodal_encoder_cache
 
-        Only models that opt into the encoder cache (``supports_encoder_cache`` with
-        ``encoder_cache_max_bytes > 0``) participate -- the same lazily created
-        ``TensorLRUCache`` instance the legacy inline path uses. Item-scheduled models
-        without the flag (e.g. Qwen today) get ``None`` and never touch the cache;
-        cross-request reuse for them is out of scope here.
-        """
-        model = self.model
-        if not getattr(model, "supports_encoder_cache", False):
-            return None
-        getter = getattr(model, "_get_multimodal_encoder_cache", None)
-        return getter() if getter is not None else None
-
-    def item_keys(self, request: LlmRequest) -> list[Hashable] | None:
-        """Return the request's per-item cache keys, or ``None``.
-
-        ``None`` means the request cannot build stable content keys (no item metadata,
-        content hashes, or processor-kwargs hash), so its items bypass the cache (always
-        encoded; outputs live only on the request). The key format is shared with the
-        legacy full-request path (``_encoder_cache_item_key``) so entries hit across both.
-
-        The engine only builds this component when item scheduling is engaged, so there is
-        no "is scheduling on" guard here.
-        """
-        # Memoized on the request's encoder state: the inputs are fixed at
-        # admission, and a request whose items span several iterations would
-        # otherwise rebuild the same keys on each one.
+    def item_cache_keys(self, request: LlmRequest) -> list[Hashable] | None:
+        """Return stable per-item cache keys, or ``None`` for request-local keys."""
+        # Request inputs do not change after admission. Cache these keys so a
+        # multi-iteration request does not rebuild them every time.
         state = request.py_mm_encoder_state
-        if state is not None and not isinstance(state.cache_item_keys, _Unset):
-            return state.cache_item_keys
+        if state is not None and not isinstance(state.stable_item_cache_keys, _Unset):
+            return state.stable_item_cache_keys
         mm_data = request.py_multimodal_data
         try:
-            item_metadata = get_multimodal_encoder_item_metadata(mm_data)
+            item_metadata = get_multimodal_item_metadata(mm_data)
         except (TypeError, ValueError) as error:
             raise MultimodalEncoderRequestError(str(error)) from error
         keys = (
             None
-            if item_metadata is None
+            if item_metadata is None or item_metadata.output_embedding_lengths is None
             else (
                 self.model.build_encoder_cache_item_keys(
                     request.multimodal_hashes,
@@ -423,8 +611,21 @@ class MultimodalItemScheduler:
             )
         )
         if state is not None:
-            state.cache_item_keys = keys
+            state.stable_item_cache_keys = keys
         return keys
+
+    @staticmethod
+    def _to_request_error(
+        error: Exception, request_ids: Iterable[int]
+    ) -> MultimodalEncoderRequestError | None:
+        """Scope a request-level encoder error to ``request_ids``; ``None`` for a system error."""
+        if isinstance(error, MultimodalEncoderRequestError):
+            return error
+        if isinstance(error, MultimodalEncoderContractError):
+            request_error = MultimodalEncoderRequestError(str(error), request_ids=request_ids)
+            request_error.__cause__ = error
+            return request_error
+        return None
 
     @torch.inference_mode()
     def forward_items(
@@ -432,96 +633,281 @@ class MultimodalItemScheduler:
         requests: list[LlmRequest],
         scheduled_items: dict[int, list[int]],
     ) -> None:
-        """Forward selected MM encoder items and commit request-local outputs."""
-        if not scheduled_items:
-            return
+        """Encode selected producer items into their reserved cache entries.
+
+        With a shared encoder pass, every TP rank enters, also with no items.
+        A request error then fails only this rank's producers, and a system
+        error on any rank makes every rank raise the same ``EncoderDpError``.
+        """
         if not isinstance(self.model, MultimodalModelMixin):
             raise TypeError("Item-level MM scheduling requires MultimodalModelMixin")
-
-        # Read-through against the model's encoder cache when enabled
-        # (`supports_encoder_cache` + `encoder_cache_max_bytes > 0`): a hit
-        # records a clone and skips the encode; a miss encodes, records, and
-        # populates the cache. The hit/miss branch runs here -- at encode time,
-        # on every rank against rank-local cache state -- so ranks perform
-        # identical get/put sequences and stay in sync. When the cache is off
-        # (`encoder_cache` is None), every item is a miss and outputs live only
-        # on the request. Records take a clone regardless, so a recorded slot
-        # never aliases a batch output or an evictable cache entry.
+        if not scheduled_items and not self.collective:
+            return
         encoder_cache = self.encoder_cache
+        if encoder_cache is None:
+            raise RuntimeError("MM item scheduling requires a model-owned encoder cache")
+
+        # A batch-level error cannot be traced to one output, so fail only the
+        # scheduled producers. Requests that only share a scheduled entry keep
+        # their references, and the next scheduling pass picks a new producer.
+        producer_request_ids = scheduled_items.keys()
+        prepare_error: Exception | None = None
+        request_error: MultimodalEncoderRequestError | None = None
+        try:
+            encoder_inputs, output_targets, scheduled_cache_keys = self._prepare_items(
+                requests, scheduled_items
+            )
+        except Exception as error:
+            request_error = self._to_request_error(error, producer_request_ids)
+            if not self.collective:
+                raise request_error or error
+            # This rank sends nothing, but still takes part in the shared pass.
+            prepare_error = error
+            encoder_inputs, output_targets, scheduled_cache_keys = [], [], set()
+        if self.collective:
+            # One CPU exchange per step shares which ranks have inputs and
+            # which failed to prepare them, before any encoder TP work.
+            status = (
+                EncoderDpStatus.of(prepare_error)
+                if request_error is None
+                else EncoderDpStatus.REQUEST_ERROR
+            )
+            rows = self.model._exchange_encoder_status([int(bool(encoder_inputs)), status])
+            raise_shared_system_error([row[1] for row in rows], prepare_error)
+            if not any(row[0] for row in rows):
+                if request_error is not None:
+                    raise request_error
+                return
+
+        def requests_using_cache_keys(cache_keys: set[Hashable]) -> set[int]:
+            return {
+                request.request_id
+                for request in requests
+                if request.py_mm_encoder_state is not None
+                and any(
+                    cache_key in cache_keys
+                    for cache_key in request.py_mm_encoder_state.item_cache_keys
+                    if cache_key is not None
+                )
+            }
+
+        # The encoder can hold the GIL while it waits on the device, so the host functions of the
+        # previous graph replay must run first.
+        drain_captured_hostfuncs()
+
+        # The vision tower runs outside ModelCaller, so its TP all-reduces can
+        # return NCCL window tensors here. The cache stores clones, so every
+        # window lease produced by this batch ends with the scope. Request-level
+        # failures, including this rank's own preparation failure, are raised
+        # only after the scope has closed normally: a failed scope would
+        # quarantine this batch's window buffers for the communicator's
+        # lifetime while the executor keeps serving.
+        pending_error = request_error
+        # The embedding weight anchors the CUDA scope when this rank may have no CUDA
+        # inputs: before deferred transfers, and on an empty rank of a shared pass.
+        scope_inputs = (
+            (encoder_inputs, self.model.text_embedding_layer.weight)
+            if self._defer_encoder_input_transfer or self.collective
+            else encoder_inputs
+        )
+        with discard_nccl_window_tensor_outputs(scope_inputs):
+            try:
+                if self._defer_encoder_input_transfer:
+                    outputs = self.model._forward_multimodal_encoder_items(
+                        encoder_inputs, transfer_local_inputs=self._transfer_encoder_inputs
+                    )
+                elif self.collective:
+                    caps = getattr(getattr(self.model, "model_config", None), "extra_attrs", {})
+                    outputs = self.model._forward_multimodal_encoder_items(
+                        encoder_inputs,
+                        max_tokens=caps.get("encoder_max_num_tokens", self.encoder_max_num_tokens),
+                        max_items=caps.get("encoder_batch_size", self.encoder_batch_size),
+                    )
+                else:
+                    outputs = self.model.forward_multimodal_encoder_items(encoder_inputs)
+            except Exception as error:
+                pending_error = self._to_request_error(error, producer_request_ids)
+                if pending_error is None:
+                    raise
+            if pending_error is None and len(outputs) != len(output_targets):
+                pending_error = MultimodalEncoderRequestError(
+                    "MM item encoder must return one output per item",
+                    request_ids=producer_request_ids,
+                )
+
+            if pending_error is None:
+                expected_dtype, expected_width = self._embedding_dtype_and_width()
+
+                # Validate the entire batch before publishing any output. Otherwise a
+                # bad later item could leave earlier items READY and later requests
+                # admitted to prefill without committed outputs.
+                for output, (item_idx, cache_key, expected_rows) in zip(
+                    outputs, output_targets, strict=True
+                ):
+                    if (
+                        not isinstance(output, torch.Tensor)
+                        or output.shape != (expected_rows, expected_width)
+                        or output.dtype != expected_dtype
+                    ):
+                        actual = (
+                            f"a {output.dtype} tensor with shape {tuple(output.shape)}"
+                            if isinstance(output, torch.Tensor)
+                            else type(output).__name__
+                        )
+                        pending_error = MultimodalEncoderRequestError(
+                            f"MM item {item_idx} must produce a {expected_dtype} tensor "
+                            f"with shape ({expected_rows}, {expected_width}), got {actual}",
+                            request_ids=requests_using_cache_keys({cache_key}),
+                        )
+                        break
+
+            if pending_error is None:
+                for output, (_, cache_key, _) in zip(outputs, output_targets, strict=True):
+                    encoder_cache.commit(cache_key, output)
+        if pending_error is not None:
+            raise pending_error
+
+        # Every scheduled key is now committed. One pass over the requests
+        # also marks the items of requests that only share a committed entry.
+        # Raw inputs stay on the request until its prefill completes: a later
+        # item may still need encoding, and a released item is encoded again
+        # if the request restarts its prefill.
+        for request in requests:
+            state = request.py_mm_encoder_state
+            if state is not None:
+                state.mark_cache_keys_ready(scheduled_cache_keys)
+
+    def _embedding_dtype_and_width(self) -> tuple[torch.dtype, int]:
+        """Return the dtype and row width of one MM encoder output."""
+        try:
+            expected_dtype = self.model.embedding_dtype
+        except (AttributeError, NotImplementedError):
+            expected_dtype = self.model.model_config.torch_dtype
+        return expected_dtype, self.bytes_per_embedding // expected_dtype.itemsize
+
+    def _prepare_items(
+        self,
+        requests: list[LlmRequest],
+        scheduled_items: dict[int, list[int]],
+    ) -> tuple[
+        list[tuple[MultimodalParams, Sequence[int], str]],
+        list[tuple[int, Hashable, int]],
+        set[Hashable],
+    ]:
+        """Prepare local producer inputs without publishing cache entries."""
         request_by_id = {request.request_id: request for request in requests}
-        miss_items = []
-        miss_owners: list[tuple[LlmRequest, int, Hashable | None]] = []
-        touched_requests: dict[int, LlmRequest] = {}
+        encoder_items = []
+        output_targets: list[tuple[int, Hashable, int]] = []
+        scheduled_cache_keys: set[Hashable] = set()
+
         for request_id, item_indices in scheduled_items.items():
             request = request_by_id.get(request_id)
             if request is None:
                 raise MultimodalEncoderRequestError(
-                    f"Scheduled MM request {request_id} is no longer active"
+                    f"Scheduled MM request {request_id} is no longer active",
+                    request_ids={request_id},
                 )
             state = request.py_mm_encoder_state
             if state is None:
                 raise MultimodalEncoderRequestError(
-                    f"Scheduled MM request {request_id} has no encoder item state"
+                    f"Scheduled MM request {request_id} has no encoder item state",
+                    request_ids={request_id},
                 )
-            touched_requests[request_id] = request
-            multimodal_param = MultimodalParams(multimodal_data=request.py_multimodal_data)
-            # Scope the lookup to this iteration's items: probing an item the
-            # budget cannot encode yet would still refresh its LRU recency and
-            # reorder eviction against items actually in flight.
-            # Keys come from the request: the executor's params carry
-            # `py_multimodal_data` only, while the content hashes live on the
-            # `LlmRequest`.
-            item_keys = self.item_keys(request) if encoder_cache is not None else None
-            try:
-                partition = (
-                    self.model.partition_encoder_cache(
-                        multimodal_param, encoder_cache, item_indices=item_indices, keys=item_keys
+            multimodal_param = MultimodalParams(
+                multimodal_data=request.py_multimodal_params.multimodal_data
+            )
+            embedding_lengths = state.embedding_lengths
+            for item_idx in item_indices:
+                cache_key = state.item_cache_keys[item_idx]
+                if cache_key is None:
+                    raise MultimodalEncoderRequestError(
+                        f"Scheduled MM item {item_idx} has no cache key",
+                        request_ids={request_id},
                     )
-                    if item_keys is not None
-                    else None
-                )
-            except MultimodalEncoderContractError as error:
-                raise MultimodalEncoderRequestError(str(error)) from error
-            if partition is None:
-                # No cache, or the request cannot build stable content keys:
-                # every scheduled item is a miss and its output lives only on
-                # the request.
-                for item_idx in item_indices:
-                    miss_items.append((multimodal_param, item_idx))
-                    miss_owners.append((request, item_idx, None))
-                continue
-            for item_idx, cached in partition.hits.items():
-                state.record(item_idx, cached)
-            for item_idx in partition.miss_indices:
-                miss_items.append((multimodal_param, item_idx))
-                miss_owners.append((request, item_idx, partition.keys[item_idx]))
+                scheduled_cache_keys.add(cache_key)
+                encoder_items.append((multimodal_param, item_idx))
+                output_targets.append((item_idx, cache_key, embedding_lengths[item_idx]))
 
-        if miss_items:
-            try:
-                encoder_inputs = self.model.prepare_multimodal_encoder_inputs(miss_items)
-            except MultimodalEncoderContractError as error:
-                raise MultimodalEncoderRequestError(str(error)) from error
-            for encoder_input, _, _ in encoder_inputs:
-                encoder_input.to_device(
-                    "multimodal_data",
-                    "cuda",
-                    pin_memory=prefer_pinned(),
-                    target_keywords=getattr(self.model, "multimodal_data_device_paths", None),
-                )
+        encoder_inputs = self.model.prepare_multimodal_encoder_inputs(encoder_items)
+        if not self._defer_encoder_input_transfer:
+            self._transfer_encoder_inputs(param for param, _, _ in encoder_inputs)
+        return encoder_inputs, output_targets, scheduled_cache_keys
 
-            try:
-                outputs = self.model.forward_multimodal_encoder_items(encoder_inputs)
-            except MultimodalEncoderContractError as error:
-                raise MultimodalEncoderRequestError(str(error)) from error
-            if len(outputs) != len(miss_owners):
+    def _transfer_encoder_inputs(self, encoder_inputs: Iterable[MultimodalParams]) -> None:
+        for encoder_input in encoder_inputs:
+            encoder_input.to_device(
+                "multimodal_data",
+                "cuda",
+                pin_memory=prefer_pinned(),
+                target_keywords=getattr(self.model, "multimodal_data_device_paths", None),
+            )
+
+    def build_multimodal_data_for_llm(
+        self, request: LlmRequest, runtime: MultimodalRuntimeData | None = None
+    ) -> dict[str, Any] | None:
+        """Attach only the cached embedding rows consumed by this prefill chunk.
+
+        The request keeps its original metadata and cache references. The
+        returned per-forward payload marks its tensor as already chunk-local
+        so the common gather can also slice any full-request peers in a batch.
+        Only the items whose rows the chunk uses must be ready; earlier items
+        may already be released and later items not yet encoded.
+        """
+        state = request.py_mm_encoder_state
+        if state is None:
+            return request.py_multimodal_data
+        encoder_cache = self.encoder_cache
+        if encoder_cache is None:
+            raise RuntimeError("MM request state requires an encoder cache")
+
+        if runtime is None:
+            item_indices = list(range(state.num_items))
+            start, end = 0, None
+        else:
+            item_indices = get_mm_items_for_chunk(
+                request, runtime.past_seen_token_num, runtime.chunk_end_pos
+            )
+            start = runtime.num_cached_mm_tokens
+            end = start + runtime.num_mm_tokens_in_chunk
+            # Make the row range relative to the first used item.
+            first_row = sum(state.embedding_lengths[: item_indices[0]]) if item_indices else 0
+            start -= first_row
+            end -= first_row
+
+        segments: list[torch.Tensor] = []
+        for item_idx in item_indices:
+            cache_key = state.item_cache_keys[item_idx]
+            segment = (
+                encoder_cache.get(cache_key, record_stats=False)
+                if state.item_ready[item_idx]
+                else None
+            )
+            if segment is None:
                 raise MultimodalEncoderRequestError(
-                    "MM item encoder must return one output per item"
+                    f"MM request {request.request_id} reached prefill before the encoder "
+                    f"output of item {item_idx} was ready",
+                    request_ids={request.request_id},
                 )
+            segments.append(segment)
 
-            for output, (request, item_idx, key) in zip(outputs, miss_owners, strict=True):
-                request.py_mm_encoder_state.record(item_idx, output)
-                if encoder_cache is not None and key is not None:
-                    encoder_cache.put(key, output)
-
-        for request in touched_requests.values():
-            request.py_mm_encoder_state.finalize(request.py_multimodal_data)
+        multimodal_data = dict(request.py_multimodal_data or {})
+        # Requests served only by cache hits skip `forward_items`, and raw
+        # inputs stay on the request until its prefill completes. Drop them
+        # from this copy to keep them off the device; the cached outputs
+        # replace them.
+        strip_mm_encoder_inputs(multimodal_data)
+        if segments:
+            # Slice before joining: a long request must not copy all of its
+            # cached output for every small LLM chunk. One segment stays a view.
+            # TODO: Remove the remaining current-chunk join at the common LLM
+            # fusion boundary in the separate embedding-materialization follow-up.
+            embedding = _concat_embeddings(segments, start=start, end=end)
+        else:
+            # A chunk without MM rows still attaches an empty embedding so the
+            # model does not encode this request inline.
+            dtype, width = self._embedding_dtype_and_width()
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            embedding = torch.empty((0, width), dtype=dtype, device=device)
+        multimodal_data["multimodal_embedding"] = embedding
+        multimodal_data["multimodal_embedding_is_chunk"] = True
+        return multimodal_data
