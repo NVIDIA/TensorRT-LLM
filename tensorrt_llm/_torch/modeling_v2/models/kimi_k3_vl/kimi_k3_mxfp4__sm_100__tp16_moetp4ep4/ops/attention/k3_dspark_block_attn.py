@@ -24,8 +24,8 @@ LOWERING = DFLASH_FOLDED_DECODE_LOWERING
 # The trtllm-gen kernels index the multi-CTA KV counters in groups of eight.
 _MULTI_CTAS_KV_COUNTER_ALIGNMENT = 8
 
-# Query heads per KV head the TRTLLM-Gen generation kernels serve (the attention backend's
-# ``FlashInferTrtllmGenFmha.MAX_HEADS_RATIO_GENERATION``).
+# Query heads per KV head the TRTLLM-Gen generation kernels serve (the DFlash runtime's
+# ``_TRTLLM_GEN_MAX_HEADS_RATIO``).
 MAX_HEADS_RATIO_GENERATION = 32
 
 # Folded query rows per KV head in one decode launch: matching Q / KV dtypes and one query per request select a Q tile
@@ -190,9 +190,13 @@ def trtllm_gen_ops() -> TrtllmGenOps:
         raise RuntimeError(f"DFlash TRTLLM attention backend is unavailable: {reason}.")
     import flashinfer
 
+    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared import (
+        trtllm_gen_batch_decode_with_kv_cache,
+    )
+
     return TrtllmGenOps(
         append_paged_kv_cache=flashinfer.page.append_paged_kv_cache,
-        batch_decode_with_kv_cache=flashinfer.decode.trtllm_batch_decode_with_kv_cache,
+        batch_decode_with_kv_cache=trtllm_gen_batch_decode_with_kv_cache,
         get_multi_ctas_kv_counter_size=multi_ctas_kv_counter_size,
         get_workspace_size=workspace_size,
     )

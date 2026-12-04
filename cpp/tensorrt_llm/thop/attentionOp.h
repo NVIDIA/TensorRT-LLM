@@ -383,9 +383,14 @@ struct FmhaParams
 
     // ---- hand-written accessors: sizes, derived pointers, and anything taking an index ----
     // Sequence lengths, windows, and paged-KV metadata.
-    /// Block offsets for this phase's sequences; `seq_offset` is applied here.
+    /// Block offsets for this phase's sequences; `seq_offset` is applied here. A call's own
+    /// page table (`kv_block_table`) replaces the layer's pool rows.
     [[nodiscard]] kernels::KVBlockArray::DataType* getKvCacheBlockOffsets(int32_t poolIndex) const
     {
+        if (kv_block_table.has_value())
+        {
+            return static_cast<kernels::KVBlockArray::DataType*>(kv_block_table.value().data_ptr());
+        }
         if (!meta.kv_cache_block_offsets.has_value())
         {
             return nullptr;
@@ -476,6 +481,14 @@ struct FmhaParams
             && meta.host_kv_cache_pool_mapping.has_value();
     }
 
+    /// Self-attention that hands over only Q and attends to K/V an earlier layer already wrote
+    /// to this layer's paged cache (e.g. the KV-shared layers of Gemma4 E2B/E4B).
+    [[nodiscard]] bool isQOnlyCachedKv() const
+    {
+        return !is_cross && !attn.is_mla_enable && !fwd.update_kv_cache && !fwd.is_fused_qkv && !key_input.has_value()
+            && !value_input.has_value() && hasKvCache();
+    }
+
     [[nodiscard]] torch::Tensor const& getHostKvCachePoolPointers() const
     {
         return meta.host_kv_cache_pool_pointers.value();
@@ -483,6 +496,10 @@ struct FmhaParams
 
     [[nodiscard]] int getMaxBlocksPerSequence() const
     {
+        if (kv_block_table.has_value())
+        {
+            return static_cast<int>(kv_block_table.value().size(-1));
+        }
         return meta.kv_cache_block_offsets.has_value() ? static_cast<int>(meta.kv_cache_block_offsets.value().size(-1))
                                                        : 0;
     }

@@ -37,8 +37,8 @@ def _make_model(
     major, _ = torch.cuda.get_device_capability()
     if (name == "gemma4" or trtllm_gen_only) and major != 10:
         pytest.skip("Gemma4 H512 and trtllm-gen require SM100-family GPUs.")
-    libraries = "flashinfer_trtllm_gen,fallback" if major == 10 else "fallback"
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "flashinfer_trtllm_gen" if trtllm_gen_only else libraries)
+    libraries = "trtllm_gen,fallback" if major == 10 else "fallback"
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "trtllm_gen" if trtllm_gen_only else libraries)
     torch.manual_seed(42)
     config_dict = deepcopy(GEMMA3_1B_CONFIG if name == "gemma3" else GEMMA4_SMALL_CONFIG)
     config_dict.update(
