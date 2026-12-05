@@ -71,6 +71,9 @@ class ResourceBusyError(Exception): ...
 class RemoteMemError(Exception):
     """A remote cache level failed a transfer or claim; its contents can no longer be trusted."""
 
+class DiskIoError(Exception):
+    """A disk tier read or write failed; the affected pages are detached and must not be consumed."""
+
 def poison_reason() -> str | None:
     """First recorded invariant violation, or None. Never clears, so it is safe to poll."""
 
@@ -85,6 +88,43 @@ class CacheTier(enum.IntEnum):
     HOST_MEM = 1
     DISK = 2
     REMOTE = 3
+
+class DiskReadStatus(enum.Enum):
+    PENDING = 0
+    OK = 1
+    FAILED = 2
+
+class DiskIoStats:
+    """Disk tier I/O counters since the previous drain."""
+    def __init__(self) -> None: ...
+    @property
+    def read_bytes(self) -> int: ...
+    @property
+    def write_bytes(self) -> int: ...
+    @property
+    def required_write_bytes(self) -> int: ...
+    @property
+    def background_write_bytes(self) -> int: ...
+    @property
+    def read_ops(self) -> int: ...
+    @property
+    def write_ops(self) -> int: ...
+    @property
+    def read_errors(self) -> int: ...
+    @property
+    def write_errors(self) -> int: ...
+    @property
+    def busy_time_ns(self) -> int: ...
+    @property
+    def queue_depth(self) -> int: ...
+    @property
+    def pending_write_bytes(self) -> int: ...
+    @property
+    def reserve_evicted_pages(self) -> int: ...
+    @property
+    def reserve_deferred_pages(self) -> int: ...
+    @property
+    def failed_pages(self) -> int: ...
 
 class RemoteTransport(enum.Enum):
     NIXL = 0
@@ -301,6 +341,10 @@ class DiskCacheTierConfig:
     keep_copy_after_restore: bool = False
     write_through: bool = False
     protected_copy_fraction: float = 1.0
+    direct_io: bool = False
+    host_reserve_fraction: float = 0.0
+    max_pending_write_bytes: int = 8 << 30
+    lock_step_disk_io: bool = False
     @property
     def tier(self) -> CacheTier: ...
     def validate(self) -> None: ...
@@ -995,6 +1039,13 @@ class _KVCache:
         its history costs the GPU cache nothing until it is seated.
         """
     def prefetch(self, target: CacheLevel) -> bool: ...
+    def poll_disk_reads(self, wait: bool = False) -> DiskReadStatus:
+        """FAILED if any page's disk I/O failed, PENDING while reads are in flight, else OK.
+
+        May return FAILED immediately without waiting for other pending reads even when
+        ``wait=True``; this is not a full drain.
+        """
+        ...
     def get_swa_scratch_range(self, layer_group_id: LayerGroupId) -> HalfOpenRange:
         """Block ordinal range this life cycle serves from scratch slots.
 
@@ -2001,6 +2052,10 @@ class KVCacheManager:
         self, reuse_scope: ReuseScope, input_tokens: Sequence[TokenIdExt], target: CacheLevel
     ) -> bool:
         """Prefetch matched storage while preserving request retention policies and deadlines."""
+    def start_prefetch_reuse(
+        self, reuse_scope: ReuseScope, input_tokens: Sequence[TokenIdExt], target: CacheLevel
+    ) -> tuple[_KVCache | None, int]:
+        """Start an async prefetch on an isPrefetch=True cache and return (cache, disk_blocks_migrated)."""
     def probe_reuse(
         self,
         reuse_scope: ReuseScope | None = None,
@@ -2015,6 +2070,11 @@ class KVCacheManager:
         reuse_scope: ReuseScope | None = None,
         input_tokens: Sequence[TokenIdExt] | None = None,
     ) -> bytes | None: ...
+    def has_disk_resident_prefix(
+        self,
+        reuse_scope: ReuseScope | None = None,
+        input_tokens: Sequence[TokenIdExt] | None = None,
+    ) -> bool: ...
     def resize(self, cache_level: CacheLevel, quota: int, best_efforts: bool = False) -> bool: ...
     def get_quota(self, cache_level: CacheLevel) -> int: ...
     def get_storage_statistics(self, cache_level: CacheLevel = ...) -> list[StorageStatistics]: ...
@@ -2030,6 +2090,10 @@ class KVCacheManager:
     def record_request_resumed(self) -> None: ...
     def get_and_reset_iteration_suspend_resume_stats(self) -> tuple[int, int]: ...
     def get_and_reset_iteration_disk_prefetch_blocks(self) -> int: ...
+    def maintain_host_reserve(self) -> int:
+        """Settle finished disk transfers and refill the host reserve; returns moved host pages."""
+        ...
+    def get_and_reset_disk_io_stats(self, include_pool_stats: bool = True) -> DiskIoStats: ...
     def get_and_reset_iteration_cached_tokens_by_level(self) -> list[int]: ...
     def get_and_reset_iteration_connector_cached_tokens(self) -> int: ...
     def get_and_reset_iteration_reused_blocks_by_level(
@@ -2053,6 +2117,10 @@ class KVCacheManager:
     @property
     def any_remote_level_failed(self) -> bool:
         """Whether any remote level failed on this rank (a transfer, or its donor went away). Lock-free."""
+        ...
+    @property
+    def disk_failure_count(self) -> int:
+        """Monotonic count of disk I/O failures observed by this manager. Lock-free."""
         ...
     @property
     def tokens_per_block(self) -> int: ...

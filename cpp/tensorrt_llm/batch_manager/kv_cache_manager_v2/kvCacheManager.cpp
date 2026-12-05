@@ -988,6 +988,35 @@ bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens,
     return cache->prefetch(target);
 }
 
+std::pair<std::shared_ptr<KvCache>, int64_t> KvCacheManager::startPrefetchReuse(
+    ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    TLLM_CHECK_WITH_INFO(mMemoryState == MemoryState::kActive, "Cache memory is not ready for prefetch");
+    if (target < kHotLevel || target >= mStorage->numCacheLevels())
+        throw std::out_of_range("Prefetch target is outside the configured cache tiers");
+    _unlinkPagesOfFailedRemoteLevels();
+    auto reuseMatch = matchReuse(reuseScope, inputTokens, knownNoDigest);
+    auto cache = std::make_shared<KvCache>(*this, std::move(reuseScope), std::nullopt, std::move(reuseMatch),
+        std::nullopt, KvCache::PriorityCb{}, std::nullopt, knownNoDigest, false, std::nullopt, /*isPrefetch=*/true);
+    int64_t blocksMigrated = 0;
+    try
+    {
+        if (!cache->prefetch(target, &blocksMigrated))
+        {
+            cache->close();
+            return {nullptr, 0};
+        }
+    }
+    catch (...)
+    {
+        cache->close();
+        throw;
+    }
+    return {std::move(cache), blocksMigrated};
+}
+
 BlockRadixTree::ReuseMatch KvCacheManager::matchReuse(
     ReuseScope const& reuseScope, TokenSpan inputTokens, bool knownNoDigest) const
 {
@@ -1053,6 +1082,70 @@ std::optional<BlockKey> KvCacheManager::probeFirstNewBlockKey(
     BlockKey const previousKey
         = blockIndex == 0 ? RootBlock::makeKey(reuseScope) : match.blocks[BlockOrdinal{blockIndex - 1}]->key;
     return Block::makeKey(previousKey, inputTokens.begin() + begin, static_cast<size_t>(blockSize), knownNoDigest);
+}
+
+bool KvCacheManager::hasDiskResidentPrefix(ReuseScope reuseScope, TokenSpan inputTokens, bool knownNoDigest) const
+{
+    KVCM2_REJECT_IF_POISONED();
+    auto const apiLock = lockShared();
+    if (!mStorage->hasDiskLevel())
+    {
+        return false;
+    }
+    auto const match = matchReuse(reuseScope, inputTokens, knownNoDigest);
+    if (match.blocks.empty())
+    {
+        return false;
+    }
+    auto const pageNeedsDisk = [this](CommittedPage const* page)
+    {
+        return page != nullptr
+            && (mStorage->cacheTier(page->cacheLevel) == CacheTier::DISK
+                || (page->diskIoTicket && page->diskIoTicket->query() == DiskReadStatus::kPending));
+    };
+    LifeCycleId const numLc = mStorage->numLifeCycles();
+    auto const& lcs = lifeCycles();
+    BlockOrdinal const numBlocks = match.blocks.size();
+    for (LifeCycleId lc{0}; lc < numLc; ++lc)
+    {
+        LifeCycle const& lifeCycle = lcs.getLifeCycle(lc);
+        auto const policy = reusePolicy(lifeCycle);
+        if (policy == ReusePolicy::PRIVATE || policy == ReusePolicy::OPTIONAL)
+        {
+            continue;
+        }
+        if (lcs.isSsm(lc))
+        {
+            // Prefetch only reads the matched endpoint SSM checkpoint, never earlier intermediate snapshots.
+            if (pageNeedsDisk(match.blocks.back()->getPage(lc)))
+            {
+                return true;
+            }
+            continue;
+        }
+        auto const stale = getStaleRange(lifeCycle, match.numTokens, tokensPerBlock());
+        // SINK_REQUIRED_ONLY loads only sink blocks [0, stale.beg); REQUIRED loads sink + active window.
+        BlockOrdinal const sinkEnd = std::min(stale.beg, numBlocks);
+        for (BlockOrdinal ord{0}; ord < sinkEnd; ++ord)
+        {
+            if (pageNeedsDisk(match.blocks[ord]->getPage(lc)))
+            {
+                return true;
+            }
+        }
+        if (policy == ReusePolicy::SINK_REQUIRED_ONLY)
+        {
+            continue;
+        }
+        for (BlockOrdinal ord = std::max(stale.end, sinkEnd); ord < numBlocks; ++ord)
+        {
+            if (pageNeedsDisk(match.blocks[ord]->getPage(lc)))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // ---- Memory pool queries --------------------------------------------------
@@ -1600,6 +1693,29 @@ int64_t KvCacheManager::getAndResetIterationDiskPrefetchBlocks()
     return numBlocks;
 }
 
+size_t KvCacheManager::maintainHostReserve()
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    if (mMemoryState != MemoryState::kActive)
+    {
+        return 0;
+    }
+    return mStorage->maintainHostReserve();
+}
+
+DiskIoStats KvCacheManager::getAndResetDiskIoStats(bool includePoolStats)
+{
+    KVCM2_API_GUARD();
+    auto const apiLock = lockExclusive();
+    return mStorage->getAndResetDiskIoStats(includePoolStats);
+}
+
+uint64_t KvCacheManager::diskFailureCount() const noexcept
+{
+    return mStorage ? mStorage->diskFailureCount() : 0;
+}
+
 void KvCacheManager::commitCachedTokensByLevel(CountsByLevel const& counts)
 {
     TLLM_CHECK_DEBUG(std::all_of(counts.begin(), counts.end(), [](int64_t count) { return count >= 0; }));
@@ -2053,6 +2169,25 @@ void KvCacheManager::adjust()
             "defragment, which relocates pages and invalidates indices an ACTIVE cache holds");
 
     CacheLevel numLevels = mStorage->numCacheLevels();
+    bool anyLevelNeedsAdjustment = false;
+    for (CacheLevel level{0}; level < numLevels; ++level)
+    {
+        if (_needAdjustment(level))
+        {
+            anyLevelNeedsAdjustment = true;
+            break;
+        }
+    }
+    if (anyLevelNeedsAdjustment && mStorage->hasDiskLevel())
+    {
+        mStorage->flushDiskIo();
+        if (mStorage->hasHeldFailedDiskPage())
+        {
+            // Stamp cooldown so callers back off instead of retrying rebalance every check interval.
+            mLastAdjustmentTime = nowSeconds();
+            throw DiskIoError("Cannot adjust KV pools while a held page carries a disk I/O failure");
+        }
+    }
     for (CacheLevel level{0}; level < numLevels; ++level)
     {
         if (_needAdjustment(level))

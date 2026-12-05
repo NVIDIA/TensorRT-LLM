@@ -26,6 +26,7 @@
 #include "kv_cache_manager_v2/sparseCacheKernels.h"
 #include "kv_cache_manager_v2/stagingBuffer.h"
 #include "kv_cache_manager_v2/storageManager.h"
+#include "kv_cache_manager_v2/utils/copyUtils.h"
 #include "kv_cache_manager_v2/utils/hostMemBacking.h"
 #include "kv_cache_manager_v2/utils/math.h"
 
@@ -890,6 +891,16 @@ std::optional<HostMemPlacement> KvCacheIntrospection::probeHostMemPlacement(size
 
     placement.nodePageCounts = residentPagesPerNode(base);
     return placement;
+}
+
+void KvCacheIntrospection::injectDiskIoFaultsForTesting(uint64_t readFailures, uint64_t writeFailures) noexcept
+{
+    tensorrt_llm::batch_manager::kv_cache_manager_v2::injectDiskIoFaultsForTesting(readFailures, writeFailures);
+}
+
+void KvCacheIntrospection::setDiskIoPausedForTesting(bool paused) noexcept
+{
+    tensorrt_llm::batch_manager::kv_cache_manager_v2::setDiskIoPausedForTesting(paused);
 }
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

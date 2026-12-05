@@ -69,7 +69,35 @@ Page::~Page()
                 s.setSlotId(slotId());
                 s.readyEvent = std::move(readyEvent);
                 resetSlot();
-                manager->releaseSlot(lifeCycle, cacheLevel, std::move(s));
+                if (manager->lockStepDiskIo())
+                {
+                    diskIoTicket.reset();
+                    diskBackgroundWrite.reset();
+                    pendingWriteOutTicket.reset();
+                    manager->releaseSlot(lifeCycle, cacheLevel, std::move(s));
+                }
+                else
+                {
+                    auto holdTicket = std::move(diskIoTicket);
+                    auto bgWrite = diskBackgroundWrite.lock();
+                    diskBackgroundWrite.reset();
+                    if (pendingWriteOutTicket && pendingWriteOutTicket->query() == DiskReadStatus::kPending)
+                    {
+                        if (holdTicket && holdTicket->query() == DiskReadStatus::kPending
+                            && holdTicket != pendingWriteOutTicket)
+                        {
+                            if (bgWrite)
+                            {
+                                promoteBackgroundDiskWrites(*bgWrite);
+                            }
+                            static_cast<void>(holdTicket->wait());
+                        }
+                        holdTicket = std::move(pendingWriteOutTicket);
+                        bgWrite.reset();
+                    }
+                    manager->releaseSlot(
+                        lifeCycle, cacheLevel, std::move(s), std::move(holdTicket), std::move(bgWrite));
+                }
             }
         });
 }
@@ -262,9 +290,19 @@ SharedPtr<CommittedPage> UncommittedPage::convertToCommitted(
     {
         committed->inheritRetention(retentionSource != nullptr ? *retentionSource : *this);
     }
-    // Move slot id to the committed page; invalidate our slot.
+    // Move slot id, ready event, and disk I/O tracking to the committed page; invalidate our slot.
     committed->setSlotId(slotId()); // asserts valid
     committed->readyEvent = std::move(readyEvent);
+    committed->ioFailed = ioFailed;
+    bool const hadDiskTickets = diskIoTicket != nullptr || pendingWriteOutTicket != nullptr;
+    committed->diskIoTicket = std::move(diskIoTicket);
+    committed->diskBackgroundWrite = std::move(diskBackgroundWrite);
+    committed->pendingWriteOutTicket = std::move(pendingWriteOutTicket);
+    diskBackgroundWrite.reset();
+    if (hadDiskTickets)
+    {
+        manager->rebindPageInDiskBatches(this, committed);
+    }
     resetSlot();
     readyEvent = CachedCudaEvent::makeNull();
 
@@ -565,6 +603,14 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
     { kvCache._recordDroppedPages(pages, cacheLevel); };
     if (!pages.empty())
     {
+        storeMgr->waitForPageIo(pages);
+        for (auto const& page : pages)
+        {
+            if (page->ioFailed)
+            {
+                throw DiskIoError("Disk read failed for KV cache page; refusing to resume with corrupted KV data");
+            }
+        }
         TypedVec<PoolGroupIndex, SlotCount> requirements(storeMgr->numPoolGroups(kHotLevel), 0);
         for (auto const& page : pages)
             if (page->cacheLevel != kHotLevel)
@@ -572,6 +618,19 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
         storeMgr->prepareFreeSlots(
             kHotLevel, requirements, migrationRecorder, dropRecorder, kvCache.localityDomainId());
         storeMgr->batchedMigrate(kHotLevel, pages, migrationRecorder, kvCache.localityDomainId());
+        if (storeMgr->hasDiskLevel()
+            && std::any_of(
+                pages.begin(), pages.end(), [](SharedPtr<Page> const& p) { return p->diskIoTicket != nullptr; }))
+        {
+            storeMgr->waitForPageIo(pages);
+            for (auto const& page : pages)
+            {
+                if (page->ioFailed)
+                {
+                    throw DiskIoError("Disk read failed for KV cache page; refusing to resume with corrupted KV data");
+                }
+            }
+        }
     }
 
     // Wait for all ready events on KvCache's stream (deduplicated).
