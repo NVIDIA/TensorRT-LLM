@@ -7852,7 +7852,9 @@ class PyExecutor:
             num_pending_request_id_releases=len(
                 self._pending_request_id_releases) +
             len(self._cp_ready_request_id_releases) +
-            len(getattr(self, "_overlap_deferred_request_id_releases", {})))
+            len(getattr(self, "_overlap_deferred_request_id_releases", {})),
+            local_request_id_releases=(tuple(self._pending_request_id_releases)
+                                       if self.dist.cp_size > 1 else ()))
         any_error = any(vector[0] > 0 for vector in vectors)
         any_timeout = any(vector[2] > 0 for vector in vectors)
 
@@ -11103,17 +11105,14 @@ class PyExecutor:
                 self._publish_rank_observations(all_rank_states)
                 return
 
-    def _exchange_cp_request_id_releases(
-            self, all_rank_states: List[RankState]) -> None:
+    def _exchange_cp_request_id_releases(self) -> None:
         """Forward a retirement only after every CP owner has freed the request."""
-        if self.dist.cp_size == 1 or not any(
-                state.rank == self.dist.tp_rank
-                and state.num_pending_request_id_releases
-                for state in all_rank_states):
+        if self.dist.cp_size == 1:
             return
-        releases_by_cp = self.dist.cp_allgather(tuple(
-            self._pending_request_id_releases),
-                                                small_payload=True)
+        releases_by_cp = self.adp_router.take_cp_request_id_releases(
+            tuple(self._pending_request_id_releases))
+        if not any(releases_by_cp):
+            return
         self._pending_request_id_releases.clear()
         if self.dist.mapping.cp_rank != 0:
             return
@@ -11212,13 +11211,16 @@ class PyExecutor:
                         self._pending_request_id_releases) +
                     len(self._cp_ready_request_id_releases) + len(
                         getattr(self, "_overlap_deferred_request_id_releases",
-                                {})))
+                                {})),
+                    local_request_id_releases=(tuple(
+                        self._pending_request_id_releases) if self.dist.cp_size
+                                               > 1 else ()))
                 if remote_tail_adp:
                     self._select_remote_tail_phase(all_rank_states, context_ids,
                                                    generation_ids)
             else:
                 connector_error = None
-            self._exchange_cp_request_id_releases(all_rank_states)
+            self._exchange_cp_request_id_releases()
             if self.enable_iter_perf_stats:
                 self._stats_has_pending_work = any(
                     state.iter_stats.has_pending_work

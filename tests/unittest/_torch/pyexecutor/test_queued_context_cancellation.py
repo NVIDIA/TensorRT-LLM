@@ -13,6 +13,7 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from tensorrt_llm._torch.disaggregation.orchestration.pp_termination import (
@@ -32,7 +33,7 @@ from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest, PythonRequestInputs
 from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue, WaitingQueue
-from tensorrt_llm._torch.pyexecutor.scheduler.rank_state import RankState
+from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter
 from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import PriorityWaitingQueue
 from tensorrt_llm.bindings.executor import (
     FinishReason,
@@ -626,6 +627,7 @@ def test_cp_replicas_retire_before_admitting_id_reuse(
     executor.dist.world_size = 2
     executor.dist.cp_size = 2
     executor.dist.mapping = SimpleNamespace(tp_group=[0], pp_rank=0, cp_rank=0)
+    executor.adp_router = DefaultADPRouter(executor.dist)
     executor._stage_responses = False
     executor._free_request_resources = Mock()
     executor._release_multimodal_resources = Mock()
@@ -656,6 +658,7 @@ def test_cp_replicas_retire_before_admitting_id_reuse(
     other._pending_request_id_releases = []
     other._cp_ready_request_id_releases = []
     other._cp_retired_request_ids = {}
+    other.adp_router = DefaultADPRouter(other.dist)
     other._free_request_resources = Mock()
     other._release_multimodal_resources = Mock()
 
@@ -669,12 +672,13 @@ def test_cp_replicas_retire_before_admitting_id_reuse(
     with pytest.raises(ValueError, match="already in use"):
         executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
 
-    pending = RankState(rank=0, num_pending_request_id_releases=1)
     first_exchange = Mock(return_value=[[(request_id, None)], []])
     executor.dist.cp_allgather = first_exchange
     other.dist.cp_allgather = first_exchange
-    executor._exchange_cp_request_id_releases([pending])
-    other._exchange_cp_request_id_releases([pending])
+    executor.adp_router._cp_request_id_releases = None
+    other.adp_router._cp_request_id_releases = None
+    executor._exchange_cp_request_id_releases()
+    other._exchange_cp_request_id_releases()
     executor._gather_and_publish_responses([])
     if gather_all:
         other._gather_and_publish_responses([])
@@ -686,8 +690,10 @@ def test_cp_replicas_retire_before_admitting_id_reuse(
     second_exchange = Mock(return_value=[[], [(request_id, None)]])
     executor.dist.cp_allgather = second_exchange
     other.dist.cp_allgather = second_exchange
-    executor._exchange_cp_request_id_releases([pending])
-    other._exchange_cp_request_id_releases([pending])
+    executor.adp_router._cp_request_id_releases = None
+    other.adp_router._cp_request_id_releases = None
+    executor._exchange_cp_request_id_releases()
+    other._exchange_cp_request_id_releases()
     executor._gather_and_publish_responses([])
     if gather_all:
         other._gather_and_publish_responses([])
@@ -718,8 +724,10 @@ def test_cp_replicas_retire_before_admitting_id_reuse(
     )
     executor.dist.cp_allgather = next_exchange
     other.dist.cp_allgather = next_exchange
-    executor._exchange_cp_request_id_releases([pending])
-    other._exchange_cp_request_id_releases([pending])
+    executor.adp_router._cp_request_id_releases = None
+    other.adp_router._cp_request_id_releases = None
+    executor._exchange_cp_request_id_releases()
+    other._exchange_cp_request_id_releases()
     executor._gather_and_publish_responses([])
     if gather_all:
         other._gather_and_publish_responses([])
@@ -731,12 +739,61 @@ def test_cp_replicas_retire_before_admitting_id_reuse(
     last_exchange = Mock(return_value=[[], tuple(other._pending_request_id_releases)])
     executor.dist.cp_allgather = last_exchange
     other.dist.cp_allgather = last_exchange
-    executor._exchange_cp_request_id_releases([pending])
-    other._exchange_cp_request_id_releases([pending])
+    executor.adp_router._cp_request_id_releases = None
+    other.adp_router._cp_request_id_releases = None
+    executor._exchange_cp_request_id_releases()
+    other._exchange_cp_request_id_releases()
     executor._gather_and_publish_responses([])
     if gather_all:
         other._gather_and_publish_responses([])
         assert request_id not in other._response_channel.result_wait_queues
+    assert request_id not in executor._response_channel.result_wait_queues
+    assert (
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+        == request_id
+    )
+
+
+def test_cp_inline_retirement_releases_id_only_after_both_owners_report(
+    executor: PyExecutor,
+) -> None:
+    request_id = 1 << 40
+    executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+    item = executor.executor_request_queue.request_queue.get_nowait()
+    request = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+    executor.enable_attention_dp = True
+    executor.gather_all_responses = False
+    executor.dist.cp_size = 2
+    executor.dist.world_size = 2
+    executor.dist.tp_rank = 0
+    executor.dist.has_cp_helix = True
+    executor.dist.mapping = SimpleNamespace(tp_group=[0], pp_rank=0, cp_rank=0)
+    executor.dist.cp_allgather_int64 = lambda row: np.asarray([row, row])
+    executor.dist.tp_allgather_int64 = lambda row: np.asarray([row])
+    executor.dist.tp_gather = lambda responses: [responses]
+    executor.dist.cp_allgather = Mock(side_effect=AssertionError("object gather is unnecessary"))
+    executor.adp_router = DefaultADPRouter(executor.dist)
+    executor._stage_responses = False
+    executor._free_request_resources = Mock()
+    executor._release_multimodal_resources = Mock()
+    executor._response_channel.register([request_id], Mock())
+
+    executor._do_terminate_request(request)
+    with pytest.raises(ValueError, match="already in use"):
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+
+    executor.adp_router.gather_all_rank_states(
+        [],
+        num_pending_request_id_releases=1,
+        local_request_id_releases=tuple(executor._pending_request_id_releases),
+    )
+    executor._exchange_cp_request_id_releases()
+    executor._gather_and_publish_responses([])
+
+    assert executor.dist.cp_allgather.call_count == 0
+    assert executor._pending_request_id_releases == []
     assert request_id not in executor._response_channel.result_wait_queues
     assert (
         executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))

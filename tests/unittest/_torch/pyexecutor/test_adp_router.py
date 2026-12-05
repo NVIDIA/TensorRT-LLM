@@ -100,6 +100,21 @@ def _as_state_payload(values):
     return np.asarray(values, dtype=np.int64)
 
 
+def _cp_rank_row(requests=0, tokens=0, pending=0, releases=()):
+    fits_inline = len(releases) <= 32 and all(
+        0 <= request_id < 1 << 63 and (parent is None or 0 <= parent < 1 << 63)
+        for request_id, parent in releases
+    )
+    values = [
+        value
+        for request_id, parent in releases
+        if fits_inline
+        for value in (request_id, -1 if parent is None else parent)
+    ]
+    values.extend([0, -1] * (32 - len(values) // 2))
+    return [requests, tokens, pending, len(releases) if fits_inline else -1, *values]
+
+
 def _assert_allgathered_state(dist, expected_values):
     dist.tp_allgather_int64.assert_called_once()
     (payload,) = dist.tp_allgather_int64.call_args.args
@@ -1004,7 +1019,7 @@ class TestDefaultADPRouter:
         # One row per CP rank: [num_active_requests, num_active_tokens] of this
         # DP rank. The peer CP rank still holds a 20-token request that this CP
         # rank already retired.
-        dist.cp_allgather_int64.return_value = np.array([[1, 10, 0], [2, 30, 0]])
+        dist.cp_allgather_int64.return_value = np.array([_cp_rank_row(1, 10), _cp_rank_row(2, 30)])
         dist.tp_allgather_int64.side_effect = lambda payload: np.asarray([payload])
         router = DefaultADPRouter(dist=dist)
 
@@ -1014,7 +1029,7 @@ class TestDefaultADPRouter:
             connector_poll_failed=connector_poll_failed,
         )
 
-        dist.cp_allgather_int64.assert_called_once_with([1, 10, 0])
+        dist.cp_allgather_int64.assert_called_once_with(_cp_rank_row(1, 10))
         assert state == RankState(
             rank=0,
             num_active_requests=2,
@@ -1046,7 +1061,7 @@ class TestDefaultADPRouter:
                 dist = _mock_dist(tp_rank=dp_rank, tp_size=2, has_cp_helix=has_cp_helix)
                 dist.cp_size = 2
                 dist.cp_allgather_int64.return_value = np.array(
-                    [[0, 0, 0], [0, 0, int(dp_rank == 1)]]
+                    [_cp_rank_row(), _cp_rank_row(pending=int(dp_rank == 1))]
                 )
                 dist.tp_allgather_int64.side_effect = lambda payload: np.asarray([payload])
                 [state] = DefaultADPRouter(dist=dist).gather_all_rank_states(
@@ -1056,6 +1071,65 @@ class TestDefaultADPRouter:
             pending_by_group.append(group)
 
         assert pending_by_group == [[0, 1], [0, 1]]
+
+    @pytest.mark.parametrize("helix", [False, True])
+    def test_cp_retirements_share_load_exchange_without_an_object_gather(self, helix):
+        dist = _mock_dist(tp_rank=0, tp_size=2, has_cp_helix=helix)
+        dist.cp_size = 2
+        local = ((1 << 40, None),)
+        remote = ((1 << 40, 0),)
+        dist.cp_allgather_int64.side_effect = lambda row: np.asarray(
+            [row, _cp_rank_row(pending=1, releases=remote)]
+        )
+        dist.tp_allgather_int64.side_effect = lambda payload: np.asarray([payload])
+        router = DefaultADPRouter(dist=dist)
+
+        [state] = router.gather_all_rank_states(
+            [], num_pending_request_id_releases=1, local_request_id_releases=local
+        )
+
+        assert state.num_pending_request_id_releases == 1
+        assert router.take_cp_request_id_releases(local) == (local, remote)
+        dist.cp_allgather.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "records,peer",
+        [
+            (((1 << 63, None),), ((7, None),)),
+            (((1 << 40, 1 << 63),), ((7, None),)),
+            (tuple((index + (1 << 40), None) for index in range(33)), ((7, None),)),
+            (((7, None),), ((1 << 63, None),)),
+        ],
+    )
+    def test_cp_retirements_fall_back_together_for_wide_or_many_ids(self, records, peer):
+        dist = _mock_dist(tp_rank=0, tp_size=2, has_cp_helix=True)
+        dist.cp_size = 2
+        dist.cp_allgather_int64.side_effect = lambda row: np.asarray(
+            [row, _cp_rank_row(pending=len(peer), releases=peer)]
+        )
+        dist.tp_allgather_int64.side_effect = lambda payload: np.asarray([payload])
+        dist.cp_allgather.return_value = [records, peer]
+        router = DefaultADPRouter(dist=dist)
+
+        router.gather_all_rank_states(
+            [], num_pending_request_id_releases=len(records), local_request_id_releases=records
+        )
+
+        assert router.take_cp_request_id_releases(records) == (records, peer)
+        dist.cp_allgather.assert_called_once_with(records, small_payload=True)
+
+    def test_cp_parked_retirement_is_a_fetch_hint_not_an_object_gather(self):
+        dist = _mock_dist(tp_rank=0, tp_size=2, has_cp_helix=True)
+        dist.cp_size = 2
+        dist.cp_allgather_int64.side_effect = lambda row: np.asarray([row, _cp_rank_row(pending=1)])
+        dist.tp_allgather_int64.side_effect = lambda payload: np.asarray([payload])
+        router = DefaultADPRouter(dist=dist)
+
+        [state] = router.gather_all_rank_states([], num_pending_request_id_releases=1)
+
+        assert state.num_pending_request_id_releases == 1
+        assert router.take_cp_request_id_releases(()) == ((), ())
+        dist.cp_allgather.assert_not_called()
 
     def test_helix_cp_ranks_route_a_new_request_to_the_same_dp_rank(self):
         # Token counts of the active requests on each (CP rank, DP rank). A
@@ -1088,7 +1162,10 @@ class TestDefaultADPRouter:
             dist = _mock_dist(tp_rank=dp_rank, tp_size=len(dp_ranks), has_cp_helix=True)
             dist.cp_allgather_int64.return_value = np.array(
                 [
-                    [len(active_tokens[(cp, dp_rank)]), sum(active_tokens[(cp, dp_rank)]), 0]
+                    _cp_rank_row(
+                        len(active_tokens[(cp, dp_rank)]),
+                        sum(active_tokens[(cp, dp_rank)]),
+                    )
                     for cp in cp_ranks
                 ]
             )
