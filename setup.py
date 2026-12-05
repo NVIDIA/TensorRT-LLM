@@ -410,6 +410,29 @@ def warn_on_build_skew(precompiled_location: str) -> None:
         f"native build changed ({shown}). {stale}")
 
 
+def precompiled_wheel_member_path(filename: str) -> str:
+    """Return the path ``ZipFile.extract`` writes the member ``filename`` to.
+
+    The path is relative to the extraction directory. This mirrors zipfile's
+    member-name sanitization: '/' becomes os.sep, a drive and leading
+    separators are dropped, and '', '.' and '..' components are removed, so
+    the result never leaves the extraction directory. On Windows, characters
+    that are invalid in file names are then replaced and trailing dots
+    dropped, by the same zipfile helper ZipFile.extract uses.
+    """
+    import zipfile
+
+    name = filename.replace("/", os.sep)
+    if os.path.altsep:
+        name = name.replace(os.path.altsep, os.sep)
+    name = os.path.splitdrive(name)[1]
+    name = os.sep.join(part for part in name.split(os.sep)
+                       if part not in ("", os.curdir, os.pardir))
+    if os.sep == "\\":
+        name = zipfile.ZipFile._sanitize_windows_name(name, os.sep)
+    return name
+
+
 def extract_from_precompiled(precompiled_location: str, package_data: list[str],
                              workspace: str) -> None:
     """Extract package data (binaries and other materials) from a precompiled wheel or local directory to the working directory.
@@ -425,15 +448,40 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
     """
     import fnmatch
     import shutil
+    import stat
     import tarfile
+    import tempfile
     import zipfile
     from urllib.request import urlretrieve
 
     from setuptools.errors import SetupError
 
+    def matches_package_data(path: str) -> bool:
+        """Return whether ``path`` is selected by ``package_data``.
+
+        setuptools globs package_data recursively, so '**/' may match no
+        directory there: 'libs/ucx/**/*' also selects files directly in
+        libs/ucx. Each pattern is therefore also tried with '**/' removed.
+        fnmatch's '*' still matches '/', so patterns such as 'deep_gemm/*.py'
+        keep selecting nested files.
+        """
+        for filename_pattern in package_data:
+            pattern = f"tensorrt_llm/{filename_pattern}"
+            if fnmatch.fnmatchcase(path, pattern) or fnmatch.fnmatchcase(
+                    path, pattern.replace("**/", "")):
+                return True
+        return False
+
     # The packages of MSA_VLLM_PACKAGES, listed here so this function stays
     # self-contained (tests run it outside this module).
     msa_vllm_packages = ("fmha_sm100_q8kv8", "fmha_sm100_prefill_bf16x")
+    # Prefix of the temporary files the wheel writer below swaps into place,
+    # and the whole name tempfile.mkstemp gives them. The next install
+    # removes any that a killed install left in a directory it writes into;
+    # the copy and link walk does not copy or link them from the source.
+    # Other names with the prefix are left alone.
+    temp_prefix = ".precompiled-"
+    temp_name = re.compile(re.escape(temp_prefix) + "[a-z0-9_]{8}")
 
     # Only a local directory can be linked; a wheel or a URL has no build tree
     # to point at.
@@ -453,6 +501,65 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
             "this one, but TRTLLM_PRECOMPILED_LOCATION resolves to the current "
             "directory.")
 
+    # Both the local-directory walk and the wheel writer below prepare each
+    # directory they write into below tensorrt_llm/ with prepare_parent.
+    # Directory links there, such as the ones a build_wheel.py
+    # --linking_install_binary build leaves (tensorrt_llm/libs/ucx points at
+    # the system UCX), are replaced by real directories before the first write
+    # into them. tensorrt_llm and 3rdparty themselves must be directories of
+    # this checkout, or the package would be written, and the staged 3rdparty
+    # trees removed, somewhere else.
+    checkout_root = os.path.realpath(os.curdir)
+    for top in ("tensorrt_llm", "3rdparty"):
+        resolved = os.path.realpath(top)
+        if os.path.commonpath([checkout_root, resolved]) != checkout_root:
+            raise SetupError(
+                f"Refusing to install precompiled artifacts: {top} resolves to "
+                f"{resolved}, outside the checkout {checkout_root}. Make {top} "
+                "a directory of this checkout and rerun the install.")
+        if os.path.lexists(top) and not os.path.isdir(top):
+            raise SetupError(
+                f"Refusing to install precompiled artifacts: {top} is not a "
+                "directory. Make it a directory of this checkout and rerun the "
+                "install.")
+
+    def package_components(path: str) -> list[str]:
+        """Return path and its ancestors below tensorrt_llm, outermost first."""
+        parts = path.split(os.sep)
+        depths = range(2, len(parts) + 1)
+        return [os.sep.join(parts[:depth]) for depth in depths]
+
+    prepared_parents: set[str] = set()
+
+    def prepare_parent(parent: str) -> None:
+        """Make parent a real directory inside the checkout, once per parent.
+
+        Each link from tensorrt_llm down to parent, whether it points at a
+        directory, a file or nothing, is unlinked, never what it points to,
+        and replaced by an empty directory. Temporary files that a killed
+        install left in parent are removed.
+        """
+        if parent in prepared_parents:
+            return
+        for component in package_components(parent):
+            if os.path.islink(component):
+                print(f"Replacing the link {component} -> "
+                      f"{os.readlink(component)} with a real directory.")
+                os.unlink(component)
+                os.mkdir(component)
+        os.makedirs(parent, exist_ok=True)
+        if os.path.commonpath([checkout_root,
+                               os.path.realpath(parent)]) != checkout_root:
+            raise SetupError(
+                f"Refusing to install precompiled artifacts into {parent}: "
+                f"it resolves outside the checkout {checkout_root}.")
+        for name in os.listdir(parent):
+            leftover = os.path.join(parent, name)
+            if temp_name.fullmatch(name) and not stat.S_ISDIR(
+                    os.lstat(leftover).st_mode):
+                os.unlink(leftover)
+        prepared_parents.add(parent)
+
     # Handle local directory (assuming repo structure)
     if os.path.isdir(precompiled_location):
         precompiled_location = os.path.abspath(precompiled_location)
@@ -469,6 +576,8 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
         # Walk through all files and match using fnmatch (consistent with wheel extraction)
         for root, dirs, files in os.walk(source_tensorrt_llm):
             for filename in files:
+                if temp_name.fullmatch(filename):
+                    continue
                 src_file = os.path.join(root, filename)
                 # Get path relative to precompiled_location (e.g., "tensorrt_llm/libs/libtensorrt_llm.so")
                 rel_path = os.path.relpath(src_file, precompiled_location)
@@ -492,17 +601,13 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
                     if not any(dst_file.startswith(d) for d in allowed_dirs):
                         continue
 
-                # Check if file matches any pattern using fnmatch (same as wheel extraction)
-                for filename_pattern in package_data:
-                    if fnmatch.fnmatchcase(rel_path,
-                                           f"tensorrt_llm/{filename_pattern}"):
-                        break
-                else:
+                if not matches_package_data(rel_path):
                     continue
 
-                dst_dir = os.path.dirname(dst_file)
-                if dst_dir:
-                    os.makedirs(dst_dir, exist_ok=True)
+                # dst_file's directory is now a real directory of this
+                # checkout, so unlinking or replacing dst_file below never
+                # reaches a directory a link points to.
+                prepare_parent(os.path.dirname(dst_file))
                 if link_artifacts:
                     if os.path.lexists(dst_file):
                         os.unlink(dst_file)
@@ -510,9 +615,10 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
                     os.symlink(os.path.abspath(src_file), dst_file)
                 else:
                     print(f"Copying {rel_path} from local directory.")
-                    # Drop a stale symlink from a prior link-mode run so
-                    # copy2 writes a real file instead of following the link
-                    # into the shared build tree.
+                    # Drop a file link, from a prior link-mode run or a
+                    # --linking_install_binary build (the CUDA headers in
+                    # include), so copy2 writes a real file instead of
+                    # following the link into the tree it points to.
                     if os.path.islink(dst_file):
                         os.unlink(dst_file)
                     shutil.copy2(src_file, dst_file)
@@ -600,10 +706,79 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
         else:
             print("Precompiled directory does not contain embedded NCCL-EP "
                   "packages; continuing without NCCL-EP.")
-        stage_visual_gen_native_libs(Path(source_tensorrt_llm) / "libs",
-                                     Path("tensorrt_llm/libs"),
+        source_libs = Path(source_tensorrt_llm) / "libs"
+        source_manifest = source_libs / "visual_gen_native.json"
+        libs = os.path.join("tensorrt_llm", "libs")
+        # As for a wheel below: a link at libs is replaced before VisualGen
+        # staging writes into it or removes stale files from it.
+        if source_manifest.is_file() or os.path.isdir(libs):
+            prepare_parent(libs)
+        stage_visual_gen_native_libs(source_libs,
+                                     Path(libs),
                                      link=link_artifacts)
         return
+
+    def check_destination(file: zipfile.ZipInfo, destination: str) -> None:
+        """Refuse a member whose destination conflicts with the checkout.
+
+        The member is refused if a component of its directory exists but is
+        not a directory, or if it is a file and destination is a real
+        directory. A link component is replaced by a real directory before
+        the first write, so nothing at or below one is inspected.
+        """
+        directory = destination if file.is_dir() else os.path.dirname(
+            destination)
+        for component in package_components(directory):
+            if os.path.islink(component):
+                return
+            if os.path.lexists(component) and not os.path.isdir(component):
+                raise SetupError(
+                    f"Refusing to extract {file.filename} from the precompiled "
+                    f"wheel: {component} is not a directory. Remove it and "
+                    "rerun the install.")
+        if not file.is_dir() and os.path.isdir(
+                destination) and not os.path.islink(destination):
+            raise SetupError(
+                f"Refusing to extract {file.filename} from the precompiled "
+                f"wheel: {destination} is a directory. Remove it and rerun "
+                "the install.")
+
+    # The umask can only be read by setting it. A new file gets
+    # 0o666 & ~umask, the mode ZipFile.extract's open() would give it.
+    umask = os.umask(0)
+    os.umask(umask)
+
+    def write_member(wheel: zipfile.ZipFile, file: zipfile.ZipInfo,
+                     destination: str) -> None:
+        """Write the member file to destination through a temporary file.
+
+        os.replace swaps the new file in, so a file symlink left by a
+        TRTLLM_PRECOMPILED_LINK=1 install is replaced instead of written
+        through into the build tree it points to, and destination never holds
+        a partial file. An existing regular file keeps its mode.
+        """
+        if file.is_dir():
+            prepare_parent(destination)
+            return
+        parent = os.path.dirname(destination)
+        prepare_parent(parent)
+        fd, tmp = tempfile.mkstemp(dir=parent, prefix=temp_prefix)
+        try:
+            with os.fdopen(fd, "wb") as target, wheel.open(file) as source:
+                shutil.copyfileobj(source, target)
+            try:
+                existing = os.lstat(destination)
+            except FileNotFoundError:
+                existing = None
+            if existing is not None and stat.S_ISREG(existing.st_mode):
+                mode = stat.S_IMODE(existing.st_mode)
+            else:
+                mode = 0o666 & ~umask
+            os.chmod(tmp, mode)
+            os.replace(tmp, destination)
+        except BaseException:
+            os.unlink(tmp)
+            raise
 
     # Handle local file or remote URL
     if os.path.isfile(precompiled_location):
@@ -646,21 +821,13 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
                 f"Precompiled wheel {wheel_path} predates MSA packaging and "
                 "does not contain fmha_sm100. Use a precompiled wheel built "
                 "with MSA packaging support.")
-        if os.path.islink(dst_fmha):
-            os.unlink(dst_fmha)
-        elif os.path.isdir(dst_fmha):
-            shutil.rmtree(dst_fmha)
-        for msa_package in msa_vllm_packages:
-            dst_msa = os.path.join("3rdparty", msa_package)
-            if os.path.islink(dst_msa):
-                os.unlink(dst_msa)
-            elif os.path.isdir(dst_msa):
-                shutil.rmtree(dst_msa)
         dst_nccl_extensions = os.path.join("3rdparty", "nccl_extensions")
-        if os.path.islink(dst_nccl_extensions):
-            os.unlink(dst_nccl_extensions)
-        elif os.path.isdir(dst_nccl_extensions):
-            shutil.rmtree(dst_nccl_extensions)
+        # Select every member and its destination before the first write, so
+        # a refused destination leaves the checkout as it was.
+        # (member, directory) pairs extracted below 3rdparty, and
+        # (member, destination) pairs written into tensorrt_llm.
+        to_extract: list[tuple[zipfile.ZipInfo, str]] = []
+        to_write: list[tuple[zipfile.ZipInfo, str]] = []
         for file in wheel.filelist:
             # Skip yaml files
             if file.filename.endswith(".yaml"):
@@ -676,19 +843,13 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
             if file.filename.startswith(
                     tuple(f"{name}/"
                           for name in ("fmha_sm100", *msa_vllm_packages))):
-                print(
-                    f"Extracting and including {file.filename} from precompiled wheel."
-                )
-                wheel.extract(file, path="3rdparty")
+                to_extract.append((file, "3rdparty"))
                 continue
 
             # NCCL-EP is a top-level namespace package in the wheel. Stage it
             # beneath 3rdparty for package_dir, matching build_wheel.py.
             if file.filename.startswith(("nccl/ep/", "nccl/_extensions/")):
-                print(
-                    f"Extracting and including {file.filename} from precompiled wheel."
-                )
-                wheel.extract(file, path=dst_nccl_extensions)
+                to_extract.append((file, dst_nccl_extensions))
                 continue
 
             # Skip .py files EXCEPT for generated C++ extension wrappers
@@ -702,18 +863,85 @@ def extract_from_precompiled(precompiled_location: str, package_data: list[str],
                 if not any(file.filename.startswith(d) for d in allowed_dirs):
                     continue
 
-            for filename_pattern in package_data:
-                if fnmatch.fnmatchcase(file.filename,
-                                       f"tensorrt_llm/{filename_pattern}"):
-                    break
-            else:
+            if not matches_package_data(file.filename):
                 continue
+            # The destination is the path ZipFile.extract would use.
+            destination = precompiled_wheel_member_path(file.filename)
+            check_destination(file, destination)
+            to_write.append((file, destination))
+
+        # A file cannot also be the directory of another member, in
+        # tensorrt_llm or in a staged 3rdparty tree.
+        planned = to_write + [
+            (file,
+             os.path.join(directory, precompiled_wheel_member_path(
+                 file.filename))) for file, directory in to_extract
+        ]
+        planned_directories: set[str] = set()
+        for file, destination in planned:
+            directory = destination if file.is_dir() else os.path.dirname(
+                destination)
+            planned_directories.update(package_components(directory))
+        for file, destination in planned:
+            if not file.is_dir() and destination in planned_directories:
+                raise SetupError(
+                    f"Refusing to extract {file.filename} from the precompiled "
+                    f"wheel: {destination} is also a directory of other wheel "
+                    "members.")
+
+        # VisualGen staging below writes the manifest's libraries into libs,
+        # so a libs that cannot hold them is refused here.
+        libs = os.path.join("tensorrt_llm", "libs")
+        visual_gen_manifest = "tensorrt_llm/libs/visual_gen_native.json"
+        has_visual_gen = visual_gen_manifest in wheel.namelist()
+        if has_visual_gen:
+            check_destination(wheel.getinfo(visual_gen_manifest),
+                              os.path.join(libs, "visual_gen_native.json"))
+
+        # The staging roots are replaced below. Refuse one that is neither a
+        # directory nor a link before removing any of them.
+        staging_roots = (dst_fmha, *(os.path.join("3rdparty", name)
+                                     for name in msa_vllm_packages),
+                         dst_nccl_extensions)
+        for root in staging_roots:
+            if os.path.lexists(root) and not os.path.islink(
+                    root) and not os.path.isdir(root):
+                raise SetupError(
+                    "Refusing to extract the precompiled wheel: "
+                    f"{root} is not a directory. Remove it and rerun the "
+                    "install.")
+
+        if os.path.islink(dst_fmha):
+            os.unlink(dst_fmha)
+        elif os.path.isdir(dst_fmha):
+            shutil.rmtree(dst_fmha)
+        for msa_package in msa_vllm_packages:
+            dst_msa = os.path.join("3rdparty", msa_package)
+            if os.path.islink(dst_msa):
+                os.unlink(dst_msa)
+            elif os.path.isdir(dst_msa):
+                shutil.rmtree(dst_msa)
+        if os.path.islink(dst_nccl_extensions):
+            os.unlink(dst_nccl_extensions)
+        elif os.path.isdir(dst_nccl_extensions):
+            shutil.rmtree(dst_nccl_extensions)
+        for file, directory in to_extract:
             print(
                 f"Extracting and including {file.filename} from precompiled wheel."
             )
-            wheel.extract(file)
+            wheel.extract(file, path=directory)
+        for file, destination in to_write:
+            print(
+                f"Extracting and including {file.filename} from precompiled wheel."
+            )
+            write_member(wheel, file, destination)
+        # VisualGen staging writes into libs, or removes stale VisualGen
+        # files from a libs directory, so a link there is replaced like the
+        # parent of any other member. A libs it does not touch is left as is.
+        if has_visual_gen or os.path.isdir(libs):
+            prepare_parent(libs)
         stage_visual_gen_native_libs(zipfile.Path(wheel, "tensorrt_llm/libs/"),
-                                     Path("tensorrt_llm/libs"))
+                                     Path(libs))
 
 
 precompiled: str | None = os.getenv("TRTLLM_USE_PRECOMPILED")
