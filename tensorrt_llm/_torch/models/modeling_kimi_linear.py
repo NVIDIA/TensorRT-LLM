@@ -300,6 +300,12 @@ _K31_PUBLISHED_ONE_LAUNCH_MAX_M = min(
     _K31_PUBLISHED_EXPERTS_MAX_M,
     int(os.environ.get("TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_ONE_LAUNCH_MAX_M", "0")),
 )
+# The one launch releases the one-kernel tail when a CTA's last unit is written, before the CTA publishes, for
+# steps of TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_EARLY_TAIL_MIN_M rows and more (default 0: after the publish). The
+# tail polls for the fragments, so its launch overlaps the publish and the step's output is the same bits.
+_K31_PUBLISHED_EARLY_TAIL_MIN_M = int(
+    os.environ.get("TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_EARLY_TAIL_MIN_M", "0")
+)
 _K31_PUBLISHED_TILE = 8
 # Pipeline stages of the expert kernels (their shared memory per CTA): all that fit. With 6 stages the two GEMMs
 # of a 6-row step take 5 us longer on GB300.
@@ -3263,9 +3269,12 @@ class KimiK3MoERuntime(nn.Module):
 
     @classmethod
     def _k31_published_launches(cls, m: int) -> tuple:
-        """What an ``m``-row published step launches: its routing-kernel variant, and whether its experts are
-        one launch (``TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_ONE_LAUNCH_MAX_M``)."""
-        return cls._k31_published_variant(m), m <= _K31_PUBLISHED_ONE_LAUNCH_MAX_M
+        """What an ``m``-row published step launches: its routing-kernel variant, whether its experts are
+        one launch (``TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_ONE_LAUNCH_MAX_M``), and whether that launch releases
+        the tail before it publishes (``TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_EARLY_TAIL_MIN_M``)."""
+        one_launch = m <= _K31_PUBLISHED_ONE_LAUNCH_MAX_M
+        early_tail = one_launch and 0 < _K31_PUBLISHED_EARLY_TAIL_MIN_M <= m
+        return cls._k31_published_variant(m), one_launch, early_tail
 
     def _k31_published_experts(
         self, routed_in, route, fused_tail
@@ -3314,7 +3323,7 @@ class KimiK3MoERuntime(nn.Module):
             k31_w4a8_moe_fc12.run_w4a8_moe_fc12(
                 backend.w3_w1_weight, backend.w3_w1_weight_scale, backend.w2_weight, backend.w2_weight_scale,
                 routed_in.fp8_tensor, routed_in.scaling_factor.view(m, -1), h, h_sf, y, *tables,
-                publish=publish, **common,
+                publish=publish, release_before_publish=launches[2], **common,
             )  # fmt: skip
         else:
             gemm.run_w4a8_moe(
@@ -3332,7 +3341,8 @@ class KimiK3MoERuntime(nn.Module):
         captured = torch.cuda.is_current_stream_capturing()
         logger.info_once(
             f"Kimi K3.1 publishing routed experts: {m} rows ({'captured' if captured else 'eager'}"
-            f"{', one launch' if launches[1] else ''})",
+            f"{', one launch' if launches[1] else ''}"
+            f"{', tail released before the publish' if launches[2] else ''})",
             key=f"k31_published_experts_{m}_{captured}",
         )
         return UnfinalizedRoutedOutput(y, topk_weights, e2p.view(m, -1), published=True)

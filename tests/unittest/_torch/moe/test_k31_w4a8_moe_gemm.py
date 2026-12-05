@@ -365,6 +365,9 @@ def test_experts_match_plain_torch(m, num_experts, offset, local, limit, inter):
     # read it two units ahead.
     ahead = [fc12.W4A8MoeFc12Kernel(TILE, size).fc2_two_ahead for size in (INTER, INTER // 2)]
     assert ahead == [False, True]
+    # A launch that does not publish has no tail to release early: the option stays off.
+    early = fc12.W4A8MoeFc12Kernel(TILE, INTER, release_before_publish=True)
+    assert not early.release_before_publish
     buffer_tiles = route.buffer_tiles(limit, local)
     for comp in sorted({fc12.default_comp(inter), fc12.default_comp(INTER), 0}, reverse=True):
         one = experts(*kernel_tables, kernel_tables[2].shape[0], True, buffer_tiles, comp)

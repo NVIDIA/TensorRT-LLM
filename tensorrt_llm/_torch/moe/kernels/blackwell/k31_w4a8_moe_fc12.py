@@ -139,6 +139,9 @@ class W4A8MoeFc12Kernel(W4A8MoeKernel):
         publish: FC2's ``(rank, ranks, capacity, buffers, passes)``, or ``None``.
         comp: FC2 units a CTA with one FC1 unit less takes first (0: plain round-robin; ``None``:
             :func:`default_comp`).
+        release_before_publish: (with ``publish``) a CTA releases the dependents when its last unit is
+            written, before it publishes, instead of after. The dependent is the one-kernel tail, which
+            polls for the fragments: its launch then overlaps the publish. The values are the same.
     """
 
     def __init__(
@@ -151,10 +154,12 @@ class W4A8MoeFc12Kernel(W4A8MoeKernel):
         max_stages: int = 16,
         publish: Optional[tuple] = None,
         comp: Optional[int] = None,
+        release_before_publish: bool = False,
     ):
         super().__init__(
             n_tile, inter, hidden, False, gate_cap, linear_cap, True, max_stages, False, publish
         )
+        self.release_before_publish = bool(release_before_publish) and publish is not None
         # One token-gather warp and one epilogue chunk per unit.
         assert n_tile <= 32, n_tile
         self.mt1, self.kt1 = 2 * inter // MMA_M, hidden // KBLK
@@ -392,6 +397,12 @@ class W4A8MoeFc12Kernel(W4A8MoeKernel):
             self._epilogue12(st, tiled_mma, tile_limit, h_addr, h_sf_addr, y_addr, rounds_addr, nt, bid, nctas,
                              r1, kc, tidx)  # fmt: skip
             if cutlass.const_expr(self.publish is not None):
+                # Only these warps release the dependents (the tail, which does not wait for this grid): they
+                # waited for the grid before this one, so every grid before this one is complete by now.
+                if cutlass.const_expr(self.release_before_publish):
+                    # The tail polls for the fragments and turns the slot only when it has all of them, and
+                    # this warp's slot was read before its units: the tail may start under the publish.
+                    _griddepcontrol_launch_dependents()
                 self._publish(
                     y_addr, pub_mc, pub_rows, pub_line, tidx, pub_index, pub_weight, pub_slot
                 )
@@ -404,9 +415,8 @@ class W4A8MoeFc12Kernel(W4A8MoeKernel):
                     self._publish(
                         y_addr, pub_mc, pub_rows, more, tidx, pub_index, pub_weight, pub_slot
                     )
-                # Only these warps release the dependents (the tail, which does not wait for this grid): they
-                # waited for the grid before this one, so every grid before this one is complete by now.
-                _griddepcontrol_launch_dependents()
+                if cutlass.const_expr(not self.release_before_publish):
+                    _griddepcontrol_launch_dependents()
         if cutlass.const_expr(self.publish is None):
             _griddepcontrol_launch_dependents()
 
@@ -816,9 +826,17 @@ class W4A8MoeFc12Kernel(W4A8MoeKernel):
 # ---------------------------------------------------------------------- launch
 @functools.cache
 def _compiled(n_tile: int, inter: int, hidden: int, gate_cap: float, linear_cap: float, max_stages: int,
-              comp: int, publish: Optional[tuple] = None):  # fmt: skip
+              comp: int, publish: Optional[tuple] = None, release_before_publish: bool = False):  # fmt: skip
     kernel = W4A8MoeFc12Kernel(
-        n_tile, inter, hidden, gate_cap, linear_cap, max_stages, publish, comp
+        n_tile,
+        inter,
+        hidden,
+        gate_cap,
+        linear_cap,
+        max_stages,
+        publish,
+        comp,
+        release_before_publish,
     )
     dev = torch.device("cuda")
     i32 = torch.zeros(64, dtype=torch.int32, device=dev)
@@ -875,11 +893,13 @@ def run_w4a8_moe_fc12(
     max_stages: int = 16,
     publish: Optional[dict] = None,
     comp: Optional[int] = None,
+    release_before_publish: bool = False,
 ) -> None:
     """FC1 and FC2 of the routed experts in one launch on the current stream (inputs not validated): the
     operands of :func:`.k31_w4a8_moe_gemm.run_w4a8_moe`'s FC1 launch and FC2 launch, with the same results in
     ``h``, ``h_sf`` and ``y`` (and through ``publish``). ``workspace``: ``workspace_bytes`` zeroed bytes; the
-    launch counts its FC1 rounds in it and leaves it zero."""
+    launch counts its FC1 rounds in it and leaves it zero. ``release_before_publish``: see
+    :class:`W4A8MoeFc12Kernel`."""
     num_experts = w1.shape[0]
     inter, hidden = w1.shape[1] // 2, 2 * w1.shape[2]
     assert w2.shape[0] == num_experts and w2.shape[1] == hidden and 2 * w2.shape[2] == inter
@@ -889,7 +909,8 @@ def run_w4a8_moe_fc12(
                          None if publish is None else (int(publish['rank']), int(publish['ranks']),
                                                        int(publish['capacity']),
                                                        int(publish['buffers']),
-                                                       publish_passes(publish['capacity'], hidden)))  # fmt: skip
+                                                       publish_passes(publish['capacity'], hidden)),
+                         bool(release_before_publish) and publish is not None)  # fmt: skip
     pub = publish or {}
     grid = _pair.num_sms()
     if pub:

@@ -22,6 +22,9 @@ a time.
 
 ``one_launch``: FC1 and FC2 of the published chain are one launch (``k31_w4a8_moe_fc12``), with the same bits.
 
+``early_tail``: the one launch releases the tail before it publishes (``release_before_publish``), with the
+same bits.
+
 ``layout``: how the 8 ranks hold the routed experts (``LAYOUTS``).
 """
 
@@ -117,7 +120,15 @@ class _Chain:
     """One rank's operands and the two chains of a step of up to ``max_rows`` tokens."""
 
     def __init__(
-        self, rank, tail, gamma, up_weight, max_rows=8, one_launch=False, layout="tp4_ep2"
+        self,
+        rank,
+        tail,
+        gamma,
+        up_weight,
+        max_rows=8,
+        one_launch=False,
+        layout="tp4_ep2",
+        early_tail=False,
     ):
         from tensorrt_llm._torch.moe.kernels.blackwell import (
             k31_w4a8_moe_fc12,
@@ -127,6 +138,7 @@ class _Chain:
 
         self.gemm, self.route = k31_w4a8_moe_gemm, k31_w4a8_route
         self.fc12, self.one_launch = k31_w4a8_moe_fc12, one_launch
+        self.early_tail = early_tail
         self.tail, self.gamma, self.up_weight = tail, gamma, up_weight
         local, inter = LAYOUTS[layout]
         self.rank, self.max_rows, self.local = rank, max_rows, local
@@ -196,7 +208,7 @@ class _Chain:
         if publish and self.one_launch:
             self.fc12.run_w4a8_moe_fc12(
                 self.w1, self.w1_sf, self.w2, self.w2_sf, self.xq, self.xsf, self.h, self.h_sf, y, *tables,
-                publish=target, **common,
+                publish=target, release_before_publish=self.early_tail, **common,
             )  # fmt: skip
         else:
             self.gemm.run_w4a8_moe(
@@ -249,6 +261,7 @@ def _published_chain(
     max_rows: int = 8,
     one_launch: bool = False,
     layout: str = "tp4_ep2",
+    early_tail: bool = False,
 ):
     rank = tensorrt_llm.mpi_rank()
     torch.cuda.set_device(rank % torch.cuda.device_count())
@@ -271,7 +284,9 @@ def _published_chain(
         assert counts == list(range(1, max_rows + 1)), (
             f"published steps are built for {counts} tokens"
         )
-        chain = _Chain(rank, tail, gamma.cuda(), up_weight.cuda(), max_rows, one_launch, layout)
+        chain = _Chain(
+            rank, tail, gamma.cuda(), up_weight.cuda(), max_rows, one_launch, layout, early_tail
+        )
         if max_rows > 8:
             # One and two tokens, full and partial MMA groups, every routing tile.
             counts = [1, 2, 6, 8, 9, 12, 16, 17, 18, 23, 24, 25, 30, 31, 32]
@@ -348,9 +363,9 @@ def _published_tail_available() -> bool:
 )
 @pytest.mark.parametrize("mpi_pool_executor", [8], indirect=True)
 @pytest.mark.parametrize("max_rows, layout", [(8, "tp4_ep2"), (32, "tp4_ep2"), (32, "tp8_ep1")])
-@pytest.mark.parametrize("one_launch", [False, True])
+@pytest.mark.parametrize("one_launch, early_tail", [(False, False), (True, False), (True, True)])
 def test_k31_published_experts_match_the_tail_that_sums_the_rows(
-    mpi_pool_executor, one_launch, max_rows, layout
+    mpi_pool_executor, one_launch, early_tail, max_rows, layout
 ):
     tp_size = mpi_pool_executor.num_workers
     torch.manual_seed(0)
@@ -358,6 +373,6 @@ def test_k31_published_experts_match_the_tail_that_sums_the_rows(
     up_weight = (torch.randn(HIDDEN, LATENT) * 0.02).to(torch.bfloat16)
     results = mpi_pool_executor.map(
         _published_chain,
-        *zip(*[(tp_size, gamma, up_weight, max_rows, one_launch, layout)] * tp_size),
+        *zip(*[(tp_size, gamma, up_weight, max_rows, one_launch, layout, early_tail)] * tp_size),
     )
     assert all(results)
