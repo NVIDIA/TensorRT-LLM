@@ -404,8 +404,9 @@ class OpenAIDisaggregatedService(OpenAIService):
                 # When need_ctx=False the gen server handles full generation and
                 # must not see client-supplied disaggregated handoff params. The
                 # benchmark-only path above is the only trusted source here.
-                if not benchmark_gen_only:
-                    gen_req = request.model_copy(update={"disaggregated_params": None})
+                # Keep the same request object for the local router reservation.
+                if not benchmark_gen_only and request.disaggregated_params is not None:
+                    request.disaggregated_params = None
                 if self._output_length_priority is not None:
                     # No context phase, so no prompt length to predict from; a priority the
                     # client sent must not go ahead of the predicted ones.
