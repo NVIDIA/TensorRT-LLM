@@ -38,6 +38,7 @@ from ...distributed.ops import (
     LamportResult,
     bf16_oproj_ar_finish_enabled,
     push_bf16_projection,
+    push_fp8_projection,
 )
 from ...model_config import ModelConfig
 from ...pyexecutor.breakable_cuda_graph import eager_on_graph, is_in_breakable_cuda_graph
@@ -861,6 +862,14 @@ class KimiKDALinearAttention(nn.Module):
                 and push_bf16_projection(core_2d, self.o_proj.weight, ar_push)
             ):
                 # BF16 o_proj push GEMM: the GEMM stored its rows into the Lamport slots.
+                out = ar_push.output
+            if (
+                out is None
+                and ar_push is not None
+                and not pushes
+                and push_fp8_projection(core_2d, self.o_proj, ar_push)
+            ):
+                # FP8 o_proj push GEMM: the same for the FP8 block-scale o_proj.
                 out = ar_push.output
             if (
                 out is None

@@ -1242,6 +1242,15 @@ _K3_AR_FINISH_FUSED = False
 # its stores wait for the o_proj grid, so the o_proj -> A_mid boundary leaves the critical path
 # (the post-attention collective sandwich as two PDL grids). Same bits.
 _K3_ULL_OPROJ_SANDWICH = False
+# Block-border A_mid (TRTLLM_KIMI_K31_BLOCK_BORDER_AR_PUSH=1, off by default; with A_mid's in-place
+# read): a layer at a block border (layer_idx % attn_res_block_size == 0) restarts the running
+# prefix sum, so its mix after attention has no prefix to add the attention output to, and without
+# one the attention block reduces its o_proj output itself (the GEMM, an all-reduce kernel, then the
+# mix on the reduced tensor). With the switch that mix adds the attention output to a zero prefix,
+# which is the A_mid of every other layer: o_proj keeps its pushed all-reduce and A_mid reads or
+# finishes it. bf16(0 + x) is x and the mix on it is the same arithmetic, so the layer produces the
+# same bits (an attention output element that is -0 or an FP32 subnormal comes out as +0).
+_K31_BLOCK_BORDER_AR_PUSH = os.environ.get("TRTLLM_KIMI_K31_BLOCK_BORDER_AR_PUSH", "0") == "1"
 
 
 class _DeferredMoEResidual(NamedTuple):
@@ -1387,6 +1396,28 @@ def _k3_attn_res_pdl_lamport(
         float(norm.eps),
         _rms_norm_eps(output_norm),
     )
+
+
+def _k31_block_border_zero_prefix(
+    rows: torch.Tensor,
+    block_residual: torch.Tensor,
+    proj: nn.Linear,
+    norm: KimiK3RMSNorm,
+    output_norm: nn.Module,
+) -> Optional[torch.Tensor]:
+    """Block-border A_mid: a zero prefix sum shaped like ``rows`` (the layer's ``[M, H]`` rows)
+    where A_mid on such a prefix can read its addend from a Lamport workspace
+    (``_k3_attn_res_lamport_applies``), else ``None``: the switch is off, the mix would not run the
+    PDL kernel, or the zeros would need a new buffer during graph capture. The zeros are shared
+    and read-only: A_mid writes the sum to a new tensor."""
+    if (
+        not _K31_BLOCK_BORDER_AR_PUSH
+        or rows.dim() != 2
+        or not _k3_attn_res_lamport_applies(rows, block_residual, proj, norm, output_norm)
+    ):
+        return None
+    zeros = _k3_zero_residual(rows.numel(), rows.device)
+    return None if zeros is None else zeros.view(rows.shape)
 
 
 def _k3_attn_res_pdl_moe_add(
@@ -1841,6 +1872,12 @@ class _Fp8BlockScaleWeightReadLinear(nn.Module):
     def supports_prequantized_input(self) -> bool:
         """Whether a producer may hand this GEMM an FP8 activation in CuTe layout."""
         return _rubin_mxfp8_is_available()
+
+    @property
+    def fp8_low_m_gemm(self) -> Fp8BlockScaleLowMGemmRange:
+        """The generic FP8 block-scale ``Linear``'s attribute of this name: the rows on which forward runs the
+        low-M GEMM on ``weight`` and ``weight_scale`` (none on SM107, where that GEMM reads a repacked scale)."""
+        return Fp8BlockScaleLowMGemmRange() if _rubin_mxfp8_is_available() else self._low_m
 
     @staticmethod
     def quantize_weight(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -5447,10 +5484,21 @@ class KimiLinearDecoderLayer(nn.Module):
         else:
             hidden_states = self.input_layernorm(hidden_states)
 
+        border_zero_prefix = None
         if self.layer_idx % self.attn_res_block_size == 0:
             block_residual[num_snapshots].copy_(prefix_sum)
             num_snapshots += 1
             valid_block_residual = block_residual[:num_snapshots]
+            if not (self.is_kda and sliced is not None):
+                # Block-border A_mid: the running sum restarts here, and A_mid may add the
+                # attention output to zeros instead of taking it as an already reduced tensor.
+                border_zero_prefix = _k31_block_border_zero_prefix(
+                    prefix_sum,
+                    valid_block_residual,
+                    self.mlp_res_proj,
+                    self.mlp_res_norm,
+                    self.post_attention_layernorm,
+                )
             prefix_sum = None
 
         # Attention is head-TP over every row: KDA rows are gathered in and its
@@ -5464,7 +5512,7 @@ class KimiLinearDecoderLayer(nn.Module):
         # own griddepcontrol.wait (every grid before, A_mid included, has then completed).
         # (Not with KDA row slicing: its reduce-scatter needs the gathered tensor.)
         attn = self.linear_attn if self.is_kda else self.self_attn
-        attn.ar_result_in_place = (
+        attn.ar_result_in_place = border_zero_prefix is not None or (
             prefix_sum is not None
             and not (self.is_kda and sliced is not None)
             and _k3_attn_res_lamport_applies(
@@ -5488,7 +5536,24 @@ class KimiLinearDecoderLayer(nn.Module):
         attn.ar_result_in_place = False
         attn.ar_finish_deferred = False
 
-        if prefix_sum is None:
+        border_mix = None
+        if border_zero_prefix is not None and isinstance(
+            hidden_states, (LamportResult, LamportPending)
+        ):
+            # Block-border A_mid: bf16(0 + attention output) is the restarted prefix sum.
+            border_mix = _k3_attn_res_pdl_lamport(
+                border_zero_prefix,
+                hidden_states,
+                valid_block_residual,
+                self.mlp_res_proj,
+                self.mlp_res_norm,
+                self.post_attention_layernorm,
+            )
+            if border_mix is None:
+                hidden_states = hidden_states.materialize()
+        if border_mix is not None:
+            prefix_sum, hidden_states = border_mix
+        elif prefix_sum is None:
             prefix_sum = hidden_states
             hidden_states = _apply_attn_res_and_rmsnorm(
                 prefix_sum,
