@@ -15,12 +15,10 @@
 
 """V2 attention subgraph adapter: a dispatcher over per-family recipes.
 
-Importing a module of ``_RECIPE_MODULES`` registers its ``RECIPE`` with
-:mod:`moduleperf.recipes.subgraph`; a CSV ``recipe`` value is then resolved
-through that registry.  Recipe modules keep torch/CUDA imports inside function
-bodies, so row validation and dry runs stay CPU-only.  ``run()`` returns the
-whole measured chain and ``stage_callables()`` the per-stage slices in
-``RECIPE.stages`` order.
+A CSV ``recipe`` value is resolved through :mod:`moduleperf.recipes.subgraph`,
+which imports the recipe module on first lookup; row validation and dry runs
+stay CPU-only.  ``run()`` returns the whole measured chain and
+``stage_callables()`` the per-stage slices in ``RECIPE.stages`` order.
 
 Synthetic seeds: weights use ``stable_seed("moduleperf-weight", candidate_id,
 random_seed, recipe)`` (see :func:`weight_seed`), inputs use
@@ -32,20 +30,12 @@ blocks from ``RECIPE`` and the recipe's ``geometry`` / ``step`` introspection.
 from __future__ import annotations
 
 import dataclasses
-import importlib
 from typing import Any, Callable, Mapping, Sequence
 
 from ..inputs.synthetic import input_seed, stable_seed
-from ..recipes.subgraph import ChainStage, SubgraphRecipe, get_recipe, load_impl
+from ..recipes.subgraph import ChainStage, SubgraphRecipe, get_recipe, load_impl, recipes
 from ..specs import CaseSpec, RunContext, RunSpec
 from .base import InputPack, ModuleAdapterBase, ModuleHandle, version_incompatible_errors_as_skip
-
-#: Modules exporting a registered attention ``RECIPE``.
-_RECIPE_MODULES: tuple[str, ...] = (
-    "moduleperf.recipes.v2_glm5_next_attention",
-    "moduleperf.recipes.v2_inkling2_attention",
-    "moduleperf.recipes.v2_minimax_m3_attention",
-)
 
 #: Activation dtype every recipe measures (the targets' BF16 activations).
 _DTYPES = (None, "bfloat16")
@@ -56,16 +46,11 @@ SEED_POLICY = (
 )
 
 
-def _recipe_modules() -> tuple[Any, ...]:
-    return tuple(importlib.import_module(path) for path in _RECIPE_MODULES)
-
-
 def recipe_names() -> tuple[str, ...]:
-    return tuple(sorted(module.RECIPE.name for module in _recipe_modules()))
+    return tuple(recipes("attention"))
 
 
 def _impl_for(name: str) -> Any:
-    _recipe_modules()  # registers every RECIPE
     return load_impl("attention", name)
 
 

@@ -19,8 +19,9 @@ A V2 ModelCore has no common module shape, so ``v2_subgraph`` adapters never
 reflect over model code.  Each family supplies a recipe module implementing
 :class:`SubgraphRecipeImpl`; the adapters dispatch on ``case.recipe``.
 
-Recipe modules are imported lazily so the registry stays importable on a
-CPU-only control node.
+``RECIPE_MODULES`` names the module of every recipe; a module is imported
+(registering its ``RECIPE``) on first lookup.  Recipe modules keep torch/CUDA
+imports inside function bodies, so lookups stay CPU-only.
 """
 
 from __future__ import annotations
@@ -77,7 +78,23 @@ class SubgraphRecipeImpl(Protocol):
         """
 
 
+# CSV ``recipe`` value -> module of this package whose import registers it.
+RECIPE_MODULES: Mapping[str, str] = {
+    "inkling2_router_experts_nvfp4": "v2_inkling2_moe",
+    "beam_router_experts_nvfp4": "v2_beam_moe",
+    "glm5_next_router_experts_fp8": "v2_glm5_next_moe",
+    "inkling2_prologue_paged_attention": "v2_inkling2_attention",
+    "glm5_next_sparse_mla_decode": "v2_glm5_next_attention",
+    "minimax_m3_sparse_decode": "v2_minimax_m3_attention",
+}
+
 _RECIPES: dict[str, SubgraphRecipe] = {}
+
+
+def _import_recipe(name: str) -> None:
+    module = RECIPE_MODULES.get(name)
+    if module is not None and name not in _RECIPES:
+        importlib.import_module(f"{__package__}.{module}")
 
 
 def register(recipe: SubgraphRecipe) -> SubgraphRecipe:
@@ -89,10 +106,13 @@ def register(recipe: SubgraphRecipe) -> SubgraphRecipe:
 
 
 def recipes(module: str | None = None) -> Mapping[str, SubgraphRecipe]:
+    for name in RECIPE_MODULES:
+        _import_recipe(name)
     return {k: v for k, v in sorted(_RECIPES.items()) if module is None or v.module == module}
 
 
 def get_recipe(module: str, name: str) -> SubgraphRecipe:
+    _import_recipe(name)
     recipe = _RECIPES.get(name)
     if recipe is None or recipe.module != module:
         known = ", ".join(recipes(module)) or "<none>"
@@ -110,6 +130,7 @@ def load_impl(module: str, name: str) -> Any:
 
 
 __all__ = [
+    "RECIPE_MODULES",
     "ChainStage",
     "SubgraphRecipe",
     "SubgraphRecipeImpl",

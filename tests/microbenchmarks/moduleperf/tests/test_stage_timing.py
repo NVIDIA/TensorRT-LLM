@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -456,3 +457,19 @@ def test_resume_upgrades_rows_written_before_stage_timing(tmp_path):
     assert upgraded["timing"]["cuda_graph"] is True
     assert upgraded["timing"]["measured_boundary"] == ["unit_recipe"]
     assert upgraded["instrumentation"]["isolation"] == "subprocess"
+
+
+def test_registered_stages_resolve_without_prior_recipe_import():
+    code = (
+        "import sys\n"
+        "from types import SimpleNamespace as S\n"
+        "from moduleperf.runner.report import default_measured_boundary as b\n"
+        "assert b(S(impl='v2_subgraph', module='moe', recipe='beam_router_experts_nvfp4'))"
+        " == ['router', 'experts']\n"
+        "assert b(S(impl='v2_subgraph', module='attention', recipe='minimax_m3_sparse_decode'))"
+        " == ['indexer', 'attention']\n"
+        "assert 'torch' not in sys.modules and 'tensorrt_llm' not in sys.modules\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[2], check=True
+    )

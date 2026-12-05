@@ -10,7 +10,6 @@ validation runs on a CPU-only control node.
 
 from __future__ import annotations
 
-import importlib
 from dataclasses import replace
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -24,20 +23,8 @@ from moduleperf.adapters.base import (
 from moduleperf.adapters.moe_op import _expand_single, _reset_module_handle, _validate_common_row
 from moduleperf.recipes.subgraph import ChainStage, load_impl
 
-# CSV ``recipe`` value -> recipe module; importing a module registers its RECIPE.
-RECIPE_MODULES: Mapping[str, str] = {
-    "inkling2_router_experts_nvfp4": "moduleperf.recipes.v2_inkling2_moe",
-    "beam_router_experts_nvfp4": "moduleperf.recipes.v2_beam_moe",
-    "glm5_next_router_experts_fp8": "moduleperf.recipes.v2_glm5_next_moe",
-}
-
 
 def _impl(name: str) -> Any:
-    import_path = RECIPE_MODULES.get(name)
-    if import_path is None:
-        known = ", ".join(sorted(RECIPE_MODULES))
-        raise ValueError(f"unsupported moe v2_subgraph recipe {name!r}; registered: {known}")
-    importlib.import_module(import_path)
     return load_impl("moe", name)
 
 
@@ -117,4 +104,4 @@ class MoeV2SubgraphAdapter:
 
 MoeSubgraphAdapter = MoeV2SubgraphAdapter
 
-__all__ = ["RECIPE_MODULES", "MoeSubgraphAdapter", "MoeV2SubgraphAdapter"]
+__all__ = ["MoeSubgraphAdapter", "MoeV2SubgraphAdapter"]

@@ -14,9 +14,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from moduleperf.adapters.moe_subgraph import RECIPE_MODULES, MoeV2SubgraphAdapter, _impl
+from moduleperf.adapters.moe_subgraph import MoeV2SubgraphAdapter, _impl
 from moduleperf.recipes import v2_beam_moe, v2_glm5_next_moe
-from moduleperf.recipes.subgraph import ChainStage, get_recipe
+from moduleperf.recipes.subgraph import ChainStage, get_recipe, recipes
 
 torch = pytest.importorskip("torch", reason="moduleperf recipe construction requires CPU torch")
 
@@ -65,7 +65,7 @@ def _expand(row: dict[str, str]):
 # --------------------------------------------------------------------------- registry
 
 
-@pytest.mark.parametrize("name", sorted(RECIPE_MODULES))
+@pytest.mark.parametrize("name", sorted(recipes("moe")))
 def test_every_recipe_is_registered_with_layout_source_and_semantics(name):
     impl = _impl(name)
     recipe = get_recipe("moe", name)

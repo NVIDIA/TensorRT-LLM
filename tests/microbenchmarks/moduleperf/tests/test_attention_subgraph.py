@@ -152,16 +152,15 @@ def test_glm5_next_step_plan_matches_op_tests():
 
 
 def test_dispatch_delegates_to_recipe(monkeypatch):
-    recipe = subgraph.register(
-        subgraph.SubgraphRecipe(
-            name="fake_attention_chain",
-            module="attention",
-            model_core="fake",
-            import_path="fake_attention_recipe",
-            stages=("a", "b"),
-            weight_layout_source="fake.py:1",
-        )
+    recipe = subgraph.SubgraphRecipe(
+        name="fake_attention_chain",
+        module="attention",
+        model_core="fake",
+        import_path="fake_attention_recipe",
+        stages=("a", "b"),
+        weight_layout_source="fake.py:1",
     )
+    monkeypatch.setitem(subgraph._RECIPES, recipe.name, recipe)
     fake = types.ModuleType("fake_attention_recipe")
     fake.RECIPE = recipe
     fake.build = lambda run, ctx: ModuleHandle(None, {"recipe": recipe.name}, {})
@@ -185,9 +184,13 @@ def test_dispatch_delegates_to_recipe(monkeypatch):
         adapter.stage_callables(handle, inputs)
 
 
-def test_table_lists_each_recipe_import_path():
-    for path in dispatch._RECIPE_MODULES:
-        assert importlib.import_module(path).RECIPE.import_path == path
+def test_registry_table_maps_each_recipe_to_its_module():
+    for name, module in subgraph.RECIPE_MODULES.items():
+        path = f"moduleperf.recipes.{module}"
+        recipe = importlib.import_module(path).RECIPE
+        assert (recipe.name, recipe.import_path) == (name, path)
+        assert subgraph.get_recipe(recipe.module, name) is recipe
+    assert set(subgraph.recipes()) == set(subgraph.RECIPE_MODULES)
 
 
 class _Any:
