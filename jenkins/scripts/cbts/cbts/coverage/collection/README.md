@@ -55,7 +55,8 @@ top-level directories when the configured include patterns name literal top-leve
 
 - not a perf stage, a Ray stage (`-Ray-` in the name), or a TensorRT / CPP stage
 - single-GPU and single-node multi-GPU stages, including pre-merge-labeled stages run there
-- multi-node stages remain excluded
+- functional multi-node stages collect through shared-workspace rank synchronization using
+  the topology already exported by Slurm or the EFA launcher
 - not listed in `CBTS_EXCLUDE_STAGES`
 
 Non-CBTS stages get an empty `.coveragerc` and run uninstrumented.
@@ -319,3 +320,55 @@ cd tests/integration/defs
 pytest -p cbts_plugin -vs "accuracy/test_llm_api_pytorch.py::TestLlama3_1_8B::test_nvfp4"
 cd "${JOB_WORKSPACE}" && PYTHONPATH="${CBTS_DIR}" python3 -m cbts.command coverage collection pystart-report --glob '.cbtscov.smoke*.sqlite'
 ```
+
+
+## Functional multi-node collection
+
+`GB200-8_GPUs-2_Nodes-PyTorch-{1,2}` and
+`GB200-8_GPUs-2_Nodes-PyTorch-Post-Merge-{1,2,3}` use `multi_node.py` to synchronize
+persistent MGMN ranks over the shared Slurm workspace. The official-post-merge
+collection gate and existing single-node context channel are unchanged. The
+coverage selector continues to preserve multi-node stages/cases at baseline;
+this is collection support only.
+
+Each test waits for all configured service ranks to switch context before setup, then
+requests an atomic SQLite snapshot from every rank after teardown. Final flush
+proofs travel inside the existing `process_diagnostic` records, so hierarchical
+merges preserve them without a schema change. The final HTML report links
+`multi_node_ranks.json`, which checks the configured ranks and hosts, matching flush tokens,
+coordinator evidence and existing outcome/taint metadata. Old periodic snapshots
+cannot stand in for a missing final flush. Missing acknowledgments taint coverage
+without changing pytest's result. See `COLLECTION.md` for CI acceptance checks.
+
+The twelve measured stages include five GB200 shards (17 configured cases), three
+GB300 2-node/8-GPU shards (17), three GB300 4-node/16-GPU shards (10), and
+`DGX_B300-2_GPUs-2_Nodes-PyTorch-Disagg-PerfSanity-FUNCTIONAL-ONLY-1` (1).
+The EFA shard is functional despite its name; actual performance stages remain
+excluded. MGMN rank 0 on CTX_0 and GEN_0 maps to global coverage ranks 0 and 1.
+Each EFA pytest coordinator uses its own role-scoped marker and flush request;
+completeness requires CTX_0, GEN_0, DISAGG_SERVER and BENCHMARK, both GPU ranks,
+and two distinct worker hosts. Role-scoped requests must not overwrite each other.
+
+Coverage transfers use three explicit attempts with backoff, discard partial
+archives and validate gzip/tar integrity before publishing locally. A nonzero
+SCP status is retryable even when the execution helper returns rather than raises.
+The merged report accepts `--expected-junit '*/results*.xml'` to include executed
+cases whose entire coverage archive is absent. An observed 13/13 cannot conceal
+four executed cases missing from the inputs. The `complete` flag also requires a
+passed, untainted outcome. Reconcile incomplete rows with JUnit: waived tests did
+not execute, and a functional failure can still have every rank's final snapshot.
+Check raw flush proofs separately; neither is a passing coverage sample. This
+report does not change CBTS selection.
+
+Validate every executed case and raw rank snapshot before measuring overhead.
+For A/B, keep the source revision, selected stages, GPU topology, image and test
+configuration identical; force fresh execution without reusing test results.
+Report pytest session duration and collector synchronization/flush time separately
+from queueing, container preparation, transfer and final report generation.
+Rank synchronization logs include phase, role scope and elapsed seconds.
+
+EFA `trtllm-serve` children also save before default SIGTERM termination, including
+Uvicorn's signal replay after graceful shutdown. The process still exits with
+its original signal status. A failed final save closes without LEAVE; EFA's
+strict context channels preserve that incomplete status even if EOF races with
+STOP. Other stages retain their existing channel and signal behavior.
