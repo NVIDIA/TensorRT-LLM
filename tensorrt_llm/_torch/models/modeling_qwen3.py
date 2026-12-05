@@ -128,6 +128,7 @@ class Qwen3DecoderLayer(DecoderLayer):
             layer_idx=layer_idx,
             mapping_with_cp=mapping_with_cp,
             reduce_output=needs_tp_reduce or needs_cp_reduce,
+            cache_context_plan=not self.enable_attention_dp,
         )
 
         self.mlp = GatedMLP(
