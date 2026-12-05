@@ -36,6 +36,7 @@ from diffusers.utils.torch_utils import randn_tensor
 from tensorrt_llm._utils import nvtx_range, prefer_pinned
 from tensorrt_llm.logger import logger
 
+from ...attention.backends.interface import AttentionBackend
 from ...cache import BlockCausalKVCacheManager, RolloutSpec
 from ...cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
 from ...output import CudaPhaseTimer
@@ -47,7 +48,7 @@ from ...utils import (
     postprocess_video_tensor,
     synchronize_media_prepare_status,
 )
-from ..wan.vae_loader import load_wino_vae
+from ..wan.vae_loader import TRTLLM_USE_DIFFUSER_VAE_ENV, _use_diffuser_vae_env, load_wino_vae
 from .action import (
     ACTION_MODE_FORWARD_DYNAMICS,
     crop_action_latent,
@@ -380,6 +381,42 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 f"Cosmos3 Sim does not support CFG parallelism (cfg_size={mapping.cfg_size}): "
                 "a rollout has one prompt and no guidance pass to split."
             )
+        settings = {**PIPELINE_CONFIG_DEFAULTS, **pipeline_config.extra_attrs}
+        fraction = settings["kv_cache_free_gpu_memory_fraction"]
+        if (
+            isinstance(fraction, bool)
+            or not isinstance(fraction, (int, float))
+            or not 0.0 < fraction <= 1.0
+        ):
+            raise ValueError(
+                "pipeline_config.kv_cache_free_gpu_memory_fraction must be in (0, 1], got "
+                f"{fraction!r}."
+            )
+        decode_device = settings["vae_decode_device"]
+        if decode_device is not None:
+            try:
+                device = torch.device(decode_device)
+            except (RuntimeError, TypeError) as error:
+                raise ValueError(
+                    f"pipeline_config.vae_decode_device {decode_device!r} names no device: {error}"
+                ) from error
+            if device.type != "cuda":
+                raise ValueError(
+                    "pipeline_config.vae_decode_device must be a CUDA device, got "
+                    f"{decode_device!r}."
+                )
+            count = torch.cuda.device_count()
+            if device.index is not None and device.index >= count:
+                raise ValueError(
+                    f"pipeline_config.vae_decode_device is {decode_device!r}, and this process "
+                    f"sees {count} CUDA device(s)."
+                )
+        # The rollout encodes and decodes with WinoVae, which the debug switch replaces.
+        if _use_diffuser_vae_env():
+            raise ValueError(
+                "Cosmos3 Sim runs on WinoVae, which has no Diffusers implementation; unset "
+                f"{TRTLLM_USE_DIFFUSER_VAE_ENV}."
+            )
 
     def __init__(self, pipeline_config: DiffusionPipelineConfig) -> None:
         # Before the model is built: nothing is allocated or read for a refused config.
@@ -407,26 +444,43 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         # it was built for.
         self._steps: Optional[FixedStochasticSchedule] = None
         settings = {**PIPELINE_CONFIG_DEFAULTS, **pipeline_config.extra_attrs}
-        # The serving config's history window, applied to the checkpoint's at load.
+        # The serving config's history window, applied to the checkpoint's when its
+        # settings are read.
         self._window = (settings["kv_cache_inference_size"], settings["attention_sink_size"])
-        fraction = settings["kv_cache_free_gpu_memory_fraction"]
-        if (
-            isinstance(fraction, bool)
-            or not isinstance(fraction, (int, float))
-            or not 0.0 < fraction <= 1.0
-        ):
-            raise ValueError(
-                "pipeline_config.kv_cache_free_gpu_memory_fraction must be in (0, 1], got "
-                f"{fraction!r}."
-            )
-        self._kv_fraction = float(fraction)
+        self._kv_fraction = float(settings["kv_cache_free_gpu_memory_fraction"])
         decode_device = settings["vae_decode_device"]
         self._decode_device = None if decode_device is None else torch.device(decode_device)
-        if self._decode_device is not None and self._decode_device.type != "cuda":
-            raise ValueError(
-                f"pipeline_config.vae_decode_device must be a CUDA device, got {decode_device!r}."
-            )
         self._decode_vae: Optional[WinoVae] = None
+        # The model is built, without its weights: its attention says whether it reads a
+        # K/V cache, and the offloader which components the config offloads.
+        self._check_attention_backend()
+        self._check_decode_device()
+
+    def _check_attention_backend(self) -> None:
+        """Refuse an attention configuration that cannot attend over the K/V cache, naming
+        the setting that rules it out."""
+        attention = self._tf.gen_layers[0].cross_attention
+        backend = attention.attn
+        if backend.support_kv_cache():
+            return
+        name = attention.attn_backend
+        inner = getattr(backend, "inner_backend", backend)
+        if inner is not backend and inner.support_kv_cache():
+            reason = (
+                f"the {type(backend).__name__} layout of parallel attention does not; use "
+                "Ulysses parallelism (parallel_config.ulysses_size)"
+            )
+        elif type(inner).support_kv_cache is AttentionBackend.support_kv_cache:
+            reason = f"the {name} backend does not; set attention_config.backend to CUDNN or TRTLLM"
+        else:
+            config = self.pipeline_config.model_configs["transformer"].attention
+            configured = [
+                f"attention_config.{key}"
+                for key in ("quant_attention_config", "sparse_attention_config")
+                if getattr(config, key, None) is not None
+            ]
+            reason = f"the {name} backend does not with {' and '.join(configured)} set"
+        raise ValueError(f"Cosmos3 Sim attends over a K/V cache, and {reason}.")
 
     @property
     def extra_param_specs(self) -> dict[str, ExtraParamSchema]:
@@ -537,11 +591,14 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             torch.cuda.synchronize(device)
         return vae
 
-    def load_standard_components(
-        self, checkpoint_dir: str, device: torch.device, skip_components: Optional[list] = None
-    ) -> None:
-        super().load_standard_components(checkpoint_dir, device, skip_components)
+    def _read_checkpoint_settings(self, checkpoint_dir: str) -> None:
+        """The checkpoint's settings, and its rollout under the serving config's history
+        window. Raises, before any weight is read, on a checkpoint that is not a Sim
+        checkpoint and on a window its sinks do not fit."""
+        super()._read_checkpoint_settings(checkpoint_dir)
         self.sim = self.resolver.config().require_rollout().with_window(*self._window)
+        if self.rank != 0:
+            return
         if self.sim.history_frames is None:
             logger.info("Cosmos3 Sim: full history, the K/V cache is sized from free memory.")
         else:
@@ -549,7 +606,19 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 f"Cosmos3 Sim: each chunk attends to {self.sim.sink_frames} sink frames and "
                 f"the {self.sim.history_frames} latent frames before it."
             )
-        self._check_decode_device()
+
+    def torch_compile(self) -> None:
+        super().torch_compile()
+        if self.rank == 0:
+            logger.info(
+                "Cosmos3 Sim: torch.compile wraps the transformer blocks' bidirectional "
+                "forward, which the rollout does not call; its chunk forward runs uncompiled."
+            )
+
+    def load_standard_components(
+        self, checkpoint_dir: str, device: torch.device, skip_components: Optional[list] = None
+    ) -> None:
+        super().load_standard_components(checkpoint_dir, device, skip_components)
         if self._decode_device is not None and self.rank == 0 and self.vae is not None:
             if _gpu_index(self._decode_device) == _gpu_index(torch.device(device)):
                 raise ValueError(
@@ -558,15 +627,16 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 )
             logger.info(f"Cosmos3 Sim: decoding on {self._decode_device}")
             self._decode_vae = self._load_vae(checkpoint_dir, self._decode_device)
-            # The decode GPU's VAE decodes every chunk, and _check_decode_device refuses
-            # the configurations that decode after the rollout: this GPU's VAE encodes
-            # first frames and nothing else.
+            # The decode GPU's VAE decodes every chunk, and the constructor refused the
+            # configurations that decode after the rollout: this GPU's VAE encodes first
+            # frames and nothing else.
             self.vae.release_decoder()
 
     def _check_decode_device(self) -> None:
         """A decode GPU takes the chunks as they finish. Component offloading and
         parallel VAE decode leave the decode until after the rollout, so the serving
-        config may not ask for both. Every rank reads the same config and refuses."""
+        config may not ask for both. Every rank reads the same config and refuses, when
+        the pipeline is constructed."""
         if self._decode_device is None:
             return
         if (
@@ -705,6 +775,13 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         token_ids = self._prompt_token_ids(
             prompt[0], request.max_sequence_length, request.use_system_prompt, system_prompt
         )
+        # Every rank tokenizes the same prompt and refuses alike, before the first frame
+        # is encoded and before the cache is touched.
+        if len(token_ids) > self.sim.text_cache_max_len:
+            raise ValueError(
+                f"prompt of {len(token_ids)} tokens exceeds the checkpoint's text cache of "
+                f"{self.sim.text_cache_max_len} tokens"
+            )
         return torch.tensor([token_ids], dtype=torch.long, device=self.device), None, None, None
 
     def _preprocess_action_first_frame(
@@ -1244,11 +1321,6 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         _, C, _, H, W = prepared.video_latents.shape
         tokens_per_frame = self._latent_tokens_per_frame(H, W)
         text_len = cond_ids.shape[1]
-        if text_len > sim.text_cache_max_len:
-            raise ValueError(
-                f"prompt of {text_len} tokens exceeds the checkpoint's text cache of "
-                f"{sim.text_cache_max_len} tokens"
-            )
         if self._is_warmup and not self._pool_settled:
             self._fit_measuring_pool(tokens_per_frame, prepared.video_latents.shape[2])
         # Building the pool, opening the cache and writing the prompt's K/V run on this

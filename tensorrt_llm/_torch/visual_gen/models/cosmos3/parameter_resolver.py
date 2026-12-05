@@ -301,7 +301,7 @@ class Cosmos3RolloutSettings:
     action_tokens_per_frame: int
     """Action rows packed with each frame."""
     embodiments: Mapping[str, Cosmos3Embodiment]
-    """The declared embodiments by lower-case name."""
+    """The declared embodiments by name as ``normalize_domain_name`` keys it."""
     default_embodiment: str
     """The embodiment of a request that names none: one of ``embodiments``, with a
     domain id."""
@@ -403,7 +403,7 @@ class Cosmos3RolloutSettings:
             raise ValueError("Cosmos3 Sim domain_name list must not be empty.")
         ids = []
         for name in names:
-            spec = self.embodiments.get(str(name).strip().lower())
+            spec = self.embodiments.get(normalize_domain_name(name))
             if spec is None or spec.domain_id is None:
                 raise ValueError(
                     f"The Cosmos3 Sim checkpoint declares no domain id for embodiment "
@@ -564,28 +564,20 @@ def _rollout_window(fields: _RolloutFields) -> tuple[Optional[int], int]:
         f"{CONFIG_FILE}:model.config.attention_sink_size",
         *_rollout_keys("sink_frames", *_ROLLOUT_FILES),
     )
-    # The training config's size and the block's window are the same quantity. A null
-    # in either one is full history.
+    # The training config's size and the block's window are the same quantity: the first
+    # file that declares it wins and a later one that disagrees is reported, as for the
+    # sinks. A null in the winner is full history.
     size = fields.read(
         "rollout.inference_size",
         f"{CONFIG_FILE}:model.config.kv_cache_inference_size",
+        *_rollout_keys("window_frames", *_ROLLOUT_FILES),
         nullable=True,
         required=False,
     )
     if "rollout.inference_size" not in fields.resolved:
-        size = fields.read(
-            "rollout.window_frames",
-            *_rollout_keys("window_frames", *_ROLLOUT_FILES),
-            nullable=True,
-            required=False,
-        )
-        if "rollout.window_frames" not in fields.resolved:
-            raise ValueError(
-                "Cosmos3 config: cannot resolve rollout.inference_size; the checkpoint "
-                "declares neither kv_cache_inference_size nor window_frames."
-            )
-        fields.resolved["rollout.inference_size"] = Resolved(
-            size, CHECKPOINT, fields.where("rollout.window_frames")
+        raise ValueError(
+            "Cosmos3 config: cannot resolve rollout.inference_size; the checkpoint "
+            "declares neither kv_cache_inference_size nor window_frames."
         )
     sinks = fields.whole("rollout.sink_frames", sinks, minimum=0)
     if size is not None:
@@ -595,7 +587,7 @@ def _rollout_window(fields: _RolloutFields) -> tuple[Optional[int], int]:
 
 
 def _rollout_embodiments(fields: _RolloutFields) -> tuple[dict[str, Cosmos3Embodiment], str]:
-    """The declared embodiments by lower-case name, and the default one, which must be
+    """The declared embodiments by normalized name, and the default one, which must be
     among them and have a domain id: a request that names no embodiment is projected
     with its weights."""
     conditioning = (TRANSFORMER_FILE, CHECKPOINT_FILE)
@@ -619,7 +611,10 @@ def _rollout_embodiments(fields: _RolloutFields) -> tuple[dict[str, Cosmos3Embod
             width = spec.get("raw_action_dim", input_action_dim)
         domain_id = spec.get("domain_id")
         source = f"{name!r} in {fields.where('rollout.embodiments')}"
-        embodiments[str(name).lower()] = Cosmos3Embodiment(
+        key = normalize_domain_name(name)
+        if key is None:
+            raise ValueError(f"Cosmos3 config: an embodiment has a blank name ({source}).")
+        embodiments[key] = Cosmos3Embodiment(
             domain_id=None
             if domain_id is None
             else _whole_number(domain_id, "embodiment domain_id", source, minimum=0),
@@ -627,7 +622,7 @@ def _rollout_embodiments(fields: _RolloutFields) -> tuple[dict[str, Cosmos3Embod
             if width is None
             else _whole_number(width, "embodiment action width", source, minimum=1),
         )
-    default = str(default).lower()
+    default = normalize_domain_name(default)
     where = fields.where("rollout.default_embodiment")
     if default not in embodiments:
         raise ValueError(

@@ -28,6 +28,10 @@ from cosmos3_fixtures import bare_resolver, rollout_config
 from cosmos3_fixtures import sim_settings as fixture_sim_settings
 from diffusers import FlowMatchEulerDiscreteScheduler
 
+from tensorrt_llm._torch.visual_gen.attention.backends.interface import (
+    AttentionBackend,
+    AttentionTensorLayout,
+)
 from tensorrt_llm._torch.visual_gen.cache import BlockCausalKVCacheManager, RolloutSpec
 from tensorrt_llm._torch.visual_gen.models.cosmos3 import pipeline_sim
 from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import (
@@ -239,14 +243,43 @@ def test_training_config_window_beats_the_block():
     assert config.require_rollout().history_frames is None
 
 
+class _Backend(AttentionBackend):
+    """An attention backend as the constructor's check sees it."""
+
+    preferred_layout = AttentionTensorLayout.NHD
+
+    def forward(self, q, k=None, v=None, **kwargs):
+        raise NotImplementedError
+
+
+class _CacheBackend(_Backend):
+    """A backend with a K/V cache path, which a quantized or sparse configuration
+    turns off."""
+
+    def __init__(self, reads_cache=True):
+        self.reads_cache = reads_cache
+
+    def support_kv_cache(self):
+        return self.reads_cache
+
+
+class _Layout(_Backend):
+    """A parallel layout around a backend, without a K/V cache path of its own."""
+
+    def __init__(self, inner):
+        self.inner_backend = inner
+
+
 def test_serving_config_reaches_the_pipeline(tmp_path, monkeypatch):
     """The four ``pipeline_config`` keys, from the user to the pipeline: the loader
     checks them against the registered defaults and fills in the unset ones, the
-    constructor takes the cache's share of memory and the decode GPU, and loading
-    applies the window to the checkpoint's rollout and puts a second VAE on the
-    decode GPU, which leaves the first one with its encoder alone. The generic
-    constructor and component loading are replaced by the little of them the Sim
-    pipeline builds on."""
+    constructor takes the cache's share of memory and the decode GPU, reading the
+    checkpoint's settings applies the window to its rollout, and loading puts a second
+    VAE on the decode GPU, which leaves the first one with its encoder alone. A config
+    the rollout cannot run is refused before the model is built, or by the constructor
+    where the built model has to answer; a window the checkpoint cannot take when its
+    settings are read, before any weight. The generic constructor, settings and
+    component loading are replaced by the little of them the Sim pipeline builds on."""
     assert PIPELINE_REGISTRY["Cosmos3NanoSimBimanualPipeline"].defaults == PIPELINE_CONFIG_DEFAULTS
     (tmp_path / "model_index.json").write_text(
         json.dumps({"_class_name": "Cosmos3NanoSimBimanualPipeline"})
@@ -255,24 +288,36 @@ def test_serving_config_reaches_the_pipeline(tmp_path, monkeypatch):
 
     built = []
 
+    serving = SimpleNamespace(
+        mapping=None, backend=_CacheBackend(), backend_name="CUDNN", offloaded=[]
+    )
+    loaded_vaes = []
+
     def generic_init(self, pipeline_config):
         built.append(pipeline_config)
         torch.nn.Module.__init__(self)
         self.pipeline_config = pipeline_config
         self.vae = None
-        self.offloader = SimpleNamespace(requested_components=lambda: [])
+        self.offloader = SimpleNamespace(requested_components=lambda: serving.offloaded)
+        attention = SimpleNamespace(attn=serving.backend, attn_backend=serving.backend_name)
+        self.transformer = SimpleNamespace(gen_layers=[SimpleNamespace(cross_attention=attention)])
+
+    def generic_settings(self, checkpoint_dir):
+        self._resolver = ParameterResolver("qwen3", rollout_config(CHECKPOINT_BLOCK), log=False)
 
     def generic_load(self, checkpoint_dir, device, skip_components=None):
-        self._resolver = ParameterResolver("qwen3", rollout_config(CHECKPOINT_BLOCK), log=False)
         if not skip_components:
             self.vae = self._load_vae(checkpoint_dir, device)
 
     monkeypatch.setattr(Cosmos3OmniMoTPipeline, "__init__", generic_init)
+    monkeypatch.setattr(Cosmos3OmniMoTPipeline, "_read_checkpoint_settings", generic_settings)
     monkeypatch.setattr(Cosmos3OmniMoTPipeline, "load_standard_components", generic_load)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
 
     def load_vae(self, checkpoint_dir, device):
         vae = SimpleNamespace(device=device, has_decoder=True)
         vae.release_decoder = lambda: setattr(vae, "has_decoder", False)
+        loaded_vaes.append(vae)
         return vae
 
     monkeypatch.setattr(Cosmos3SimPipeline, "_load_vae", load_vae)
@@ -281,17 +326,15 @@ def test_serving_config_reaches_the_pipeline(tmp_path, monkeypatch):
         quant_config=None,
         force_dynamic_quantization=False,
         dynamic_weight_quant=False,
-        attention=SimpleNamespace(quant_attention_config=None),
+        attention=SimpleNamespace(quant_attention_config=None, sparse_attention_config=None),
     )
 
-    serving = SimpleNamespace(mapping=None)
-
-    def load(skip_components=None, **pipeline_config):
+    def load(skip_components=None, parallel_vae_size=1, **pipeline_config):
         args = VisualGenArgs(model=checkpoint_dir, pipeline_config=pipeline_config)
         settings = PipelineLoader(args, device="cpu")._resolve_pipeline_config(checkpoint_dir)
         config = SimpleNamespace(
             extra_attrs=settings,
-            parallel=SimpleNamespace(parallel_vae_size=1),
+            parallel=SimpleNamespace(parallel_vae_size=parallel_vae_size),
             model_configs={"transformer": transformer_config},
             visual_gen_mapping=serving.mapping,
         )
@@ -299,6 +342,7 @@ def test_serving_config_reaches_the_pipeline(tmp_path, monkeypatch):
         # The rollout settings come from the checkpoint, which is not read yet.
         with pytest.raises(RuntimeError, match="the checkpoint has not been loaded yet"):
             _ = pipe.sim
+        pipe._read_checkpoint_settings(checkpoint_dir)
         pipe.load_standard_components(checkpoint_dir, torch.device("cuda:0"), skip_components)
         return pipe
 
@@ -325,6 +369,14 @@ def test_serving_config_reaches_the_pipeline(tmp_path, monkeypatch):
     assert load(["vae"], vae_decode_device="cuda:1")._decode_vae is None
 
     assert load(kv_cache_free_gpu_memory_fraction=1)._kv_fraction == 1.0
+    with pytest.raises(ValueError, match="the GPU the rollout runs on"):
+        load(vae_decode_device="cuda:0")
+    with pytest.raises(ValueError, match="Unknown pipeline_config keys"):
+        load(kv_cache_fraction=0.5)
+
+    # Values of the serving config that need nothing else to be judged: refused before
+    # the model is built.
+    built.clear()
     for fraction in (0, -0.5, 1.5, None, "0.5", True):
         with pytest.raises(
             ValueError, match=r"kv_cache_free_gpu_memory_fraction must be in \(0, 1\]"
@@ -332,10 +384,50 @@ def test_serving_config_reaches_the_pipeline(tmp_path, monkeypatch):
             load(kv_cache_free_gpu_memory_fraction=fraction)
     with pytest.raises(ValueError, match="vae_decode_device must be a CUDA device"):
         load(vae_decode_device="cpu")
-    with pytest.raises(ValueError, match="the GPU the rollout runs on"):
-        load(vae_decode_device="cuda:0")
-    with pytest.raises(ValueError, match="Unknown pipeline_config keys"):
-        load(kv_cache_fraction=0.5)
+    with pytest.raises(ValueError, match="vae_decode_device 'gpu1' names no device"):
+        load(vae_decode_device="gpu1")
+    with pytest.raises(ValueError, match=r"'cuda:2', and this process sees 2 CUDA device"):
+        load(vae_decode_device="cuda:2")
+    monkeypatch.setenv("TRTLLM_USE_DIFFUSER_VAE", "1")
+    with pytest.raises(ValueError, match="no Diffusers implementation; unset TRTLLM_USE_DIFF"):
+        load()
+    monkeypatch.delenv("TRTLLM_USE_DIFFUSER_VAE")
+    assert not built
+
+    # What the built model has to answer, without its weights: whether its attention
+    # reads the K/V cache, and whether the decode GPU gets the chunks during the rollout.
+    loaded_vaes.clear()
+    for backend, name, message in (
+        (_Backend(), "VANILLA", "the VANILLA backend does not; set attention_config.backend"),
+        (
+            _Layout(_CacheBackend()),
+            "TRTLLM",
+            r"the _Layout layout of parallel attention does not; use Ulysses",
+        ),
+        (
+            _CacheBackend(reads_cache=False),
+            "CUDNN",
+            "the CUDNN backend does not with attention_config.quant_attention_config set",
+        ),
+    ):
+        serving.backend, serving.backend_name = backend, name
+        transformer_config.attention.quant_attention_config = (
+            SimpleNamespace(ignore_steps=[]) if name == "CUDNN" else None
+        )
+        with pytest.raises(ValueError, match=f"attends over a K/V cache, and {message}"):
+            load()
+    transformer_config.attention.quant_attention_config = None
+    serving.backend, serving.backend_name = _CacheBackend(), "CUDNN"
+    for conflict in (dict(parallel_vae_size=2), dict(offloaded=["vae"])):
+        serving.offloaded = conflict.pop("offloaded", [])
+        with pytest.raises(ValueError, match="needs the chunks decoded during the rollout"):
+            load(vae_decode_device="cuda:1", **conflict)
+    serving.offloaded = []
+    # A window the checkpoint's rollout cannot take is refused when the checkpoint's
+    # settings are read, which is before its weights.
+    with pytest.raises(ValueError, match="200 attention sinks leave no recent frame"):
+        load(attention_sink_size=200)
+    assert not loaded_vaes
 
     # The prompt tower's MLPs all-reduce under tensor parallelism, and the rollout
     # writes the prompt's K/V on each rank alone. Refused before the model is built.
@@ -1256,11 +1348,10 @@ def test_full_history_that_does_not_fit_is_refused_before_the_cache_opens():
     pipe.transformer.write_prompt_kv.assert_not_called()
 
 
-def test_rollout_refuses_audio_and_a_prompt_longer_than_the_text_cache():
-    """Audio is refused, and so is a prompt longer than the checkpoint's text cache,
-    before the K/V cache is opened. A prompt that just fits is pinned whole. Which
-    frames the request gives and how long the prompt is are decided without reading
-    a tensor from the device."""
+def test_rollout_refuses_audio_and_pins_the_prompt():
+    """Audio is refused before the K/V cache is opened. A prompt that fills the text
+    cache is pinned whole. Which frames the request gives and how long the prompt is
+    are decided without reading a tensor from the device."""
     pipe = _envelope_pipe(pool_history=8)
     cache = Mock()
     pipe._kv_cache = cache
@@ -1287,10 +1378,6 @@ def test_rollout_refuses_audio_and_a_prompt_longer_than_the_text_cache():
 
     with pytest.raises(ValueError, match="does not generate audio"):
         begin(16, enable_audio=True)
-    with pytest.raises(
-        ValueError, match="prompt of 513 tokens exceeds the checkpoint's text cache of 512"
-    ):
-        begin(513)
     cache.open.assert_not_called()
 
     rollout = begin(512)
@@ -1352,12 +1439,14 @@ def test_prompt_is_tokenized_without_padding(monkeypatch):
     """The Sim pipeline hands the rollout the prompt's tokens and nothing else: the
     tensor's length is the prompt's length, which is how the rollout knows it without
     reading the device. The model has no negative prompt, so a request's is not
-    tokenized, and no mask is built."""
+    tokenized, and no mask is built. A prompt longer than the checkpoint's text cache
+    is refused here, before the first frame is encoded."""
     tokenized = []
+    tokens = [5, 6, 7, 151645]
 
     def token_ids(self, text, *args):
         tokenized.append(text)
-        return [5, 6, 7, 151645]
+        return tokens
 
     monkeypatch.setattr(Cosmos3OmniMoTPipeline, "_prompt_token_ids", token_ids)
     pipe = _envelope_pipe()
@@ -1375,6 +1464,19 @@ def test_prompt_is_tokenized_without_padding(monkeypatch):
     assert ids.tolist() == [[5, 6, 7, 151645]] and ids.dtype == torch.long
     assert mask is None and negative_ids is None and negative_mask is None
     assert tokenized == ["a prompt"]
+
+    def tokenize():
+        return pipe._tokenize_request_prompts(
+            request, ["a prompt"], None, use_duration_template=False, use_resolution_template=False
+        )
+
+    tokens = [5] * 512
+    assert tokenize()[0].shape == (1, 512)
+    tokens = [5] * 513
+    with pytest.raises(
+        ValueError, match="prompt of 513 tokens exceeds the checkpoint's text cache of 512"
+    ):
+        tokenize()
 
 
 def test_first_frame_is_encoded_alone(monkeypatch):
