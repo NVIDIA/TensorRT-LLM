@@ -106,6 +106,13 @@ tests:
     launch:
       mode: mpi
       world_size: 8
+  # ModelingV2 Mistral Large 4 sm_107: 16 Rubin GPUs over four nodes, tp16 quick DSpark + 1M ISS passkey.
+  - case: accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm107Tp::test_accuracy[tp16-quick] TIMEOUT (90)
+    launch:
+      nodes: 4
+  - case: accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm107Tp::test_passkey_retrieval[tp16_1m] TIMEOUT (90)
+    launch:
+      nodes: 4
   # ModelingV2 Qwen3.8-Flash-Next NVFP4: attention DP over two nodes of four GPUs, three drafts.
   - case: accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_mtp3_gsm8k[dep8] TIMEOUT (60)
     launch:

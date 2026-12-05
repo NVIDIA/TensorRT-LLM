@@ -351,12 +351,44 @@ def check_unified_moe_comm_cells() -> None:
         DRIVEN[c_cell.why] = 1
 
 
+def check_unified_moe_dispatch_c10d_ragged() -> None:
+    """Exercise ragged NCCL dispatch with a real boxed c10d ProcessGroup (Ray / MPI-disabled path).
+
+    Uses a fresh seed, one warmup gather to complete lazy NCCL connect, an asymmetric sleep on
+    rank 0 (no barrier), and current-stream sync only so a missing work.wait() cannot hide.
+    """
+    import time
+
+    import torch.distributed as dist
+
+    dp_pg = dist.group.WORLD.boxed()
+    counts = tuple(600 - 37 * r for r in range(WORLD))
+    # Warm up the c10d communicator so lazy connect does not synchronize ranks below.
+    warm_comm = COMM_HANDLE_CLS(
+        lamport=WS, a2a=None, dp_group=GROUP, dp_pg=dp_pg, hidden=HIDDEN, one_shot_max_rows=512
+    )
+    warm = _dispatch_inputs(counts[RANK], 9001, RANK)
+    unified_dispatch(*warm, counts, warm_comm)
+    torch.cuda.current_stream().synchronize()
+
+    if RANK == 0:
+        time.sleep(0.05)
+    seed = 77777
+    mine = _dispatch_inputs(counts[RANK], seed, RANK)
+    got = unified_dispatch(*mine, counts, warm_comm)
+    torch.cuda.current_stream().synchronize()
+    every = [_dispatch_inputs(counts[r], seed, r) for r in range(WORLD)]
+    for o, r in zip(got, unified_dispatch.reference(every, counts, warm_comm)):
+        _bitwise(o, r, f"moe_dispatch c10d ragged {counts}")
+
+
 MPI_CHECKS: List[Callable[[], None]] = [
     check_allgather_list_cells,
     check_one_shot_eager_cells,
     check_one_shot_graph_cells,
     check_a2a_cells,
     check_unified_moe_comm_cells,
+    check_unified_moe_dispatch_c10d_ragged,
 ]
 
 

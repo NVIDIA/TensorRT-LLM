@@ -15,6 +15,9 @@ from pathlib import Path
 import pytest
 import torch
 
+__extra_import_path__ = ["../../../../../comm"]
+import _rank_job  # noqa: E402 -- needs the path declared above
+
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7),
     reason="requires VR200/SM107",
@@ -31,9 +34,13 @@ _DROPPED_PREFIXES = ("PMIX_", "PMI_", "OMPI_", "SLURM_", "PRTE_")
 
 def _env() -> dict:
     repo_root = _HERE.parents[8]
-    assert (repo_root / "tensorrt_llm").is_dir(), f"expected repo root at {repo_root}"
     env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(repo_root), env.get("PYTHONPATH", "")) if p)
+    installed = importlib.util.find_spec("tensorrt_llm")
+    if installed is None or Path(installed.origin).resolve().parents[1] == repo_root:
+        assert (repo_root / "tensorrt_llm").is_dir(), f"expected repo root at {repo_root}"
+        env["PYTHONPATH"] = os.pathsep.join(
+            p for p in (str(repo_root), env.get("PYTHONPATH", "")) if p
+        )
     return env
 
 
@@ -54,19 +61,7 @@ def test_symm_logits_gather_world4() -> None:
     )
     if len(devices) < _WORLD_SIZE:
         pytest.skip(f"the world-4 cells need {_WORLD_SIZE} devices, {len(devices)} visible")
-    env = dict(_env(), CUDA_VISIBLE_DEVICES=",".join(devices[:_WORLD_SIZE]))
-    completed = subprocess.run(
-        [sys.executable, str(_MATRIX)],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=_constants().DEADLINE_S + _LAUNCHER_GRACE_S,
-    )
-    if completed.returncode != 0:
-        raise AssertionError(
-            f"{_MATRIX.name} exited {completed.returncode}\n"
-            f"--- stdout ---\n{completed.stdout}\n--- stderr ---\n{completed.stderr}"
-        )
+    _rank_job.run("symm_logits_gather", world_size=_WORLD_SIZE, directory=_HERE)
 
 
 @pytest.mark.no_xdist

@@ -575,7 +575,7 @@ class TritonMarkovGate(OpWrapper):
 class TritonMarkovLogits(OpWrapper):
     """`out = base + bias` (fp32 base, bf16 bias) written in place into `out` (unless `out` is
     None), and the row's argmax as int64 with torch.argmax's first-index tie-break. Bit-identical
-    sums; the argmax is exact for rows without NaN."""
+    sums; the argmax matches torch.argmax, including NaN rows."""
 
     ARCHS = frozenset({Arch.SM_107})
     CELLS: tuple[Cell, ...] = (

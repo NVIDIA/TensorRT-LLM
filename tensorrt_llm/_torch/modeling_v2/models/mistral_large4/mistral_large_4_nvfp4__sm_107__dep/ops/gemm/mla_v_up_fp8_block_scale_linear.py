@@ -10,6 +10,7 @@ from __future__ import annotations
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.cute_dsl_fp8_block_scale_linear import (  # noqa: E501
     cute_dsl_fp8_block_scale_linear,
@@ -51,6 +52,7 @@ def v_up_fp8_quantize(lat: torch.Tensor, v_b_t: torch.Tensor) -> tuple[torch.Ten
     scale = torch.empty((padded * heads * v // 32,), dtype=torch.uint8, device=lat.device)
     if rows:
         block_m, block_k, warps, stages = _launch_config(rows)
+        pdl = get_env_enable_pdl()
         v_up_fp8_quantize_kernel[(heads, padded // block_m)](
             lat,
             lat.stride(0),
@@ -67,10 +69,10 @@ def v_up_fp8_quantize(lat: torch.Tensor, v_b_t: torch.Tensor) -> tuple[torch.Ten
             V=v,
             BLOCK_M=block_m,
             BLOCK_K=block_k,
-            USE_PDL=True,
+            USE_PDL=pdl,
             num_warps=warps,
             num_stages=stages,
-            launch_pdl=True,
+            launch_pdl=pdl,
         )
     return codes, scale
 

@@ -14,6 +14,8 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from tensorrt_llm._torch.speculative.vocab_parallel import argmax_combine
+
 
 @triton.jit
 def _round_bf16(x):
@@ -46,7 +48,7 @@ def _attend(q_lat, q_pe, k_ptrs, valid, m_i, l_i, acc, scale, LAT: tl.constexpr,
     return m_new, l_i, acc
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["row_ptr"])
 def draft_attention_partial_kernel(
     q_ptr,
     pool_ptr,
@@ -340,8 +342,7 @@ def markov_logits_kernel(
     if WRITE_OUT:
         tl.store(out_ptr + b * out_s_row + v, x, mask=mask)
     x = tl.where(mask, x, float("-inf"))
-    m = tl.max(x, axis=0)
-    first = tl.min(tl.where(x == m, v, 2147483647), axis=0)
+    m, first = tl.reduce((x, v), axis=0, combine_fn=argmax_combine)
     tl.store(part_max_ptr + b * CHUNKS + chunk, m)
     tl.store(part_idx_ptr + b * CHUNKS + chunk, first)
 
@@ -351,12 +352,11 @@ def argmax_finish_kernel(
     part_max_ptr, part_idx_ptr, out_ptr, CHUNKS: tl.constexpr, CHUNKS_P2: tl.constexpr
 ):
     """The row's first maximum over its chunks: the smallest index among the chunks holding
-    the largest value, torch.argmax's tie-break."""
+    the largest value, torch.argmax's tie-break (including NaN rows)."""
     b = tl.program_id(0).to(tl.int64)
     c = tl.arange(0, CHUNKS_P2)
     mask = c < CHUNKS
     m = tl.load(part_max_ptr + b * CHUNKS + c, mask=mask, other=float("-inf"))
     idx = tl.load(part_idx_ptr + b * CHUNKS + c, mask=mask, other=2147483647)
-    best = tl.max(m, axis=0)
-    first = tl.min(tl.where((m == best) & mask, idx, 2147483647), axis=0)
+    _, first = tl.reduce((m, idx), axis=0, combine_fn=argmax_combine)
     tl.store(out_ptr + b, first.to(tl.int64))

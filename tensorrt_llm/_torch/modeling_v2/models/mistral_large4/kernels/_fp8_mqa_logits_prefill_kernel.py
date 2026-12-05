@@ -488,6 +488,7 @@ class Fp8MqaLogitsPrefillKernel:
                         tidx % 128, cta, num_ctas, num_items, mStarts, mEnds, mLogits, num_rows,
                         num_keys, num_kb, kv_per_split, num_splits,
                     )  # fmt: skip
+            cute.arch.fence_view_async_tmem_load()
             tmem_free_barrier.arrive_and_wait()
             tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr)

@@ -33,6 +33,8 @@ from cutlass.cutlass_dsl import T as _T
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.experimental import primitives as prims
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
 _CFG = globals().get("ML4_CONFIG") or {}
 
 
@@ -3744,5 +3746,5 @@ def ml4_moe(
         block=(THREADS, 1, 1),
         cluster=(1, 1, 1),
         stream=stream,
-        use_pdl=True,
+        use_pdl=get_env_enable_pdl(),
     )

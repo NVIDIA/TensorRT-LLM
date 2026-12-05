@@ -68,6 +68,8 @@ from cutlass.cutlass_dsl import T as _T
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.experimental import primitives as prims
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
 D_NOPE = 512
 D_ROPE = 64
 D_QK = D_NOPE + D_ROPE
@@ -1277,7 +1279,7 @@ def _launch(
         cluster=(cluster_splits, 1, 1),
         stream=stream,
         min_blocks_per_mp=1,
-        use_pdl=True,
+        use_pdl=get_env_enable_pdl(),
     )
 
 
@@ -1342,7 +1344,7 @@ def _launch_direct(
         cluster=(num_splits, 1, 1),
         stream=stream,
         min_blocks_per_mp=1,
-        use_pdl=True,
+        use_pdl=get_env_enable_pdl(),
     )
 
 
@@ -1544,7 +1546,7 @@ def _launch_global_combine(
         grid=(out.shape[0], num_heads, 1),
         block=(128, 1, 1),
         stream=stream,
-        use_pdl=True,
+        use_pdl=get_env_enable_pdl(),
     )
 
 
@@ -1613,7 +1615,7 @@ def _launch_global_direct_partial(
         cluster=(1, 1, 1),
         stream=stream,
         min_blocks_per_mp=1,
-        use_pdl=True,
+        use_pdl=get_env_enable_pdl(),
     )
 
 
@@ -1952,7 +1954,7 @@ def _launch_global_combine_vup(
         grid=(out_i32.shape[0], num_heads, v_blocks),
         block=(128, 1, 1),
         stream=stream,
-        use_pdl=True,
+        use_pdl=get_env_enable_pdl(),
     )
 
 

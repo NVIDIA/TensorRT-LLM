@@ -309,10 +309,11 @@ class CuteDslAllreduceAddRmsnorm(OpWrapper):
       #0`), operands of different row counts (`Mismatched
       residual_tensor.shape[0] on argument #1`), a pointer off 16 B
       (`Misaligned Tensor data on argument #0`).
-    - The kernels launch with PDL and wait on their predecessor before any
-      load; the one-shot kernel releases its dependents at entry (read in
-      the kernel source, not measured). So a PDL-launched successor must
-      wait on it before reading `out` or `residual`.
+    - When PDL is enabled (`TRTLLM_ENABLE_PDL`, default on), the kernels launch
+      with PDL and wait on their predecessor before any load; the one-shot
+      kernel releases its dependents at entry (read in the kernel source, not
+      measured). So a PDL-launched successor must wait on it before reading
+      `out` or `residual`.
 
     Two-shot schedule: `min(ceil(rows / (4 x world)), 256)` producer CTAs,
     each owning (4 x world)-row groups (4 rows per rank, block g x world + r

@@ -33,7 +33,7 @@ from typing import Literal, Sequence
 import torch
 
 __all__ = [
-    "DEFAULT_UGPU_MOE_MAX_BATCH_SIZE",
+    "DEFAULT_UGPU_MOE_MAX_DECODE_ROWS",
     "DEFAULT_UGPU_MOE_MAX_INTER",
     "DEFAULT_UGPU_MOE_MIN_INTER",
     "DEFAULT_VMM_GRANULARITY",
@@ -51,8 +51,8 @@ __all__ = [
 ]
 
 DEFAULT_VMM_GRANULARITY = 2 * 1024 * 1024  # 2 MiB on Rubin VR200
-# Maximum configured batch size for automatic Paradigm-B MoE uGPU duplication.
-DEFAULT_UGPU_MOE_MAX_BATCH_SIZE = 8
+# Maximum decode rows per step for automatic Paradigm-B MoE uGPU duplication (matches 1..8 engine).
+DEFAULT_UGPU_MOE_MAX_DECODE_ROWS = 8
 # Per-rank MoE intermediate width bounds for automatic Paradigm-B ``n_split`` placement.
 DEFAULT_UGPU_MOE_MIN_INTER = 512
 DEFAULT_UGPU_MOE_MAX_INTER = 1024
@@ -258,19 +258,19 @@ def recommend_moe_locality_mode(
     *,
     sms_per_domain: int | None = None,
     required_per_domain: int = 94,
-    max_batch_size: int | None = None,
+    max_decode_rows: int | None = None,
     use_cuda_graph: bool = True,
 ) -> Literal["n_split", "none"]:
     """Choose the load-time Paradigm-B MoE locality mode for a deployment geometry.
 
     Selects ``n_split`` for 128-aligned half-widths in ``[512, 1024]`` (e.g. TP8 ``I=768``) when
-    CUDA graphs are enabled, ``max_batch_size <= DEFAULT_UGPU_MOE_MAX_BATCH_SIZE``, and the GPU
+    CUDA graphs are enabled, ``max_decode_rows <= DEFAULT_UGPU_MOE_MAX_DECODE_ROWS``, and the GPU
     exposes at least ``required_per_domain`` SMs per locality domain; otherwise ``none``.
     """
     del num_experts
     if not use_cuda_graph:
         return "none"
-    if max_batch_size is not None and max_batch_size > DEFAULT_UGPU_MOE_MAX_BATCH_SIZE:
+    if max_decode_rows is not None and max_decode_rows > DEFAULT_UGPU_MOE_MAX_DECODE_ROWS:
         return "none"
     if sms_per_domain is not None and sms_per_domain < required_per_domain:
         return "none"
@@ -289,7 +289,7 @@ def resolve_moe_locality_mode(
     *,
     sms_per_domain: int | None = None,
     required_per_domain: int = 94,
-    max_batch_size: int | None = None,
+    max_decode_rows: int | None = None,
     use_cuda_graph: bool = True,
 ) -> tuple[Literal["none", "n_split", "expert_half"], str | None]:
     """Validate and resolve ``requested_mode`` at load time without silent slow-path fallback.
@@ -305,17 +305,17 @@ def resolve_moe_locality_mode(
             num_experts,
             sms_per_domain=sms_per_domain,
             required_per_domain=required_per_domain,
-            max_batch_size=max_batch_size,
+            max_decode_rows=max_decode_rows,
             use_cuda_graph=use_cuda_graph,
         )
         reason: str | None = None
         if mode == "none" and recommend_moe_locality_mode(moe_inter, num_experts) != "none":
             if not use_cuda_graph:
                 reason = "auto locality skipped with use_cuda_graph=False"
-            elif max_batch_size is not None and max_batch_size > DEFAULT_UGPU_MOE_MAX_BATCH_SIZE:
+            elif max_decode_rows is not None and max_decode_rows > DEFAULT_UGPU_MOE_MAX_DECODE_ROWS:
                 reason = (
-                    f"auto locality skipped for max_batch_size={max_batch_size} "
-                    f"(> {DEFAULT_UGPU_MOE_MAX_BATCH_SIZE})"
+                    f"auto locality skipped for max_decode_rows={max_decode_rows} "
+                    f"(> {DEFAULT_UGPU_MOE_MAX_DECODE_ROWS})"
                 )
             elif sms_per_domain is not None and sms_per_domain < required_per_domain:
                 reason = (
@@ -550,7 +550,7 @@ class LocalityMap:
             dev = torch.cuda.current_device() if device is None else device
             cls.get(dev)
             return True, ""
-        except (ImportError, RuntimeError, OSError) as err:
+        except (AttributeError, ImportError, RuntimeError, OSError) as err:
             return False, str(err)
 
     def sms(self, domain: int) -> list[int]:

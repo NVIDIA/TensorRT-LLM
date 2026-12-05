@@ -10,6 +10,7 @@ import torch
 import triton
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.gemm.cute_dsl_fp8_block_scale_linear import (  # noqa: E501
     cute_dsl_fp8_block_scale_linear,
@@ -37,6 +38,7 @@ def layer_norm_fp8_quantize(
     padded = (rows + SF_TILE_ROWS - 1) // SF_TILE_ROWS * SF_TILE_ROWS
     scale = torch.empty((padded * n // 32,), dtype=torch.uint8, device=x.device)
     if rows:
+        pdl = get_env_enable_pdl()
         layer_norm_fp8_quantize_kernel[(padded,)](
             x,
             x.stride(0),
@@ -48,9 +50,9 @@ def layer_norm_fp8_quantize(
             n,
             float(eps),
             BLOCK_N=triton.next_power_of_2(n),
-            USE_PDL=True,
+            USE_PDL=pdl,
             num_warps=8,
-            launch_pdl=True,
+            launch_pdl=pdl,
         )
     return codes, scale
 

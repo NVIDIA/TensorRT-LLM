@@ -671,8 +671,8 @@ Ml4MoeHandle = Ml4MoeLayer
 class Ml4MoeState:
     """Load-time workspace and compiled CuTe DSL kernel owner for ML4 MoE (1..8 decode tokens).
 
-    All state (workspace tensors, compiled CuTe DSL kernel, per-state pretiled shared cache) lives
-    on this instance rather than module globals.
+    All state (workspace tensors, compiled CuTe DSL kernel, pretiled shared cache) lives on this
+    instance or a caller-provided dict shared across row-count engines built in one load.
     """
 
     def __init__(
@@ -686,6 +686,7 @@ class Ml4MoeState:
         shared: bool = True,
         locality_mode: LocalityModeStr | Literal["auto"] = "none",
         early_ar_release: bool = False,
+        pretiled: Optional[dict[tuple, torch.Tensor]] = None,
     ) -> None:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
@@ -721,7 +722,13 @@ class Ml4MoeState:
         if locality_mode == "none":
             resolved_mode: LocalityModeStr = "none"
         elif locality_mode == "auto":
-            if recommend_moe_locality_mode(inter, NUM_EXPERTS) == "none":
+            from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
+
+            if (
+                not is_locality_domain_enabled()
+                or recommend_moe_locality_mode(inter, NUM_EXPERTS) == "none"
+                or not LocalityMap.is_available(self.device)[0]
+            ):
                 resolved_mode = "none"
             else:
                 lm = LocalityMap.get(self.device)
@@ -849,7 +856,7 @@ class Ml4MoeState:
         self.loc_state = torch.zeros(
             mod.LOC_STATE_WORDS if resolved_mode != "none" else 4, dtype=torch.int32, **kw
         )
-        self._pretiled: dict[tuple, torch.Tensor] = {}
+        self._pretiled: dict[tuple, torch.Tensor] = {} if pretiled is None else pretiled
         self._fn = None
 
     def _pretiled_shared(
@@ -1414,8 +1421,20 @@ class Ml4MoeEngine(OpWrapper):
             spec=dict(tokens=1, inter=768, locality_mode="none"),
         ),
         Cell(
+            why="ML4 SM107 TP8 (I=768), M=2, locality=none (large-batch recipe low-M decode)",
+            spec=dict(tokens=2, inter=768, locality_mode="none"),
+        ),
+        Cell(
             why="ML4 SM107 TP8 (I=768), M=4, locality=n_split (DSpark B1 uGPU path)",
             spec=dict(tokens=4, inter=768, locality_mode="n_split"),
+        ),
+        Cell(
+            why="ML4 SM107 TP8 (I=768), M=6, locality=none (large-batch recipe low-M decode)",
+            spec=dict(tokens=6, inter=768, locality_mode="none"),
+        ),
+        Cell(
+            why="ML4 SM107 TP8 (I=768), M=8, locality=none (large-batch recipe low-M decode)",
+            spec=dict(tokens=8, inter=768, locality_mode="none"),
         ),
         Cell(
             why="ML4 SM107 TP8 (I=768), M=8, locality=expert_half",

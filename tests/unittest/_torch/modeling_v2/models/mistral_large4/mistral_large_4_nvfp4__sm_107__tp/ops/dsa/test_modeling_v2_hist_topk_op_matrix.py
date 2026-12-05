@@ -4,10 +4,7 @@
 
 from __future__ import annotations
 
-import importlib.util
 import os
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -15,10 +12,11 @@ import torch
 
 from tensorrt_llm._utils import get_sm_version
 
+__extra_import_path__ = ["../../../../../comm"]
+import _rank_job  # noqa: E402 -- needs the path declared above
+
 _WORLD_SIZE = 4
-_LAUNCHER_GRACE_S = 300
 _HERE = Path(__file__).resolve().parent
-_MATRIX = _HERE / "_hist_topk_op_matrix.py"
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -38,21 +36,4 @@ def test_hist_topk_op_matrix() -> None:
     )
     if len(devices) < _WORLD_SIZE:
         pytest.skip(f"requires {_WORLD_SIZE} visible devices; found {len(devices)}")
-    repo_root = _HERE.parents[8]
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(devices[:_WORLD_SIZE]))
-    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(repo_root), env.get("PYTHONPATH", "")) if p)
-    spec = importlib.util.spec_from_file_location(_MATRIX.stem, _MATRIX)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    completed = subprocess.run(
-        [sys.executable, str(_MATRIX)],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=module.DEADLINE_S + _LAUNCHER_GRACE_S,
-    )
-    if completed.returncode != 0:
-        raise AssertionError(
-            f"{_MATRIX.name} exited {completed.returncode}\n"
-            f"--- stdout ---\n{completed.stdout}\n--- stderr ---\n{completed.stderr}"
-        )
+    _rank_job.run("hist_topk", world_size=_WORLD_SIZE, directory=_HERE)

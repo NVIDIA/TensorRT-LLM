@@ -24,6 +24,7 @@ Targets:
 from __future__ import annotations
 
 import atexit
+import os
 import time
 from dataclasses import replace
 from types import SimpleNamespace
@@ -134,7 +135,7 @@ from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.norm.layer_norm i
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
-from tensorrt_llm._utils import mpi_disabled
+from tensorrt_llm._utils import mpi_disabled, normalize_disagg_role
 from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
 from tensorrt_llm.flash_mla import get_mla_metadata
 from tensorrt_llm.logger import logger
@@ -247,6 +248,31 @@ def _precompile_target_gemv(
                 )
 
 
+def _resolve_tp_ugpu_gate(
+    model_config: object,
+    spec_config: object = None,
+    *,
+    disagg_role: Optional[str] = None,
+) -> tuple[str, Optional[int], bool]:
+    """Derive ``(moe_locality_mode, max_decode_rows, use_cuda_graph)`` for TP uGPU placement.
+
+    Skips placement on disaggregated context-only workers and when ``max_batch_size`` is
+    unspecified. Otherwise passes the worst-case decode rows per step
+    (``max_batch_size * tokens_per_gen_step``) and ``model_config.use_cuda_graph`` to the
+    ``"auto"`` locality resolver so uGPU copies are created only for low-row decode budgets.
+    """
+    raw_role = os.environ.get("TRTLLM_DISAGG_ROLE") if disagg_role is None else disagg_role
+    if normalize_disagg_role(raw_role) == "context":
+        return "none", None, False
+    max_batch_size = getattr(model_config, "max_batch_size", None)
+    if max_batch_size is None:
+        return "none", None, False
+    draft_len = int(getattr(spec_config, "max_draft_len", 0) or 0) if spec_config is not None else 0
+    max_decode_rows = int(max_batch_size) * (1 + max(0, draft_len))
+    use_cuda_graph = bool(getattr(model_config, "use_cuda_graph", False))
+    return "auto", max_decode_rows, use_cuda_graph
+
+
 def _build_moe_engines(
     core: "MistralLarge4TpModelingV2",
     layers: list[SimpleNamespace],
@@ -263,6 +289,7 @@ def _build_moe_engines(
         or core.expert_offset != 0
     ):
         return states, bound_by_rows
+    shared_pretiled: dict[tuple, torch.Tensor] = {}
     max_rows = min(_ML4_MOE_ENGINE_MAX_TOKENS, core.max_num_tokens)
     for rows in range(1, max_rows + 1):
         state = Ml4MoeState(
@@ -272,6 +299,7 @@ def _build_moe_engines(
             shared_inter=core.moe_inter,
             shared=True,
             locality_mode=locality_mode,
+            pretiled=shared_pretiled,
         )
         bound: dict[int, Ml4MoeHandle] = {}
         for L in layers:
@@ -1069,11 +1097,13 @@ class PrefillTarget:
 
     def _ctx_workspace(self, step, tc: int, dev) -> SimpleNamespace:
         core = self.core
-        room = core.ctx_workspace_rows
         if self._ws_buf is None:
+            room = core.ctx_workspace_rows
             # MV2-EXCEPTION(modelcore): held context workspace is sized by ctx_workspace_rows
             # derived on the first context step; allocated once and reused across steps.
             self._ws_buf = torch.empty([room, core.lat_dim], dtype=torch.bfloat16, device=dev)
+        else:
+            room = min(core.ctx_workspace_rows, self._ws_buf.shape[0])
         n = step["num_contexts"]
         cu_host = step["host_cu_ctx_kv"]
         total_kv = cu_host[n]
@@ -1246,14 +1276,16 @@ class DecodeTarget:
         self._moe_locality_mode = "none"
         dev = self._norm0.device
         if dev.type == "cuda":
-            cfg_max_batch = core.model_config.extra_attrs.get("max_batch_size")
+            moe_loc_req, max_decode_rows, use_cuda_graph = _resolve_tp_ugpu_gate(
+                core.model_config, core.spec_config
+            )
             ugpu_info = _weights.place_target_ugpu_weights(
                 self._layers,
-                moe_locality_mode="auto",
+                moe_locality_mode=moe_loc_req,
                 gemv_ugpu=False,
                 device=dev,
-                max_batch_size=cfg_max_batch,
-                use_cuda_graph=bool(getattr(core.model_config, "use_cuda_graph", True)),
+                max_decode_rows=max_decode_rows,
+                use_cuda_graph=use_cuda_graph,
             )
             if ugpu_info is not None:
                 self._moe_locality_mode = ugpu_info.moe_locality_mode

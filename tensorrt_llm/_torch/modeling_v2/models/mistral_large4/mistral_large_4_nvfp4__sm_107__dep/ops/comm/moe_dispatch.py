@@ -9,6 +9,7 @@ from collections.abc import Sequence
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
 
 from ._moe_workspace import MoeCommHandle
 from ._moe_workspace import build_moe_comm_handle as build_moe_comm_handle
@@ -31,7 +32,9 @@ class MoeDispatch(OpWrapper):
     - ``max(counts) <= comm.one_shot_max_rows`` -> :data:`lamport_moe_dispatch`;
     - ``max(counts) > comm.one_shot_max_rows`` and ``comm.a2a is not None`` ->
       :data:`a2a_moe_dispatch`;
-    - otherwise -> :data:`allgather_list`.
+    - otherwise -> per-tensor :data:`allgather` when ``comm.dp_pg`` is set with ragged ``counts``
+      (because ``allgather_list_pg`` returns before ragged broadcasts land), or
+      :data:`allgather_list` otherwise.
     """
 
     ARCHS = frozenset({Arch.SM_107})
@@ -72,9 +75,15 @@ class MoeDispatch(OpWrapper):
             )
             return out_codes, out_scales.view(-1), out_ids, out_weights
         sizes = None if len(set(counts)) == 1 else list(counts)
-        out_codes, out_scales, out_ids, out_weights = allgather_list(
-            [codes, scales_2d, ids, weights], sizes, comm.dp_group, comm.dp_pg
-        )
+        if comm.dp_pg is not None and sizes is not None:
+            out_codes, out_scales, out_ids, out_weights = (
+                allgather(t, sizes, comm.dp_group, comm.dp_pg)
+                for t in (codes, scales_2d, ids, weights)
+            )
+        else:
+            out_codes, out_scales, out_ids, out_weights = allgather_list(
+                [codes, scales_2d, ids, weights], sizes, comm.dp_group, comm.dp_pg
+            )
         return out_codes, out_scales.view(-1), out_ids, out_weights
 
     def reference(
@@ -115,7 +124,13 @@ class MoeDispatch(OpWrapper):
             a2a_moe_dispatch.is_valid(codes, scales_2d, ids, weights, counts, comm.a2a)
             return
         sizes = None if len(set(counts)) == 1 else list(counts)
-        allgather_list.is_valid([codes, scales_2d, ids, weights], sizes, comm.dp_group, comm.dp_pg)
+        if comm.dp_pg is not None and sizes is not None:
+            for t in (codes, scales_2d, ids, weights):
+                allgather.is_valid(t, sizes, comm.dp_group, comm.dp_pg)
+        else:
+            allgather_list.is_valid(
+                [codes, scales_2d, ids, weights], sizes, comm.dp_group, comm.dp_pg
+            )
 
 
 moe_dispatch = MoeDispatch()

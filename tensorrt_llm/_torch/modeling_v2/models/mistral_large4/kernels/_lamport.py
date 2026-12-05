@@ -35,6 +35,8 @@ from dataclasses import dataclass
 import cutlass
 import torch
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
 from . import _tp4_allreduce_fused_rms_kernel as _ar
 
 _PING_PONG = 3
@@ -223,7 +225,13 @@ def build_workspace(
     dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=group)
     use_mc = bool(agreed.item())
 
-    common = dict(use_ready_flags=False, use_pdl=True)
+    use_pdl = get_env_enable_pdl()
+    common = dict(use_ready_flags=False, use_pdl=use_pdl)
+    # Parallel-wave peer polling + 8-CTA geometry is validated on SM107; keep SM103 on its
+    # baseline fused all-reduce kernel unless SM107 is detected on this device.
+    parallel_poll_kw = (
+        {} if torch.cuda.get_device_capability(dev) == (10, 7) else {"parallel_poll_peers": False}
+    )
     pure = _ar.compile_pure_for_rank(
         rank, world, dev.index, hidden, pdl_release_policy=_PDL_POLICY, **common
     )
@@ -236,6 +244,7 @@ def build_workspace(
         pdl_release_policy=_FUSED_PDL_POLICY,
         prefetch_fused_inputs=True,
         multicast_publish=use_mc,
+        **parallel_poll_kw,
         **_FUSED_OPTIONS,
         **common,
     )
@@ -250,6 +259,7 @@ def build_workspace(
         pdl_release_policy=_FUSED_QUANT_PDL_POLICY,
         prefetch_fused_inputs=True,
         multicast_publish=use_mc,
+        **parallel_poll_kw,
         **_FUSED_OPTIONS,
         **common,
     )
@@ -267,6 +277,7 @@ def build_workspace(
             prefetch_fused_inputs=True,
             multicast_publish=use_mc,
             add_second_input=True,
+            **parallel_poll_kw,
             **_FUSED_OPTIONS,
             **common,
         )
@@ -276,7 +287,7 @@ def build_workspace(
         dev.index,
         hidden,
         eps=eps,
-        use_pdl=True,
+        use_pdl=use_pdl,
         pdl_release_policy=_PDL_POLICY,
     )
     return LamportWorkspace(

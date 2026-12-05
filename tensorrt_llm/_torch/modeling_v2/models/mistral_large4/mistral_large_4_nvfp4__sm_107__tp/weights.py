@@ -7,7 +7,8 @@ Extends the shared TP weight table with SM107-specific performance layouts:
 - K-sharded ``draft_target_projection`` across TP ranks;
 - Vocab-sharded ``draft_markov_output`` for vocab-parallel RNN-Markov drafting;
 - Contiguous bf16 ``v_b`` (``[heads, 128, 512]``) preparation for ``cute_dsl_ds_mla_sparse_decode_vup``;
-- Fail-closed Paradigm-B Rubin uGPU VMM placement (:func:`place_target_ugpu_weights`).
+- Paradigm-B Rubin uGPU VMM placement (:func:`place_target_ugpu_weights`), fail-closed for explicit
+  modes and agreed across TP ranks with graceful fallback to ``"none"`` under ``"auto"``.
 """
 
 from __future__ import annotations
@@ -15,7 +16,9 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import torch
+import torch.distributed as dist
 
+from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
 from tensorrt_llm.logger import logger
 
 from ..weight_table import W, draft_layers, shard_rows, stack
@@ -111,21 +114,30 @@ def prepare_decode_v_b(
     return v_b, torch.transpose(v_b, 1, 2)
 
 
+def _agree_ugpu_flag(local_ok: bool, dev: torch.device) -> bool:
+    if not dist.is_initialized() or dist.get_world_size() <= 1:
+        return local_ok
+    agreed = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device=dev)
+    dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=dist.group.WORLD)
+    return bool(agreed.item())
+
+
 def place_target_ugpu_weights(
     layers: list[SimpleNamespace],
     *,
     moe_locality_mode: str = "none",
     gemv_ugpu: bool = False,
     device=None,
-    max_batch_size: int | None = None,
+    max_decode_rows: int | None = None,
     use_cuda_graph: bool = True,
 ) -> SimpleNamespace | None:
     """Place Target FP8 Linears and Routed MoE weights into Paradigm-B Rubin uGPU VMM memory.
 
-    Fail-closed: raises explicitly if dual-domain VMM placement is required by the resolved
-    mode and unavailable on ``device`` (never silently falls back to an unplaced slow path).
-    Returns ``None`` only when ``moe_locality_mode`` resolves to ``"none"`` and
-    ``gemv_ugpu=False``.
+    Explicit non-``"none"`` modes fail closed (after TP-rank agreement so no rank hangs in the
+    collective). Under ``moe_locality_mode="auto"`` (with ``gemv_ugpu=False``), respects
+    ``DISABLE_LOCALITY_DOMAINS=1``, probes hardware availability via
+    :meth:`LocalityMap.is_available`, and agrees across TP ranks via a single MIN all-reduce so
+    every rank either places or returns ``None`` together.
     """
     if moe_locality_mode == "none" and not gemv_ugpu:
         return None
@@ -149,7 +161,7 @@ def place_target_ugpu_weights(
             moe_locality_mode,
             inter,
             num_experts,
-            max_batch_size=max_batch_size,
+            max_decode_rows=max_decode_rows,
             use_cuda_graph=use_cuda_graph,
         )
     if skip_reason is not None:
@@ -163,31 +175,64 @@ def place_target_ugpu_weights(
         raise RuntimeError(
             f"[ML4 sm_107] Paradigm-B uGPU placement requires a CUDA device, got {dev}"
         )
-    auto_only = moe_locality_mode == "auto" and not gemv_ugpu
-    try:
-        lm = LocalityMap.get(dev)
-    except RuntimeError as exc:
-        if auto_only:
-            logger.info(f"[ML4 sm_107] Paradigm-B MoE uGPU skipped on {dev}: {exc}")
-            return None
-        raise
 
-    if resolved_moe_mode != "none":
-        req_per_domain = required_moe_ctas_per_domain(lm.num_sms, shared=True)
-        resolved_moe_mode, fallback_reason = resolve_moe_locality_mode(
-            resolved_moe_mode,
-            inter,
-            num_experts,
-            sms_per_domain=lm.sms_per_domain,
-            required_per_domain=req_per_domain,
+    auto_only = moe_locality_mode == "auto" and not gemv_ugpu
+    lm = None
+    local_ok = True
+    local_reason: str | None = None
+    local_exc: Exception | None = None
+
+    if auto_only:
+        if not is_locality_domain_enabled():
+            local_ok = False
+            local_reason = "DISABLE_LOCALITY_DOMAINS=1"
+        else:
+            ok, why = LocalityMap.is_available(dev)
+            if not ok:
+                local_ok = False
+                local_reason = why or "locality domains unavailable"
+            else:
+                lm = LocalityMap.get(dev)
+                req_per_domain = required_moe_ctas_per_domain(lm.num_sms, shared=True)
+                resolved_moe_mode, fallback_reason = resolve_moe_locality_mode(
+                    "auto",
+                    inter,
+                    num_experts,
+                    sms_per_domain=lm.sms_per_domain,
+                    required_per_domain=req_per_domain,
+                    max_decode_rows=max_decode_rows,
+                    use_cuda_graph=use_cuda_graph,
+                )
+                if resolved_moe_mode == "none":
+                    local_ok = False
+                    local_reason = fallback_reason or "auto locality unsupported on hardware"
+    else:
+        try:
+            lm = LocalityMap.get(dev)
+            if resolved_moe_mode != "none":
+                req_per_domain = required_moe_ctas_per_domain(lm.num_sms, shared=True)
+                resolved_moe_mode, _ = resolve_moe_locality_mode(
+                    resolved_moe_mode,
+                    inter,
+                    num_experts,
+                    sms_per_domain=lm.sms_per_domain,
+                    required_per_domain=req_per_domain,
+                )
+        except (AttributeError, ImportError, OSError, RuntimeError, ValueError) as exc:
+            local_ok = False
+            local_exc = exc
+
+    if not _agree_ugpu_flag(local_ok, dev):
+        if auto_only:
+            reason = local_reason or "disabled on a peer TP rank"
+            logger.info(f"[ML4 sm_107] Paradigm-B MoE uGPU skipped on {dev}: {reason}")
+            return None
+        if local_exc is not None:
+            raise local_exc
+        raise RuntimeError(
+            "[ML4 sm_107] Paradigm-B explicit uGPU placement failed on a peer TP rank"
         )
-        if fallback_reason is not None:
-            if auto_only:
-                logger.info(f"[ML4 sm_107] Paradigm-B MoE uGPU skipped on {dev}: {fallback_reason}")
-                return None
-            raise RuntimeError(
-                f"[ML4 sm_107] Paradigm-B MoE uGPU unsupported on {dev}: {fallback_reason}"
-            )
+    assert lm is not None
 
     for L in layers:
         if gemv_ugpu:

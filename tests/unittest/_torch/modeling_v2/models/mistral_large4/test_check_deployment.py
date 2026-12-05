@@ -168,7 +168,7 @@ def test_check_deployment_matrix(core_key, sm, mapping_spec, llm_kw, spec_cfg, m
 
 def test_runtime_hooks_builders_preserve_cache_manager() -> None:
     """Family runtime-hooks builders wire `MistralLarge4CacheManager` (or its perf subclass),
-    fused spec-offset op, steady-decode backend, and eager-worker GC preservation."""
+    fused spec-offset op, steady-decode backend, and keep cyclic GC under framework control."""
     mapping = SimpleNamespace(local_rank=1, enable_attention_dp=True)
 
     dep_graph = build_dep_runtime_hooks(mapping, use_cuda_graph=True)
@@ -177,13 +177,13 @@ def test_runtime_hooks_builders_preserve_cache_manager() -> None:
     assert dep_graph.attention_backend_cls is None
     assert dep_graph.steady_decode_prepare is False
     assert dep_graph.spec_offsets_op is fused_spec_offsets_op
-    assert dep_graph.executor_events.disable_gc is True
+    assert not hasattr(dep_graph.executor_events, "disable_gc")
 
     dep_eager = build_dep_runtime_hooks(mapping, use_cuda_graph=False)
     assert dep_eager.kv_cache_manager_cls is MistralLarge4CacheManager
     assert dep_eager.pack_step_inputs is False
     assert dep_eager.skip_unchanged_h2d is False
-    assert dep_eager.executor_events.disable_gc is False
+    assert not hasattr(dep_eager.executor_events, "disable_gc")
 
     for builder in (build_tp_runtime_hooks, build_tep_runtime_hooks):
         hooks = builder(SimpleNamespace(local_rank=0), use_cuda_graph=True)
@@ -194,8 +194,8 @@ def test_runtime_hooks_builders_preserve_cache_manager() -> None:
         assert hooks.spec_offsets_op is fused_spec_offsets_op
 
 
-def test_runtime_hooks_numa_fallback_helpers() -> None:
-    """NUMA helper fallbacks remain usable when optional NUMA pinning helpers are absent."""
+def test_runtime_hooks_numa_fallback_helpers(monkeypatch) -> None:
+    """NUMA helper fallbacks and executor thread pinning honor opt-out, core bounds, and restore."""
     assert rh.gpu_numa_node() is None or isinstance(rh.gpu_numa_node(), int)
     assert rh.numa_node_cpus(0) is None or isinstance(rh.numa_node_cpus(0), set)
     buf = rh.numa_pinned_empty(16, dtype=torch.int32, device=torch.device("cpu"), pin_memory=False)
@@ -203,8 +203,47 @@ def test_runtime_hooks_numa_fallback_helpers() -> None:
     assert buf.dtype == torch.int32
     assert buf.device.type == "cpu"
     assert not buf.is_pinned()
-    picked = rh.pin_executor_cpu({0, 1, 2, 3}, gpu_index=1)
-    assert picked in {1, 2, 3}
+
+    monkeypatch.setattr(rh, "smt_siblings", lambda cpu: {cpu})
+    assert rh.pin_executor_cpu({0, 1, 2, 3}, gpu_index=1, numa_cpus=set()) == 2
+    # 4-core mask with CPU 0 skipped leaves 3 cores {1, 16, 17}; gpu_index=3 must not collide.
+    assert rh.pin_executor_cpu({0, 1, 16, 17}, gpu_index=3, numa_cpus=set()) is None
+    # Single non-CPU-0 core leaves no CPU outside its SMT group -> must not pin.
+    assert rh.pin_executor_cpu({5}, gpu_index=0, numa_cpus=set()) is None
+
+    # TLLM_NUMA_AWARE_WORKER_AFFINITY=0 disables ExecutorThreadPin.create completely.
+    monkeypatch.setenv("TLLM_NUMA_AWARE_WORKER_AFFINITY", "0")
+    assert rh.ExecutorThreadPin.create(gpu_index=0, available={0, 1, 2, 3}) is None
+
+    # UUID CUDA_VISIBLE_DEVICES falling back to local rank must not pin.
+    monkeypatch.setenv("TLLM_NUMA_AWARE_WORKER_AFFINITY", "1")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-uuid-0,GPU-uuid-1")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    assert rh.pin_executor_cpu({0, 1, 2, 3}, fallback_local_rank=0, numa_cpus=set()) is None
+
+    # refresh() moves a thread that inherited the reserved core, and restore() puts masks back.
+    masks: dict[int, set[int]] = {100: {0, 1, 2, 3}, 101: {0, 1, 2, 3}, 102: {1}}
+    monkeypatch.setattr(rh.threading, "get_native_id", lambda: 100)
+    monkeypatch.setattr(rh.os, "listdir", lambda path: [str(t) for t in masks])
+    monkeypatch.setattr(
+        rh.os, "sched_getaffinity", lambda tid: set(masks[100 if tid == 0 else tid])
+    )
+    monkeypatch.setattr(
+        rh.os,
+        "sched_setaffinity",
+        lambda tid, mask: masks.__setitem__(100 if tid == 0 else tid, set(mask)),
+    )
+    monkeypatch.setattr(rh, "_resolve_gpu_numa_cpus", lambda numa_node=None: (None, None))
+    pin = rh.ExecutorThreadPin.create(gpu_index=0, available={0, 1, 2, 3})
+    assert pin is not None and pin.cpu == 1
+    assert masks[100] == {1}
+    assert masks[101] == {0, 2, 3}
+    assert masks[102] == {0, 2, 3}
+    pin.restore()
+    assert masks[100] == {0, 1, 2, 3}
+    assert masks[101] == {0, 1, 2, 3}
+    assert masks[102] == {0, 1, 2, 3}
 
 
 @pytest.mark.parametrize("mode", ["no_current", "no_generation", "with_generation"])
@@ -451,7 +490,10 @@ def test_ml4_mx_gemv_rejects_unsupported_ar_split() -> None:
 
 
 def test_auto_ugpu_placement_degrades_gracefully_on_unsupported_device(monkeypatch) -> None:
-    """`moe_locality_mode='auto'` skips placement on devices without locality support."""
+    """`moe_locality_mode='auto'` respects DISABLE_LOCALITY_DOMAINS, AttributeError, and gate."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp import (  # noqa: E501
+        modeling as tp_mod,
+    )
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp import (  # noqa: E501
         weights as tp_weights,
     )
@@ -459,14 +501,33 @@ def test_auto_ugpu_placement_degrades_gracefully_on_unsupported_device(monkeypat
         locality as loc_mod,
     )
 
+    # Gate helper tests (decode rows = max_batch_size * tokens_per_gen_step, graphs, disagg role).
+    dspark3 = SimpleNamespace(max_draft_len=3)
+    cases = [
+        (SimpleNamespace(max_batch_size=16, use_cuda_graph=True), None, None, "none"),
+        (SimpleNamespace(max_batch_size=2, use_cuda_graph=True), dspark3, None, "n_split"),
+        (SimpleNamespace(max_batch_size=8, use_cuda_graph=True), dspark3, None, "none"),
+        (SimpleNamespace(max_batch_size=2, use_cuda_graph=False), dspark3, None, "none"),
+        (SimpleNamespace(max_batch_size=2, use_cuda_graph=True), dspark3, "context", "none"),
+        (SimpleNamespace(max_batch_size=None, use_cuda_graph=True), dspark3, None, "none"),
+    ]
+    for cfg, spec, role, expected in cases:
+        req, max_rows, use_cg = tp_mod._resolve_tp_ugpu_gate(cfg, spec, disagg_role=role)
+        mode, _ = loc_mod.resolve_moe_locality_mode(
+            req, 768, 128, max_decode_rows=max_rows, use_cuda_graph=use_cg
+        )
+        assert mode == expected
+
     layer = SimpleNamespace(
         wq=SimpleNamespace(device=torch.device("cuda:0")),
         moe=SimpleNamespace(fc1_w=SimpleNamespace(shape=(128, 1536, 6144))),
     )
+    # DISABLE_LOCALITY_DOMAINS=1 skips before probing LocalityMap.
+    monkeypatch.setattr(tp_weights, "is_locality_domain_enabled", lambda: False)
     monkeypatch.setattr(
         loc_mod.LocalityMap,
         "get",
-        classmethod(lambda cls, dev: (_ for _ in ()).throw(RuntimeError("no locality"))),
+        classmethod(lambda cls, dev: (_ for _ in ()).throw(AssertionError("should not probe"))),
     )
     assert (
         tp_weights.place_target_ugpu_weights(
@@ -474,17 +535,230 @@ def test_auto_ugpu_placement_degrades_gracefully_on_unsupported_device(monkeypat
             moe_locality_mode="auto",
             gemv_ugpu=False,
             device=torch.device("cuda:0"),
-            max_batch_size=4,
+            max_decode_rows=4,
             use_cuda_graph=True,
         )
         is None
     )
-    with pytest.raises(RuntimeError, match="no locality"):
+
+    # AttributeError (missing cuda-python attribute) degrades gracefully under auto, raises explicit.
+    monkeypatch.setattr(tp_weights, "is_locality_domain_enabled", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        loc_mod.LocalityMap,
+        "get",
+        classmethod(lambda cls, dev: (_ for _ in ()).throw(AttributeError("no attr"))),
+    )
+    ok, why = loc_mod.LocalityMap.is_available(torch.device("cuda:0"))
+    assert ok is False and "no attr" in why
+    assert (
+        tp_weights.place_target_ugpu_weights(
+            [layer],
+            moe_locality_mode="auto",
+            gemv_ugpu=False,
+            device=torch.device("cuda:0"),
+            max_decode_rows=4,
+            use_cuda_graph=True,
+        )
+        is None
+    )
+    with pytest.raises(AttributeError, match="no attr"):
         tp_weights.place_target_ugpu_weights(
             [layer],
             moe_locality_mode="n_split",
             gemv_ugpu=False,
             device=torch.device("cuda:0"),
-            max_batch_size=4,
+            max_decode_rows=4,
             use_cuda_graph=True,
         )
+
+
+def test_moe_dispatch_c10d_ragged_uses_per_tensor_allgather(monkeypatch) -> None:
+    """DEP ragged NCCL dispatch with a boxed c10d process group uses catalog per-tensor allgather."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.comm import (  # noqa: E501
+        moe_dispatch as md_mod,
+    )
+
+    calls: list[tuple[tuple[int, ...], list[int] | None, list[int], object]] = []
+    valid_calls: list[tuple[tuple[int, ...], list[int] | None]] = []
+
+    class _FakeAllgather:
+        def __call__(self, tensor, sizes, group, pg):
+            calls.append((tuple(tensor.shape), sizes, list(group), pg))
+            return tensor
+
+        def is_valid(self, tensor, sizes, group, pg):
+            del group, pg
+            valid_calls.append((tuple(tensor.shape), sizes))
+
+    monkeypatch.setattr(md_mod, "allgather", _FakeAllgather())
+    monkeypatch.setattr(
+        md_mod,
+        "allgather_list",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not call allgather_list")),
+    )
+    comm = SimpleNamespace(
+        one_shot_max_rows=512,
+        lamport=None,
+        a2a=None,
+        dp_group=[0, 1, 2, 3],
+        dp_pg=object(),
+    )
+    codes = torch.zeros(600, 3072, dtype=torch.uint8)
+    scales = torch.zeros(600 * 384, dtype=torch.uint8)
+    ids = torch.zeros(600, 4, dtype=torch.int32)
+    weights = torch.zeros(600, 4, dtype=torch.bfloat16)
+    counts = [600, 513, 128, 16]
+    md_mod.moe_dispatch.is_valid(codes, scales, ids, weights, counts, comm)
+    assert len(valid_calls) == 4
+    out_c, out_s, out_i, out_w = md_mod.moe_dispatch(codes, scales, ids, weights, counts, comm)
+    assert len(calls) == 4
+    assert all(c[1] == counts and c[3] is comm.dp_pg for c in calls)
+    assert out_c.shape == (600, 3072) and out_s.shape == (600 * 384,)
+    assert out_i.shape == (600, 4) and out_w.shape == (600, 4)
+
+
+def test_tp_ctx_workspace_clamps_to_allocated_buffer(monkeypatch) -> None:
+    """`PrefillTarget._ctx_workspace` bounds `room` by the already-allocated `_ws_buf` height."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp import (  # noqa: E501
+        modeling as tp_mod,
+    )
+
+    monkeypatch.setattr(tp_mod, "get_mla_metadata", lambda: ("sched", None))
+    target = object.__new__(tp_mod.PrefillTarget)
+    target.core = SimpleNamespace(ctx_workspace_rows=4096, lat_dim=576)
+    target._ws_buf = torch.empty(1024, 576, dtype=torch.bfloat16)
+    step = {"num_contexts": 1, "host_cu_ctx_kv": [0, 2048]}
+    ws = target._ctx_workspace(step, tc=64, dev=torch.device("cpu"))
+    # total_kv=2048 fits ctx_workspace_rows=4096 but exceeds held _ws_buf=1024 -> fallback path.
+    assert ws.ws_buf is None and ws.sub_batches == [(0, 64)]
+
+
+def test_build_moe_engines_shares_pretiled_shared_cache(monkeypatch) -> None:
+    """All 8 row-count `Ml4MoeState` engines share one pretiled shared-expert image per MoE layer."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp import (  # noqa: E501
+        modeling as tp_mod,
+    )
+
+    pretile_calls: list[tuple] = []
+
+    class _FakeState:
+        def __init__(
+            self,
+            dev,
+            *,
+            num_tokens,
+            inter,
+            shared_inter,
+            shared,
+            locality_mode,
+            pretiled=None,
+        ):
+            del dev, inter, shared, locality_mode
+            self.m = num_tokens
+            self.shared_inter = shared_inter
+            self._pretiled = {} if pretiled is None else pretiled
+
+        def layer(
+            self,
+            fc1_w,
+            fc1_s,
+            fc2_w,
+            fc2_s,
+            out1_gate,
+            out1,
+            out2,
+            router_raw,
+            gscale,
+            shared_weights=None,
+            **_kw,
+        ):
+            del fc1_w, fc1_s, fc2_w, fc2_s, out1_gate, out1, out2, router_raw, gscale
+            gu, gu_s, dn, dn_s = shared_weights
+            key = (
+                self.shared_inter,
+                gu.data_ptr(),
+                gu_s.data_ptr(),
+                dn.data_ptr(),
+                dn_s.data_ptr(),
+            )
+            pt = self._pretiled.get(key)
+            if pt is None:
+                pretile_calls.append(key)
+                pt = self._pretiled[key] = torch.empty(4, dtype=torch.uint8)
+            return SimpleNamespace(sh_pretiled=pt)
+
+        def precompile(self, handle):
+            del handle
+
+    monkeypatch.setattr(tp_mod, "Ml4MoeState", _FakeState)
+    core = SimpleNamespace(
+        moe_inter=768, local_experts=128, num_experts=128, expert_offset=0, max_num_tokens=16
+    )
+
+    def _make_moe_layer(idx: int):
+        return SimpleNamespace(
+            index=idx,
+            moe=SimpleNamespace(
+                fc1_w=None,
+                fc1_s=None,
+                fc2_w=None,
+                fc2_s=None,
+                out1_gate=None,
+                out1=None,
+                out2=None,
+                router_raw=None,
+                gscale=None,
+                placed_fc1_w=None,
+                placed_fc1_s=None,
+                placed_fc2_w=None,
+                placed_fc2_s=None,
+            ),
+            mlp_gu=torch.empty(4, dtype=torch.uint8),
+            mlp_gu_s=torch.empty(4, dtype=torch.uint8),
+            mlp_dn=torch.empty(4, dtype=torch.uint8),
+            mlp_dn_s=torch.empty(4, dtype=torch.uint8),
+        )
+
+    layers = [SimpleNamespace(index=0, moe=None), _make_moe_layer(1), _make_moe_layer(2)]
+    states, bound = tp_mod._build_moe_engines(core, layers, torch.device("cuda:0"), "none")
+    assert set(states) == set(range(1, 9))
+    assert len(pretile_calls) == 2
+    for layer_idx in (1, 2):
+        ref = bound[1][layer_idx].sh_pretiled
+        assert all(bound[r][layer_idx].sh_pretiled is ref for r in range(2, 9))
+
+
+def test_a2a_workspace_nvfp4_sizing_and_timeout_proxy(monkeypatch) -> None:
+    """DEP MNNVL AlltoAll sizes dispatch for NVFP4 payloads and forwards timeout guard updates."""
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.ops.comm import (  # noqa: E501
+        _moe_workspace as ws_mod,
+    )
+
+    recorded_layout: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "moe_a2a_get_workspace_layout",
+        lambda ep, max_tok, top_k, dispatch_bytes, combine_bytes, extra: (
+            recorded_layout.append((dispatch_bytes, combine_bytes))
+            or torch.zeros(1, dtype=torch.int64)
+        ),
+        raising=False,
+    )
+    ws_mod._plan_a2a_workspace_layout(4, 4, 32768, 6144, torch.bfloat16)
+    dispatch_bytes, combine_bytes = recorded_layout[0]
+    tokens = 4 * 32768
+    expected_dispatch = tokens * (6144 // 2 + 6144 // 16 + 4 * 4 + 4 * 2)
+    assert dispatch_bytes == expected_dispatch
+    assert combine_bytes == tokens * 6144 * 2
+
+    timeouts: list[int] = []
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "moe_a2a_set_timeout",
+        lambda sec: timeouts.append(sec),
+        raising=False,
+    )
+    ws_mod._A2A_TIMEOUT_PROXY.set_timeout_seconds(1800)
+    ws_mod._A2A_TIMEOUT_PROXY.set_timeout_seconds(None)
+    assert timeouts == [1800, 0]

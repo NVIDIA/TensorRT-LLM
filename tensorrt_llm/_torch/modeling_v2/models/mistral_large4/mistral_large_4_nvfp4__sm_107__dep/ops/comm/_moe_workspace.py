@@ -22,6 +22,7 @@ from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels._lamport import (
     ensure_process_group,
 )
+from tensorrt_llm._torch.moe.fused_moe.moe_comm_timeout_guard import register_moe_comm_timeout_proxy
 from tensorrt_llm.bindings import internal as _tllm_internal
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.math_utils import pad_up
@@ -122,18 +123,24 @@ def _plan_a2a_workspace_layout(
     hidden_size: int,
     dtype: torch.dtype,
 ) -> torch.Tensor:
-    """Compute per-rank control and payload byte offsets for ``torch.ops.trtllm.moe_a2a_*``."""
+    """Compute per-rank control and payload byte offsets for ``torch.ops.trtllm.moe_a2a_*``.
+
+    Sizes the dispatch receive region for the four NVFP4 payloads sent by
+    ``a2a_moe_dispatch``: packed uint8 codes ``[tokens, hidden // 2]``, e4m3 scales
+    ``[tokens, hidden // 16]``, int32 expert ids ``[tokens, top_k]``, and routing weights
+    ``[tokens, top_k]`` (bf16). The combine region holds full ``dtype`` activations.
+    """
     if hidden_size <= 0 or max_num_tokens_per_rank <= 0:
         raise ValueError(
             f"hidden_size ({hidden_size}) and max_num_tokens_per_rank ({max_num_tokens_per_rank}) "
             "must be positive"
         )
     tokens = ep_size * max_num_tokens_per_rank
-    activations = pad_up(tokens * hidden_size * dtype.itemsize, 128)
-    quantized = pad_up(tokens * hidden_size, 128) + pad_up(
-        tokens * ((hidden_size + 15) // 16) * 4, 128
-    )
-    dispatch_bytes = max(activations, quantized) + 2 * pad_up(tokens * top_k * 4, 128)
+    codes_bytes = pad_up(tokens * ((hidden_size + 1) // 2), 128)
+    scales_bytes = pad_up(tokens * ((hidden_size + 15) // 16), 128)
+    ids_bytes = pad_up(tokens * top_k * 4, 128)
+    weights_bytes = pad_up(tokens * top_k * max(dtype.itemsize, 2), 128)
+    dispatch_bytes = codes_bytes + scales_bytes + ids_bytes + weights_bytes
     combine_element_size = max(dtype.itemsize, 2)
     combine_input_bytes = tokens * hidden_size * combine_element_size
     return torch.ops.trtllm.moe_a2a_get_workspace_layout(
@@ -144,6 +151,18 @@ def _plan_a2a_workspace_layout(
         combine_input_bytes,
         None,
     )
+
+
+class _MoeA2ATimeoutProxy:
+    """Applies MoE communication timeout scopes to ``torch.ops.trtllm.moe_a2a_*``."""
+
+    name = "Ml4MoeAlltoAll"
+
+    def set_timeout_seconds(self, seconds: Optional[int]) -> None:
+        torch.ops.trtllm.moe_a2a_set_timeout(0 if seconds is None else seconds)
+
+
+_A2A_TIMEOUT_PROXY = _MoeA2ATimeoutProxy()
 
 
 class MoeAlltoAllWorkspace:
@@ -201,6 +220,7 @@ class MoeAlltoAllWorkspace:
         self.workspace_size_per_rank: int = int(self.metainfo[size_index])
 
         MnnvlMemory.initialize()
+        register_moe_comm_timeout_proxy(_A2A_TIMEOUT_PROXY)
         self.mnnvl_mem: Optional[MnnvlMemory] = MnnvlMemory(mapping, self.workspace_size_per_rank)
         self.workspace: Optional[torch.Tensor] = self.mnnvl_mem.as_torch_strided_tensor(torch.uint8)
         torch.ops.trtllm.moe_a2a_initialize(
@@ -396,7 +416,7 @@ class MoeCommHandle:
 
     Holds the one-shot Lamport workspace (``max(counts) <= one_shot_max_rows``) alongside the
     large-step backend fixed at load: MNNVL one-sided AlltoAll (``a2a is not None``) or NCCL
-    ``allgather_list`` / ``reducescatter`` (``dp_group``, ``dp_pg``).
+    ``allgather_list`` / per-tensor ``allgather`` + ``reducescatter`` (``dp_group``, ``dp_pg``).
     """
 
     lamport: MoeCommWorkspace

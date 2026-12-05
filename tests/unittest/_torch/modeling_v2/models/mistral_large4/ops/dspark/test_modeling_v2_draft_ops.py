@@ -282,3 +282,19 @@ def test_draft_ops_graph_replay_and_guards() -> None:
         embed_draft_block(
             previous, embedding, torch.zeros(1, MARKOV_RANK, dtype=torch.bfloat16, device="cuda"), 3
         )
+
+
+def test_markov_logits_nan_rows_return_valid_token() -> None:
+    """All-NaN and partial-NaN rows match torch.argmax and never emit the int32 sentinel."""
+    base = torch.zeros(3, VOCAB, dtype=torch.float32, device="cuda")
+    bias = torch.zeros(3, VOCAB, dtype=torch.bfloat16, device="cuda")
+    base[0, :] = float("nan")
+    base[1, 5000] = float("nan")
+    base[2, 12345] = 42.0
+    out = torch.empty_like(base)
+    tokens = markov_logits(base, bias, out)
+    ref_tokens = markov_logits.reference(base, bias, torch.empty_like(base))
+    assert tokens.dtype == torch.int64
+    assert torch.equal(tokens, ref_tokens)
+    assert bool(((tokens >= 0) & (tokens < VOCAB)).all())
+    assert tokens.tolist() == [0, 5000, 12345]

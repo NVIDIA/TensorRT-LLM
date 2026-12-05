@@ -95,7 +95,10 @@ def prepare_next_new_tokens_kernel(
     tl.store(out_ptr + rows[:, None].to(tl.int64) * width + 1 + cols[None, :], draft, mask=cmask)
 
 
-@triton.jit(do_not_specialize=["n_pos", "n_kv"])
+@triton.jit(
+    do_not_specialize=["n_pos", "n_kv"],
+    do_not_specialize_on_alignment=["positions_ptr", "kv_lens_ptr"],
+)
 def fused_spec_offsets_kernel(
     positions_ptr,
     pos_offsets_ptr,

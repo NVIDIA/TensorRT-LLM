@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import torch
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ...kernels.moe._moe_finalize_kernel import moe_finalize_kernel
@@ -54,7 +55,7 @@ class MoeFinalize(OpWrapper):
     and the runner's finalize kernel (each bf16*bf16 product is exact in fp32).
 
     Launch: one Triton program per token and ``BLOCK_H`` columns (1024 below 512 rows, 2048 from
-    512 rows up), 4 warps, PDL enabled.
+    512 rows up), 4 warps, PDL controlled by ``TRTLLM_ENABLE_PDL``.
 
     Not certified: hidden widths not divisible by ``BLOCK_H``; NaN or infinite expert outputs.
     """
@@ -70,6 +71,7 @@ class MoeFinalize(OpWrapper):
         hidden = out.shape[1]
         if rows:
             block_h, warps = _launch_config(rows)
+            pdl = get_env_enable_pdl()
             moe_finalize_kernel[(rows, hidden // block_h)](
                 permuted,
                 permuted.stride(0),
@@ -79,9 +81,9 @@ class MoeFinalize(OpWrapper):
                 out.stride(0),
                 TOPK=topk,
                 BLOCK_H=block_h,
-                USE_PDL=True,
+                USE_PDL=pdl,
                 num_warps=warps,
-                launch_pdl=True,
+                launch_pdl=pdl,
             )
         return out
 

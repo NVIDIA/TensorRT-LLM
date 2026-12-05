@@ -13,6 +13,7 @@ import triton.language as tl
 from triton.language.extra import libdevice
 from triton.language.extra.cuda import gdc_wait
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ssmax_scaling import (
     ssmax_scaling,
@@ -364,10 +365,11 @@ class SSMaxIndexerQSideFused(OpWrapper):
         tokens = q.shape[0]
         if tokens == 0:
             return q_fp8_out, weights_out
+        pdl = get_env_enable_pdl()
         _ssmax_indexer_q_side_kernel[(tokens,)](
             q, q.stride(0), q.stride(1), positions, s, s.stride(0), b, b.stride(0), cos_sin,
             wq, wq.stride(0), float(weight_scale), q_fp8_out, weights_out,
-            USE_PDL=True, num_warps=4, launch_pdl=True, enable_fp_fusion=False,
+            USE_PDL=pdl, num_warps=4, launch_pdl=pdl, enable_fp_fusion=False,
         )  # fmt: skip
         return q_fp8_out, weights_out
 

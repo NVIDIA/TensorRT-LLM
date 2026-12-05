@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 import torch
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
     _indexer_k_cache_update_kernel as _kernel,
@@ -44,9 +45,10 @@ def build(device_id: int, *, is_neox: bool, cache_contiguous: bool) -> CompiledI
     `cache_contiguous` must describe every cache view the launchers will write:
     the contiguous variant addresses a strided per-layer view as if it were
     dense. Four compiles of a few seconds each, cached per process by the kernel
-    module; allocates nothing. ue8m0 scales and the PDL launch are fixed.
+    module; allocates nothing. ue8m0 scales are fixed; PDL follows ``TRTLLM_ENABLE_PDL``.
     """
     fns = {}
+    use_pdl = get_env_enable_pdl()
     for rows_per_block in _ROWS_PER_BLOCK:
         for vectorized in (False, True):
             fns[(rows_per_block, vectorized)] = (
@@ -57,6 +59,7 @@ def build(device_id: int, *, is_neox: bool, cache_contiguous: bool) -> CompiledI
                     rows_per_block=rows_per_block,
                     vectorized_loads=vectorized,
                     cache_contiguous=bool(cache_contiguous),
+                    use_pdl=use_pdl,
                 )
             )
     return CompiledIndexerKCacheUpdate(

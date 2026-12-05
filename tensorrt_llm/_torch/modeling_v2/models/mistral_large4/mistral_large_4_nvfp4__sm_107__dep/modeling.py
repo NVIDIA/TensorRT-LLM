@@ -23,7 +23,8 @@ Decode path:
 - Side-stream overlap of indexer keys, query/latent path, NVFP4 quant, and shared expert;
 - Op-level MoE communication dispatch (`moe_dispatch` / `moe_combine`) over load-fixed workspaces:
   one-shot `lamport_moe_{dispatch,combine}` (<=512 rows/rank), MNNVL `a2a_moe_{dispatch,combine}`
-  (>512 rows/rank, world==4), or `allgather_list` + `reducescatter` (>512 rows/rank, world==8).
+  (>512 rows/rank, world==4), or NCCL `allgather_list` / per-tensor `allgather` + `reducescatter`
+  (>512 rows/rank, world==8).
 """
 
 from __future__ import annotations

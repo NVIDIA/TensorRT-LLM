@@ -34,15 +34,6 @@ import triton.language as tl
 SENTINEL = tl.constexpr(-32768)
 #: Slots the device counter rotates over.
 SLOTS = tl.constexpr(3)
-#: Maximum number of peer ranks polled concurrently per wave in ``combine_kernel``.
-COMBINE_POLL_WAVE_SIZE = 4
-
-
-def resolve_combine_wave_size(world: int) -> int:
-    """Return the parallel peer-poll wave size for ``combine_kernel`` at ``world`` ranks."""
-    if world < 1 or world > 8:
-        raise ValueError(f"combine_kernel supports world in 1..8, got {world}")
-    return min(world, COMBINE_POLL_WAVE_SIZE)
 
 
 @triton.jit

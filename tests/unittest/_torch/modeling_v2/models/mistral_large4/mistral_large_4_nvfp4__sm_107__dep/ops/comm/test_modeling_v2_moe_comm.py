@@ -15,11 +15,6 @@ from pathlib import Path
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__dep.kernels.comm._moe_lamport_kernel import (  # noqa: E501
-    COMBINE_POLL_WAVE_SIZE,
-    resolve_combine_wave_size,
-)
-
 _IS_SM107 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7)
 _requires_sm107 = pytest.mark.skipif(not _IS_SM107, reason="requires VR200/SM107")
 
@@ -33,13 +28,17 @@ _DROPPED_PREFIXES = ("PMIX_", "PMI_", "OMPI_", "SLURM_", "PRTE_")
 
 def _env() -> dict:
     repo_root = _HERE.parents[8]
-    assert (repo_root / "tensorrt_llm").is_dir(), f"expected repo root at {repo_root}"
     env = {
         k: v
         for k, v in os.environ.items()
         if k not in _DROPPED and not k.startswith(_DROPPED_PREFIXES)
     }
-    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(repo_root), env.get("PYTHONPATH", "")) if p)
+    installed = importlib.util.find_spec("tensorrt_llm")
+    if installed is None or Path(installed.origin).resolve().parents[1] == repo_root:
+        assert (repo_root / "tensorrt_llm").is_dir(), f"expected repo root at {repo_root}"
+        env["PYTHONPATH"] = os.pathsep.join(
+            p for p in (str(repo_root), env.get("PYTHONPATH", "")) if p
+        )
     return env
 
 
@@ -48,15 +47,6 @@ def _deadline() -> int:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.MPI_DEADLINE_S + _LAUNCHER_GRACE_S
-
-
-def test_combine_poll_wave_size() -> None:
-    """Pure-behavior wave-size resolution for `combine_kernel` across valid and invalid worlds."""
-    for world in range(1, 9):
-        assert resolve_combine_wave_size(world) == min(world, COMBINE_POLL_WAVE_SIZE)
-    for bad in (0, -1, 9):
-        with pytest.raises(ValueError, match="world in 1..8"):
-            resolve_combine_wave_size(bad)
 
 
 @_requires_sm107
