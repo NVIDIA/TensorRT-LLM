@@ -6166,8 +6166,7 @@ class PyExecutor:
                                 graph_batch_size=common_graph_batch_size,
                                 verifier_budget=selected_verifier_budget,
                             ))
-                        if (is_distributed
-                                and not self.dist.mapping.enable_attention_dp):
+                        if is_distributed and not self.enable_attention_dp:
                             ragged_lens = _dspark_tp_shared_ragged_lens(
                                 self.dist, ragged_lens)
                         if exact_local.num_requests == 0:

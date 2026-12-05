@@ -112,6 +112,12 @@ class Distributed(ABC):
     @staticmethod
     @lru_cache(maxsize=None)
     def get(mapping: Mapping) -> "Distributed":
+        """Cache physical transport by topology, not attention-DP mode.
+
+        The transport retains the first caller's mapping. Only topology fields
+        on that mapping are reliable for later callers; mode-dependent decisions
+        must use the current model's mapping.
+        """
         if mpi_disabled():
             return TorchDist(mapping)
         else:
