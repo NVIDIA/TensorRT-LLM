@@ -35,6 +35,7 @@ from tensorrt_llm._torch.models.modeling_dspark_v41 import (
 from tensorrt_llm._torch.modules.mhc.hyper_connection import mHC
 from tensorrt_llm._torch.moe.fused_moe.routing import DeepSeekV4MoeRoutingMethod
 from tensorrt_llm._torch.speculative.dspark import DSv4DSparkWorker
+from tensorrt_llm._torch.speculative.group_sharded_draft_head import GroupShardedDraftHead
 from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 from tensorrt_llm._torch.speculative.utils import _build_spec_metadata
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -50,6 +51,138 @@ def test_embedded_dspark_metadata_requires_resolved_capture_layers(layer_ids):
     )
     with pytest.raises(ValueError, match="requires nonempty target_layer_ids"):
         _build_spec_metadata(spec, SimpleNamespace(vocab_size=128), 2, 32)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "rows, counts, supported",
+    [
+        (2, [5, 10, 10], True),
+        (2, [5, 10, 5], False),
+        (2, None, False),
+        (2, [5, 10], False),
+        (3, [5, 15, 15], False),
+    ],
+)
+def test_split_head_requires_agreed_group_counts_within_capacity(rows, counts, supported):
+    group = GroupShardedDraftHead.__new__(GroupShardedDraftHead)
+    group.first_dp_rank = 1
+    group.group_size = 2
+    group.max_rows = 10
+    assert group.supports(rows, 5, counts) is supported
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "strategy, peer_access, expect_table",
+    [("NCCL", [True, True], False), ("AUTO", [True, False], False), ("AUTO", [True, True], True)],
+)
+def test_stage0_table_requires_each_stages_fused_allreduce(
+    monkeypatch, strategy, peer_access, expect_table
+):
+    from tensorrt_llm import _ipc_utils
+    from tensorrt_llm._torch.distributed import ops
+    from tensorrt_llm._torch.models import dspark_stage0_table
+    from tensorrt_llm._torch.models.modeling_dspark_v41 import DSv41DSparkBlock
+    from tensorrt_llm._torch.modules import low_m_gemm
+    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+
+    workspace = object()
+    monkeypatch.setattr(mhc_lowm, "_device_supported", lambda: True)
+    monkeypatch.setattr(mhc_lowm, "LamportAllReduce", lambda *args: workspace)
+    monkeypatch.setattr(_ipc_utils, "can_access_peer", Mock(side_effect=peer_access))
+    monkeypatch.setattr(ops, "get_allreduce_workspace", lambda mapping: workspace)
+    monkeypatch.setattr(low_m_gemm, "lowm_fp8_supported", lambda: True)
+    monkeypatch.setattr(low_m_gemm, "mxfp8_linear_scale", lambda linear: torch.ones(1))
+    monkeypatch.setattr(modeling_dspark, "IS_CUTLASS_DSL_AVAILABLE", True)
+    monkeypatch.setattr(modeling_dspark, "get_sm_version", lambda: 100)
+    monkeypatch.setenv(modeling_dspark._STAGE0_TABLE_ENV, "1")
+    table = object()
+    allocate_table = Mock(return_value=table)
+    monkeypatch.setattr(dspark_stage0_table, "Stage0Table", allocate_table)
+
+    model = DSv41DSparkDraftModel.__new__(DSv41DSparkDraftModel)
+    nn.Module.__init__(model)
+    mapping = SimpleNamespace(
+        enable_attention_dp=False, tp_size=4, tp_rank=0, is_multi_node=lambda: False
+    )
+    model.model_config = SimpleNamespace(
+        mapping=mapping, allreduce_strategy=getattr(ops.AllReduceStrategy, strategy)
+    )
+    model.config = SimpleNamespace(vocab_size=64)
+    model._attn_params = dict(head_dim=512, rope_head_dim=64, window_size=128)
+    model.block_size = 5
+    model.hc_mult = 4
+    model.captures_cuda_graphs = True
+    model.embed_tokens = SimpleNamespace(tp_size=1)
+    model._stage0_table = model._stage0_ready = None
+    model._stage0_disabled_for_refit = False
+    fp8 = torch.empty((1, 128, 128), dtype=torch.float8_e4m3fn)
+    linear = SimpleNamespace(weight=fp8, all_reduce=workspace)
+    attention = SimpleNamespace(
+        _fused_qkv_weight=fp8,
+        o_a_proj=fp8,
+        o_a_proj_scale=torch.ones(1),
+        _o_a_fp8_block128=True,
+        wq_a=linear,
+        wq_b=linear,
+        wkv=linear,
+        o_b_proj=linear,
+        qk_head_dim=512,
+        qk_rope_head_dim=64,
+        num_heads_tp=16,
+    )
+    model.mtp_layers = []
+    for _ in range(2):
+        stage = SimpleNamespace(
+            self_attn=attention,
+            input_layernorm=SimpleNamespace(weight=torch.empty(1)),
+            mapping=mapping,
+            model_config=model.model_config,
+            _mhc_coeff_stream=object(),
+            _mhc_lamport_resolved=False,
+            _mhc_split=lambda rows: True,
+            markov_head=None,
+        )
+        stage._mhc_fused_allreduce = MethodType(DSv41DSparkBlock._mhc_fused_allreduce, stage)
+        model.mtp_layers.append(stage)
+
+    model._prepare_tp_attention()
+
+    assert model._tp_attention_ready
+    assert allocate_table.call_count == int(expect_table)
+    if expect_table:
+        model._stage0_ready = True
+    assert model._stage0_table_for(1, model.block_size) is (table if expect_table else None)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("arch", ["sm_100", "sm_103", "sm_107"])
+def test_paged_warmup_prepares_only_the_tp_pdl_variant(monkeypatch, arch):
+    from contextlib import nullcontext
+
+    from tensorrt_llm._torch.custom_ops import dspark_attention_custom_op as op
+
+    cache = {}
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(op, "_get_dspark_arch_str", lambda: arch)
+    monkeypatch.setattr(op, "_dspark_attention_kernel_cache", cache)
+    monkeypatch.setattr(op, "_compile_dspark_attention", lambda *args: Mock())
+    for name in (
+        "_compile_dspark_paged_backfill",
+        "_compile_dspark_rmsnorm_rope_page_write",
+        "_compile_dspark_rmsnorm_rope_draft_block",
+    ):
+        monkeypatch.setattr(op, name, Mock())
+
+    op.warmup_paged_dspark(torch.device("cuda", 0), 256, 1, 1e-6, 5, {16, 128}, tp_heads={16})
+
+    expected = {(5, heads, 256, arch, False) for heads in (16, 128)}
+    if arch != "sm_107":
+        expected.add((5, 16, 256, arch, True))
+    assert set(cache) == expected
 
 
 def test_dspark_generation_never_silently_substitutes_missing_captures():
@@ -146,6 +279,7 @@ def test_dspark_confidence_uses_prenorm_and_lm_head_uses_normalized_hidden_state
     cls = DSv41DSparkDraftModel if v41 else modeling_dspark.DSv4DSparkDraftModel
     model = cls.__new__(cls)
     nn.Module.__init__(model)
+    model._compact_tp_argmax = modeling_dspark.CompactTPArgmax()
     model.block_size = 2
     collapsed = torch.tensor([[[2.0, 4.0], [6.0, 8.0]]])
     normalized = collapsed / 2
@@ -514,6 +648,7 @@ def test_v41_draft_uses_smaller_expert_bank_without_changing_target(monkeypatch)
 def test_v41_three_stages_carry_lagged_pre_into_final_head(mode):
     model = DSv41DSparkDraftModel.__new__(DSv41DSparkDraftModel)
     nn.Module.__init__(model)
+    model._compact_tp_argmax = modeling_dspark.CompactTPArgmax()
     model.hc_mult = 2
     model.block_size = 2
     model._attn_params = {"window_size": 4}
@@ -676,6 +811,64 @@ def test_v41_attention_query_has_no_per_head_rmsnorm(monkeypatch):
     q = F.linear(q, q_b).unflatten(-1, (heads, head_dim))
     # The non-RoPE lanes are an independent check: their scale must survive wq_b.
     torch.testing.assert_close(captured["q"][..., :2], q[..., :2])
+
+
+@pytest.mark.cpu_only
+def test_v41_mxfp8_load_preserves_scalar_ring_attention(monkeypatch):
+    model = DSv41DSparkDraftModel.__new__(DSv41DSparkDraftModel)
+    nn.Module.__init__(model)
+    rng = torch.Generator().manual_seed(24)
+    fp8_weights = {
+        name: (torch.randn((32, 32), generator=rng) * 0.25).to(torch.float8_e4m3fn)
+        for name in ("wq_a", "wq_b", "wkv", "wo_a", "wo_b")
+    }
+    scale = torch.full((1, 1), 0.5)
+    weights = {f"mtp.0.attn.{name}.weight": w for name, w in fp8_weights.items()}
+    weights.update({f"mtp.0.attn.{name}.scale": scale for name in fp8_weights})
+    weights["mtp.0.attn.q_norm.weight"] = torch.ones(32)
+    weights["mtp.0.attn.kv_norm.weight"] = torch.ones(32)
+    weights["mtp.0.attn.attn_sink"] = torch.ones(1)
+    stage = SimpleNamespace(input_layernorm=SimpleNamespace(weight=torch.empty(32)))
+    model.mtp_layers = [stage]
+    mxfp8 = object()
+
+    def bind_mxfp8(_weights):
+        stage._dspark_attn_mxfp8 = mxfp8
+
+    monkeypatch.setattr(model, "_cache_mxfp8_weights", bind_mxfp8)
+    monkeypatch.setattr(model, "_cache_fp8_prep_weights", lambda _: None)
+    model._bind_bf16_attn_projections(weights)
+
+    params = dict(
+        n_heads=1,
+        head_dim=32,
+        rope_head_dim=2,
+        n_groups=1,
+        o_lora_rank=32,
+        window_size=4,
+        eps=1e-6,
+        softmax_scale=32**-0.5,
+        freqs_cis=modeling_dspark.precompute_dspark_freqs_cis(2, 16),
+        persist=True,
+        q_b_norm_enabled=False,
+    )
+    x = torch.randn((1, 3, 32), generator=rng, dtype=torch.bfloat16)
+    main_x = torch.randn((1, 1, 32), generator=rng, dtype=torch.bfloat16)
+    window = torch.randn((1, 4, 32), generator=rng, dtype=torch.bfloat16)
+    expected_window = window.clone()
+    expected_projections = dict(stage._dspark_attn)
+    expected_projections.update(
+        {name: (weight.float() * scale).bfloat16() for name, weight in fp8_weights.items()}
+    )
+    reference = modeling_dspark.dspark_attention_forward(
+        x, main_x, 5, expected_window, **expected_projections, **params
+    )
+    actual = modeling_dspark.dspark_attention_forward(
+        x, main_x, 5, window, **stage._dspark_attn, **params
+    )
+    assert stage._dspark_attn_mxfp8 is mxfp8
+    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    torch.testing.assert_close(window, expected_window, rtol=0, atol=0)
 
 
 def test_v41_draft_csa2_layout_has_no_target_cache_sources(monkeypatch):
