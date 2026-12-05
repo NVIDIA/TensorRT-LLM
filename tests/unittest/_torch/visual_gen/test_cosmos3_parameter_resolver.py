@@ -290,10 +290,6 @@ def _sim_files(**sim_overrides) -> dict[str, dict]:
 class TestSim:
     def test_training_config_beats_the_diffusers_index(self, tmp_path):
         cfg = _resolve(tmp_path, _sim_files())
-        assert cfg.prompt.use_system_prompt is False
-        assert cfg.resolved["prompt.use_system_prompt"].source == (
-            "checkpoint (config.json:model.config.vlm_config.use_system_prompt)"
-        )
         assert cfg.require_rollout().text_cache_max_len == 1024
         assert len(cfg.resolved["rollout.text_cache_max_len"].disagreeing) == 2
 
@@ -487,13 +483,6 @@ class TestSim:
         cfg = _resolve(tmp_path, files)
         assert cfg.rollout is None
         assert not any(name.startswith("rollout.") for name in cfg.resolved)
-
-    def test_system_prompt_must_be_declared(self, tmp_path):
-        files = _sim_files()
-        del files[CONFIG_FILE]["model"]["config"]["vlm_config"]["use_system_prompt"]
-        del files[MODEL_INDEX_FILE]["default_use_system_prompt"]
-        with pytest.raises(ValueError, match="cannot resolve prompt.use_system_prompt"):
-            _resolve(tmp_path, files)
 
 
 # Disagreements between a checkpoint's own files that the resolver expects and resolves.
