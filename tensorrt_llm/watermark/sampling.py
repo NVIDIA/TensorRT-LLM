@@ -31,7 +31,12 @@ import triton.language as tl
 
 from .prf import philox_uniform_torch
 
-__all__ = ["gumbel_sample_from_probs", "gumbel_sample_reference", "keyed_recovery"]
+__all__ = [
+    "condition_target_probs_",
+    "gumbel_sample_from_probs",
+    "gumbel_sample_reference",
+    "keyed_recovery",
+]
 
 _BLOCK = 1024
 _INT32_MAX = 2147483647
@@ -220,6 +225,23 @@ def gumbel_sample_from_probs(
             BLOCK_SPLITS=triton.next_power_of_2(splits),
         )
     return out.clamp_(max=vocab_size - 1)
+
+
+def condition_target_probs_(probs: torch.Tensor, seeds: torch.Tensor, active: torch.Tensor) -> None:
+    """Condition contiguous target probabilities on their keyed draws in place.
+
+    ``probs`` has shape ``[batch, positions, vocab]``. ``seeds`` and ``active``
+    have shape ``[batch, positions]`` and follow each draft's causal prefix.
+    Eligible rows become point masses at the keyed draw. Other rows retain
+    their original probabilities, including rows from requests that opt out.
+    """
+    assert probs.ndim == 3 and seeds.shape == active.shape == probs.shape[:2]
+    rows = probs.view(-1, probs.shape[-1])
+    active = active.reshape(-1)
+    tokens = gumbel_sample_from_probs(rows, seeds.reshape(-1), active)
+    # Inactive rows return -1 and add zero at a legal index.
+    rows.masked_fill_(active[:, None], 0.0)
+    rows.scatter_add_(1, tokens.clamp_min(0).long()[:, None], active.to(rows.dtype)[:, None])
 
 
 def gumbel_sample_reference(

@@ -8951,11 +8951,14 @@ class TorchLlmArgs(BaseLlmArgs):
         spec = self.speculative_config
         if (self.watermark_config is not None and spec is not None
                 and spec.spec_dec_mode.is_dspark()):
-            raise ValueError(
-                "watermark_config is not supported with DSpark speculative "
-                "decoding: its ragged verification windows cannot be "
-                "watermarked. Use another speculation mode or drop "
-                "watermark_config.")
+            from .._torch.speculative.utils import \
+                _dspark_block_watermark_unsupported_reason
+
+            reason = _dspark_block_watermark_unsupported_reason(
+                spec, self.watermark_config)
+            if reason is not None:
+                raise ValueError(reason)
+            return self
         if (self.watermark_config is not None and spec is not None and getattr(
                 spec, "rejection_sample_method", "standard") == "block"):
             raise ValueError(
