@@ -186,7 +186,7 @@ def test_closed_csv_loading_accepts_smoke_files():
     assert len(rows) == 2
     module, rows = load_case_rows(root / "smoke_attention.csv")
     assert module == "attention"
-    assert len(rows) == 1
+    assert len(rows) == 6
     for row in rows:
         assert row.row["case_id"].endswith("_time")
 
