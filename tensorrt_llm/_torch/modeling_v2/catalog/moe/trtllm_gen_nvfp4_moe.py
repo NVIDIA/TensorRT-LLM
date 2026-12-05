@@ -19,9 +19,8 @@ from __future__ import annotations
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
-    Fp4BlockScaleMoeRunner,
     Operand,
     fp4_block_scale_moe_runner,
 )
@@ -40,8 +39,24 @@ class TrtllmGenNvfp4MoeOp(OpWrapper):
     slot assignment, and reduction of rank-local outputs belong to the caller.
     """
 
-    ARCHS = Fp4BlockScaleMoeRunner.ARCHS
-    CELLS = Fp4BlockScaleMoeRunner.CELLS
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+
+    _R1 = dict(hidden=7168, intermediate=2048, num_experts=256, top_k=8)
+
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="dep4's own call: the 64-wide expert window at offset 0, R1 geometry",
+            spec=dict(tokens=64, local_expert_offset=0, local_num_experts=64, **_R1),
+        ),
+        Cell(
+            why="a window at a non-zero offset -- the ids this rank must answer for move with it",
+            spec=dict(tokens=64, local_expert_offset=192, local_num_experts=64, **_R1),
+        ),
+        Cell(
+            why="the single-rank shape: all 256 experts local, and one token, the decode row count",
+            spec=dict(tokens=1, local_expert_offset=0, local_num_experts=256, **_R1),
+        ),
+    )
 
     def __call__(
         self,
