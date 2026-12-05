@@ -296,6 +296,9 @@ def test_serving_config_reaches_the_pipeline(tmp_path, monkeypatch):
             visual_gen_mapping=serving.mapping,
         )
         pipe = Cosmos3SimPipeline(config)
+        # The rollout settings come from the checkpoint, which is not read yet.
+        with pytest.raises(RuntimeError, match="the checkpoint has not been loaded yet"):
+            _ = pipe.sim
         pipe.load_standard_components(checkpoint_dir, torch.device("cuda:0"), skip_components)
         return pipe
 

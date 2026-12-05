@@ -26,7 +26,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 from dataclasses import dataclass, replace
-from typing import Any, Optional, Sequence, cast
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, Sequence, cast
 
 import PIL.Image
 import torch
@@ -38,6 +38,8 @@ from tensorrt_llm.logger import logger
 
 from ...cache import BlockCausalKVCacheManager, RolloutSpec
 from ...cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
+from ...output import CudaPhaseTimer
+from ...pipeline import ExtraParamSchema, RefSlotSpec
 from ...pipeline_registry import register_pipeline
 from ...quantization.transformer_quant_dispatcher import TransformerQuantSchedule
 from ...utils import (
@@ -54,9 +56,13 @@ from .action import (
 )
 from .defaults import VIDEO_RES_SIZE_INFO, resolve_raw_action_dim
 from .parameter_resolver import Cosmos3RolloutSettings
-from .pipeline_cosmos3 import Cosmos3OmniMoTPipeline
+from .pipeline_cosmos3 import Cosmos3OmniMoTPipeline, _PreparedLatents, _ResolvedRequest
 from .sampling import FixedStochasticSchedule
 from .transformer_cosmos3 import Cosmos3VFMTransformer, uses_static_fp8
+
+if TYPE_CHECKING:
+    from ...config import DiffusionPipelineConfig
+    from ..wan.wino_vae import WinoVae
 
 # Tokens per K/V cache page. The cache takes any power of two; the attention kernels
 # decide: trtllm-gen ships its paged context kernels for 32-token pages, cuDNN's paged
@@ -179,7 +185,9 @@ class _ChunkDecoder:
     GPU, which holds its own copy of the VAE, each chunk's latents are copied there as
     they finish and the VAE runs on that stream."""
 
-    def __init__(self, vae, stream: Optional[torch.cuda.Stream], num_pixel_frames: int) -> None:
+    def __init__(
+        self, vae: WinoVae, stream: Optional[torch.cuda.Stream], num_pixel_frames: int
+    ) -> None:
         self.vae = vae
         self.stream = stream
         self.num_pixel_frames = num_pixel_frames
@@ -190,7 +198,7 @@ class _ChunkDecoder:
         self.open = True
 
     @contextlib.contextmanager
-    def _on_decode_stream(self):
+    def _on_decode_stream(self) -> Iterator[None]:
         if self.stream is None:
             yield
             return
@@ -290,7 +298,7 @@ class _ChunkOutput:
 class _SimRollout:
     """One open rollout: the request, the opened K/V cache and what every chunk needs."""
 
-    request: Any
+    request: _ResolvedRequest
     first_frame: Optional[torch.Tensor]
     """Latent frame 0 ``[1, C, 1, H, W]`` when the request gives it (forward dynamics):
     it keeps its latent and is not denoised. ``None`` for a prompt alone."""
@@ -299,7 +307,9 @@ class _SimRollout:
     text_len: int
     latent_shape: tuple[int, int, int]
     steps: FixedStochasticSchedule
-    offload: Any
+    offload: Callable[[str], contextlib.AbstractContextManager]
+    """The offloader's context for a named component, entered around that component's
+    forward."""
     null_actions: bool
     """The request has no action stream: every frame's action rows are the null action.
     With a stream only frame 0's are."""
@@ -317,17 +327,25 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
     action trajectory. It returns the video, and for forward dynamics the trajectory
     with it."""
 
-    # The checkpoint's rollout settings under the serving config's history window,
-    # set when the components load.
-    sim: Cosmos3RolloutSettings
-
     @property
     def _tf(self) -> Cosmos3VFMTransformer:
         """The loaded generator transformer."""
         return cast(Cosmos3VFMTransformer, self.transformer)
 
+    @property
+    def sim(self) -> Cosmos3RolloutSettings:
+        """The checkpoint's rollout settings under the serving config's history window;
+        available once ``load_standard_components`` has read them."""
+        if self._sim is None:
+            raise RuntimeError("Cosmos3 Sim pipeline: the checkpoint has not been loaded yet.")
+        return self._sim
+
+    @sim.setter
+    def sim(self, sim: Cosmos3RolloutSettings) -> None:
+        self._sim = sim
+
     @staticmethod
-    def _check_serving_config(pipeline_config) -> None:
+    def _check_serving_config(pipeline_config: DiffusionPipelineConfig) -> None:
         """Refuse a serving config the rollout cannot run."""
         if uses_static_fp8(pipeline_config.model_configs["transformer"]):
             raise ValueError(
@@ -363,9 +381,10 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 "a rollout has one prompt and no guidance pass to split."
             )
 
-    def __init__(self, pipeline_config):
+    def __init__(self, pipeline_config: DiffusionPipelineConfig) -> None:
         # Before the model is built: nothing is allocated or read for a refused config.
         self._check_serving_config(pipeline_config)
+        self._sim: Optional[Cosmos3RolloutSettings] = None
         super().__init__(pipeline_config)
         # The page pool's size; what it holds in frames depends on each request's frame
         # geometry. Until it is settled (by warmup from the memory left after the
@@ -407,10 +426,10 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             raise ValueError(
                 f"pipeline_config.vae_decode_device must be a CUDA device, got {decode_device!r}."
             )
-        self._decode_vae = None
+        self._decode_vae: Optional[WinoVae] = None
 
     @property
-    def extra_param_specs(self):
+    def extra_param_specs(self) -> dict[str, ExtraParamSchema]:
         family = super().extra_param_specs
         specs = {key: family[key] for key in SIM_EXTRA_PARAMS}
         specs["action_mode"] = specs["action_mode"].model_copy(
@@ -485,12 +504,12 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         return specs
 
     @property
-    def ref_slot_specs(self):
+    def ref_slot_specs(self) -> dict[str, RefSlotSpec]:
         """The first frame of a forward-dynamics request. A rollout takes no reference
         video."""
         return {"image_reference": super().ref_slot_specs["image_reference"]}
 
-    def _load_vae(self, checkpoint_dir: str, device: torch.device) -> torch.nn.Module:
+    def _load_vae(self, checkpoint_dir: str, device: torch.device) -> WinoVae:
         # Every process must encode a first frame to the same latent: the rollout turns a
         # difference in its low bits into another video. So cuDNN keeps its heuristics
         # instead of timing the encoder's convs.
@@ -518,7 +537,9 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             torch.cuda.synchronize(device)
         return vae
 
-    def load_standard_components(self, checkpoint_dir, device, skip_components=None):
+    def load_standard_components(
+        self, checkpoint_dir: str, device: torch.device, skip_components: Optional[list] = None
+    ) -> None:
         super().load_standard_components(checkpoint_dir, device, skip_components)
         self.sim = self.resolver.config().require_rollout().with_window(*self._window)
         if self.sim.history_frames is None:
@@ -565,7 +586,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         domain_id: int | list[int] | None,
         raw_action_dim: Optional[int],
         **kwargs: Any,
-    ):
+    ) -> _ResolvedRequest:
         """The checkpoint, not the generic embodiment table, says which domain id and
         action width an embodiment has on this model."""
         mode = normalize_action_mode(action_mode)
@@ -662,13 +683,13 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
     @nvtx_range("_tokenize_request_prompts", color="blue")
     def _tokenize_request_prompts(
         self,
-        request,
+        request: _ResolvedRequest,
         prompt: list[str],
         negative_prompt: Optional[str],
         *,
         use_duration_template: bool,
         use_resolution_template: bool,
-    ):
+    ) -> tuple[torch.Tensor, None, None, None]:
         """``(prompt_ids, None, None, None)``: the prompt's ``L`` tokens ``[1, L]`` on the
         device, without padding, so the tensor's length is the prompt's length. A Sim
         checkpoint carries its guidance in the weights and the rollout runs one prompt
@@ -686,7 +707,9 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         )
         return torch.tensor([token_ids], dtype=torch.long, device=self.device), None, None, None
 
-    def _preprocess_action_first_frame(self, image, video, target_h, target_w):
+    def _preprocess_action_first_frame(
+        self, image: Any, video: Any, target_h: int, target_w: int
+    ) -> torch.Tensor:
         """The first frame as a clip of one frame, ``[1, 3, 1, H, W]``, which the
         request preparation takes as the clip to encode: the rollout conditions
         latent frame 0 only, and the VAE encodes that frame from pixel frame 0 alone."""
@@ -694,8 +717,15 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         return frame.unsqueeze(2)
 
     def _prepare_latents_action_video(
-        self, video_tensor, mode, num_frames, generator, *, content_h, content_w
-    ):
+        self,
+        video_tensor: torch.Tensor,
+        mode: str,
+        num_frames: int,
+        generator: torch.Generator,
+        *,
+        content_h: int,
+        content_w: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """``(latents, velocity_mask, condition)`` of a rollout from its one-frame clip.
         ``latents`` ``[1, C, T, H, W]`` is the request's latent buffer (see
         ``_rollout_latents``). ``velocity_mask`` ``[1, 1, 1, 1, 1]`` (zero) and
@@ -718,7 +748,9 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         velocity_mask = torch.zeros((1, 1, 1, 1, 1), device=self.device, dtype=self.dtype)
         return latents, velocity_mask, condition
 
-    def _prepare_latents(self, height, width, num_frames, generator):
+    def _prepare_latents(
+        self, height: int, width: int, num_frames: int, generator: torch.Generator
+    ) -> torch.Tensor:
         """The latent buffer of a request that gives no first frame. Every chunk draws
         its own noise, so none is drawn here."""
         del generator
@@ -727,7 +759,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             self._tf.latent_channel_size, self._latent_frames(num_frames), height // s, width // s
         )
 
-    def _rollout_latents(self, channels: int, frames: int, height: int, width: int):
+    def _rollout_latents(self, channels: int, frames: int, height: int, width: int) -> torch.Tensor:
         """The request's latents ``[1, C, T, H, W]``, uninitialized. A rank that decodes
         the video after the rollout gets storage for every frame, which the rollout
         fills. On any other rank nothing reads or writes the frames, only the shape:
@@ -741,7 +773,9 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         )
         return one_frame.expand(1, channels, frames, height, width)
 
-    def _prepare_request_latents(self, request, **kwargs):
+    def _prepare_request_latents(
+        self, request: _ResolvedRequest, **kwargs: Any
+    ) -> _PreparedLatents:
         if not request.do_action and kwargs.get("action") is not None:
             raise ValueError(
                 "Cosmos3 Sim got action rows without an action mode, so they would not be "
@@ -807,11 +841,11 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
     # ------------------------------------------------------------------ warmup and sizing
 
     @property
-    def default_warmup_resolutions(self):
+    def default_warmup_resolutions(self) -> list[tuple[int, int]]:
         return [largest_tier_frame(self.sim.resolution)]
 
     @property
-    def default_warmup_num_frames(self):
+    def default_warmup_num_frames(self) -> list[int]:
         """Pixel lengths whose rollouts run, between them, every chunk forward and every
         decode step a rollout of any length runs: frame 0 and a full chunk followed by a
         one-frame last chunk, then frame 0 followed by a last chunk of each size between
@@ -828,7 +862,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 "a Cosmos3 Sim rollout takes a first frame and generates at least one latent frame"
             )
 
-    def resolve_warmup_plan(self):
+    def resolve_warmup_plan(self) -> tuple[list[tuple[int, int, int]], int]:
         """``(shapes, steps)``: every first-frame size to warm, as
         ``compilation_config.resolutions`` lists them or ``default_warmup_resolutions``,
         with every length of ``default_warmup_num_frames`` and the lengths
@@ -848,7 +882,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             shapes.append((height, width, num_frames))
         return shapes, self.default_warmup_steps
 
-    def request_warmup_cache_key(self, req) -> tuple:
+    def request_warmup_cache_key(self, req: Any) -> tuple:
         """Unresolved: a rollout's frame size follows from the request's first frame,
         which ``forward`` resolves. ``_denoise_request`` reports a size warmup did not
         run."""
@@ -904,7 +938,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             # that follow the warmup requests.
             synchronize_media_prepare_status(error)
 
-    def _run_warmup_pass(self, shapes, steps) -> None:
+    def _run_warmup_pass(self, shapes: list[tuple[int, int, int]], steps: int) -> None:
         """One pass over the warmup shapes on the pool that serves. Until that pool
         exists the shapes first run twice over a pool just large enough for them: once
         to compile kernels and capture graphs, once measured, so the measured peak is
@@ -919,7 +953,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             self._size_pool(shapes, steps)
         super()._run_warmup_pass(shapes, steps)
 
-    def _size_pool(self, shapes, steps) -> None:
+    def _size_pool(self, shapes: list[tuple[int, int, int]], steps: int) -> None:
         fraction = self._kv_fraction
         stats, free, total, measuring_pool = self._measure_warmup_peak(shapes, steps)
         # What torch took from the driver at its peak, plus what is on the device and is
@@ -953,7 +987,9 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 f"{outside_torch / gib:.2f}), fraction {fraction}."
             )
 
-    def _measure_warmup_peak(self, shapes, steps) -> tuple[dict, int, int, int]:
+    def _measure_warmup_peak(
+        self, shapes: list[tuple[int, int, int]], steps: int
+    ) -> tuple[dict[str, int], int, int, int]:
         """Run the warmup requests until every shape replays, then once more measured:
         ``(torch memory stats, free bytes, total bytes, measuring pool bytes)`` of this
         GPU. The measuring pool is released afterwards."""
@@ -1100,7 +1136,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             self._kv_cache.shutdown()
             self._kv_cache = None
 
-    def cleanup(self):
+    def cleanup(self) -> None:
         super().cleanup()
         self._shutdown_kv_cache()
         self._steps = None
@@ -1178,7 +1214,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         # Seeds are unsigned 64-bit: the request's may be the top of that range.
         return make_noise_generator((int(seed) + first_frame) % 2**64, self.device)
 
-    def _step_schedule(self, request) -> FixedStochasticSchedule:
+    def _step_schedule(self, request: _ResolvedRequest) -> FixedStochasticSchedule:
         """The checkpoint's fixed denoising schedule on the device, built once: every
         request samples it, whatever its mode."""
         if request.schedule.grid != "fixed":
@@ -1192,7 +1228,14 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             )
         return self._steps
 
-    def _rollout_begin(self, request, prepared, *, cond_ids, seed) -> "_SimRollout":
+    def _rollout_begin(
+        self,
+        request: _ResolvedRequest,
+        prepared: _PreparedLatents,
+        *,
+        cond_ids: torch.Tensor,
+        seed: int,
+    ) -> _SimRollout:
         """Open the rollout: the prompt's K/V once, then the cache is ready for chunks.
         ``cond_ids`` ``[1, L]`` is the prompt without padding."""
         if request.enable_audio:
@@ -1303,15 +1346,15 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
 
     def _denoise_request(
         self,
-        request,
-        prepared,
+        request: _ResolvedRequest,
+        prepared: _PreparedLatents,
         *,
         cond_ids: torch.Tensor,
         cond_mask: None,
         uncond_ids: None,
         uncond_mask: None,
         generator: torch.Generator,
-        timer,
+        timer: CudaPhaseTimer,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], bool]:
         """The chunked causal rollout of one request: the prompt's K/V once, then per
         chunk the fixed denoising schedule over the committed history (skipped for a
@@ -1420,14 +1463,16 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         rank under parallel VAE decode): the rollout then fills the request's latents."""
         return not self._streams_decode() and (self.rank == 0 or self._parallel_vae_enabled)
 
-    def _scale_latents_for_decode(self, latents):
+    def _scale_latents_for_decode(self, latents: torch.Tensor) -> torch.Tensor:
         """Latents as ``self.vae.decode`` takes them: unchanged when the VAE applies the
         checkpoint's latent statistics itself, else with the statistics undone."""
         if getattr(self.vae, "latent_affine_folded", False):
             return latents
         return super()._scale_latents_for_decode(latents)
 
-    def _sim_action_hidden(self, prepared, num_latent_frames: int, A: int) -> torch.Tensor:
+    def _sim_action_hidden(
+        self, prepared: _PreparedLatents, num_latent_frames: int, A: int
+    ) -> torch.Tensor:
         """``[1, T * A, hidden_size]`` action tokens, frame-major: frame ``f`` gets the
         ``A`` action rows that lead into it, each projected with the weights of its own
         embodiment. Frame 0 has nothing before it and gets null (zero) rows in the
