@@ -341,8 +341,12 @@ def _make_context_kernel(
     scheduler: _ContextScheduler,
     uses_ldtm_stat: bool,
     fp8_psmem_early_token: bool = False,
+    d192_p_in_smem: bool = False,
     kv_ring_stages: int = 0,
     umma_fp8_k64: bool = False,
+    umma_fp8_k64_qk: bool = False,
+    ldtm_stat_scalar_chunks: bool = False,
+    p_smem_fp8_cadence: bool = False,
     two_cta_umma: bool = False,
     page_size: int | None = None,
     max_kv_len: int | None = None,
@@ -375,8 +379,12 @@ def _make_context_kernel(
         d_v=head_dim_vo,
         is_persistent=is_persistent,
         fp8_psmem_early_token=fp8_psmem_early_token,
+        d192_p_in_smem=d192_p_in_smem,
         kv_ring_stages=kv_ring_stages,
         umma_fp8_k64=umma_fp8_k64,
+        umma_fp8_k64_qk=umma_fp8_k64_qk,
+        ldtm_stat_scalar_chunks=ldtm_stat_scalar_chunks,
+        p_smem_fp8_cadence=p_smem_fp8_cadence,
         two_cta_umma=two_cta_umma,
         is_causal=mask_type == "causal",
         has_variable_window=mask_type == "variable_window",
@@ -640,32 +648,81 @@ def _default_exp2_fma_pairs(device_index: int, cfg) -> int:
 def _default_exp2_packed_f16x2(device_index: int, cfg) -> bool:
     """Softmax exp2 as one packed f16x2 MUFU op per score pair, on for the SM107
     paths with 8-bit V. SM100 and SM103 split the packed op into two MUFU ops and
-    keep the scalar form."""
+    keep the scalar form. The SM107 E4M3 192/128 MLA context with P in SMEM keeps
+    scalar FP32 exp2, which is faster there and keeps its FP32 probability and
+    row-sum arithmetic."""
     return (
         torch.cuda.get_device_capability(device_index) == (10, 7)
         and cfg.v_dtype.width == 8
+        and not (cfg.d192_p_in_smem and cfg.p_in_smem)
     )
 
 
-def _default_kv_ring_stages(device_index: int, qk_bits: int, pv_bits: int) -> int:
+def _is_sm107_fp8_mla_context(
+    device_index: int,
+    *,
+    qk_e4m3: bool,
+    v_e4m3: bool,
+    out_bits: int,
+    head_dim: int,
+    head_dim_vo: int | None,
+    mask_type: str,
+    causal_single_kv_tile: bool,
+) -> bool:
+    """The SM107 E4M3 MLA context route: E4M3 Q/K at head dimension 192 (128
+    NoPE + 64 RoPE), E4M3 V at 128, with P staged in SMEM. That staging needs a
+    16-bit output, a dense or causal mask and more than one causal K/V tile, so
+    every plan this route admits also stages P in SMEM. Symmetric 192/192 plans,
+    MXFP8 and INT8 Q/K keep their own defaults."""
+    return (
+        torch.cuda.get_device_capability(device_index) == (10, 7)
+        and head_dim == 192
+        and head_dim_vo == 128
+        and qk_e4m3
+        and v_e4m3
+        and out_bits == 16
+        and mask_type in ("dense", "causal")
+        and not causal_single_kv_tile
+    )
+
+
+def _default_kv_ring_stages(
+    device_index: int,
+    qk_bits: int,
+    pv_bits: int,
+    *,
+    fp8_mla: bool = False,
+    causal: bool = False,
+) -> int:
     """K/V ring depth of the SM107 dense paths with 8-bit V, 0 elsewhere for the
     budget-derived depth. Deeper rings stall the softmax P stores behind the TMA
     fills, so the fp8 K ring stops at 6 stages, and the bf16 K ring takes the 4
-    stages the larger SM107 shared memory fits."""
+    stages the larger SM107 shared memory fits. The causal fp8 MLA route, whose
+    D192 K tile takes two ring stages, keeps one more K/V tile in flight with 8
+    stages."""
     if torch.cuda.get_device_capability(device_index) == (10, 7) and pv_bits == 8:
+        if causal and fp8_mla:
+            return 8
         return 6 if qk_bits == 8 else 4
     return 0
 
 
-def _default_umma_fp8_k64(device_index: int, qk_bits: int) -> bool:
-    """K=64 fp8 UMMA instructions for the PV of the SM107 bf16-QK paths. The
-    fp8-QK paths are shared-memory-port bound on operand fetch and keep K=32."""
-    return torch.cuda.get_device_capability(device_index) == (10, 7) and qk_bits == 16
+def _default_umma_fp8_k64(
+    device_index: int, qk_bits: int, *, fp8_mla: bool = False
+) -> bool:
+    """K=64 fp8 UMMA instructions for the PV of the SM107 bf16-QK paths and of
+    the fp8 MLA route. The other fp8-QK paths are shared-memory-port bound on
+    operand fetch and keep K=32."""
+    return torch.cuda.get_device_capability(device_index) == (10, 7) and (
+        qk_bits == 16 or fp8_mla
+    )
 
 
-def _default_fp8_psmem_early_token(device_index: int) -> bool:
-    """Release the S0/S1 token early on the fp8 SMEM-P path, on for SM103."""
-    return torch.cuda.get_device_capability(device_index) == (10, 3)
+def _default_fp8_psmem_early_token(device_index: int, *, fp8_mla: bool = False) -> bool:
+    """Release the S0/S1 token early on the fp8 SMEM-P path, on for SM103 and
+    for the SM107 fp8 MLA route, whose peer softmax groups otherwise run their
+    exp2 in turn."""
+    return torch.cuda.get_device_capability(device_index) == (10, 3) or fp8_mla
 
 
 def _default_two_cta_umma(device_index: int, qk_bits: int) -> bool:
@@ -1407,6 +1464,7 @@ def _resolve_context_plan_geometry(
     window_left: int,
     out_dtype: torch.dtype,
     sage: SageAttentionConfig | None = None,
+    has_q_offset: bool = True,
 ) -> _ContextPlanGeometry:
     """Validate explicit static bounds for a reusable contiguous plan."""
 
@@ -1415,9 +1473,21 @@ def _resolve_context_plan_geometry(
     window_left = _validate_window_left(window_left, mask_type)
     if not isinstance(packed_query, bool):
         raise TypeError("packed_query must be a bool")
+    if not isinstance(has_q_offset, bool):
+        raise TypeError("has_q_offset must be a bool")
     if packed_query and mask_type == "variable_window":
         raise NotImplementedError(
             "mask_type='variable_window' requires fixed [B, S, H, D] tensors"
+        )
+    if (
+        not has_q_offset
+        and mask_type == "causal"
+        and not packed_query
+        and max_q_len != max_kv_len
+    ):
+        raise ValueError(
+            "has_q_offset=False requires max_q_len == max_kv_len for fixed "
+            f"causal tensors; got {max_q_len} and {max_kv_len}"
         )
     if qk_dtype == torch.float8_e8m0fnu and (packed_query or window_left > 0):
         raise NotImplementedError(
@@ -1457,9 +1527,14 @@ def _resolve_context_plan_geometry(
             f"even Hq/Hkv ratio greater than one; got {head_ratio}"
         )
 
-    # Packed request lengths are run inputs, so select conservative compile
-    # facts that remain valid for every request within the plan capacities.
-    has_q_offset = mask_type == "causal" and (packed_query or max_q_len != max_kv_len)
+    # Packed request lengths are run inputs, so the compile facts must hold for
+    # every request within the plan capacities. Without the caller's promise
+    # that each causal request has Sq == Sk, assume a bottom-right Q offset.
+    has_q_offset = (
+        has_q_offset
+        and mask_type == "causal"
+        and (packed_query or max_q_len != max_kv_len)
+    )
     geometry = _ContextPlanGeometry(
         device=device,
         device_index=device_index,
@@ -1813,6 +1888,19 @@ def _resolve_context_scheduler(geometry: _ContextPlanGeometry) -> _ContextSchedu
     )
     if not is_persistent:
         return "nonpersistent"
+    if _is_sm107_fp8_mla_context(
+        geometry.device_index,
+        qk_e4m3=geometry.qk_dtype == torch.float8_e4m3fn,
+        v_e4m3=geometry.pv_dtype == torch.float8_e4m3fn,
+        out_bits=geometry.out_dtype.itemsize * 8,
+        head_dim=geometry.head_dim,
+        head_dim_vo=geometry.head_dim_vo,
+        mask_type=geometry.mask_type,
+        causal_single_kv_tile=geometry.causal_single_kv_tile,
+    ):
+        # Dense and causal fp8 MLA context are faster with the static raster than
+        # with CLC work stealing on SM107.
+        return "static_persistent"
     # Fixed causal requests with one work item per head all traverse the same
     # KV domain. Static persistence avoids CLC traffic without a load-balance
     # penalty; live packed offsets and multiple Q work items still use CLC.
@@ -2081,6 +2169,16 @@ def _get_compiled_context(
     input_pv_dtype = dtype_map[pv_dtype_key]
     out_dtype = dtype_map[out_dtype_key]
     has_variable_window = mask_type == "variable_window"
+    fp8_mla = _is_sm107_fp8_mla_context(
+        device_index,
+        qk_e4m3=qk_dtype_key == "float8_e4m3fn",
+        v_e4m3=pv_dtype_key == "float8_e4m3fn",
+        out_bits=out_dtype.width,
+        head_dim=head_dim,
+        head_dim_vo=head_dim_vo,
+        mask_type=mask_type,
+        causal_single_kv_tile=causal_single_kv_tile,
+    )
     with torch.cuda.device(device_index):
         max_active_clusters = get_max_active_clusters(1)
     fmha = _make_context_kernel(
@@ -2102,11 +2200,25 @@ def _get_compiled_context(
         uses_ldtm_stat=_default_uses_ldtm_stat(
             device_index, input_qk_dtype.width, input_pv_dtype.width
         ),
-        fp8_psmem_early_token=_default_fp8_psmem_early_token(device_index),
-        kv_ring_stages=_default_kv_ring_stages(
-            device_index, input_qk_dtype.width, input_pv_dtype.width
+        fp8_psmem_early_token=_default_fp8_psmem_early_token(
+            device_index, fp8_mla=fp8_mla
         ),
-        umma_fp8_k64=_default_umma_fp8_k64(device_index, input_qk_dtype.width),
+        kv_ring_stages=_default_kv_ring_stages(
+            device_index,
+            input_qk_dtype.width,
+            input_pv_dtype.width,
+            fp8_mla=fp8_mla,
+            causal=mask_type == "causal",
+        ),
+        umma_fp8_k64=_default_umma_fp8_k64(
+            device_index, input_qk_dtype.width, fp8_mla=fp8_mla
+        ),
+        # The SM107 E4M3 192/128 route: P in SMEM, K=64 QK UMMA, LDTM.STAT
+        # scores kept scalar and softmax retired through the interleaved cadence.
+        d192_p_in_smem=fp8_mla,
+        umma_fp8_k64_qk=fp8_mla,
+        ldtm_stat_scalar_chunks=fp8_mla,
+        p_smem_fp8_cadence=fp8_mla,
         vc_attention=("means" if compile_spec.vc.demean else "outliers")
         if vc_attention
         else None,
@@ -2774,6 +2886,12 @@ def _validate_runtime_inputs(
                         f"request; got batch {batch_idx}: Sq={q_length}, "
                         f"Sk={k_length}"
                     )
+                if not geometry.has_q_offset and q_length != k_length:
+                    raise ValueError(
+                        "has_q_offset=False requires Sq == Sk for every causal "
+                        f"request; got batch {batch_idx}: Sq={q_length}, "
+                        f"Sk={k_length}"
+                    )
         _validate_compact(q, "q", "[total_q, Hq, D]")
         _validate_compact(k, "k", "[total_k, Hkv, D]")
         _validate_value_layout(v)
@@ -3050,6 +3168,7 @@ class BatchPrefillTSWrapper:
         lse_mode: Literal["none", "base2"] = "none",
         use_attention_sinks: bool = False,
         sage: Optional[SageAttentionConfig] = None,
+        has_q_offset: bool = True,
     ) -> None:
         """Select/cache one execution policy, obtain compiled kernels, and bind resources.
 
@@ -3072,6 +3191,9 @@ class BatchPrefillTSWrapper:
         reads them back. Types specialize the kernel, while values and addresses
         do not. Softmax scales use natural-exponential units for either type.
         Sage plans use BF16 output by default and require per-run Sage scales.
+        has_q_offset=False promises that every causal request of every run has
+        Sq == Sk, which selects the zero-offset causal schedule for packed
+        queries; validated runs reject a request that breaks it.
         Sage V-mean restoration cannot be combined with attention sinks.
         Equivalent plans reuse policy and compiled-kernel caches.
         VC runs sharing a plan must not overlap.
@@ -3119,6 +3241,7 @@ class BatchPrefillTSWrapper:
             window_left=window_left,
             out_dtype=resolved_out_dtype,
             sage=sage,
+            has_q_offset=has_q_offset,
         )
         if sage is not None and sage.v_mean and use_attention_sinks:
             raise NotImplementedError(
@@ -3915,6 +4038,7 @@ def batch_prefill(
         lse_mode=validate_lse_mode(lse_mode)
         if return_lse or lse is not None
         else "none",
+        has_q_offset=geometry.has_q_offset,
     )
     return wrapper.run(
         q,
