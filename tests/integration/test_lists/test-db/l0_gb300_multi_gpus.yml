@@ -74,6 +74,9 @@ l0_gb300_multi_gpus:
   - unittest/_torch/moe/test_k31_moe_head_kernels.py
   - unittest/_torch/moe/test_k31_runner_sort.py
   - unittest/_torch/multi_gpu/test_k31_moe_head_shard.py
+  # Kimi K3.1 FP8 o_proj GEMM that pushes its own MNNVL all-reduce: bit for bit against the GEMM followed by
+  # the all-reduce, on 4 real peers over an MNNVL workspace.
+  - unittest/_torch/multi_gpu/test_k31_fp8_ar_push_gemm.py
   # KDA runtime state-pool and mixed-batch core coverage.
   - unittest/_torch/modules/kimi_kda/test_kimi_kda_bf16_state_pool.py
   - unittest/_torch/modules/kimi_kda/test_kda_mixed_batch_core_layout.py
