@@ -54,7 +54,13 @@ MODEL_TYPE_TO_TOOL_PARSER: dict[str, str] = {
     # the Qwen3-Coder <tool_call><function=...><parameter=...> XML shape,
     # not JSON, so it shares that parser.
     "nemotron_h_omni": "qwen3_coder",
+    # Nemotron 3 Nano/Super. Nemotron Nano 2 shares the type but emits
+    # <TOOLCALL> JSON, so the chat template decides; see below.
+    "nemotron_h": "qwen3_coder",
 }
+
+# The Qwen3-Coder XML call shape, as Nemotron 3 chat templates write it.
+_QWEN3_CODER_FUNCTION_TAG = "<function="
 
 
 def resolve_auto_tool_parser(model: str) -> Optional[str]:
@@ -67,7 +73,24 @@ def resolve_auto_tool_parser(model: str) -> Optional[str]:
         config = json.load(f)
 
     model_type = config.get("model_type", "")
+    if model_type == "nemotron_h":
+        return _resolve_nemotron_h_tool_parser(model)
     return MODEL_TYPE_TO_TOOL_PARSER.get(model_type)
+
+
+def _resolve_nemotron_h_tool_parser(model: str) -> Optional[str]:
+    """Pick ``qwen3_coder`` for Nemotron 3, None for other ``nemotron_h``.
+
+    Nemotron 3 Nano and Super templates have the model call tools in the
+    Qwen3-Coder ``<function=...>`` XML shape. Nemotron Nano 2 also reports
+    ``nemotron_h`` but uses ``<TOOLCALL>`` JSON, which no parser here reads.
+    """
+    from tensorrt_llm.llmapi.reasoning_parser import _read_chat_template
+
+    chat_template = _read_chat_template(model)
+    if chat_template and _QWEN3_CODER_FUNCTION_TAG in chat_template:
+        return MODEL_TYPE_TO_TOOL_PARSER["nemotron_h"]
+    return None
 
 
 class ToolParserFactory:
