@@ -937,9 +937,9 @@ def test_embedded_audio_reserves_chunks_and_concatenation(outcome, monkeypatch):
 
 
 def test_video_retained_limit_does_not_reject_1080p_conversion_peak():
-    budget = request_mapping._DecodedMediaBudget(512 * 1024 * 1024)
+    budget = request_mapping._DecodedMediaBudget(256 * 1024 * 1024)
     values = 10 * 1080 * 1920 * 3
-    reservation = budget.reserve(values * 9, values * 4)
+    reservation = budget.reserve(values * 5, values * 4)
     reservation.commit(values * 4)
 
 
@@ -949,7 +949,7 @@ def test_three_720p_videos_fit_independently_of_load_concurrency(workers):
     values = 10 * 720 * 1280 * 3
 
     def decode(_index):
-        reservation = budget.reserve(values * 9, values * 4)
+        reservation = budget.reserve(values * 5, values * 4)
         reservation.commit(values * 4)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
