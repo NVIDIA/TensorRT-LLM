@@ -886,6 +886,7 @@ def _make_admission_executor(model, requests):
         kv_cache_manager=None,
         kv_cache_transceiver=None,
         max_beam_width=1,
+        disable_overlap_scheduler=False,
         sampler=Mock(),
         waiting_queue=object(),
         active_requests=[],
@@ -988,6 +989,63 @@ def test_embedding_bias_rejection_is_per_request(bad_id: int) -> None:
     executor._handle_errors.assert_called_once_with(
         "Embedding bias index must be in [0, 9]", requests=[requests[1]], charge_budget=False
     )
+
+
+@pytest.mark.parametrize(
+    ("disable_overlap_scheduler", "beam_width_array", "error"),
+    [
+        pytest.param(False, [2, 3], True, id="widening-overlap"),
+        pytest.param(True, [2, 3], False, id="widening-no-overlap"),
+        pytest.param(False, [3, 3], False, id="constant-overlap"),
+    ],
+)
+def test_request_validation_rejects_variable_beam_width_with_overlap(
+    disable_overlap_scheduler: bool,
+    beam_width_array: list[int],
+    error: bool,
+) -> None:
+    request = _make_admission_request(0)
+    request.sampling_config = types.SimpleNamespace(
+        beam_width=3,
+        beam_width_array=beam_width_array,
+        length_penalty=None,
+    )
+    executor = _make_admission_executor(None, [request])
+    executor.max_beam_width = 3
+    executor.disable_overlap_scheduler = disable_overlap_scheduler
+
+    if error:
+        with pytest.raises(ValueError, match="Variable-width beam search requires"):
+            PyExecutor._validate_request(executor, request)
+    else:
+        PyExecutor._validate_request(executor, request)
+
+
+@pytest.mark.parametrize(
+    ("beam_width_array", "error"),
+    [
+        pytest.param([2, 2], True, id="ends-below-beam-width"),
+        pytest.param([3, 3], False, id="ends-at-beam-width"),
+    ],
+)
+def test_request_validation_rejects_beam_width_array_ending_below_beam_width(
+    beam_width_array: list[int],
+    error: bool,
+) -> None:
+    request = _make_admission_request(0)
+    request.sampling_config = types.SimpleNamespace(
+        beam_width=3,
+        beam_width_array=beam_width_array,
+        length_penalty=None,
+    )
+    executor = _make_admission_executor(None, [request])
+    executor.max_beam_width = 3
+
+    if error:
+        with pytest.raises(ValueError, match="does not end at beam_width"):
+            PyExecutor._validate_request(executor, request)
+    else:
+        PyExecutor._validate_request(executor, request)
 
 
 def test_model_validation_fails_only_the_request_it_rejects() -> None:
