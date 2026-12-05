@@ -33,7 +33,7 @@ ROUNDS = 6
 
 
 @torch.inference_mode()
-def _group_merge(world: int, checked: bool, row_counts):
+def _group_merge(world: int, checked: bool, row_counts, push_first: int = 0):
     rank = tensorrt_llm.mpi_rank()
     torch.cuda.set_device(rank % torch.cuda.device_count())
     dev = torch.device("cuda")
@@ -45,7 +45,14 @@ def _group_merge(world: int, checked: bool, row_counts):
 
         mapping = Mapping(world_size=world, tp_size=world, rank=rank)
         merge = ks.get_key_shard_merge(
-            mapping, max(row_counts), K, LOCAL_LEN, LOCAL_K, pdl=False, checked=checked
+            mapping,
+            max(row_counts),
+            K,
+            LOCAL_LEN,
+            LOCAL_K,
+            pdl=False,
+            checked=checked,
+            push_first_rows=push_first,
         )
         pages = LOCAL_LEN // TPB
         # An identity page table: the paged-pool index of a local token is the token index itself.
@@ -58,6 +65,7 @@ def _group_merge(world: int, checked: bool, row_counts):
         by_index = torch.argsort(gidx)
         for rows in row_counts:
             assert merge.fuses(rows) == (checked and rows <= ks.KEY_SHARD_FUSED_MAX_ROWS)
+            assert merge.pushes_first(rows) == (merge.fuses(rows) and rows <= push_first)
             req_idx = torch.zeros(rows, dtype=torch.int32, device=dev)
             for it in range(ROUNDS):
                 scores, lens = [], []
@@ -115,13 +123,18 @@ def _group_merge(world: int, checked: bool, row_counts):
     torch.cuda.device_count() < 4 or not MnnvlMemory.supports_mnnvl(),
     reason="needs 4 GPUs with an MNNVL workspace",
 )
-@pytest.mark.parametrize("checked", [False, True], ids=["flag", "checked"])
+@pytest.mark.parametrize("publish", ["flag", "checked", "push_first"])
 @pytest.mark.parametrize("mpi_pool_executor", [4], indirect=True)
-def test_key_shard_merge_owned_on_real_peers(mpi_pool_executor, checked):
+def test_key_shard_merge_owned_on_real_peers(mpi_pool_executor, publish):
     world = mpi_pool_executor.num_workers
     from tensorrt_llm._torch.attention.backends.sparse.dsa.key_shard import KEY_SHARD_FUSED_MAX_ROWS
 
     # Few rows, the most one kernel serves, and the first count the pack and the merge serve as two kernels.
     row_counts = (6, KEY_SHARD_FUSED_MAX_ROWS, KEY_SHARD_FUSED_MAX_ROWS + 2)
-    results = mpi_pool_executor.map(_group_merge, *zip(*[(world, checked, row_counts)] * world))
+    if publish == "push_first":
+        # The push-first kernel up to 12 rows: the 6-row calls take it, the others the sorting kernels, and the
+        # group goes back to it after them.
+        row_counts += (6,)
+    args = (world, publish != "flag", row_counts, 12 if publish == "push_first" else 0)
+    results = mpi_pool_executor.map(_group_merge, *zip(*[args] * world))
     assert all(results)

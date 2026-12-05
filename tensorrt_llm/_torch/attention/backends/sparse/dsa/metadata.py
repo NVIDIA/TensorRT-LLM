@@ -57,6 +57,7 @@ from .key_shard import (
     key_shard_local_k,
     key_shard_owner_rows,
     key_shard_prepare_rows,
+    key_shard_push_first_rows,
 )
 from .params import DSAMetadataParams, disagg_role, is_kimi_k31_dsa
 
@@ -537,6 +538,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         # The merge workspace spans the TP group; under Helix the repurposed mapping's TP group is the
         # CP group, with tp_rank = cp_rank.
         merge_mapping = self.mapping.repurpose_helix_cp_to_tp() if helix else self.mapping
+        checked = helix and not key_shard_owner_rows() and key_shard_checked_publish()
         self.key_shard_merge = get_key_shard_merge(
             merge_mapping,
             rows_max,
@@ -546,14 +548,18 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             owner_rows=helix and key_shard_owner_rows(),
             # The TP merge launches with programmatic dependent launch.
             pdl=not helix,
-            checked=helix and not key_shard_owner_rows() and key_shard_checked_publish(),
+            checked=checked,
+            # Only the one-kernel form of a checked merge has a push to move.
+            push_first_rows=key_shard_push_first_rows() if checked else 0,
         )
         self.key_shard_world = world
+        push_first = self.key_shard_merge.push_first_rows
         logger.info_once(
             f"DSA key-sharded decode indexer on: {'helix cp' if helix else 'tp'} {world}, "
             f"rank {merge_mapping.tp_rank}, "
             f"local top-{self.key_shard_merge.local_k}, <= {rows_max} rows"
-            f"{', checked publish' if self.key_shard_merge.checked else ''}.",
+            f"{', checked publish' if self.key_shard_merge.checked else ''}"
+            f"{f', keys pushed before the sort up to {push_first} rows' if push_first else ''}.",
             key="dsa_key_shard_on",
         )
 
