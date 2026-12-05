@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import threading
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock
 
@@ -628,6 +629,17 @@ def test_per_view_rejects_missing_or_invalid_head_counts(
         reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
 
 
+def test_registrar_rejects_peer_whose_dp_size_does_not_divide_tp_size() -> None:
+    """Its overlap would divide by a zero TP size per DP group on the executor thread."""
+    reg = _make_peer_registrar(make_rankinfo())
+    peer_ri = make_rankinfo(instance_name="peer", tp_size=1, dp_size=2, enable_attention_dp=True)
+
+    with pytest.raises(ValueError, match="does not divide"):
+        reg.register(peer_ri.instance_name, peer_ri.instance_rank, peer_ri)
+    with pytest.raises(KeyError):
+        reg.get_peer_rank_info(peer_ri.instance_name, peer_ri.instance_rank)
+
+
 def _make_receiver_for_view_validation(
     monkeypatch: pytest.MonkeyPatch,
     registrar: PeerRegistrar,
@@ -800,6 +812,87 @@ def test_receiver_registers_with_sender_lacking_layers(monkeypatch: pytest.Monke
         receiver.shutdown()
 
 
+def test_workers_without_auth_key_accept_each_others_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Workers without an auth key accept each other's metadata.
+
+    A generation request naming a compatible context server passes every peer
+    check and is sent, and the context side accepts the generation worker's
+    registration and REQUEST_DATA.
+    """
+    from tensorrt_llm._torch.disaggregation.base import TokenRange
+    from tensorrt_llm._torch.disaggregation.native.extent import Chunk
+    from tensorrt_llm._torch.disaggregation.native.transfer import (
+        KVRecvTask,
+        MessageType,
+        RecvReqInfo,
+        TaskStatus,
+    )
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    local_ri, sender_ri = [
+        make_rankinfo(
+            instance_name=name,
+            tp_size=1,
+            tokens_per_block=2,
+            dims_per_head=2,
+            page_table=_make_per_view_page_table([2, 1], MapperKind.INDEXED),
+        )
+        for name in ("receiver", "sender")
+    ]
+    sender_ri.sender_endpoints = ["tcp://sender"]
+    receiver, messengers, _ = _make_receiver_for_view_validation(
+        monkeypatch,
+        _make_peer_registrar(local_ri),
+        {"tcp://info": sender_ri},
+        enforce_physical_ownership=False,
+    )
+    assert receiver._rank_info_auth_key is None
+    del receiver._build_recv_req_info  # Build the real REQUEST_DATA.
+    receiver._get_session = Mock(
+        return_value=Mock(
+            _sender_endpoints=set(),
+            _enforce_physical_ownership=False,
+            _publication_lock=threading.Lock(),
+        )
+    )
+    params = DisaggregatedParams(
+        request_type="generation_only",
+        ctx_request_id=7,
+        disagg_request_id=8,
+        ctx_dp_rank=0,
+        ctx_info_endpoint="tcp://info",
+    )
+    chunk = Chunk(
+        block_ids_per_layer_groups=[np.array([], dtype=np.int64)],
+        kind_per_layer_group=[CacheKind.PAGED],
+        token_range=TokenRange(start=0, end=0),
+        is_last=True,
+    )
+    task = KVRecvTask(8, chunk, slice_id=0, params=params, aux_slot=None)
+    try:
+        receiver.dispatch_task(task)
+
+        assert task.status != TaskStatus.ERROR
+        ((endpoint, request_data, _),) = [
+            sent.args for sent in receiver._request_sender_data.call_args_list
+        ]
+        assert endpoint == "tcp://sender"
+        request_info = RecvReqInfo.from_bytes(request_data)
+        assert (request_info.sender_req_id, request_info.unique_rid) == (7, 8)
+        (registration,) = [
+            sent.args[0][1]
+            for sent in messengers["tcp://sender"].send.call_args_list
+            if sent.args[0][0] == MessageType.REGISTER_RANK_INFO
+        ]
+        context_registrar = _make_peer_registrar(sender_ri)
+        context_registrar.register("receiver", 0, RankInfo.from_bytes(registration))
+        assert context_registrar.get_peer_rank_info("receiver", 0).instance_name == "receiver"
+    finally:
+        receiver.shutdown()
+
+
 def test_view_validation_allows_nonoverlapping_pp_stage() -> None:
     local_page_table = _make_per_view_page_table([2, 1], MapperKind.INDEXED)
     local_page_table.layer_groups[0].local_layers = [LocalLayer(0, 2), LocalLayer(1, 3)]
@@ -867,6 +960,189 @@ def test_peer_registrar_unregister():
     reg.unregister(peer_ri.instance_name, peer_ri.instance_rank)
     with pytest.raises(KeyError):
         reg.get_peer_rank_info("peer", 1)
+
+
+def test_a_copy_reusing_a_peer_name_gets_its_own_overlap() -> None:
+    """Overlaps follow the RankInfo copy, not only its peer name and rank.
+
+    The generation side picks a context peer's sender endpoints by these
+    ranks, so an overlap computed for another copy with the same name and
+    rank could name ranks the copy does not have.
+    """
+    self_ri = make_rankinfo("self", tp_size=1, layer_num_per_pp=[2])
+    reg, two_stages = _make_peer_registrar_and_peer_ri(
+        self_ri, make_rankinfo("ctx", tp_size=1, pp_size=2, layer_num_per_pp=[1, 1])
+    )
+    _, one_stage = _make_peer_registrar_and_peer_ri(
+        self_ri, make_rankinfo("ctx", tp_size=1, layer_num_per_pp=[2])
+    )
+
+    assert reg.compute_peer_overlap(two_stages, 0).ranks == [0, 1]
+    assert reg._overlap_cache == {}
+    assert reg.get_peer_overlap(two_stages, 0).ranks == [0, 1]
+    assert reg.get_peer_overlap(one_stage, 0).ranks == [0]
+    assert reg.get_peer_overlap(two_stages, 0).ranks == [0, 1]
+
+
+def _peer_copies(count: int) -> list[RankInfo]:
+    """Copies of one peer rank that differ only in their pool address."""
+    return [
+        make_rankinfo(
+            instance_name="peer", instance_rank=1, page_table=make_page_table(pool_ptrs=[ptr])
+        )
+        for ptr in range(1234, 1234 + count)
+    ]
+
+
+def _derived_entries(reg: PeerRegistrar) -> list:
+    """The overlaps and KV maps derived for every peer, overlaps first."""
+    overlaps = [peer.overlap for peer in reg._registered.values()]
+    overlaps += [
+        entry for _, by_dp_rank in reg._overlap_cache.values() for entry in by_dp_rank.values()
+    ]
+    return overlaps + [entry for maps in reg._kv_map_cache.values() for entry in maps.values()]
+
+
+def _build_every_kv_map(reg: PeerRegistrar, peer_ri: RankInfo) -> None:
+    """Look up the KV map of every pool pair, as the sends to this peer do."""
+    for self_pool_key, peer_pool_key in reg.get_pool_mapping(peer_ri).items():
+        reg.get_kv_map(peer_ri, self_pool_key, peer_pool_key)
+
+
+def test_re_registration_replaces_the_derived_geometry() -> None:
+    """A re-registered peer's overlap and KV maps are rebuilt for the new copy.
+
+    Registration drops the overlap and the KV maps derived from the copy it
+    replaces.
+    """
+    reg = _make_peer_registrar(make_rankinfo(instance_name="local"))
+    original, replacement = _peer_copies(2)
+    reg.register("peer", 1, original)
+    _build_every_kv_map(reg, original)
+    replaced = _derived_entries(reg)
+    assert len(replaced) == 1 + len(reg.get_pool_mapping(original))
+
+    reg.register("peer", 1, replacement)
+
+    assert reg.get_peer_rank_info("peer", 1) is replacement
+    # Only the overlap computed for the new copy at its registration.
+    (overlap,) = _derived_entries(reg)
+    assert all(overlap is not entry for entry in replaced)
+    _build_every_kv_map(reg, replacement)
+    rebuilt = _derived_entries(reg)
+    assert len(rebuilt) == len(replaced)
+    assert not any(new is old for new in rebuilt for old in replaced)
+
+
+def test_rejected_replacement_keeps_the_registered_geometry() -> None:
+    """A replacement that fails a registration check keeps the registered copy.
+
+    The copy registered before it keeps its registration, its overlap and the
+    KV maps built for it.
+    """
+    reg = _make_peer_registrar(make_rankinfo(instance_name="local"))
+    current, replacement = _peer_copies(2)
+    reg.register("peer", 1, current)
+    _build_every_kv_map(reg, current)
+    published = _derived_entries(reg)
+    assert len(published) == 1 + len(reg.get_pool_mapping(current))
+    reg.compute_peer_overlap = Mock(side_effect=ValueError("overlap names ranks the peer lacks"))
+
+    with pytest.raises(ValueError, match="overlap names ranks the peer lacks"):
+        reg.register("peer", 1, replacement)
+
+    assert reg.get_peer_rank_info("peer", 1) is current
+    kept = _derived_entries(reg)
+    assert len(kept) == len(published) and all(a is b for a, b in zip(kept, published))
+
+
+def test_a_kv_map_that_cannot_be_built_fails_the_send_with_one_result() -> None:
+    """A KV map is built at the first send, where its error fails only that send.
+
+    Registration builds no KV map, so a generation peer whose map cannot be
+    built registers, and its REQUEST_DATA is kept. Its send fails at that map
+    and gives the peer one FAILED result at once, so its request does not wait
+    out the KV transfer timeout.
+    """
+    import queue
+
+    from tensorrt_llm._torch.disaggregation.base import TokenRange
+    from tensorrt_llm._torch.disaggregation.native import transfer as transfer_mod
+    from tensorrt_llm._torch.disaggregation.native.extent import Chunk
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    registrar = _make_peer_registrar(make_rankinfo(instance_name="ctx"))
+    gen_ri = make_rankinfo(instance_name="gen", page_table=make_page_table())
+    gen_ri.self_endpoint = "tcp://gen"
+    registrar.register("gen", 0, gen_ri)
+    assert registrar._kv_map_cache == {}
+    get_kv_map = Mock(side_effect=ValueError("cache region size mismatch"))
+    registrar.get_kv_map = get_kv_map
+
+    sender = object.__new__(transfer_mod.Sender)
+    sender._registrar = registrar
+    sender._enforce_physical_ownership = False
+    sender._sessions_lock, sender._sessions = threading.Lock(), {}
+    sender._pre_cancelled_rids, sender._routed_cancels, sender._retired_rids = {}, {}, {}
+    sender._peer_requests_lock = threading.Lock()
+    sender._peer_requests, sender._peer_requests_timestamps = {}, {}
+    sender._instance_rank = 3
+    sender._num_threads = 1
+    sender._send_task_queues = [queue.Queue()]
+    blocks = [np.array([0], dtype=np.int64), np.array([0], dtype=np.int64)]
+    token = b"report-token-123"
+    request_info = transfer_mod.RecvReqInfo(
+        sender_req_id=42,
+        instance_name="gen",
+        instance_rank=0,
+        block_ids_per_layer_groups=blocks,
+        unique_rid=42,
+        slice_id=0,
+    )
+
+    sender._respond_with_kv(
+        b"gen", [transfer_mod.MessageType.REQUEST_DATA, request_info.to_bytes(), token]
+    )
+    assert set(sender._get_req_info(42)) == {0}
+
+    task = transfer_mod.KVSendTask(
+        Chunk(
+            block_ids_per_layer_groups=blocks,
+            kind_per_layer_group=[CacheKind.PAGED, CacheKind.STATE],
+            token_range=TokenRange(start=0, end=16),
+            is_last=True,
+        ),
+        DisaggregatedParams(disagg_request_id=42),
+        slice_id=0,
+        prompt_len=16,
+    )
+    with pytest.raises(ValueError, match="cache region size mismatch"):
+        sender.dispatch_task(task)
+
+    get_kv_map.assert_called_once()
+    assert task.status == transfer_mod.TaskStatus.ERROR
+    endpoint, message = sender._send_task_queues[0].get_nowait()
+    assert sender._send_task_queues[0].empty()
+    assert endpoint == "tcp://gen"
+    assert message[0] == transfer_mod.MessageType.KV_AGENT_RESULT and message[2] == token
+    peer_rank, rid, slice_id, is_last, status, size = transfer_mod._KV_RESULT_FRAME.unpack(
+        message[1]
+    )
+    assert (peer_rank, rid, slice_id, is_last, size) == (3, 42, 0, True, 0)
+    assert status == transfer_mod._AGENT_RESULT_CODE[transfer_mod.AgentResult.FAILED]
+
+
+def test_registrations_whose_name_and_rank_concatenate_alike_stay_apart() -> None:
+    reg = _make_peer_registrar(make_rankinfo(instance_name="local"))
+    first, second = [
+        make_rankinfo(instance_name=name, instance_rank=rank, page_table=make_page_table())
+        for name, rank in (("gen1", 1), ("gen", 11))
+    ]
+    reg.register("gen1", 1, first)
+    reg.register("gen", 11, second)
+
+    assert reg.get_peer_rank_info("gen1", 1) is first
+    assert reg.get_peer_rank_info("gen", 11) is second
 
 
 def test_peer_registrar_caches_and_invalidates_aux_transfer_layout():

@@ -22,14 +22,88 @@ import pytest
 from tensorrt_llm import bindings
 from tensorrt_llm._torch.disaggregation.native import rank_info as rank_info_module
 from tensorrt_llm._torch.disaggregation.native.auxiliary import AuxBufferMeta
+from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
 from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
 from tensorrt_llm._torch.disaggregation.native.rank_info import (
     _LEGACY_PROTOCOL_VERSION,
     NATIVE_TRANSFER_PROTOCOL_VERSION,
     RankInfo,
+    validate_rank_info_layout,
 )
 
 pytestmark = pytest.mark.cpu_only
+
+
+def _layout_rank_info(**overrides: object) -> RankInfo:
+    fields = dict(
+        instance_name="gen_0",
+        instance_rank=0,
+        tp_size=2,
+        tp_rank=0,
+        pp_size=1,
+        pp_rank=0,
+        layer_num_per_pp=[32],
+        sender_endpoints=[],
+        self_endpoint="",
+        transfer_engine_info=b"",
+    )
+    fields.update(overrides)
+    return RankInfo(**fields)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"dp_size": 2, "dp_rank": 1}, {"pp_size": 2, "pp_rank": 1, "layer_num_per_pp": [16, 0]}],
+    ids=["attention-dp", "pp"],
+)
+def test_rank_info_layout_accepts_consistent_fields(overrides: dict) -> None:
+    validate_rank_info_layout(_layout_rank_info(**overrides))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"pp_size": 2, "pp_rank": 2, "layer_num_per_pp": [1, 1]}, "pp_rank=2 is outside"),
+        ({"tp_size": 4096, "cp_size": 2}, "at most 4096"),
+        ({"pp_size": 2}, "layer_num_per_pp"),
+        ({"layer_num_per_pp": [-1]}, "layer_num_per_pp"),
+        ({"layer_num_per_pp": [True]}, "layer_num_per_pp"),
+    ],
+    ids=["rank-outside-size", "too-many-ranks", "layers-per-pp", "negative-layers", "bool-layers"],
+)
+def test_rank_info_layout_rejects_contradicting_fields(overrides: dict, message: str) -> None:
+    """The peer overlap indexes and divides by these fields."""
+    with pytest.raises(ValueError, match=message):
+        validate_rank_info_layout(_layout_rank_info(**overrides))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"kv_heads_per_rank": "1"},
+        {"tokens_per_block": -1},
+        {"dims_per_head": [8, "16"]},
+        {"element_bytes": float("nan")},
+        {"is_mla": 1},
+    ],
+    ids=["string-heads", "negative-block", "per-layer-dims", "nan-bytes", "int-flag"],
+)
+def test_rank_info_rejects_attention_fields_of_the_wrong_type(change: dict) -> None:
+    """Head arithmetic on the executor thread would otherwise run on the peer's values."""
+    attention = AttentionInfo(
+        kv_heads_per_rank=2,
+        tokens_per_block=16,
+        dims_per_head=8,
+        element_bytes=2,
+        enable_attention_dp=False,
+        is_mla=False,
+    )
+    payload = msgpack.unpackb(
+        _layout_rank_info(attention=attention).to_bytes(), strict_map_key=False
+    )
+    payload["attention"].update(change)
+    with pytest.raises(ValueError, match="AttentionInfo"):
+        RankInfo.from_bytes(msgpack.packb(payload))
 
 
 def test_rank_info_construction():
@@ -137,6 +211,36 @@ def test_from_kv_cache_manager_uses_first_nonzero_kv_head_count(monkeypatch) -> 
     manager.bounded_replay_on_generation = True
     info = RankInfo.from_kv_cache_manager("ctx", manager, device_id=0)
     assert info.bounded_replay_on_generation is True
+
+
+def test_per_layer_head_sizes_survive_the_rank_info_exchange(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A KV cache manager that sizes heads per layer publishes one size per layer."""
+    monkeypatch.setattr(rank_info_module, "build_page_table_from_manager", lambda _: None)
+    manager = SimpleNamespace(
+        mapping=SimpleNamespace(
+            rank=0,
+            tp_size=1,
+            tp_rank=0,
+            pp_size=1,
+            pp_rank=0,
+            dp_size=1,
+            cp_size=1,
+            cp_rank=0,
+            enable_attention_dp=False,
+        ),
+        num_kv_heads_per_layer=[8, 2],
+        pp_layers=[0, 1],
+        tokens_per_block=32,
+        head_dim=[256, 512],
+        dtype=bindings.DataType.HALF,
+        kv_factor=2,
+    )
+
+    info = RankInfo.from_kv_cache_manager("ctx", manager, device_id=0)
+
+    assert RankInfo.from_bytes(info.to_bytes()).attention.dims_per_head == [256, 512]
 
 
 def test_from_kv_cache_manager_preserves_attention_dp_on_attention_free_stage(
@@ -291,7 +395,7 @@ def test_from_kv_cache_manager_reports_unified_draft_layers(
     ) == (expected, info.draft_kv_dtype, reshards)
 
 
-def test_rank_info_from_bytes_defaults_missing_draft_layer_count() -> None:
+def _rank_info_payload() -> dict[str, object]:
     ri = RankInfo(
         instance_name="gen_0",
         instance_rank=0,
@@ -304,10 +408,53 @@ def test_rank_info_from_bytes_defaults_missing_draft_layer_count() -> None:
         self_endpoint="",
         transfer_engine_info=b"",
     )
-    payload = msgpack.unpackb(ri.to_bytes(), strict_map_key=False)
+    return msgpack.unpackb(ri.to_bytes(), strict_map_key=False)
+
+
+def test_rank_info_from_bytes_defaults_missing_draft_layer_count() -> None:
+    payload = _rank_info_payload()
     del payload["num_draft_layers"]
 
     assert RankInfo.from_bytes(msgpack.packb(payload)).num_draft_layers == 0
+
+
+_MISSING = object()
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"pp_size": True}, "pp_size must be an integer"),
+        ({"cp_size": 0}, "cp_size must be at least 1"),
+        ({"tp_size": _MISSING}, r"Invalid RankInfo metadata \(TypeError: .*tp_size"),
+        ({"protocol_version": "4"}, "protocol_version must be an integer"),
+        ({"transfer_engine_info": 7}, "transfer_engine_info has the wrong type"),
+    ],
+    ids=[
+        "bool-size",
+        "zero-size",
+        "missing-size",
+        "string-version",
+        "int-agent-descriptor",
+    ],
+)
+def test_rank_info_rejects_fields_it_cannot_use(change: dict, message: str) -> None:
+    """RankInfo fields that later code cannot use are rejected while decoding.
+
+    The peer overlap divides by the parallel sizes, and a bool would pass an
+    isinstance check. A decode error names its cause. No peer value is compared
+    or formatted before its type is checked.
+    """
+    payload = {**_rank_info_payload(), **change}
+    payload = {name: value for name, value in payload.items() if value is not _MISSING}
+
+    with pytest.raises(ValueError, match=message):
+        RankInfo.from_bytes(msgpack.packb(payload))
+
+
+def test_rank_info_rejects_a_payload_that_is_not_a_mapping() -> None:
+    with pytest.raises(ValueError, match="must contain a mapping"):
+        RankInfo.from_bytes(msgpack.packb([1, 2]))
 
 
 def _mamba_rank_info(tp_size=1, tp_rank=0, cp_size=1, cp_rank=0, attention_dp=None):

@@ -1,20 +1,28 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import errno
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import msgpack
 import pytest
+import zmq
 
 from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger
-from tensorrt_llm._torch.disaggregation.native.rank_info import NATIVE_TRANSFER_PROTOCOL_VERSION
+from tensorrt_llm._torch.disaggregation.native.peer import PeerOverlap
+from tensorrt_llm._torch.disaggregation.native.rank_info import (
+    NATIVE_TRANSFER_PROTOCOL_VERSION,
+    RankInfo,
+)
 from tensorrt_llm._torch.disaggregation.native.transfer import (
     _RANK_INFO_CHALLENGE_TTL_S,
+    InvalidHandoffError,
     MessageType,
     PeerIncompatibleError,
     RankInfoAuthenticationError,
@@ -25,6 +33,7 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     TransferWorkerConfig,
     WaitResult,
     _rank_info_auth_tag,
+    _remember_rejection,
     _validate_rank_info_auth_key,
 )
 from tensorrt_llm._torch.disaggregation.orchestration.cancellation import ReceiveCancellation
@@ -57,6 +66,24 @@ def _make_server(key=_AUTH_KEY) -> RankInfoServer:
     server._rank_info_auth_challenges = OrderedDict()
     server._messenger = Mock(endpoint=_ENDPOINT)
     return server
+
+
+def _context_rank_info(**overrides: object) -> RankInfo:
+    """RankInfo of a one-rank context server, with the given fields replaced."""
+    fields = dict(
+        instance_name="ctx",
+        instance_rank=0,
+        tp_size=1,
+        tp_rank=0,
+        pp_size=1,
+        pp_rank=0,
+        layer_num_per_pp=[2],
+        sender_endpoints=["tcp://ctx-sender"],
+        self_endpoint="",
+        transfer_engine_info=b"",
+    )
+    fields.update(overrides)
+    return RankInfo(**fields)
 
 
 @pytest.mark.parametrize("key", [None, b"rank-info-test-secret"])
@@ -150,6 +177,189 @@ def test_receiver_rejects_pre_recovery_protocol_before_registration() -> None:
     receiver._get_or_connect_dealer.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # A valid first frame: only the frame count rejects this reply.
+        [_context_rank_info().to_bytes(), b"extra"],
+        [msgpack.packb({"protocol_version": NATIVE_TRANSFER_PROTOCOL_VERSION, "attention": {}})],
+    ],
+    ids=["two-frames", "invalid-nested-field"],
+)
+def test_receiver_rejects_malformed_authenticated_rank_info(reply: list[bytes]) -> None:
+    """A malformed reply to an accepted challenge fails only requests for that peer."""
+    receiver = _make_receiver()
+    receiver._rank_info_timeout_s = 60.0
+    receiver._rank_info_auth_key = _AUTH_KEY
+    receiver._incompatible_peers = {}
+    receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
+    receiver._should_register_peer = Mock(return_value=True)
+    receiver._registrar = Mock()
+    receiver._get_or_connect_dealer = Mock()
+    messenger = Mock()
+    messenger.receive.side_effect = [[MessageType.AUTHENTICATION_CHALLENGE, b"n" * 32], reply]
+
+    with patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger):
+        with pytest.raises(PeerIncompatibleError, match="is incompatible"):
+            receiver._get_sender_info(Mock())
+
+    assert _ENDPOINT in receiver._incompatible_peers
+    assert not receiver._registrar.mock_calls
+    receiver._get_or_connect_dealer.assert_not_called()
+
+
+def _keyless_receiver() -> Receiver:
+    receiver = _make_receiver()
+    receiver._rank_info_timeout_s = 60.0
+    receiver._rank_info_auth_key = None
+    receiver._incompatible_peers = {}
+    receiver._sender_ep_instance_map = {}
+    receiver._dealers = {}
+    receiver._registrar = Mock()
+    receiver._registrar.compute_peer_overlap.return_value = PeerOverlap(ranks=[0])
+    return receiver
+
+
+def _look_up(receiver: Receiver, reply: RankInfo, make_dealer: Callable[[str], Mock]) -> RankInfo:
+    """Look up _ENDPOINT, which replies with ``reply``; sender dealers come from ``make_dealer``."""
+    info_messenger = Mock()
+    info_messenger.receive.return_value = [reply.to_bytes()]
+
+    def make_messenger(*, mode: str, endpoint: str) -> Mock:
+        return info_messenger if endpoint == _ENDPOINT else make_dealer(endpoint)
+
+    with (
+        patch(f"{_TRANSFER_MODULE}.ZMQMessenger", side_effect=make_messenger),
+        patch(f"{_TRANSFER_MODULE}.MambaPolicy.validate_peer_compatible"),
+        patch(f"{_TRANSFER_MODULE}.AttentionPolicy.validate_peer_compatible"),
+    ):
+        return receiver._get_sender_info(SimpleNamespace(ctx_info_endpoint=_ENDPOINT))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"dp_size": 2},
+        {"tp_size": 2, "sender_endpoints": ["tcp://ctx-a", "tcp://ctx-b", "tcp://ctx-a"]},
+        {"tp_size": 2, "sender_endpoints": ["tcp://ctx-sender", ""]},
+        {"tp_size": 2, "sender_endpoints": ["tcp://ctx-sender", "tcp://ctx-sender"]},
+    ],
+    ids=["dp-size", "extra-endpoint", "empty-endpoint", "repeated-endpoint"],
+)
+def test_receiver_rejects_contradicting_rank_info_before_caching(overrides: dict) -> None:
+    """A reply that decodes but contradicts itself fails only requests for that peer."""
+    receiver = _keyless_receiver()
+
+    with pytest.raises(PeerIncompatibleError, match="is incompatible"):
+        _look_up(receiver, _context_rank_info(**overrides), lambda endpoint: Mock())
+
+    assert _ENDPOINT in receiver._incompatible_peers
+    assert not receiver._sender_ep_instance_map
+
+
+def test_rejected_context_peer_keeps_no_dealers() -> None:
+    """A rejected context peer keeps no dealers and is remembered.
+
+    Dealers opened before a sender endpoint that ZMQ rejects are closed again.
+    A transport a DEALER cannot use is the address's fault, not this worker's.
+    """
+    receiver = _keyless_receiver()
+    reply = _context_rank_info(tp_size=2, sender_endpoints=["tcp://ctx-sender", "udp://ctx:1"])
+    dealers = {}
+
+    def make_dealer(endpoint: str) -> Mock:
+        if endpoint == "udp://ctx:1":
+            raise zmq.ZMQError(zmq.ENOCOMPATPROTO)
+        return dealers.setdefault(endpoint, Mock())
+
+    with pytest.raises(PeerIncompatibleError, match="is incompatible"):
+        _look_up(receiver, reply, make_dealer)
+
+    assert _ENDPOINT in receiver._incompatible_peers
+    assert receiver._dealers == {}
+    dealers["tcp://ctx-sender"].stop.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "overlap",
+    [
+        PeerOverlap(ranks=[1]),
+        # What the attention policy raises for a reply that carries no attention metadata.
+        AttributeError("'NoneType' object has no attribute 'enable_attention_dp'"),
+    ],
+    ids=["rank-outside-the-peer", "no-attention-metadata"],
+)
+def test_context_peer_with_an_unusable_overlap_is_rejected_before_any_dealer(
+    overlap: object,
+) -> None:
+    """An overlap that the per-request lookup could not use rejects the peer up front."""
+    receiver = _keyless_receiver()
+    registrar = receiver._registrar
+    if isinstance(overlap, Exception):
+        registrar.compute_peer_overlap.side_effect = overlap
+    else:
+        registrar.compute_peer_overlap.return_value = overlap
+    make_dealer = Mock()
+
+    with pytest.raises(PeerIncompatibleError, match="is incompatible"):
+        _look_up(receiver, _context_rank_info(), make_dealer)
+
+    assert _ENDPOINT in receiver._incompatible_peers
+    assert not receiver._sender_ep_instance_map
+    assert receiver._dealers == {}
+    make_dealer.assert_not_called()
+    # The check computes the overlap without caching it for the rejected peer.
+    registrar.compute_peer_overlap.assert_called_once()
+    registrar.get_peer_overlap.assert_not_called()
+
+
+def test_remembered_rejections_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Client-chosen endpoints cannot grow the rejection cache without limit."""
+    monkeypatch.setattr(f"{_TRANSFER_MODULE}._MAX_REMEMBERED_INCOMPATIBLE_PEERS", 2)
+    rejections = {}
+    for endpoint in ("tcp://a:1", "tcp://b:1", "tcp://a:1", "tcp://c:1"):
+        _remember_rejection(rejections, endpoint, endpoint)
+    assert list(rejections) == ["tcp://a:1", "tcp://c:1"]
+
+
+def test_remembered_rejection_quotes_a_bounded_part_of_the_peer_text() -> None:
+    receiver = _keyless_receiver()
+    payload = msgpack.unpackb(_context_rank_info().to_bytes(), strict_map_key=False)
+    payload["x" * 10_000] = 1
+    messenger = Mock()
+    messenger.receive.return_value = [msgpack.packb(payload)]
+
+    with patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger):
+        with pytest.raises(PeerIncompatibleError, match="does not define"):
+            receiver._get_sender_info(SimpleNamespace(ctx_info_endpoint=_ENDPOINT))
+
+    assert len(receiver._incompatible_peers[_ENDPOINT]) < 2_000
+
+
+@pytest.mark.parametrize("failing_socket", ["info", "sender"])
+def test_local_socket_failure_is_not_cached_as_an_incompatible_peer(failing_socket: str) -> None:
+    """Running out of descriptors fails the request; the peer stays usable."""
+    receiver = _keyless_receiver()
+    info_messenger = Mock()
+    info_messenger.receive.return_value = [_context_rank_info().to_bytes()]
+
+    def make_messenger(*, mode: str, endpoint: str) -> Mock:
+        if (endpoint == _ENDPOINT) is (failing_socket == "info"):
+            raise zmq.ZMQError(errno.EMFILE)
+        return info_messenger
+
+    with (
+        patch(f"{_TRANSFER_MODULE}.ZMQMessenger", side_effect=make_messenger),
+        patch(f"{_TRANSFER_MODULE}.MambaPolicy.validate_peer_compatible"),
+        patch(f"{_TRANSFER_MODULE}.AttentionPolicy.validate_peer_compatible"),
+        pytest.raises(RankInfoAuthenticationError, match="retry the request"),
+    ):
+        receiver._get_sender_info(SimpleNamespace(ctx_info_endpoint=_ENDPOINT))
+
+    assert not receiver._incompatible_peers
+    assert not receiver._sender_ep_instance_map
+
+
 @pytest.mark.parametrize("key", [None, _AUTH_KEY])
 def test_receiver_rank_info_exchange(key):
     receiver = _make_receiver()
@@ -160,6 +370,7 @@ def test_receiver_rank_info_exchange(key):
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
     receiver._should_register_peer = Mock(return_value=True)
     receiver._registrar = Mock()
+    receiver._validate_sender_topology = Mock()
     sender_info = Mock(sender_endpoints=[], protocol_version=NATIVE_TRANSFER_PROTOCOL_VERSION)
     messenger = Mock()
     messenger.receive.side_effect = (
@@ -171,6 +382,7 @@ def test_receiver_rank_info_exchange(key):
     with (
         patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger),
         patch(f"{_TRANSFER_MODULE}.RankInfo.from_bytes", return_value=sender_info),
+        patch(f"{_TRANSFER_MODULE}.validate_rank_info_layout"),
         patch(f"{_TRANSFER_MODULE}.MambaPolicy.validate_peer_compatible"),
         patch(f"{_TRANSFER_MODULE}.AttentionPolicy.validate_peer_compatible"),
     ):
@@ -214,6 +426,65 @@ def test_authentication_failure_fails_only_affected_task(ownership):
         session.cancel_unpublished_task.assert_called_once_with(task)
     else:
         session.cancel_unpublished_task.assert_not_called()
+
+
+def test_receiver_rejects_an_unusable_ctx_info_endpoint() -> None:
+    """An endpoint ZMQ cannot connect to fails only that request and releases the socket."""
+    receiver = _make_receiver()
+    receiver._rank_info_timeout_s = 60.0
+    receiver._incompatible_peers = {}
+    receiver._sender_ep_instance_map = {}
+    params = SimpleNamespace(ctx_info_endpoint="not-an-endpoint")
+
+    with patch.object(ZMQMessenger, "stop", autospec=True, side_effect=ZMQMessenger.stop) as stop:
+        with pytest.raises(InvalidHandoffError, match="not a usable endpoint"):
+            receiver._get_sender_info(params)
+
+    stop.assert_called_once()
+    assert not receiver._incompatible_peers
+    assert not receiver._sender_ep_instance_map
+
+
+def test_connecting_messenger_without_an_endpoint_creates_no_context() -> None:
+    with patch("zmq.Context") as context, pytest.raises(ValueError, match="endpoint is required"):
+        ZMQMessenger(mode="DEALER")
+
+    context.assert_not_called()
+
+
+def test_request_id_outside_64_bits_fails_the_request() -> None:
+    """Such an id cannot be serialized into REQUEST_DATA; only its request fails."""
+    receiver = _make_receiver()
+    receiver._registrar = Mock()
+    receiver._get_sender_info = Mock()
+    session = Mock(lock=threading.Lock())
+    receiver._get_session = Mock(return_value=session)
+    task = Mock(_enforce_physical_ownership=False, _unique_rid=7)
+    task._params = SimpleNamespace(ctx_request_id=2**64, disagg_request_id=7, ctx_dp_rank=None)
+
+    receiver.dispatch_task(task)
+
+    task.fail.assert_called_once()
+    assert isinstance(task.fail.call_args.args[0], InvalidHandoffError)
+    receiver._get_sender_info.assert_not_called()
+
+
+@pytest.mark.parametrize("ctx_dp_rank", [-1, 1, "0"])
+def test_ctx_dp_rank_outside_the_context_server_fails_the_request(ctx_dp_rank: object) -> None:
+    receiver = _make_receiver()
+    receiver._build_recv_req_info = Mock()
+    receiver._get_sender_info = Mock(return_value=SimpleNamespace(dp_size=1))
+    receiver._registrar = Mock()
+    session = Mock(lock=threading.Lock())
+    receiver._get_session = Mock(return_value=session)
+    task = Mock(_enforce_physical_ownership=False)
+    task._params = SimpleNamespace(ctx_dp_rank=ctx_dp_rank)
+
+    receiver.dispatch_task(task)
+
+    task.fail.assert_called_once()
+    assert isinstance(task.fail.call_args.args[0], InvalidHandoffError)
+    receiver._registrar.get_peer_overlap.assert_not_called()
 
 
 def test_full_cache_preserves_live_challenges():

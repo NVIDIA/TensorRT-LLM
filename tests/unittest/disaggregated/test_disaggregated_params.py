@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -51,12 +52,49 @@ def test_receiver_ctx_info_endpoint_required():
         Receiver._extract_info_endpoint(DisaggregatedParams())
     with pytest.raises(ValueError, match="ctx_info_endpoint is required"):
         Receiver._extract_info_endpoint(DisaggregatedParams(ctx_info_endpoint=[]))
+    with pytest.raises(ValueError, match="non-empty string"):
+        Receiver._extract_info_endpoint(DisaggregatedParams(ctx_info_endpoint=""))
+    with pytest.raises(ValueError, match="non-empty string"):
+        Receiver._extract_info_endpoint(DisaggregatedParams(ctx_info_endpoint=5))
+    with pytest.raises(ValueError, match="longer than 1024 characters"):
+        Receiver._extract_info_endpoint(
+            DisaggregatedParams(ctx_info_endpoint="tcp://h:1" + "0" * 1024)
+        )
     assert (
         Receiver._extract_info_endpoint(
             DisaggregatedParams(ctx_info_endpoint="tcp://10.0.0.1:5000")
         )
         == "tcp://10.0.0.1:5000"
     )
+
+
+def test_receiver_fails_only_the_request_without_ctx_info_endpoint() -> None:
+    """A generation-only request without ctx_info_endpoint fails alone; dispatch does not raise."""
+    from tensorrt_llm._torch.disaggregation.native.transfer import InvalidHandoffError, Receiver
+
+    receiver = Receiver.__new__(Receiver)
+    # No transport resources exist; marked shut down, the destructor has nothing to stop.
+    receiver._sessions_lock = threading.Lock()
+    receiver._shutdown = True
+    receiver._context_first_ownership = False
+    receiver._incompatible_peers = {}
+    receiver._context_first_incompatible_peers = {}
+    receiver._sender_ep_instance_map = {}
+    receiver._registrar = MagicMock()
+    receiver._get_session = MagicMock(return_value=None)
+    task = MagicMock()
+    task._params = DisaggregatedParams(
+        request_type="generation_only", ctx_request_id=7, disagg_request_id=7
+    )
+    task._unique_rid = 1
+    task._enforce_physical_ownership = False
+
+    receiver.dispatch_task(task)
+
+    task.fail.assert_called_once()
+    (error,) = task.fail.call_args.args
+    assert isinstance(error, InvalidHandoffError)
+    assert "ctx_info_endpoint is required" in str(error)
 
 
 @patch("tensorrt_llm.disaggregated_params.tllme")

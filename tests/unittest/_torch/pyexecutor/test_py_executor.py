@@ -3047,6 +3047,7 @@ def test_nonzero_pp_rank_reconciles_local_only_disagg_allocations(
     executor._pause_recompute_paused_requests = Mock()
     executor._revert_ctx_alloc = Mock()
     executor.inflight_req_ids = set()
+    executor.canceled_req_ids = []
     executor.kv_cache_manager = Mock()
     executor.scheduler = Mock()
 

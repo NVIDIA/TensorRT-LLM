@@ -5089,6 +5089,7 @@ class PyExecutor:
 
                 self._handle_control_request()
 
+                self._cancel_parked_context_requests()
                 self.disagg.prepare_context_schedulable(new_requests)
                 self.disagg.poll_gen_transfers()
                 self._activate_completed_remote_tails()
@@ -6825,6 +6826,7 @@ class PyExecutor:
         self.disagg.start_deferred_gen_receives()
         new_requests = self._progress_context_cancellations(new_requests)
         new_requests = self._cancel_waiting_disagg_requests(new_requests)
+        self._cancel_parked_context_requests()
         self.disagg.prepare_context_schedulable(new_requests)
         self.disagg.poll_gen_transfers()
         if self.disagg.needs_post_poll_gen_cancellation:
@@ -14490,6 +14492,66 @@ class PyExecutor:
             req for req in new_requests if req.py_request_id not in retired_ids
         ]
 
+    def _cancel_parked_context_requests(self) -> None:
+        """Retire cancelled CTX requests that the transceiver holds back.
+
+        prepare_context_requests holds a context request in
+        DISAGG_CONTEXT_WAIT_SCHEDULER until its GEN peer asks for the KV, or
+        until context admission reopens after a transfer agent recovery. The
+        request owns no model batch, KV transfer or send session meanwhile.
+        The post-batch cancellation handling never runs on an idle worker, so
+        every executor loop retires such requests here, before
+        prepare_context_schedulable reads the transceiver's wait set. Every
+        PP rank holds the same waiting requests and cancellations, so each
+        rank retires the same ones. The loop's per-pass response flush
+        publishes the buffered response and termination.
+        """
+        if self.kv_cache_transceiver is None or not self.canceled_req_ids:
+            return
+        cancelled_ids = set(self.canceled_req_ids)
+        retired = []
+        for request in self.active_requests:
+            cancel_id = (request.parent_request_id
+                         if request.is_child else request.py_request_id)
+            if cancel_id not in cancelled_ids:
+                continue
+            if request.state != LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER:
+                continue
+            # Runs the KV connector's checks before the transceiver releases
+            # the request from its wait set.
+            if not self._try_cancel_request(request):
+                continue
+            request.finish_by_reason(FinishReason.CANCELLED)
+            request.decoding_iter = request.py_decoding_iter
+            if self._kv_connector_moves_kv:
+                self._start_connector_async_save(request)
+            response = prepare_response(request, publish_metadata=True)
+            if response is not None:
+                self._pending_transfer_responses.append(
+                    (request.py_request_id, response))
+            self._pending_response_terminations.append(request)
+            retired.append(request)
+        if not retired:
+            return
+        retired_objects = {id(request) for request in retired}
+        self.active_requests[:] = [
+            req for req in self.active_requests
+            if id(req) not in retired_objects
+        ]
+        retired_cancel_ids = {
+            req.parent_request_id if req.is_child else req.py_request_id
+            for req in retired
+        }
+        active_cancel_ids = {
+            req.parent_request_id if req.is_child else req.py_request_id
+            for req in self.active_requests
+        }
+        self.canceled_req_ids[:] = [
+            request_id for request_id in self.canceled_req_ids
+            if request_id not in retired_cancel_ids
+            or request_id in active_cancel_ids
+        ]
+
     def _progress_context_cancellations(
             self, new_requests: List[LlmRequest]) -> List[LlmRequest]:
         """Cancel qualified model-idle CTX work without waiting for its I/O.
@@ -14629,6 +14691,8 @@ class PyExecutor:
                 self.disagg.request_cancellation(request)
             return False
 
+        if request.state == LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER:
+            return self.disagg.request_cancellation(request)
         if not self._is_request_in_transmission(request):
             if (request.state == LlmRequestState.DISAGG_GENERATION_INIT
                     and self.kv_cache_transceiver.
