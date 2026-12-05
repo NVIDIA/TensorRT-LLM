@@ -2183,6 +2183,143 @@ def test_trtllm_gen_moe_dummy_topk_is_redrawn_at_every_bucket():
     assert larger
 
 
+@pytest.mark.parametrize("use_dp", [False, True])
+def test_trtllm_gen_moe_dummy_topk_is_deterministic_per_bucket(
+        use_dp, monkeypatch):
+    """Per-bucket dummy routing is seeded by bucket row count, so it is
+    independent of global CUDA RNG state, tuned call size, and supplied logits,
+    and does not advance the global CUDA RNG."""
+    from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import (
+        FP8BlockScaleMoERunner, prepare_dummy_topk_and_hook)
+    from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
+
+    monkeypatch.setattr(trtllm_gen_custom_ops, "_dummy_distribution",
+                        lambda: "random")
+    top_k, hidden, num_experts = 4, 128, 128
+    weights_stack = [torch.zeros(1, device="cuda")] * 4
+    tuner = AutoTuner.get()
+
+    def collect_buckets(num_tokens: int, seed: int, with_logits: bool):
+        hidden_states = torch.zeros(num_tokens, hidden, device="cuda")
+        topk_ids = torch.zeros(num_tokens,
+                               top_k,
+                               dtype=torch.int32,
+                               device="cuda")
+        topk_weights = torch.ones(num_tokens, top_k, device="cuda")
+        scale = torch.ones(hidden // 128, num_tokens, device="cuda")
+        routing_logits = None
+        if with_logits:
+            routing_logits = torch.full((num_tokens, num_experts),
+                                        -80.0,
+                                        device="cuda")
+            routing_logits[:, 0] = 80.0
+        with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+            torch.cuda.manual_seed(seed)
+            rng_start = torch.cuda.get_rng_state()
+            with autotune():
+                logits, weights, ids, config = prepare_dummy_topk_and_hook(
+                    topk_weights,
+                    topk_ids,
+                    hidden_states,
+                    routing_logits,
+                    RoutingMethodType.Llama4,
+                    FP8BlockScaleMoERunner.get_tuning_config(1),
+                    top_k,
+                    num_experts,
+                    num_experts,
+                    None,
+                    None,
+                    None,
+                    use_dp=use_dp)
+            assert logits is None
+            assert torch.equal(torch.cuda.get_rng_state(), rng_start)
+            inputs = [
+                logits, None, hidden_states, scale, *weights_stack, weights, ids
+            ]
+            out = {}
+            for profile in tuner._optimization_profiles(config, inputs):
+                tensors = tuner._prepare_input_tensors(profile, inputs)
+                rng_before = torch.cuda.get_rng_state()
+                tensors = config.inputs_pre_hook(tensors)
+                assert torch.equal(torch.cuda.get_rng_state(), rng_before)
+                rows = tensors[2].shape[0]
+                if rows == num_tokens:
+                    assert tensors[-2] is weights
+                    assert tensors[-1] is ids
+                out[rows] = (tensors[-2].clone(), tensors[-1].clone())
+        return out
+
+    ref = collect_buckets(32, seed=111, with_logits=False)
+    diff_seed_and_logits = collect_buckets(32, seed=999, with_logits=True)
+    diff_call_size = collect_buckets(16, seed=777, with_logits=False)
+
+    assert {16, 32, 64} <= ref.keys()
+    for rows in (16, 32, 64):
+        for other in (diff_seed_and_logits, diff_call_size):
+            torch.testing.assert_close(other[rows][0],
+                                       ref[rows][0],
+                                       rtol=0,
+                                       atol=0)
+            torch.testing.assert_close(other[rows][1],
+                                       ref[rows][1],
+                                       rtol=0,
+                                       atol=0)
+    assert not torch.equal(ref[16][1], ref[32][1][:16])
+    assert len({tuple(row) for row in ref[64][1].tolist()}) > 32
+
+
+@pytest.mark.parametrize("routing_case", [
+    ("deepseek_ungrouped", 384, 6, 1, 1, 1.5),
+    ("deepseek_grouped", 256, 8, 8, 4, 2.5),
+    ("minimax2", 256, 8, None, None, None),
+])
+def test_trtllm_gen_moe_dummy_topk_bias_does_not_collapse_experts(
+        routing_case, monkeypatch):
+    """DeepSeekV3 and MiniMax2 dummy routing must use zero correction bias so
+    sigmoid(logits) + bias spreads tokens across experts instead of collapsing
+    onto ~top_k random-bias winners."""
+    from tensorrt_llm._torch.custom_ops import trtllm_gen_custom_ops
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import \
+        prepare_dummy_topk_and_hook
+    from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
+
+    monkeypatch.setattr(trtllm_gen_custom_ops, "_dummy_distribution",
+                        lambda: "random")
+    name, num_experts, top_k, n_group, topk_group, scale = routing_case
+    routing_type = (RoutingMethodType.MiniMax2
+                    if name == "minimax2" else RoutingMethodType.DeepSeekV3)
+    num_tokens = 256
+    hidden_states = torch.zeros(num_tokens, 128, device="cuda")
+    topk_ids = torch.zeros(num_tokens, top_k, dtype=torch.int32, device="cuda")
+    topk_weights = torch.ones(num_tokens, top_k, device="cuda")
+
+    with autotune():
+        _, _, ids, _ = prepare_dummy_topk_and_hook(topk_weights,
+                                                   topk_ids,
+                                                   hidden_states,
+                                                   None,
+                                                   routing_type,
+                                                   TuningConfig(),
+                                                   top_k,
+                                                   num_experts,
+                                                   num_experts,
+                                                   n_group,
+                                                   topk_group,
+                                                   scale,
+                                                   use_dp=False)
+
+    counts = torch.bincount(ids.reshape(-1), minlength=num_experts)
+    active = int((counts > 0).sum().item())
+    max_load = int(counts.max().item())
+    # Expected active experts > 95% of num_experts and max load << num_tokens;
+    # a unit-normal bias collapses active experts to ~15-30 with max_load ~256.
+    assert active > int(0.8 * num_experts), (
+        f"{name}: only {active}/{num_experts} active experts (max={max_load})")
+    assert max_load < num_tokens // 4, (
+        f"{name}: collapsed expert load max={max_load} for {num_tokens} tokens")
+
+
 def test_fp4_moe_tunes_on_dummy_topk_and_runs_on_runtime_topk(monkeypatch):
     """With precomputed top-k (attention DP), the tuner gets the local-shard dummy top-k and the
     kernel the runtime top-k: restoring the runtime tensors must not reach the tuner's inputs."""
