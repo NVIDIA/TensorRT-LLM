@@ -848,11 +848,20 @@ def _varlen_launcher(
     # TSHG (tpl[6]) is dead under varlen (the ctor compiles the TSH
     # machinery in whenever SPLIT); normalize it out of the compile key so
     # row counts differing only in that slot share one engine
+    # The selected indices fit this bitmap for every graph replay under the envelope.
+    # Specialize its width so the SPLIT merge CTA can unroll the clear and prefix scan.
+    bitmap_log_width = 0
+    guard_bitmap_width = False
+    if sm_version == 100 and tpl[5] and k == 2048:
+        bitmap_log_width = 2 if n_kernel <= 4 * 32 * tpl[0] else 3
+        guard_bitmap_width = n_kernel > 8 * 32 * tpl[0]
     fn = dev.get_compiled(
         tpl[:6] + (False,) + (next_n, cr_shift, r_const),
         hint_free=True,
         fused_k=k,
         remap=remap,
+        bitmap_log_width=bitmap_log_width,
+        guard_bitmap_width=guard_bitmap_width,
     )
     big = num_rows * r_const <= 148
     aim_base = (
