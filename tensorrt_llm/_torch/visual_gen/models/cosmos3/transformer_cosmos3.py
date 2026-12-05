@@ -284,6 +284,21 @@ class Qwen3VLTextRMSNorm(nn.Module):
         output = self.weight * hidden_states.to(input_dtype)
         return output
 
+    def fused(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """The norm of ``[N, D]`` rows as one kernel: a new tensor. The causal Sim
+        forward's norm; a recipe whose norm the fused kernels do not compute overrides
+        this and ``fused_add_``."""
+        return torch.ops.trtllm.flashinfer_rmsnorm(
+            hidden_states, self.weight, self.variance_epsilon
+        )
+
+    def fused_add_(self, hidden_states: torch.Tensor, residual: torch.Tensor) -> None:
+        """One kernel over ``[N, D]`` rows, in place: ``residual += hidden_states``, then
+        ``hidden_states`` becomes the norm of that sum."""
+        torch.ops.trtllm.flashinfer_fused_add_rmsnorm(
+            hidden_states, residual, self.weight, self.variance_epsilon
+        )
+
 
 class NemotronRMSNorm(Qwen3VLTextRMSNorm):
     """RMSNorm with the weight multiply in float32 before downcast.
@@ -831,10 +846,8 @@ class Cosmos3CrossAttention(Attention):
         # For the fused norm+RoPE kernel: these norms' eps, and rotate-half RoPE.
         self.eps = eps
         self.interleave = False
-        # trtllm-gen takes the packed QKV projection as it is, and only on the causal
-        # path: behind a sequence-parallel wrapper it gets split Q/K/V like any backend.
-        self._attn_is_trtllm = isinstance(self.attn, TrtllmAttention)
-        self._runs_on_trtllm = self._attn_is_trtllm or isinstance(
+        # trtllm-gen serves this attention on the causal path only.
+        self._runs_on_trtllm = isinstance(self.attn, TrtllmAttention) or isinstance(
             getattr(self.attn, "inner_backend", None), TrtllmAttention
         )
 
@@ -1001,36 +1014,16 @@ class Cosmos3CrossAttention(Attention):
         chunk's action rows are the null action: they keep their keys and attend, and
         their values are zero, for this attention and in the cache. Returns the
         attention output before the output projection."""
-        batch_size, rows = hidden_states.shape[:2]
         qkv = self.qkv_proj(hidden_states)  # [1, rows, (H + 2 H_kv) * D]
         # One kernel: per-head RMSNorm of Q and K and rotate-half RoPE, in place.
         self.apply_packed_qk_norm_rope(qkv, freqs_cos, freqs_sin)
         if null_action_rows is not None:
             packing, first = null_action_rows
             packing.zero_action_rows(qkv, first, slice(qkv.shape[-1] - self.local_kv_dim, None))
-        if self._attn_is_trtllm:
-            heads = self.local_num_attention_heads + 2 * self.local_num_key_value_heads
-            out = self.attn.forward(
-                q=qkv.view(batch_size, rows, heads, self.head_dim),
-                k=None,
-                v=None,
-                batch_size=batch_size,
-                seq_len=rows,
-                seq_len_kv=rows,
-                attention_mask=PredefinedAttentionMask.FULL,
-                kv=kv,
-            )
-            out = out.reshape(batch_size, rows, -1)
-        else:
-            q, k, v = qkv.split([self.local_q_dim, self.local_kv_dim, self.local_kv_dim], dim=-1)
-            out = self._attn_impl(
-                q,
-                k,
-                v,
-                attention_mask=PredefinedAttentionMask.FULL,
-                kv=kv,
-            )
-        return out
+        # Views of the one projection output: a backend that takes packed QKV
+        # (trtllm-gen) recognizes them and reads that buffer as it is.
+        q, k, v = qkv.split([self.local_q_dim, self.local_kv_dim, self.local_kv_dim], dim=-1)
+        return self._attn_impl(q, k, v, attention_mask=PredefinedAttentionMask.FULL, kv=kv)
 
     def forward_causal(
         self,
@@ -1231,12 +1224,7 @@ class Cosmos3GenDecoderLayer(nn.Module):
             hidden_states, cos, sin, kv=kv, null_action_rows=null_action_rows
         )
         B, S, D = attn.shape
-        torch.ops.trtllm.flashinfer_fused_add_rmsnorm(
-            attn.view(-1, D),
-            residual.view(-1, D),
-            self.post_attention_layernorm.weight,
-            self.post_attention_layernorm.variance_epsilon,
-        )
+        self.post_attention_layernorm.fused_add_(attn.view(-1, D), residual.view(-1, D))
         return self.mlp(attn.view(-1, D)).view(B, S, D)
 
     def stage_kv_causal(
@@ -2137,11 +2125,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         D = residual.shape[-1]
         last = len(self.gen_layers) - 1
         with offload_context("generator"):
-            x = torch.ops.trtllm.flashinfer_rmsnorm(
-                residual.view(-1, D),
-                self.gen_layers[0].input_layernorm.weight,
-                self.gen_layers[0].input_layernorm.variance_epsilon,
-            ).view_as(residual)
+            x = self.gen_layers[0].input_layernorm.fused(residual.view(-1, D)).view_as(residual)
             for i, layer in enumerate(self.gen_layers):
                 if clean_pass and i == last:
                     # Nothing reads the last layer's output on a clean pass; the cache
@@ -2154,12 +2138,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 next_norm = (
                     self.gen_layers[i + 1].input_layernorm if i < last else self.norm_moe_gen
                 )
-                torch.ops.trtllm.flashinfer_fused_add_rmsnorm(
-                    x.view(-1, D),
-                    residual.view(-1, D),
-                    next_norm.weight,
-                    next_norm.variance_epsilon,
-                )
+                next_norm.fused_add_(x.view(-1, D), residual.view(-1, D))
         hidden = x
 
         hidden = self.sharder.gather(hidden, dim=1, unpad_to=num_tokens)
