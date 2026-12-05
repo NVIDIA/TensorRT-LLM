@@ -524,6 +524,18 @@ def runner_rehearses(model: torch.nn.Module, llm_args: TorchLlmArgs) -> bool:
             and runner_cls._context_warmups_supported)
 
 
+def rehearses_on_dummy_weights(model: torch.nn.Module) -> bool:
+    """Whether ``model``'s dummy weights build what its checkpoint load builds
+    (``rehearses_on_dummy_weights``). A Modeling V2 target says so in its own
+    class (``ModelConfig.modeling_v2_target``): one built on a Modeling V1
+    model holds state of its own the V1 model's declaration does not cover.
+    """
+    target = getattr(model.model_config, "modeling_v2_target", None)
+    if target is not None:
+        return vars(target).get("rehearses_on_dummy_weights", False)
+    return getattr(model, "rehearses_on_dummy_weights", False)
+
+
 def fill_rehearsal_values(tensors: Iterable[torch.Tensor],
                           low: float = -1e-3,
                           high: float = 1e-3,
@@ -1916,18 +1928,18 @@ class ModelLoader:
         Only where the AUTO loader of a checkpoint that is not MX fills tensors
         materialized from meta outside a weights memory tag, nothing else
         holds them (MoE load balancer, pinned host copies, die-local MegaMoE
-        banks), the module tree is the Modeling V1 one the refit hooks cover,
-        and every module of it can reload its weights. And only for a model
-        whose dummy weights build what its checkpoint load builds, where its
-        runner rehearses.
+        banks), and every module of the model can reload its weights. And only
+        for a model whose dummy weights build what its checkpoint load builds
+        (`rehearses_on_dummy_weights`), where its runner rehearses. A Modeling
+        V1 model reloads through the refit hooks of its modules; a Modeling V2
+        target that declares it builds again, in the post-load processing of
+        the checkpoint, everything it derived from the dummy weights.
         """
         if not (self.llm_args.load_format == LoadFormat.AUTO
                 and checkpoint_loader.checkpoint_format != CheckpointFormat.MX
                 and is_meta_init and self.model_weights_memory_tag is None
                 and moe_load_balancer is None
-                and os.environ.get("MEGAMOE_UGPU_LAYOUT", "none") == "none"
-                and getattr(model.model_config, "modeling_v2_target",
-                            None) is None):
+                and os.environ.get("MEGAMOE_UGPU_LAYOUT", "none") == "none"):
             return False
         if not all(
                 getattr(module, "supports_weight_reload", True) and not getattr(
@@ -1935,7 +1947,7 @@ class ModelLoader:
                 for module in model.modules()):
             return False
         return (KernelBuilder.get().rehearse
-                and getattr(model, "rehearses_on_dummy_weights", False)
+                and rehearses_on_dummy_weights(model)
                 and runner_rehearses(model, self.llm_args))
 
     def _start_load_builds(self, model: DecoderModelForCausalLM) -> None:

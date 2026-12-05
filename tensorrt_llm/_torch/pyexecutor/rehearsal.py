@@ -66,7 +66,16 @@ class Rehearsal:
         The managers are shut down and their memory freed before it returns, so that the
         checkpoint loads with the memory it would have had. ``kv_cache_creator`` is left as it
         was.
+
+        First it queues the FlashInfer JIT modules the model lists
+        (``flashinfer_modules_to_prebuild``), which need no forward.
         """
+        modules = getattr(model_engine.model, "flashinfer_modules_to_prebuild", ())
+        if modules:
+            from ..flashinfer_utils import queue_flashinfer_module_builds
+
+            with KernelBuilder.get().rehearsal():
+                queue_flashinfer_module_builds(modules)
         # The sizing changes the creator's KV cache config and rebinds the other fields it
         # changes: a copy with a config of its own leaves the original as it was.
         creator = copy.copy(kv_cache_creator)

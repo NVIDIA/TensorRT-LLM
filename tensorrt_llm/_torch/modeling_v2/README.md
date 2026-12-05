@@ -227,12 +227,26 @@ are a small example.
 A ModelCore lists the FlashInfer JIT modules its warmup builds in
 `flashinfer_modules_to_prebuild`, by their names in
 `flashinfer_utils.PREBUILDABLE_FLASHINFER_MODULES`. Every model's warmup builds
-the `sampling` module. A ModelCore does not rehearse its warmup on dummy
-weights, but these builds need no forward: before the model loader reads the
-checkpoint, it opens a rehearsal with no forwards, and the rank's KernelBuilder
-worker processes build the listed modules while the checkpoint loads. The
-executor waits for them before the KV cache estimation.
-`TLLM_KERNEL_BUILDER_REHEARSAL=0` leaves the builds to the warmup.
+the `sampling` module. These builds need no forward: before the model loader
+reads the checkpoint, it opens a rehearsal with no forwards, and the rank's
+KernelBuilder worker processes build the listed modules while the checkpoint
+loads. The executor waits for them before the KV cache estimation.
+
+A ModelCore can also rehearse its warmup's forwards on dummy weights, so that
+the kernels they build and the autotuner's tuning go on while the checkpoint
+loads. It declares `rehearses_on_dummy_weights = True` in the class `route`
+returns (a ModelCore built on a Modeling V1 model class does not inherit that
+class's declaration), and its dummy weights must build what its checkpoint's
+do: `initialize_dummy_state` gives them what a forward needs (unit scales, for
+example), and the `post_load_weights` that runs after the checkpoint loads into
+the same parameters builds again everything derived from the dummy weights,
+cached state outside the module included. The model loader then loads dummy
+weights and defers the checkpoint; the executor rehearses, the listed modules
+first, loads the checkpoint, and waits for the builds before the KV cache
+estimation. The
+[MiniMax-M3 sm_103 ModelCores](models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/modeling.py)
+are an example. `TLLM_KERNEL_BUILDER_REHEARSAL=0` leaves the builds to the
+warmup.
 
 ## Routing
 

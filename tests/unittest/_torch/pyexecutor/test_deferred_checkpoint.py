@@ -16,6 +16,7 @@ from tensorrt_llm._torch.pyexecutor.model_loader import (
     ModelLoader,
     _ModuleTree,
     fill_rehearsal_values,
+    rehearses_on_dummy_weights,
     runner_rehearses,
 )
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
@@ -285,6 +286,71 @@ def test_only_a_decoder_runner_with_context_warmups_rehearses():
     assert not runner_rehearses(model(is_generation=False), args())
     assert not runner_rehearses(model(), args(encode_only=True))
     assert not runner_rehearses(model(), args(mm_encoder_only=True))
+
+
+@pytest.mark.cpu_only
+def test_a_modeling_v2_target_rehearses_where_its_own_class_declares_it():
+    from types import SimpleNamespace
+
+    class V1Model:
+        rehearses_on_dummy_weights = True
+
+    class Undeclared:
+        pass
+
+    class OnTheV1Model(V1Model):
+        pass
+
+    class Declaring(V1Model):
+        rehearses_on_dummy_weights = True
+
+    def model(cls, modeling_v2_target=None):
+        instance = cls()
+        instance.model_config = SimpleNamespace(modeling_v2_target=modeling_v2_target)
+        return instance
+
+    assert rehearses_on_dummy_weights(model(V1Model))
+    assert not rehearses_on_dummy_weights(model(Undeclared))
+    # A Modeling V2 target built on a V1 model class does not take that class's declaration.
+    assert not rehearses_on_dummy_weights(model(OnTheV1Model, OnTheV1Model))
+    assert rehearses_on_dummy_weights(model(Declaring, Declaring))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("modules", [("sampling", "trtllm_utils"), ()], ids=["listed", "none"])
+def test_a_rehearsal_queues_the_listed_flashinfer_modules_before_its_forwards(monkeypatch, modules):
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch import flashinfer_utils
+    from tensorrt_llm._torch.pyexecutor import rehearsal
+
+    monkeypatch.setattr(KernelBuilder, "_instance", KernelBuilder(enabled=True, rehearse=True))
+    events = []
+    monkeypatch.setattr(
+        flashinfer_utils,
+        "queue_flashinfer_module_builds",
+        lambda names: events.append(("queued", tuple(names), KernelBuilder.get().rehearsing())),
+    )
+    monkeypatch.setattr(rehearsal, "get_spec_resource_manager", lambda engine: None)
+
+    class Creator:
+        """A KV cache creator whose managers the rehearsal builds and tears down."""
+
+        _kv_cache_config = SimpleNamespace(model_copy=lambda deep: None)
+
+        def prepare_rehearsal(self):
+            events.append(("sized",))
+
+        def build_managers(self, resources, estimating_kv_cache):
+            events.append(("managers", estimating_kv_cache))
+
+    engine = SimpleNamespace(
+        model=SimpleNamespace(flashinfer_modules_to_prebuild=modules),
+        rehearse=lambda resources: events.append(("forwards", KernelBuilder.get().rehearsing())),
+    )
+    rehearsal.Rehearsal().rehearse(engine, Creator())
+    queued = [("queued", modules, True)] if modules else []
+    assert events == queued + [("sized",), ("managers", True), ("forwards", True)]
 
 
 @pytest.mark.cpu_only
