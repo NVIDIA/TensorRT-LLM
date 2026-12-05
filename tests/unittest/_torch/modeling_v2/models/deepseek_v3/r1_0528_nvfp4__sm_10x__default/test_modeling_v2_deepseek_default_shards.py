@@ -35,12 +35,16 @@ routing admits; it is built here only as the oracle.
 from __future__ import annotations
 
 import math
+import platform
 import zlib
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn as nn
+from integration.defs.accuracy.modeling_v2.deepseek_v3.r1_0528_nvfp4__sm_10x__default import (  # noqa: E501
+    _mtp3_gate,
+)
 
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v3 import routing
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default import (  # noqa: E501
@@ -795,3 +799,62 @@ def test_load_reads_only_the_rank_share(layout, mtp, monkeypatch):
             and not (".mlp.experts." in k and not lo <= int(k.split(".")[5]) < hi)
         }
         assert read_mtp == want, (sorted(want - read_mtp)[:4], sorted(read_mtp - want)[:4])
+
+
+_TP4_EP4_PARALLEL: dict[str, int | bool] = {
+    "tensor_parallel_size": 4,
+    "moe_tensor_parallel_size": 1,
+    "moe_expert_parallel_size": 4,
+    "enable_attention_dp": False,
+}
+
+
+def _run_mtp3_delta_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    parallel: dict[str, int | bool],
+    scores: tuple[float, float],
+    *,
+    machine: str,
+    sm_version: int,
+) -> None:
+    monkeypatch.setattr(platform, "machine", lambda: machine)
+    monkeypatch.setattr(_mtp3_gate, "get_sm_version", lambda: sm_version)
+    _mtp3_gate.assert_gsm8k_identity_vs_mtp3_delta(scores[0], scores[1], parallel)
+
+
+def test_gsm8k_identity_vs_mtp3_dep4_gb300_allows_calibrated_delta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """dep4 on aarch64 SM103 (GB300 / aarch64 GB110) accepts deltas in [1.2, 2.0) and rejects >= 2.0."""
+    _run_mtp3_delta_gate(
+        monkeypatch, _mtp3_gate.DEP4_PARALLEL, (95.2237, 94.0106), machine="aarch64", sm_version=103
+    )
+    with pytest.raises(AssertionError, match="MTP moved gsm8k"):
+        _run_mtp3_delta_gate(
+            monkeypatch, _mtp3_gate.DEP4_PARALLEL, (95.0, 92.99), machine="aarch64", sm_version=103
+        )
+
+
+@pytest.mark.parametrize(
+    ("parallel", "machine", "sm_version"),
+    [
+        pytest.param(_TP4_EP4_PARALLEL, "aarch64", 103, id="other_layout_on_gb300"),
+        pytest.param(_mtp3_gate.DEP4_PARALLEL, "x86_64", 103, id="other_arch_sm103_b300"),
+        pytest.param(_mtp3_gate.DEP4_PARALLEL, "aarch64", 100, id="other_sm_aarch64_gb200"),
+    ],
+)
+def test_gsm8k_identity_vs_mtp3_preserves_default_limit_outside_dep4_gb300(
+    monkeypatch: pytest.MonkeyPatch,
+    parallel: dict[str, int | bool],
+    machine: str,
+    sm_version: int,
+) -> None:
+    """Each non-(dep4, aarch64, SM103) branch keeps the 1.2 limit."""
+    with pytest.raises(AssertionError, match="MTP moved gsm8k"):
+        _run_mtp3_delta_gate(
+            monkeypatch,
+            parallel,
+            (95.2237, 94.0106),
+            machine=machine,
+            sm_version=sm_version,
+        )
