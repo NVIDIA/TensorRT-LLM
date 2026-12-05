@@ -4590,8 +4590,9 @@ class TestPeftSuspendResume:
             out = sched.schedule_request([paused_ctx], set())
             assert out.context_requests == []
             assert out.generation_requests == []
-        with pytest.raises(RuntimeError, match="V2 scheduler deadlock"):
-            sched.schedule_request([paused_ctx], set())
+            assert out.failed_requests == []
+        out = sched.schedule_request([paused_ctx], set())
+        assert ids(out.failed_requests) == [0]
 
         # Pre-reservation token-budget stall (rejected before reserving PEFT).
         mgr_small = make_kv_cache_manager(can_evict=False, has_cache_tier_below_gpu=False)
@@ -4610,8 +4611,9 @@ class TestPeftSuspendResume:
         for _ in range(2):
             out = sched_small.schedule_request([oversized_ctx], set())
             assert out.context_requests == []
-        with pytest.raises(RuntimeError, match="V2 scheduler deadlock"):
-            sched_small.schedule_request([oversized_ctx], set())
+            assert out.failed_requests == []
+        out = sched_small.schedule_request([oversized_ctx], set())
+        assert ids(out.failed_requests) == [1]
 
     def test_reserved_paused_context_and_phase2b_share_inforward_snapshot_budget(self) -> None:
         """Snapshot rows consumed by a reserved paused context in Phase 2a must
@@ -4630,9 +4632,9 @@ class TestPeftSuspendResume:
         )
 
         reserved_ctx = _init_lora_req(
-            make_ctx_request(0, prompt, is_first_context_chunk=False, lora_task_id=1)
+            make_ctx_request(0, prompt - 32, is_first_context_chunk=False, lora_task_id=1)
         )
-        reserved_ctx.context_current_position = 0
+        reserved_ctx.context_current_position = 32
         reserved_ctx.prompt_len = prompt
         reserved_ctx.expect_snapshot_points = [prompt - 2]
         reserved_ctx.py_multimodal_data = None
@@ -4663,9 +4665,20 @@ class TestPeftSuspendResume:
         in Phase 2a, the blocked DISAGG_GENERATION_INIT behind it is retried
         in Phase 1b with the failed context excluded from the barrier."""
         monkeypatch.setenv("TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN", "1")
+        attempts: list[tuple[str, int]] = []
+
+        def prepare_context(req: Mock) -> bool:
+            attempts.append(("prepare_context", req.py_request_id))
+            return req.py_request_id != 0
+
+        def prepare_disagg_gen_init(req: Mock) -> bool:
+            attempts.append(("prepare_disagg_gen_init", req.py_request_id))
+            return True
+
         mgr = make_kv_cache_manager(
             can_evict=False,
-            prepare_context_fn=lambda req: req.py_request_id != 0,
+            prepare_context_fn=prepare_context,
+            prepare_disagg_gen_init_fn=prepare_disagg_gen_init,
         )
         peft, impl = _make_peft_wrapper(max_device_pages=1, initial_active={1: {0}})
         impl.host_cached.add(2)
@@ -4683,6 +4696,7 @@ class TestPeftSuspendResume:
         disagg_init.py_decoding_iter = 0
 
         out = sched.schedule_request([paused_ctx, disagg_init], set())
+        assert attempts == [("prepare_context", 0), ("prepare_disagg_gen_init", 1)]
         assert out.context_requests == []
         assert ids(out.fitting_disagg_gen_init_requests) == [1]
 
@@ -5071,6 +5085,140 @@ class TestPeftSuspendResume:
         assert peft.is_paused(suspended)
         assert exe._pending_peft_pause_requests == []
         impl.mark_request_done.assert_called_once_with(suspended, pause=True)
+
+    def test_lost_kv_decode_not_retried_after_failed_paused_context_reservation(self) -> None:
+        """A decode that entered lost-KV recovery during Phase 1 must not be
+        retried in Phase 1b when an earlier paused-context reservation fails."""
+        preempted_from_kv: set[int] = set()
+        alloc_calls: list[int] = []
+
+        def try_alloc_gen(req: Mock) -> bool:
+            alloc_calls.append(req.py_request_id)
+            if req.py_request_id == 1:
+                if 1 in preempted_from_kv:
+                    return False
+                raise RemoteMemError("remote tier failed")
+            return True
+
+        mgr = make_kv_cache_manager(
+            can_evict=True,
+            prepare_context_fn=lambda req: req.py_request_id != 0,
+            try_allocate_generation_fn=try_alloc_gen,
+        )
+
+        def free_resources(req: Mock) -> None:
+            preempted_from_kv.add(req.py_request_id)
+
+        mgr.free_resources.side_effect = free_resources
+
+        peft, impl = _make_peft_wrapper(max_device_pages=2, initial_active={1: {0}})
+        sched = make_scheduler(
+            mgr,
+            max_batch_size=4,
+            peft_cache_manager=peft,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 64),
+            enable_recompute_pause=True,
+            recover_lost_kv_per_rank=True,
+        )
+
+        paused_ctx = _init_lora_req(
+            make_ctx_request(0, 64, is_first_context_chunk=False, lora_task_id=1)
+        )
+        mgr.kv_cache_map[0].is_active = False
+        peft.pause_request(paused_ctx)
+        impl.device_cached.clear()
+
+        lost_decode = make_gen_request(1)
+        mgr.kv_cache_map[1].is_active = False
+        younger_ctx = make_ctx_request(2, 64, is_first_context_chunk=False)
+        mgr.kv_cache_map[2].is_active = True
+
+        out = sched.schedule_request([paused_ctx, lost_decode, younger_ctx], set())
+        assert ids(out.recompute_paused_requests) == [1]
+        assert out.paused_requests == []
+        assert ids(out.context_requests) == [2]
+        assert alloc_calls == [1]
+        assert mgr.kv_cache_map[2].is_active is True
+
+    def test_failed_paused_context_resize_suspends_kv_before_phase1b_retry(self) -> None:
+        """When Phase 2a activates a suspended paused context in prepare_context
+        and then fails resize_context, the scheduler must restore its suspended
+        KV state before retrying blocked Phase 1 work so the freed GPU pages let
+        the blocked decode run; a successful admission leaves its KV active."""
+        free_gpu_pages = [1]
+
+        def prepare_context(req: Mock) -> bool:
+            if not mgr.kv_cache_map[req.py_request_id].is_active:
+                if free_gpu_pages[0] < 1:
+                    return False
+                free_gpu_pages[0] -= 1
+                mgr.kv_cache_map[req.py_request_id].is_active = True
+            return True
+
+        def try_alloc_gen(req: Mock) -> bool:
+            if not mgr.kv_cache_map[req.py_request_id].is_active:
+                if free_gpu_pages[0] < 1:
+                    return False
+                free_gpu_pages[0] -= 1
+                mgr.kv_cache_map[req.py_request_id].is_active = True
+            return True
+
+        mgr = make_kv_cache_manager(
+            can_evict=True,
+            prepare_context_fn=prepare_context,
+            resize_context_fn=lambda req, _n: req.py_request_id != 0,
+            try_allocate_generation_fn=try_alloc_gen,
+        )
+
+        def suspend_request(req: Mock) -> None:
+            if mgr.kv_cache_map[req.py_request_id].is_active:
+                mgr.kv_cache_map[req.py_request_id].is_active = False
+                free_gpu_pages[0] += 1
+
+        mgr.suspend_request.side_effect = suspend_request
+
+        peft, impl = _make_peft_wrapper(max_device_pages=1, initial_active={1: {0}, 2: {1}})
+        sched = make_scheduler(
+            mgr,
+            max_batch_size=4,
+            max_num_tokens=128,
+            peft_cache_manager=peft,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 64),
+        )
+
+        paused_ctx = _init_lora_req(
+            make_ctx_request(0, 64, is_first_context_chunk=False, lora_task_id=1)
+        )
+        paused_ctx.context_current_position = 64
+        paused_ctx.prompt_len = 128
+        mgr.kv_cache_map[0].is_active = False
+        peft.pause_request(paused_ctx)
+
+        blocked_decode = _init_lora_req(make_gen_request(1, lora_task_id=2))
+        mgr.kv_cache_map[1].is_active = False
+        peft.pause_request(blocked_decode)
+        impl.device_cached.clear()
+
+        out = sched.schedule_request([paused_ctx, blocked_decode], set())
+        assert out.context_requests == []
+        assert ids(out.generation_requests) == [1]
+        assert mgr.kv_cache_map[0].is_active is False
+        assert mgr.kv_cache_map[1].is_active is True
+
+        # A paused context whose resize succeeds keeps its KV active.
+        free_gpu_pages[0] = 1
+        admitted_ctx = _init_lora_req(
+            make_ctx_request(2, 64, is_first_context_chunk=False, lora_task_id=1)
+        )
+        admitted_ctx.context_current_position = 64
+        admitted_ctx.prompt_len = 128
+        mgr.kv_cache_map[2].is_active = False
+        peft.pause_request(admitted_ctx)
+        impl.device_cached.clear()
+
+        out2 = sched.schedule_request([admitted_ctx], set())
+        assert ids(out2.context_requests) == [2]
+        assert mgr.kv_cache_map[2].is_active is True
 
 
 # ===========================================================================

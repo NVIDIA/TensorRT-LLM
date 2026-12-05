@@ -1532,9 +1532,7 @@ class TestPpLoopDrainWiring:
         exe.inflight_req_ids = set()
         exe._pp_retry_until_can_schedule = MagicMock()
         exe.scheduler = MagicMock()
-        exe.scheduler.schedule_request.return_value = MagicMock(
-            fitting_disagg_gen_init_requests=[]
-        )
+        exe.scheduler.schedule_request.return_value = MagicMock(fitting_disagg_gen_init_requests=[])
 
         suspended_base = MagicMock()
         suspended_base.py_request_id = 7
