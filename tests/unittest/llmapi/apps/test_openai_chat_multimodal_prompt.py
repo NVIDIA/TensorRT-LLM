@@ -40,7 +40,7 @@ pytestmark = pytest.mark.cpu_only
 def test_rendered_prompt_is_marked_as_templated():
     prompt = {"prompt": "<image> describe"}
     media = {"image": [object()]}
-    OpenAIServer._attach_multimodal_data(prompt, SimpleNamespace(prompt_token_ids=None), media)
+    OpenAIServer._attach_multimodal_data(prompt, media)
     assert prompt == {
         "prompt": "<image> describe",
         "multi_modal_data": media,
@@ -51,23 +51,28 @@ def test_rendered_prompt_is_marked_as_templated():
 def test_pre_tokenized_prompt_is_not_marked():
     prompt = {"prompt_token_ids": [7, 11, 13]}
     media = {"image": [object()]}
-    OpenAIServer._attach_multimodal_data(
-        prompt, SimpleNamespace(prompt_token_ids=[7, 11, 13]), media
-    )
+    OpenAIServer._attach_multimodal_data(prompt, media)
     assert prompt == {"prompt_token_ids": [7, 11, 13], "multi_modal_data": media}
+
+
+def test_base64_pre_tokenized_prompt_is_not_marked():
+    token_ids = object()
+    prompt = {"prompt_token_ids": token_ids}
+    media = {"image": [object()]}
+    OpenAIServer._attach_multimodal_data(prompt, media)
+    assert prompt == {
+        "prompt_token_ids": token_ids,
+        "multi_modal_data": media,
+    }
 
 
 def test_item_order_is_attached_only_when_given():
     order = [{"modality": "image", "index": 0, "placeholder": "<image>"}]
     prompt = {"prompt": "<image> describe"}
-    OpenAIServer._attach_multimodal_data(
-        prompt, SimpleNamespace(prompt_token_ids=None), {"image": [object()]}, order
-    )
+    OpenAIServer._attach_multimodal_data(prompt, {"image": [object()]}, order)
     assert prompt["mm_item_order"] == order
     prompt = {"prompt": "describe"}
-    OpenAIServer._attach_multimodal_data(
-        prompt, SimpleNamespace(prompt_token_ids=None), {"image": [object()]}, []
-    )
+    OpenAIServer._attach_multimodal_data(prompt, {"image": [object()]}, [])
     assert "mm_item_order" not in prompt
 
 
@@ -95,8 +100,9 @@ class _StubTokenizer:
         return [1, 2, 3]
 
 
-def test_rendered_image_request_reaches_the_engine_marked_templated(tmp_path):
-    """Without ``prompt_token_ids`` the chat route renders the prompt itself.
+@pytest.mark.parametrize("route", ["chat/completions", "mm/encoder"])
+def test_rendered_image_request_reaches_the_engine_marked_templated(tmp_path, route):
+    """Both routes render media; the encoder also ignores relayed base64 IDs.
 
     The engine must receive that rendered prompt, the decoded image, and
     ``chat_template_applied`` so the input processor does not render the
@@ -106,7 +112,17 @@ def test_rendered_image_request_reaches_the_engine_marked_templated(tmp_path):
 
     def generate_async(*, inputs, **kwargs):
         captured["inputs"] = inputs
-        return SimpleNamespace(request_id=1, prompt_token_ids=[7, 11], finished=True)
+        return SimpleNamespace(
+            request_id=1,
+            prompt_token_ids=[7, 11],
+            finished=True,
+            aresult=AsyncMock(),
+            disaggregated_params=SimpleNamespace(
+                multimodal_embedding_handles=[{"tensor_size": [1, 2]}],
+                mrope_position_ids_handle=None,
+                mrope_position_deltas_handle=None,
+            ),
+        )
 
     tokenizer = _StubTokenizer()
     server = make_stub_openai_server(
@@ -117,7 +133,9 @@ def test_rendered_image_request_reaches_the_engine_marked_templated(tmp_path):
         return_value=SimpleNamespace(model_dump=lambda: {"ok": True})
     )
     app = FastAPI()
-    app.add_api_route("/v1/chat/completions", server.openai_chat, methods=["POST"])
+    server._extract_metrics = AsyncMock()
+    handler = server.openai_chat if route == "chat/completions" else server.openai_mm_encoder
+    app.add_api_route(f"/v1/{route}", handler, methods=["POST"])
 
     with io.BytesIO() as buf:
         Image.new("RGB", (8, 8), (0, 128, 255)).save(buf, format="PNG")
@@ -135,7 +153,9 @@ def test_rendered_image_request_reaches_the_engine_marked_templated(tmp_path):
         ],
         "max_tokens": 4,
     }
-    response = TestClient(app).post("/v1/chat/completions", json=body)
+    if route == "mm/encoder":
+        body["prompt_token_ids_b64"] = "AQAAAA=="
+    response = TestClient(app).post(f"/v1/{route}", json=body)
     assert response.status_code == 200, response.text
 
     prompt = captured["inputs"]
