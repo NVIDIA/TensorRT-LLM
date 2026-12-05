@@ -35,6 +35,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
+from ..e2e_map import resolve_e2e_case_id
 from ..specs import STATUS_FAILED, CaseSpec, RunContext, RunResult, RunSpec, TimingConfig, jsonable
 from . import report
 from .mpi import build_mpirun_command, detect_rank_info, launcher_available, mpi_bcast
@@ -108,6 +109,8 @@ def timing_config_to_payload(timing: TimingConfig) -> dict[str, Any]:
         "collect_kernels": timing.collect_kernels,
         "nsys": timing.nsys,
         "lock_clock": timing.lock_clock,
+        "stage_timing": timing.stage_timing,
+        "stage_budget_s": timing.stage_budget_s,
     }
 
 
@@ -120,6 +123,10 @@ def timing_config_from_payload(payload: Mapping[str, Any]) -> TimingConfig:
         collect_kernels=bool(payload.get("collect_kernels", False)),
         nsys=bool(payload.get("nsys", False)),
         lock_clock=bool(payload.get("lock_clock", False)),
+        stage_timing=bool(payload.get("stage_timing", True)),
+        stage_budget_s=(
+            float(payload["stage_budget_s"]) if payload.get("stage_budget_s") is not None else None
+        ),
     )
 
 
@@ -151,6 +158,60 @@ def run_context_from_payload(payload: Mapping[str, Any]) -> RunContext:
     )
 
 
+def snapshot_process_env() -> dict[str, str]:
+    """Copy ``os.environ`` for :func:`reset_process_state`."""
+    return dict(os.environ)
+
+
+def reset_process_state(env_before: Mapping[str, str]) -> dict[str, Any]:
+    """Clear in-process global state left by one candidate.
+
+    Restores ``os.environ`` to ``env_before``, clears the AutoTuner profiling
+    cache when ``tensorrt_llm`` is loaded, and empties the CUDA caching
+    allocator (unoccupied blocks only; graphs are reset by ``time_callable``).
+    Returns a status block for ``instrumentation.inproc_reset``.
+    """
+    import gc
+
+    restored = sorted(
+        key
+        for key in set(os.environ) | set(env_before)
+        if os.environ.get(key) != env_before.get(key)
+    )
+    for key in restored:
+        if key in env_before:
+            os.environ[key] = env_before[key]
+        else:
+            os.environ.pop(key, None)
+    status: dict[str, Any] = {"env_restored": restored}
+
+    autotuner_module = sys.modules.get("tensorrt_llm._torch.autotuner")
+    if autotuner_module is None:
+        status["autotuner_cache"] = "not_loaded"
+    else:
+        try:
+            autotuner_module.AutoTuner.get().clear_cache()
+            status["autotuner_cache"] = "cleared"
+        except Exception as exc:
+            status["autotuner_cache"] = f"error: {type(exc).__name__}: {exc}"
+
+    gc.collect()
+    torch = sys.modules.get("torch")
+    if torch is None:
+        status["cuda_cache"] = "not_loaded"
+    else:
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                status["cuda_cache"] = "emptied"
+            else:
+                status["cuda_cache"] = "no_cuda"
+        except Exception as exc:
+            status["cuda_cache"] = f"error: {type(exc).__name__}: {exc}"
+    return status
+
+
 def _repo_root() -> Path:
     return Path(__file__).resolve().parents[4]
 
@@ -165,6 +226,9 @@ def _subprocess_failure_row(
 ) -> dict[str, Any]:
     """Create a failed row for crashes that prevented the child protocol response."""
     environment = report.probe_environment(repo_root=_repo_root(), device=ctx.device)
+    e2e_case_id, e2e_fields = resolve_e2e_case_id(run.case)
+    row_instrumentation = {"isolation": ctx.isolation, **e2e_fields}
+    row_instrumentation.update(instrumentation or {})
     result = RunResult(
         case_id=run.case.case_id,
         candidate_id=run.candidate_id,
@@ -172,13 +236,14 @@ def _subprocess_failure_row(
         skip_reason=reason,
         prune_reason=run.prune_reason,
         version_id=report.resolve_version_id(_repo_root()),
+        e2e_case_id=e2e_case_id,
         requested_config=run.requested_config,
         actual_config={},
-        timing=timing_config_to_payload(timing),
+        timing=report.timing_block(timing, run.case),
         weight_provenance=report.default_weight_provenance(run.case),
         parallel_mapping=report.default_parallel_mapping(run.case, ctx.world_size),
         environment=environment,
-        instrumentation=dict(instrumentation or {}),
+        instrumentation=row_instrumentation,
     )
     return result.to_dict()
 
@@ -565,12 +630,14 @@ __all__ = [
     "RESULT_MARKER",
     "case_spec_from_payload",
     "case_spec_to_payload",
+    "reset_process_state",
     "run_candidate_isolated",
     "run_candidate_isolated_multi_rank",
     "run_context_from_payload",
     "run_context_to_payload",
     "run_spec_from_payload",
     "run_spec_to_payload",
+    "snapshot_process_env",
     "timing_config_from_payload",
     "timing_config_to_payload",
 ]

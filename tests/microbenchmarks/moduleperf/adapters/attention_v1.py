@@ -49,6 +49,7 @@ from ..recipes.v1_attention import (
 )
 from ..specs import (
     ATTENTION_CSV_COLUMNS,
+    PRIORITY_GROUPS,
     CaseSpec,
     RunContext,
     RunSpec,
@@ -64,7 +65,7 @@ from .base import (
 )
 
 _ALLOWED_IMPLS = {GQA_IMPL, MLA_IMPL, DSA_IMPL}
-_ALLOWED_PRIORITY_GROUPS = {"p0", "p1", "manual", "smoke"}
+_ALLOWED_PRIORITY_GROUPS = PRIORITY_GROUPS
 _MLA_COLUMNS = (
     "hidden_size",
     "q_lora_rank",
