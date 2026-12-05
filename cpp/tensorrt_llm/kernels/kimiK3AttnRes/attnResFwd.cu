@@ -298,7 +298,10 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(bf16_t c
     }
     __syncthreads();
 
-    uint32_t const my_v_tmem = (comp_tid >= 0) ? (plan.tmem_base + group * TMEM_V_COLS_PER_GROUP) : 0;
+    // tcgen05.ld/st .32x32b: warp w may only access TMEM lanes 32 * (w % 4) .. 32 * (w % 4) + 31 (PTX ISA, Tensor
+    // Memory access restrictions), so the address's lane field (bits 31:16) must name the warp's lane quadrant.
+    uint32_t const my_v_tmem
+        = (comp_tid >= 0) ? (plan.tmem_base + group * TMEM_V_COLS_PER_GROUP + (((wid % 4) * 32u) << 16)) : 0;
 
     float q_cache[ACC_PER_THREAD];
     if (comp_tid >= 0)
@@ -643,6 +646,8 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(bf16_t c
                                     tmem_ld_32dp32bNx<4>(
                                         my_v_tmem + (si * N_CHUNK + n) * VEC, reinterpret_cast<float*>(f_cache[n]));
                                 }
+                                // f_cache is valid only after tcgen05.wait::ld.
+                                cutlass::arch::fence_view_async_tmem_load();
 #pragma unroll
                                 for (int n = 0; n < AN; n++)
                                 {
@@ -680,6 +685,8 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(bf16_t c
                             tmem_ld_32dp32bNx<VEC>(
                                 my_v_tmem + (si * N_CHUNK + n) * VEC, reinterpret_cast<float*>(f_cache[n]));
                         }
+                        // f_cache is valid only after tcgen05.wait::ld.
+                        cutlass::arch::fence_view_async_tmem_load();
 #pragma unroll
                         for (int n = 0; n < AN; n++)
                         {
@@ -800,10 +807,13 @@ __global__ void __launch_bounds__(BLK, 1) attn_res_fwd_online_v2_kernel(bf16_t c
 
     if (wid > 0)
     {
+        // Order every consumer warp's TMEM accesses before warp 1's dealloc.
+        asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
         cutlass::arch::NamedBarrier::sync(CONSUMER_THREADS, 2);
     }
     if (wid == 1)
     {
+        asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
         cute::TMEM::Allocator1Sm alloc;
         alloc.free(plan.tmem_base, TMEM_COLS_ALLOC);
     }
@@ -867,7 +877,11 @@ __global__ void __launch_bounds__(BLK, 1)
     }
     __syncthreads();
 
-    uint32_t const my_tmem = (comp_tid >= 0) ? (plan.tmem_base + ((comp_wid >= 4) ? TMEM_Q_COLS_PER_GROUP : 0)) : 0;
+    // tcgen05.ld/st .32x32b: warp w may only access TMEM lanes 32 * (w % 4) .. 32 * (w % 4) + 31 (PTX ISA, Tensor
+    // Memory access restrictions), so the address's lane field (bits 31:16) must name the warp's lane quadrant.
+    uint32_t const my_tmem = (comp_tid >= 0)
+        ? (plan.tmem_base + ((comp_wid >= 4) ? TMEM_Q_COLS_PER_GROUP : 0) + (((wid % 4) * 32u) << 16))
+        : 0;
 
     if (comp_tid >= 0)
     {
@@ -945,6 +959,8 @@ __global__ void __launch_bounds__(BLK, 1)
                     int h_base = dt * K_TILE + k_local;
                     float qv[VEC];
                     tmem_ld_32dp32bNx<VEC>(my_tmem + si * VEC, qv);
+                    // qv is valid, and the load has completed, only after tcgen05.wait::ld.
+                    cutlass::arch::fence_view_async_tmem_load();
                     int4 vp = *reinterpret_cast<int4 const*>(row_ptr + h_base);
                     *reinterpret_cast<int4*>(out_ptr + h_base) = vp;
 
@@ -995,9 +1011,12 @@ __global__ void __launch_bounds__(BLK, 1)
         }
     }
 
+    // Order every warp's TMEM accesses before warp 1's dealloc.
+    asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
     __syncthreads();
     if (wid == 1)
     {
+        asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
         cute::TMEM::Allocator1Sm alloc;
         alloc.free(plan.tmem_base, TMEM_Q_COLS_TOTAL);
     }
