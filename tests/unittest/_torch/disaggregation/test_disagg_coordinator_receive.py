@@ -1582,7 +1582,7 @@ def test_adp_idle_stats_exchanges_do_not_wait_for_helix_cp_peers() -> None:
     The other group has nothing pending and goes on to the idle wait, so the
     extra exchanges of rank 0's group must not enter a CP collective."""
     # Fake ranks 0-1 are rank 0's TP group, fake ranks 2-3 the other one.
-    group = FakeDistGroup(world_size=4, tp_size=2)
+    group = FakeDistGroup(world_size=4, tp_size=2, cp_size=2)
     executors = [
         _adp_stats_rank(group, rank, pending_iters=(7,) if rank == 0 else (), helix_cp=True)
         for rank in range(4)
@@ -1598,6 +1598,10 @@ def test_adp_idle_stats_exchanges_do_not_wait_for_helix_cp_peers() -> None:
     # Rank 0's group: one exchange to reach its peer, one to fan out, one that
     # shows rank 0 has nothing left.
     assert tp_exchanges == [3, 3, 1, 1]
+    assert all(
+        any(collective == "allreduce" for collective, _ in executor.dist.calls)
+        for executor in executors
+    )
 
 
 def test_close_out_rebuilds_derived_cache_state_before_committing_blocks() -> None:

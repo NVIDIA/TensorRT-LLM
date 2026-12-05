@@ -31,7 +31,11 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest, PythonRequestInputs
-from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue, WaitingQueue
+from tensorrt_llm._torch.pyexecutor.scheduler import (
+    FCFSWaitingQueue,
+    ScheduledRequests,
+    WaitingQueue,
+)
 from tensorrt_llm._torch.pyexecutor.scheduler.rank_state import RankState
 from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import PriorityWaitingQueue
 from tensorrt_llm.bindings.executor import (
@@ -41,7 +45,8 @@ from tensorrt_llm.bindings.executor import (
     RequestType,
     SamplingConfig,
 )
-from tensorrt_llm.executor.base_worker import BaseWorker
+from tensorrt_llm.executor.base_worker import BaseWorker, pack_final_responses
+from tensorrt_llm.executor.utils import PackedResponses
 
 pytestmark = pytest.mark.cpu_only
 
@@ -542,6 +547,7 @@ def test_peer_retirement_reaches_admitting_rank_before_idle(
     peer._free_request_resources = Mock()
     peer._release_multimodal_resources = Mock()
     peer._maybe_record_hang_diagnostic_phase = Mock()
+    peer.peer_response_packer = pack_final_responses
 
     peer._do_terminate_request(request)
     assert len(peer._pending_request_id_releases) == 1
@@ -556,9 +562,23 @@ def test_peer_retirement_reaches_admitting_rank_before_idle(
     assert get_requests.call_args.args[0] == datetime.timedelta(0)
     assert get_requests.call_args.kwargs["wait_for_batch"] is False
 
-    peer._gather_and_publish_responses(
-        [(request_id, LlmResponse(request_id=request_id, client_id=101))]
+    packed_result = SimpleNamespace(
+        is_final=True,
+        ends_after_context=True,
+        return_perf_metrics=False,
+        context_logits=None,
+        context_prompt_logprob_rows=None,
     )
+    packed_response = SimpleNamespace(result=packed_result, client_id=101)
+    peer._gather_and_publish_responses(
+        [
+            (request_id, LlmResponse(request_id=request_id, client_id=101)),
+            (request_id + 1, packed_response),
+        ]
+    )
+    assert isinstance(peer_payload[-2][1], PackedResponses)
+    assert peer_payload[-1][0] == request_id
+    assert peer_payload[-1][1].parent_request_id is None
     executor._gather_and_publish_responses([])
     route.put_response.remote.assert_called_once()
     assert peer._pending_request_id_releases == []
@@ -579,6 +599,88 @@ def test_peer_retirement_reaches_admitting_rank_before_idle(
     padding.is_attention_dp_dummy = True
     peer._do_terminate_request(padding)
     assert peer._pending_request_id_releases == []
+
+
+def test_retirement_does_not_skip_batch_wait_with_live_requests(
+    executor: PyExecutor,
+) -> None:
+    executor.executor_request_queue.batch_wait_timeout_ms = 250
+    get_requests = Mock(return_value=[])
+    executor.executor_request_queue.get_from_request_queue = get_requests
+
+    executor._fetch_and_enqueue_requests(
+        executor.waiting_queue, 1, pending_request_id_releases=True
+    )
+
+    assert get_requests.call_args.args[0] == datetime.timedelta(0)
+    assert get_requests.call_args.kwargs["wait_for_batch"] is True
+
+
+@pytest.mark.parametrize("rank,cp_size", [(0, 1), (1, 1), (0, 2), (1, 2)])
+def test_overlap_retirement_waits_for_each_rank_last_batch(
+    executor: PyExecutor, rank: int, cp_size: int
+) -> None:
+    request_id = 1 << 40
+    executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+    item = executor.executor_request_queue.request_queue.get_nowait()
+    request = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+    executor.enable_attention_dp = rank != 0 or cp_size > 1
+    executor.dist.rank = rank
+    executor.dist.cp_size = cp_size
+    executor.dist.mapping = SimpleNamespace(pp_rank=0, cp_rank=rank if cp_size > 1 else 0)
+    executor._free_request_resources = Mock()
+    executor._release_multimodal_resources = Mock()
+    executor._response_channel.register([request_id], Mock())
+    batch = ScheduledRequests()
+    batch.generation_requests = [request]
+
+    executor._hold_overlap_request_ids(batch)
+    executor._hold_overlap_request_ids(batch)
+    executor._do_terminate_request(request)
+    executor._free_request_resources.assert_called_once_with(request)
+    assert request.py_request_id_release_notified
+    assert request_id in executor.executor_request_queue._inflight_request_ids
+    assert executor._pending_request_id_releases == []
+
+    executor._release_overlap_request_id_holds(batch)
+    assert request_id in executor.executor_request_queue._inflight_request_ids
+    assert executor._pending_request_id_releases == []
+
+    executor._release_overlap_request_id_holds(batch)
+    if rank == 0 and cp_size == 1:
+        assert request_id not in executor.executor_request_queue._inflight_request_ids
+        assert request_id not in executor._response_channel.result_wait_queues
+    else:
+        assert executor._pending_request_id_releases == [(request_id, None)]
+        assert request_id in executor._response_channel.result_wait_queues
+
+
+def test_overlap_retirement_keeps_non_adp_fetch_nonblocking(
+    executor: PyExecutor,
+) -> None:
+    request_id = 1 << 40
+    executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+    item = executor.executor_request_queue.request_queue.get_nowait()
+    request = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+    executor._free_request_resources = Mock()
+    executor._release_multimodal_resources = Mock()
+    batch = ScheduledRequests()
+    batch.generation_requests = [request]
+    executor._hold_overlap_request_ids(batch)
+    executor._do_terminate_request(request)
+
+    get_requests = Mock(return_value=[])
+    executor.executor_request_queue.get_from_request_queue = get_requests
+    assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+    assert get_requests.call_args.args[0] == datetime.timedelta(0)
+    assert get_requests.call_args.kwargs["wait_for_batch"] is False
+
+    executor._release_overlap_request_id_holds(batch)
+    assert request_id not in executor.executor_request_queue._inflight_request_ids
 
 
 @pytest.mark.parametrize("gather_all", [False, True])

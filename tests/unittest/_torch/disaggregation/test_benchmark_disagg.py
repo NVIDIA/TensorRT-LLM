@@ -1617,6 +1617,7 @@ class TestFailFastDuringBenchmarkFill:
         ex._response_channel = ResponseChannel()
         ex._pending_transfer_responses = []
         ex._pending_response_terminations = []
+        ex.executor_request_queue = Mock(spec=["release_request_id"])
         ex._disagg_pp_termination_handler = None
         ex.resource_manager = Mock(spec=["free_resources"])
         ex.model_engine = None

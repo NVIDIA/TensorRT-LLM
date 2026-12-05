@@ -320,7 +320,7 @@ class TestRankState:
         assert original == restored
         assert restored.num_retiring_requests == 3
 
-    def test_pending_request_id_release_roundtrip(self):
+    def test_pending_request_id_release_roundtrip(self) -> None:
         state = RankState(rank=1, num_pending_request_id_releases=2)
         assert RankState.deserialize(state.serialize()) == state
 
@@ -364,8 +364,10 @@ class TestRankState:
             ),
         ],
     )
-    def test_decodes_prior_rank_state_messages(self, wire, has_pending_work):
-        """Both byte layouts were emitted by the preceding RankState serializer."""
+    def test_decodes_prior_rank_state_messages(
+        self, wire: list[int], has_pending_work: bool
+    ) -> None:
+        """Payloads without the pending-release trailer remain readable."""
         expected = RankState(
             rank=2,
             num_active_requests=1,
@@ -385,7 +387,7 @@ class TestRankState:
         assert RankState.deserialize(wire) == expected
 
     @pytest.mark.parametrize("packed", [False, True])
-    def test_pending_request_id_release_reaches_adp_rank_state(self, packed: bool):
+    def test_pending_request_id_release_reaches_adp_rank_state(self, packed: bool) -> None:
         dist = _mock_dist(tp_rank=1, tp_size=2)
         router = DefaultADPRouter(dist=dist)
         if packed:
@@ -1120,7 +1122,8 @@ class TestDefaultADPRouter:
 
         disabled = state.serialize()
         # rank, active requests, active tokens, retiring requests, pending-request
-        # hint, the 9 iteration stats, the 2 forward-work counters and the 2 connector counters.
+        # hint, the 9 iteration stats, 2 forward-work counters, 2 connector counters,
+        # and the pending-release trailer.
         assert len(disabled) == 19
         restored = RankState.deserialize(disabled)
         assert restored.num_context_requests == 2

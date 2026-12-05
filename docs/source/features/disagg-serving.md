@@ -102,6 +102,8 @@ The disaggregated server generates this ID itself as a **snowflake** — a self-
 
 Global disaggregated IDs occupy the range `[1 << 40, 2**63)`; worker-local and warm-up request IDs occupy the disjoint range `[0, 1 << 40)`, so the two never collide. If a client supplies its own positive `disagg_request_id`, that value is used verbatim and must be globally unique; when unset, the server mints a snowflake ID as above.
 
+The PyTorch executor rejects a supplied ID while it is still reserved. A reservation may remain after the final response until the last in-flight batch is processed and every owning sequence and context-parallel replica has finished. Use a fresh ID for a later request rather than assuming that the final response immediately makes an ID available again.
+
 If a request to a worker fails, the disaggregated server handles it as follows:
 
 - **Context requests** are retried under a new ID, up to `max_retries` times (up to 5 for a connection reset or server disconnect). A streaming request that a worker answers with an error status is not retried.

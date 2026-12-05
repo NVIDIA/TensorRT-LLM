@@ -350,9 +350,10 @@ def test_completed_encoder_sequences_release_their_request_id():
         published = threading.Event()
         publish = h.executor._publish
 
-        def record_publish(*args, **kwargs):
-            publish(*args, **kwargs)
-            if args[0]:
+        def record_publish(responses, finished_ids, queued_items=()):
+            finished_ids = list(finished_ids)
+            publish(responses, finished_ids, queued_items=queued_items)
+            if finished_ids and request_id not in h.executor._request_queue._inflight_request_ids:
                 published.set()
 
         h.executor._publish = record_publish

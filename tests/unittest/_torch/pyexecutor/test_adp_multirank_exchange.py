@@ -169,6 +169,8 @@ def _worker_int64_gathers_carry_the_router_state_and_extras(rank):
     )
     assert [s.num_pending_new_requests for s in states] == [3, 0]
     assert extras == [[1, 10], [2, 10]]
+    states = router.gather_all_rank_states([], num_pending_request_id_releases=int(rank == 1))
+    assert [state.num_pending_request_id_releases for state in states] == [0, 1]
 
 
 def _worker_packed_extras_reject_a_width_mismatch(rank):

@@ -83,7 +83,7 @@ class _RecomputeExecutor:
         # Must never be reached: it gathers under attention-DP.
         raise AssertionError("recompute must not consume the in-flight batch")
 
-    def _terminate_requests(self, requests):
+    def _terminate_request(self, request):
         # Terminating pops the request's response routing and releases its
         # multimodal inputs; a request that is re-prefilled needs both.
         raise AssertionError("recompute must not terminate the requests it re-prefills")

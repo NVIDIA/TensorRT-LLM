@@ -185,7 +185,7 @@ class RankIterStatsPayload:
     conversation_activity: ConversationActivityStats | None = None
 
     def serialize(self, include_kv_cache_load: bool = False) -> list[int | float]:
-        """Serialize with an unambiguous negative trailer after the legacy fields."""
+        """Serialize iteration statistics, including optional activity fields."""
         values: list[int | float] = [
             self.has_iter_stats,
             self.iter_stats_iter,
@@ -368,7 +368,11 @@ class RankState:
             self.iter_stats = replace(iter_stats_payload)
 
     def serialize(self, include_kv_cache_load: bool = False) -> list[int | float]:
-        """Serialize to a flat list for allgather transport."""
+        """Serialize for allgather, with the negative pending-release count last.
+
+        The final value is ``-num_pending_request_id_releases - 1`` so older
+        payloads without that field remain distinguishable.
+        """
         return [
             self.rank,
             self.num_active_requests,
@@ -385,7 +389,7 @@ class RankState:
 
     @classmethod
     def deserialize(cls, data: list[int | float]) -> RankState:
-        """Deserialize from a flat list received via allgather."""
+        """Deserialize allgather payloads with or without the final release count."""
         values = list(data)
         prefix_field_count = 5
         pending_releases = 0

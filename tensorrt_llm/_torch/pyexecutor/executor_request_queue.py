@@ -118,7 +118,7 @@ class RequestQueueItem:
 
 
 class ExecutorRequestQueue:
-    """Handles basic queue operations for executor requests."""
+    """Admit requests and reserve their IDs until all sequences have retired."""
 
     def __init__(
         self,
@@ -448,6 +448,16 @@ class ExecutorRequestQueue:
     def release_request_id(self,
                            request_id: int,
                            parent_request_id: Optional[int] = None) -> None:
+        """Retire one sequence ID on the admitting rank after its last use.
+
+        The parent remains reserved until all its children have retired.
+        Unknown IDs and repeated retirements are ignored.
+
+        Args:
+            request_id: ID of the sequence that has finished.
+            parent_request_id: Parent ID when retiring a child from another
+                rank; omit it for a parent or when this queue knows the child.
+        """
         with self.enqueue_lock:
             parent_id = (self._parent_request_ids.get(request_id, request_id)
                          if parent_request_id is None else parent_request_id)

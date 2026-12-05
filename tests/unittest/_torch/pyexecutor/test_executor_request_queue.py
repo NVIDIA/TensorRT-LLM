@@ -78,7 +78,8 @@ def _native_request(disagg_request_id: int = 0,
     )
 
 
-def test_active_request_id_cannot_be_enqueued_twice(integration_queue):
+def test_active_request_id_cannot_be_enqueued_twice(
+        integration_queue: ExecutorRequestQueue) -> None:
     request_id = 1 << 40
     assert integration_queue.enqueue_request(
         _native_request(request_id)) == request_id
@@ -94,7 +95,7 @@ def test_active_request_id_cannot_be_enqueued_twice(integration_queue):
 
 
 def test_batch_rejects_duplicate_request_id_without_partial_enqueue(
-        integration_queue):
+        integration_queue: ExecutorRequestQueue) -> None:
     request_id = 1 << 40
     requests = [_native_request(request_id), _native_request(request_id)]
 
@@ -107,7 +108,7 @@ def test_batch_rejects_duplicate_request_id_without_partial_enqueue(
 
 
 def test_supplied_request_id_does_not_collide_with_allocated_ids(
-        integration_queue):
+        integration_queue: ExecutorRequestQueue) -> None:
     supplied_id = integration_queue.next_request_id
     assert integration_queue.enqueue_request(
         _native_request(supplied_id)) == supplied_id
@@ -119,7 +120,8 @@ def test_supplied_request_id_does_not_collide_with_allocated_ids(
     assert integration_queue.request_queue.get_nowait().id == supplied_id + 1
 
 
-def test_supplied_request_id_does_not_collide_with_child_id(integration_queue):
+def test_supplied_request_id_does_not_collide_with_child_id(
+        integration_queue: ExecutorRequestQueue) -> None:
     integration_queue.enqueue_request(_native_request(num_return_sequences=2))
     item = integration_queue.request_queue.get_nowait()
     assert len(item.child_req_ids) == 1
@@ -131,7 +133,7 @@ def test_supplied_request_id_does_not_collide_with_child_id(integration_queue):
 
 @pytest.mark.parametrize("supplied_first", [True, False])
 def test_batch_reserves_supplied_ids_before_allocating_local_and_child_ids(
-        integration_queue, supplied_first):
+        integration_queue: ExecutorRequestQueue, supplied_first: bool) -> None:
     supplied_id = integration_queue.next_request_id
     supplied = _native_request(supplied_id)
     allocated = _native_request(num_return_sequences=2)
@@ -150,7 +152,8 @@ def test_batch_reserves_supplied_ids_before_allocating_local_and_child_ids(
     }
 
 
-def test_repeated_parent_retirement_keeps_child_reservation(integration_queue):
+def test_repeated_parent_retirement_keeps_child_reservation(
+        integration_queue: ExecutorRequestQueue) -> None:
     parent_id = 1 << 40
     integration_queue.enqueue_request(
         _native_request(parent_id, num_return_sequences=2))
@@ -341,7 +344,8 @@ def test_enqueue_cancel_request(executor_queue):
     assert item.is_canceled_request
 
 
-def test_cancel_request_tracks_the_admission_after_id_reuse(integration_queue):
+def test_cancel_request_tracks_the_admission_after_id_reuse(
+        integration_queue: ExecutorRequestQueue) -> None:
     request_id = 1 << 40
     prior_request = _native_request(request_id)
     prior_request.client_id = 101

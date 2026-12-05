@@ -20,6 +20,7 @@ injection; the loop bodies and the `_validate_request` call site are
 real code.
 """
 
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -292,6 +293,7 @@ def test_executor_loop_overlap_survives_a_failed_forward(monkeypatch):
         gpu_forward_end_event=prev_end,
         gpu_forward_events_from_perf_pool=True,
     )
+    executor._hold_overlap_request_ids(executor.previous_batch.scheduled_requests)
 
     PyExecutor._executor_loop_overlap(executor)
 
@@ -300,11 +302,111 @@ def test_executor_loop_overlap_survives_a_failed_forward(monkeypatch):
     # The failed iteration must not become a previous batch for the next
     # iteration's bookkeeping.
     assert executor.previous_batch is None
+    assert executor._overlap_request_id_holds == {}
     # The dropped previous batch's borrowed events went back to the pool
     # (exactly once: the failed iteration itself borrowed none).
     executor.perf_manager.release_forward_timing_events.assert_called_once_with(
         prev_start, prev_end
     )
+
+
+def test_overlap_retains_request_id_until_last_batch_is_processed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executor = _loop_executor(monkeypatch)
+    executor.dist.rank = 0
+    executor.dist.cp_size = 1
+    executor.dist.has_pp = False
+    executor._is_kv_manager_v2 = True
+    executor._can_pause_for_rebalance = Mock(return_value=False)
+    executor._intake_window = threading.Event()
+    executor._response_channel = ResponseChannel()
+    executor._prefetched_request_ids = set()
+    executor._disagg_pp_termination_handler = None
+    executor.gather_all_responses = False
+    executor.sampler = Mock()
+    executor.draft_model_engine = None
+    executor.executor_request_queue = ExecutorRequestQueue(
+        dist=executor.dist,
+        max_batch_size=4,
+        enable_iter_perf_stats=False,
+        batch_wait_timeout_ms=0,
+    )
+    request_id = 1 << 40
+
+    def new_request() -> Request:
+        return Request(
+            input_token_ids=[1, 2, 3],
+            max_tokens=4,
+            sampling_config=SamplingConfig(),
+            disagg_request_id=request_id,
+        )
+
+    executor.executor_request_queue.enqueue_request(new_request())
+    item = executor.executor_request_queue.request_queue.get_nowait()
+    request = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    executor.active_requests = [request]
+    executor._response_channel.register([request_id], Mock())
+
+    cache = object()
+    replacement_cache = object()
+    caches = {request_id: cache}
+    cache_reads = []
+    executor.resource_manager.free_resources.side_effect = lambda finished: caches.pop(
+        finished.py_request_id, None
+    )
+
+    def update_resources(scheduled_requests, *_: object) -> None:
+        cache_reads.extend(
+            caches.get(active.py_request_id) for active in scheduled_requests.all_requests()
+        )
+
+    executor.kv_cache_manager = Mock(update_resources=update_resources)
+    scheduled_batch = ScheduledRequests()
+    scheduled_batch.generation_requests = [request]
+    empty_batch = ScheduledRequests()
+    iterations = 0
+
+    def next_batch(defer_gen_receives: bool = False):
+        nonlocal iterations
+        iterations += 1
+        if iterations <= 2:
+            return scheduled_batch, None
+        if iterations == 3:
+            with pytest.raises(ValueError, match="already in use"):
+                executor.executor_request_queue.enqueue_request(new_request())
+            return empty_batch, None
+        assert executor.executor_request_queue.enqueue_request(new_request()) == request_id
+        caches[request_id] = replacement_cache
+        return None, None
+
+    executor._prepare_and_schedule_batch = next_batch
+    executor._can_queue = Mock(side_effect=[(True, True), (True, True), (False, False)])
+    executor._forward_step = Mock(return_value={"logits": object()})
+    executor._sample_async = Mock(return_value=SimpleNamespace(sampler_event=Mock(), device=None))
+    completed = False
+
+    def handle_responses(emit_first_iter: bool = True):
+        nonlocal completed
+        if completed:
+            return []
+        completed = True
+        request.state = LlmRequestState.GENERATION_TO_COMPLETE
+        executor.active_requests.remove(request)
+        executor._terminate_request(request)
+        return [request]
+
+    executor._handle_responses = handle_responses
+    executor._executor_loop_overlap()
+
+    assert cache_reads == [cache, None]
+    assert replacement_cache not in cache_reads
+    assert request.py_request_id_release_notified
+    assert executor.resource_manager.free_resources.call_count == 1
+    assert request_id not in executor._response_channel.result_wait_queues
     assert executor._event_loop_completed
 
 

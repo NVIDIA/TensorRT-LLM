@@ -556,6 +556,9 @@ class TestConsumePreviousBatch:
             exe._response_channel = ResponseChannel()
             exe._pending_transfer_responses = []
             exe._pending_response_terminations = []
+            exe._pending_request_id_releases = []
+            exe._cp_ready_request_id_releases = []
+            exe._cp_retired_request_ids = {}
             exe._merged_transfer_flush = None
             exe._stage_responses = False
             exe._is_preemption_pending.return_value = False

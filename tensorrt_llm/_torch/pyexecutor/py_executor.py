@@ -1576,6 +1576,8 @@ class PyExecutor:
                 getattr(self.scheduler, "ctx_demote_uncached_tokens", 0) > 0)
 
         self.previous_batch: Optional[BatchState] = None
+        self._overlap_request_id_holds: dict[int, int] = {}
+        self._overlap_deferred_request_id_releases: dict[int, LlmRequest] = {}
         self.num_scheduled_requests: int = 0
         # Populated at schedule time (see _prepare_and_schedule_batch).
         self.num_dummy_requests: int = 0
@@ -7845,7 +7847,8 @@ class PyExecutor:
             num_pending_new_requests=num_pending_new_requests,
             num_pending_request_id_releases=len(
                 self._pending_request_id_releases) +
-            len(self._cp_ready_request_id_releases))
+            len(self._cp_ready_request_id_releases) +
+            len(getattr(self, "_overlap_deferred_request_id_releases", {})))
         any_error = any(vector[0] > 0 for vector in vectors)
         any_timeout = any(vector[2] > 0 for vector in vectors)
 
@@ -8469,6 +8472,7 @@ class PyExecutor:
             self._process_previous_batch()
             self.perf_manager.compute_batch_gpu_times(
                 batch.scheduled_requests.all_requests())
+            self._release_overlap_request_id_holds(batch.scheduled_requests)
             self.previous_batch = None
         else:
             # Match the one gather _handle_responses issues on ranks that had
@@ -8895,6 +8899,8 @@ class PyExecutor:
         if previous_batch is not None:
             self.perf_manager.compute_batch_gpu_times(
                 previous_batch.scheduled_requests.all_requests())
+            self._release_overlap_request_id_holds(
+                previous_batch.scheduled_requests)
             self.previous_batch = None
 
     def _maybe_rebalance_kv_pools(self) -> None:
@@ -9230,6 +9236,34 @@ class PyExecutor:
             finally:
                 self._loop_on_execution_stream = False
 
+    def _hold_overlap_request_ids(self, batch: ScheduledRequests) -> None:
+        """Retain IDs until the batch's post-forward resource update finishes."""
+        holds = self.__dict__.setdefault("_overlap_request_id_holds", {})
+        for request in batch.all_requests():
+            if not getattr(request, "is_dummy", False):
+                request_key = id(request)
+                holds[request_key] = holds.get(request_key, 0) + 1
+
+    def _release_overlap_request_id_holds(self,
+                                          batch: ScheduledRequests) -> None:
+        """Announce a completed request once no overlapping batch still uses it."""
+        holds = getattr(self, "_overlap_request_id_holds", None)
+        if not holds:
+            return
+        parked = getattr(self, "_overlap_deferred_request_id_releases", None)
+        for request in batch.all_requests():
+            request_key = id(request)
+            if request_key not in holds:
+                continue
+            if holds[request_key] > 1:
+                holds[request_key] -= 1
+            else:
+                del holds[request_key]
+                if parked is not None:
+                    retired_request = parked.pop(request_key, None)
+                    if retired_request is not None:
+                        self._notify_request_id_retirement(retired_request)
+
     def _executor_loop_overlap(self) -> None:
         torch.cuda.set_device(self.device_id)
         # ensure the context is created, otherwise, some MPI calls will fail.
@@ -9304,6 +9338,9 @@ class PyExecutor:
                 self._stage_mark('schedule')
 
                 if scheduled_batch is None:
+                    if self.previous_batch is not None:
+                        self._release_overlap_request_id_holds(
+                            self.previous_batch.scheduled_requests)
                     self._flush_pending_transfer_responses()
                     self._event_loop_completed = True
                     break
@@ -9447,6 +9484,9 @@ class PyExecutor:
                             self.perf_manager.release_forward_timing_events(
                                 prev.gpu_forward_start_event,
                                 prev.gpu_forward_end_event)
+                        if prev is not None:
+                            self._release_overlap_request_id_holds(
+                                prev.scheduled_requests)
                         self.previous_batch = None
                         self.has_previous_draft_tokens = False
                         target_inputs = None
@@ -9456,6 +9496,7 @@ class PyExecutor:
                                 gpu_forward_start, gpu_forward_end)
                             gpu_forward_events_from_perf_pool = False
                     else:
+                        self._hold_overlap_request_ids(scheduled_batch)
                         self._maybe_prefetch_next_iter_mm_encoders(
                             scheduled_batch)
 
@@ -9587,6 +9628,8 @@ class PyExecutor:
                     self._stage_mark('process_prev')
                     self.perf_manager.compute_batch_gpu_times(
                         self.previous_batch.scheduled_requests.all_requests())
+                    self._release_overlap_request_id_holds(
+                        self.previous_batch.scheduled_requests)
                 else:
                     self._enqueue_responses([])
 
@@ -10315,6 +10358,8 @@ class PyExecutor:
                 one iteration later — the same timing window the probe has.
                 None (attention DP off, PP/CP, or non-ADP callers) keeps the
                 probe path unchanged.
+            pending_request_id_releases: Whether an ID retirement needs an
+                additional executor pass before an otherwise idle fetch.
         """
         if (not self.enable_attention_dp
                 and getattr(self, "enable_iter_perf_stats", False)
@@ -10347,6 +10392,9 @@ class PyExecutor:
         pending_cancel_holds_vote = (
             self.canceled_req_ids and self.kv_cache_transceiver is not None
             and self.disagg.requires_gen_cancellation_consensus)
+        releases_only = (pending_request_id_releases
+                         and total_num_live_requests == 0
+                         and len(waiting_queue) == 0)
         idle = (not control_pending and total_num_live_requests == 0
                 and len(waiting_queue) == 0 and not pending_cancel_holds_vote
                 and not self.is_shutdown
@@ -10415,8 +10463,7 @@ class PyExecutor:
                 timeout = datetime.timedelta(0)
             fetch_kwargs = {
                 "wait_for_batch":
-                not (pending_retirement or pending_request_id_releases
-                     or self.is_shutdown or
+                not (pending_retirement or releases_only or self.is_shutdown or
                      (self._benchmark_sweep and self._benchmark_stage_draining))
             }
             if idle_tick is not None:
@@ -11159,7 +11206,9 @@ class PyExecutor:
                     iter_stats_enabled=self.enable_iter_perf_stats,
                     num_pending_request_id_releases=len(
                         self._pending_request_id_releases) +
-                    len(self._cp_ready_request_id_releases))
+                    len(self._cp_ready_request_id_releases) + len(
+                        getattr(self, "_overlap_deferred_request_id_releases",
+                                {})))
                 if remote_tail_adp:
                     self._select_remote_tail_phase(all_rank_states, context_ids,
                                                    generation_ids)
@@ -11220,13 +11269,17 @@ class PyExecutor:
             self._maybe_advance_benchmark_stage(total_num_live_requests)
 
         # 2. Fetch and enqueue to waiting queue
+        pending_request_id_releases = bool(
+            getattr(self, "_overlap_deferred_request_id_releases", {}))
+        if self.enable_attention_dp:
+            pending_request_id_releases |= any(
+                state.num_pending_request_id_releases
+                for state in all_rank_states)
         self._fetch_and_enqueue_requests(
             waiting_queue,
             total_num_live_requests,
             new_requests_hint=new_requests_hint,
-            pending_request_id_releases=(self.enable_attention_dp and any(
-                state.num_pending_request_id_releases
-                for state in all_rank_states)))
+            pending_request_id_releases=pending_request_id_releases)
         self._cancel_queued_requests(waiting_queue)
 
         # 2b. GEN slot preemption: resume paused requests, then pause running
@@ -14254,6 +14307,17 @@ class PyExecutor:
             request.py_encoder_output_ready_event = None
         if request.is_dummy or request.py_request_id_release_notified:
             return
+        if getattr(self, "_overlap_request_id_holds", {}).get(id(request), 0):
+            parked = self.__dict__.setdefault(
+                "_overlap_deferred_request_id_releases", {})
+            parked[id(request)] = request
+            request.py_request_id_release_notified = True
+            return
+        self._notify_request_id_retirement(request)
+        request.py_request_id_release_notified = True
+
+    def _notify_request_id_retirement(self, request: LlmRequest) -> None:
+        """Remove the local route and report the ID from its owning rank."""
         parent_id = request.parent_request_id if request.is_child else None
         cp_replicated = self.enable_attention_dp and self.dist.cp_size > 1
         if (self.gather_all_responses
@@ -14272,7 +14336,6 @@ class PyExecutor:
                     and self.dist.mapping.cp_rank == 0))):
             self._pending_request_id_releases.append(
                 (request.py_request_id, parent_id))
-        request.py_request_id_release_notified = True
 
     def _on_disagg_pp_termination(self, request: LlmRequest) -> None:
         """Finish a PP-synchronized termination and any deferred recompute."""
@@ -14874,19 +14937,22 @@ class PyExecutor:
         if self.enable_attention_dp and self.dist.world_size != 1:
             releases = (self._cp_ready_request_id_releases if self.dist.cp_size
                         > 1 else self._pending_request_id_releases)
-            responses.extend((request_id, _RequestIdRetired(parent_id))
-                             for request_id, parent_id in releases)
             if not self.gather_all_responses:
                 # vars(): worker_main sets the hook on the instance, which a Mock stand-in is not.
                 packer = vars(self).get("peer_response_packer")
                 if packer and self.dist.rank != 0 and responses:
                     responses = packer(responses)
+            if releases:
+                responses.extend((request_id, _RequestIdRetired(parent_id))
+                                 for request_id, parent_id in releases)
+            if not self.gather_all_responses:
                 responses_list = self.dist.tp_gather(responses)
             else:
                 responses_list = self.dist.allgather(responses)
             releases.clear()
             if self.dist.rank == 0 or self.gather_all_responses:
                 gather_responses = []
+                retired = []
                 if responses_list is not None:
                     for resp in responses_list:
                         if resp is None:
@@ -14909,7 +14975,17 @@ class PyExecutor:
                                 f"tp_allgather(batch_size)); check for "
                                 f"per-rank-divergent callers of "
                                 f"_enqueue_responses.")
-                        gather_responses.extend(resp)
+                        first_release = len(resp)
+                        while (first_release and isinstance(
+                                resp[first_release - 1][1], _RequestIdRetired)):
+                            first_release -= 1
+                        if first_release != len(resp):
+                            retired.extend(
+                                (request_id, release.parent_request_id)
+                                for request_id, release in resp[first_release:])
+                            gather_responses.extend(resp[:first_release])
+                        else:
+                            gather_responses.extend(resp)
                     responses = gather_responses
         if logger.is_debug_enabled():
             logger.debug(
@@ -14919,20 +14995,13 @@ class PyExecutor:
         if self.dist.rank == 0 or self.gather_all_responses:
             # Look up the result queues now: a staged response is published after
             # its request may have terminated, which drops the request's queue.
+            routed = self._response_channel.route(responses)
             if self.enable_attention_dp and self.dist.world_size != 1:
-                retired = [(request_id, response.parent_request_id)
-                           for request_id, response in responses
-                           if isinstance(response, _RequestIdRetired)]
-                routed = self._response_channel.route(
-                    (request_id, response) for request_id, response in responses
-                    if not isinstance(response, _RequestIdRetired))
                 for request_id, parent_id in retired:
                     self._response_channel.release(request_id)
                     if self.dist.rank == 0:
                         self.executor_request_queue.release_request_id(
                             request_id, parent_id)
-            else:
-                routed = self._response_channel.route(responses)
             if self._stage_responses:
                 if not self._staged_responses:
                     self._staged_at = self._loop_iteration
