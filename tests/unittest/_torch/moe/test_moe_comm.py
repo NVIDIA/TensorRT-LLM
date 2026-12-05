@@ -87,6 +87,7 @@ from tensorrt_llm._torch.moe.fused_moe.deep_ep_utils import deep_ep_installed
 from tensorrt_llm._torch.moe.fused_moe.ep_group_health import EPGroupHealth
 from tensorrt_llm._torch.moe.fused_moe.nccl_ep_utils import (
     is_nccl_ep_installed,
+    nccl_ep_supports_bf16_topk_weights,
     nccl_ep_supports_version,
 )
 from tensorrt_llm._torch.nccl_window_graph import (
@@ -158,6 +159,8 @@ class CommTestConfig:
     all_num_tokens: List[int]
     quant_mode: str = "none"  # "none" | "fp8" | "nvfp4" | "w4afp8"
     use_low_precision_combine: bool = False
+    # NcclEP only: the backend-declared router-weight dtype (None = FP32 round trip).
+    routing_scales_dtype: Optional[torch.dtype] = None
 
     def __str__(self) -> str:
         tokens_str = "x".join(str(t) for t in self.all_num_tokens)
@@ -169,6 +172,8 @@ class CommTestConfig:
             s += f"_q{self.quant_mode}"
         if self.use_low_precision_combine:
             s += "_lpcombine"
+        if self.routing_scales_dtype is not None:
+            s += f"_w{str(self.routing_scales_dtype).removeprefix('torch.')}"
         return s
 
 
@@ -627,6 +632,7 @@ def create_comm_object(
             top_k=config.top_k,
             quant_config=qc,
             use_low_precision_combine=config.use_low_precision_combine,
+            routing_scales_dtype=config.routing_scales_dtype,
         )
 
     else:
@@ -649,6 +655,7 @@ def _comm_reuse_key(config: CommTestConfig) -> Tuple:
             config.quant_mode,
             max(config.all_num_tokens),
             config.use_low_precision_combine,
+            config.routing_scales_dtype,
         )
 
     if config.comm_type == COMM_ALLGATHER_RS:
@@ -1354,6 +1361,8 @@ def _worker_nccl_ep_cuda_graph_replay(
             peer_result = replay_and_check(peer_rank, 0.25)
             return {
                 "rank": rank,
+                "native_topk_weights_dtype": comm._native_topk_weights_dtype,
+                "recv_buffer_dtype": comm._ctx.recv_topk_weights_buf.dtype,
                 "zerocopy_enabled": zerocopy_enabled,
                 "uses_window": uses_window,
                 "local": local_result,
@@ -2515,7 +2524,10 @@ def _run_full_test_group(mpi_pool_executor, group: CommTestGroup):
 
 
 def _run_nccl_ep_cuda_graph_replay_test(
-    mpi_pool_executor, routing_dtype: torch.dtype, force_window_fallback: bool | None
+    mpi_pool_executor,
+    routing_dtype: torch.dtype,
+    force_window_fallback: bool | None,
+    declare_routing_dtype: bool = False,
 ) -> None:
     """Verify graph replay observes routing changed between replays."""
     ep_size = mpi_pool_executor.num_workers
@@ -2526,10 +2538,15 @@ def _run_nccl_ep_cuda_graph_replay_test(
         top_k=1,
         hidden_size=DEFAULT_HIDDEN_SIZE,
         all_num_tokens=[16] * ep_size,
+        routing_scales_dtype=routing_dtype if declare_routing_dtype else None,
     )
     skip_reason = _get_skip_reason(config)
     if skip_reason:
         pytest.skip(skip_reason)
+    # Libraries without BF16 transport keep a declared BF16 dtype on the FP32 round trip.
+    expected_native_dtype = config.routing_scales_dtype
+    if expected_native_dtype == torch.bfloat16 and not nccl_ep_supports_bf16_topk_weights():
+        expected_native_dtype = None
 
     futures = [
         mpi_pool_executor.submit(
@@ -2540,6 +2557,8 @@ def _run_nccl_ep_cuda_graph_replay_test(
     results = sorted((future.result() for future in futures), key=lambda result: result["rank"])
     for result in results:
         rank = result["rank"]
+        assert result["native_topk_weights_dtype"] == expected_native_dtype, result
+        assert result["recv_buffer_dtype"] == (expected_native_dtype or torch.float32), result
         if force_window_fallback is not None:
             assert result["zerocopy_enabled"], result
             assert result["uses_window"] == (not force_window_fallback), result
@@ -2558,6 +2577,193 @@ def _run_nccl_ep_cuda_graph_replay_test(
             assert replay["weights_match"], (
                 f"rank {rank}: {replay_name} replay did not observe the updated routing weights"
             )
+
+
+def _local_expert_weight_rows(
+    slots: torch.Tensor, weights: torch.Tensor, slot_start: int, slot_end: int
+) -> List[List[Tuple[int, float]]]:
+    """Return each token's sorted (expert, weight) pairs for local experts, sorted by token."""
+    rows = []
+    for token_slots, token_weights in zip(slots.tolist(), weights.float().tolist()):
+        pairs = sorted(
+            (expert, weight)
+            for expert, weight in zip(token_slots, token_weights)
+            if slot_start <= expert < slot_end
+        )
+        if pairs:
+            rows.append(pairs)
+    return sorted(rows)
+
+
+def _worker_nccl_ep_topk_weights_transport(config: CommTestConfig, emulate_old_lib: bool) -> dict:
+    """Dispatch -> weighted local experts -> combine with the declared weight transport.
+
+    ``emulate_old_lib`` reports libnccl_ep < 0.3.1 so the same BF16 declaration takes
+    the FP32 round-trip path.
+    """
+    # Keep module objects out of the globals serialized by cloudpickle.
+    import torch
+
+    from tensorrt_llm._torch.moe.fused_moe import nccl_ep_utils as utils
+
+    rank = tllm.mpi_rank()
+    torch.cuda.set_device(rank)
+    comm = None
+    try:
+        mapping = Mapping(
+            rank=rank,
+            tp_size=config.ep_size,
+            moe_ep_size=config.ep_size,
+            world_size=config.ep_size,
+        )
+        version_gate = (
+            patch.object(utils, "nccl_ep_supports_bf16_topk_weights", return_value=False)
+            if emulate_old_lib
+            else nullcontext()
+        )
+        with version_gate:
+            comm = create_comm_object(COMM_NCCL_EP, mapping, config)
+
+        num_tokens = config.all_num_tokens[rank]
+        generator = torch.Generator(device="cuda").manual_seed(1234 + rank)
+        hidden_states = torch.randn(
+            num_tokens,
+            config.hidden_size,
+            dtype=torch.bfloat16,
+            device="cuda",
+            generator=generator,
+        )
+        # Distinct experts per token, as a router selects them.
+        slots = (
+            torch.rand(num_tokens, config.num_experts, device="cuda", generator=generator)
+            .argsort(dim=1)[:, : config.top_k]
+            .to(torch.int32)
+        )
+        weights = (
+            torch.rand(num_tokens, config.top_k, device="cuda", generator=generator)
+            .clamp(min=0.1)
+            .to(config.routing_scales_dtype)
+        )
+
+        with nccl_window_tensor_scope(hidden_states):
+            recv_hs, _, recv_slots, recv_weights = comm.dispatch(
+                hidden_states,
+                None,
+                slots,
+                weights,
+                config.all_num_tokens,
+            )
+            weights_buf = comm._ctx.recv_topk_weights_buf
+            _, slot_start, slot_end = _compute_ep_partition(
+                config.num_experts, config.ep_size, rank
+            )
+            valid_rows = (recv_slots >= 0).any(dim=1)
+            received_rows = _local_expert_weight_rows(
+                recv_slots[valid_rows], recv_weights[valid_rows], slot_start, slot_end
+            )
+            moe_output = simple_moe(recv_hs, recv_slots, recv_weights, slot_start, slot_end)
+            combined = comm.combine(
+                moe_output,
+                all_rank_max_num_tokens=max(config.all_num_tokens),
+            )
+            torch.cuda.synchronize()
+            return {
+                "rank": rank,
+                "recv_buffer_dtype": weights_buf.dtype,
+                "recv_weights_dtype": recv_weights.dtype,
+                "recv_weights_alias_buffer": recv_weights.data_ptr() == weights_buf.data_ptr(),
+                "hidden_states": hidden_states.cpu(),
+                "slots": slots.cpu(),
+                "weights": weights.cpu(),
+                "received_rows": received_rows,
+                "combined": combined.cpu(),
+            }
+    except Exception:
+        traceback.print_exc()
+        raise
+    finally:
+        if comm is not None:
+            comm.destroy()
+
+
+def _run_nccl_ep_topk_weights_parity_test(mpi_pool_executor, top_k: int) -> None:
+    """Check BF16-declared weights on the transport the loaded library supports.
+
+    Each rank must receive every token's local (expert, weight) pairs and combine to
+    the FP32 host reference. With libnccl_ep >= 0.3.1 the weights travel natively in
+    BF16 and must also match the FP32 round trip; older libraries take the round trip.
+    """
+    ep_size = mpi_pool_executor.num_workers
+    config = CommTestConfig(
+        comm_type=COMM_NCCL_EP,
+        ep_size=ep_size,
+        num_experts=FIXED_NUM_EXPERTS,
+        top_k=top_k,
+        hidden_size=DEFAULT_HIDDEN_SIZE,
+        all_num_tokens=[16] * ep_size,
+        routing_scales_dtype=torch.bfloat16,
+    )
+    skip_reason = _get_skip_reason(config)
+    if skip_reason:
+        pytest.skip(skip_reason)
+
+    def run(emulate_old_lib: bool) -> List[dict]:
+        futures = [
+            mpi_pool_executor.submit(
+                _worker_nccl_ep_topk_weights_transport, config, emulate_old_lib
+            )
+            for _ in range(ep_size)
+        ]
+        return sorted((future.result() for future in futures), key=lambda r: r["rank"])
+
+    def check_delivery(results: List[dict], native: bool) -> None:
+        for result in results:
+            rank = result["rank"]
+            assert result["recv_buffer_dtype"] == (torch.bfloat16 if native else torch.float32), (
+                result
+            )
+            assert result["recv_weights_dtype"] == torch.bfloat16, result
+            assert result["recv_weights_alias_buffer"] == native, result
+
+            # BF16 -> FP32 -> BF16 is exact, so either transport delivers the sent pairs.
+            _, slot_start, slot_end = _compute_ep_partition(config.num_experts, ep_size, rank)
+            expected_rows = sorted(
+                row
+                for sender in results
+                for row in _local_expert_weight_rows(
+                    sender["slots"], sender["weights"], slot_start, slot_end
+                )
+            )
+            assert expected_rows, f"rank {rank}: routing sent no tokens to this rank"
+            assert result["received_rows"] == expected_rows, (
+                f"rank {rank}: received (expert, weight) pairs differ from the routed ones"
+            )
+
+            # simple_moe weights each local expert, so the cross-rank sum is the
+            # token scaled by its full top-k weight sum.
+            reference = result["hidden_states"].float() * result["weights"].float().sum(
+                dim=1, keepdim=True
+            )
+            torch.testing.assert_close(result["combined"].float(), reference, rtol=0.05, atol=0.1)
+
+    supports_native = nccl_ep_supports_bf16_topk_weights()
+    declared = run(emulate_old_lib=False)
+    check_delivery(declared, native=supports_native)
+    if not supports_native:
+        return
+
+    compat = run(emulate_old_lib=True)
+    check_delivery(compat, native=False)
+    for native_result, compat_result in zip(declared, compat):
+        rank = native_result["rank"]
+        # Allow one BF16 ulp for combine's reduction order.
+        torch.testing.assert_close(
+            native_result["combined"],
+            compat_result["combined"],
+            rtol=2**-7,
+            atol=1e-5,
+            msg=lambda m: f"rank {rank}: native BF16 and FP32 round trip disagree: {m}",
+        )
 
 
 def _skip_if_rank_mask_config_unsupported(config: CommTestConfig) -> None:
@@ -3170,6 +3376,31 @@ class TestMoEComm:
     ) -> None:
         """Verify LL CUDA graph replay reads routing written after capture."""
         _run_nccl_ep_cuda_graph_replay_test(mpi_pool_executor, routing_dtype, force_window_fallback)
+
+    @pytest.mark.threadleak(enabled=False)
+    @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+    @pytest.mark.parametrize(
+        "routing_dtype,force_window_fallback",
+        [
+            (torch.bfloat16, False),
+            (torch.bfloat16, True),
+            (torch.float32, False),
+        ],
+        ids=["bf16-window", "bf16-fallback", "fp32-window"],
+    )
+    def test_nccl_ep_cuda_graph_replay_declared_routing_dtype(
+        self, mpi_pool_executor, routing_dtype: torch.dtype, force_window_fallback: bool
+    ) -> None:
+        """Replay with weights in the backend-declared dtype, on window and persistent outputs."""
+        _run_nccl_ep_cuda_graph_replay_test(
+            mpi_pool_executor, routing_dtype, force_window_fallback, declare_routing_dtype=True
+        )
+
+    @pytest.mark.threadleak(enabled=False)
+    @pytest.mark.parametrize("mpi_pool_executor", [4], indirect=True)
+    def test_nccl_ep_bf16_topk_weights_match_fp32_reference(self, mpi_pool_executor) -> None:
+        """BF16-declared weights reach each local expert and combine to the FP32 reference."""
+        _run_nccl_ep_topk_weights_parity_test(mpi_pool_executor, top_k=4)
 
     @pytest.mark.threadleak(enabled=False)
     @pytest.mark.parametrize(

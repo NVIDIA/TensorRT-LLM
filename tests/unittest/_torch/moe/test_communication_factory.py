@@ -25,6 +25,7 @@ from packaging.version import Version
 
 from tensorrt_llm._torch.moe.fused_moe import moe_comm_timeout_guard, nccl_ep_utils
 from tensorrt_llm._torch.moe.fused_moe.communication import communication_factory
+from tensorrt_llm._torch.moe.fused_moe.communication import nccl_ep as nccl_ep_module
 from tensorrt_llm._torch.moe.fused_moe.communication import nvlink_one_sided as one_sided_module
 from tensorrt_llm._torch.moe.fused_moe.communication import nvlink_two_sided as two_sided_module
 from tensorrt_llm._torch.moe.fused_moe.communication.allgather_reducescatter import (
@@ -315,6 +316,7 @@ class _FakeNcclEP:
         top_k=8,
         quant_config=None,
         use_low_precision_combine=False,
+        routing_scales_dtype=None,
     ):
         self.mapping = mapping
         self.num_slots = num_slots
@@ -323,6 +325,7 @@ class _FakeNcclEP:
         self.moe_max_num_tokens = moe_max_num_tokens
         self.top_k = top_k
         self.use_low_precision_combine = use_low_precision_combine
+        self.routing_scales_dtype = routing_scales_dtype
 
 
 @pytest.mark.parametrize(
@@ -421,47 +424,42 @@ def test_nccl_ep_downgrades_unsupported_low_precision_combine(
     assert not strategy.use_low_precision_combine
 
 
-@pytest.mark.parametrize("window_available", [False, True])
-def test_nccl_ep_dispatch_window(monkeypatch: pytest.MonkeyPatch, window_available: bool) -> None:
-    """Dispatch uses a registered window or the persistent output on allocation refusal."""
+class _FakeNdTensor:
+    def __init__(self, tensor: torch.Tensor, **kwargs: object) -> None:
+        self.tensor = tensor
+        self.__dict__.update(kwargs)
 
-    class FakeTensor:
-        def __init__(self, tensor: torch.Tensor, **kwargs: object) -> None:
-            self.tensor = tensor
-            self.__dict__.update(kwargs)
 
-    class FakeHandle:
-        def dispatch(self, _: object, outputs: SimpleNamespace, **__: object) -> None:
-            """Check dispatch's selected destination and emulate its output write."""
-            if window_available:
-                assert outputs.tokens.window.handle == 123
-                assert outputs.tokens.window_offset == 0
-                outputs.tokens.tensor.fill_(7)
-            else:
-                assert outputs is context.dispatch_outputs
-                context.output_tokens_buf.fill_(7)
-
+def _make_cpu_dispatch_nccl_ep(
+    monkeypatch: pytest.MonkeyPatch,
+    handle: object,
+    *,
+    zerocopy_enabled: bool = False,
+    native_topk_weights_dtype: torch.dtype | None = None,
+) -> tuple[NcclEP, SimpleNamespace]:
+    """Build a one-row NcclEP whose dispatch runs on CPU against a fake nccl.ep."""
     fake_ep = SimpleNamespace(
         DispatchInputs=lambda **kwargs: SimpleNamespace(**kwargs),
         DispatchOutputs=lambda **kwargs: SimpleNamespace(**kwargs),
-        Tensor=FakeTensor,
+        Tensor=_FakeNdTensor,
     )
     monkeypatch.setitem(sys.modules, "nccl", SimpleNamespace(ep=fake_ep))
     monkeypatch.setitem(sys.modules, "nccl.ep", fake_ep)
 
-    persistent_tokens = torch.zeros(1, 1, 4, dtype=torch.bfloat16)
     context = SimpleNamespace(
         get_stream=lambda: None,
-        output_tokens_buf=persistent_tokens,
+        output_tokens_buf=torch.zeros(1, 1, 4, dtype=torch.bfloat16),
         recv_topk_idx_buf=torch.full((1, 1, 1), -1, dtype=torch.int32),
-        recv_topk_weights_buf=torch.zeros(1, 1, 1),
+        recv_topk_weights_buf=torch.zeros(
+            1, 1, 1, dtype=native_topk_weights_dtype or torch.float32
+        ),
         recv_topk_weights_nd=object(),
         recv_topk_idx_nd=object(),
         scales_nd=None,
         topk_idx_dtype=torch.int32,
         kernel_resets_recv_topk_idx=True,
         kernel_writes_global_ids=True,
-        zerocopy_enabled=True,
+        zerocopy_enabled=zerocopy_enabled,
         dispatch_outputs=SimpleNamespace(tokens=object()),
         layout=object(),
         dispatch_layout_info=object(),
@@ -476,9 +474,30 @@ def test_nccl_ep_dispatch_window(monkeypatch: pytest.MonkeyPatch, window_availab
     comm.use_fp8 = comm.uses_internal_fp8_dispatch = False
     comm._ctx = None
     comm.set_quant_config(None)
+    comm._native_topk_weights_dtype = native_topk_weights_dtype
     comm._dispatch_state = {}
     monkeypatch.setattr(comm, "_get_context", lambda: context)
-    monkeypatch.setattr(comm, "_setup_handle", lambda *_: FakeHandle())
+    monkeypatch.setattr(comm, "_setup_handle", lambda *_: handle)
+    return comm, context
+
+
+@pytest.mark.parametrize("window_available", [False, True])
+def test_nccl_ep_dispatch_window(monkeypatch: pytest.MonkeyPatch, window_available: bool) -> None:
+    """Dispatch uses a registered window or the persistent output on allocation refusal."""
+
+    class FakeHandle:
+        def dispatch(self, _: object, outputs: SimpleNamespace, **__: object) -> None:
+            """Check dispatch's selected destination and emulate its output write."""
+            if window_available:
+                assert outputs.tokens.window.handle == 123
+                assert outputs.tokens.window_offset == 0
+                outputs.tokens.tensor.fill_(7)
+            else:
+                assert outputs is context.dispatch_outputs
+                context.output_tokens_buf.fill_(7)
+
+    comm, context = _make_cpu_dispatch_nccl_ep(monkeypatch, FakeHandle(), zerocopy_enabled=True)
+    persistent_tokens = context.output_tokens_buf
     window_tokens = torch.zeros_like(persistent_tokens)
     window_kind = int(BufferKind.NCCL_WINDOW if window_available else BufferKind.DEFAULT)
     allocate = Mock(return_value=(window_tokens, window_kind, 123 if window_available else 0))
@@ -501,6 +520,226 @@ def test_nccl_ep_dispatch_window(monkeypatch: pytest.MonkeyPatch, window_availab
     expected = window_tokens if window_available else persistent_tokens
     assert recv_hs.data_ptr() == expected.data_ptr()
     assert context.output_tokens_buf is persistent_tokens
+
+
+@pytest.mark.parametrize(
+    ("declared_dtype", "lib_version", "expected_native_dtype"),
+    [
+        (torch.bfloat16, "0.3.1", torch.bfloat16),
+        (torch.bfloat16, "0.4.0", torch.bfloat16),
+        (torch.bfloat16, "0.3.0", None),
+        (torch.bfloat16, None, None),
+        (torch.float32, "0.3.0", torch.float32),
+        (torch.float32, "0.3.1", torch.float32),
+        (torch.float16, "0.3.1", None),
+        (None, "0.3.1", None),
+    ],
+)
+def test_nccl_ep_topk_weights_transport_dtype(
+    monkeypatch: pytest.MonkeyPatch,
+    declared_dtype: torch.dtype | None,
+    lib_version: str | None,
+    expected_native_dtype: torch.dtype | None,
+) -> None:
+    """The declared routing dtype travels natively only when the loaded library carries it."""
+    monkeypatch.setattr(nccl_ep_utils, "is_nccl_ep_installed", lambda: True)
+
+    def read_version() -> Version:
+        if lib_version is None:
+            raise RuntimeError("libnccl_ep version query failed")
+        return Version(lib_version)
+
+    monkeypatch.setattr(nccl_ep_utils, "_read_nccl_ep_version", read_version)
+    info, info_once = Mock(), Mock()
+    monkeypatch.setattr(nccl_ep_utils.logger, "info", info)
+    monkeypatch.setattr(nccl_ep_utils.logger, "info_once", info_once)
+    warning_once = Mock()
+    monkeypatch.setattr(nccl_ep_module.logger, "warning_once", warning_once)
+    comm = NcclEP(
+        mapping=SimpleNamespace(moe_ep_size=2, moe_ep_rank=0),
+        num_slots=32,
+        hidden_size=4096,
+        routing_scales_dtype=declared_dtype,
+    )
+    assert comm._native_topk_weights_dtype == expected_native_dtype
+    assert comm.topk_weights_dtype == (expected_native_dtype or torch.float32)
+
+    # A BF16 fallback logs one deduplicated line that says why.
+    info.assert_not_called()
+    if declared_dtype == torch.bfloat16 and expected_native_dtype is None:
+        info_once.assert_called_once()
+        expected_reason = "version is unknown" if lib_version is None else f"{lib_version} < 0.3.1"
+        assert expected_reason in info_once.call_args.args[0]
+    else:
+        info_once.assert_not_called()
+    if declared_dtype == torch.float16:
+        warning_once.assert_called_once()
+        assert "torch.float16" in warning_once.call_args.args[0]
+    else:
+        warning_once.assert_not_called()
+
+    # The context, and so its receive buffer, is created in the transport dtype.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    fake_ep = SimpleNamespace(Layout=SimpleNamespace(RANK_MAJOR=object()))
+    monkeypatch.setitem(sys.modules, "nccl", SimpleNamespace(ep=fake_ep))
+    monkeypatch.setitem(sys.modules, "nccl.ep", fake_ep)
+    get_context = Mock(return_value=object())
+    monkeypatch.setattr(nccl_ep_utils, "get_nccl_ep_context", get_context)
+    assert comm._get_context() is get_context.return_value
+    assert get_context.call_args.kwargs["topk_weights_dtype"] == comm.topk_weights_dtype
+
+
+class _RecordingDispatchHandle:
+    """Emulates LL dispatch by copying the input top-k weights into the receive descriptor."""
+
+    def __init__(self, context: SimpleNamespace) -> None:
+        self.context = context
+        self.sent_weights: torch.Tensor | None = None
+
+    def dispatch(self, inputs: SimpleNamespace, _outputs: object, **__: object) -> None:
+        self.sent_weights = inputs.topk_weights.tensor
+        recv = self.context.recv_topk_weights_buf
+        assert recv.dtype == self.sent_weights.dtype, "NCCL-EP requires matching weight dtypes"
+        recv.view(-1).copy_(self.sent_weights.view(-1))
+
+
+@pytest.mark.parametrize(
+    ("native_dtype", "routing_dtype"),
+    [
+        (torch.bfloat16, torch.bfloat16),
+        (torch.float32, torch.float32),
+        (None, torch.bfloat16),
+        (None, torch.float16),
+        (None, torch.float32),
+    ],
+    ids=["native_bf16", "native_fp32", "compat_bf16", "compat_fp16", "compat_fp32"],
+)
+def test_nccl_ep_dispatch_topk_weights_dtype(
+    monkeypatch: pytest.MonkeyPatch,
+    native_dtype: torch.dtype | None,
+    routing_dtype: torch.dtype,
+) -> None:
+    """Native transport sends and returns the weights without conversion copies."""
+    handle = _RecordingDispatchHandle(SimpleNamespace())
+    comm, context = _make_cpu_dispatch_nccl_ep(
+        monkeypatch, handle, native_topk_weights_dtype=native_dtype
+    )
+    handle.context = context
+    weights = torch.tensor([[0.3]], dtype=routing_dtype)
+
+    *_, recv_weights = comm.dispatch(
+        torch.zeros(1, 4, dtype=torch.bfloat16),
+        None,
+        torch.zeros(1, 1, dtype=torch.int32),
+        weights,
+        [1],
+    )
+
+    assert recv_weights.dtype == routing_dtype
+    assert torch.equal(recv_weights, weights)
+    if native_dtype is None:
+        assert handle.sent_weights.dtype == torch.float32
+    else:
+        assert handle.sent_weights is weights
+        assert recv_weights.data_ptr() == context.recv_topk_weights_buf.data_ptr()
+
+
+@pytest.mark.parametrize(
+    ("native_dtype", "routing_dtype"),
+    [
+        (torch.bfloat16, torch.float32),
+        (torch.bfloat16, torch.float16),
+        (torch.float32, torch.bfloat16),
+    ],
+)
+def test_nccl_ep_dispatch_rejects_undeclared_topk_weights_dtype(
+    monkeypatch: pytest.MonkeyPatch,
+    native_dtype: torch.dtype,
+    routing_dtype: torch.dtype,
+) -> None:
+    """A native receive buffer cannot hold another dtype, so dispatch fails loudly."""
+    handle = Mock()
+    comm, _ = _make_cpu_dispatch_nccl_ep(
+        monkeypatch, handle, native_topk_weights_dtype=native_dtype
+    )
+
+    with pytest.raises(ValueError, match="routing_scales_dtype"):
+        comm.dispatch(
+            torch.zeros(1, 4, dtype=torch.bfloat16),
+            None,
+            torch.zeros(1, 1, dtype=torch.int32),
+            torch.ones(1, 1, dtype=routing_dtype),
+            [1],
+        )
+    handle.dispatch.assert_not_called()
+
+
+def test_nccl_ep_context_cache_separates_topk_weights_dtypes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Strategies declaring different weight dtypes must not share a receive buffer."""
+    fake_ep = SimpleNamespace(Layout=lambda value: value)
+    monkeypatch.setitem(sys.modules, "nccl", SimpleNamespace(ep=fake_ep))
+    monkeypatch.setitem(sys.modules, "nccl.ep", fake_ep)
+    monkeypatch.setattr(nccl_ep_utils, "_ep_group_cache", {})
+    monkeypatch.setattr(nccl_ep_utils, "_ep_group_refcounts", {})
+
+    class FakeContext:
+        def __init__(self, *args: object) -> None:
+            self.topk_weights_dtype = args[-1]
+
+        def destroy(self) -> None:
+            pass
+
+    monkeypatch.setattr(nccl_ep_utils, "NcclEpContext", FakeContext)
+    mapping = SimpleNamespace(moe_ep_size=2, moe_ep_rank=0)
+
+    def get(dtype: torch.dtype) -> FakeContext:
+        return nccl_ep_utils.get_nccl_ep_context(
+            mapping, 32, 128, 4096, 8, layout=0, topk_weights_dtype=dtype
+        )
+
+    bf16_ctx = get(torch.bfloat16)
+    fp32_ctx = get(torch.float32)
+    assert bf16_ctx is not fp32_ctx
+    assert bf16_ctx.topk_weights_dtype == torch.bfloat16
+    assert fp32_ctx.topk_weights_dtype == torch.float32
+    assert get(torch.bfloat16) is bf16_ctx
+    assert nccl_ep_utils.get_nccl_ep_context(mapping, 32, 128, 4096, 8, layout=0) is fp32_ctx, (
+        "The default transport dtype is FP32"
+    )
+
+
+@pytest.mark.parametrize("force_nccl_ep", [False, True], ids=["auto", "forced"])
+@pytest.mark.parametrize("routing_scales_dtype", [None, torch.bfloat16, torch.float32])
+def test_factory_forwards_routing_scales_dtype_to_nccl_ep(
+    monkeypatch: pytest.MonkeyPatch,
+    force_nccl_ep: bool,
+    routing_scales_dtype: torch.dtype | None,
+) -> None:
+    _mock_nccl_ep_v02(monkeypatch)
+    model_config = _make_model_config()
+    monkeypatch.setattr(communication_factory, "NVLinkOneSided", _strategy_unavailable)
+    monkeypatch.setattr(communication_factory, "NVLinkTwoSided", _strategy_unavailable)
+    monkeypatch.setenv("TRTLLM_CAN_USE_DEEP_EP", "0")
+    monkeypatch.delenv("TRTLLM_FORCE_COMM_METHOD", raising=False)
+    if force_nccl_ep:
+        monkeypatch.setenv("TRTLLM_FORCE_COMM_METHOD", "NCCL_EP")
+    constructor = Mock(side_effect=_FakeNcclEP)
+    monkeypatch.setattr(communication_factory, "NcclEP", constructor)
+
+    strategy = communication_factory.CommunicationFactory.create_strategy(
+        model_config,
+        num_experts=32,
+        num_slots=32,
+        top_k=8,
+        expert_size_per_partition=16,
+        hidden_size=4096,
+        routing_scales_dtype=routing_scales_dtype,
+    )
+
+    assert isinstance(strategy, _FakeNcclEP)
+    assert strategy.routing_scales_dtype == routing_scales_dtype
 
 
 def test_forced_nccl_ep_forwards_low_precision_combine(
