@@ -954,7 +954,8 @@ class BaseLLM:
 
         self._check_arguments(len(prompt_token_ids),
                               sampling_params,
-                              is_gen_only=is_gen_only)
+                              is_gen_only=is_gen_only,
+                              is_disaggregated=is_ctx_only or is_gen_only)
         if _postproc_params:
             _postproc_params.postproc_args.num_prompt_tokens = len(
                 prompt_token_ids)
@@ -1665,7 +1666,9 @@ class BaseLLM:
         _append_logits_processor(sampling_params, processor)
 
     def _check_one_model_speculative_sampling(
-            self, sampling_params: SamplingParams) -> None:
+            self,
+            sampling_params: SamplingParams,
+            is_disaggregated: bool = False) -> None:
         """Reject one-model-speculative-unsupported sampling before submission.
 
         SpecSampler.validate_request rejects these too, but it runs on the
@@ -1688,18 +1691,26 @@ class BaseLLM:
         # is short enough that both leave it alone.
         from .._torch.speculative import spec_sampler_base
 
+        if is_disaggregated and sampling_params.logprobs is not None:
+            raise RequestError(
+                spec_sampler_base.UNSUPPORTED_LOGPROBS_DISAGGREGATED_MSG)
         mode = getattr(self.args.speculative_config, "advanced_sampling_mode",
                        None)
         reason = spec_sampler_base.one_model_sampling_rejection_reason(
             sampling_params,
             fused_sampling=bool(mode is not None and mode.is_fused),
             logit_edits_unsupported=spec_sampler_base.
-            logit_edits_unsupported_reason(self.args.speculative_config))
+            logit_edits_unsupported_reason(self.args.speculative_config),
+            target_logprobs_unsupported=spec_sampler_base.
+            target_logprobs_unsupported_reason(self.args.speculative_config))
         if reason is not None:
             raise RequestError(reason)
 
-    def _check_arguments(self, prompt_len: int, sampling_params: SamplingParams,
-                         is_gen_only: bool) -> None:
+    def _check_arguments(self,
+                         prompt_len: int,
+                         sampling_params: SamplingParams,
+                         is_gen_only: bool,
+                         is_disaggregated: bool = False) -> None:
 
         # Check prompt length against max_num_tokens to filter illegal requests.
         # Skip check for gen-only requests.
@@ -1709,7 +1720,8 @@ class BaseLLM:
                 raise RequestError(
                     f"The prompt length ({prompt_len/self.args.parallel_config.cp_size}) should not exceed "
                     f"max_num_tokens ({max_num_tokens})")
-        self._check_one_model_speculative_sampling(sampling_params)
+        self._check_one_model_speculative_sampling(sampling_params,
+                                                   is_disaggregated)
 
         if sampling_params.return_routed_experts and not (
                 self.args.backend == "pytorch"

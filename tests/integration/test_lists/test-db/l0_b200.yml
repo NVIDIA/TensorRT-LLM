@@ -155,6 +155,7 @@ l0_b200:
   - unittest/_torch/modeling/test_deepseek_v41_snapshots.py
   - unittest/_torch/modeling/test_deepseek_v41_decoder_global.py
   # DSpark draft step, acceptance, argmax chain and sampling buffers vs. their eager paths.
+  - unittest/_torch/speculative/test_target_logprobs.py
   - unittest/_torch/speculative/test_dspark_fused_accept.py
   - unittest/_torch/speculative/test_dspark_compact_argmax.py
   - unittest/_torch/speculative/test_spec_sampling_param_cache.py

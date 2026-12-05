@@ -78,7 +78,8 @@ from ..speculative import (draft_prompt_lookahead, get_draft_block_width,
                            get_spec_decoder, should_use_separate_draft_kv_cache)
 from ..speculative.dflash_attention import (DFLASH_FOLDED_DECODE_LOWERING,
                                             dflash_trtllm_supports_page_size)
-from ..speculative.spec_sampler_base import SpecSampler
+from ..speculative.spec_sampler_base import (
+    SpecSampler, model_target_logprobs_unsupported_reason)
 from ..virtual_memory import preserve_contents
 from . import config_utils
 from .config_utils import (MambaKVCacheParams, _is_sliding_attention_layer,
@@ -6174,6 +6175,11 @@ def instantiate_sampler(
         sampler = get_spec_decoder(sampler_args, engine.spec_config)
         runtime_hooks = runtime_hooks_of(engine.model)
         if isinstance(sampler, SpecSampler):
+            # Answered once, here: a closure over the engine would keep the model's weights reachable from
+            # the sampler after the executor shuts down.
+            logprobs_reason = model_target_logprobs_unsupported_reason(
+                engine.model)
+            sampler.bind_model_logprobs_check(lambda: logprobs_reason)
             if runtime_hooks.spec_step_fold is not None:
                 sampler.bind_spec_step_fold(runtime_hooks.spec_step_fold)
             sampler.d2h_side_stream_copies = runtime_hooks.sampler_d2h_side_stream

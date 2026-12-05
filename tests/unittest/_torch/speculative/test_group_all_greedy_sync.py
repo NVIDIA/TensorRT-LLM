@@ -53,6 +53,7 @@ def _fake_meta(group_all_greedy_sample=None):
         greedy_graphs=True,
         shard_temperature_only_graphs=True,
         _sampling_scan_cache=None,
+        _logprob_state=[None, None],
     )
     # update_is_all_greedy_sample dispatches through self, so the stand-in needs the
     # method bound to itself -- calling the unbound SpecMetadata function with a plain

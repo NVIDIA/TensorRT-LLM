@@ -308,6 +308,7 @@ def test_sampling_parameter_rows_follow_metadata_not_stale_request_windows(ragge
         shard_temperature_only_graphs=True,
         use_rejection_sampling=False,
         enable_penalty=False,
+        _logprob_state=[None, None],
     )
     normalized, slots = SpecMetadata._scan_one_model_sampling(metadata, requests)
     assert [row[-1] for row in normalized] == ([1, 2, 4] if ragged else [1, 6, 6])
