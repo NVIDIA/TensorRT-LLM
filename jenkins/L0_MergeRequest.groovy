@@ -331,6 +331,8 @@ def BUILD_BRANCH = "build_branch"
 @Field
 def MAINTENANCE_ENTRIES = "maintenance_entries"
 @Field
+def STORED_WHEEL_BUILD = "stored_wheel_build"
+@Field
 def BOLT_CONSUME_BUILD = "bolt_consume_build"
 // The one BOLT profile bundle every consumer in this pipeline applies. Resolved
 // once (see resolveBoltProfileRef) rather than each consumer reading the mutable
@@ -425,6 +427,14 @@ globalVars[BOLT_CONSUME_BUILD] = resolveBoltConsume(
         gitlabParamsFromBot.get(BOLT_CONSUME, false).toString() == "true"),
     globalVars[TARGET_BRANCH],
     globalVars[BOLT_PUBLISH_VARIANT])
+// Pre-merge builds pack the wheel without compression. That wheel reaches the test
+// stages only inside the build tarball, which is compressed as a whole, so deflating
+// the wheel as well only slows the build. Wheels that leave the pipeline keep the
+// default: post-merge and nightly-release builds are consumed by later jobs, and an
+// image build installs the wheel into the image.
+globalVars[STORED_WHEEL_BUILD] = !imageBuildRequested && !GEN_POST_MERGE_BUILDS_ONLY &&
+    !(env.JOB_NAME ==~ /.*PostMerge.*/) && !(env.JOB_NAME ==~ /.*BuildDockerImageSanityTest.*/) &&
+    runMode != "nightly_release"
 if (runMode == "nightly_release") {
     globalVars[TRTLLM_VERSION_OVERRIDE] = params.version
 }
@@ -559,6 +569,19 @@ def echoNodeAndGpuInfo(pipeline, stageName)
     pipeline.echo "HOST_NODE_NAME = ${hostNodeName} ; GPU_UUIDS = ${gpuUuids} ; STAGE_NAME = ${stageName}"
 }
 
+// Checks LLM_REPO out into LLM_ROOT with LFS files left as pointers, for pods that
+// read only scripts, configs, test lists and Python sources. GitSCM runs git in the
+// jnlp container; these are the settings `git lfs install --skip-smudge` writes, so
+// an LFS filter installed in that image cannot download the objects during checkout.
+def checkoutSourceWithoutLfs(String ref)
+{
+    container("jnlp") {
+        sh "git config --global filter.lfs.smudge 'git-lfs smudge --skip -- %f'"
+        sh "git config --global filter.lfs.process 'git-lfs filter-process --skip'"
+    }
+    trtllm_utils.checkoutSource(LLM_REPO, ref, LLM_ROOT, true, false)
+}
+
 def setupPipelineEnvironment(pipeline, testFilter, globalVars)
 {
     sh "env | sort"
@@ -567,10 +590,10 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
     // NB: getContainerURIs reads files in ${LLM_ROOT}/jenkins/
     if (env.gitlabMergeRequestLastCommit) {
         env.gitlabCommit = env.gitlabMergeRequestLastCommit
-        trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
+        checkoutSourceWithoutLfs(env.gitlabCommit)
     } else {
         branch = env.gitlabBranch ? env.gitlabBranch : "main"
-        trtllm_utils.checkoutSource(LLM_REPO, branch, LLM_ROOT, true, true)
+        checkoutSourceWithoutLfs(branch)
         checkoutCommit = sh (script: "cd ${LLM_ROOT} && git rev-parse HEAD",returnStdout: true).trim()
         env.gitlabCommit = checkoutCommit
     }
@@ -2204,7 +2227,7 @@ def uploadArchCoverage(String arch, pipeline, testFilter) {
                         sh "find . -type f -name '.cbtscov.*.sqlite' -exec mv -t cov/ {} + || true"
                         def fileCount = sh(returnStdout: true, script: 'find cov -name ".cbtscov.*.sqlite" | wc -l').replaceAll("\\s","").toInteger()
                         if (fileCount > 0) {
-                            trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
+                            checkoutSourceWithoutLfs(env.gitlabCommit)
                             // This is minimal alpine pod, install the libraries needed by CBTS utilities manually
                             trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install -r ${LLM_ROOT}/jenkins/scripts/cbts/requirements.txt")
                             sh """
@@ -2261,7 +2284,7 @@ def collectTestResults(pipeline, testFilter, globalVars)
             sh "ls -l | grep \"tar.gz\" || true"
 
             sh "find . -name results-\\*.tar.gz -type f -exec tar -zxvf {} \\; || true"
-            trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
+            checkoutSourceWithoutLfs(env.gitlabCommit)
 
             junit(testResults: '**/results*.xml', allowEmptyResults : true)
 

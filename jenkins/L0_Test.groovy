@@ -6387,7 +6387,6 @@ def checkKitmakerWheelDryRun(pipeline, kitmakerDryRunMetadata)
 def applyLatestBoltToWheel(pipeline, String wheel, String cpu_arch, String boltProfileRef = "",
                            String boltProfileBranch = "")
 {
-    def llvmArch = (cpu_arch == AARCH64_TRIPLE) ? "ARM64" : "X64"
     // apply_latest.sh resolves exactly one branch, so try the build's own branch
     // and fall back to main. Profiles are function-name-keyed and applied with
     // -infer-stale-profile, so a nearby branch's bundle is valid -- the same
@@ -6405,20 +6404,6 @@ def applyLatestBoltToWheel(pipeline, String wheel, String cpu_arch, String boltP
     }
 
     stage("BOLT release wheel") {
-        sh """
-            set -e
-            export PATH="\$PWD/.bolt-llvm/bin:\$PATH"
-            if ! command -v llvm-bolt >/dev/null 2>&1; then
-                . tensorrt_llm/scripts/bolt/internal/llvm_bolt_version.sh
-                echo "[bolt-wheel] staging llvm-bolt \${LLVM_BOLT_VERSION}"
-                tb=LLVM-\${LLVM_BOLT_VERSION}-Linux-${llvmArch}.tar.xz
-                mkdir -p .bolt-llvm
-                curl -fSL --retry 10 --retry-all-errors --retry-delay 15 --connect-timeout 60 \
-                     -o /tmp/\$tb "https://github.com/llvm/llvm-project/releases/download/llvmorg-\${LLVM_BOLT_VERSION}/\$tb"
-                tar -xJf /tmp/\$tb -C .bolt-llvm --strip-components=1
-                rm -f /tmp/\$tb
-            fi
-        """
         // Exit codes (apply_latest.sh): 3 = no promoted bundle for branch/triple,
         // 4 = the profile store could not be read, 2 = apply error, 0 = applied.
         // Only 3 is worth trying the next branch for. An unreadable store says
@@ -6432,9 +6417,9 @@ def applyLatestBoltToWheel(pipeline, String wheel, String cpu_arch, String boltP
         // netrc once it has a bundle and before it applies it
         // (ARTIFACTORY_NETRC_REMOVE_AFTER_READ), so only the reads run while the
         // credential is on the node; a branch without a bundle leaves the netrc for
-        // the next one. The unpacked LLVM release is not on PATH for the reads: the
-        // script adds it after the netrc is gone. The removal below is for every
-        // other end.
+        // the next one. The script downloads the LLVM release for llvm-bolt only
+        // after the netrc is gone, from GITHUB_MIRROR. The removal below is for
+        // every other end.
         def netrcPath = "${pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
         try {
             trtllm_utils.writeArtifactoryNetrc(netrcPath)
