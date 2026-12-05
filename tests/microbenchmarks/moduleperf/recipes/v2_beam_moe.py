@@ -215,7 +215,11 @@ def chain_provenance() -> dict[str, Any]:
 
 def weight_provenance() -> dict[str, Any]:
     return {
+        "recipe": RECIPE_NAME,
+        "weight_source": "synthetic",
+        "weight_layout": "nvfp4_e2m1_block16_scales_swizzled_128x4",
         "layout_version": LAYOUT_VERSION,
+        "checkpoint": None,
         "weight_semantics": RECIPE.weight_semantics,
         "weight_layout_source": RECIPE.weight_layout_source,
         "codes": "uniform uint8 (two E2M1 per byte)",

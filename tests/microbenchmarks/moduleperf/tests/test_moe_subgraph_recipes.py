@@ -549,3 +549,14 @@ def test_glm5_next_runner_stage_matches_production_partial(monkeypatch):
     assert calls[1][1] is production[1][1] is layer.logits
     assert calls[2][1] is layer.w.shared and calls[2][4] == layer.limit == 10.0
     assert torch.equal(stage_out, chain_out)
+
+
+@pytest.mark.parametrize("name", sorted(recipes("moe")))
+def test_every_recipe_weight_provenance_passes_raw_row_contract(name):
+    from moduleperf.runner import report
+
+    provenance = _impl(name).weight_provenance()
+    row = {"status": "success", "weight_provenance": provenance}
+    errors = report.success_reproducibility_errors(row)
+    assert not [e for e in errors if e.startswith("weight_provenance")]
+    assert "checkpoint" in provenance

@@ -202,7 +202,11 @@ def chain_provenance(path: str) -> dict[str, Any]:
 
 def weight_provenance() -> dict[str, Any]:
     return {
+        "recipe": RECIPE_NAME,
+        "weight_source": "synthetic",
+        "weight_layout": "fp8_e4m3_block128x128",
         "layout_version": LAYOUT_VERSION,
+        "checkpoint": None,
         "weight_semantics": RECIPE.weight_semantics,
         "weight_layout_source": RECIPE.weight_layout_source,
         "codes": "randn cast to float8_e4m3fn",
