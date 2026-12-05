@@ -22,7 +22,6 @@ l0_a30:
   - unittest/_torch/modeling/test_modeling_qwen3vl_moe.py
   - unittest/_torch/modeling/test_modeling_out_of_tree.py
   - unittest/_torch/modeling/test_modeling_speculative.py
-  - unittest/_torch/sampler/test_beam_search.py
   - unittest/_torch/sampler/test_beam_search_speculative_d2h.py
   - unittest/_torch/sampler/test_logits_logprobs.py
   - test_e2e.py::test_openai_completions_with_logit_bias
