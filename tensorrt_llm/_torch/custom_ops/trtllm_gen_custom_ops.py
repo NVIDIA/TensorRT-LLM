@@ -1402,6 +1402,8 @@ def _fp4_block_scale_moe_fake(
         # Whether the rows come back in the buffer depends on the kernel the
         # host picks per call; the model hands the buffer in eager calls only.
         raise NotImplementedError("the Lamport FC2 output is eager-only")
+    if output is not None and do_finalize:
+        return [hidden_states.new_empty(0, dtype=output.dtype)]
     if do_finalize:
         num_tokens = hidden_states.shape[0]
         hidden_size = hidden_states.shape[1] * 2
@@ -1655,7 +1657,7 @@ class FP8BlockScaleMoERunner(_TrtllmGenMoERunner):
 
 
 @fast_custom_op("trtllm::fp8_block_scale_moe_runner",
-                mutates_args=(),
+                mutates_args=("output", ),
                 device_types=None)
 def fp8_block_scale_moe_runner(routing_logits: Optional[torch.Tensor],
                                routing_bias: torch.Tensor,
@@ -1786,9 +1788,10 @@ def _(routing_logits: torch.Tensor,
       output: Optional[torch.Tensor] = None,
       tune_max_num_tokens: int = 8192,
       use_dp: bool = False) -> torch.Tensor:
-    num_tokens = hidden_states.shape[0]
-    hidden_size = hidden_states.shape[1] * 2
-
+    if output is not None:
+        return hidden_states.new_empty(0, dtype=output.dtype)
+    # FP8 hidden states are not packed, so the row width is the hidden size.
+    num_tokens, hidden_size = hidden_states.shape
     return hidden_states.new_empty((num_tokens, hidden_size),
                                    dtype=torch.bfloat16)
 
@@ -2018,7 +2021,7 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
 
 
 @fast_custom_op("trtllm::mxe4m3_mxe2m1_block_scale_moe_runner",
-                mutates_args=(),
+                mutates_args=("output", ),
                 device_types=None)
 def mxe4m3_mxe2m1_block_scale_moe_runner(
         routing_logits: Optional[torch.Tensor],

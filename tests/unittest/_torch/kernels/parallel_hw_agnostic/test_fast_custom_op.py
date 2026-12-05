@@ -24,7 +24,10 @@ from collections.abc import Callable
 import pytest
 import torch
 import torch.fx
+from torch._dynamo.backends.common import aot_autograd
+from torch._higher_order_ops.auto_functionalize import auto_functionalized, auto_functionalized_v2
 from torch._library.simple_registry import singleton as simple_registry
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 import tensorrt_llm  # noqa: F401
 
@@ -35,6 +38,8 @@ import tensorrt_llm._torch.modules.mamba.layernorm_gated  # noqa: F401
 import tensorrt_llm._torch.modules.qwen4_exp.hyper_connection_kernels  # noqa: F401
 import tensorrt_llm._torch.modules.situ  # noqa: F401
 from tensorrt_llm._torch.compilation.recover_pass import recover_pass
+from tensorrt_llm._torch.compilation.remove_copy_pass import remove_copy_for_mutates_args
+from tensorrt_llm._torch.compilation.utils import inplace_info
 from tensorrt_llm._torch.custom_ops import fast_custom_op as fast_custom_op_module
 from tensorrt_llm._torch.custom_ops.fast_custom_op import FastCustomOp, fast_custom_op
 
@@ -137,12 +142,14 @@ def test_disable_grad_runs_the_body_without_grad() -> None:
 def test_validate_mode_restores_the_alias_check(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TLLM_VALIDATE_CUSTOM_OPS", "1")
 
-    @fast_custom_op(_qualname("returns_input"), device_types=None)
+    qualname = _qualname("returns_input")
+
+    @fast_custom_op(qualname, device_types=None)
     def returns_input(x: torch.Tensor) -> torch.Tensor:
         return x
 
     assert isinstance(returns_input, torch.library.CustomOpDef)
-    assert returns_input._name not in fast_custom_op_module._FAST_OPS
+    assert qualname not in fast_custom_op_module._FAST_OPS
     with pytest.raises(RuntimeError, match="alias"):
         returns_input(torch.zeros(3))
 
@@ -237,3 +244,109 @@ def test_recover_pass_splits_fused_add_rmsnorm(overload: bool) -> None:
     assert norm_node.args == (add_node, weight, 1e-6)
     (output,) = (n for n in gm.graph.nodes if n.op == "output")
     assert output.args == ((norm_node, add_node),)
+
+
+# Ops that write a caller-supplied output buffer and return a placeholder instead of it.
+_OUTPUT_BUFFER_OPS = {
+    "fused_moe": "out_tensor",
+    "fp4_block_scale_moe_runner": "output",
+    "fp8_block_scale_moe_runner": "output",
+    "mxe4m3_mxe2m1_block_scale_moe_runner": "output",
+}
+# The ones whose schema declares the write. torch.compile cannot functionalize a
+# mutating op that returns a tensor list, which rules out the other two.
+_DECLARED_OUTPUT_BUFFER_OPS = ("fp8_block_scale_moe_runner", "mxe4m3_mxe2m1_block_scale_moe_runner")
+
+
+def _output_buffer_op(name: str) -> torch._ops.OpOverload:
+    if not hasattr(torch.ops.trtllm, name):
+        pytest.skip(f"trtllm::{name} is not built")
+    return getattr(torch.ops.trtllm, name).default
+
+
+def _schema_args(op: torch._ops.OpOverload, **overrides: object) -> dict[str, object]:
+    """Placeholder values for an op's arguments that have no default."""
+    args = dict(overrides)
+    for arg in op._schema.arguments:
+        if arg.name in args or arg.has_default_value():
+            continue
+        kind = str(arg.type)
+        if kind.startswith("Optional[") or kind.endswith("?"):
+            args[arg.name] = None
+        elif kind == "Tensor":
+            args[arg.name] = torch.empty(1)
+        elif kind.startswith("List[") or kind.endswith("[]"):
+            args[arg.name] = []
+        elif kind == "ScalarType":
+            args[arg.name] = torch.bfloat16
+        else:
+            args[arg.name] = {"int": 1, "SymInt": 1, "float": 1.0, "bool": False, "str": "0"}[kind]
+    return args
+
+
+@pytest.mark.parametrize("name", sorted(_OUTPUT_BUFFER_OPS))
+def test_fake_returns_a_placeholder_when_given_the_output_buffer(name: str) -> None:
+    op = _output_buffer_op(name)
+    hidden_arg = "input" if name == "fused_moe" else "hidden_states"
+    extra = {"do_finalize": True} if name == "fp4_block_scale_moe_runner" else {}
+    with FakeTensorMode():
+        buffer = torch.empty(4, 8, dtype=torch.bfloat16)
+        hidden_states = torch.empty(4, 8, dtype=torch.bfloat16)
+        args = _schema_args(
+            op, **{_OUTPUT_BUFFER_OPS[name]: buffer, hidden_arg: hidden_states}, **extra
+        )
+        result = op(**args)
+    for tensor in result if isinstance(result, list) else [result]:
+        assert tensor.numel() == 0
+
+
+@pytest.mark.parametrize("name", _DECLARED_OUTPUT_BUFFER_OPS)
+def test_output_buffer_is_declared_mutated(name: str) -> None:
+    op = _output_buffer_op(name)
+    buffer_arg = _OUTPUT_BUFFER_OPS[name]
+    (schema_arg,) = (arg for arg in op._schema.arguments if arg.name == buffer_arg)
+    assert schema_arg.alias_info is not None and schema_arg.alias_info.is_write
+    assert inplace_info()[op] == {1: buffer_arg}
+
+
+def test_fp8_block_scale_moe_runner_fake_has_the_hidden_size() -> None:
+    op = _output_buffer_op("fp8_block_scale_moe_runner")
+    with FakeTensorMode():
+        hidden_states = torch.empty(4, 256, dtype=torch.float8_e4m3fn)
+        out = op(**_schema_args(op, hidden_states=hidden_states))
+    assert out.shape == (4, 256)
+
+
+@pytest.mark.parametrize("name", _DECLARED_OUTPUT_BUFFER_OPS)
+def test_compiled_call_keeps_the_write_to_the_output_buffer(name: str) -> None:
+    op = _output_buffer_op(name)
+    graphs = []
+
+    def capture(gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]) -> Callable:
+        graphs.append(gm)
+        raise RuntimeError("graph captured")
+
+    args = _schema_args(op, output=None)
+
+    def run(hidden_states: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+        op(**{**args, "hidden_states": hidden_states, "output": output})
+        return output
+
+    torch._dynamo.reset()
+    compiled = torch.compile(run, backend=aot_autograd(fw_compiler=capture), fullgraph=True)
+    with torch.no_grad(), pytest.raises(Exception, match="graph captured"):
+        compiled(torch.zeros(4, 8, dtype=torch.bfloat16), torch.empty(4, 8, dtype=torch.bfloat16))
+    (gm,) = graphs
+    functionalized = [
+        n
+        for n in gm.graph.nodes
+        if n.target in (auto_functionalized, auto_functionalized_v2) and n.args[0] is op
+    ]
+    assert len(functionalized) == 1
+
+    remove_copy_for_mutates_args(gm.graph)
+    (call,) = (n for n in gm.graph.nodes if n.target is op)
+    assert call.kwargs["output"].op == "placeholder"
+    assert not any(
+        n.target in (auto_functionalized, auto_functionalized_v2) for n in gm.graph.nodes
+    )
