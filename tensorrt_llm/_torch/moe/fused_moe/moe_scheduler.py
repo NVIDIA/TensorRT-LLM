@@ -1120,7 +1120,7 @@ class ExternalCommMoEScheduler(MoEScheduler):
                 [val[idx_chunk] for val in all_rank_chunk_size_list]
                 for idx_chunk in range(num_chunks)
             ]
-            chunk_size_list = all_rank_chunk_size_list[moe.rank]
+            chunk_size_list = all_rank_chunk_size_list[moe.mapping.tp_rank]
 
             # AllToAll cannot consume an all-zero rank; substitute 1 token.
             if moe.enable_alltoall:
