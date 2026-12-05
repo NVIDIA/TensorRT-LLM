@@ -3311,6 +3311,14 @@ def _(inputs: List[torch.Tensor], outputs: List[torch.Tensor],
     return None
 
 
+@torch.library.register_fake("trtllm::release_nccl_window_tensor_scope_leases")
+def _fake_release_nccl_window_tensor_scope_leases(
+    inputs: List[torch.Tensor],
+    outputs: List[torch.Tensor],
+) -> None:
+    return None
+
+
 # These operations modify host-side allocator state. Ordered effects keep the
 # runtime boundaries in AOT graphs without marking model tensors as mutable.
 _NCCL_WINDOW_EFFECT_HANDLES = (
@@ -3320,6 +3328,10 @@ _NCCL_WINDOW_EFFECT_HANDLES = (
     ),
     _register_effectful_op(
         torch.ops.trtllm.end_nccl_window_tensor_scope.default,
+        _EffectType.ORDERED,
+    ),
+    _register_effectful_op(
+        torch.ops.trtllm.release_nccl_window_tensor_scope_leases.default,
         _EffectType.ORDERED,
     ),
 )
