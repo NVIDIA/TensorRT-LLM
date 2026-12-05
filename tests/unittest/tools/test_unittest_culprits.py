@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for artifact names, culprit attribution and parallel-config lookup in the unittest wrapper."""
+"""Tests for the unittest wrapper: artifact names, culprits, parallel config, stage mark expressions."""
 
 import importlib.util
 import sys
@@ -64,6 +64,7 @@ _junit_all_tests_skipped = _TEST_UNITTESTS._junit_all_tests_skipped
 _junit_culprits = _TEST_UNITTESTS._junit_culprits
 _fail_unittests = _TEST_UNITTESTS._fail_unittests
 _parallel_config_key = _TEST_UNITTESTS._parallel_config_key
+_stage_unittest_markexpr = _TEST_UNITTESTS._stage_unittest_markexpr
 _unittest_case_filename = _TEST_UNITTESTS._unittest_case_filename
 
 
@@ -337,6 +338,25 @@ def test_fail_unittests_prioritizes_and_deduplicates_in_flight_culprits(
 )
 def test_parallel_config_key_strips_only_ignore_arguments(case: str, expected: str) -> None:
     assert _parallel_config_key(case) == expected
+
+
+@pytest.mark.parametrize(
+    ("markexpr", "stage_name", "expected"),
+    [
+        ("not cpu_only", "DGX_B200-PyTorch-1", "(not cpu_only) and not post_merge"),
+        ("not cpu_only", "DGX_B200-PyTorch-1-cbts", "(not cpu_only) and not post_merge"),
+        ("cpu_only", "CPU-PyTorch-1", "(cpu_only) and not post_merge"),
+        ("", "DGX_H100-PyTorch-Sanity-Test-1", "not post_merge"),
+        ("not cpu_only", "DGX_B200-PyTorch-Post-Merge-1", "not cpu_only"),
+        ("not cpu_only", "GB300-4_GPUs-PyTorch-Post-Merge-2", "not cpu_only"),
+        ("not cpu_only", None, "not cpu_only"),
+        (None, "", None),
+    ],
+)
+def test_stage_unittest_markexpr_keeps_post_merge_tests_out_of_pre_merge_stages(
+    markexpr: str | None, stage_name: str | None, expected: str | None
+) -> None:
+    assert _stage_unittest_markexpr(markexpr, stage_name) == expected
 
 
 def test_unittests_exposes_only_generic_runner() -> None:

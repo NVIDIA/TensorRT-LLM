@@ -373,10 +373,42 @@ def apply_waives_ut(waives_file, items: list[pytest.Item], config):
                 item.add_marker(mark)
 
 
+def _is_pre_merge_case(item: pytest.Item) -> bool:
+    """Whether a parametrized case belongs to its module's pre-merge selection.
+
+    A test module opts in with ``PRE_MERGE_CELLS``, a dict from a test function
+    name to either a predicate over the case's parameter dict or a list of
+    cells. A cell is a dict of parameter values; a case belongs to the
+    selection when it has every value of some cell. Functions the dict does
+    not name keep all their cases.
+    """
+    cells_by_function = getattr(getattr(item, "module", None),
+                                "PRE_MERGE_CELLS", None)
+    callspec = getattr(item, "callspec", None)
+    if not cells_by_function or callspec is None:
+        return True
+    selection = cells_by_function.get(getattr(item, "originalname", None))
+    if selection is None:
+        return True
+    params = callspec.params
+    if callable(selection):
+        return bool(selection(params))
+    return any(
+        all(params[name] == value for name, value in cell.items())
+        for cell in selection)
+
+
 @pytest.hookimpl(tryfirst=True, hookwrapper=True)
 def pytest_collection_modifyitems(session, config, items):
     test_prefix = config.getoption("--test-prefix")
     waives_file = config.getoption("--waives-file")
+
+    # Before -m deselection runs: cases outside their module's pre-merge
+    # selection are post_merge, which pre-merge stages leave out (see
+    # _stage_unittest_markexpr in tests/integration/defs/test_unittests.py).
+    for item in items:
+        if not _is_pre_merge_case(item):
+            item.add_marker(pytest.mark.post_merge)
 
     yield
 
