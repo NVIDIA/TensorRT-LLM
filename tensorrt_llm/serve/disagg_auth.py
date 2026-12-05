@@ -30,7 +30,7 @@ from tensorrt_llm.serve.openai_protocol import UCompletionRequest
 INTERNAL_DISAGG_AUTH_HEADER = "x-trtllm-disagg-auth"
 SUBAGENT_AFFINITY_AUTH_HEADER = "x-trtllm-subagent-affinity-auth"
 _SIGNATURE_PREFIX = "sha256="
-_INTERNAL_DISAGG_AUTH_FIELDS = ("encoded_opaque_state", "ctx_info_endpoint")
+_INTERNAL_DISAGG_AUTH_FIELDS = ("encoded_opaque_state", "ctx_info_endpoint", "draft_ctx_state")
 _MISSING_AUTH_KEY_WARNING = (
     "Internal disaggregated authentication key is required for protected "
     "disaggregated request fields. In a future release the requirement to "

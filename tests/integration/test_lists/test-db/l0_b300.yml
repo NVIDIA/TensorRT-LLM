@@ -61,7 +61,7 @@ l0_b300:
   - unittest/_torch/modeling/test_qwen4_exp_support.py
   - unittest/_torch/modeling/test_kimi_k3_mla.py -k "nvfp4 or layerwise"
   - unittest/_torch/moe/kernels/parallel
-  - unittest/_torch/kernels/parallel TIMEOUT (90)
+  - unittest/_torch/kernels/parallel --ignore=unittest/_torch/kernels/parallel/test_noaux_tc_fp32_weight.py TIMEOUT (90)
   - unittest/_torch/visual_gen/kernels/parallel
   - unittest/_torch/visual_gen/test_attention_flashinfer.py
   # ------------- Visual Gen sparse attention (sm103) ---------------

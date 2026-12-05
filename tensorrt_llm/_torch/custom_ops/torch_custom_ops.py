@@ -678,6 +678,12 @@ class MXFP8GemmRunner(TunableRunner):
         """Return the generic fallback followed by every compiled tactic."""
         return [-1, *range(self.mxfp8_gemm_runner.get_num_configs())]
 
+    def tactic_name(self, tactic: int) -> Optional[str]:
+        """The CUTLASS config of a native tactic; "fallback" for -1."""
+        if tactic == -1:
+            return "fallback"
+        return self.mxfp8_gemm_runner.get_config_name(int(tactic))
+
     @classmethod
     def sync_all_tactic_caches(cls, tuner: AutoTuner) -> None:
         """Register every profiled MXFP8 tactic in the native serving cache."""

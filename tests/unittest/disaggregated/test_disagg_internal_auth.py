@@ -77,6 +77,7 @@ def test_unprotected_request_does_not_require_internal_auth():
 def test_protected_fields_come_from_protocol_metadata():
     assert set(get_internal_disagg_auth_fields()) == {
         "ctx_info_endpoint",
+        "draft_ctx_state",
         "encoded_opaque_state",
     }
 

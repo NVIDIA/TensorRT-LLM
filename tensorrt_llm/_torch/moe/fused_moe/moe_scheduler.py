@@ -1784,6 +1784,24 @@ class FusedCommMoEScheduler(MoEScheduler):
             outputs.append(out_chunk)
         return outputs
 
+    def _may_fuse_route_quant(
+        self, routing_aux: Optional[torch.Tensor], uses_replica_plan: Optional[bool] = None
+    ) -> bool:
+        """Whether the backend may be offered ``try_fused_route_quant`` for this chunk.
+
+        A fused result stands for ``routing_method.apply`` plus ``quantize_input``. It cannot take
+        an auxiliary routing input, and a replica plan remaps the routes after routing unless the
+        backend's fused launch hands the planner the expert IDs (``replica_plan_fuses_route_quant``).
+        Rewrites after the launch (a load balancer's slots, the perfect router, REPLAY calibration)
+        are covered by the backends' restaging of the rewritten ids. ``_try_fused_route_quant``
+        then applies the backend-independent conditions.
+        """
+        if uses_replica_plan is None:
+            uses_replica_plan = self.moe._load_balancer_uses_replica_plan()
+        return routing_aux is None and (
+            not uses_replica_plan or self.moe.backend.replica_plan_fuses_route_quant
+        )
+
     def _forward_chunk(
         self,
         x: Union[torch.Tensor, Fp4QuantizedTensor],
