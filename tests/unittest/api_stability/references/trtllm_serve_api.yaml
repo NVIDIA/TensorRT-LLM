@@ -1562,6 +1562,123 @@ models:
         status: stable
         required: false
 
+  ImageEditRequest:
+    fields:
+      prompt:
+        kind: openai
+        type: str
+        default: null
+        status: stable
+        required: true
+      image:
+        kind: openai
+        type: Optional[Union[str, UploadFile, List[Union[str, UploadFile]]]]
+        default: null
+        status: stable
+        required: false
+      image_reference:
+        kind: extension
+        type: Optional[Union[MediaReferenceItem, List[MediaReferenceItem]]]
+        default: null
+        status: prototype
+        required: false
+      mask:
+        kind: openai
+        type: Optional[Union[str, UploadFile]]
+        default: null
+        status: stable
+        required: false
+      response_format:
+        kind: openai
+        type: Literal['url', 'b64_json', 'path']
+        default: url
+        status: stable
+        required: false
+      output_format:
+        kind: openai
+        type: Literal['png', 'webp', 'jpeg']
+        default: png
+        status: stable
+        required: false
+      seed:
+        kind: extension
+        type: Optional[int]
+        default: null
+        status: stable
+        required: false
+      size:
+        kind: openai
+        type: Optional[str]
+        default: null
+        status: stable
+        required: false
+      width:
+        kind: extension
+        type: Optional[int]
+        default: null
+        status: stable
+        required: false
+      height:
+        kind: extension
+        type: Optional[int]
+        default: null
+        status: prototype
+        required: false
+      num_inference_steps:
+        kind: extension
+        type: Optional[int]
+        default: null
+        status: prototype
+        required: false
+      guidance_scale:
+        kind: extension
+        type: Optional[float]
+        default: null
+        status: prototype
+        required: false
+      max_sequence_length:
+        kind: extension
+        type: Optional[int]
+        default: null
+        status: prototype
+        required: false
+      negative_prompt:
+        kind: extension
+        type: Optional[str]
+        default: null
+        status: prototype
+        required: false
+      n:
+        kind: openai
+        type: Optional[int]
+        default: null
+        status: stable
+        required: false
+      extra_params:
+        kind: extension
+        type: Optional[Dict[str, Any]]
+        default: null
+        status: prototype
+        required: false
+      model:
+        kind: openai
+        type: Optional[str]
+        default: null
+        status: stable
+        required: false
+      quality:
+        kind: openai
+        type: Optional[Literal['standard', 'hd']]
+        default: null
+        status: stable
+        required: false
+      user:
+        kind: openai
+        type: Optional[str]
+        default: null
+        status: stable
+        required: false
+
   ImageGenerationResponse:
     fields:
       created:
