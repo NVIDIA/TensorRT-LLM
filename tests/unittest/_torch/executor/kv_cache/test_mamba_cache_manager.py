@@ -7001,3 +7001,36 @@ def test_v2_kda_replay_seed_of_all_layers_at_once_is_bit_identical():
         stacked_replay["kda_conv_k"][1, 3, :, :4], stacked._conv_states[1][3, 2:4, :]
     )
     assert stacked.prev_num_accepted_tokens.tolist() == [5, 0, 5, 0]
+
+
+@skip_no_cuda
+@pytest.mark.parametrize("gather_slots", [1, 2])
+def test_v2_kda_replay_seed_in_several_gathers_is_bit_identical(gather_slots, monkeypatch):
+    """Requests that arrive together are seeded a bounded number of bytes at a time."""
+    from tensorrt_llm._torch.modules.kimi_kda import cache_manager as kda_cache_manager
+
+    at_once, at_once_replay = _kda_replay_seed_state(stacked=True)
+    chunked, chunked_replay = _kda_replay_seed_state(stacked=True)
+    slots = torch.tensor([3, 0, 1], device="cuda")
+    conv = chunked._stacked_seed_conv
+    slot_bytes = conv[:, :1].numel() * conv.element_size()
+    assert kda_cache_manager._KDA_SEED_GATHER_BYTES // slot_bytes >= slots.numel()
+
+    at_once.seed_transferred_slots(slots)
+    monkeypatch.setattr(kda_cache_manager, "_KDA_SEED_GATHER_BYTES", gather_slots * slot_bytes)
+    gathers = []
+    index_select = torch.Tensor.index_select
+
+    def counted(tensor, dim, index):
+        if tensor is conv:
+            gathers.append(index.tolist())
+        return index_select(tensor, dim, index)
+
+    monkeypatch.setattr(torch.Tensor, "index_select", counted)
+    chunked.seed_transferred_slots(slots)
+
+    assert gathers == [chunk.tolist() for chunk in slots.split(gather_slots)]
+    for name, buffer in at_once_replay.items():
+        assert torch.equal(chunked_replay[name], buffer), name
+    assert torch.equal(chunked.prev_num_accepted_tokens, at_once.prev_num_accepted_tokens)
+    assert chunked.prev_num_accepted_tokens.tolist() == [0, 0, 5, 0]
