@@ -1,0 +1,1155 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "tensorrt_llm/common/assert.h"
+#include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/kernels/engramKernels/engramKernels.h"
+#include "tensorrt_llm/kernels/engramKernels/engramPtxHelpers.cuh"
+
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cuda_fp8.h>
+
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels::engram
+{
+
+namespace
+{
+
+constexpr int kFusedSmemHBytes = kEngramHcMult * kEngramHiddenSize * static_cast<int>(sizeof(__nv_bfloat16));
+constexpr float kInvHidden = 1.0F / static_cast<float>(kEngramHiddenSize);
+constexpr float kInvSqrtHidden = 0.013975424859373686F; // 1 / sqrt(5120)
+constexpr int kMaxTrackedDevices = 64;
+
+#if !defined(PLACEHOLDER_KERNELS) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1030
+
+__device__ __forceinline__ uint32_t nextNonZeroEpoch(uint32_t epoch)
+{
+    uint32_t const next = epoch + 1U;
+    return (next == 0U) ? 1U : next;
+}
+
+__device__ __forceinline__ uint32_t mhcPostWord(uint32_t xu, uint32_t r0u, uint32_t r1u, uint32_t r2u, uint32_t r3u,
+    float pm, float c0, float c1, float c2, float c3)
+{
+    float2 const xf = detail::bf2U32ToF2(xu);
+    float ax = pm * xf.x;
+    float ay = pm * xf.y;
+    float2 const f0 = detail::bf2U32ToF2(r0u);
+    ax = fmaf(c0, f0.x, ax);
+    ay = fmaf(c0, f0.y, ay);
+    float2 const f1 = detail::bf2U32ToF2(r1u);
+    ax = fmaf(c1, f1.x, ax);
+    ay = fmaf(c1, f1.y, ay);
+    float2 const f2 = detail::bf2U32ToF2(r2u);
+    ax = fmaf(c2, f2.x, ax);
+    ay = fmaf(c2, f2.y, ay);
+    float2 const f3 = detail::bf2U32ToF2(r3u);
+    ax = fmaf(c3, f3.x, ax);
+    ay = fmaf(c3, f3.y, ay);
+    return detail::f2ToBf2U32(make_float2(ax, ay));
+}
+
+__device__ __forceinline__ uint32_t addGateWord(uint32_t hu, uint32_t vu, float gate)
+{
+    float2 const hf = detail::bf2U32ToF2(hu);
+    float2 const vf = detail::bf2U32ToF2(vu);
+    return detail::f2ToBf2U32(
+        make_float2(__fadd_rn(hf.x, __fmul_rn(gate, vf.x)), __fadd_rn(hf.y, __fmul_rn(gate, vf.y))));
+}
+
+__device__ __forceinline__ void accumDot(
+    uint32_t hu, uint32_t ku, float wx, float wy, float& sh2, float& sk2, float& sd)
+{
+    float2 const hf = detail::bf2U32ToF2(hu);
+    float2 const kf = detail::bf2U32ToF2(ku);
+    sh2 = fmaf(hf.x, hf.x, fmaf(hf.y, hf.y, sh2));
+    sk2 = fmaf(kf.x, kf.x, fmaf(kf.y, kf.y, sk2));
+    sd = fmaf(hf.x * wx, kf.x, fmaf(hf.y * wy, kf.y, sd));
+}
+
+__device__ __forceinline__ int64_t sfOffset128x4(int64_t row, int64_t blk)
+{
+    return (row >> 7) * (static_cast<int64_t>(kEngramSfCols) * 128LL) + (blk >> 2) * 512LL + (row & 31LL) * 16LL
+        + ((row & 127LL) >> 5) * 4LL + (blk & 3LL);
+}
+
+__device__ __forceinline__ uint8_t amaxToUe8m0(float amax, float& rcpOut)
+{
+    float const scale = amax * (1.0F / 448.0F);
+    int const bits = __float_as_int(scale);
+    int exp = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0);
+    if (scale <= 5.877471754111438e-39F)
+    {
+        exp = 0;
+    }
+    else if (exp > 254)
+    {
+        exp = 254;
+    }
+    if (amax == 0.0F)
+    {
+        rcpOut = 0.0F;
+    }
+    else if (exp == 254)
+    {
+        // Reciprocal of 2^127 is the IEEE FP32 subnormal 2^-127.
+        rcpOut = __int_as_float(0x00400000);
+    }
+    else
+    {
+        rcpOut = __int_as_float((254 - exp) << 23);
+    }
+    return static_cast<uint8_t>(exp);
+}
+
+__device__ __forceinline__ uint32_t packE4m3x4(float a0, float a1, float a2, float a3)
+{
+    __nv_fp8x2_storage_t const lo = __nv_cvt_float2_to_fp8x2(make_float2(a0, a1), __NV_SATFINITE, __NV_E4M3);
+    __nv_fp8x2_storage_t const hi = __nv_cvt_float2_to_fp8x2(make_float2(a2, a3), __NV_SATFINITE, __NV_E4M3);
+    return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+}
+
+#endif // !defined(PLACEHOLDER_KERNELS) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1030
+
+// ============================================================================
+// Kernel 1: SM103 High-MLP 256-bit Grace C2C UVA Owner Push (DIM=128/256, QB=32)
+// ============================================================================
+template <int kNumThreads, int kDim, int kRpt, bool kMxfp4>
+__launch_bounds__(kNumThreads, 1) __global__ void adpOwnerPushV256Kernel(uint8_t const* __restrict__ weightPtr,
+    uint8_t const* __restrict__ scalePtr, int64_t const* __restrict__ offsetsPtr, int32_t const* __restrict__ countsPtr,
+    int32_t const* __restrict__ statePtr, int32_t* __restrict__ ticketPtr, uint64_t const* __restrict__ peersPtr,
+    int64_t rowsByteBase, int64_t flagsByteBase, int32_t maxCount, int32_t numRows, int32_t rank, int32_t nranks,
+    int32_t layer, int32_t numLayers, int32_t capacity, int32_t heads, int32_t localHeads, int32_t headStart)
+{
+#if defined(PLACEHOLDER_KERNELS) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 1030
+    __trap();
+#else
+    static_assert(kDim == 128 || kDim == 256, "adpOwnerPushV256Kernel supports dim 128 or 256");
+    constexpr int kLanesPerRow = kDim / 16; // 16 elems/lane -> 32B BF16 st.v8
+    constexpr int kLaneShift = (kDim == 256) ? 4 : 3;
+    constexpr int kRowsPerWave = kNumThreads / kLanesPerRow;
+    constexpr int kRowsPerIter = kRowsPerWave * kRpt;
+    constexpr int64_t kWeightRowBytes = kMxfp4 ? (kDim / 2) : kDim;
+    constexpr int64_t kScaleRowBytes = kDim / kEngramSfBlockSize;
+    constexpr uint64_t kOutRowBytes = static_cast<uint64_t>(kDim) * 2ULL;
+
+    int const tid = threadIdx.x;
+    int const laneInRow = tid & (kLanesPerRow - 1);
+    int const rowInWave = tid >> kLaneShift;
+    int const laneInWarp = tid & 31;
+    int const groupBaseLane = laneInWarp & ~(kLanesPerRow - 1);
+    int const scaleByteIdx = laneInRow >> 1;
+    int const cta = blockIdx.x;
+    int const grid = gridDim.x;
+    int const perSrc = maxCount * localHeads;
+
+    uint32_t const stateEpoch = detail::ldAcqGpuU32(statePtr);
+    uint32_t const epoch = (stateEpoch == 1U) ? 0xFFFFFFFFU : (stateEpoch - 1U);
+    int64_t const slotI64 = 1 + static_cast<int64_t>(numLayers) * capacity * heads;
+    int64_t const* const mineHash = reinterpret_cast<int64_t const*>(peersPtr[rank]);
+    int64_t const hashSlotBase = static_cast<int64_t>(epoch & 1U) * nranks * slotI64;
+
+    int64_t const step = static_cast<int64_t>(grid) * kRowsPerIter;
+    for (int64_t base = static_cast<int64_t>(cta) * kRowsPerIter; base < numRows; base += step)
+    {
+        int32_t rSrc[kRpt];
+        int32_t rTok[kRpt];
+        int32_t rHead[kRpt];
+        bool rValid[kRpt];
+        uint2 w4Loaded[kRpt];
+        uint4 w8Loaded[kRpt];
+        uint64_t sLoaded[kRpt];
+
+        // Phase 1: Issue all kRpt host Grace-C2C UVA loads before converting any row.
+#pragma unroll
+        for (int j = 0; j < kRpt; ++j)
+        {
+            int64_t const r = base + static_cast<int64_t>(j) * kRowsPerWave + rowInWave;
+            bool ok = (r < numRows);
+            int64_t idx = -1;
+            if (ok)
+            {
+                int32_t const src = static_cast<int32_t>(r / perSrc);
+                int32_t const rem = static_cast<int32_t>(r - static_cast<int64_t>(src) * perSrc);
+                int32_t const tok = rem / localHeads;
+                int32_t const lh = rem - tok * localHeads;
+                ok = (tok < countsPtr[src]);
+                if (ok)
+                {
+                    int32_t const head = headStart + lh;
+                    rSrc[j] = src;
+                    rTok[j] = tok;
+                    rHead[j] = head;
+                    idx = mineHash[hashSlotBase + static_cast<int64_t>(src) * slotI64 + 1
+                        + (static_cast<int64_t>(layer) * capacity + tok) * heads + head];
+                    idx += offsetsPtr[lh];
+                }
+            }
+            rValid[j] = ok;
+            sLoaded[j] = 0x7F7F7F7F7F7F7F7FULL;
+            if constexpr (kMxfp4)
+            {
+                w4Loaded[j] = make_uint2(0U, 0U);
+                if (ok)
+                {
+                    w4Loaded[j] = detail::ldgEvictU2(weightPtr + idx * kWeightRowBytes + laneInRow * 8);
+                    if (laneInRow == 0)
+                    {
+                        if constexpr (kDim == 256)
+                        {
+                            sLoaded[j] = detail::ldgEvictU64(scalePtr + idx * kScaleRowBytes);
+                        }
+                        else
+                        {
+                            sLoaded[j] = static_cast<uint64_t>(detail::ldgEvictU32(scalePtr + idx * kScaleRowBytes));
+                        }
+                    }
+                }
+            }
+            else
+            {
+                w8Loaded[j] = make_uint4(0U, 0U, 0U, 0U);
+                if (ok)
+                {
+                    w8Loaded[j] = detail::ldgEvictU4(weightPtr + idx * kWeightRowBytes + laneInRow * 16);
+                    if (laneInRow == 0)
+                    {
+                        if constexpr (kDim == 256)
+                        {
+                            sLoaded[j] = detail::ldgEvictU64(scalePtr + idx * kScaleRowBytes);
+                        }
+                        else
+                        {
+                            sLoaded[j] = static_cast<uint64_t>(detail::ldgEvictU32(scalePtr + idx * kScaleRowBytes));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 2: Exact dequantization + SM103 256-bit peer store.
+#pragma unroll
+        for (int j = 0; j < kRpt; ++j)
+        {
+            uint32_t sLo = static_cast<uint32_t>(sLoaded[j] & 0xFFFFFFFFULL);
+            uint32_t sHi = static_cast<uint32_t>(sLoaded[j] >> 32);
+            sLo = __shfl_sync(0xFFFFFFFFU, sLo, groupBaseLane);
+            if constexpr (kDim == 256)
+            {
+                sHi = __shfl_sync(0xFFFFFFFFU, sHi, groupBaseLane);
+            }
+            if (!rValid[j])
+            {
+                continue;
+            }
+
+            uint32_t const sWord = (scaleByteIdx < 4) ? sLo : sHi;
+            uint32_t const code = (sWord >> ((scaleByteIdx & 3) * 8)) & 0xFFU;
+            float const scale = detail::ue8m0ToF32(code);
+
+            uint32_t w0;
+            uint32_t w1;
+            uint32_t w2;
+            uint32_t w3;
+            if constexpr (kMxfp4)
+            {
+                w0 = detail::e2m1x4ToE4m3x4(w4Loaded[j].x & 0xFFFFU);
+                w1 = detail::e2m1x4ToE4m3x4(w4Loaded[j].x >> 16);
+                w2 = detail::e2m1x4ToE4m3x4(w4Loaded[j].y & 0xFFFFU);
+                w3 = detail::e2m1x4ToE4m3x4(w4Loaded[j].y >> 16);
+            }
+            else
+            {
+                w0 = w8Loaded[j].x;
+                w1 = w8Loaded[j].y;
+                w2 = w8Loaded[j].z;
+                w3 = w8Loaded[j].w;
+            }
+
+            detail::U32x8 out;
+            out.v[0] = detail::e4m3x2ScaleToBf16x2(w0 & 0xFFFFU, scale);
+            out.v[1] = detail::e4m3x2ScaleToBf16x2(w0 >> 16, scale);
+            out.v[2] = detail::e4m3x2ScaleToBf16x2(w1 & 0xFFFFU, scale);
+            out.v[3] = detail::e4m3x2ScaleToBf16x2(w1 >> 16, scale);
+            out.v[4] = detail::e4m3x2ScaleToBf16x2(w2 & 0xFFFFU, scale);
+            out.v[5] = detail::e4m3x2ScaleToBf16x2(w2 >> 16, scale);
+            out.v[6] = detail::e4m3x2ScaleToBf16x2(w3 & 0xFFFFU, scale);
+            out.v[7] = detail::e4m3x2ScaleToBf16x2(w3 >> 16, scale);
+
+            uint64_t const dstAddr = peersPtr[rSrc[j]] + static_cast<uint64_t>(rowsByteBase)
+                + (static_cast<uint64_t>(rTok[j]) * heads + rHead[j]) * kOutRowBytes
+                + static_cast<uint64_t>(laneInRow) * 32ULL;
+            detail::stgV8(reinterpret_cast<void*>(dstAddr), out);
+        }
+    }
+
+    __syncthreads();
+    __shared__ int32_t sPushLast;
+    if (tid == 0)
+    {
+        detail::fenceAcqRelSys();
+        uint32_t const ticket = detail::atomAcqRelGpuAddU32(ticketPtr, 1U);
+        sPushLast = (ticket == static_cast<uint32_t>(grid - 1)) ? 1 : 0;
+        if (sPushLast != 0)
+        {
+            detail::stRlxGpuU32(ticketPtr, 0U);
+        }
+    }
+    __syncthreads();
+    if (sPushLast != 0 && tid < nranks)
+    {
+        uint64_t const faddr
+            = peersPtr[tid] + static_cast<uint64_t>(flagsByteBase) + static_cast<uint64_t>(rank) * 4ULL;
+        detail::stRelSysU32(reinterpret_cast<void*>(faddr), epoch);
+    }
+#endif
+}
+
+// ============================================================================
+// Kernel 2: SM103 Raw-Int64 Hash Exchange (parallel st.release.sys + nanosleep wait)
+// ============================================================================
+__launch_bounds__(256, 1) __global__
+    void adpHashExchangeKernel(int64_t const* __restrict__ h0Ptr, int64_t const* __restrict__ h1Ptr, int64_t stride0,
+        int64_t stride1, int32_t* __restrict__ countsPtr, int32_t* __restrict__ statePtr,
+        int32_t* __restrict__ ticketPtr, uint64_t const* __restrict__ peersPtr, int64_t flagsByteBase, int32_t count,
+        int32_t rank, int32_t nranks, int32_t numLayers, int32_t capacity, int32_t heads, int32_t sleepNs)
+{
+#if defined(PLACEHOLDER_KERNELS) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 1030
+    __trap();
+#else
+    int const tid = threadIdx.x;
+    int const cta = blockIdx.x;
+    int const grid = gridDim.x;
+    int64_t const slotI64 = 1 + static_cast<int64_t>(numLayers) * capacity * heads;
+    uint32_t const epoch = detail::ldAcqGpuU32(statePtr);
+    uint32_t const parity = epoch & 1U;
+    int64_t const slotBase = static_cast<int64_t>(parity) * nranks * slotI64;
+
+    if (cta == 0 && tid < nranks)
+    {
+        auto* const dst = reinterpret_cast<int64_t*>(peersPtr[tid]);
+        dst[slotBase + static_cast<int64_t>(rank) * slotI64] = static_cast<int64_t>(count);
+    }
+
+    int64_t const layerElems = static_cast<int64_t>(count) * heads;
+    int64_t const pushElems = static_cast<int64_t>(numLayers) * layerElems;
+    int64_t const step = static_cast<int64_t>(grid) * 256;
+    for (int64_t idx = static_cast<int64_t>(cta) * 256 + tid; idx < pushElems; idx += step)
+    {
+        int64_t const layer = idx / layerElems;
+        int64_t const rem = idx - layer * layerElems;
+        int64_t const t = rem / heads;
+        int64_t const h = rem - t * heads;
+        int64_t const val = (layer == 0) ? h0Ptr[t * stride0 + h] : h1Ptr[t * stride1 + h];
+        int64_t const offs = slotBase + static_cast<int64_t>(rank) * slotI64 + 1 + (layer * capacity + t) * heads + h;
+        for (int p = 0; p < nranks; ++p)
+        {
+            reinterpret_cast<int64_t*>(peersPtr[p])[offs] = val;
+        }
+    }
+
+    __syncthreads();
+    __shared__ int32_t sIsLast;
+    if (tid == 0)
+    {
+        detail::fenceAcqRelSys();
+        uint32_t const ticket = detail::atomAcqRelGpuAddU32(ticketPtr, 1U);
+        sIsLast = (ticket == static_cast<uint32_t>(grid - 1)) ? 1 : 0;
+        if (sIsLast != 0)
+        {
+            detail::stRlxGpuU32(ticketPtr, 0U);
+        }
+    }
+    __syncthreads();
+
+    if (sIsLast != 0)
+    {
+        uint64_t const flagOff
+            = static_cast<uint64_t>(flagsByteBase) + static_cast<uint64_t>(parity * nranks + rank) * 4ULL;
+        if (tid < nranks)
+        {
+            detail::stRelSysU32(reinterpret_cast<void*>(peersPtr[tid] + flagOff), epoch);
+        }
+        uint64_t const mineFlags
+            = peersPtr[rank] + static_cast<uint64_t>(flagsByteBase) + static_cast<uint64_t>(parity * nranks) * 4ULL;
+        if (tid < nranks)
+        {
+            void const* const addr = reinterpret_cast<void const*>(mineFlags + static_cast<uint64_t>(tid) * 4ULL);
+            if (detail::ldRlxSysU32(addr) != epoch)
+            {
+                uint64_t const startNs = detail::globalTimerNs();
+                while (detail::ldRlxSysU32(addr) != epoch)
+                {
+                    if (detail::globalTimerNs() - startNs > detail::kEngramSpinTimeoutNs)
+                    {
+                        __trap();
+                    }
+                    detail::nanoSleep(sleepNs);
+                }
+            }
+            static_cast<void>(detail::ldAcqSysU32(addr));
+            auto const* const mineI64 = reinterpret_cast<int64_t const*>(peersPtr[rank]);
+            countsPtr[tid] = static_cast<int32_t>(mineI64[slotBase + static_cast<int64_t>(tid) * slotI64]);
+        }
+        __syncthreads();
+        if (tid == 0)
+        {
+            detail::stRelGpuU32(statePtr, nextNonZeroEpoch(epoch));
+        }
+    }
+#endif
+}
+
+// ============================================================================
+// Kernel 3: SM103 Single-CTA Receive Wait (relaxed spin + nanosleep + ld.acquire.sys)
+// ============================================================================
+__launch_bounds__(32, 1) __global__ void adpReceiveWaitKernel(int32_t const* __restrict__ statePtr,
+    uint64_t const* __restrict__ peersPtr, int64_t flagsByteBase, int32_t rank, int32_t nranks, int32_t sleepNs)
+{
+#if defined(PLACEHOLDER_KERNELS) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 1030
+    __trap();
+#else
+    int const tid = threadIdx.x;
+    if (tid >= nranks)
+    {
+        return;
+    }
+    uint32_t const stateEpoch = detail::ldAcqGpuU32(statePtr);
+    uint32_t const epoch = (stateEpoch == 1U) ? 0xFFFFFFFFU : (stateEpoch - 1U);
+    uint64_t const addr = peersPtr[rank] + static_cast<uint64_t>(flagsByteBase) + static_cast<uint64_t>(tid) * 4ULL;
+    if (detail::ldRlxSysU32(reinterpret_cast<void const*>(addr)) != epoch)
+    {
+        uint64_t const startNs = detail::globalTimerNs();
+        while (detail::ldRlxSysU32(reinterpret_cast<void const*>(addr)) != epoch)
+        {
+            if (detail::globalTimerNs() - startNs > detail::kEngramSpinTimeoutNs)
+            {
+                __trap();
+            }
+            detail::nanoSleep(sleepNs);
+        }
+    }
+    static_cast<void>(detail::ldAcqSysU32(reinterpret_cast<void const*>(addr)));
+#endif
+}
+
+// ============================================================================
+// Kernel 4: SM103 320-thread 1-Ahead L2-Prefetch Fused EngramGate + Collapse + Norm
+//   Supports optional deferred mhcPost, optional BF16/MXFP8 output, dynamic validRows <= B,
+//   and optional multimodal tokenMask (image tokens receive zero Engram delta).
+// ============================================================================
+template <bool kHasPost, bool kStoreBf16, bool kStoreFp8>
+__launch_bounds__(320, kHasPost ? 3 : 4) __global__ void fusedEngramGateCollapseNorm1AheadKernel(
+    __nv_bfloat16 const* __restrict__ xPrev, __nv_bfloat16 const* __restrict__ hiddenIn,
+    float const* __restrict__ postMixPrev, float const* __restrict__ combMixPrev, __nv_bfloat16 const* __restrict__ kv,
+    float const* __restrict__ gateNormProd, float const* __restrict__ preMix,
+    __nv_bfloat16 const* __restrict__ normWeight, __nv_bfloat16* __restrict__ residualOut,
+    __nv_bfloat16* __restrict__ yBf16, uint8_t* __restrict__ yFp8, uint8_t* __restrict__ yTiledSf,
+    uint8_t const* __restrict__ tokenMask, int32_t batchSize, int32_t validRows, float engramEps, float normEps)
+{
+#if defined(PLACEHOLDER_KERNELS) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 1030
+    __trap();
+#else
+    int const tok = blockIdx.x;
+    int const tid = threadIdx.x; // 0..319
+    int const warpId = tid >> 5;
+    int const lane = tid & 31;
+
+    if (tok >= batchSize)
+    {
+        if constexpr (kStoreFp8)
+        {
+            if (tid < kEngramSfCols)
+            {
+                yTiledSf[sfOffset128x4(tok, tid)] = 0U;
+            }
+        }
+        return;
+    }
+
+    extern __shared__ __align__(16) uint4 sHU4[]; // [4][640] = 40,960 B
+    __shared__ float sPost[kEngramHcMult];
+    __shared__ float sComb[kEngramHcMult][kEngramHcMult];
+    __shared__ float sPre[kEngramHcMult];
+    __shared__ float sRed[10][12];
+    __shared__ float sGate[kEngramHcMult];
+    __shared__ float sLiRstd;
+    __shared__ int32_t sDoEngram;
+
+    if (tid == 0)
+    {
+        bool const active = (tok < validRows) && (kv != nullptr) && (tokenMask == nullptr || tokenMask[tok] != 0U);
+        sDoEngram = active ? 1 : 0;
+    }
+    if (tid < kEngramHcMult)
+    {
+        sPre[tid] = preMix[static_cast<int64_t>(tok) * kEngramHcMult + tid];
+        if constexpr (kHasPost)
+        {
+            sPost[tid] = postMixPrev[static_cast<int64_t>(tok) * kEngramHcMult + tid];
+        }
+    }
+    if constexpr (kHasPost)
+    {
+        if (tid < 16)
+        {
+            sComb[tid >> 2][tid & 3] = combMixPrev[static_cast<int64_t>(tok) * 16 + tid];
+        }
+    }
+    __syncthreads();
+
+    int64_t const tokH = static_cast<int64_t>(tok) * kEngramHiddenSize;
+
+    // Phase 1A: Optional deferred mhcPost -> sHU4[4][640] + 1-ahead L2 prefetch of k0.
+    if constexpr (kHasPost)
+    {
+        uint64_t const ef = detail::makeL2EvictFirstPolicy();
+        __nv_bfloat16 const* const rp = hiddenIn + tokH * kEngramHcMult;
+#pragma unroll 1
+        for (int vc = 0; vc < 2; ++vc)
+        {
+            int const vecIdx = vc * 320 + tid;
+            int const hOff = vecIdx * 8;
+            uint4 const xRaw = detail::ldgU4L2EvictFirst(xPrev + tokH + hOff, ef);
+            uint4 const r0 = detail::ldgU4L2EvictFirst(rp + 0 * kEngramHiddenSize + hOff, ef);
+            uint4 const r1 = detail::ldgU4L2EvictFirst(rp + 1 * kEngramHiddenSize + hOff, ef);
+            uint4 const r2 = detail::ldgU4L2EvictFirst(rp + 2 * kEngramHiddenSize + hOff, ef);
+            uint4 const r3 = detail::ldgU4L2EvictFirst(rp + 3 * kEngramHiddenSize + hOff, ef);
+            if (sDoEngram != 0 && (lane & 7) == 0)
+            {
+                detail::prefetchL2(kv + tokH * 5 + hOff);
+            }
+#pragma unroll 1
+            for (int j = 0; j < kEngramHcMult; ++j)
+            {
+                float const pm = sPost[j];
+                float const c0 = sComb[0][j];
+                float const c1 = sComb[1][j];
+                float const c2 = sComb[2][j];
+                float const c3 = sComb[3][j];
+                uint4 hj;
+                hj.x = mhcPostWord(xRaw.x, r0.x, r1.x, r2.x, r3.x, pm, c0, c1, c2, c3);
+                hj.y = mhcPostWord(xRaw.y, r0.y, r1.y, r2.y, r3.y, pm, c0, c1, c2, c3);
+                hj.z = mhcPostWord(xRaw.z, r0.z, r1.z, r2.z, r3.z, pm, c0, c1, c2, c3);
+                hj.w = mhcPostWord(xRaw.w, r0.w, r1.w, r2.w, r3.w, pm, c0, c1, c2, c3);
+                sHU4[j * 640 + vecIdx] = hj;
+            }
+        }
+    }
+
+    // Phase 1B: Engram key dot product with 1-ahead pipelined L2 prefetch (k_{j+1}, then v on j==3).
+    if (sDoEngram != 0)
+    {
+        uint64_t const ef = detail::makeL2EvictFirstPolicy();
+        __nv_bfloat16 const* const kvTok = kv + tokH * 5;
+        __nv_bfloat16 const* const rp = hiddenIn + tokH * kEngramHcMult;
+#pragma unroll 1
+        for (int j = 0; j < kEngramHcMult; ++j)
+        {
+            if ((lane & 7) == 0)
+            {
+                detail::prefetchL2(kvTok + (j + 1) * kEngramHiddenSize + (0 * 320 + tid) * 8);
+                detail::prefetchL2(kvTok + (j + 1) * kEngramHiddenSize + (1 * 320 + tid) * 8);
+            }
+            float sh2 = 0.0F;
+            float sk2 = 0.0F;
+            float sd = 0.0F;
+#pragma unroll 1
+            for (int vc = 0; vc < 2; ++vc)
+            {
+                int const vecIdx = vc * 320 + tid;
+                int const hOff = vecIdx * 8;
+                uint4 const hj = kHasPost ? sHU4[j * 640 + vecIdx]
+                                          : detail::ldgU4L2EvictFirst(rp + j * kEngramHiddenSize + hOff, ef);
+                if constexpr (!kHasPost)
+                {
+                    sHU4[j * 640 + vecIdx] = hj;
+                }
+                uint4 const kj = detail::ldgU4L2EvictFirst(kvTok + j * kEngramHiddenSize + hOff, ef);
+                float4 const w0 = __ldg(reinterpret_cast<float4 const*>(gateNormProd + j * kEngramHiddenSize + hOff));
+                accumDot(hj.x, kj.x, w0.x, w0.y, sh2, sk2, sd);
+                accumDot(hj.y, kj.y, w0.z, w0.w, sh2, sk2, sd);
+                float4 const w1
+                    = __ldg(reinterpret_cast<float4 const*>(gateNormProd + j * kEngramHiddenSize + hOff + 4));
+                accumDot(hj.z, kj.z, w1.x, w1.y, sh2, sk2, sd);
+                accumDot(hj.w, kj.w, w1.z, w1.w, sh2, sk2, sd);
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+            {
+                sh2 += __shfl_xor_sync(0xFFFFFFFFU, sh2, off);
+                sk2 += __shfl_xor_sync(0xFFFFFFFFU, sk2, off);
+                sd += __shfl_xor_sync(0xFFFFFFFFU, sd, off);
+            }
+            if (lane == 0)
+            {
+                sRed[warpId][j] = sh2;
+                sRed[warpId][4 + j] = sk2;
+                sRed[warpId][8 + j] = sd;
+            }
+        }
+        __syncthreads();
+        if (tid < kEngramHcMult)
+        {
+            float th = 0.0F;
+            float tk = 0.0F;
+            float td = 0.0F;
+#pragma unroll
+            for (int w = 0; w < 10; ++w)
+            {
+                th += sRed[w][tid];
+                tk += sRed[w][4 + tid];
+                td += sRed[w][8 + tid];
+            }
+            float const hRstd = rsqrtf(th * kInvHidden + engramEps);
+            float const kRstd = rsqrtf(tk * kInvHidden + engramEps);
+            float const dot = td * (hRstd * kRstd) * kInvSqrtHidden;
+            float const sr = copysignf(sqrtf(fmaxf(fabsf(dot), 1.0e-6F)), dot);
+            sGate[tid] = 1.0F / (1.0F + expf(-sr));
+        }
+        __syncthreads();
+    }
+    else if constexpr (!kHasPost)
+    {
+        uint64_t const ef = detail::makeL2EvictFirstPolicy();
+        __nv_bfloat16 const* const rp = hiddenIn + tokH * kEngramHcMult;
+#pragma unroll 1
+        for (int j = 0; j < kEngramHcMult; ++j)
+        {
+#pragma unroll 1
+            for (int vc = 0; vc < 2; ++vc)
+            {
+                int const vecIdx = vc * 320 + tid;
+                int const hOff = vecIdx * 8;
+                sHU4[j * 640 + vecIdx] = detail::ldgU4L2EvictFirst(rp + j * kEngramHiddenSize + hOff, ef);
+            }
+        }
+    }
+
+    // Phase 2: Gate + L2evict residual store + mHC collapse -> sHU4[0..639].
+    float liSumSq = 0.0F;
+    {
+        uint64_t const ef = detail::makeL2EvictFirstPolicy();
+        __nv_bfloat16* const rcTok = residualOut + tokH * kEngramHcMult;
+        __nv_bfloat16 const* const vTok = (sDoEngram != 0) ? (kv + tokH * 5 + 4 * kEngramHiddenSize) : nullptr;
+#pragma unroll 1
+        for (int vc = 0; vc < 2; ++vc)
+        {
+            int const vecIdx = vc * 320 + tid;
+            int const hOff = vecIdx * 8;
+            uint4 const vRaw
+                = (sDoEngram != 0) ? detail::ldgU4L2EvictFirst(vTok + hOff, ef) : make_uint4(0U, 0U, 0U, 0U);
+            float c0x = 0.0F;
+            float c0y = 0.0F;
+            float c1x = 0.0F;
+            float c1y = 0.0F;
+            float c2x = 0.0F;
+            float c2y = 0.0F;
+            float c3x = 0.0F;
+            float c3y = 0.0F;
+#pragma unroll 1
+            for (int j = 0; j < kEngramHcMult; ++j)
+            {
+                uint4 hj = sHU4[j * 640 + vecIdx];
+                if (sDoEngram != 0)
+                {
+                    float const gj = sGate[j];
+                    hj.x = addGateWord(hj.x, vRaw.x, gj);
+                    hj.y = addGateWord(hj.y, vRaw.y, gj);
+                    hj.z = addGateWord(hj.z, vRaw.z, gj);
+                    hj.w = addGateWord(hj.w, vRaw.w, gj);
+                }
+                detail::stgU4L2EvictFirst(rcTok + j * kEngramHiddenSize + hOff, hj, ef);
+                float const pv = sPre[j];
+                float2 const h0 = detail::bf2U32ToF2(hj.x);
+                c0x = fmaf(pv, h0.x, c0x);
+                c0y = fmaf(pv, h0.y, c0y);
+                float2 const h1 = detail::bf2U32ToF2(hj.y);
+                c1x = fmaf(pv, h1.x, c1x);
+                c1y = fmaf(pv, h1.y, c1y);
+                float2 const h2 = detail::bf2U32ToF2(hj.z);
+                c2x = fmaf(pv, h2.x, c2x);
+                c2y = fmaf(pv, h2.y, c2y);
+                float2 const h3 = detail::bf2U32ToF2(hj.w);
+                c3x = fmaf(pv, h3.x, c3x);
+                c3y = fmaf(pv, h3.y, c3y);
+            }
+            uint4 liCur;
+            liCur.x = detail::f2ToBf2U32(make_float2(c0x, c0y));
+            liCur.y = detail::f2ToBf2U32(make_float2(c1x, c1y));
+            liCur.z = detail::f2ToBf2U32(make_float2(c2x, c2y));
+            liCur.w = detail::f2ToBf2U32(make_float2(c3x, c3y));
+            sHU4[vecIdx] = liCur;
+            float2 const b0 = detail::bf2U32ToF2(liCur.x);
+            float2 const b1 = detail::bf2U32ToF2(liCur.y);
+            float2 const b2 = detail::bf2U32ToF2(liCur.z);
+            float2 const b3 = detail::bf2U32ToF2(liCur.w);
+            liSumSq += b0.x * b0.x + b0.y * b0.y + b1.x * b1.x + b1.y * b1.y + b2.x * b2.x + b2.y * b2.y + b3.x * b3.x
+                + b3.y * b3.y;
+        }
+    }
+
+    // Phase 3: RMSNorm rstd.
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+    {
+        liSumSq += __shfl_xor_sync(0xFFFFFFFFU, liSumSq, off);
+    }
+    if (lane == 0)
+    {
+        sRed[warpId][0] = liSumSq;
+    }
+    __syncthreads();
+    if (tid == 0)
+    {
+        float tot = 0.0F;
+#pragma unroll
+        for (int w = 0; w < 10; ++w)
+        {
+            tot += sRed[w][0];
+        }
+        sLiRstd = rsqrtf(tot * kInvHidden + normEps);
+    }
+    __syncthreads();
+    float const rstd = sLiRstd;
+
+    // Phase 4: RMSNorm + optional BF16 + optional MXFP8 (coalesced u32 SF store).
+#pragma unroll 1
+    for (int vc = 0; vc < 2; ++vc)
+    {
+        int const vecIdx = vc * 320 + tid;
+        int const hOff = vecIdx * 8;
+        uint4 const liCur = sHU4[vecIdx];
+        uint4 const nw = __ldg(reinterpret_cast<uint4 const*>(normWeight + hOff));
+        float2 const l0 = detail::bf2U32ToF2(liCur.x);
+        float2 const n0 = detail::bf2U32ToF2(nw.x);
+        float2 const l1 = detail::bf2U32ToF2(liCur.y);
+        float2 const n1 = detail::bf2U32ToF2(nw.y);
+        float2 const l2 = detail::bf2U32ToF2(liCur.z);
+        float2 const n2 = detail::bf2U32ToF2(nw.z);
+        float2 const l3 = detail::bf2U32ToF2(liCur.w);
+        float2 const n3 = detail::bf2U32ToF2(nw.w);
+        uint32_t const yw0 = detail::f2ToBf2U32(make_float2(l0.x * rstd * n0.x, l0.y * rstd * n0.y));
+        uint32_t const yw1 = detail::f2ToBf2U32(make_float2(l1.x * rstd * n1.x, l1.y * rstd * n1.y));
+        uint32_t const yw2 = detail::f2ToBf2U32(make_float2(l2.x * rstd * n2.x, l2.y * rstd * n2.y));
+        uint32_t const yw3 = detail::f2ToBf2U32(make_float2(l3.x * rstd * n3.x, l3.y * rstd * n3.y));
+        if constexpr (kStoreBf16)
+        {
+            *reinterpret_cast<uint4*>(yBf16 + tokH + hOff) = make_uint4(yw0, yw1, yw2, yw3);
+        }
+        if constexpr (kStoreFp8)
+        {
+            float2 const q0 = detail::bf2U32ToF2(yw0);
+            float2 const q1 = detail::bf2U32ToF2(yw1);
+            float2 const q2 = detail::bf2U32ToF2(yw2);
+            float2 const q3 = detail::bf2U32ToF2(yw3);
+            float amax = fmaxf(fmaxf(fmaxf(fabsf(q0.x), fabsf(q0.y)), fmaxf(fabsf(q1.x), fabsf(q1.y))),
+                fmaxf(fmaxf(fabsf(q2.x), fabsf(q2.y)), fmaxf(fabsf(q3.x), fabsf(q3.y))));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFU, amax, 2));
+            float rcp;
+            uint32_t const e0 = static_cast<uint32_t>(amaxToUe8m0(amax, rcp));
+            uint2 qPacked;
+            qPacked.x = packE4m3x4(q0.x * rcp, q0.y * rcp, q1.x * rcp, q1.y * rcp);
+            qPacked.y = packE4m3x4(q2.x * rcp, q2.y * rcp, q3.x * rcp, q3.y * rcp);
+            *reinterpret_cast<uint2*>(yFp8 + tokH + hOff) = qPacked;
+            uint32_t const e1 = __shfl_down_sync(0xFFFFFFFFU, e0, 4);
+            uint32_t const e2 = __shfl_down_sync(0xFFFFFFFFU, e0, 8);
+            uint32_t const e3 = __shfl_down_sync(0xFFFFFFFFU, e0, 12);
+            if ((lane & 15) == 0)
+            {
+                *reinterpret_cast<uint32_t*>(yTiledSf + sfOffset128x4(tok, hOff >> 5))
+                    = e0 | (e1 << 8) | (e2 << 16) | (e3 << 24);
+            }
+        }
+    }
+#endif
+}
+
+// ============================================================================
+// Kernel 5: SM103 320-thread 256-bit Standalone Engram Gate (100% exact FP32 math)
+//   Each thread owns 16 BF16 elements (one 32B ld.global.v8.b32 / st.global.v8.b32).
+// ============================================================================
+template <bool kAddResidual, bool kUsePdl>
+__launch_bounds__(320, 4) __global__
+    void engramGateSm103Kernel(__nv_bfloat16 const* hiddenPtr, __nv_bfloat16 const* __restrict__ kvPtr,
+        float const* __restrict__ weightProdPtr, __nv_bfloat16* outputPtr, float eps, int32_t hcMult)
+{
+#if defined(PLACEHOLDER_KERNELS) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 1030
+    __trap();
+#else
+    int const row = blockIdx.x;
+    int const token = row / hcMult;
+    int const head = row - token * hcMult;
+    int const tid = threadIdx.x; // 0..319
+    int const warpId = tid >> 5;
+    int const lane = tid & 31;
+    int const col = tid * 16;
+
+    __nv_bfloat16 const* const hRow = hiddenPtr + static_cast<int64_t>(row) * kEngramHiddenSize;
+    __nv_bfloat16 const* const kRow = kvPtr + (static_cast<int64_t>(token) * (hcMult + 1) + head) * kEngramHiddenSize;
+    __nv_bfloat16 const* const vRow = kvPtr + (static_cast<int64_t>(token) * (hcMult + 1) + hcMult) * kEngramHiddenSize;
+    float const* const wRow = weightProdPtr + static_cast<int64_t>(head) * kEngramHiddenSize;
+    __nv_bfloat16* const oRow = outputPtr + static_cast<int64_t>(row) * kEngramHiddenSize;
+
+    // Static weight product is ready before PDL dependency wait.
+    float4 const w0 = __ldg(reinterpret_cast<float4 const*>(wRow + col + 0));
+    float4 const w1 = __ldg(reinterpret_cast<float4 const*>(wRow + col + 4));
+    float4 const w2 = __ldg(reinterpret_cast<float4 const*>(wRow + col + 8));
+    float4 const w3 = __ldg(reinterpret_cast<float4 const*>(wRow + col + 12));
+
+    if constexpr (kUsePdl)
+    {
+        cudaGridDependencySynchronize();
+    }
+
+    detail::U32x8 const hVec = detail::ldgV8(hRow + col);
+    detail::U32x8 const kVec = detail::ldgV8(kRow + col);
+    if ((lane & 3) == 0)
+    {
+        detail::prefetchL2(vRow + col);
+    }
+
+    float sh2 = 0.0F;
+    float sk2 = 0.0F;
+    float sd = 0.0F;
+    accumDot(hVec.v[0], kVec.v[0], w0.x, w0.y, sh2, sk2, sd);
+    accumDot(hVec.v[1], kVec.v[1], w0.z, w0.w, sh2, sk2, sd);
+    accumDot(hVec.v[2], kVec.v[2], w1.x, w1.y, sh2, sk2, sd);
+    accumDot(hVec.v[3], kVec.v[3], w1.z, w1.w, sh2, sk2, sd);
+    accumDot(hVec.v[4], kVec.v[4], w2.x, w2.y, sh2, sk2, sd);
+    accumDot(hVec.v[5], kVec.v[5], w2.z, w2.w, sh2, sk2, sd);
+    accumDot(hVec.v[6], kVec.v[6], w3.x, w3.y, sh2, sk2, sd);
+    accumDot(hVec.v[7], kVec.v[7], w3.z, w3.w, sh2, sk2, sd);
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+    {
+        sh2 += __shfl_xor_sync(0xFFFFFFFFU, sh2, off);
+        sk2 += __shfl_xor_sync(0xFFFFFFFFU, sk2, off);
+        sd += __shfl_xor_sync(0xFFFFFFFFU, sd, off);
+    }
+
+    __shared__ float sH2[10];
+    __shared__ float sK2[10];
+    __shared__ float sDot[10];
+    __shared__ float sGate;
+    if (lane == 0)
+    {
+        sH2[warpId] = sh2;
+        sK2[warpId] = sk2;
+        sDot[warpId] = sd;
+    }
+    __syncthreads();
+
+    if (warpId == 0)
+    {
+        float bh = (lane < 10) ? sH2[lane] : 0.0F;
+        float bk = (lane < 10) ? sK2[lane] : 0.0F;
+        float bd = (lane < 10) ? sDot[lane] : 0.0F;
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1)
+        {
+            bh += __shfl_xor_sync(0xFFFFFFFFU, bh, off);
+            bk += __shfl_xor_sync(0xFFFFFFFFU, bk, off);
+            bd += __shfl_xor_sync(0xFFFFFFFFU, bd, off);
+        }
+        if (lane == 0)
+        {
+            float const hRstd = rsqrtf(bh * kInvHidden + eps);
+            float const kRstd = rsqrtf(bk * kInvHidden + eps);
+            float const dot = bd * (hRstd * kRstd) * kInvSqrtHidden;
+            float const sr = copysignf(sqrtf(fmaxf(fabsf(dot), 1.0e-6F)), dot);
+            sGate = 1.0F / (1.0F + expf(-sr));
+        }
+    }
+    __syncthreads();
+    float const gate = sGate;
+
+    detail::U32x8 const vVec = detail::ldgV8(vRow + col);
+    detail::U32x8 oVec;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+    {
+        if constexpr (kAddResidual)
+        {
+            oVec.v[i] = addGateWord(hVec.v[i], vVec.v[i], gate);
+        }
+        else
+        {
+            float2 const vf = detail::bf2U32ToF2(vVec.v[i]);
+            oVec.v[i] = detail::f2ToBf2U32(make_float2(__fmul_rn(gate, vf.x), __fmul_rn(gate, vf.y)));
+        }
+    }
+    detail::stgV8(oRow + col, oVec);
+
+    if constexpr (kUsePdl)
+    {
+        __syncthreads();
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
+}
+
+template <bool kHasPost, bool kStoreBf16, bool kStoreFp8>
+void launchFused1Ahead(FusedEngramGateCollapseNormParams const& p, int grid, cudaStream_t stream)
+{
+    auto* const kernel = &fusedEngramGateCollapseNorm1AheadKernel<kHasPost, kStoreBf16, kStoreFp8>;
+    static std::atomic<uint64_t> sConfiguredDevices{0};
+    int device = 0;
+    TLLM_CUDA_CHECK(cudaGetDevice(&device));
+    uint64_t const bit = (device >= 0 && device < kMaxTrackedDevices) ? (uint64_t{1} << device) : 0ULL;
+    if (bit == 0ULL || (sConfiguredDevices.load(std::memory_order_acquire) & bit) == 0ULL)
+    {
+        TLLM_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kFusedSmemHBytes));
+        if (bit != 0ULL)
+        {
+            sConfiguredDevices.fetch_or(bit, std::memory_order_release);
+        }
+    }
+    kernel<<<grid, 320, kFusedSmemHBytes, stream>>>(p.xPrev, p.hiddenIn, p.postMixPrev, p.combMixPrev, p.kv,
+        p.gateNormProd, p.preMix, p.normWeight, p.residualOut, p.yBf16, p.yFp8, p.yTiledSf, p.tokenMask, p.batchSize,
+        p.validRows, p.engramEps, p.normEps);
+    TLLM_CUDA_CHECK(cudaGetLastError());
+}
+
+template <bool kAddResidual, bool kUsePdl>
+void launchEngramGateImpl(EngramGateParams const& p, cudaStream_t stream)
+{
+    int const grid = p.numTokens * p.hcMult;
+    if constexpr (kUsePdl)
+    {
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = dim3(static_cast<unsigned int>(grid), 1U, 1U);
+        cfg.blockDim = dim3(320U, 1U, 1U);
+        cfg.stream = stream;
+        cudaLaunchAttribute attr[1];
+        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[0].val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs = attr;
+        cfg.numAttrs = 1;
+        TLLM_CUDA_CHECK(cudaLaunchKernelEx(
+            &cfg, engramGateSm103Kernel<kAddResidual, true>, p.hidden, p.kv, p.weightProd, p.output, p.eps, p.hcMult));
+    }
+    else
+    {
+        engramGateSm103Kernel<kAddResidual, false>
+            <<<grid, 320, 0, stream>>>(p.hidden, p.kv, p.weightProd, p.output, p.eps, p.hcMult);
+        TLLM_CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+} // namespace
+
+bool isSm103Supported()
+{
+#if defined(PLACEHOLDER_KERNELS)
+    return false;
+#else
+    // Zero-initialized: 0 = unprobed, 1 = supported, -1 = unsupported.
+    static std::atomic<int8_t> sCached[kMaxTrackedDevices]{};
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess)
+    {
+        static_cast<void>(cudaGetLastError());
+        return false;
+    }
+    bool const trackable = (device >= 0 && device < kMaxTrackedDevices);
+    if (trackable)
+    {
+        int8_t const cached = sCached[device].load(std::memory_order_acquire);
+        if (cached != 0)
+        {
+            return cached > 0;
+        }
+    }
+    bool supported = false;
+    if (common::getSMVersion() == 103)
+    {
+        cudaFuncAttributes attributes{};
+        cudaError_t const status = cudaFuncGetAttributes(&attributes, adpReceiveWaitKernel);
+        if (status == cudaSuccess)
+        {
+            supported = true;
+        }
+        else
+        {
+            static_cast<void>(cudaGetLastError());
+        }
+    }
+    if (trackable)
+    {
+        sCached[device].store(supported ? 1 : -1, std::memory_order_release);
+    }
+    return supported;
+#endif
+}
+
+void runAdpHashExchange(AdpHashExchangeParams const& params, cudaStream_t stream)
+{
+    TLLM_CHECK_WITH_INFO(isSm103Supported(), "SM103 Engram ADP hash exchange requires SM103");
+    TLLM_CHECK_WITH_INFO(params.nranks > 0 && params.nranks <= 32, "ADP hash exchange supports 1..32 ranks");
+    TLLM_CHECK_WITH_INFO(params.grid > 0, "ADP hash exchange requires positive grid");
+    adpHashExchangeKernel<<<params.grid, 256, 0, stream>>>(params.h0, params.h1, params.stride0, params.stride1,
+        params.counts, params.state, params.ticket, params.peers, params.flagsByteBase, params.count, params.rank,
+        params.nranks, params.numLayers, params.capacity, params.heads, params.sleepNs);
+    TLLM_CUDA_CHECK(cudaGetLastError());
+}
+
+void runAdpOwnerPush(AdpOwnerPushParams const& params, cudaStream_t stream)
+{
+    TLLM_CHECK_WITH_INFO(isSm103Supported(), "SM103 Engram ADP owner push requires SM103");
+    TLLM_CHECK_WITH_INFO(params.dim == 128 || params.dim == 256, "ADP owner push supports dim 128 or 256");
+    TLLM_CHECK_WITH_INFO(params.nranks > 0 && params.nranks <= 32, "ADP owner push supports 1..32 ranks");
+    if (params.numRows <= 0)
+    {
+        return;
+    }
+    TLLM_CHECK_WITH_INFO(params.grid > 0, "ADP owner push requires positive grid");
+
+#define LAUNCH_ADP_PUSH(DIM_V, RPT_V, FP4_V)                                                                           \
+    adpOwnerPushV256Kernel<1024, DIM_V, RPT_V, FP4_V><<<params.grid, 1024, 0, stream>>>(params.weight, params.scale,   \
+        params.offsets, params.counts, params.state, params.ticket, params.peers, params.rowsByteBase,                 \
+        params.flagsByteBase, params.maxCount, params.numRows, params.rank, params.nranks, params.layer,               \
+        params.numLayers, params.capacity, params.heads, params.localHeads, params.headStart)
+
+    if (params.dim == 256)
+    {
+        if (params.mxfp4)
+        {
+            if (params.rpt == 2)
+            {
+                LAUNCH_ADP_PUSH(256, 2, true);
+            }
+            else
+            {
+                LAUNCH_ADP_PUSH(256, 4, true);
+            }
+        }
+        else
+        {
+            LAUNCH_ADP_PUSH(256, 4, false);
+        }
+    }
+    else
+    {
+        if (params.mxfp4)
+        {
+            if (params.rpt == 2)
+            {
+                LAUNCH_ADP_PUSH(128, 2, true);
+            }
+            else
+            {
+                LAUNCH_ADP_PUSH(128, 4, true);
+            }
+        }
+        else
+        {
+            LAUNCH_ADP_PUSH(128, 4, false);
+        }
+    }
+#undef LAUNCH_ADP_PUSH
+    TLLM_CUDA_CHECK(cudaGetLastError());
+}
+
+void runAdpReceiveWait(AdpReceiveWaitParams const& params, cudaStream_t stream)
+{
+    TLLM_CHECK_WITH_INFO(isSm103Supported(), "SM103 Engram ADP receive wait requires SM103");
+    TLLM_CHECK_WITH_INFO(params.nranks > 0 && params.nranks <= 32, "ADP receive wait supports 1..32 ranks");
+    adpReceiveWaitKernel<<<1, 32, 0, stream>>>(
+        params.state, params.peers, params.flagsByteBase, params.rank, params.nranks, params.sleepNs);
+    TLLM_CUDA_CHECK(cudaGetLastError());
+}
+
+void runFusedEngramGateCollapseNorm(FusedEngramGateCollapseNormParams const& params, cudaStream_t stream)
+{
+    TLLM_CHECK_WITH_INFO(isSm103Supported(), "SM103 fused Engram gate/collapse/norm requires SM103");
+    if (params.batchSize == 0)
+    {
+        return;
+    }
+    bool const hasPost = params.xPrev != nullptr;
+    bool const storeBf16 = params.yBf16 != nullptr;
+    bool const storeFp8 = params.yFp8 != nullptr;
+    TLLM_CHECK_WITH_INFO(storeBf16 || storeFp8, "Fused Engram gate/collapse/norm requires yBf16 or yFp8");
+    int const grid = storeFp8 ? (((params.batchSize + 127) / 128) * 128) : params.batchSize;
+
+    if (hasPost)
+    {
+        if (storeBf16 && storeFp8)
+        {
+            launchFused1Ahead<true, true, true>(params, grid, stream);
+        }
+        else if (!storeBf16 && storeFp8)
+        {
+            launchFused1Ahead<true, false, true>(params, grid, stream);
+        }
+        else
+        {
+            launchFused1Ahead<true, true, false>(params, grid, stream);
+        }
+    }
+    else
+    {
+        if (storeBf16 && storeFp8)
+        {
+            launchFused1Ahead<false, true, true>(params, grid, stream);
+        }
+        else if (!storeBf16 && storeFp8)
+        {
+            launchFused1Ahead<false, false, true>(params, grid, stream);
+        }
+        else
+        {
+            launchFused1Ahead<false, true, false>(params, grid, stream);
+        }
+    }
+}
+
+void runEngramGate(EngramGateParams const& params, cudaStream_t stream)
+{
+    TLLM_CHECK_WITH_INFO(isSm103Supported(), "SM103 Engram gate requires SM103");
+    if (params.numTokens == 0)
+    {
+        return;
+    }
+    if (params.addResidual && params.usePdl)
+    {
+        launchEngramGateImpl<true, true>(params, stream);
+    }
+    else if (params.addResidual && !params.usePdl)
+    {
+        launchEngramGateImpl<true, false>(params, stream);
+    }
+    else if (!params.addResidual && params.usePdl)
+    {
+        launchEngramGateImpl<false, true>(params, stream);
+    }
+    else
+    {
+        launchEngramGateImpl<false, false>(params, stream);
+    }
+}
+
+} // namespace kernels::engram
+
+TRTLLM_NAMESPACE_END

@@ -58,11 +58,15 @@ import triton.language as tl
 
 from tensorrt_llm.logger import logger
 
+from . import functional as _engram_functional
 from .engram import ShardedFp8MultiHeadEmbedding, _multi_processor_count
 
 # Largest token budget per rank (max_num_tokens) of an engine that takes the exchange (it sizes the
-# peer buffers): decode-only engines; others keep the NCCL path.
+# peer buffers): 256 rows for the Triton LL-packet path on non-SM103 GPUs, and 2048 rows for the
+# SM103 256-bit raw-BF16 fast path (which uses half the peer memory per row); larger budgets keep
+# the NCCL path.
 _MAX_ROWS = 256
+_SM103_MAX_ROWS = 2048
 
 _HASH_BLOCK = 512
 _RECV_BLOCK = 1024
@@ -70,6 +74,34 @@ _RECV_BLOCK = 1024
 # GPU with the model stream's first layer.
 _PUSH_ROWS = 16
 _PUSH_SM_FRACTION = 0.5
+_SM103_HASH_MAX_CTAS = 16
+_SM103_HASH_SLEEP_NS = 128
+_SM103_RECV_SLEEP_NS = 64
+
+
+def _align256(nbytes: int) -> int:
+    return ((nbytes + 255) // 256) * 256
+
+
+def _supports_sm103_fast_exchange(nranks: int, dim: int, block_size: int = 32) -> bool:
+    return (
+        _engram_functional.engram_sm103_supported()
+        and 1 <= nranks <= 32
+        and dim in (128, 256)
+        and block_size == 32
+    )
+
+
+class _CudaArrayView:
+    """Zero-copy __cuda_array_interface__ wrapper over a live device pointer."""
+
+    def __init__(self, ptr: int, shape: tuple[int, ...], typestr: str = "|u2"):
+        self.__cuda_array_interface__ = {
+            "shape": shape,
+            "typestr": typestr,
+            "data": (int(ptr), False),
+            "version": 3,
+        }
 
 
 @triton.jit
@@ -405,6 +437,8 @@ class EngramAdpExchange:
         dim: int,
         num_layers: int,
         keepalive: object = None,
+        local_ptr: Optional[int] = None,
+        block_size: int = 32,
     ):
         if not 0 <= rank < nranks or len(peer_ptrs) != nranks:
             raise ValueError(f"unsupported exchange group: rank {rank} of {nranks}")
@@ -416,21 +450,72 @@ class EngramAdpExchange:
         self.heads = heads
         self.dim = dim
         self.num_layers = num_layers
+        self.block_size = block_size
         device = torch.device("cuda", torch.cuda.current_device())
         self._peers = torch.tensor(list(peer_ptrs), dtype=torch.int64, device=device)
         # Epoch 0 = never sent (zero-filled buffers); the first exchange is epoch 1.
         self._state = torch.tensor([1, 0], dtype=torch.int32, device=device)
+        self._push_tickets = torch.zeros(num_layers, dtype=torch.int32, device=device)
+        self._hash_ticket = torch.zeros(1, dtype=torch.int32, device=device)
         num_sms = _multi_processor_count(device.index)
         self._max_programs = num_sms
         self._push_programs = max(1, int(num_sms * _PUSH_SM_FRACTION))
         self._keepalive = keepalive
 
+        self._use_sm103_cuda = _supports_sm103_fast_exchange(nranks, dim, block_size)
+        self._hash_ctas = max(1, min(_SM103_HASH_MAX_CTAS, num_sms))
+        (
+            self._fast_hash_flags_byte_base,
+            self._fast_row_byte_base,
+            self._fast_layer_row_bytes,
+            self._fast_row_flags_byte_base,
+            _,
+        ) = self._fast_layout(nranks, capacity, heads, dim, num_layers)
+        self._local_raw_bf16: list[torch.Tensor] = []
+        if self._use_sm103_cuda:
+            base_ptr = int(local_ptr) if local_ptr is not None else int(peer_ptrs[rank])
+            for li in range(num_layers):
+                layer_ptr = base_ptr + self._fast_row_byte_base + li * self._fast_layer_row_bytes
+                view = _CudaArrayView(layer_ptr, (capacity, heads * dim), typestr="|u2")
+                self._local_raw_bf16.append(
+                    torch.as_tensor(view, device=device).view(torch.bfloat16)
+                )
+
     @staticmethod
     def _hash_slot_packets(capacity: int, heads: int, num_layers: int) -> int:
         return 1 + num_layers * capacity * heads * 2
 
+    @staticmethod
+    def _fast_layout(
+        nranks: int, capacity: int, heads: int, dim: int, num_layers: int
+    ) -> tuple[int, int, int, int, int]:
+        """256-byte-aligned byte offsets for SM103 raw-int64 hashes + raw-BF16 rows + sys flags."""
+        hash_slot_i64 = 1 + num_layers * capacity * heads
+        hash_flags_byte_base = _align256(8 * 2 * nranks * hash_slot_i64)
+        row_byte_base = _align256(hash_flags_byte_base + 2 * nranks * 4)
+        layer_row_bytes = _align256(capacity * heads * dim * 2)
+        row_flags_byte_base = row_byte_base + num_layers * layer_row_bytes
+        total_bytes = _align256(row_flags_byte_base + num_layers * nranks * 4)
+        return (
+            hash_flags_byte_base,
+            row_byte_base,
+            layer_row_bytes,
+            row_flags_byte_base,
+            total_bytes,
+        )
+
     @classmethod
-    def buffer_bytes(cls, nranks: int, capacity: int, heads: int, dim: int, num_layers: int) -> int:
+    def buffer_bytes(
+        cls,
+        nranks: int,
+        capacity: int,
+        heads: int,
+        dim: int,
+        num_layers: int,
+        block_size: int = 32,
+    ) -> int:
+        if _supports_sm103_fast_exchange(nranks, dim, block_size):
+            return cls._fast_layout(nranks, capacity, heads, dim, num_layers)[4]
         hash_packets = 2 * nranks * cls._hash_slot_packets(capacity, heads, num_layers)
         row_packets = num_layers * capacity * heads * (dim // 2)
         return 8 * (hash_packets + row_packets)
@@ -451,13 +536,14 @@ class EngramAdpExchange:
         heads: int,
         dim: int,
         num_layers: int,
+        block_size: int = 32,
     ) -> Optional["EngramAdpExchange"]:
         """The exchange of the group of tensor-parallel ranks ``[group_start, group_start +
         group_size)`` that holds ``mapping``'s rank, or None where the tensor-parallel group has no
         peer memory (every rank alike). Collective over the tensor-parallel group."""
         from ...distributed.peer_buffers import PeerBuffers
 
-        nbytes = cls.buffer_bytes(group_size, capacity, heads, dim, num_layers)
+        nbytes = cls.buffer_bytes(group_size, capacity, heads, dim, num_layers, block_size)
         buffers = PeerBuffers.create(mapping, nbytes)
         if buffers is None:
             return None
@@ -470,11 +556,14 @@ class EngramAdpExchange:
             dim,
             num_layers,
             keepalive=buffers,
+            local_ptr=buffers.local_ptr,
+            block_size=block_size,
         )
         logger.info(
             f"DeepSeek-V4.1 Engram ADP exchange: groups of {group_size} of {mapping.tp_size} "
             f"ranks, {capacity} rows per rank, {num_layers} layers, {nbytes / 2**20:.1f} MiB "
             f"{buffers.transport.value} peer memory"
+            f"{' (SM103 256-bit UVA gather)' if exchange._use_sm103_cuda else ''}"
         )
         return exchange
 
@@ -505,12 +594,36 @@ class EngramAdpExchange:
                 )
         device = hashes[0].device
         max_count = max(counts)
+        counts_dev = torch.empty(self.nranks, dtype=torch.int32, device=device)
+        if self._use_sm103_cuda:
+            push_blocks = (self.num_layers * local * self.heads + 255) // 256
+            grid = max(1, min(max(push_blocks, 1), self._hash_ctas))
+            torch.ops.trtllm.engram_adp_hash_exchange(
+                hashes[0],
+                hashes[-1],
+                hashes[0].stride(0),
+                hashes[-1].stride(0),
+                counts_dev,
+                self._state,
+                self._hash_ticket,
+                self._peers,
+                self._fast_hash_flags_byte_base,
+                local,
+                self.rank,
+                grid,
+                self.nranks,
+                self.num_layers,
+                self.capacity,
+                self.heads,
+                _SM103_HASH_SLEEP_NS,
+            )
+            gathered = torch.empty((1,), dtype=torch.int64, device=device)
+            return ExchangeRound(gathered, counts_dev, max_count, local, tuple(hashes))
         gathered = torch.empty(
             (self.nranks, self.num_layers, max_count, self.heads),
             dtype=torch.int64,
             device=device,
         )
-        counts_dev = torch.empty(self.nranks, dtype=torch.int32, device=device)
         h2 = 2 * self.heads
         push_blocks = triton.cdiv(self.num_layers * local * h2, _HASH_BLOCK)
         poll_blocks = triton.cdiv(self.nranks * self.num_layers * max_count * h2, _HASH_BLOCK)
@@ -547,6 +660,46 @@ class EngramAdpExchange:
         if num_rows == 0:
             return
         weight, scale = table.storage()
+        if self._use_sm103_cuda:
+            if table.block_size != self.block_size:
+                raise ValueError(
+                    f"SM103 Engram ADP exchange requires table.block_size={self.block_size}, "
+                    f"got {table.block_size}"
+                )
+            rows_byte_base = self._fast_row_byte_base + layer_index * self._fast_layer_row_bytes
+            flags_byte_base = self._fast_row_flags_byte_base + layer_index * self.nranks * 4
+            rpt = 2 if round_.max_count <= 256 else 4
+            rows_per_wave = 1024 // (self.dim // 16)
+            rows_per_iter = rows_per_wave * rpt
+            v256_grid = max(
+                1, min((num_rows + rows_per_iter - 1) // rows_per_iter, self._push_programs)
+            )
+            torch.ops.trtllm.engram_adp_owner_push(
+                weight.view(torch.uint8),
+                scale.view(torch.uint8),
+                table.offsets,
+                round_.counts,
+                self._state,
+                self._push_tickets[layer_index : layer_index + 1],
+                self._peers,
+                rows_byte_base,
+                flags_byte_base,
+                round_.max_count,
+                num_rows,
+                v256_grid,
+                self.rank,
+                self.nranks,
+                layer_index,
+                self.num_layers,
+                self.capacity,
+                self.heads,
+                table.num_local_heads,
+                table.head_start,
+                self.dim,
+                rpt,
+                table.mxfp4,
+            )
+            return
         grid = max(1, min(triton.cdiv(num_rows, _PUSH_ROWS), self._push_programs))
         _owner_push_kernel[(grid,)](
             weight.view(torch.uint8).view(torch.int32),
@@ -572,9 +725,34 @@ class EngramAdpExchange:
             num_warps=4,
         )
 
-    def receive(self, round_: ExchangeRound, layer_index: int) -> torch.Tensor:
+    def receive(
+        self, round_: ExchangeRound, layer_index: int, *, zero_copy: bool = False
+    ) -> torch.Tensor:
         """This rank's BF16 ``[local tokens, heads * dim]`` rows of layer ``layer_index`` (current
-        stream; waits until every owner has pushed them)."""
+        stream; waits until every owner has pushed them).
+
+        With ``zero_copy=True`` on SM103, returns a direct view into the local peer receive buffer
+        valid until this rank enters the next ``exchange_hashes`` round.
+        """
+        if self._use_sm103_cuda:
+            local_buf = self._local_raw_bf16[layer_index]
+            if round_.local_count == 0:
+                return torch.empty(
+                    (0, self.heads * self.dim),
+                    dtype=torch.bfloat16,
+                    device=round_.gathered.device,
+                )
+            flags_byte_base = self._fast_row_flags_byte_base + layer_index * self.nranks * 4
+            torch.ops.trtllm.engram_adp_receive_wait(
+                self._state,
+                self._peers,
+                flags_byte_base,
+                self.rank,
+                self.nranks,
+                _SM103_RECV_SLEEP_NS,
+            )
+            rows = local_buf[: round_.local_count]
+            return rows if zero_copy else rows.clone()
         out = torch.empty(
             (round_.local_count, self.heads * self.dim),
             dtype=torch.bfloat16,
@@ -598,8 +776,10 @@ class EngramAdpExchange:
 
 
 def engine_capacity(max_num_tokens: int) -> Optional[int]:
-    """Rows per rank of an engine's exchange: its ``max_num_tokens``, or None above ``_MAX_ROWS``."""
-    return max_num_tokens if 0 < max_num_tokens <= _MAX_ROWS else None
+    """Rows per rank of an engine's exchange: its ``max_num_tokens`` up to ``_SM103_MAX_ROWS``
+    (2048) on SM103 or ``_MAX_ROWS`` (256) on other architectures, else None."""
+    max_rows = _SM103_MAX_ROWS if _engram_functional.engram_sm103_supported() else _MAX_ROWS
+    return max_num_tokens if 0 < max_num_tokens <= max_rows else None
 
 
 __all__ = ["EngramAdpExchange", "ExchangeRound", "engine_capacity"]
