@@ -1,5 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-License-Identifier: Apache-2.0
+# Built on k31_w4a8_moe_gemm.py (W4A8MoeKernel): FC1 and FC2 of that kernel in one launch. The
+# ``publish`` option of FC2 used here (the top-16 sum and its multicast in the epilogue) is adapted
+# from vLLM (Apache-2.0), with TensorRT-LLM changes: the staged-row finalize of the routed experts in
+# https://github.com/vllm-project/vllm/blob/dc2137cd398462c0b1bc5367aeb8d0c56c7ef007/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/experts.py
 """Kimi K3.1 routed experts: FC1 and FC2 of :mod:`.k31_w4a8_moe_gemm` in one launch.
 
 The operands, the routing layout, the work units, the pipeline and the epilogues are those of
