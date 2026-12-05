@@ -25,7 +25,6 @@ if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
     from kv_cache_manager_v2 import (
         BAD_PAGE_INDEX,
         NDEBUG,
-        AttentionLayerConfig,
         CudaStream,
         DataRole,
         KVCacheManagerConfig,
@@ -39,7 +38,6 @@ else:
     from tensorrt_llm.runtime.kv_cache_manager_v2 import (
         BAD_PAGE_INDEX,
         NDEBUG,
-        AttentionLayerConfig,
         CudaStream,
         DataRole,
         KVCacheManagerConfig,
@@ -71,21 +69,14 @@ finally:
 
 if TYPE_CHECKING:
     from kv_cache_manager_v2_tests.kernels import (
-        VALUE_TASK_STRUCT,
         Value,
-        check_values_batch,
+        ValueBatch,
+        delay_value_batches,
         encode_token,
-        fill_values_batch,
     )
 else:
     with temporary_sys_path(_TEST_DIR):
-        from kernels import (
-            VALUE_TASK_STRUCT,
-            Value,
-            check_values_batch,
-            encode_token,
-            fill_values_batch,
-        )
+        from kernels import Value, ValueBatch, delay_value_batches, encode_token
 
 
 class Step(NamedTuple):
@@ -106,7 +97,6 @@ class Role:
 roles = (Role.KEY, Role.VALUE, Role.KEY_BLOCK_QUANT, Role.VALUE_BLOCK_QUANT)
 
 _VALUE_SIZE = ctypes.sizeof(Value)
-_PACK_TASK = VALUE_TASK_STRUCT.pack
 
 
 class _BufferSpec(NamedTuple):
@@ -122,21 +112,77 @@ class _BufferSpec(NamedTuple):
     sink: int
 
 
-class FakeEngine:
-    cfg: KVCacheManagerConfig
+class _PageBuffer(NamedTuple):
+    spec: _BufferSpec
+    base: int
+    stride: int
+    beam: int
     num_heads: int
-    tokens_per_block_map: dict[LayerId, list[int]]
 
+    def add_task(
+        self, batch: ValueBatch, page: int, token_offset: int, count: int, *, page_offset: int = 0
+    ) -> None:
+        spec = self.spec
+        batch.add(
+            address=self.base + self.stride * page + spec.token_bytes * page_offset,
+            values_per_head=spec.values_per_head,
+            num_heads=self.num_heads,
+            page_tokens=spec.tokens_per_block,
+            layer=int(spec.layer_id),
+            buffer=spec.buf_id,
+            beam=self.beam,
+            token_offset=token_offset,
+            token_count=count,
+        )
+
+
+def _collect_attention_tasks(
+    buffer: _PageBuffer,
+    pages: Sequence[int],
+    capacity: int,
+    kv_history_len: int,
+    history_len: int,
+    input_len: int,
+    hist_base: int,
+    inp_base: int,
+    checks: ValueBatch,
+    fills: ValueBatch,
+) -> None:
+    spec = buffer.spec
+    tpb = spec.tokens_per_block
+    win_beg = 0 if spec.window_size is None else max(0, history_len + 1 - spec.window_size)
+    for ordinal, page in enumerate(pages):
+        p_beg = tpb * ordinal
+        if p_beg >= capacity:
+            break
+        p_end = p_beg + tpb
+        need_page = p_beg < spec.sink or win_beg < min(p_end, capacity)
+        # A draft history can differ from the cache's published history.
+        if kv_history_len == history_len:
+            assert (page != BAD_PAGE_INDEX) == need_page, (spec.layer_id, ordinal, page)
+        if page != BAD_PAGE_INDEX and p_beg < history_len:
+            buffer.add_task(checks, page, hist_base + p_beg, min(p_end, history_len) - p_beg)
+
+    if not input_len:
+        return
+    inp_end = history_len + input_len
+    assert inp_end <= capacity
+    ord_end = div_up(inp_end, tpb)
+    assert ord_end <= len(pages)
+    for ordinal in range(history_len // tpb, ord_end):
+        page = pages[ordinal]
+        assert page != BAD_PAGE_INDEX
+        b_beg = max(history_len, ordinal * tpb)
+        b_end = min(inp_end, (ordinal + 1) * tpb)
+        buffer.add_task(
+            fills, page, inp_base + b_beg - history_len, b_end - b_beg, page_offset=b_beg % tpb
+        )
+
+
+class FakeEngine:
     def __init__(self, config: KVCacheManagerConfig, num_heads: int = 1) -> None:
-        super().__init__()
         self.cfg = config
         self.num_heads = num_heads
-        self.tokens_per_block_map = {
-            layer.layer_id: [
-                buf.tokens_per_block_override or config.tokens_per_block for buf in layer.buffers
-            ]
-            for layer in config.layers
-        }
 
     @cached_property
     def _buffer_specs(self) -> tuple[_BufferSpec, ...]:
@@ -166,13 +212,6 @@ class FakeEngine:
                 )
         return tuple(specs)
 
-    @cached_property
-    def layers(self) -> dict[LayerId, AttentionLayerConfig | SsmLayerConfig]:
-        return {
-            layer.layer_id: layer
-            for layer in sorted(self.cfg.layers, key=lambda layer: layer.layer_id)
-        }
-
     def execute(self, batch: Sequence[Step], stream: CudaStream) -> None:
         assert batch
         manager = get_uniform_attribute(batch, lambda step: step.kv_cache.manager)
@@ -189,12 +228,9 @@ class FakeEngine:
         pool_cache: dict[tuple[LayerId, DataRole, PageIndexMode], int] = {}
         check_tokens = array.array("I")
         fill_tokens = array.array("I")
-        check_tasks = bytearray()
-        fill_tasks = bytearray()
-        num_check_tasks = 0
-        num_fill_tasks = 0
-        num_heads = self.num_heads
-        pack = _PACK_TASK
+        ssm_checks = ValueBatch(check_tokens)
+        attention_checks = ValueBatch(check_tokens)
+        fills = ValueBatch(fill_tokens)
         bad = BAD_PAGE_INDEX
 
         for kv_cache, inp, history in batch:
@@ -236,55 +272,24 @@ class FakeEngine:
                         )
                         pool_cache[pool_key] = pool
 
-                    layer_id = int(spec.layer_id)
-                    buf_id = spec.buf_id
-                    beam_int = int(beam)
-                    tpb = spec.tokens_per_block
-                    vph = spec.values_per_head
-
+                    buffer = _PageBuffer(spec, pool, stride, int(beam), self.num_heads)
                     if spec.is_ssm:
                         ssm_key = (lc_id, True)
                         ssm_idx = base_pages_cache.get(ssm_key)
                         if ssm_idx is None:
                             ssm_idx = kv_cache.get_ssm_block_base_index(lc_id, beam)
                             base_pages_cache[ssm_key] = ssm_idx
-                        if history_len and ssm_idx != bad:
-                            pages = converter([ssm_idx], index_mode, scratch_range, scratch_slots)
-                            page = pages[0]
-                            if page != bad:
-                                check_tasks.extend(
-                                    pack(
-                                        pool + stride * page,
-                                        vph,
-                                        num_heads,
-                                        1,
-                                        layer_id,
-                                        buf_id,
-                                        beam_int,
-                                        hist_base + history_len - 1,
-                                        1,
-                                    )
-                                )
-                                num_check_tasks += 1
+                        page = (
+                            bad
+                            if ssm_idx == bad
+                            else converter([ssm_idx], index_mode, scratch_range, scratch_slots)[0]
+                        )
+                        # The SSM slot stores only the state after the last token.
+                        if history_len and page != bad:
+                            buffer.add_task(ssm_checks, page, hist_base + history_len - 1, 1)
                         if input_len:
-                            assert ssm_idx != bad
-                            pages = converter([ssm_idx], index_mode, scratch_range, scratch_slots)
-                            page = pages[0]
                             assert page != bad
-                            fill_tasks.extend(
-                                pack(
-                                    pool + stride * page,
-                                    vph,
-                                    num_heads,
-                                    1,
-                                    layer_id,
-                                    buf_id,
-                                    beam_int,
-                                    inp_base + input_len - 1,
-                                    1,
-                                )
-                            )
-                            num_fill_tasks += 1
+                            buffer.add_task(fills, page, inp_base + input_len - 1, 1)
                         continue
 
                     attn_key = (lc_id, False)
@@ -295,72 +300,23 @@ class FakeEngine:
 
                     pages = converter(base_pages, index_mode, scratch_range, scratch_slots)
 
-                    # Check history pages.
-                    win_beg = (
-                        0
-                        if spec.window_size is None
-                        else max(0, history_len + 1 - spec.window_size)
+                    _collect_attention_tasks(
+                        buffer,
+                        pages,
+                        capacity,
+                        kv_history_len,
+                        history_len,
+                        input_len,
+                        hist_base,
+                        inp_base,
+                        attention_checks,
+                        fills,
                     )
-                    sink = spec.sink
-                    for ordinal, page in enumerate(pages):
-                        p_beg = tpb * ordinal
-                        if page == bad or p_beg >= capacity:
-                            continue
-                        p_end = p_beg + tpb
-                        need_page = (p_beg < sink and 0 < p_end) or (
-                            p_beg < capacity and win_beg < min(p_end, capacity)
-                        )
-                        if not need_page:
-                            assert kv_history_len != history_len or page == bad
-                        if p_beg < history_len:
-                            n_tok = min(p_end, history_len) - p_beg
-                            check_tasks.extend(
-                                pack(
-                                    pool + stride * page,
-                                    vph,
-                                    num_heads,
-                                    tpb,
-                                    layer_id,
-                                    buf_id,
-                                    beam_int,
-                                    hist_base + p_beg,
-                                    n_tok,
-                                )
-                            )
-                            num_check_tasks += 1
 
-                    # Write new tokens.
-                    if input_len:
-                        inp_end = history_len + input_len
-                        assert inp_end <= capacity
-                        ord_beg = history_len // tpb
-                        ord_end = div_up(inp_end, tpb)
-                        token_bytes = spec.token_bytes
-                        last_ord = None
-                        for ordinal in range(ord_beg, min(ord_end, len(pages))):
-                            last_ord = ordinal
-                            page = pages[ordinal]
-                            assert page != bad
-                            b_beg = max(history_len, ordinal * tpb)
-                            b_end = min(inp_end, (ordinal + 1) * tpb)
-                            assert b_beg < b_end
-                            fill_tasks.extend(
-                                pack(
-                                    pool + stride * page + token_bytes * (b_beg % tpb),
-                                    vph,
-                                    num_heads,
-                                    tpb,
-                                    layer_id,
-                                    buf_id,
-                                    beam_int,
-                                    inp_base + (b_beg - history_len),
-                                    b_end - b_beg,
-                                )
-                            )
-                            num_fill_tasks += 1
-                        assert last_ord is None or last_ord + 1 == ord_end
-
-        if num_check_tasks:
-            check_values_batch(check_tasks, num_check_tasks, check_tokens, stream)
-        if num_fill_tasks:
-            fill_values_batch(fill_tasks, num_fill_tasks, fill_tokens, stream)
+        # SSM overwrites its history slot. Attention writes should leave every history intact.
+        delay_value_batches(
+            ssm_checks.task_count + fills.task_count + attention_checks.task_count, stream
+        )
+        ssm_checks.launch(stream, check=True)
+        fills.launch(stream, check=False)
+        attention_checks.launch(stream, check=True)
