@@ -2543,6 +2543,13 @@ class KVCacheManagerV2(BaseResourceManager):
     _offload_sizing_config: Optional[KVCacheManagerConfigPy] = None
     # On the class for instances built without running __init__.
     _keep_growth_block = False
+    # Context-MLA admission token cap attached by KvCacheCreator after capacity
+    # estimation; None when uncapped or before final sizing.
+    fp8_ctx_mla_kv_len_cap: Optional[int] = None
+    # Monotonic counter bumped whenever expand_from_estimation() grows this
+    # manager's pools in place, so FMHA libraries that cache get_buffers()
+    # views per manager invalidate estimation-sized views.
+    pool_generation: int = 0
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -3226,19 +3233,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # Sync resumable token capacity across ranks so the scheduler produces
         # identical batches. Normalize to tokens because cache costs vary
         # across PP ranks, including fixed per-rank costs.
-        if mapping.world_size > 1:
-            dist = Distributed.get(mapping)
-            max_tokens = self._max_tokens_for_gpu_quota(quota, max_util_for_resume)
-            max_tokens = dist.allreduce(max_tokens, op=ReduceOp.MIN)
-            # inf max_tokens means all layers are SWA and every rank quota can
-            # fit all SWA fixed cache.
-            if not math.isinf(max_tokens):
-                # allreduce(MIN) must never increase the local quota. The
-                # token↔quota round-trip is not identity when SWA layers
-                # dominate (full_attn_size_per_token==0), so clamp to guard
-                # against a bogus inflation (nvbugs/6418103).
-                synced_quota = self._gpu_quota_for_max_tokens(max_tokens, max_util_for_resume)
-                quota = min(quota, synced_quota)
+        quota = self._sync_gpu_quota_across_ranks(quota, max_util_for_resume)
 
         logger.info(f"KV cache manager v2 device quota set to {quota / (1 << 30)}GiB")
 
@@ -3808,7 +3803,7 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         self._reserve_guard_page()
         if not self._guard_page_by_layer:
-            raise RuntimeError("Could not recreate the KV cache guard page after sleep")
+            raise RuntimeError("Could not recreate the KV cache guard page")
 
     def _reserve_guard_page(self) -> None:
         """Diagnostic: park masked-out page-table entries on a page nobody owns.
@@ -5254,6 +5249,303 @@ class KVCacheManagerV2(BaseResourceManager):
                 else kv_cache_config.cold_tier_offload_min_priority
             ),
         )
+
+    def _sync_gpu_quota_across_ranks(self, quota: int, max_util_for_resume: float) -> int:
+        """Normalize and min-sync GPU quota across ranks in tokens."""
+        if self.mapping.world_size > 1:
+            dist = Distributed.get(self.mapping)
+            max_tokens = self._max_tokens_for_gpu_quota(quota, max_util_for_resume)
+            max_tokens = dist.allreduce(max_tokens, op=ReduceOp.MIN)
+            # inf max_tokens means all layers are SWA and every rank quota can
+            # fit all SWA fixed cache.
+            if not math.isinf(max_tokens):
+                # allreduce(MIN) must never increase the local quota. The
+                # token↔quota round-trip is not identity when SWA layers
+                # dominate (full_attn_size_per_token==0), so clamp to guard
+                # against a bogus inflation (nvbugs/6418103).
+                synced_quota = self._gpu_quota_for_max_tokens(max_tokens, max_util_for_resume)
+                quota = min(quota, synced_quota)
+        return int(quota)
+
+    def _resolve_gpu_quota_from_config(self, kv_cache_config: KvCacheConfig) -> int:
+        """Compute rank-synced GPU quota in bytes from ``kv_cache_config``."""
+        max_util_for_resume = kv_cache_config.max_util_for_resume
+        quota = sys.maxsize
+        if (
+            kv_cache_config.max_gpu_total_bytes is not None
+            and kv_cache_config.max_gpu_total_bytes > 0
+        ):
+            quota = int(kv_cache_config.max_gpu_total_bytes)
+        if kv_cache_config.max_tokens is not None:
+            quota_from_max_tokens = self._gpu_quota_for_max_tokens(
+                kv_cache_config.max_tokens, max_util_for_resume
+            )
+            quota = min(quota, quota_from_max_tokens)
+        assert quota < sys.maxsize, (
+            "Quota not set. Check kv_cache_config.max_tokens or kv_cache_config.max_gpu_total_bytes"
+        )
+        return self._sync_gpu_quota_across_ranks(quota, max_util_for_resume)
+
+    def can_expand_from_estimation(
+        self,
+        kv_cache_config: KvCacheConfig,
+        *,
+        kv_connector_manager: Optional[KvCacheConnectorManager] = None,
+        enable_stats: bool = False,
+        kv_events_config: Optional[KVEventsConfig] = None,
+        cold_page_codec_provider: Optional[object] = None,
+        remote_donor: Optional["RemoteMemDonor"] = None,
+    ) -> bool:
+        """Return whether this estimation-phase manager can transition to serving in place.
+
+        In-place expansion reuses the VMM-backed pools already constructed during
+        profiling via ``impl.resize()``, avoiding a second ``KVCacheManagerV2``
+        construction while keeping every pool's virtual base address unchanged.
+        Configurations whose final manager would alter pool topology, tier
+        membership, event/stats wiring, or subclass-owned storage fall back to
+        the standard teardown-and-rebuild path.
+
+        Args:
+            kv_cache_config: Reconstructed final serving KV cache configuration.
+            kv_connector_manager: Active KV connector manager, if any.
+            enable_stats: Whether serving enables KV cache iteration statistics.
+            kv_events_config: Serving KV cache event publisher configuration.
+            cold_page_codec_provider: Optional cold-page codec provider for compression.
+            remote_donor: Optional remote memory donor attached to the final manager.
+
+        Returns:
+            ``True`` if this manager can safely expand in place via
+            :meth:`expand_from_estimation`; ``False`` to fall back to rebuild.
+        """
+        if type(self) is not KVCacheManagerV2:
+            return False
+        if not self.is_estimating_kv_cache or self.is_draft:
+            return False
+        if (
+            kv_connector_manager is not None
+            or self.kv_connector_manager is not None
+            or cold_page_codec_provider is not None
+            or remote_donor is not None
+            or self._remote_donor is not None
+            or self._sparse_kv_offload is not None
+            or self.mixed_precision_low_dtype is not None
+            or self.layer_specs is not None
+            or bool(self._appended_draft_layer_specs)
+            or bool(self.region_layout.regions)
+            or self._get_external_cache_bytes(self.impl) != 0
+        ):
+            return False
+        if bool(enable_stats) != bool(self.enable_stats):
+            return False
+        if kv_events_config is not None and kv_events_config.enable_kv_cache_events:
+            return False
+        if self.event_manager is not None:
+            return False
+        if (kv_cache_config.disk_cache_size or 0) > 0:
+            return False
+        if kv_cache_config.remote_cache_config is not None:
+            return False
+        # Multi-group / VSWA layouts may change pool_ratio or derived attention
+        # windows between estimation and serving; keep rebuild for those.
+        if self.num_pools != 1 or self.is_vswa or kv_cache_config.pool_ratio is not None:
+            return False
+        # Host tier membership and NUMA placement must match the tiers already
+        # constructed on impl: resize() can adjust an existing tier's quota, not
+        # add/remove tiers or rebind NUMA placement.
+        has_host_tier = len(self.kv_cache_manager_py_config.cache_tiers) > 1
+        if has_host_tier and kv_cache_config.host_cache_size == 0:
+            return False
+        if (
+            not has_host_tier
+            and kv_cache_config.host_cache_size is not None
+            and kv_cache_config.host_cache_size > 0
+        ):
+            return False
+        if kv_cache_config.host_cache_bind_to_gpu_numa_node:
+            return False
+        return True
+
+    def expand_from_estimation(
+        self,
+        kv_cache_config: KvCacheConfig,
+        *,
+        max_seq_len: int,
+    ) -> None:
+        """Expand an estimation-phase V2 manager in place for serving.
+
+        Collective across ``self.mapping`` when ``world_size > 1``. Flushes
+        deferred closes, releases any temporary guard page, verifies all
+        non-reserved profiling KV caches are closed across every rank, resets
+        reuse state, and resizes the existing GPU (and optional host) VMM pools
+        to the final capacity without rebuilding the native manager, preserving
+        every pool's virtual base address. On GPU or host resize failure, rolls
+        back the failed tier's quota, leaves ``is_estimating_kv_cache`` True,
+        and raises ``RuntimeError`` on every rank.
+
+        Args:
+            kv_cache_config: Final serving KV cache configuration.
+            max_seq_len: Target maximum sequence length for serving.
+        """
+        if not self.is_estimating_kv_cache:
+            raise RuntimeError("expand_from_estimation requires an estimation-phase manager")
+
+        self.enable_deferred_close(False)
+        guard_released = self.release_guard_page_for_sleep()
+        open_ids = sorted(self.kv_cache_map.keys() - _RESERVED_REQUEST_IDS)
+        _raise_on_every_rank(
+            RuntimeError(
+                "expand_from_estimation requires all profiling KV caches to be released; "
+                f"still open: {open_ids[:8]}"
+            )
+            if open_ids
+            else None,
+            self.mapping,
+            "Expanding the KV cache in place",
+        )
+
+        # Discard any blocks cached during profiling and scrub any NaNs/Infs
+        # written to the small estimation pages before expanding the pool.
+        self.reset_reuse_state()
+        self.check_invalid_values_in_kv_cache(fill_with_zero=True)
+
+        gpu_quota = self._resolve_gpu_quota_from_config(kv_cache_config)
+        logger.info(
+            f"KVCacheManagerV2: expanding in place from estimation to a device quota of "
+            f"{gpu_quota / (1 << 30):.2f}GiB"
+        )
+
+        # Resize GPU tier (collective status sync when world_size > 1 so ranks
+        # fail together rather than diverging on a partial-rank resize error).
+        previous_gpu_quota = int(self.impl.get_quota(GPU_LEVEL))
+        local_gpu_resized = bool(self.impl.resize(GPU_LEVEL, gpu_quota))
+        gpu_resized = local_gpu_resized
+        if self.mapping.world_size > 1:
+            gpu_resized = bool(
+                Distributed.get(self.mapping).allreduce(int(gpu_resized), op=ReduceOp.MIN)
+            )
+        if not gpu_resized:
+            self.impl.resize(GPU_LEVEL, previous_gpu_quota)
+            if not local_gpu_resized:
+                raise RuntimeError(
+                    "KVCacheManagerV2: failed to resize GPU KV cache tier on this rank to "
+                    f"{gpu_quota / (1 << 30):.2f}GiB"
+                )
+            raise RuntimeError(
+                "KVCacheManagerV2: resizing GPU KV cache tier to "
+                f"{gpu_quota / (1 << 30):.2f}GiB failed on another rank; see the other ranks' logs."
+            )
+
+        final_gpu_quota = int(self.impl.get_quota(GPU_LEVEL))
+        logger.info(
+            f"KV cache manager v2 device quota set to {final_gpu_quota / (1 << 30)}GiB "
+            "(expanded in place from estimation)"
+        )
+
+        tiers = list(self.kv_cache_manager_py_config.cache_tiers)
+        tiers[0] = GpuCacheTierConfig(
+            quota=final_gpu_quota,
+            enable_locality_domains=getattr(tiers[0], "enable_locality_domains", False),
+        )
+
+        # Resize existing host tier to match final config / GPU quota if present.
+        if len(tiers) > 1 and isinstance(tiers[1], HostCacheTierConfig):
+            current_host_quota = int(self.impl.get_quota(CACHE_LEVEL1))
+            if kv_cache_config.host_cache_size is not None and kv_cache_config.host_cache_size > 0:
+                target_host_quota = int(kv_cache_config.host_cache_size)
+            else:
+                local_ranks, mem_available, memlock_limit = get_host_memory_limits(self.mapping)
+                # Both the already-grown GPU pool (on integrated GPUs) and the
+                # resident estimation host tier are already excluded from
+                # mem_available. Add back the local ranks' resident host tier so
+                # the target represents a total quota; on integrated GPUs, add
+                # back the GPU quota as well before letting
+                # _compute_auto_host_tier_quota charge it once (so a zero result
+                # still returns 0 instead of falling back to gpu_quota).
+                shares_device = is_device_integrated()
+                effective_mem_available = mem_available
+                if effective_mem_available != float("inf"):
+                    effective_mem_available += local_ranks * current_host_quota
+                    if shares_device:
+                        # Compensate for the single ``quota`` subtraction inside
+                        # _compute_auto_host_tier_quota because the GPU pool is
+                        # already resized in mem_available.
+                        effective_mem_available += gpu_quota
+                target_host_quota = _compute_auto_host_tier_quota(
+                    gpu_quota,
+                    local_ranks,
+                    effective_mem_available,
+                    memlock_limit,
+                    shares_device_memory=shares_device,
+                    pins_offloaded_history=False,
+                )
+                target_host_quota = _sync_host_tier_quota(target_host_quota, self.mapping)
+            # On integrated GPUs a 0 target means no headroom remains beyond the
+            # GPU quota; keep the existing minimal estimation host tier since
+            # resize() cannot remove an already-created tier. Note: every rank
+            # with a host tier participates in the status allreduce even when
+            # its local current_host_quota already equals target_host_quota
+            # (native quotas can differ slightly across PP ranks).
+            if target_host_quota > 0:
+                needs_host_resize = target_host_quota != current_host_quota
+                local_host_resized = (
+                    bool(self.impl.resize(CACHE_LEVEL1, target_host_quota))
+                    if needs_host_resize
+                    else True
+                )
+                host_resized = local_host_resized
+                if self.mapping.world_size > 1:
+                    host_resized = bool(
+                        Distributed.get(self.mapping).allreduce(int(host_resized), op=ReduceOp.MIN)
+                    )
+                if not host_resized:
+                    if needs_host_resize:
+                        self.impl.resize(CACHE_LEVEL1, current_host_quota)
+                    if not local_host_resized:
+                        raise RuntimeError(
+                            "KVCacheManagerV2: failed to resize host KV cache tier on this rank "
+                            f"to {target_host_quota / (1 << 30):.2f}GiB"
+                        )
+                    raise RuntimeError(
+                        "KVCacheManagerV2: resizing host KV cache tier to "
+                        f"{target_host_quota / (1 << 30):.2f}GiB failed on another rank; "
+                        "see the other ranks' logs."
+                    )
+                if needs_host_resize:
+                    logger.info(
+                        "KV cache manager v2 host cache quota set to "
+                        f"{self.impl.get_quota(CACHE_LEVEL1) / (1 << 30):.2f}GiB "
+                        "(expanded in place from estimation)"
+                    )
+            tiers[1] = HostCacheTierConfig(quota=int(self.impl.get_quota(CACHE_LEVEL1)))
+
+        self.pool_generation += 1
+        self.kv_cache_manager_py_config = replace(
+            self.kv_cache_manager_py_config,
+            cache_tiers=tiers,
+        )
+        self._gpu_max_tokens = kv_cache_config.max_tokens
+
+        # Restore max_seq_len against the expanded pool capacity, mirroring __init__.
+        self.max_seq_len = max_seq_len
+        max_num_tokens = self.get_num_available_tokens(token_num_upper_bound=max_seq_len)
+        if max_seq_len > max_num_tokens:
+            logger.warning(
+                f"max_seq_len {max_seq_len} is greater than max_num_tokens {max_num_tokens} "
+                "that can be allocated in kv cache manager, setting "
+                f"max_seq_len to {max_num_tokens}"
+            )
+            self.max_seq_len = int(max_num_tokens)
+
+        self._windowed_layer_group_sizes = None
+        new_max_blocks_per_seq = self._get_max_blocks_per_seq(self.max_seq_len)
+        if new_max_blocks_per_seq != self.max_blocks_per_seq:
+            self.max_blocks_per_seq = new_max_blocks_per_seq
+            self._prepare_page_table_tensor(self._index_mapper_capacity)
+
+        if guard_released:
+            self.restore_guard_page_after_sleep()
+
+        self.is_estimating_kv_cache = False
 
     def _get_external_cache_bytes(self, cache: KVCacheManagerPy) -> int:
         """Return GPU storage owned outside the native pools for this capacity."""
