@@ -2074,6 +2074,29 @@ class TestSparseResolve(unittest.TestCase):
         )
         self.assertEqual(prepared.resident_ordinal[prepared.in_flight_slot[0]], limit)
 
+    def test_wide_resolve_with_a_smaller_probe_table(self) -> None:
+        import cuda.bindings.runtime as cudart
+
+        status, device = cudart.cudaGetDevice()
+        self.assertEqual(status, cudart.cudaError_t.cudaSuccess)
+        status, props = cudart.cudaGetDeviceProperties(device)
+        self.assertEqual(status, cudart.cudaError_t.cudaSuccess)
+        if props.sharedMemPerBlockOptin < 192 * 1024:
+            self.skipTest("This resolve shape needs at least 192 KiB of shared memory per block")
+
+        # With 4,097 keys the preferred wide table takes 128 KiB. The whole layout
+        # exceeds the 227 KiB block budget on Hopper and Blackwell; the 64 KiB table fits.
+        width, entries = 4096, 8192
+        history = (1 << 20) - 1
+        selected = list(range(history - width, history))
+        resident = selected[::2] + [history] + self._free(entries - width // 2 - 1)
+        result = _introspection.sparse_resolve(
+            resident, [], 1, entries, selected, width, history, history + 1, 1, wide_probe=True
+        )
+        self.assertEqual(result.miss_count, [width // 2])
+        self.assertEqual([result.resident_ordinal[slot] for slot in result.out_slot], selected)
+        self.assertEqual(result.in_flight_slot, [width // 2])
+
     def test_colliding_selections_preserve_slots_and_eviction(self) -> None:
         """Sparse ordinals and padding preserve the same eviction contract."""
         for entries in (63, 257, 2080):

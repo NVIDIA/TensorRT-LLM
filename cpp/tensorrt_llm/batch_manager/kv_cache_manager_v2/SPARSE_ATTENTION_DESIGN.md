@@ -436,9 +436,11 @@ for (int32_t s = threadIdx.x; s < entries; s += kThreads) {   // the resident se
 }
 ```
 
-Open addressing with linear probing, capacity `next_pow2(2 * required)` so the load factor
-stays at or below one half, which also guarantees an unsuccessful probe terminates on an
-empty entry. A position packs the ordinal and the cache slot into one word. By default
+The table uses open addressing with linear probing. Its preferred capacity is
+`next_pow2(2 * required)`. If the full shared-memory layout exceeds the kernel's
+dynamic limit on the device, the resolver tries `next_pow2(required + ceil(required / 2))`.
+Both sizes leave an empty position where an unsuccessful lookup can stop. Startup checks
+the chosen layout against the same limit used at launch. A position packs the ordinal and the cache slot into one word. By default
 the 32-bit word holds 14 bits for the slot and 18 for the ordinal. The compact
 word reduces shared-memory traffic as the publish pass scans resident entries. The all-ones word
 denotes an empty position and the all-ones slot denotes a key awaiting its resident
@@ -458,8 +460,7 @@ across ranks, so a rank with an unsupported layer stops its peers before serving
 Multiplicative hashing rather than identity, because ordinals are small and dense, and dense
 runs make an unsuccessful probe walk the whole run.
 
-The table stays at `next_pow2(2 * required)` rather than being right-sized to a load factor
-of one half. Right-sizing measured *slower*: the publish pass is dominated by *unsuccessful*
+The half-load sizing is preferred because the publish pass is dominated by *unsuccessful*
 probes, whose expected cost is `0.5 * (1 + 1/(1-a)^2)` and so rises much faster in the load
 factor `a` than a successful probe's does.
 

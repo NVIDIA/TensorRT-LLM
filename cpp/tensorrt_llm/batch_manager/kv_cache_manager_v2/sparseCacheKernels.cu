@@ -1188,17 +1188,28 @@ int32_t sparseCopyGridCtas(int32_t workCapacity, int32_t smCount, bool ctaPerIte
     return std::max(1, std::min(full, needed));
 }
 
-size_t sparseResolveSharedBytes(
-    int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits, bool wideProbe)
-{
-    int32_t const required = maxInFlightUnits + selectionWidth;
-    return smemLayout(
-        nextPow2(2 * required), entriesPerSelection, required, wideProbe ? sizeof(WideProbeWord) : sizeof(uint32_t))
-        .total;
-}
-
 namespace
 {
+
+struct ResolveLaunchConfig
+{
+    int32_t tableSize;
+    size_t sharedBytes;
+};
+
+ResolveLaunchConfig resolveLaunchConfig(int32_t entries, int32_t required, size_t wordBytes, size_t limit)
+{
+    auto const configFor = [&](int32_t tableSize) {
+        return ResolveLaunchConfig{tableSize, smemLayout(tableSize, entries, required, wordBytes).total};
+    };
+    auto const preferred = configFor(nextPow2(2 * required));
+    if (preferred.sharedBytes <= limit)
+    {
+        return preferred;
+    }
+    // With linear probing, this still leaves an empty position for an unsuccessful lookup.
+    return configFor(nextPow2(required + (required + 1) / 2));
+}
 
 //! Dynamic shared memory a block of the resolve kernel may take, which it is opted in to.
 //!
@@ -1288,12 +1299,22 @@ int resolveThreads(int32_t entriesPerSelection, int32_t selectionWidth, int32_t 
 }
 
 template <typename Word>
+ResolveLaunchConfig checkedResolveLaunchConfig(int32_t entries, int32_t selectionWidth, int32_t maxInFlightUnits)
+{
+    auto const limit = static_cast<size_t>(sparseResolveSharedLimit<Word>());
+    auto const config = resolveLaunchConfig(entries, selectionWidth + maxInFlightUnits, sizeof(Word), limit);
+    TLLM_CHECK_WITH_INFO(config.sharedBytes <= limit,
+        "Sparse resolve: the cache needs " + std::to_string(config.sharedBytes)
+            + " bytes of shared memory, above this device's limit of " + std::to_string(limit)
+            + "; reduce max_cached_units or num_selected_blocks, or raise the selection unit size");
+    return config;
+}
+
+template <typename Word>
 void launchSparseResolveWithProbe(SparseResolveArgs const& args, dim3 grid, CUstream stream)
 {
-    // entriesPerSelection belongs to the life cycle, so one size and one grid serve every row.
-    int32_t const tableSize = nextPow2(2 * (args.maxInFlightUnits + args.selectionWidth));
-    size_t const shared = checkedSparseResolveSharedBytes(
-        args.arena.entriesPerSelection, args.selectionWidth, args.maxInFlightUnits, args.wideProbe);
+    auto const [tableSize, shared]
+        = checkedResolveLaunchConfig<Word>(args.arena.entriesPerSelection, args.selectionWidth, args.maxInFlightUnits);
     if (resolveThreads<Word>(args.arena.entriesPerSelection, args.selectionWidth, args.maxInFlightUnits, shared)
         == kResolveThreadsWide)
     {
@@ -1310,13 +1331,9 @@ void launchSparseResolveWithProbe(SparseResolveArgs const& args, dim3 grid, CUst
 size_t checkedSparseResolveSharedBytes(
     int32_t entriesPerSelection, int32_t selectionWidth, int32_t maxInFlightUnits, bool wideProbe)
 {
-    size_t const shared = sparseResolveSharedBytes(entriesPerSelection, selectionWidth, maxInFlightUnits, wideProbe);
-    int32_t const limit = wideProbe ? sparseResolveSharedLimit<WideProbeWord>() : sparseResolveSharedLimit<uint32_t>();
-    TLLM_CHECK_WITH_INFO(shared <= static_cast<size_t>(limit),
-        "Sparse resolve: the cache needs " + std::to_string(shared)
-            + " bytes of shared memory, above this device's limit of " + std::to_string(limit)
-            + "; reduce max_cached_units or num_selected_blocks, or raise the selection unit size");
-    return shared;
+    return wideProbe
+        ? checkedResolveLaunchConfig<WideProbeWord>(entriesPerSelection, selectionWidth, maxInFlightUnits).sharedBytes
+        : checkedResolveLaunchConfig<uint32_t>(entriesPerSelection, selectionWidth, maxInFlightUnits).sharedBytes;
 }
 
 void launchSparseResolve(SparseResolveArgs const& args, CUstream stream)
