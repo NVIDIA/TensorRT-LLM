@@ -101,6 +101,21 @@ def _lv(value, *, loc=None, ip=None):
     return Int64(value).ir_value(loc=loc, ip=ip)
 
 
+@dsl_user_op
+def mbarrier_test_wait_acquire_cluster(mbar, parity, *, loc=None, ip=None):
+    return Int32(
+        _asm(
+            T.i32(),
+            [_iv(mbar, loc=loc, ip=ip), _iv(parity, loc=loc, ip=ip)],
+            "{\n.reg .pred p;\nmbarrier.test_wait.parity.acquire.cluster.shared::cta.b64 p, [$1], $2;\n"
+            "selp.u32 $0, 1, 0, p;\n}",
+            "=r,r,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 def _fv(value, *, loc=None, ip=None):
     return cutlass.Float32(value).ir_value(loc=loc, ip=ip)
 
@@ -202,6 +217,24 @@ def clean4(w0, w1, w2, w3, *, loc=None, ip=None):
             "setp.ne.and.b32 p, $3, 0x80000000, p;\nsetp.ne.and.b32 p, $4, 0x80000000, p;\n"
             "selp.u32 $0, 1, 0, p;\n}",
             "=r,r,r,r,r",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def sanitize_f32(word, *, loc=None, ip=None):
+    """``-0.0`` (``0x80000000``, the Lamport sentinel) as ``+0.0``; every other word unchanged."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(word).ir_value(loc=loc, ip=ip)],
+            "{\n.reg .pred p;\nsetp.eq.b32 p, $1, 0x80000000;\nselp.b32 $0, 0, $1, p;\n}",
+            "=r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
             ip=ip,
         )
