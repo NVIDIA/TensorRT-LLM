@@ -20,6 +20,9 @@ Points (``fork(point, layer_idx, num_tokens)``), in the order a MoE layer reache
   front (router, latent_down) and shared-expert (gate_up, down) weights.
 * ``oproj_down``: after the attention output (o_proj, its all-reduce, the post-attention residual
   mix and RMSNorm), right before the MoE block. Prefetches the MoE front again.
+* ``moe_tail``: at the same place, after ``oproj_down``. Prefetches this rank's rows of the layer's
+  latent up-projection, which the fused MoE tail reads once the routed experts are done. Its default
+  table is empty: the point does nothing unless ``TRTLLM_K3_L2PF_V2_MOE_TAIL`` gives one.
 * ``next_attention``: once the routed experts (FC2) are done. Prefetches the next layer's
   attention weights in the order its kernels read them.
 
@@ -48,8 +51,13 @@ attention is 87 MB (q side for all 96 heads), of which 51 MB is read before the 
 * Nothing is prefetched above 64 tokens per step (8 requests). There the step is mostly
   HBM-bound, and the prefetch would take bandwidth from the routed experts. vLLM stops above
   8 tokens per step on GB300 (TP8), and Rubin has more HBM bandwidth.
+* The fused MoE tail starts when the routed experts end and first loads its rows of the latent
+  up-projection (6.4 MB per rank at TP8). The routed experts stream at the HBM bandwidth until
+  then, so ``moe_tail`` reads those rows before the experts start, while the MoE front runs on
+  weights that are in L2 already. The experts' weight loads carry an evict-first hint, so the
+  prefetched rows stay in L2 across them. Example: ``TRTLLM_K3_L2PF_V2_MOE_TAIL=1-16:7``.
 
-Streams and dependencies: the front and shared-expert points are on the critical path. They run on
+Streams and dependencies: the front, shared-expert and tail points are on the critical path. They run on
 a stream of the greatest priority and launch with the max-shared carveout, so the SMs their
 one-warp CTAs land on keep the shared-memory split a GEMM launched next needs (see
 :mod:`~tensorrt_llm._torch.kernels.blackwell.k3_l2_prefetch_table`). ``next_attention``
@@ -90,19 +98,22 @@ if TYPE_CHECKING:
 #: Switch: ``0`` (default) off, ``1`` every point, or a comma list of point names.
 ENV_VAR = "TRTLLM_K3_L2PF_V2"
 #: Prefetch points, in the order a MoE layer reaches them.
-POINTS = ("attention_moe", "oproj_down", "next_attention")
+POINTS = ("attention_moe", "oproj_down", "moe_tail", "next_attention")
 #: Points on the critical path: greatest stream priority, max-shared carveout.
-URGENT_POINTS = frozenset({"attention_moe", "oproj_down"})
+URGENT_POINTS = frozenset({"attention_moe", "oproj_down", "moe_tail"})
 #: Preferred shared-memory carveout (percent) of the urgent launches.
 URGENT_CARVEOUT = 100
-#: Per point, ``"lo-hi:MiB[.carveout]"`` by tokens per step (``<ENV_VAR>_<POINT>`` overrides).
+#: Per point, ``"lo-hi:MiB[.carveout]"`` by tokens per step (``<ENV_VAR>_<POINT>`` overrides). A
+#: point with an empty table is not enabled.
 DEFAULT_TABLES = {
     "attention_moe": "1-64:56",
     "oproj_down": "1-64:40",
+    "moe_tail": "",
     "next_attention": "1-8:64,9-64:50",
 }
-#: One-warp CTAs of each point's launch (``<ENV_VAR>_CTAS="<attention_moe>,<oproj_down>,<next>"``).
-DEFAULT_CTAS = {"attention_moe": 32, "oproj_down": 8, "next_attention": 32}
+#: One-warp CTAs of each point's launch, in the order of ``<ENV_VAR>_CTAS``
+#: (``"<attention_moe>,<oproj_down>,<next_attention>[,<moe_tail>]"``).
+DEFAULT_CTAS = {"attention_moe": 32, "oproj_down": 8, "next_attention": 32, "moe_tail": 16}
 
 #: ``(point, layer_idx, num_tokens) -> tensors`` a point prefetches for a layer, in read order.
 TensorsFn = Callable[[str, int, int], Sequence[torch.Tensor]]
@@ -152,13 +163,19 @@ def batch_table(spec: str) -> BatchTable:
 
 
 def parse_ctas(spec: str) -> Dict[str, int]:
-    """CTAs per point from ``"<attention_moe>,<oproj_down>,<next_attention>"`` (empty: defaults)."""
+    """CTAs per point from ``"<attention_moe>,<oproj_down>,<next_attention>[,<moe_tail>]"`` (empty:
+    defaults; without the fourth value ``moe_tail`` keeps its default)."""
+    ctas = dict(DEFAULT_CTAS)
     if not spec.strip():
-        return dict(DEFAULT_CTAS)
+        return ctas
     values = [v.strip() for v in spec.split(",")]
-    if len(values) != len(POINTS) or not all(v.isdigit() and int(v) > 0 for v in values):
-        raise ValueError(f"{ENV_VAR}_CTAS must be {len(POINTS)} positive integers, got {spec!r}")
-    return dict(zip(POINTS, (int(v) for v in values)))
+    counts = (len(ctas) - 1, len(ctas))
+    if len(values) not in counts or not all(v.isdigit() and int(v) > 0 for v in values):
+        raise ValueError(
+            f"{ENV_VAR}_CTAS must be {counts[0]} or {counts[1]} positive integers, got {spec!r}"
+        )
+    ctas.update(zip(ctas, (int(v) for v in values)))
+    return ctas
 
 
 class L2PrefetchConfig(NamedTuple):
@@ -177,7 +194,7 @@ class L2PrefetchConfig(NamedTuple):
     ) -> "L2PrefetchConfig":
         """Read ``TRTLLM_K3_L2PF_V2_<POINT>`` and ``TRTLLM_K3_L2PF_V2_CTAS`` from ``environ``
         (default: the process environment); the enabled points are ``points``, or without them
-        those ``TRTLLM_K3_L2PF_V2`` in ``environ`` selects."""
+        those ``TRTLLM_K3_L2PF_V2`` in ``environ`` selects, less the points whose table is empty."""
         env = os.environ if environ is None else environ
         tables = {
             point: batch_table(env.get(f"{ENV_VAR}_{point.upper()}", DEFAULT_TABLES[point]))
@@ -185,6 +202,7 @@ class L2PrefetchConfig(NamedTuple):
         }
         if points is None:
             points = parse_points(env.get(ENV_VAR, "0"))
+        points = frozenset(p for p in points if tables[p])
         return cls(points, tables, parse_ctas(env.get(f"{ENV_VAR}_CTAS", "")))
 
 

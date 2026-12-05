@@ -80,9 +80,32 @@ def test_switch_parsing():
     for bad in ("8", "0-8:4", "8-4:4", "8:x", "8:4.101"):
         with pytest.raises(ValueError):
             pf.batch_table(bad)
-    assert pf.parse_ctas("1,2,3") == {"attention_moe": 1, "oproj_down": 2, "next_attention": 3}
-    with pytest.raises(ValueError):
-        pf.parse_ctas("1,2")
+    # The fourth value is moe_tail's; without it that point keeps its default.
+    ctas = {"attention_moe": 1, "oproj_down": 2, "next_attention": 3}
+    assert pf.parse_ctas("1,2,3") == {**ctas, "moe_tail": pf.DEFAULT_CTAS["moe_tail"]}
+    assert pf.parse_ctas("1,2,3,4") == {**ctas, "moe_tail": 4}
+    for bad in ("1,2", "1,2,3,4,5", "1,2,0"):
+        with pytest.raises(ValueError):
+            pf.parse_ctas(bad)
+
+
+def test_moe_tail_point_needs_its_table():
+    """``moe_tail`` has no default table, so the switch alone does not enable it."""
+    pf = _l2pf()
+    others = frozenset(pf.POINTS) - {"moe_tail"}
+    config = pf.L2PrefetchConfig.from_env({"TRTLLM_K3_L2PF_V2": "1"})
+    assert config.points == others and config.tables["moe_tail"] == {}
+    assert pf.L2PrefetchConfig.from_env({"TRTLLM_K3_L2PF_V2": "moe_tail"}).points == frozenset()
+    assert pf.L2PrefetchConfig.from_env({}, points=frozenset(pf.POINTS)).points == others
+    env = {"TRTLLM_K3_L2PF_V2": "1", "TRTLLM_K3_L2PF_V2_MOE_TAIL": "1-16:7"}
+    config = pf.L2PrefetchConfig.from_env(env)
+    assert config.points == frozenset(pf.POINTS)
+    assert config.tables["moe_tail"] == {m: (7, None) for m in range(1, 17)}
+    # The tail is on the critical path, like the front and the shared expert.
+    assert "moe_tail" in pf.URGENT_POINTS
+    # The other points' tables are as before.
+    defaults = pf.L2PrefetchConfig.from_env({}).tables
+    assert config.tables == {**defaults, "moe_tail": config.tables["moe_tail"]}
 
 
 def test_capped_ranges():
@@ -160,9 +183,14 @@ def test_switch_off_join_does_nothing(monkeypatch):
 def test_switch_on_wires_moe_layers(monkeypatch):
     mkl = _mkl()
     monkeypatch.setattr(mkl, "_K31_L2PF", True)
+    points = frozenset(_l2pf().POINTS)
+    # moe_tail joins the points only with a table of its own.
+    monkeypatch.setenv("TRTLLM_K3_L2PF_V2_MOE_TAIL", "1-16:7")
+    assert mkl._k3_l2pf_controller(_stand_in_model()).config.points == points
+    monkeypatch.delenv("TRTLLM_K3_L2PF_V2_MOE_TAIL")
     model = _stand_in_model()
     controller = mkl._k3_l2pf_controller(model)
-    assert controller is not None and controller.config.points == frozenset(_l2pf().POINTS)
+    assert controller is not None and controller.config.points == points - {"moe_tail"}
     assert all(layer._l2pf is controller for layer in model.layers)
     dense, kda_moe, mla_moe = model.layers[0], model.layers[2], model.layers[1]
     assert not hasattr(dense.linear_attn, "l2pf_attention_hook")
@@ -184,9 +212,13 @@ def _linear(rows, cols):
     return SimpleNamespace(weight=weight, weight_scale=scale, _low_m_weight_scale=None)
 
 
+_TAIL_TP, _TAIL_RANK = 8, 3
+
+
 def _weights_model():
     """Layers 0 (KDA, MoE), 1 (MLA, MoE), 2 (KDA, MoE) with small CPU weights; the sharded MoE
-    front serves none of their forwards (no ``_k31f_weight``)."""
+    front serves none of their forwards (no ``_k31f_weight``); the fused MoE tail takes them as
+    rank 3 of 8."""
     runtime = _mkl().KimiK3MoERuntime
     moe_group = {}
     latent_stream = object()
@@ -200,9 +232,18 @@ def _weights_model():
             latent_down_stream=latent_stream,
             _moe_group=moe_group,
             _k31f_weight=None,
+            hidden_size=64,
+            routed_expert_up_proj=torch.nn.Linear(32, 64, bias=False, dtype=torch.bfloat16),
+            _fused_tail_wanted=True,
+            _fused_tail_mapping=SimpleNamespace(tp_size=_TAIL_TP, tp_rank=_TAIL_RANK),
         )
-        # The point weights ask the MoE block whether its sharded front serves the rows.
-        for name in ("k31_sharded_front_weight", "k31_sharded_front_reads_shared_gate_up"):
+        # The point weights ask the MoE block whether its sharded front serves the rows, and which
+        # rows its fused tail reads.
+        for name in (
+            "k31_sharded_front_weight",
+            "k31_sharded_front_reads_shared_gate_up",
+            "fused_tail_up_rows",
+        ):
             setattr(moe, name, types.MethodType(getattr(runtime, name), moe))
         moe_group[i] = moe
         if is_kda:
@@ -282,6 +323,51 @@ def test_point_weights_in_read_order(monkeypatch):
     assert _ids(tensors_for("next_attention", 1)) == _ids(kda)
     # No next layer.
     assert tensors_for("next_attention", 2) == []
+
+
+def test_moe_tail_point_reads_this_ranks_up_rows(monkeypatch):
+    """``moe_tail`` prefetches what the fused tail loads: this rank's ``hidden / TP`` rows of the
+    latent up-projection, for the token counts the tail takes and only where it runs."""
+    mkl = _mkl()
+    monkeypatch.setattr(mkl, "_K3_MOE_L2_PREFETCH", frozenset())
+    monkeypatch.setattr(mkl, "_K3_MOE_L2_PREFETCH_NEXT_MLA", False)
+    from tensorrt_llm._torch.modules.kimi_k3_moe_tail.latent_moe_tail import (
+        fused_tail_dispatch_max_tokens,
+    )
+
+    model = _weights_model()
+    moe = model.layers[1].block_sparse_moe
+
+    def tensors_for(m=8, layer_idx=1):
+        return mkl._k3_l2pf_tensors(lambda: model, "moe_tail", layer_idx, m)
+
+    up = moe.routed_expert_up_proj.weight
+    shard = moe.hidden_size // _TAIL_TP
+    (rows,) = tensors_for()
+    assert rows.shape == (shard, up.shape[1]) and rows.is_contiguous()
+    assert rows.data_ptr() == up[_TAIL_RANK * shard].data_ptr()
+    # Every token count the tail takes, and no other.
+    limit = fused_tail_dispatch_max_tokens(_TAIL_TP)
+    assert len(tensors_for(1)) == len(tensors_for(limit)) == 1
+    assert tensors_for(0) == [] and tensors_for(limit + 1) == []
+    # The other points do not read the up-projection.
+    for point in ("attention_moe", "oproj_down", "next_attention"):
+        others = mkl._k3_l2pf_tensors(lambda: model, point, 1, 8)
+        assert all(t.data_ptr() != rows.data_ptr() for t in others)
+    # Nothing where the fused tail is off, for a TP size it does not serve, or where the
+    # up-projection is not the BF16 weight it reads (the FP8 weight-read conversion).
+    moe._fused_tail_wanted = False
+    assert tensors_for() == []
+    moe._fused_tail_wanted = True
+    moe._fused_tail_mapping = SimpleNamespace(tp_size=2, tp_rank=1)
+    assert tensors_for() == []
+    moe._fused_tail_mapping = SimpleNamespace(tp_size=_TAIL_TP, tp_rank=_TAIL_RANK)
+    moe.routed_expert_up_proj = _linear(64, 32)
+    assert tensors_for() == []
+    moe.routed_expert_up_proj = torch.nn.Linear(32, 64, bias=False)
+    assert tensors_for() == []
+    # No such layer.
+    assert tensors_for(layer_idx=7) == []
 
 
 # ---------------------------------------------------------------------------
@@ -377,6 +463,7 @@ def test_controller_caps_shares_and_gates():
         assert controller.fork("next_attention", 3, 8)
         assert not controller.fork("next_attention", 3, 16)
         assert not controller.fork("attention_moe", 3, 8)  # no table entry for that point
+        assert not controller.fork("moe_tail", 3, 8)
         assert controller.fork("oproj_down", 3, 8)
         assert controller.pending
         # Front / shared points: a stream of higher priority, the max-shared carveout.
@@ -390,8 +477,8 @@ def test_controller_caps_shares_and_gates():
 
 @needs_sm100
 def test_controller_forks_capture_and_replay():
-    """Forks on the two prefetch streams next to main-stream work, joined at the end: eager (the
-    warmup builds the tables), then captured into a CUDA graph and replayed."""
+    """Forks of every point on the two prefetch streams next to main-stream work, joined at the
+    end: eager (the warmup builds the tables), then captured into a CUDA graph and replayed."""
     pytest.importorskip("cutlass")
     from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
 
@@ -410,6 +497,7 @@ def test_controller_forks_capture_and_replay():
             assert controller.fork("attention_moe", layer, 16)
             y.add_(1.0)
             assert controller.fork("oproj_down", layer, 16)
+            assert controller.fork("moe_tail", layer, 16)
             y.mul_(0.5)
             assert controller.fork("next_attention", layer, 16)
         controller.join()

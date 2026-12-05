@@ -146,6 +146,7 @@ from ..modules.kimi_k3_moe_tail import (
     UnfinalizedRoutedOutput,
     fused_tail_unsupported_reason,
 )
+from ..modules.kimi_k3_moe_tail.latent_moe_tail import fused_tail_dispatch_max_tokens
 from ..modules.kimi_k3_router_input import router_input_fp32
 from ..modules.kimi_kda import KimiKDALinearAttention
 from ..modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
@@ -2603,6 +2604,21 @@ class KimiK3MoERuntime(nn.Module):
         if not self._fused_tail.can_run(hidden_states.shape[0]):
             return None
         return self._fused_tail
+
+    def fused_tail_up_rows(self, num_tokens: int) -> Optional[torch.Tensor]:
+        """This rank's rows of the latent up-projection weight, which the fused tail of a ``num_tokens``-token
+        forward reads once the routed experts are done (``KimiK3LatentMoETail``: ``hidden / TP`` rows from
+        ``rank * hidden / TP``), or ``None`` where the fused tail does not take such a forward."""
+        if not self._fused_tail_wanted:
+            return None
+        up = self.routed_expert_up_proj
+        if not isinstance(up, nn.Linear) or up.weight.dtype != torch.bfloat16:
+            return None
+        mapping = self._fused_tail_mapping
+        if not 1 <= num_tokens <= fused_tail_dispatch_max_tokens(mapping.tp_size):
+            return None
+        shard = self.hidden_size // mapping.tp_size
+        return up.weight.narrow(0, mapping.tp_rank * shard, shard)
 
     def _next_moe_layer(self) -> Optional["KimiK3MoERuntime"]:
         """The MoE runtime of the next MoE layer of this model, if any."""
@@ -5534,6 +5550,8 @@ class KimiLinearDecoderLayer(nn.Module):
         if self._l2pf is not None and self.is_moe:
             # TRTLLM_K3_L2PF_V2: this layer's MoE front, once the attention output is mixed in.
             self._l2pf.fork("oproj_down", self.layer_idx, hidden_states.shape[0])
+            # ... and what its MoE tail reads when the routed experts end (only with a moe_tail table).
+            self._l2pf.fork("moe_tail", self.layer_idx, hidden_states.shape[0])
         if self.is_moe and _K3_FUSE_MOE_RESIDUAL and not torch.compiler.is_compiling():
             prefix_sum = self.block_sparse_moe(
                 hidden_states,
@@ -5779,7 +5797,8 @@ def _k3_l2pf_tensors(
     """The weights ``TRTLLM_K3_L2PF_V2`` prefetches at ``point`` of layer ``layer_idx`` for
     ``num_tokens`` tokens, in the order their kernels read them, without those an older prefetch
     switch already covers there: ``attention_moe`` the layer's MoE front (router, latent_down) and
-    shared expert, ``oproj_down`` its MoE front, ``next_attention`` the next layer's attention. Where the sharded MoE
+    shared expert, ``oproj_down`` its MoE front, ``moe_tail`` this rank's rows of its latent up-projection where
+    the fused MoE tail takes the forward, ``next_attention`` the next layer's attention. Where the sharded MoE
     front serves the rows, the MoE front is its weight (this rank's head rows)."""
     model = model_ref()
     if model is None:
@@ -5797,6 +5816,9 @@ def _k3_l2pf_tensors(
     if layer is None or not layer.is_moe:
         return []
     moe = layer.block_sparse_moe
+    if point == "moe_tail":
+        rows = moe.fused_tail_up_rows(num_tokens)
+        return [] if rows is None else [rows]
     if _k3_l2pf_front_covered(moe, num_tokens):
         return []
     sharded = moe.k31_sharded_front_weight(num_tokens)
@@ -5833,9 +5855,8 @@ def _k3_l2pf_controller(model: "KimiLinearModel") -> Optional[L2PrefetchControll
             attn.l2pf_attention_hook = functools.partial(
                 controller.fork, "attention_moe", layer.layer_idx
             )
-    logger.info(
-        f"TRTLLM_K3_L2PF_V2: decode L2 prefetch at {sorted(config.points)}, CTAs {config.ctas}"
-    )
+    ctas = {point: count for point, count in config.ctas.items() if point in config.points}
+    logger.info(f"TRTLLM_K3_L2PF_V2: decode L2 prefetch at {sorted(config.points)}, CTAs {ctas}")
     return controller
 
 
