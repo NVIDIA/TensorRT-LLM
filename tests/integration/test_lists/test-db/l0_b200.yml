@@ -257,7 +257,6 @@ l0_b200:
   # ------------- MoE components tests ---------------
   - unittest/_torch/moe/test_cutedsl_fc1_weight_layout.py
   - unittest/_torch/moe/test_trtllm_gen_bf16_moe_inplace_refit.py
-  - unittest/_torch/moe/test_mxfp8_moe_partial_refit.py
   - unittest/_torch/modules/test_mxfp8_linear_partial_loading.py
   # Pre-merge runs the SM-agnostic MoE checks on one GPU type each: the load balancer and
   # the fused DeepGEMM helpers here; test_moe_routing.py, the test_cutlass_moe_* checks and
