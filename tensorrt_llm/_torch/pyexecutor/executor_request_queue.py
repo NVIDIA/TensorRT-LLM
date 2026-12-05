@@ -475,6 +475,22 @@ class ExecutorRequestQueue:
                 self._inflight_request_ids.discard(parent_id)
                 self._admission_ids.pop(parent_id, None)
 
+    def release_remaining_request_ids_at_shutdown(self) -> set[int]:
+        """Discard outstanding reservations once the executor has stopped.
+
+        Returns:
+            IDs whose registered response routes also need to be released.
+        """
+        with self.enqueue_lock:
+            if self.active:
+                raise RuntimeError("Cannot release request IDs before shutdown")
+            remaining_ids = self._inflight_request_ids.copy()
+            self._inflight_request_ids.clear()
+            self._remaining_request_ids.clear()
+            self._parent_request_ids.clear()
+            self._admission_ids.clear()
+            return remaining_ids
+
     def enqueue_requests(self, requests: List[ExecutorRequest]) -> List[int]:
         """
         Enqueue new requests

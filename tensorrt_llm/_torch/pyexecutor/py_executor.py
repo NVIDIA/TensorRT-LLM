@@ -4922,6 +4922,13 @@ class PyExecutor:
         # Responses held for the next GPU wait go out first.
         self._stage_responses = False
         self._flush_staged_responses()
+        request_queue = getattr(self, "executor_request_queue", None)
+        if (request_queue is not None and not request_queue.active
+                and getattr(self, "_event_loop_completed", False)
+                and self.dist.rank == 0):
+            for request_id in request_queue.release_remaining_request_ids_at_shutdown(
+            ):
+                self._response_channel.release(request_id)
         # Wake any waiters in await_responses BEFORE potentially-blocking
         # work below. If wait_on_pp_send_handles hangs (e.g. after a
         # crash leaves PP send handles in a bad state), the await loop

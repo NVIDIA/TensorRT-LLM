@@ -32,6 +32,7 @@ from tensorrt_llm._torch.models.modeling_multimodal_mixin import EncoderGroup, M
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequestState,
+    LlmResponse,
     executor_request_to_llm_request,
 )
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
@@ -634,26 +635,52 @@ def test_pp_context_microbatch_keeps_id_until_resources_are_updated(
     assert executor.executor_request_queue.enqueue_request(new_request()) == request_id
 
 
+@pytest.mark.parametrize("peer_owned", [False, True], ids=["rank-zero", "adp-peer"])
 def test_pp_shutdown_discards_unhandled_microbatch_and_retires_id(
     monkeypatch: pytest.MonkeyPatch,
+    peer_owned: bool,
 ) -> None:
     executor = _loop_executor(monkeypatch)
-    executor.dist = Mock(rank=0, pp_rank=0, pp_size=2, tp_size=1, cp_size=1, world_size=2)
+    executor.dist = Mock(
+        rank=int(peer_owned),
+        pp_rank=0,
+        pp_size=2,
+        tp_size=1,
+        cp_size=1,
+        world_size=4 if peer_owned else 2,
+        is_first_pp_rank=True,
+        mapping=SimpleNamespace(pp_rank=0, cp_rank=0),
+    )
+    executor.enable_attention_dp = peer_owned
+    if peer_owned:
+        executor.scheduler = Mock()
     executor._pp_rebalance_drain_iters = None
     executor.num_micro_batches = 2
     executor.unhandled_batch_counter = 0
     executor._fetch_and_activate_new_requests = Mock(return_value=[])
     executor.disagg.has_retiring_gen_receives = False
     executor.waiting_queue = FCFSWaitingQueue()
-    executor.is_shutdown = True
-    executor._response_channel = ResponseChannel()
+    executor.canceled_req_ids = []
+    executor._pending_request_id_releases = []
     executor.gather_all_responses = False
-    executor.executor_request_queue = ExecutorRequestQueue(
-        dist=executor.dist,
+    admitting_queue = ExecutorRequestQueue(
+        dist=Mock(rank=0),
         max_batch_size=4,
         enable_iter_perf_stats=False,
         batch_wait_timeout_ms=0,
     )
+    executor.executor_request_queue = (
+        ExecutorRequestQueue(
+            dist=executor.dist,
+            max_batch_size=4,
+            enable_iter_perf_stats=False,
+            batch_wait_timeout_ms=0,
+        )
+        if peer_owned
+        else admitting_queue
+    )
+    response_channel = ResponseChannel()
+    executor._response_channel = ResponseChannel() if peer_owned else response_channel
     request_id = 1 << 40
 
     def new_request() -> Request:
@@ -664,12 +691,15 @@ def test_pp_shutdown_discards_unhandled_microbatch_and_retires_id(
             disagg_request_id=request_id,
         )
 
-    executor.executor_request_queue.enqueue_request(new_request())
-    item = executor.executor_request_queue.request_queue.get_nowait()
+    admitting_queue.enqueue_request(new_request())
+    item = admitting_queue.request_queue.get_nowait()
     request = executor_request_to_llm_request(
         item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
     )
-    executor._response_channel.register([request_id], Mock())
+    route = Mock()
+    response_channel.register([request_id], route)
+    response = LlmResponse(request_id=request_id, client_id=17)
+    staged_responses = response_channel.route([(request_id, response)])
     batch = ScheduledRequests()
     batch.context_requests_chunking = [request]
     executor.micro_batches = [SimpleNamespace(scheduled_requests=batch), None]
@@ -680,9 +710,17 @@ def test_pp_shutdown_discards_unhandled_microbatch_and_retires_id(
     executor._do_terminate_request(request)
 
     assert executor._overlap_deferred_request_id_releases == {id(request): request}
-    assert request_id in executor._response_channel.result_wait_queues
+    assert request_id in response_channel.result_wait_queues
     with pytest.raises(ValueError, match="already in use"):
-        executor.executor_request_queue.enqueue_request(new_request())
+        admitting_queue.enqueue_request(new_request())
+
+    admitting_queue.enqueue_shutdown_request()
+    if peer_owned:
+        executor.executor_request_queue.enqueue_shutdown_request()
+    shutdown_item = executor.executor_request_queue.request_queue.get_nowait()
+    assert shutdown_item.is_shutdown_request
+    executor._handle_special_queue_items([shutdown_item])
+    assert executor.is_shutdown and not admitting_queue.active
 
     executor._executor_loop_pp()
 
@@ -691,8 +729,37 @@ def test_pp_shutdown_discards_unhandled_microbatch_and_retires_id(
     assert executor.previous_batch is None
     assert executor._overlap_request_id_holds == {}
     assert executor._overlap_deferred_request_id_releases == {}
-    assert request_id not in executor._response_channel.result_wait_queues
-    assert executor.executor_request_queue.enqueue_request(new_request()) == request_id
+
+    admitting_executor = executor if not peer_owned else object.__new__(PyExecutor)
+    if peer_owned:
+        assert executor._pending_request_id_releases == [(request_id, None)]
+        assert request_id in admitting_queue._inflight_request_ids
+        assert request_id in response_channel.result_wait_queues
+        admitting_executor.dist = SimpleNamespace(rank=0)
+        admitting_executor._event_loop_completed = True
+        admitting_executor.num_micro_batches = 0
+    else:
+        admitting_executor.send_handles = [None, None]
+        admitting_executor.send_schedule_handles = [None, None]
+        admitting_executor.send_expected_batch_num_handles = [None, None]
+
+    admitting_executor.executor_request_queue = admitting_queue
+    admitting_executor._response_channel = response_channel
+    admitting_executor._staged_responses = staged_responses
+    admitting_executor._intake_window = threading.Event()
+    admitting_executor.shutdown_event = threading.Event()
+    admitting_executor._executor_events = None
+    admitting_executor._executor_loop_cleanup()
+
+    assert admitting_executor.shutdown_event.is_set()
+    assert admitting_executor._staged_responses == []
+    assert response_channel.responses[request_id] == [response]
+    route.put_response.remote.assert_called_once_with(response.client_id, response)
+    assert request_id not in response_channel.result_wait_queues
+    assert admitting_queue._inflight_request_ids == set()
+    assert admitting_queue._remaining_request_ids == {}
+    with pytest.raises(AssertionError, match="already been shutdown"):
+        admitting_queue.enqueue_request(new_request())
 
 
 def _response_gather_entries(executor):

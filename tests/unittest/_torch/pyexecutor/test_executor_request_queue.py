@@ -391,6 +391,28 @@ def test_enqueue_request_after_shutdown(executor_queue):
         executor_queue.enqueue_request(Mock())
 
 
+def test_shutdown_releases_parent_and_child_request_ids(integration_queue):
+    request_id = 1 << 40
+    integration_queue.enqueue_request(
+        _native_request(request_id, num_return_sequences=2))
+    (child_id, ) = integration_queue.request_queue.get_nowait().child_req_ids
+
+    with pytest.raises(RuntimeError, match="before shutdown"):
+        integration_queue.release_remaining_request_ids_at_shutdown()
+    assert integration_queue._inflight_request_ids == {request_id, child_id}
+
+    integration_queue.enqueue_shutdown_request()
+    assert integration_queue.release_remaining_request_ids_at_shutdown() == {
+        request_id, child_id
+    }
+    assert integration_queue._inflight_request_ids == set()
+    assert integration_queue._remaining_request_ids == {}
+    assert integration_queue._parent_request_ids == {}
+    assert integration_queue._admission_ids == {}
+    with pytest.raises(AssertionError, match="already been shutdown"):
+        integration_queue.enqueue_request(_native_request(request_id))
+
+
 def test_sleep_wakeup_admission_state_rejects_direct_enqueue(executor_queue):
     """Admission stays closed from PARKING until the matching wakeup completes."""
     executor_queue.begin_sleep_transition(["model", "kv_cache"])
