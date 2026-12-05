@@ -64,6 +64,7 @@ from .backends.interface import AttentionBackend, PositionalEmbeddingParams, Pre
 from .backends.sparse.hooks import get_sparse_mla_hooks
 from .backends.sparse.mixed_precision_high_rows import store_mixed_precision_high_rows
 from .backends.utils import create_attention
+from .mla_rope_hadamard import mla_rope_hadamard_enabled, reject_mla_rope_hadamard
 from .rotary_embedding import RotaryEmbedding
 
 _MIN_STRIDED_KV_EXPAND_TOKENS = 4096
@@ -885,6 +886,18 @@ class MLA(nn.Module):
         self.rope_fusion = self.mqa.support_fused_rope()
         self.rotary_emb = None
         self.apply_rotary_emb = not self.rope_fusion
+        # TRTLLM_MLA_ROPE_HADAMARD=1 takes effect in the MLA RoPE kernels of the TRTLLM backend; a
+        # latent without a RoPE part has nothing to mix.
+        if mla_rope_hadamard_enabled() and self.qk_rope_head_dim > 0:
+            if self.kv_cache_dtype == "fp8_ds_mla":
+                reject_mla_rope_hadamard("MLA with the fp8_ds_mla KV cache")
+            for backend in (self.mha, self.mqa):
+                if backend is not None and not backend.supports_mla_rope_mixing():
+                    reject_mla_rope_hadamard(
+                        f"MLA on the {type(backend).__name__} attention backend"
+                    )
+            if self.apply_rotary_emb:
+                reject_mla_rope_hadamard("MLA with the RoPE applied by the module")
         if self.apply_rotary_emb:
             self.rotary_emb = RotaryEmbedding(
                 pos_embd_params.rope,
@@ -929,6 +942,8 @@ class MLA(nn.Module):
         )
         mla_weight_dtype = torch.float8_e4m3fn if has_fp8_block_scales else self.dtype
         if _uses_dense_fp4_mla(self):
+            # Its cache updates apply the RoPE in kernels of their own.
+            reject_mla_rope_hadamard("dense FP4 MLA (an NVFP4 KV cache without sparse attention)")
             # The absorption weights follow kv_b_proj: BF16, or FP8 with
             # 128x128 block scales. Generation has a BMM for each that writes
             # into the same fused Q slice, and the context path expands KV

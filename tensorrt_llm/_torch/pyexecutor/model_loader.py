@@ -40,6 +40,7 @@ from tensorrt_llm.models.modeling_utils import QuantAlgo
 from tensorrt_llm.quantization.utils.fp4_utils import float4_e2m1x2
 
 from ...llmapi.llm_args import CheckpointIOPolicy, LoadFormat
+from ..attention.mla_rope_hadamard import reject_mla_rope_hadamard
 from ..locality_domain.policy import LocalityDomainPolicy
 from ..memory.monitor import claims as monitor_claims
 from ..memory.monitor import names as monitor_names
@@ -260,6 +261,10 @@ def validate_and_set_kv_cache_quant(model_config: ModelConfig,
         # format; a drafter inherits this KV dtype from the model, as for every KV dtype.
         # TODO: keep drafters that are not MTP in the mixed-precision high dtype on every backend.
         mapped_pyt_quant = _KV_CACHE_MAP[pyt_kv_cache_dtype.split("_")[1]]
+        # Their high pool takes the generation tokens' k_pe rotated without the RoPE mixing.
+        reject_mla_rope_hadamard(
+            f"the high pool of a {pyt_kv_cache_dtype} KV cache with "
+            f"{sparse_attention_config.algorithm} sparse attention")
 
     effective_kv_cache_quant = (kv_cache_quant if pyt_kv_cache_dtype == "auto"
                                 else mapped_pyt_quant)

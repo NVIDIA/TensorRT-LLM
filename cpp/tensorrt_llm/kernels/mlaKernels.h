@@ -216,6 +216,13 @@ template <typename T>
 void invokeMLARoPEInplace(T* data, int32_t const* position_ids, float const* cos_sin_cache, int num_tokens,
     int num_heads, int nope_dim, int rope_dim, bool inverse, bool is_neox, cudaStream_t stream);
 
+//! Whether TRTLLM_MLA_ROPE_HADAMARD=1 is set. The MLA RoPE kernels that rotate both Q and K of a 512 + 64
+//! latent then store the RoPE part in a mixed basis, and the other MLA RoPE kernels reject the setting.
+//! The environment is read once per process; Python reads this same value through the
+//! `trtllm::mla_rope_hadamard_enabled` op. The setting changes what the KV cache holds, so every reader
+//! of a KV cache, such as the generation server of a disaggregated deployment, must use its writer's.
+bool mlaRopeHadamardEnabled();
+
 } // namespace kernels
 
 TRTLLM_NAMESPACE_END

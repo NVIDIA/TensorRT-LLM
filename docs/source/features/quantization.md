@@ -139,6 +139,50 @@ The setting changes the values stored in the KV cache, so servers that exchange
 KV caches, such as the context and generation servers of a disaggregated
 deployment, must use the same one.
 
+#### MLA RoPE Mixing for Quantized KV Caches
+
+The RoPE part of an MLA key has 64 coordinates, and a few of them, the
+low-frequency pairs, carry most of each attention score. When the KV cache
+stores this part in FP8 (an FP8 KV cache, or the `fp8rope` records of an NVFP4
+KV cache), the rounding errors of these few coordinates add up instead of
+averaging out.
+
+`TRTLLM_MLA_ROPE_HADAMARD=1` makes the MLA RoPE kernels of the TRTLLM attention
+backend multiply the rotated RoPE part of every query head and of every key by
+one orthogonal matrix, an 8 × 8 Hadamard matrix scaled by 1/√8 over the
+coordinates {j, j + 8, …, j + 56}, before it is stored or quantized. In exact
+arithmetic the attention scores do not change, while the rounding error is
+spread over the head. The size and the format of the KV cache do not change. On
+GLM-5.3-NVFP4 with an NVFP4 `fp8rope` KV cache it cut the attention-output error
+from 13.6% to 10.2% (FP8 KV cache: 11.5% to 7.4%), for about 1.4 ns per token
+and layer in the context append kernel, about 0.1% of a prefill. The switch is
+experimental and off by default; a process reads it once, when the first MLA
+RoPE kernel or check needs it.
+
+It applies to MLA layers with a 512 + 64 latent (DeepSeek-V3 family, GLM-5) of
+the built-in model implementations on the TRTLLM attention backend, with BF16 or
+FP16 activations and a KV cache in the model's dtype or in FP8, or an NVFP4 KV
+cache with DSA sparse attention (`fp8rope` records or the `residual` layout).
+Layers without a RoPE part have nothing to mix and are left alone.
+
+While it is set, the Modeling V2 router declines every ModelCore of a model
+whose MLA latent has a RoPE part, since a ModelCore applies the RoPE with
+kernels of its own: `modeling_v2: auto` builds the built-in implementation
+instead, which can be slower where a ModelCore is the default (for example
+GLM-5.2/5.3-NVFP4 on some B300 and Rubin configurations, or Kimi K3), and
+`require` fails, as does a model without a built-in implementation (Kimi K3.1).
+
+Every other path that applies the MLA RoPE fails with an error instead of
+running without the mixing: when the layer is built, the other attention
+backends (such as `VANILLA` and `FLASHINFER`), the `fp8_ds_mla` KV cache, the
+DeepSeek-V4 latent and dense FP4 MLA (an NVFP4 KV cache without sparse
+attention); when the model loads, a mixed-precision KV cache with DSA or
+DeepSeek-V4 sparse attention; and at their first call, the fused kv-norm and
+in-place MLA RoPE kernels and FP32 activations. The setting changes the values
+stored in the KV cache, so servers that exchange KV caches, such as the context
+and generation servers of a disaggregated deployment, must use the same one;
+nothing checks this across servers.
+
 #### NVFP4_PLUS MoE from MXFP4 Checkpoints
 
 On Rubin (SM107), the routed experts of an MXFP4 checkpoint can run as NVFP4_PLUS:
