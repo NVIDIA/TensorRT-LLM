@@ -489,6 +489,44 @@ def test_ml4_mx_gemv_rejects_unsupported_ar_split() -> None:
         gemv_mod._run(x, w, ws, cfg=(8, 3, False, 1), ar=(0, 0, 0, 16, 8, 1))
 
 
+def test_decode_target_ugpu_gate_reads_model_config(monkeypatch) -> None:
+    """`DecodeTarget.__init__` reads every uGPU gate input from ModelConfig, not the inner core."""
+    from dataclasses import replace as dc_replace
+
+    from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp import (  # noqa: E501
+        modeling as tp_mod,
+    )
+
+    dspark3 = SimpleNamespace(max_draft_len=3)
+    mapping = _mapping("tp", 8)
+    mc = dc_replace(_model_cfg(mapping, spec_config=dspark3), max_batch_size=2, use_cuda_graph=True)
+    core = SimpleNamespace(
+        model_config=mc,
+        w={
+            "embed": SimpleNamespace(device=torch.device("cuda:0")),
+            "l0_attn_norm": SimpleNamespace(device=torch.device("cuda:0")),
+        },
+    )
+    placed: list[dict] = []
+    monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+    monkeypatch.setattr(tp_mod.torch.cuda, "Stream", lambda: object())
+    monkeypatch.setattr(tp_mod.torch.cuda, "Event", lambda: object())
+    monkeypatch.setattr(tp_mod, "_layer_views", lambda _core: [])
+    monkeypatch.setattr(tp_mod, "_precompile_target_gemv", lambda _core, _layers: None)
+    monkeypatch.setattr(tp_mod, "_build_moe_engines", lambda _core, _layers, _dev, _mode: ({}, {}))
+    monkeypatch.setattr(tp_mod, "step_contract_enabled", lambda: False)
+    monkeypatch.setattr(
+        tp_mod._weights,
+        "place_target_ugpu_weights",
+        lambda _layers, **kw: placed.append(kw) or None,
+    )
+    tp_mod.DecodeTarget(core)
+    assert len(placed) == 1
+    assert placed[0]["moe_locality_mode"] == "auto"
+    assert placed[0]["max_decode_rows"] == 8
+    assert placed[0]["use_cuda_graph"] is True
+
+
 def test_auto_ugpu_placement_degrades_gracefully_on_unsupported_device(monkeypatch) -> None:
     """`moe_locality_mode='auto'` respects DISABLE_LOCALITY_DOMAINS, AttributeError, and gate."""
     from tensorrt_llm._torch.modeling_v2.models.mistral_large4.mistral_large_4_nvfp4__sm_107__tp import (  # noqa: E501
@@ -504,15 +542,33 @@ def test_auto_ugpu_placement_degrades_gracefully_on_unsupported_device(monkeypat
     # Gate helper tests (decode rows = max_batch_size * tokens_per_gen_step, graphs, disagg role).
     dspark3 = SimpleNamespace(max_draft_len=3)
     cases = [
-        (SimpleNamespace(max_batch_size=16, use_cuda_graph=True), None, None, "none"),
-        (SimpleNamespace(max_batch_size=2, use_cuda_graph=True), dspark3, None, "n_split"),
-        (SimpleNamespace(max_batch_size=8, use_cuda_graph=True), dspark3, None, "none"),
-        (SimpleNamespace(max_batch_size=2, use_cuda_graph=False), dspark3, None, "none"),
-        (SimpleNamespace(max_batch_size=2, use_cuda_graph=True), dspark3, "context", "none"),
-        (SimpleNamespace(max_batch_size=None, use_cuda_graph=True), dspark3, None, "none"),
+        (SimpleNamespace(max_batch_size=16, use_cuda_graph=True, spec_config=None), None, "none"),
+        (
+            SimpleNamespace(max_batch_size=2, use_cuda_graph=True, spec_config=dspark3),
+            None,
+            "n_split",
+        ),
+        (SimpleNamespace(max_batch_size=8, use_cuda_graph=True, spec_config=dspark3), None, "none"),
+        (
+            SimpleNamespace(max_batch_size=2, use_cuda_graph=False, spec_config=dspark3),
+            None,
+            "none",
+        ),
+        (
+            SimpleNamespace(max_batch_size=2, use_cuda_graph=True, spec_config=dspark3),
+            "context",
+            "none",
+        ),
+        (
+            SimpleNamespace(max_batch_size=None, use_cuda_graph=True, spec_config=dspark3),
+            None,
+            "none",
+        ),
     ]
-    for cfg, spec, role, expected in cases:
-        req, max_rows, use_cg = tp_mod._resolve_tp_ugpu_gate(cfg, spec, disagg_role=role)
+    for cfg, role, expected in cases:
+        if role is None:
+            monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+        req, max_rows, use_cg = tp_mod._resolve_tp_ugpu_gate(cfg, disagg_role=role)
         mode, _ = loc_mod.resolve_moe_locality_mode(
             req, 768, 128, max_decode_rows=max_rows, use_cuda_graph=use_cg
         )

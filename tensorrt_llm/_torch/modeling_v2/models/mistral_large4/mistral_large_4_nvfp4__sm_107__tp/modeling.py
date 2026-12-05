@@ -249,8 +249,7 @@ def _precompile_target_gemv(
 
 
 def _resolve_tp_ugpu_gate(
-    model_config: object,
-    spec_config: object = None,
+    model_config: ModelConfig,
     *,
     disagg_role: Optional[str] = None,
 ) -> tuple[str, Optional[int], bool]:
@@ -264,12 +263,13 @@ def _resolve_tp_ugpu_gate(
     raw_role = os.environ.get("TRTLLM_DISAGG_ROLE") if disagg_role is None else disagg_role
     if normalize_disagg_role(raw_role) == "context":
         return "none", None, False
-    max_batch_size = getattr(model_config, "max_batch_size", None)
+    max_batch_size = model_config.max_batch_size
     if max_batch_size is None:
         return "none", None, False
-    draft_len = int(getattr(spec_config, "max_draft_len", 0) or 0) if spec_config is not None else 0
+    spec_config = model_config.spec_config
+    draft_len = int(spec_config.max_draft_len or 0) if spec_config is not None else 0
     max_decode_rows = int(max_batch_size) * (1 + max(0, draft_len))
-    use_cuda_graph = bool(getattr(model_config, "use_cuda_graph", False))
+    use_cuda_graph = bool(model_config.use_cuda_graph)
     return "auto", max_decode_rows, use_cuda_graph
 
 
@@ -1276,9 +1276,7 @@ class DecodeTarget:
         self._moe_locality_mode = "none"
         dev = self._norm0.device
         if dev.type == "cuda":
-            moe_loc_req, max_decode_rows, use_cuda_graph = _resolve_tp_ugpu_gate(
-                core.model_config, core.spec_config
-            )
+            moe_loc_req, max_decode_rows, use_cuda_graph = _resolve_tp_ugpu_gate(core.model_config)
             ugpu_info = _weights.place_target_ugpu_weights(
                 self._layers,
                 moe_locality_mode=moe_loc_req,
