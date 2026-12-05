@@ -28,6 +28,7 @@ from ...flashinfer_utils import IS_FLASHINFER_AVAILABLE, get_env_enable_pdl
 from ...model_config import ModelConfig
 from ...pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from ...utils import AuxStreamType
+from ..fp8_packed_rows import Fp8PackedRows
 from ..linear import Linear, TensorParallelMode
 from ..low_m_gemm import planned_low_m_linear
 from ..low_m_gemm_plans import KIMI_K31_DECODE_PLAN
@@ -162,6 +163,11 @@ class KimiK3MLAAttention(MLA):
     # layer, called with the token count once the decode core (and the Helix exchange) is issued,
     # before the output gate and o_proj.
     l2pf_attention_hook: Optional[Callable[[int], None]] = None
+    # Whether a DSA layer with FP8 block-scale projections packs them with its indexer's projections, which
+    # it then converts to FP8 (_pack_dsa_fp8_projections). Set by a load option that converts those
+    # projections for it (TLLM_K31_LOAD_QUANTIZE=kda+mla); a layer that got its FP8 projections otherwise
+    # keeps its indexer in BF16 and stays unpacked.
+    dsa_pack_fp8_projections: bool = False
 
     def __init__(
         self,
@@ -332,7 +338,8 @@ class KimiK3MLAAttention(MLA):
         Kimi K3.1 only: its MLA layers carry a DSA indexer, K3's dense MLA does not. The hidden-state GEMM becomes
         [kv_a_proj_with_mqa | wk | weights_proj] and the normed-q_a GEMM [q_b_proj | wq_b], one launch per input
         instead of two, with wk / weights_proj in BF16 like the reference implementation. The module weights become
-        row views of the packed tensors, so no memory is added. Plain BF16 weights only.
+        row views of the packed tensors, so no memory is added. Plain BF16 weights, or with
+        ``dsa_pack_fp8_projections`` FP8 block-scale weights (``_pack_dsa_fp8_projections``).
         """
         self.dsa_packed_hidden_weight = None
         self.dsa_packed_q_weight = None
@@ -355,7 +362,11 @@ class KimiK3MLAAttention(MLA):
                 and getattr(linear, "lora", None) is None
             )
 
-        if not plain_bf16(kv_a) or self._resolve_qa_fused_scale() is not None:
+        if not plain_bf16(kv_a):
+            if self.dsa_pack_fp8_projections:
+                self._pack_dsa_fp8_projections(indexer, plain_bf16)
+            return
+        if self._resolve_qa_fused_scale() is not None:
             return
         dtype = kv_a.weight.dtype
         g_proj = getattr(self, "g_proj", None) if getattr(self, "use_output_gate", False) else None
@@ -390,6 +401,69 @@ class KimiK3MLAAttention(MLA):
             m = q_b.weight.shape[0]
             q_b.weight.data = packed_q[:m]
             indexer.wq_b.weight.data = packed_q[m:]
+            self.dsa_packed_q_weight = packed_q
+
+    def _pack_dsa_fp8_projections(self, indexer, plain_bf16: Callable) -> None:
+        """``_pack_dsa_projections`` for a layer whose kv_a_proj_with_mqa is an FP8 block-scale projection.
+
+        The packed weights are ``Fp8PackedRows``, which keep the values of the layer's FP8 projections: each
+        packed GEMM column has the values of its own projection's FP8 GEMM. The indexer's rows (wk / weights_proj
+        behind kv_a, wq_b behind q_b_proj) are plain BF16 in the checkpoint and are converted here, in the
+        128x128 blocks of the packed rows: one GEMM kernel reads one weight format. The gate's rows lie behind
+        them from a 128-row boundary, so the packed GEMM has zero columns in front of the gate's. The projections'
+        operands become row views of the packed ones, so no memory is added; the indexer's modules keep their
+        BF16 weights. No BF16 kernel plan applies; the decode steps run the FP8 low-M GEMM on the packed rows.
+        """
+
+        def operands(linear):
+            get = getattr(linear, "fp8_block_scale_operands", None)
+            if get is None or getattr(linear, "bias", None) is not None:
+                return None
+            return get()
+
+        def adopt(linear, part: Fp8PackedRows) -> None:
+            linear.weight, linear.weight_scale = part.weight, part.weight_scale
+
+        kv_a_linear, q_b_linear = self.kv_a_proj_with_mqa, getattr(self, "q_b_proj", None)
+        kv_a = operands(kv_a_linear)
+        if kv_a is None or kv_a[0].shape[0] % 16 or self._resolve_qa_fused_scale() is not None:
+            return
+        columns = kv_a[0].shape[1]
+        g_linear = (
+            getattr(self, "g_proj", None) if getattr(self, "use_output_gate", False) else None
+        )
+        gate = operands(g_linear) if self._k31_packed_gate else None
+        if gate is not None and (gate[0].shape[1] != columns or gate[0].shape[0] % 16):
+            gate = None
+        indexer_rows = torch.cat(
+            [
+                indexer.wk.weight.data.to(torch.bfloat16),
+                indexer.weights_proj.weight.data.to(torch.bfloat16),
+            ],
+            dim=0,
+        )
+        if indexer_rows.shape[1] != columns or (kv_a[0].shape[0] + indexer_rows.shape[0]) % 16:
+            return
+        packed = Fp8PackedRows.pack([kv_a, indexer_rows] + ([gate] if gate is not None else []))
+        adopt(kv_a_linear, packed[slice(*packed.ranges[0])])
+        if gate is not None:
+            # g_proj keeps working on its own (paths that bypass the packed GEMM).
+            start, stop = packed.ranges[2]
+            adopt(g_linear, packed[start:stop])
+            self.dsa_packed_gate_rows = stop - start
+        self.dsa_packed_hidden_weight = packed
+        q_b = operands(q_b_linear)
+        wq_b = indexer.wq_b
+        if (
+            q_b is not None
+            and plain_bf16(wq_b)
+            and q_b[0].shape[1] == wq_b.weight.shape[1]
+            # The two row ranges are GEMM operands of their own (forward_dsa_proj).
+            and q_b[0].shape[0] % 128 == 0
+            and wq_b.weight.shape[0] % 16 == 0
+        ):
+            packed_q = Fp8PackedRows.pack([q_b, wq_b.weight.data])
+            adopt(q_b_linear, packed_q[slice(*packed_q.ranges[0])])
             self.dsa_packed_q_weight = packed_q
 
     def forward(self, *args, **kwargs):

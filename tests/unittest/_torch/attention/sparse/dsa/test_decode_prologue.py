@@ -393,6 +393,134 @@ def test_forward_dsa_proj_defers_the_mla_query(monkeypatch, tokens):
     assert torch.equal(pools[0], pools[1])
 
 
+def _packed_fp8_rows_mla(gate_rows: int = 0):
+    """``_packed_fp4_mla`` with its packed projections as FP8 block-scale rows (``Fp8PackedRows``): kv_a, q_b
+    and the gate as FP8 projections, the indexer's rows converted as they are packed. Also returns the BF16
+    packed weights they were converted from. With a gate, 16 more rows behind the indexer's keep it off the
+    128-row boundary it would otherwise meet, so the gate's rows lie behind zero rows."""
+    from tensorrt_llm._torch.modules.fp8_packed_rows import Fp8PackedRows
+    from tensorrt_llm._utils import is_sm_100f
+
+    from .test_short_seq_mha import WEIGHT_INIT_STD
+
+    if not is_sm_100f():
+        pytest.skip("FP8 block-scale rows require SM100f")
+    mla = _packed_fp4_mla(gate_rows)
+    idx = mla.mqa.indexer
+    hidden, q = mla.dsa_packed_hidden_weight, mla.dsa_packed_q_weight
+    n_kv = mla.kv_a_proj_with_mqa.weight.shape[0]
+    n_idx = idx.wk.weight.shape[0] + idx.weights_proj.weight.shape[0]
+    m = mla.q_b_proj.weight.shape[0]
+    # The MLA projections of the fixture are not initialized.
+    hidden[:n_kv].normal_(std=WEIGHT_INIT_STD)
+    q[:m].normal_(std=WEIGHT_INIT_STD)
+
+    def fp8(rows):
+        own = Fp8PackedRows.pack([rows.contiguous()])
+        return own.weight, own.weight_scale
+
+    parts = [fp8(hidden[:n_kv]), hidden[n_kv : n_kv + n_idx]]
+    if gate_rows:
+        parts += [torch.zeros_like(hidden[:16]), fp8(hidden[n_kv + n_idx :])]
+    packed = Fp8PackedRows.pack(parts)
+    assert packed.shape[0] > hidden.shape[0] if gate_rows else packed.shape == hidden.shape
+    mla.dsa_packed_hidden_weight = packed
+    mla.dsa_packed_q_weight = Fp8PackedRows.pack([fp8(q[:m]), q[m:]])
+    return mla, hidden, q
+
+
+def _relative_error(got, want):
+    return (
+        torch.linalg.vector_norm(got.float() - want.float())
+        / torch.linalg.vector_norm(want.float())
+    ).item()
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("tokens", [1, 6, 37, 127, 300])
+@torch.inference_mode()
+def test_forward_dsa_proj_fp8_rows_follow_the_bf16_rows(monkeypatch, tokens, fused):
+    """With FP8 block-scale packed rows forward_dsa_proj returns the nine tensors of the BF16 packed rows: the
+    projections within the conversion's error, the packed gate as a column slice of the hidden-state GEMM."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import module as dsa_module
+
+    monkeypatch.setattr(dsa_module, "_DSA_FUSED_DECODE_PROLOGUE", fused)
+    mla, hidden_w, q_w = _packed_fp8_rows_mla(gate_rows=256)
+    torch.manual_seed(tokens)
+    hidden = torch.randn(tokens, hidden_w.shape[1], device="cuda").to(torch.bfloat16)
+    pos = torch.arange(tokens, dtype=torch.int32, device="cuda")
+    got = dsa_module.forward_dsa_proj(mla, pos, hidden, None)
+    x, gate = mla.dsa_packed_gate_out
+    assert x is hidden and gate.shape == (tokens, 256) and gate.stride(1) == 1
+    assert _relative_error(gate, torch.nn.functional.linear(hidden, hidden_w[-256:])) < 0.06
+    mla.dsa_packed_hidden_weight, mla.dsa_packed_q_weight = hidden_w, q_w
+    want = dsa_module.forward_dsa_proj(mla, pos, hidden, None)
+    assert len(got) == len(want) == 9
+    for i, (g, r) in enumerate(zip(got, want)):
+        assert g.shape == r.shape and g.dtype == r.dtype, i
+    # q, compressed_kv, k_pe, latent_cache; the indexer's tensors behind them are FP4 codes of these values.
+    # The query is the FP8 projection of the normed output of an FP8 projection.
+    for i in range(4):
+        assert _relative_error(got[i], want[i]) < 0.1, i
+    # The indexer's head weights (FP32) follow too.
+    assert _relative_error(got[7], want[7]) < 0.08
+
+
+@pytest.mark.parametrize("tokens", [1, 6, 37])
+@torch.inference_mode()
+def test_forward_dsa_proj_defers_the_fp8_mla_query(monkeypatch, tokens):
+    """FP8 block-scale packed rows: a call that may defer its MLA query hands ``MLA._launch_deferred_mla_q`` the
+    MLA rows of the packed weight, which runs their FP8 GEMM into the returned ``q``. The nine tensors and the
+    indexer K cache are those of the call that projects both row ranges in front of the prologue."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import module as dsa_module
+    from tensorrt_llm._torch.modules.fp8_packed_rows import Fp8PackedRows
+
+    mla, _, _ = _packed_fp8_rows_mla()
+    monkeypatch.setattr(mla, "_dsa_indexer_early", True, raising=False)
+    torch.manual_seed(tokens)
+    dev = torch.device("cuda")
+    hidden = torch.randn(tokens, mla.dsa_packed_hidden_weight.shape[1], device=dev).to(
+        torch.bfloat16
+    )
+    pos = torch.arange(tokens, dtype=torch.int32, device=dev)
+    gen = torch.Generator(device=dev).manual_seed(tokens)
+    pool, slot_k, slot_s = _k_cache_case(tokens, gen, dev)
+    pools = [pool, pool.clone()]
+
+    def metadata(p):
+        manager = SimpleNamespace(get_indexer_k_cache_buffers=lambda layer_idx: _layer_view(p))
+        return SimpleNamespace(
+            kv_cache_manager=manager,
+            slot_mapping_fp8=slot_k,
+            slot_mapping_scale=slot_s,
+            num_tokens=tokens,
+            num_generations=tokens,
+        )
+
+    outs = []
+    for defer, p in zip((False, True), pools):
+        monkeypatch.setattr(dsa_module, "_defer_mla_q_applies", lambda self, md, d=defer: d)
+        out = dsa_module.forward_dsa_proj(mla, pos, hidden, metadata(p))
+        assert mla.dsa_k_cache_written
+        if defer:
+            qr, weight, q = mla._deferred_mla_q
+            assert q is out[0]
+            packed_q = mla.dsa_packed_q_weight
+            num_mla_q = packed_q.shape[0] - mla.mqa.indexer.wq_b.weight.shape[0]
+            assert isinstance(weight, Fp8PackedRows) and weight is packed_q[:num_mla_q]
+            mla._launch_deferred_mla_q()
+        assert mla._deferred_mla_q is None
+        outs.append(out)
+    torch.cuda.synchronize()
+    assert len(outs[0]) == len(outs[1]) == 9
+    for i, (r, g) in enumerate(zip(*outs)):
+        assert g.shape == r.shape and g.dtype == r.dtype, i
+        assert torch.equal(g.contiguous().view(torch.uint8), r.contiguous().view(torch.uint8)), i
+    assert torch.equal(pools[0], pools[1])
+
+
 def test_defer_mla_q_applies_to_helix_generation_steps(monkeypatch):
     """Only a generation-only Helix step on SM100+ outside a breakable CUDA graph leaves its MLA query to the
     attention call."""

@@ -15,6 +15,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     AttentionMetadata,
 )
+from tensorrt_llm._torch.modules.fp8_packed_rows import Fp8PackedRows, packed_rows_linear
 from tensorrt_llm._torch.modules.low_m_gemm import planned_low_m_linear
 from tensorrt_llm._torch.modules.multi_stream_utils import maybe_execute_in_parallel
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
@@ -310,16 +311,19 @@ def _project_packed_q(
     indexer rows as two GEMMs (``projected_q`` the MLA query, ``split_q`` the indexer query; the same values).
 
     ``defer_mla_q``: where no planned kernel serves the packed GEMM, project the indexer rows only
-    (``projected_q`` None); the caller projects the MLA rows later (see ``_DSA_DEFER_MLA_Q``)."""
+    (``projected_q`` None); the caller projects the MLA rows later (see ``_DSA_DEFER_MLA_Q``).
+
+    FP8 block-scale rows (``Fp8PackedRows``) run as the two GEMMs at every row count: the FP8 GEMM for few rows
+    is selected per weight shape, and it serves each of the two."""
     projected_q = planned_low_m_linear(plan, qr, packed_q) if plan else None
     if projected_q is not None:
         return projected_q, None
     num_mla_q = packed_q.shape[0] - self.mqa.indexer.wq_b.weight.shape[0]
     if defer_mla_q:
-        return None, F.linear(qr, packed_q[num_mla_q:])
-    if qr.shape[0] >= _DSA_SPLIT_Q_PROJ_MIN_TOKENS:
-        split_q = F.linear(qr, packed_q[num_mla_q:])
-        return F.linear(qr, packed_q[:num_mla_q]), split_q
+        return None, packed_rows_linear(qr, packed_q[num_mla_q:])
+    if qr.shape[0] >= _DSA_SPLIT_Q_PROJ_MIN_TOKENS or isinstance(packed_q, Fp8PackedRows):
+        split_q = packed_rows_linear(qr, packed_q[num_mla_q:])
+        return packed_rows_linear(qr, packed_q[:num_mla_q]), split_q
     return F.linear(qr, packed_q), None
 
 
@@ -398,7 +402,8 @@ def forward_dsa_proj(
     self.dsa_k_cache_written = False
 
     # A model may pack the indexer's wk / weights_proj rows under kv_a_proj and its wq_b rows under q_b_proj
-    # (dsa_packed_hidden_weight / dsa_packed_q_weight, plain BF16): one GEMM per input instead of two.
+    # (dsa_packed_hidden_weight / dsa_packed_q_weight, plain BF16 or FP8 block-scale rows): one GEMM per input
+    # instead of two.
     packed_hidden = getattr(self, "dsa_packed_hidden_weight", None)
     if packed_hidden is not None and isinstance(hidden_states, torch.Tensor):
         indexer = self.mqa.indexer
@@ -407,22 +412,22 @@ def forward_dsa_proj(
             planned_low_m_linear(plan, hidden_states, packed_hidden) if plan else None
         )
         if projected_hidden is None:
-            projected_hidden = F.linear(hidden_states, packed_hidden)
+            projected_hidden = packed_rows_linear(hidden_states, packed_hidden)
+        sizes = [
+            self.q_lora_rank,
+            self.kv_lora_rank,
+            self.qk_rope_head_dim,
+            indexer.head_dim,
+            indexer.n_heads,
+        ]
+        q, compressed_kv, k_pe, indexer_k, indexer_weights = projected_hidden[
+            ..., : sum(sizes)
+        ].split(sizes, -1)
         gate_rows = getattr(self, "dsa_packed_gate_rows", 0)
-        q, compressed_kv, k_pe, indexer_k, indexer_weights, *gate = projected_hidden.split(
-            [
-                self.q_lora_rank,
-                self.kv_lora_rank,
-                self.qk_rope_head_dim,
-                indexer.head_dim,
-                indexer.n_heads,
-            ]
-            + ([gate_rows] if gate_rows else []),
-            -1,
-        )
-        if gate:
-            # The output gate's g_proj(hidden_states), packed into this GEMM; _apply_output_gate takes it.
-            self.dsa_packed_gate_out = (hidden_states, gate[0])
+        if gate_rows:
+            # The output gate's g_proj(hidden_states), packed into this GEMM as its last rows (FP8 block-scale
+            # rows hold them from a 128-row boundary, behind zero rows); _apply_output_gate takes it.
+            self.dsa_packed_gate_out = (hidden_states, projected_hidden[..., -gate_rows:])
     else:
         packed_hidden = None
         q, compressed_kv, k_pe = self.kv_a_proj_with_mqa(hidden_states).split(
@@ -536,11 +541,14 @@ def forward_dsa_proj(
         num_mla_q = packed_q.shape[0] - num_indexer_q
         if not fused_prologue or projected_q is None:
             projected_q = planned_low_m_linear(plan, qr, packed_q) if plan else None
-        if projected_q is None and qr.shape[0] >= _DSA_SPLIT_Q_PROJ_MIN_TOKENS:
+        if projected_q is None and (
+            qr.shape[0] >= _DSA_SPLIT_Q_PROJ_MIN_TOKENS or isinstance(packed_q, Fp8PackedRows)
+        ):
             # Two GEMMs on row slices of the packed weight write both outputs contiguous (the same values as
             # the packed GEMM's column slices); copying those strided slices costs more than the second launch.
-            q = F.linear(qr, packed_q[:num_mla_q])
-            indexer_q = F.linear(qr, packed_q[num_mla_q:])
+            # FP8 block-scale rows: see _project_packed_q.
+            q = packed_rows_linear(qr, packed_q[:num_mla_q])
+            indexer_q = packed_rows_linear(qr, packed_q[num_mla_q:])
         else:
             if projected_q is None:
                 projected_q = F.linear(qr, packed_q)

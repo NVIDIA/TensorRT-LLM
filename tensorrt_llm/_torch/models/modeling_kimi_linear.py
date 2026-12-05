@@ -1893,6 +1893,15 @@ class _Fp8BlockScaleWeightReadLinear(nn.Module):
         low-M GEMM on ``weight`` and ``weight_scale`` (none on SM107, where that GEMM reads a repacked scale)."""
         return Fp8BlockScaleLowMGemmRange() if _rubin_mxfp8_is_available() else self._low_m
 
+    def fp8_block_scale_operands(self) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """``(weight, weight_scale)`` as the SM100f FP8 block-scale GEMMs read them (the operands
+        ``Fp8PackedRows`` packs), transformed here if they are not yet. None on SM107, where the
+        scale has the CuTe MXFP8 layout, and for a row view of a fused projection."""
+        if _rubin_mxfp8_is_available() or self._fused_projection is not None:
+            return None
+        self.transform_weights()
+        return self.weight, self.weight_scale
+
     @staticmethod
     def quantize_weight(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """BF16 ``[out, in]`` weight -> (FP8 weight, backend-ready scale).

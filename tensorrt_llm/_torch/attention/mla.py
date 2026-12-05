@@ -2067,8 +2067,10 @@ class MLA(nn.Module):
         )
         return partial_v.view(num_tokens, self.num_heads_tp * self.v_head_dim)
 
-    def _defer_mla_q(self, qr: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> None:
-        """Leave the MLA query projection ``out = qr @ weight^T`` of this step to ``_launch_deferred_mla_q``."""
+    def _defer_mla_q(self, qr: torch.Tensor, weight, out: torch.Tensor) -> None:
+        """Leave the MLA query projection ``out = qr @ weight^T`` of this step to ``_launch_deferred_mla_q``.
+
+        ``weight`` is a plain weight tensor, or FP8 block-scale rows (``Fp8PackedRows``)."""
         self._deferred_mla_q = (qr, weight, out)
 
     def _launch_deferred_mla_q(self) -> None:
@@ -2085,7 +2087,10 @@ class MLA(nn.Module):
         qr, weight, out = pending
         if scored:
             torch.cuda.current_stream().wait_event(self._indexer_scored_event)
-        torch.mm(qr, weight.t(), out=out)
+        if isinstance(weight, torch.Tensor):
+            torch.mm(qr, weight.t(), out=out)
+        else:
+            weight.linear(qr, out=out)
 
     def _start_sparse_indexer_early(
         self, q: torch.Tensor, attn_metadata: AttentionMetadata, kwargs: dict
