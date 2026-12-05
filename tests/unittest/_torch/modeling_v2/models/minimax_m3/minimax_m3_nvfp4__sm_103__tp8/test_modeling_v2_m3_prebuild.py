@@ -9,6 +9,7 @@ The engine builds are stubbed (a real one needs a loaded checkpoint's expert buf
 own tests); the GEMVs and the scorer compile for real on the GPU.
 """
 
+import dataclasses
 from types import SimpleNamespace
 
 import pytest
@@ -28,6 +29,9 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103_
     DENSE_DOWN,
     O_PROJ,
     QKV_SPARSE,
+)
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.m3_moe import (  # noqa: E501
+    op as m3_moe_op,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp8.ops.mx_gemv import (  # noqa: E501
     op as mx_gemv,
@@ -287,3 +291,69 @@ def test_scorer_after_prebuild_never_compiles(monkeypatch, indexer_kv_dtype) -> 
             early,
         )
     torch.cuda.synchronize()
+
+
+def _loading_core(monkeypatch, num_experts: int = 4):
+    """The parts of ``MiniMaxM3Tp8ModelingV2`` its post-load processing reads: a dense layer 0 and a MoE layer 1 whose
+    experts' per-tensor scales are on the GPU; the embedding owners and the targets stubbed."""
+    w = {name: torch.ones(1, device="cuda") for name in ("embed", "l0_in_norm", "final_norm")}
+    for name in modeling._EXPERT_PER_TENSOR_SCALES:
+        w[f"l1_e_{name}"] = torch.empty(num_experts, device="cuda")
+    core = SimpleNamespace(
+        w=w,
+        num_layers=2,
+        moe_layers=frozenset({1}),
+        num_experts=num_experts,
+        swiglu_alpha=1.702,
+        swiglu_beta=1.0,
+        swiglu_limit=7.0,
+        moe_engines={},
+        _built_for=None,
+        _build_embed_owners=lambda: None,
+    )
+    for name in ("post_load_weights", "initialize_dummy_state", "_derive_moe"):
+        setattr(core, name, getattr(modeling.MiniMaxM3Tp8ModelingV2, name).__get__(core))
+    monkeypatch.setattr(modeling, "PrefillTarget", lambda core: None)
+    monkeypatch.setattr(modeling, "DecodeTarget", lambda core: None)
+    return core
+
+
+def test_the_checkpoint_after_a_rehearsal_rebuilds_what_its_dummy_weights_built(
+    monkeypatch,
+) -> None:
+    """The KernelBuilder rehearsal builds on dummy weights, then the checkpoint loads into the same tensors
+    (``ModelLoader.load_deferred_checkpoint``): the build after it derives the MoE scalars from the checkpoint's scales
+    and finds none of the engines and shared-expert tiles built on the dummy weights."""
+    monkeypatch.setattr(m3_moe_op, "_PRETILED", {})
+    core = _loading_core(monkeypatch)
+    seen = []
+
+    def prebuild_kernels():
+        seen.append((dict(core.moe_engines), dict(m3_moe_op._PRETILED)))
+        core.moe_engines[1] = {(1, True, True): "engine"}
+        m3_moe_op._PRETILED["shared expert"] = "tiles"
+
+    core.prebuild_kernels = prebuild_kernels
+    # Dummy weights (fill_rehearsal_values), whose expert scales disagree, then the scales initialize_dummy_state gives.
+    for tensor in core.w.values():
+        tensor.uniform_(-1e-3, 1e-3)
+    core.initialize_dummy_state(low=-1e-3, high=1e-3, seed=0)
+    core.post_load_weights()
+    for value in dataclasses.asdict(core.moe[1]).values():
+        assert torch.isfinite(value).all()
+    torch.testing.assert_close(core.moe[1].fc31_alpha, torch.ones(core.num_experts, device="cuda"))
+
+    # The checkpoint's scales in the same tensors; the load puts back what the module was created with as None.
+    scales = {"isc1": 0.25, "isc3": 0.25, "isc2": 0.5, "ws2_1": 2.0, "ws2_3": 4.0, "ws2_2": 8.0}
+    for name, value in scales.items():
+        core.w[f"l1_e_{name}"].fill_(value)
+    core._built_for = None
+    core.post_load_weights()
+    assert seen == [({}, {}), ({}, {})]
+    # fc31_alpha = 1 / (1 / max(isc1) * (1 / ws2_1)), fc2_alpha = 1 / (1 / max(isc2) * (1 / ws2_2)).
+    torch.testing.assert_close(
+        core.moe[1].fc31_alpha, torch.full((core.num_experts,), 0.5, device="cuda")
+    )
+    torch.testing.assert_close(
+        core.moe[1].fc2_alpha, torch.full((core.num_experts,), 4.0, device="cuda")
+    )

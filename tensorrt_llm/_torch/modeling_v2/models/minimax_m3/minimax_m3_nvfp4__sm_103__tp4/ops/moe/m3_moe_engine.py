@@ -23,6 +23,7 @@ from ..m3_moe.op import (
     M3MoeLayer,
     M3MoeState,
     ar_push_desc,
+    forget_pretiled,
     is_supported,
 )
 
@@ -30,6 +31,7 @@ __all__ = [
     "M3MoeLayer",
     "M3MoeState",
     "ar_push_desc",
+    "forget_pretiled",
     "is_supported",
     "m3_moe_engine",
     "moe_reference",
