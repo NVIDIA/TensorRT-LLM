@@ -770,7 +770,31 @@ def test_cp_inline_retirement_releases_id_only_after_both_owners_report(
     executor.dist.tp_rank = 0
     executor.dist.has_cp_helix = True
     executor.dist.mapping = SimpleNamespace(tp_group=[0], pp_rank=0, cp_rank=0)
-    executor.dist.cp_allgather_int64 = lambda row: np.asarray([row, row])
+
+    other = object.__new__(PyExecutor)
+    other.dist = SimpleNamespace(rank=1, cp_size=2, mapping=SimpleNamespace(pp_rank=0, cp_rank=1))
+    other.enable_attention_dp = True
+    other.gather_all_responses = False
+    other._pending_request_id_releases = []
+    other._free_request_resources = Mock()
+    other._release_multimodal_resources = Mock()
+    other._response_channel = ResponseChannel()
+    other_request = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+
+    inline_rounds = []
+
+    def gather_inline_releases(row):
+        inline_rounds.append((row[3], len(other._pending_request_id_releases)))
+        other_row = np.zeros_like(row)
+        other_row[5::2] = -1
+        other_row[2:4] = len(other._pending_request_id_releases)
+        if other._pending_request_id_releases:
+            other_row[4] = other._pending_request_id_releases[0][0]
+        return np.asarray([row, other_row])
+
+    executor.dist.cp_allgather_int64 = gather_inline_releases
     executor.dist.tp_allgather_int64 = lambda row: np.asarray([row])
     executor.dist.tp_gather = lambda responses: [responses]
     executor.dist.cp_allgather = Mock(side_effect=AssertionError("object gather is unnecessary"))
@@ -792,8 +816,25 @@ def test_cp_inline_retirement_releases_id_only_after_both_owners_report(
     executor._exchange_cp_request_id_releases()
     executor._gather_and_publish_responses([])
 
+    assert executor._cp_retired_request_ids == {(request_id, None): {0}}
+    assert request_id in executor._response_channel.result_wait_queues
+    with pytest.raises(ValueError, match="already in use"):
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+
+    other._do_terminate_request(other_request)
+    assert other._pending_request_id_releases == [(request_id, None)]
+    executor.adp_router.gather_all_rank_states(
+        [],
+        num_pending_request_id_releases=0,
+        local_request_id_releases=tuple(executor._pending_request_id_releases),
+    )
+    executor._exchange_cp_request_id_releases()
+    executor._gather_and_publish_responses([])
+
+    assert inline_rounds == [(1, 0), (0, 1)]
     assert executor.dist.cp_allgather.call_count == 0
     assert executor._pending_request_id_releases == []
+    assert executor._cp_retired_request_ids == {}
     assert request_id not in executor._response_channel.result_wait_queues
     assert (
         executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))

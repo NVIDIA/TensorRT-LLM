@@ -634,6 +634,67 @@ def test_pp_context_microbatch_keeps_id_until_resources_are_updated(
     assert executor.executor_request_queue.enqueue_request(new_request()) == request_id
 
 
+def test_pp_shutdown_discards_unhandled_microbatch_and_retires_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executor = _loop_executor(monkeypatch)
+    executor.dist = Mock(rank=0, pp_rank=0, pp_size=2, tp_size=1, cp_size=1, world_size=2)
+    executor._pp_rebalance_drain_iters = None
+    executor.num_micro_batches = 2
+    executor.unhandled_batch_counter = 0
+    executor._fetch_and_activate_new_requests = Mock(return_value=[])
+    executor.disagg.has_retiring_gen_receives = False
+    executor.waiting_queue = FCFSWaitingQueue()
+    executor.is_shutdown = True
+    executor._response_channel = ResponseChannel()
+    executor.gather_all_responses = False
+    executor.executor_request_queue = ExecutorRequestQueue(
+        dist=executor.dist,
+        max_batch_size=4,
+        enable_iter_perf_stats=False,
+        batch_wait_timeout_ms=0,
+    )
+    request_id = 1 << 40
+
+    def new_request() -> Request:
+        return Request(
+            input_token_ids=[1, 2, 3, 4],
+            max_tokens=4,
+            sampling_config=SamplingConfig(),
+            disagg_request_id=request_id,
+        )
+
+    executor.executor_request_queue.enqueue_request(new_request())
+    item = executor.executor_request_queue.request_queue.get_nowait()
+    request = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+    executor._response_channel.register([request_id], Mock())
+    batch = ScheduledRequests()
+    batch.context_requests_chunking = [request]
+    executor.micro_batches = [SimpleNamespace(scheduled_requests=batch), None]
+    executor.previous_batch = executor.micro_batches[0]
+    executor._hold_overlap_request_ids(batch)
+    executor._free_request_resources = Mock()
+    executor._release_multimodal_resources = Mock()
+    executor._do_terminate_request(request)
+
+    assert executor._overlap_deferred_request_id_releases == {id(request): request}
+    assert request_id in executor._response_channel.result_wait_queues
+    with pytest.raises(ValueError, match="already in use"):
+        executor.executor_request_queue.enqueue_request(new_request())
+
+    executor._executor_loop_pp()
+
+    assert executor._event_loop_completed
+    assert executor.micro_batches == [None, None]
+    assert executor.previous_batch is None
+    assert executor._overlap_request_id_holds == {}
+    assert executor._overlap_deferred_request_id_releases == {}
+    assert request_id not in executor._response_channel.result_wait_queues
+    assert executor.executor_request_queue.enqueue_request(new_request()) == request_id
+
+
 def _response_gather_entries(executor):
     """Response-gather entries a pass makes besides the synced flush.
 

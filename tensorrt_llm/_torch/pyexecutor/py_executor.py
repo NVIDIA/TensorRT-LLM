@@ -5472,6 +5472,12 @@ class PyExecutor:
                     executed_batch = self.executed_batch_response_queue.get()
                 self._handle_executed_batch(executed_batch)
                 self.unhandled_batch_counter -= 1
+            self.previous_batch = None
+            for slot, pending_batch in enumerate(self.micro_batches):
+                if pending_batch is not None:
+                    self.micro_batches[slot] = None
+                    self._release_overlap_request_id_holds(
+                        pending_batch.scheduled_requests)
 
     def _broadcast_sample_state_loop(self):
         logger.debug(
