@@ -1101,9 +1101,9 @@ The Python managers size `N` from `SparseKvCacheOffloadConfig.gpu_cache_factor`,
 selections per query token. Single-query decode defaults to two selections. Multi-query decode
 defaults to one selection per query, which reserves the worst-case row. An explicit factor
 applies to every query. The device caps retention at the entries the probe can name and
-hold in shared memory. For factors of at least one, the floor is `S * k + H`. An MTP
-factor below one budgets for overlap and has a floor of `k + H`. In that mode a row
-whose distinct units and pinned writes exceed the physical reservation stops the worker.
+hold in shared memory. At startup, the serving managers require the page-rounded cache to hold
+`S * k + H` units after applying the device limit. This also applies to fractional
+MTP factors, so every admitted configuration can serve disjoint query selections.
 
 The batch reserves `max_batch_size` leases of `N` units per buffer. For measured demand,
 see [Measuring how full the cache gets](#measuring-how-full-the-cache-gets).

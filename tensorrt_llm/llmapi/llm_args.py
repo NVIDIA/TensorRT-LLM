@@ -1061,9 +1061,10 @@ class SparseKvCacheOffloadConfig(StrictBaseModel):
         description=
         "GPU cache size per request in multiples of the units selected by all query "
         "tokens in one decode step. A factor of 1 holds their selections and the units "
-        "being written, rounded up to whole pages. With MTP, a factor below 1 budgets "
-        "for overlap across queries, with room for at least one full query. If distinct "
-        "selections exceed available cache entries, the generation worker stops. "
+        "being written, rounded up to whole pages. With MTP, startup rejects a cache "
+        "that cannot hold every query's selections and in-flight writes even when the "
+        "selections are disjoint. A factor below 1 can fit if page rounding supplies "
+        "the remaining entries. "
         "Larger values retain more history between steps. When unset, single-query "
         "decode retains two selections and multi-query decode retains one per query "
         "token. Multi-query decode caps "

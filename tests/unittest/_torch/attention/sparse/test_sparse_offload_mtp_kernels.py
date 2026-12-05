@@ -316,40 +316,49 @@ def test_cache_shrinks_to_the_resolve_the_device_holds():
         )
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    ("queries", "factor", "expected"),
-    [(7, 0.8, 11488), (8, 0.01, 2080), (2, 0.8, 3296)],
+    ("queries", "in_flight", "device_limit", "reason"),
+    [
+        (7, 19, SPARSE_MAX_CACHE_ENTRIES, "gpu_cache_factor"),  # Budget alone is too small.
+        (7, 19, 13872, "name and hold on this device"),  # GB300, GLM MTP6.
+        (8, 22, 13052, "name and hold on this device"),  # GB300, GLM MTP7.
+    ],
 )
-def test_fractional_cache_reserves_at_least_one_full_query(queries, factor, expected):
-    shape = dict(
-        num_selected_units=2048,
-        unit_tokens=1,
-        tokens_per_block=32,
-        max_in_flight_tokens=2 * queries,
-    )
-    config = sparse_cache_config(gpu_cache_factor=factor, queries_per_request=queries, **shape)
-    assert config.max_cached_units == expected
-
-
-def test_fractional_cache_respects_device_and_single_query_limits():
-    shape = dict(
-        num_selected_units=2048, unit_tokens=1, tokens_per_block=32, max_in_flight_tokens=22
-    )
-    with pytest.raises(ValueError, match="requires MTP"):
-        sparse_cache_config(gpu_cache_factor=0.8, queries_per_request=1, **shape)
-
-    # GLM MTP7: the requested cache exceeds the GB300 limit for this row width.
-    config = sparse_cache_config(
-        gpu_cache_factor=0.8,
-        queries_per_request=8,
-        max_resolvable_entries=lambda width, in_flight: 13052,
-        **shape,
-    )
-    assert config.max_cached_units == 13024
-    with pytest.raises(ValueError, match="name and hold on this device"):
+def test_startup_rejects_unsafe_mtp_cache(queries, in_flight, device_limit, reason):
+    with pytest.raises(ValueError, match=reason):
         sparse_cache_config(
+            num_selected_units=2048,
+            unit_tokens=1,
+            tokens_per_block=32,
+            max_in_flight_tokens=in_flight,
             gpu_cache_factor=0.8,
-            queries_per_request=8,
-            max_resolvable_entries=lambda width, in_flight: 2048,
-            **shape,
+            queries_per_request=queries,
+            max_resolvable_entries=lambda width, in_flight_units: device_limit,
+        )
+
+
+@pytest.mark.cpu_only
+def test_fractional_cache_fits_disjoint_queries_after_page_rounding():
+    config = sparse_cache_config(
+        num_selected_units=3,
+        unit_tokens=1,
+        tokens_per_block=8,
+        max_in_flight_tokens=2,
+        gpu_cache_factor=0.8,
+        queries_per_request=2,
+    )
+    assert config.max_cached_units == 2 * 3 + 2
+
+
+@pytest.mark.cpu_only
+def test_fractional_cache_requires_mtp():
+    with pytest.raises(ValueError, match="requires MTP"):
+        sparse_cache_config(
+            num_selected_units=2048,
+            unit_tokens=1,
+            tokens_per_block=32,
+            max_in_flight_tokens=1,
+            gpu_cache_factor=0.8,
+            queries_per_request=1,
         )

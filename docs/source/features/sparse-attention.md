@@ -338,15 +338,14 @@ draft length D (`decoding_type: MTP` without `use_mtp_vanilla` or
 `use_dynamic_tree`): each step resolves the selections of its 1 + D query
 tokens together on a single beam. By default, single-query decode retains two
 selections and MTP retains one per query token. Set `gpu_cache_factor` to choose
-how many selections each query token retains. With MTP, a value of 1 covers
-even disjoint selections. A positive fraction such as `gpu_cache_factor: 0.8`
-budgets for overlap. For top-k `K`, the target history capacity is
-`max(K, ceil(gpu_cache_factor * (1 + D) * K))`. In-flight units are added
-before rounding up to whole pages. The device can further cap the cache at
-startup. If a step needs more distinct units than the physical cache holds,
-the generation worker stops and reports the overflow. Increase the factor or
-reduce the draft length for that workload. Single-query decode requires a
-factor of at least 1.
+how many selections each query token retains. For top-k `K`, an MTP generation
+worker needs at least `(1 + D) * K` entries per request for potentially disjoint
+selections, plus one entry per in-flight unit. A factor of 1 requests that
+capacity, rounded up to whole pages. A smaller positive factor can work if page
+rounding still provides enough entries. Startup rejects a cache below this
+minimum. Increase the factor if the requested cache is too small. If the device
+limit is below the minimum, reduce the draft length. Single-query decode
+requires a factor of at least 1.
 Offload rejects Eagle3, vanilla MTP, dynamic trees, a variable draft length
 (`draft_len_schedule` or the acceptance-rate fallback), pipeline parallelism,
 and speculative decoding with MiniMax-M3.

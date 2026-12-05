@@ -665,9 +665,8 @@ def sparse_cache_config(
         unit_tokens: Tokens one unit covers, or None when a unit is a whole page.
             Must divide ``tokens_per_block``.
         tokens_per_block: Tokens per page.
-        gpu_cache_factor: Selections retained per query token. With multiple queries a
-            positive fraction budgets for overlap, down to one full query. None keeps two
-            selections for single-query decode and one per query for multi-query decode.
+        gpu_cache_factor: Selections retained per query token. None keeps two selections
+            for single-query decode and one per query for multi-query decode.
         max_in_flight_tokens: Tokens a request may hold between its history and its
             capacity. Must be the ``sparse_max_in_flight_tokens`` of the manager
             config the layer goes into: the native manager checks the cache against it.
@@ -679,8 +678,8 @@ def sparse_cache_config(
             itself; a layer that names nothing never shares.
         queries_per_request: Query tokens a request feeds a step, each with its own
             selection. The cache is capped at the entries the resolve can name and,
-            with ``max_resolvable_entries``, hold. The minimum covers all queries for a factor of at least one, or one
-            full query for an explicitly fractional factor, beside the units in flight.
+            with ``max_resolvable_entries``, hold. It must fit all queries' selections
+            beside the units in flight even when the selections are disjoint.
         max_resolvable_entries: Returns the most entries a cache may hold for its
             resolve to fit the device, given the width of a request's selection row and
             the units in flight; ``sparse_resolve_max_cache_entries`` asks the current
@@ -714,14 +713,20 @@ def sparse_cache_config(
         if max_resolvable_entries is not None:
             max_entries = min(max_entries, max_resolvable_entries(width, in_flight_units))
         max_cells = max_entries // units_per_page
-        min_history = num_selected_units if gpu_cache_factor < 1 else width
-        min_cells = ceil_div(min_history + in_flight_units, units_per_page)
+        min_cells = ceil_div(width + in_flight_units, units_per_page)
         if min_cells > max_cells:
             raise ValueError(
                 f"A sparse cache for {queries_per_request} query tokens of "
                 f"{num_selected_units} selected units needs {min_cells * units_per_page} "
                 f"entries, more than the {max_cells * units_per_page} its resolve can name "
                 "and hold on this device; reduce speculative_config.max_draft_len"
+            )
+        if cells < min_cells:
+            raise ValueError(
+                f"gpu_cache_factor={gpu_cache_factor} provides {cells * units_per_page} entries "
+                f"per request. {queries_per_request} disjoint selections of {num_selected_units} "
+                f"units plus {in_flight_units} in-flight units need {min_cells * units_per_page} "
+                "entries after page rounding. Increase gpu_cache_factor to 1."
             )
         if cells > max_cells:
             logger.info_once(
