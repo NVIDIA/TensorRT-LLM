@@ -632,6 +632,8 @@ def _worker(args: argparse.Namespace) -> None:
     executor.gather_all_responses = False
     executor._disagg_pp_termination_handler = None
     executor._response_channel = ResponseChannel()
+    if rank == 0:
+        executor.executor_request_queue = Mock(spec=["release_request_id"])
     world.Barrier()
     if rank == 1 and not context_first:
         _record(directory, f"{role}.1.blocked", state="MPI_Barrier")
@@ -1163,6 +1165,10 @@ def _exercise_live_session(
             assert request.py_kv_receive_cancel_outcome is None
             assert request.py_kv_receive_cancel_disposition is None
         executor._terminate_request(request)
+        if transceiver._mapping.rank == 0:
+            executor.executor_request_queue.release_request_id.assert_called_once_with(
+                request.py_request_id, None
+            )
     elif role == "gen" and peer_first:
         assert executor._try_cancel_request(request)
         assert transceiver.cancel_gen_logically(request) is ReceiveCancellation.FAILED

@@ -23,14 +23,19 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.pyexecutor import scheduled_encoder_executor
-from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
+    ExecutorRequestQueue,
+    RequestQueueItem,
+)
 from tensorrt_llm._torch.pyexecutor.llm_request import PyResult
+from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.scheduled_encoder_executor import (
     MultimodalEmbeddingCompletion,
     PoolingCompletion,
     ScheduledEncoderExecutor,
     fit_batch,
 )
+from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm.bindings.executor import FinishReason, OutputConfig, Request, SamplingConfig
 from tensorrt_llm.executor.utils import is_context_length_exceeded_message
@@ -90,6 +95,48 @@ def test_fit_batch_charges_each_child_request_a_full_row():
     assert fit_batch(items, max_batch_size=3, max_num_tokens=100) == 1
     assert fit_batch(items, max_batch_size=4, max_num_tokens=39) == 1
     assert fit_batch(items, max_batch_size=4, max_num_tokens=40) == 2
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("outcome", ["completion", "cancellation", "rejection"])
+def test_encoder_request_retirement_releases_parent_and_child_ids(outcome: str) -> None:
+    executor = object.__new__(ScheduledEncoderExecutor)
+    executor.dist = SimpleNamespace(rank=0)
+    executor._request_queue = ExecutorRequestQueue(
+        dist=executor.dist,
+        max_batch_size=4,
+        enable_iter_perf_stats=False,
+        batch_wait_timeout_ms=0,
+    )
+    executor._response_channel = ResponseChannel()
+    executor._waiting_queue = FCFSWaitingQueue()
+    supplied_id = 1 << 40
+    request = Request(
+        input_token_ids=[1, 2],
+        max_tokens=1,
+        sampling_config=SamplingConfig(num_return_sequences=2),
+        disagg_request_id=supplied_id,
+    )
+    parent_id = executor.enqueue_request(request)
+    item = executor._request_queue.request_queue.get_nowait()
+    (child_id,) = item.child_req_ids
+
+    if outcome == "completion":
+        executor._publish([(parent_id, Mock())], [parent_id])
+        with pytest.raises(ValueError, match="already in use"):
+            executor.enqueue_request(request)
+        executor._publish([], [child_id])
+        assert len(executor._response_channel.responses[parent_id]) == 1
+    elif outcome == "cancellation":
+        executor._waiting_queue.add_request(item)
+        executor._cancel_waiting({parent_id})
+    else:
+        executor._respond_with_errors([(item, "Request rejected")])
+
+    assert executor._request_queue._inflight_request_ids == set()
+    assert executor._request_queue._remaining_request_ids == {}
+    assert executor._request_queue._parent_request_ids == {}
+    assert executor.enqueue_request(request) == supplied_id
 
 
 class _Runner:
@@ -294,6 +341,40 @@ def test_results_are_pooled_rows_with_no_tokens_and_reason_length():
         for result in (first, second):
             assert result.output_token_ids == [[]]
             assert result.finish_reasons == [FinishReason.LENGTH]
+
+
+def test_completed_encoder_sequences_release_their_request_id():
+    with _harness(max_batch_size=2) as h:
+        request_id = 1 << 40
+        published = threading.Event()
+        publish = h.executor._publish
+
+        def record_publish(*args, **kwargs):
+            publish(*args, **kwargs)
+            published.set()
+
+        h.executor._publish = record_publish
+        assert (
+            h.submit(
+                disagg_request_id=request_id,
+                sampling_config=SamplingConfig(num_return_sequences=2),
+            )
+            == request_id
+        )
+        h.executor.start_worker()
+
+        responses = []
+        while len(responses) < 2 and (ready := h.executor.await_responses(timeout=WAIT)):
+            responses.extend(ready)
+        assert published.wait(timeout=30)
+        assert len(responses) == 2
+        for response in responses:
+            response.result.deserialize()
+        assert [response.result.sequence_index for response in responses] == [0, 1]
+        assert [response.result.is_final for response in responses] == [False, True]
+
+        assert h.submit(disagg_request_id=request_id) == request_id
+        assert h.result(request_id).is_final
 
 
 def test_multimodal_results_are_exported_embeddings_with_no_tokens_and_reason_length():

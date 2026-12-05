@@ -202,6 +202,8 @@ def _make_executor(group, rank, *, active_requests, coordinator=None, runner=Non
     ex._packed_sync_enabled = True
     ex._prefetched_rank_states = None
     ex._packed_can_queue = None
+    ex._pending_request_id_releases = []
+    ex._cp_ready_request_id_releases = []
     coordinator = coordinator or _Coordinator()
     coordinator.bind(ex)
     ex._disagg_coordinator = coordinator

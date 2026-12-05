@@ -38,7 +38,10 @@ class TransferRequest(SimpleNamespace):
             is_disagg_generation_init_state=False,
             is_disagg_generation_transmission_in_progress=False,
             is_attention_dp_dummy=False,
+            is_cuda_graph_dummy=False,
+            is_dummy_request=False,
             is_finished=False,
+            py_request_id_release_notified=False,
             py_decoding_iter=1,
             py_draft_tokens=[],
             py_gen_first_emitted=True,
@@ -66,6 +69,10 @@ class TransferRequest(SimpleNamespace):
     @property
     def is_generation_only_request(self) -> bool:
         return not self.is_context_only_request
+
+    @property
+    def is_dummy(self) -> bool:
+        return self.is_attention_dp_dummy or self.is_cuda_graph_dummy or self.is_dummy_request
 
     @property
     def is_disagg_generation_transmission_complete(self) -> bool:

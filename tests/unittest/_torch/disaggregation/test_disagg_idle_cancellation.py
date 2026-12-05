@@ -161,6 +161,7 @@ def executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     engine.canceled_req_ids = []
     engine.waiting_queue = FCFSWaitingQueue()
     engine._pending_transfer_responses = []
+    engine._pending_request_id_releases = []
     engine._pending_response_terminations = []
     engine.is_shutdown = False
     engine.enable_attention_dp = False
@@ -173,6 +174,7 @@ def executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     engine.dist = SimpleNamespace(
         rank=0,
         tp_size=1,
+        cp_size=1,
         pp_size=1,
         world_size=1,
         mapping=SimpleNamespace(tp_group=[0]),

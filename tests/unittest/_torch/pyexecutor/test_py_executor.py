@@ -2068,6 +2068,7 @@ def test_request_terminated_before_first_context_releases_packed_output(recorded
         _make_encoder_decoder_request(2, "token", 5),
     )
     executor = _make_encoder_step_executor()
+    executor.executor_request_queue = Mock()
     packed = StorageWeakRef(
         _run_encoder_step_and_poll(executor, [cancelled, sibling]).hidden_states.untyped_storage()
     )
@@ -2348,7 +2349,9 @@ def test_adp_running_counts_update_without_a_new_block_sample():
     executor.enable_attention_dp = True
     executor.enable_iter_perf_stats = False
     executor._kv_load_tracker.idle_sampled = True
-    executor.dist = types.SimpleNamespace(rank=0, tp_rank=0)
+    executor.dist = types.SimpleNamespace(rank=0, tp_rank=0, cp_size=1)
+    executor._pending_request_id_releases = []
+    executor._cp_ready_request_id_releases = []
     states = [
         RankState(
             rank=rank,
@@ -5583,7 +5586,6 @@ class TestPendingTransferResponseFlush:
             side_effect=[(scheduled_batch, None), (None, None)]
         )
         executor._check_benchmark_disagg_gate = Mock(return_value=(True, False))
-        executor._terminate_requests = Mock()
         executor._pause_requests = Mock()
         executor._can_queue = Mock(return_value=(False, None))
         executor.kv_connector_manager = None

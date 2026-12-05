@@ -33,6 +33,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.coordinator import (
     NoopDisaggCoordinator,
 )
 from tensorrt_llm._torch.pyexecutor.adp_iter_stats import ADPIterStatsBuffer
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmResponse
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
@@ -1223,6 +1224,9 @@ def _flushing_executor(coordinator: DisaggTransferCoordinator, active) -> PyExec
     )
     executor.gather_all_responses = False
     executor._response_channel = ResponseChannel()
+    executor.executor_request_queue = ExecutorRequestQueue(
+        dist=executor.dist, max_batch_size=1, enable_iter_perf_stats=False, batch_wait_timeout_ms=0
+    )
     executor._maybe_record_hang_diagnostic_phase = Mock()
     executor._disagg_pp_termination_handler = None
     executor._prefetched_request_ids = set()

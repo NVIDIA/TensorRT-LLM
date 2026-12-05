@@ -75,6 +75,7 @@ def _request(request_id: int = 1) -> SimpleNamespace:
     request = SimpleNamespace(
         request_id=request_id,
         py_request_id=request_id,
+        py_request_id_release_notified=False,
         state=LlmRequestState.CONTEXT_INIT,
         is_child=False,
         is_dummy_request=False,

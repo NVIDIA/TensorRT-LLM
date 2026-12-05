@@ -1383,6 +1383,7 @@ def test_terminate_request_releases_multimodal_cache_references_idempotently() -
         resource_manager=SimpleNamespace(free_resources=freed.append),
         _prefetched_request_ids={request.py_request_id},
         _disagg_coordinator=Mock(),
+        executor_request_queue=Mock(),
     )
 
     executor._do_terminate_request(request)
@@ -1397,6 +1398,7 @@ def test_terminate_request_releases_multimodal_cache_references_idempotently() -
 
     # A repeated termination finds no references left to release.
     executor._do_terminate_request(request)
+    assert freed == [request]
     assert cache.stats() == stats
 
 
@@ -1414,6 +1416,7 @@ def test_mrope_storage_is_retained_for_generation_and_released_at_termination() 
     executor = make_partial_executor(
         _free_request_resources=Mock(),
         previous_batch=SimpleNamespace(requests=[request]),
+        executor_request_queue=Mock(),
     )
     executor._response_channel.register([request.py_request_id], Mock())
 

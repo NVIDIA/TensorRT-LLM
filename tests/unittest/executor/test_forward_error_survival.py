@@ -27,10 +27,16 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import EncoderGroup, MultimodalModelMixin
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
+from tensorrt_llm._torch.pyexecutor.llm_request import (
+    LlmRequestState,
+    executor_request_to_llm_request,
+)
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
+from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
+from tensorrt_llm.bindings.executor import Request, SamplingConfig
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalItemMetadata,
@@ -145,8 +151,6 @@ def _loop_executor(monkeypatch: pytest.MonkeyPatch) -> PyExecutor:
     executor._check_benchmark_disagg_gate = Mock(return_value=(True, False))
     executor._forward_step = Mock(return_value=None)
     for name in (
-        "_terminate_requests",
-        "_pause_requests",
         "_prepare_disagg_gen_transmission_complete",
         "_handle_dynamic_draft_len",
         "_kv_connector_terminate_requests",
@@ -302,6 +306,85 @@ def test_executor_loop_overlap_survives_a_failed_forward(monkeypatch):
         prev_start, prev_end
     )
     assert executor._event_loop_completed
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_v1_pause_keeps_id_until_final_cleanup(
+    monkeypatch: pytest.MonkeyPatch, overlap: bool
+) -> None:
+    executor = _loop_executor(monkeypatch)
+    executor.dist.rank = 0
+    executor.dist.tp_rank = 0
+    executor.dist.cp_size = 1
+    executor.dist.has_pp = False
+    executor.executor_request_queue = ExecutorRequestQueue(
+        dist=executor.dist,
+        max_batch_size=4,
+        enable_iter_perf_stats=True,
+        batch_wait_timeout_ms=0,
+    )
+    request_id = 1 << 40
+
+    def new_request() -> Request:
+        return Request(
+            input_token_ids=[1, 2, 3],
+            max_tokens=4,
+            sampling_config=SamplingConfig(),
+            disagg_request_id=request_id,
+        )
+
+    assert executor.executor_request_queue.enqueue_request(new_request()) == request_id
+    item = executor.executor_request_queue.request_queue.get_nowait()
+    request = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    request.add_new_token(4, 0)
+    executor.active_requests = [request]
+    executor.max_input_len = 32
+    executor.sampler = Mock()
+    executor.draft_model_engine = None
+    executor._disagg_pp_termination_handler = None
+    executor._prefetched_request_ids = set()
+    executor.gather_all_responses = False
+    executor._response_channel = ResponseChannel()
+    route = Mock()
+    executor._response_channel.register([request_id], route)
+    scheduled_batch = _scheduled_batch()
+    scheduled_batch.paused_requests = [request]
+    batches = iter([(scheduled_batch, None), (None, None)])
+    executor._prepare_and_schedule_batch = lambda defer_gen_receives=False: next(batches)
+    if overlap:
+        executor._executor_events = None
+        executor._execution_stream_loop_armed = False
+        executor._defer_generation_only_release = False
+        PyExecutor._executor_loop_overlap(executor)
+    else:
+        PyExecutor._executor_loop(executor)
+
+    assert executor.active_requests == [request]
+    assert request.state == LlmRequestState.CONTEXT_INIT
+    assert not request.py_request_id_release_notified
+    executor.resource_manager.free_resources.assert_called_once_with(request)
+    executor.sampler.release_request.assert_called_once_with(request)
+    assert executor._response_channel.result_wait_queues[request_id] is route
+    with pytest.raises(ValueError, match="already in use"):
+        executor.executor_request_queue.enqueue_request(new_request())
+
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    resumed_batch = ScheduledRequests()
+    resumed_batch.generation_requests = [request]
+    executor.resource_manager.prepare_resources(resumed_batch)
+    executor._terminate_request(request)
+
+    assert request.py_request_id_release_notified
+    assert [call.args[0] for call in executor.resource_manager.free_resources.call_args_list] == [
+        request,
+        request,
+    ]
+    assert executor.sampler.release_request.call_count == 2
+    assert request_id not in executor._response_channel.result_wait_queues
+    assert executor.executor_request_queue.enqueue_request(new_request()) == request_id
 
 
 def test_executor_loop_pp_raises_explicit_fatal_on_last_rank(monkeypatch):
@@ -656,7 +739,9 @@ def test_terminate_request_defers_free_while_transfer_holds_a_claim():
     _terminate_request, which would otherwise double-free.
     """
     executor = _terminating_executor()
-    request = SimpleNamespace(py_request_id=7, is_dummy_request=False)
+    request = SimpleNamespace(
+        py_request_id=7, is_dummy_request=False, py_request_id_release_notified=False
+    )
     executor.async_transfer_manager.requests_in_transfer.return_value = {7: request}
 
     PyExecutor._terminate_request(executor, request)

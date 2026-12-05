@@ -40,6 +40,7 @@ def _mock_dist(tp_rank=0, tp_size=1, has_cp_helix=False, has_pp=False):
     dist = MagicMock()
     dist.tp_rank = tp_rank
     dist.tp_size = tp_size
+    dist.cp_size = 2 if has_cp_helix else 1
     # ADP scheduling assumes ``enable_attention_dp=True``, so ``dp_size``
     # mirrors ``tp_size`` (see ``Mapping.dp_size``).
     dist.mapping.dp_size = tp_size

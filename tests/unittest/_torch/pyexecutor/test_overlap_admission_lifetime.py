@@ -62,6 +62,8 @@ def _admission_executor(
         _kv_connector_deadlines={},
         kv_cache_transceiver=None,
         canceled_req_ids=[],
+        _pending_request_id_releases=[],
+        _cp_ready_request_id_releases=[],
         request_broadcaster=SimpleNamespace(deliver_prompts=lambda requests: None),
         track_unique_tokens=False,
         _should_exclude_last_generation_logits=lambda: False,
@@ -75,6 +77,7 @@ def _admission_executor(
         "_get_request_admission_capacity",
         "_pop_from_waiting_queue",
         "_cancel_queued_requests",
+        "_exchange_cp_request_id_releases",
     ):
         setattr(executor, name, MethodType(getattr(PyExecutor, name), executor))
     return executor
