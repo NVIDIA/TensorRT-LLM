@@ -18,8 +18,6 @@ import ctypes
 import os
 import struct
 import sys
-import threading
-import time
 from collections.abc import Sequence
 from functools import lru_cache
 from importlib.util import find_spec
@@ -61,18 +59,17 @@ _SLEEP_TIME_NS: int = 0
 
 @contextlib.contextmanager
 def enable_kernel_delay() -> Iterator[None]:
+    """Queue artificial GPU work on the engine stream for overlap tests."""
     global _SLEEP_TIME_NS
+    previous_sleep = _SLEEP_TIME_NS
     _SLEEP_TIME_NS = 30_000
-    yield
-    _SLEEP_TIME_NS = 0
+    try:
+        yield
+    finally:
+        _SLEEP_TIME_NS = previous_sleep
 
 
-@lru_cache(maxsize=None)
-def get_program(debug: bool, max_tokens: int) -> ObjectCode:
-    assert max_tokens > 0 and (max_tokens & (max_tokens - 1)) == 0, (
-        "max_tokens must be a power of 2"
-    )
-    code = r"""
+_VALUE_PRELUDE = r"""
 #if !defined(__CUDACC_RTC__)
 #include <cassert>
 #include <cstdio>
@@ -89,7 +86,6 @@ __device__ inline void check(bool condition) {
 #endif
 
 using uint32_t = unsigned int;
-using uint16_t = unsigned short;
 using uint64_t = unsigned long long;
 
 struct alignas(16) Value {
@@ -106,6 +102,29 @@ struct alignas(16) Value {
     }
 };
 
+__device__ inline void assertEq(Value const& a, Value const& b, uint32_t idxToken) {
+#ifndef NDEBUG
+    if (a != b) {
+        printf("idxToken %03d:(%d, %d, %d, %d) != (%d, %d, %d, %d), ctaId=%d, thrdId=%d\n",
+                idxToken, a.token, a.layer, a.role, a.beam,
+                b.token, b.layer, b.role, b.beam,
+                blockIdx.x, threadIdx.x);
+    }
+#endif
+    check(a == b);
+}
+
+"""
+
+
+@lru_cache(maxsize=None)
+def get_program(debug: bool, max_tokens: int) -> ObjectCode:
+    assert max_tokens > 0 and (max_tokens & (max_tokens - 1)) == 0, (
+        "max_tokens must be a power of 2"
+    )
+    code = (
+        _VALUE_PRELUDE
+        + r"""
 constexpr uint32_t kMAX_TOKENS = MAX_TOKENS;
 
 struct Tokens {
@@ -129,18 +148,6 @@ extern "C" __global__ void fillValues(Value* data, uint32_t valuesPerHead, uint3
     if (sleepTime > 0 && tid == 0) {
         __nanosleep(sleepTime);
     }
-}
-
-__device__ inline void assertEq(Value const& a, Value const& b, uint32_t idxToken) {
-#ifndef NDEBUG
-    if (a != b) {
-        printf("idxToken %03d:(%d, %d, %d, %d) != (%d, %d, %d, %d), ctaId=%d, thrdId=%d\n",
-                idxToken, a.token, a.layer, a.role, a.beam,
-                b.token, b.layer, b.role, b.beam,
-                blockIdx.x, threadIdx.x);
-    }
-#endif
-    check(a == b);
 }
 
 extern "C" __global__ void checkValues(Value const* data, uint32_t valuesPerHead, uint32_t numHeads,
@@ -172,6 +179,7 @@ extern "C" __global__ void spinUntilFlag(volatile uint32_t const* flag, uint64_t
     }
 }
     """
+    )
     macros = [("MAX_TOKENS", str(max_tokens))]
     program_options = ProgramOptions(std="c++17", lineinfo=True, debug=debug, define_macro=macros)  # type: ignore[arg-type]
     if not debug:
@@ -200,40 +208,10 @@ def get_kernel(name: str, num_tokens: int) -> tuple[Kernel, int]:
 
 
 @lru_cache(maxsize=None)
-def _get_batch_program(debug: bool) -> ObjectCode:
-    code = r"""
-#if !defined(__CUDACC_RTC__)
-#include <cassert>
-#include <cstdio>
-#endif
-
-#ifdef NDEBUG
-__device__ inline void check(bool condition) {
-    if (!condition) {
-        asm volatile("trap;" ::: "memory");
-    }
-}
-#else
-#define check assert
-#endif
-
-using uint32_t = unsigned int;
-using uint64_t = unsigned long long;
-
-struct alignas(16) Value {
-    uint32_t token;
-    uint32_t layer;
-    uint32_t role;
-    uint32_t beam;
-
-    __device__ inline bool operator==(Value const& other) const {
-        return token == other.token && layer == other.layer && role == other.role && beam == other.beam;
-    }
-    __device__ inline bool operator!=(Value const& other) const {
-        return !(*this == other);
-    }
-};
-
+def _get_batch_program(payload_size: int, arch: str) -> ObjectCode:
+    code = (
+        _VALUE_PRELUDE
+        + r"""
 struct alignas(8) ValueTask {
     uint64_t data;
     uint32_t valuesPerHead;
@@ -246,10 +224,27 @@ struct alignas(8) ValueTask {
     uint32_t numTokens;
 };
 
-extern "C" __global__ void fillValuesBatch(
-    ValueTask const* tasks, uint32_t const* tokens, uint32_t sleepTime)
+static_assert(sizeof(ValueTask) == 40);
+static_assert(__builtin_offsetof(ValueTask, data) == 0);
+static_assert(__builtin_offsetof(ValueTask, valuesPerHead) == 8);
+static_assert(__builtin_offsetof(ValueTask, numHeads) == 12);
+static_assert(__builtin_offsetof(ValueTask, maxNumTokens) == 16);
+static_assert(__builtin_offsetof(ValueTask, layer) == 20);
+static_assert(__builtin_offsetof(ValueTask, bufId) == 24);
+static_assert(__builtin_offsetof(ValueTask, beam) == 28);
+static_assert(__builtin_offsetof(ValueTask, tokenOffset) == 32);
+static_assert(__builtin_offsetof(ValueTask, numTokens) == 36);
+
+struct alignas(8) BatchPayload {
+    unsigned char bytes[PAYLOAD_SIZE];
+};
+
+template <bool Check>
+__device__ void processValueTask(BatchPayload const& payload, uint32_t tokenBytesOffset)
 {
-    ValueTask const task = tasks[blockIdx.x];
+    ValueTask task;
+    memcpy(&task, payload.bytes + blockIdx.x * sizeof(ValueTask), sizeof(ValueTask));
+    auto const* tokens = reinterpret_cast<uint32_t const*>(payload.bytes + tokenBytesOffset);
     auto* data = reinterpret_cast<Value*>(task.data);
     auto const valuesPerHeadSeq = task.valuesPerHead * task.maxNumTokens;
     auto const totalVals = valuesPerHeadSeq * task.numHeads;
@@ -257,270 +252,228 @@ extern "C" __global__ void fillValuesBatch(
         auto const idxToken = (tid % valuesPerHeadSeq) / task.valuesPerHead;
         if (idxToken < task.numTokens) {
             auto const token = tokens[task.tokenOffset + idxToken];
-            data[tid] = Value{token, task.layer, task.bufId, task.beam};
+            Value const expected{token, task.layer, task.bufId, task.beam};
+            if constexpr (Check) {
+                assertEq(data[tid], expected, idxToken);
+            } else {
+                data[tid] = expected;
+            }
         }
     }
-    if (sleepTime > 0 && blockIdx.x == 0 && threadIdx.x == 0) {
-        __nanosleep(sleepTime);
-    }
+}
+
+extern "C" __global__ void fillValuesBatch(
+    __grid_constant__ BatchPayload const payload, uint32_t tokenBytesOffset)
+{
+    processValueTask<false>(payload, tokenBytesOffset);
 }
 
 extern "C" __global__ void checkValuesBatch(
-    ValueTask const* tasks, uint32_t const* tokens, uint32_t sleepTime)
+    __grid_constant__ BatchPayload const payload, uint32_t tokenBytesOffset)
 {
-    ValueTask const task = tasks[blockIdx.x];
-    auto const* data = reinterpret_cast<Value const*>(task.data);
-    auto const valuesPerHeadSeq = task.valuesPerHead * task.maxNumTokens;
-    auto const totalVals = valuesPerHeadSeq * task.numHeads;
-    for (uint32_t tid = threadIdx.x; tid < totalVals; tid += blockDim.x) {
-        auto const idxToken = (tid % valuesPerHeadSeq) / task.valuesPerHead;
-        if (idxToken < task.numTokens) {
-            auto const token = tokens[task.tokenOffset + idxToken];
-            auto const expected = Value{token, task.layer, task.bufId, task.beam};
-            check(data[tid] == expected);
-        }
-    }
-    if (sleepTime > 0 && blockIdx.x == 0 && threadIdx.x == 0) {
-        __nanosleep(sleepTime);
-    }
+    processValueTask<true>(payload, tokenBytesOffset);
+}
+
+extern "C" __global__ void delayValuesBatch(uint64_t durationNs)
+{
+    uint64_t start, now;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
+    do {
+        __nanosleep(30'000u);
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+    } while (now - start < durationNs);
 }
     """
-    program_options = ProgramOptions(std="c++17", lineinfo=True, debug=debug)
-    if not debug:
-        program_options.use_fast_math = True
-    prog = Program(code, code_type="c++", options=program_options)
-    return prog.compile("cubin", name_expressions=("fillValuesBatch", "checkValuesBatch"))
+    )
+    options = ProgramOptions(
+        std="c++17",
+        arch=arch,
+        lineinfo=True,
+        use_fast_math=True,
+        define_macro=[("PAYLOAD_SIZE", str(payload_size))],
+    )
+    prog = Program(code, code_type="c++", options=options)
+    return prog.compile(
+        "cubin", name_expressions=("fillValuesBatch", "checkValuesBatch", "delayValuesBatch")
+    )
 
 
 @lru_cache(maxsize=None)
-def _get_batch_kernel(name: str) -> Kernel:
-    assert name in ("fillValuesBatch", "checkValuesBatch")
-    return _get_batch_program(False).get_kernel(name)
+def _get_batch_kernel(name: str, payload_size: int, context: int, arch: str) -> Kernel:
+    return _get_batch_program(payload_size, arch).get_kernel(name)
 
 
-VALUE_TASK_STRUCT = struct.Struct("<QIIIIIIII")
-assert VALUE_TASK_STRUCT.size == 40
+@lru_cache(maxsize=None)
+def _batch_arch(device_id: int) -> str:
+    device = drv.CUdevice(device_id)
+    attrs = drv.CUdevice_attribute
+    major = _unwrap(
+        drv.cuDeviceGetAttribute(attrs.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device)
+    )
+    minor = _unwrap(
+        drv.cuDeviceGetAttribute(attrs.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device)
+    )
+    return f"sm_{major}{minor}"
 
 
-class _BatchScratchSlot:
-    """Pinned host + device staging buffer guarded by a CUDA completion event."""
-
-    __slots__ = ("capacity", "dev_ptr", "event", "host_ptr")
-
-    def __init__(self, initial_bytes: int) -> None:
-        self.capacity = 0
-        self.host_ptr = 0
-        self.dev_ptr = 0
-        self.event = _unwrap(drv.cuEventCreate(drv.CUevent_flags.CU_EVENT_DISABLE_TIMING))
-        try:
-            self._alloc(initial_bytes)
-        except BaseException:
-            self.close()
-            raise
-
-    def _alloc(self, num_bytes: int) -> None:
-        cap = max(num_bytes, 256 << 10)
-        host_ptr = int(_unwrap(drv.cuMemAllocHost(cap)))
-        try:
-            dev_ptr = int(_unwrap(drv.cuMemAlloc(cap)))
-        except BaseException:
-            drv.cuMemFreeHost(host_ptr)
-            raise
-        self.host_ptr = host_ptr
-        self.dev_ptr = dev_ptr
-        self.capacity = cap
-
-    def close(self) -> None:
-        host_ptr, dev_ptr, event = self.host_ptr, self.dev_ptr, self.event
-        self.host_ptr = 0
-        self.dev_ptr = 0
-        self.capacity = 0
-        self.event = None
-        if host_ptr:
-            drv.cuMemFreeHost(host_ptr)
-        if dev_ptr:
-            drv.cuMemFree(dev_ptr)
-        if event is not None:
-            drv.cuEventDestroy(event)
-
-    def ensure(self, num_bytes: int) -> None:
-        if num_bytes <= self.capacity:
-            return
-        old_host, old_dev = self.host_ptr, self.dev_ptr
-        self.host_ptr = 0
-        self.dev_ptr = 0
-        self.capacity = 0
-        if old_host:
-            _unwrap(drv.cuMemFreeHost(old_host))
-        if old_dev:
-            _unwrap(drv.cuMemFree(old_dev))
-        self._alloc(max(num_bytes * 2, 256 << 10))
-
-    def is_ready(self) -> bool:
-        (res,) = drv.cuEventQuery(self.event)
-        if res == drv.CUresult.CUDA_SUCCESS:
-            return True
-        if res == drv.CUresult.CUDA_ERROR_NOT_READY:
-            return False
-        _unwrap((res,))
-        return False
+def _batch_target() -> tuple[int, str]:
+    context = _unwrap(drv.cuCtxGetCurrent())
+    device = _unwrap(drv.cuCtxGetDevice())
+    return int(context), _batch_arch(int(device))
 
 
-_BATCH_SCRATCH_COND = threading.Condition()
-_BATCH_SCRATCH_POOL: list[_BatchScratchSlot] = []
-_BATCH_ARG_TYPES = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32)
-_MAX_BATCH_SLEEP_NS = 1_000_000
-_MAX_SCRATCH_SLOTS = 8
-_NUM_SCRATCH_SLOTS = 0
-_SCRATCH_WAIT_TIMEOUT_S = 30.0
+_VALUE_TASK_STRUCT = struct.Struct("<Q8I")
+assert _VALUE_TASK_STRUCT.size == 40
+# The payload and its offset argument must fit in CUDA's 32,764-byte parameter area.
+_SMALL_PAYLOAD_SIZE = 4088
+_LARGE_PAYLOAD_SIZE = 32752
+_MAX_BATCH_DELAY_NS = 50_000_000
 
 
-def _drop_scratch_reservation() -> None:
-    global _NUM_SCRATCH_SLOTS
-    with _BATCH_SCRATCH_COND:
-        _NUM_SCRATCH_SLOTS -= 1
-        _BATCH_SCRATCH_COND.notify()
+@lru_cache(maxsize=None)
+def _payload_type(size: int) -> type[ctypes.Structure]:
+    class Payload(ctypes.Structure):
+        _fields_ = [("bytes", ctypes.c_ubyte * size)]
 
-
-def _return_scratch(slot: _BatchScratchSlot) -> None:
-    with _BATCH_SCRATCH_COND:
-        _BATCH_SCRATCH_POOL.append(slot)
-        _BATCH_SCRATCH_COND.notify()
-
-
-def _acquire_scratch(num_bytes: int) -> _BatchScratchSlot:
-    global _NUM_SCRATCH_SLOTS
-    deadline = time.monotonic() + _SCRATCH_WAIT_TIMEOUT_S
-    slot: _BatchScratchSlot | None = None
-    wait_slot: _BatchScratchSlot | None = None
-    with _BATCH_SCRATCH_COND:
-        while True:
-            for idx, candidate in enumerate(_BATCH_SCRATCH_POOL):
-                if candidate.is_ready():
-                    slot = _BATCH_SCRATCH_POOL.pop(idx)
-                    break
-            else:
-                if _NUM_SCRATCH_SLOTS < _MAX_SCRATCH_SLOTS:
-                    _NUM_SCRATCH_SLOTS += 1
-                    break
-                if _BATCH_SCRATCH_POOL:
-                    wait_slot = _BATCH_SCRATCH_POOL.pop(0)
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("Timed out waiting for a batch scratch slot")
-                _BATCH_SCRATCH_COND.wait(remaining)
-                continue
-            break
-
-    if wait_slot is not None:
-        try:
-            _unwrap(drv.cuEventSynchronize(wait_slot.event))
-            wait_slot.ensure(num_bytes)
-        except BaseException:
-            if drv.cuEventQuery(wait_slot.event) == (drv.CUresult.CUDA_SUCCESS,):
-                wait_slot.close()
-            _drop_scratch_reservation()
-            raise
-        return wait_slot
-
-    if slot is None:
-        try:
-            return _BatchScratchSlot(num_bytes)
-        except BaseException:
-            _drop_scratch_reservation()
-            raise
-
-    try:
-        slot.ensure(num_bytes)
-    except BaseException:
-        slot.close()
-        _drop_scratch_reservation()
-        raise
-    return slot
+    return Payload
 
 
 def encode_token(token: TokenIdExt) -> int:
+    """Encode a token ID or multimodal token digest as an unsigned 32-bit value."""
     if isinstance(token, int):
         return token & 0xFFFFFFFF
     raw = token.digest[:4] if isinstance(token, MmItemContext) else token[:4]
     return int.from_bytes(raw, "little", signed=False)
 
 
-def _launch_values_batch(
-    kernel_name: str,
-    task_bytes: bytes | bytearray,
-    num_tasks: int,
-    tokens: array.array,
-    stream: CudaStream,
-) -> None:
-    if num_tasks == 0:
-        return
-    kernel = _get_batch_kernel(kernel_name)
-    t_len = len(task_bytes)
-    tok_bytes = tokens.tobytes()
-    tok_offset = (t_len + 7) & ~7
-    total_bytes = tok_offset + len(tok_bytes)
+class ValueBatch:
+    """Pack page tasks and their `array('I')` token data into CUDA launch arguments."""
 
-    slot = _acquire_scratch(total_bytes)
-    queued = False
-    try:
-        src = (
-            (ctypes.c_char * t_len).from_buffer(task_bytes)
-            if isinstance(task_bytes, bytearray)
-            else task_bytes
-        )
-        ctypes.memmove(slot.host_ptr, src, t_len)
-        if tok_bytes:
-            ctypes.memmove(slot.host_ptr + tok_offset, tok_bytes, len(tok_bytes))
-        queued = True
-        _unwrap(drv.cuMemcpyHtoDAsync(slot.dev_ptr, slot.host_ptr, total_bytes, stream))
+    def __init__(self, source_tokens: array.array) -> None:
+        self._source_tokens = source_tokens
+        self._chunks: list[tuple[bytearray, array.array]] = []
+        self._tasks = bytearray()
+        self._tokens = array.array("I")
+        self._offsets: dict[tuple[int, int], int] = {}
 
-        sleep_ns = min(_SLEEP_TIME_NS * num_tasks, _MAX_BATCH_SLEEP_NS) if _SLEEP_TIME_NS else 0
-        args = (slot.dev_ptr, slot.dev_ptr + tok_offset, sleep_ns)
-        _unwrap(
-            drv.cuLaunchKernel(
-                kernel._handle,
-                num_tasks,
-                1,
-                1,
-                256,
-                1,
-                1,
-                0,
-                stream,
-                (args, _BATCH_ARG_TYPES),
-                0,
+    def _finish_chunk(self) -> None:
+        if self._tasks:
+            self._chunks.append((self._tasks, self._tokens))
+            self._tasks = bytearray()
+            self._tokens = array.array("I")
+            self._offsets.clear()
+
+    @property
+    def task_count(self) -> int:
+        return (
+            sum(len(tasks) for tasks, _ in self._chunks) + len(self._tasks)
+        ) // _VALUE_TASK_STRUCT.size
+
+    def add(
+        self,
+        *,
+        address: int,
+        values_per_head: int,
+        num_heads: int,
+        page_tokens: int,
+        layer: int,
+        buffer: int,
+        beam: int,
+        token_offset: int,
+        token_count: int,
+    ) -> None:
+        # A very wide page can span multiple launches. Each head still uses the
+        # original page stride, and the next task starts at the next token.
+        token_size = self._tokens.itemsize
+        max_tokens = (_LARGE_PAYLOAD_SIZE - _VALUE_TASK_STRUCT.size) // token_size
+        while token_count:
+            count = min(token_count, max_tokens)
+            key = (token_offset, count)
+            offset = self._offsets.get(key)
+            extra_tokens = count if offset is None else 0
+            if (
+                len(self._tasks)
+                + _VALUE_TASK_STRUCT.size
+                + (len(self._tokens) + extra_tokens) * token_size
+                > _LARGE_PAYLOAD_SIZE
+            ):
+                self._finish_chunk()
+                offset = None
+            if offset is None:
+                offset = len(self._tokens)
+                tokens = self._source_tokens[token_offset : token_offset + count]
+                assert len(tokens) == count
+                self._tokens.extend(tokens)
+                self._offsets[key] = offset
+
+            self._tasks.extend(
+                _VALUE_TASK_STRUCT.pack(
+                    address,
+                    values_per_head,
+                    num_heads,
+                    page_tokens,
+                    layer,
+                    buffer,
+                    beam,
+                    offset,
+                    count,
+                )
             )
+            token_count -= count
+            token_offset += count
+            address += count * values_per_head * ctypes.sizeof(Value)
+
+    def launch(self, stream: CudaStream, *, check: bool) -> None:
+        """Enqueue the tasks on stream. A check mismatch triggers a CUDA device assert."""
+        self._finish_chunk()
+        if not self._chunks:
+            return
+        name = "checkValuesBatch" if check else "fillValuesBatch"
+        target = _batch_target()
+        kernels: dict[int, Kernel] = {}
+        for tasks, tokens in self._chunks:
+            data = tasks + tokens.tobytes()
+            size = _SMALL_PAYLOAD_SIZE if len(data) <= _SMALL_PAYLOAD_SIZE else _LARGE_PAYLOAD_SIZE
+            if size not in kernels:
+                kernels[size] = _get_batch_kernel(name, size, *target)
+            payload = _payload_type(size)()
+            ctypes.memmove(
+                ctypes.addressof(payload), (ctypes.c_char * len(data)).from_buffer(data), len(data)
+            )
+            _unwrap(
+                drv.cuLaunchKernel(
+                    kernels[size]._handle,
+                    len(tasks) // _VALUE_TASK_STRUCT.size,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    ((payload, len(tasks)), (None, ctypes.c_uint32)),
+                    0,
+                )
+            )
+        self._chunks.clear()
+
+
+def delay_value_batches(task_count: int, stream: CudaStream) -> None:
+    """Keep stream work pending for overlap tests, with a bounded delay per step."""
+    if not _SLEEP_TIME_NS or not task_count:
+        return
+    target = _batch_target()
+    # Compile and load the workers before starting the stream's delay.
+    for size in (_SMALL_PAYLOAD_SIZE, _LARGE_PAYLOAD_SIZE):
+        for name in ("fillValuesBatch", "checkValuesBatch"):
+            _get_batch_kernel(name, size, *target)
+    kernel = _get_batch_kernel("delayValuesBatch", _SMALL_PAYLOAD_SIZE, *target)
+    duration = min(_SLEEP_TIME_NS * task_count, _MAX_BATCH_DELAY_NS)
+    _unwrap(
+        drv.cuLaunchKernel(
+            kernel._handle, 1, 1, 1, 1, 1, 1, 0, stream, ((duration,), (ctypes.c_uint64,)), 0
         )
-        _unwrap(drv.cuEventRecord(slot.event, stream))
-    except BaseException:
-        if not queued:
-            _return_scratch(slot)
-        else:
-            if drv.cuStreamSynchronize(stream) == (drv.CUresult.CUDA_SUCCESS,):
-                slot.close()
-            _drop_scratch_reservation()
-        raise
-    _return_scratch(slot)
-
-
-def fill_values_batch(
-    task_bytes: bytes | bytearray,
-    num_tasks: int,
-    tokens: array.array,
-    stream: CudaStream,
-) -> None:
-    _launch_values_batch("fillValuesBatch", task_bytes, num_tasks, tokens, stream)
-
-
-def check_values_batch(
-    task_bytes: bytes | bytearray,
-    num_tasks: int,
-    tokens: array.array,
-    stream: CudaStream,
-) -> None:
-    _launch_values_batch("checkValuesBatch", task_bytes, num_tasks, tokens, stream)
+    )
 
 
 class Value(ctypes.Structure):
@@ -560,22 +513,8 @@ def _get_ctypes_struct(max_tokens: int) -> type[ctypes.Structure]:
 
 def _make_tokens(tokens: Sequence[TokenIdExt], max_tokens: int) -> ctypes.Structure:
     assert len(tokens) <= max_tokens
-    padded = list(tokens) + [0] * (max_tokens - len(tokens))
     Tokens = _get_ctypes_struct(max_tokens)
-    return Tokens(
-        tokens=(ctypes.c_uint32 * max_tokens)(
-            *[
-                t
-                if isinstance(t, int)
-                else int.from_bytes(
-                    t.digest[:4] if isinstance(t, MmItemContext) else t[:4],
-                    "little",
-                    signed=False,
-                )
-                for t in padded
-            ]
-        )
-    )
+    return Tokens(tokens=(ctypes.c_uint32 * max_tokens)(*(encode_token(t) for t in tokens)))
 
 
 def fill_values(
