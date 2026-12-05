@@ -737,6 +737,13 @@ def k3_kda_decode_fused_kernel(
                           lbx)  # fmt: skip
 
 
+k3_kda_decode_fused_kernel.set_name_prefix(
+    k3_kda_decode_fused_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def k3_kda_decode(
     w: cute.Tensor,  # bf16 [3208, 7168]

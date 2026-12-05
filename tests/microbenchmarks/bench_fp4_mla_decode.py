@@ -1549,6 +1549,7 @@ def run_one(
                 raise RuntimeError("CuTeDSL fused compile cache changed during timing")
             avg_ms = timer.mean_ms()
         elif timing_scope == "cupti":
+            assert launcher_module is not None
             compile_cache_size = len(launcher_module._FUSED_COMPILE_CACHE)
             for _ in range(warmup):
                 run()
@@ -1569,7 +1570,7 @@ def run_one(
                 for event in profiler.events()
                 if event.device_type == torch.autograd.DeviceType.CUDA
             ]
-            target_prefix = "kernel_cutlass_kernel_"
+            target_prefix = f"{launcher_module.FUSED_KERNEL_NAME}_"
             fused_events = [
                 event for event in cupti_cuda_events if event.name.startswith(target_prefix)
             ]

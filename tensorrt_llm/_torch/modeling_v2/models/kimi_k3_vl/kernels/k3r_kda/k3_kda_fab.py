@@ -1245,6 +1245,13 @@ class K3KdaFabKernel(_FabTail):
                         )
 
 
+K3KdaFabKernel.kernel.set_name_prefix(
+    f"{K3KdaFabKernel.kernel.__qualname__.replace('.', '_')}_kimi_k3_vl",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 class K3KdaFabUmmaKernel(_FabTail):
     """GEMM 1 on ``tcgen05`` UMMA for larger M; same hand-off and tail as :class:`K3KdaFabKernel`.
 
@@ -1619,6 +1626,13 @@ class K3KdaFabUmmaKernel(_FabTail):
                 m,
                 half,
             )
+
+
+K3KdaFabUmmaKernel.kernel.set_name_prefix(
+    K3KdaFabUmmaKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 # ---------------------------------------------------------------------------

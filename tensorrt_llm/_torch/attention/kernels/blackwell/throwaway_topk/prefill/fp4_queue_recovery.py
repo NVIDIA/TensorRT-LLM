@@ -46,6 +46,7 @@
 Q/K use packed E2M1 with four UE8M0 scales per token. Two math warp groups
 process adjacent KV blocks; UMMA owns the KV/scale pipeline. Per-row bounds
 mask the epilogue, whose output type is FP16, BF16 or FP32."""
+
 from .. import memory as indexer_memory
 from .. import tensor_utils as indexer_tensor_utils
 from ..packed import fma_packed_f32x2 as indexer_fma_packed_f32x2
@@ -2343,6 +2344,13 @@ class FP4PrefillMQALogitsKernel:
 
         subset_barrier(barrier_id=14,number_of_threads=384)
         subset_barrier(barrier_id=14,number_of_threads=384)
+
+
+FP4PrefillMQALogitsKernel.kernel.set_name_prefix(
+    FP4PrefillMQALogitsKernel.kernel.__qualname__.replace(".", "_") + "_queue_recovery",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 from .recovery_selection import finish_recovery, select_or_prepare_retry as select_candidates
 

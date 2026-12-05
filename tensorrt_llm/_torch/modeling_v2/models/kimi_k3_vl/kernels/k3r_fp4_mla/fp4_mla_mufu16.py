@@ -7784,6 +7784,13 @@ def kernel(
         )
 
 
+kernel.set_name_prefix(
+    f"Fp4MlaMufu16_{kernel.__name__}_kimi_k3_vl",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 def _cutlass_output_dtype(output_dtype: torch.dtype):
     _validate_output_dtype(output_dtype)
     if output_dtype == torch.bfloat16:

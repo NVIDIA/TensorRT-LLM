@@ -45,6 +45,8 @@ import torch
 from cutlass._mlir.dialects import llvm
 from cutlass.utils.smem_allocator import SmemAllocator
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from ....cute_dsl_file_cache import KernelCache
 
 FLT_MAX = 3.4028234663852886e38
@@ -521,6 +523,9 @@ class DirectTopKKernel:
             stream=stream,
             min_blocks_per_mp=1,  # __launch_bounds__(TB, 1)
         )
+
+
+set_attention_kernel_name(DirectTopKKernel.direct_topk_kernel)
 
 
 # ---------------------------------------------------------------------------

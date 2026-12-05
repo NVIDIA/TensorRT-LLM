@@ -2117,6 +2117,13 @@ def fused_kernel123(
         yield_out()
 
 
+fused_kernel123.set_name_prefix(
+    fused_kernel123.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 # =========================================================================
 # Host function
 # =========================================================================

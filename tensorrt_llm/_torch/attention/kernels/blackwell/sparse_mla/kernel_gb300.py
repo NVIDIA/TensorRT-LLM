@@ -38,6 +38,8 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.common import OperandMajorMode
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from .kernel import (
     _asm,
     _tma_desc,
@@ -1344,3 +1346,6 @@ class SparseMlaAttentionGB300:
             fsc_ptr.toint() + mx_scale_offset(h // 8, t, (h % 8) * 16 + c * 4 + half * 2, scale_m),
             exponents[0] | (exponents[1] << 8),
         )
+
+
+set_attention_kernel_name(SparseMlaAttentionGB300.kernel)

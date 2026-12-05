@@ -403,6 +403,13 @@ class DsaTopkOrderRemapKernel:
         )
 
 
+DsaTopkOrderRemapKernel.kernel.set_name_prefix(
+    DsaTopkOrderRemapKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @functools.cache
 def _compiled(top_k: int):
     kernel = DsaTopkOrderRemapKernel(top_k)

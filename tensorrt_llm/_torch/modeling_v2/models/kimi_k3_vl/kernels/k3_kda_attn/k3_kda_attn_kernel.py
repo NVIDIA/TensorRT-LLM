@@ -1385,6 +1385,13 @@ def k3_kda_attn_kernel(
     )
 
 
+k3_kda_attn_kernel.set_name_prefix(
+    k3_kda_attn_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def k3_kda_qkvg(
     w: cute.Tensor,  # bf16 [3208, 7168]
@@ -1615,6 +1622,13 @@ def k3_kda_attn_fused_kernel(
             USE_PDL,
             lbx,
         )
+
+
+k3_kda_attn_fused_kernel.set_name_prefix(
+    k3_kda_attn_fused_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 @cute.jit

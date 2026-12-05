@@ -535,6 +535,13 @@ class _InProjConvKernel(_fw.CpAsyncWarpSplitKKernel):
                         _stg_bf16(prow + pool_s_tok * 4, col2)
 
 
+_InProjConvKernel.kernel.set_name_prefix(
+    _InProjConvKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 def fused_tactic(rows: int):
     """The FlashInfer warp split-K tactic `low_m_bf16_mm` runs this projection with at `rows`
     rows, when it is that kernel in one token tile (the fused launch's domain), else None."""

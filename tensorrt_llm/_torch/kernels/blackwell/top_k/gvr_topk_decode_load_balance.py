@@ -37,6 +37,8 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.utils.smem_allocator import SmemAllocator
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from .block_scan import block_prefix_sum_kernel
 from .gvr_topk_decode import GvrTopKKernel
 
@@ -180,6 +182,9 @@ class GvrTopKLBPrepareKernel:
             block=(self.num_threads, 1, 1),
             stream=stream,
         )
+
+
+set_attention_kernel_name(GvrTopKLBPrepareKernel.prepare_kernel)
 
 
 class GvrTopKLBKernel:
@@ -419,6 +424,9 @@ class GvrTopKLBKernel:
             cluster=(self.cluster_size, 1, 1),
             stream=stream,
         )
+
+
+set_attention_kernel_name(GvrTopKLBKernel.main_kernel)
 
 
 __all__ = ["GvrTopKLBKernel", "GvrTopKLBPrepareKernel"]

@@ -39,6 +39,8 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils.distributed import atomicAdd
 from cutlass.utils.smem_allocator import SmemAllocator
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from ....kernels.blackwell.utils import (
     TRTLLM_ENABLE_PDL,
     griddepcontrol_launch_dependents,
@@ -8506,6 +8508,9 @@ class GvrTopKKernel:
             )
             cls._LAUNCH_CACHE[key] = compiled
         compiled(logits, pre_idx, seq_lens, None, output_indices, None)
+
+
+set_attention_kernel_name(GvrTopKKernel.gvr_topk_kernel)
 
 
 __all__ = ["GvrTopKKernel", "GvrParams"]

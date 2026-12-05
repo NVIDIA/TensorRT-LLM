@@ -22,6 +22,8 @@ from cutlass import Int32
 from cutlass._mlir import ir
 from cutlass.cute import FastDivmodDivisor
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 try:
     from typing import override
 except ImportError:
@@ -218,6 +220,8 @@ if __name__ == "__main__":
 
             elif warp_idx == 1:
                 scheduler = TileSchedulerCls()
+
+    set_attention_kernel_name(TestScheduler.kernel)
 
     test_scheduler = TestScheduler(StaticPersistentScheduler)
     test_scheduler()

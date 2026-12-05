@@ -179,6 +179,13 @@ def fp4_mla_v_repack_kernel(
         mVPacked[out_row, token_pair] = ctm.Uint8(out_byte & ctm.Int32(0xFF))
 
 
+fp4_mla_v_repack_kernel.set_name_prefix(
+    fp4_mla_v_repack_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.kernel
 def fp4_mla_v_repack_tma_kernel(
     src_desc: ctm.GridConstant[cuda_exp.TensorMap],
@@ -332,6 +339,13 @@ def fp4_mla_v_repack_tma_kernel(
             vector_size=16,
             alignment=16,
         )
+
+
+fp4_mla_v_repack_tma_kernel.set_name_prefix(
+    fp4_mla_v_repack_tma_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 @cute.jit

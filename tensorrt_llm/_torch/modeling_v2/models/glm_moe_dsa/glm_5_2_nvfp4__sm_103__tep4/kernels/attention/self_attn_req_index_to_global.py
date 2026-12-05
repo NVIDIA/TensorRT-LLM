@@ -104,6 +104,13 @@ def self_attn_req_index_to_global_rawptr(
             cute.arch.griddepcontrol_launch_dependents()
 
 
+self_attn_req_index_to_global_rawptr.set_name_prefix(
+    self_attn_req_index_to_global_rawptr.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def _launch_req_index_to_global_rawptr(
     req_id: cute.Tensor,

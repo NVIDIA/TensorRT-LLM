@@ -2176,6 +2176,13 @@ class _Replay:
                 cute.arch.griddepcontrol_launch_dependents()
 
 
+_Replay.kernel.set_name_prefix(
+    _Replay.kernel.__qualname__.replace(".", "_") + "_fp8",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 # -- host side ---------------------------------------------------------------------------------
 
 _COMPILED: dict = {}

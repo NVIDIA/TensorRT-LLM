@@ -1745,3 +1745,10 @@ class FP8MQALogitsKernel:
 
         else:
             cute.arch.warpgroup_reg_dealloc(24)
+
+
+FP8MQALogitsKernel.kernel.set_name_prefix(
+    f"{FP8MQALogitsKernel.kernel.__qualname__.replace('.', '_')}_glm_sm103_rows",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

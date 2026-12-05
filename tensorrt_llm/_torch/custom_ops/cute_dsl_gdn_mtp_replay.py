@@ -14,6 +14,8 @@ from cutlass.cute.runtime import from_dlpack
 from cutlass.experimental import primitives as prims
 from cutlass.utils import SmemAllocator
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 KDIM = 128
 SCALE = 1.0 / math.sqrt(float(KDIM))
 LOG2E = 1.4426950408889634
@@ -566,6 +568,9 @@ def _fused_kernel(
         if tid == 0:
             for t in cutlass.range_constexpr(T):
                 gHG[hv, L + t] = sCum[t]
+
+
+set_attention_kernel_name(_fused_kernel, family="GdnMtpReplay")
 
 
 @cute.jit

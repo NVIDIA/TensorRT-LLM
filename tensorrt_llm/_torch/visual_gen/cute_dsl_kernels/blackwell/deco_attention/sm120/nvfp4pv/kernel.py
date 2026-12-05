@@ -48,6 +48,8 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from ...common.expmath import bf16x2, f2u, subnormal_scale, u2f
 from ...common.mem import gptr, load_invariant, load_vector, mbar_wait, sptr, store_vector
 from ...common.state import State
@@ -595,6 +597,9 @@ def attn_kernel(
                 ob = o_ptr.toint() + Int64((bb * S + row) * H + hh) * 256 + 4 * t
                 for jc in cutlass.range_constexpr(16):
                     cute.arch.store(gptr(Uint32, ob + 16 * jc), Uint32(0))
+
+
+set_attention_kernel_name(attn_kernel, family="DecoAttention", variant="sm120_nvfp4pv")
 
 
 # ------------------------------------------------------------------------------------------------ epilogues

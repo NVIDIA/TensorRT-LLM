@@ -70,6 +70,8 @@ from typing import Any
 
 import torch
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 # =============================================================================
 # Decode metadata and selection glue
 # =============================================================================
@@ -310,6 +312,8 @@ def _glue_kernels():
                             if column == window - 1:
                                 writes_t[row] = slot
 
+    set_attention_kernel_name(SwaRefreshKernel.kernel)
+
     # ------------------------------------------------ K1b: page-table convert
 
     class PageTableConvertKernel:
@@ -472,6 +476,8 @@ def _glue_kernels():
                         value = slot * scale + (total % scale + offset) % scale
                 dst[dst_base + Int64(column)] = value
 
+    set_attention_kernel_name(PageTableConvertKernel.kernel)
+
     class TableCopyKernel:
         """Copy many int32 ``[rows, columns]`` tables in one launch: one CTA per (row,
         table) of an int64 ``[tables, 6]`` descriptor table of (source, destination,
@@ -524,6 +530,8 @@ def _glue_kernels():
                 dst_base = Int64(row) * Int64(desc[table, 5])
                 for column in cutlass.range(tid, columns, self.threads):
                     dst[dst_base + Int64(column)] = src[src_base + Int64(column)]
+
+    set_attention_kernel_name(TableCopyKernel.kernel)
 
     # ------------------------------------------------------ K2: owner slots
 
@@ -704,6 +712,8 @@ def _glue_kernels():
                 tensor1d(slots, Int64(capacity))[offset] = Int64(-1)
                 tensor1d(compressed, Int64(capacity))[offset] = Int32(0)
 
+    set_attention_kernel_name(OwnerSlotsKernel.kernel)
+
     # ------------------------------------------------ K3: indexer descriptors
 
     class IndexerDescriptorsKernel:
@@ -831,6 +841,8 @@ def _glue_kernels():
                     clamped = Int32(1)
                 tensor1d(context, n)[q] = clamped
 
+    set_attention_kernel_name(IndexerDescriptorsKernel.kernel)
+
     @dsl_user_op
     def prefetch_l2_bulk(addr, nbytes, *, loc=None, ip=None):
         llvm.inline_asm(
@@ -916,6 +928,8 @@ def _glue_kernels():
                     page + Int64(INDEX_PAGE_ROWS * 64 + offset * block_rows * 4), block_rows * 4
                 )
 
+    set_attention_kernel_name(CandidateBlockPrefetchKernel.kernel)
+
     # ------------------------------------- K4: map Top-K candidate offsets
 
     class MaskLogitsKernel:
@@ -982,6 +996,8 @@ def _glue_kernels():
                         if column < length:
                             logits_t[q, column] = Float32(float("-inf"))
 
+    set_attention_kernel_name(MaskLogitsKernel.kernel)
+
     class MaskPackedLogitsKernel:
         """Mask the in-row columns of unbacked gathered keys in packed prefix logits.
 
@@ -1047,6 +1063,8 @@ def _glue_kernels():
                         length = Int64(tensor1d(row_lengths, n)[q])
                         if (column >= 0) & (column < length) & (column < Int64(width)):
                             logits_t[q, column] = Float32(float("-inf"))
+
+    set_attention_kernel_name(MaskPackedLogitsKernel.kernel)
 
     # ------------------------------------------ K5: candidate-ordered scores
 
@@ -1133,6 +1151,8 @@ def _glue_kernels():
                         out_position = Int32(position)
                 tensor2d(scores, n, Int64(cwidth), Int64(cwidth))[q, column] = score
                 tensor2d(positions, n, Int64(cwidth), Int64(cwidth))[q, column] = out_position
+
+    set_attention_kernel_name(CandidateGatherKernel.kernel)
 
     # ------------------------------------------- K6: finalize Top-K rows
 
@@ -1334,6 +1354,8 @@ def _glue_kernels():
                     key = Int32(-1)
                 indices_t[q, k] = key
 
+    set_attention_kernel_name(FinalizeSelectionKernel.kernel)
+
     class FinalizeShuffleSelectionKernel:
         """``FinalizeSelectionKernel``'s paged sort (same output) with the bitonic network in
         registers and shuffles; with ``pdl`` it waits before any load and releases right after."""
@@ -1472,6 +1494,8 @@ def _glue_kernels():
                         key = Int32(-1)
                     indices_t[q, k] = key
 
+    set_attention_kernel_name(FinalizeShuffleSelectionKernel.kernel)
+
     class PackedSortFinalizeKernel:
         """``FinalizeSelectionKernel``'s packed bitmap mode (rows up to ``_FINALIZE_BITMAP_COLUMNS``
         wide, distinct offsets) for ``top_k`` in 128..1024 (a power of two), one warp per row and no
@@ -1606,6 +1630,8 @@ def _glue_kernels():
                 for i in cutlass.range_constexpr(self.per):
                     indices_t[q, i * 32 + lane] = stage[base + i * 32 + lane]
 
+    set_attention_kernel_name(PackedSortFinalizeKernel.kernel)
+
     class MapSelectionKernel:
         """Map candidate-column Top-K offsets to logical positions in place, in increasing column
         order with ``-1`` padding last, so the list does not depend on the order in which the
@@ -1739,6 +1765,8 @@ def _glue_kernels():
                     indices_t[q, slot] = mapped[j]
             for k in cutlass.range(total + tid, self.top_k, threads):
                 indices_t[q, k] = Int32(-1)
+
+    set_attention_kernel_name(MapSelectionKernel.kernel)
 
     # ------------------------------------------- K5: packed prefill prefix keys
 
@@ -1915,6 +1943,8 @@ def _glue_kernels():
                 out[2, r] = Int32(end)
                 out[3, r] = width
                 out[4, r] = Int32(0)
+
+    set_attention_kernel_name(PrefixGatherKernel.kernel)
 
     # ------------------------------------------- K6: candidate block maxima
 
@@ -2095,6 +2125,8 @@ def _glue_kernels():
                                                 value, Float32(logits_t[q, column])
                                             )
                     tensor2d(blocks, n, Int64(block_capacity), Int64(block_capacity))[q, b] = value
+
+    set_attention_kernel_name(CandidateBlockMaxKernel.kernel)
 
     # ------------------------------------------- K7: candidate expansion
 
@@ -2292,6 +2324,8 @@ def _glue_kernels():
                             block = ids[k]
                         identifier = block * ratio + column % ratio
                     sparse_t[q, column] = identifier
+
+    set_attention_kernel_name(CandidateExpandKernel.kernel)
 
     class Namespace:
         pass
@@ -4668,6 +4702,8 @@ def _cache_kernels():
                     if tid % job.group_lanes == 0:
                         scale_t[scale_base + Int64(first // job.group)] = Uint8(scale_byte)
 
+    set_attention_kernel_name(QuantizeScatterKernel.kernel)
+
     @dsl_user_op
     def ld_global_bf16x8(address, *, loc=None, ip=None):
         """Eight BF16 values at the 16-byte aligned global ``address`` as exact FP32, in order."""
@@ -5024,6 +5060,8 @@ def _cache_kernels():
                 )
                 store_bf16x4(output, index * Int64(self.head_dim) + Int64(first), result)
 
+    set_attention_kernel_name(GatherDequantKernel.kernel)
+
     # ------------------------------------------------- K9: byte-row scatter
 
     class ScatterPackedKernel:
@@ -5095,6 +5133,8 @@ def _cache_kernels():
                     base = slot * pool_stride
                     for byte in cutlass.range(tid, width, self.THREADS):
                         pool_t[base + Int64(byte)] = Uint8(rows_t[source + Int64(byte)])
+
+    set_attention_kernel_name(ScatterPackedKernel.kernel)
 
     # ------------------------------------- K10/K11: selected-row staging
 
@@ -5289,6 +5329,8 @@ def _cache_kernels():
                     destination = destination + 1
             if tid == 0:
                 tensor1d(counts, Int64(count))[q] = total
+
+    set_attention_kernel_name(StageCompactKernel.kernel)
 
     class StageDedupKernel:
         """Map a query's compacted rows onto identical rows its request's anchor query stages.
@@ -5489,6 +5531,8 @@ def _cache_kernels():
                 tensor1d(own_blocks, n)[q] = (
                     block_bits[0] | block_bits[1] | block_bits[2] | block_bits[3]
                 )
+
+    set_attention_kernel_name(StageDedupKernel.kernel)
 
     class StageDequantKernel:
         """Decode compacted selections into the native primary/extra staging pools.
@@ -6103,6 +6147,8 @@ def _cache_kernels():
                         tensor1d(quant_scale, Int64(1))[0]
                     )
 
+    set_attention_kernel_name(StageDequantKernel.kernel)
+
     # --------------------------------------- K12/K13: shared prefill staging
 
     class SharedCompactKernel:
@@ -6441,6 +6487,8 @@ def _cache_kernels():
                     if value > 0:
                         cute.arch.atomic_max(selected_t.iterator, value)
 
+    set_attention_kernel_name(SharedCompactKernel.kernel)
+
     class SharedDecodeKernel:
         """Decode every marked SWA bank row and every main bank row once from its owner page
         (``_shared_decode_rows``).
@@ -6728,6 +6776,8 @@ def _cache_kernels():
                         packed,
                     )
 
+    set_attention_kernel_name(SharedDecodeKernel.kernel)
+
     class SharedRowScaleKernel(SharedDecodeKernel):
         """Write every main bank row's largest group-scale byte plus one (0 without a slot)
         into ``selected``, where ``SharedCompactKernel`` folds the selected ones.
@@ -6822,6 +6872,8 @@ def _cache_kernels():
                         largest_scale_byte(main_pool, slot * main_stride + 256, 8, self.limit) + 1
                     )
                 tensor1d(selected, Int64(2**62))[row] = word
+
+    set_attention_kernel_name(SharedRowScaleKernel.kernel)
 
     class SharedScaleKernel(SharedDecodeKernel):
         """Reduce the group-scale bytes of every marked SWA bank row, and the main rows'
@@ -6973,6 +7025,8 @@ def _cache_kernels():
                     if value >= 0:
                         word = Int32(self.indices[source] * 8) + (value >> 5)
                         cute.arch.atomic_or(bitmap_t.iterator + word, Int32(1) << (value & 31))
+
+    set_attention_kernel_name(SharedScaleKernel.kernel)
 
     # ------------------------------------------ K14/K15: staged FP8 KV range
 
@@ -7254,6 +7308,8 @@ def _cache_kernels():
                     if (bitmap_t[word] & bit) == 0:
                         cute.arch.atomic_or(bitmap_t.iterator + word, bit)
 
+    set_attention_kernel_name(StageScalesKernel.kernel)
+
     class StageScaleFinalizeKernel:
         """Turn the observed group-scale bitmaps into one power-of-two staging scale.
 
@@ -7371,6 +7427,8 @@ def _cache_kernels():
                         cached_t[tid - 8] = bitmap_t[tid]
                 bitmap_t[tid] = Int32(0)
 
+    set_attention_kernel_name(StageScaleFinalizeKernel.kernel)
+
     class StageQueryKernel:
         """Quantize generation Q with the staging scale (``static_quantize_e4m3_per_tensor``).
 
@@ -7437,6 +7495,8 @@ def _cache_kernels():
                                 value = value | (f32x2_to_e4m3x2(low, high) << (16 * half))
                             packed[word] = value
                         store_u32x4(output, Int64(chunk) * 16, packed)
+
+    set_attention_kernel_name(StageQueryKernel.kernel)
 
     class Namespace:
         pass
@@ -9198,6 +9258,9 @@ def _packed_attention_kernel_type():
                         rotated = own * cosine + other * sine
                     rounded = cutlass.BFloat16(rotated)
                 out[row, head, d] = rounded
+
+    set_attention_kernel_name(PackedAttention.kernel)
+    set_attention_kernel_name(PackedAttention.reduce)
 
     return PackedAttention
 

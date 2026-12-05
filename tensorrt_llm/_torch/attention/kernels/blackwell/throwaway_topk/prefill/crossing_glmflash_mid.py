@@ -14,6 +14,7 @@
 # limitations under the License.
 
 """Reference-style coarse histogram, exact crossing-bin refinement, radix fallback."""
+
 from .. import memory as indexer_memory
 from ..pdl import pdl_prologue
 from .short_domain import candidate_bounds
@@ -368,6 +369,13 @@ class Crossing:
                             if col+j<required:out[row,col+j]=staged[col+j]
             else:
                 select_stream(row,tid,candidates,n,required,hist,out,self.k,self.dtype,self.threads,self.barrier_id)
+
+
+Crossing.kernel.set_name_prefix(
+    Crossing.kernel.__qualname__.replace(".", "_") + "_glmflash_mid",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 @functools.cache

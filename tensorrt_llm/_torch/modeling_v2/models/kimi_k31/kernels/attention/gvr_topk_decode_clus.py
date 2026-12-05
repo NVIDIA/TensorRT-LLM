@@ -2143,6 +2143,13 @@ class GvrClusKernel:
         )
 
 
+GvrClusKernel.kern.set_name_prefix(
+    f"{GvrClusKernel.kern.__qualname__.replace('.', '_')}_kimi_k31",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 # ---------------------------------------------------------------------------
 # compile cache + torch-facing entry
 # ---------------------------------------------------------------------------

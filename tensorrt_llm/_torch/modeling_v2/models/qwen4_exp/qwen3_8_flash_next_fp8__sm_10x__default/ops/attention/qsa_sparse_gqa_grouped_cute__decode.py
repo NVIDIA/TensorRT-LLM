@@ -2031,6 +2031,13 @@ class _GroupedKernel:
                     )
 
 
+_GroupedKernel.kernel.set_name_prefix(
+    _GroupedKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 #: Threads of a merge CTA (four values a thread at a time).
 MERGE_THREADS = 256
 #: Merge CTAs a row, each a contiguous share of the row's heads x head_dim values.
@@ -2162,6 +2169,13 @@ class _RowMergeKernel:
                 )
 
 
+_RowMergeKernel.kernel.set_name_prefix(
+    f"{_RowMergeKernel.kernel.__qualname__.replace('.', '_')}_grouped",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 #: Balanced launch: most CTAs of one unit (the last CTA's merge reads this many partials).
 MAX_BAL_SPLITS = 4
 #: The plan kernel's threads a CTA, and tokens read a four-column quad (1: the quad's first token,
@@ -2278,6 +2292,13 @@ class _BalPlanKernel:
                 est_base + cutlass.Int64(bidx) * 4,
                 cutlass.max((n + GPT - 1) // GPT, cutlass.Int32(1)),
             )
+
+
+_BalPlanKernel.kernel.set_name_prefix(
+    _BalPlanKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 # --- launch ---

@@ -261,6 +261,13 @@ def _gather(
                 cute.copy(rope_copy, rope_out, rope)
 
 
+_gather.set_name_prefix(
+    _gather.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def _launch(
     a: cute.Pointer,

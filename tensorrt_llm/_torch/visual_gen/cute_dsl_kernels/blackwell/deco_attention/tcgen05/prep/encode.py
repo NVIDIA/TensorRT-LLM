@@ -29,6 +29,8 @@ import cutlass.cute as cute
 import cutlass.utils as utils
 from cutlass import Float32, Int32, Int64, Uint8, Uint16, Uint32
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from ...common.expmath import e4m3x4, f2u, pow2_ceil_448, u2f
 from ...common.mem import gptr, load_invariant, sptr, store_vector
 from ...constants import E4M3_MAX, qk_scale_atoms
@@ -236,3 +238,6 @@ def encode_kernel(
         cute.arch.store(
             gptr(Uint32, Int64(v8_scale.iterator.toint())), f2u(pow2_ceil_448(_gmax(gb, GMAX_V)))
         )
+
+
+set_attention_kernel_name(encode_kernel, family="DecoAttention", variant="tcgen05_prep")

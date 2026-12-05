@@ -978,6 +978,13 @@ class _SplitKernel:
                         )
 
 
+_SplitKernel.kernel.set_name_prefix(
+    _SplitKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @dsl_user_op
 def _f32_bits(x, *, loc=None, ip=None):
     return cutlass.Int32(
@@ -1139,6 +1146,13 @@ class _MergeKernel:
                 att = merged.to(cutlass.BFloat16).to(cutlass.Float32)
                 merged = att * (1.0 / (1.0 + cute.math.exp(-gval)))
             mOut[row, head, c0 + tidx] = merged.to(cutlass.BFloat16)
+
+
+_MergeKernel.kernel.set_name_prefix(
+    f"{_MergeKernel.kernel.__qualname__.replace('.', '_')}_nvfp4",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 # ---------------------------------------------------------------------------------------

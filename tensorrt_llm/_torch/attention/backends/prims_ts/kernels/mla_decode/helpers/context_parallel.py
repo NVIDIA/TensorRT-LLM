@@ -74,6 +74,13 @@ def initialize_empty_query_rows(
                     (lse.iterator.raw_ptr() + output_row).store(Float32(-Float32.inf))
 
 
+initialize_empty_query_rows.set_name_prefix(
+    f"PrimsTS_{initialize_empty_query_rows.__name__}",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def initialize_empty_rows(
     output, lse, cache_seqs, cu_seqlens_q, cp_rank, cfg, seq_len_q, stream
