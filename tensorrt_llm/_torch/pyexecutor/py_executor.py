@@ -726,6 +726,11 @@ class ScheduledBatchStats:
     num_paused_requests: Optional[int] = None
 
 
+@dataclasses.dataclass(frozen=True)
+class _RequestIdRetired:
+    parent_request_id: Optional[int] = None
+
+
 @dataclasses.dataclass
 class BatchState:
     scheduled_requests: ScheduledRequests
@@ -1512,6 +1517,10 @@ class PyExecutor:
         # responses and flushing them at a synchronised point in the executor
         # loop avoids the mismatch.
         self._pending_transfer_responses: List[Tuple[int, LlmResponse]] = []
+        self._pending_request_id_releases: List[Tuple[int, Optional[int]]] = []
+        self._cp_ready_request_id_releases: List[Tuple[int, Optional[int]]] = []
+        self._cp_retired_request_ids: Dict[Tuple[int, Optional[int]],
+                                           set[int]] = {}
         # Failed requests whose KV blocks an unpinned transfer still touches,
         # keyed by id(request): freed only after the transceiver lets go (see
         # _sweep_transfer_held_failures).
@@ -7820,7 +7829,10 @@ class PyExecutor:
             self.active_requests,
             extra_ints,
             iter_stats_payload=iter_stats_payload,
-            num_pending_new_requests=num_pending_new_requests)
+            num_pending_new_requests=num_pending_new_requests,
+            num_pending_request_id_releases=len(
+                self._pending_request_id_releases) +
+            len(self._cp_ready_request_id_releases))
         any_error = any(vector[0] > 0 for vector in vectors)
         any_timeout = any(vector[2] > 0 for vector in vectors)
 
@@ -8104,7 +8116,8 @@ class PyExecutor:
                     self._terminate_recompute_paused_requests(scheduled_batch)
                     self._pause_recompute_paused_requests(scheduled_batch)
                 else:
-                    self._terminate_requests(scheduled_batch.paused_requests)
+                    for request in scheduled_batch.paused_requests:
+                        self._free_request_resources(request)
                     self._pause_requests(scheduled_batch.paused_requests)
 
                 finished_requests = []
@@ -9304,7 +9317,8 @@ class PyExecutor:
                 if self._is_kv_manager_v2:
                     self._terminate_recompute_paused_requests(scheduled_batch)
                 else:
-                    self._terminate_requests(scheduled_batch.paused_requests)
+                    for request in scheduled_batch.paused_requests:
+                        self._free_request_resources(request)
 
                 gpu_forward_events_from_perf_pool = False
                 # Per-iteration scope labels for torch.profiler. The
@@ -10270,7 +10284,8 @@ class PyExecutor:
             self,
             waiting_queue: WaitingQueue,
             total_num_live_requests: int,
-            new_requests_hint: Optional[int] = None) -> None:
+            new_requests_hint: Optional[int] = None,
+            pending_request_id_releases: bool = False) -> None:
         """Fetch requests from request_queue and enqueue to waiting_queue.
 
         Args:
@@ -10323,7 +10338,7 @@ class PyExecutor:
                 and len(waiting_queue) == 0 and not pending_cancel_holds_vote
                 and not self.is_shutdown
                 and not self._has_pending_connector_transfers()
-                and not pending_retirement)
+                and not pending_retirement and not pending_request_id_releases)
         # Only trust the hint on the busy path; `idle`, `control_pending` and
         # the hint are identical on all ranks, so every rank takes the same
         # branch. A connector delivers prefix-load completions through this
@@ -10387,7 +10402,8 @@ class PyExecutor:
                 timeout = datetime.timedelta(0)
             fetch_kwargs = {
                 "wait_for_batch":
-                not (pending_retirement or self.is_shutdown or
+                not (pending_retirement or pending_request_id_releases
+                     or self.is_shutdown or
                      (self._benchmark_sweep and self._benchmark_stage_draining))
             }
             if idle_tick is not None:
@@ -11023,6 +11039,29 @@ class PyExecutor:
                 self._publish_rank_observations(all_rank_states)
                 return
 
+    def _exchange_cp_request_id_releases(
+            self, all_rank_states: List[RankState]) -> None:
+        """Forward a retirement only after every CP owner has freed the request."""
+        if self.dist.cp_size == 1 or not any(
+                state.rank == self.dist.tp_rank
+                and state.num_pending_request_id_releases
+                for state in all_rank_states):
+            return
+        releases_by_cp = self.dist.cp_allgather(tuple(
+            self._pending_request_id_releases),
+                                                small_payload=True)
+        self._pending_request_id_releases.clear()
+        if self.dist.mapping.cp_rank != 0:
+            return
+        for cp_rank, releases in enumerate(releases_by_cp):
+            for release in releases:
+                retired = self._cp_retired_request_ids.setdefault(
+                    release, set())
+                retired.add(cp_rank)
+                if len(retired) == self.dist.cp_size:
+                    self._cp_ready_request_id_releases.append(release)
+                    del self._cp_retired_request_ids[release]
+
     @nvtx_range("_fetch_new_requests")
     def _fetch_new_requests(
             self, waiting_queue: WaitingQueue,
@@ -11104,12 +11143,16 @@ class PyExecutor:
                     if remote_tail_adp else None,
                     num_pending_new_requests=num_pending_new_requests,
                     include_kv_cache_load=self._kv_load_tracker.enabled,
-                    iter_stats_enabled=self.enable_iter_perf_stats)
+                    iter_stats_enabled=self.enable_iter_perf_stats,
+                    num_pending_request_id_releases=len(
+                        self._pending_request_id_releases) +
+                    len(self._cp_ready_request_id_releases))
                 if remote_tail_adp:
                     self._select_remote_tail_phase(all_rank_states, context_ids,
                                                    generation_ids)
             else:
                 connector_error = None
+            self._exchange_cp_request_id_releases(all_rank_states)
             if self.enable_iter_perf_stats:
                 self._stats_has_pending_work = any(
                     state.iter_stats.has_pending_work
@@ -11164,9 +11207,13 @@ class PyExecutor:
             self._maybe_advance_benchmark_stage(total_num_live_requests)
 
         # 2. Fetch and enqueue to waiting queue
-        self._fetch_and_enqueue_requests(waiting_queue,
-                                         total_num_live_requests,
-                                         new_requests_hint=new_requests_hint)
+        self._fetch_and_enqueue_requests(
+            waiting_queue,
+            total_num_live_requests,
+            new_requests_hint=new_requests_hint,
+            pending_request_id_releases=(self.enable_attention_dp and any(
+                state.num_pending_request_id_releases
+                for state in all_rank_states)))
         self._cancel_queued_requests(waiting_queue)
 
         # 2b. GEN slot preemption: resume paused requests, then pause running
@@ -11326,6 +11373,12 @@ class PyExecutor:
         if self.dist.rank == 0 or self.gather_all_responses:
             for req_id in handled_ids:
                 self._response_channel.release(req_id)
+        if self.dist.rank == 0:
+            for item in cancelled_items:
+                self.executor_request_queue.release_request_id(item.id)
+                for child_id in item.child_req_ids or ():
+                    self.executor_request_queue.release_request_id(
+                        child_id, item.id)
 
     def _handle_special_queue_items(
             self,
@@ -14093,6 +14146,9 @@ class PyExecutor:
                                       background=True)
 
     def _terminate_request(self, request: LlmRequest) -> None:
+        if request.py_request_id_release_notified:
+            self._do_terminate_request(request)
+            return
         if self.disagg.defer_gen_termination(request) is True:
             return
         connector = getattr(self, "kv_connector_manager", None)
@@ -14152,7 +14208,8 @@ class PyExecutor:
                 release(request.py_request_id)
 
     def _do_terminate_request(self, request: LlmRequest) -> None:
-        self._free_request_resources(request)
+        if not request.py_request_id_release_notified:
+            self._free_request_resources(request)
         # Cancellation and request-scoped failures can terminate before the
         # normal post-prefill release point, including with a partial buffer.
         self._release_multimodal_resources(request)
@@ -14167,8 +14224,27 @@ class PyExecutor:
         if getattr(request, "py_encoder_output", None) is not None:
             request.py_encoder_output = None
             request.py_encoder_output_ready_event = None
-        if self.gather_all_responses or self.dist.rank == 0:
+        if request.is_dummy or request.py_request_id_release_notified:
+            return
+        parent_id = request.parent_request_id if request.is_child else None
+        cp_replicated = self.enable_attention_dp and self.dist.cp_size > 1
+        if (self.gather_all_responses
+                or self.dist.rank == 0) and not cp_replicated:
             self._response_channel.release(request.py_request_id)
+        if cp_replicated:
+            if self.dist.mapping.pp_rank == 0:
+                self._pending_request_id_releases.append(
+                    (request.py_request_id, parent_id))
+        elif self.dist.rank == 0:
+            self.executor_request_queue.release_request_id(
+                request.py_request_id, parent_id)
+        elif (self.enable_attention_dp
+              and (self.gather_all_responses or
+                   (self.dist.mapping.pp_rank == 0
+                    and self.dist.mapping.cp_rank == 0))):
+            self._pending_request_id_releases.append(
+                (request.py_request_id, parent_id))
+        request.py_request_id_release_notified = True
 
     def _on_disagg_pp_termination(self, request: LlmRequest) -> None:
         """Finish a PP-synchronized termination and any deferred recompute."""
@@ -14768,6 +14844,10 @@ class PyExecutor:
         responses = list(responses)
 
         if self.enable_attention_dp and self.dist.world_size != 1:
+            releases = (self._cp_ready_request_id_releases if self.dist.cp_size
+                        > 1 else self._pending_request_id_releases)
+            responses.extend((request_id, _RequestIdRetired(parent_id))
+                             for request_id, parent_id in releases)
             if not self.gather_all_responses:
                 # vars(): worker_main sets the hook on the instance, which a Mock stand-in is not.
                 packer = vars(self).get("peer_response_packer")
@@ -14776,6 +14856,7 @@ class PyExecutor:
                 responses_list = self.dist.tp_gather(responses)
             else:
                 responses_list = self.dist.allgather(responses)
+            releases.clear()
             if self.dist.rank == 0 or self.gather_all_responses:
                 gather_responses = []
                 if responses_list is not None:
@@ -14810,7 +14891,20 @@ class PyExecutor:
         if self.dist.rank == 0 or self.gather_all_responses:
             # Look up the result queues now: a staged response is published after
             # its request may have terminated, which drops the request's queue.
-            routed = self._response_channel.route(responses)
+            if self.enable_attention_dp and self.dist.world_size != 1:
+                retired = [(request_id, response.parent_request_id)
+                           for request_id, response in responses
+                           if isinstance(response, _RequestIdRetired)]
+                routed = self._response_channel.route(
+                    (request_id, response) for request_id, response in responses
+                    if not isinstance(response, _RequestIdRetired))
+                for request_id, parent_id in retired:
+                    self._response_channel.release(request_id)
+                    if self.dist.rank == 0:
+                        self.executor_request_queue.release_request_id(
+                            request_id, parent_id)
+            else:
+                routed = self._response_channel.route(responses)
             if self._stage_responses:
                 if not self._staged_responses:
                     self._staged_at = self._loop_iteration
@@ -15144,13 +15238,6 @@ class PyExecutor:
             is_shutdown=lambda: self.is_shutdown,
             read_error=lambda: self._event_loop_error,
             mark_error_delivered=self._event_loop_error_delivered.set)
-
-    def _terminate_requests(
-            self, requests_to_terminate: Iterable[LlmRequest]) -> None:
-        # todo: support work with self.inflight_req_ids.
-        #       Currently, self.inflight_req_ids is not updated.
-        for req in requests_to_terminate:
-            self._terminate_request(req)
 
     def _pause_requests(self, requests_to_pause: Iterable[LlmRequest]) -> None:
         for req in requests_to_pause:

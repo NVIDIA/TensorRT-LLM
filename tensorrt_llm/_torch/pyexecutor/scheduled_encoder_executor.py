@@ -706,7 +706,7 @@ class ScheduledEncoderExecutor:
                 response = request.create_response()
                 if response is not None:
                     responses.append((item.id, response))
-        self._publish(responses, (item.id for item in items))
+        self._publish(responses, (item.id for item in items), queued_items=items)
 
     @nvtx_range("_run")
     def _run(self, items: list[RequestQueueItem]) -> None:
@@ -901,6 +901,7 @@ class ScheduledEncoderExecutor:
         ]
         released = [request.py_request_id for request in requests]
         fatal = self._error_budget.consume(error_msg)
+        drained: list[RequestQueueItem] = []
         if fatal:
             logger.error(f"Fatal error detected, initiating shutdown: {error_msg}")
             self._fatal_error = error
@@ -924,7 +925,7 @@ class ScheduledEncoderExecutor:
             released.extend(item.id for item in drained)
             self._request_queue.enqueue_shutdown_request()
         if self.dist.rank == 0:
-            self._publish(responses, released)
+            self._publish(responses, released, queued_items=drained)
         if fatal and self.dist.world_size > 1:
             raise RuntimeError(f"Fatal error: {error_msg}") from error
 
@@ -936,13 +937,24 @@ class ScheduledEncoderExecutor:
             )
             for item, error in rejected
         ]
-        self._publish(responses, (item.id for item, _ in rejected))
+        self._publish(
+            responses,
+            (item.id for item, _ in rejected),
+            queued_items=(item for item, _ in rejected),
+        )
 
     @nvtx_range("_publish")
     def _publish(
-        self, responses: list[tuple[int, LlmResponse]], finished_ids: Iterable[int]
+        self,
+        responses: list[tuple[int, LlmResponse]],
+        finished_ids: Iterable[int],
+        queued_items: Iterable[RequestQueueItem] = (),
     ) -> None:
         if responses:
             self._response_channel.publish(responses)
         for request_id in finished_ids:
             self._response_channel.release(request_id)
+            self._request_queue.release_request_id(request_id)
+        for item in queued_items:
+            for child_id in item.child_req_ids or ():
+                self._request_queue.release_request_id(child_id, item.id)

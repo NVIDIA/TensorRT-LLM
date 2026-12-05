@@ -22,6 +22,7 @@ from tensorrt_llm._torch.pyexecutor.disagg_adapter import (
     PyExecutorEffects,
     PyExecutorRequestRegistry,
 )
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
@@ -389,6 +390,12 @@ def _executor_with_real_error_path(
         rank=0, world_size=1, tp_size=1, pp_size=1, mapping=SimpleNamespace(tp_group=[0])
     )
     executor._response_channel = ResponseChannel()
+    executor.executor_request_queue = ExecutorRequestQueue(
+        dist=executor.dist,
+        max_batch_size=1,
+        enable_iter_perf_stats=False,
+        batch_wait_timeout_ms=0,
+    )
     executor._disagg_pp_termination_handler = None
     executor._prefetched_request_ids = set()
     executor.resource_manager = Mock(spec=["free_resources"])
@@ -713,6 +720,7 @@ def test_idle_legacy_gen_timeout_defers_adp_failure_to_existing_error_vote(monke
     ranks[0].dist.tp_gather = Mock(return_value=[[], []])
     executor._response_channel = ResponseChannel()
     executor._pending_transfer_responses = []
+    executor._pending_request_id_releases = []
     executor._is_preemption_pending = lambda request: False
     executor._disagg_coordinator = ranks[0].coordinator
     request.py_decoding_iter = 1

@@ -67,6 +67,108 @@ def integration_queue(mock_dist):
                                 batch_wait_timeout_ms=0.0)
 
 
+def _native_request(disagg_request_id: int = 0,
+                    num_return_sequences: int = 1) -> Request:
+    return Request(
+        input_token_ids=[1, 2, 3],
+        max_tokens=4,
+        sampling_config=SamplingConfig(
+            num_return_sequences=num_return_sequences),
+        disagg_request_id=disagg_request_id,
+    )
+
+
+def test_active_request_id_cannot_be_enqueued_twice(integration_queue):
+    request_id = 1 << 40
+    assert integration_queue.enqueue_request(
+        _native_request(request_id)) == request_id
+
+    with pytest.raises(ValueError, match="already in use"):
+        integration_queue.enqueue_request(_native_request(request_id))
+
+    queued = integration_queue.request_queue.get_nowait()
+    assert queued.id == request_id
+    assert integration_queue.request_queue.empty()
+    assert integration_queue.enqueue_request(
+        _native_request(request_id + 1)) == request_id + 1
+
+
+def test_batch_rejects_duplicate_request_id_without_partial_enqueue(
+        integration_queue):
+    request_id = 1 << 40
+    requests = [_native_request(request_id), _native_request(request_id)]
+
+    with pytest.raises(ValueError, match="already in use"):
+        integration_queue.enqueue_requests(requests)
+
+    assert integration_queue.request_queue.empty()
+    assert integration_queue.enqueue_request(
+        _native_request(request_id)) == request_id
+
+
+def test_supplied_request_id_does_not_collide_with_allocated_ids(
+        integration_queue):
+    supplied_id = integration_queue.next_request_id
+    assert integration_queue.enqueue_request(
+        _native_request(supplied_id)) == supplied_id
+    assert integration_queue.enqueue_request(
+        _native_request()) == supplied_id + 1
+
+    item = integration_queue.request_queue.get_nowait()
+    assert item.id == supplied_id
+    assert integration_queue.request_queue.get_nowait().id == supplied_id + 1
+
+
+def test_supplied_request_id_does_not_collide_with_child_id(integration_queue):
+    integration_queue.enqueue_request(_native_request(num_return_sequences=2))
+    item = integration_queue.request_queue.get_nowait()
+    assert len(item.child_req_ids) == 1
+
+    with pytest.raises(ValueError, match="already in use"):
+        integration_queue.enqueue_request(_native_request(
+            item.child_req_ids[0]))
+
+
+@pytest.mark.parametrize("supplied_first", [True, False])
+def test_batch_reserves_supplied_ids_before_allocating_local_and_child_ids(
+        integration_queue, supplied_first):
+    supplied_id = integration_queue.next_request_id
+    supplied = _native_request(supplied_id)
+    allocated = _native_request(num_return_sequences=2)
+    requests = [supplied, allocated
+                ] if supplied_first else [allocated, supplied]
+
+    request_ids = integration_queue.enqueue_requests(requests)
+    items = [integration_queue.request_queue.get_nowait() for _ in requests]
+
+    assert request_ids == [item.id for item in items]
+    assert {item.id for item in items} == {supplied_id, supplied_id + 1}
+    assert set(items[0].child_req_ids or ()) | set(items[1].child_req_ids or
+                                                   ()) == {supplied_id + 2}
+    assert integration_queue._inflight_request_ids == {
+        supplied_id, supplied_id + 1, supplied_id + 2
+    }
+
+
+def test_repeated_parent_retirement_keeps_child_reservation(integration_queue):
+    parent_id = 1 << 40
+    integration_queue.enqueue_request(
+        _native_request(parent_id, num_return_sequences=2))
+    (child_id, ) = integration_queue.request_queue.get_nowait().child_req_ids
+
+    integration_queue.release_request_id(parent_id)
+    integration_queue.release_request_id(parent_id)
+    with pytest.raises(ValueError, match="already in use"):
+        integration_queue.enqueue_request(_native_request(parent_id))
+
+    integration_queue.release_request_id(child_id)
+    assert integration_queue._inflight_request_ids == set()
+    assert integration_queue._remaining_request_ids == {}
+    assert integration_queue._parent_request_ids == {}
+    assert integration_queue.enqueue_request(
+        _native_request(parent_id)) == parent_id
+
+
 def test_executor_queue_init(executor_queue, mock_dist):
     """Test ExecutorRequestQueue initialization."""
     assert executor_queue.dist == mock_dist

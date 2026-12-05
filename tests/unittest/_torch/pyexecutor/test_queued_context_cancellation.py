@@ -14,15 +14,24 @@ from unittest.mock import Mock
 
 import pytest
 
+from tensorrt_llm._torch.disaggregation.orchestration.pp_termination import (
+    DisaggPPTerminationHandler,
+)
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     ExecutorRequestQueue,
     RequestQueueItem,
 )
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse, executor_request_to_llm_request
+from tensorrt_llm._torch.pyexecutor.llm_request import (
+    ATTENTION_DP_DUMMY_REQUEST_ID,
+    LlmRequest,
+    LlmResponse,
+    executor_request_to_llm_request,
+)
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.request_inputs import ExecutorRequest, PythonRequestInputs
 from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue, WaitingQueue
+from tensorrt_llm._torch.pyexecutor.scheduler.rank_state import RankState
 from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import PriorityWaitingQueue
 from tensorrt_llm.bindings.executor import (
     FinishReason,
@@ -49,8 +58,12 @@ def _request(
     sequences: int = 1,
     beams: int = 1,
     streaming: bool = False,
+    disagg_request_id: int | None = None,
 ) -> Request:
     """Create accepted input with native beam and sequence configuration."""
+    request_kwargs = {}
+    if disagg_request_id is not None:
+        request_kwargs["disagg_request_id"] = disagg_request_id
     return Request(
         input_token_ids=[1, 2, 3],
         max_tokens=4,
@@ -62,6 +75,7 @@ def _request(
         ),
         output_config=OutputConfig(exclude_input_from_output=True),
         streaming=streaming,
+        **request_kwargs,
     )
 
 
@@ -84,6 +98,9 @@ def executor() -> PyExecutor:
     engine.canceled_req_ids = []
     engine.waiting_queue = FCFSWaitingQueue()
     engine._pending_transfer_responses = []
+    engine._pending_request_id_releases = []
+    engine._cp_ready_request_id_releases = []
+    engine._cp_retired_request_ids = {}
     engine._pending_response_terminations = []
     engine._response_channel = ResponseChannel()
     engine.enable_attention_dp = False
@@ -245,6 +262,341 @@ def test_cancel_delivers_all_sequences_before_removing_result_route(executor: Py
     assert [response.result.is_final for response in delivered] == [False, False, True]
     assert request_id not in executor._response_channel.result_wait_queues
     _assert_no_resource_cleanup(executor)
+
+
+def test_queued_cancellation_allows_request_id_reuse(executor: PyExecutor) -> None:
+    request_id = 1 << 40
+    assert (
+        executor.executor_request_queue.enqueue_request(
+            _request(disagg_request_id=request_id, sequences=2)
+        )
+        == request_id
+    )
+    executor.executor_request_queue.enqueue_cancel_request(request_id)
+    assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+
+    assert len(_results(executor, request_id)) == 2
+    assert (
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+        == request_id
+    )
+    _assert_no_resource_cleanup(executor)
+
+
+def test_request_id_reuse_waits_for_all_sequences(executor: PyExecutor) -> None:
+    request_id = 1 << 40
+    executor._free_request_resources = Mock()
+    executor._release_multimodal_resources = Mock()
+    assert (
+        executor.executor_request_queue.enqueue_request(
+            _request(disagg_request_id=request_id, sequences=2)
+        )
+        == request_id
+    )
+    item = executor.executor_request_queue.request_queue.get_nowait()
+    request = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+
+    executor._do_terminate_request(request)
+    with pytest.raises(ValueError, match="already in use"):
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+
+    executor._do_terminate_request(request.child_requests[0])
+    assert (
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+        == request_id
+    )
+
+
+def test_response_route_is_removed_before_request_id_reuse(executor: PyExecutor) -> None:
+    request_id = 1 << 40
+    executor._free_request_resources = Mock()
+    executor._release_multimodal_resources = Mock()
+    executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+    item = executor.executor_request_queue.request_queue.get_nowait()
+    request = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+    route = Mock()
+    executor._response_channel.register([request_id], route)
+    release_route = executor._response_channel.release
+
+    def check_release_order(finished_id: int) -> None:
+        assert finished_id in executor.executor_request_queue._inflight_request_ids
+        release_route(finished_id)
+
+    executor._response_channel.release = check_release_order
+    executor._do_terminate_request(request)
+    assert request_id not in executor._response_channel.result_wait_queues
+
+    executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+    new_route = Mock()
+    executor._response_channel.register([request_id], new_route)
+    assert executor._response_channel.result_wait_queues[request_id] is new_route
+    executor._do_terminate_request(request)
+    assert executor._response_channel.result_wait_queues[request_id] is new_route
+    with pytest.raises(ValueError, match="already in use"):
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+
+
+def test_late_termination_does_not_displace_reused_id(executor: PyExecutor) -> None:
+    request_id = 1 << 40
+    executor._terminate_request = PyExecutor._terminate_request.__get__(executor)
+    executor._free_request_resources = Mock()
+    executor._pending_recompute_pause_ids = set()
+    executor._disagg_coordinator = Mock()
+    executor._disagg_coordinator.defer_gen_termination.return_value = False
+    executor.kv_connector_manager = Mock()
+    executor.kv_connector_manager.defer_load_termination.return_value = False
+    handler = DisaggPPTerminationHandler(executor.dist, executor._on_disagg_pp_termination)
+    executor._disagg_pp_termination_handler = handler
+
+    def new_request() -> LlmRequest:
+        assert (
+            executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+            == request_id
+        )
+        item = executor.executor_request_queue.request_queue.get_nowait()
+        return executor_request_to_llm_request(
+            item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+        )
+
+    retired = new_request()
+    executor._response_channel.register([request_id], Mock())
+    executor._terminate_request(retired)
+    assert handler._pending_termination[request_id] is retired
+    handler._terminator_func(handler._pending_termination.pop(request_id))
+    assert retired.py_request_id_release_notified
+
+    current = new_request()
+    current_route = Mock()
+    executor._response_channel.register([request_id], current_route)
+    executor._terminate_request(current)
+    assert handler._pending_termination[request_id] is current
+
+    executor._disagg_coordinator.reset_mock()
+    executor.kv_connector_manager.reset_mock()
+    retired.py_mm_encoder_event = Mock()
+    retired.py_encoder_output = object()
+    executor._terminate_request(retired)
+    assert handler._pending_termination[request_id] is current
+    assert retired.py_mm_encoder_event is None
+    assert retired.py_encoder_output is None
+    assert executor._response_channel.result_wait_queues[request_id] is current_route
+    executor._disagg_coordinator.defer_gen_termination.assert_not_called()
+    executor.kv_connector_manager.release_unstarted_prefix_loads.assert_not_called()
+    executor.kv_connector_manager.defer_load_termination.assert_not_called()
+    executor._free_request_resources.assert_called_once_with(retired)
+    with pytest.raises(ValueError, match="already in use"):
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+
+    handler._terminator_func(handler._pending_termination.pop(request_id))
+    assert current.py_request_id_release_notified
+    assert executor._response_channel.result_wait_queues.get(request_id) is None
+    assert (
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+        == request_id
+    )
+
+
+def test_peer_retirement_reaches_admitting_rank_before_idle(
+    executor: PyExecutor,
+) -> None:
+    request_id = 1 << 40
+    executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+    item = executor.executor_request_queue.request_queue.get_nowait()
+    request = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+    executor.enable_attention_dp = True
+    executor.dist.world_size = 2
+    executor.dist.mapping = SimpleNamespace(tp_group=[0, 1], pp_rank=0, cp_rank=0)
+    executor._stage_responses = False
+    executor._pending_request_id_releases = []
+    route = Mock()
+    executor._response_channel.register([request_id], route)
+    executor.dist.tp_gather = lambda responses: [responses, peer_payload]
+    peer_payload = []
+
+    peer = object.__new__(PyExecutor)
+    peer.enable_attention_dp = True
+    peer.gather_all_responses = False
+    peer.dist = SimpleNamespace(rank=1, world_size=2, cp_size=1, mapping=executor.dist.mapping)
+    peer.dist.tp_gather = lambda responses: peer_payload.extend(responses)
+    peer._pending_request_id_releases = []
+    peer._free_request_resources = Mock()
+    peer._release_multimodal_resources = Mock()
+    peer._maybe_record_hang_diagnostic_phase = Mock()
+
+    peer._do_terminate_request(request)
+    assert len(peer._pending_request_id_releases) == 1
+    assert request_id in executor.executor_request_queue._inflight_request_ids
+
+    get_requests = Mock(return_value=[])
+    executor.executor_request_queue.get_from_request_queue = get_requests
+    executor.executor_request_queue.batch_wait_timeout_ms = 250
+    executor._fetch_and_enqueue_requests(
+        executor.waiting_queue, 0, pending_request_id_releases=True
+    )
+    assert get_requests.call_args.args[0] == datetime.timedelta(0)
+    assert get_requests.call_args.kwargs["wait_for_batch"] is False
+
+    peer._gather_and_publish_responses(
+        [(request_id, LlmResponse(request_id=request_id, client_id=101))]
+    )
+    executor._gather_and_publish_responses([])
+    route.put_response.remote.assert_called_once()
+    assert peer._pending_request_id_releases == []
+    assert request_id not in executor.executor_request_queue._inflight_request_ids
+    assert request_id not in executor._response_channel.result_wait_queues
+    assert (
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+        == request_id
+    )
+
+    padding = LlmRequest(
+        request_id=ATTENTION_DP_DUMMY_REQUEST_ID,
+        max_new_tokens=1,
+        input_tokens=[1],
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+    )
+    padding.is_attention_dp_dummy = True
+    peer._do_terminate_request(padding)
+    assert peer._pending_request_id_releases == []
+
+
+@pytest.mark.parametrize("gather_all", [False, True])
+def test_cp_replicas_retire_before_admitting_id_reuse(
+    executor: PyExecutor, gather_all: bool
+) -> None:
+    request_id = 1 << 40
+    executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+    item = executor.executor_request_queue.request_queue.get_nowait()
+    route = Mock()
+    executor._response_channel.register([request_id], route)
+    executor.enable_attention_dp = True
+    executor.gather_all_responses = gather_all
+    executor.dist.world_size = 2
+    executor.dist.cp_size = 2
+    executor.dist.mapping = SimpleNamespace(tp_group=[0], pp_rank=0, cp_rank=0)
+    executor._stage_responses = False
+    executor._free_request_resources = Mock()
+    executor._release_multimodal_resources = Mock()
+    executor.dist.tp_gather = lambda responses: [responses]
+    sent_responses = {}
+
+    def allgather_responses(responses):
+        sent_responses["root"] = responses
+        return [responses, []]
+
+    executor.dist.allgather = allgather_responses
+
+    other = object.__new__(PyExecutor)
+    other.dist = SimpleNamespace(
+        rank=1,
+        tp_rank=0,
+        cp_size=2,
+        world_size=2,
+        mapping=SimpleNamespace(tp_group=[1], pp_rank=0, cp_rank=1),
+    )
+    other.enable_attention_dp = True
+    other.gather_all_responses = gather_all
+    other._response_channel = ResponseChannel()
+    other._response_channel.register([request_id], Mock())
+    other._stage_responses = False
+    other._maybe_record_hang_diagnostic_phase = Mock()
+    other.dist.allgather = lambda responses: [sent_responses["root"], responses]
+    other._pending_request_id_releases = []
+    other._cp_ready_request_id_releases = []
+    other._cp_retired_request_ids = {}
+    other._free_request_resources = Mock()
+    other._release_multimodal_resources = Mock()
+
+    first = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+    second = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+    executor._do_terminate_request(first)
+    with pytest.raises(ValueError, match="already in use"):
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+
+    pending = RankState(rank=0, num_pending_request_id_releases=1)
+    first_exchange = Mock(return_value=[[(request_id, None)], []])
+    executor.dist.cp_allgather = first_exchange
+    other.dist.cp_allgather = first_exchange
+    executor._exchange_cp_request_id_releases([pending])
+    other._exchange_cp_request_id_releases([pending])
+    executor._gather_and_publish_responses([])
+    if gather_all:
+        other._gather_and_publish_responses([])
+    assert request_id in executor._response_channel.result_wait_queues
+    with pytest.raises(ValueError, match="already in use"):
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+
+    other._do_terminate_request(second)
+    second_exchange = Mock(return_value=[[], [(request_id, None)]])
+    executor.dist.cp_allgather = second_exchange
+    other.dist.cp_allgather = second_exchange
+    executor._exchange_cp_request_id_releases([pending])
+    other._exchange_cp_request_id_releases([pending])
+    executor._gather_and_publish_responses([])
+    if gather_all:
+        other._gather_and_publish_responses([])
+        assert request_id not in other._response_channel.result_wait_queues
+    assert request_id not in executor._response_channel.result_wait_queues
+    assert (
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+        == request_id
+    )
+
+    reused = executor.executor_request_queue.request_queue.get_nowait()
+    executor._response_channel.register([request_id], Mock())
+    other._response_channel.register([request_id], Mock())
+    next_first = executor_request_to_llm_request(
+        reused.id, reused.request, reused.child_req_ids, exclude_last_generation_logits=False
+    )
+    next_second = executor_request_to_llm_request(
+        reused.id, reused.request, reused.child_req_ids, exclude_last_generation_logits=False
+    )
+    other._do_terminate_request(second)
+    other._free_request_resources.assert_called_once_with(second)
+    executor._do_terminate_request(next_first)
+    next_exchange = Mock(
+        return_value=[
+            tuple(executor._pending_request_id_releases),
+            tuple(other._pending_request_id_releases),
+        ]
+    )
+    executor.dist.cp_allgather = next_exchange
+    other.dist.cp_allgather = next_exchange
+    executor._exchange_cp_request_id_releases([pending])
+    other._exchange_cp_request_id_releases([pending])
+    executor._gather_and_publish_responses([])
+    if gather_all:
+        other._gather_and_publish_responses([])
+    assert request_id in executor._response_channel.result_wait_queues
+    with pytest.raises(ValueError, match="already in use"):
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+
+    other._do_terminate_request(next_second)
+    last_exchange = Mock(return_value=[[], tuple(other._pending_request_id_releases)])
+    executor.dist.cp_allgather = last_exchange
+    other.dist.cp_allgather = last_exchange
+    executor._exchange_cp_request_id_releases([pending])
+    other._exchange_cp_request_id_releases([pending])
+    executor._gather_and_publish_responses([])
+    if gather_all:
+        other._gather_and_publish_responses([])
+        assert request_id not in other._response_channel.result_wait_queues
+    assert request_id not in executor._response_channel.result_wait_queues
+    assert (
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+        == request_id
+    )
 
 
 def test_cancel_uses_request_id_when_client_id_is_absent(executor: PyExecutor) -> None:

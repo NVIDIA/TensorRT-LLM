@@ -90,6 +90,7 @@ def _mock_dist(tp_rank=0, tp_size=1, has_cp_helix=False, has_pp=False):
     dist.tp_rank = tp_rank
     dist.tp_size = tp_size
     dist.has_cp_helix = has_cp_helix
+    dist.cp_size = 2 if has_cp_helix else 1
     dist.mapping.has_pp.return_value = has_pp
     return dist
 
@@ -278,7 +279,7 @@ class TestRankState:
     def test_serialize(self) -> None:
         state = RankState(rank=0, num_active_requests=5, num_active_tokens=100)
         # rank, active, tokens, retiring, pending_new, the iter-stats payload, then the
-        # forward work (context, generation) and the connector counters
+        # forward work (context, generation), connector counters and pending releases
         assert state.serialize() == [
             0,
             5,
@@ -290,6 +291,7 @@ class TestRankState:
             0,
             0,
             0,
+            -1,
         ]
 
     def test_deserialize(self):
@@ -317,6 +319,85 @@ class TestRankState:
         restored = RankState.deserialize(data=original.serialize())
         assert original == restored
         assert restored.num_retiring_requests == 3
+
+    def test_pending_request_id_release_roundtrip(self):
+        state = RankState(rank=1, num_pending_request_id_releases=2)
+        assert RankState.deserialize(state.serialize()) == state
+
+    @pytest.mark.parametrize(
+        "wire,has_pending_work",
+        [
+            ([2, 1, 3, 1, 4, 0, -1, 0, 0, 0, 0, 0, 0, 0, 2, 3, 1, 1], False),
+            (
+                [
+                    2,
+                    1,
+                    3,
+                    1,
+                    4,
+                    -4,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    7,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    2,
+                    3,
+                    1,
+                    1,
+                ],
+                True,
+            ),
+        ],
+    )
+    def test_decodes_prior_rank_state_messages(self, wire, has_pending_work):
+        """Both byte layouts were emitted by the preceding RankState serializer."""
+        expected = RankState(
+            rank=2,
+            num_active_requests=1,
+            num_active_tokens=3,
+            num_retiring_requests=1,
+            num_pending_new_requests=4,
+            iter_stats=(
+                RankIterStatsPayload(has_iter_stats=1, iter_stats_iter=7, has_pending_work=True)
+                if has_pending_work
+                else RankIterStatsPayload()
+            ),
+            num_context_requests=2,
+            num_generation_requests=3,
+            num_connector_transfers=1,
+            connector_poll_failed=True,
+        )
+        assert RankState.deserialize(wire) == expected
+
+    @pytest.mark.parametrize("packed", [False, True])
+    def test_pending_request_id_release_reaches_adp_rank_state(self, packed: bool):
+        dist = _mock_dist(tp_rank=1, tp_size=2)
+        router = DefaultADPRouter(dist=dist)
+        if packed:
+            dist.allgather_ints.side_effect = lambda payload: [payload]
+            states, extras = router.gather_all_rank_states_with_extras(
+                [], [0, 0, 0], num_pending_request_id_releases=1
+            )
+            assert extras == [[0, 0, 0]]
+        else:
+            dist.tp_allgather_int64.side_effect = lambda payload: np.asarray([payload])
+            states = router.gather_all_rank_states([], num_pending_request_id_releases=1)
+        assert states[0].num_pending_request_id_releases == 1
 
     def test_defaults(self):
         state = RankState(rank=0)
@@ -405,8 +486,9 @@ class TestRankState:
         wire = state.serialize(include_kv_cache_load)
         assert wire[5] == -4  # Payload version follows the five-field rank prefix.
         assert RankState.deserialize(wire) == state
+        assert RankState.deserialize(wire[:-1]) == state
         with pytest.raises(ValueError, match="four trailing fields"):
-            RankState.deserialize(wire[:-1])
+            RankState.deserialize(wire[:-2])
 
     @pytest.mark.parametrize("include_kv_cache_load", [False, True])
     def test_pending_work_roundtrip_without_sampled_stats(
@@ -529,6 +611,7 @@ class TestRankState:
             4,
             6,
             1,  # Scheduling and connector tail.
+            -1,
         ]
 
         assert state.serialize(include_kv_cache_load=True) == expected
@@ -545,7 +628,7 @@ class TestRankState:
             ),
         )
         wire = state.serialize()
-        for invalid in (wire[:-1], [*wire, 0]):
+        for invalid in (wire[:-2], [*wire, 0]):
             with pytest.raises(ValueError, match="four trailing fields"):
                 RankState.deserialize(invalid)
         wire[6] = 2  # The routing-load presence flag must be 0 or 1.
@@ -919,7 +1002,7 @@ class TestDefaultADPRouter:
         # One row per CP rank: [num_active_requests, num_active_tokens] of this
         # DP rank. The peer CP rank still holds a 20-token request that this CP
         # rank already retired.
-        dist.cp_allgather_int64.return_value = np.array([[1, 10], [2, 30]])
+        dist.cp_allgather_int64.return_value = np.array([[1, 10, 0], [2, 30, 0]])
         dist.tp_allgather_int64.side_effect = lambda payload: np.asarray([payload])
         router = DefaultADPRouter(dist=dist)
 
@@ -929,7 +1012,7 @@ class TestDefaultADPRouter:
             connector_poll_failed=connector_poll_failed,
         )
 
-        dist.cp_allgather_int64.assert_called_once_with([1, 10])
+        dist.cp_allgather_int64.assert_called_once_with([1, 10, 0])
         assert state == RankState(
             rank=0,
             num_active_requests=2,
@@ -949,6 +1032,28 @@ class TestDefaultADPRouter:
         router.gather_all_rank_states([Mock(py_orig_prompt_len=10)])
 
         dist.cp_allgather_int64.assert_not_called()
+
+    @pytest.mark.parametrize("has_cp_helix", [False, True])
+    def test_pending_retirement_uses_the_same_intake_choice_across_cp(
+        self, has_cp_helix: bool
+    ) -> None:
+        pending_by_group = []
+        for cp_rank in range(2):
+            group = []
+            for dp_rank in range(2):
+                dist = _mock_dist(tp_rank=dp_rank, tp_size=2, has_cp_helix=has_cp_helix)
+                dist.cp_size = 2
+                dist.cp_allgather_int64.return_value = np.array(
+                    [[0, 0, 0], [0, 0, int(dp_rank == 1)]]
+                )
+                dist.tp_allgather_int64.side_effect = lambda payload: np.asarray([payload])
+                [state] = DefaultADPRouter(dist=dist).gather_all_rank_states(
+                    [], num_pending_request_id_releases=int(dp_rank == 1 and cp_rank == 1)
+                )
+                group.append(state.num_pending_request_id_releases)
+            pending_by_group.append(group)
+
+        assert pending_by_group == [[0, 1], [0, 1]]
 
     def test_helix_cp_ranks_route_a_new_request_to_the_same_dp_rank(self):
         # Token counts of the active requests on each (CP rank, DP rank). A
@@ -981,7 +1086,7 @@ class TestDefaultADPRouter:
             dist = _mock_dist(tp_rank=dp_rank, tp_size=len(dp_ranks), has_cp_helix=True)
             dist.cp_allgather_int64.return_value = np.array(
                 [
-                    [len(active_tokens[(cp, dp_rank)]), sum(active_tokens[(cp, dp_rank)])]
+                    [len(active_tokens[(cp, dp_rank)]), sum(active_tokens[(cp, dp_rank)]), 0]
                     for cp in cp_ranks
                 ]
             )
@@ -1016,7 +1121,7 @@ class TestDefaultADPRouter:
         disabled = state.serialize()
         # rank, active requests, active tokens, retiring requests, pending-request
         # hint, the 9 iteration stats, the 2 forward-work counters and the 2 connector counters.
-        assert len(disabled) == 18
+        assert len(disabled) == 19
         restored = RankState.deserialize(disabled)
         assert restored.num_context_requests == 2
         assert restored.num_generation_requests == 3
@@ -1024,7 +1129,7 @@ class TestDefaultADPRouter:
         assert restored.connector_poll_failed
         assert restored.iter_stats.kv_used_blocks == -1
         enabled = state.serialize(include_kv_cache_load=True)
-        assert len(enabled) == 21
+        assert len(enabled) == 22
         restored = RankState.deserialize(enabled)
         assert restored.iter_stats.kv_used_blocks == 4
         assert restored.num_context_requests == 2
@@ -1032,7 +1137,7 @@ class TestDefaultADPRouter:
         assert restored.num_connector_transfers == 5
         assert restored.connector_poll_failed
         for wire in (disabled, enabled):
-            legacy = RankState.deserialize(wire[:-2])
+            legacy = RankState.deserialize(wire[:-3])
             assert legacy.num_context_requests == 2
             assert legacy.num_generation_requests == 3
             assert legacy.num_connector_transfers == 0
