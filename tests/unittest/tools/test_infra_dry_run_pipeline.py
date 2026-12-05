@@ -68,6 +68,43 @@ class InfraDryRunPipelineTest(unittest.TestCase):
             SLURM_RUN,
         )
 
+    def test_model_express_sbatch_stage_starts_the_services_before_the_tests(self) -> None:
+        sbatch = _function_body(L0_TEST, "runLLMTestlistWithSbatch", "runLLMTestlistOnSlurm")
+        on_slurm = _function_body(L0_TEST, "runLLMTestlistOnSlurm", "trimForStageList")
+        services = (
+            REPO_ROOT / "jenkins" / "scripts" / "slurm_model_express_services.sh"
+        ).read_text()
+
+        self.assertIn("def modelExpress = isModelExpressStage(stageName)", sbatch)
+        # Only sbatch jobs start the services, so a ModelExpress stage without sbatch is refused.
+        self.assertRegex(
+            on_slurm, r"if \(isModelExpressStage\(stageName\) && !runWithSbatch\) \{[^}]*\berror "
+        )
+        # The script reaches the node, and the test step shares the job with the service steps.
+        self.assertRegex(sbatch, r"scriptMxServicesLocalPath,\s*scriptMxServicesPathNode,")
+        self.assertRegex(
+            sbatch, r'if \(modelExpress\) \{\n(?:\s*//[^\n]*\n)*\s*srunArgs\.add\("--overlap"\)'
+        )
+        launch_definition = 'mxServicesLaunch = """'
+        launch_start = sbatch.index(launch_definition) + len(launch_definition)
+        launch = sbatch[launch_start : sbatch.index('"""', launch_start)]
+        # A bare call, so a failed start fails the job before the test step.
+        self.assertRegex(launch, r"(?m)^\s*mx_services_start\s*$")
+        self.assertLess(
+            sbatch.index("${mxServicesLaunch}"), sbatch.index("srun --kill-on-bad-exit=1")
+        )
+        self.assertIn("-name 'model_express*'", sbatch)
+        self.assertEqual(services.count("env -u BASH_ENV srun --overlap "), 2)
+        start = services.index("mx_services_start() {")
+        start_body = services[start : services.index("\n}\n", start)]
+        for name in (
+            "MODEL_EXPRESS_URL",
+            "TRTLLM_MX_E2E_REQUIRED",
+            "MX_METADATA_PORT",
+            "MX_WORKER_GRPC_PORT",
+        ):
+            self.assertIn(f"export {name}=", start_body)
+
     def test_parent_dry_run_is_opt_in_non_fail_fast_and_collects_results(self) -> None:
         helper = _function_body(L0_PARENT, "launchInfraDryRunTestJob", "launchStages")
 
