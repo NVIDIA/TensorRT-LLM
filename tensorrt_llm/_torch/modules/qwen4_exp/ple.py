@@ -36,10 +36,12 @@ from .ple_kernels import (
     can_use_ple_decode_short_conv,
     can_use_ple_gate_value,
     can_use_ple_ngram_hash,
+    can_use_ple_packed_short_conv,
     can_use_ple_short_conv_state,
     ple_decode_short_conv,
     ple_gate_value,
     ple_ngram_hash,
+    ple_packed_short_conv,
     ple_short_conv_state,
 )
 
@@ -174,6 +176,8 @@ class PLEMetadata:
     context_tokens: int = 0
     use_spec_decoding: bool = False
     is_cuda_graph: bool = False
+    context_row_width: int = 1  # max context chunk length, independent of generation
+    generation_row_width: int = 1  # max generation chunk length, independent of context
 
     @classmethod
     def build(
@@ -217,6 +221,8 @@ class PLEMetadata:
                 f"the {processed_tokens} processed tokens"
             )
         positions = torch.arange(processed_tokens, device=device, dtype=torch.long)
+        context_row_width = 1
+        generation_row_width = 1
 
         if is_decode:
             num_seq = processed_tokens
@@ -237,6 +243,8 @@ class PLEMetadata:
                     f"{processed_tokens} != {num_seq} * {uniform_row_width}"
                 )
             row_width = uniform_row_width
+            context_row_width = row_width
+            generation_row_width = row_width
             lengths = torch.full((num_seq,), row_width, dtype=torch.long, device=device)
             req_indices = torch.div(positions, row_width, rounding_mode="floor")
             token_offsets = positions.remainder(row_width)
@@ -265,6 +273,8 @@ class PLEMetadata:
             row_width = max(seq_lens_cpu) if seq_lens_cpu else processed_tokens
             num_seq = lengths.shape[0]
             context_tokens = sum(seq_lens_cpu[:num_contexts])
+            context_row_width = max(seq_lens_cpu[:num_contexts], default=1)
+            generation_row_width = max(seq_lens_cpu[num_contexts:], default=1)
             query_start_loc = torch.cat([lengths.new_zeros(1), torch.cumsum(lengths, dim=0)])
             req_indices = torch.searchsorted(query_start_loc, positions, right=True) - 1
             # Keep this tensor-only: ``processed_tokens`` can be symbolic under
@@ -307,6 +317,8 @@ class PLEMetadata:
             context_tokens=context_tokens,
             use_spec_decoding=use_spec_decoding,
             is_cuda_graph=is_cuda_graph,
+            context_row_width=context_row_width,
+            generation_row_width=generation_row_width,
         )
 
 
@@ -348,7 +360,7 @@ def _gather_pinned_embedding_kernel(
 class Qwen4ExpPinnedHostEmbedding(nn.Module):
     """A row-sharded PLE table held in pinned host memory and read through UVA."""
 
-    _requires_standard_hf_loading = True
+    _requires_regular_checkpoint_loading = True
 
     def __init__(
         self,
@@ -930,13 +942,61 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             torch.zeros_like(lookup_ids),
         )
         partial = F.embedding(local_ids, self.ngram_embedding.weight)
-        partial.masked_fill_(~owned.unsqueeze(-1), 0)
+        # FP8 rows stay quantized until _finish_embedding_lookup, and FP8 has no
+        # masked_fill_ kernel. An all-zero byte is +0.0 in both FP8 formats, so
+        # clearing the raw bytes matches masking after dequantization.
+        if partial.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            partial.view(torch.uint8).masked_fill_(~owned.unsqueeze(-1), 0)
+        else:
+            partial.masked_fill_(~owned.unsqueeze(-1), 0)
         return self._finish_embedding_lookup(
             partial,
             semantic_tokens,
             physical_tokens,
             all_rank_num_tokens,
         )
+
+
+@dataclasses.dataclass(eq=False)
+class PLESpeculativeRecord:
+    """PLE state candidates of one verification forward, kept until acceptance is known.
+
+    Verification advances the PLE state through every proposed token. Each
+    field holds ``(state_pool, slots, candidates)`` for the generation
+    requests of that forward, where ``candidates[request, i]`` is the state
+    after ``i + 1`` tokens. :meth:`commit` restores the state of the accepted
+    prefix.
+    """
+
+    conv_states: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
+    ngram_contexts: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
+
+    def clear(self) -> None:
+        """Forget the candidates of an earlier forward."""
+        self.conv_states = None
+        self.ngram_contexts = None
+
+    def commit(self, num_accepted_tokens: torch.Tensor, num_contexts: int) -> None:
+        """Keep the PLE state produced by the accepted verification prefix.
+
+        Args:
+            num_accepted_tokens: ``[batch]`` integer tensor on the device: the
+                accepted token count of every request, context requests first.
+            num_contexts: Context requests in the verification batch.
+        """
+        entries = [entry for entry in (self.conv_states, self.ngram_contexts) if entry is not None]
+        if not entries:
+            return
+        # Both fields hold the generation requests of one forward.
+        generation_slots = entries[0][1]
+        num_gens = generation_slots.shape[0]
+        rows = torch.arange(num_gens, device=generation_slots.device)
+        # The decoder always accepts at least the target token. Candidate zero
+        # therefore represents one accepted token, hence the zero-based -1.
+        accepted = num_accepted_tokens[num_contexts : num_contexts + num_gens].to(torch.long) - 1
+        for state_pool, slots, candidates in entries:
+            state_pool[slots] = candidates[rows, accepted].to(dtype=state_pool.dtype)
+        self.clear()
 
 
 class Qwen4ExpPLE(nn.Module):
@@ -1021,15 +1081,6 @@ class Qwen4ExpPLE(nn.Module):
             bias=False,
             dtype=dtype,
         )
-        # Target verification advances through every proposed token. Retain the
-        # per-prefix candidates until rejection sampling reports the accepted
-        # length, then restore the accepted prefix state.
-        self._pending_conv_states: Optional[
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
-        ] = None
-        self._pending_ngram_contexts: Optional[
-            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
-        ] = None
         self._prefetch_stream = torch.cuda.Stream() if self.ple_embedding.host_offload else None
         self._graph_prefetch_buffers: dict[tuple[int, int], torch.Tensor] = {}
         self._eager_prefetch_buffer: Optional[torch.Tensor] = None
@@ -1164,30 +1215,29 @@ class Qwen4ExpPLE(nn.Module):
         return embeddings.flatten(start_dim=-2), combined
 
     def _short_conv(
-        self, x: torch.Tensor, metadata: PLEMetadata, conv_state: torch.Tensor
+        self,
+        x: torch.Tensor,
+        metadata: PLEMetadata,
+        conv_state: torch.Tensor,
+        speculative_record: Optional[PLESpeculativeRecord],
     ) -> torch.Tensor:
         """Dilated causal depthwise short conv with in-place conv-state update.
 
         ``x`` is ``[processed_tokens, conv_channels]``. ``conv_state`` is the
         caller-owned pool ``[num_slots, conv_channels, short_conv_state_len]``;
-        the consumed slots are advanced in place. Returns
-        ``silu(conv_output)[processed_tokens, conv_channels]``.
+        the consumed slots are advanced in place. Verification rows leave their
+        per-token state candidates on ``speculative_record`` when there is one.
+        Returns ``silu(conv_output)[processed_tokens, conv_channels]``.
         """
         if x.shape[0] == 0:
             return x
         m = metadata
         num_seq = m.lengths.shape[0]
 
-        # In-flight batching places context requests before generation requests.
-        # Padding their joint convolution input to the longest context chunk
-        # would scale as ``num_seq * row_width * conv_channels``. A single 8K
-        # prefill mixed with hundreds of decode rows can therefore allocate tens
-        # of GiB even though only ``processed_tokens`` rows carry data. Split the
-        # two contiguous groups: context rows retain their variable-width path,
-        # while generation rows use width one. Target verification keeps the
-        # joint path below because its per-prefix state candidates span the full
-        # static verification row.
-        if 0 < m.num_contexts < num_seq and not m.use_spec_decoding:
+        # Context chunks and generation rows have independent padding widths.
+        # Verification retains every proposal and its rollback candidate, while
+        # ordinary decode keeps the width-one fused path.
+        if 0 < m.num_contexts < num_seq:
             context_tokens = m.context_tokens
             if not 0 < context_tokens < x.shape[0]:
                 raise RuntimeError(
@@ -1199,31 +1249,39 @@ class Qwen4ExpPLE(nn.Module):
                 physical_tokens=context_tokens,
                 processed_tokens=context_tokens,
                 lengths=m.lengths[: m.num_contexts],
+                row_width=m.context_row_width,
                 req_indices=m.req_indices[:context_tokens],
                 token_offsets=m.token_offsets[:context_tokens],
                 valid_tokens=m.valid_tokens[:context_tokens],
                 state_indices=m.state_indices[: m.num_contexts],
-                padded_tokens=m.padded_tokens[: m.num_contexts],
+                padded_tokens=m.padded_tokens[: m.num_contexts, : m.context_row_width],
                 context_tokens=context_tokens,
+                use_spec_decoding=False,
+                generation_row_width=1,
             )
             generation_tokens = x.shape[0] - context_tokens
             generation_meta = dataclasses.replace(
                 m,
-                is_decode=True,
+                is_decode=not m.use_spec_decoding,
                 physical_tokens=generation_tokens,
                 processed_tokens=generation_tokens,
                 lengths=m.lengths[m.num_contexts :],
-                row_width=1,
+                row_width=m.generation_row_width,
                 req_indices=m.req_indices[context_tokens:] - m.num_contexts,
                 token_offsets=m.token_offsets[context_tokens:],
                 valid_tokens=m.valid_tokens[context_tokens:],
                 state_indices=m.state_indices[m.num_contexts :],
-                padded_tokens=m.padded_tokens[m.num_contexts :, :1],
+                padded_tokens=m.padded_tokens[m.num_contexts :, : m.generation_row_width],
                 num_contexts=0,
                 context_tokens=0,
+                context_row_width=1,
             )
-            context_output = self._short_conv(x[:context_tokens], context_meta, conv_state)
-            generation_output = self._short_conv(x[context_tokens:], generation_meta, conv_state)
+            context_output = self._short_conv(
+                x[:context_tokens], context_meta, conv_state, speculative_record
+            )
+            generation_output = self._short_conv(
+                x[context_tokens:], generation_meta, conv_state, speculative_record
+            )
             return torch.cat((context_output, generation_output))
 
         conv_weight = self.conv1d.weight.to(dtype=x.dtype)
@@ -1242,6 +1300,29 @@ class Qwen4ExpPLE(nn.Module):
                 groups=self.conv_channels,
             ).squeeze(-1)
             return F.silu(conv_output)
+
+        # Mixed batches were split above, so verification rows reach here alone.
+        needs_candidates = m.use_spec_decoding and m.num_contexts == 0
+        if not needs_candidates and can_use_ple_packed_short_conv(
+            conv_state,
+            m.state_indices,
+            x,
+            conv_weight,
+            m.req_indices,
+            m.token_offsets,
+            m.lengths,
+            self.short_conv_dilation,
+        ):
+            return ple_packed_short_conv(
+                conv_state,
+                m.state_indices,
+                x,
+                conv_weight,
+                m.req_indices,
+                m.token_offsets,
+                m.lengths,
+                self.short_conv_dilation,
+            )
 
         state = conv_state.index_select(0, m.state_indices).to(dtype=x.dtype)
 
@@ -1266,69 +1347,53 @@ class Qwen4ExpPLE(nn.Module):
                 .expand(-1, self.conv_channels, -1),
             )
 
-        if m.use_spec_decoding and m.num_contexts < num_seq:
-            generation_slots = m.state_indices[m.num_contexts :]
+        if needs_candidates and speculative_record is not None:
             candidates = conv_input.unfold(2, self.short_conv_state_len, 1)[
-                :, :, 1 : m.row_width + 1
+                :, :, 1 : m.generation_row_width + 1
             ]
             candidates = candidates.permute(0, 2, 1, 3).contiguous()
-            self._pending_conv_states = (
-                conv_state,
-                generation_slots,
-                conv_state[generation_slots].clone(),
-                candidates[m.num_contexts :],
-            )
+            speculative_record.conv_states = (conv_state, m.state_indices, candidates)
 
         next_state = _gather_at(m.lengths)
         conv_state[m.state_indices] = next_state.to(dtype=conv_state.dtype)
         return F.silu(conv_output[m.req_indices, m.token_offsets])
 
     def _commit_ngram_context(
-        self, combined: torch.Tensor, metadata: PLEMetadata, ngram_context: torch.Tensor
+        self,
+        combined: torch.Tensor,
+        metadata: PLEMetadata,
+        ngram_context: torch.Tensor,
+        speculative_record: Optional[PLESpeculativeRecord],
     ) -> None:
         """Slide each sequence's n-gram history forward by its chunk length.
 
         The new history is the ``ngram_context_len`` columns of ``combined``
         starting at ``lengths``: the last ``ngram_size - 1`` tokens exposed by
         each chunk. It is written back into the caller's pool in place.
+        Verification rows leave their per-token candidates on
+        ``speculative_record`` when there is one.
         """
         m = metadata
         context_len = combined.shape[1] - m.row_width
         context_cols = torch.arange(context_len, device=combined.device, dtype=torch.long)
         next_context = combined.gather(1, m.lengths.unsqueeze(1) + context_cols.unsqueeze(0))
-        if m.use_spec_decoding and m.num_contexts < m.lengths.shape[0]:
-            generation_slots = m.state_indices[m.num_contexts :]
-            candidates = combined.unfold(1, context_len, 1)[:, 1 : m.row_width + 1].contiguous()
-            self._pending_ngram_contexts = (
+        if (
+            speculative_record is not None
+            and m.use_spec_decoding
+            and m.num_contexts < m.lengths.shape[0]
+        ):
+            candidates = (
+                combined[m.num_contexts :]
+                .unfold(1, context_len, 1)[:, 1 : m.generation_row_width + 1]
+                .contiguous()
+            )
+            speculative_record.ngram_contexts = (
                 ngram_context,
-                generation_slots,
-                ngram_context[generation_slots].clone(),
-                candidates[m.num_contexts :],
+                m.state_indices[m.num_contexts :],
+                candidates,
             )
 
         ngram_context[m.state_indices] = next_context.to(dtype=ngram_context.dtype)
-
-    def commit_speculative_states(
-        self,
-        num_accepted_tokens: torch.Tensor,
-        state_indices: torch.Tensor,
-        num_contexts: int,
-    ) -> None:
-        """Keep the PLE state produced by the accepted verification prefix."""
-        del state_indices
-        # The decoder always accepts at least the target token. Candidate zero
-        # therefore represents one accepted token, hence the zero-based -1.
-        accepted = num_accepted_tokens[num_contexts:].to(torch.long) - 1
-        for entry in (self._pending_conv_states, self._pending_ngram_contexts):
-            if entry is None:
-                continue
-            state_pool, slots, _, candidates = entry
-            num_gens = slots.shape[0]
-            rows = torch.arange(num_gens, device=slots.device)
-            selected = candidates[rows, accepted[:num_gens]]
-            state_pool[slots] = selected.to(dtype=state_pool.dtype)
-        self._pending_conv_states = None
-        self._pending_ngram_contexts = None
 
     def forward(
         self,
@@ -1336,6 +1401,7 @@ class Qwen4ExpPLE(nn.Module):
         metadata: PLEMetadata,
         conv_state: torch.Tensor,
         ngram_context: torch.Tensor,
+        speculative_record: Optional[PLESpeculativeRecord],
     ) -> torch.Tensor:
         """Compute the PLE contribution and advance both recurrent-state pools.
 
@@ -1347,11 +1413,17 @@ class Qwen4ExpPLE(nn.Module):
                 updated in place.
             ngram_context: ``[num_slots, ngram_size - 1]`` int64 token-history
                 pool, updated in place.
+            speculative_record: receives the per-token state candidates of a
+                verification forward, in place of those of any earlier forward;
+                its owner commits it once acceptance is known. None when no
+                acceptance commits them.
 
         Returns:
             ``[physical_tokens, hc_count * hidden]`` — the value to add into the
             hidden stream before attention (zero for padded / invalid tokens).
         """
+        if speculative_record is not None:
+            speculative_record.clear()
         m = metadata
         hc_dim = self.hc_count * self.hidden_size
         if hidden_states.ndim != 2 or hidden_states.shape[-1] != hc_dim:
@@ -1412,9 +1484,9 @@ class Qwen4ExpPLE(nn.Module):
         gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
         gated_value = gated_value.flatten(-2)
         gated_value_normed = gated_value_normed.flatten(-2)
-        conv_output = self._short_conv(gated_value_normed, metadata, conv_state)
+        conv_output = self._short_conv(gated_value_normed, metadata, conv_state, speculative_record)
         output = gated_value + conv_output
         output = torch.where(m.valid_tokens.unsqueeze(-1), output, torch.zeros_like(output))
 
-        self._commit_ngram_context(combined, metadata, ngram_context)
+        self._commit_ngram_context(combined, metadata, ngram_context, speculative_record)
         return _pad_token_rows(output, m.physical_tokens)

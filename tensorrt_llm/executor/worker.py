@@ -28,24 +28,25 @@ import zmq
 
 from tensorrt_llm.logger import logger
 
+from .._startup_errors import classify_startup_error, wrap_worker_startup_error
 from .._utils import mpi_comm, mpi_rank, print_all_stacks
 from ..llmapi._load_balance_env import (LAUNCH_QUEUES_ENV,
                                         configure_moe_launch_queues,
                                         uses_collective_shutdown)
-from ..llmapi.llm_args import BaseLlmArgs
+from ..llmapi.llm_args import BaseLlmArgs, TorchLlmArgs
 from ..llmapi.mpi_session import set_mpi_session_cpp
 from ..llmapi.tokenizer import TokenizerBase
 from ..llmapi.tracer import VizTracer, set_global_tracer
 from ..llmapi.utils import ManagedThread, logger_debug, print_traceback_on_error
-from .base_worker import BaseWorker, _init_hf_modules
+from .base_worker import BaseWorker, _init_hf_modules, pack_final_responses
 from .ipc import FusedIpcQueue, IpcQueue
-from .postproc_worker import (PostprocWorker, PostprocWorkerConfig,
-                              postproc_worker_main)
+from .postproc_worker import PostprocWorker, postproc_worker_main
 from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
                       StopProfileRequest)
 from .rpc_worker_mixin import RpcWorkerMixin
-from .utils import (ErrorResponse, IntraProcessQueue, RequestError,
-                    WorkerCommIpcAddrs)
+from .utils import (ErrorResponse, IntraProcessQueue, PostprocWorkerConfig,
+                    RequestError, WorkerCommIpcAddrs,
+                    _check_collective_rpc_guard)
 from .worker_process_monitor import capture_worker_process_identity
 
 __all__ = [
@@ -118,8 +119,6 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         methods coordinate multi-rank execution internally; other methods require
         a single-rank deployment, as with the MPI proxy dispatchers.
         """
-        from .proxy import _check_collective_rpc_guard
-
         _check_collective_rpc_guard(self.llm_args.parallel_config.world_size,
                                     unique_reply_rank,
                                     target_ranks,
@@ -131,7 +130,8 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         return [getattr(self, method)(*args, **(kwargs or {}))]
 
     def start_thread(self, thread: ManagedThread):
-        if not self.engine.can_enqueue_requests():
+        if not (self.engine.can_enqueue_requests()
+                or self._is_checkpoint_leader()):
             return
         if thread.is_alive():
             return
@@ -175,29 +175,30 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
                     self.rpc_server = None
                 except BaseException as error:
                     shutdown_error = error
+            # Reach the engine only through self.engine: a local reference or
+            # bound method would keep it alive through the gc.collect() below.
             if self.engine is not None:
-                engine = self.engine
                 local_safe = bool(
                     getattr(self, "_engine_shutdown_completed", False))
                 if not local_safe:
                     try:
-                        if engine.can_enqueue_requests():
-                            if self.await_response_thread.is_alive():
-                                self.await_response_thread.stop()
-                                self.await_response_thread.join()
+                        thread = getattr(self, "await_response_thread", None)
+                        if thread is not None and thread.is_alive():
+                            thread.stop()
+                            thread.join()
 
-                        engine.shutdown()
+                        self.engine.shutdown()
                         self._engine_shutdown_completed = True
                         local_safe = True
                     except BaseException as error:
                         shutdown_error = error
                 try:
-                    terminal_cleanup = getattr(engine, "terminal_cleanup", None)
-                    if terminal_cleanup is not None:
-                        if getattr(engine, "shutdown_all_ranks", False):
-                            terminal_cleanup(local_safe=local_safe)
+                    if getattr(self.engine, "terminal_cleanup",
+                               None) is not None:
+                        if getattr(self.engine, "shutdown_all_ranks", False):
+                            self.engine.terminal_cleanup(local_safe=local_safe)
                         elif local_safe:
-                            terminal_cleanup()
+                            self.engine.terminal_cleanup()
                 except BaseException as error:
                     if shutdown_error is None:
                         shutdown_error = error
@@ -265,6 +266,12 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
             if torch.distributed.is_initialized():
                 torch.distributed.destroy_process_group()
 
+            # Every step a retry would repeat has succeeded, so drop the engine
+            # now: the gc.collect() below can free it only once nothing
+            # references it.
+            self.engine = None
+            self._engine_shutdown_completed = False
+
             # Return this rank's GPU memory to the driver. Under an external MPI
             # launch (mpirun/srun, e.g. CI), the worker process is long-lived and
             # shared across successive LLM instances: a new GenerationExecutorWorker
@@ -273,8 +280,6 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
             gc.collect()
             torch.cuda.empty_cache()
 
-            self.engine = None
-            self._engine_shutdown_completed = False
             shutdown_succeeded = True
             logger_debug(f"Worker {mpi_rank()} shutdown done.\n", "yellow")
 
@@ -300,15 +305,18 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
             self.rpc_server = None
 
         if self.engine is not None:
-            if self.engine.can_enqueue_requests():
-                if self.await_response_thread.is_alive():
-                    self.await_response_thread.stop()
-                    self.await_response_thread.join()
+            thread = getattr(self, "await_response_thread", None)
+            if thread is not None and thread.is_alive():
+                thread.stop()
+                thread.join()
 
             self.engine.shutdown()
-            local_cleanup = getattr(self.engine, "local_cleanup", None)
-            if local_cleanup is not None:
-                local_cleanup()
+            # Call the hook without binding it to a local: a bound method
+            # would keep the engine reachable through the gc.collect() below,
+            # so its reference cycles, and the GPU memory they hold, would
+            # outlive this shutdown.
+            if getattr(self.engine, "local_cleanup", None) is not None:
+                self.engine.local_cleanup()
             self.engine = None
 
             if (self.llm_args.backend == "pytorch"
@@ -355,7 +363,9 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
     def block_subordinates(self):
         if self.rank != 0:
             from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-            if isinstance(self.engine, PyExecutor):
+            from tensorrt_llm._torch.pyexecutor.scheduled_encoder_executor import \
+                ScheduledEncoderExecutor
+            if isinstance(self.engine, (PyExecutor, ScheduledEncoderExecutor)):
                 self.engine.wait_shutdown()
 
 
@@ -606,15 +616,31 @@ def worker_main(
             rpc_addr=rpc_addr,
             hmac_key=hmac_key)
     except Exception as e:
-        logger.error(f"Failed to initialize executor on rank {mpi_rank()}: {e}")
+        # Classify here: the cause chain and traceback are lost once the
+        # exception is pickled to the proxy.
+        info = classify_startup_error(e, rank=mpi_rank())
+        stage = f" during {info.stage}" if info.stage else ""
+        logger.error(f"Failed to initialize executor on rank {mpi_rank()}"
+                     f"{stage}: {info.summary}")
         logger.error(traceback.format_exc())
         logger_debug(f"error: {traceback.format_exc()}", "red")
-        if is_leader:
-            # Send error message with confirmation
-            error_msg = (e, traceback.format_exc())
-            if not worker_init_status_queue.notify_with_retry(error_msg):
-                logger.error("Failed to deliver error message to proxy")
+        if not is_leader:
+            # Only the leader has a status queue. The proxy sees a non-leader's
+            # failure through the rank's MPI future, or through the launcher,
+            # which forwards only the type and message of a raised exception.
+            raise wrap_worker_startup_error("Executor worker returned error",
+                                            info) from None
+        # Send error message with confirmation
+        error_msg = (e, traceback.format_exc(), info)
+        if not worker_init_status_queue.notify_with_retry(error_msg):
+            logger.error("Failed to deliver error message to proxy")
         return
+
+    # The leader sends responses straight to the proxy unless it post-processes
+    # them or routes them to frontends, so the other ranks can pack the final
+    # responses of their prefill-only requests.
+    if not postproc_worker_config.enabled and multi_frontend_addrs is None:
+        worker.engine.peer_response_packer = pack_final_responses
 
     # Optionally disable GC (default: not disabled)
     if os.getenv("TRTLLM_WORKER_DISABLE_GC", "0") == "1":
@@ -636,6 +662,7 @@ def worker_main(
                     worker.set_frontend_result_queues(frontend_result_queues)
                 else:
                     worker.set_result_queue(result_queue)
+                    worker.proxy_holds_results = True
 
                 # Send ready signal with confirmation
                 ready_msg = (ready_signal, None, worker_process_identities)
@@ -649,6 +676,10 @@ def worker_main(
                     # ranks.
                     worker.engine.set_resource_governor_queue(
                         resource_governor_queue)
+                if (isinstance(llm_args, TorchLlmArgs)
+                        and llm_args.enable_client_io_during_gpu_wait):
+                    # Parse each received request while the executor waits on the GPU.
+                    request_queue.parse_gate = worker.engine.wait_for_intake_window
 
                 for req in _incoming_requests(request_queue):
                     if isinstance(req, CancellingRequest):

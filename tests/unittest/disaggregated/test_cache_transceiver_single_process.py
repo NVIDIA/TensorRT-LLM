@@ -23,12 +23,11 @@ TP/PP/DP/MLA/sliding-window configurations for V2 cache managers.
 import gc
 import os
 import threading
+import time
 import uuid
+from contextlib import ExitStack
 from types import SimpleNamespace
 
-# Do not inherit a NIC pin from the host: the selected interface may not exist
-# in the test container and would prevent the NIXL agent from initializing.
-os.environ.pop("UCX_NET_DEVICES", None)
 # Exclude UCX IB transport (avoid NIXL setup hangs without IB) and gdr_copy
 # (avoid SIGSEGV at process exit from UCX rcache cleanup; gdr_copy disabled
 # falls back to cuda_ipc / cuda_copy without affecting correctness).
@@ -37,7 +36,7 @@ os.environ.pop("UCX_NET_DEVICES", None)
 os.environ["UCX_TLS"] = "^ib,gdr_copy"
 os.environ["TRTLLM_NIXL_NUM_THREADS"] = "1"
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, Iterator, List, Optional
 
 import pytest
 import torch
@@ -46,11 +45,25 @@ import tensorrt_llm
 import tensorrt_llm.bindings
 import tensorrt_llm.tensorrt_llm_transfer_agent_binding  # noqa: F401
 from tensorrt_llm import DisaggregatedParams, Mapping, SamplingParams
+from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
+from tensorrt_llm._torch.disaggregation.orchestration.transfer_manager import AsyncTransferManager
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
 from tensorrt_llm._torch.disaggregation.resource.utils import get_global_layer_ids
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
-from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestType
+from tensorrt_llm._torch.pyexecutor.disagg_adapter import (
+    PyExecutorEffects,
+    PyExecutorRequestRegistry,
+)
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    KVCacheLayerOwner,
+    KVCacheLayerSpec,
+    KVCacheManagerV2,
+    Role,
+)
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, LlmRequestType
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
+from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, get_size_in_bytes
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
@@ -58,9 +71,25 @@ from tensorrt_llm.llmapi.llm_args import (
     BlockReuseConfig,
     CacheTransceiverConfig,
     KvPoolRebalanceConfig,
+    RemoteCacheConfig,
 )
 
 AttentionTypeCpp = tensorrt_llm.bindings.internal.batch_manager.AttentionType
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _pin_ucx_to_loopback() -> Iterator[None]:
+    """Pin UCX to the loopback interface, which every container has, while these tests run.
+
+    Every rank runs in this process on one GPU, so UCX needs no NIC. A NIC pin inherited from
+    the host may name an interface the test container lacks, and letting UCX open every
+    interface of a multi-NIC node slows down creating and connecting each NIXL agent. UCX reads
+    the variable when each agent creates its context, which happens inside the tests.
+    """
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("UCX_NET_DEVICES", "lo")
+        yield
+
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -154,8 +183,13 @@ class KvCacheConfigV2:
     sink_token_length: Optional[int] = None
     free_gpu_memory_fraction: Optional[float] = None
     host_cache_size: Optional[int] = None
+    host_cache_bind_to_gpu_numa_node: bool = False
     disk_cache_size: Optional[int] = None
     disk_cache_path: Optional[str] = None
+    disk_io_threads: int = 0
+    disk_keep_copy_after_restore: bool = False
+    disk_write_through: bool = False
+    disk_protected_copy_fraction: float = 1.0
     onboard_blocks: bool = True
     cross_kv_cache_fraction: Optional[float] = None
     cold_tier_offload_min_priority: Optional[int] = None
@@ -175,6 +209,8 @@ class KvCacheConfigV2:
     # tensorrt_llm/llmapi/llm_args.py; KVCacheManagerV2._build_base_config()
     # reads it unconditionally.
     kv_pool_rebalance_config: KvPoolRebalanceConfig = field(default_factory=KvPoolRebalanceConfig)
+    # Mirrors KvCacheConfig.remote_cache_config; read by KVCacheManagerV2.__init__.
+    remote_cache_config: Optional[RemoteCacheConfig] = None
     enable_kv_pool_rebalance: bool = False
 
 
@@ -335,13 +371,35 @@ def _create_cache_manager(
     max_attention_window_vec: Optional[List[int]] = None,
     num_layers: int = NUM_LAYERS,
     max_batch_size: int = MAX_BATCH_SIZE,
+    num_draft_layers: int = 0,
+    enable_locality_domains: bool = False,
 ) -> "KVCacheManagerV2":
-    """Create a KVCacheManagerV2 for the given mapping."""
+    """Create a KVCacheManagerV2 for the given mapping.
+
+    ``num_draft_layers`` K-only draft-owned layers follow the target's (MLA, pp 1),
+    as a standalone MLA drafter's unified draft KV cache lays them out.
+    """
     num_kv_heads = 1 if is_mla else NUM_KV_HEADS
     cache_type = CacheTypeCpp.SELFKONLY if is_mla else CacheTypeCpp.SELF
 
     if max_attention_window_vec is None:
         max_attention_window_vec = [MAX_SEQ_LEN]
+    layer_specs = None
+    if num_draft_layers:
+        assert is_mla and mapping.pp_size == 1
+        layer_specs = tuple(
+            KVCacheLayerSpec(
+                global_layer_id=layer_id,
+                owner=(
+                    KVCacheLayerOwner.TARGET if layer_id < num_layers else KVCacheLayerOwner.DRAFT
+                ),
+                dtype=DataType.FLOAT,
+                num_kv_heads=1,
+                head_dim=HEAD_DIM,
+                buffer_roles=(Role.KEY,),
+            )
+            for layer_id in range(num_layers + num_draft_layers)
+        )
 
     return KVCacheManagerV2(
         KvCacheConfigV2(
@@ -360,6 +418,8 @@ def _create_cache_manager(
         dtype=DataType.FLOAT,
         vocab_size=VOCAB_SIZE,
         is_disagg=True,
+        layer_specs=layer_specs,
+        enable_locality_domains=enable_locality_domains,
     )
 
 
@@ -373,6 +433,8 @@ def _create_managers_for_instance(
     num_layers: int = NUM_LAYERS,
     max_batch_size: int = MAX_BATCH_SIZE,
     cp_size: int = 1,
+    num_draft_layers: int = 0,
+    enable_locality_domains: bool = False,
 ) -> list[KVCacheManagerV2]:
     """Create cache managers for all ranks in an instance.
 
@@ -404,6 +466,8 @@ def _create_managers_for_instance(
                         max_attention_window_vec,
                         num_layers,
                         max_batch_size,
+                        num_draft_layers,
+                        enable_locality_domains,
                     )
                 )
     return managers
@@ -428,16 +492,19 @@ def _init_pool_data_v2(
         tp_rank = rank % tp
         page_table = KVRegionExtractorV1(mgr).page_table
 
-        unique_pools: Dict[int, int] = {}
+        # A localized pool leaves unmapped holes between its domains' chunks, so only
+        # the backed ranges are written.
+        unique_ranges: Dict[int, int] = {}
         for pg in page_table.pool_groups:
             for pool_desc in pg.pools:
-                key = pool_desc.base_address
                 pool_bytes = pool_desc.slot_bytes * pool_desc.num_slots
-                if key not in unique_pools or pool_bytes > unique_pools[key]:
-                    unique_pools[key] = pool_bytes
+                for start, end in pool_desc.mapped_ranges or ((0, pool_bytes),):
+                    key = pool_desc.base_address + start
+                    if key not in unique_ranges or end - start > unique_ranges[key]:
+                        unique_ranges[key] = end - start
 
         element_bytes = get_size_in_bytes(1, mgr.dtype)
-        for pool_base_ptr, pool_size in unique_pools.items():
+        for pool_base_ptr, pool_size in unique_ranges.items():
             pool_size_elements = pool_size // element_bytes
             pool_tensor = convert_to_torch_tensor(
                 TensorWrapper(pool_base_ptr, mgr.dtype, [pool_size_elements])
@@ -526,7 +593,9 @@ def _add_sequence(
     harness cannot (it transfers right after a prompt-only resize, so valid_only
     skips the page-less tail). Used to exercise the SWA + MTP transfer path.
     """
-    kv_cache = mgr._create_kv_cache(request_id, None, None)
+    kv_cache = mgr._create_kv_cache(
+        request_id, None, None, locality_domain_id=mgr.pick_locality_domain()
+    )
     if not mgr.enable_block_reuse:
         kv_cache.stop_committing()
     success = kv_cache.resume(torch.cuda.current_stream().cuda_stream)
@@ -987,8 +1056,14 @@ def run_transfer_test(
     gen_scratch_tokens: int = 0,
     gen_cp: int = 1,
     pipelined_piece_tokens: Optional[int] = None,
+    num_draft_layers: int = 0,
+    ctx_locality_domains: bool = False,
+    gen_locality_domains: bool = False,
 ) -> None:
     """Run a full KV transfer test using KvCacheTransceiverV2.
+
+    num_draft_layers > 0 adds K-only draft-owned layers after the target's on
+    both sides (a unified draft KV cache); they must transfer like the target's.
 
     pipelined_piece_tokens enables enable_pipelined_transfer: the context sends each prompt in
     pieces of that many tokens instead of whole.
@@ -1007,6 +1082,10 @@ def run_transfer_test(
     incompatible with gen_scratch_tokens > 0.
     HELIX VALIDATE: the whole gen_cp path (dist-mock collectives, ledger block
     ownership, strided verify) is exercised only on GPU -- validate end to end.
+
+    ctx_locality_domains / gen_locality_domains build that side's managers with
+    locality domains; under TRT_LLM_MOCK_LOCALIZATION_SUPPORT=1 their pools are split
+    into per-domain chunks with unmapped holes on any GPU.
     """
     if request_lengths is None:
         request_lengths = REQUEST_LENGTHS
@@ -1027,6 +1106,8 @@ def run_transfer_test(
         max_attention_window_vec,
         num_layers,
         max_batch_size,
+        num_draft_layers=num_draft_layers,
+        enable_locality_domains=ctx_locality_domains,
     )
     gen_managers = _create_managers_for_instance(
         gen_tp,
@@ -1038,6 +1119,8 @@ def run_transfer_test(
         num_layers,
         max_batch_size,
         cp_size=gen_cp,
+        num_draft_layers=num_draft_layers,
+        enable_locality_domains=gen_locality_domains,
     )
 
     # 2. Initialize data: random for ctx, zeros for gen
@@ -1216,7 +1299,7 @@ def run_transfer_test(
                 is_mla=is_mla,
                 gen_cp=gen_cp,
                 max_attention_window_vec=max_attention_window_vec,
-                num_layers=num_layers,
+                num_layers=num_layers + num_draft_layers,
             )
         else:
             verify_all_requests(
@@ -1234,7 +1317,9 @@ def run_transfer_test(
                 is_mla=is_mla,
                 use_v2=use_v2,
                 max_attention_window_vec=max_attention_window_vec,
-                num_layers=num_layers,
+                # Draft-owned layers appended after the target's must move like
+                # the target's; verify their contents outside helix too.
+                num_layers=num_layers + num_draft_layers,
                 gen_scratch_tokens=gen_scratch_tokens,
             )
 
@@ -1304,43 +1389,57 @@ def run_transfer_test(
 # ---------------------------------------------------------------------------
 # Test configurations
 # ---------------------------------------------------------------------------
+# Each topology pairs ctx and gen ranks differently in PeerRegistrar.get_peer_overlap (equal,
+# fan-in or fan-out along TP and PP, attention DP on either side) or has the property noted
+# above it. The MLA entries have one KV head, replicated across TP ranks, and are listed with
+# their own pairings.
+# A larger TP or PP size with a pairing already listed only adds ranks, so it is not listed.
+# BOUNDARY_CONFIGS (tp2_pp1, tp1_pp2, tp2_to_pp2) and UNEVEN_PP_CONFIGS (tp4_to_pp4 and
+# pp4_to_tp4 with uneven layers) run under every window, so those topologies are not repeated.
 TEST_CONFIGS = [
     # (ctx_tp, ctx_pp, gen_tp, gen_pp, ctx_dp, gen_dp, is_mla, test_id)
-    # --- Basic symmetric ---
+    # --- Symmetric: each gen rank pairs with one ctx rank ---
     (1, 1, 1, 1, False, False, False, "tp1_pp1"),
-    (2, 1, 2, 1, False, False, False, "tp2_pp1"),
-    (1, 2, 1, 2, False, False, False, "tp1_pp2"),
+    # TP and PP both split: each rank holds a head slice of a layer slice.
     (2, 2, 2, 2, False, False, False, "tp2_pp2"),
+    # One KV head per rank.
     (4, 1, 4, 1, False, False, False, "tp4_pp1"),
+    # One layer per rank: under vswa each PP rank holds a single layer group.
     (1, 4, 1, 4, False, False, False, "tp1_pp4"),
-    (4, 2, 4, 2, False, False, False, "tp4_pp2"),
-    (2, 4, 2, 4, False, False, False, "tp2_pp4"),
-    (4, 4, 4, 4, False, False, False, "tp4_pp4"),
     # --- Asymmetric TP/PP between ctx and gen ---
+    # PP fan-in.
     (1, 2, 1, 1, False, False, False, "pp2_to_pp1"),
-    (2, 1, 1, 2, False, False, False, "tp2_to_pp2"),
+    # TP fan-in, PP fan-out.
     (4, 1, 2, 2, False, False, False, "tp4_to_tp2pp2"),
-    (4, 1, 1, 4, False, False, False, "tp4_to_pp4"),
+    # TP fan-out, PP fan-in.
     (2, 2, 4, 1, False, False, False, "tp2pp2_to_tp4"),
-    (1, 4, 4, 1, False, False, False, "pp4_to_tp4"),
+    # TP fan-in and PP fan-out with both axes split on both sides.
     (4, 2, 2, 4, False, False, False, "tp4pp2_to_tp2pp4"),
     # --- DP (attention data parallelism) ---
-    (2, 1, 2, 1, True, True, False, "tp2_dp_both"),
+    # Requests go to DP ranks round-robin over the three REQUEST_LENGTHS, so every DP4 side
+    # (here and in the MLA block) leaves one DP rank idle, and a DP2 side puts two requests on
+    # one DP rank.
     (4, 1, 4, 1, True, True, False, "tp4_dp_both"),
+    # ctx DP into a gen PP split without DP.
     (2, 1, 1, 2, True, False, False, "ctx_dp_gen_pp2"),
+    # ctx DP into a gen TP and PP split without DP.
     (4, 1, 2, 2, True, False, False, "tp4_dp_to_tp2pp2"),
+    # DP on both sides with PP: DP2 puts two requests on one gen DP rank, DP4 leaves one idle.
     (2, 2, 2, 2, True, True, False, "tp2_pp2_dp_both"),
     (4, 2, 4, 2, True, True, False, "tp4_pp2_dp_both"),
     # --- MLA (Multi-head Latent Attention / SELFKONLY) ---
     (1, 1, 1, 1, False, False, True, "mla_tp1_pp1"),
+    # Symmetric TP.
     (2, 1, 2, 1, False, False, True, "mla_tp2"),
-    (4, 1, 4, 1, False, False, True, "mla_tp4"),
+    # Symmetric TP and PP.
     (2, 2, 2, 2, False, False, True, "mla_tp2_pp2"),
-    (4, 2, 4, 2, False, False, True, "mla_tp4_pp2"),
+    # ctx DP into gen TP without DP.
     (2, 1, 2, 1, True, False, True, "mla_tp2_ctx_dp"),
+    # DP4 on both sides (one DP rank idle).
     (4, 1, 4, 1, True, True, True, "mla_tp4_dp_both"),
+    # TP fan-in, PP fan-out.
     (2, 1, 1, 2, False, False, True, "mla_tp2_to_pp2"),
-    # --- MLA asymmetric TP ---
+    # --- MLA asymmetric TP: gen TP above ctx TP with the KV head replicated ---
     (4, 1, 8, 1, True, False, True, "mla_ctx_dp4_gen_tp8"),
     (4, 1, 8, 1, False, False, True, "mla_ctx_tp4_gen_tp8"),
 ]
@@ -1352,22 +1451,66 @@ WINDOW_CONFIGS = [
     ([MAX_SEQ_LEN, 24], "vswa"),
 ]
 
+# Each rank lists a request's blocks per layer group from its own block table
+# (KvCacheTransceiverV2._describe_local). The window and the speculative tail shape that list;
+# the TP/PP/DP pairing only decides which peers, layers and heads exchange it. So every
+# topology runs once, under vswa (a full-attention and a sliding-window layer group) with
+# speculation off. The topologies below also run every other window and speculation setting:
+# the MHA and MLA baselines, and tp4_to_tp2pp2, where each gen rank gathers from several ctx
+# ranks.
+WINDOW_SPEC_TOPOLOGIES = ("tp1_pp1", "tp4_to_tp2pp2", "mla_tp1_pp1")
+SPEC_CONFIGS = [
+    # (gen_scratch_tokens, test_id)
+    (0, "spec_off"),
+    (TOKENS_PER_BLOCK, "spec_on"),
+]
+
+
+def _transfer_test_cases() -> list:
+    """Parameters of test_cache_transceiver (see WINDOW_SPEC_TOPOLOGIES).
+
+    Ids read ``<spec>-v2-<window>-<topology>``.
+    """
+    topology_ids = {topology_id for *_, topology_id in TEST_CONFIGS}
+    unknown = set(WINDOW_SPEC_TOPOLOGIES) - topology_ids
+    if unknown:
+        raise ValueError(f"WINDOW_SPEC_TOPOLOGIES names topologies not in TEST_CONFIGS: {unknown}")
+    cases = []
+    topologies_run = set()
+    for *topology, topology_id in TEST_CONFIGS:
+        runs_every_setting = topology_id in WINDOW_SPEC_TOPOLOGIES
+        for window, window_id in WINDOW_CONFIGS:
+            for scratch_tokens, spec_id in SPEC_CONFIGS:
+                is_default_setting = window_id == "vswa" and spec_id == "spec_off"
+                if not (runs_every_setting or is_default_setting):
+                    continue
+                cases.append(
+                    pytest.param(
+                        *topology,
+                        window,
+                        True,  # use_v2
+                        scratch_tokens,
+                        id=f"{spec_id}-v2-{window_id}-{topology_id}",
+                    )
+                )
+                topologies_run.add(topology_id)
+    missing = topology_ids - topologies_run
+    if missing:
+        raise ValueError(f"TEST_CONFIGS topologies with no test_cache_transceiver case: {missing}")
+    return cases
+
+
 # --- Uneven PP layer configs ---
 # These test configurations use num_layers not evenly divisible by pp_size,
 # so the first (num_layers % pp_size) PP ranks get one extra layer.
 # Mirrors the C++ getLayerNumPPRank pattern in cacheTransceiverTest.cpp.
-# Format: (ctx_tp, ctx_pp, gen_tp, gen_pp, ctx_dp, gen_dp, is_mla, num_layers, test_id)
+# Equal PP sizes split the layers identically, so each gen PP rank pairs with one ctx PP rank
+# whatever the TP sizes; 7L_tp1_pp4 (MHA) and 7L_mla_tp1_pp3 (MLA) cover that pairing. The
+# other entries use different PP sizes, so one side's layer range spans several PP ranks of the
+# other side, split at uneven boundaries. TEST_CONFIGS leaves out tp4_to_pp4 and pp4_to_tp4
+# because 7L_tp4_to_pp4 and 7L_pp4_to_tp4 run them here.
 UNEVEN_PP_CONFIGS = [
-    # 5 layers, pp=2 → [3, 2]
-    (1, 2, 1, 2, False, False, False, 5, "5L_tp1_pp2"),
-    (2, 2, 2, 2, False, False, False, 5, "5L_tp2_pp2"),
-    # 5 layers, pp=3 → [2, 2, 1]
-    (1, 3, 1, 3, False, False, False, 5, "5L_tp1_pp3"),
-    # 7 layers, pp=2 → [4, 3]
-    (1, 2, 1, 2, False, False, False, 7, "7L_tp1_pp2"),
-    (2, 2, 2, 2, False, False, False, 7, "7L_tp2_pp2"),
-    # 7 layers, pp=3 → [3, 2, 2]
-    (1, 3, 1, 3, False, False, False, 7, "7L_tp1_pp3"),
+    # (ctx_tp, ctx_pp, gen_tp, gen_pp, ctx_dp, gen_dp, is_mla, num_layers, test_id)
     # 7 layers, pp=4 → [2, 2, 2, 1]
     (1, 4, 1, 4, False, False, False, 7, "7L_tp1_pp4"),
     # Asymmetric TP/PP with uneven layers
@@ -1376,9 +1519,7 @@ UNEVEN_PP_CONFIGS = [
     (4, 1, 1, 4, False, False, False, 7, "7L_tp4_to_pp4"),
     (1, 4, 4, 1, False, False, False, 7, "7L_pp4_to_tp4"),
     (2, 2, 1, 4, False, False, False, 7, "7L_tp2pp2_to_pp4"),
-    # Uneven layers + MLA
-    (1, 2, 1, 2, False, False, True, 5, "5L_mla_tp1_pp2"),
-    (2, 2, 2, 2, False, False, True, 5, "5L_mla_tp2_pp2"),
+    # Uneven layers + MLA: 7 layers, pp=3 → [3, 2, 2]
     (1, 3, 1, 3, False, False, True, 7, "7L_mla_tp1_pp3"),
 ]
 
@@ -1388,17 +1529,10 @@ UNEVEN_PP_CONFIGS = [
 # ---------------------------------------------------------------------------
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize(
-    "ctx_tp,ctx_pp,gen_tp,gen_pp,ctx_enable_dp,gen_enable_dp,is_mla",
-    [(c[0], c[1], c[2], c[3], c[4], c[5], c[6]) for c in TEST_CONFIGS],
-    ids=[c[7] for c in TEST_CONFIGS],
+    "ctx_tp,ctx_pp,gen_tp,gen_pp,ctx_enable_dp,gen_enable_dp,is_mla,"
+    "max_attention_window_vec,use_v2,gen_scratch_tokens",
+    _transfer_test_cases(),
 )
-@pytest.mark.parametrize(
-    "max_attention_window_vec",
-    [w[0] for w in WINDOW_CONFIGS],
-    ids=[w[1] for w in WINDOW_CONFIGS],
-)
-@pytest.mark.parametrize("use_v2", [True], ids=["v2"])
-@pytest.mark.parametrize("gen_scratch_tokens", [0, TOKENS_PER_BLOCK], ids=["spec_off", "spec_on"])
 def test_cache_transceiver(
     ctx_tp,
     ctx_pp,
@@ -1411,20 +1545,14 @@ def test_cache_transceiver(
     use_v2,
     gen_scratch_tokens,
 ):
-    """Test KvCacheTransceiverV2 with V2 cache managers.
+    """Test KvCacheTransceiverV2 with V2 cache managers (cases: _transfer_test_cases).
 
-    The ``gen_scratch_tokens`` dimension (id ``spec_off`` / ``spec_on``) adds a
-    speculative-decoding tail: the generation cache is sized
-    prompt_len + TOKENS_PER_BLOCK so a surplus block sits past the prompt,
-    exercising the manager+transceiver combinations *with speculation* -- the
-    tail is generic (any spec mode, e.g. MTP or Eagle), including the
-    sliding-window case that regressed GSM8K under MTP (bug 6676406). Every prior
-    run was spec_off (gen_scratch_tokens=0). The transfer must still cover exactly
-    the prompt blocks the receiver needs; a count-based slice would let the
-    surplus shift or drop a live prompt block.
+    ``spec_on`` sizes the generation cache to prompt_len + TOKENS_PER_BLOCK, which
+    leaves one speculative tail block (as MTP or Eagle does) past the prompt; under
+    uniform_window and vswa that block is in a sliding-window group too. The transfer
+    must still cover exactly the prompt blocks the receiver needs; a count-based slice
+    would let the surplus shift or drop a live prompt block.
     """
-    # Speculative scratch materialisation (resize past history_length) is V2-only
-
     print(
         f"\nRunning transfer test: "
         f"ctx_tp={ctx_tp} ctx_pp={ctx_pp} gen_tp={gen_tp} gen_pp={gen_pp} "
@@ -1506,6 +1634,85 @@ def test_cache_transceiver_uneven_pp(
     print("PASSED")
 
 
+def _pool_has_holes(manager: KVCacheManagerV2) -> bool:
+    for pg in KVRegionExtractorV1(manager).page_table.pool_groups:
+        for pool in pg.pools:
+            if pool.mapped_ranges is None:
+                continue
+            covered = sum(end - start for start, end in pool.mapped_ranges)
+            if covered < pool.slot_bytes * pool.num_slots:
+                return True
+    return False
+
+
+_LOCALITY_DOMAIN_ATTENTION_IS_MLA = {"mha": False, "mla": True}
+_LOCALITY_DOMAIN_SIDES = {"ld_both": (True, True), "ld_ctx": (True, False), "ld_gen": (False, True)}
+_LOCALITY_DOMAIN_TP = {"tp1_tp1": (1, 1), "tp2_tp1": (2, 1), "tp1_tp2": (1, 2)}
+# Each row is (attention, sides, TP), the order its test id uses. Every (sides, TP) pair runs
+# once. Attention types are assigned so that each sides value meets both MHA and MLA, and a
+# localized pool on either side meets every TP pair (tp1_tp1, fan-in tp2_tp1, fan-out tp1_tp2)
+# under both.
+_LOCALITY_DOMAIN_CASES = [
+    ("mla", "ld_both", "tp1_tp1"),
+    ("mha", "ld_both", "tp2_tp1"),
+    ("mha", "ld_both", "tp1_tp2"),
+    ("mha", "ld_ctx", "tp1_tp1"),
+    ("mla", "ld_ctx", "tp2_tp1"),
+    ("mla", "ld_ctx", "tp1_tp2"),
+    ("mha", "ld_gen", "tp1_tp1"),
+    ("mla", "ld_gen", "tp2_tp1"),
+    ("mla", "ld_gen", "tp1_tp2"),
+]
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize(
+    "ctx_tp,gen_tp,ctx_locality_domains,gen_locality_domains,is_mla",
+    [
+        pytest.param(
+            *_LOCALITY_DOMAIN_TP[tp_id],
+            *_LOCALITY_DOMAIN_SIDES[sides_id],
+            _LOCALITY_DOMAIN_ATTENTION_IS_MLA[attention_id],
+            id=f"{attention_id}-{sides_id}-{tp_id}",
+        )
+        for attention_id, sides_id, tp_id in _LOCALITY_DOMAIN_CASES
+    ],
+)
+def test_cache_transceiver_locality_domains(
+    monkeypatch, ctx_tp, gen_tp, ctx_locality_domains, gen_locality_domains, is_mla
+):
+    """Transfer between localized and non-localized KV pools.
+
+    A localized pool maps each domain's chunks at separate offsets of one VA
+    reservation, so registration and the pool fill must cover the backed ranges
+    only; the round-trip data check proves both sides addressed the same pages.
+    """
+    monkeypatch.setenv("TRT_LLM_MOCK_LOCALIZATION_SUPPORT", "1")
+    # A 72-wide head gives slot sizes whose domain chunks span several granules, which
+    # leaves an unmapped hole between the domains (power-of-two heads pack them flush).
+    monkeypatch.setitem(globals(), "HEAD_DIM", 72)
+    probe = _create_cache_manager(
+        Mapping(world_size=1, rank=0, tp_size=1), is_mla, True, enable_locality_domains=True
+    )
+    try:
+        assert probe.num_locality_domains == 2
+        assert _pool_has_holes(probe)
+    finally:
+        probe.shutdown()
+    run_transfer_test(
+        ctx_tp=ctx_tp,
+        ctx_pp=1,
+        gen_tp=gen_tp,
+        gen_pp=1,
+        ctx_enable_dp=False,
+        gen_enable_dp=False,
+        is_mla=is_mla,
+        use_v2=True,
+        ctx_locality_domains=ctx_locality_domains,
+        gen_locality_domains=gen_locality_domains,
+    )
+
+
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize("is_mla", [False, True], ids=["mha", "mla"])
 @pytest.mark.parametrize("gen_cp", [2, 4], ids=["cp2", "cp4"])
@@ -1546,6 +1753,52 @@ def test_cache_transceiver_helix_cp(gen_cp, is_mla):
     print("PASSED")
 
 
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("gen_cp", [2, 4, 8], ids=["cp2", "cp4", "cp8"])
+def test_cache_transceiver_helix_cp_with_draft_layers(gen_cp):
+    """Unified draft KV cache under helix: draft pages move like the target's.
+
+    K-only draft layers after the MLA target's on both sides transfer with the
+    target's block stride, so each generation CP rank holds the drafter's
+    context pages [cp_rank::cp_size].
+    """
+    run_transfer_test(
+        ctx_tp=1,
+        ctx_pp=1,
+        gen_tp=1,
+        gen_pp=1,
+        ctx_enable_dp=False,
+        gen_enable_dp=False,
+        is_mla=True,
+        use_v2=True,
+        max_attention_window_vec=None,
+        gen_cp=gen_cp,
+        num_draft_layers=2,
+    )
+
+
+@pytest.mark.timeout(180)
+def test_cache_transceiver_with_draft_layers():
+    """Unified draft KV cache without helix: draft layers move like the target's.
+
+    K-only draft layers appended after the MLA target's on both sides transfer
+    with the target's blocks, and the verifier checks their contents at
+    gen_cp==1 (the only case the helix tests leave uncovered).
+    """
+    run_transfer_test(
+        ctx_tp=1,
+        ctx_pp=1,
+        gen_tp=1,
+        gen_pp=1,
+        ctx_enable_dp=False,
+        gen_enable_dp=False,
+        is_mla=True,
+        use_v2=True,
+        max_attention_window_vec=None,
+        num_draft_layers=2,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Boundary request-length tests
 # ---------------------------------------------------------------------------
@@ -1557,7 +1810,8 @@ def test_cache_transceiver_helix_cp(gen_cp, is_mla):
 #   32, 33    : first stale_end=1 transition for win=24
 BOUNDARY_REQUEST_LENGTHS = [1, 7, 8, 9, 23, 24, 25, 32, 33]
 
-# Use a focused set of topologies to keep test count reasonable.
+# A focused set of topologies, each run under every window. TEST_CONFIGS leaves out tp2_pp1,
+# tp1_pp2 and tp2_to_pp2 because they run here.
 BOUNDARY_CONFIGS = [
     # (ctx_tp, ctx_pp, gen_tp, gen_pp, ctx_dp, gen_dp, is_mla, test_id)
     (1, 1, 1, 1, False, False, False, "tp1_pp1"),
@@ -1711,3 +1965,178 @@ def test_python_nixl_cache_transceiver_uses_cpp_bounce(
         expect_cpp_bounce=True,
         pipelined_piece_tokens=pipelined_piece_tokens,
     )
+
+
+def _offload_request_pair(
+    index: int, tokens: List[int], ctx_info_endpoint, gen_tracks_unique_tokens: bool = True
+):
+    """Context/generation request pair for one prompt (ids ``2*index`` and ``2*index + 1``)."""
+    disagg_request_id = uuid.uuid4().int & 0x7FFFFFFFFFFFFFFF
+
+    def make(request_id, request_type, track_unique_tokens=True):
+        return LlmRequest(
+            request_id=request_id,
+            max_new_tokens=1,
+            input_tokens=list(tokens),
+            sampling_config=tensorrt_llm.bindings.SamplingConfig(
+                SamplingParams()._get_sampling_config()
+            ),
+            is_streaming=False,
+            llm_request_type=request_type,
+            track_unique_tokens=track_unique_tokens,
+        )
+
+    ctx = make(2 * index, LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY)
+    ctx.py_disaggregated_params = DisaggregatedParams(disagg_request_id=disagg_request_id)
+    gen = make(
+        2 * index + 1,
+        LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY,
+        track_unique_tokens=gen_tracks_unique_tokens,
+    )
+    gen.py_disaggregated_params = DisaggregatedParams(
+        ctx_request_id=ctx.py_request_id,
+        ctx_dp_rank=0,
+        ctx_info_endpoint=ctx_info_endpoint,
+        disagg_request_id=disagg_request_id,
+    )
+    return ctx, gen
+
+
+def _offload_lifecycle_executor(
+    manager: KVCacheManagerV2, transceiver: KvCacheTransceiverV2
+) -> tuple[PyExecutor, list]:
+    """Real resource/response lifecycle, without model loading or response transport.
+
+    Metrics and response delivery are stubs; unexpected errors fail the test.
+    Termination, response staging, pin/unpin and resource preparation keep
+    their production bodies.
+    """
+    executor = object.__new__(PyExecutor)
+    executor.active_requests = []
+    executor.canceled_req_ids = set()
+    executor.dist = SimpleNamespace(rank=0, world_size=1, tp_size=1, pp_size=1)
+    executor.resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: manager})
+    executor.async_transfer_manager = AsyncTransferManager(executor.resource_manager)
+    executor._pending_transfer_responses = []
+    executor._pending_response_terminations = []
+    executor._prefetched_request_ids = set()
+    executor._disagg_pp_termination_handler = None
+    executor._response_channel = ResponseChannel()
+    executor.gather_all_responses = False
+    executor.enable_attention_dp = False
+    # PP=1 with eager reuse: terminate the sequence after its response, while
+    # the transfer manager's pin continues to protect the source blocks.
+    executor.force_terminate_ctx_for_partial_reuse = True
+    executor.disable_overlap_scheduler = False
+    executor.iter_counter = 0
+    executor.stream_interval = 1
+    executor.model_engine = SimpleNamespace(route_capture=None)
+    executor.draft_model_engine = None
+    executor.perf_manager = SimpleNamespace(
+        get_timestamp=time.monotonic, append_step_metrics=lambda *args, **kwargs: None
+    )
+    responses = []
+    executor._enqueue_responses = responses.extend
+
+    def fail(error_msg: str, *args, **kwargs) -> None:
+        pytest.fail(error_msg)
+
+    executor._handle_errors = fail
+    executor._disagg_coordinator = DisaggTransferCoordinator(
+        transceiver=transceiver,
+        transfer_manager=executor.async_transfer_manager,
+        kv_cache_manager=manager,
+        dist=executor.dist,
+        effects=PyExecutorEffects(executor),
+        registry=PyExecutorRequestRegistry(executor),
+        enable_attention_dp=False,
+        is_kv_manager_v2=True,
+    )
+    return executor, responses
+
+
+@pytest.mark.timeout(180)
+def test_cache_transceiver_deferred_gen_receive(monkeypatch) -> None:
+    """A gen-init admission behind a step in flight does not block the host.
+
+    Real V2 managers, coordinator and Python/NIXL transfer: receive_gen_init(defer=True)
+    returns while a long kernel standing in for the forward step still runs ahead of the
+    admission work; start_deferred_gen_receives waits for it, posts the receive, and the
+    received KV equals the context KV. The generation request is built as a reuse-off
+    generation engine builds it, without unique tokens, and decodes after the receive.
+    """
+    for name in (
+        "TRTLLM_DISAGG_BENCHMARK_GEN_ONLY",
+        "TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP",
+        "TRTLLM_DISAGG_ENABLE_INFLIGHT_CANCEL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    mapping = Mapping(world_size=1, rank=0, tp_size=1, pp_size=1)
+    config = CacheTransceiverConfig(
+        backend="NIXL", transceiver_runtime="PYTHON", max_tokens_in_buffer=512
+    )
+    prompt_len = 3 * TOKENS_PER_BLOCK + 5
+    gen_stream = torch.cuda.Stream()
+
+    with ExitStack() as cleanup:
+        ctx_mgr = _create_cache_manager(mapping, is_mla=False, use_v2=True)
+        cleanup.callback(ctx_mgr.shutdown)
+        with torch.cuda.stream(gen_stream):
+            gen_mgr = _create_cache_manager(mapping, is_mla=False, use_v2=True)
+        cleanup.callback(gen_mgr.shutdown)
+        _init_pool_data_v2([ctx_mgr], 1, is_mla=False, fill_random=True)
+        _init_pool_data_v2([gen_mgr], 1, is_mla=False, fill_random=False)
+        torch.cuda.synchronize()
+        (ctx_tc,) = create_instance_transceivers(1, 1, False, [ctx_mgr], config, False)
+        cleanup.callback(ctx_tc.shutdown)
+        (gen_tc,) = create_instance_transceivers(1, 1, False, [gen_mgr], config, False)
+        cleanup.callback(gen_tc.shutdown)
+        cleanup.callback(torch.cuda.synchronize)
+        gen, _ = _offload_lifecycle_executor(gen_mgr, gen_tc)
+        assert not gen_tc.reads_unique_tokens and not gen_mgr.enable_block_reuse
+        ctx_req, gen_req = _offload_request_pair(
+            0, list(range(prompt_len)), ctx_tc._context_info_endpoint, False
+        )
+        assert ctx_req.tracks_unique_tokens() and not gen_req.tracks_unique_tokens()
+        with pytest.raises(RuntimeError, match="without unique tokens"):
+            gen_req.get_unique_tokens(0)
+        _add_sequence(ctx_mgr, ctx_req.py_request_id, prompt_len, use_v2=True)
+        ctx_tc.respond_and_send_async(ctx_req)
+
+        gen.active_requests.append(gen_req)
+        with torch.cuda.stream(gen_stream):
+            torch.cuda._sleep(1_000_000_000)
+            step_done = torch.cuda.Event()
+            step_done.record()
+            # The scheduler's admission queues its page work behind the step.
+            assert gen_mgr.prepare_disagg_gen_init(gen_req)
+            gen.disagg.receive_gen_init([gen_req], defer=True)
+        assert not step_done.query()
+        assert gen_req.state == LlmRequestState.DISAGG_GENERATION_INIT
+
+        gen.disagg.start_deferred_gen_receives()
+        assert step_done.query()
+        assert gen_req.state != LlmRequestState.DISAGG_GENERATION_INIT
+
+        ctx_tc.check_context_transfer_status(None, mark_complete=True)
+        gen_tc.check_gen_transfer_status(None)
+        assert gen_req.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+        assert gen.disagg.try_finish_gen_receive(gen_req)
+        for token in range(7):
+            gen_req.add_new_token(1000 + token, 0)
+        assert gen_req.get_tokens(0) == list(range(prompt_len)) + list(range(1000, 1007))
+        verify_all_requests(
+            request_lengths=[prompt_len],
+            ctx_managers=[ctx_mgr],
+            gen_managers=[gen_mgr],
+            ctx_tp=1,
+            ctx_pp=1,
+            gen_tp=1,
+            gen_pp=1,
+            ctx_enable_dp=False,
+            gen_enable_dp=False,
+            ctx_request_ids=[ctx_req.py_request_id],
+            gen_request_ids=[gen_req.py_request_id],
+            is_mla=False,
+            use_v2=True,
+        )

@@ -28,12 +28,43 @@ This page explains how TensorRT‑LLM's CI is organized and how individual tests
 6. [Waiving tests](#waiving-tests)
 7. [Multi-GPU Tests](#multi-gpu-tests)
 8. [Triggering CI Best Practices](#triggering-ci-best-practices)
+9. [Experimental disaggregated QA timeout budgets](#experimental-disaggregated-qa-timeout-budgets)
 
 ## CI pipelines
 
-Pull requests do not start testing by themselves. Developers trigger the CI by commenting `/bot run` (optionally with arguments) on the pull request (see [Pull Request Template](source:.github/pull_request_template.md) for more details). That kicks off the **merge-request pipeline** (defined in `jenkins/L0_MergeRequest.groovy`), which runs unit tests and integration tests whose YAML entries specify `stage: pre_merge`. Once a pull request is merged, the **post-merge pipeline** runs the same `jenkins/L0_MergeRequest.groovy` as a separate Jenkins job. It runs the pre-merge stages plus the multi-GPU stages and every stage with `Post-Merge` in its name. In both pipelines, the test stages run in child jobs defined by `jenkins/L0_Test.groovy`, which maps each stage name to a test-db YAML file.
+Pull requests do not start testing by themselves. Developers trigger the CI by commenting `/bot run` (optionally with arguments) on the pull request (see [Pull Request Template](source:.github/pull_request_template.md) for more details). That kicks off the **merge-request pipeline** (defined in `jenkins/L0_MergeRequest.groovy`), which runs unit tests and integration tests whose YAML entries specify `stage: pre_merge`. Once a pull request is merged, the **post-merge pipeline** runs the same `jenkins/L0_MergeRequest.groovy` as a separate Jenkins job. It runs the pre-merge stages plus the multi-GPU stages and every stage with `Post-Merge` in its name, except that a stage whose name ends in `-k_of_N` runs only on the post-merge builds whose `BUILD_NUMBER % N == k % N`. In both pipelines, the test stages run in child jobs defined by `jenkins/L0_Test.groovy`, which maps each stage name to a test list: a top-level key of a test-db YAML file (usually the file's own name; a file may hold several lists).
 
 `stage` tags live in the YAML files under `tests/integration/test_lists/test-db/`. Searching those files for `stage: pre_merge` shows exactly which tests the merge-request pipeline covers.
+
+### C++ license checks
+
+The **Release Checks** GitHub Actions workflow checks C++ license headers through
+the `check-cpp-licenses` pre-commit hook, within the **Pre-commit Check** job. The
+hook checks changed source files under `cpp/include` and `cpp/tensorrt_llm`,
+including Python helpers, subject to pre-commit's global exclusions. It checks
+full Apache license headers using the filters and exceptions in
+`jenkins/license_cpp.json`. Jenkins Release-Check retains its Go license checker;
+the hook shares its policy configuration. All currently tracked LFS sources in
+these directories are excluded by pre-commit, so the workflow does not fetch LFS
+objects. Manual workflow runs and PRs with at least 2500 reported changed files
+retain the existing pre-commit fallback to all files.
+
+Run the checker locally without installing dependencies after materializing any
+LFS source files. With no arguments, it scans both source trees in full, including
+files excluded by pre-commit. Use `--files` to check specific files instead:
+
+```bash
+python3 scripts/check_cpp_licenses.py
+python3 scripts/check_cpp_licenses.py --files cpp/include/tensorrt_llm/executor/types.h
+```
+
+The workflow runs on pull requests and supports manual runs against a specified
+ref. A license failure fails the same job as a pre-commit failure. Before replacing
+the Jenkins skip checks with GHA alone, make **Pre-commit Check** and **Check Test
+List** required checks in the repository ruleset, and ensure the Check Test List
+workflow has landed. The bot implementation in `trtllm-github-ci` must be updated
+separately to stop triggering Jenkins ReleaseCheck_PR; changing the Release Checks
+workflow does not change the bot's skip behavior.
 
 ## Test definitions
 
@@ -65,7 +96,7 @@ Unit tests live under `tests/unittest/`. They are listed in the same test-db YAM
     "A100X-PyTorch-Post-Merge-1": ["a100x", "l0_a100", 1, 1],
 ```
 
-The array elements are: GPU type, YAML file (without extension), shard index, and total number of shards. Only tests with `stage: post_merge` from that YAML file are selected when a `Post-Merge` stage runs.
+The array elements are: GPU type, test list (here the YAML file name without extension), shard index, and total number of shards. Only tests with `stage: post_merge` from that YAML file are selected when a `Post-Merge` stage runs.
 
 Stage names are unbracketed, with `Post-Merge` embedded directly in the name. Copy the name exactly as it appears in the Groovy map. Jenkins `stage_list` matches names without a `*` wildcard exactly, so a stale spelling such as `A100X-Triton-[Post-Merge]-1` silently selects nothing. The mapping script's `--stages` option is stricter: it reports unknown names and near-match suggestions on stderr.
 
@@ -108,22 +139,18 @@ This executes the same tests that run post-merge for this hardware/backend.
 
 ## Waiving tests
 
-Sometimes a test is known to fail due to a bug or unsupported feature. Instead
-of removing it from the YAML test lists, add the test name to
-`tests/integration/test_lists/waives.txt`. Every CI run passes this file to
-pytest via `--waives-file`, so the listed tests are skipped automatically.
+For failing tests that should be retained and fixed, add `<test> SKIP (reason)`
+to `tests/integration/test_lists/waives.txt` and keep their YAML registrations.
+Include a tracking bug or brief explanation and remove the waive after verifying
+the fix. Choose a scope appropriate to the failure; widespread issues can justify
+a temporary whole-entry or multi-platform waive. Tests deliberately retired for
+low value or redundant coverage should be removed with their registrations and
+obsolete waives, rather than waived indefinitely.
 
-Each line contains the fully qualified test name followed by an optional
-`SKIP (reason)` marker. A `full:GPU_TYPE/` prefix restricts the waive to a
-specific hardware family. Example:
-
-```text
-accuracy/test_disaggregated_serving.py::TestDeepSeekV32Exp::test_auto_dtype[False] SKIP (https://nvbugs/6120535)
-full:A100/accuracy/test_llm_api_pytorch_multimodal.py::TestExaone4_5_33B::test_auto_dtype[full_budget] SKIP (https://nvbugs/6422318)
-```
-
-Changes to `waives.txt` should include a bug link or brief explanation so other
-developers understand why the test is disabled.
+For matching rules, platform/SM prefixes, and troubleshooting, see
+[`tests/integration/test_lists/README.md`](source:tests/integration/test_lists/README.md)
+(routine edit rules live in
+[`tests/integration/test_lists/AGENTS.md`](source:tests/integration/test_lists/AGENTS.md)).
 
 ## Multi-GPU Tests
 
@@ -162,6 +189,11 @@ governance guard, not a strict authorization boundary. The label remains in
 place when new commits are pushed and can be removed manually when the approval
 no longer applies.
 
+Post-merge perf-sanity stages (stage names containing both `PerfSanity` and
+`Post-Merge`) run automatically only in the official post-merge pipeline. In
+any other pipeline, including a `/bot run --post-merge` run, such a stage runs
+only when `--stage-list` or `--extra-stage` names it.
+
 When you only need to verify a handful of post-merge tests, specify exactly
 which stages to run:
 
@@ -190,3 +222,51 @@ Being selective keeps CI turnaround fast and conserves hardware resources.
 ### Avoiding unnecessary `--disable-fail-fast` usage
 
 Avoid habitually using `--disable-fail-fast` as it wastes scarce hardware resources. The CI system automatically reuses successful test stages when commits remain unchanged, and subsequent `/bot run` commands only retry failed stages. Overusing `--disable-fail-fast` keeps failed pipelines consuming resources (like DGX-H100s), increasing queue backlogs and reducing team efficiency.
+
+## Experimental disaggregated QA timeout budgets
+
+The normal CI timeout includes weight loading. For a targeted run, set
+`TRTLLM_TEST_DISAGG_SPLIT_TIMEOUT=1` in the pytest environment and use
+`--timeout-method=thread` with a whole-test timeout. This enables separate
+budgets for the four cases marked with `@pytest.mark.disagg_weight_loading(seconds)`
+in `tests/integration/test_lists/qa/functional/llm_function_core.txt`.
+
+1. From pytest setup until every context and generation rank has returned from
+   loading its main model, including checkpoint preparation and weight finalization.
+2. From the last rank's loading completion until the test finishes, including
+   remaining communication initialization, compilation, warmup, registration,
+   inference or accuracy evaluation, and teardown. This budget is the existing
+   `pytest.mark.timeout` value (or `--timeout` for cases without that marker).
+
+The markers on individual tests define the loading budgets for opted-in runs. Set
+`TRTLLM_TEST_WEIGHT_LOADING_TIMEOUT` to a positive number of seconds to override
+the loading budget for every marked test.
+
+While any rank's loading event is missing, the launchers reserve up to 60
+seconds or one quarter of the loading budget, whichever is smaller, to report
+the failure and clean up workers. The coordinator's address wait and each
+initial worker's startup probe also observe this deadline. The watchdog still
+enforces the hard loading budget if a blocked launcher or a short override
+leaves too little time for cleanup. After all ranks have loaded, the test's
+service readiness limit applies within the execution budget.
+
+This version supports one cluster launch per test attempt and single-host
+PyTorch workers with the main/one-model checkpoint. It does not separate the
+loading of an additional external draft model or later worker reloads. Each
+attempt has its own shared state directory. The runtime's startup timer publishes
+an atomic `model_weight_loading` completion event for each rank that finishes
+loading successfully. The phase boundary uses the last event on the shared
+host clock. Some initialization precedes or overlaps loading and is included in
+the first budget. A separate Python process checks for startup event support
+before launching each supervised worker with `trtllm-serve`. Build the wheel
+from the same checkout as the tests and use a PATH that selects Python 3 and
+`trtllm-serve` from the same environment.
+
+The supervisor emits `[disagg-timeout] phase=weight_loading` and
+`phase=post_loading` messages and preserves exact-nodeid timeout evidence and
+hang tracebacks. Local signal timeouts and `func_only=True` use pytest-timeout's
+single timer. Slurm, Jenkins process, and group wall-clock limits include both
+phases, cleanup, and any configured retries.
+
+CPU regression checks are in `tests/unittest/tools/test_disagg_timeout.py`,
+already covered by the `unittest/tools` parent entry in the CPU test list.

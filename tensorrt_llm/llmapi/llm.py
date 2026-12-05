@@ -20,7 +20,7 @@ import threading
 import time
 import weakref
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import (Any, Dict, List, Literal, Optional, Sequence, Tuple, Union,
                     cast)
@@ -33,11 +33,15 @@ from transformers import PreTrainedTokenizerBase
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.llmapi import tracing
 from tensorrt_llm.metrics.enums import MetricNames
 
+from .._errors import ConfigInputError
+from .._startup_errors import (classify_startup_error, log_startup_error,
+                               mark_llm_initialized)
 from .._utils import nvtx_range_debug
 from ..bindings import steady_clock_now
 from ..conversation_params import ConversationParams
@@ -65,11 +69,14 @@ from .llm_args import (ENCODER_RUNNER_MANAGED_INPUTS,
                        validate_token_encoder_bucket_config)
 from .llm_utils import CachedModelLoader, KvCacheRetentionConfig, ModelLoader
 from .mpi_session import MpiPoolSession, external_mpi_comm_available
+from .startup_checks import (check_architecture_registered,
+                             check_quantization_compute_capability,
+                             check_visible_gpus)
 from .thinking_budget import add_thinking_budget_logits_processor
 from .tokenizer import TokenizerBase
 # TODO[chunweiy]: move the following symbols back to utils scope, and remove the following import
-from .utils import (append_docstring, exception_handler, get_device_count,
-                    logger_debug, set_api_status)
+from .utils import (append_docstring, exception_handler, logger_debug,
+                    set_api_status)
 
 _RUNTIME_MEMORY_TYPES = tuple(
     memory_type for memory_type in ExecutorMemoryType
@@ -346,9 +353,11 @@ TORCH_LLM_DOCSTRING = TORCH_LLMARGS_EXPLICIT_DOCSTRING + """
 
 @dataclass
 class PreprocessedInputs:
-    """Light structure for holding preprocessed inputs.
+    """Media that still need encoding must come from `LLM.preprocess()`.
 
-    Can be passed to `generate_async` to skip preprocessing.
+    Each result holds token IDs and optional multimodal parameters. Submit it
+    once, directly or after serialization and restoration while the producing
+    process is alive. You can build token-only inputs by hand.
     """
 
     prompt_token_ids: List[int]
@@ -414,7 +423,7 @@ class BaseLLM:
                     kwargs["orchestrator_type"] = "ray"
 
             else:
-                raise ValueError(
+                raise ConfigInputError(
                     f"Unknown backend: {backend!r}. Supported backends are "
                     "'pytorch'.")
 
@@ -443,6 +452,10 @@ class BaseLLM:
                                      **kwargs)
             self.args._enable_routing_load = enable_routing_load
             self.args._openengine_discovery = openengine_discovery
+            from tensorrt_llm.executor.checkpoint import (
+                checkpoint_enabled, validate_checkpoint_config)
+            if checkpoint_enabled(self.args.env_overrides):
+                validate_checkpoint_config(self.args)
 
             self._capture_usage_startup(llm_args=self.args)
 
@@ -487,11 +500,14 @@ class BaseLLM:
         self._is_attached_frontend = os.getenv(
             "TLLM_EXECUTOR_ATTACH_INFO") is not None
         if self.args.parallel_config.is_multi_gpu and not self._is_attached_frontend:
-            if os.getenv("RAY_LOCAL_WORLD_SIZE") is None and get_device_count(
-            ) < self.args.parallel_config.world_size_per_node:
-                raise RuntimeError(
-                    f"Only {get_device_count()} GPUs are available, but {self.args.parallel_config.world_size} are required."
-                )
+            if os.getenv("RAY_LOCAL_WORLD_SIZE") is None:
+                # An LLM that creates its own MPI pool spawns every rank on this
+                # node; Ray and external launches may spread them over nodes.
+                check_visible_gpus(
+                    self.args.parallel_config,
+                    all_ranks_local=self.args.orchestrator_type != "ray"
+                    and self.mpi_session is None
+                    and not get_spawn_proxy_process_env())
 
             logger.info(
                 f'start MpiSession with {self.args.parallel_config.world_size} workers'
@@ -703,6 +719,23 @@ class BaseLLM:
         raise ValueError(
             "decoder_start_token_id is required for encoder-decoder models.")
 
+    @staticmethod
+    def _validate_prepared_media(params: MultimodalParams) -> None:
+        data = params.multimodal_data or {}
+        if data.get("multimodal_embedding") is not None or not any(
+                data.get(key) is not None
+                for key in (*MEDIA_MODALITIES, "input_image_embeds",
+                            "input_audio_embeds")):
+            return
+        metadata = params.item_metadata
+        if metadata is None and params.multimodal_input is None:
+            return
+        if metadata is None or not metadata.item_refs:
+            raise ValueError(
+                "Prepared media inputs require nonempty item_metadata.item_refs. "
+                "Pass the result of LLM.preprocess().")
+        metadata.validate()
+
     def generate(
         self,
         inputs: Union[PromptInputs, Sequence[PromptInputs]],
@@ -880,6 +913,8 @@ class BaseLLM:
             prompt_token_ids = inputs.prompt_token_ids
             prompt = None
             multimodal_params = inputs.multimodal_params
+            if multimodal_params is not None:
+                self._validate_prepared_media(multimodal_params)
             preprocessed_encoder_input_token_ids = inputs.encoder_input_token_ids
             if preprocessed_encoder_input_token_ids is not None:
                 preprocessed_encoder_input_token_ids = self._normalize_token_ids(
@@ -897,6 +932,22 @@ class BaseLLM:
                  sampling_params,
                  disaggregated_params,
              )
+
+        if (not self.args.mm_encoder_only and disaggregated_params is not None
+                and disaggregated_params.multimodal_input_layout is not None):
+            disaggregated_params = replace(disaggregated_params,
+                                           multimodal_input_layout=None)
+
+        if (self.args.mm_encoder_only
+                and multimodal_params is not None and isinstance(
+                    self.input_processor, BaseMultimodalInputProcessor)):
+            encoder_layout = self.input_processor.get_disagg_prefill_inputs(
+                prompt_token_ids, multimodal_params)
+            if encoder_layout is not None:
+                disaggregated_params = replace(
+                    disaggregated_params or
+                    DisaggregatedParams(request_type="context_and_generation"),
+                    multimodal_input_layout=encoder_layout)
 
         arrival_time = steady_clock_now(
         ) if self.args.return_perf_metrics else None
@@ -1002,14 +1053,16 @@ class BaseLLM:
                     "Multimodal disaggregated inference is not supported for this model"
                 )
             mm_handles = disaggregated_params.multimodal_embedding_handles
-            # TODO(TRTLLM-12869): Pass encoder-side MM layout through
-            # DisaggregatedParams so prefill does not rebuild prompt tokens,
-            # positions, lengths, runs, special offsets, and cumsum here.
+            layout_kwargs = {}
+            if disaggregated_params.multimodal_input_layout is not None:
+                layout_kwargs[
+                    "encoder_inputs"] = disaggregated_params.multimodal_input_layout
             prompt_token_ids, multimodal_params = (
                 self.input_processor.build_disagg_prefill_multimodal_inputs(
                     inputs,
                     mm_handles,
-                    mm_hashes=disaggregated_params.multimodal_hashes))
+                    mm_hashes=disaggregated_params.multimodal_hashes,
+                    **layout_kwargs))
             if not isinstance(multimodal_params, MultimodalParams):
                 raise TypeError(
                     "build_disagg_prefill_multimodal_inputs must return "
@@ -1023,8 +1076,16 @@ class BaseLLM:
                 # BaseWorker resolves embedding handles to local tensor views.
                 multimodal_data = multimodal_params.multimodal_data
                 if disaggregated_params.mrope_position_ids_handle is not None:
-                    # NOTE: `ModelEngine` assumes both are present when using mrope.
-                    assert disaggregated_params.mrope_position_deltas_handle is not None
+                    if disaggregated_params.mrope_position_deltas_handle is None:
+                        raise ValueError(
+                            "mRoPE position IDs require position deltas")
+                    shape = disaggregated_params.mrope_position_ids_handle[
+                        "tensor_size"]
+                    if tuple(shape) != (3, 1, len(prompt_token_ids)):
+                        raise ValueError(
+                            f"Encoder mRoPE shape {shape} does not match prefill prompt "
+                            f"length {len(prompt_token_ids)}; preserve the encoder prompt layout"
+                        )
                     mrope_config = {}
                     mrope_config[
                         "mrope_position_ids"] = disaggregated_params.mrope_position_ids_handle
@@ -1512,6 +1573,21 @@ class BaseLLM:
                     )
                 sampling_params._setup(self.tokenizer, self._hf_model_config,
                                        self._generation_config)
+            elif (sampling_params.stop is not None
+                  or sampling_params.bad is not None):
+                # An explicit end_id skips the end_id/pad_id/EOS defaults of
+                # _setup, but the stop and bad strings still have to be
+                # tokenized before the request is built.
+                # A bare string needs the tokenizer even when it is empty;
+                # an empty list does not.
+                if self.tokenizer is None and any(
+                        isinstance(words, str) or words
+                        for words in (sampling_params.stop,
+                                      sampling_params.bad)):
+                    raise ValueError(
+                        "tokenizer is required to tokenize the stop and bad strings of sampling_params"
+                    )
+                sampling_params._setup_word_ids(self.tokenizer)
             self._configure_bart_decoder_prefix(sampling_params)
             self._add_whisper_suppress_tokens_logits_processor(sampling_params)
             add_thinking_budget_logits_processor(
@@ -1616,7 +1692,9 @@ class BaseLLM:
                        None)
         reason = spec_sampler_base.one_model_sampling_rejection_reason(
             sampling_params,
-            fused_sampling=bool(mode is not None and mode.is_fused))
+            fused_sampling=bool(mode is not None and mode.is_fused),
+            logit_edits_unsupported=spec_sampler_base.
+            logit_edits_unsupported_reason(self.args.speculative_config))
         if reason is not None:
             raise RequestError(reason)
 
@@ -1706,8 +1784,21 @@ class BaseLLM:
 
     def _try_load_hf_model_config(
             self) -> Optional[transformers.PretrainedConfig]:
+        kwargs = {}
+        # A Mistral-Large-4 checkpoint keeps its config in params.json, which
+        # the Mistral-native format reads; every other checkpoint keeps the HF
+        # config lookup.
+        checkpoint_format = getattr(self.args, "checkpoint_format", None)
+        if checkpoint_format in (CheckpointFormat.MISTRAL,
+                                 CheckpointFormat.MISTRAL_LARGE_3):
+            from .._torch.models.checkpoints.mistral.config_loader import \
+                is_mistral_large4_checkpoint
+            if is_mistral_large4_checkpoint(self.args.model):
+                kwargs["checkpoint_format"] = checkpoint_format
         return ModelLoader.load_hf_model_config(
-            self.args.model, trust_remote_code=self.args.trust_remote_code)
+            self.args.model,
+            trust_remote_code=self.args.trust_remote_code,
+            **kwargs)
 
     @set_api_status("prototype")
     def start_profile(self,
@@ -1727,7 +1818,7 @@ class BaseLLM:
             output_dir (str, optional): Directory where chrome traces are
                 written. If ``None``, falls back to the
                 ``TLLM_TORCH_PROFILER_DIR`` environment variable and finally
-                to ``/tmp``. Defaults to None.
+                to a temporary directory. Defaults to None.
             num_steps (int, optional): Number of engine iterations to
                 capture. When set, the engine stops the window automatically
                 and ``stop_profile`` does not need to be called. When
@@ -1898,10 +1989,14 @@ class _TorchLLM(BaseLLM):
                              tokenizer_revision,
                              backend=backend,
                              **kwargs)
-        except Exception:
+        except Exception as exc:
+            info = log_startup_error(exc, "LLM initialization failed")
             if self._usage_attempt_tracked and _usage is not None:
-                _usage.record_llm_initialization_failure()
+                # An already logged failure (e.g. by the proxy) classifies the same.
+                _usage.record_llm_initialization_failure(
+                    (info or classify_startup_error(exc)).category)
             raise
+        mark_llm_initialized()
 
         try:
             if not self._usage_attempt_tracked and _usage is not None:
@@ -1927,6 +2022,8 @@ class _TorchLLM(BaseLLM):
             unique_reply_rank: Optional[int] = None,
             target_ranks: int | list[int] | None = None) -> list[Any]:
         """Execute an RPC call on all GPU workers. Currently, this is only supported for RayExecutor.
+
+        Ray sleep must use :meth:`release` for group-wide coordination.
 
         Args:
             method (str): The name of the worker method to execute.
@@ -1992,12 +2089,48 @@ class _TorchLLM(BaseLLM):
         return normalized
 
     @set_api_status("prototype")
+    def get_memory_report(self) -> list[dict]:
+        """Explain where the GPU workers' memory is going, as JSON-compatible records.
+
+        Each report splits one worker process's GPU memory by purpose (KV
+        cache, weights, runtime buffers, CUDA graphs, communication buffers,
+        library overhead) so that the parts add up to what the process holds.
+        In the monitor's full mode (``memory_monitor_config.mode='full'`` or
+        ``TLLM_MEM_MONITOR=1``), reports also break down startup step by step
+        and compare against the state after warmup.
+
+        Every rank reports with the Ray executor. With the default MPI
+        executor, every rank reports in full mode; otherwise rank 0 reports
+        and every other rank is listed as not gathered.
+
+        Returns:
+            list[dict]: One record per rank, rank 0 first, with status and
+            byte counts, or a reason when unavailable (not gathered, not answered in
+            time, or the report could not be built). With
+            ``encode_only=True`` the encoder runs in this process, and the one
+            entry is this process's report.
+        """
+        if self._encode_only:
+            from tensorrt_llm._torch.memory.monitor.triggers import (
+                report_now, unavailable_report)
+
+            report = report_now(tag="on_demand", rank=0, force=True, save=False)
+            return [
+                report or unavailable_report(
+                    0, "the report could not be built; see this process's log")
+            ]
+        replies = self._collective_rpc("get_memory_report")
+        return [
+            report for reply in replies if reply for report in reply if report
+        ]
+
+    @set_api_status("prototype")
     def get_memory_status(self) -> RuntimeMemoryStatus:
         """Return the authoritative runtime-memory checkpoint status.
 
         Returns:
             tensorrt_llm.llmapi.llm_args.RuntimeMemoryStatus: The reconciled
-            state reported by the runtime workers.
+            worker state, or the Ray driver's group gate during a transition.
         """
         self._check_runtime_memory_enabled()
         replies = self._collective_rpc("get_memory_status")
@@ -2031,7 +2164,17 @@ class _TorchLLM(BaseLLM):
         self._check_runtime_memory_enabled()
         normalized = self._normalize_runtime_memory_tags(
             tags, default_tags=_RUNTIME_MEMORY_TYPES)
-        self._collective_rpc("sleep", ([tag.value for tag in normalized], ))
+        sleep_tags = [tag.value for tag in normalized]
+        if self._orchestrator_type == "ray":
+            if self._encode_only:
+                raise RuntimeError(
+                    "release() is not available when encode_only=True.")
+            sleep = getattr(self._executor, "sleep", None)
+            if not callable(sleep):
+                raise ValueError("release() requires an active Ray executor.")
+            sleep(sleep_tags)
+        else:
+            self._collective_rpc("sleep", (sleep_tags, ))
 
     @set_api_status("prototype")
     def resume(
@@ -2110,6 +2253,10 @@ class _TorchLLM(BaseLLM):
         self._generation_config = self._try_load_generation_config()
         self._generation_config_explicit_values = self._try_load_generation_config_explicit_values(
         )
+        # The checkpoint's quantization config is merged by now; fail before
+        # any worker loads weights.
+        check_quantization_compute_capability(self.args)
+        check_architecture_registered(self.args, self._hf_model_config)
 
         # Multimodal special handling:
         # 1. Default load_tokenizer may fail because MM has different tokenizer configuration. Hence we initialize it inside input processor
@@ -2127,6 +2274,7 @@ class _TorchLLM(BaseLLM):
             checkpoint_format,
             trust_remote_code=self.args.trust_remote_code,
             enable_tokenization_cache=self.args.enable_tokenization_cache,
+            prompt_token_cache_config=self.args.prompt_token_cache_config,
             **input_processor_kwargs)
         self._tokenizer = self.input_processor.tokenizer
 
@@ -2194,7 +2342,7 @@ class _TorchLLM(BaseLLM):
         unsupported_args = [key for key in kwargs if key not in accepted_keys]
 
         if unsupported_args:
-            raise ValueError(
+            raise ConfigInputError(
                 f"The following arguments are not supported by the PyTorch backend: {unsupported_args}."
             )
 

@@ -24,6 +24,7 @@ from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.logger import logger, set_level
 
+from .._errors import ConfigInputError
 from .._utils import mpi_world_size
 from ..conversation_params import ConversationParams
 from ..disaggregated_params import DisaggregatedParams
@@ -37,15 +38,15 @@ from ..llmapi.utils import (enable_llm_debug,
                             print_colored)
 from ..sampling_params import LogprobParams, SamplingParams
 from ..scheduling_params import SchedulingParams
-from .postproc_worker import PostprocParams, PostprocWorkerConfig
 from .request import (DEFAULT_REQUEST_PRIORITY, GenerationRequest, LoRARequest,
-                      PromptAdapterRequest)
+                      PostprocParams, PromptAdapterRequest)
 from .result import GenerationResult, IterationResult
-from .utils import ProcessPoolExecutorSession, RequestError
+from .utils import (PostprocWorkerConfig, ProcessPoolExecutorSession,
+                    RequestError)
 
 if TYPE_CHECKING:
     from .._torch.disaggregation.kv_cache_transceiver import KvCacheTransceiver
-    from .proxy import GenerationExecutorProxy
+    from ..llmapi.engine_client.proxy import GenerationExecutorProxy
     from .worker import GenerationExecutorWorker
 
 __all__ = [
@@ -499,6 +500,10 @@ class GenerationExecutor(ABC):
         """Return startup metrics, or ``None`` when temporarily unavailable."""
         return {}
 
+    def get_engine_config(self) -> dict:
+        """Return resolved model and KV-cache dtype metadata from the runtime."""
+        return {}
+
     @staticmethod
     def _create_ray_executor(
         worker_kwargs: Dict,
@@ -555,7 +560,7 @@ class GenerationExecutor(ABC):
             return GenerationExecutorWorker(**worker_kwargs,
                                             is_llm_executor=is_llm_executor)
         else:
-            from .proxy import GenerationExecutorProxy
+            from ..llmapi.engine_client.proxy import GenerationExecutorProxy
             return GenerationExecutorProxy(
                 worker_kwargs,
                 model_world_size=model_world_size,
@@ -581,10 +586,12 @@ class GenerationExecutor(ABC):
             world_size = mpi_world_size()
 
         if world_size > 1 and world_size < model_world_size:
-            raise RuntimeError(
+            raise ConfigInputError(
                 "Cannot instantiate an executor requiring "
                 f"{model_world_size} ranks, while currently running "
-                f"on {world_size} ranks.")
+                f"on {world_size} ranks. Launch tensor_parallel_size x "
+                "pipeline_parallel_size x context_parallel_size MPI ranks "
+                "(srun -n / mpirun -np), or lower the parallel sizes.")
 
         postproc_worker_config = postproc_worker_config or PostprocWorkerConfig(
         )
@@ -607,7 +614,8 @@ class GenerationExecutor(ABC):
                 raise ValueError(
                     "TLLM_EXECUTOR_ATTACH_INFO only supports the classic IPC "
                     f"executor path, got mode={attach_info.get('mode')!r}")
-            from .proxy import GenerationExecutorFrontendProxy
+            from ..llmapi.engine_client.proxy import \
+                GenerationExecutorFrontendProxy
             frontend_id_env = os.getenv("TLLM_EXECUTOR_FRONTEND_ID")
             if frontend_id_env is None:
                 raise ValueError(
