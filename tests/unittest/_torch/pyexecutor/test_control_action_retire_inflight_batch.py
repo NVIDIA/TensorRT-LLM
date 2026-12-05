@@ -94,6 +94,10 @@ class _Rank:
         self.calls.append("process_previous_batch")
         self.gathers += 1  # _handle_responses -> one _enqueue_responses gather
 
+    def _release_overlap_request_id_holds(self, scheduled_requests):
+        self.calls.append("release_holds")
+        self.released = scheduled_requests
+
     def _enqueue_responses(self, responses):
         assert responses == []
         self.calls.append("enqueue_empty")
@@ -102,7 +106,8 @@ class _Rank:
 
 class TestRetireInflightBatch:
     def test_rank_with_batch_follows_the_loop_tail_order(self):
-        rank = _Rank(previous_batch=_batch())
+        batch = _batch()
+        rank = _Rank(previous_batch=batch)
 
         rank._retire_inflight_batch_for_control()
 
@@ -113,7 +118,9 @@ class TestRetireInflightBatch:
             "commit_stats",
             "wait_input_copy",
             "process_previous_batch",
+            "release_holds",
         ]
+        assert rank.released is batch.scheduled_requests
         assert rank.previous_batch is None
         rank.perf_manager.compute_batch_gpu_times.assert_called_once_with(["r1", "r2"])
         assert rank.has_previous_draft_tokens is False

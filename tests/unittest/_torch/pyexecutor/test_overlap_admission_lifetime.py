@@ -30,8 +30,10 @@ def _admission_executor(
         rank=rank,
         tp_rank=rank,
         tp_size=rank_count,
+        pp_size=1,
         cp_rank=0,
         cp_size=1,
+        world_size=rank_count,
         cp_config={},
         has_cp_helix=False,
     )

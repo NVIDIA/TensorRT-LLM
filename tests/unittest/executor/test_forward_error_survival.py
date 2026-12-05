@@ -579,6 +579,9 @@ def test_pp_context_microbatch_keeps_id_until_resources_are_updated(
         enable_iter_perf_stats=False,
         batch_wait_timeout_ms=0,
     )
+    executor._pending_request_id_releases = []
+    executor._cp_ready_request_id_releases = []
+    executor._cp_retired_request_ids = {}
     request_id = 1 << 40
 
     def new_request() -> Request:
@@ -631,6 +634,22 @@ def test_pp_context_microbatch_keeps_id_until_resources_are_updated(
 
     executor._handle_executed_batch(pending_batch)
     assert cache_reads == [None]
+    with pytest.raises(ValueError, match="already in use"):
+        executor.executor_request_queue.enqueue_request(new_request())
+    executor.dist.cp_rank = executor.dist.tp_rank = 0
+    executor.dist.cp_config = {}
+    executor.dist.allgather.side_effect = lambda releases: [releases, [(request_id, None)]]
+    executor._kv_load_tracker = Mock(enabled=False, begin_step=Mock(return_value=None))
+    executor._kv_cache_capacity = 0
+    executor.adp_router = SimpleNamespace(exclude_retiring_requests=False)
+    executor._fetch_and_enqueue_requests = Mock()
+    executor._cancel_queued_requests = Mock()
+    executor._pop_from_waiting_queue = Mock(return_value=([], {}))
+    executor.should_exclude_last_generation_logits = False
+    executor.track_unique_tokens = True
+    executor._num_embeddings = None
+    executor.num_fetch_requests = 0
+    assert executor._fetch_new_requests(executor.waiting_queue, []) == []
     assert request_id not in executor._response_channel.result_wait_queues
     assert executor.executor_request_queue.enqueue_request(new_request()) == request_id
 
@@ -661,6 +680,7 @@ def test_pp_shutdown_discards_unhandled_microbatch_and_retires_id(
     executor.waiting_queue = FCFSWaitingQueue()
     executor.canceled_req_ids = []
     executor._pending_request_id_releases = []
+    executor._pending_pp_request_id_releases = []
     executor.gather_all_responses = False
     admitting_queue = ExecutorRequestQueue(
         dist=Mock(rank=0),
@@ -731,7 +751,7 @@ def test_pp_shutdown_discards_unhandled_microbatch_and_retires_id(
 
     admitting_executor = executor if not peer_owned else object.__new__(PyExecutor)
     if peer_owned:
-        assert executor._pending_request_id_releases == [(request_id, None)]
+        assert executor._pending_pp_request_id_releases == [(request_id, None)]
         assert request_id in admitting_queue._inflight_request_ids
         assert request_id in response_channel.result_wait_queues
         admitting_executor.dist = SimpleNamespace(rank=0)

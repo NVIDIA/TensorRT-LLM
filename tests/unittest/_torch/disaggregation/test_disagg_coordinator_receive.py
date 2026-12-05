@@ -1220,7 +1220,10 @@ def _flushing_executor(coordinator: DisaggTransferCoordinator, active) -> PyExec
     del executor._enqueue_responses
     del executor._terminate_request
     executor.dist = SimpleNamespace(
-        rank=0, cp_size=1, mapping=SimpleNamespace(tp_group=[0], has_cp_helix=lambda: False)
+        rank=0,
+        cp_size=1,
+        world_size=1,
+        mapping=SimpleNamespace(tp_group=[0], has_cp_helix=lambda: False),
     )
     executor.gather_all_responses = False
     executor._response_channel = ResponseChannel()
