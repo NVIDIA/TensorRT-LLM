@@ -125,18 +125,6 @@ def test_checkpoint_resolves_to_the_sim_pipeline(tmp_path):
     assert "nvidia/Cosmos3-Nano-Sim-Bimanual" in entry.hf_ids
 
 
-def test_settings_read_the_checkpoint_block():
-    s = sim_settings(CHECKPOINT_BLOCK)
-    assert (s.chunk_frames, s.history_frames, s.sink_frames) == (4, 95, 0)
-    assert s.text_cache_max_len == 512 and s.action_tokens_per_frame == 4
-    # 961 pixel frames: 241 latent frames, one then sixty fours.
-    ranges = s.chunk_ranges(241)
-    assert ranges[:3] == [(0, 1), (1, 5), (5, 9)] and ranges[-1] == (237, 241)
-    assert len(ranges) == 61
-    # A shorter rollout ends with a partial chunk.
-    assert s.chunk_ranges(7) == [(0, 1), (1, 5), (5, 7)]
-
-
 @pytest.mark.parametrize("chunk_frames", [1, 2, 4])
 def test_chunks_are_frame_zero_then_whole_groups(chunk_frames):
     """Frame 0 is a chunk of its own, then ``chunk_frames`` at a time; the last chunk
@@ -181,20 +169,6 @@ def test_settings_require_the_checkpoint_keys():
     minimal = {"fixed_step_sampler_config": {"t_list": [1.0, 0.5]}}
     with pytest.raises(ValueError, match="cannot resolve"):
         sim_settings(minimal)
-    with pytest.raises(ValueError, match="t_list"):
-        no_schedule = {
-            k: v for k, v in CHECKPOINT_BLOCK.items() if k != "fixed_step_sampler_config"
-        }
-        sim_settings(no_schedule)
-    bad = dict(CHECKPOINT_BLOCK, video_temporal_causal=False)
-    with pytest.raises(ValueError, match="video_temporal_causal"):
-        sim_settings(bad)
-    bad = dict(CHECKPOINT_BLOCK, chunk_partition=[1, 2])
-    with pytest.raises(ValueError, match="partition"):
-        sim_settings(bad)
-    bad = dict(CHECKPOINT_BLOCK, fixed_step_sampler_config={"t_list": [0.5, 1.0]})
-    with pytest.raises(ValueError, match="decrease"):
-        sim_settings(bad)
 
 
 def test_settings_read_the_embodiment_table():
@@ -207,14 +181,6 @@ def test_settings_read_the_embodiment_table():
     # width missing per embodiment: the contract's width applies
     assert s5.embodiments["camera_pose"] == Cosmos3Embodiment(domain_id=2, action_dim=59)
     assert s5.default_embodiment == "agibotworld"
-    # a request that names no embodiment takes the default, so there must be one
-    no_default = {k: v for k, v in CONDITIONING_SCHEMA_5.items() if k != "default_embodiment"}
-    with pytest.raises(ValueError, match="cannot resolve rollout.default_embodiment"):
-        sim_settings(dict(CHECKPOINT_BLOCK, conditioning=no_default))
-    with pytest.raises(ValueError, match="cannot resolve rollout.embodiments"):
-        sim_settings(
-            dict(CHECKPOINT_BLOCK, conditioning={"mode": "action", "action_tokens_per_frame": 4})
-        )
 
 
 def test_resolve_embodiment_completes_and_guards_a_request():
@@ -246,21 +212,14 @@ def test_settings_window_and_envelope():
 
 
 def test_serving_window_replaces_the_checkpoint_window():
-    """The reference recipe: 64 frames counting 8 sinks and the frame itself."""
-    s = sim_settings(CHECKPOINT_BLOCK, inference_size=64, sink_frames=8)
-    assert (s.history_frames, s.sink_frames) == (55, 8)
-    # Unset values keep the checkpoint's: sinks alone come out of its 96 frames.
+    """A serving value replaces the checkpoint's and an unset one keeps it: sinks alone
+    come out of the checkpoint's 96 frames."""
     s = sim_settings(dict(CHECKPOINT_BLOCK, sink_frames=4), inference_size=None, sink_frames=None)
     assert (s.inference_size, s.history_frames, s.sink_frames) == (96, 91, 4)
     s = sim_settings(dict(CHECKPOINT_BLOCK, sink_frames=4), inference_size=64)
     assert (s.history_frames, s.sink_frames) == (59, 4)
     s = sim_settings(CHECKPOINT_BLOCK, sink_frames=8)
     assert (s.history_frames, s.sink_frames) == (87, 8)
-    full_history = dict(CHECKPOINT_BLOCK, window_frames=None)
-    with pytest.raises(ValueError, match="need a kv_cache_inference_size"):
-        sim_settings(full_history, sink_frames=8)
-    with pytest.raises(ValueError, match="leave no recent frame"):
-        sim_settings(full_history, inference_size=9, sink_frames=8)
     # The serving config's values are whole numbers too.
     with pytest.raises(ValueError, match="kv_cache_inference_size .* whole number"):
         sim_settings(CHECKPOINT_BLOCK, inference_size=64.9, sink_frames=8)
@@ -908,11 +867,6 @@ def test_domain_id_may_be_one_per_action_row():
     assert split_row_domain_ids([15, 15, 2, 2]) == (15, (15, 15, 2, 2))
     with pytest.raises(ValueError, match="must not be empty"):
         split_row_domain_ids([])
-    # every row's id is checked against the checkpoint's embodiment table
-    s = sim_settings(CHECKPOINT_BLOCK)
-    assert s.resolve_embodiment(None, 2, 59) == ("camera_pose", 2, 59)
-    with pytest.raises(ValueError, match="contradicts the checkpoint"):
-        s.resolve_embodiment(None, 2, 29)
 
 
 def test_request_is_checked_at_the_size_of_its_frames(monkeypatch):

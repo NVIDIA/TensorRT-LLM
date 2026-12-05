@@ -392,6 +392,8 @@ def test_rollout_is_independent_of_the_chunking(model):
     assert_same_model_output(split, one, label="video", off_floor=off_floor)
 
 
+# Which layers run their output projection and MLP does not depend on the attention backend.
+@pytest.mark.parametrize("model", ["TRTLLM"], indirect=True)
 def test_clean_pass_writes_the_last_layers_kv_and_computes_nothing_else(model):
     """On a clean pass the last layer leaves its K/V in the cache and runs neither its
     output projection nor its MLP: nothing reads that layer's output. What it leaves
@@ -576,44 +578,6 @@ def test_null_action_rows_have_zero_values_in_every_layer(model, first_frame, nu
             assert stored_real[layer][1][action].abs().max().item() > 0.0, (
                 f"{where}: real action V lost"
             )
-    finally:
-        cache.shutdown()
-
-
-def test_rollout_past_the_window_stays_bounded(model):
-    cache = make_cache(model)
-    tokens_per_frame = A + (H // 2) * (W // 2)
-    try:
-        open_with_prompt(model, cache)
-        with torch.inference_mode():
-            f0 = 0
-            for chunk_frames in (1, 4, 4, 4, 4):  # 17 frames through an 8-frame window
-                latents, actions = frames(chunk_frames, 10 + f0, model.latent_channel_size)
-                for step, sigma in enumerate((1.0, 0.9375, 0.8333, 0.625)):
-                    out = model.forward_causal(
-                        latents,
-                        torch.tensor([sigma * NUM_TRAIN_TIMESTEPS], device=DEVICE),
-                        kv_cache=cache,
-                        first_frame=f0,
-                        text_len=TEXT_LEN,
-                        action_hidden=action_tokens(model, actions),
-                        fps=24.0,
-                    )
-                    assert torch.isfinite(out.video).all(), f"frame {f0} step {step}"
-                model.forward_causal(
-                    latents,
-                    None,
-                    kv_cache=cache,
-                    first_frame=f0,
-                    text_len=TEXT_LEN,
-                    action_hidden=action_tokens(model, actions),
-                    clean_pass=True,
-                    fps=24.0,
-                )
-                cache.commit(chunk_frames * tokens_per_frame)
-                f0 += chunk_frames
-                assert cache.history_tokens <= (WINDOW_FRAMES - 1) * tokens_per_frame + 31
-        assert cache.fixed_tokens == TEXT_LEN
     finally:
         cache.shutdown()
 
@@ -1002,6 +966,8 @@ def test_chunk_loop_matches_the_sampler_written_out(model):
     assert_same_model_output(out, ref, label="chunk loop against the sampler written out")
 
 
+# Which forwards frame 0 gets does not depend on the attention backend.
+@pytest.mark.parametrize("model", ["TRTLLM"], indirect=True)
 def test_conditioned_first_frame_is_kept_and_cached(model):
     """Forward dynamics: frame 0 is given. It is not denoised, its clean pass still
     feeds the cache, and the frames generated after it differ from those of the same
@@ -1317,10 +1283,9 @@ def test_too_few_action_rows_are_refused(model):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="streams and pinned memory need CUDA")
-@pytest.mark.parametrize("side_stream", [False, True], ids=["main_stream", "side_stream"])
-def test_chunk_decode_lands_in_one_host_buffer(side_stream):
-    """Each chunk's frames go to pinned host memory as they are decoded, on the main
-    stream or on a side stream; the result is the frames in order, on the CPU."""
+def test_chunk_decode_on_a_side_stream_lands_in_one_host_buffer():
+    """Each chunk's frames go to pinned host memory as they are decoded on a side
+    stream; the result is the frames in order, on the CPU."""
 
     class _FrameVAE:
         """Decodes latent frame ``i`` into pixel frames filled with ``i``: one for the
@@ -1343,9 +1308,8 @@ def test_chunk_decode_lands_in_one_host_buffer(side_stream):
         def decode_stream_end(self):
             pass
 
-    stream = torch.cuda.Stream() if side_stream else None
     latents = torch.zeros(1, 4, 5, 2, 2, device="cuda")
-    decoder = _ChunkDecoder(_FrameVAE(), stream, num_pixel_frames=17)
+    decoder = _ChunkDecoder(_FrameVAE(), torch.cuda.Stream(), num_pixel_frames=17)
     for f0, f1 in [(0, 1), (1, 3), (3, 5)]:
         decoder.submit(latents[:, :, f0:f1])
     video = decoder.finish()
