@@ -730,27 +730,44 @@ class DecoderInputPreparer:
         self,
         num_cached_tokens_per_seq: Sequence[int],
         request_groups: Sequence[tuple[Sequence[LlmRequest], int]] = (),
+        new_tokens_per_seq: Sequence[int] | None = None,
     ) -> None:
         """Log post-prepare (backend-adjusted) counts in packed order, retaining
         ADP dummies to match num_scheduled_requests at beam width one and
         separating CUDA graph padding.
+
+        With ``new_tokens_per_seq`` (the tokens each sequence feeds this step,
+        aligned with ``num_cached_tokens_per_seq``), also log
+        ``new_tokens_per_req`` in the same order: the context chunk of each
+        context request and 1 + drafts for each generation row. Together the two
+        lists give each request's attended context, which the iteration's sums
+        (``num_ctx_tokens``, ``cached_kv_tokens``) cannot.
         """
-        counts = []
+        keep = []
         if request_groups:
             offset = 0
             for requests, rows_per_request in request_groups:
                 for request in requests:
                     end = offset + rows_per_request
                     if not request.is_cuda_graph_dummy:
-                        counts.extend(num_cached_tokens_per_seq[offset:end])
+                        keep.append((offset, end))
                     offset = end
             assert offset == len(num_cached_tokens_per_seq)
         else:
-            counts = list(num_cached_tokens_per_seq)
+            keep.append((0, len(num_cached_tokens_per_seq)))
+        counts = [count for begin, end in keep for count in num_cached_tokens_per_seq[begin:end]]
         self.iter_states["cached_kv_tokens_per_req"] = counts
         self.iter_states["cached_kv_tokens_cuda_graph_padding"] = sum(
             num_cached_tokens_per_seq
         ) - sum(counts)
+        if new_tokens_per_seq is not None and len(new_tokens_per_seq) == len(
+            num_cached_tokens_per_seq
+        ):
+            self.iter_states["new_tokens_per_req"] = [
+                count for begin, end in keep for count in new_tokens_per_seq[begin:end]
+            ]
+        else:
+            self.iter_states.pop("new_tokens_per_req", None)
 
     def _publish_moe_graph_padding(self, num_tokens: int, padded_num_tokens: int) -> None:
         self.moe_graph_padding = None
@@ -990,7 +1007,9 @@ class DecoderInputPreparer:
         self.iter_states["num_generation_tokens"] = num_requests
         self.iter_states["cached_kv_tokens"] = sum(num_cached_tokens_per_seq)
         if self.log_cached_kv_tokens_per_req:
-            self.record_cached_kv_tokens_per_req(num_cached_tokens_per_seq)
+            self.record_cached_kv_tokens_per_req(
+                num_cached_tokens_per_seq, new_tokens_per_seq=[1] * len(num_cached_tokens_per_seq)
+            )
 
         return PreparedInputs(
             self.model_inputs(attn_metadata, resource_manager, virtual_num_tokens, [])
@@ -1288,7 +1307,9 @@ class DecoderInputPreparer:
         self.iter_states["num_generation_tokens"] = num_tokens
         self.iter_states["cached_kv_tokens"] = sum(num_cached_tokens_per_seq)
         if self.log_cached_kv_tokens_per_req:
-            self.record_cached_kv_tokens_per_req(num_cached_tokens_per_seq)
+            self.record_cached_kv_tokens_per_req(
+                num_cached_tokens_per_seq, new_tokens_per_seq=list(record.sequence_lengths)
+            )
         return inputs
 
     def _build_multimodal_data_for_llm(
@@ -3486,6 +3507,7 @@ class DecoderInputPreparer:
                     (host.lists.extend_requests, 1),
                     (host.lists.generation_requests, host.beam_width),
                 ),
+                new_tokens_per_seq=host.lists.sequence_lengths,
             )
 
     def record_promoted_iter_states(self, scheduled_requests: ScheduledRequests) -> None:
