@@ -425,10 +425,13 @@ def _run_one_mpi_rank() -> int:
     global A2A, a2a_dispatch, a2a_combine, a2a_payload
     global unified_dispatch, unified_combine, unified_payload, COMM_HANDLE_CLS
     faulthandler.dump_traceback_later(MPI_DEADLINE_S, exit=True)
-    for key in ("MASTER_ADDR", "MASTER_PORT", "RANK", "WORLD_SIZE", "LOCAL_RANK"):
-        os.environ.pop(key, None)
+    os.environ.pop("LOCAL_RANK", None)
     RANK = int(os.environ["OMPI_COMM_WORLD_RANK"])
     WORLD = int(os.environ["OMPI_COMM_WORLD_SIZE"])
+    # Normalize rank variables from OMPI while preserving an explicitly supplied
+    # MASTER_ADDR/MASTER_PORT rendezvous for multi-node launchers.
+    os.environ["RANK"] = str(RANK)
+    os.environ["WORLD_SIZE"] = str(WORLD)
     torch.cuda.set_device(int(os.environ["OMPI_COMM_WORLD_LOCAL_RANK"]))
 
     from mpi4py import MPI
