@@ -728,10 +728,14 @@ class SamplingParams:
 
         config_kwargs["return_log_probs"] = self.logprobs is not None
         if self.prompt_logprobs is not None and not self.return_context_logits:
-            logger.info(
+            # Once per process: the serve route sets prompt_logprobs on every
+            # echoed completion request with logprobs (lm-eval sends tens of
+            # thousands).
+            logger.info_once(
                 "Since prompt_logprobs is requested but return_context_logits is False, "
                 "internally enabling context logits for prompt logprobs computation. "
-                "context logits will be dropped after computation as the user didn't explicitly request them."
+                "context logits will be dropped after computation as the user didn't explicitly request them.",
+                key="prompt_logprobs_internal_context_logits",
             )
             # The context-output flag requests per-position predictions.
             # Python workers carry prompt-logprob options separately to
