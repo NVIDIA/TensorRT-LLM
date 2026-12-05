@@ -7323,6 +7323,14 @@ class KVCacheManagerV2(BaseResourceManager):
         """Whether lookups write SWA branch points, which need forced context chunking."""
         return self._record_branch_snapshots
 
+    @property
+    def chunks_at_snapshot_points(self) -> bool:
+        """Whether contexts need FORCE_CHUNK so that block reuse can save the recurrent state at
+        their snapshot points (`LlmRequest.expect_snapshot_points`): at a chunk end, or inside
+        the forward on managers with in-forward snapshots. False for a manager of attention
+        layers alone."""
+        return False
+
     def _record_branch_snapshot_point(
         self, req: LlmRequest, kv_cache: _KVCache, num_lookup_tokens: Optional[int]
     ) -> None:
