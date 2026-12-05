@@ -3652,6 +3652,7 @@ def test_length_finished_multibeam_context_preserves_first_gen_logprobs_without_
         log_probs=None,
         first_gen_log_probs=first_lps,
         replace_from=0,
+        remote_tail_start=None,
     )
     smsg = encode_step_responses([ZmqStepResponse(1120, 1120, result=res)], frame_seq=1)
     key = os.urandom(32)

@@ -890,32 +890,38 @@ def proxy_decode_raw_frame(
                         res.log_probs = None
                     if getattr(sp, "use_beam_search", False):
                         n_keep = int(getattr(sp, "n", 1) or 1)
-                        if n_keep > 0:
-                            if len(res.output_token_ids) == 1 and len(res.output_token_ids[0]) > 1:
-                                kept_toks = res.output_token_ids[0][:n_keep]
-                                res.output_token_ids = [[tok] for tok in kept_toks]
-                                if len(res.finish_reasons) == 1 and len(kept_toks) > 1:
-                                    res.finish_reasons = [res.finish_reasons[0]] * len(kept_toks)
-                                if (
-                                    res.log_probs is not None
-                                    and len(res.log_probs) == 1
-                                    and res.log_probs[0] is not None
-                                    and len(res.log_probs[0]) >= len(kept_toks)
+                        best_of_val = getattr(sp, "best_of", None)
+                        cap_beams = max(int(best_of_val), n_keep) if best_of_val else n_keep
+                        if (
+                            n_keep > 0
+                            and len(res.output_token_ids) == 1
+                            and len(res.output_token_ids[0]) > 1
+                        ):
+                            kept_toks = res.output_token_ids[0][:n_keep]
+                            res.output_token_ids = [[tok] for tok in kept_toks]
+                            if len(res.finish_reasons) == 1 and len(kept_toks) > 1:
+                                res.finish_reasons = [res.finish_reasons[0]] * len(kept_toks)
+                            if res.cum_log_probs is not None and len(res.cum_log_probs) < len(
+                                kept_toks
+                            ):
+                                res.cum_log_probs = None
+                            if res.log_probs is not None and len(res.log_probs) == 1:
+                                if res.log_probs[0] is not None and len(res.log_probs[0]) >= len(
+                                    kept_toks
                                 ):
                                     res.log_probs = [
                                         [lp] for lp in res.log_probs[0][: len(kept_toks)]
                                     ]
-                            elif len(res.output_token_ids) > n_keep:
-                                res.output_token_ids = list(res.output_token_ids[:n_keep])
-                                if len(res.finish_reasons) > n_keep:
-                                    res.finish_reasons = list(res.finish_reasons[:n_keep])
-                                if res.log_probs is not None and len(res.log_probs) > n_keep:
-                                    res.log_probs = list(res.log_probs[:n_keep])
-                                if (
-                                    res.cum_log_probs is not None
-                                    and len(res.cum_log_probs) > n_keep
-                                ):
-                                    res.cum_log_probs = list(res.cum_log_probs[:n_keep])
+                                elif len(kept_toks) > 1:
+                                    res.log_probs = None
+                        elif cap_beams > 0 and len(res.output_token_ids) > cap_beams:
+                            res.output_token_ids = list(res.output_token_ids[:cap_beams])
+                            if len(res.finish_reasons) > cap_beams:
+                                res.finish_reasons = list(res.finish_reasons[:cap_beams])
+                            if res.log_probs is not None and len(res.log_probs) > cap_beams:
+                                res.log_probs = list(res.log_probs[:cap_beams])
+                            if res.cum_log_probs is not None and len(res.cum_log_probs) > cap_beams:
+                                res.cum_log_probs = list(res.cum_log_probs[:cap_beams])
                 if sp is not None:
                     _apply_empty_additional_outputs(sr, sp, gen_res)
                     res = sr.result
