@@ -14,6 +14,7 @@
 
 import array
 import contextlib
+import ctypes
 import functools
 import gc
 import hashlib
@@ -182,11 +183,17 @@ finally:
 
 if TYPE_CHECKING:
     from kv_cache_manager_v2_tests.fake_engine import FakeEngine, Role, Step
-    from kv_cache_manager_v2_tests.kernels import HostGate, ValueBatch, enable_kernel_delay
+    from kv_cache_manager_v2_tests.kernels import (
+        HostGate,
+        Value,
+        ValueBatch,
+        debug_dump_tokens,
+        enable_kernel_delay,
+    )
 else:
     with temporary_sys_path(_TEST_DIR):
         from fake_engine import FakeEngine, Role, Step
-        from kernels import HostGate, ValueBatch, enable_kernel_delay
+        from kernels import HostGate, Value, ValueBatch, debug_dump_tokens, enable_kernel_delay
 
 
 # A Batch that is only inspected, never published, still has to name a stream. The null
@@ -5092,6 +5099,76 @@ class TestFakeEngineKernels(unittest.TestCase):
                 [blank, blank, [39, 3, 2, 1], blank],
             ],
         )
+
+    def test_batch_preserves_head_stride_across_payload_split(self) -> None:
+        try:
+            import torch
+        except ImportError:  # pragma: no cover - fast mode without torch
+            raise unittest.SkipTest("torch is needed to inspect the encoded device values")
+
+        init_cuda_once()
+        page_tokens = 8192
+        stream = cast(CudaStream, torch.cuda.current_stream().cuda_stream)
+        source = array.array("I", range(1, page_tokens + 1))
+        for count in (8178, 8179):
+            with self.subTest(count=count):
+                page = torch.zeros((2, page_tokens, 4), dtype=torch.int32, device="cuda")
+                batch = ValueBatch(source)
+                batch.add(
+                    address=page[0, 1].data_ptr(),
+                    values_per_head=1,
+                    num_heads=2,
+                    page_tokens=page_tokens,
+                    layer=3,
+                    buffer=2,
+                    beam=1,
+                    token_offset=2,
+                    token_count=count,
+                )
+                batch.launch(stream, check=False)
+
+                expected = torch.zeros_like(page, device="cpu")
+                expected[:, 1 : count + 1, 0] = torch.arange(3, count + 3)
+                expected[:, 1 : count + 1, 1:] = torch.tensor([3, 2, 1])
+                torch.testing.assert_close(page.cpu(), expected)
+
+    def test_partial_attention_fill_uses_each_heads_token_stride(self) -> None:
+        init_cuda_once()
+        page_tokens = 4
+        value_size = ctypes.sizeof(Value)
+        cfg = KVCacheManagerConfig(
+            tokens_per_block=page_tokens,
+            cache_tiers=[GpuCacheTierConfig(4 << 20)],
+            layers=[AttentionLayerConfig(0, [BufferConfig("key", 2 * page_tokens * value_size)])],
+        )
+        manager = KVCacheManager(cfg)
+        cache = manager.create_kv_cache()
+        try:
+            with TemporaryCudaStream([]) as stream:
+                handle = cast(CudaStream, stream.handle)
+                self.assertTrue(cache.resume(handle))
+                self.assertTrue(cache.resize(page_tokens))
+                engine = FakeEngine(cfg, num_heads=2)
+                engine.execute([Step(cache, [17], [])], handle)
+                self.assertTrue(cache.resize(page_tokens, 1))
+                engine.execute([Step(cache, [28], [17])], handle)
+
+                layer = LayerId(0)
+                mode = PageIndexMode.SHARED
+                group = manager.get_layer_group_id(layer)
+                page = int(cache.get_base_page_indices(group)[0])
+                base = manager.get_mem_pool_base_address(layer, Role.KEY, mode)
+                stride = manager.get_page_stride(layer, Role.KEY)
+                for head in range(2):
+                    address = MemAddress(base + stride * page + head * page_tokens * value_size)
+                    values = debug_dump_tokens(address, value_size, 2, handle)
+                    self.assertEqual([value.token for value in values], [17, 28])
+                cache.close()
+            stream.take_finish_event().synchronize()
+        finally:
+            if cache.status != _KVCache.Status.CLOSED:
+                cache.close()
+            manager.shutdown()
 
 
 class TestBatch(unittest.TestCase):

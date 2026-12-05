@@ -106,7 +106,6 @@ class _BufferSpec(NamedTuple):
     buf_size: int
     is_ssm: bool
     tokens_per_block: int
-    token_bytes: int
     values_per_head: int
     window_size: int | None
     sink: int
@@ -123,8 +122,9 @@ class _PageBuffer(NamedTuple):
         self, batch: ValueBatch, page: int, token_offset: int, count: int, *, page_offset: int = 0
     ) -> None:
         spec = self.spec
+        offset_in_head = page_offset * spec.values_per_head * _VALUE_SIZE
         batch.add(
-            address=self.base + self.stride * page + spec.token_bytes * page_offset,
+            address=self.base + self.stride * page + offset_in_head,
             values_per_head=spec.values_per_head,
             num_heads=self.num_heads,
             page_tokens=spec.tokens_per_block,
@@ -193,8 +193,7 @@ class FakeEngine:
             sink = 0 if is_ssm else value_or(layer_cfg.num_sink_tokens, 0)
             for buf_id, buf in enumerate(layer_cfg.buffers):
                 tpb = 1 if is_ssm else (buf.tokens_per_block_override or self.cfg.tokens_per_block)
-                token_bytes = buf.size if is_ssm else exact_div(buf.size, tpb)
-                head_bytes = exact_div(token_bytes, self.num_heads)
+                head_bytes = exact_div(buf.size, tpb * self.num_heads)
                 values_per_head = exact_div(head_bytes, _VALUE_SIZE)
                 specs.append(
                     _BufferSpec(
@@ -204,7 +203,6 @@ class FakeEngine:
                         buf_size=buf.size,
                         is_ssm=is_ssm,
                         tokens_per_block=tpb,
-                        token_bytes=token_bytes,
                         values_per_head=values_per_head,
                         window_size=window_size,
                         sink=sink,
