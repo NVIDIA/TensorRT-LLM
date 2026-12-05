@@ -2,6 +2,8 @@ import json
 import math
 import os
 import random
+import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
@@ -88,7 +90,6 @@ def gen_random_tokens(ip_lens, tokenizer, random_seed):
 
         return sample
 
-    input_ids = []
     random.seed(random_seed)
     for ip_len in ip_lens:
         start_ids = get_sample_from_population(range(0, tokenizer.vocab_size), ip_len)
@@ -97,18 +98,23 @@ def gen_random_tokens(ip_lens, tokenizer, random_seed):
         while set(eos_id).issubset(start_ids):
             tmp_id = (eos_id[0] + 1) % tokenizer.vocab_size
             start_ids = [tmp_id if element == eos_id[0] else element for element in start_ids]
-        input_ids.append(start_ids)
-
-    return input_ids
+        yield start_ids
 
 
-def write_dataset_to_file(dataset_generator, output_file):
+def write_dataset_to_file(dataset_generator, output_file, *, stage_rows=False):
     if output_file is None:
         for item in dataset_generator:
             print(item)
         return
     output_file = Path(output_file)
-    os.makedirs(output_file.parent, exist_ok=True)
-    with open(output_file, "w") as f:
-        for item in dataset_generator:
-            f.write(item + "\n")
+    lines = (item + "\n" for item in dataset_generator)
+    with ExitStack() as stack:
+        if stage_rows:
+            # Token generation can fail mid-stream. Keep the destination untouched until it succeeds.
+            staged = stack.enter_context(tempfile.TemporaryFile(mode="w+"))
+            staged.writelines(lines)
+            staged.seek(0)
+            lines = staged
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        with output_file.open("w") as f:
+            f.writelines(lines)
