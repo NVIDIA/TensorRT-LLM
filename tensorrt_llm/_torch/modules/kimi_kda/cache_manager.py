@@ -127,6 +127,12 @@ _KDA_SEEDED_ROLES = (
     "kda_beta_cache",
 )
 _KDA_DRAFT_RECORDS_ROLE = "kda_state_tok"
+# seed_transferred_slots gathers at most this many bytes of conv state at a time, whatever number of requests
+# arrives in one step (K3.1: 1.75 MiB per request). The gathered rows are a temporary. The caching allocator
+# serves a block below 10 MiB from segments it shares between such blocks; a larger one needs a free block of
+# its own size. A generation server runs with PyTorch at its memory cap, where no new segment can be made, so a
+# large gather worked only if loading had happened to leave such a block behind.
+_KDA_SEED_GATHER_BYTES = 8 << 20
 
 
 def _is_disagg_context_server(is_disagg: bool) -> bool:
@@ -729,15 +735,17 @@ class KDAReplayState:
             # All layers at once: one launch per replay buffer and section.
             for buffer in stacked_replay.values():
                 buffer.index_fill_(1, state_indices, 0)
-            selected_conv = self._stacked_seed_conv.index_select(1, state_indices)
-            for section_idx, name in enumerate(_KDA_REPLAY_CONV_ROLES):
-                buffer = stacked_replay[name]
-                section = selected_conv[
-                    :, :, section_offsets[section_idx] : section_offsets[section_idx + 1], :
-                ]
-                buffer[..., :committed_window].index_copy_(
-                    1, state_indices, section.to(buffer.dtype)
-                )
+            conv = self._stacked_seed_conv
+            slot_bytes = conv[:, :1].numel() * conv.element_size()
+            slots_per_gather = max(1, _KDA_SEED_GATHER_BYTES // max(1, slot_bytes))
+            for slots in state_indices.split(slots_per_gather):
+                selected_conv = conv.index_select(1, slots)
+                for section_idx, name in enumerate(_KDA_REPLAY_CONV_ROLES):
+                    buffer = stacked_replay[name]
+                    section = selected_conv[
+                        :, :, section_offsets[section_idx] : section_offsets[section_idx + 1], :
+                    ]
+                    buffer[..., :committed_window].index_copy_(1, slots, section.to(buffer.dtype))
             return
         for layer_offset, conv_state in enumerate(self._conv_states):
             replay = self._layer_cache_fields(layer_offset)
