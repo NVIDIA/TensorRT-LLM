@@ -99,8 +99,15 @@ _USE_PDL = os.environ.get("TRTLLM_ENABLE_PDL", "1") == "1"
 #: next attn_res starts only after this grid completed.
 #:
 #: The row limit: with more rows the grid has more CTAs, and a dependent GEMM resident beside it
-#: early takes SM slots its CTAs still need. The release point does not change any result.
+#: early takes SM slots its CTAs still need. The release point does not change any result. That holds
+#: for any limit as long as every variant of the kernels named above keeps to the rule (the row count
+#: picks other variants: this kernel's one- and two-CTA clusters, other forms of the GEMMs and of the
+#: MoE front): nothing but weights and metadata before the wait, and for the all-reduces the wait
+#: before the trigger.
+#: A server that sets a limit takes it from TRTLLM_K3_ATTN_RES_EARLY_TRIGGER_MAX_M when that is set
+#: (``early_trigger_max_m``); the variable does not turn the early trigger on anywhere else.
 _EARLY_TRIGGER_MAX_M = 0
+EARLY_TRIGGER_MAX_M_ENV = "TRTLLM_K3_ATTN_RES_EARLY_TRIGGER_MAX_M"
 #: Entry release row limit of the ``early_poll`` kernel (0: never; TRTLLM_K3_ATTN_RES_ENTRY_RELEASE_MAX_M):
 #: calls of at most that many rows release the dependent grid as soon as this grid is resident instead of
 #: after its last store, so the next kernel (the MoE front) streams its weights while this one polls the
@@ -114,6 +121,29 @@ _EARLY_TRIGGER_MAX_M = 0
 #:     Today a push producer, which waits first, sits between this kernel and every other reader of the state
 #:     (the next early-poll mix or a finish kernel).
 _ENTRY_RELEASE_MAX_M = int(os.environ.get("TRTLLM_K3_ATTN_RES_ENTRY_RELEASE_MAX_M", "0"))
+
+
+def early_trigger_max_m(default: int) -> int:
+    """Early trigger row limit of a server that turns it on: ``default`` unless the environment names one.
+
+    The model build's limit of 8 rows is from decode steps of one row per request. A speculative decode
+    step has 1 + draft-length rows per request (6 at draft length 5), so 8 rows cover one request only:
+    in steps of two and more requests the layer's first projection starts when the mix has ended instead
+    of when the mix's own wait has. TRTLLM_K3_ATTN_RES_EARLY_TRIGGER_MAX_M=<rows> sets the limit (0:
+    never); unset keeps ``default``. Every rank of a server must see the same value only for equal
+    timing: the release point changes no result (see ``_EARLY_TRIGGER_MAX_M``).
+    """
+    raw = os.environ.get(EARLY_TRIGGER_MAX_M_ENV, "").strip()
+    if not raw:
+        return default
+    try:
+        rows = int(raw)
+    except ValueError:
+        rows = -1
+    if rows < 0:
+        raise ValueError(f"{EARLY_TRIGGER_MAX_M_ENV}={raw}: a row count, 0 for never")
+    return rows
+
 
 _THREADS = 256
 _WARPS = _THREADS // 32

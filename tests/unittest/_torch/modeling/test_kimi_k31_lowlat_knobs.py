@@ -95,6 +95,56 @@ def test_configure_k31_decode(monkeypatch, cfg, role, adp, max_num_tokens, expec
     assert ops._K3_AR_PUSH is ops._K31_BF16_OPROJ_AR_FINISH is ops._K31_BF16_OPROJ_AR_PUSH is tep
 
 
+def _tep_generation_server(monkeypatch, tp_size):
+    """A Kimi K3.1 attention-TP generation server of ``tp_size`` ranks, with the switches
+    ``_configure_k31_decode`` sets restored after the test."""
+    from tensorrt_llm._torch.distributed import ops
+
+    for name in _DECODE_SWITCHES:
+        monkeypatch.setattr(mkl, name, getattr(mkl, name))
+    for name in ("_K3_AR_PUSH", "_K31_BF16_OPROJ_AR_FINISH", "_K31_BF16_OPROJ_AR_PUSH"):
+        monkeypatch.setattr(ops, name, getattr(ops, name))
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
+    return SimpleNamespace(
+        mapping=SimpleNamespace(enable_attention_dp=False, tp_size=tp_size), max_num_tokens=192
+    )
+
+
+@pytest.mark.parametrize(
+    "tp_size, raw, expected",
+    [
+        # Up to 16 ranks: the early trigger for calls of up to 8 rows, or of the row count the variable names.
+        (16, None, 8),
+        (16, "48", 48),
+        (8, "24", 24),
+        (16, "0", 0),
+        # TP32 does not turn the early trigger on, so the variable is not read there.
+        (32, "48", None),
+        (32, "many", None),
+    ],
+)
+def test_configure_k31_decode_early_trigger_limit(monkeypatch, tp_size, raw, expected):
+    k3_attn_res = pytest.importorskip("tensorrt_llm._torch.kernels.blackwell.k3_attn_res")
+    before = 3  # a value no server sets
+    monkeypatch.setattr(k3_attn_res, "_EARLY_TRIGGER_MAX_M", before)
+    if raw is None:
+        monkeypatch.delenv(k3_attn_res.EARLY_TRIGGER_MAX_M_ENV, raising=False)
+    else:
+        monkeypatch.setenv(k3_attn_res.EARLY_TRIGGER_MAX_M_ENV, raw)
+    mkl._configure_k31_decode(_K31, _tep_generation_server(monkeypatch, tp_size))
+    assert k3_attn_res._EARLY_TRIGGER_MAX_M == (before if expected is None else expected)
+
+
+def test_configure_k31_decode_early_trigger_bad_limit(monkeypatch):
+    """A value that is no row count stops the model build of a server that reads the variable."""
+    k3_attn_res = pytest.importorskip("tensorrt_llm._torch.kernels.blackwell.k3_attn_res")
+    monkeypatch.setattr(k3_attn_res, "_EARLY_TRIGGER_MAX_M", 3)
+    monkeypatch.setenv(k3_attn_res.EARLY_TRIGGER_MAX_M_ENV, "many")
+    with pytest.raises(ValueError, match=k3_attn_res.EARLY_TRIGGER_MAX_M_ENV):
+        mkl._configure_k31_decode(_K31, _tep_generation_server(monkeypatch, 16))
+    assert k3_attn_res._EARLY_TRIGGER_MAX_M == 3
+
+
 @pytest.mark.parametrize("server, max_m", [(False, 96), (True, 0), (True, 32)])
 def test_moe_head_shard_stays_off(monkeypatch, server, max_m):
     """The sharded MoE head is opt-in: on another server, with TRTLLM_KIMI_K31_MOE_HEAD_SHARD_MAX_M unset, or with a
