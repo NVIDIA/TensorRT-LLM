@@ -85,6 +85,10 @@ class HCState:
 
     def reduced_x_prev(self) -> Optional[torch.Tensor]:
         """``x_prev`` summed over the tensor-parallel group (all-reduced here if still partial)."""
+        from .mhc_lowm import MoeCombinePlane, MoeSharedAdd
+
+        if isinstance(self.x_prev, (MoeSharedAdd, MoeCombinePlane)):
+            self.x_prev = self.x_prev.finalize()
         if self.x_prev is not None and self.x_prev_allreduce is not None:
             self.x_prev = self.x_prev_allreduce(self.x_prev)
             self.x_prev_allreduce = None
@@ -275,6 +279,18 @@ class mHC(nn.Module):
         # Mixer weight and arrival ticket of the CUDA-core coefficient kernel, built lazily.
         self._fma_weight: Optional[torch.Tensor] = None
         self._fma_counter: Optional[torch.Tensor] = None
+        # Exact 3-part BF16 split of FP32 `fn` ([3, 24, 4*H]) for coalesced SM103 cluster MMA.
+        self._sm103_fn_parts: Optional[torch.Tensor] = None
+
+    @staticmethod
+    def _split_fn_exact_bf16_parts(fn: torch.Tensor) -> torch.Tensor:
+        """Split FP32 `fn [24, K]` into 3 exact BF16 parts `[3, 24, K]` summing to `fn`."""
+        w = fn.detach().float().contiguous()
+        p0 = w.to(torch.bfloat16)
+        r1 = w - p0.float()
+        p1 = r1.to(torch.bfloat16)
+        p2 = (r1 - p1.float()).to(torch.bfloat16)
+        return torch.stack((p0, p1, p2), dim=0).contiguous()
 
     @torch.no_grad()
     def _prepare_fma_weight(self) -> torch.Tensor:
@@ -291,6 +307,9 @@ class mHC(nn.Module):
 
     @torch.no_grad()
     def cache_derived_state(self) -> None:
+        if self._sm103_fn_parts is not None and self.fn.is_cuda and self.fn.dtype == torch.float32:
+            self._sm103_fn_parts.copy_(self._split_fn_exact_bf16_parts(self.fn))
+            torch.cuda.current_stream().synchronize()
         if self._fma_weight is not None:
             weight = self._prepare_fma_weight()
             # SM107 can alias the full-precision parameter. Otherwise refresh the captured
@@ -739,10 +758,65 @@ class mHC(nn.Module):
         ``release_after_wait``: the one-launch CUDA-core kernel lets its dependents launch from its
         dependency wait on (they must read the coefficients after their own).
         """
-        from .mhc_lowm import LOWM_MAX_TOKENS, MMA_SYNC_MAX_TOKENS
+        from .mhc_lowm import LOWM_MAX_TOKENS, MMA_SYNC_MAX_TOKENS, _sm103_mhc_supported
 
         n = self.mult
         m = residual.shape[0]
+        if (
+            _sm103_mhc_supported()
+            and n == 4
+            and 0 < m <= 128
+            and self.hidden_size in (4096, 5120, 7168)
+            and os.getenv("FORCE_DETERMINISTIC", "0") != "1"
+            and residual.is_cuda
+            and residual.dtype == torch.bfloat16
+            and self.fn.is_cuda
+            and self.fn.dtype in (torch.float32, torch.bfloat16)
+        ):
+            res_2d = residual.reshape(m, self.hc_dim).contiguous()
+            if self.fn.dtype == torch.float32:
+                if self._sm103_fn_parts is None and not torch.cuda.is_current_stream_capturing():
+                    self._sm103_fn_parts = self._split_fn_exact_bf16_parts(self.fn)
+                w_arg = (
+                    self._sm103_fn_parts
+                    if self._sm103_fn_parts is not None
+                    else self.fn.contiguous()
+                )
+            else:
+                w_arg = self.fn.contiguous()
+            if res_2d.data_ptr() % 32 == 0 and w_arg.data_ptr() % 32 == 0:
+                from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+
+                scale_f32 = (
+                    self.scale
+                    if self.scale.dtype == torch.float32 and self.scale.is_contiguous()
+                    else self.scale.to(torch.float32).contiguous()
+                )
+                base_f32 = (
+                    self.base
+                    if self.base.dtype == torch.float32 and self.base.is_contiguous()
+                    else self.base.to(torch.float32).contiguous()
+                )
+                pre = torch.empty((m, n), dtype=torch.float32, device=residual.device)
+                post = torch.empty((m, n), dtype=torch.float32, device=residual.device)
+                comb = torch.empty((m, n * n), dtype=torch.float32, device=residual.device)
+                torch.ops.trtllm.mhc_coef_sm103(
+                    res_2d,
+                    w_arg,
+                    scale_f32,
+                    base_f32,
+                    pre,
+                    post,
+                    comb,
+                    int(self.sinkhorn_iters),
+                    float(self.norm_eps),
+                    float(self.eps),
+                    float(self.sinkhorn_eps),
+                    float(self.post_mult_value),
+                    bool(get_env_enable_pdl()),
+                    bool(release_after_wait),
+                )
+                return pre.view(m, n, 1), post.view(m, n, 1), comb.view(m, n, n)
         if self._fma_coefficients_ready(m):
             from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_fma as fma
 
@@ -845,6 +919,7 @@ class mHC(nn.Module):
         residual_after_wait: bool = False,
         coefficients_release_after_wait: bool = False,
         l2_prefetch: tuple = (),
+        skip_bf16: bool = False,
     ) -> tuple:
         """Lagged boundary as a critical half and a coefficient half (decode-sized M).
 
@@ -875,6 +950,8 @@ class mHC(nn.Module):
         """
         from .mhc_lowm import (
             MMA_SYNC_MAX_TOKENS,
+            MoeCombinePlane,
+            MoeSharedAdd,
             mhc_allreduce_post_collapse_norm,
             mhc_post_collapse_norm,
         )
@@ -882,6 +959,8 @@ class mHC(nn.Module):
         _join_sinkhorn()
         n = self.mult
         res_in = residual_prev.reshape(-1, n, self.hidden_size)
+        if allreduce is not None and isinstance(x_prev, (MoeSharedAdd, MoeCombinePlane)):
+            x_prev = x_prev.finalize()
         # A resolved residual is complete before the critical half: above MMA_SYNC_MAX_TOKENS rows
         # its coefficients start beside it.
         early = (
@@ -921,6 +1000,8 @@ class mHC(nn.Module):
                 mxfp8=mxfp8,
                 nvfp4_scale=nvfp4_scale,
                 residual_after_wait=residual_after_wait,
+                l2_prefetch=l2_prefetch,
+                skip_bf16=skip_bf16,
             )
         if nvfp4_scale is not None:
             (fp4, scales), quantized = quantized[0], ()
@@ -954,6 +1035,7 @@ class mHC(nn.Module):
         mxfp8: bool = False,
         nvfp4_scale: Optional[torch.Tensor] = None,
         fp8_1x128: bool = False,
+        skip_bf16: bool = False,
     ) -> tuple[torch.Tensor, ...]:
         """Post update, lagged collapse and next coefficient prediction.
 
@@ -1022,6 +1104,7 @@ class mHC(nn.Module):
                 pre_mix_ext=pre_mix.reshape(B, n),
                 deterministic=self.replicated,
                 mxfp8=mxfp8,
+                skip_bf16=skip_bf16,
             )
             if mxfp8:
                 layer_input_mxfp8 = quantized[0]
