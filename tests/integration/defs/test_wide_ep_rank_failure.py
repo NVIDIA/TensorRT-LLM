@@ -1355,14 +1355,15 @@ class Run:
             f"cycle {index}: {len(whole_prompt)} eval requests in flight at the failure report "
             "their whole prompt as cached, the recompute prefill's hit, not their first prefill's",
         )
-        # Requests sent again after a retryable failure at this cycle's failures.
-        retries = [
-            r for r in self.clients.requests if r.retry and t_fail <= r.start <= degraded_end
-        ]
+        # The failover ends the requests that the failed rank held, and the worker submits each
+        # again, a streamed one as a continuation, so none reaches its client as an error.
+        ended = _retryable_failures_logged(d.logs).get(failover_status["generation"], 0)
+        failed = [r for r in self.clients.requests if r.spans(t_fail) and r.error is not None]
         self.check(
-            any(r.error is None for r in retries),
-            f"cycle {index}: none of the {len(retries)} requests sent again "
-            "after a retryable failure succeeded",
+            ended > 0 and not failed,
+            f"cycle {index}: rank 0 ended {ended} requests at the failover, and "
+            f"{len(failed)} requests in flight at the failure failed"
+            + (f", the first with {failed[0].error[:500]}" if failed else ""),
         )
         self.check(
             failover_status["generation"] > status["generation"]
