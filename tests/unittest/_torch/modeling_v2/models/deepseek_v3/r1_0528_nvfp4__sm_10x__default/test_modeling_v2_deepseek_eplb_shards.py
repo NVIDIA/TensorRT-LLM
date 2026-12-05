@@ -171,6 +171,7 @@ def nvfp4_layer():
     expert_scales = torch.arange(1, cfg.n_routed_experts + 1, dtype=torch.float32)
     for j in range(i, cfg.num_hidden_layers):
         core.w[f"l{j}_e_ws2_1"].copy_(expert_scales)
+        core.w[f"l{j}_e_ws2_1_up"].copy_(expert_scales + 2.0)
         core.w[f"l{j}_e_isc2"].fill_(0.5)
         core.w[f"l{j}_e_ws2_2"].copy_(expert_scales)
     return core, i, M._layer_views(core)
@@ -192,7 +193,7 @@ def test_nvfp4_layer_binds_final_slot_scales_and_uses_shared_launcher(nvfp4_laye
     expected = torch.tensor(slot_experts, dtype=torch.float32) + 1
     torch.testing.assert_close(weights.fc1_quant_scale, torch.tensor([4.0]))
     torch.testing.assert_close(weights.fc1_gate_alpha, expected * 0.25)
-    torch.testing.assert_close(weights.fc1_scale_c, expected * 0.5)
+    torch.testing.assert_close(weights.fc1_scale_c, (expected + 2.0) * 0.5)
     torch.testing.assert_close(weights.fc2_alpha, expected * 0.5)
 
     d = core.dims
@@ -237,6 +238,7 @@ def test_nvfp4_layer_binds_final_slot_scales_and_uses_shared_launcher(nvfp4_laye
     )
     assert (
         bound["gemm1_weights"] is weights.fc1_weight
+        and bound["output1_scale_scalar"] is weights.fc1_scale_c
         and bound["output1_scale_gate_scalar"] is weights.fc1_gate_alpha
     )
     assert bound["num_experts"] == d.num_slots

@@ -588,6 +588,7 @@ def _layer_views(core: DeepseekV3DefaultModelingV2) -> list[_LayerWeights]:
             held = torch.tensor(d.slots[i].slot_experts, device=isc1.device)
             e_isc2 = w[f"l{i}_e_isc2"][held]
             gate1 = (isc1[0] * w[f"l{i}_e_ws2_1"][held]).contiguous()
+            up1 = isc1[0] * w[f"l{i}_e_ws2_1_up"][held]
             router = w[f"l{i}_router"].t()
             router_bias = w[f"l{i}_router_bias"]
             eplb = core.eplb_layers.get(i)
@@ -597,7 +598,7 @@ def _layer_views(core: DeepseekV3DefaultModelingV2) -> list[_LayerWeights]:
                 fc2_weight=w[f"l{i}_fc2_w"],
                 fc2_weight_scale=w[f"l{i}_fc2_s"].view(torch.float8_e4m3fn),
                 fc1_quant_scale=(1.0 / isc1).contiguous(),
-                fc1_scale_c=(gate1 / e_isc2).contiguous(),
+                fc1_scale_c=(up1 / e_isc2).contiguous(),
                 fc1_gate_alpha=gate1,
                 fc2_alpha=(e_isc2 * w[f"l{i}_e_ws2_2"][held]).contiguous(),
                 hidden_size=d.hidden,
