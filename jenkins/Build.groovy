@@ -99,6 +99,14 @@ BOLT_CONSUME_TRIPLES = ""
 // turns it on, for builds whose wheel reaches the tests only inside the tarball.
 STORED_WHEEL_ENABLED = false
 
+// The image's /bin/sh runs bash with the image's start-up scripts (BASH_ENV) unless
+// _CUDA_COMPAT_STATUS is set, and on build pods those scripts leave it unset, so each
+// of the thousands of commands ninja runs through /bin/sh would repeat them. A build
+// command that starts with this runs in a shell that has been through the scripts
+// once; its child shells start as dash and inherit the environment they prepared.
+@Field
+def SKIP_CHILD_SHELL_INIT = "export _CUDA_COMPAT_STATUS='skipped on build pods'"
+
 // Literals for easier access.
 @Field
 def WHEEL_EXTRA_ARGS = "extraArgs"
@@ -649,7 +657,7 @@ def runLLMBuild(
                 // cmake will download third-party sources, so we add retry.
                 trtllm_utils.llmExecStepWithRetry(
                     pipeline,
-                    script: "cd ${LLM_ROOT} && python3 scripts/build_wheel.py --clean --use_ccache -G Ninja -j ${buildJobs} -a '${buildFlags[WHEEL_ARCHS]}' ${buildFlags[WHEEL_EXTRA_ARGS]} ${cppTestArgs}"
+                    script: "${SKIP_CHILD_SHELL_INIT} && cd ${LLM_ROOT} && python3 scripts/build_wheel.py --clean --use_ccache -G Ninja -j ${buildJobs} -a '${buildFlags[WHEEL_ARCHS]}' ${buildFlags[WHEEL_EXTRA_ARGS]} ${cppTestArgs}"
                 )
                 break
             } catch (InterruptedException e) {
@@ -906,7 +914,7 @@ def buildWheelInContainer(pipeline, libraries=[], triple=X86_64_TRIPLE, clean=fa
     }
     sh "bash -c 'git config --global --add safe.directory \"*\"'"
     // Because different architectures involve different macros, a comprehensive test is conducted here.
-    def buildCommand = "cd ${LLM_ROOT} && python3 scripts/build_wheel.py --use_ccache -G Ninja -j ${BUILD_JOBS} -D 'WARNING_IS_ERROR=ON' ${extra_args}"
+    def buildCommand = "${SKIP_CHILD_SHELL_INIT} && cd ${LLM_ROOT} && python3 scripts/build_wheel.py --use_ccache -G Ninja -j ${BUILD_JOBS} -D 'WARNING_IS_ERROR=ON' ${extra_args}"
     trtllm_utils.llmExecStepWithRetry(pipeline, script: "bash -c \"${buildCommand}\"")
     if (reconfigure) {
         // Verify that reconfiguration works.
