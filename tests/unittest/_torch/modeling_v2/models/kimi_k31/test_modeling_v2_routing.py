@@ -1062,6 +1062,39 @@ _SPECIALIZED_REFUSALS = {
         dict(disaggregated=False),
         "helix8 serves a disaggregated generation server",
     ),
+    "tep8-load-balancer": (
+        "tep8-generation",
+        {},
+        dict(moe=dict(load_balancer=_STATIC_PLACEMENT)),
+        "tep8 has a static expert partition: no MoE load balancer",
+    ),
+    "dep16-online-load-balancer": (
+        "dep16-generation",
+        {},
+        dict(
+            moe=dict(load_balancer=MoeLoadBalancerConfig(num_slots=896, layer_updates_per_iter=1))
+        ),
+        "layer_updates_per_iter=1",
+    ),
+    "dep16-redundant-slots": (
+        "dep16-generation",
+        {},
+        dict(moe=dict(load_balancer=MoeLoadBalancerConfig(num_slots=1024))),
+        "num_slots=1024",
+    ),
+    "dep16-placement-without-a-layer": (
+        "dep16-context",
+        {},
+        dict(
+            moe=dict(
+                load_balancer=MoeLoadBalancerConfig(
+                    num_slots=896,
+                    initial_global_assignments={layer: list(range(896)) for layer in range(2, 8)},
+                )
+            )
+        ),
+        "no entry for routed-MoE layer 1",
+    ),
 }
 
 
@@ -1072,6 +1105,17 @@ def test_specialized_refusals(rubin, monkeypatch, tmp_path, case):
     server, changes, args_changes, named = case
     config, backend = _export_deployment(monkeypatch, tmp_path, server, changes)
     _refused(config, named, **{"backend": backend, **args_changes})
+
+
+@pytest.mark.parametrize(
+    "placement", [_STATIC_PLACEMENT, _IDENTITY_PLACEMENT], ids=["static", "identity"]
+)
+@pytest.mark.parametrize("server", ["dep16-context", "dep16-generation"])
+def test_dep16_takes_a_static_expert_placement(rubin, monkeypatch, tmp_path, server, placement):
+    """A dep16 server of either role takes a static expert placement of every routed-MoE layer."""
+    config, backend = _export_deployment(monkeypatch, tmp_path, server)
+    name = _resolves(config, backend=backend, moe=dict(load_balancer=placement))
+    assert name == _SPECIALIZED["dep16"][1]
 
 
 # Settings a user sets that the NVFP4 targets refuse at load, refused by routing instead, and a
