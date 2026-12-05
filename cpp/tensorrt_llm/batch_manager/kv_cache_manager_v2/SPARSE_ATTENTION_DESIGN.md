@@ -452,6 +452,11 @@ including the next write at that history watermark. Cache slots and persistent
 resident entries have the same layout in both modes. Batch construction accounts
 for the selected probe width when checking CUDA shared memory.
 
+`SparseCacheConfig.wideProbe` (`wide_probe` in Python) selects the 64-bit word. It raises
+the maximum unit ordinal from 262,142 to 1,048,576 and doubles the probe table's shared
+memory per resolve, so set it only when `max_seq_len // unit_tokens` exceeds 262,142.
+Layers that share a selection or a life cycle must agree on it. GLM-5.2 is the example.
+
 Offload startup checks `max_seq_len // unit_tokens` against each fetched layer's
 `SparseCacheConfig.max_unit_ordinal` before sizing or allocating the pools. This includes the history watermark that names
 the next in-flight unit, not just the selected history ordinals. The check is synchronized
@@ -653,7 +658,7 @@ The id is opaque, not a `BufferId`. KVCM2 never uses *which* buffer produced a s
 naming one would state a claim it does not rely on, and that claim goes stale for a model
 with several indexer buffers per layer or one that computes a selection without caching
 anything. The validations worth having are expressible over an opaque id: members must
-agree on `num_selected_blocks`, `max_cached_units` and `unit_tokens`, must share a life
+agree on every field except `selection_id`, must share a life
 cycle (the metadata they share is the life cycle's), and an explicit id may not name a layer
 that set none of its own — silence is never shared.
 
@@ -1113,7 +1118,8 @@ Declared in `tensorrt_llm/runtime/kv_cache_manager_v2/__init__.pyi`:
   construction-time, per buffer.
 - `AttentionLayerConfig.sparse_cache: SparseCacheConfig | None` — the layer's fetch path:
   `num_selected_blocks` (the selection width `k`), `max_cached_units` (the reservation
-  bound), `unit_tokens` and `selection_id`; construction-time, per layer.
+  bound), `unit_tokens`, `selection_id`, `include_partial_units` and `wide_probe`;
+  construction-time, per layer.
 - `KVCacheManager.is_sparse(layer_id, data_role) -> bool`.
 - `Batch` — membership, row order, device arrays, `resize()` and `publish()`, which
   transfers the whole table; dirty-row tracking is planned, not declared.

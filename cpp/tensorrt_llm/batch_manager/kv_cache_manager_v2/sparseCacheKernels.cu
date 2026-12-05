@@ -204,7 +204,7 @@ constexpr int32_t kMaxTableSlot = SparseCacheConfig::kMaxCacheEntries;
 //! The resolve's open-addressed probe index, one word per position.
 //!
 //! The compact word fits the ordinal and slot in one 32-bit shared-memory access.
-//! The wide word keeps all slot bits when the configured ordinals need more room.
+//! Both words keep the same slot bits; the wide word adds ordinal bits.
 //!
 //! Insert races; publish and lookup do not, because they run between syncs that separate
 //! them from the inserts. A position is written once by insert and at most once by publish,
@@ -513,8 +513,8 @@ __global__ __launch_bounds__(kResolveThreads) void sparseResolveKernel(SparseRes
         {
             continue;
         }
-        // A position of the index holds the ordinal beside the entry naming it, so an
-        // ordinal past this would be truncated into a different one.
+        // The compact word would truncate an ordinal past its 18 bits; for the wide word this
+        // is the range startup admits (SparseCacheConfig::maxUnitOrdinal()).
         KVCM2_SPARSE_REQUIRE(ord <= QueryTable<Word>::kMaxOrdinal);
         table.insert(ord, mask);
     }

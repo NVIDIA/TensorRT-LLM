@@ -2744,8 +2744,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             std::vector<int32_t> const& inactiveRows, bool wideProbe)
         {
             auto r = kv::KvCacheIntrospection::sparseResolve(residentOrdinal, entryAge, numLayers, entriesPerLayer,
-                selected, selectionWidth, historyUnits, capacityUnits, maxInFlightUnits, inactiveRows, 1, {}, {},
-                wideProbe);
+                selected, selectionWidth, historyUnits, capacityUnits, maxInFlightUnits, inactiveRows, /*unitChunks=*/1,
+                /*residentValid=*/{}, /*unitMask=*/{}, /*wideProbe=*/wideProbe);
             // No gil_scoped_release call guard: the tuple below is built from the lambda body,
             // which the guard would have left running without the GIL.
             return std::make_tuple(std::move(r.residentOrdinal), std::move(r.entryAge), std::move(r.entryHit),

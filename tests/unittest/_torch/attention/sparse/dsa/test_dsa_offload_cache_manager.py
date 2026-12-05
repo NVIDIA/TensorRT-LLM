@@ -161,7 +161,9 @@ def test_offload_puts_every_latent_in_host_memory_and_keeps_the_indexer(manager)
     assert manager._sparse_offload_nvfp4_head_dim() is None
 
 
-def test_glm52_uses_the_wide_probe_only_for_long_contexts(manager, monkeypatch):
+def test_glm52_uses_the_wide_probe_only_for_long_contexts(
+    manager: DSACacheManagerV2, monkeypatch: pytest.MonkeyPatch
+) -> None:
     config = manager.kv_cache_manager_py_config
     for length, wide in ((262_142, False), (262_143, True), (1 << 20, True)):
         monkeypatch.setattr(manager, "max_seq_len", length)
@@ -234,7 +236,9 @@ def test_shared_indexer_layers_name_one_selection(manager):
     assert {layer: d.selection_owner for layer, d in descriptors.items()} == expected_owner
 
 
-def test_a_model_without_indexer_sharing_shares_no_selection(monkeypatch):
+def test_a_model_without_indexer_sharing_shares_no_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Every layer owning an indexer leaves every selection a layer's own."""
     manager = _manager(pretrained_config=_pretrained_config_all_full())
     try:
