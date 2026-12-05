@@ -752,9 +752,9 @@ class MTPWorker(SpecWorkerBase):
                                                     new_mtp_past_hidden_states)
 
     @torch.compile(options={"max-autotune": True})
-    def topk_kernel(self, gen_logprobs, num_gens, runtime_draft_len,
+    def topk_kernel(self, gen_probs, num_gens, runtime_draft_len,
                     spec_metadata):
-        topk_value, topk_indices = torch.topk(gen_logprobs,
+        topk_value, topk_indices = torch.topk(gen_probs,
                                               k=self.spec_config.relaxed_topk,
                                               dim=-1)
         topk_indices = topk_indices.reshape(num_gens, runtime_draft_len + 1,
@@ -768,8 +768,8 @@ class MTPWorker(SpecWorkerBase):
     @torch.compile(options={"max-autotune": True})
     def process_generation_logits(self, logits, num_contexts):
         gen_logits = logits[num_contexts:]
-        gen_logprobs = torch.softmax(gen_logits, dim=-1)
-        return gen_logprobs
+        gen_probs = torch.softmax(gen_logits, dim=-1)
+        return gen_probs
 
     def sample_and_accept_draft_tokens(
         self,
@@ -888,9 +888,9 @@ class MTPWorker(SpecWorkerBase):
             mtp_relaxed_delta_pool.index_copy_(0, ctx_slot_ids, ctx_delta)
 
             # generation
-            gen_logprobs = self.process_generation_logits(logits, num_contexts)
+            gen_probs = self.process_generation_logits(logits, num_contexts)
             topk_value, topk_indices, draft_tokens = self.topk_kernel(
-                gen_logprobs, num_gens, runtime_draft_len, spec_metadata)
+                gen_probs, num_gens, runtime_draft_len, spec_metadata)
 
             accepted_tokens, num_accepted_tokens = torch.ops.trtllm.mtp_relaxed_acceptance_op(
                 spec_metadata.slot_ids, topk_value, topk_indices, draft_tokens,
