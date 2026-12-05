@@ -948,7 +948,9 @@ class TestWarmupCleanup(unittest.TestCase):
             cuda_graph_runner=SimpleNamespace(enabled=True, is_warmup_only=False),
             breakable_cuda_graph_runner=None,
             config=SimpleNamespace(
-                enable_autotuner=True, prefill_cuda_graph_backend=PrefillCudaGraphBackend.PIECEWISE
+                enable_autotuner=True,
+                prefill_cuda_graph_backend=PrefillCudaGraphBackend.PIECEWISE,
+                is_disagg=False,
             ),
             mapping=Mapping(),
             model=SimpleNamespace(modules=lambda: []),

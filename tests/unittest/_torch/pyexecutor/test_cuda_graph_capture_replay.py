@@ -480,6 +480,44 @@ class TestCaptureReplayStaticTensors:
         assert capturing_large == [False] * runner.WARMUP_STEPS + [True]
         assert capturing_small == [False] * runner.WARMUP_STEPS + [True]
 
+    def test_capture_skips_warmup_when_only_graph_temporary_attrs_rebind(self) -> None:
+        """Per-forward memo tensors listed in graph_temporary_attrs (such as DSA's pool-view
+        memo) do not mark a key unstable, so Pass 2 still skips its eager warmup forward."""
+        from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import (
+            DSAtrtllmAttentionMetadata,
+        )
+
+        assert "_cached_req_idx_gen" in DSAtrtllmAttentionMetadata.graph_temporary_attrs
+        batch_size = 1
+        runner = create_mock_cuda_graph_runner(batch_size, use_mrope=False)
+        key = KeyType(batch_size=batch_size, draft_len=0)
+        num_tokens = runner._get_num_tokens_for_key(key)
+
+        class _MemoMetadata:
+            graph_temporary_attrs = DSAtrtllmAttentionMetadata.graph_temporary_attrs
+
+            def __init__(self) -> None:
+                self.stable_buf = torch.zeros(4, device="cuda", dtype=torch.int32)
+                self._cached_req_idx_gen = torch.zeros(1, device="cuda", dtype=torch.int32)
+
+        meta = _MemoMetadata()
+        capturing: list[bool] = []
+
+        def forward_fn(inputs: dict) -> torch.Tensor:
+            # Rebind a fresh memo tensor on every forward, as DSA's _ensure_pool_view_cached does.
+            meta._cached_req_idx_gen = torch.ones(1, device="cuda", dtype=torch.int32)
+            capturing.append(torch.cuda.is_current_stream_capturing())
+            return inputs["input_ids"].clone() + inputs["position_ids"][...,].clone()
+
+        runner.is_warmup_only = True
+        runner.capture(key, forward_fn, self._make_inputs(meta, num_tokens, batch_size, value=5))
+        runner.is_warmup_only = False
+        capturing.clear()
+
+        runner.skip_capture_warmup = True
+        runner.capture(key, forward_fn, self._make_inputs(meta, num_tokens, batch_size, value=5))
+        assert capturing == [True]
+
     @pytest.mark.parametrize(
         "rank_needs,use_reducer",
         [

@@ -65,6 +65,7 @@ def _warmup_fixture(context_only: bool, available: int = 64):
             max_beam_width=1,
             use_mrope=False,
             enable_autotuner=False,
+            is_disagg=False,
         ),
         model=SimpleNamespace(model_config=SimpleNamespace(pretrained_config=SimpleNamespace())),
         get_runtime_tokens_per_gen_step=lambda draft_len: draft_len + 1,
@@ -74,6 +75,8 @@ def _warmup_fixture(context_only: bool, available: int = 64):
 
 
 def _cuda_graphs(requests: DummyRequestFactory, warmup_only: bool) -> DecoderCudaGraphs:
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import WarmupAgreement
+
     return DecoderCudaGraphs(
         cuda_graph_runner=SimpleNamespace(enabled=True, is_warmup_only=warmup_only),
         breakable_cuda_graph_runner=None,
@@ -83,7 +86,7 @@ def _cuda_graphs(requests: DummyRequestFactory, warmup_only: bool) -> DecoderCud
         sparse_attention_config=None,
         metrics={},
         dummy_requests=requests,
-        agreement=None,
+        agreement=WarmupAgreement(None, Mapping()),
         metadata=None,
         get_runtime_tokens_per_gen_step=requests.get_runtime_tokens_per_gen_step,
         dynamic_draft_len_mapping=None,
@@ -201,6 +204,39 @@ def test_disagg_context_server_skips_decode_graphs(
     assert generation.called is not skips_decode_graphs
     assert additional.called is not skips_decode_graphs
     prefill.assert_called_once_with(resources)
+
+
+def test_disagg_context_role_disagreement_captures_decode_graphs_on_every_rank(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When ranks disagree on TRTLLM_DISAGG_ROLE (['context', unset]), _agreed_context_only
+    keeps generation CUDA graph capture enabled on both ranks so collectives never split."""
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import WarmupAgreement
+
+    rank_roles: list[str | None] = ["context", None]
+    rank_flags = [int(r == "context") for r in rank_roles]
+    mapping = Mapping(world_size=2, tp_size=2)
+    for role in rank_roles:
+        requests, _, resources = _warmup_fixture(False)
+        requests._config.prefill_cuda_graph_backend = PrefillCudaGraphBackend.DISABLED
+        requests._config.is_disagg = True
+        if role is None:
+            monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+        else:
+            monkeypatch.setenv("TRTLLM_DISAGG_ROLE", role)
+        peer_dist = Mock(world_size=2)
+        peer_dist.allgather.side_effect = lambda _val: list(rank_flags)
+        graphs = _cuda_graphs(requests, warmup_only=False)
+        graphs._agreement = WarmupAgreement(peer_dist, mapping)
+        with (
+            patch.object(graphs, "_capture_prefill_cuda_graphs"),
+            patch.object(graphs, "_capture_generation_cuda_graphs") as generation,
+            patch.object(graphs, "_capture_additional_cuda_graphs") as additional,
+            patch.object(graphs, "_flashinfer_mxfp8_autotune_methods", return_value=[]),
+        ):
+            graphs.run_cuda_graph_warmup(resources)
+        assert generation.called is True
+        assert additional.called is True
 
 
 @pytest.mark.parametrize("role", ["context", "generation"])

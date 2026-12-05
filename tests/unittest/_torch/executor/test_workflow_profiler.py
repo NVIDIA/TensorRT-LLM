@@ -500,6 +500,9 @@ def test_decoder_capture_and_replay_named_capacity(
         max_beam_width=1,
         padding_enabled=True,
         is_warmup_only=warmup_only,
+        skip_capture_warmup=False,
+        skip_capture_warmup_agree_fn=None,
+        _warmup_buffer_states={},
         WARMUP_STEPS=1,
         shared_static_tensors={
             "input_ids": torch.zeros(12, dtype=torch.int64),

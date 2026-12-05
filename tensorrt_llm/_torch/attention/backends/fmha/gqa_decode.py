@@ -1065,6 +1065,18 @@ class GqaKvReplicaFusedFmha(_GqaKvReplicaFmha):
         num_tokens = qkv.shape[0]
         shape = (num_tokens, plan.q_len)
         if gather is not None and shape not in self._rope_gather_resident:
+            if torch.cuda.is_current_stream_capturing():
+                return super().run_prologue(
+                    plan,
+                    qkv,
+                    q_weight,
+                    k_weight,
+                    cos_sin,
+                    positions,
+                    eps,
+                    rotary_dim,
+                    mrope_section,
+                )
             # Triton specializes the kernel on the token count and q_len, so the bound is taken per shape.
             self._rope_gather_resident[shape] = num_tokens <= rope_gather_max_tokens(
                 qkv,

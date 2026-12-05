@@ -460,6 +460,9 @@ class DecoderCudaGraphs:
                     if skip_capture_warmup and self._agreement.is_distributed_forward()
                     else None
                 )
+                if skip_capture_warmup:
+                    self.cuda_graph_runner._capture_warmup_skipped_count = 0
+                    self.cuda_graph_runner._capture_warmup_total_count = 0
                 try:
                     # Captured graphs keep the MoE communication timeouts that were
                     # current at capture, and serving replays them, so capture with the
@@ -467,6 +470,16 @@ class DecoderCudaGraphs:
                     with moe_comm_serving_timeouts():
                         self.run_cuda_graph_warmup(resource_manager)
                 finally:
+                    if skip_capture_warmup:
+                        total = getattr(self.cuda_graph_runner, "_capture_warmup_total_count", 0)
+                        skipped = getattr(
+                            self.cuda_graph_runner, "_capture_warmup_skipped_count", 0
+                        )
+                        if total > 0:
+                            logger.info(
+                                f"Skipped capture-pass eager warmup forwards for "
+                                f"{skipped}/{total} decode CUDA graph shapes."
+                            )
                     self.cuda_graph_runner.skip_capture_warmup = False
                     self.cuda_graph_runner.skip_capture_warmup_agree_fn = None
         self._warm_inforward_split(resource_manager)
@@ -624,6 +637,23 @@ class DecoderCudaGraphs:
             self._config.is_disagg
             and normalize_disagg_role(os.environ.get("TRTLLM_DISAGG_ROLE")) == "context"
         )
+
+    def _agreed_context_only(self, kv_cache_manager: object) -> bool:
+        """Reconcile the context-only decision across the forward group on disaggregated workers.
+
+        A rank reading a different TRTLLM_DISAGG_ROLE than its peers would skip collective-bearing
+        decode-graph loops while peers enter them; agreeing keeps every rank on the same path.
+        """
+        local = self._serves_context_requests_only(kv_cache_manager)
+        if not self._config.is_disagg:
+            return local
+        agreed = self._agreement.agree_flag(local)
+        if agreed != local:
+            logger.warning(
+                "TRTLLM_DISAGG_ROLE differs across the ranks of this worker; "
+                "capturing generation CUDA graphs on every rank."
+            )
+        return agreed
 
     def _flashinfer_mxfp8_autotune_methods(self) -> list["MXFP8LinearMethod"]:
         """The FlashInfer MXFP8 decode GEMMs whose tactics the warmup-only pass tunes."""
@@ -1031,7 +1061,7 @@ class DecoderCudaGraphs:
                     ResourceManagerType.KV_CACHE_MANAGER
                 )
                 # Context-only workers only use the separate prefill capture.
-                if self._serves_context_requests_only(kv_cache_manager):
+                if self._agreed_context_only(kv_cache_manager):
                     logger.info("Skipping generation CUDA graph capture: context-only worker.")
                 else:
                     from tensorrt_llm._torch.modules.linear import (
@@ -1560,7 +1590,7 @@ class DecoderCudaGraphs:
         kv_cache_manager = resource_manager.get_resource_manager(
             ResourceManagerType.KV_CACHE_MANAGER
         )
-        context_only = self._serves_context_requests_only(kv_cache_manager)
+        context_only = self._agreed_context_only(kv_cache_manager)
         with timing_metric("post_ctx_cuda_graph_capture_warmup_seconds", self._metrics):
             for num_tokens in prefill_cuda_graph_num_tokens:
                 warmup_request = self._dummy_requests.create_warmup_request(

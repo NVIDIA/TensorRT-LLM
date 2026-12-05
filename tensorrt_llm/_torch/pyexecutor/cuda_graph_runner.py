@@ -469,6 +469,9 @@ class CUDAGraphRunner:
         # Pass 2 retains its eager warmup forward for any shape whose buffers moved
         # during or after its Pass 1 forward (e.g., PrimTS / QSA workspace growth).
         self._warmup_buffer_states: Dict[KeyType, Tuple[Any, Any]] = {}
+        # Counters reset per capture pass to report how many shapes skipped eager warmup.
+        self._capture_warmup_skipped_count: int = 0
+        self._capture_warmup_total_count: int = 0
 
         # Attention-DP padding hint: the per-rank ``(can_run_cuda_graph,
         # batch_size, sample_tier)`` rows that ``_get_padded_batch`` otherwise
@@ -1465,6 +1468,9 @@ class CUDAGraphRunner:
                 can_skip = buffers_stable and not spec_needs_warmup
                 if self.skip_capture_warmup_agree_fn is not None:
                     can_skip = self.skip_capture_warmup_agree_fn(can_skip)
+                self._capture_warmup_total_count += 1
+                if can_skip:
+                    self._capture_warmup_skipped_count += 1
             warmup_steps = 0 if can_skip else self.WARMUP_STEPS
             for _ in range(warmup_steps):
                 with discard_nccl_window_tensor_outputs(capture_inputs):
