@@ -40,6 +40,8 @@ from tensorrt_llm.serve.tool_parser.deepseekv41_parser import DeepSeekV41Parser
 from tensorrt_llm.serve.tool_parser.gemma4_parser import Gemma4ToolParser
 from tensorrt_llm.serve.tool_parser.glm4_parser import Glm4ToolParser
 from tensorrt_llm.serve.tool_parser.glm47_parser import Glm47ToolParser
+from tensorrt_llm.serve.tool_parser.k_exaone_tool_parser import \
+    KExaoneToolParser
 from tensorrt_llm.serve.tool_parser.kimi_k2_tool_parser import KimiK2ToolParser
 from tensorrt_llm.serve.tool_parser.kimi_k3_tool_parser import KimiK3ToolParser
 from tensorrt_llm.serve.tool_parser.minimax_m2_parser import MiniMaxM2ToolParser
@@ -1590,6 +1592,129 @@ class TestQwen3ToolParser(BaseToolParserTestClass):
                 if c.name] == ["get_weather"]
         arguments = "".join(c.parameters for r in results for c in r.calls)
         assert json.loads(arguments) == {"location": "SF"}
+
+
+class TestKExaoneToolParser(BaseToolParserTestClass):
+    """K-EXAONE writes Qwen3's JSON calls with no newline inside the tags."""
+
+    def make_parser(self):
+        return KExaoneToolParser()
+
+    def make_tool_parser_test_cases(self):
+        return ToolParserTestCases(
+            has_tool_call_true=
+            'Some text <tool_call>{"name":"get_weather"}</tool_call>',
+            detect_and_parse_single_tool=(
+                # Input text.
+                ('Normal text\n'
+                 '<tool_call>{"name": "get_weather", "arguments": {"location": "NYC"}}</tool_call>'
+                 ),
+                # Expected `normal_text`.
+                "Normal text",
+                # Expected `name`.
+                "get_weather",
+                # Expected `parameters`.
+                {
+                    "location": "NYC"
+                },
+            ),
+            detect_and_parse_multiple_tools=(
+                # Input text. The chat template joins calls with no separator.
+                ('<tool_call>{"name": "get_weather", "arguments": {"location": "LA"}}</tool_call>'
+                 '<tool_call>{"name": "search_web", "arguments": {"query": "AI"}}</tool_call>'
+                 ),
+                # Expected names.
+                ("get_weather", "search_web"),
+            ),
+            detect_and_parse_malformed_tool=
+            ('<tool_call>{"name": "get_weather", "arguments": MALFORMED}</tool_call>'
+             ),
+            detect_and_parse_with_parameters_key=(
+                # Input text.
+                ('<tool_call>{"name": "search_web", "parameters": {"query": "test"}}</tool_call>'
+                 ),
+                # Expected `name`.
+                "search_web",
+                # Expected `parameters`.
+                {
+                    "query": "test"
+                },
+            ),
+            parse_streaming_increment_partial_bot_token="<tool",
+            undefined_tool=
+            '<tool_call>{"name": "undefined_func", "arguments": {}}</tool_call>',
+        )
+
+    def test_qwen3_parser_misses_k_exaone_calls(self, sample_tools):
+        """The reason K-EXAONE needs its own parser."""
+        text = '<tool_call>{"name": "get_weather", "arguments": {"location": "NYC"}}</tool_call>'
+        assert Qwen3ToolParser().detect_and_parse(text,
+                                                  sample_tools).calls == []
+
+    def test_closing_tag_inside_string_argument(self, sample_tools):
+        text = ('<tool_call>{"name": "search_web", "arguments": '
+                '{"query": "Explain </tool_call> tags"}}</tool_call>')
+        result = KExaoneToolParser().detect_and_parse(text, sample_tools)
+
+        assert [call.name for call in result.calls] == ["search_web"]
+        assert json.loads(result.calls[0].parameters) == {
+            "query": "Explain </tool_call> tags"
+        }
+
+    def test_streaming_matches_whole_text_parse(self, sample_tools):
+        text = ('Checking.<tool_call>{"name": "get_weather", "arguments": '
+                '{"location": "Seoul"}}</tool_call>')
+        parser = KExaoneToolParser()
+        normal_text, names, arguments = "", [], ""
+        for char in text:
+            result = parser.parse_streaming_increment(char, sample_tools)
+            normal_text += result.normal_text
+            for call in result.calls:
+                if call.name:
+                    names.append(call.name)
+                arguments += call.parameters or ""
+
+        assert normal_text == "Checking."
+        assert names == ["get_weather"]
+        assert json.loads(arguments) == {"location": "Seoul"}
+
+    def test_streaming_two_calls_without_separator(self, sample_tools):
+        text = (
+            '<tool_call>{"name": "get_weather", "arguments": {"location": "LA"}}</tool_call>'
+            '<tool_call>{"name": "search_web", "arguments": {"query": "AI"}}</tool_call>'
+        )
+        parser = KExaoneToolParser()
+        names, arguments = [], {}
+        for char in text:
+            result = parser.parse_streaming_increment(char, sample_tools)
+            for call in result.calls:
+                if call.name:
+                    names.append(call.name)
+                arguments[call.tool_index] = (
+                    arguments.get(call.tool_index, "") +
+                    (call.parameters or ""))
+
+        assert names == ["get_weather", "search_web"]
+        assert json.loads(arguments[0]) == {"location": "LA"}
+        assert json.loads(arguments[1]) == {"query": "AI"}
+
+    def test_structure_info_matches_chat_template(self):
+        info = KExaoneToolParser().structure_info()("get_weather")
+        assert info.begin == '<tool_call>{"name": "get_weather", "arguments": '
+        assert info.end == "}</tool_call>"
+        assert info.trigger == "<tool_call>"
+
+    def test_auto_detect_k_exaone(self, tmp_path):
+        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+            resolve_auto_tool_parser
+        model_dir = tmp_path / "K-EXAONE"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(
+            json.dumps({"model_type": "exaone_moe"}))
+
+        assert resolve_auto_tool_parser(str(model_dir)) == "k_exaone"
+        assert isinstance(ToolParserFactory.create_tool_parser("k_exaone"),
+                          KExaoneToolParser)
 
 
 class TestQwen3CoderRequiredTools:
