@@ -46,10 +46,13 @@ def _request(
     admitted_beam_width=None,
     tokens=(1, 2, 3),
     is_last_context_chunk=True,
+    return_context_logits=False,
 ):
     tokens = list(tokens)
     return SimpleNamespace(
         is_last_context_chunk=is_last_context_chunk,
+        py_return_context_logits=return_context_logits,
+        context_chunk_size=len(tokens),
         py_request_id=req_id,
         py_client_id=100 + req_id,
         py_logits_post_processors=processors,
@@ -177,6 +180,22 @@ def test_a_middle_context_chunk_is_not_handed_over():
     # The last chunk's row still reaches the processor, at its own offset.
     assert [call[0] for call in processor.calls] == [[2]]
     assert torch.equal(logits[:, 0], torch.tensor([0.0, 2.0]))
+
+
+def test_a_prompt_with_context_logits_hands_over_its_last_row():
+    # A prompt request that returns context logits keeps every row of its
+    # chunk, and the token is sampled from the last of them.
+    processor = _Recorder()
+    prompt = _request(1, batched=True, tokens=(1, 2, 3), return_context_logits=True)
+    generation = _request(2, batched=True, tokens=(4,))
+    logits = _logits(4)
+
+    _engine(processor)._execute_logit_post_processors(
+        _scheduled(context=[prompt], generation=[generation]), {"logits": logits}
+    )
+
+    assert processor.calls[0][0] == [1, 2]
+    assert torch.equal(logits[:, 0], torch.tensor([0.0, 1.0, 3.0, 4.0]))
 
 
 def test_ragged_verification_is_refused_for_batched_only_requests():
