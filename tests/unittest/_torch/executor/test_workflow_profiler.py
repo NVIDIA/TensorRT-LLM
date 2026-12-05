@@ -938,7 +938,12 @@ def test_executor_pp_loop_passes_consecutive_slots(
     batches = [py_executor.ScheduledRequests(), py_executor.ScheduledRequests()]
     for batch in batches:
         batch.generation_requests = [_request(py_batch_idx=0)]
-    owner._pp_schedule_and_propagate = lambda slot: (batches[slot], [], 0, False)
+
+    def schedule_and_propagate(slot: int, held_handoffs: set[int]):
+        assert not held_handoffs
+        return batches[slot], [], 0, False
+
+    owner._pp_schedule_and_propagate = schedule_and_propagate
     shutdown = iter([False, False, True])
 
     def fetch_new_requests() -> list[object]:

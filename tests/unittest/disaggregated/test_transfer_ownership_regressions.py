@@ -3008,6 +3008,8 @@ def test_late_request_data_to_terminal_sender_settles_aux(
     session = SimpleNamespace(
         lock=threading.Lock(),
         _closed=False,
+        _need_aux=True,
+        aux_task=None,
         kv_tasks=[],
         has_failed=Mock(return_value=True),
         _claim_unsubmitted_aux_failures_locked=Mock(return_value=[info]),
@@ -3217,7 +3219,6 @@ def test_cleared_session_failure_reaches_the_waiting_receive(
         receiver._process_aux_agent_result(b"ctx", replies[1])
 
     assert session.status == (SessionStatus.CANCELLED if generation_first else SessionStatus.ERROR)
-    assert not session.has_transferring_tasks()
 
     request = SimpleNamespace(request_id=gen_rid)
     transceiver = object.__new__(KvCacheTransceiverV2)
@@ -3230,10 +3231,21 @@ def test_cleared_session_failure_reaches_the_waiting_receive(
     transceiver._recv_sessions = {gen_rid: session}
     transceiver._recv_reqs = {gen_rid: request}
 
+    receiver.clear_session = Mock(wraps=receiver.clear_session)
+    if generation_first:
+        assert session.has_transferring_tasks()
+        assert transceiver.check_gen_transfer_status(0) == ([], [], [])
+        assert transceiver._recv_sessions[gen_rid] is session
+        receiver.clear_session.assert_not_called()
+        _report_session_quiesced(receiver, gen_rid, 3)
+    assert not session.has_transferring_tasks()
     assert transceiver.check_gen_transfer_status(None) == ([], [gen_rid], [])
     assert request.state == LlmRequestState.DISAGG_TRANS_ERROR
     assert gen_rid not in receiver._sessions
+    if generation_first:
+        _report_session_quiesced(receiver, gen_rid, 3)
     assert transceiver.check_gen_transfer_status(None) == ([], [], [])
+    receiver.clear_session.assert_called_once_with(gen_rid)
     if aux is not None:
         assert aux.alloc_slot().id == 0
 
@@ -3446,8 +3458,11 @@ def test_recovery_gen_cancellation_preserves_tp_retirement_vote(monkeypatch) -> 
             kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
         )
 
-    for rank, (receiver, _, gen, _) in enumerate(ranks):
-        receiver.send_cancel_to_senders = Mock()
+    for rank, (receiver, session, gen, _) in enumerate(ranks):
+        session._sender_endpoints = {"ctx3", "ctx4"}
+        receiver.send_cancel_to_senders = Mock(
+            side_effect=lambda rid, endpoints, *, nonblocking=False: set(endpoints)
+        )
         gen._agent_recovery = gen._gen_need_sync = True
         gen._gen_allgather = lambda value, rank=rank: allgather(rank, value)
 
@@ -3460,6 +3475,8 @@ def test_recovery_gen_cancellation_preserves_tp_retirement_vote(monkeypatch) -> 
     assert all(rid in gen._recv_sessions for _, _, gen, _ in ranks)
 
     finish_writer(ranks[1][1], 4)
+    poll(([], [], []))
+    _report_session_quiesced(ranks[1][0], rid, 3)
     poll(([], [rid], []))
     assert all(not gen.has_inflight_transfer(req) for _, _, gen, req in ranks)
     assert all(req.state == LlmRequestState.DISAGG_TRANS_ERROR for _, _, _, req in ranks)
@@ -3704,9 +3721,14 @@ def test_cancelled_receive_drains_after_no_session_reply_and_sibling_result(monk
         kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
     )
     sender._add_req_info(rid, 0, info)
-    receiver.send_cancel_to_senders = Mock(
-        side_effect=lambda *_: sender._handle_cancel_session([MessageType.CANCEL_SESSION, b"131"])
-    )
+    session._sender_endpoints = {"ctx3", "ctx4"}
+
+    def notify_senders(request_id, endpoints, *, nonblocking=False):
+        if "ctx3" in endpoints:
+            sender._handle_cancel_session([MessageType.CANCEL_SESSION, str(request_id).encode()])
+        return set(endpoints)
+
+    receiver.send_cancel_to_senders = notify_senders
 
     assert not gen.cancel_request(request)
     kv_result, aux_result = [call.args[0] for call in dealer.send.call_args_list]
@@ -3719,6 +3741,8 @@ def test_cancelled_receive_drains_after_no_session_reply_and_sibling_result(monk
     session.process_kv_agent_result(
         4, 0, True, AgentResult.SUCCESS, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
     )
+    assert gen.check_gen_transfer_status(0) == ([], [], [])
+    _report_session_quiesced(receiver, rid, 3)
     assert gen.check_gen_transfer_status(0) == ([], [], [request])
     session.process_aux_agent_result(4, AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN)
     assert gen.check_gen_transfer_status(0) == ([], [], [])
@@ -3887,13 +3911,7 @@ def test_sync_receive_keeps_a_failed_receive_until_every_writer_has_reported(
 def test_failed_receive_stops_waiting_for_a_silent_writer(
     cancelled: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A writer that never reports (e.g. its process died) does not pin the receive for good.
-
-    A live writer is ended by its own context-side deadline well within two
-    transfer timeouts, so past that the failed receive is retired without it:
-    a worker that never acts on its own receive timeout (PP, or idle) would
-    otherwise hold its pages and slot forever.
-    """
+    """A failed receive ages out, but cancellation still requires proof from each writer."""
     monkeypatch.setattr(transfer_mod.tensorrt_llm.bindings, "global_steady_clock_now", lambda: 0)
     clock = {"t": 500.0}
     monkeypatch.setattr(transfer_mod.time, "monotonic", lambda: clock["t"])
@@ -3901,6 +3919,7 @@ def test_failed_receive_stops_waiting_for_a_silent_writer(
     timeout_s = 10.0
     receiver, session, transceiver, request = _two_writer_receive_failed_by_one(rid, timeout_s)
 
+    receiver.clear_session = Mock(wraps=receiver.clear_session)
     receiver.send_cancel_to_senders = Mock(return_value=set())
 
     assert transceiver.check_gen_transfer_status(0) == ([], [], [])  # the wait starts here
@@ -3919,6 +3938,11 @@ def test_failed_receive_stops_waiting_for_a_silent_writer(
         assert transceiver.check_gen_transfer_status(None) == ([], [], [])
         assert transceiver._recv_sessions == {rid: session}
         session.process_kv_agent_result(4, 0, True, AgentResult.FAILED, _KV_RESULT_REPORT_TOKEN)
+        assert session.has_transferring_tasks()
+        _report_session_quiesced(receiver, rid, 3)
+        assert transceiver.check_gen_transfer_status(0) == ([], [], [])
+        receiver.clear_session.assert_not_called()
+        _report_session_quiesced(receiver, rid, 4)
         assert not session.has_transferring_tasks()
         assert transceiver.check_gen_transfer_status(None) == ([], [], [request])
     else:
@@ -3926,6 +3950,10 @@ def test_failed_receive_stops_waiting_for_a_silent_writer(
         assert transceiver.check_gen_transfer_status(None) == ([], [rid], [])
         assert request.state == LlmRequestState.DISAGG_TRANS_ERROR
     assert rid not in receiver._sessions
+    if cancelled:
+        _report_session_quiesced(receiver, rid, 4)
+    assert transceiver.check_gen_transfer_status(0) == ([], [], [])
+    receiver.clear_session.assert_called_once_with(rid)
 
 
 @pytest.mark.cpu_only
@@ -5465,7 +5493,7 @@ def test_peer_load_failures_wait_for_receives_before_rebuilding_the_agent(monkey
 @pytest.mark.cpu_only
 def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monkeypatch):
     sender = SimpleNamespace(_agent_generation=0)
-    rank_info = SimpleNamespace(transfer_engine_info=b"agent-0")
+    rank_info = SimpleNamespace(transfer_engine_info=b"agent-0", cache_identity=None)
     rank_info.to_bytes = lambda: rank_info.transfer_engine_info
     receiver = _make_owned_receiver()
     receiver._recovery_sender = lambda: sender
@@ -5474,7 +5502,9 @@ def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monke
     receiver._sender_ep_instance_map = {}
     receiver._rank_info_auth_key = None
     receiver._rank_info_timeout_s = 60.0
-    sender_info = SimpleNamespace(sender_endpoints=["ctx0", "ctx1"], page_table=None)
+    sender_info = SimpleNamespace(
+        sender_endpoints=["ctx0", "ctx1"], page_table=None, cache_identity=None
+    )
     registrations = {"ctx0": [], "ctx1": []}
 
     def recover():

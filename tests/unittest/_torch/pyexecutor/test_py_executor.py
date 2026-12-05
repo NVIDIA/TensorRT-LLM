@@ -3041,6 +3041,9 @@ def test_nonzero_pp_rank_reconciles_local_only_disagg_allocations(
     executor.is_shutdown = False
     executor._handle_control_request = Mock()
     executor.kv_cache_transceiver = Mock()
+    executor.async_transfer_manager = Mock()
+    executor.async_transfer_manager.requests_in_transfer.return_value = {}
+    executor._pp_handoff_vote_idle = True
     executor._pad_attention_dp_dummy_request = Mock()
     executor._pp_retry_until_can_schedule = Mock()
     executor._mm_encoder_item_scheduling_enabled = False
