@@ -2,20 +2,32 @@
 # SPDX-License-Identifier: Apache-2.0
 import os
 from abc import ABC, abstractmethod
+from importlib.metadata import version as _package_version
 from typing import Callable, Dict, List, Optional, cast
 
 import llguidance
 import llguidance.torch
 import torch
 import xgrammar
+from packaging.version import Version
 
 from tensorrt_llm.llmapi.llm_args import GuidedDecodingConfig
 
 from ...bindings.executor import GuidedDecodingParams
 from ...logger import logger
 
+# llguidance 1.5 and later (checked up to 1.9.1) leave a matcher in a wrong state when a token is consumed straight
+# after a rollback (see LLGuidanceMatcher.accept_token). There is no upstream report to link; the first release that
+# fixes it makes test_llguidance_still_needs_the_rollback_workaround fail, which is the cue to delete the workaround.
+_LLGUIDANCE_STALE_AFTER_ROLLBACK = Version(
+    _package_version("llguidance")) >= Version("1.5")
+
 
 class GrammarMatcher(ABC):
+    # Whether filling a row changes what the matcher accepts afterwards, so that a build which skips fills (the native
+    # batch fill, or a rank that fills only its own rows) can end in another state than one that fills every row. True
+    # for xgrammar grammars with a token budget (``max_tokens``), which the fill enforces.
+    fill_changes_state: bool = False
 
     @abstractmethod
     def accept_token(self, token_id: int) -> bool:
@@ -56,12 +68,18 @@ class GrammarMatcherFactory(ABC):
         which runs without the GIL. Raises if any matcher fails, without saying which."""
         raise NotImplementedError
 
+    def close(self) -> None:
+        """Release what the factory keeps between calls (threads of the native batch fill)."""
+
 
 class XGrammarMatcher(GrammarMatcher):
 
-    def __init__(self, matcher: xgrammar.GrammarMatcher):
+    def __init__(self,
+                 matcher: xgrammar.GrammarMatcher,
+                 fill_changes_state: bool = False):
         super().__init__()
         self._matcher = matcher
+        self.fill_changes_state = fill_changes_state
 
     def accept_token(self, token_id: int) -> bool:
         return self._matcher.accept_token(token_id)
@@ -77,7 +95,7 @@ class XGrammarMatcher(GrammarMatcher):
         return self._matcher.is_terminated()
 
     def fork(self) -> "XGrammarMatcher":
-        return XGrammarMatcher(self._matcher.fork())
+        return XGrammarMatcher(self._matcher.fork(), self.fill_changes_state)
 
 
 class XGrammarMatcherFactory(GrammarMatcherFactory):
@@ -130,6 +148,9 @@ class XGrammarMatcherFactory(GrammarMatcherFactory):
         batch.batch_fill_next_token_bitmask([m._matcher for m in native],
                                             next_token_bitmask, indices)
 
+    def close(self) -> None:
+        self._batch_matchers.clear()
+
     def create(self,
                guided_decoding_params: GuidedDecodingParams) -> XGrammarMatcher:
         guide_type = guided_decoding_params.guide_type
@@ -154,7 +175,16 @@ class XGrammarMatcherFactory(GrammarMatcherFactory):
 
         matcher = xgrammar.GrammarMatcher(
             compiled_grammar, max_rollback_tokens=self.max_num_draft_tokens)
-        return XGrammarMatcher(matcher)
+        # A token budget is enforced while the mask is filled. Do not parse the guide: xgrammar accepts guides that
+        # json.loads rejects, and a unicode escape is the only other way to spell the key. A false positive (for example
+        # ``"max_tokens": null`` in a tool schema) only makes that request build row by row, as without the native
+        # fill.
+        fill_changes_state = (guide_type
+                              in (GuidedDecodingParams.GuideType.STRUCTURAL_TAG,
+                                  GuidedDecodingParams.GuideType.EBNF_GRAMMAR)
+                              and guide is not None
+                              and ("max_tokens" in guide or "\\u" in guide))
+        return XGrammarMatcher(matcher, fill_changes_state)
 
 
 class LLGuidanceMatcher(GrammarMatcher):
@@ -215,7 +245,7 @@ class LLGuidanceMatcher(GrammarMatcher):
             self._is_terminated = False
             num_tokens -= 1
         self._matcher.rollback(num_tokens)
-        if num_tokens > 0:
+        if num_tokens > 0 and _LLGUIDANCE_STALE_AFTER_ROLLBACK:
             self._stale_after_rollback = True
         self._check_err()
 
@@ -272,7 +302,9 @@ class LLGuidanceMatcherFactory(GrammarMatcherFactory):
         super().__init__()
         self._json_schema_lark = json_schema_lark
         self._vocab_size = vocab_size_padded
-        self._executors: Dict[int, llguidance.LLExecutor] = {}
+        # One executor, as large as the largest batch fill asked for so far (it keeps its threads until dropped).
+        self._executor: Optional[llguidance.LLExecutor] = None
+        self._executor_threads = 0
         if tokenizer is not None:
             self._tokenizer = tokenizer
             return
@@ -296,16 +328,19 @@ class LLGuidanceMatcherFactory(GrammarMatcherFactory):
                                       next_token_bitmask: torch.Tensor,
                                       indices: List[int],
                                       num_threads: int) -> None:
-        executor = self._executors.get(num_threads)
-        if executor is None:
-            executor = self._executors[num_threads] = llguidance.LLExecutor(
-                num_threads)
+        if self._executor is None or num_threads > self._executor_threads:
+            self._executor = llguidance.LLExecutor(num_threads)
+            self._executor_threads = num_threads
         native = cast(List[LLGuidanceMatcher], matchers)
         llguidance.torch.fill_next_token_bitmask_par(
-            executor, [(m._matcher, i) for m, i in zip(native, indices)],
+            self._executor, [(m._matcher, i) for m, i in zip(native, indices)],
             next_token_bitmask)
         for m in native:
             m.mask_filled()  # raises the error of a matcher whose mask failed
+
+    def close(self) -> None:
+        self._executor = None
+        self._executor_threads = 0
 
     def create(
             self,

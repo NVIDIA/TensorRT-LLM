@@ -180,6 +180,7 @@ def _make_decoder(backend, num_sequences, num_draft, missing="", native_threads=
 # --- dead-end check of a bitmask row ------------------------------------------------------------------------------
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("vocab_size_padded", [64, 65, 95])
 def test_rows_have_valid_token(vocab_size_padded):
     """A row is valid iff some bit below vocab_size_padded is set: every single bit counts (the sign bit too), and the
@@ -310,6 +311,44 @@ def test_native_batch_fill_equals_serial_fill(backend):
     assert per_request[-1].tolist() == [1, 1, 0, 0, 0] and serial.advanced[-1] == 3
     # the grammar really constrains: a build that skipped it would allow every token
     assert all(len(_allowed(row)) < _VOCAB for row in serial.rows)
+
+
+# A structural tag whose free text may take two tokens: the fill enforces the budget, so a build that skips a fill
+# can accept a token that one that fills refuses.
+_BUDGET = GuidedDecodingParams(
+    GuidedDecodingParams.GuideType.STRUCTURAL_TAG,
+    json.dumps(
+        {
+            "type": "structural_tag",
+            "format": {
+                "type": "tag",
+                "begin": "<a>",
+                "content": {"type": "any_text", "max_tokens": 2},
+                "end": "</a>",
+            },
+        }
+    ),
+)
+
+
+@needs_gpu
+def test_native_build_fills_every_row_of_a_request_with_a_token_budget():
+    """In a step that escalates to the native batch fill, requests whose fill changes their matcher are still built
+    row by row: the build equals the serial one, which stops at the draft token past the budget."""
+    num_draft = 6
+    json_request = (_JSON, ord("{"), _tokens('"name"'))
+    budgeted = (
+        _BUDGET,
+        ord("<"),
+        _tokens("a>xyz<"),
+    )  # "<a>", two free tokens, then "z" is past the budget
+    serial = _serial_and_native(
+        "xgrammar", [json_request, budgeted, budgeted, json_request], num_draft
+    )
+
+    per_request = serial.enabled.view(4, 1 + num_draft)
+    assert per_request[1].tolist() == [1, 1, 1, 1, 1, 0, 0] and serial.advanced[1] == 5
+    assert per_request[1].tolist() == per_request[2].tolist()
 
 
 @needs_gpu
@@ -819,6 +858,7 @@ def test_new_tokens_buffer_is_not_read_for_a_context_request(monkeypatch):
     assert (generation.new_token, generation.draft_tokens) == (11, [21, 22])
 
 
+@pytest.mark.cpu_only
 def test_build_threads_never_asks_mpi(monkeypatch):
     """The decoder exists on the last pipeline stage only, so sizing the native threads must not enter MPI."""
     import tensorrt_llm._utils as utils
@@ -846,6 +886,7 @@ def _matcher_allowed(matcher) -> List[int]:
     return _allowed(mask[0])
 
 
+@pytest.mark.cpu_only
 def test_llguidance_after_rollback_allows_what_a_fresh_matcher_allows():
     """Compute a mask, roll back, take the other branch of the grammar to the same lexer state: the mask must be the
     one a fresh matcher gives (llguidance >= 1.5.1 keeps the stale mask unless it is recomputed in between)."""
@@ -866,6 +907,7 @@ def test_llguidance_after_rollback_allows_what_a_fresh_matcher_allows():
     assert ord("c") in _matcher_allowed(matcher) and ord("b") not in _matcher_allowed(matcher)
 
 
+@pytest.mark.cpu_only
 def test_llguidance_mask_error_after_a_rollback_is_raised_not_hidden_by_eos():
     """llguidance records a failed mask computation without raising and then reports is_stopped(): accepting EOS
     must raise the error, not return True."""
@@ -881,6 +923,7 @@ def test_llguidance_mask_error_after_a_rollback_is_raised_not_hidden_by_eos():
         matcher.accept_token(_EOS)
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("ready_tokenizer", [False, True])
 def test_llguidance_rejects_ids_outside_the_vocabulary(ready_tokenizer):
     """An id outside the vocabulary is refused like in xgrammar and does not put the matcher into its permanent
@@ -896,6 +939,49 @@ def test_llguidance_rejects_ids_outside_the_vocabulary(ready_tokenizer):
 
     assert not any(matcher.accept_token(t) for t in (-1, _VOCAB, 1936880243))
     assert matcher.accept_token(ord("a")) and matcher.accept_token(ord("b"))
+
+
+@pytest.mark.cpu_only
+def test_llguidance_still_needs_the_rollback_workaround():
+    """The rollback workaround of LLGuidanceMatcher costs one mask computation per rolled-back request and step. This
+    reproduces the bug on the bare library matcher: when llguidance fixes it, this fails, and the workaround (and this
+    test) can go."""
+    grammar = 'start: branch\nbranch: "a" middle "b" | "x" middle "c"\nmiddle: /[0-9]+/\n'
+    factory = LLGuidanceMatcherFactory(_byte_vocab_config("llguidance"), _VOCAB)
+
+    def bare(text: str):
+        matcher = factory.create(
+            GuidedDecodingParams(GuidedDecodingParams.GuideType.EBNF_GRAMMAR, grammar)
+        )
+        for t in _tokens(text):
+            assert matcher._matcher.consume_token(t)
+        return matcher
+
+    stale = bare("a1")
+    _matcher_allowed(stale)  # computes (and caches) the mask of this state
+    stale._matcher.rollback(2)
+    assert stale._matcher.consume_token(ord("x")) and stale._matcher.consume_token(ord("1"))
+    assert _matcher_allowed(stale) != _matcher_allowed(bare("x1")), (
+        "llguidance no longer returns a stale mask after a rollback: remove _LLGUIDANCE_STALE_AFTER_ROLLBACK and "
+        "the recompute in LLGuidanceMatcher.accept_token"
+    )
+
+
+@pytest.mark.cpu_only
+def test_llguidance_native_fill_keeps_one_executor_and_close_releases_it():
+    """The factory sizes one executor to the largest batch fill asked for (every executor keeps its threads), and
+    close() drops it."""
+    factory = LLGuidanceMatcherFactory(_byte_vocab_config("llguidance"), _VOCAB)
+    matchers = [factory.create(_regex("[a-z]+")) for _ in range(2)]
+    mask = torch.zeros((2, math.ceil(_VOCAB / 32)), dtype=torch.int32)
+    largest = 0
+    for threads in (2, 5, 3, 16, 4):
+        largest = max(largest, threads)
+        factory.fill_next_token_bitmask_batch(matchers, mask, [0, 1], threads)
+        assert factory._executor_threads == largest
+    assert factory._executor is not None
+    factory.close()
+    assert factory._executor is None
 
 
 # --- rank split: two ranks played by two threads with stand-in MPI collectives ---------------------------------
@@ -1443,3 +1529,99 @@ def test_rank_split_an_owner_whose_fill_fails_fails_the_request_on_every_rank(mo
     # the cause is logged by the owner; every rank reports the failure the same way, from the shared slot words
     assert results[0][0] == results[1][0]
     assert all("failed on a rank" in message for _, message in results[0][0])
+
+
+def _budget_steps(decoder, tamper=None, steps=2):
+    """A context step creating four matchers (three with a token budget, one JSON), then generation steps in which a
+    budgeted request reaches its budget and drafts a token past it. Returns per step (failed, token mask, rows)."""
+    params = [_BUDGET, _BUDGET, _JSON, _BUDGET]
+    assert decoder._build(_context_step(params, 4, 3)) == []
+    if tamper is not None:
+        tamper(decoder)
+    results = []
+    for new, drafts in (
+        ("<<{<", ["a>x", "a>x", '"na', "a>x"]),
+        ("yymy", ["z</", "z</", 'e":', "z</"]),
+    )[:steps]:
+        step = _generation_step(params, _tokens(new), [_tokens(d) for d in drafts], 3)
+        failed = decoder._build(step)
+        n = step.num_bitmask_tokens
+        enabled = decoder.token_mask_host[:n].clone()
+        results.append((failed, enabled, decoder.bitmask_host[:n][enabled.bool()].clone()))
+    return results
+
+
+def _two_rank_budget_steps(ranks, tamper=None, steps=2):
+    from concurrent.futures import ThreadPoolExecutor
+
+    def run(rank, decoder):
+        hook = (lambda d: tamper(rank, d)) if tamper else None
+        return _budget_steps(decoder, hook, steps)
+
+    with ThreadPoolExecutor(2) as pool:
+        return [f.result() for f in [pool.submit(run, r, d) for r, d in enumerate(ranks)]]
+
+
+@needs_gpu
+@pytest.mark.parametrize("threads", [(0, 0), (2, 0), (0, 2)], ids=["serial", "rank0", "rank1"])
+def test_rank_split_with_a_token_budget_gives_every_rank_the_unsplit_build(monkeypatch, threads):
+    """A token budget makes the fill change the matcher, so a rank that skips the rows it does not own would accept
+    draft tokens another rank refuses. Every rank also fills those rows (into a scratch row), whatever its native
+    threads: no rank fails, and each enables exactly the rows of an unsplit build."""
+    reference = _budget_steps(
+        GuidedDecoder(
+            _byte_vocab_config("xgrammar"),
+            max_num_sequences=4,
+            vocab_size_padded=_VOCAB,
+            max_num_draft_tokens=3,
+        )
+    )
+    assert reference[1][1].view(4, 4)[0].tolist() == [
+        1,
+        0,
+        0,
+        0,
+    ]  # the budget refuses "z" in the second step
+    ranks = _two_rank_setup(monkeypatch)
+    for decoder, t in zip(ranks, threads):
+        _native_threads(decoder, t)
+    for per_step in _two_rank_budget_steps(ranks):
+        for (failed, enabled, rows), (_, ref_enabled, ref_rows) in zip(per_step, reference):
+            assert failed == []
+            assert torch.equal(enabled, ref_enabled) and torch.equal(rows, ref_rows)
+
+
+@needs_gpu
+def test_rank_split_fails_a_request_on_every_rank_when_the_ranks_built_different_rows(monkeypatch):
+    """Whatever makes two ranks accept different draft tokens (here one matcher refusing the first draft token on
+    one rank only), no rank decides alone: both fail the request, with the same message, and the others are built
+    as before."""
+    reference = _budget_steps(
+        GuidedDecoder(
+            _byte_vocab_config("xgrammar"),
+            max_num_sequences=4,
+            vocab_size_padded=_VOCAB,
+            max_num_draft_tokens=3,
+        ),
+        steps=1,
+    )
+    ranks = _two_rank_setup(monkeypatch)
+
+    def refuse_a_draft(rank, decoder):
+        if rank == 1:
+            matcher, accept, calls = (
+                decoder.grammar_matchers[2],
+                decoder.grammar_matchers[2].accept_token,
+                [],
+            )
+            matcher.accept_token = lambda t: (calls.append(t), accept(t) and len(calls) != 2)[1]
+
+    results = _two_rank_budget_steps(ranks, tamper=refuse_a_draft, steps=1)
+    expected = reference[0][1].clone()
+    expected[8:12] = 0  # the rows of request 102 (slot 2)
+    for [(failed, enabled, rows)] in results:
+        assert failed == [(102, "Guided decoding error: the ranks built different rows")]
+        assert torch.equal(enabled, expected)
+        assert torch.equal(
+            rows, reference[0][2][expected[reference[0][1].nonzero().flatten()].bool()]
+        )

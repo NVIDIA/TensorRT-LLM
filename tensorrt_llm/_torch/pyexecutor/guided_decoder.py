@@ -6,7 +6,7 @@ import os
 import time
 from dataclasses import dataclass
 from queue import Empty, Queue
-from typing import Callable, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 import llguidance
 import numpy as np
@@ -250,8 +250,9 @@ class _RankSplit:
         self.hard_limit_s = hard_limit_s  # None: wait for the peers as long as it takes
         self.slots = rows if slots is None else slots
         ctrl = -(
-            -(2 * size * self.STRIDE * 8 + rows * 8 + self.slots * 8) // 4096
-        ) * 4096  # counters, then one int64 tag per row, then one failure word per slot
+            -(2 * size * self.STRIDE * 8 + rows * 8 + self.slots * 8 +
+              size * self.slots * 8) // 4096
+        ) * 4096  # counters, then one int64 tag per row, one failure word per slot, one row count per rank and slot
         total = ctrl + rows * row_words * 4
         # rank 0 creates the segment first, then tells the others its name
         name = None
@@ -290,6 +291,11 @@ class _RankSplit:
                                    dtype=np.int64,
                                    buffer=self._shm.buf,
                                    offset=2 * size * self.STRIDE * 8 + rows * 8)
+        self.slot_rows = np.ndarray(
+            (size, self.slots),
+            dtype=np.int64,
+            buffer=self._shm.buf,
+            offset=2 * size * self.STRIDE * 8 + rows * 8 + self.slots * 8)
         self.buf = torch.frombuffer(self._shm.buf,
                                     dtype=torch.int32,
                                     count=rows * row_words,
@@ -301,6 +307,7 @@ class _RankSplit:
             self._ctr[:] = 0
             self.err[:] = 0
             self.slot_err[:] = 0
+            self.slot_rows[:] = 0
         mpi_allgather(None)  # counters zeroed before anyone starts
 
     def _fence(self) -> None:
@@ -355,6 +362,16 @@ class _RankSplit:
     def slot_failed(self, slot: int, tag: int) -> bool:
         """Whether any rank failed the request of ``slot`` in the batch with this tag (read after the exchange)."""
         return int(self.slot_err[slot]) == tag
+
+    def set_rows(self, slot: int, count: int) -> None:
+        """Say how many rows this rank built for the request of ``slot`` in the batch being built (call before
+        ``publish_and_wait``)."""
+        self.slot_rows[self.rank, slot] = (self.batch_tag << 20) | count
+
+    def rows_agree(self, slot: int) -> bool:
+        """Whether every rank built as many rows for the request of ``slot`` in this batch (read after the exchange)."""
+        words = self.slot_rows[:, slot]
+        return bool((words == words[0]).all())
 
     def mark_done(self) -> None:
         self._fence()
@@ -496,6 +513,8 @@ class GuidedDecoder:
         ]
         # Experimental: fill only this rank's share of the rows and take the others' rows from shared memory.
         self._split: Optional[_RankSplit] = None
+        self._scratch_row = torch.zeros((1, math.ceil(vocab_size_padded / 32)),
+                                        dtype=self.bitmask_dtype)
         self._split_batch = False  # whether the batch being built is split across the ranks
         if (rank_split is not None and rank_split[1] > 1
                 and self._supports_rank_split):
@@ -510,10 +529,14 @@ class GuidedDecoder:
                     f"Guided decoder: bitmask fills split across {rank_split[1]} ranks (rank {rank_split[0]})"
                 )
             else:
-                logger.warning(
-                    "Guided decoder: guided_decoding_rank_split is ignored: the job has "
+                raise ValueError(
+                    "guided_decoding_rank_split needs every rank of the job to be a tensor parallel rank: the job has "
                     f"{global_mpi_size()} ranks, not the {rank_split[1]} tensor parallel ranks"
                 )
+
+    def close(self) -> None:
+        """Release what the matcher factory keeps between builds (threads of the native batch fill)."""
+        self.grammar_matcher_factory.close()
 
     @property
     def _split_rows(self) -> _RankSplit:
@@ -640,6 +663,8 @@ class GuidedDecoder:
         tag = sp.batch_tag  # the tag of this batch, before publishing advances the counter
         failures: List[Tuple[int, str]] = []
         with nvtx_range_debug("Guided.exchange_rows"):
+            for req, _ in items:
+                sp.set_rows(req.seq_slot, len(self._filled_rows[req.seq_slot]))
             sp.publish_and_wait()
             # Only the rows reserved for guided requests were filled; the others stay as they are (their token mask
             # is 0, so the kernel skips them).
@@ -652,6 +677,8 @@ class GuidedDecoder:
                 tags = [int(sp.err[r]) for r in self._filled_rows[req.seq_slot]]
                 if sp.slot_failed(req.seq_slot, tag):
                     message = "the request failed on a rank"
+                elif not sp.rows_agree(req.seq_slot):
+                    message = "the ranks built different rows"
                 elif any(t not in (tag, tag + 1) for t in tags):
                     message = "a rank did not deliver a bitmask row"
                 elif any(t == tag + 1 for t in tags):
@@ -674,27 +701,27 @@ class GuidedDecoder:
         that row.
         """
         with nvtx_range_debug("Guided.validate_rows"):
-            rows = [
-                row for req, _ in items
-                for row in self._filled_rows[req.seq_slot]
-            ]
-            if not rows:
+            # The filled rows of a request are adjacent, starting at its offset; merge those of adjacent requests, and
+            # check each run in place (a view, no copy), so unguided rows between guided requests cost nothing.
+            runs: List[Tuple[int, int]] = []
+            for req, _ in items:
+                rows = self._filled_rows[req.seq_slot]
+                if not rows:
+                    continue
+                if runs and runs[-1][1] >= rows[0]:
+                    runs[-1] = (runs[-1][0], max(runs[-1][1], rows[-1] + 1))
+                else:
+                    runs.append((rows[0], rows[-1] + 1))
+            if not runs:
                 return []
-            last_row = max(rows)
-            if len(rows) == last_row + 1:
-                # The filled rows are the first ones (a batch of guided requests only): check them in place.
-                ok = rows_have_valid_token(
-                    self.bitmask_host[:last_row + 1].numpy(),
-                    self.vocab_size_padded)
-            else:
-                # Mixed batch: gather the filled rows with one index op; unfilled rows are never read below.
-                gathered = rows_have_valid_token(
-                    self.bitmask_host.index_select(
-                        0, torch.tensor(rows, dtype=torch.long)).numpy(),
-                    self.vocab_size_padded)
-                ok = [False] * (last_row + 1)
-                for row, valid in zip(rows, gathered):
-                    ok[row] = valid
+            bitmask = self.bitmask_host.numpy()
+            ok: Dict[int, bool] = {}
+            for start, stop in runs:
+                ok.update(
+                    zip(
+                        range(start, stop),
+                        rows_have_valid_token(bitmask[start:stop],
+                                              self.vocab_size_padded)))
         failures: List[Tuple[int, str]] = []
         for req, offset in items:
             slot = req.seq_slot
@@ -822,6 +849,12 @@ class GuidedDecoder:
         job = self._start_request(req, offset, requests, failures)
         if job is None:
             return
+        self._build_job(job, failures)
+
+    def _build_job(self, job: _RowJob,
+                   failures: List[Tuple[int, Tuple[int, str]]]) -> None:
+        """Fill the rows of a started request one after another."""
+        req, offset = job.req, job.offset
         self._last_matcher = job.matcher
         try:
             row = offset
@@ -944,6 +977,10 @@ class GuidedDecoder:
             job = self._start_request(req, offset, requests, failures)
             if job is None:
                 continue
+            if job.matcher.fill_changes_state:
+                # Its fill changes what the matcher accepts next, so every row is filled in order (on every rank).
+                self._build_job(job, failures)
+                continue
             rows = [offset]
             try:
                 copies = []
@@ -964,6 +1001,12 @@ class GuidedDecoder:
                 self._fail_request(req, offset, e, failures)
                 continue
             jobs.append((job, copies, rows))
+        if not any(copies for _, copies, _ in jobs):
+            for job, _, rows in jobs:  # nothing to fill here (or on this rank), but the rows still count
+                for row in rows:
+                    self._mark_filled(job, row)
+                self._finish_request(job.req)
+            return ok
         failed_jobs = set()
         try:
             with nvtx_range_debug("Guided.fill_batch"):
@@ -1008,7 +1051,17 @@ class GuidedDecoder:
         """
         sp = self._split_rows
         if not sp.owns(row):
-            return False  # another rank fills this row
+            if job.matcher.fill_changes_state:
+                # The fill moves the matcher on (a token budget): do it on this rank too, into a scratch row that is
+                # never published, so every rank accepts the same draft tokens.
+                try:
+                    job.matcher.fill_next_token_bitmask(self._scratch_row, 0)
+                except Exception as e:
+                    logger.error(
+                        f"Request {job.req.request_id} at slot {job.slot} failed to fill a bitmask row: {e}"
+                    )
+                    sp.fail_slot(job.slot)
+            return False  # another rank fills this row into the shared bitmask
         tag = sp.batch_tag
         try:
             with nvtx_range_debug("Guided.fill_row"):

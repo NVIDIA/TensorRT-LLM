@@ -1073,9 +1073,11 @@ def test_rejection_sampling_still_gated_on_context_parallel():
     "DSparkDecodingConfig"
 ])
 def test_rejection_sampling_guided_decoding_gate(monkeypatch, config_cls):
-    """Guided decoding with rejection sampling is allowed for DSpark only: its verification runs against the
-    grammar-masked target and its workers roll the matcher back. DSpark shares is_parallel_draft() with PARD and
-    DFlash, which stay gated like MTP."""
+    """Guided decoding with rejection sampling is allowed for DSpark only.
+
+    Its verification runs against the grammar-masked target and its workers roll the matcher back.
+    DSpark shares is_parallel_draft() with PARD and DFlash, which stay gated like MTP.
+    """
     import tensorrt_llm._torch.flashinfer_utils as fi_utils
     from tensorrt_llm.llmapi import llm_args
     monkeypatch.setattr(fi_utils, "IS_FLASHINFER_AVAILABLE", True)
