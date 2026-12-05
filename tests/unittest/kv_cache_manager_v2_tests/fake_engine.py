@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import itertools
+import array
+import ctypes
 import os
 import sys
 from collections.abc import Sequence
@@ -25,12 +26,10 @@ if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
         BAD_PAGE_INDEX,
         NDEBUG,
         AttentionLayerConfig,
-        BeamIndex,
         CudaStream,
         DataRole,
         KVCacheManagerConfig,
         LayerId,
-        MemAddress,
         PageIndexMode,
         SsmLayerConfig,
         TokenIdExt,
@@ -41,12 +40,10 @@ else:
         BAD_PAGE_INDEX,
         NDEBUG,
         AttentionLayerConfig,
-        BeamIndex,
         CudaStream,
         DataRole,
         KVCacheManagerConfig,
         LayerId,
-        MemAddress,
         PageIndexMode,
         SsmLayerConfig,
         TokenIdExt,
@@ -61,11 +58,9 @@ if _ADDED_TEST_DIR:
     sys.path.insert(0, _TEST_DIR)
 try:
     from cuda_test_utils import (  # noqa: E402
-        HalfOpenRange,
         div_up,
         exact_div,
         get_uniform_attribute,
-        intersect,
         temporary_sys_path,
         typed_range,
         value_or,
@@ -74,8 +69,23 @@ finally:
     if _ADDED_TEST_DIR:
         sys.path.remove(_TEST_DIR)
 
-with temporary_sys_path(_TEST_DIR):
-    from kernels import check_values, fill_values
+if TYPE_CHECKING:
+    from kv_cache_manager_v2_tests.kernels import (
+        VALUE_TASK_STRUCT,
+        Value,
+        check_values_batch,
+        encode_token,
+        fill_values_batch,
+    )
+else:
+    with temporary_sys_path(_TEST_DIR):
+        from kernels import (
+            VALUE_TASK_STRUCT,
+            Value,
+            check_values_batch,
+            encode_token,
+            fill_values_batch,
+        )
 
 
 class Step(NamedTuple):
@@ -95,6 +105,22 @@ class Role:
 
 roles = (Role.KEY, Role.VALUE, Role.KEY_BLOCK_QUANT, Role.VALUE_BLOCK_QUANT)
 
+_VALUE_SIZE = ctypes.sizeof(Value)
+_PACK_TASK = VALUE_TASK_STRUCT.pack
+
+
+class _BufferSpec(NamedTuple):
+    layer_id: LayerId
+    buf_id: int
+    role: DataRole
+    buf_size: int
+    is_ssm: bool
+    tokens_per_block: int
+    token_bytes: int
+    values_per_head: int
+    window_size: int | None
+    sink: int
+
 
 class FakeEngine:
     cfg: KVCacheManagerConfig
@@ -113,6 +139,34 @@ class FakeEngine:
         }
 
     @cached_property
+    def _buffer_specs(self) -> tuple[_BufferSpec, ...]:
+        specs: list[_BufferSpec] = []
+        for layer_cfg in sorted(self.cfg.layers, key=lambda layer: layer.layer_id):
+            is_ssm = isinstance(layer_cfg, SsmLayerConfig)
+            window_size = None if is_ssm else layer_cfg.window_size
+            sink = 0 if is_ssm else value_or(layer_cfg.num_sink_tokens, 0)
+            for buf_id, buf in enumerate(layer_cfg.buffers):
+                tpb = 1 if is_ssm else (buf.tokens_per_block_override or self.cfg.tokens_per_block)
+                token_bytes = buf.size if is_ssm else exact_div(buf.size, tpb)
+                head_bytes = exact_div(token_bytes, self.num_heads)
+                values_per_head = exact_div(head_bytes, _VALUE_SIZE)
+                specs.append(
+                    _BufferSpec(
+                        layer_id=layer_cfg.layer_id,
+                        buf_id=buf_id,
+                        role=buf.role,
+                        buf_size=buf.size,
+                        is_ssm=is_ssm,
+                        tokens_per_block=tpb,
+                        token_bytes=token_bytes,
+                        values_per_head=values_per_head,
+                        window_size=window_size,
+                        sink=sink,
+                    )
+                )
+        return tuple(specs)
+
+    @cached_property
     def layers(self) -> dict[LayerId, AttentionLayerConfig | SsmLayerConfig]:
         return {
             layer.layer_id: layer
@@ -122,173 +176,191 @@ class FakeEngine:
     def execute(self, batch: Sequence[Step], stream: CudaStream) -> None:
         assert batch
         manager = get_uniform_attribute(batch, lambda step: step.kv_cache.manager)
-        for kv_cache, input, history in batch:
-            for layer_id, layer_cfg in self.layers.items():
-                for buf_id, buf in enumerate(layer_cfg.buffers):
-                    role = buf.role
-                    assert (
-                        NDEBUG
-                        or isinstance(layer_cfg, SsmLayerConfig)
-                        or buf.size == manager.get_page_stride(layer_id, role)
-                    )
-                    for beam in typed_range(kv_cache.beam_width):
-                        # check history
-                        self._check_pages(kv_cache, layer_id, buf_id, beam, history, stream)
-                        # write new token
-                        if input:
-                            self._write_new_tokens(
-                                kv_cache, len(history), layer_id, buf_id, beam, input, stream
+
+        # Query static per-(layer, buffer) manager metadata once per execute() call.
+        buf_meta = []
+        for spec in self._buffer_specs:
+            stride = manager.get_page_stride(spec.layer_id, spec.role)
+            assert NDEBUG or spec.is_ssm or spec.buf_size == stride
+            lc_id = manager.get_layer_group_id(spec.layer_id)
+            converter = manager.get_page_index_converter(spec.layer_id, spec.role)
+            buf_meta.append((spec, lc_id, stride, converter))
+
+        pool_cache: dict[tuple[LayerId, DataRole, PageIndexMode], int] = {}
+        check_tokens = array.array("I")
+        fill_tokens = array.array("I")
+        check_tasks = bytearray()
+        fill_tasks = bytearray()
+        num_check_tasks = 0
+        num_fill_tasks = 0
+        num_heads = self.num_heads
+        pack = _PACK_TASK
+        bad = BAD_PAGE_INDEX
+
+        for kv_cache, inp, history in batch:
+            history_len = len(history)
+            input_len = len(inp)
+            hist_base = len(check_tokens)
+            if history_len:
+                check_tokens.extend(encode_token(t) for t in history)
+            inp_base = len(fill_tokens)
+            if input_len:
+                fill_tokens.extend(encode_token(t) for t in inp)
+
+            capacity = kv_cache.capacity
+            kv_history_len = kv_cache.history_length
+
+            lc_state: dict[object, tuple[PageIndexMode, object, object]] = {}
+            for beam in typed_range(kv_cache.beam_width):
+                base_pages_cache: dict[tuple[object, bool], object] = {}
+                for spec, lc_id, stride, converter in buf_meta:
+                    state = lc_state.get(lc_id)
+                    if state is None:
+                        index_mode = (
+                            PageIndexMode.SHARED
+                            if kv_cache.supports_index_mode(PageIndexMode.SHARED, lc_id)
+                            else PageIndexMode.PER_LAYER
+                        )
+                        scratch_range = kv_cache.get_swa_scratch_range(lc_id) or None
+                        scratch_slots = kv_cache.get_scratch_slots(lc_id)
+                        state = (index_mode, scratch_range, scratch_slots)
+                        lc_state[lc_id] = state
+                    else:
+                        index_mode, scratch_range, scratch_slots = state
+
+                    pool_key = (spec.layer_id, spec.role, index_mode)
+                    pool = pool_cache.get(pool_key)
+                    if pool is None:
+                        pool = int(
+                            manager.get_mem_pool_base_address(spec.layer_id, spec.role, index_mode)
+                        )
+                        pool_cache[pool_key] = pool
+
+                    layer_id = int(spec.layer_id)
+                    buf_id = spec.buf_id
+                    beam_int = int(beam)
+                    tpb = spec.tokens_per_block
+                    vph = spec.values_per_head
+
+                    if spec.is_ssm:
+                        ssm_key = (lc_id, True)
+                        ssm_idx = base_pages_cache.get(ssm_key)
+                        if ssm_idx is None:
+                            ssm_idx = kv_cache.get_ssm_block_base_index(lc_id, beam)
+                            base_pages_cache[ssm_key] = ssm_idx
+                        if history_len and ssm_idx != bad:
+                            pages = converter([ssm_idx], index_mode, scratch_range, scratch_slots)
+                            page = pages[0]
+                            if page != bad:
+                                check_tasks.extend(
+                                    pack(
+                                        pool + stride * page,
+                                        vph,
+                                        num_heads,
+                                        1,
+                                        layer_id,
+                                        buf_id,
+                                        beam_int,
+                                        hist_base + history_len - 1,
+                                        1,
+                                    )
+                                )
+                                num_check_tasks += 1
+                        if input_len:
+                            assert ssm_idx != bad
+                            pages = converter([ssm_idx], index_mode, scratch_range, scratch_slots)
+                            page = pages[0]
+                            assert page != bad
+                            fill_tasks.extend(
+                                pack(
+                                    pool + stride * page,
+                                    vph,
+                                    num_heads,
+                                    1,
+                                    layer_id,
+                                    buf_id,
+                                    beam_int,
+                                    inp_base + input_len - 1,
+                                    1,
+                                )
                             )
+                            num_fill_tasks += 1
+                        continue
 
-    def _check_pages(
-        self,
-        kv_cache: _KVCache,
-        layer_id: LayerId,
-        buf_id: int,
-        beam: BeamIndex,
-        history: Sequence[TokenIdExt],
-        stream: CudaStream,
-    ):
-        manager = kv_cache.manager
-        layer_cfg = self.layers[layer_id]
-        buf = layer_cfg.buffers[buf_id]
-        role = buf.role
-        is_ssm = isinstance(layer_cfg, SsmLayerConfig)
-        tokens_per_block = 1 if is_ssm else self.tokens_per_block_map[layer_id][buf_id]
-        token_bytes = buf.size if is_ssm else exact_div(buf.size, tokens_per_block)
-        lc_id = manager.get_layer_group_id(layer_id)
-        index_mode = (
-            PageIndexMode.SHARED
-            if kv_cache.supports_index_mode(PageIndexMode.SHARED, lc_id)
-            else PageIndexMode.PER_LAYER
-        )
-        pool = manager.get_mem_pool_base_address(layer_id, role, index_mode)
-        stride = manager.get_page_stride(layer_id, role)
-        if is_ssm:
-            # SSM: only one page (the SSM slot), only check the last history token
-            if not history:
-                return
-            ssm_idx = kv_cache.get_ssm_block_base_index(lc_id, beam)
-            base_pages = [ssm_idx] if ssm_idx != BAD_PAGE_INDEX else []
-            history = history[-1:]
-        else:
-            base_pages = kv_cache.get_base_page_indices(lc_id, beam)
-        page_converter = manager.get_page_index_converter(layer_id, role)
-        pages = page_converter(
-            base_pages,
-            index_mode,
-            kv_cache.get_swa_scratch_range(lc_id) or None,
-            kv_cache.get_scratch_slots(lc_id),
-        )
-        capacity = kv_cache.capacity
-        history_len = len(history)
-        if is_ssm:
-            window = HalfOpenRange(0, 1)
-            sink = 0
-        else:
-            window = (
-                HalfOpenRange(0, capacity)
-                if layer_cfg.window_size is None
-                else HalfOpenRange(max(0, history_len + 1 - layer_cfg.window_size), capacity)
-            )
-            sink = value_or(layer_cfg.num_sink_tokens, 0)
-        # check history
-        for ordinal, page in enumerate(pages):
-            if page == BAD_PAGE_INDEX or tokens_per_block * ordinal >= (1 if is_ssm else capacity):
-                continue
-            page_range = HalfOpenRange(tokens_per_block * ordinal, tokens_per_block * (ordinal + 1))
-            need_page = intersect(page_range, HalfOpenRange(0, sink)) or intersect(
-                page_range, window
-            )
-            if need_page:
-                assert page != BAD_PAGE_INDEX
-            else:
-                assert kv_cache.history_length != history_len or page == BAD_PAGE_INDEX
-            addr = MemAddress(pool + stride * page)
-            tokens = history[tokens_per_block * ordinal : tokens_per_block * (ordinal + 1)]
-            head_bytes = exact_div(token_bytes, self.num_heads)
-            check_values(
-                addr,
-                head_bytes,
-                self.num_heads,
-                tokens_per_block,
-                layer_id,
-                buf_id,
-                beam,
-                tokens,
-                stream,
-            )
+                    attn_key = (lc_id, False)
+                    base_pages = base_pages_cache.get(attn_key)
+                    if base_pages is None:
+                        base_pages = kv_cache.get_base_page_indices(lc_id, beam)
+                        base_pages_cache[attn_key] = base_pages
 
-    def _write_new_tokens(
-        self,
-        kv_cache: _KVCache,
-        history_len: int,
-        layer_id: LayerId,
-        buf_id: int,
-        beam: BeamIndex,
-        input: Sequence[TokenIdExt],
-        stream: CudaStream,
-    ):
-        manager = kv_cache.manager
-        layer_cfg = self.layers[layer_id]
-        buf = layer_cfg.buffers[buf_id]
-        role = buf.role
-        is_ssm = isinstance(layer_cfg, SsmLayerConfig)
-        tokens_per_block = 1 if is_ssm else self.tokens_per_block_map[layer_id][buf_id]
-        token_bytes = buf.size if is_ssm else exact_div(buf.size, tokens_per_block)
-        lc_id = manager.get_layer_group_id(layer_id)
-        index_mode = (
-            PageIndexMode.SHARED
-            if kv_cache.supports_index_mode(PageIndexMode.SHARED, lc_id)
-            else PageIndexMode.PER_LAYER
-        )
-        pool = manager.get_mem_pool_base_address(layer_id, role, index_mode)
-        stride = manager.get_page_stride(layer_id, role)
-        if is_ssm:
-            # SSM: write only the last input token at position 0 of the SSM page
-            ssm_idx = kv_cache.get_ssm_block_base_index(lc_id, beam)
-            assert ssm_idx != BAD_PAGE_INDEX
-            base_pages = [ssm_idx]
-            input = input[-1:]
-            history_len = 0
-        else:
-            base_pages = kv_cache.get_base_page_indices(lc_id, beam)[
-                : div_up(history_len + len(input), tokens_per_block)
-            ]
-        page_converter = manager.get_page_index_converter(layer_id, role)
-        pages = page_converter(
-            base_pages,
-            index_mode,
-            kv_cache.get_swa_scratch_range(lc_id) or None,
-            kv_cache.get_scratch_slots(lc_id),
-        )
-        capacity = kv_cache.capacity
-        input_range = HalfOpenRange(history_len, history_len + len(input))
-        if not is_ssm:
-            assert input_range[1] <= capacity
-        ordinal_beg = input_range[0] // tokens_per_block
-        pages = itertools.islice(pages, ordinal_beg, div_up(input_range[1], tokens_per_block))
-        ordinal = None
-        for i, page in enumerate(pages):
-            ordinal = ordinal_beg + i
-            assert page != BAD_PAGE_INDEX
-            page_range = HalfOpenRange(tokens_per_block * ordinal, tokens_per_block * (ordinal + 1))
-            batch_range = tuple(i for i in intersect(input_range, page_range))
-            assert batch_range
-            tokens = input[(batch_range[0] - history_len) : (batch_range[1] - history_len)]
-            addr = MemAddress(
-                pool + stride * page + token_bytes * (batch_range[0] % tokens_per_block)
-            )
-            head_bytes = exact_div(token_bytes, self.num_heads)
-            fill_values(
-                addr,
-                head_bytes,
-                self.num_heads,
-                tokens_per_block,
-                layer_id,
-                buf_id,
-                beam,
-                tokens,
-                stream,
-            )
-        assert ordinal is None or ordinal + 1 == div_up(input_range[1], tokens_per_block)
+                    pages = converter(base_pages, index_mode, scratch_range, scratch_slots)
+
+                    # Check history pages.
+                    win_beg = (
+                        0
+                        if spec.window_size is None
+                        else max(0, history_len + 1 - spec.window_size)
+                    )
+                    sink = spec.sink
+                    for ordinal, page in enumerate(pages):
+                        p_beg = tpb * ordinal
+                        if page == bad or p_beg >= capacity:
+                            continue
+                        p_end = p_beg + tpb
+                        need_page = (p_beg < sink and 0 < p_end) or (
+                            p_beg < capacity and win_beg < min(p_end, capacity)
+                        )
+                        if not need_page:
+                            assert kv_history_len != history_len or page == bad
+                        if p_beg < history_len:
+                            n_tok = min(p_end, history_len) - p_beg
+                            check_tasks.extend(
+                                pack(
+                                    pool + stride * page,
+                                    vph,
+                                    num_heads,
+                                    tpb,
+                                    layer_id,
+                                    buf_id,
+                                    beam_int,
+                                    hist_base + p_beg,
+                                    n_tok,
+                                )
+                            )
+                            num_check_tasks += 1
+
+                    # Write new tokens.
+                    if input_len:
+                        inp_end = history_len + input_len
+                        assert inp_end <= capacity
+                        ord_beg = history_len // tpb
+                        ord_end = div_up(inp_end, tpb)
+                        token_bytes = spec.token_bytes
+                        last_ord = None
+                        for ordinal in range(ord_beg, min(ord_end, len(pages))):
+                            last_ord = ordinal
+                            page = pages[ordinal]
+                            assert page != bad
+                            b_beg = max(history_len, ordinal * tpb)
+                            b_end = min(inp_end, (ordinal + 1) * tpb)
+                            assert b_beg < b_end
+                            fill_tasks.extend(
+                                pack(
+                                    pool + stride * page + token_bytes * (b_beg % tpb),
+                                    vph,
+                                    num_heads,
+                                    tpb,
+                                    layer_id,
+                                    buf_id,
+                                    beam_int,
+                                    inp_base + (b_beg - history_len),
+                                    b_end - b_beg,
+                                )
+                            )
+                            num_fill_tasks += 1
+                        assert last_ord is None or last_ord + 1 == ord_end
+
+        if num_check_tasks:
+            check_values_batch(check_tasks, num_check_tasks, check_tokens, stream)
+        if num_fill_tasks:
+            fill_values_batch(fill_tasks, num_fill_tasks, fill_tokens, stream)
