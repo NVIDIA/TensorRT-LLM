@@ -30,7 +30,8 @@ from ..conversation_params import ConversationParams
 from ..disaggregated_params import DisaggregatedParams
 from ..llmapi.llm_args import BaseLlmArgs, TorchLlmArgs
 from ..llmapi.llm_utils import KvCacheRetentionConfig
-from ..llmapi.mpi_session import (MpiSession, external_mpi_comm_available,
+from ..llmapi.mpi_session import (ENABLE_MULTI_DEVICE, MpiSession,
+                                  external_mpi_comm_available,
                                   need_spawn_mpi_workers)
 from ..llmapi.tokenizer import TokenizerBase
 from ..llmapi.utils import (enable_llm_debug,
@@ -707,7 +708,11 @@ class GenerationExecutor(ABC):
         # Partition the workload to multiple processes for streaming performance.
         # While this requires users to protect their entrypoint to
         # `if __name__ == "__main__":`.
-        if not platform.system() == 'Windows':
+        # mpi4py is unavailable on Windows and in builds without multi-device
+        # support, so those spawn the worker with a ProcessPoolExecutorSession,
+        # unless the caller supplied a session of its own.
+        if platform.system() != 'Windows' and (ENABLE_MULTI_DEVICE
+                                               or mpi_session is not None):
             if orchestrator_is_rpc:
                 return GenerationExecutor._create_rpc_executor(
                     worker_kwargs,
@@ -724,8 +729,14 @@ class GenerationExecutor(ABC):
                 is_llm_executor=is_llm_executor,
                 use_worker=False)
         else:
+            if orchestrator_is_rpc and platform.system() != 'Windows':
+                # The RPC proxy creates an MpiPoolSession when given none,
+                # and this build has no mpi4py to back it.
+                raise ValueError(
+                    "orchestrator_type='rpc' needs multi-device support "
+                    "(mpi4py) when no mpi_session is supplied; this build "
+                    "has ENABLE_MULTI_DEVICE off")
             ctx = multiprocessing.get_context("spawn")
-            # The ProcessPoolExecutorSession is used to support Windows, as mpi4py cannot.
             mpi_session = ProcessPoolExecutorSession(n_workers=1,
                                                      mp_context=ctx)
             # TODO: add rpc worker here
