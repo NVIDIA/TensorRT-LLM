@@ -9,6 +9,11 @@ where it applies and creates the group's receive buffers (an MNNVL workspace eve
 Opt-in: ``TRTLLM_K31_HELIX_FUSED_VALUE_MAX_M`` rows (0, the default, keeps the generic path and
 loads nothing of the kernel). Every rank of the group must see the same value, like every other
 setting of the group.
+
+``TRTLLM_K31_HELIX_FUSED_VALUE_DEDICATED_PUSHERS=1`` (off by default) gives a rank's launch
+push-only CTAs for the whole push (``K31HelixValueKernel``'s ``dedicated_pushers``): a merging CTA
+loads its V weight and forms its gate's sigmoid beside the push instead of ahead of its share of
+it, so the peers get the rows they wait for earlier. The values are the same bit for bit.
 """
 
 import os
@@ -19,6 +24,7 @@ import torch
 from tensorrt_llm.logger import logger
 
 _SWITCH = "TRTLLM_K31_HELIX_FUSED_VALUE_MAX_M"
+_DEDICATED_PUSHERS = "TRTLLM_K31_HELIX_FUSED_VALUE_DEDICATED_PUSHERS"
 
 # The workspaces of this process's models: (weak reference to a model's Helix mapping, its
 # workspaces by head shapes; ``None`` where the group's setup failed).
@@ -47,6 +53,10 @@ def _switch_rows() -> int:
     if rows < 0:
         raise ValueError(f"{_SWITCH} must be >= 0, got {rows}")
     return rows
+
+
+def _dedicated_pushers() -> bool:
+    return os.environ.get(_DEDICATED_PUSHERS, "0") == "1"
 
 
 def helix_fused_value_rows(mapping) -> int:
@@ -127,7 +137,13 @@ def get_helix_fused_value(mapping, rows: int, heads: int, latent: int, value: in
             buffers = [handle.get_uc_buffer(r, (size,), torch.uint8, 0) for r in range(world)]
             # Compiles the kernels: a rank that compiled one in its first step would hold its
             # peers, whose merges already wait for its pushes, for the length of the compilation.
-            workspace = hv.K31HelixValue(buffers, group.tp_rank, hv.MAX_ROWS, heads)
+            workspace = hv.K31HelixValue(
+                buffers,
+                group.tp_rank,
+                hv.MAX_ROWS,
+                heads,
+                dedicated_pushers=_dedicated_pushers(),
+            )
             workspace.arm()
             torch.cuda.synchronize()
             workspace.handle = handle
@@ -149,7 +165,7 @@ def get_helix_fused_value(mapping, rows: int, heads: int, latent: int, value: in
         # Once per model and rank.
         logger.info(
             f"Helix fused value exchange on: cp {world}, rank {group.tp_rank}, {heads} heads, "
-            f"<= {rows} rows."
+            f"<= {rows} rows{', dedicated pushers' if workspace.dedicated_pushers else ''}."
         )
     workspaces[key] = workspace
     return workspace
