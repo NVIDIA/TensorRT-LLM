@@ -28,7 +28,7 @@ from moduleperf.recipes.subgraph import ChainStage, load_impl
 RECIPE_MODULES: Mapping[str, str] = {
     "inkling2_router_experts_nvfp4": "moduleperf.recipes.v2_inkling2_moe",
     "beam_router_experts_nvfp4": "moduleperf.recipes.v2_beam_moe",
-    "glm5_next_decode_moe_fp8": "moduleperf.recipes.v2_glm5_next_moe",
+    "glm5_next_router_experts_fp8": "moduleperf.recipes.v2_glm5_next_moe",
 }
 
 

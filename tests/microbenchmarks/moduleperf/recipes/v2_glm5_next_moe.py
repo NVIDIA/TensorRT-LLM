@@ -18,7 +18,9 @@ The TP all-reduce is excluded. Production holds all 288 experts on every rank
 (ffn.py:240 ``local_expert_offset`` 0); a rank's EP window is
 ``local_expert_offset = ep_rank * local_num_experts`` with ``moe_ep_size == 1``.
 ``decode_moe`` is compiled for H 4096, E 288, I_local 512 (decode_moe.py:119-131),
-so rows of at most 4 tokens require ``moe_tp_size == 4``.
+so ranks of at most 4 rows require ``moe_tp_size == 4``. Each rank's row count
+(``per_rank_num_tokens`` when set) picks its branch; every rank of a case must
+take the same one.
 
 Weights are ``synthetic_random`` in the production ``MoeWeights`` layout
 (ffn.py:66-77, 108-150): routed ``w31`` ``[E, 2I, H]`` E4M3 rows ``[up; gate]``,
@@ -49,7 +51,7 @@ from moduleperf.adapters.moe_op import (
 )
 from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
 
-RECIPE_NAME = "glm5_next_decode_moe_fp8"
+RECIPE_NAME = "glm5_next_router_experts_fp8"
 QUANT = "FP8_BLOCK_SCALES"
 LAYOUT_VERSION = "glm5_next_fp8_block/v1"
 BLOCK = 128
@@ -118,6 +120,19 @@ def experts_path(num_tokens: int) -> str:
     return "decode_moe" if num_tokens <= DECODE_MOE_ROWS else "fp8_block_scale_moe_runner"
 
 
+def case_experts_path(case: CaseSpec) -> str:
+    """The branch every rank takes; each rank's row count picks it (ffn.py:200)."""
+    per_rank = case.workload.get("per_rank_num_tokens")
+    counts = list(per_rank) if per_rank is not None else [case.workload["num_tokens"]]
+    paths = {experts_path(int(n)) for n in counts}
+    if len(paths) != 1:
+        raise ValueError(
+            f"per-rank row counts {counts} take different MoeLayer.partial branches "
+            f"(decode_moe for at most {DECODE_MOE_ROWS} rows); use counts on one side"
+        )
+    return paths.pop()
+
+
 def specialize(case: CaseSpec) -> CaseSpec:
     config = dict(case.config)
     if config["backend"] not in {"", RECIPE_NAME}:
@@ -135,7 +150,7 @@ def specialize(case: CaseSpec) -> CaseSpec:
             "swiglu_limit": geometry.swiglu_limit,
             "local_num_experts": geometry.num_experts // config["moe_ep_size"],
             "local_intermediate_size": geometry.intermediate_size // config["moe_tp_size"],
-            "experts_path": experts_path(case.workload["num_tokens"]),
+            "experts_path": case_experts_path(case),
         }
     )
     workload = dict(case.workload)
@@ -163,8 +178,8 @@ def validate(case: CaseSpec) -> None:
         raise ValueError(f"local intermediate {config['local_intermediate_size']} % {BLOCK} != 0")
     if config["experts_path"] == "decode_moe" and config["local_intermediate_size"] != 512:
         raise ValueError(
-            "decode_moe is compiled for I_local 512 (decode_moe.py:131); rows of at most "
-            f"{DECODE_MOE_ROWS} tokens require moe_tp_size 4"
+            "decode_moe is compiled for I_local 512 (decode_moe.py:131); ranks with at most "
+            f"{DECODE_MOE_ROWS} rows require moe_tp_size 4"
         )
 
 

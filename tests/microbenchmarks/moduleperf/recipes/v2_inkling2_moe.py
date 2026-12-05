@@ -465,8 +465,6 @@ def validate(case: CaseSpec) -> None:
     """Raise ValueError for a specialized row this recipe cannot measure."""
     geometry = get_geometry(case.model)
     validate_layout_geometry(geometry.hidden_size, geometry.intermediate_size)
-    if case.config["moe_tp_size"] != 1:
-        raise ValueError("Inkling2 NVFP4 experts do not implement moe tensor parallelism")
 
 
 def build(run: RunSpec, ctx: Any) -> ModuleHandle:

@@ -92,9 +92,15 @@ def test_smoke_rows_validate_with_recipe_identity_and_e2e_case(row):
     assert run.candidate_id.startswith(f"moe__v2_subgraph__{row['recipe']}__ws1__")
 
 
+def test_inkling2_rejects_moe_tensor_parallelism():
+    row = next(r for r in _rows("smoke_moe.csv") if r["recipe"] == "inkling2_router_experts_nvfp4")
+    with pytest.raises(ValueError, match="moe_tp_size must be 1"):
+        MoeV2SubgraphAdapter().validate_row({**row, "moe_ep_size": "2", "moe_tp_size": "2"})
+
+
 def test_recipe_quant_mismatch_is_rejected():
     with pytest.raises(ValueError, match="measures quant=FP8_BLOCK_SCALES"):
-        MoeV2SubgraphAdapter().validate_row(_row("glm5_next_decode_moe_fp8", quant="NVFP4"))
+        MoeV2SubgraphAdapter().validate_row(_row("glm5_next_router_experts_fp8", quant="NVFP4"))
 
 
 # --------------------------------------------------------------------------- Beam
@@ -256,29 +262,80 @@ def test_beam_chain_and_stages_follow_production_order(monkeypatch):
 
 
 def test_glm5_next_paths_follow_row_count_and_kernel_shape():
-    _, case, _ = _expand(_row("glm5_next_decode_moe_fp8"))
+    _, case, _ = _expand(_row("glm5_next_router_experts_fp8"))
     assert case.config["experts_path"] == "decode_moe"
     assert case.config["local_intermediate_size"] == 512
     assert case.workload["num_experts"] == 288 and case.workload["hidden_size"] == 4096
     _, case, _ = _expand(
         _row(
-            "glm5_next_decode_moe_fp8", num_tokens="64", world_size="4", simulated_parallel="false"
+            "glm5_next_router_experts_fp8",
+            num_tokens="64",
+            world_size="4",
+            simulated_parallel="false",
         )
     )
     assert case.config["experts_path"] == "fp8_block_scale_moe_runner"
     with pytest.raises(ValueError, match="moe_tp_size 4"):
-        MoeV2SubgraphAdapter().validate_row(_row("glm5_next_decode_moe_fp8", moe_tp_size="2"))
+        MoeV2SubgraphAdapter().validate_row(_row("glm5_next_router_experts_fp8", moe_tp_size="2"))
     with pytest.raises(ValueError, match="moe_ep_size must be 1"):
         MoeV2SubgraphAdapter().validate_row(
-            _row("glm5_next_decode_moe_fp8", moe_ep_size="4", moe_tp_size="1", num_tokens="64")
+            _row("glm5_next_router_experts_fp8", moe_ep_size="4", moe_tp_size="1", num_tokens="64")
         )
+
+
+_GLM_TP2 = {"world_size": "2", "simulated_parallel": "false", "moe_tp_size": "2"}
+
+
+@pytest.mark.parametrize(
+    "num_tokens,per_rank,match",
+    [
+        # Rank 0 has 2 rows -> decode_moe; rank 1 has 14 -> the fp8 runner.
+        ("8", "[2,14]", "different MoeLayer.partial branches"),
+        # Both ranks <= 4 rows -> decode_moe at I_local 1024, which the kernel rejects.
+        ("3", "[2,4]", "moe_tp_size 4"),
+        ("2", "", "moe_tp_size 4"),
+    ],
+)
+def test_glm5_next_path_is_decided_by_every_rank_row_count(num_tokens, per_rank, match):
+    row = _row(
+        "glm5_next_router_experts_fp8",
+        num_tokens=num_tokens,
+        per_rank_num_tokens=per_rank,
+        **_GLM_TP2,
+    )
+    with pytest.raises(ValueError, match=match):
+        MoeV2SubgraphAdapter().validate_row(row)
+
+
+def test_glm5_next_uniform_per_rank_counts_pick_one_path():
+    _, case, _ = _expand(
+        _row(
+            "glm5_next_router_experts_fp8",
+            num_tokens="8",
+            per_rank_num_tokens="[6,10]",
+            **_GLM_TP2,
+        )
+    )
+    assert case.config["experts_path"] == "fp8_block_scale_moe_runner"
+    assert case.config["local_intermediate_size"] == 1024
+    _, case, _ = _expand(
+        _row(
+            "glm5_next_router_experts_fp8",
+            num_tokens="3",
+            per_rank_num_tokens="[1,4,3,4]",
+            world_size="4",
+            simulated_parallel="false",
+        )
+    )
+    assert case.config["experts_path"] == "decode_moe"
+    assert case.config["local_intermediate_size"] == 512
 
 
 def _small_glm(monkeypatch):
     geometry = v2_glm5_next_moe.Glm5NextMoeGeometry(
-        key="glm_cpu_h256_i256_e4_k2",
+        key="glm_cpu_h256_i1024_e4_k2",
         hidden_size=256,
-        intermediate_size=256,
+        intermediate_size=1024,
         num_experts=4,
         top_k=2,
         routed_scaling_factor=2.5,
@@ -309,8 +366,15 @@ def test_glm5_next_weights_match_production_layout(monkeypatch):
         return (w.float().view(r // 128, 128, c // 128, 128) * s[:, None, :, None]).view(r, c)
 
     for e in range(4):
-        dequant(t["w31"][e], t["s31"][e])
-        dequant(t["w2"][e], t["s2"][e])
+        for w, s in ((t["w31"][e], t["s31"][e]), (t["w2"][e], t["s2"][e])):
+            expanded = s.repeat_interleave(128, 0).repeat_interleave(128, 1)
+            assert expanded.shape == w.shape
+            assert torch.equal(dequant(w, s), w.float() * expanded)
+    for s in (t["s31"], t["s2"], t["shared_gate_up_scale"], t["shared_down_scale"]):
+        assert s.dtype == torch.float32
+        exponents = torch.log2(s)
+        assert torch.equal(exponents, exponents.round())
+        assert float(exponents.min()) >= -9 and float(exponents.max()) <= -6
     sw31, ss31, sw2, ss2 = t["shared_decode"]
     gate, up = t["shared_gate_up"].chunk(2)
     assert torch.equal(sw31.view(torch.uint8), torch.cat([up, gate]).view(torch.uint8))
@@ -318,9 +382,24 @@ def test_glm5_next_weights_match_production_layout(monkeypatch):
     assert sw2 is t["shared_down"] and ss2 is t["shared_down_scale"]
 
 
-def test_glm5_next_chain_is_production_partial_and_stages_split_it(monkeypatch):
-    geometry = _small_glm(monkeypatch)
-    events: list = []
+_GLM_PKG = "tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4"
+_GLM_FFN = _REPO / "tensorrt_llm/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4"
+_GLM_FFN = _GLM_FFN / "layers/ffn.py"
+
+
+def _production_partial(namespace: dict) -> object:
+    """Exec ``ffn.py``'s own ``MoeLayer.partial`` against ``namespace``'s op stand-ins."""
+    tree = ast.parse(_GLM_FFN.read_text())
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MoeLayer")
+    node = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "partial")
+    node.returns = None
+    node.args.args[1].annotation = None
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(_GLM_FFN), "exec"), namespace)
+    return namespace["partial"]
+
+
+def _install_fake_glm(monkeypatch, calls: list) -> None:
+    """Fake ``ffn`` whose ``MoeLayer.partial`` is the production source."""
 
     @dataclass
     class GatedWeights:
@@ -340,63 +419,133 @@ def test_glm5_next_chain_is_production_partial_and_stages_split_it(monkeypatch):
         shared: object
         shared_decode: object
 
-    class MoeLayer:
-        def __init__(self, w, dims, layer_idx):
-            self.w, self.limit, self.scaling = w, dims.swiglu_limit, dims.routed_scaling
-            assert dims.moe_intermediate_local == 128 and dims.num_experts == 4
+    def decode_moe(*args):
+        calls.append(("decode", args))
+        return torch.full((args[0].shape[0], args[0].shape[1]), 2.0, dtype=torch.bfloat16)
 
-        def router_logits(self, x):
-            events.append("router")
-            return torch.zeros(x.shape[0], 4)
-
-        def partial(self, x):
-            events.append("partial")
-            return x
-
-        def _runner(self, logits, x_fp8, x_scale):
-            events.append("runner")
-            return torch.zeros(4)
+    def quantize(x):
+        calls.append(("quantize", x))
+        return x, x
 
     def gated(shared, x_fp8, x_scale, limit):
-        events.append("shared")
-        assert isinstance(shared, GatedWeights) and limit == 10.0
-        return torch.ones(4)
+        calls.append(("shared", shared, x_fp8, x_scale, limit))
+        return torch.ones(x_fp8.shape[0], x_fp8.shape[1])
 
-    pkg = "tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4"
+    class MoeLayer:
+        def __init__(self, w, dims, layer_idx):
+            self.w, self.hidden = w, dims.hidden
+            self.limit, self.scaling = dims.swiglu_limit, dims.routed_scaling
+            self.logits = None
+            assert dims.moe_intermediate_local == 512 and dims.num_experts == 4
+
+        def router_logits(self, x):
+            calls.append(("router", x))
+            if self.logits is None or self.logits.shape[0] != x.shape[0]:
+                self.logits = torch.zeros(x.shape[0], 4)
+            return self.logits
+
+        def _runner(self, logits, x_fp8, x_scale):
+            calls.append(("runner", logits, x_fp8, x_scale))
+            return torch.zeros(x_fp8.shape[0], x_fp8.shape[1])
+
+    MoeLayer.partial = _production_partial(
+        {
+            "torch": torch,
+            "decode_moe": decode_moe,
+            "fp8_quantize_1x128": quantize,
+            "_gated_from_fp8": gated,
+            "DECODE_MOE_ROWS": v2_glm5_next_moe.DECODE_MOE_ROWS,
+        }
+    )
     _install(
         monkeypatch,
-        f"{pkg}.layers.ffn",
+        f"{_GLM_PKG}.layers.ffn",
         MoeWeights=MoeWeights,
         GatedWeights=GatedWeights,
         MoeLayer=MoeLayer,
         _gated_from_fp8=gated,
     )
+    _install(monkeypatch, f"{_GLM_PKG}.ops.moe.decode_moe", decode_moe=decode_moe)
     _install(
-        monkeypatch, f"{pkg}.ops.moe.decode_moe", decode_moe=lambda *a: events.append("decode")
+        monkeypatch, f"{_GLM_PKG}.ops.quantization.fp8_quantize_1x128", fp8_quantize_1x128=quantize
     )
-    _install(
-        monkeypatch,
-        f"{pkg}.ops.quantization.fp8_quantize_1x128",
-        fp8_quantize_1x128=lambda x: (events.append("quantize"), (x, x))[1],
-    )
+
+
+def _same(a, b) -> bool:
+    """Same object, or the same tensor storage, shape and stride (``reshape`` views)."""
+    if a is b:
+        return True
+    if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor):
+        return (a.data_ptr(), a.shape, a.stride()) == (b.data_ptr(), b.shape, b.stride())
+    return False
+
+
+def _glm_handle(monkeypatch, num_tokens: str):
+    geometry = _small_glm(monkeypatch)
+    calls: list = []
+    _install_fake_glm(monkeypatch, calls)
     adapter, case, run = _expand(
         _row(
-            "glm5_next_decode_moe_fp8",
+            "glm5_next_router_experts_fp8",
             model=geometry.key,
-            num_tokens="8",
+            num_tokens=num_tokens,
             moe_tp_size="2",
             cuda_graph="false",
         )
     )
     handle = adapter.build(run, _ctx())
-    assert handle.state["local_expert_offset"] == 0
     inputs = adapter.make_inputs(run, handle, _ctx())
-    assert adapter.run(handle, inputs)() is inputs.tensors["x"]
-    assert events == ["partial"]
-    events.clear()
+    return adapter, case, handle, inputs, calls
+
+
+@pytest.mark.parametrize("num_tokens", ["1", "4"])
+def test_glm5_next_decode_stage_passes_production_partial_arguments(monkeypatch, num_tokens):
+    adapter, case, handle, inputs, calls = _glm_handle(monkeypatch, num_tokens)
+    assert case.config["experts_path"] == "decode_moe"
+    assert handle.state["local_expert_offset"] == 0
+    layer, x = handle.module["layer"], inputs.tensors["x"]
+    w = layer.w
+
+    adapter.run(handle, inputs)()
+    assert [c[0] for c in calls] == ["router", "decode"]
+    production = calls[1][1]
+    calls.clear()
+
     stages = adapter.stage_callables(handle, inputs)
     assert [s.name for s in stages] == ["router", "experts"]
-    assert events == ["router"]
-    events.clear()
-    assert torch.equal(stages[1].call(), torch.ones(4))
-    assert events == ["quantize", "runner", "shared"]
+    assert [c[0] for c in calls] == ["router"]
+    assert _same(calls[0][1], x)
+    logits = layer.logits
+    calls.clear()
+    stages[1].call()
+    assert [c[0] for c in calls] == ["decode"], "the experts stage must not re-run the router"
+    staged = calls[0][1]
+    expected = (x, logits, w.bias, layer.scaling, layer.limit, w.w31, w.s31, w.w2, w.s2) + tuple(
+        w.shared_decode
+    )
+    assert len(staged) == len(production) == len(expected) == 13
+    for i, (got, prod, want) in enumerate(zip(staged, production, expected)):
+        assert _same(got, want), f"decode_moe argument {i}"
+        assert _same(got, prod), f"decode_moe argument {i} differs from MoeLayer.partial"
+    assert (staged[3], staged[4]) == (2.5, 10.0)
+
+
+def test_glm5_next_runner_stage_matches_production_partial(monkeypatch):
+    adapter, case, handle, inputs, calls = _glm_handle(monkeypatch, "8")
+    assert case.config["experts_path"] == "fp8_block_scale_moe_runner"
+    layer, x = handle.module["layer"], inputs.tensors["x"]
+
+    chain_out = adapter.run(handle, inputs)()
+    assert [c[0] for c in calls] == ["router", "quantize", "runner", "shared"]
+    production = calls[1:]
+    calls.clear()
+
+    stages = adapter.stage_callables(handle, inputs)
+    assert [c[0] for c in calls] == ["router"]
+    calls.clear()
+    stage_out = stages[1].call()
+    assert [c[0] for c in calls] == ["quantize", "runner", "shared"]
+    assert _same(calls[0][1], x) and _same(production[0][1], x)
+    assert calls[1][1] is production[1][1] is layer.logits
+    assert calls[2][1] is layer.w.shared and calls[2][4] == layer.limit == 10.0
+    assert torch.equal(stage_out, chain_out)
