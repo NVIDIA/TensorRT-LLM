@@ -45,6 +45,7 @@ from .scheduler import (
     _is_forced_context_chunk_boundary,
     drop_context_requests_waiting_for_kv_onboard,
     drop_decoder_context_requests_waiting_for_encoder_output,
+    is_context_request_waiting_for_kv_onboard,
 )
 
 
@@ -1673,6 +1674,24 @@ class KVCacheV2Scheduler(RequestScheduler):
         A loading request remains outside the schedulable state range.
         """
         first_chunk = req.is_first_context_chunk
+        if (
+            first_chunk
+            and req.py_request_id not in self.kv_cache_manager.kv_cache_map
+            and getattr(self.kv_cache_manager, "_disk_tier_enabled", False) is True
+            and getattr(self.kv_cache_manager, "can_gate_context_onboards", False) is True
+            and (
+                self._has_context_chunk_budget(budget)
+                if self.chunking_enabled
+                else (
+                    self.enable_prefix_aware_scheduling
+                    or budget.can_fit_tokens(
+                        req.context_remaining_length + get_draft_token_length(req)
+                    )
+                )
+            )
+            and self.kv_cache_manager.should_defer_context_for_disk_onboard(req)
+        ):
+            return ScheduleAction.SKIP, 0, False
         if self.chunking_enabled:
             if (
                 self._ctx_shortest_first
@@ -2855,7 +2874,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         num_ctx_candidates = sum(
             1
             for r in pending_ctx
-            if r.py_request_id not in preempted_ids and r.request_id not in inflight_request_ids
+            if r.py_request_id not in preempted_ids
+            and r.request_id not in inflight_request_ids
+            and not is_context_request_waiting_for_kv_onboard(r)
         )
         if num_gen_candidates == 0 and num_ctx_candidates == 0:
             # Legitimately idle: nothing to schedule.

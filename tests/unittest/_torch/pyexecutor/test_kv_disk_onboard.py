@@ -28,11 +28,13 @@ from unittest.mock import Mock, patch
 import pytest
 from test_common.llm_request_stubs import make_llm_request_mock
 
+from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
 from tensorrt_llm._torch.pyexecutor.kv_cache import (
     kv_cache_manager_v2 as kv_cache_manager_v2_module,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     BlockReusePolicy,
+    ContextOnboardStatus,
     KVCacheManagerV2,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache_stats import (
@@ -42,7 +44,11 @@ from tensorrt_llm._torch.pyexecutor.kv_cache_stats import (
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler import RequestScheduler
-from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import (
+    BudgetTracker,
+    KVCacheV2Scheduler,
+    ScheduleAction,
+)
 from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     CACHE_LEVEL1,
@@ -109,11 +115,15 @@ def _manager(
     can_evict=True,
     cache_tier_list=(CacheTier.GPU_MEM, CacheTier.HOST_MEM, CacheTier.DISK),
     retained_copies=0,
+    prefetch_limit=2,
+    can_gate=True,
 ):
     manager = object.__new__(KVCacheManagerV2)
     manager.enable_block_reuse = block_reuse
     manager._disk_tier_enabled = disk_tier_enabled
     manager._can_evict = can_evict
+    manager._lock_step_disk_io = not can_gate
+    manager.disk_prefetch_num_reqs = prefetch_limit
     manager._only_remote_below_gpu = False
     manager._sharing = None
     manager._defer_close_enabled = False
@@ -132,10 +142,13 @@ def _manager(
     manager._waiter_snapshot_points = None
     manager.conversation_manager = None
     manager.kv_connector_manager = None
+    manager.event_manager = None
     manager.is_draft = False
     manager.kv_cache_map = {}
     manager.index_mapper = Mock()
     manager._context_onboards = {}
+    manager._ready_context_onboards = {}
+    manager._onboard_bypass_request_ids = set()
     manager._iter_onboarded_requests = 0
     manager._iter_onboard_failures = 0
     manager._iter_onboard_wait_s = 0.0
@@ -150,6 +163,7 @@ def _manager(
     manager._get_storage_statistics = lambda _level: [
         SimpleNamespace(retained_copies=retained_copies)
     ]
+    manager.flush_deferred_closes = Mock()
     cache_iter = iter(kv_caches)
 
     def _start_prefetch_reuse(_scope, _tokens, target):
@@ -173,6 +187,8 @@ def _manager(
         prefetch_reuse=Mock(return_value=True),
         has_disk_resident_prefix=Mock(return_value=False),
         maintain_host_reserve=Mock(return_value=0),
+        clear_reusable_blocks=Mock(),
+        get_and_reset_disk_io_stats=Mock(return_value=_disk_io_sample()),
         clear_stats_excluded=Mock(),
         shutdown=Mock(),
     )
@@ -205,22 +221,40 @@ def test_start_keeps_the_cache_open_while_reads_are_pending():
 
 
 @pytest.mark.parametrize(
-    ("statuses", "prefetch_result", "blocks_migrated", "expected_ok", "expected_failures"),
+    (
+        "statuses",
+        "prefetch_result",
+        "blocks_migrated",
+        "expected_status",
+        "expected_ready",
+        "expected_ok",
+        "expected_failures",
+    ),
     [
-        ([DiskReadStatus.OK], True, 0, 0, 0),  # Nothing matched on disk.
-        ([DiskReadStatus.OK], True, 2, 1, 0),  # Disk reads completed before first poll.
-        ([DiskReadStatus.PENDING], False, 0, 0, 0),  # The host tier could not take the blocks.
-        ([DiskReadStatus.FAILED], True, 2, 0, 1),  # Immediate disk read failure.
+        ([DiskReadStatus.OK], True, 0, ContextOnboardStatus.NO_DISK_WORK, 0, 0, 0),
+        ([DiskReadStatus.OK], True, 2, ContextOnboardStatus.NO_DISK_WORK, 1, 1, 0),
+        ([DiskReadStatus.PENDING], False, 0, ContextOnboardStatus.OUT_OF_PAGES, 0, 0, 0),
+        ([DiskReadStatus.FAILED], True, 2, ContextOnboardStatus.NO_DISK_WORK, 0, 0, 1),
     ],
 )
-def test_start_closes_the_cache_when_there_is_nothing_to_wait_for(
-    statuses, prefetch_result, blocks_migrated, expected_ok, expected_failures
+def test_start_closes_or_holds_ready_when_there_is_nothing_to_wait_for(
+    statuses,
+    prefetch_result,
+    blocks_migrated,
+    expected_status,
+    expected_ready,
+    expected_ok,
+    expected_failures,
 ):
     kv_cache = _FakeKvCache(statuses, prefetch_result, blocks_migrated=blocks_migrated)
     manager = _manager(kv_cache)
-    assert not manager.start_context_onboard(_request(7))
-    assert kv_cache.closed
+    assert manager.try_start_context_onboard(_request(7)) is expected_status
     assert manager.num_context_onboards == 0
+    assert manager.num_ready_context_onboards == expected_ready
+    if expected_ready:
+        assert not kv_cache.closed
+        manager.release_ready_context_onboard(7)
+    assert kv_cache.closed
     assert manager._iter_onboarded_requests == expected_ok
     assert manager._iter_onboard_failures == expected_failures
 
@@ -264,7 +298,7 @@ def test_prefetch_for_context_tokens_preserves_remote_mem_error_recovery():
 
 
 @pytest.mark.parametrize("final_status", [DiskReadStatus.OK, DiskReadStatus.FAILED])
-def test_poll_reports_each_request_once_and_closes_its_cache(final_status):
+def test_poll_reports_each_request_once_and_holds_ok_until_consumed(final_status):
     kv_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.PENDING, final_status])
     manager = _manager(kv_cache)
     request = _request(7)
@@ -272,8 +306,17 @@ def test_poll_reports_each_request_once_and_closes_its_cache(final_status):
     assert manager.poll_context_onboards() == []
     assert not kv_cache.closed
     assert manager.poll_context_onboards() == [request]
-    assert kv_cache.closed
     assert manager.num_context_onboards == 0
+    if final_status == DiskReadStatus.FAILED:
+        assert kv_cache.closed
+        assert manager.num_ready_context_onboards == 0
+    else:
+        assert not kv_cache.closed
+        assert manager.num_ready_context_onboards == 1
+        assert manager.is_context_onboard_ready(7)
+        manager.release_ready_context_onboard(7)
+        assert kv_cache.closed
+        assert manager.num_ready_context_onboards == 0
     assert manager.poll_context_onboards() == []
     assert manager._iter_onboarded_requests == (1 if final_status == DiskReadStatus.OK else 0)
     assert manager._iter_onboard_failures == (1 if final_status == DiskReadStatus.FAILED else 0)
@@ -995,7 +1038,7 @@ def test_zero_claim_limit_skips_disk_probe_and_onboard():
 
 
 def test_pace_idle_for_disk_onboards(monkeypatch):
-    """Idle pacing sleeps only when disagg did not sleep and disk onboards are in flight."""
+    """Idle pacing sleeps only when disagg did not sleep and disk onboards are active or pending."""
     slept_calls: list[float] = []
     monkeypatch.setattr(
         "tensorrt_llm._torch.pyexecutor.py_executor.time.sleep",
@@ -1003,13 +1046,363 @@ def test_pace_idle_for_disk_onboards(monkeypatch):
     )
 
     mgr = SimpleNamespace(_disk_tier_enabled=True, num_context_onboards=1)
-    exe = SimpleNamespace(_is_kv_manager_v2=True, kv_cache_manager=mgr)
+    exe = SimpleNamespace(_is_kv_manager_v2=True, kv_cache_manager=mgr, active_requests=[])
 
     PyExecutor._pace_idle_for_disk_onboards(exe, slept=False)
     assert slept_calls == [0.001]
 
-    # Already paced by disagg.pace_idle(), or no in-flight onboards: must not sleep again.
+    # Already paced by disagg.pace_idle(), or no active/pending onboards: must not sleep again.
     PyExecutor._pace_idle_for_disk_onboards(exe, slept=True)
     mgr.num_context_onboards = 0
     PyExecutor._pace_idle_for_disk_onboards(exe, slept=False)
     assert slept_calls == [0.001]
+
+    # An OOM-deferred pending context request (num_context_onboards == 0) also paces idle loops.
+    exe.active_requests = [_context_request(99, py_kv_onboard_pending=True)]
+    PyExecutor._pace_idle_for_disk_onboards(exe, slept=False)
+    assert slept_calls == [0.001, 0.001]
+
+
+def test_path1a_host_resident_queued_request_evicted_to_disk_reenters_onboard(monkeypatch):
+    """A request that arrived in host memory and was later evicted to disk re-enters async onboarding."""
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(py_executor_module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    re_onboard_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK])
+    manager = _manager(re_onboard_cache, prefetch_limit=2)
+    req = _context_request(11, lora_task_id=None, cache_salt=None)
+    executor = _executor(manager, [req])
+
+    # Arrival: prefix is in host memory (has_disk_resident_prefix=False), so no transient cache is created.
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert not req.py_kv_onboard_pending
+    assert manager.num_context_onboards == 0
+    assert manager.impl.start_prefetch_reuse.call_count == 0
+
+    # While req waits in active_requests, host eviction moves its prefix to disk.
+    manager.impl.has_disk_resident_prefix.return_value = True
+    clock.now += py_executor_module._HOST_ONBOARD_RECHECK_INTERVAL_S + 0.05
+
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert req.py_kv_onboard_pending
+    assert manager.num_context_onboards == 1
+    assert not re_onboard_cache.closed
+
+    # Onboard finishes -> request is released and held in _ready_context_onboards until consumed.
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert not req.py_kv_onboard_pending
+    assert manager.num_context_onboards == 0
+    assert manager.num_ready_context_onboards == 1
+    assert not re_onboard_cache.closed
+
+
+def test_path1a_jit_scheduler_guard_catches_immediate_eviction_before_resume():
+    """Even a sub-millisecond host->disk eviction before scheduling is caught before prepare_context_cache."""
+    onboard_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK])
+    manager = _manager(onboard_cache, prefetch_limit=1)
+    manager.impl.has_disk_resident_prefix.return_value = True
+
+    req = _context_request(
+        21,
+        lora_task_id=None,
+        cache_salt=None,
+        context_remaining_length=128,
+        state=LlmRequestState.CONTEXT_INIT,
+        state_value=LlmRequestState.CONTEXT_INIT.value,
+        is_generation_in_progress_state=False,
+        is_generation_to_complete_state=False,
+    )
+    req.request_id = 21
+
+    scheduler = object.__new__(KVCacheV2Scheduler)
+    scheduler.kv_cache_manager = manager
+    scheduler.draft_kv_cache_manager = None
+    scheduler.cross_kv_cache_manager = None
+    scheduler.chunking_enabled = True
+    scheduler.chunk_unit_size = 32
+    scheduler.chunking_policy = None
+    scheduler.enable_prefix_aware_scheduling = True
+    scheduler._try_schedule_context_chunked = Mock(
+        side_effect=AssertionError(
+            "Must not call _try_schedule_context_chunked on disk-evicted prefix"
+        )
+    )
+    scheduler._stalled_schedules = 0
+    scheduler._async_transfer_manager = None
+
+    budget = BudgetTracker(max_num_requests=8, max_num_tokens=4096)
+    action, tokens, chunking = scheduler._try_schedule_context(req, budget, lambda _r: False)
+    assert action is ScheduleAction.SKIP
+    assert tokens == 0
+    assert chunking is False
+    assert req.py_kv_onboard_pending is True
+    assert manager.num_context_onboards == 1
+    scheduler._try_schedule_context_chunked.assert_not_called()
+
+    # Deferring via the JIT guard must not trip _detect_deadlock on the same pass.
+    scheduler._detect_deadlock([req], set(), [req], set(), made_progress=False)
+    assert scheduler._stalled_schedules == 0
+
+
+def test_path1b_ready_onboard_stays_pinned_refreshes_mru_and_closes_on_prepare_or_cancel():
+    """Completed onboards stay held until prepare_context_cache() consumes them or cancel/reset cleans up."""
+    onboard_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK, DiskReadStatus.OK])
+    manager = _manager(onboard_cache, prefetch_limit=1)
+    manager.impl.has_disk_resident_prefix.return_value = True
+    req = _context_request(
+        31,
+        lora_task_id=None,
+        cache_salt=None,
+        return_perf_metrics=False,
+        prompt_len=128,
+        total_input_len_cp=128,
+        is_context_only_request=False,
+    )
+    executor = _executor(manager, [req])
+
+    # Start and complete onboarding.
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert manager.num_context_onboards == 1
+    assert req.py_kv_onboard_pending
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert not req.py_kv_onboard_pending
+    assert manager.num_ready_context_onboards == 1
+    assert not onboard_cache.closed
+
+    # Next iteration before scheduling: refresh touches host MRU via prefetch(CACHE_LEVEL1).
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert onboard_cache.prefetch_targets == [CACHE_LEVEL1, CACHE_LEVEL1]
+    assert not onboard_cache.closed
+    assert not req.py_kv_onboard_pending
+
+    # prepare_context_cache() keeps ready_kv_cache alive while _create_kv_cache() runs, then closes it.
+    observed_closed_during_create = []
+    real_cache = SimpleNamespace(
+        cuda_stream=0,
+        num_committed_tokens=64,
+        enable_swa_scratch_reuse=True,
+        stop_committing=Mock(),
+        drop_cached_token_attribution=Mock(),
+    )
+
+    def _fake_create(*_args, **_kwargs):
+        observed_closed_during_create.append(onboard_cache.closed)
+        return real_cache
+
+    manager._create_kv_cache = _fake_create
+    manager._place_on_allocation_stream = Mock()
+    manager._request_locality_domain_id = lambda _r: None
+    manager._retention_config_for_request = lambda _r: None
+    manager._expected_prompt_length = lambda _r: 128
+    manager._context_priority_callback = lambda _r: None
+    manager._cache_stream = lambda _rid: 123
+    manager.mixed_precision_reuse = None
+    manager.last_n = 0
+    manager._mixed_precision_reuse_limit = lambda *_args: None
+    manager._record_branch_snapshot_point = Mock()
+    manager.is_estimating_kv_cache = False
+    manager._connector_may_serve = lambda _r: False
+    manager._resume_context_cache = Mock(return_value=True)
+
+    reused = manager.prepare_context_cache(req)
+    assert reused == 64
+    assert observed_closed_during_create == [False]
+    assert onboard_cache.closed
+    assert manager.num_ready_context_onboards == 0
+
+
+def test_path1b_ready_onboard_re_evicted_back_to_disk_reenters_async_onboard():
+    """If a held ready cache's pages are evicted back to disk before scheduling, refresh re-onboards them."""
+    onboard_cache = _FakeKvCache(
+        [DiskReadStatus.PENDING, DiskReadStatus.OK, DiskReadStatus.PENDING, DiskReadStatus.OK]
+    )
+    manager = _manager(onboard_cache, prefetch_limit=1)
+    manager.impl.has_disk_resident_prefix.return_value = True
+    req = _context_request(32, lora_task_id=None, cache_salt=None)
+    executor = _executor(manager, [req])
+
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert req.py_kv_onboard_pending
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert not req.py_kv_onboard_pending
+    assert manager.num_ready_context_onboards == 1
+
+    # Next iteration: prefetch(CACHE_LEVEL1) observes pages fell back to disk (PENDING).
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert req.py_kv_onboard_pending
+    assert manager.num_context_onboards == 1
+    assert manager.num_ready_context_onboards == 0
+    assert not onboard_cache.closed
+
+    # Re-onboard finishes cleanly.
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert not req.py_kv_onboard_pending
+    assert manager.num_context_onboards == 0
+    assert manager.num_ready_context_onboards == 1
+
+
+def test_path1b_ready_onboards_are_bounded_and_cleaned_on_cancel_and_reset():
+    """Ready caches stay bounded at 2 * disk_prefetch_num_reqs and never leak on cancel/reset/rebalance."""
+    caches = [_FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK]) for _ in range(3)]
+    manager = _manager(*caches, prefetch_limit=1)
+    for idx in range(3):
+        assert manager.start_context_onboard(_request(100 + idx))
+        assert len(manager.poll_context_onboards()) == 1
+
+    # limit=1 -> max ready = 2, so the oldest (caches[0]) was closed on inserting caches[2].
+    assert caches[0].closed
+    assert not caches[1].closed
+    assert not caches[2].closed
+    assert manager.num_ready_context_onboards == 2
+
+    manager.cancel_context_onboard(101)
+    assert caches[1].closed
+    assert manager.num_ready_context_onboards == 1
+
+    manager.allow_context_onboard_bypass(102)
+    assert manager.is_context_onboard_bypassed(102)
+    manager.reset_reuse_state()
+    assert caches[2].closed
+    assert manager.num_ready_context_onboards == 0
+    assert not manager.is_context_onboard_bypassed(102)
+
+
+def test_cancel_all_context_onboards_closes_ready_and_clears_rebalance_tracking():
+    """cancel_all_context_onboards closes both in-flight and ready caches and returns all cancelled requests."""
+    ready_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK])
+    inflight_cache = _FakeKvCache([DiskReadStatus.PENDING])
+    manager = _manager(ready_cache, inflight_cache, prefetch_limit=2)
+    req_ready = _request(201)
+    req_inflight = _request(202)
+    req_inflight.py_kv_onboard_pending = True
+
+    assert manager.start_context_onboard(req_ready)
+    assert manager.poll_context_onboards() == [req_ready]
+    assert manager.start_context_onboard(req_inflight)
+    manager.allow_context_onboard_bypass(203)
+
+    cancelled = manager.cancel_all_context_onboards()
+    assert {r.py_request_id for r in cancelled} == {201, 202}
+    assert ready_cache.closed
+    assert inflight_cache.closed
+    assert not req_inflight.py_kv_onboard_pending
+    assert manager.num_context_onboards == 0
+    assert manager.num_ready_context_onboards == 0
+    assert not manager.is_context_onboard_bypassed(203)
+
+
+def test_path2a_transient_out_of_pages_defers_and_retries_without_sync_bypass():
+    """Host OutOfPagesError keeps the request gated while other work runs and retries next iter."""
+    oom_cache = _FakeKvCache([DiskReadStatus.PENDING], prefetch_result=False)
+    retry_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK], prefetch_result=True)
+    manager = _manager(oom_cache, retry_cache, prefetch_limit=2)
+    manager.impl.has_disk_resident_prefix.return_value = True
+
+    running_req = _context_request(40, is_first_context_chunk=False)
+    manager.kv_cache_map[40] = object()
+    waiting_req = _context_request(41, lora_task_id=None, cache_salt=None)
+    executor = _executor(manager, [running_req, waiting_req])
+
+    # Iter 1: Host cannot absorb waiting_req yet; running_req is active -> defer, do NOT bypass.
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert oom_cache.closed
+    assert waiting_req.py_kv_onboard_pending is True
+    assert not manager.is_context_onboard_bypassed(41)
+    assert manager.num_context_onboards == 0
+
+    # Iter 2: Host frees up -> retry starts async onboard cleanly.
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert waiting_req.py_kv_onboard_pending is True
+    assert manager.num_context_onboards == 1
+    assert not retry_cache.closed
+
+    # Iter 3: Onboard completes.
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert waiting_req.py_kv_onboard_pending is False
+    assert manager.num_ready_context_onboards == 1
+
+
+def test_path2b_deadlock_escape_valve_waits_for_pending_writes_then_releases_single_giant_request():
+    """When no other work exists and host cannot fit a giant request, escape valve guarantees progress."""
+    oom_caches = [_FakeKvCache([DiskReadStatus.PENDING], prefetch_result=False) for _ in range(5)]
+    manager = _manager(*oom_caches, prefetch_limit=2)
+    manager.impl.has_disk_resident_prefix.return_value = True
+    req1 = _context_request(51, lora_task_id=None, cache_salt=None)
+    req2 = _context_request(52, lora_task_id=None, cache_salt=None)
+    executor = _executor(manager, [req1, req2])
+
+    # While pending disk writes are draining deferred host slots, keep both gated (no premature bypass).
+    manager.impl.get_and_reset_disk_io_stats = Mock(
+        return_value=_disk_io_sample(pending_write_bytes=1 << 20)
+    )
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert req1.py_kv_onboard_pending is True
+    assert req2.py_kv_onboard_pending is True
+    assert not manager.is_context_onboard_bypassed(51)
+
+    # Once pending writes drain to 0 and still no other active/schedulable work exists,
+    # escape valve releases ONLY req1 (never a simultaneous sync storm of req2).
+    manager.impl.get_and_reset_disk_io_stats = Mock(
+        return_value=_disk_io_sample(pending_write_bytes=0)
+    )
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert req1.py_kv_onboard_pending is False
+    assert req2.py_kv_onboard_pending is True
+    assert manager.is_context_onboard_bypassed(51)
+    assert not manager.is_context_onboard_bypassed(52)
+
+    # The JIT scheduler guard honors the escape-valve bypass so req1 proceeds without hanging.
+    assert manager.should_defer_context_for_disk_onboard(req1) is False
+    assert manager.should_defer_context_for_disk_onboard(req2) is True
+
+
+def test_path2b_escape_valve_releases_unscheduled_ready_holds_before_bypassing():
+    """Before bypassing to sync disk read, release unscheduled ready holds and retry async onboard."""
+    held_ready_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK])
+    oom_cache = _FakeKvCache([DiskReadStatus.PENDING], prefetch_result=False)
+    retry_ok_cache = _FakeKvCache([DiskReadStatus.PENDING, DiskReadStatus.OK], prefetch_result=True)
+    manager = _manager(held_ready_cache, oom_cache, retry_ok_cache, prefetch_limit=1)
+    manager.impl.has_disk_resident_prefix.return_value = True
+
+    # Request 61 finished onboarding while waiting on its disagg peer (not schedulable yet).
+    peer_wait_req = _context_request(
+        61,
+        lora_task_id=None,
+        cache_salt=None,
+        state=LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER,
+        state_value=LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER.value,
+        is_context_init_state=False,
+    )
+    ready_req = _context_request(
+        62,
+        lora_task_id=None,
+        cache_salt=None,
+        state=LlmRequestState.CONTEXT_INIT,
+        state_value=LlmRequestState.CONTEXT_INIT.value,
+        is_context_init_state=True,
+    )
+    scheduler = SimpleNamespace(
+        scheduling_state_range=(
+            LlmRequestState.CONTEXT_INIT,
+            LlmRequestState.GENERATION_TO_COMPLETE,
+        )
+    )
+    scheduler.is_request_in_schedulable_state = (
+        lambda r: RequestScheduler.is_request_in_schedulable_state(scheduler, r)
+    )
+
+    assert manager.start_context_onboard(peer_wait_req)
+    assert manager.poll_context_onboards() == [peer_wait_req]
+    assert manager.num_ready_context_onboards == 1
+    assert not held_ready_cache.closed
+
+    executor = _executor(manager, [peer_wait_req, ready_req])
+    executor.scheduler = scheduler
+    # On this pass: peer_wait_req is not schedulable, ready_req hits OOM, escape valve releases
+    # held_ready_cache and retries ready_req -> async onboard succeeds WITHOUT sync bypass!
+    PyExecutor._prefetch_for_context_requests(executor)
+    assert held_ready_cache.closed
+    assert manager.num_ready_context_onboards == 0
+    assert manager.num_context_onboards == 1
+    assert ready_req.py_kv_onboard_pending is True
+    assert not manager.is_context_onboard_bypassed(62)
+    assert not retry_ok_cache.closed
