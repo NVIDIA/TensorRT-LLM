@@ -241,6 +241,8 @@ class PDTests(unittest.TestCase):
                 self.assertLess(time.monotonic() - start, 0.5)
                 with self.assertRaisesRegex(RuntimeError, "closed"):
                     endpoint("slow_call")
+                with self.assertRaisesRegex(RuntimeError, "closed"):
+                    endpoint("forward_hot_reload_fence", reason="direct-after-close")
                 release.set()
                 thread.join(2)
                 self.assertFalse(thread.is_alive())

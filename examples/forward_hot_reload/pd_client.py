@@ -125,22 +125,33 @@ def reload_pd(endpoints, ingress, candidates=None, *, operation_id=None, timeout
     aborted = threading.Event()
     abort_reason = [f"PD hot reload {operation_id} failed"]
 
+    def _retain(endpoint: Callable[..., Any]) -> tuple[Callable[..., Any], Callable[[], None]]:
+        retain = getattr(endpoint, "retain_cleanup", None)
+        if callable(retain):
+            handle = retain()
+            return handle, handle.release
+        return endpoint, lambda: None
+
     def hold(name: str, endpoint: Callable[..., dict[str, Any]]) -> dict[str, Any]:
-        result = endpoint("forward_hot_reload_hold", operation_id=operation_id)
-        if result["state"] != "HELD" or result.get("transaction_id") != operation_id:
-            raise RuntimeError("Worker did not acknowledge the held transaction")
-        late_abort = False
-        with hold_lock:
-            if aborted.is_set():
-                late_abort = True
-            else:
-                holders.add(name)
-        if late_abort:
-            try:
-                endpoint("forward_hot_reload_fence", reason=abort_reason[0])
-            except BaseException:
-                pass
-        return result
+        call, release = _retain(endpoint)
+        try:
+            result = call("forward_hot_reload_hold", operation_id=operation_id)
+            if result["state"] != "HELD" or result.get("transaction_id") != operation_id:
+                raise RuntimeError("Worker did not acknowledge the held transaction")
+            late_abort = False
+            with hold_lock:
+                if aborted.is_set():
+                    late_abort = True
+                else:
+                    holders.add(name)
+            if late_abort:
+                try:
+                    call("forward_hot_reload_fence", reason=abort_reason[0])
+                except BaseException:
+                    pass
+            return result
+        finally:
+            release()
 
     try:
         _parallel(
@@ -218,26 +229,30 @@ def reload_pd(endpoints, ingress, candidates=None, *, operation_id=None, timeout
                 return str(fence_error)
 
         def check_holder(name: str) -> bool:
+            call, release = _retain(endpoints[name])
             try:
-                status = endpoints[name]("forward_hot_reload_status")
-            except BaseException:
-                return False
-            tx = status.get("transaction_id")
-            is_ours = tx == operation_id or (
-                tx is None
-                and status.get("operation_id") == operation_id
-                and status.get("control_phase") not in (None, "READY", "CLOSED")
-            )
-            if is_ours:
-                late_fence = False
-                with hold_lock:
-                    if fence_started.is_set():
-                        late_fence = True
-                    else:
-                        to_fence.add(name)
-                if late_fence:
-                    fence(endpoints[name])
-            return is_ours
+                try:
+                    status = call("forward_hot_reload_status")
+                except BaseException:
+                    return False
+                tx = status.get("transaction_id")
+                is_ours = tx == operation_id or (
+                    tx is None
+                    and status.get("operation_id") == operation_id
+                    and status.get("control_phase") not in (None, "READY", "CLOSED")
+                )
+                if is_ours:
+                    late_fence = False
+                    with hold_lock:
+                        if fence_started.is_set():
+                            late_fence = True
+                        else:
+                            to_fence.add(name)
+                    if late_fence:
+                        fence(call)
+                return is_ours
+            finally:
+                release()
 
         if unconfirmed:
             try:
@@ -278,6 +293,7 @@ class _RpcEndpoint:
         self._timeout_s = timeout_s
         self._kept: list[Any] = []
         self._closed = False
+        self._cleanup_refs = 0
         self._lock = threading.Lock()
 
     def _connect(self) -> Any:
@@ -289,10 +305,10 @@ class _RpcEndpoint:
             timeout=self._timeout_s,
         )
 
-    def __call__(self, method: str, **kwargs: Any) -> Any:
+    def _invoke(self, method: str, kwargs: dict[str, Any], *, allow_closed: bool) -> Any:
         with self._lock:
             closed = self._closed
-            if closed and method != "forward_hot_reload_fence":
+            if closed and not allow_closed:
                 raise RuntimeError("RPC endpoint is closed")
             client = None if closed else (self._kept.pop() if self._kept else None)
         if client is None:
@@ -311,6 +327,31 @@ class _RpcEndpoint:
         if not keep:
             client.close()
         return result
+
+    def __call__(self, method: str, **kwargs: Any) -> Any:
+        return self._invoke(method, kwargs, allow_closed=False)
+
+    def retain_cleanup(self) -> Callable[..., Any]:
+        """Lease a cleanup handle usable by an in-flight callback even after close()."""
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("RPC endpoint is closed")
+            self._cleanup_refs += 1
+        released = threading.Event()
+
+        def call(method: str, **kwargs: Any) -> Any:
+            if released.is_set():
+                raise RuntimeError("RPC cleanup handle is released")
+            return self._invoke(method, kwargs, allow_closed=True)
+
+        def release() -> None:
+            if not released.is_set():
+                released.set()
+                with self._lock:
+                    self._cleanup_refs -= 1
+
+        call.release = release
+        return call
 
     def close(self) -> None:
         with self._lock:
