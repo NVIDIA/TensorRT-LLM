@@ -134,15 +134,16 @@ def _clock_lock_context(torch: Any, device: Any, enabled: bool, status: Dict[str
     try:
         lock = lock_class(gpu_id=gpu_id, interval_ms=100.0, enable_clock_locking=True)
     except Exception as exc:
-        raise RuntimeError(f"lock_clock=true requested but clock locking is unavailable: {exc}") from exc
+        raise RuntimeError(
+            f"lock_clock=true requested but clock locking is unavailable: {exc}"
+        ) from exc
     status["value"] = "verifying"
     try:
         with lock:
             verified, detail = _verify_clock_lock(lock)
             if not verified:
                 raise RuntimeError(
-                    "lock_clock=true requested but the GPU clock lock was not verified: "
-                    + detail
+                    "lock_clock=true requested but the GPU clock lock was not verified: " + detail
                 )
             status["value"] = "locked"
             yield

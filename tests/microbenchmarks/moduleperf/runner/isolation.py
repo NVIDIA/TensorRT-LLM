@@ -502,10 +502,7 @@ def run_candidate_isolated_multi_rank(
                     run,
                     ctx,
                     timing,
-                    reason=(
-                        "multi_rank_subprocess_launch_error:"
-                        f"{type(exc).__name__}:{exc}"
-                    ),
+                    reason=(f"multi_rank_subprocess_launch_error:{type(exc).__name__}:{exc}"),
                     instrumentation={
                         "isolation": "subprocess",
                         "requested_world_size": ctx.world_size,

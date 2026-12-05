@@ -256,7 +256,9 @@ def load_cases(
         if matched_case_rows == 0:
             raise ValueError(f"case_id {selected_case_id!r} not found in the input case file(s)")
         if matched_enabled_rows == 0 and not include_disabled:
-            raise ValueError(f"case_id {selected_case_id!r} is disabled; pass --include-disabled to select it")
+            raise ValueError(
+                f"case_id {selected_case_id!r} is disabled; pass --include-disabled to select it"
+            )
         if not loaded:
             raise ValueError(
                 f"case_id {selected_case_id!r} was excluded by the adapter filter(s) {list(filters)!r}"

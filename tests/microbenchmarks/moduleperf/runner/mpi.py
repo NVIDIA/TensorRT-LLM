@@ -71,9 +71,7 @@ class MpiLayout:
         if self.nodes < 1:
             raise ValueError(f"nodes must be positive, got {self.nodes}")
         if self.nodes > self.world_size:
-            raise ValueError(
-                f"nodes ({self.nodes}) must not exceed world_size ({self.world_size})"
-            )
+            raise ValueError(f"nodes ({self.nodes}) must not exceed world_size ({self.world_size})")
         ranks_per_node = self.ranks_per_node
         if ranks_per_node is None:
             if self.world_size % self.nodes != 0:

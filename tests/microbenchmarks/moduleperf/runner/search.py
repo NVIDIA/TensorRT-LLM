@@ -33,6 +33,7 @@ _AXIS_ALIASES = {
     "parallel": "parallel_mode",
 }
 
+
 def parse_search_spec(value: str | Sequence[str] | None) -> tuple[str, ...]:
     """Parse ``none``/``full`` or a comma-separated adapter-axis list."""
     if value is None:

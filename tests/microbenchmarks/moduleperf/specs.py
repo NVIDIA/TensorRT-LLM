@@ -780,8 +780,10 @@ def _json_list_value(row: Mapping[str, str], column: str, *, source: str) -> Opt
 def _canonical_routing_pattern(parsed: Any) -> str:
     if not parsed.params:
         return str(parsed.name)
-    return str(parsed.name) + "," + ",".join(
-        f"{key}={parsed.params[key]}" for key in sorted(parsed.params)
+    return (
+        str(parsed.name)
+        + ","
+        + ",".join(f"{key}={parsed.params[key]}" for key in sorted(parsed.params))
     )
 
 
@@ -889,9 +891,7 @@ def _provenance_mapping(
 ) -> dict[str, Any]:
     out = {
         "enabled": _bool_value(row, "enabled", source=source, default=True),
-        "priority_group": _enum_value(
-            row, "priority_group", PRIORITY_GROUPS, source=source
-        ),
+        "priority_group": _enum_value(row, "priority_group", PRIORITY_GROUPS, source=source),
         "e2e_case_id": _optional_text(row, "e2e_case_id"),
         "owner": _optional_text(row, "owner"),
         "notes": _optional_text(row, "notes"),

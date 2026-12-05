@@ -285,9 +285,10 @@ class V1AttentionRecipeConfig:
             return self.batch_size * self.seq_len
         if self.phase == "generation":
             return self.batch_size * self.predicted_tokens_per_seq
-        return self.num_contexts * self.seq_len + (
-            self.batch_size - self.num_contexts
-        ) * self.predicted_tokens_per_seq
+        return (
+            self.num_contexts * self.seq_len
+            + (self.batch_size - self.num_contexts) * self.predicted_tokens_per_seq
+        )
 
     @property
     def resolved_rope_applied_by_backend(self) -> bool:
@@ -311,14 +312,11 @@ def config_from_mappings(
         values.get("predicted_tokens_per_seq"), "predicted_tokens_per_seq", 1
     )
     default_contexts = {"context": batch_size, "generation": 0}.get(phase, 0)
-    num_contexts = _int_with_default(
-        values.get("num_contexts"), "num_contexts", default_contexts
-    )
+    num_contexts = _int_with_default(values.get("num_contexts"), "num_contexts", default_contexts)
 
     qk_nope = _int_with_default(values.get("qk_nope_head_dim"), "qk_nope_head_dim", 128)
     qk_rope = _int_with_default(values.get("qk_rope_head_dim"), "qk_rope_head_dim", 64)
     kv_lora = _int_with_default(values.get("kv_lora_rank"), "kv_lora_rank", 512)
-    latent = kv_lora + qk_rope
 
     if impl == MLA_IMPL:
         num_heads = _int_with_default(values.get("num_heads"), "num_heads", 128)
@@ -547,9 +545,7 @@ class V1AttentionFixture:
             "case_num_blocks": self.case_num_blocks,
             "manager_max_seq_len": self.manager_max_seq_len,
             "max_num_tokens": self.max_num_tokens,
-            "use_paged_context_fmha": bool(
-                getattr(self.metadata, "use_paged_context_fmha", False)
-            ),
+            "use_paged_context_fmha": bool(getattr(self.metadata, "use_paged_context_fmha", False)),
             "enable_flash_mla": self.enable_flash_mla,
             "rope_applied_by_backend": self.config.resolved_rope_applied_by_backend,
             "rope_scaling_type": self.config.rope_scaling_type,
@@ -872,9 +868,7 @@ def make_input_tensors(
     compressed_kv = torch.empty(nnz, kvr, dtype=dtype, device=device).uniform_(
         -1, 1, generator=generator
     )
-    k_pe = torch.empty(nnz, rope, dtype=dtype, device=device).uniform_(
-        -1, 1, generator=generator
-    )
+    k_pe = torch.empty(nnz, rope, dtype=dtype, device=device).uniform_(-1, 1, generator=generator)
     latent_cache = torch.cat([compressed_kv, k_pe], dim=-1)
     n = config.batch_size
     tensors: dict[str, Any] = {

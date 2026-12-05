@@ -81,9 +81,7 @@ def version_incompatible_errors_as_skip(func: _AdapterMethod) -> _AdapterMethod:
         try:
             return func(*args, **kwargs)
         except (ImportError, AttributeError) as exc:
-            raise ModuleAdapterSkip(
-                f"version_incompatible:{type(exc).__name__}: {exc}"
-            ) from exc
+            raise ModuleAdapterSkip(f"version_incompatible:{type(exc).__name__}: {exc}") from exc
 
     return cast(_AdapterMethod, wrapper)
 

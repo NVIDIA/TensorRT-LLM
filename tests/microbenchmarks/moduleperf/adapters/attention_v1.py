@@ -122,9 +122,7 @@ def _derive_num_contexts(row: Mapping[str, str], case: CaseSpec) -> int:
         return batch_size
     if case.phase == "generation":
         if raw and int(raw) != 0:
-            raise ValueError(
-                f"phase=generation v1 rows require num_contexts=0 or blank, got {raw}"
-            )
+            raise ValueError(f"phase=generation v1 rows require num_contexts=0 or blank, got {raw}")
         return 0
     return int(case.workload.get("num_contexts", 0))
 
@@ -188,7 +186,12 @@ def _normalized_config(
     if config.tokens_per_block is not None:
         normalized["tokens_per_block"] = config.tokens_per_block
         normalized["page_size"] = config.page_size
-    for key in ("mask_type", "attention_input_type", "use_paged_context_fmha", "attention_window_size"):
+    for key in (
+        "mask_type",
+        "attention_input_type",
+        "use_paged_context_fmha",
+        "attention_window_size",
+    ):
         value = getattr(config, key)
         if value is not None:
             normalized[key] = value
@@ -232,11 +235,14 @@ class AttentionV1Adapter(ModuleAdapterBase):
         recipe = case.recipe or RECIPE_KEY
         if recipe != RECIPE_KEY:
             raise ValueError(f"attention_v1 requires recipe={RECIPE_KEY}, got {recipe!r}")
-        family = str(case.workload.get("attention_family") or {
-            GQA_IMPL: "gqa",
-            MLA_IMPL: "mla",
-            DSA_IMPL: "dsa",
-        }[case.impl])
+        family = str(
+            case.workload.get("attention_family")
+            or {
+                GQA_IMPL: "gqa",
+                MLA_IMPL: "mla",
+                DSA_IMPL: "dsa",
+            }[case.impl]
+        )
         _validate_route_fields(row, case.impl, family)
 
         if case.impl == DSA_IMPL:
@@ -272,9 +278,7 @@ class AttentionV1Adapter(ModuleAdapterBase):
         if case.impl == DSA_IMPL:
             yield make_run_spec(
                 case,
-                prune_reason=(
-                    "v1_dsa_out_of_scope_requires_full_mla_module_indexer_and_deepgemm"
-                ),
+                prune_reason=("v1_dsa_out_of_scope_requires_full_mla_module_indexer_and_deepgemm"),
             )
             return
 

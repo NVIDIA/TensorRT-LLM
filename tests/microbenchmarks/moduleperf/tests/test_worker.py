@@ -199,7 +199,9 @@ def test_adapter_skip_and_not_implemented_become_skipped_rows(monkeypatch, tmp_p
                 "from 'tensorrt_llm._torch.hostfunc'"
             )
 
-    result = run_candidate(make_run_spec(_case()), VersionMismatchAdapter(), _ctx(tmp_path), _timing())
+    result = run_candidate(
+        make_run_spec(_case()), VersionMismatchAdapter(), _ctx(tmp_path), _timing()
+    )
     assert result.status == "skipped"
     assert result.skip_reason.startswith("version_incompatible:ImportError:")
     assert "DeviceSleepCtl" in result.skip_reason
@@ -243,9 +245,7 @@ def test_isolation_payload_round_trip_preserves_specs():
 
 
 def test_lock_clock_is_carried_into_timing_config_payload_and_worker_call(monkeypatch, tmp_path):
-    case = dataclasses.replace(
-        _case(), timing={**dict(_case().timing), "lock_clock": True}
-    )
+    case = dataclasses.replace(_case(), timing={**dict(_case().timing), "lock_clock": True})
     timing = timing_config_from_case(case)
     assert timing.lock_clock is True
     assert timing_config_to_payload(timing)["lock_clock"] is True
@@ -285,7 +285,7 @@ def test_clock_lock_context_enters_and_tears_down_lock(monkeypatch):
 
     class FakeLock:
         def __init__(self, gpu_id, interval_ms, enable_clock_locking):
-            events.append(( "construct", gpu_id, interval_ms, enable_clock_locking ))
+            events.append(("construct", gpu_id, interval_ms, enable_clock_locking))
 
         def __enter__(self):
             events.append(("enter",))
@@ -302,9 +302,7 @@ def test_clock_lock_context_enters_and_tears_down_lock(monkeypatch):
     monkeypatch.setattr(timing_module, "_verify_clock_lock", lambda lock: (True, "verified"))
     fake_torch = SimpleNamespace(cuda=SimpleNamespace(current_device=lambda: 2))
     status = {}
-    with timing_module._clock_lock_context(
-        fake_torch, SimpleNamespace(index=None), True, status
-    ):
+    with timing_module._clock_lock_context(fake_torch, SimpleNamespace(index=None), True, status):
         events.append(("timed",))
     assert events == [
         ("construct", "2", 100.0, True),
@@ -386,9 +384,7 @@ def test_isolation_child_writes_optional_result_file(monkeypatch, tmp_path):
     run = make_run_spec(case)
     ctx = _ctx(tmp_path)
     timing = _timing()
-    expected = make_terminal_result(
-        run, ctx, timing, status="skipped", reason="child_file_write"
-    )
+    expected = make_terminal_result(run, ctx, timing, status="skipped", reason="child_file_write")
 
     def fake_run_candidate(run_arg, adapter, ctx_arg, timing_arg):
         assert ctx_arg.rank == 0
@@ -448,7 +444,9 @@ def test_multi_rank_result_file_is_preferred_over_mpirun_stdout(tmp_path):
 
 
 def test_multi_rank_subprocess_request_launches_fresh_mpirun_group(monkeypatch, tmp_path):
-    monkeypatch.setattr(worker, "time_callable", lambda *args, **kwargs: pytest.fail("timed inproc"))
+    monkeypatch.setattr(
+        worker, "time_callable", lambda *args, **kwargs: pytest.fail("timed inproc")
+    )
     case = _case(isolation="subprocess")
     config = dict(case.config)
     config["simulated_parallel"] = True

@@ -1084,13 +1084,12 @@ class MoeV1Adapter(ModuleAdapterBase):
         # and the pre-capture/capture passes used by cuda_graph timing.
         def timed_call():
             import torch
+
             from tensorrt_llm._torch.nccl_window_tensor_scope import (
                 discard_nccl_window_tensor_outputs,
             )
 
-            with torch.inference_mode(), discard_nccl_window_tensor_outputs(
-                (x, router_logits)
-            ):
+            with torch.inference_mode(), discard_nccl_window_tensor_outputs((x, router_logits)):
                 return moe.forward(x, router_logits, all_rank_num_tokens=all_rank_num_tokens)
 
         return timed_call

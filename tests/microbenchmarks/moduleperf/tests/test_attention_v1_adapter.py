@@ -213,14 +213,12 @@ def test_mla_context_and_non_yarn_rows_are_pruned_not_dropped():
             seq_len="8",
         )
     )
-    assert "v1_mla_supports_generation_decode_only" in next(
-        iter(adapter.expand(context))
-    ).prune_reason
+    assert (
+        "v1_mla_supports_generation_decode_only" in next(iter(adapter.expand(context))).prune_reason
+    )
 
     no_yarn = adapter.validate_row(_mla_row(rope_scaling_type="none"))
-    assert "v1_mla_requires_yarn_rope_recipe" in next(
-        iter(adapter.expand(no_yarn))
-    ).prune_reason
+    assert "v1_mla_requires_yarn_rope_recipe" in next(iter(adapter.expand(no_yarn))).prune_reason
 
 
 def test_v1_dsa_is_schema_valid_but_always_pruned_as_out_of_scope():
@@ -241,9 +239,7 @@ def test_v1_dsa_is_schema_valid_but_always_pruned_as_out_of_scope():
     )
     case = adapter.validate_row(row)
     run = next(iter(adapter.expand(case)))
-    assert run.prune_reason == (
-        "v1_dsa_out_of_scope_requires_full_mla_module_indexer_and_deepgemm"
-    )
+    assert run.prune_reason == ("v1_dsa_out_of_scope_requires_full_mla_module_indexer_and_deepgemm")
 
 
 @pytest.mark.parametrize(
@@ -283,9 +279,7 @@ def test_build_uses_requested_config_candidate_identity(monkeypatch):
             layout_version="unit-layout/v1",
         )
 
-    monkeypatch.setattr(
-        "moduleperf.adapters.attention_v1.build_fixture", fake_build_fixture
-    )
+    monkeypatch.setattr("moduleperf.adapters.attention_v1.build_fixture", fake_build_fixture)
     ctx = RunContext(
         rank=0,
         world_size=1,
@@ -303,7 +297,9 @@ def test_build_uses_requested_config_candidate_identity(monkeypatch):
 
 
 @pytest.mark.parametrize("exc_type", (ImportError, AttributeError))
-def test_build_runtime_api_mismatch_becomes_version_incompatible_skip(monkeypatch, tmp_path, exc_type):
+def test_build_runtime_api_mismatch_becomes_version_incompatible_skip(
+    monkeypatch, tmp_path, exc_type
+):
     adapter = AttentionV1Adapter()
     case = adapter.validate_row(_row())
     run = make_run_spec(case)
@@ -312,9 +308,7 @@ def test_build_runtime_api_mismatch_becomes_version_incompatible_skip(monkeypatc
     def fake_build_fixture(config, *, device):
         raise exc_type(message)
 
-    monkeypatch.setattr(
-        "moduleperf.adapters.attention_v1.build_fixture", fake_build_fixture
-    )
+    monkeypatch.setattr("moduleperf.adapters.attention_v1.build_fixture", fake_build_fixture)
     ctx = RunContext(
         rank=0,
         world_size=1,
@@ -338,9 +332,7 @@ def test_build_runtime_logic_error_is_not_converted_to_skip(monkeypatch, tmp_pat
     def fake_build_fixture(config, *, device):
         raise RuntimeError("unit genuine construction bug")
 
-    monkeypatch.setattr(
-        "moduleperf.adapters.attention_v1.build_fixture", fake_build_fixture
-    )
+    monkeypatch.setattr("moduleperf.adapters.attention_v1.build_fixture", fake_build_fixture)
     ctx = RunContext(
         rank=0,
         world_size=1,
