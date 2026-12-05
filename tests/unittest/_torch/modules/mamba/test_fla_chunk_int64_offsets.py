@@ -33,10 +33,14 @@ from tensorrt_llm._torch.modules.fla.solve_tril import solve_tril
 NUM_K_HEADS, NUM_V_HEADS, HEAD_DIM, CHUNK = 16, 64, 128, 64
 TAIL = 100
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8,
-    reason="BF16 Triton kernels require CUDA compute capability >= 8.0",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8,
+        reason="BF16 Triton kernels require CUDA compute capability >= 8.0",
+    ),
+    # Each case checks device-wide free memory before it allocates.
+    pytest.mark.no_xdist,
+]
 
 
 @pytest.fixture(autouse=True)
@@ -136,9 +140,9 @@ def test_chunk_gated_delta_rule_past_int32_offsets(layout: str, prefix_chunks: i
 
 @torch.inference_mode()
 def test_chunk_states_of_late_sequences():
-    """With K = V = 256, the initial and final states of sequence-head 32,768 and later start
-    past element 2**31. The grid has at most 65,535 sequence-heads, so with K = V = 128 these
-    offsets stay below 2**31."""
+    """With K = V = 256, the initial, chunk and final states of sequence-head 32,768 and later
+    start past element 2**31. The grid has at most 65,535 sequence-heads, so with K = V = 128
+    these offsets stay below 2**31."""
     _require_free_gib(22)
     num_seqs, seq_len, dim = 513, 16, 256
     total = num_seqs * seq_len
@@ -152,11 +156,11 @@ def test_chunk_states_of_late_sequences():
     h0 = _randn(gen, num_seqs, NUM_V_HEADS, dim, dim, dtype=torch.float32).mul_(0.1)
     cu_seqlens = torch.arange(0, total + 1, seq_len, dtype=torch.long, device="cuda")
 
-    _, v_new, ht = chunk_gated_delta_rule_fwd_h(
+    h, v_new, ht = chunk_gated_delta_rule_fwd_h(
         k, w, u, g=g, initial_state=h0, output_final_state=True, cu_seqlens=cu_seqlens
     )
     last = slice(total - seq_len, total)
-    _, ref_v_new, ref_ht = chunk_gated_delta_rule_fwd_h(
+    ref_h, ref_v_new, ref_ht = chunk_gated_delta_rule_fwd_h(
         k[:, last],
         w[:, last],
         u[:, last],
@@ -166,6 +170,8 @@ def test_chunk_states_of_late_sequences():
         cu_seqlens=torch.tensor([0, seq_len], dtype=torch.long, device="cuda"),
     )
 
+    # Each sequence is one chunk, so its chunk state is the last in `h`.
+    torch.testing.assert_close(h[:, -1:], ref_h, rtol=0, atol=0)
     torch.testing.assert_close(v_new[:, last], ref_v_new, rtol=0, atol=0)
     torch.testing.assert_close(ht[-1:], ref_ht, rtol=0, atol=0)
 
