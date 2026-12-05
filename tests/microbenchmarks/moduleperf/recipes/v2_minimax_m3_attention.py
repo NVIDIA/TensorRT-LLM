@@ -46,7 +46,7 @@ from __future__ import annotations
 import importlib
 from typing import Any, Mapping
 
-from .subgraph import ChainStage, SubgraphRecipe, register
+from .subgraph import ChainStage, SubgraphRecipe, case_value, register
 
 MODEL = "minimax_m3_nvfp4__sm_103__tp4"
 _TARGET = "tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_103__tp4"
@@ -101,13 +101,6 @@ _SELECT_EARLY_MAX_ROWS = 8
 _INDEX_SCORE_EARLY_MAX_REQUESTS = 1
 
 
-def _value(case: Any, key: str) -> Any:
-    for section in (case.workload, case.config, case.timing):
-        if key in section:
-            return section[key]
-    return None
-
-
 def validate(case: Any) -> None:
     """Accept generation rows that state the production per-rank geometry."""
     if case.model != MODEL:
@@ -117,28 +110,28 @@ def validate(case: Any) -> None:
     if case.world_size != 1:
         raise ValueError(f"{RECIPE.name} runs one TP4 rank's heads with world_size=1")
     for key in _EXACT:
-        got = _value(case, key)
+        got = case_value(case, key)
         if got != GEOMETRY[key]:
             raise ValueError(
                 f"{RECIPE.name} requires {key}={GEOMETRY[key]} (TP4 rank), got {got!r}"
             )
-    if _value(case, "predicted_tokens_per_seq") != 1:
+    if case_value(case, "predicted_tokens_per_seq") != 1:
         raise ValueError(f"{RECIPE.name} decodes one token per request")
-    kv_len = int(_value(case, "num_cached_tokens") or 0) + 1
+    kv_len = int(case_value(case, "num_cached_tokens") or 0) + 1
     floor = GEOMETRY["index_topk"] * GEOMETRY["tokens_per_block"]
     if not floor < kv_len <= GEOMETRY["engine_max_tokens"]:
         raise ValueError(
             f"{RECIPE.name} needs {floor} < num_cached_tokens + 1 <= "
             f"{GEOMETRY['engine_max_tokens']} (selected path of a 32K engine), got {kv_len}"
         )
-    if _value(case, "kv_cache_dtype") not in (None, "nvfp4"):
+    if case_value(case, "kv_cache_dtype") not in (None, "nvfp4"):
         raise ValueError(f"{RECIPE.name} uses the target's NVFP4 sparse-layer cache")
 
 
 def step_plan(case: Any) -> dict[str, Any]:
     """Host-side shape of one decode step (CPU-only, used by build and tests)."""
-    batch = int(_value(case, "batch_size"))
-    kv_len = int(_value(case, "num_cached_tokens")) + 1
+    batch = int(case_value(case, "batch_size"))
+    kv_len = int(case_value(case, "num_cached_tokens")) + 1
     page = GEOMETRY["tokens_per_block"]
     blocks = -(-kv_len // page)
     return {

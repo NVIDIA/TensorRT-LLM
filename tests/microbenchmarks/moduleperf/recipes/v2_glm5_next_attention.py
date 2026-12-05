@@ -39,7 +39,7 @@ from __future__ import annotations
 import importlib
 from typing import Any, Mapping
 
-from .subgraph import ChainStage, SubgraphRecipe, register
+from .subgraph import ChainStage, SubgraphRecipe, case_value, register
 
 MODEL = "glm_5_3_flash_fp8__sm_10x__tp4"
 _OPS = (
@@ -90,13 +90,6 @@ _EXACT = (
 )
 
 
-def _value(case: Any, key: str) -> Any:
-    for section in (case.workload, case.config, case.timing):
-        if key in section:
-            return section[key]
-    return None
-
-
 def validate(case: Any) -> None:
     """Accept generation rows that state the production per-rank geometry."""
     if case.model != MODEL:
@@ -106,22 +99,22 @@ def validate(case: Any) -> None:
     if case.world_size != 1:
         raise ValueError(f"{RECIPE.name} runs one TP4 rank's heads with world_size=1")
     for key in _EXACT:
-        got = _value(case, key)
+        got = case_value(case, key)
         if got != GEOMETRY[key]:
             raise ValueError(f"{RECIPE.name} requires {key}={GEOMETRY[key]}, got {got!r}")
-    if _value(case, "predicted_tokens_per_seq") != 1:
+    if case_value(case, "predicted_tokens_per_seq") != 1:
         raise ValueError(f"{RECIPE.name} decodes one token per request")
-    if int(_value(case, "num_cached_tokens") or 0) < GEOMETRY["index_kpool"]:
+    if int(case_value(case, "num_cached_tokens") or 0) < GEOMETRY["index_kpool"]:
         raise ValueError(f"{RECIPE.name} needs num_cached_tokens >= {GEOMETRY['index_kpool']}")
-    if _value(case, "kv_cache_dtype") not in (None, "fp8"):
+    if case_value(case, "kv_cache_dtype") not in (None, "fp8"):
         raise ValueError(f"{RECIPE.name} uses the target's FP8 latent cache")
 
 
 def step_plan(case: Any) -> dict[str, Any]:
     """Host-side shape of one decode step (CPU-only, used by build and tests)."""
     g = GEOMETRY
-    batch = int(_value(case, "batch_size"))
-    kv = int(_value(case, "num_cached_tokens")) + 1
+    batch = int(case_value(case, "batch_size"))
+    kv = int(case_value(case, "num_cached_tokens")) + 1
     tpb, kpool = g["tokens_per_block"], g["index_kpool"]
     # As the unit tests: request b's KV length after the step is kv - b % 4.
     kv_lens = [kv - b % 4 for b in range(batch)]

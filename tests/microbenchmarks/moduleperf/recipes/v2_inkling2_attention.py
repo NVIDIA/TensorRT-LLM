@@ -42,7 +42,7 @@ from __future__ import annotations
 import importlib
 from typing import Any, Mapping
 
-from .subgraph import ChainStage, SubgraphRecipe, register
+from .subgraph import ChainStage, SubgraphRecipe, case_value, register
 
 MODEL = "inkling_2_small_nvfp4__sm_103__tep4"
 _OPS = "tensorrt_llm._torch.modeling_v2.models.inkling2"
@@ -90,13 +90,6 @@ _EXACT = {
 }
 
 
-def _value(case: Any, key: str) -> Any:
-    for section in (case.workload, case.config, case.timing):
-        if key in section:
-            return section[key]
-    return None
-
-
 def validate(case: Any) -> None:
     """Accept generation rows that state the production per-rank geometry."""
     if case.model != MODEL:
@@ -106,16 +99,16 @@ def validate(case: Any) -> None:
     if case.world_size != 1:
         raise ValueError(f"{RECIPE.name} runs one TP4 rank's heads with world_size=1")
     for key, want in _EXACT.items():
-        got = _value(case, key)
+        got = case_value(case, key)
         if got != want:
             raise ValueError(f"{RECIPE.name} requires {key}={want} (TP4 rank), got {got!r}")
-    if _value(case, "predicted_tokens_per_seq") != 1:
+    if case_value(case, "predicted_tokens_per_seq") != 1:
         raise ValueError(f"{RECIPE.name} decodes one token per request")
-    if int(_value(case, "num_cached_tokens") or 0) < 1:
+    if int(case_value(case, "num_cached_tokens") or 0) < 1:
         raise ValueError(f"{RECIPE.name} needs num_cached_tokens >= 1")
-    if _value(case, "kv_cache_dtype") not in (None, "bf16"):
+    if case_value(case, "kv_cache_dtype") not in (None, "bf16"):
         raise ValueError(f"{RECIPE.name} uses the target's BF16 KV cache")
-    window = _value(case, "attention_window_size")
+    window = case_value(case, "attention_window_size")
     if window not in (None, GEOMETRY["sliding_window"]):
         raise ValueError(
             f"{RECIPE.name} attention_window_size must be blank (global) or "
@@ -125,10 +118,10 @@ def validate(case: Any) -> None:
 
 def step_plan(case: Any) -> dict[str, Any]:
     """Host-side shape of one decode step (CPU-only, used by build and tests)."""
-    batch = int(_value(case, "batch_size"))
-    cached = int(_value(case, "num_cached_tokens"))
+    batch = int(case_value(case, "batch_size"))
+    cached = int(case_value(case, "num_cached_tokens"))
     tpb = GEOMETRY["tokens_per_block"]
-    sliding = _value(case, "attention_window_size") is not None
+    sliding = case_value(case, "attention_window_size") is not None
     kv_len = cached + 1
     width = -(-kv_len // tpb)
     return {

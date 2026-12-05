@@ -120,6 +120,14 @@ def get_recipe(module: str, name: str) -> SubgraphRecipe:
     return recipe
 
 
+def case_value(case: CaseSpec, key: str) -> Any:
+    """Value of ``key`` from the case's workload, config or timing section; None when absent."""
+    for section in (case.workload, case.config, case.timing):
+        if key in section:
+            return section[key]
+    return None
+
+
 def load_impl(module: str, name: str) -> Any:
     """Import and return the recipe module implementing SubgraphRecipeImpl."""
     recipe = get_recipe(module, name)
@@ -134,6 +142,7 @@ __all__ = [
     "ChainStage",
     "SubgraphRecipe",
     "SubgraphRecipeImpl",
+    "case_value",
     "get_recipe",
     "load_impl",
     "recipes",
