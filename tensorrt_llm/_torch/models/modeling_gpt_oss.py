@@ -21,6 +21,7 @@ from ..distributed import (AllReduce, AllReduceFusionOp, AllReduceParams,
                            allgather)
 from ..model_config import ModelConfig
 from ..modules.decoder_layer import DecoderLayer
+from ..modules.deterministic_linear import use_deterministic_linear
 from ..modules.embedding import Embedding
 
 # isort and yapf will fight against each other here, so we disable isort
@@ -216,9 +217,12 @@ class MLPBlock(torch.nn.Module):
                             x: torch.Tensor,
                             lora_params: Optional[dict] = None) -> torch.Tensor:
         # Skip tinygemm2 optimization when LoRA is active (tinygemm2 doesn't support LoRA)
-        use_tinygemm = (get_sm_version() in [90, 100, 103]
-                        and x.shape[0] <= MIN_LATENCY_TINYGEMM_NUM_TOKENS
-                        and (lora_params is None or not bool(lora_params)))
+        use_tinygemm = (
+            get_sm_version() in [90, 100, 103]
+            and x.shape[0] <= MIN_LATENCY_TINYGEMM_NUM_TOKENS
+            and (lora_params is None or not bool(lora_params))
+            # The gate's fixed-K kernel serves every token count.
+            and not use_deterministic_linear(x, self.gate.weight))
 
         if use_tinygemm:
             weight = self.gate.weight

@@ -61,6 +61,8 @@ from ..memory.monitor import startup as monitor_startup
 from ..memory.monitor import tagging as monitor_tagging
 from ..memory.monitor import triggers as monitor_triggers
 from ..models.modeling_utils import declares_recurrent_state, timing_metric
+from ..modules.deterministic_linear import \
+    warn_if_deterministic_linear_switch_changed
 from ..speculative import (get_num_extra_kv_tokens, get_spec_drafter,
                            get_spec_resource_manager,
                            should_use_separate_draft_kv_cache)
@@ -880,6 +882,7 @@ def _load_config_and_create_checkpoint_loader(
     checkpoint_dir: Optional[str] = None
 ) -> tuple[TorchLlmArgs, "BaseCheckpointLoader", bool]:
     torch.cuda.set_per_process_memory_fraction(1.0)
+    warn_if_deterministic_linear_switch_changed()
     checkpoint_loader = construct_checkpoint_loader(
         llm_args.checkpoint_loader,
         llm_args.checkpoint_format,
