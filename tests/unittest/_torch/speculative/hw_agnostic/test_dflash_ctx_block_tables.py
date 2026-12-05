@@ -181,6 +181,7 @@ def _dspark_worker() -> DSparkWorker:
         spec_dec_mode=SpeculativeDecodingMode.DSPARK,
         draft_is_embedded_in_target=False,
     )
+    worker._private_tail_requests = set()
     worker._ctx_buf_inited = False
     worker._dflash_attention_backend = "TRTLLM"
     return worker

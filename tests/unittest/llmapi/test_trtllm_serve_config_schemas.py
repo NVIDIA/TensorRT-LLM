@@ -103,6 +103,8 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.SERVE_SCHEMA, {"moe_config": {"backend_typo": "CUTLASS"}}, False),
         (generator.SERVE_SCHEMA, {"moe_config": {"backend": "not-a-backend"}}, False),
         (generator.SERVE_SCHEMA, {"moe_config": {"load_balancer": "eplb.yaml"}}, True),
+        (generator.SERVE_SCHEMA, {"beam_kv_cache_scale_file": "scales.json"}, True),
+        (generator.SERVE_SCHEMA, {"beam_kv_cache_scale_file": ""}, False),
         (generator.SERVE_SCHEMA, {"backend": "pytorch"}, True),
         (generator.SERVE_SCHEMA, {"backend": "_autodeploy"}, False),
         (

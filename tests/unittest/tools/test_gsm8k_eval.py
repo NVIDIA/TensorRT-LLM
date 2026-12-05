@@ -530,6 +530,48 @@ def test_completed_run_score_threshold(tmp_path):
         records.verdict(summary, min_correct=3)
 
 
+@pytest.mark.parametrize(
+    "second,expected",
+    [
+        ({"num_spec_steps": 3, "total_accepted_draft_tokens": 0}, 2.0),
+        (None, None),
+        ({"num_spec_steps": 0, "total_accepted_draft_tokens": 0}, None),
+    ],
+)
+def test_dflash_acceptance_length_counts_only_completed_scored_requests(tmp_path, second, expected):
+    problems = [_problem(0), _problem(1)]
+    ledger = _ledger(tmp_path / "ledger.jsonl", problems)
+    ledger.append(_record(problems[0], status=records.ERROR))
+    for problem, stats in zip(
+        problems, [{"num_spec_steps": 1, "total_accepted_draft_tokens": 4}, second]
+    ):
+        payload = json.loads(_payload())
+        payload["choices"][0]["speculative_decoding"] = stats
+        status, error, fields = records.interpret_reply(200, json.dumps(payload))
+        assert status == records.OK and error is None
+        ledger.append(
+            records.make_record(
+                problem,
+                {"model": "served", "messages": []},
+                status,
+                error,
+                fields,
+                identity="run",
+                attempt=1,
+                started_at="t0",
+                finished_at="t1",
+                latency_s=1,
+            )
+        )
+    summary = records.summarize(ledger.load(), problems, protocol.PROTOCOL_ID)
+    assert records.verdict(summary, 2)["passed"]
+    if expected is None:
+        with pytest.raises(ValueError, match="missing valid DFlash counters"):
+            records.measured_acceptance_length(summary)
+    else:
+        assert records.measured_acceptance_length(summary) == expected
+
+
 def test_reasoning_only_reply_is_a_visible_parse_failure():
     record = _record(_problem(0), content=None)
     assert (record["status"], record["parse_status"], record["correct"]) == (
@@ -610,7 +652,7 @@ def test_ledger_moves_an_interrupted_last_line_aside(tmp_path):
 def test_non_object_reply_is_recorded_as_error(payload):
     status, error, fields = records.interpret_reply(200, json.dumps(payload))
     assert status == records.ERROR
-    assert error.startswith("malformed reply:")
+    assert error is not None and error.startswith("malformed reply:")
     assert fields == {"http_status": 200}
 
 
@@ -910,6 +952,7 @@ def test_managed_run_owns_directory_and_removes_stale_address(tmp_path, monkeypa
     @contextmanager
     def launch(argv, env, log_path):
         assert not addr.exists()
+        assert Path(argv[argv.index("--config") + 1]).read_text() == "original recipe"
         manifest = (tmp_path / "run_manifest.json").read_bytes()
         # An independent process cannot acquire the lock while the server is alive.
         child = subprocess.run(
@@ -945,13 +988,24 @@ with open(sys.argv[1], 'a') as lock:
         ),
         post=AsyncMock(return_value=(200, _payload())),
     )
-    managed = runner.ManagedServer(argv=("trtllm-serve", "model"), env={})
+    managed = runner.ManagedServer(
+        argv=("trtllm-serve", "model"), env={}, generated_config="original recipe"
+    )
     if interrupt:
         with pytest.raises(KeyboardInterrupt):
             runner.run(**options, managed=managed, deps=deps)
     else:
         result = runner.run(**options, managed=managed, deps=deps)
         assert result["verdict"]["passed"]
+    with pytest.raises(runner.EvaluationError, match="different|identity"):
+        runner.run(
+            **options,
+            managed=runner.ManagedServer(
+                argv=managed.argv, env={}, generated_config="different recipe"
+            ),
+            deps=deps,
+        )
+    assert [p.read_text() for p in tmp_path.glob("recipe-*.yaml")] == ["original recipe"]
     # Both normal exit and interruption release ownership without deleting the lock inode.
     with runner._output_lock(tmp_path):
         assert (tmp_path / ".lock").is_file()

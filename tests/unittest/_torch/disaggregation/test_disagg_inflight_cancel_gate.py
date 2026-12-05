@@ -64,7 +64,9 @@ def _make_timeout_request(
         is_context_only_request=context,
         py_kv_transfer_timed_out=True,
         py_request_id=request_id,
+        is_disagg_generation_init_state=False,
         is_disagg_generation_transmission_in_progress=in_progress,
+        is_disagg_generation_transmission_complete=False,
         state=object(),
     )
 

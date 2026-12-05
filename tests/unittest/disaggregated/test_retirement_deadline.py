@@ -622,7 +622,9 @@ def test_worker_explicitly_selects_session_deadline(direction: str, enabled: boo
     worker._sender = Mock(_enforce_physical_ownership=True)
     worker._receiver = Mock(_enforce_physical_ownership=True)
     worker._aux_buffer = None
-    worker._config = SimpleNamespace(tx_timeout_s=1.0, tx_overall_timeout_s=5.0, rx_timeout_s=5.0)
+    worker._config = SimpleNamespace(
+        tx_timeout_s=1.0, tx_overall_timeout_s=5.0, rx_timeout_s=5.0, transfer_handoff_aux=False
+    )
     request = SimpleNamespace(
         py_disaggregated_params=DisaggregatedParams(disagg_request_id=4),
         py_request_id=4,

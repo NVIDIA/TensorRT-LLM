@@ -659,6 +659,7 @@ def construct_checkpoint_loader(
     checkpoint_loader: Optional[BaseCheckpointLoader],
     checkpoint_format: CheckpointFormat | str | None,
     *,
+    beam_kv_cache_scale_file: Optional[str] = None,
     mx_config: Optional[ModelExpressConfig] = None,
     checkpoint_io_policy: CheckpointIOPolicy = CheckpointIOPolicy.NATIVE,
     load_format: LoadFormat = LoadFormat.AUTO,
@@ -706,6 +707,9 @@ def construct_checkpoint_loader(
     if checkpoint_format == CheckpointFormat.MX:
         if mx_config is not None:
             extra_kwargs["mx_server_url"] = mx_config.server_url
+
+    if beam_kv_cache_scale_file is not None and checkpoint_format == "beam_nvfp4":
+        extra_kwargs["beam_kv_cache_scale_file"] = beam_kv_cache_scale_file
 
     checkpoint_loader = BaseCheckpointLoader.get(
         checkpoint_format=checkpoint_format,

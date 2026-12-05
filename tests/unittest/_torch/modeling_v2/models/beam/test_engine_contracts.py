@@ -37,7 +37,6 @@ pytestmark = pytest.mark.cpu_only
         ("attn_backend", "FLASHINFER"),
         ("lora_config", object()),
         ("kv_connector_config", object()),
-        ("cache_transceiver_config", object()),
         ("enable_return_routed_experts", True),
         ("max_num_tokens", 0),
         ("max_num_tokens", 8193),
@@ -45,6 +44,15 @@ pytestmark = pytest.mark.cpu_only
 )
 def test_unsupported_engine_option_is_refused(field, value):
     assert routing.engine_refusal(NS(**{field: value})) is not None
+
+
+def test_python_cache_transceiver_is_supported() -> None:
+    from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
+
+    transceiver = CacheTransceiverConfig(
+        backend="NIXL", transceiver_runtime="PYTHON", kv_transfer_timeout_ms=60000
+    )
+    assert routing.engine_refusal(NS(cache_transceiver_config=transceiver)) is None
 
 
 def test_engine_reports_all_refusals_and_accepts_auto_enum():

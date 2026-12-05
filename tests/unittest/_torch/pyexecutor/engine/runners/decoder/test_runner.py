@@ -333,7 +333,7 @@ def test_encoder_replay_with_context_logits(has_workspace: bool, has_processor: 
 @pytest.mark.cpu_only
 def test_full_context_logits_mixed_with_decode() -> None:
     """Only B requests prompt scores. A and B both occupy their full token spans."""
-    engine, _, resources, _, _ = _make_decoder_runner(None)
+    engine, _, resources, _, forward_outputs = _make_decoder_runner(None)
     engine._model.returns_full_context_logits = True
     a, b, c = _make_request_stub(1, 3), _make_request_stub(2, 2), _make_request_stub(3)
     for request in (a, b):
@@ -350,7 +350,7 @@ def test_full_context_logits_mixed_with_decode() -> None:
     raw = torch.tensor(
         [[8, 0, 0], [0, 7, 1], [1, 6, 0], [9, 1, 0], [0, 8, 2], [1, 0, 10]], dtype=torch.float32
     )
-    engine._forward_step.return_value = {"logits": raw}
+    forward_outputs["logits"] = raw
     with patch("tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs.torch.cuda.Event"):
         outputs = engine.forward(
             ScheduledInputs(batch=batch, gather_context_logits=True), resource_manager=resources

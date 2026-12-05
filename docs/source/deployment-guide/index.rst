@@ -26,6 +26,9 @@ Model-Specific Deployment Guides
 
 The deployment guides below provide more detailed instructions for serving specific models with TensorRT LLM.
 
+.. trtllm_config_selector::
+   :deployments-only:
+
 .. toctree::
    :maxdepth: 1
    :name: Deployment Guides
