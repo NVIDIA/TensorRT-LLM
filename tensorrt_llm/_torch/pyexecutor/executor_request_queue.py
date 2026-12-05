@@ -451,7 +451,9 @@ class ExecutorRequestQueue:
         """Retire one sequence ID on the admitting rank after its last use.
 
         The parent remains reserved until all its children have retired.
-        Unknown IDs and repeated retirements are ignored.
+        Unknown IDs and repeated retirements for the same admission are ignored.
+        Callers must suppress stale retirements after an ID is reused; this
+        queue cannot distinguish two admissions by their numeric ID alone.
 
         Args:
             request_id: ID of the sequence that has finished.

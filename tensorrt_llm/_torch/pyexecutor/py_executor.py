@@ -5223,6 +5223,7 @@ class PyExecutor:
                     self._maybe_record_hang_diagnostic_phase(
                         "preparing_resources", scheduled_batch)
                     self.resource_manager.prepare_resources(scheduled_batch)
+                    self._hold_overlap_request_ids(scheduled_batch)
 
                     if self.kv_cache_transceiver:
                         # Return the first token to the client
@@ -5952,6 +5953,9 @@ class PyExecutor:
         # (broadcast count), so the flushes are rank-symmetric.
         self.disagg.handle_timeouts_synced()
         self._flush_iter_stats_synced()
+        if executed_batch is not None:
+            self._release_overlap_request_id_holds(
+                executed_batch.scheduled_requests)
 
     @nvtx_range("wait_on_pp_send_handles")
     def wait_on_pp_send_handles(self, send_handles, microbatch_id):

@@ -20,6 +20,7 @@ injection; the loop bodies and the `_validate_request` call site are
 real code.
 """
 
+import queue
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -36,8 +37,10 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
 from tensorrt_llm.bindings.executor import Request, SamplingConfig
+from tensorrt_llm.bindings.internal.batch_manager import ReqIdsSet
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalItemMetadata,
@@ -308,6 +311,7 @@ def test_executor_loop_overlap_survives_a_failed_forward(monkeypatch):
     executor.perf_manager.release_forward_timing_events.assert_called_once_with(
         prev_start, prev_end
     )
+    assert executor._event_loop_completed
 
 
 def test_overlap_retains_request_id_until_last_batch_is_processed(
@@ -517,6 +521,117 @@ def test_executor_loop_pp_raises_explicit_fatal_on_last_rank(monkeypatch):
 
     executor._forward_step.assert_called_once()
     executor._sample_async.assert_not_called()
+
+
+def test_pp_context_microbatch_keeps_id_until_resources_are_updated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class StopWithBatchPending(Exception):
+        pass
+
+    executor = _loop_executor(monkeypatch)
+    executor.dist = Mock(
+        rank=0,
+        pp_rank=0,
+        pp_size=2,
+        tp_size=1,
+        cp_size=1,
+        world_size=2,
+        has_pp=True,
+        is_first_pp_rank=True,
+        is_last_pp_rank=False,
+        next_pp_rank=1,
+    )
+    executor._is_kv_manager_v2 = True
+    executor._can_pause_for_rebalance = Mock(return_value=False)
+    executor._pp_rebalance_drain_iters = None
+    executor._pending_recompute_pause_ids = set()
+    executor._disagg_pp_termination_handler = None
+    executor.num_micro_batches = 2
+    executor.micro_batches = [None, None]
+    executor.send_handles = [None, None]
+    executor.send_expected_batch_num_handles = [None, None]
+    executor.executed_batch_response_queue = queue.Queue()
+    executor.unhandled_batch_counter = 0
+    executor.pp_async_broadcast_sample_state = False
+    executor.pp_multi_stream_sample = False
+    executor.inflight_req_ids = ReqIdsSet()
+    executor._fetch_and_activate_new_requests = Mock(side_effect=[[], StopWithBatchPending])
+    executor._handle_control_request = Mock()
+    executor._pad_attention_dp_dummy_request = Mock()
+    executor._fail_scheduler_requests = Mock()
+    executor._handle_dynamic_draft_len = Mock()
+    executor._finalize_adp_dummy_allocation = Mock()
+    executor._can_queue = Mock(return_value=(True, True))
+    executor._prefetched_request_ids = set()
+    executor._response_channel = ResponseChannel()
+    executor.gather_all_responses = False
+    executor.sampler = Mock()
+    executor.draft_model_engine = None
+    executor.canceled_req_ids = []
+    executor.waiting_queue = FCFSWaitingQueue()
+    executor.resource_manager.get_resource_manager.return_value = None
+    executor.enable_joint_kv_cache_reuse = False
+    executor.executor_request_queue = ExecutorRequestQueue(
+        dist=executor.dist,
+        max_batch_size=4,
+        enable_iter_perf_stats=False,
+        batch_wait_timeout_ms=0,
+    )
+    request_id = 1 << 40
+
+    def new_request() -> Request:
+        return Request(
+            input_token_ids=[1, 2, 3, 4],
+            max_tokens=4,
+            sampling_config=SamplingConfig(),
+            disagg_request_id=request_id,
+        )
+
+    executor.executor_request_queue.enqueue_request(new_request())
+    item = executor.executor_request_queue.request_queue.get_nowait()
+    request = executor_request_to_llm_request(
+        item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
+    )
+    request.state = LlmRequestState.CONTEXT_INIT
+    executor.active_requests = [request]
+    executor._response_channel.register([request_id], Mock())
+    batch = ScheduledRequests()
+    batch.context_requests_chunking = [request]
+    executor._pp_schedule_and_propagate = Mock(return_value=(batch, [], 0, False))
+    executor._forward_step_inter_pp = Mock(
+        return_value=SimpleNamespace(sampler_event=Mock(), device=None)
+    )
+    executor.kv_cache_manager = Mock()
+    cached = object()
+    caches = {request_id: cached}
+    executor.resource_manager.free_resources.side_effect = lambda finished: caches.pop(
+        finished.py_request_id, None
+    )
+    cache_reads = []
+    executor.kv_cache_manager.update_context_resources.side_effect = (
+        lambda scheduled: cache_reads.extend(
+            caches.get(active.py_request_id) for active in scheduled.all_requests()
+        )
+    )
+
+    with pytest.raises(StopWithBatchPending):
+        executor._executor_loop_pp()
+
+    pending_batch = executor.micro_batches[0]
+    assert pending_batch is not None
+    assert request_id not in executor.inflight_req_ids
+    executor.canceled_req_ids.append(request_id)
+    PyExecutor._handle_canceled_requests(executor)
+    executor.active_requests.remove(request)
+    executor._terminate_request(request)
+    with pytest.raises(ValueError, match="already in use"):
+        executor.executor_request_queue.enqueue_request(new_request())
+
+    executor._handle_executed_batch(pending_batch)
+    assert cache_reads == [None]
+    assert request_id not in executor._response_channel.result_wait_queues
+    assert executor.executor_request_queue.enqueue_request(new_request()) == request_id
 
 
 def _response_gather_entries(executor):
