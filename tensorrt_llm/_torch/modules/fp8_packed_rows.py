@@ -30,6 +30,11 @@ _MANTISSA_BITS = 23
 _MANTISSA_MASK = (1 << _MANTISSA_BITS) - 1
 # The UE8M0 byte of scale 2**e is e + 127: the exponent field of the FP32 value.
 _UE8M0_ONE = 127
+# ``pack`` converts this many elements at a time, in whole 128-row blocks, so its FP32 intermediates
+# stay small next to the packed operand. With intermediates of the operand's size, the caching
+# allocator places the operand in a block one of them has freed, and the rest of that block stays
+# reserved for as long as the operand lives.
+_PACK_CHUNK_ELEMENTS = 1 << 20
 
 
 def _quantize(values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -62,6 +67,13 @@ def _dequantize(weight: torch.Tensor, weight_scale: torch.Tensor) -> torch.Tenso
     ue8m0 = words.copy_(weight_scale).view(torch.uint8)[:, :kb].to(torch.int32)
     scale = (ue8m0 << _MANTISSA_BITS).view(torch.float32)
     return (weight.float().view(n, kb, _BLOCK) * scale[:, :, None]).view(n, k)
+
+
+def _fp32_rows(source: torch.Tensor | Fp8PackedRows, start: int, stop: int) -> torch.Tensor:
+    """The FP32 values of rows ``[start, stop)`` of a part of ``pack``."""
+    if isinstance(source, torch.Tensor):
+        return source[start:stop].float()
+    return _dequantize(source.weight[start:stop], source.weight_scale[start:stop])
 
 
 def _pack_scale(ue8m0: torch.Tensor, rows: int) -> torch.Tensor:
@@ -124,30 +136,46 @@ class Fp8PackedRows:
         ``packed[start:stop]`` is the projection's operand. BF16 rows follow the rows before them
         directly and are converted in the blocks of the packed rows. Where such rows share a block
         with the partial last block of an FP8 part, the block takes the larger scale of the two.
+
+        The rows are converted ``_PACK_CHUNK_ELEMENTS`` at a time, in whole 128-row blocks (a block's
+        codes and scale depend on that block alone), into the operand, which is allocated first.
         """
-        values, ranges, rows = [], [], 0
+        sources: list[torch.Tensor | Fp8PackedRows] = []
+        ranges, rows = [], 0
         for part in parts:
             if isinstance(part, torch.Tensor):
                 if part.dim() != 2 or part.dtype != torch.bfloat16:
                     raise TypeError("a plain part must be a BF16 matrix")
-                block = part.float()
+                source = part
             else:
-                block = _dequantize(*cls(*part)._operands())
-                if rows % _BLOCK:
-                    values.append(block.new_zeros((-rows % _BLOCK, block.shape[1])))
-                    rows += values[-1].shape[0]
-            ranges.append((rows, rows + block.shape[0]))
-            values.append(block)
-            rows += block.shape[0]
-        if len({block.shape[1] for block in values}) != 1 or values[0].shape[1] % _BLOCK:
+                source = cls(*part)
+                # Zero rows up to the next 128-row boundary.
+                rows += -rows % _BLOCK
+            ranges.append((rows, rows + source.shape[0]))
+            sources.append(source)
+            rows += source.shape[0]
+        k = sources[0].shape[1]
+        if any(source.shape[1] != k for source in sources) or k % _BLOCK:
             raise ValueError(f"the parts must have the same K, a multiple of {_BLOCK}")
-        if rows % _ROW_ALIGN:
-            values.append(values[0].new_zeros((-rows % _ROW_ALIGN, values[0].shape[1])))
-        packed = torch.cat(values, dim=0)
-        if not torch.isfinite(packed).all():
-            raise ValueError("FP8 block-scale rows require finite values")
-        codes, ue8m0 = _quantize(packed)
-        return cls(codes, _pack_scale(ue8m0, codes.shape[0]), ranges)
+        rows += -rows % _ROW_ALIGN
+        first = sources[0]
+        device = (first if isinstance(first, torch.Tensor) else first.weight).device
+        codes = torch.empty((rows, k), dtype=torch.float8_e4m3fn, device=device)
+        ue8m0 = torch.empty((-(-rows // _BLOCK), k // _BLOCK), dtype=torch.uint8, device=device)
+        step = _BLOCK * max(1, _PACK_CHUNK_ELEMENTS // (_BLOCK * k))
+        for start in range(0, rows, step):
+            stop = min(start + step, rows)
+            values = torch.zeros((stop - start, k), dtype=torch.float32, device=device)
+            for (low, high), source in zip(ranges, sources):
+                begin, end = max(low, start), min(high, stop)
+                if begin < end:
+                    values[begin - start : end - start] = _fp32_rows(source, begin - low, end - low)
+            if not torch.isfinite(values).all():
+                raise ValueError("FP8 block-scale rows require finite values")
+            chunk_codes, chunk_ue8m0 = _quantize(values)
+            codes[start:stop].copy_(chunk_codes)
+            ue8m0[start // _BLOCK : -(-stop // _BLOCK)].copy_(chunk_ue8m0)
+        return cls(codes, _pack_scale(ue8m0, rows), ranges)
 
     def _operands(self) -> tuple[torch.Tensor, torch.Tensor]:
         return self.weight, self.weight_scale

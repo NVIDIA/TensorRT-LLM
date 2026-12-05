@@ -7,6 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from tensorrt_llm._torch.modules import fp8_packed_rows
 from tensorrt_llm._torch.modules.fp8_packed_rows import Fp8PackedRows, packed_rows_linear
 from tensorrt_llm._utils import is_sm_100f
 
@@ -108,6 +109,53 @@ def test_fp8_parts_start_on_a_block_boundary_and_keep_their_values(indexer_scale
         packed[320:480]
     with pytest.raises(ValueError, match="128-row boundary"):
         packed[::2]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("chunk_elements", [1, 128 * 640, 3 * 128 * 640])
+def test_rows_convert_in_chunks_of_whole_blocks(monkeypatch, chunk_elements):
+    """The operand does not depend on how many 128-row blocks are converted at a time: chunks of one block, of
+    three (the last chunk is short and ends in a partial block), and all rows at once."""
+    parts = [
+        _fp8(_bf16(320, 640, 1)),
+        _bf16(160, 640, 3, 8.0),
+        _fp8(_bf16(256, 640, 2)),
+        _bf16(40, 640, 4),
+    ]
+    whole = Fp8PackedRows.pack(parts)
+    assert whole.shape == (816, 640) and whole.ranges == (
+        (0, 320),
+        (320, 480),
+        (512, 768),
+        (768, 808),
+    )
+    monkeypatch.setattr(fp8_packed_rows, "_PACK_CHUNK_ELEMENTS", chunk_elements)
+    chunked = Fp8PackedRows.pack(parts)
+    assert chunked.ranges == whole.ranges
+    assert torch.equal(chunked.weight.view(torch.uint8), whole.weight.view(torch.uint8))
+    assert torch.equal(chunked.weight_scale, whole.weight_scale)
+    assert chunked.weight_scale.stride() == whole.weight_scale.stride()
+    bad = _bf16(300, 640, 5)
+    bad[290, 7] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        Fp8PackedRows.pack([parts[0], bad])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_packing_holds_no_intermediate_of_the_operands_size():
+    """Next to the operand, packing holds a few chunks of FP32 values on the GPU, not the FP32 values of the
+    whole operand (4 bytes per element; several of them at once before the rows were converted in chunks)."""
+    weights = [_bf16(n, 7168, n, device="cuda") for n in (2112, 192, 1536)]
+    first, gate = _fp8(weights[0]), _fp8(weights[2])
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+    packed = Fp8PackedRows.pack([first, weights[1], gate])
+    peak = torch.cuda.max_memory_allocated() - before
+    assert packed.shape == (3840, 7168)
+    operand = packed.weight.numel() + 4 * packed.weight_scale.numel()
+    assert peak < operand + 12 * 4 * fp8_packed_rows._PACK_CHUNK_ELEMENTS
+    assert peak < 2 * 4 * packed.weight.numel()
 
 
 @pytest.mark.cpu_only
