@@ -143,7 +143,7 @@ def test_executor_memory_monitor_feeds_the_report(monkeypatch):
             # As in the executor: its memory monitor is built, and the
             # failing step recorded, inside the window.
             startup.set_stage_advice({"kv_cache": "KV cache"}, {"kv_cache": "reduce the fraction"})
-            startup.record_failed_stage("kv_cache", 3 * GIB)
+            startup.record_stage("kv_cache", 3 * GIB, None)
             # The executor's explanation, raised from the allocator's error.
             raise RuntimeError(
                 "Executor creation failed due to insufficient GPU memory."
@@ -154,7 +154,7 @@ def test_executor_memory_monitor_feeds_the_report(monkeypatch):
     assert "Suggestion: reduce the fraction." in text
     assert "FAILED      KV cache (free device memory before it: 3.00 GiB)" in text
     with pytest.raises(ValueError), tagging.startup_window():
-        startup.record_failed_stage("sampler", GIB)
+        startup.record_stage("sampler", GIB, None)
         raise ValueError("invalid sampler")
     assert texts[-1]["tag"] == "startup_failed" and texts[-1]["failed_stage"]["stage"] == "sampler"
 
@@ -198,7 +198,7 @@ def test_memory_plan(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_steps_only_in_startup_reports():
+def test_steps_only_in_startup_reports(monkeypatch: pytest.MonkeyPatch) -> None:
     startup.set_stage_advice({"model": "Model"}, {})
     startup.record_stage("model", 100 * GIB, 99 * GIB)
     assert "Memory taken by each startup step" not in render(_frame(), capability())
@@ -213,11 +213,39 @@ def test_steps_only_in_startup_reports():
     startup._stages.append(startup.StageSample("model", "Model", 100 * GIB, 100 * GIB, GIB))
     text = render(_frame(), capability(), startup_steps=True)
     assert "(this process)" in text and "+1.00 GiB  Model" in text, "per-process preferred"
+    assert startup.DEVICE_WIDE_NOTE not in text
 
-    startup.clear()
-    startup._stages.append(startup.StageSample("model", "Model", 100 * GIB, 99 * GIB, None))
+    startup._stages.append(startup.StageSample("kv_cache", "KV cache", 100 * GIB, 99 * GIB, None))
     text = render(_frame(), capability(), startup_steps=True)
-    assert "device-wide" in text
+    assert "+1.00 GiB  KV cache (device-wide)" in text
+    assert "+1.00 GiB  Model (this process)" in text
+    assert startup.DEVICE_WIDE_NOTE in text
+
+    # Outside full mode, begin_stage/record_stage still build a StageSample
+    # per step without mutating module-level startup state.
+    startup.clear()
+    monkeypatch.setenv("TLLM_MEM_MONITOR", "oom")
+    used = iter([0, 8 * GIB, 8 * GIB, None, 10 * GIB, 12 * GIB])
+    monkeypatch.setattr(startup, "_process_used", lambda: next(used))
+    startup.set_stage_advice({"model": "Model", "sampler": "Sampler", "kv_cache": "KV cache"}, {})
+    s_model = startup.record_stage("model", 50 * GIB, 38 * GIB, startup.begin_stage("model"))
+    s_sampler = startup.record_stage("sampler", 38 * GIB, 40 * GIB, startup.begin_stage("sampler"))
+    s_failed = startup.record_stage("kv_cache", 40 * GIB, None, startup.begin_stage("kv_cache"))
+    assert s_model.format_completed() == "       +8.00 GiB  Model (this process)"
+    assert s_sampler.format_completed() == "       -2.00 GiB  Sampler (device-wide)"
+    assert s_failed.process_taken == 2 * GIB and s_failed.free_after is None
+    assert not startup.stages() and startup.failed_stage() is None
+    assert startup._first is None and startup._active_stage is None
+
+    # In off mode, begin_stage skips NVML entirely and steps fall back to device-wide.
+    monkeypatch.setenv("TLLM_MEM_MONITOR", "0")
+    monkeypatch.setattr(
+        startup, "_process_used", lambda: pytest.fail("off mode must not call NVML")
+    )
+    before = startup.begin_stage("model")
+    assert before is None
+    off_sample = startup.record_stage("model", 50 * GIB, 38 * GIB, before)
+    assert off_sample.format_completed().endswith("(device-wide)")
 
 
 @pytest.mark.cpu_only
@@ -372,10 +400,10 @@ def test_failed_step_gets_its_advice_only_for_an_out_of_memory_failure(monkeypat
     )
     monkeypatch.setattr(startup, "_reading", lambda: next(readings))
     before = startup.begin_stage("kv_cache")
-    startup.record_failed_stage("kv_cache", 3 * GIB, before)
+    startup.record_stage("kv_cache", 3 * GIB, None, before)
     failed = startup.failed_stage()
     assert (failed.process_taken, failed.residual_taken) == (3 * GIB, GIB)
-    assert "this process took +3.00 GiB in it before failing" in "\n".join(
+    assert "this process took +3.00 GiB by exception handling" in "\n".join(
         startup.render_stage_lines(startup.stages(), startup.failed_stage())
     )
 
