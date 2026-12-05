@@ -102,6 +102,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="override timing mode",
     )
     parser.add_argument(
+        "--no_stage_timing",
+        action="store_true",
+        help="skip per-stage timing of adapters exposing stage_callables",
+    )
+    parser.add_argument(
         "--isolation",
         choices=("inproc", "subprocess"),
         default=None,
@@ -452,6 +457,7 @@ def _run_in_current_process(
         checkpoint_every=args.checkpoint_every,
         per_candidate_timeout_s=args.per_candidate_timeout_s,
         metadata=metadata,
+        stage_timing=not getattr(args, "no_stage_timing", False),
     )
     if info.rank == 0:
         _emit_final_payload(args, payload)
@@ -507,6 +513,7 @@ def _run_multi_rank_subprocess_controller(
         checkpoint_every=args.checkpoint_every,
         per_candidate_timeout_s=args.per_candidate_timeout_s,
         metadata=metadata,
+        stage_timing=not getattr(args, "no_stage_timing", False),
     )
     _emit_final_payload(args, payload)
     return 0

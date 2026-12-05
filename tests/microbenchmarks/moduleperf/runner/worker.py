@@ -26,7 +26,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from ..adapters.base import ModuleAdapter, ModuleAdapterSkip, ModuleHandle
+from ..adapters.base import InputPack, ModuleAdapter, ModuleAdapterSkip, ModuleHandle
+from ..e2e_map import resolve_e2e_case_id
 from ..specs import (
     STATUS_FAILED,
     STATUS_PRUNED,
@@ -43,6 +44,7 @@ from ..specs import (
 from . import report
 from .aggregate import aggregate_per_rank_iterations, rank_keyed_iterations
 from .autotune import run_untimed_prepass
+from .isolation import reset_process_state, snapshot_process_env
 from .mpi import mpi_allgather
 from .timing import time_callable
 
@@ -76,6 +78,7 @@ def timing_config_from_case(
     collect_kernels: Optional[bool] = None,
     nsys: Optional[bool] = None,
     lock_clock: Optional[bool] = None,
+    stage_timing: Optional[bool] = None,
 ) -> TimingConfig:
     """Resolve row timing fields plus CLI overrides into ``TimingConfig``."""
     row_timing = case.timing
@@ -94,19 +97,10 @@ def timing_config_from_case(
         lock_clock=bool(
             lock_clock if lock_clock is not None else row_timing.get("lock_clock", False)
         ),
+        stage_timing=bool(
+            stage_timing if stage_timing is not None else row_timing.get("stage_timing", True)
+        ),
     )
-
-
-def _timing_payload(timing: TimingConfig) -> dict[str, Any]:
-    return {
-        "mode": timing.mode,
-        "warmup": timing.warmup,
-        "iters": timing.iters,
-        "flush_l2": timing.flush_l2,
-        "collect_kernels": timing.collect_kernels,
-        "nsys": timing.nsys,
-        "lock_clock": timing.lock_clock,
-    }
 
 
 def _base_result(
@@ -118,6 +112,7 @@ def _base_result(
     skip_reason: Optional[str] = None,
 ) -> RunResult:
     environment = report.probe_environment(repo_root=_repo_root(), device=ctx.device)
+    e2e_case_id, e2e_source = resolve_e2e_case_id(run.case)
     return RunResult(
         case_id=run.case.case_id,
         candidate_id=run.candidate_id,
@@ -125,9 +120,10 @@ def _base_result(
         skip_reason=skip_reason,
         prune_reason=run.prune_reason,
         version_id=_cached_version_id(str(_repo_root())),
+        e2e_case_id=e2e_case_id,
         requested_config=run.requested_config,
         actual_config={},
-        timing=_timing_payload(timing),
+        timing=report.timing_block(timing, run.case),
         weight_provenance=report.default_weight_provenance(run.case),
         parallel_mapping=report.default_parallel_mapping(run.case, ctx.world_size),
         environment=environment,
@@ -135,6 +131,7 @@ def _base_result(
             "input_seed": None,
             "autotune_status": "not_run",
             "isolation": ctx.isolation,
+            "e2e_case_id_source": e2e_source,
         },
     )
 
@@ -230,6 +227,119 @@ def _raise_collective_stage_error(
     raise ModuleAdapterSkip(message)
 
 
+def _time_stages(
+    adapter: Any,
+    handle: ModuleHandle,
+    inputs: InputPack,
+    ctx: RunContext,
+    timing: TimingConfig,
+) -> tuple[str, Optional[str], list[dict[str, Any]]]:
+    """Time each ChainStage like the chain; returns ``(status, error, stages)``.
+
+    Every collective step is entered by all ranks so a failure on one rank
+    marks the stage failed everywhere instead of deadlocking the others.
+    """
+    local_names: Optional[list[str]] = None
+    local_calls: list[Any] = []
+    setup_error: Optional[str] = None
+    try:
+        stages = list(adapter.stage_callables(handle, inputs))
+        for stage in stages:
+            if not isinstance(getattr(stage, "name", None), str) or not callable(
+                getattr(stage, "call", None)
+            ):
+                raise TypeError("stage_callables must return ChainStage(name, call) items")
+        local_names = [stage.name for stage in stages]
+        local_calls = [stage.call for stage in stages]
+    except Exception as exc:
+        setup_error = f"{type(exc).__name__}: {exc}"
+    gathered = mpi_allgather({"names": local_names, "error": setup_error})
+    errors = [
+        f"rank{index}: {state['error']}" for index, state in enumerate(gathered) if state["error"]
+    ]
+    if errors:
+        return "failed", "; ".join(errors), []
+    if any(state["names"] != local_names for state in gathered):
+        return "failed", "stage names differ across ranks", []
+    if not local_names:
+        return "failed", "stage_callables returned no stages", []
+
+    rows: list[dict[str, Any]] = []
+    for name, call in zip(local_names, local_calls):
+        local_error: Optional[str] = None
+        local_times: list[float] = []
+        try:
+            timed = time_callable(
+                call,
+                timing.mode,
+                timing.warmup,
+                timing.iters,
+                timing.flush_l2,
+                lock_clock=timing.lock_clock,
+                device=ctx.device,
+            )
+            local_times = list(timed.get("forward_times_ms") or [])
+        except Exception as exc:
+            local_error = f"{type(exc).__name__}: {exc}"
+        states = mpi_allgather({"times": local_times, "error": local_error})
+        stage_errors = [
+            f"rank{index}: {state['error']}" for index, state in enumerate(states) if state["error"]
+        ]
+        if stage_errors:
+            rows.append(
+                {
+                    "name": name,
+                    "status": STATUS_FAILED,
+                    "error": "; ".join(stage_errors),
+                    "latency_ms": None,
+                    "per_rank": None,
+                }
+            )
+            continue
+        per_rank = [state["times"] for state in states]
+        rows.append(
+            {
+                "name": name,
+                "status": STATUS_SUCCESS,
+                "error": None,
+                "latency_ms": aggregate_per_rank_iterations(per_rank),
+                "per_rank": rank_keyed_iterations(per_rank),
+            }
+        )
+    failed = [row["name"] for row in rows if row["status"] != STATUS_SUCCESS]
+    if failed:
+        return "partial", "failed stages: " + ",".join(failed), rows
+    return STATUS_SUCCESS, None, rows
+
+
+def _record_stage_timing(
+    result: RunResult,
+    adapter: Any,
+    handle: Optional[ModuleHandle],
+    inputs: InputPack,
+    ctx: RunContext,
+    timing: TimingConfig,
+) -> None:
+    """Write ``timing.stages``/``stage_timing_status``; never changes row status."""
+    payload = dict(result.timing)
+    if not callable(getattr(adapter, "stage_callables", None)):
+        payload["stage_timing_status"] = "not_supported"
+    elif not timing.stage_timing:
+        payload["stage_timing_status"] = "disabled"
+    else:
+        try:
+            status, error, stages = _time_stages(adapter, handle, inputs, ctx, timing)
+        except Exception as exc:
+            status, error, stages = STATUS_FAILED, f"{type(exc).__name__}: {exc}", []
+        payload["stage_timing_status"] = status
+        payload["stages"] = stages
+        if error:
+            payload["stage_timing_error"] = error
+        if stages:
+            payload["measured_boundary"] = [stage["name"] for stage in stages]
+    result.timing = payload
+
+
 def run_candidate(
     run: RunSpec, adapter: ModuleAdapter, ctx: RunContext, timing: TimingConfig
 ) -> RunResult:
@@ -251,7 +361,9 @@ def run_candidate(
 
     result = _base_result(run, ctx, timing, status=STATUS_SUCCESS)
     handle: Optional[ModuleHandle] = None
+    inputs: Optional[InputPack] = None
     inputs_seed: Optional[int] = None
+    env_before = snapshot_process_env()
     try:
         setup_error: Optional[dict[str, str]] = None
         timed_callable = None
@@ -317,6 +429,8 @@ def run_candidate(
         instrumentation["latency_source"] = timed.get("latency_source")
         instrumentation["lock_clock_status"] = timed.get("lock_clock_status", "not_requested")
         result.instrumentation = instrumentation
+        if inputs is not None:
+            _record_stage_timing(result, adapter, handle, inputs, ctx, timing)
         _merge_success_metadata(result, handle, inputs_seed)
         reproducibility_errors = report.success_reproducibility_errors(result.to_dict())
         if reproducibility_errors:
@@ -349,6 +463,10 @@ def run_candidate(
                 instrumentation = dict(result.instrumentation)
                 instrumentation["reset_error"] = f"{type(reset_exc).__name__}: {reset_exc}"
                 result.instrumentation = instrumentation
+        if ctx.isolation == "inproc":
+            instrumentation = dict(result.instrumentation)
+            instrumentation["inproc_reset"] = reset_process_state(env_before)
+            result.instrumentation = instrumentation
 
     if run.prune_reason:
         # Defensive normalization: an adapter must not turn a pruned candidate
@@ -414,6 +532,7 @@ def execute_plan(
     checkpoint_every: int = 1,
     per_candidate_timeout_s: Optional[float] = None,
     metadata: Optional[Mapping[str, Any]] = None,
+    stage_timing: bool = True,
 ) -> dict[str, Any]:
     """Execute a flat plan and return the final raw report payload.
 
@@ -449,7 +568,7 @@ def execute_plan(
         if key in resumed:
             continue
 
-        timing = timing_config_from_case(entry.case)
+        timing = timing_config_from_case(entry.case, stage_timing=stage_timing)
         if deadline is not None and time.monotonic() > deadline:
             row = make_terminal_result(
                 entry.run,

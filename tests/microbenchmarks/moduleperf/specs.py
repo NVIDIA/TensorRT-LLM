@@ -55,7 +55,7 @@ COMM_METHODS = frozenset(
         "ALLGATHER",
     }
 )
-PRIORITY_GROUPS = frozenset({"p0", "p1", "manual", "smoke"})
+PRIORITY_GROUPS = frozenset({"p0", "p1", "p2", "manual", "smoke"})
 
 _LEGACY_PARALLEL_LAYOUTS = {
     "DEP": ("world", 1, True),
@@ -264,6 +264,8 @@ class TimingConfig:
     collect_kernels: bool = False
     nsys: bool = False
     lock_clock: bool = False
+    # Time each ChainStage of adapters exposing ``stage_callables``.
+    stage_timing: bool = True
 
     def __post_init__(self) -> None:
         if self.mode not in TIMING_MODES:
@@ -325,6 +327,7 @@ class RunResult:
     skip_reason: Optional[str] = None
     prune_reason: Optional[str] = None
     version_id: str = ""
+    e2e_case_id: Optional[str] = None  # module -> e2e target join key
     requested_config: Mapping[str, Any] = field(default_factory=dict)
     actual_config: Mapping[str, Any] = field(default_factory=dict)
     timing: Mapping[str, Any] = field(default_factory=dict)
@@ -352,6 +355,7 @@ class RunResult:
             "skip_reason": self.skip_reason,
             "prune_reason": self.prune_reason,
             "version_id": self.version_id,
+            "e2e_case_id": self.e2e_case_id,
             "requested_config": self.requested_config,
             "actual_config": self.actual_config,
             "timing": self.timing,

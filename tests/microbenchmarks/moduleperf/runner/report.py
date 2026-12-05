@@ -139,6 +139,35 @@ def probe_environment(
     }
 
 
+def default_measured_boundary(case: Any) -> list[str]:
+    """Stage names a row measures: registered subgraph stages, else one callable."""
+    recipe = getattr(case, "recipe", "") or ""
+    if getattr(case, "impl", "") == "v2_subgraph" and recipe:
+        from ..recipes.subgraph import recipes as subgraph_recipes
+
+        registered = subgraph_recipes(getattr(case, "module", None)).get(recipe)
+        if registered is not None:
+            return list(registered.stages)
+    return [recipe or getattr(case, "impl", "") or "callable"]
+
+
+def timing_block(timing: Any, case: Any) -> dict[str, Any]:
+    """Raw-row ``timing`` block: timing parameters plus the measured boundary."""
+    return {
+        "mode": timing.mode,
+        "cuda_graph": timing.mode == "cuda_graph",
+        "warmup": timing.warmup,
+        "iters": timing.iters,
+        "flush_l2": timing.flush_l2,
+        "collect_kernels": timing.collect_kernels,
+        "nsys": timing.nsys,
+        "lock_clock": timing.lock_clock,
+        "stage_timing": timing.stage_timing,
+        "stage_timing_status": "not_run",
+        "measured_boundary": default_measured_boundary(case),
+    }
+
+
 def default_weight_provenance(case: Any) -> dict[str, Any]:
     """Return the minimum provenance block for rows that fail before build."""
     return {
@@ -260,9 +289,32 @@ def validate_raw_row(row: Mapping[str, Any]) -> None:
     timing = row.get("timing")
     if not isinstance(timing, Mapping):
         raise ValueError("raw row timing must be a mapping")
-    for key in ("mode", "warmup", "iters", "flush_l2", "collect_kernels", "nsys", "lock_clock"):
+    for key in (
+        "mode",
+        "cuda_graph",
+        "warmup",
+        "iters",
+        "flush_l2",
+        "collect_kernels",
+        "nsys",
+        "lock_clock",
+        "measured_boundary",
+    ):
         if key not in timing:
             raise ValueError(f"raw row timing missing {key!r}")
+    boundary = timing.get("measured_boundary")
+    if not isinstance(boundary, Sequence) or isinstance(boundary, str) or not boundary:
+        raise ValueError("raw row timing.measured_boundary must be a non-empty list")
+    stages = timing.get("stages")
+    if stages is not None:
+        if not isinstance(stages, Sequence) or isinstance(stages, str):
+            raise ValueError("raw row timing.stages must be a list")
+        for stage in stages:
+            if not isinstance(stage, Mapping) or not {"name", "status", "latency_ms"} <= set(stage):
+                raise ValueError("raw row timing.stages entries need name/status/latency_ms")
+    instrumentation = row.get("instrumentation")
+    if not isinstance(instrumentation, Mapping) or not instrumentation.get("isolation"):
+        raise ValueError("raw row instrumentation.isolation is required")
 
     weight = row.get("weight_provenance")
     if not isinstance(weight, Mapping):
@@ -357,6 +409,7 @@ def raw_row_to_forest_row(row: Mapping[str, Any]) -> dict[str, Any]:
         else None,
         "status": status,
         "version_id": row.get("version_id"),
+        "e2e_case_id": row.get("e2e_case_id"),
         "latency_ms": latency.get("score") if status == "success" else None,
         "latency_score_type": latency.get("score_type"),
         "device_name": (row.get("environment") or {}).get("device_name")
@@ -370,6 +423,7 @@ def raw_row_to_forest_row(row: Mapping[str, Any]) -> dict[str, Any]:
 
 __all__ = [
     "build_report_payload",
+    "default_measured_boundary",
     "default_parallel_mapping",
     "default_weight_provenance",
     "probe_environment",
@@ -377,6 +431,7 @@ __all__ = [
     "resolve_commit",
     "resolve_version_id",
     "success_reproducibility_errors",
+    "timing_block",
     "validate_raw_row",
     "write_report_atomic",
 ]

@@ -50,6 +50,7 @@ from ..recipes.v2_thop_attention import (
     plan_batch,
     support_issues,
 )
+from ..specs import PRIORITY_GROUPS
 
 if TYPE_CHECKING:
     from .base import CaseSpec, InputPack, ModuleHandle, RunSpec
@@ -124,7 +125,7 @@ _ALLOWED_DTYPES = {"bfloat16", "float16", "float8_e4m3fn"}
 _ALLOWED_KV_DTYPES = {"bf16", "fp8", "nvfp4"}
 _ALLOWED_ISOLATION = {"inproc", "subprocess"}
 _ALLOWED_ROPE_SCALING = {"none", "yarn"}
-_ALLOWED_PRIORITY_GROUPS = {"p0", "p1", "manual", "smoke"}
+_ALLOWED_PRIORITY_GROUPS = PRIORITY_GROUPS
 
 
 def _contract_types() -> tuple[type, type, type, type]:

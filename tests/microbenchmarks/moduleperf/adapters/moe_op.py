@@ -13,6 +13,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional
 
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
 from moduleperf.recipes import v2_moe_fp4
+from moduleperf.specs import PRIORITY_GROUPS
 
 try:
     from moduleperf.inputs.synthetic import input_seed as _core_input_seed
@@ -353,9 +354,9 @@ def _validate_common_row(row: Mapping[str, str], *, impl: str) -> dict[str, Any]
         raise ValueError(f"v2 MoE P0 recipes are NVFP4 only; got quant={quant!r}")
 
     priority_group = _text(row, "priority_group")
-    if priority_group not in {"p0", "p1", "manual", "smoke"}:
+    if priority_group not in PRIORITY_GROUPS:
         raise ValueError(
-            f"priority_group must be one of p0, p1, manual, smoke; got {priority_group!r}"
+            f"priority_group must be one of {sorted(PRIORITY_GROUPS)}; got {priority_group!r}"
         )
     max_configs = _parse_int(_text(row, "max_configs"), field="max_configs", default=None)
     if max_configs is not None and max_configs <= 0:
