@@ -183,7 +183,7 @@ def test_closed_csv_loading_accepts_smoke_files():
     root = Path(__file__).resolve().parents[1] / "cases"
     module, rows = load_case_rows(root / "smoke_moe.csv")
     assert module == "moe"
-    assert len(rows) == 4
+    assert len(rows) == 7
     module, rows = load_case_rows(root / "smoke_attention.csv")
     assert module == "attention"
     assert len(rows) == 9

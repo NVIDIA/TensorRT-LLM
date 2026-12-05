@@ -46,11 +46,11 @@ def test_registry_imports_all_adapter_stubs_cleanly():
 def test_smoke_cases_validate_and_expand_without_gpu():
     cases_dir = Path(__file__).resolve().parents[1] / "cases"
     loaded = load_cases([cases_dir / "smoke_moe.csv", cases_dir / "smoke_attention.csv"])
-    assert len(loaded) == 13
+    assert len(loaded) == 16
     plan = build_plan(loaded)
-    assert len(plan) == 13
+    assert len(plan) == 16
     payload = dry_run_payload(plan)
-    assert payload["candidate_count"] == 13
+    assert payload["candidate_count"] == 16
     assert {entry["status"] for entry in payload["candidates"]} == {"planned"}
     assert all(entry["candidate_id"].endswith("__time") for entry in payload["candidates"])
     assert {entry["adapter"] for entry in payload["candidates"]} == {

@@ -23,7 +23,7 @@ from moduleperf.adapters.moe_op import (
     _fallback_stable_seed,
 )
 from moduleperf.adapters.moe_subgraph import MoeV2SubgraphAdapter
-from moduleperf.recipes import v2_inkling2_moe, v2_moe_fp4
+from moduleperf.recipes import moe_v1_models, v2_inkling2_moe, v2_moe_fp4
 
 try:
     from moduleperf.inputs.synthetic import input_seed, stable_seed
@@ -93,7 +93,13 @@ def _small_inkling_geometry() -> v2_inkling2_moe.Inkling2MoeGeometry:
 
 
 def _small_inkling_row(**overrides: str) -> dict[str, str]:
-    row = dict(_smoke_rows()[1])
+    row = dict(
+        next(
+            row
+            for row in _smoke_rows()
+            if row["case_id"] == "moe__inkling2_router_experts_nvfp4__ep4_rank0_t64__moe__time"
+        )
+    )
     row.update(
         {
             "model": "inkling2_cpu_test_h128_i64_e4_k2",
@@ -322,6 +328,25 @@ def test_fp4_weight_shapes_dtypes_contiguity_determinism_and_scalars():
     assert scalars[0].tolist() == pytest.approx([0.0625, 0.0625])
     assert scalars[1].tolist() == pytest.approx([0.125, 0.125])
     assert scalars[2].tolist() == pytest.approx([2.0, 2.0])
+
+
+def test_fp4_production_geometries_match_bench_presets_and_ep4_layout():
+    ep4_windows = {
+        "deepseek_v4_1_flash": 96,
+        "kimi_k3_1_pro": 224,
+        "glm_5_3_flash": 72,
+    }
+    for key, ep4_window in ep4_windows.items():
+        preset = moe_v1_models.get_v1_model_info(key)
+        geometry = v2_moe_fp4.get_geometry(key)
+        assert geometry.hidden_size == preset.hidden_size
+        assert geometry.intermediate_size == preset.intermediate_size
+        assert geometry.num_experts == preset.num_experts
+        assert geometry.top_k == preset.top_k
+        assert geometry.num_experts % 4 == 0
+        assert geometry.num_experts // 4 == ep4_window
+        assert geometry.geometry_source.startswith("tests/microbenchmarks/bench_moe/specs.py:")
+        v2_moe_fp4.validate_layout_geometry(geometry.hidden_size, geometry.intermediate_size)
 
 
 def test_fp4_activation_topk_fixed_ids_and_determinism():
