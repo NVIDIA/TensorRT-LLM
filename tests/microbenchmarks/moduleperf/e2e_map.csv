@@ -1,0 +1,4 @@
+case_id,e2e_case_id,notes
+moe__inkling2_router_experts__small_tep4__moe__time,inkling_2_small_nvfp4__sm_103__tep4,Inkling2 router+NVFP4 experts chain of the TEP4 target
+moe__inkling2_router_experts_nvfp4__ep4_rank0_t64__moe__time,inkling_2_small_nvfp4__sm_103__tep4,simulated EP4 rank0 window of the TEP4 target
+moe__fp4_block_scale__prod_glm_5_3_flash__moe__time,glm_5_3_flash_nvfp4__sm_10x__tp4,GLM-5.3-Flash NVFP4 TEP4 expert geometry
