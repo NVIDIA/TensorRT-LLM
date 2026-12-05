@@ -16,12 +16,12 @@
   "lpips_net": "alex",
   "lpips_threshold": 0.05,
   "diffusers_version": "0.40.0",
-  "torch_version": "2.14.0a0+b2c75dd062.nv26.09",
+  "torch_version": "2.15.0a0+fd23299d96.nv26.11",
   "flashinfer_version": "0.7.3",
-  "tensorrt_llm_version": "1.4.0rc5",
-  "tensorrt_llm_commit": "c82d8d6bc317fd3a2ad9de86da5b8252a6420ded",
-  "native_artifacts_commit": "81339f9ecd48106186b956dce158a5ee68611679",
-  "container_image_tag": "pytorch-26.09-py3-x86_64-ubuntu24.04-skip-tritondevel-202611191904-21381",
+  "tensorrt_llm_version": "1.4.0rc6",
+  "tensorrt_llm_commit": "22ff3d318d2c9b0bc3322ccd7784a18a6992ca93",
+  "native_artifacts_commit": "22ff3d318d2c9b0bc3322ccd7784a18a6992ca93",
+  "container_image_tag": "pytorch-x86_64-ubuntu24.04-skip-tritondevel-202611201950-22642",
   "gpu": "NVIDIA B200",
-  "sha256": "e8c28a756c4a0991cf8c3bbc73fa925cebb50891957bf377cef3c9a1dead5bff"
+  "sha256": "258604cd854354df7d782157c362d169ba00710b07d79beaae68e589f0304cef"
 }
