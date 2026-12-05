@@ -103,6 +103,7 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 ├── cbts/                  the importable package
 │   ├── __init__.py
 │   ├── blocks.py          YAML index + path/waive lookup + filtered tmp test-db generation + per-stage count
+│   ├── test_case.py       `/bot run --test-case`: entry coverage + rewrite; `python3 -m cbts.test_case narrow` (stdlib only)
 │   ├── repository_reference.py  shared repository import and binding-reference index
 │   ├── python_docstring_analysis.py  verified literal docstring edits → executable selection diff
 │   ├── rules/
@@ -132,6 +133,7 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 │       ├── main.py        `main` — CLI entry + Selector + SelectionResult + scope combine
 │       ├── dryrun.py       `dryrun` — replay CBTS over historical commits → per-PR summary.txt + filtered YAMLs + INDEX.md (debug only)
 │       ├── report_decision.py  `report-decision` — post the decision (hit-stage count, case-level skip rate, fallback) to OpenSearch for CI-health monitoring
+│       ├── test_case.py   `test-case` — resolve `/bot run --test-case` ids to stages + write their narrowed test-db
 │       └── coverage/
 │           ├── pilot.py        `coverage pilot` — resolve the PR author for the coverage pilot policy
 │           ├── selection/
@@ -222,6 +224,31 @@ packaged `tests/integration/defs/conftest.py` without importing it. If either
 `--cbts-test-list` or `--cbts-shard-result` is unavailable, the selected stages
 use the original source test list and original shard assignment. No companion
 or new pytest options are passed in either ordinary/agent or native-sbatch runs.
+
+## Explicit test cases (`/bot run --test-case`)
+
+`--test-case` (or a `=== TEST CASES ===` block in the PR description, read by
+`getTestCasesFromPrDescription`) is not a CBTS decision, but reuses its pieces: CBTS defers, and
+`L0_Test.groovy` runs only the stages renamed with a `-fcp` suffix, each in a
+single shard, without stage or testcase reuse.
+
+- With `--stage-list`, `renderTestDB` renders each listed stage's test list as
+  usual and `python3 -m cbts.test_case narrow` replaces it with the requested
+  test cases that it covers, each written with its covering entry's options and
+  markers. The narrowing uses only the standard library, since the pinned
+  `trt-test-db` does not install PyYAML.
+- Without `--stage-list`, `L0_MergeRequest.groovy` runs
+  `python3 -m cbts.command test-case`, which finds every entry covering each
+  test case (`blocks.parse_stages_from_groovy`, `blocks.block_matches_stage`),
+  keeps the plainest variant and first shard of each matching stage family, and
+  writes `test_case_test_db/` with only the selected blocks, narrowed to the
+  rewritten entries. The archive is published next to CBTS's, and the stages
+  render from it.
+
+A `unittest/` test case only goes to stages whose marker expression keeps it:
+`cpu_only` tests to `CPU-` stages, others to GPU stages. `test_case.unittest_cpu_only`
+reads this from the test file. User documentation:
+`docs/source/developer-guide/ci-overview.md`.
 
 ## Stage scheduling
 
