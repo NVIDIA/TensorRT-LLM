@@ -100,12 +100,13 @@ class KeepCacheScopeTests(unittest.TestCase):
         )
         self.manager = FakeManager([10, 4], [[5, 2], [9, 9]])
 
-    def test_budget_is_the_minimum_free_slots_over_ranks_and_admit_never_evicts(self):
+    def test_budget_is_the_minimum_reclaimable_slots_over_ranks(self):
+        # GPU level: free=[10, 4], evictable=[5, 2] -> reclaimable=[15, 6].
         scope = self.Scope(self.manager)
         self.assertTrue(scope.admit([100], 1, False, 0, 0, 1))  # not armed: never refuses
         scope.arm(lambda local: [local, [6, 8]])
-        self.assertEqual(scope.budget, [6, 4])
-        # Pool group 0: 6 free slots shared by two life cycles -> 3 blocks; group 1: 4.
+        self.assertEqual(scope.budget, [6, 6])
+        # Pool group 0: 6 slots shared by two life cycles -> 3 blocks; group 1: 6.
         self.assertEqual(scope.available_blocks(), 3)
         # 4 tokens -> 1 block + 1 slack block; two such requests need 4.
         self.assertTrue(scope.admit([4], 1, False, 0, 0, 1))
@@ -116,6 +117,21 @@ class KeepCacheScopeTests(unittest.TestCase):
         self.assertEqual(scope.available_blocks(), 2)
         with self.assertRaisesRegex(RuntimeError, "differ across ranks"):
             self.Scope(self.manager).arm(lambda local: [local, [1]])
+
+    def test_full_prefix_cache_admits_warmup_via_cold_evictable_slots(self):
+        # free=0 (100% prefix-cached), evictable=[6, 4]: warmup still gets blocks
+        # via LRU eviction of only the needed slots instead of skipping all forwards.
+        full_manager = FakeManager([0, 0], [[6, 4], [9, 9]])
+        scope = self.Scope(full_manager)
+        scope.arm()
+        self.assertEqual(scope.budget, [6, 4])
+        self.assertEqual(scope.available_blocks(), 3)
+        self.assertTrue(scope.admit([4], 1, False, 0, 0, 1))
+        # Evicting 2 slots from pool group 0 drops remaining budget by 1 block and is reported.
+        full_manager.evictable[0] = [4, 4]
+        self.assertEqual(scope.available_blocks(), 2)
+        report = scope.finish()
+        self.assertEqual(report["gpu_cached_pages_lost"], 2)
 
     def test_arm_error_still_joins_the_rank_agreement(self):
         gathered = []

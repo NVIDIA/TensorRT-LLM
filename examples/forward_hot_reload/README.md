@@ -284,10 +284,13 @@ candidate that declared compatibility keeps the cache, while installing a
 compatible candidate over an undeclared one resets it. All ranks agree on the decision (any rank's blocker resets everywhere). It
 also requires `KVCacheManagerV2` without draft KV, locality domains,
 mixed-precision high-pool layers, SWA scratch reuse, host-backed sparse pools, KV
-lending or recurrent-state pools. When kept, warmup dummies may only take truly free GPU slots (the minimum
-free count over the ranks, so every rank skips the same shapes), the pool scrub is
-skipped, and exactly the pages that retired and new padding dummies used are zeroed
-in every buffer of their layer group. `status()["kv_cache"]` reports
+lending or recurrent-state pools. When kept, warmup dummies are budgeted against the minimum `free + evictable`
+GPU slot count across ranks (free slots are used first, and if the prefix cache
+is full only the few coldest LRU blocks needed for warmup/graph capture are
+evicted while preserving the rest of the prefix cache). The full-pool scrub is
+skipped, and exactly the pages that retired and new padding dummies used are
+zeroed in every buffer of their layer group. At least one validation forward is
+required during warmup before reopening admission. `status()["kv_cache"]` reports
 `prefix_cache` (`planned` while the install runs, then `kept`, `reset` or
 `failed`), the reason, zeroed pages, refused dummies and GPU-cached pages lost.
 `planned` under a FAILED status means the install failed before the keep scope

@@ -413,8 +413,10 @@ class _ForwardHotReloadKeepCacheScope:
             counts[int(pool_group)] += 1
         self.life_cycles_per_pool_group = dict(counts)
 
-    def _free_slots(self) -> List[int]:
-        return [int(s.free) for s in self.manager._get_storage_statistics(GPU_LEVEL)]
+    def _reclaimable_slots(self) -> List[int]:
+        return [
+            int(s.free) + int(s.evictable) for s in self.manager._get_storage_statistics(GPU_LEVEL)
+        ]
 
     def _evictable_by_level(self) -> List[List[int]]:
         levels = len(self.manager.impl.cache_tier_list)
@@ -424,10 +426,15 @@ class _ForwardHotReloadKeepCacheScope:
         ]
 
     def arm(self, allgather: Optional[Callable] = None) -> None:
-        """Fix the free-slot budget. All ranks of the forward group must call it."""
+        """Fix the rank-agreed warmup slot budget (free + evictable GPU slots).
+
+        Free slots are used first; when the prefix cache is full, warmup may
+        evict only the few coldest LRU blocks needed for dummy allocation and
+        graph capture while keeping the rest of the prefix cache intact.
+        """
         # Every rank must reach the allgather; an error string stands for its slots.
         try:
-            local = self._free_slots()
+            local = self._reclaimable_slots()
         except Exception as error:
             local = f"{type(error).__name__}: {error}"
         per_rank = [local] if allgather is None else list(allgather(local))
@@ -443,18 +450,18 @@ class _ForwardHotReloadKeepCacheScope:
         self.armed = True
 
     def available_blocks(self) -> int:
-        """Blocks every rank can still give one more dummy without evicting."""
-        current = self._free_slots()
+        """Blocks every rank can still give one more dummy (using free, then coldest evictable)."""
+        current = self._reclaimable_slots()
         blocks = None
         for pool_group, count in self.life_cycles_per_pool_group.items():
             used = self.entry_free[pool_group] - current[pool_group]
-            free = min(self.budget[pool_group] - used, current[pool_group])
-            pool_blocks = max(free, 0) // count
+            reclaimable = min(self.budget[pool_group] - used, current[pool_group])
+            pool_blocks = max(reclaimable, 0) // count
             blocks = pool_blocks if blocks is None else min(blocks, pool_blocks)
         return blocks or 0
 
     def admit(self, token_nums, num_requests, is_gen, max_num_draft_tokens, kv_draft, beam_width):
-        """Refuse (as add_dummy_requests' insufficient-capacity None) what would evict."""
+        """Refuse (as add_dummy_requests' insufficient-capacity None) what exceeds the rank budget."""
         if not self.armed:
             return True
         manager = self.manager
