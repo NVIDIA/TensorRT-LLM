@@ -799,6 +799,40 @@ def test_helix_attention_dp_draft_cost_uses_the_drafter_shard(mocker):
     assert cost.slope == cp * sharded
 
 
+class TestDraftBudgetCoversTheTargetPool:
+    """The scheduler admits on the target pool, so the separate draft pool must hold every token
+    the built target pool holds, also when the target holds more than its cost model predicted."""
+
+    @staticmethod
+    def _target(tokens: int) -> Mock:
+        target = Mock(spec=KVCacheManagerV2)
+        target.get_num_available_tokens.return_value = tokens
+        return target
+
+    def test_the_draft_budget_rises_to_the_target_capacity(self) -> None:
+        c = _make_creator(max_gpu_total_bytes=10 * GB)
+        c._get_draft_cache_cost = Mock(return_value=CacheCost(slope=2317, intercept=4745216))
+        draft = KvCacheConfig(max_gpu_total_bytes=2317 * 792_574 + 4745216)
+        grown = c._cover_target_tokens_with_draft_budget(
+            self._target(804_446), c._kv_cache_config, draft
+        )
+        assert grown.max_gpu_total_bytes == 2317 * 804_446 + 4745216
+        assert draft.max_gpu_total_bytes == 2317 * 792_574 + 4745216, "input not mutated"
+
+    @pytest.mark.parametrize("cap", [None, "1.5"], ids=["covered", "user-cap"])
+    def test_the_draft_budget_is_kept(self, cap, monkeypatch) -> None:
+        if cap is not None:
+            monkeypatch.setenv("TLLM_DRAFT_KV_GPU_BUDGET_GIB", cap)
+        c = _make_creator(max_gpu_total_bytes=10 * GB)
+        c._get_draft_cache_cost = Mock(return_value=CacheCost(slope=2317, intercept=0))
+        draft = KvCacheConfig(max_gpu_total_bytes=2317 * 800_000)
+        tokens = 790_000 if cap is None else 900_000
+        kept = c._cover_target_tokens_with_draft_budget(
+            self._target(tokens), c._kv_cache_config, draft
+        )
+        assert kept is draft
+
+
 class TestSplitHostCacheBudgetForDraft:
     def test_host_budget_split_proportionally(self):
         total_gpu = 10 * GB
@@ -1263,6 +1297,8 @@ class TestBuildManagersBudgetGates:
         target = make_host_cache_manager()
         target._remote_donor = donor
         target._shutdown_caches = Mock()
+        # The draft budget is checked against the built target's token capacity.
+        target.get_num_available_tokens = Mock(return_value=0)
         return target
 
     @pytest.mark.parametrize("estimation", [True, False], ids=["estimation", "no_estimation"])
