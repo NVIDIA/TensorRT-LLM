@@ -297,3 +297,27 @@ def test_l2pf_front_follows_the_sharded_front(monkeypatch, front, num_tokens):
         assert _same(got[-1:], [shared_down]) and not _same(got[-2:-1], [shared_gate_up])
     else:
         assert _same(got[-2:], [shared_gate_up, shared_down])
+
+
+@pytest.mark.parametrize(
+    "one_launch_max, early_tail_min, expected",
+    [
+        # Both switches unset: two launches, the tail released after the publish.
+        (0, 0, {6: (False, False), 12: (False, False)}),
+        # The one launch alone keeps the release after the publish.
+        (32, 0, {6: (True, False), 30: (True, False)}),
+        # The early release starts at the switch's rows and only where the experts are one launch.
+        (32, 7, {6: (True, False), 7: (True, True), 30: (True, True)}),
+        (8, 7, {6: (True, False), 8: (True, True), 12: (False, False)}),
+        (0, 1, {6: (False, False)}),
+    ],
+)
+def test_published_experts_early_tail_gate(monkeypatch, one_launch_max, early_tail_min, expected):
+    """The published experts release the one-kernel tail before they publish only in the one launch,
+    from ``TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_EARLY_TAIL_MIN_M`` rows on (default: never)."""
+    pytest.importorskip("cutlass")
+    monkeypatch.setattr(mkl, "_K31_PUBLISHED_EXPERTS_MAX_M", 32)
+    monkeypatch.setattr(mkl, "_K31_PUBLISHED_ONE_LAUNCH_MAX_M", one_launch_max)
+    monkeypatch.setattr(mkl, "_K31_PUBLISHED_EARLY_TAIL_MIN_M", early_tail_min)
+    for m, flags in expected.items():
+        assert mkl.KimiK3MoERuntime._k31_published_launches(m)[1:] == flags

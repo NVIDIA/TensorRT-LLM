@@ -9,6 +9,8 @@
   against plain torch on the dequantized operands, with the tables of the routing kernel and with
   tables in the order of the TRTLLM-Gen runner's sort (ascending experts). The two table orders
   only change where a pick's row lives, so their rows are the same bits.
+* ``k31_w4a8_moe_fc12.run_w4a8_moe_fc12`` (FC1 and FC2 in one launch): the bits of the two launches,
+  however its FC2 units are dealt, and a workspace that is zero again after the launch.
 
 The publishing FC2 and the one-kernel tail behind it need 8 ranks:
 ``multi_gpu/test_k31_published_experts.py``.
@@ -118,12 +120,13 @@ def _reference_rows(xq, xsf, ids, offset, local, w1, w1_sf, w2, w2_sf):
     x = _deq_e4m3(xq, xsf)
     loc = ids.long() - offset
     own = (loc >= 0) & (loc < local)
-    lin_rows, gate_rows = _fc1_rows(INTER, dev)
+    inter = w1.shape[1] // 2
+    lin_rows, gate_rows = _fc1_rows(inter, dev)
     cols = _fc2_cols(LATENT, dev)
     out = torch.zeros(ids.shape[0], TOP_K, LATENT, dtype=torch.bfloat16, device=dev)
     for e in torch.unique(loc[own]).tolist():
         tok, slot = (loc == e).nonzero(as_tuple=True)
-        a = _deq_e2m1(w1[e], _deinterleave(w1_sf[e], 2 * INTER, LATENT // 32))
+        a = _deq_e2m1(w1[e], _deinterleave(w1_sf[e], 2 * inter, LATENT // 32))
         acc = x[tok] @ a.t()
         gate, lin = acc[:, gate_rows], acc[:, lin_rows]
         h = (
@@ -134,7 +137,7 @@ def _reference_rows(xq, xsf, ids, offset, local, w1, w1_sf, w2, w2_sf):
             * torch.sigmoid(gate)
         )
         hq, hs = _mxfp8_quant(h)
-        b = _deq_e2m1(w2[e], _deinterleave(w2_sf[e], LATENT, INTER // 32))
+        b = _deq_e2m1(w2[e], _deinterleave(w2_sf[e], LATENT, inter // 32))
         o2 = _deq_e4m3(hq, hs) @ b.t()
         ye = torch.empty_like(o2)
         ye[:, cols] = o2
@@ -206,12 +209,22 @@ def _check_tables(ids, offset, local, e2p, p2t, tile_expert, tile_limit, num_til
 
 # ------------------------------------------------------------------ tests
 # (number of experts, local offset, local experts): the two TP4 x EP2 ranks of Kimi K3.1 (896
-# experts), a rank of EP8 (112 local experts), the most local experts the kernel takes, and a rank
-# that owns every one of a few experts (several rows per tile, up to full tiles; with 16 experts
-# every row picks each of them).
+# experts), a rank of EP8 (112 local experts), the most local experts the narrow tables take, a
+# TP8 x EP1 rank (all 896 experts: the wide tables) and the most those take, and a rank that owns
+# every one of a few experts (several rows per tile, up to full tiles; with 16 experts every row
+# picks each of them).
 @pytest.mark.parametrize(
     "num_experts, offset, local",
-    [(896, 0, 448), (896, 448, 448), (896, 112, 112), (896, 0, 512), (24, 0, 24), (16, 0, 16)],
+    [
+        (896, 0, 448),
+        (896, 448, 448),
+        (896, 112, 112),
+        (896, 0, 512),
+        (896, 0, 896),
+        (1024, 0, 1024),
+        (24, 0, 24),
+        (16, 0, 16),
+    ],
 )
 @pytest.mark.parametrize("m", [1, 2, 3, 5, 6, 8, 9, 12, 16, 17, 24, 32, 33, 48, 64])
 def test_route_tables_match_the_ids(m, num_experts, offset, local):
@@ -229,7 +242,7 @@ def test_route_tables_match_the_ids(m, num_experts, offset, local):
         _check_tables(ids, offset, local, *tables)
 
 
-@pytest.mark.parametrize("local", [16, 112, 127, 128, 448, 512])
+@pytest.mark.parametrize("local", [16, 112, 127, 128, 448, 512, 896, 1024])
 def test_buffer_tiles_hold_the_tables_of_every_call(local):
     _, route = _modules()
     assert route.buffer_tiles(route.MAX_ROWS, local) == route.MAX_ROWS * TOP_K
@@ -251,25 +264,32 @@ def test_route_tables_reject_unsupported_calls():
     with pytest.raises(ValueError):
         route.route_tables(ids.long(), 0, 448)  # not int32
     with pytest.raises(ValueError):
-        route.route_tables(ids, 0, 513)  # more local experts than the kernel's masks hold
+        route.route_tables(ids, 0, 1025)  # more local experts than the widest tables hold
 
 
-# (rows, number of experts, local offset, local experts, most rows of the calls). 32 local experts of
-# 64: one tile per expert up to 24 rows, mostly two at 48 rows.
+# (rows, number of experts, local offset, local experts, most rows of the calls, local intermediate
+# size). 32 local experts of 64: one tile per expert up to 24 rows, mostly two at 48 rows.
 _EXPERT_CASES = [
-    (m, 64, offset, 32, 8 if m <= 8 else 64) for m in (1, 6, 8, 12, 24, 48) for offset in (0, 32)
+    (m, 64, offset, 32, 8 if m <= 8 else 64, INTER)
+    for m in (1, 6, 8, 12, 24, 48)
+    for offset in (0, 32)
 ]
 # Every row picks each of 16 local experts: 2, 3 and 4 tiles per expert.
-_EXPERT_CASES += [(m, 16, 0, 16, 32) for m in (9, 24, 32)]
+_EXPERT_CASES += [(m, 16, 0, 16, 32, INTER) for m in (9, 24, 32)]
 # 112 local experts (MoE EP 8) where calls take up to 9 or 14 rows: the tables of an 8-row call are
 # the widest.
-_EXPERT_CASES += [(8, 896, 112, 112, 9), (8, 896, 112, 112, 14), (14, 896, 112, 112, 14)]
+_EXPERT_CASES += [(8, 896, 112, 112, 9, INTER), (8, 896, 112, 112, 14, INTER)]
+_EXPERT_CASES += [(14, 896, 112, 112, 14, INTER)]
+# MoE TP 8 x EP 1: a rank holds an eighth of every expert (FC2 units of 3 pipeline stages).
+_EXPERT_CASES += [(6, 896, 0, 896, 8, INTER // 2), (24, 896, 0, 896, 32, INTER // 2)]
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize("m, num_experts, offset, local, limit", _EXPERT_CASES)
-def test_experts_match_plain_torch(m, num_experts, offset, local, limit):
+@pytest.mark.parametrize("m, num_experts, offset, local, limit, inter", _EXPERT_CASES)
+def test_experts_match_plain_torch(m, num_experts, offset, local, limit, inter):
     gemm, route = _modules()
+    from tensorrt_llm._torch.moe.kernels.blackwell import k31_w4a8_moe_fc12 as fc12
+
     dev = torch.device("cuda")
     g = torch.Generator(device=dev).manual_seed(77 + offset)
 
@@ -279,31 +299,40 @@ def test_experts_match_plain_torch(m, num_experts, offset, local, limit):
     def scales(*shape):
         return torch.randint(118, 124, shape, generator=g, device=dev, dtype=torch.uint8)
 
-    w1, w1_sf = packed(local, 2 * INTER, LATENT // 2), scales(local, 2 * INTER, LATENT // 32)
-    w2, w2_sf = packed(local, LATENT, INTER // 2), scales(local, LATENT, INTER // 32)
+    w1, w1_sf = packed(local, 2 * inter, LATENT // 2), scales(local, 2 * inter, LATENT // 32)
+    w2, w2_sf = packed(local, LATENT, inter // 2), scales(local, LATENT, inter // 32)
     ids = _ids(m, num_experts, 7 * m + offset).cuda()
     x = torch.randn(m, LATENT, generator=torch.Generator().manual_seed(m)) * 2
     xq, xsf = _mxfp8_quant(x.cuda())
 
-    def experts(e2p, p2t, tile_expert, tile_limit, num_tiles, max_tiles, early, buffer_tiles):
+    def experts(
+        e2p, p2t, tile_expert, tile_limit, num_tiles, max_tiles, early, buffer_tiles, comp=None
+    ):
         """``early``: FC1 releases FC2 early and FC2 loads its weights before its wait, as the model
-        launches them (the same bits as the plain launches). The buffers hold ``buffer_tiles``
-        tiles."""
+        launches them (the same bits as the plain launches). ``comp``: FC1 and FC2 in one launch
+        that deals its FC2 units with this ``comp``. The buffers hold ``buffer_tiles`` tiles."""
         max_rows = buffer_tiles * TILE
-        h = torch.empty(max_rows, INTER, dtype=torch.float8_e4m3fn, device=dev)
-        h_sf = torch.empty(max_rows, INTER // 32, dtype=torch.uint8, device=dev)
+        h = torch.empty(max_rows, inter, dtype=torch.float8_e4m3fn, device=dev)
+        h_sf = torch.empty(max_rows, inter // 32, dtype=torch.uint8, device=dev)
         workspace = torch.zeros(
-            gemm.workspace_bytes(buffer_tiles, INTER, LATENT, TILE), dtype=torch.uint8, device=dev
+            gemm.workspace_bytes(buffer_tiles, inter, LATENT, TILE), dtype=torch.uint8, device=dev
         )
         y = torch.zeros(max_rows, LATENT, dtype=torch.bfloat16, device=dev)
         tables = (tile_expert, tile_limit, p2t, num_tiles, workspace)
         common = dict(n_tile=TILE, max_tiles=max_tiles, gate_cap=GATE_CAP, linear_cap=LINEAR_CAP)
-        gemm.run_w4a8_moe(
-            w1, w1_sf, None, None, xq, xsf, h, h_sf, None, *tables, early_release=early, **common
-        )
-        gemm.run_w4a8_moe(
-            None, None, w2, w2_sf, None, None, h, h_sf, y, *tables, early_weights=early, **common
-        )
+        if comp is not None:
+            fc12.run_w4a8_moe_fc12(
+                w1, w1_sf, w2, w2_sf, xq, xsf, h, h_sf, y, *tables, comp=comp, **common
+            )
+            # The launch counts in the workspace and leaves it zero for the next one.
+            assert not bool(workspace.any())
+        else:
+            gemm.run_w4a8_moe(
+                w1, w1_sf, None, None, xq, xsf, h, h_sf, None, *tables, early_release=early, **common
+            )  # fmt: skip
+            gemm.run_w4a8_moe(
+                None, None, w2, w2_sf, None, None, h, h_sf, y, *tables, early_weights=early, **common
+            )  # fmt: skip
         torch.cuda.synchronize()
         # The rows by pick: [M, 16, LATENT] (the rows of other ranks' picks are not compared).
         return y[e2p.view(m, TOP_K).clamp(min=0).long()]
@@ -329,3 +358,17 @@ def test_experts_match_plain_torch(m, num_experts, offset, local, limit):
     assert equal >= 0.97, equal
     # Neither where a pick's row lives nor the launch options change its value.
     assert torch.equal(got[own].view(torch.int16), got_runner_order[own].view(torch.int16))
+    # Nor do one launch for FC1 and FC2 and the way it deals its FC2 units: its own deal for this
+    # intermediate size, the deal of the other size, and plain round-robin.
+    assert (fc12.default_comp(INTER), fc12.default_comp(INTER // 2)) == (4, 9)
+    # FC2 units of the full local size keep the read of their expert one unit ahead; shorter units
+    # read it two units ahead.
+    ahead = [fc12.W4A8MoeFc12Kernel(TILE, size).fc2_two_ahead for size in (INTER, INTER // 2)]
+    assert ahead == [False, True]
+    # A launch that does not publish has no tail to release early: the option stays off.
+    early = fc12.W4A8MoeFc12Kernel(TILE, INTER, release_before_publish=True)
+    assert not early.release_before_publish
+    buffer_tiles = route.buffer_tiles(limit, local)
+    for comp in sorted({fc12.default_comp(inter), fc12.default_comp(INTER), 0}, reverse=True):
+        one = experts(*kernel_tables, kernel_tables[2].shape[0], True, buffer_tiles, comp)
+        assert torch.equal(got[own].view(torch.int16), one[own].view(torch.int16)), comp

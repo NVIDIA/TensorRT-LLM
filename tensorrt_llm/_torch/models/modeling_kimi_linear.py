@@ -146,6 +146,7 @@ from ..modules.kimi_k3_moe_tail import (
     UnfinalizedRoutedOutput,
     fused_tail_unsupported_reason,
 )
+from ..modules.kimi_k3_moe_tail.latent_moe_tail import fused_tail_dispatch_max_tokens
 from ..modules.kimi_k3_router_input import router_input_fp32
 from ..modules.kimi_kda import KimiKDALinearAttention
 from ..modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
@@ -292,13 +293,26 @@ _K31_MOE_HEAD_SHARD_READY: dict = {"devices": set(), "sorts": set()}
 _K31_PUBLISHED_EXPERTS_MAX_M = min(
     32, int(os.environ.get("TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_MAX_M", "0"))
 )
+# FC1 and FC2 of those experts in ONE launch (k31_w4a8_moe_fc12: the same bits) for steps of up to
+# TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_ONE_LAUNCH_MAX_M rows (default 0: the two launches). Two launches leave time
+# unused that does not depend on the bytes read: a second set-up, and SMs without work in the last FC1 round.
+_K31_PUBLISHED_ONE_LAUNCH_MAX_M = min(
+    _K31_PUBLISHED_EXPERTS_MAX_M,
+    int(os.environ.get("TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_ONE_LAUNCH_MAX_M", "0")),
+)
+# The one launch releases the one-kernel tail when a CTA's last unit is written, before the CTA publishes, for
+# steps of TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_EARLY_TAIL_MIN_M rows and more (default 0: after the publish). The
+# tail polls for the fragments, so its launch overlaps the publish and the step's output is the same bits.
+_K31_PUBLISHED_EARLY_TAIL_MIN_M = int(
+    os.environ.get("TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_EARLY_TAIL_MIN_M", "0")
+)
 _K31_PUBLISHED_TILE = 8
 # Pipeline stages of the expert kernels (their shared memory per CTA): all that fit. With 6 stages the two GEMMs
 # of a 6-row step take 5 us longer on GB300.
 _K31_PUBLISHED_STAGES = 16
 # Per device: the experts' intermediate rows and their output rows (which hold the tail's empty marker between
-# launches), shared by every layer; ``ready``: the routing-kernel variants (rows) whose launches are compiled (a
-# first eager forward).
+# launches), shared by every layer; ``ready``: the launch sets (routing-kernel variant, experts in one launch)
+# that are compiled (a first eager forward).
 _K31_PUBLISHED: dict = {"ready": set(), "buffers": {}}
 
 
@@ -2634,6 +2648,21 @@ class KimiK3MoERuntime(nn.Module):
             return None
         return self._fused_tail
 
+    def fused_tail_up_rows(self, num_tokens: int) -> Optional[torch.Tensor]:
+        """This rank's rows of the latent up-projection weight, which the fused tail of a ``num_tokens``-token
+        forward reads once the routed experts are done (``KimiK3LatentMoETail``: ``hidden / TP`` rows from
+        ``rank * hidden / TP``), or ``None`` where the fused tail does not take such a forward."""
+        if not self._fused_tail_wanted:
+            return None
+        up = self.routed_expert_up_proj
+        if not isinstance(up, nn.Linear) or up.weight.dtype != torch.bfloat16:
+            return None
+        mapping = self._fused_tail_mapping
+        if not 1 <= num_tokens <= fused_tail_dispatch_max_tokens(mapping.tp_size):
+            return None
+        shard = self.hidden_size // mapping.tp_size
+        return up.weight.narrow(0, mapping.tp_rank * shard, shard)
+
     def _next_moe_layer(self) -> Optional["KimiK3MoERuntime"]:
         """The MoE runtime of the next MoE layer of this model, if any."""
         later = [idx for idx in self._moe_group.keys() if idx > self.layer_idx]
@@ -3263,7 +3292,7 @@ class KimiK3MoERuntime(nn.Module):
             return False
         if torch.cuda.is_current_stream_capturing():
             # Everything the path launches must be compiled, and its buffers allocated, before a capture.
-            return tail is not None and self._k31_published_variant(m) in _K31_PUBLISHED["ready"]
+            return tail is not None and self._k31_published_launches(m) in _K31_PUBLISHED["ready"]
         return True
 
     @staticmethod
@@ -3274,6 +3303,15 @@ class KimiK3MoERuntime(nn.Module):
         return k31_w4a8_route.variant_rows(
             m, max(k31_w4a8_route.MAX_ROWS, _K31_PUBLISHED_EXPERTS_MAX_M)
         )
+
+    @classmethod
+    def _k31_published_launches(cls, m: int) -> tuple:
+        """What an ``m``-row published step launches: its routing-kernel variant, whether its experts are
+        one launch (``TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_ONE_LAUNCH_MAX_M``), and whether that launch releases
+        the tail before it publishes (``TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_EARLY_TAIL_MIN_M``)."""
+        one_launch = m <= _K31_PUBLISHED_ONE_LAUNCH_MAX_M
+        early_tail = one_launch and 0 < _K31_PUBLISHED_EARLY_TAIL_MIN_M <= m
+        return cls._k31_published_variant(m), one_launch, early_tail
 
     def _k31_published_experts(
         self, routed_in, route, fused_tail
@@ -3314,21 +3352,34 @@ class KimiK3MoERuntime(nn.Module):
         )
         tables = (t2e, t2l, p2t, num_tiles, buffers["workspace"])
         h, h_sf, y = buffers["h"], buffers["h_sf"], buffers["y"]
-        gemm.run_w4a8_moe(
-            backend.w3_w1_weight, backend.w3_w1_weight_scale, None, None,
-            routed_in.fp8_tensor, routed_in.scaling_factor.view(m, -1), h, h_sf, None, *tables,
-            early_release=True, **common,
-        )  # fmt: skip
-        gemm.run_w4a8_moe(
-            None, None, backend.w2_weight, backend.w2_weight_scale, None, None, h, h_sf, y, *tables,
-            early_weights=True, publish=dict(target, e2p=e2p, weights=topk_weights, rows=m), **common,
-        )  # fmt: skip
+        publish = dict(target, e2p=e2p, weights=topk_weights, rows=m)
+        launches = self._k31_published_launches(m)
+        if launches[1]:
+            from ..moe.kernels.blackwell import k31_w4a8_moe_fc12
+
+            k31_w4a8_moe_fc12.run_w4a8_moe_fc12(
+                backend.w3_w1_weight, backend.w3_w1_weight_scale, backend.w2_weight, backend.w2_weight_scale,
+                routed_in.fp8_tensor, routed_in.scaling_factor.view(m, -1), h, h_sf, y, *tables,
+                publish=publish, release_before_publish=launches[2], **common,
+            )  # fmt: skip
+        else:
+            gemm.run_w4a8_moe(
+                backend.w3_w1_weight, backend.w3_w1_weight_scale, None, None,
+                routed_in.fp8_tensor, routed_in.scaling_factor.view(m, -1), h, h_sf, None, *tables,
+                early_release=True, **common,
+            )  # fmt: skip
+            gemm.run_w4a8_moe(
+                None, None, backend.w2_weight, backend.w2_weight_scale, None, None, h, h_sf, y, *tables,
+                early_weights=True, publish=publish, **common,
+            )  # fmt: skip
         # The top-16 the front handed to the routing method is consumed here.
         self.routed_experts.routing_method.precomputed = None
-        _K31_PUBLISHED["ready"].add(self._k31_published_variant(m))
+        _K31_PUBLISHED["ready"].add(launches)
         captured = torch.cuda.is_current_stream_capturing()
         logger.info_once(
-            f"Kimi K3.1 publishing routed experts: {m} rows ({'captured' if captured else 'eager'})",
+            f"Kimi K3.1 publishing routed experts: {m} rows ({'captured' if captured else 'eager'}"
+            f"{', one launch' if launches[1] else ''}"
+            f"{', tail released before the publish' if launches[2] else ''})",
             key=f"k31_published_experts_{m}_{captured}",
         )
         return UnfinalizedRoutedOutput(y, topk_weights, e2p.view(m, -1), published=True)
@@ -5574,6 +5625,8 @@ class KimiLinearDecoderLayer(nn.Module):
         if self._l2pf is not None and self.is_moe:
             # TRTLLM_K3_L2PF_V2: this layer's MoE front, once the attention output is mixed in.
             self._l2pf.fork("oproj_down", self.layer_idx, hidden_states.shape[0])
+            # ... and what its MoE tail reads when the routed experts end (only with a moe_tail table).
+            self._l2pf.fork("moe_tail", self.layer_idx, hidden_states.shape[0])
         if self.is_moe and _K3_FUSE_MOE_RESIDUAL and not torch.compiler.is_compiling():
             prefix_sum = self.block_sparse_moe(
                 hidden_states,
@@ -5819,7 +5872,8 @@ def _k3_l2pf_tensors(
     """The weights ``TRTLLM_K3_L2PF_V2`` prefetches at ``point`` of layer ``layer_idx`` for
     ``num_tokens`` tokens, in the order their kernels read them, without those an older prefetch
     switch already covers there: ``attention_moe`` the layer's MoE front (router, latent_down) and
-    shared expert, ``oproj_down`` its MoE front, ``next_attention`` the next layer's attention. Where the sharded MoE
+    shared expert, ``oproj_down`` its MoE front, ``moe_tail`` this rank's rows of its latent up-projection where
+    the fused MoE tail takes the forward, ``next_attention`` the next layer's attention. Where the sharded MoE
     front serves the rows, the MoE front is its weight (this rank's head rows)."""
     model = model_ref()
     if model is None:
@@ -5837,6 +5891,9 @@ def _k3_l2pf_tensors(
     if layer is None or not layer.is_moe:
         return []
     moe = layer.block_sparse_moe
+    if point == "moe_tail":
+        rows = moe.fused_tail_up_rows(num_tokens)
+        return [] if rows is None else [rows]
     if _k3_l2pf_front_covered(moe, num_tokens):
         return []
     sharded = moe.k31_sharded_front_weight(num_tokens)
@@ -5873,9 +5930,8 @@ def _k3_l2pf_controller(model: "KimiLinearModel") -> Optional[L2PrefetchControll
             attn.l2pf_attention_hook = functools.partial(
                 controller.fork, "attention_moe", layer.layer_idx
             )
-    logger.info(
-        f"TRTLLM_K3_L2PF_V2: decode L2 prefetch at {sorted(config.points)}, CTAs {config.ctas}"
-    )
+    ctas = {point: count for point, count in config.ctas.items() if point in config.points}
+    logger.info(f"TRTLLM_K3_L2PF_V2: decode L2 prefetch at {sorted(config.points)}, CTAs {ctas}")
     return controller
 
 

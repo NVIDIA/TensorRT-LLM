@@ -19,6 +19,13 @@ A tail built for published steps of up to 32 tokens (``KIMI_K3_FUSED_MOE_TAIL_PU
 8-token MMA groups, several lines per epilogue warp of FC2, several routing tiles for an expert that more
 than 8 tokens pick) must return, for every token, the bits of the first chain run on the step's tokens 8 at
 a time.
+
+``one_launch``: FC1 and FC2 of the published chain are one launch (``k31_w4a8_moe_fc12``), with the same bits.
+
+``early_tail``: the one launch releases the tail before it publishes (``release_before_publish``), with the
+same bits.
+
+``layout``: how the 8 ranks hold the routed experts (``LAYOUTS``).
 """
 
 import os
@@ -40,8 +47,10 @@ MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCO
 pytestmark = pytest.mark.threadleak(enabled=False)
 
 HIDDEN, LATENT, EPS, TOP_K = 7168, 3584, 1e-6, 16
-# MoE TP4 x EP2 on 8 ranks: every rank holds half of the 896 experts.
-NUM_EXPERTS, LOCAL, INTER, TILE = 896, 448, 768, 8
+NUM_EXPERTS, TILE = 896, 8
+# The routed experts on 8 ranks, (local experts, local intermediate size). MoE TP4 x EP2: every rank holds half
+# of the 896 experts. MoE TP8 x EP1: every rank holds an eighth of every expert.
+LAYOUTS = {"tp4_ep2": (448, 768), "tp8_ep1": (896, 384)}
 GATE_CAP, LINEAR_CAP = 4.0, 25.0
 EMPTY = -0x80000000  # the Lamport marker of the experts' output words between launches
 ROUNDS = 3
@@ -66,13 +75,13 @@ def _mxfp8_quant(v):
     return q.to(torch.float8_e4m3fn).reshape(n, k), eb.to(torch.uint8)
 
 
-def _runner_order_tables(ids, offset):
+def _runner_order_tables(ids, offset, local):
     """Routing tables of one rank in the order of the TRTLLM-Gen runner's sort (ascending local
     experts), built on the host: ``(e2p [M * 16], p2t, tile_expert, tile_limit, num_tiles [1])``."""
     m = ids.shape[0]
     max_tiles = m * TOP_K
     loc = ids.long() - offset
-    own = (loc >= 0) & (loc < LOCAL)
+    own = (loc >= 0) & (loc < local)
     e2p = torch.full((m * TOP_K,), -1, dtype=torch.int32)
     p2t = torch.full((max_tiles * TILE,), -1, dtype=torch.int32)
     tile_expert = torch.zeros(max_tiles, dtype=torch.int32)
@@ -89,15 +98,16 @@ def _runner_order_tables(ids, offset):
     return e2p, p2t, tile_expert, tile_limit, torch.tensor([tiles], dtype=torch.int32)
 
 
-def _case(m, seed, rank, pool=NUM_EXPERTS):
+def _case(m, seed, rank, pool=NUM_EXPERTS, local=NUM_EXPERTS // 2):
     """Token inputs, top-16 ids and weights (the same on every rank) and this rank's shared partial.
-    ``pool``: the tokens pick among that many experts, half of them local to each rank of a pair (a small
-    pool: experts that more than 8 tokens pick)."""
+    ``pool``: the tokens pick among that many experts, spread evenly over the groups of ``local`` experts a
+    rank holds (a small pool: experts that more than 8 tokens pick)."""
     g = torch.Generator().manual_seed(seed)
     x = torch.randn(m, LATENT, generator=g) * 2
     ids = torch.argsort(torch.rand(m, pool, generator=g), dim=1)[:, :TOP_K]
     if pool < NUM_EXPERTS:
-        ids = (ids % 2) * LOCAL + ids // 2
+        groups = NUM_EXPERTS // local
+        ids = (ids % groups) * local + ids // groups
     ids = ids.to(torch.int32)
     weights = torch.rand(m, TOP_K, generator=g) + 0.5
     weights = (weights / weights.sum(1, keepdim=True)).to(torch.bfloat16)
@@ -109,12 +119,30 @@ def _case(m, seed, rank, pool=NUM_EXPERTS):
 class _Chain:
     """One rank's operands and the two chains of a step of up to ``max_rows`` tokens."""
 
-    def __init__(self, rank, tail, gamma, up_weight, max_rows=8):
-        from tensorrt_llm._torch.moe.kernels.blackwell import k31_w4a8_moe_gemm, k31_w4a8_route
+    def __init__(
+        self,
+        rank,
+        tail,
+        gamma,
+        up_weight,
+        max_rows=8,
+        one_launch=False,
+        layout="tp4_ep2",
+        early_tail=False,
+    ):
+        from tensorrt_llm._torch.moe.kernels.blackwell import (
+            k31_w4a8_moe_fc12,
+            k31_w4a8_moe_gemm,
+            k31_w4a8_route,
+        )
 
         self.gemm, self.route = k31_w4a8_moe_gemm, k31_w4a8_route
+        self.fc12, self.one_launch = k31_w4a8_moe_fc12, one_launch
+        self.early_tail = early_tail
         self.tail, self.gamma, self.up_weight = tail, gamma, up_weight
-        self.rank, self.offset, self.max_rows = rank, (rank % 2) * LOCAL, max_rows
+        local, inter = LAYOUTS[layout]
+        self.rank, self.max_rows, self.local = rank, max_rows, local
+        self.offset = (rank % (NUM_EXPERTS // local)) * local
         dev = torch.device("cuda")
         g = torch.Generator(device=dev).manual_seed(77 + rank)
 
@@ -125,33 +153,34 @@ class _Chain:
             return torch.randint(118, 124, shape, generator=g, device=dev, dtype=torch.uint8)
 
         self.w1, self.w1_sf = (
-            packed(LOCAL, 2 * INTER, LATENT // 2),
-            scales(LOCAL, 2 * INTER, LATENT // 32),
+            packed(local, 2 * inter, LATENT // 2),
+            scales(local, 2 * inter, LATENT // 32),
         )
-        self.w2, self.w2_sf = packed(LOCAL, LATENT, INTER // 2), scales(LOCAL, LATENT, INTER // 32)
+        self.w2, self.w2_sf = packed(local, LATENT, inter // 2), scales(local, LATENT, inter // 32)
         # 8 rows x 16 experts: at most 128 tiles of 8 rows; fewer tiles than picks for more rows.
-        tiles = k31_w4a8_route.buffer_tiles(max_rows, LOCAL)
+        tiles = k31_w4a8_route.buffer_tiles(max_rows, local)
         rows = tiles * TILE
-        self.h = torch.empty(rows, INTER, dtype=torch.float8_e4m3fn, device=dev)
-        self.h_sf = torch.empty(rows, INTER // 32, dtype=torch.uint8, device=dev)
+        self.h = torch.empty(rows, inter, dtype=torch.float8_e4m3fn, device=dev)
+        self.h_sf = torch.empty(rows, inter // 32, dtype=torch.uint8, device=dev)
         self.y_rows = torch.empty(rows, LATENT, dtype=torch.bfloat16, device=dev)
         self.y_published = torch.empty(rows, LATENT, dtype=torch.bfloat16, device=dev)
         self.y_published.view(torch.int32).fill_(EMPTY)
         self.workspace = torch.zeros(
-            k31_w4a8_moe_gemm.workspace_bytes(tiles, INTER, LATENT, TILE),
+            k31_w4a8_moe_gemm.workspace_bytes(tiles, inter, LATENT, TILE),
             dtype=torch.uint8,
             device=dev,
         )
 
     def load(self, m, seed, pool=NUM_EXPERTS):
-        x, ids, weights, shared = _case(m, seed, self.rank, pool)
+        x, ids, weights, shared = _case(m, seed, self.rank, pool, self.local)
         self.m, self.ids = m, ids.cuda()
         self.xq, self.xsf = _mxfp8_quant(x.cuda())
         self.weights, self.shared = weights.cuda(), shared.cuda()
         # The host tables hold one tile per expert: ``rows`` builds them for 8 tokens at a time.
         self.runner_tables = None
         if m <= 8:
-            self.runner_tables = [t.cuda() for t in _runner_order_tables(ids, self.offset)]
+            tables = _runner_order_tables(ids, self.offset, self.local)
+            self.runner_tables = [t.cuda() for t in tables]
 
     def experts(self, publish):
         from tensorrt_llm._torch.modules.kimi_k3_moe_tail import UnfinalizedRoutedOutput
@@ -159,7 +188,7 @@ class _Chain:
         if publish:
             # As the model does: the routing tables from the kernel (FC1 waits for it).
             e2p, p2t, tile_expert, tile_limit, num_tiles = self.route.route_tables(
-                self.ids, self.offset, LOCAL, self.max_rows
+                self.ids, self.offset, self.local, self.max_rows
             )
         else:
             e2p, p2t, tile_expert, tile_limit, num_tiles = self.runner_tables
@@ -170,20 +199,26 @@ class _Chain:
             linear_cap=LINEAR_CAP,
         )
         tables = (tile_expert, tile_limit, p2t, num_tiles, self.workspace)
-        self.gemm.run_w4a8_moe(
-            self.w1, self.w1_sf, None, None, self.xq, self.xsf, self.h, self.h_sf, None, *tables,
-            early_release=True, **common,
-        )  # fmt: skip
         y = self.y_published if publish else self.y_rows
         target = None
         if publish:
             target = dict(
                 self.tail.publish_target(self.m), e2p=e2p, weights=self.weights, rows=self.m
             )
-        self.gemm.run_w4a8_moe(
-            None, None, self.w2, self.w2_sf, None, None, self.h, self.h_sf, y, *tables,
-            early_weights=True, publish=target, **common,
-        )  # fmt: skip
+        if publish and self.one_launch:
+            self.fc12.run_w4a8_moe_fc12(
+                self.w1, self.w1_sf, self.w2, self.w2_sf, self.xq, self.xsf, self.h, self.h_sf, y, *tables,
+                publish=target, release_before_publish=self.early_tail, **common,
+            )  # fmt: skip
+        else:
+            self.gemm.run_w4a8_moe(
+                self.w1, self.w1_sf, None, None, self.xq, self.xsf, self.h, self.h_sf, None, *tables,
+                early_release=True, **common,
+            )  # fmt: skip
+            self.gemm.run_w4a8_moe(
+                None, None, self.w2, self.w2_sf, None, None, self.h, self.h_sf, y, *tables,
+                early_weights=True, publish=target, **common,
+            )  # fmt: skip
         return UnfinalizedRoutedOutput(y, self.weights, e2p.view(self.m, TOP_K), published=publish)
 
     def run(self, publish, push_first=True):
@@ -207,7 +242,7 @@ class _Chain:
             self.ids, self.xq, self.xsf, self.weights, self.shared = (
                 t[part].contiguous() for t in step[1:6]
             )
-            tables = _runner_order_tables(self.ids.cpu(), self.offset)
+            tables = _runner_order_tables(self.ids.cpu(), self.offset, self.local)
             self.runner_tables = [t.cuda() for t in tables]
             outputs.append(self.run(False).clone())
         self.m, self.ids, self.xq, self.xsf, self.weights, self.shared, self.runner_tables = step
@@ -219,7 +254,15 @@ class _Chain:
 
 
 @torch.inference_mode()
-def _published_chain(tp_size: int, gamma, up_weight, max_rows: int = 8):
+def _published_chain(
+    tp_size: int,
+    gamma,
+    up_weight,
+    max_rows: int = 8,
+    one_launch: bool = False,
+    layout: str = "tp4_ep2",
+    early_tail: bool = False,
+):
     rank = tensorrt_llm.mpi_rank()
     torch.cuda.set_device(rank % torch.cuda.device_count())
     # Read when the tail is built, which this process does below for the first time.
@@ -241,7 +284,9 @@ def _published_chain(tp_size: int, gamma, up_weight, max_rows: int = 8):
         assert counts == list(range(1, max_rows + 1)), (
             f"published steps are built for {counts} tokens"
         )
-        chain = _Chain(rank, tail, gamma.cuda(), up_weight.cuda(), max_rows)
+        chain = _Chain(
+            rank, tail, gamma.cuda(), up_weight.cuda(), max_rows, one_launch, layout, early_tail
+        )
         if max_rows > 8:
             # One and two tokens, full and partial MMA groups, every routing tile.
             counts = [1, 2, 6, 8, 9, 12, 16, 17, 18, 23, 24, 25, 30, 31, 32]
@@ -257,6 +302,8 @@ def _published_chain(tp_size: int, gamma, up_weight, max_rows: int = 8):
                 published = chain.run(True, push_first=it % 2 == 0).clone()
                 assert chain.armed(), f"rank {rank}: rows left in the published buffer ({m} tokens)"
                 assert same(published, rows), f"rank {rank}: {m} tokens, round {it}"
+                # Every launch leaves the experts' workspace zero.
+                assert not bool(chain.workspace.any()), f"rank {rank}: workspace after {m} tokens"
 
         if max_rows > 8:
             # Small expert pools, experts with several tiles. 16 experts: every token picks each of them, so an
@@ -315,14 +362,17 @@ def _published_tail_available() -> bool:
     "(the default on SM103; KIMI_K3_FUSED_MOE_TAIL_WAVE=1 elsewhere)",
 )
 @pytest.mark.parametrize("mpi_pool_executor", [8], indirect=True)
-@pytest.mark.parametrize("max_rows", [8, 32])
-def test_k31_published_experts_match_the_tail_that_sums_the_rows(mpi_pool_executor, max_rows):
+@pytest.mark.parametrize("max_rows, layout", [(8, "tp4_ep2"), (32, "tp4_ep2"), (32, "tp8_ep1")])
+@pytest.mark.parametrize("one_launch, early_tail", [(False, False), (True, False), (True, True)])
+def test_k31_published_experts_match_the_tail_that_sums_the_rows(
+    mpi_pool_executor, one_launch, early_tail, max_rows, layout
+):
     tp_size = mpi_pool_executor.num_workers
     torch.manual_seed(0)
     gamma = (1.0 + 0.1 * torch.randn(LATENT)).to(torch.bfloat16)
     up_weight = (torch.randn(HIDDEN, LATENT) * 0.02).to(torch.bfloat16)
     results = mpi_pool_executor.map(
         _published_chain,
-        *zip(*[(tp_size, gamma, up_weight, max_rows)] * tp_size),
+        *zip(*[(tp_size, gamma, up_weight, max_rows, one_launch, layout, early_tail)] * tp_size),
     )
     assert all(results)

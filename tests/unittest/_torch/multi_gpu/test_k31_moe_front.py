@@ -24,7 +24,9 @@ routing / MXFP8 bytes and a SiTU activation within BF16-level error of the separ
 of several calls (both workspace buffers) replayed on new inputs must return what eager calls return. With wide
 launches (``TRTLLM_KIMI_K31_SHARDED_MOE_FRONT_WIDE=1``: 17..32 rows in one launch on whole weight tiles, calls of up
 to 48 rows) the front must return the bytes of the 16-row launches, also with shared columns that take a fourth
-round of the launch's clusters.
+round of the launch's clusters, and the same again with the role clusters by the rows
+(``TRTLLM_KIMI_K31_SHARDED_MOE_FRONT_ROLES_BY_ROWS=1``: a 17..24-row launch may get one more GEMV cluster per token
+half), a switch that alone changes no launch.
 """
 
 import os
@@ -114,6 +116,7 @@ def _sort_differ(got, ref, tile):
 
 
 _WIDE = "TRTLLM_KIMI_K31_SHARDED_MOE_FRONT_WIDE"
+_ROLES = "TRTLLM_KIMI_K31_SHARDED_MOE_FRONT_ROLES_BY_ROWS"
 
 
 def _same_bytes(a, b):
@@ -124,8 +127,9 @@ def _same_bytes(a, b):
 
 
 def _wide_checks(front, comm, ws, operands, weight, weight_s, inter, scale):
-    """Wide launches against the 16-row launches (the same bytes), the replicated front and the other ranks; also
-    the limits without the switch. Returns (hard mismatches, MXFP8 byte mismatches, elements)."""
+    """Wide launches, with the role clusters of 32 rows and by the rows, against the 16-row launches (the same
+    bytes), the replicated front and the other ranks; also the limits without the switches. Returns (hard
+    mismatches, MXFP8 byte mismatches, elements)."""
     from tensorrt_llm._torch.modules.situ import SituAndMul
 
     down, router, bias = operands
@@ -145,9 +149,22 @@ def _wide_checks(front, comm, ws, operands, weight, weight_s, inter, scale):
         weight_w = front.front_weight(front.head_weight(down, router, ws["rank"], world), gate_up)
         if front.can_run(_input(17, 1), weight_w, world, cols):
             wider[cols] = (gate_up, weight_w, dict(shared_cols=cols, gate_cap=4.0, linear_cap=25.0))
-    saved = os.environ.pop(_WIDE, None)
+    saved = {name: os.environ.pop(name, None) for name in (_WIDE, _ROLES)}
     try:
-        # Without the switch: 32 rows at most, and the launches as before.
+        # Without the switch: 32 rows at most, and the launches as before, also with the role switch alone.
+        index = device.index
+        configs = {}
+        for by_rows in (False, True):
+            if by_rows:
+                os.environ[_ROLES] = "1"
+            for cols in (0, inter, *wider):
+                rows = front._chunk_rows(world, cols, HIDDEN, front.DEFAULT_RING, index, False)
+                configs[by_rows, cols] = [
+                    front._launch_config(m, HIDDEN, world, cols, front.DEFAULT_RING, device)
+                    for m in range(1, rows + 1)
+                ]
+        os.environ.pop(_ROLES, None)
+        assert all(configs[True, cols] == configs[False, cols] for cols in (0, inter, *wider))
         assert front.max_rows() == front.MAX_ROWS
         assert not front.can_run(_input(front.MAX_ROWS + 1, 1), weight, world, 0)
         narrow = {
@@ -176,137 +193,175 @@ def _wide_checks(front, comm, ws, operands, weight, weight_s, inter, scale):
         torch.cuda.synchronize()
         comm.Barrier()
         os.environ[_WIDE] = "1"
-        assert front.max_rows() == front.WIDE_MAX_ROWS
-        index = device.index
-        for shared_cols in (0, inter, *wider):
-            fits = front.two_half_clusters(world, shared_cols, capacity) > 0
-            rows = front._chunk_rows(world, shared_cols, HIDDEN, front.DEFAULT_RING, index, True)
-            halves = front.half_geometry(
-                world, shared_cols, capacity, HIDDEN, front.DEFAULT_RING, 16, 2
-            )
-            assert rows == (front.M_CHUNK if fits or halves is not None else 16)
-            assert front.shared_max_rows(world, shared_cols, HIDDEN, device) == (
-                front.WIDE_MAX_ROWS if rows == front.M_CHUNK else 16
-            )
-        for m in (17, 24, 32, 33, 40, front.WIDE_MAX_ROWS):
-            x = _input(m, 300 + m)
-            got = front.run_k31_moe_front(x, weight, bias, scale, ws)
-            torch.cuda.synchronize()
-            h, s, n = _compare(got, _reference(x, down, router, bias, scale))
-            hard, soft, elems = hard + h, soft + s, elems + n
-            blob = (
-                torch.cat([t.reshape(-1).view(torch.uint8) for t in got[:4]])
-                .cpu()
-                .numpy()
-                .tobytes()
-            )
-            hard += sum(b != blob for b in comm.allgather(blob))
-            if m in narrow:
-                hard += _same_bytes(got, narrow[m])
-            # A call is its rows: the first 32 rows of a longer call are a 32-row call's.
-            if m > front.M_CHUNK:
-                head = front.run_k31_moe_front(
-                    x[: front.M_CHUNK].contiguous(), weight, bias, scale, ws
+        for by_rows in (False, True):
+            if by_rows:
+                os.environ[_ROLES] = "1"
+            per_half = {}
+            assert front.max_rows() == front.WIDE_MAX_ROWS
+            for shared_cols in (0, inter, *wider):
+                fits = front.two_half_clusters(world, shared_cols, capacity) > 0
+                rows = front._chunk_rows(
+                    world, shared_cols, HIDDEN, front.DEFAULT_RING, index, True
                 )
-                torch.cuda.synchronize()
-                hard += _same_bytes([t[: front.M_CHUNK] for t in got[:4]], head)
-        for m in (17, 24, 32, 40):
-            x = _input(m, 300 + m)
-            got = front.run_k31_moe_front(
-                x, weight_s, bias, scale, ws, shared_cols=inter, gate_cap=4.0, linear_cap=25.0
-            )
-            plain = front.run_k31_moe_front(x, weight, bias, scale, ws)
-            torch.cuda.synchronize()
-            hard += _same_bytes(got, plain)
-            if m in narrow_s:
-                hard += _same_bytes(got, narrow_s[m])
-                hard += int((got[4].view(torch.int16) != narrow_s[m][4].view(torch.int16)).sum())
-        # The runner sort from a wide launch (all rows of the call), also with the shared columns: the same bytes
-        # and the runner's routing tables.
-        from tensorrt_llm._torch.moe.kernels.blackwell import k3_route_tail
-
-        tile, ep = 8, NUM_EXPERTS // world
-        for m in (17, 24, 32):
-            x = _input(m, 300 + m)
-            plain = front.run_k31_moe_front(x, weight, bias, scale, ws)
-            with_shared = front.run_k31_moe_front(
-                x, weight_s, bias, scale, ws, shared_cols=inter, gate_cap=4.0, linear_cap=25.0
-            )
-            logits = _trt().dsv3_router_gemm_op(x, router.t(), bias=None, out_dtype=torch.float32)
-            for offset, num_local in ((ws["rank"] * ep, ep), ((ws["rank"] % 4) * 224, 224)):
-                sort = (tile, offset, num_local, NUM_EXPERTS)
-                ref = k3_route_tail.run_k3_route_runner(
-                    logits, m, bias, scale, offset, num_local, NUM_EXPERTS, tile, True
+                halves = front.half_geometry(
+                    world, shared_cols, capacity, HIDDEN, front.DEFAULT_RING, 16, 2
                 )
-                sorted_ = front.run_k31_moe_front(x, weight, bias, scale, ws, sort=sort)
-                both = front.run_k31_moe_front(
-                    x, weight_s, bias, scale, ws, shared_cols=inter, gate_cap=4.0, linear_cap=25.0, sort=sort
-                )  # fmt: skip
+                assert rows == (front.M_CHUNK if fits or halves is not None else 16)
+                assert front.shared_max_rows(world, shared_cols, HIDDEN, device) == (
+                    front.WIDE_MAX_ROWS if rows == front.M_CHUNK else 16
+                )
+                # A 17..32-row launch on whole tiles: the role clusters of 32 rows, or with the switch of its rows in
+                # eights, and the GEMV clusters per token half that fit next to them.
+                if rows == front.M_CHUNK and halves is None:
+                    for m in (17, 24, 25, 32):
+                        role_rows = -(-m // front.SPLIT) * front.SPLIT if by_rows else front.M_CHUNK
+                        cfg = front._launch_config(
+                            m, HIDDEN, world, shared_cols, front.DEFAULT_RING, device
+                        )
+                        assert cfg[4] == front.two_half_clusters(
+                            world, shared_cols, capacity, role_rows
+                        )
+                        assert cfg[9:] == (16, 2, front.role_clusters_of(role_rows))
+                    per_half[shared_cols] = cfg_24 = front._launch_config(
+                        24, HIDDEN, world, shared_cols, front.DEFAULT_RING, device
+                    )[4]
+                    assert cfg_24 >= front.two_half_clusters(world, shared_cols, capacity)
+            for m in (17, 24, 32, 33, 40, front.WIDE_MAX_ROWS):
+                x = _input(m, 300 + m)
+                got = front.run_k31_moe_front(x, weight, bias, scale, ws)
                 torch.cuda.synchronize()
-                hard += _same_bytes(sorted_, plain) + _same_bytes(both, with_shared)
-                hard += int((both[4].view(torch.int16) != with_shared[4].view(torch.int16)).sum())
-                hard += int((ref[0] != sorted_[0]).sum())
-                hard += _sort_differ(sorted_[5], ref[2], tile) + _sort_differ(both[5], ref[2], tile)
-        rounds = set()
-        for cols, (gate_up, weight_w, kw) in wider.items():
-            clusters = front.two_half_clusters(world, cols, capacity)
-            if clusters:
-                rounds.add(-(-(front.head_tiles(world) + cols // 64) // clusters))
-            for m in (17, 24, 32, 40, front.WIDE_MAX_ROWS):
-                x = _input(m, 800 + m)
-                got = front.run_k31_moe_front(x, weight_w, bias, scale, ws, **kw)
+                h, s, n = _compare(got, _reference(x, down, router, bias, scale))
+                hard, soft, elems = hard + h, soft + s, elems + n
+                blob = (
+                    torch.cat([t.reshape(-1).view(torch.uint8) for t in got[:4]])
+                    .cpu()
+                    .numpy()
+                    .tobytes()
+                )
+                hard += sum(b != blob for b in comm.allgather(blob))
+                if m in narrow:
+                    hard += _same_bytes(got, narrow[m])
+                # A call is its rows: the first 32 rows of a longer call are a 32-row call's.
+                if m > front.M_CHUNK:
+                    head = front.run_k31_moe_front(
+                        x[: front.M_CHUNK].contiguous(), weight, bias, scale, ws
+                    )
+                    torch.cuda.synchronize()
+                    hard += _same_bytes([t[: front.M_CHUNK] for t in got[:4]], head)
+            for m in (17, 24, 32, 40):
+                x = _input(m, 300 + m)
+                got = front.run_k31_moe_front(
+                    x, weight_s, bias, scale, ws, shared_cols=inter, gate_cap=4.0, linear_cap=25.0
+                )
                 plain = front.run_k31_moe_front(x, weight, bias, scale, ws)
                 torch.cuda.synchronize()
                 hard += _same_bytes(got, plain)
-                ref = act(torch.nn.functional.linear(x, gate_up)).float()
-                err = (got[4].float() - ref).abs().max().item() / max(ref.abs().max().item(), 1e-6)
-                hard += int(err > 2e-2)
-                if (cols, m) in narrow_w:
-                    hard += _same_bytes(got, narrow_w[cols, m])
+                if m in narrow_s:
+                    hard += _same_bytes(got, narrow_s[m])
                     hard += int(
-                        (got[4].view(torch.int16) != narrow_w[cols, m][4].view(torch.int16)).sum()
+                        (got[4].view(torch.int16) != narrow_s[m][4].view(torch.int16)).sum()
                     )
-        if ws["rank"] == 0:
-            print(
-                f"[k31_moe_front] rounds of the wide launches with wider shared tiles: {sorted(rounds)}"
-            )
-        # One CUDA graph of wide calls (one launch of two token halves; a 32-row launch and a 16-slot launch; also
-        # with the widest shared tiles that run), replayed on new inputs.
-        cases = [(24, weight, {}), (40, weight, {})]
-        if wider:
-            _, weight_w, kw = wider[max(wider)]
-            cases += [(24, weight_w, kw), (40, weight_w, kw)]
-        for m, w, kw in cases:
-            xs = [_input(m, 600 + i) for i in range(3)]
-            for x in xs:
-                front.run_k31_moe_front(x, w, bias, scale, ws, **kw)
-            torch.cuda.synchronize()
-            comm.Barrier()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                results = [front.run_k31_moe_front(x, w, bias, scale, ws, **kw) for x in xs]
-            for rep in range(2):
-                for i, x in enumerate(xs):
-                    x.copy_(_input(m, 950 + 10 * rep + i))
+            # The runner sort from a wide launch (all rows of the call), also with the shared columns: the same bytes
+            # and the runner's routing tables.
+            from tensorrt_llm._torch.moe.kernels.blackwell import k3_route_tail
+
+            tile, ep = 8, NUM_EXPERTS // world
+            for m in (17, 24, 32):
+                x = _input(m, 300 + m)
+                plain = front.run_k31_moe_front(x, weight, bias, scale, ws)
+                with_shared = front.run_k31_moe_front(
+                    x, weight_s, bias, scale, ws, shared_cols=inter, gate_cap=4.0, linear_cap=25.0
+                )
+                logits = _trt().dsv3_router_gemm_op(
+                    x, router.t(), bias=None, out_dtype=torch.float32
+                )
+                for offset, num_local in ((ws["rank"] * ep, ep), ((ws["rank"] % 4) * 224, 224)):
+                    sort = (tile, offset, num_local, NUM_EXPERTS)
+                    ref = k3_route_tail.run_k3_route_runner(
+                        logits, m, bias, scale, offset, num_local, NUM_EXPERTS, tile, True
+                    )
+                    sorted_ = front.run_k31_moe_front(x, weight, bias, scale, ws, sort=sort)
+                    both = front.run_k31_moe_front(
+                        x, weight_s, bias, scale, ws, shared_cols=inter, gate_cap=4.0, linear_cap=25.0, sort=sort
+                    )  # fmt: skip
+                    torch.cuda.synchronize()
+                    hard += _same_bytes(sorted_, plain) + _same_bytes(both, with_shared)
+                    hard += int(
+                        (both[4].view(torch.int16) != with_shared[4].view(torch.int16)).sum()
+                    )
+                    hard += int((ref[0] != sorted_[0]).sum())
+                    hard += _sort_differ(sorted_[5], ref[2], tile) + _sort_differ(
+                        both[5], ref[2], tile
+                    )
+            rounds = set()
+            for cols, (gate_up, weight_w, kw) in wider.items():
+                clusters = front.two_half_clusters(world, cols, capacity)
+                if clusters:
+                    rounds.add(-(-(front.head_tiles(world) + cols // 64) // clusters))
+                for m in (17, 24, 32, 40, front.WIDE_MAX_ROWS):
+                    x = _input(m, 800 + m)
+                    got = front.run_k31_moe_front(x, weight_w, bias, scale, ws, **kw)
+                    plain = front.run_k31_moe_front(x, weight, bias, scale, ws)
+                    torch.cuda.synchronize()
+                    hard += _same_bytes(got, plain)
+                    ref = act(torch.nn.functional.linear(x, gate_up)).float()
+                    err = (got[4].float() - ref).abs().max().item() / max(
+                        ref.abs().max().item(), 1e-6
+                    )
+                    hard += int(err > 2e-2)
+                    if (cols, m) in narrow_w:
+                        hard += _same_bytes(got, narrow_w[cols, m])
+                        hard += int(
+                            (
+                                got[4].view(torch.int16) != narrow_w[cols, m][4].view(torch.int16)
+                            ).sum()
+                        )
+            if ws["rank"] == 0:
+                print(
+                    f"[k31_moe_front] rounds of the wide launches with wider shared tiles: {sorted(rounds)}; "
+                    f"GEMV clusters per token half of a 24-row launch by shared width, role clusters by the "
+                    f"rows {by_rows}: {per_half}"
+                )
+            # One CUDA graph of wide calls (one launch of two token halves; a 32-row launch and a 16-slot launch; also
+            # with the widest shared tiles that run), replayed on new inputs.
+            cases = [(24, weight, {}), (40, weight, {})]
+            if wider:
+                _, weight_w, kw = wider[max(wider)]
+                cases += [(24, weight_w, kw), (40, weight_w, kw)]
+            for m, w, kw in cases:
+                xs = [_input(m, 600 + i) for i in range(3)]
+                for x in xs:
+                    front.run_k31_moe_front(x, w, bias, scale, ws, **kw)
                 torch.cuda.synchronize()
                 comm.Barrier()
-                graph.replay()
-                torch.cuda.synchronize()
-                for x, got in zip(xs, results):
-                    eager = front.run_k31_moe_front(x, w, bias, scale, ws, **kw)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    results = [front.run_k31_moe_front(x, w, bias, scale, ws, **kw) for x in xs]
+                for rep in range(2):
+                    for i, x in enumerate(xs):
+                        x.copy_(_input(m, 950 + 10 * rep + i))
                     torch.cuda.synchronize()
-                    hard += _same_bytes(got, eager)
-                    if kw:
-                        hard += int((got[4].view(torch.int16) != eager[4].view(torch.int16)).sum())
-                    h, s, n = _compare(got, _reference(x, down, router, bias, scale))
-                    hard, soft, elems = hard + h, soft + s, elems + n
-            del graph
-            torch.cuda.synchronize()
-            comm.Barrier()
+                    comm.Barrier()
+                    graph.replay()
+                    torch.cuda.synchronize()
+                    for x, got in zip(xs, results):
+                        eager = front.run_k31_moe_front(x, w, bias, scale, ws, **kw)
+                        torch.cuda.synchronize()
+                        hard += _same_bytes(got, eager)
+                        if kw:
+                            hard += int(
+                                (got[4].view(torch.int16) != eager[4].view(torch.int16)).sum()
+                            )
+                        h, s, n = _compare(got, _reference(x, down, router, bias, scale))
+                        hard, soft, elems = hard + h, soft + s, elems + n
+                del graph
+                torch.cuda.synchronize()
+                comm.Barrier()
     finally:
-        os.environ.pop(_WIDE, None)
-        if saved is not None:
-            os.environ[_WIDE] = saved
+        for name, value in saved.items():
+            os.environ.pop(name, None)
+            if value is not None:
+                os.environ[name] = value
     return hard, soft, elems
 
 
