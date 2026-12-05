@@ -4,16 +4,12 @@
 latent of every row from 1 / TP of the head weight per rank, bit for bit the replicated head's; or, with the MoE
 prologue folded into the all-gather, the routing and the quantized latent."""
 
-from functools import cache
 from typing import Optional, Tuple
 
 import torch
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.fused_a_gemm import (
-    latent_down_k_bounds,
-)
 
 HIDDEN = 7168
 ROUTER_ROWS = 896
@@ -22,14 +18,18 @@ TOP_K = 16
 #: Rows the sharded head serves: above the MoE front's rows, up to the one-launch head's last (``moe_head_gemm``).
 MIN_ROWS = 33
 MAX_ROWS = 176
-
-
-@cache
-def _runtime_latent_bounds() -> Tuple[int, ...]:
-    """Cache the SDK-dependent 33–48-row bounds; the model's head build warms this before capture."""
-    return latent_down_k_bounds(48)
-
-
+#: The replicated head's K split per row range (K tiles of 128; 56 per row): the router GEMM (``dsv3_router_gemm_op``,
+#: cuBLAS split-K with FP32 output) sums three K chunks of 19 / 19 / 18 tiles in order up to 64 rows and two halves
+#: above; the latent down projection (``k31_fused_a_gemm``, cuBLAS) two halves at 33-48 and 65-96 rows and the whole K
+#: at 49-64 and 97-176 (GB300, cuBLAS kernels per row count; every bound checked bit for bit against both GEMMs and,
+#: at 65-176 rows, against the one-launch head ``moe_head_gemm``, which sums the same chunks).
+#: ``(max rows, (latent K-tile bounds, router K-tile bounds))``.
+SPLITS: Tuple[Tuple[int, Tuple[Tuple[int, ...], Tuple[int, ...]]], ...] = (
+    (48, ((28,), (19, 38))),
+    (64, ((), (19, 38))),
+    (96, ((28,), (28,))),
+    (176, ((), (28,))),
+)
 #: Token tile and A/B stages of the sharded GEMM per row range (GB300, cold weights, one rank's slice, us per layer:
 #: 65-96 rows 5.0 at TP16 and 5.2 at TP8 against 14.3 for the replicated one-launch head; 97-176 rows 7.4-7.7 and
 #: 7.8-7.9 against 14.3-15.3).
@@ -41,15 +41,10 @@ TILES: Tuple[Tuple[int, Tuple[int, int]], ...] = (
 
 
 def shard_config(rows: int) -> Optional[Tuple[int, int, Tuple[int, ...], Tuple[int, ...]]]:
-    """``(cta_n, stages, latent bounds, router bounds)`` at ``rows``, or None outside the range.
-
-    Bounds count 128-column K tiles. The router uses 19/19/18-tile chunks up to
-    64 rows and two equal 28-tile halves above, matching its native FP32 GEMM.
-    """
+    """``(cta_n, stages, latent bounds, router bounds)`` of the sharded GEMM at ``rows``, or None outside the rows."""
     if not MIN_ROWS <= rows <= MAX_ROWS:
         return None
-    latent_bounds = _runtime_latent_bounds() if rows <= 48 else latent_down_k_bounds(rows)
-    router_bounds = (19, 38) if rows <= 64 else (28,)
+    latent_bounds, router_bounds = next(s for bound, s in SPLITS if rows <= bound)
     tile = next(t for bound, t in TILES if rows <= bound)
     return tile + (latent_bounds, router_bounds)
 
@@ -57,7 +52,7 @@ def shard_config(rows: int) -> Optional[Tuple[int, int, Tuple[int, ...], Tuple[i
 def shard_serves(rows: int, world: int) -> bool:
     """Whether the sharded head serves ``rows`` rows on an attention-TP group of ``world`` ranks."""
     return (
-        MIN_ROWS <= rows <= MAX_ROWS
+        shard_config(rows) is not None
         and world > 1
         and ROUTER_ROWS % (4 * world) == 0
         and LATENT_ROWS % (8 * world) == 0
@@ -129,7 +124,7 @@ class K31MoeHeadShard(OpWrapper):
 
     Rank ``r`` of ``W`` multiplies ``hidden_states`` (the same on every rank) by its router rows ``[r * 896 / W, ...)``
     and latent rows ``[r * 3584 / W, ...)`` (``kimi_k31_pro_mxfp4__sm_103__tep/kernels/moe/moe_head_shard``, K
-    summed in the replicated head's chunks, ``shard_config``) and the ranks all-gather the slices over the group's MNNVL
+    summed in the replicated head's chunks, ``SPLITS``) and the ranks all-gather the slices over the group's MNNVL
     Lamport workspace. At ``MIN_ROWS``-``MAX_ROWS`` rows these are the bits of the router (``dsv3_router_gemm_op``,
     cuBLAS with FP32 output) and of the latent down projection (``k31_fused_a_gemm``, cuBLAS) that the head runs
     replicated, except that a ``-0.0`` logit, or a latent pair word ``0x80000000``, arrives as ``+0.0`` (the Lamport
@@ -143,10 +138,10 @@ class K31MoeHeadShard(OpWrapper):
             spec=dict(world=4, rows=rows),
         )
         for rows, why in (
-            (33, "the first row served; runtime-selected latent K map"),
+            (33, "the first row served; latent in two K halves"),
             (35, "B7 x 5"),
-            (48, "the last row with the runtime-selected latent K map"),
-            (49, "the latent's whole K"),
+            (48, "the last row with the latent in two K halves"),
+            (49, "the first row with the latent's whole K"),
             (60, "B12 x 5"),
             (64, "the last row of the router's three K chunks"),
             (65, "the router's two K halves; latent in two K halves"),

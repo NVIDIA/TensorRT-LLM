@@ -27,10 +27,6 @@ DSA hidden projection ``[q_a | kv_a | wk | weights_proj | g_proj]`` 2272 + 12288
 gate); MLA ``g_proj`` and the shared-expert ``gate_up`` 12288 / tp x 7168; the shared-expert ``down`` 7168 x
 6144 / tp; MLA ``q_b`` 18432 / tp x 1536; the indexer ``wq_b`` 4096 x 1536; the MoE latent down 3584 x 7168 and
 up 7168 x 3584 (replicated at every layout); the KDA gate pair ``[f_a | b]`` 128 + 96 / tp (padded to 8) x 7168.
-
-The strict latent-down entries in the exported TEP8, TEP16 and DEP16 tables describe the measured two-half
-reduction. Their plan factories query the linked cuBLASLt before forward or CUDA-graph capture and use the
-native ``_DEFAULT`` entry at 17-32 rows when ``latent_down_k_bounds`` selects a whole-K reduction.
 """
 
 from __future__ import annotations
@@ -38,9 +34,6 @@ from __future__ import annotations
 from typing import Optional
 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.gemm.low_m_gemm import LowMPlan
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.gemm.fused_a_gemm import (
-    latent_down_k_bounds,
-)
 
 
 def _d(block_size: int, outputs_per_block: int) -> tuple:
@@ -223,7 +216,7 @@ K31_LOW_M_PLAN_TEP16: LowMPlan = {
     # indexer wq_b
     (4096, 1536): ((8, _t(64, 16, 12, True)), (16, _DEFAULT), (32, _t(64, 32, 11, True))),
     # MoE latent down / up
-    (3584, 7168): ((8, _s(64, 8, 2, 12)), _LATENT_DOWN[2], _LATENT_DOWN[3]),
+    (3584, 7168): ((8, _s(64, 8, 2, 12)),) + _LATENT_DOWN[2:],
     (7168, 3584): (
         (1, _t(64, 16, 12, True)),
         (8, _s(64, 8, 1, 12)),
@@ -283,8 +276,7 @@ K31_LOW_M_PLAN_TEP16_SHARED: LowMPlan = {
 
 # TEP8 up to 32 rows: only the shapes where a kernel gives the bits of the op TEP8 runs without a plan (F.linear, or
 # k31_fused_a_gemm for the MoE latent down) and beats it cold: a split-K kernel with cuBLAS's split (the chunked one
-# where cuBLAS chunks K front-heavy). The two-half plans were checked at every row 1-32; the factory adapts latent
-# down to the linked runtime. GB300, cold weights, us per call, cuBLAS ->
+# where cuBLAS chunks K front-heavy). Every row 1-32 was checked for bits. GB300, cold weights, us per call, cuBLAS ->
 # plan at 1-8 / 9-16 / 17-32 rows: MLA g_proj and shared gate_up 9.2-9.4 -> 6.7, 8.1-9.4 -> 7.0, 7.8 -> 7.1; packed DSA
 # hidden 12.0-12.8 -> 11.0-11.2, 12.2-12.4 -> 11.3-11.4, 12.6 -> 11.7-11.9; MoE latent down 11.6-11.9 -> 10.6-10.7,
 # 11.7-12.0 -> 10.8-11.0, 12.0-12.1 -> 11.3-11.5. MLA q_b and the indexer wq_b at 2-8 rows (TGV / split-K kernels that
@@ -307,7 +299,7 @@ K31_LOW_M_PLAN_TEP8: LowMPlan = {
     # packed DSA hidden projection with the output gate (2272 + 12288 / 8)
     (3808, 7168): ((8, _s(64, 8, 2, 10)), (16, _s(64, 16, 2, 9)), (32, _s(64, 32, 2, 9))),
     # MoE latent down
-    (3584, 7168): ((8, _s(64, 8, 2, 10)), (16, _s(64, 16, 2, 9)), _LATENT_DOWN[3]),
+    (3584, 7168): ((8, _s(64, 8, 2, 10)), (16, _s(64, 16, 2, 9)), (32, _s(64, 32, 2, 9))),
     # MLA q_b (12 heads x 192 per rank)
     (2304, 1536): (
         (1, _DEFAULT),
@@ -431,8 +423,8 @@ K31_LOW_M_PLAN_DEP16: LowMPlan = {
         (16, _DEFAULT),
         (64, _t(64, 32, 11, True)),
     ),
-    # MoE latent down / up
-    (3584, 7168): ((8, _s(64, 8, 2, 12)), _LATENT_DOWN[2], _LATENT_DOWN[3]),
+    # MoE latent down (k31_fused_a_gemm's 2-way split from 1 row) / up
+    (3584, 7168): ((8, _s(64, 8, 2, 12)),) + _LATENT_DOWN[2:],
     (7168, 3584): (
         (1, _s(64, 8, 1, 12)),
         (8, _DEFAULT),
@@ -461,7 +453,7 @@ K31_LOW_M_PLAN_DEP16: LowMPlan = {
     (67584, 7168): ((16, _DEFAULT), (32, _t(64, 32, 11, True)), (64, _t(64, 64, 9, True))),
 }
 
-#: Measured choices by layout; strict-layout factories prepare the runtime-dependent latent-down entry.
+#: The plans by layout name.
 K31_LOW_M_PLANS: dict[str, LowMPlan] = {
     "tep32": K31_LOW_M_PLAN_TEP32,
     "tep16": K31_LOW_M_PLAN_TEP16,
@@ -472,36 +464,17 @@ K31_LOW_M_PLANS: dict[str, LowMPlan] = {
 }
 
 
-def _prepare_latent_down(plan: LowMPlan) -> LowMPlan:
-    """Prepare a strict layout's 17–32-row latent-down entry for the linked cuBLASLt."""
-    if latent_down_k_bounds(32):
-        return plan
-    return {
-        **plan,
-        (3584, 7168): tuple(
-            (bound, _DEFAULT if bound == 32 else choice) for bound, choice in plan[(3584, 7168)]
-        ),
-    }
-
-
 def k31_low_m_plan(tp_size: int, enable_attention_dp: bool) -> Optional[LowMPlan]:
-    """Return TEP32 as measured, or prepare TEP16, TEP8 or DEP16 before forward.
-
-    Strict latent-down preparation reads the native cuBLASLt version. Unsupported
-    non-attention-DP TP sizes return None.
-    """
+    """The plan of a generation layout: attention DP (any size), attention TP 32, 16 or 8; None otherwise."""
     if enable_attention_dp:
-        return _prepare_latent_down(K31_LOW_M_PLAN_DEP16)
-    if tp_size == 32:
-        return K31_LOW_M_PLAN_TEP32
-    plan = {16: K31_LOW_M_PLAN_TEP16, 8: K31_LOW_M_PLAN_TEP8}.get(tp_size)
-    return _prepare_latent_down(plan) if plan is not None else None
+        return K31_LOW_M_PLAN_DEP16
+    return {32: K31_LOW_M_PLAN_TEP32, 16: K31_LOW_M_PLAN_TEP16, 8: K31_LOW_M_PLAN_TEP8}.get(tp_size)
 
 
 def k31_low_m_shared_expert_plan(tp_size: int, enable_attention_dp: bool) -> Optional[LowMPlan]:
     """The shared expert's plan: its own at attention TP 16, elsewhere the layout's plan."""
     if not enable_attention_dp and tp_size == 16:
-        return _prepare_latent_down(K31_LOW_M_PLAN_TEP16_SHARED)
+        return K31_LOW_M_PLAN_TEP16_SHARED
     return k31_low_m_plan(tp_size, enable_attention_dp)
 
 
