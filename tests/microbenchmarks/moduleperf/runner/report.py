@@ -23,6 +23,7 @@ import re
 import socket
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Mapping, Optional, Sequence
 
 from ..specs import STATUSES, jsonable
@@ -139,16 +140,23 @@ def probe_environment(
     }
 
 
+def registered_stages(case: Any) -> Optional[list[str]]:
+    """Stage names of the registered subgraph recipe of a v2_subgraph case, else None."""
+    recipe = getattr(case, "recipe", "") or ""
+    if getattr(case, "impl", "") != "v2_subgraph" or not recipe:
+        return None
+    from ..recipes.subgraph import recipes as subgraph_recipes
+
+    registered = subgraph_recipes(getattr(case, "module", None)).get(recipe)
+    return list(registered.stages) if registered is not None else None
+
+
 def default_measured_boundary(case: Any) -> list[str]:
     """Stage names a row measures: registered subgraph stages, else one callable."""
-    recipe = getattr(case, "recipe", "") or ""
-    if getattr(case, "impl", "") == "v2_subgraph" and recipe:
-        from ..recipes.subgraph import recipes as subgraph_recipes
-
-        registered = subgraph_recipes(getattr(case, "module", None)).get(recipe)
-        if registered is not None:
-            return list(registered.stages)
-    return [recipe or getattr(case, "impl", "") or "callable"]
+    stages = registered_stages(case)
+    if stages:
+        return stages
+    return [getattr(case, "recipe", "") or getattr(case, "impl", "") or "callable"]
 
 
 def timing_block(timing: Any, case: Any) -> dict[str, Any]:
@@ -359,6 +367,37 @@ def validate_raw_row(row: Mapping[str, Any]) -> None:
         )
 
 
+def upgrade_resumed_row(row: Mapping[str, Any], *, isolation: str) -> Optional[dict[str, Any]]:
+    """Fill raw keys that older ``moduleperf.raw.v1`` rows lack; None if still invalid.
+
+    Adds ``timing.cuda_graph`` (from ``timing.mode``), ``timing.measured_boundary``
+    (from ``requested_config``) and ``instrumentation.isolation``.
+    """
+    upgraded = dict(row)
+    timing = dict(upgraded.get("timing") or {})
+    if "mode" in timing:
+        timing.setdefault("cuda_graph", timing["mode"] == "cuda_graph")
+    if not timing.get("measured_boundary"):
+        requested = upgraded.get("requested_config")
+        requested = requested if isinstance(requested, Mapping) else {}
+        case = SimpleNamespace(
+            impl=requested.get("impl", ""),
+            module=requested.get("module"),
+            recipe=requested.get("recipe", ""),
+        )
+        timing["measured_boundary"] = default_measured_boundary(case)
+    upgraded["timing"] = timing
+    instrumentation = dict(upgraded.get("instrumentation") or {})
+    if not instrumentation.get("isolation"):
+        instrumentation["isolation"] = isolation
+    upgraded["instrumentation"] = instrumentation
+    try:
+        validate_raw_row(jsonable(upgraded))
+    except ValueError:
+        return None
+    return upgraded
+
+
 def build_report_payload(
     *,
     rows: Sequence[Mapping[str, Any]],
@@ -409,7 +448,6 @@ def raw_row_to_forest_row(row: Mapping[str, Any]) -> dict[str, Any]:
         else None,
         "status": status,
         "version_id": row.get("version_id"),
-        "e2e_case_id": row.get("e2e_case_id"),
         "latency_ms": latency.get("score") if status == "success" else None,
         "latency_score_type": latency.get("score_type"),
         "device_name": (row.get("environment") or {}).get("device_name")
@@ -428,10 +466,12 @@ __all__ = [
     "default_weight_provenance",
     "probe_environment",
     "raw_row_to_forest_row",
+    "registered_stages",
     "resolve_commit",
     "resolve_version_id",
     "success_reproducibility_errors",
     "timing_block",
+    "upgrade_resumed_row",
     "validate_raw_row",
     "write_report_atomic",
 ]

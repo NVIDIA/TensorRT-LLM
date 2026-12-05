@@ -110,6 +110,7 @@ def timing_config_to_payload(timing: TimingConfig) -> dict[str, Any]:
         "nsys": timing.nsys,
         "lock_clock": timing.lock_clock,
         "stage_timing": timing.stage_timing,
+        "stage_budget_s": timing.stage_budget_s,
     }
 
 
@@ -123,6 +124,9 @@ def timing_config_from_payload(payload: Mapping[str, Any]) -> TimingConfig:
         nsys=bool(payload.get("nsys", False)),
         lock_clock=bool(payload.get("lock_clock", False)),
         stage_timing=bool(payload.get("stage_timing", True)),
+        stage_budget_s=(
+            float(payload["stage_budget_s"]) if payload.get("stage_budget_s") is not None else None
+        ),
     )
 
 
@@ -163,14 +167,16 @@ def reset_process_state(env_before: Mapping[str, str]) -> dict[str, Any]:
     """Clear in-process global state left by one candidate.
 
     Restores ``os.environ`` to ``env_before``, clears the AutoTuner profiling
-    cache when ``tensorrt_llm`` is loaded, and releases cached CUDA blocks
-    (including captured-graph private pools freed by ``CUDAGraph.reset``).
+    cache when ``tensorrt_llm`` is loaded, and empties the CUDA caching
+    allocator (unoccupied blocks only; graphs are reset by ``time_callable``).
     Returns a status block for ``instrumentation.inproc_reset``.
     """
     import gc
 
     restored = sorted(
-        key for key in set(os.environ) | set(env_before) if os.environ.get(key) != env_before.get(key)
+        key
+        for key in set(os.environ) | set(env_before)
+        if os.environ.get(key) != env_before.get(key)
     )
     for key in restored:
         if key in env_before:
@@ -192,17 +198,17 @@ def reset_process_state(env_before: Mapping[str, str]) -> dict[str, Any]:
     gc.collect()
     torch = sys.modules.get("torch")
     if torch is None:
-        status["cuda_graph_pool"] = "not_loaded"
+        status["cuda_cache"] = "not_loaded"
     else:
         try:
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
                 torch.cuda.empty_cache()
-                status["cuda_graph_pool"] = "released"
+                status["cuda_cache"] = "emptied"
             else:
-                status["cuda_graph_pool"] = "no_cuda"
+                status["cuda_cache"] = "no_cuda"
         except Exception as exc:
-            status["cuda_graph_pool"] = f"error: {type(exc).__name__}: {exc}"
+            status["cuda_cache"] = f"error: {type(exc).__name__}: {exc}"
     return status
 
 
@@ -220,8 +226,8 @@ def _subprocess_failure_row(
 ) -> dict[str, Any]:
     """Create a failed row for crashes that prevented the child protocol response."""
     environment = report.probe_environment(repo_root=_repo_root(), device=ctx.device)
-    e2e_case_id, e2e_source = resolve_e2e_case_id(run.case)
-    row_instrumentation = {"isolation": ctx.isolation, "e2e_case_id_source": e2e_source}
+    e2e_case_id, e2e_fields = resolve_e2e_case_id(run.case)
+    row_instrumentation = {"isolation": ctx.isolation, **e2e_fields}
     row_instrumentation.update(instrumentation or {})
     result = RunResult(
         case_id=run.case.case_id,

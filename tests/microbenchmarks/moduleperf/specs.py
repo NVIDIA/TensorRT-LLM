@@ -266,6 +266,8 @@ class TimingConfig:
     lock_clock: bool = False
     # Time each ChainStage of adapters exposing ``stage_callables``.
     stage_timing: bool = True
+    # Seconds after candidate start past which untimed stages are skipped.
+    stage_budget_s: Optional[float] = None
 
     def __post_init__(self) -> None:
         if self.mode not in TIMING_MODES:

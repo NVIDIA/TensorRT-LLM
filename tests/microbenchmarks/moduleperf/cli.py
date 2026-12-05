@@ -104,7 +104,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no_stage_timing",
         action="store_true",
-        help="skip per-stage timing of adapters exposing stage_callables",
+        help=(
+            "skip per-stage timing of adapters exposing stage_callables "
+            "(stage timing adds about one chain timing per stage to each candidate)"
+        ),
     )
     parser.add_argument(
         "--isolation",
@@ -153,7 +156,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--per_candidate_timeout_s",
         type=float,
         default=None,
-        help="subprocess-isolated candidate timeout in seconds",
+        help=(
+            "subprocess-isolated candidate timeout in seconds; it covers chain and "
+            "per-stage timing, and stages that would end past 75%% of it are skipped"
+        ),
     )
     parser.add_argument(
         "--checkpoint_every",

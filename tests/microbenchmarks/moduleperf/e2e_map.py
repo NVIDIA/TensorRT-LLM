@@ -54,16 +54,24 @@ def _default_map() -> Mapping[str, str]:
     return load_e2e_map(E2E_MAP_PATH)
 
 
-def resolve_e2e_case_id(case: Any) -> tuple[Optional[str], Optional[str]]:
-    """Return ``(e2e_case_id, source)`` with source ``csv``, ``e2e_map`` or None."""
+def resolve_e2e_case_id(case: Any) -> tuple[Optional[str], dict[str, str]]:
+    """Return ``(e2e_case_id, instrumentation)`` for one case.
+
+    ``instrumentation`` holds ``e2e_case_id_source`` (``csv``, ``e2e_map`` or
+    None) and, when the CSV cell and the map disagree, ``e2e_case_id_conflict``.
+    """
     provenance = getattr(case, "provenance", None)
     explicit = provenance.get("e2e_case_id") if isinstance(provenance, Mapping) else None
-    if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip(), "csv"
-    mapped = _default_map().get(str(getattr(case, "case_id", "")))
+    explicit = explicit.strip() if isinstance(explicit, str) and explicit.strip() else None
+    mapped = _default_map().get(str(getattr(case, "case_id", ""))) or None
+    if explicit:
+        fields = {"e2e_case_id_source": "csv"}
+        if mapped and mapped != explicit:
+            fields["e2e_case_id_conflict"] = f"csv={explicit} e2e_map={mapped}"
+        return explicit, fields
     if mapped:
-        return mapped, "e2e_map"
-    return None, None
+        return mapped, {"e2e_case_id_source": "e2e_map"}
+    return None, {"e2e_case_id_source": None}
 
 
 __all__ = ["E2E_MAP_COLUMNS", "E2E_MAP_PATH", "load_e2e_map", "resolve_e2e_case_id"]

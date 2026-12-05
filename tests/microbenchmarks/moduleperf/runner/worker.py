@@ -43,7 +43,7 @@ from ..specs import (
 )
 from . import report
 from .aggregate import aggregate_per_rank_iterations, rank_keyed_iterations
-from .autotune import run_untimed_prepass
+from .autotune import _inference_scope, run_untimed_prepass
 from .isolation import reset_process_state, snapshot_process_env
 from .mpi import mpi_allgather
 from .timing import time_callable
@@ -112,7 +112,7 @@ def _base_result(
     skip_reason: Optional[str] = None,
 ) -> RunResult:
     environment = report.probe_environment(repo_root=_repo_root(), device=ctx.device)
-    e2e_case_id, e2e_source = resolve_e2e_case_id(run.case)
+    e2e_case_id, e2e_fields = resolve_e2e_case_id(run.case)
     return RunResult(
         case_id=run.case.case_id,
         candidate_id=run.candidate_id,
@@ -131,7 +131,7 @@ def _base_result(
             "input_seed": None,
             "autotune_status": "not_run",
             "isolation": ctx.isolation,
-            "e2e_case_id_source": e2e_source,
+            **e2e_fields,
         },
     )
 
@@ -227,23 +227,37 @@ def _raise_collective_stage_error(
     raise ModuleAdapterSkip(message)
 
 
+#: Fraction of ``per_candidate_timeout_s`` that a subprocess candidate may spend
+#: before untimed stages are skipped (process start-up is outside the clock).
+STAGE_BUDGET_FRACTION = 0.75
+
+
 def _time_stages(
     adapter: Any,
     handle: ModuleHandle,
     inputs: InputPack,
     ctx: RunContext,
     timing: TimingConfig,
+    *,
+    expected_names: Optional[Sequence[str]] = None,
+    started: Optional[float] = None,
+    stage_cost_s: float = 0.0,
 ) -> tuple[str, Optional[str], list[dict[str, Any]]]:
     """Time each ChainStage like the chain; returns ``(status, error, stages)``.
 
     Every collective step is entered by all ranks so a failure on one rank
     marks the stage failed everywhere instead of deadlocking the others.
+    ``expected_names`` (the registered recipe stages) must equal the returned
+    stage names.  With ``timing.stage_budget_s`` set, a stage whose estimated
+    cost ``stage_cost_s`` would end past the budget measured from ``started``
+    is skipped together with every later stage.
     """
     local_names: Optional[list[str]] = None
     local_calls: list[Any] = []
     setup_error: Optional[str] = None
     try:
-        stages = list(adapter.stage_callables(handle, inputs))
+        with _inference_scope():
+            stages = list(adapter.stage_callables(handle, inputs))
         for stage in stages:
             if not isinstance(getattr(stage, "name", None), str) or not callable(
                 getattr(stage, "call", None)
@@ -258,14 +272,36 @@ def _time_stages(
         f"rank{index}: {state['error']}" for index, state in enumerate(gathered) if state["error"]
     ]
     if errors:
-        return "failed", "; ".join(errors), []
+        return STATUS_FAILED, "; ".join(errors), []
     if any(state["names"] != local_names for state in gathered):
-        return "failed", "stage names differ across ranks", []
+        return STATUS_FAILED, "stage names differ across ranks", []
     if not local_names:
-        return "failed", "stage_callables returned no stages", []
+        return STATUS_FAILED, "stage_callables returned no stages", []
+    if expected_names is not None and list(expected_names) != local_names:
+        return (
+            STATUS_FAILED,
+            f"stage_callables names {local_names} != registered recipe stages "
+            f"{list(expected_names)}",
+            [],
+        )
 
     rows: list[dict[str, Any]] = []
+    over_budget = False
     for name, call in zip(local_names, local_calls):
+        if not over_budget and timing.stage_budget_s is not None and started is not None:
+            local_over = time.monotonic() - started + stage_cost_s > timing.stage_budget_s
+            over_budget = any(mpi_allgather(local_over))
+        if over_budget:
+            rows.append(
+                {
+                    "name": name,
+                    "status": STATUS_SKIPPED,
+                    "error": f"time budget: stage_budget_s={timing.stage_budget_s}",
+                    "latency_ms": None,
+                    "per_rank": None,
+                }
+            )
+            continue
         local_error: Optional[str] = None
         local_times: list[float] = []
         try:
@@ -306,19 +342,29 @@ def _time_stages(
                 "per_rank": rank_keyed_iterations(per_rank),
             }
         )
-    failed = [row["name"] for row in rows if row["status"] != STATUS_SUCCESS]
+    failed = [row["name"] for row in rows if row["status"] == STATUS_FAILED]
+    skipped = [row["name"] for row in rows if row["status"] == STATUS_SKIPPED]
+    if not failed and not skipped:
+        return STATUS_SUCCESS, None, rows
+    notes = []
     if failed:
-        return "partial", "failed stages: " + ",".join(failed), rows
-    return STATUS_SUCCESS, None, rows
+        notes.append("failed stages: " + ",".join(failed))
+    if skipped:
+        notes.append("skipped stages (time budget): " + ",".join(skipped))
+    return "partial", "; ".join(notes), rows
 
 
 def _record_stage_timing(
     result: RunResult,
     adapter: Any,
+    run: RunSpec,
     handle: Optional[ModuleHandle],
     inputs: InputPack,
     ctx: RunContext,
     timing: TimingConfig,
+    *,
+    started: Optional[float] = None,
+    stage_cost_s: float = 0.0,
 ) -> None:
     """Write ``timing.stages``/``stage_timing_status``; never changes row status."""
     payload = dict(result.timing)
@@ -328,7 +374,16 @@ def _record_stage_timing(
         payload["stage_timing_status"] = "disabled"
     else:
         try:
-            status, error, stages = _time_stages(adapter, handle, inputs, ctx, timing)
+            status, error, stages = _time_stages(
+                adapter,
+                handle,
+                inputs,
+                ctx,
+                timing,
+                expected_names=report.registered_stages(run.case),
+                started=started,
+                stage_cost_s=stage_cost_s,
+            )
         except Exception as exc:
             status, error, stages = STATUS_FAILED, f"{type(exc).__name__}: {exc}", []
         payload["stage_timing_status"] = status
@@ -364,6 +419,7 @@ def run_candidate(
     inputs: Optional[InputPack] = None
     inputs_seed: Optional[int] = None
     env_before = snapshot_process_env()
+    started = time.monotonic()
     try:
         setup_error: Optional[dict[str, str]] = None
         timed_callable = None
@@ -397,6 +453,7 @@ def run_candidate(
 
         timing_error: Optional[dict[str, str]] = None
         timed: Optional[Mapping[str, Any]] = None
+        chain_started = time.monotonic()
         try:
             timed = time_callable(
                 timed_callable,
@@ -415,6 +472,7 @@ def run_candidate(
         _raise_collective_stage_error(timing_states, stage="candidate timing")
         if timed is None:
             raise RuntimeError("candidate timing completed without a timing result")
+        chain_cost_s = time.monotonic() - chain_started
 
         local_times = list(timed.get("forward_times_ms") or [])
         per_rank_times = mpi_allgather(local_times)
@@ -430,7 +488,17 @@ def run_candidate(
         instrumentation["lock_clock_status"] = timed.get("lock_clock_status", "not_requested")
         result.instrumentation = instrumentation
         if inputs is not None:
-            _record_stage_timing(result, adapter, handle, inputs, ctx, timing)
+            _record_stage_timing(
+                result,
+                adapter,
+                run,
+                handle,
+                inputs,
+                ctx,
+                timing,
+                started=started,
+                stage_cost_s=chain_cost_s,
+            )
         _merge_success_metadata(result, handle, inputs_seed)
         reproducibility_errors = report.success_reproducibility_errors(result.to_dict())
         if reproducibility_errors:
@@ -483,8 +551,14 @@ def is_terminal_row(row: Mapping[str, Any]) -> bool:
 
 def load_resume_state(
     resume_from: Optional[str | Path],
+    *,
+    isolation: str = "unknown",
 ) -> tuple[dict[str, Mapping[str, Any]], list[Mapping[str, Any]]]:
-    """Load terminal rows from a prior raw JSON payload for in-memory resume."""
+    """Load terminal rows from a prior raw JSON payload for in-memory resume.
+
+    Rows are upgraded with :func:`report.upgrade_resumed_row`; rows that stay
+    invalid are dropped so their candidates run again.
+    """
     if not resume_from:
         return {}, []
     path = Path(resume_from)
@@ -499,6 +573,9 @@ def load_resume_state(
     carried: list[Mapping[str, Any]] = []
     for row in rows:
         if not isinstance(row, Mapping) or not is_terminal_row(row):
+            continue
+        row = report.upgrade_resumed_row(row, isolation=isolation)
+        if row is None:
             continue
         key = candidate_resume_key_from_row(row)
         if key:
@@ -542,7 +619,7 @@ def execute_plan(
     can be added without changing callers.
     """
     entries = list(plan)
-    resumed, rows = load_resume_state(resume_from)
+    resumed, rows = load_resume_state(resume_from, isolation=ctx.isolation)
     mutable_rows: list[Mapping[str, Any]] = list(rows)
     budget_minutes: list[float] = []
     if time_budget_minutes is not None and time_budget_minutes > 0:
@@ -582,6 +659,10 @@ def execute_plan(
 
         requested_isolation = str(entry.case.config.get("isolation") or ctx.isolation)
         case_ctx = dataclasses.replace(ctx, isolation=requested_isolation)
+        if requested_isolation == "subprocess" and per_candidate_timeout_s:
+            timing = dataclasses.replace(
+                timing, stage_budget_s=STAGE_BUDGET_FRACTION * float(per_candidate_timeout_s)
+            )
 
         if requested_isolation == "subprocess":
             if ctx.world_size == 1:

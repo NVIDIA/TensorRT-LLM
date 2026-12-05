@@ -237,7 +237,7 @@ def test_inproc_reset_restores_env_and_clears_autotuner_and_graph_pool(monkeypat
     assert "MODULEPERF_UNIT_ADDED" not in os.environ
     assert status["env_restored"] == ["MODULEPERF_UNIT_ADDED", "MODULEPERF_UNIT_KEEP"]
     assert status["autotuner_cache"] == "cleared"
-    assert status["cuda_graph_pool"] == "released"
+    assert status["cuda_cache"] == "emptied"
     assert cleared == ["autotuner", "sync", "empty_cache"]
 
 
@@ -257,17 +257,24 @@ def test_run_candidate_resets_env_leaked_by_adapter_inproc(monkeypatch, tmp_path
     assert "MODULEPERF_UNIT_LEAK" in row["instrumentation"]["inproc_reset"]["env_restored"]
 
 
+_MAPPED_CASE_ID = "moe__fp4_block_scale__prod_glm_5_3_flash__moe__time"
+_MAPPED_TARGET = "glm_5_3_flash_nvfp4__sm_10x__tp4"
+
+
 def test_e2e_case_id_prefers_csv_cell_then_map(tmp_path):
-    mapped_case = dataclasses.replace(
-        _case(), case_id="moe__beam_router_experts__prod_ep4__moe__time"
-    )
+    mapped_case = dataclasses.replace(_case(), case_id=_MAPPED_CASE_ID)
     assert e2e_map.resolve_e2e_case_id(mapped_case) == (
-        "full_model_nvfp4__sm_103__tp4",
-        "e2e_map",
+        _MAPPED_TARGET,
+        {"e2e_case_id_source": "e2e_map"},
     )
-    explicit = dataclasses.replace(mapped_case, provenance={"e2e_case_id": "custom_target"})
-    assert e2e_map.resolve_e2e_case_id(explicit) == ("custom_target", "csv")
-    assert e2e_map.resolve_e2e_case_id(_case()) == (None, None)
+    same = dataclasses.replace(mapped_case, provenance={"e2e_case_id": _MAPPED_TARGET})
+    assert e2e_map.resolve_e2e_case_id(same) == (_MAPPED_TARGET, {"e2e_case_id_source": "csv"})
+    unmapped = dataclasses.replace(_case(), provenance={"e2e_case_id": "custom_target"})
+    assert e2e_map.resolve_e2e_case_id(unmapped) == (
+        "custom_target",
+        {"e2e_case_id_source": "csv"},
+    )
+    assert e2e_map.resolve_e2e_case_id(_case()) == (None, {"e2e_case_id_source": None})
 
     row = worker.make_terminal_result(
         make_run_spec(mapped_case),
@@ -276,8 +283,26 @@ def test_e2e_case_id_prefers_csv_cell_then_map(tmp_path):
         status="skipped",
         reason="u",
     ).to_dict()
-    assert row["e2e_case_id"] == "full_model_nvfp4__sm_103__tp4"
+    assert row["e2e_case_id"] == _MAPPED_TARGET
     assert row["instrumentation"]["e2e_case_id_source"] == "e2e_map"
+
+
+def test_e2e_case_id_conflict_between_csv_and_map_is_recorded(tmp_path):
+    conflicting = dataclasses.replace(
+        _case(), case_id=_MAPPED_CASE_ID, provenance={"e2e_case_id": "other_target"}
+    )
+    e2e_case_id, fields = e2e_map.resolve_e2e_case_id(conflicting)
+    assert e2e_case_id == "other_target"
+    assert fields["e2e_case_id_source"] == "csv"
+    assert fields["e2e_case_id_conflict"] == f"csv=other_target e2e_map={_MAPPED_TARGET}"
+    row = worker.make_terminal_result(
+        make_run_spec(conflicting),
+        _ctx(tmp_path),
+        TimingConfig(mode="eager"),
+        status="skipped",
+        reason="u",
+    ).to_dict()
+    assert row["instrumentation"]["e2e_case_id_conflict"] == fields["e2e_case_id_conflict"]
 
 
 def test_e2e_map_targets_are_existing_modeling_v2_targets():
@@ -307,3 +332,127 @@ def test_adapter_row_validators_share_spec_priority_groups():
     assert attention_op._ALLOWED_PRIORITY_GROUPS is PRIORITY_GROUPS
     assert attention_v1._ALLOWED_PRIORITY_GROUPS is PRIORITY_GROUPS
     assert moe_op.PRIORITY_GROUPS is PRIORITY_GROUPS
+
+
+def _register_unit_recipe(monkeypatch, stages):
+    from moduleperf.recipes import subgraph
+
+    recipe = subgraph.SubgraphRecipe(
+        name="unit_stage_recipe",
+        module="moe",
+        model_core="unit",
+        import_path="unit.recipe",
+        stages=stages,
+        weight_layout_source="unit",
+    )
+    monkeypatch.setitem(subgraph._RECIPES, recipe.name, recipe)
+    return dataclasses.replace(_case(), impl="v2_subgraph", recipe=recipe.name)
+
+
+def test_stage_names_must_match_registered_recipe_stages(monkeypatch, tmp_path):
+    _patch_timing(monkeypatch, [[3.0], [1.0], [2.0]])
+    case = _register_unit_recipe(monkeypatch, ("router", "dispatch", "experts"))
+    row = run_candidate(make_run_spec(case), StageAdapter(), _ctx(tmp_path), _graph_timing())
+    row = row.to_dict()
+    assert row["status"] == "success"
+    timing = row["timing"]
+    assert timing["stage_timing_status"] == "failed"
+    assert "['router', 'experts']" in timing["stage_timing_error"]
+    assert "['router', 'dispatch', 'experts']" in timing["stage_timing_error"]
+    assert timing["measured_boundary"] == ["router", "dispatch", "experts"]
+
+    case = _register_unit_recipe(monkeypatch, ("router", "experts"))
+    _patch_timing(monkeypatch, [[3.0], [1.0], [2.0]])
+    row = run_candidate(make_run_spec(case), StageAdapter(), _ctx(tmp_path), _graph_timing())
+    assert row.to_dict()["timing"]["stage_timing_status"] == "success"
+
+
+def test_stage_callables_run_under_inference_scope(monkeypatch, tmp_path):
+    _patch_timing(monkeypatch, [[3.0], [1.0], [2.0]])
+    scopes = []
+
+    class _Scope:
+        def __enter__(self):
+            scopes.append("enter")
+
+        def __exit__(self, *exc):
+            scopes.append("exit")
+            return False
+
+    monkeypatch.setattr(worker, "_inference_scope", _Scope)
+
+    class ScopedAdapter(StageAdapter):
+        def stage_callables(self, handle, inputs):
+            assert scopes and scopes[-1] == "enter"
+            return super().stage_callables(handle, inputs)
+
+    row = run_candidate(make_run_spec(_case()), ScopedAdapter(), _ctx(tmp_path), _graph_timing())
+    assert row.to_dict()["timing"]["stage_timing_status"] == "success"
+    assert scopes == ["enter", "exit"]
+
+
+def test_stage_budget_skips_remaining_stages_and_keeps_chain(monkeypatch, tmp_path):
+    _patch_timing(monkeypatch, [[3.0], [1.0], [2.0]])
+    # candidate start 0, chain 10..20 (cost 10), router check at 30, experts check at 55.
+    clock = iter([0.0, 10.0, 20.0, 30.0, 55.0])
+    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    timing = dataclasses.replace(_graph_timing(), stage_budget_s=60.0)
+    adapter = StageAdapter()
+    row = run_candidate(make_run_spec(_case()), adapter, _ctx(tmp_path), timing).to_dict()
+
+    validate_raw_row(row)
+    assert row["status"] == "success"
+    assert row["latency_ms"]["score"] == pytest.approx(3.0)
+    router, experts = row["timing"]["stages"]
+    assert router["status"] == "success"
+    assert experts["status"] == "skipped" and "time budget" in experts["error"]
+    assert adapter.stage_calls == ["router"]
+    assert row["timing"]["stage_timing_status"] == "partial"
+    assert "skipped stages (time budget): experts" in row["timing"]["stage_timing_error"]
+
+
+def test_execute_plan_sets_stage_budget_from_subprocess_timeout(monkeypatch, tmp_path):
+    from moduleperf.runner import isolation
+
+    seen = []
+
+    def fake_isolated(run, adapter_name, ctx, timing, timeout_s=None):
+        seen.append((timing.stage_budget_s, timeout_s))
+        return worker.make_terminal_result(
+            run, ctx, timing, status="skipped", reason="unit"
+        ).to_dict()
+
+    monkeypatch.setattr(isolation, "run_candidate_isolated", fake_isolated)
+    case = _case()
+    case = dataclasses.replace(case, config={**case.config, "isolation": "subprocess"})
+    entry = worker.PlanEntry(case, make_run_spec(case), FakeAdapter(), "fake")
+    worker.execute_plan([entry], _ctx(tmp_path), per_candidate_timeout_s=100.0)
+    assert seen == [(pytest.approx(75.0), 100.0)]
+    payload = timing_config_to_payload(TimingConfig(mode="eager", stage_budget_s=75.0))
+    assert timing_config_from_payload(payload).stage_budget_s == 75.0
+
+
+def test_resume_upgrades_rows_written_before_stage_timing(tmp_path):
+    import json
+
+    row = worker.make_terminal_result(
+        make_run_spec(_case()),
+        _ctx(tmp_path),
+        TimingConfig(mode="cuda_graph"),
+        status="skipped",
+        reason="unit",
+    ).to_dict()
+    for key in ("cuda_graph", "measured_boundary", "stage_timing", "stage_timing_status"):
+        row["timing"].pop(key)
+    row["instrumentation"].pop("isolation")
+    broken = dict(row, candidate_id="other", version_id="not-a-version")
+    path = tmp_path / "prior.json"
+    path.write_text(json.dumps({"results": [row, broken]}), encoding="utf-8")
+
+    completed, carried = worker.load_resume_state(path, isolation="subprocess")
+    assert len(carried) == 1 and list(completed.values()) == carried
+    upgraded = carried[0]
+    validate_raw_row(upgraded)
+    assert upgraded["timing"]["cuda_graph"] is True
+    assert upgraded["timing"]["measured_boundary"] == ["unit_recipe"]
+    assert upgraded["instrumentation"]["isolation"] == "subprocess"
