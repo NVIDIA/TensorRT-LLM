@@ -90,6 +90,9 @@ if TYPE_CHECKING:
     TRTLLM_TRUST_KV_HINTS: bool
     TRTLLM_DISAGG_SHARED_DRAFT_KV: Optional[str]
     PROMETHEUS_MULTIPROC_DIR: Optional[str]
+    TLLM_NCCL_SYMMETRIC_ZERO_COPY: Optional[str]
+    TRTLLM_PROXY_BATCH_REQUESTS: Optional[str]
+    TRTLLM_GPU_KEEPALIVE: Optional[str]
     # Launcher-internal variables.
     TRTLLM_DISAGG_CONFIG_FILE: str
     TRTLLM_DISAGG_COORDINATOR_URL: str
@@ -207,8 +210,9 @@ _DEPLOY: tuple[EnvVar, ...] = (
         _raw("TRTLLM_RUNTIME_CONTROL_API_KEY"),
         default="unset",
         description=(
-            "API key the runtime-control (sleep and wake-up) endpoints require; mandatory with "
-            "--enable_sleep_mode. Also the memory-report route's fallback when no server key is set."
+            "API key the runtime-control (sleep, wake-up, and checkpoint) endpoints require; "
+            "mandatory with --enable_sleep_mode or --enable_checkpoint_mode. Also the "
+            "memory-report route's fallback when no server key is set."
         ),
         secret=True,
     ),
@@ -512,6 +516,54 @@ _DEPLOY: tuple[EnvVar, ...] = (
             "otherwise created by the launcher and shared by every frontend it starts."
         ),
         also_read_by=("tensorrt_llm/_utils.py", "tensorrt_llm/grpc/openengine/metrics.py"),
+    ),
+    EnvVar(
+        "TLLM_NCCL_SYMMETRIC_ZERO_COPY",
+        "deploy",
+        _raw("TLLM_NCCL_SYMMETRIC_ZERO_COPY"),
+        default="unset",
+        description=(
+            "Whether NCCL symmetric zero-copy is enabled in workers; read by trtllm-serve when "
+            "--enable_checkpoint_mode overrides it to 0 so conflicting process-environment "
+            "settings are logged."
+        ),
+        also_read_by=(
+            "tensorrt_llm/_torch/distributed/ops.py",
+            "tensorrt_llm/_torch/modeling_v2/models/minimax_m3/"
+            "minimax_m3_1_flash_nvfp4__sm_107__tp2ctx/modeling.py",
+            "tensorrt_llm/_torch/pyexecutor/checkpoint.py",
+            "tensorrt_llm/_torch/visual_gen/pipeline.py",
+        ),
+    ),
+    EnvVar(
+        "TRTLLM_PROXY_BATCH_REQUESTS",
+        "deploy",
+        _raw("TRTLLM_PROXY_BATCH_REQUESTS"),
+        default="unset",
+        description=(
+            "Whether the executor proxy batches requests; read by trtllm-serve when "
+            "--enable_checkpoint_mode overrides it to 0 so conflicting process-environment "
+            "settings are logged."
+        ),
+        also_read_by=(
+            "tensorrt_llm/_torch/pyexecutor/checkpoint.py",
+            "tensorrt_llm/llmapi/engine_client/proxy.py",
+        ),
+    ),
+    EnvVar(
+        "TRTLLM_GPU_KEEPALIVE",
+        "deploy",
+        _raw("TRTLLM_GPU_KEEPALIVE"),
+        default="unset",
+        description=(
+            "Whether generation workers run the GPU keepalive kernel; read by trtllm-serve when "
+            "--enable_checkpoint_mode overrides it to 0 so conflicting process-environment "
+            "settings are logged."
+        ),
+        also_read_by=(
+            "tensorrt_llm/_torch/pyexecutor/checkpoint.py",
+            "tensorrt_llm/_torch/pyexecutor/gpu_keepalive.py",
+        ),
     ),
 )
 

@@ -729,6 +729,9 @@ EXPECTED = {
     "TRTLLM_TRUST_KV_HINTS": FLAG_OFF_UNLESS_1,
     "TRTLLM_DISAGG_SHARED_DRAFT_KV": RAW,
     "PROMETHEUS_MULTIPROC_DIR": RAW,
+    "TLLM_NCCL_SYMMETRIC_ZERO_COPY": RAW,
+    "TRTLLM_PROXY_BATCH_REQUESTS": RAW,
+    "TRTLLM_GPU_KEEPALIVE": RAW,
     # Launcher-internal variables.
     "TRTLLM_DISAGG_CONFIG_FILE": REQUIRED,
     "TRTLLM_DISAGG_COORDINATOR_URL": REQUIRED,
@@ -1048,3 +1051,17 @@ def test_env_name_constants_are_declared() -> None:
         if value not in envs.environment_variables
     ]
     assert not undeclared, "\n".join(undeclared)
+
+
+def test_checkpoint_required_env_keys_are_declared() -> None:
+    from tensorrt_llm.executor.checkpoint import CHECKPOINT_REQUIRED_ENV
+
+    undeclared = sorted(set(CHECKPOINT_REQUIRED_ENV) - set(envs.environment_variables))
+    assert not undeclared, (
+        f"CHECKPOINT_REQUIRED_ENV keys {undeclared} are not declared in tensorrt_llm/serve/envs.py"
+    )
+    non_raw = sorted(key for key in CHECKPOINT_REQUIRED_ENV if EXPECTED.get(key) != RAW)
+    assert not non_raw, (
+        f"CHECKPOINT_REQUIRED_ENV keys {non_raw} must use raw string readers in "
+        "tensorrt_llm/serve/envs.py because serve.py compares them against string override values"
+    )

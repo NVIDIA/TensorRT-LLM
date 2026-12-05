@@ -154,6 +154,13 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     # re-prefill (see _has_recurrent_state on the attention-only base classes).
     _has_recurrent_state = True
 
+    # The buffer role through which the manager addresses a recurrent layer's
+    # state slots: their layer group, page index scale and page count. A
+    # subclass whose recurrent layers declare other buffers
+    # (`_get_recurrent_buffer_configs`) names one of them; every recurrent
+    # layer declares it.
+    _state_anchor_role: DataRole = MambaRole.SSM_STATE
+
     # Mixed-precision high layers are appended like any attention layer group.
     _supports_mixed_precision_kv = True
     # KVCacheManagerV2.__init__ sets this per instance; the class default
@@ -731,9 +738,24 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         if not bytes_per_slot or not self.mamba_pp_layers:
             return 0
         layer_id = LayerId(self.layer_offsets[self.mamba_pp_layers[0]])
-        scale = cache.get_page_index_scale(layer_id, MambaRole.SSM_STATE)
-        pages = cache.get_page_index_upper_bound(layer_id, MambaRole.SSM_STATE)
-        return ((pages + scale - 1) // scale) * bytes_per_slot
+        return self._num_slots(cache, layer_id, self._state_anchor_role) * bytes_per_slot
+
+    @staticmethod
+    def _num_slots(cache: KVCacheManagerPy, layer_id: LayerId, role: DataRole) -> int:
+        """The state slots of a recurrent buffer of one layer."""
+        return MambaHybridCacheManagerV2._slots_of(
+            cache.get_page_index_upper_bound(layer_id, role),
+            cache.get_page_index_scale(layer_id, role),
+        )
+
+    @staticmethod
+    def _slots_of(num_pages: int, page_index_scale: int) -> int:
+        """The state slots that `num_pages` pages of a recurrent buffer hold.
+
+        Same-size buffers of a layer share each slot, one page per buffer, so the buffer at
+        offset j of the slot has `scale * N - j` pages for N slots: round up.
+        """
+        return -(-num_pages // page_index_scale)
 
     def _get_recurrent_buffer_configs(self, global_layer_id: int) -> list[BufferConfig]:
         """Declare all buffers sharing one recurrent layer's slot lifecycle."""
@@ -766,14 +788,15 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             return super()._get_pool_roles(pool_id)
         roles = [buffer.role for buffer in buffers]
         # A recurrent layer can span several groups when its buffers use
-        # different reuse policies. A group without SSM_STATE is described by
-        # one of its own roles.
-        return (MambaRole.SSM_STATE if MambaRole.SSM_STATE in roles else roles[0]), None
+        # different reuse policies. A group without the anchor role is
+        # described by one of its own roles.
+        anchor = self._state_anchor_role
+        return (anchor if anchor in roles else roles[0]), None
 
     @override
     def _get_layer_execution_group(self, layer_id: int) -> int:
         if self._is_local_mamba_layer(int(layer_id)):
-            return int(self.impl.get_buffer_group_id(LayerId(layer_id), MambaRole.SSM_STATE))
+            return int(self.impl.get_buffer_group_id(LayerId(layer_id), self._state_anchor_role))
         return super()._get_layer_execution_group(layer_id)
 
     def _max_resident_sequences(self) -> int:
@@ -992,6 +1015,13 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             if self._mamba_layer_mask[global_layer_idx]:
                 layer_id = LayerId(local_layer_idx)
                 buffers = self._get_recurrent_buffer_configs(global_layer_idx)
+                roles = [buffer.role for buffer in buffers]
+                if self._state_anchor_role not in roles:
+                    raise ValueError(
+                        f"{type(self).__name__}._state_anchor_role={self._state_anchor_role!r} "
+                        f"is not declared by recurrent layer {global_layer_idx} "
+                        f"(declared: {roles})"
+                    )
                 for buffer in buffers:
                     self._recurrent_buffers[local_layer_idx, buffer.role] = None
                 layers[local_layer_idx] = SsmLayerConfig(
@@ -1092,18 +1122,17 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
 
         if self.local_num_mamba_layers > 0:
             first_mamba_local_layer = self.layer_offsets[self.mamba_pp_layers[0]]
+            # The group and page index scale of `_state_anchor_role`, which is the SSM state
+            # unless a subclass names another buffer: they address every recurrent state slot.
             self.ssm_layer_group_id = self.impl.get_buffer_group_id(
-                LayerId(first_mamba_local_layer), MambaRole.SSM_STATE
+                LayerId(first_mamba_local_layer), self._state_anchor_role
             )
             self._ssm_page_index_scale = self.impl.get_page_index_scale(
-                LayerId(first_mamba_local_layer), MambaRole.SSM_STATE
+                LayerId(first_mamba_local_layer), self._state_anchor_role
             )
-            num_ssm_pages = self.impl.get_page_index_upper_bound(
-                LayerId(first_mamba_local_layer), MambaRole.SSM_STATE
+            num_ssm_slots = self._num_slots(
+                self.impl, LayerId(first_mamba_local_layer), self._state_anchor_role
             )
-            num_ssm_slots = (
-                num_ssm_pages + self._ssm_page_index_scale - 1
-            ) // self._ssm_page_index_scale
             required_live_slots = self._max_resident_sequences() + self._num_reserved_dummy_slots
             if num_ssm_slots < required_live_slots:
                 KVCacheManagerV2.shutdown(self)
@@ -1138,7 +1167,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         num_pages = self.impl.get_page_index_upper_bound(LayerId(local_layer_idx), role)
         raw = convert_to_torch_tensor(TensorWrapper(addr, dtype, [num_pages] + state_shape))
         page_index_scale = self.impl.get_page_index_scale(LayerId(local_layer_idx), role)
-        num_slots = (num_pages + page_index_scale - 1) // page_index_scale
+        num_slots = self._num_slots(self.impl, LayerId(local_layer_idx), role)
         # V2 coalesces same-size per-layer buffers inside each slot.  Kernels
         # index Mamba states by logical slot id, so expose only this layer's
         # sub-page from each coalesced slot instead of the raw page-index view.
@@ -1228,23 +1257,23 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         return self._get_num_free_blocks_for_layers(range(self.num_local_layers))
 
     def _get_num_free_blocks_for_layers(self, local_layer_ids: Iterable[int]) -> int:
-        """Count warmup blocks from the attention and SSM pools of the selected local layers."""
+        """Count warmup blocks from the attention pools and the state slots of the selected
+        local layers."""
         attention_pages = []
-        ssm_pages = []
+        state_slots = []
         for local_layer_idx in local_layer_ids:
             layer_id = LayerId(local_layer_idx)
             if self._is_local_mamba_layer(local_layer_idx):
-                ssm_pages.append(
-                    self.impl.get_page_index_upper_bound(layer_id, MambaRole.SSM_STATE)
-                    // self._ssm_page_index_scale
-                )
+                # Every recurrent layer has the page index scale read at construction.
+                num_pages = self.impl.get_page_index_upper_bound(layer_id, self._state_anchor_role)
+                state_slots.append(self._slots_of(num_pages, self._ssm_page_index_scale))
             else:
                 attention_pages.append(
                     self.impl.get_page_index_upper_bound(layer_id, Role.KEY) // self.kv_factor
                 )
         if attention_pages:
             return max(attention_pages)
-        return max(ssm_pages) if ssm_pages else 0
+        return max(state_slots) if state_slots else 0
 
     @property
     @override

@@ -23,63 +23,49 @@ total.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import Protocol
 
-from tensorrt_llm._torch.modules.dwdp.page_pool import unreleased_page_bytes
+from tensorrt_llm._torch.modules.dwdp.page_pool import PagePool, unreleased_page_bytes
 from tensorrt_llm.bindings import MemoryCounters
 
 from ..schema import Basis, Category, Entry, Placement, Source
-
-if TYPE_CHECKING:
-    from tensorrt_llm._torch.modules.dwdp.page_pool import PagePool
-    from tensorrt_llm._torch.pyexecutor.dwdp import DwdpManager
+from .components import ComponentProvider
 
 __all__ = [
     "DeepEpProvider",
-    "DwdpLocalWeightsProvider",
+    "DwdpDenseWeightsProvider",
+    "DwdpExpertWeightsProvider",
+    "DwdpUnreleasedPagesProvider",
     "DwdpPagePoolProvider",
     "MemoryCountersProvider",
 ]
 
 
-class DeepEpProvider:
-    """DeepEP NVL/RDMA buffers.
+class _DeepEpSizeRecord(Protocol):
+    num_nvl_bytes: int
+    num_rdma_bytes: int
+
+
+class DeepEpProvider(ComponentProvider[_DeepEpSizeRecord]):
+    """DeepEP NVL/RDMA buffers registered via lightweight size records.
+
+    Tracks small size records rather than ``deep_ep.Buffer`` wrappers directly,
+    so a report thread can never drop the last strong reference to a
+    ``deep_ep.Buffer`` and trigger its collective destructor off the main
+    thread.
 
     Basis is :attr:`Basis.REQUESTED`: ``num_nvl_bytes``/``num_rdma_bytes`` are
     the sizes DeepEP asked for, not the NVSHMEM heap actually reserved, so a
     small positive residual against NVML is expected rather than a bug.
-
-    Only the module-level default ``buffer_pool`` is visible; callers may
-    construct their own pool, and nothing in the tree currently does.
     """
 
     name = "deep_ep"
     category = Category.COMM_DEEPEP
 
-    def available(self) -> bool:
-        # Imported on use: it pulls in the MoE communication stack, which a
-        # process without DeepEP never loads.
-        from tensorrt_llm._torch.moe.fused_moe.deep_ep_utils import deep_ep_installed
-
-        return bool(deep_ep_installed)
-
     def collect(self) -> list[Entry]:
-        if not self.available():
+        total = sum(record.num_nvl_bytes + record.num_rdma_bytes for record in self.members())
+        if total <= 0:
             return []
-        from tensorrt_llm._torch.moe.fused_moe.deep_ep_utils import buffer_pool
-
-        total = 0
-        for pool in (buffer_pool.buffers, buffer_pool.low_latency_buffers):
-            for ref in list(pool.values()):
-                wrapper = ref()  # values are weakrefs
-                if wrapper is None:
-                    continue
-                buffer = getattr(wrapper, "buffer", None)
-                if buffer is None:
-                    continue
-                total += int(buffer.num_nvl_bytes)
-                total += int(buffer.num_rdma_bytes)
-
         return [
             Entry(
                 category=Category.COMM_DEEPEP,
@@ -87,66 +73,54 @@ class DeepEpProvider:
                 source=Source.COMPONENT,
                 placement=Placement.NON_TORCH,
                 basis=Basis.REQUESTED,
-                owner="deep_ep.BufferPool",
+                owner="deep_ep.Buffer",
                 note="requested bytes; NVSHMEM heap may be larger",
             )
         ]
 
 
-def _dwdp_manager() -> DwdpManager | None:
-    """The process's DWDP manager, or None without DWDP."""
-    # Imported on use: the executor package imports this one.
-    from tensorrt_llm._torch.pyexecutor.dwdp import get_global_dwdp_manager
+class DwdpPagePoolProvider(ComponentProvider[PagePool]):
+    """Physical backing of currently held DWDP page-pool handles.
 
-    return get_global_dwdp_manager()
-
-
-class DwdpPagePoolProvider:
-    """DWDP page pool.
-
-    Reads ``held_pages``, the handles the pool owns now, not ``num_pages``,
-    which keeps its value after ``release()`` has handed every page back.
-
-    Page handles whose release raised may still be mapped after their pool
-    is gone. Their bytes are listed separately for diagnosis and not summed:
-    whether the GPU still backs them is unknown, and if it does they are
-    already inside the process's NVML figure.
+    Released pools report zero held pages and are omitted.
     """
 
     name = "dwdp_page_pool"
     category = Category.DWDP_PAGES
 
-    @staticmethod
-    def _pool() -> PagePool | None:
-        manager = _dwdp_manager()
-        weight_manager = manager.weight_manager if manager is not None else None
-        if weight_manager is None:
-            return None
-        return weight_manager.weight_buffer.page_pool
+    def collect(self) -> list[Entry]:
+        total = sum(pool.held_bytes() for pool in self.members())
+        if total <= 0:
+            return []
+        return [
+            Entry(
+                category=Category.DWDP_PAGES,
+                size_bytes=total,
+                source=Source.COMPONENT,
+                placement=Placement.NON_TORCH,
+                basis=Basis.PHYSICAL_BACKING,
+                owner="dwdp.PagePool",
+            )
+        ]
 
-    @staticmethod
-    def _unreleased() -> int:
-        return unreleased_page_bytes()
+
+class DwdpUnreleasedPagesProvider:
+    """Failed page releases, kept diagnostic even after the owning pool is destroyed.
+
+    Basis is :attr:`Basis.REQUESTED` with ``counts_toward_total=False`` because
+    whether the GPU still backs failed-release pages is unknown, and if it does
+    they are already counted in the NVML process total.
+    """
+
+    name = "dwdp_unreleased_pages"
+    category = Category.DWDP_PAGES
 
     def available(self) -> bool:
-        return self._pool() is not None or self._unreleased() > 0
+        return unreleased_page_bytes() > 0
 
     def collect(self) -> list[Entry]:
         entries = []
-        pool = self._pool()
-        if pool is not None:
-            held = sum(pool.held_pages(slot) for slot in range(pool.num_slots))
-            entries.append(
-                Entry(
-                    category=Category.DWDP_PAGES,
-                    size_bytes=held * pool.page_size,
-                    source=Source.COMPONENT,
-                    placement=Placement.NON_TORCH,
-                    basis=Basis.PHYSICAL_BACKING,
-                    owner="dwdp.PagePool",
-                )
-            )
-        unreleased = self._unreleased()
+        unreleased = unreleased_page_bytes()
         if unreleased:
             entries.append(
                 Entry(
@@ -163,35 +137,14 @@ class DwdpPagePoolProvider:
         return entries
 
 
-class DwdpLocalWeightsProvider:
-    """This rank's own DWDP weight shards.
+class _LocalWeights(Protocol):
+    @property
+    def local_bytes_outside_torch(self) -> int: ...
 
-    DWDP moves each rank's expert chunks and dense shards out of PyTorch into
-    fabric handles it creates itself, which peers then import. Only the
-    local handles are counted: an imported handle is a peer's memory.
-    """
 
-    name = "dwdp_local_weights"
+class _DwdpWeightsProvider(ComponentProvider[_LocalWeights]):
     category = Category.WEIGHTS
-
-    @staticmethod
-    def _sources() -> list[tuple[str, int]]:
-        parts = []
-        manager = _dwdp_manager()
-        weight_manager = manager.weight_manager if manager is not None else None
-        if weight_manager is not None:
-            parts.append(("DWDP expert shards", weight_manager.local_bytes_outside_torch))
-        # Imported on use, like the DWDP manager above.
-        from tensorrt_llm._torch.modules.dwdp.dense.manager import get_global_dense_dwdp_manager
-
-        dense_manager = get_global_dense_dwdp_manager()
-        dense = dense_manager.dense if dense_manager is not None else None
-        if dense is not None:
-            parts.append(("DWDP dense shards", dense.local_bytes_outside_torch))
-        return parts
-
-    def available(self) -> bool:
-        return any(size for _, size in self._sources())
+    owner: str
 
     def collect(self) -> list[Entry]:
         return [
@@ -201,12 +154,22 @@ class DwdpLocalWeightsProvider:
                 source=Source.COMPONENT,
                 placement=Placement.NON_TORCH,
                 basis=Basis.PHYSICAL_BACKING,
-                owner=owner,
+                owner=self.owner,
                 note="this rank's shards, in local fabric handles",
             )
-            for owner, size in self._sources()
-            if size
+            for component in self.members()
+            if (size := component.local_bytes_outside_torch)
         ]
+
+
+class DwdpExpertWeightsProvider(_DwdpWeightsProvider):
+    name = "dwdp_expert_weights"
+    owner = "DWDP expert shards"
+
+
+class DwdpDenseWeightsProvider(_DwdpWeightsProvider):
+    name = "dwdp_dense_weights"
+    owner = "DWDP dense shards"
 
 
 class MemoryCountersProvider:
