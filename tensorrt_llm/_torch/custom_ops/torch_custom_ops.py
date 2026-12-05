@@ -485,6 +485,11 @@ def _(input: torch.Tensor,
       gated_slot_lora_weight_ptrs: Optional[torch.Tensor] = None,
       token_to_slot: Optional[torch.Tensor] = None,
       swiglu_clamp_after_silu: bool = False):
+    if out_tensor is not None:
+        if min_latency_mode:
+            raise RuntimeError(
+                "fused_moe: out_tensor is not supported with min_latency_mode.")
+        return []
     seq_len = input.shape[0]
     if use_int8_woq_per_channel:
         # Note: The weight shape for INT8 weight only quantization is different, i.e.,

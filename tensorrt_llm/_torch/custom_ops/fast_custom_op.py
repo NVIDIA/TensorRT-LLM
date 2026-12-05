@@ -43,7 +43,10 @@ Differences from ``@torch.library.custom_op``:
 Port an op only when it is called outside CUDA graphs on a default
 configuration often enough for the per-call saving to matter, it has a fake,
 and every tensor it writes is either declared in ``mutates_args`` or freshly
-allocated.
+allocated. ``trtllm::fused_moe`` and ``trtllm::fp4_block_scale_moe_runner``
+are the exceptions: they write an optional output buffer they cannot declare,
+because torch.compile cannot functionalize a mutating op that returns a tensor
+list, so callers pass that buffer only outside compiled graphs.
 """
 
 from __future__ import annotations
