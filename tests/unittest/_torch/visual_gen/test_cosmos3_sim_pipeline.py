@@ -144,6 +144,9 @@ def test_chunks_are_frame_zero_then_whole_groups(chunk_frames):
         assert all(a[1] == b[0] for a, b in zip(ranges, ranges[1:]))
         assert all(f1 - f0 == chunk_frames for f0, f1 in ranges[1:-1])
         assert s.last_chunk_start(n) == ranges[-1][0]
+    # every chunk length some rollout has, and no other
+    lengths = {f1 - f0 for n in range(1, 30) for f0, f1 in s.chunk_ranges(n)}
+    assert set(s.chunk_lengths()) == lengths
 
 
 def test_window_tokens_invert_the_pool_size():

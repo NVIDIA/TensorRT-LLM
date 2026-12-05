@@ -337,19 +337,27 @@ class Cosmos3RolloutSettings:
         _check_window(size, sinks)
         return replace(self, inference_size=size, sink_frames=sinks)
 
+    def _later_chunk_starts(self, num_latent_frames: int) -> range:
+        """First frames of the chunks after frame 0's."""
+        return range(1, num_latent_frames, self.chunk_frames)
+
     def chunk_ranges(self, num_latent_frames: int) -> list[tuple[int, int]]:
         """Frame ranges ``[f0, f1)`` of the rollout's chunks, in order: frame 0 alone,
         then ``chunk_frames`` at a time, the last possibly shorter."""
         n, size = num_latent_frames, self.chunk_frames
         if n <= 0:
             return []
-        return [(0, 1)] + [(f0, min(f0 + size, n)) for f0 in range(1, n, size)]
+        return [(0, 1)] + [(f0, min(f0 + size, n)) for f0 in self._later_chunk_starts(n)]
 
     def last_chunk_start(self, num_latent_frames: int) -> int:
         """First frame of the last chunk of a rollout of ``num_latent_frames >= 1``."""
-        if num_latent_frames <= 1:
-            return 0
-        return 1 + (num_latent_frames - 2) // self.chunk_frames * self.chunk_frames
+        starts = self._later_chunk_starts(num_latent_frames)
+        return starts[-1] if starts else 0
+
+    def chunk_lengths(self) -> range:
+        """Every length a chunk of some rollout has, in frames: frame 0 alone, a full
+        chunk, and a last chunk of any length up to that."""
+        return range(1, self.chunk_frames + 1)
 
     def embodiment(
         self, domain_name: Optional[str], domain_id: Optional[int]

@@ -898,6 +898,10 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
     def _latent_frames(self, num_pixel_frames: int) -> int:
         return (num_pixel_frames - 1) // self.vae_scale_factor_temporal + 1
 
+    def _pixel_frames(self, num_latent_frames: int) -> int:
+        """Pixel frames the VAE decodes ``num_latent_frames`` latent frames to."""
+        return (num_latent_frames - 1) * self.vae_scale_factor_temporal + 1
+
     def _check_history_fits(self, num_latent_frames: int, history_frames: int) -> None:
         """Full history (no window declared): the last chunk reads every frame before
         it, so the pool must hold that many. Longer rollouts are refused rather than
@@ -907,7 +911,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         needed = self.sim.last_chunk_start(num_latent_frames)
         if needed <= history_frames:
             return
-        requested = (num_latent_frames - 1) * self.vae_scale_factor_temporal + 1
+        requested = self._pixel_frames(num_latent_frames)
         raise ValueError(
             f"Cosmos3 Sim runs full history: the last chunk of {requested} pixel frames reads "
             f"{needed} latent frames, and the K/V cache holds {history_frames} at this frame "
@@ -929,8 +933,8 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         two frames and one frame short of a full chunk."""
         sim = self.sim
         latent = [1 + sim.chunk_frames + 1]
-        latent += [1 + tail for tail in range(2, sim.chunk_frames)]
-        return [(n - 1) * self.vae_scale_factor_temporal + 1 for n in latent]
+        latent += [1 + tail for tail in sim.chunk_lengths()[1:-1]]
+        return [self._pixel_frames(n) for n in latent]
 
     def validate_resolution(self, height: int, width: int, num_frames: int) -> None:
         super().validate_resolution(height, width, num_frames)
@@ -1186,7 +1190,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         frame is declared once."""
         sim = self.sim
         frames = sim.chunk_frames
-        causal_blocks = {k * tokens_per_frame: 1 for k in range(2, frames + 1)}
+        causal_blocks = {k * tokens_per_frame: 1 for k in sim.chunk_lengths()[1:]}
         causal_blocks[tokens_per_frame] = frames
         return RolloutSpec(
             window_tokens=max(history_frames, 1) * tokens_per_frame,
@@ -1518,8 +1522,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 "Cosmos3 Sim decodes chunks with the latent statistics folded into the VAE; "
                 "this VAE is not folded."
             )
-        num_pixel_frames = (latents.shape[2] - 1) * self.vae_scale_factor_temporal + 1
-        return _ChunkDecoder(vae, self._decode_stream, num_pixel_frames)
+        return _ChunkDecoder(vae, self._decode_stream, self._pixel_frames(latents.shape[2]))
 
     def _streams_decode(self) -> bool:
         """Whether this rank decodes finished chunks itself with the streaming VAE."""
