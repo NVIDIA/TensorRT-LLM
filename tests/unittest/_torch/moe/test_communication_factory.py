@@ -23,8 +23,10 @@ import pytest
 import torch
 from packaging.version import Version
 
-from tensorrt_llm._torch.moe.fused_moe import moe_comm_timeout_guard, nccl_ep_utils
+from tensorrt_llm._torch.models.modeling_utils import MetaInitMode
+from tensorrt_llm._torch.moe.fused_moe import deep_ep_utils, moe_comm_timeout_guard, nccl_ep_utils
 from tensorrt_llm._torch.moe.fused_moe.communication import communication_factory
+from tensorrt_llm._torch.moe.fused_moe.communication import deep_ep as deep_ep_module
 from tensorrt_llm._torch.moe.fused_moe.communication import nvlink_one_sided as one_sided_module
 from tensorrt_llm._torch.moe.fused_moe.communication import nvlink_two_sided as two_sided_module
 from tensorrt_llm._torch.moe.fused_moe.communication.allgather_reducescatter import (
@@ -36,6 +38,97 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.mark.parametrize(
+    "hosts,ep_ranks,feasible",
+    [
+        (["a", "a"], [0, 1], True),
+        (["a", "b"], [0, 1], False),
+        (["a", "b", "c", "c"], [2, 3], True),  # second PP stage
+        (["a"] * 8 + ["b"] * 8, list(range(16)), True),
+        (["a", "b"] * 8, list(range(16)), False),
+        (["a"] * 16, list(range(16)), False),
+    ],
+)
+def test_deepep_uses_ray_ep_rank_placement(monkeypatch, hosts, ep_ranks, feasible):
+    monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
+    monkeypatch.setattr(deep_ep_module.DeepEP, "is_platform_supported", staticmethod(lambda: True))
+    monkeypatch.setattr(deep_ep_module, "local_mpi_size", Mock(side_effect=AssertionError))
+    cluster = SimpleNamespace(cluster_info=[(host, i) for i, host in enumerate(hosts)])
+    monkeypatch.setattr(deep_ep_module, "torch_comm", lambda: cluster, raising=False)
+    get_buffer = Mock()
+    monkeypatch.setattr(deep_ep_module.buffer_pool, "get_buffer", get_buffer)
+    mapping = SimpleNamespace(moe_ep_size=len(ep_ranks), moe_ep_rank=0, moe_ep_group=ep_ranks)
+    args = (mapping, len(ep_ranks), 4096, torch.bfloat16, None)
+    if feasible:
+        deep_ep_module.DeepEP(*args)
+        get_buffer.return_value.reserve.assert_called_once_with(4096, torch.bfloat16)
+    else:
+        with pytest.raises(RuntimeError, match="not feasible"):
+            deep_ep_module.DeepEP(*args)
+        get_buffer.assert_not_called()
+
+
+@pytest.mark.parametrize("low_latency", [False, True])
+@pytest.mark.parametrize("using_mpi", [False, True])
+def test_deepep_buffer_uses_orchestrator_group(monkeypatch, low_latency, using_mpi):
+    monkeypatch.setenv("TLLM_DISABLE_MPI", "0" if using_mpi else "1")
+    torch_group, mpi_world = Mock(), Mock()
+    mpi_group = mpi_world.Split.return_value
+    torch_group.size.return_value = 4
+    mpi_group.Get_size.return_value = 4
+    get_mpi = Mock(return_value=mpi_world)
+    monkeypatch.setattr(deep_ep_utils, "mpi_comm", get_mpi)
+    monkeypatch.setattr(deep_ep_utils, "register_moe_comm_timeout_proxy", lambda _: None)
+    from tensorrt_llm._torch.memory.monitor import providers
+
+    register_component = Mock()
+    monkeypatch.setattr(providers, "register_component", register_component)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    native = Mock()
+    native.get_low_latency_rdma_size_hint.return_value = 2048
+
+    # Torch object collectives allocate real staging storage while the model
+    # is built under MetaInitMode. MPI bootstrap doesn't use torch staging.
+    def create_buffer(group, num_nvl_bytes, num_rdma_bytes, **kwargs):
+        if group is not None:
+            assert torch.empty(1, device="cpu").device.type == "cpu"
+        return SimpleNamespace(num_nvl_bytes=num_nvl_bytes, num_rdma_bytes=num_rdma_bytes)
+
+    native.side_effect = create_buffer
+    monkeypatch.setattr(deep_ep_utils, "Buffer", native, raising=False)
+    mapping = SimpleNamespace(pp_rank=1, moe_ep_rank=2, moe_ep_group_pg=torch_group)
+    if low_latency:
+        wrapper = deep_ep_utils.VariableLengthLowLatencyBuffer(mapping)
+        with MetaInitMode():
+            wrapper.reserve(8, 4096, 16)
+        native.get_low_latency_rdma_size_hint.assert_called_once_with(8, 4096, 4, 16)
+        assert native.call_args.kwargs["num_qps_per_rank"] == 4
+    else:
+        config = Mock()
+        config.get_nvl_buffer_size_hint.return_value = 1024
+        config.get_rdma_buffer_size_hint.return_value = 0
+        native.get_dispatch_config.return_value = native.get_combine_config.return_value = config
+        wrapper = deep_ep_utils.VariableLengthBuffer(mapping)
+        with MetaInitMode():
+            wrapper.reserve(4096, torch.bfloat16)
+        native.get_dispatch_config.assert_called_once_with(4)
+        native.get_combine_config.assert_called_once_with(4)
+    assert native.call_args.args[0] is (None if using_mpi else torch_group)
+    assert native.call_args.kwargs["comm"] is (mpi_group if using_mpi else None)
+    record = wrapper._monitor_record
+    assert (record.num_nvl_bytes, record.num_rdma_bytes) == (
+        (0, 2048) if low_latency else (1024, 0)
+    )
+    register_component.assert_called_once_with(providers.DeepEpProvider, record, 0)
+    del wrapper
+    if using_mpi:
+        mpi_world.Split.assert_called_once_with(1, 2)
+        mpi_group.Free.assert_called_once_with()
+    else:
+        get_mpi.assert_not_called()
+    torch_group.Free.assert_not_called()
 
 
 def _make_model_config(
@@ -790,3 +883,57 @@ def test_nccl_ep_falls_back_for_unsupported_quantized_configuration(
     context = comm._ctx = object()
     comm.set_quant_config(QuantConfig(quant_algo=quant_algo))
     assert comm._ctx is context
+
+
+@pytest.mark.parametrize("ep_size,tokens,capacity", [(2, 1, 2), (2, 3, 4), (2, 2, 2), (4, 3, 3)])
+def test_deepep_low_latency_aligns_native_capacity(monkeypatch, ep_size, tokens, capacity):
+    from tensorrt_llm._torch.moe.fused_moe.communication import deep_ep_low_latency
+
+    strategy = deep_ep_low_latency.DeepEPLowLatency
+    monkeypatch.setattr(strategy, "is_platform_supported", staticmethod(lambda: True))
+    monkeypatch.delenv("TRTLLM_DEEP_EP_TOKEN_LIMIT", raising=False)
+    monkeypatch.setenv("NVSHMEM_QP_DEPTH", "128")
+    native = Mock()
+    monkeypatch.setattr(deep_ep_low_latency.buffer_pool, "get_low_latency_buffer", lambda _: native)
+    mapping = SimpleNamespace(moe_ep_size=ep_size, moe_ep_rank=0)
+    comm = strategy(mapping, ep_size, 4096, torch.bfloat16, None, 1, 3, moe_max_num_tokens=3)
+    native.reserve.assert_called_once_with(4 if ep_size == 2 else 3, 4096, ep_size)
+    assert not comm.is_workload_feasible([4] * ep_size, 1)
+
+    hidden = torch.ones(tokens, 4096, dtype=torch.bfloat16)
+    slots = torch.zeros(tokens, 1, dtype=torch.int32)
+    weights = torch.ones(tokens, 1)
+    received = torch.ones(1, ep_size * capacity, 4096, dtype=torch.bfloat16)
+    counts = torch.tensor([tokens], dtype=torch.int32)
+    handle = object()
+    native.low_latency_dispatch.return_value = received, counts, handle
+    dispatched, _, out_slots, _ = comm.dispatch(hidden, None, slots, weights, [tokens] * ep_size)
+    native.low_latency_dispatch.assert_called_once_with(hidden, slots, capacity, ep_size)
+    assert comm.get_expert_major_dispatch_metadata()[1] == ep_size * capacity
+    assert out_slots.size(0) == dispatched.size(0) == ep_size * capacity
+    assert out_slots[:tokens].eq(0).all()
+    assert out_slots[tokens:].eq(ep_size).all()
+    comm.combine(dispatched, all_rank_max_num_tokens=tokens)
+    assert native.low_latency_combine.call_args.args[0].shape == received.shape
+
+
+def test_deepep_adapter_free_placeholders_cover_aligned_capacity():
+    from tensorrt_llm._torch.moe.fused_moe.communication.deep_ep_low_latency import DeepEPLowLatency
+
+    comm = DeepEPLowLatency.__new__(DeepEPLowLatency)
+    comm.mapping = SimpleNamespace(moe_ep_size=2)
+    comm.deep_ep_max_num_tokens = 3
+    comm._adapter_free_placeholder_cache = {}
+    received = torch.ones(1, 8, 32, dtype=torch.bfloat16)
+    counts = torch.tensor([3], dtype=torch.int32)
+
+    hidden, scales, slots, final_scales = comm._modify_output_to_adapt_fused_moe(
+        received, None, counts, torch.float32, remove_adapter=True
+    )
+
+    assert hidden.shape == (8, 32)
+    assert scales is None
+    assert slots.shape == final_scales.shape == (8, 1)
+    assert slots.dtype == torch.int32
+    assert torch.all(slots == -1)
+    torch.testing.assert_close(final_scales, torch.ones(8, 1))
