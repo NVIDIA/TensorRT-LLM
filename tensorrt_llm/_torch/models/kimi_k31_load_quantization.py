@@ -5,6 +5,10 @@
 ``TLLM_K31_LOAD_QUANTIZE=1`` selects NVFP4 experts and block-scaled FP8 attention.
 ``TLLM_K31_LOAD_QUANTIZE=kda`` selects block-scaled FP8 for the KDA q/k/v/g/o projections
 only: the routed experts and every other projection keep the checkpoint precision.
+``TLLM_K31_LOAD_QUANTIZE=kda+mla_o`` adds the output projection of the MLA layers to ``kda``.
+``TLLM_K31_LOAD_QUANTIZE=kda+mla`` adds the projections of the MLA layers' hidden state and query
+(q_a, kv_a, q_b, the output gate) and their output projection to ``kda``; a DSA layer then packs
+them with its indexer's projections of the same inputs, which it converts to FP8 as it packs.
 The adapter owns source-format handling; runtime modules use the native loaders.
 """
 
@@ -41,11 +45,26 @@ class _Scope(NamedTuple):
     experts: bool
     kda_projections: tuple[str, ...]
     mla_projections: tuple[str, ...]
+    # Whether a DSA layer packs its converted projections with its indexer's projections of the same
+    # inputs, which it then converts to FP8 too.
+    pack_dsa: bool = False
 
 
 _SCOPES = {
     "1": _Scope(experts=True, kda_projections=_KDA_PROJECTIONS, mla_projections=_MLA_PROJECTIONS),
     "kda": _Scope(experts=False, kda_projections=_KDA_FP8_PROJECTIONS, mla_projections=()),
+    # The MLA output projection is the row-parallel GEMM the KDA one is: same shape, same kernels.
+    "kda+mla_o": _Scope(
+        experts=False, kda_projections=_KDA_FP8_PROJECTIONS, mla_projections=("o_proj",)
+    ),
+    # Every MLA projection that is a GEMM of its own in a decode step. kv_b_proj is not: its halves
+    # are absorbed into the query and the attention output as BF16 batched products.
+    "kda+mla": _Scope(
+        experts=False,
+        kda_projections=_KDA_FP8_PROJECTIONS,
+        mla_projections=("q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "g_proj", "o_proj"),
+        pack_dsa=True,
+    ),
 }
 
 
@@ -224,15 +243,19 @@ def _load_converted_expert(
 class K31LoadQuantization:
     """Configure native quantized modules and adapt the source checkpoint lazily."""
 
-    def __init__(self, attention_keys: set[str], *, convert_experts: bool) -> None:
+    def __init__(
+        self, attention_keys: set[str], *, convert_experts: bool, pack_dsa: bool = False
+    ) -> None:
         """Hold what ``prepare_weights`` converts.
 
         Args:
             attention_keys: Checkpoint names of the projections to convert to FP8.
             convert_experts: Whether the routed experts are converted to NVFP4.
+            pack_dsa: Whether the DSA layers pack their converted projections with their indexer's.
         """
         self.attention_keys = attention_keys
         self.convert_experts = convert_experts
+        self.pack_dsa = pack_dsa
 
     @classmethod
     def configure(cls, config: ModelConfig) -> K31LoadQuantization | None:
@@ -313,11 +336,16 @@ class K31LoadQuantization:
                 f"{len(attention_keys)} attention projections to FP8; DSA indexers stay unquantized"
             )
         else:
+            packed = (
+                "; DSA layers pack them with their indexer's projections, converted to FP8"
+                if scope.pack_dsa
+                else ""
+            )
             logger.info(
                 f"{_SWITCH}={setting}: converting {len(attention_keys)} attention projections to "
-                "FP8; routed experts and all other projections keep the checkpoint precision"
+                f"FP8{packed}; routed experts and all other projections keep the checkpoint precision"
             )
-        return cls(attention_keys, convert_experts=scope.experts)
+        return cls(attention_keys, convert_experts=scope.experts, pack_dsa=scope.pack_dsa)
 
     def prepare_weights(self, llm: KimiLinearForCausalLM, weights) -> ConsumableWeightsDict:
         """Preserve file-grouped expert streaming and add lazy FP8 projection values."""
@@ -332,6 +360,11 @@ class K31LoadQuantization:
             for layer in llm.model.layers:
                 if getattr(layer, "is_moe", False):
                     layer.block_sparse_moe.expert_ckpt_spec = spec
+        if self.pack_dsa:
+            for layer in llm.model.layers:
+                mixer = getattr(getattr(layer, "self_attn", None), "mixer", None)
+                if mixer is not None:
+                    mixer.dsa_pack_fp8_projections = True
         adapted = dict(weights.items())
         prefix = "language_model." if any(k.startswith("language_model.") for k in adapted) else ""
         device = next(llm.parameters()).device

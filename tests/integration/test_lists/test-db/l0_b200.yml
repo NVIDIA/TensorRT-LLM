@@ -201,6 +201,9 @@ l0_b200:
   - unittest/_torch/modules/test_swiglu_2in.py
   - unittest/_torch/modules/test_gated_mlp_split.py
   - unittest/_torch/modules/test_low_m_gemm.py
+  # FP8 packed rows of the Kimi K3.1 DSA projections: one FP8 block-scale GEMM on the packed operand against
+  # each projection's own GEMM (the cpu_only layout cases run on the CPU-Generic stage).
+  - unittest/_torch/modules/test_fp8_packed_rows.py
   - unittest/_torch/modules/mamba
   - unittest/_torch/modules/tests_lora_modules
   # DWDP expert prefetch on real streams and copies; the peer-GPU gather

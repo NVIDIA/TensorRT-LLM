@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """KimiK3MLAAttention under Helix: the combine's result reaches the output gate without a copy, and the output
-projection takes the BF16 push GEMM unless the output is reduce-scattered (attention DP)."""
+projection takes the BF16 (or FP8) push GEMM unless the output is reduce-scattered (attention DP)."""
 
 from types import SimpleNamespace
 
@@ -95,3 +95,24 @@ def test_output_projection_pushes_under_helix_without_attention_dp(
     out = KimiK3MLAAttention._project_output_impl(attn, x, None, None, None)
     assert calls == [expected]
     assert out is (attn.bf16_ar_push.output if expected == "push" else x)
+
+
+def test_output_projection_takes_the_fp8_push_where_the_bf16_one_does_not_apply(monkeypatch):
+    attn, calls = _projecting(monkeypatch, helix=True, attention_dp=False)
+    monkeypatch.setattr(k3_mla, "push_bf16_projection", lambda x, weight, target: False)
+    pushes = [True, False]
+
+    def push_fp8(x, linear, target):
+        assert linear is attn.o_proj and target is attn.bf16_ar_push
+        calls.append("fp8")
+        return pushes.pop(0)
+
+    monkeypatch.setattr(k3_mla, "push_fp8_projection", push_fp8)
+    x = torch.zeros(4, 8)
+    assert (
+        KimiK3MLAAttention._project_output_impl(attn, x, None, None, None)
+        is attn.bf16_ar_push.output
+    )
+    # Neither push applies: the base projection runs.
+    assert KimiK3MLAAttention._project_output_impl(attn, x, None, None, None) is x
+    assert calls == ["fp8", "fp8", "base"]
