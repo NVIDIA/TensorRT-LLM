@@ -917,7 +917,7 @@ def _route_front_chain(ex, x, w, gs, ls, tile, state, poison):
     m = x.shape[0]
     logits = RouteFrontRouterGemm()(x, w)
     front = RouteFront(lean=True)
-    fn = front.compiled(x, E, tile, E_LOCAL, TOPK)
+    fn = front.compiled(x, E, tile, E_LOCAL, TOPK, fill_padding=False)
     assert logits is not None and fn is not None
     flat, _, _ = _poisoned_routing(m, tile, poison)
     xq, xsf, ids, wts = front(fn, logits, x, gs, flat, tile, ls, E_LOCAL, TOPK)

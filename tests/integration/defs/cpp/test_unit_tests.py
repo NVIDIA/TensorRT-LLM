@@ -123,3 +123,20 @@ def test_haloq_planner_unit_tests(build_haloq_planner_tests: None,
         env={**_os.environ},
         timeout=600,
     )
+
+
+def test_modeling_v2_moe_routing_padding_unit_tests(
+        build_modeling_v2_moe_routing_padding_tests: None,
+        build_dir: _pl.Path) -> None:
+
+    xml_name = "results-unit-tests-modeling_v2_moe_routing_padding.xml"
+
+    _cpp.run_command(
+        [
+            f"{build_dir}/tests/unit_tests/kernels/moe/modelingV2MoeRoutingPaddingTest",
+            f"--gtest_output=xml:{build_dir}/{xml_name}",
+        ],
+        cwd=build_dir,
+        env={**_os.environ},
+        timeout=600,
+    )

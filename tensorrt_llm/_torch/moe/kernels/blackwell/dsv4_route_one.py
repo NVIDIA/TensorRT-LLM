@@ -295,6 +295,7 @@ __device__ __forceinline__ void tables_warp(const int* s_pick, int* s_cnt, unsig
           if (rank[h] == 0) {
             cta_expert[cta[h]] = e[h] - local_start;
             cta_limit[cta[h]] = cta[h] * tile + cnt[h];
+            for (int p = cnt[h]; p < tile; ++p) p2t[cta[h] * tile + p] = -1;
           }
         } else {
           e2p[i] = -1;

@@ -208,6 +208,44 @@ def takes_engine(
     )
 
 
+def backend_takes_engine(
+    backend: "TRTLLMGenFp4BlockScaleBase",
+    num_rows: int,
+    top_k: int,
+    *,
+    do_finalize: bool = False,
+    output: Optional[torch.Tensor] = None,
+) -> bool:
+    """Whether ``backend``'s pre-routed call of ``num_rows`` NVFP4 tokens takes ``ENGINE``."""
+    if not backend.decode_tuning or backend.decode_engine_state is None:
+        return False
+    act_type = to_trtllm_gen_act_type(backend.activation_type)
+    packed_hidden = backend.w3_w1_weight.shape[-1]
+    args = SimpleNamespace(
+        hidden_states=torch.empty((num_rows, packed_hidden), device="meta"),
+        hidden_states_scale=torch.empty((num_rows * packed_hidden // 8,), device="meta"),
+        gemm1_weights=backend.w3_w1_weight,
+        gemm1_bias=backend.w3_w1_bias if backend.bias else None,
+        gemm1_alpha=backend.act_alpha,
+        gemm1_beta=backend.act_beta,
+        gemm1_clamp_limit=backend.act_clamp,
+        gemm2_weights=backend.w2_weight,
+        gemm2_bias=backend.w2_bias if backend.bias else None,
+        output1_scale_scalar=get_data_or_none(backend, "fc31_scale_c"),
+        output1_scale_gate_scalar=get_data_or_none(backend, "fc31_alpha"),
+        output2_scale_scalar=get_data_or_none(backend, "fc2_alpha"),
+    )
+    return takes_engine(
+        args,
+        act_type,
+        top_k=top_k,
+        do_finalize=do_finalize,
+        output=output,
+        prerouted=True,
+        engine_state=backend.decode_engine_state,
+    )
+
+
 def engine_routes(
     backend: "TRTLLMGenFp4BlockScaleBase", num_rows: int, top_k: int, num_experts: int
 ) -> bool:
@@ -239,29 +277,7 @@ def engine_routes(
         route_top_k=top_k,
     ):
         return False
-    args = SimpleNamespace(
-        hidden_states=torch.empty((num_rows, packed_hidden), device="meta"),
-        hidden_states_scale=torch.empty((num_rows * packed_hidden // 8,), device="meta"),
-        gemm1_weights=backend.w3_w1_weight,
-        gemm1_bias=backend.w3_w1_bias if backend.bias else None,
-        gemm1_alpha=backend.act_alpha,
-        gemm1_beta=backend.act_beta,
-        gemm1_clamp_limit=backend.act_clamp,
-        gemm2_weights=backend.w2_weight,
-        gemm2_bias=backend.w2_bias if backend.bias else None,
-        output1_scale_scalar=get_data_or_none(backend, "fc31_scale_c"),
-        output1_scale_gate_scalar=get_data_or_none(backend, "fc31_alpha"),
-        output2_scale_scalar=get_data_or_none(backend, "fc2_alpha"),
-    )
-    return takes_engine(
-        args,
-        act_type,
-        top_k=top_k,
-        do_finalize=False,
-        output=None,
-        prerouted=True,
-        engine_state=backend.decode_engine_state,
-    )
+    return backend_takes_engine(backend, num_rows, top_k, do_finalize=False, output=None)
 
 
 def select(
