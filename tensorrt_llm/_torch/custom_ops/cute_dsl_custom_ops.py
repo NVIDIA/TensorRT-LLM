@@ -7,7 +7,8 @@ import itertools
 import math
 import os
 from dataclasses import replace
-from typing import ClassVar, Dict, Hashable, List, Optional, Sequence, Tuple, Type
+from typing import (ClassVar, Dict, Hashable, List, Optional, Sequence, Tuple,
+                    Type)
 
 import torch
 
