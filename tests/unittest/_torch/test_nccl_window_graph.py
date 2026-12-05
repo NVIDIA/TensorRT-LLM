@@ -72,8 +72,8 @@ def test_capture_gc_defers_cyclic_finalizers_until_last_capture() -> None:
         def __del__(self) -> None:
             finalized.append(True)
 
-    first = nccl_window_graph._defer_capture_gc()
-    second = nccl_window_graph._defer_capture_gc()
+    first = nccl_window_graph.defer_capture_gc()
+    second = nccl_window_graph.defer_capture_gc()
     try:
         gc.enable()
         with contextlib.ExitStack() as cleanup:
