@@ -121,7 +121,7 @@ def test_case_id_ci_invocation_selects_one_row_before_world_size_validation(tmp_
             "world_size": "4",
             "simulated_parallel": "false",
             "num_tokens": "64",
-            "per_rank_num_tokens": "[16, 16, 16, 16]",
+            "per_rank_num_tokens": "[64, 64, 64, 64]",
             "moe_ep_size": "4",
             "moe_tp_size": "1",
         }
@@ -137,7 +137,7 @@ def test_case_id_ci_invocation_selects_one_row_before_world_size_validation(tmp_
             "--case_file",
             str(case_file),
             "--case_id",
-            "moe__fp4_block_scale_moe_runner__r1_window64_smoke__moe__time",
+            selected["case_id"],
             "--world_size",
             "1",
             "--output_file",
@@ -166,7 +166,7 @@ def test_subprocess_only_multi_rank_invocation_uses_candidate_group_controller(
             "world_size": "4",
             "simulated_parallel": "false",
             "num_tokens": "64",
-            "per_rank_num_tokens": "[16, 16, 16, 16]",
+            "per_rank_num_tokens": "[64, 64, 64, 64]",
             "moe_ep_size": "4",
             "moe_tp_size": "1",
         }
