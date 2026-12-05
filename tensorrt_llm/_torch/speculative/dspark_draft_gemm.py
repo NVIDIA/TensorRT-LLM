@@ -29,6 +29,13 @@ falls back to cuBLAS (8-10 us against 6.6 us).
 accumulation order (split-K partial sums), i.e. draft-token rounding only; the
 target's verification keeps the output distribution unchanged.
 
+``TLLM_DSPARK_DRAFT_FP8=1`` runs the drafter's large projections on FP8 copies
+of their weights instead: the fused [q_a | kv_a], gate_up, down, o_proj, the
+context latents and the draft block's LM head shard. A copy holds E4M3 codes
+and one power-of-two scale per 128x128 block (``Fp8PackedRows``), half the
+bytes its GEMM streams, and is made on the weight's first use; the BF16 weight
+stays for every other reader. Draft-token rounding only, as above.
+
 ``TLLM_DSPARK_L2_PREFETCH=1`` (:class:`DraftL2Prefetch`) prefetches the
 drafter layers' weights into L2 from a side stream; it changes no value.
 """
@@ -41,6 +48,7 @@ import torch
 import torch.nn.functional as F
 
 DRAFT_GEMM_ENV_VAR = "TLLM_DSPARK_DRAFT_GEMM"
+DRAFT_FP8_ENV_VAR = "TLLM_DSPARK_DRAFT_FP8"
 L2_PREFETCH_ENV_VAR = "TLLM_DSPARK_L2_PREFETCH"
 
 # role -> ((max rows, kernel, split-K tactic (mma_m, mma_n, split_k, ab_stages)), ...)
@@ -94,17 +102,97 @@ def _sm103(device_index: int) -> bool:
     return torch.cuda.get_device_capability(device_index) == (10, 3)
 
 
+# The roles ``TLLM_DSPARK_DRAFT_FP8=1`` reads as FP8: each streams 15 MB or more per GEMM as BF16. q_b (2.4 MB)
+# stays in L2 between steps and keeps its BF16 kernel.
+_FP8_ROLES = frozenset({"q_kv_a", "gate_up", "down", "o_proj", "ctx_latent", "lm_head"})
+# BF16 weight (storage address, rows, columns) -> (the weight, its FP8 copy). An entry keeps its weight alive, so
+# the address stays that weight's.
+_FP8_COPIES: dict = {}
+# Weights first met inside a CUDA graph capture, where no copy can be made: warned about once each.
+_FP8_CAPTURE_WARNED: set = set()
+
+
 def draft_gemm_enabled() -> bool:
     """Whether ``TLLM_DSPARK_DRAFT_GEMM=1`` pins the drafter's GEMM kernels."""
     return os.environ.get(DRAFT_GEMM_ENV_VAR, "0") == "1"
 
 
-def draft_gemm(x: torch.Tensor, weight: torch.Tensor, role: str) -> Optional[torch.Tensor]:
-    """``x @ weight.T`` with the kernel pinned for ``role`` at this row count.
+def draft_fp8_enabled() -> bool:
+    """Whether ``TLLM_DSPARK_DRAFT_FP8=1`` runs the drafter's large projections on FP8 weight copies."""
+    return os.environ.get(DRAFT_FP8_ENV_VAR, "0") == "1"
 
-    Returns None (the caller keeps its module path) when the switch is off, the
-    row count is above the pinned range, or the operands do not fit the kernel.
+
+@functools.cache
+def _fp8_gemm_available() -> bool:
+    """Whether the SM100 / SM103 FP8 block-scale GEMMs (``Fp8PackedRows.linear``) run here."""
+    from ..._utils import get_sm_version
+
+    return get_sm_version() in (100, 103) and hasattr(torch.ops.trtllm, "fp8_swap_ab_gemm")
+
+
+def _fp8_copy(weight: torch.Tensor, role: str):
+    """The FP8 block-scale copy of a drafter weight, made on its first use outside a graph capture
+    (None inside one: that graph keeps the BF16 GEMM)."""
+    key = (weight.data_ptr(), *weight.shape)
+    entry = _FP8_COPIES.get(key)
+    if entry is not None:
+        return entry[1]
+    from ...logger import logger
+
+    if torch.cuda.is_current_stream_capturing():
+        if key not in _FP8_CAPTURE_WARNED:
+            _FP8_CAPTURE_WARNED.add(key)
+            logger.warning(
+                f"{DRAFT_FP8_ENV_VAR}: the {role} weight {tuple(weight.shape)} is first used inside a CUDA graph "
+                "capture; this graph keeps its BF16 GEMM"
+            )
+        return None
+    from ..modules.fp8_packed_rows import Fp8PackedRows
+
+    packed = Fp8PackedRows.pack([weight.detach()])
+    _FP8_COPIES[key] = (weight, packed)
+    logger.info(
+        f"{DRAFT_FP8_ENV_VAR}: FP8 copy of the drafter's {role} weight {tuple(weight.shape)}, "
+        f"low-M GEMM up to {packed.low_m.max_m} rows"
+    )
+    return packed
+
+
+def _draft_fp8_gemm(x: torch.Tensor, weight: torch.Tensor, role: str) -> Optional[torch.Tensor]:
+    """``x @ weight.T`` on the FP8 copy of ``weight``, or None where ``TLLM_DSPARK_DRAFT_FP8`` does not apply:
+    another role, a weight or input that is not plain contiguous BF16 on a GPU with the FP8 block-scale GEMMs, or
+    a shape off the FP8 grid (128 columns, 16 rows)."""
+    k = x.shape[-1]
+    if (
+        role not in _FP8_ROLES
+        or weight.dim() != 2
+        or weight.dtype != torch.bfloat16
+        or x.dtype != torch.bfloat16
+        or not x.is_cuda
+        or not x.is_contiguous()
+        or not weight.is_contiguous()
+        or x.numel() == 0
+        or weight.shape[1] != k
+        or k % 128
+        or weight.shape[0] % 16
+        or not _fp8_gemm_available()
+    ):
+        return None
+    packed = _fp8_copy(weight, role)
+    return None if packed is None else packed.linear(x)
+
+
+def draft_gemm(x: torch.Tensor, weight: torch.Tensor, role: str) -> Optional[torch.Tensor]:
+    """``x @ weight.T`` with the drafter's kernel for ``role`` at this row count: the FP8 block-scale GEMM on a
+    copy of the weight (``TLLM_DSPARK_DRAFT_FP8=1``), else the pinned BF16 kernel (``TLLM_DSPARK_DRAFT_GEMM=1``).
+
+    Returns None (the caller keeps its module path) when both switches are off or neither applies: the row count
+    is above the pinned range, or the operands do not fit the kernel.
     """
+    if draft_fp8_enabled():
+        out = _draft_fp8_gemm(x, weight, role)
+        if out is not None:
+            return out
     if not draft_gemm_enabled() or weight.dim() != 2 or not x.is_cuda:
         return None
     k = x.shape[-1]

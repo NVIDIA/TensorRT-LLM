@@ -21,8 +21,13 @@ RMSNorm. Those change the rounding, not the math: the projected context and the
 block decode stay within bf16 noise of the single-GPU drafter, which runs
 neither fusion. A drafter that does not declare them keeps the unsplit
 projection and the unfused norm under TP.
+
+With ``TLLM_DSPARK_DRAFT_FP8=1`` the TP-sharded drafter runs its large projections on FP8 copies of their weights:
+the block decode stays within the FP8 conversion's error of the BF16 one, and every rank still ends with the same
+output.
 """
 
+import os
 import pickle
 import sys
 import traceback
@@ -287,6 +292,58 @@ def _check(tp):
     return True
 
 
+def _check_fp8(tp):
+    """TLLM_DSPARK_DRAFT_FP8=1 on the TP-sharded drafter: FP8 copies of the weights on the FP8 grid."""
+    from tensorrt_llm._torch.speculative import dspark_draft_gemm as dg
+
+    rank = tensorrt_llm.mpi_rank()
+    torch.cuda.set_device(rank)
+    mapping = Mapping(world_size=tp, tp_size=tp, rank=rank)
+    try:
+        g = torch.Generator(device="cuda").manual_seed(44)
+        captured = torch.randn(3, 20, HIDDEN * NUM_CAPTURE, device="cuda", generator=g)
+        captured = (captured * 0.5).to(torch.bfloat16)
+        noise = (torch.randn(3, BLOCK, HIDDEN, device="cuda", generator=g) * 0.5).to(torch.bfloat16)
+        dg._FP8_COPIES.clear()
+        os.environ.pop(dg.DRAFT_FP8_ENV_VAR, None)
+        ref_proj, ref_out = _block_decode(_drafter(mapping), captured, noise)
+        assert not dg._FP8_COPIES
+        os.environ[dg.DRAFT_FP8_ENV_VAR] = "1"
+        try:
+            proj, out = _block_decode(_drafter(mapping), captured, noise)
+            shapes = {key[1:] for key in dg._FP8_COPIES}
+        finally:
+            os.environ.pop(dg.DRAFT_FP8_ENV_VAR, None)
+            dg._FP8_COPIES.clear()
+        # The context projection is not a drafter GEMM of the switch.
+        assert torch.equal(proj, ref_proj)
+        if dg._fp8_gemm_available():
+            # The context latents of all layers, a layer's fused [q_a | kv_a] and its o_proj shard. The down
+            # shard has 64 columns, off the 128-column grid: it keeps its BF16 GEMM.
+            assert {
+                (LAYERS * LATENT, HIDDEN),
+                (Q_LORA + LATENT, HIDDEN),
+                (HIDDEN, HEADS * V_DIM // tp),
+            } <= shapes
+            assert (HIDDEN, INTERMEDIATE // tp) not in shapes
+            error = torch.linalg.vector_norm(out.float() - ref_out.float())
+            error = (error / torch.linalg.vector_norm(ref_out.float())).item()
+            print(
+                f"TLLM_DSPARK_DRAFT_FP8 block decode: relative error {error:.4f}, copies {sorted(shapes)}"
+            )
+            # About 0.05 on a GB300: the FP8 conversion's error carried through the block's layers.
+            assert 0 < error < 0.1
+        else:
+            assert not shapes and torch.equal(out, ref_out)
+        # Every rank ends with the same reduced output.
+        gathered = MPI.COMM_WORLD.allgather(out.float().cpu())
+        assert all(torch.equal(o, gathered[0]) for o in gathered)
+    except Exception:
+        traceback.print_exc()
+        raise
+    return True
+
+
 def _check_undeclared(tp):
     """A drafter without the TP fusions keeps the unsplit fc and the unfused norm."""
     from tensorrt_llm._torch.models.modeling_dflash import DFlashForCausalLM
@@ -323,6 +380,14 @@ def _check_undeclared(tp):
 def test_tp_sharded_mla_drafter_matches_single_gpu(mpi_pool_executor):
     tp = mpi_pool_executor.num_workers
     results = mpi_pool_executor.map(_check, [tp] * tp)
+    assert all(results)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs 2 GPUs")
+@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+def test_tp_sharded_mla_drafter_on_fp8_weight_copies(mpi_pool_executor):
+    tp = mpi_pool_executor.num_workers
+    results = mpi_pool_executor.map(_check_fp8, [tp] * tp)
     assert all(results)
 
 
