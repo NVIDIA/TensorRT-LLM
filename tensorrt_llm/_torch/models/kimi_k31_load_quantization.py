@@ -3,6 +3,8 @@
 """Opt-in K3.1 checkpoint conversion at load time.
 
 ``TLLM_K31_LOAD_QUANTIZE=1`` selects NVFP4 experts and block-scaled FP8 attention.
+``TLLM_K31_LOAD_QUANTIZE=kda`` selects block-scaled FP8 for the KDA q/k/v/g/o projections
+only: the routed experts and every other projection keep the checkpoint precision.
 The adapter owns source-format handling; runtime modules use the native loaders.
 """
 
@@ -11,7 +13,7 @@ from __future__ import annotations
 import math
 import os
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 import torch
 import torch.nn.functional as F
@@ -27,17 +29,24 @@ if TYPE_CHECKING:
 
 _SWITCH = "TLLM_K31_LOAD_QUANTIZE"
 _DEQUANT_MAX_CHUNK_ELEMENTS = 1 << 22
-_KDA_PROJECTIONS = (
-    "q_proj",
-    "k_proj",
-    "v_proj",
-    "g_proj",
-    "o_proj",
-    "f_a_proj",
-    "f_b_proj",
-    "b_proj",
-)
+# KDA runs these as FP8; it loads its small gate projections as BF16 from either format.
+_KDA_FP8_PROJECTIONS = ("q_proj", "k_proj", "v_proj", "g_proj", "o_proj")
+_KDA_PROJECTIONS = (*_KDA_FP8_PROJECTIONS, "f_a_proj", "f_b_proj", "b_proj")
 _MLA_PROJECTIONS = ("q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "g_proj", "o_proj")
+
+
+class _Scope(NamedTuple):
+    """What one value of the switch converts."""
+
+    experts: bool
+    kda_projections: tuple[str, ...]
+    mla_projections: tuple[str, ...]
+
+
+_SCOPES = {
+    "1": _Scope(experts=True, kda_projections=_KDA_PROJECTIONS, mla_projections=_MLA_PROJECTIONS),
+    "kda": _Scope(experts=False, kda_projections=_KDA_FP8_PROJECTIONS, mla_projections=()),
+}
 
 
 class _TensorSlice(Protocol):
@@ -215,18 +224,27 @@ def _load_converted_expert(
 class K31LoadQuantization:
     """Configure native quantized modules and adapt the source checkpoint lazily."""
 
-    def __init__(self, attention_keys: set[str]) -> None:
+    def __init__(self, attention_keys: set[str], *, convert_experts: bool) -> None:
+        """Hold what ``prepare_weights`` converts.
+
+        Args:
+            attention_keys: Checkpoint names of the projections to convert to FP8.
+            convert_experts: Whether the routed experts are converted to NVFP4.
+        """
         self.attention_keys = attention_keys
+        self.convert_experts = convert_experts
 
     @classmethod
     def configure(cls, config: ModelConfig) -> K31LoadQuantization | None:
         """Apply the opt-in runtime config before constructing a K3.1 VLM."""
-        enabled = os.environ.get(_SWITCH, "0")
-        if enabled not in ("0", "1"):
-            raise ValueError(f"{_SWITCH} must be 0 or 1, got {enabled!r}")
-        if enabled == "0":
+        setting = os.environ.get(_SWITCH, "0")
+        if setting != "0" and setting not in _SCOPES:
+            choices = ", ".join(("0", *_SCOPES))
+            raise ValueError(f"{_SWITCH} must be one of {choices}, got {setting!r}")
+        if setting == "0":
             logger.info(f"{_SWITCH}=0: using native K3.1 checkpoint precision")
             return None
+        scope = _SCOPES[setting]
         cfg = config.pretrained_config
         if cfg.model_type != "kimi_k31":
             raise ValueError(f"{_SWITCH} requires a K3.1 composite checkpoint")
@@ -243,7 +261,7 @@ class K31LoadQuantization:
         ]
         routed = [KimiK3MoERuntime._resolve_routed_quant_config(config, i) for i in expert_layers]
         if routed and all(q.quant_algo == QuantAlgo.NVFP4 for q in routed):
-            logger.info(f"{_SWITCH}=1: native NVFP4 checkpoint; bypassing conversion")
+            logger.info(f"{_SWITCH}={setting}: native NVFP4 checkpoint; bypassing conversion")
             return None
         if source_quant.get("format") != "mxfp4-pack-quantized" or any(
             q.quant_algo != QuantAlgo.W4A8_MXFP4_MXFP8 for q in routed
@@ -251,13 +269,14 @@ class K31LoadQuantization:
             raise ValueError(
                 f"{_SWITCH} requires MXFP4 routed experts with no conflicting overrides"
             )
-        if config.moe_backend not in ("TRTLLM", "CUTLASS"):
+        if scope.experts and config.moe_backend not in ("TRTLLM", "CUTLASS"):
             raise ValueError(f"{_SWITCH} supports the TRTLLM and CUTLASS MoE backends")
         if config.quant_config_dict:
             raise ValueError(f"{_SWITCH} does not accept source per-layer quantization overrides")
 
         # Source exclusions include all attention. The explicit per-layer map
-        # now owns precision, leaving unspecified modules unquantized.
+        # now owns precision: unspecified modules stay unquantized, and routed
+        # experts without an entry keep the source MXFP4 format.
         quant = config.quant_config.model_copy(
             update={"quant_algo": QuantAlgo.MIXED_PRECISION, "exclude_modules": None}
         )
@@ -270,11 +289,13 @@ class K31LoadQuantization:
         kda_layers = set(text.linear_attn_config["kda_layers"])
         for layer in range(text.num_hidden_layers):
             stem = f"model.layers.{layer}"
-            if layer in expert_layers:
+            if scope.experts and layer in expert_layers:
                 declarations[f"{stem}.block_sparse_moe.experts"] = QuantConfig(
                     quant_algo=QuantAlgo.NVFP4, group_size=16
                 )
-            projections = _KDA_PROJECTIONS if layer + 1 in kda_layers else _MLA_PROJECTIONS
+            projections = (
+                scope.kda_projections if layer + 1 in kda_layers else scope.mla_projections
+            )
             for projection in projections:
                 name = f"{stem}.self_attn.{projection}"
                 declarations[name] = QuantConfig(
@@ -286,24 +307,31 @@ class K31LoadQuantization:
         config.quant_config = quant
         config.quant_config_dict = declarations
         config._frozen = frozen
-        logger.info(
-            f"{_SWITCH}=1: converting {len(expert_layers)} expert banks to NVFP4 and "
-            f"{len(attention_keys)} attention projections to FP8; DSA indexers stay unquantized"
-        )
-        return cls(attention_keys)
+        if scope.experts:
+            logger.info(
+                f"{_SWITCH}={setting}: converting {len(expert_layers)} expert banks to NVFP4 and "
+                f"{len(attention_keys)} attention projections to FP8; DSA indexers stay unquantized"
+            )
+        else:
+            logger.info(
+                f"{_SWITCH}={setting}: converting {len(attention_keys)} attention projections to "
+                "FP8; routed experts and all other projections keep the checkpoint precision"
+            )
+        return cls(attention_keys, convert_experts=scope.experts)
 
     def prepare_weights(self, llm: KimiLinearForCausalLM, weights) -> ConsumableWeightsDict:
         """Preserve file-grouped expert streaming and add lazy FP8 projection values."""
-        from .modeling_kimi_linear import _K3_NVFP4_EXPERT_CKPT_SPEC
+        if self.convert_experts:
+            from .modeling_kimi_linear import _K3_NVFP4_EXPERT_CKPT_SPEC
 
-        spec = _K3_NVFP4_EXPERT_CKPT_SPEC._replace(
-            kinds=("weight_packed", "weight_scale"),
-            loader=_load_converted_expert,
-            optional_suffixes=(),
-        )
-        for layer in llm.model.layers:
-            if getattr(layer, "is_moe", False):
-                layer.block_sparse_moe.expert_ckpt_spec = spec
+            spec = _K3_NVFP4_EXPERT_CKPT_SPEC._replace(
+                kinds=("weight_packed", "weight_scale"),
+                loader=_load_converted_expert,
+                optional_suffixes=(),
+            )
+            for layer in llm.model.layers:
+                if getattr(layer, "is_moe", False):
+                    layer.block_sparse_moe.expert_ckpt_spec = spec
         adapted = dict(weights.items())
         prefix = "language_model." if any(k.startswith("language_model.") for k in adapted) else ""
         device = next(llm.parameters()).device
