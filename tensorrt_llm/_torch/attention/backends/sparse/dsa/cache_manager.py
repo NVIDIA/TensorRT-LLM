@@ -585,12 +585,17 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
         self.quant_block_size = 128
         self.index_head_dim = sparse_params.index_head_dim
         self.use_fp4 = sparse_params.indexer_k_dtype == "fp4"
-        residual_config = (
+        checkpoint_config = (
             pretrained_config
             if pretrained_config is not None
             else getattr(model_config, "pretrained_config", None)
         )
-        rope_head_dim = int(getattr(residual_config, "qk_rope_head_dim", 0))
+        # GLM-5.2 uses the GLM-5 architecture ID with an indexer shared every four layers.
+        self._is_glm52 = (
+            "GlmMoeDsaForCausalLM" in (getattr(checkpoint_config, "architectures", None) or ())
+            and getattr(checkpoint_config, "index_topk_freq", 1) == 4
+        )
+        rope_head_dim = int(getattr(checkpoint_config, "qk_rope_head_dim", 0))
         self.mla_kv_cache_layout = (
             resolve_nvfp4_mla_kv_cache_layout(
                 _get_nvfp4_mla_record_unsupported_reason(
@@ -984,13 +989,15 @@ class DSACacheManagerV2(SparseOffloadCacheMixin, KVCacheManagerV2):
             return None if leader is None else -(leader + 1)
 
         def cache_for(local_layer_idx: int):
-            return sparse_cache_config(
+            cache = sparse_cache_config(
                 num_selected_units=self._sparse_offload_topk,
                 unit_tokens=DSA_SPARSE_UNIT_TOKENS,
                 tokens_per_block=self.tokens_per_block,
                 gpu_cache_factor=self._sparse_kv_offload.gpu_cache_factor,
                 selection_id=selection_id(local_layer_idx),
             )
+            cache.wide_probe = self._is_glm52 and self.max_seq_len > cache.max_unit_ordinal
+            return cache
 
         sparse_roles = self._sparse_latent_roles()
         layers = []

@@ -538,6 +538,8 @@ def sparse_resolve(
     capacity_units: int | list[int] = 0,
     max_in_flight_units: int = 0,
     inactive_rows: list[int] | None = None,
+    *,
+    wide_probe: bool = False,
 ) -> SparseResolveResult:
     """Run the sparse resolve kernel over caller-supplied cache state.
 
@@ -584,6 +586,7 @@ def sparse_resolve(
         capacity,
         max_in_flight_units,
         list(inactive_rows or []),
+        wide_probe,
     )
     return SparseResolveResult(
         list(resident),

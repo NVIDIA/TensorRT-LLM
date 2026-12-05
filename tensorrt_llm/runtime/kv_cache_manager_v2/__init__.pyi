@@ -478,6 +478,9 @@ class SparseCacheConfig:
     require an independent selection per layer (``selection_id=None``).
     """
 
+    wide_probe: bool = False
+    """Use the long-ordinal sparse probe for this layer."""
+
 class ReusePolicy(enum.IntEnum):
     REQUIRED = 0
     PRIVATE = 1

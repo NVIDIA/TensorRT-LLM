@@ -320,6 +320,8 @@ struct SparseCacheConfig
     //! reserve their all-ones value, so the largest ordinal is two below 2^18.
     static constexpr uint32_t kProbeSlotBits = 14;
     static constexpr int32_t kMaxUnitOrdinal = static_cast<int32_t>((1U << (32 - kProbeSlotBits)) - 2U);
+    //! Long-context token-level offload can name the next write at the 1 Mi-token boundary.
+    static constexpr int32_t kMaxWideUnitOrdinal = 1 << 20;
     //! Maximum cache entries per selection supported by the sparse resolve probe.
     static constexpr int32_t kMaxCacheEntries = static_cast<int32_t>((1U << kProbeSlotBits) - 2U);
 
@@ -358,6 +360,14 @@ struct SparseCacheConfig
     //! appended since the previous one, in the buffer's sparseWriteBackGranularity groups.
     //! False for compressed representations whose unit is produced only when complete.
     bool includePartialUnits = false;
+
+    //! Use a wider shared-memory probe word for long unit ordinals.
+    bool wideProbe = false;
+
+    [[nodiscard]] int32_t maxUnitOrdinal() const noexcept
+    {
+        return wideProbe ? kMaxWideUnitOrdinal : kMaxUnitOrdinal;
+    }
 
     //! The id this layer's selection goes by, which is its own when it named none.
     [[nodiscard]] int effectiveSelectionId(LayerId layerId) const noexcept
