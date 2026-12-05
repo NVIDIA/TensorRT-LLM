@@ -73,7 +73,7 @@ def resolve_commit(repo_root: str | Path, *, env: Optional[Mapping[str, str]] = 
     """
     source_env = dict(os.environ if env is None else env)
     root = Path(repo_root)
-    for key in ("MODULEPERF_COMMIT", "TRT_LLM_COMMIT"):
+    for key in ("MODULEPERF_COMMIT", "MODULEPERF_VERSION_COMMIT", "TRT_LLM_COMMIT"):
         value = (source_env.get(key) or "").strip()
         if value:
             return _run_git(root, ["rev-parse", f"{value}^{{commit}}"]) or value
