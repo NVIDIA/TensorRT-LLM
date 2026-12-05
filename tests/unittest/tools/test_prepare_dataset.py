@@ -18,6 +18,7 @@ import os
 import subprocess
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List, Tuple
 
 import pytest
@@ -33,6 +34,41 @@ _DEFAULT_OUTPUT_MEAN = 100
 _DEFAULT_OUTPUT_STDEV = 10
 _TEST_TASK_IDS = [0, 1, 2]
 _TOKENIZER_SUBPATH = "llama-models-v2/tinyllama-tarot-v1/"
+
+
+@pytest.mark.parametrize("image_columns", [
+    {
+        "picture": "first.jpg"
+    },
+    {
+        "picture_2": "second.jpg",
+        "picture_7": "last.jpg"
+    },
+])
+def test_real_dataset_custom_image_key(tmp_path, monkeypatch, image_columns):
+    from tensorrt_llm.bench.dataset import prepare_real_data
+
+    row = {"question": "Describe the images.", **image_columns}
+    monkeypatch.setattr(prepare_real_data, "load_dataset_from_hf",
+                        lambda _: [row])
+    output = tmp_path / "out.jsonl"
+    args = [
+        "--dataset-name", "example", "--dataset-split", "test",
+        "--dataset-image-key", "picture", "--dataset-prompt-key", "question",
+        "--output-len-dist", "32,0"
+    ]
+    prepare_real_data.real_dataset.main(args=args,
+                                        obj=SimpleNamespace(output=str(output),
+                                                            random_seed=42,
+                                                            task_id=-1,
+                                                            rand_task_id=None),
+                                        standalone_mode=False)
+    assert json.loads(output.read_text()) == {
+        "task_id": 0,
+        "prompt": row["question"],
+        "media_paths": list(image_columns.values()),
+        "output_tokens": 32
+    }
 
 
 class TestPrepareDatasetLora:
