@@ -46,13 +46,21 @@ needs_kernel = pytest.mark.skipif(
 )
 
 
-def _group(world, heads, rows_max=48):
+def _group(world, heads, rows_max=48, dedicated_pushers=False):
     from tensorrt_llm._torch.kernels.blackwell import k31_helix_value as hv
 
     need = hv.K31HelixValue.bytes_needed(rows_max, heads, world)
     buffers = [torch.empty(need, dtype=torch.uint8, device="cuda") for _ in range(world)]
     group = [
-        hv.K31HelixValue(buffers, r, rows_max, heads, pdl=False, compile_all=False)
+        hv.K31HelixValue(
+            buffers,
+            r,
+            rows_max,
+            heads,
+            pdl=False,
+            compile_all=False,
+            dedicated_pushers=dedicated_pushers,
+        )
         for r in range(world)
     ]
     for g in group:
@@ -181,6 +189,39 @@ def test_fused_value_matches_the_exact_combine(world, heads, rows, with_zero):
             torch.testing.assert_close(
                 gated[r], sigmoid_gate_mul(plain[r], gate, min_tokens=1), rtol=0, atol=0
             )
+
+
+@needs_kernel
+@pytest.mark.parametrize("rows", [1, 6, 17, 48])
+@pytest.mark.parametrize("with_zero", [False, True])
+@pytest.mark.parametrize("sms", [None, 1], ids=["grid_has_room", "one_layer_only"])
+def test_fused_value_dedicated_pushers_change_the_roles_only(rows, with_zero, sms):
+    """``dedicated_pushers`` gives the whole push to push-only CTAs: a launch that pushes and merges, as on
+    real peers, gives the bits of the default roles and leaves its receive buffer re-armed. A launch whose
+    grid has no SMs for a layer of CTAs more keeps the default roles."""
+    world, heads = 8, 96
+    owned = heads // world
+    partials, stats, zeros, v_full, gate = _inputs(rows, world, heads, 31 + rows, with_zero)
+    outs = {}
+    for dedicated in (False, True):
+        group = _group(world, heads, dedicated_pushers=dedicated)
+        assert all(g.dedicated_pushers is dedicated for g in group)
+        if sms is not None:
+            group[0].sms = sms * owned
+        outs[dedicated] = []
+        for logits in (None, gate):
+            # The peers' rows first: on one GPU a merge that waited for them would spin forever.
+            for r in range(1, world):
+                weight = v_full[r * owned : (r + 1) * owned]
+                group[r].run(partials[r], stats[r], zeros[r], None, weight, 1, do_merge=False)
+            outs[dedicated].append(
+                group[0].run(partials[0], stats[0], zeros[0], logits, v_full[:owned], 1)
+            )
+            torch.cuda.synchronize()
+            assert group[0].armed()
+    for default, dedicated in zip(outs[False], outs[True]):
+        assert torch.isfinite(default.float()).all()
+        torch.testing.assert_close(dedicated, default, rtol=0, atol=0)
 
 
 @needs_kernel
@@ -353,6 +394,17 @@ def test_switch_is_off_by_default_and_limited_to_helix_tp1(monkeypatch):
         monkeypatch.setenv("TRTLLM_K31_HELIX_FUSED_VALUE_MAX_M", bad)
         with pytest.raises(ValueError):
             module.helix_fused_value_rows(_mapping())
+
+
+def test_dedicated_pushers_are_off_by_default(monkeypatch):
+    from tensorrt_llm._torch.modules.kimi_k3_mla import helix_fused_value as module
+
+    monkeypatch.delenv("TRTLLM_K31_HELIX_FUSED_VALUE_DEDICATED_PUSHERS", raising=False)
+    assert module._dedicated_pushers() is False
+    monkeypatch.setenv("TRTLLM_K31_HELIX_FUSED_VALUE_DEDICATED_PUSHERS", "0")
+    assert module._dedicated_pushers() is False
+    monkeypatch.setenv("TRTLLM_K31_HELIX_FUSED_VALUE_DEDICATED_PUSHERS", "1")
+    assert module._dedicated_pushers() is True
 
 
 def _attention(group, rows, v_full, *, gate=True, layer_idx=7):

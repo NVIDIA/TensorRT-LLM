@@ -11,6 +11,7 @@ The second test runs the Kimi K3.1 route itself on the ranks (``KimiK3MLAAttenti
 a model's workspace of the group, the slots, the gate): eager steps, a step captured in a CUDA graph and
 replayed, and eager steps and replays in turn."""
 
+import os
 import pickle
 import sys
 import traceback
@@ -36,6 +37,7 @@ STEPS = 4
 ROUTE_LAYERS = (3, 7, 11)  # the layer indices of a model's layers that exchange
 ROUTE_ROWS = 6
 ROUTE_LIMIT = 24  # the switch: rows up to which a step takes the fused exchange
+DEDICATED_PUSHERS = "TRTLLM_K31_HELIX_FUSED_VALUE_DEDICATED_PUSHERS"
 
 
 def _inputs(rows, world, seed):
@@ -82,9 +84,12 @@ def _generic(partials, stats, zeros, v_full, owner):
 
 
 @torch.inference_mode()
-def _group_exchange(world: int, row_counts):
+def _group_exchange(world: int, row_counts, dedicated_pushers: bool):
     rank = tensorrt_llm.mpi_rank()
     torch.cuda.set_device(rank % torch.cuda.device_count())
+    # The pool's workers outlive the test: the switch goes back to what it was.
+    before = os.environ.get(DEDICATED_PUSHERS)
+    os.environ[DEDICATED_PUSHERS] = "1" if dedicated_pushers else "0"
     try:
         from tensorrt_llm._torch.kernels.blackwell import k31_helix_value as hv
         from tensorrt_llm._torch.modules.kimi_k3_mla.helix_fused_value import get_helix_fused_value
@@ -99,6 +104,7 @@ def _group_exchange(world: int, row_counts):
         )
         workspace = get_helix_fused_value(mapping, max(row_counts), HEADS, LATENT, VALUE)
         assert workspace is not None, f"rank {rank}: no workspace"
+        assert workspace.dedicated_pushers is dedicated_pushers, f"rank {rank}: the switch"
         owned = HEADS // world
         for rows in row_counts:
             for use_gate in (False, True):
@@ -143,6 +149,11 @@ def _group_exchange(world: int, row_counts):
     except Exception:
         traceback.print_exc()
         raise
+    finally:
+        if before is None:
+            os.environ.pop(DEDICATED_PUSHERS, None)
+        else:
+            os.environ[DEDICATED_PUSHERS] = before
     return True
 
 
@@ -263,11 +274,14 @@ needs_group = pytest.mark.skipif(
 
 @needs_group
 @pytest.mark.parametrize("mpi_pool_executor", [4], indirect=True)
-def test_fused_value_exchange_on_real_peers(mpi_pool_executor):
+@pytest.mark.parametrize("dedicated_pushers", [False, True])
+def test_fused_value_exchange_on_real_peers(mpi_pool_executor, dedicated_pushers):
     world = mpi_pool_executor.num_workers
     # A decode step's rows at one request, one 16-row tile exactly, and a second tile.
     row_counts = (6, 16, 17)
-    results = mpi_pool_executor.map(_group_exchange, *zip(*[(world, row_counts)] * world))
+    results = mpi_pool_executor.map(
+        _group_exchange, *zip(*[(world, row_counts, dedicated_pushers)] * world)
+    )
     assert all(results)
 
 

@@ -33,6 +33,13 @@ the weights ``sum_w exp(max_w - max) / total``, up-projected to the 128 values o
   8 value columns), are rounded to BF16 and gated with the arithmetic of
   ``kimi_k3_mla.output_gate.sigmoid_gate_mul``.
 
+``dedicated_pushers`` changes which CTA does what, not a value: the merging CTAs do not push, and
+one more layer of push-only CTAs sends all of the rank's rows. Every peer's merge waits for this
+rank's last row, and a merging CTA's share of the push came after its V weight load; now that
+load runs beside the push, and the merging CTA forms the gate's sigmoid while the rows are on
+their way. Only for a launch whose grid then still has at most one CTA per SM (see *Progress*);
+another launch keeps the roles above.
+
 The combine is linear, so merging the latents before the up-projection gives the values of the
 generic path (``_helix_project_v_partials`` + FIFO all-to-all + ``helix_post_process`` + gate) up
 to the rounding points; only the owner's ``HC`` heads of the V weight are read. Two cases differ
@@ -52,8 +59,10 @@ call ``n + 1``, and a peer pushes those after its ``griddepcontrol.wait``, i.e. 
 ``n`` has completed, re-arm included.
 
 Progress: a merging CTA spins while it waits, for other ranks' pushes (they run on their GPUs)
-and for its own rank's, which every CTA of this grid stores before it merges; the grid is at most
-one CTA per SM, and the kernel behind it starts only once every CTA here has passed its wait.
+and for its own rank's, which every CTA of this grid stores before it merges (with
+``dedicated_pushers`` the push-only CTAs store them meanwhile, on SMs of their own); the grid is
+at most one CTA per SM, and the kernel behind it starts only once every CTA here has passed its
+wait.
 
 The CTA grid and the thread layout of the push, the merge and the up-projection follow ``DcpValue``
 of the vLLM Kimi K3 decode kernels (``specialized_decode/cutedsl/mla/dcp.py``).
@@ -401,6 +410,9 @@ class K31HelixValueKernel:
     ``has_gate``: multiply by the sigmoid of the gate logits. ``do_push`` / ``do_merge``: only for
     a stand-in of the group on one GPU (a merge that spins there keeps the kernels it waits for
     from running): a launch that only pushes, or only merges what has been pushed.
+    ``dedicated_pushers`` (a launch that pushes and merges, with at least two layers of CTAs):
+    layer 0 only merges and the layers above it share the whole push (see the module docstring);
+    the values are the same.
     """
 
     def __init__(
@@ -411,10 +423,12 @@ class K31HelixValueKernel:
         has_gate: bool,
         do_push: bool = True,
         do_merge: bool = True,
+        dedicated_pushers: bool = False,
     ):
         if not (2 <= world <= MAX_WORLD) or world & (world - 1) or heads % world:
             raise ValueError(f"unsupported group: {world} ranks, {heads} heads")
         assert do_push or do_merge
+        assert not dedicated_pushers or (do_push and do_merge)
         self.world = world
         self.heads = heads
         self.owned = heads // world
@@ -422,6 +436,7 @@ class K31HelixValueKernel:
         self.has_gate = has_gate
         self.do_push = do_push
         self.do_merge = do_merge
+        self.dedicated_pushers = dedicated_pushers
 
     @cute.jit
     def __call__(
@@ -503,6 +518,10 @@ class K31HelixValueKernel:
         scales = storage.scales.data_ptr().toint()
         threads = tiles * pushers * (self.owned * THREADS)
         me = ((pz * tiles + ty) * self.owned + hx) * THREADS + tid
+        if cutlass.const_expr(self.dedicated_pushers):
+            # Layer 0 only merges: the layers above it share the push.
+            threads = tiles * (pushers - 1) * (self.owned * THREADS)
+            me = (((pz - 1) * tiles + ty) * self.owned + hx) * THREADS + tid
         if cutlass.const_expr(self.do_merge):
             if pz == 0:
                 self.merging_cta(
@@ -601,11 +620,23 @@ class K31HelixValueKernel:
         if cutlass.const_expr(self.use_pdl):
             griddepcontrol_wait()
             griddepcontrol_launch_dependents()
-        if cutlass.const_expr(self.do_push):
+        if cutlass.const_expr(self.do_push and not self.dedicated_pushers):
             self.push(
                 x_addr, x_stride, s_addr, z_addr, peers_addr, rank, m, rows_max, slot, me, threads
             )
         t0 = ty * ROWS
+        col = hx * VALUE + 8 * warp + 2 * quarter
+        factors = [Int32(0), Int32(0)]
+        if cutlass.const_expr(self.has_gate and self.dedicated_pushers):
+            # Needs no row of the exchange: it runs while the rows are on their way.
+            for r in cutlass.range_constexpr(2):
+                t = t0 + group + 8 * r
+                early = Int32(0)
+                if t < m:
+                    early = self.gate_factor(
+                        _ld_u32(g_addr + Int64(t) * Int64(g_stride) + Int64(col * 2))
+                    )
+                factors[r] = early
         self.weights(buf_addr, scales, m, rows_max, slot, t0, hx, tid)
         _bar_sync()
         self.merge(buf_addr, latent, scales, m, rows_max, slot, t0, hx, tid)
@@ -619,26 +650,36 @@ class K31HelixValueKernel:
             y = _lds_v4(latent + (group + 8) * (PITCH * 2) + at)
             acc0 = _mma_bf16(x[0], y[0], x[1], y[1], wb[c][0], wb[c][1], *acc0)
             acc1 = _mma_bf16(x[2], y[2], x[3], y[3], wb[c][2], wb[c][3], *acc1)
-        col = hx * VALUE + 8 * warp + 2 * quarter
         for r in cutlass.range_constexpr(2):
             t = t0 + group + 8 * r
             if t < m:
                 word = pack_bf16x2(
                     add_f32(acc0[2 * r], acc1[2 * r]), add_f32(acc0[2 * r + 1], acc1[2 * r + 1])
                 )
-                if cutlass.const_expr(self.has_gate):
-                    logits = _ld_u32(g_addr + Int64(t) * Int64(g_stride) + Int64(col * 2))
-                    word = self.gate(word, logits)
+                if cutlass.const_expr(self.has_gate and self.dedicated_pushers):
+                    word = self.gate_apply(word, factors[r])
+                elif cutlass.const_expr(self.has_gate):
+                    word = self.gate_apply(
+                        word,
+                        self.gate_factor(
+                            _ld_u32(g_addr + Int64(t) * Int64(g_stride) + Int64(col * 2))
+                        ),
+                    )
                 st_u32(out_addr + Int64((t * (self.owned * VALUE) + col) * 2), word)
 
     @cute.jit
-    def gate(self, word: Int32, logits: Int32):
-        """``bf16(x * bf16(1 / (1 + exp(-g))))`` per BF16 half (``sigmoid_gate_mul``)."""
-        x_lo, x_hi = _bf16x2_f32(word)
+    def gate_factor(self, logits: Int32):
+        """``bf16(1 / (1 + exp(-g)))`` per BF16 half of the gate logits."""
         g_lo, g_hi = _bf16x2_f32(logits)
         s_lo = _rcp(add_f32(Float32(1.0), cute.math.exp(-g_lo, fastmath=False)))
         s_hi = _rcp(add_f32(Float32(1.0), cute.math.exp(-g_hi, fastmath=False)))
-        q_lo, q_hi = _bf16x2_f32(pack_bf16x2(s_lo, s_hi))
+        return pack_bf16x2(s_lo, s_hi)
+
+    @cute.jit
+    def gate_apply(self, word: Int32, factor: Int32):
+        """``bf16(x * factor)`` per BF16 half: with :meth:`gate_factor`, ``sigmoid_gate_mul``."""
+        x_lo, x_hi = _bf16x2_f32(word)
+        q_lo, q_hi = _bf16x2_f32(factor)
         return pack_bf16x2(_fmul(x_lo, q_lo), _fmul(x_hi, q_hi))
 
     @cute.jit
@@ -798,8 +839,18 @@ def _stream(device=None) -> cuda.CUstream:
 
 
 @functools.cache
-def _compiled(world: int, heads: int, use_pdl: bool, has_gate: bool, do_push: bool, do_merge: bool):
-    kernel = K31HelixValueKernel(world, heads, use_pdl, has_gate, do_push, do_merge)
+def _compiled(
+    world: int,
+    heads: int,
+    use_pdl: bool,
+    has_gate: bool,
+    do_push: bool,
+    do_merge: bool,
+    dedicated_pushers: bool,
+):
+    kernel = K31HelixValueKernel(
+        world, heads, use_pdl, has_gate, do_push, do_merge, dedicated_pushers
+    )
     a = Int64(1 << 20)
     return cute.compile(
         kernel,
@@ -853,7 +904,13 @@ class K31HelixValue:
     used again before the call after the next one (two alternating slots do; a third one covers a
     sequence that wraps around with an odd length, see :func:`layer_slot`; :meth:`next_slot`
     hands them out).
+
+    ``dedicated_pushers``: push-only CTAs for the whole push of a launch that has the SMs for a
+    layer of them more (see :class:`K31HelixValueKernel`); a rank's own choice, the values and
+    what the peers receive are the same.
     """
+
+    dedicated_pushers = False
 
     def __init__(
         self,
@@ -863,6 +920,7 @@ class K31HelixValue:
         heads: int,
         pdl: Optional[bool] = None,
         compile_all: bool = True,
+        dedicated_pushers: bool = False,
     ):
         self.world = len(buffers)
         self.rank = rank
@@ -874,6 +932,7 @@ class K31HelixValue:
 
             pdl = get_env_enable_pdl()
         self.pdl = pdl
+        self.dedicated_pushers = dedicated_pushers
         mine = buffers[rank]
         need = self.bytes_needed(rows_max, heads, self.world)
         assert all(b.numel() * b.element_size() >= need for b in buffers)
@@ -899,7 +958,9 @@ class K31HelixValue:
         self.last_position = None
         if compile_all:
             for has_gate in (False, True):
-                _compiled(self.world, heads, self.pdl, has_gate, True, True)
+                _compiled(self.world, heads, self.pdl, has_gate, True, True, False)
+                if dedicated_pushers:
+                    _compiled(self.world, heads, self.pdl, has_gate, True, True, True)
 
     @staticmethod
     def bytes_needed(rows_max: int, heads: int, world: int) -> int:
@@ -1023,8 +1084,13 @@ class K31HelixValue:
         tiles, pushers = self.grid(rows)
         if not do_push:
             pushers = 1
+        # A layer of merge-only CTAs under the push-only ones, where that leaves one CTA per SM.
+        merging = self.owned * tiles
+        dedicated = self.dedicated_pushers and do_push and do_merge and self.sms >= 2 * merging
+        if dedicated:
+            pushers = min(pushers + 1, self.sms // merging)
         has_gate = gate is not None and do_merge
-        _compiled(self.world, self.heads, self.pdl, has_gate, do_push, do_merge)(
+        _compiled(self.world, self.heads, self.pdl, has_gate, do_push, do_merge, dedicated)(
             Int64(partial_o.data_ptr()),
             Int32(partial_o.stride(0) * 2),
             Int64(softmax_stats.data_ptr()),
