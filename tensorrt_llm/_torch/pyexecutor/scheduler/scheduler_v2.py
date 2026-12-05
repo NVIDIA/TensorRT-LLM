@@ -1158,6 +1158,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                 | {r.request_id for r in scheduled_encoder}
                 | {r.request_id for r in disagg_candidates}
             )
+            self._last_lost_kv_request_id = None
             action, tokens, scheduled_beam_width, req_it_end = self._try_schedule_generation(
                 req,
                 budget,
@@ -1179,7 +1180,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     phase1_break_it = idx
                 return False
             if action is ScheduleAction.SKIP:
-                if reserved_paused_ctx:
+                if reserved_paused_ctx and self._last_lost_kv_request_id != req.py_request_id:
                     phase1_blocked_indices.append(idx)
                 return True
             scheduled_gen.append(req)
@@ -1271,6 +1272,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if meta is not None:
                     held_tokens, reserved_peft = meta
                     budget.release(held_tokens, 1)
+                was_kv_active = self.kv_cache_manager.is_request_active(req.py_request_id)
+                self._last_lost_kv_request_id = None
                 admitted = False
                 try:
                     if preempted_ids or budget.requests_full:
@@ -1319,6 +1322,12 @@ class KVCacheV2Scheduler(RequestScheduler):
                     admitted = True
                 finally:
                     if not admitted:
+                        if (
+                            not was_kv_active
+                            and self._last_lost_kv_request_id != req.py_request_id
+                            and self.kv_cache_manager.is_request_active(req.py_request_id)
+                        ):
+                            self._suspend_request(req)
                         release_unused_reserved_peft(req, reserved_peft)
                         failed_reserved_ctx.append(req)
                         failed_reserved_ids.add(req.py_request_id)
@@ -3094,6 +3103,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         Without ``recover_lost_kv_per_rank`` the error is re-raised: lock-step peers did not see it.
         """
         error, self._lost_kv_error = self._lost_kv_error, None
+        self._last_lost_kv_request_id = req.py_request_id
         if not self.recover_lost_kv_per_rank:
             raise RemoteMemError(
                 f"Request {req.py_request_id} lost KV pages to a failed remote cache level on this rank, whose "
