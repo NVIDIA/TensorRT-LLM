@@ -171,7 +171,7 @@ def initialize_device_from_local_rank(
             "Detected GPU oversubscription: "
             f"local_rank={info.local_rank} >= cuda_device_count={device_count}"
         )
-    device_index = info.local_rank % device_count
+    device_index = info.local_rank
     cuda.set_device(device_index)
     return f"cuda:{device_index}"
 
@@ -198,6 +198,25 @@ def mpi_allgather(value: Any) -> list[Any]:
     return list(MPI.COMM_WORLD.allgather(value))
 
 
+def mpi_bcast(value: Any, *, root: int = 0) -> Any:
+    """Broadcast a picklable value from ``root``; a no-op for world size one."""
+    info = detect_rank_info()
+    if info.world_size == 1:
+        return value
+    try:
+        from mpi4py import MPI
+    except ImportError as exc:
+        raise RuntimeError(
+            "multi-rank moduleperf execution requires mpi4py under an MPI-compatible launcher"
+        ) from exc
+    if MPI.COMM_WORLD.Get_size() != info.world_size:
+        raise RuntimeError(
+            "mpi4py world size does not match launcher world size; "
+            "use mpirun or an MPI-compatible srun for moduleperf P0"
+        )
+    return MPI.COMM_WORLD.bcast(value, root=root)
+
+
 def mpi_barrier() -> None:
     """Barrier across ranks; a no-op for world size one."""
     if detect_rank_info().world_size == 1:
@@ -216,6 +235,7 @@ def build_mpirun_command(
     executable: str = "mpirun",
     allow_run_as_root: bool = True,
     oversubscribe: bool = False,
+    bind_to_none: bool = False,
 ) -> list[str]:
     """Build a single-node mpirun command without executing it."""
     layout = MpiLayout(world_size=world_size).validate()
@@ -226,6 +246,8 @@ def build_mpirun_command(
         command.append("--allow-run-as-root")
     if oversubscribe:
         command.append("--oversubscribe")
+    if bind_to_none:
+        command.extend(["--bind-to", "none"])
     command.extend(["-np", str(layout.world_size)])
     command.extend(str(part) for part in argv)
     return command
@@ -277,6 +299,7 @@ __all__ = [
     "local_mpi_rank",
     "mpi_allgather",
     "mpi_barrier",
+    "mpi_bcast",
     "mpi_rank",
     "mpi_world_size",
 ]

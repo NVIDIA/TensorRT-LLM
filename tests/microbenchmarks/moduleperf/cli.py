@@ -64,6 +64,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="closed-schema case CSV; may be passed multiple times",
     )
     parser.add_argument(
+        "--case_id",
+        default=None,
+        help="select exactly one CSV case_id before world-size validation and expansion",
+    )
+    parser.add_argument(
         "--adapter",
         action="append",
         default=[],
@@ -165,33 +170,46 @@ def load_cases(
     *,
     include_disabled: bool = False,
     adapter_filter: Optional[Iterable[str]] = None,
+    case_id: Optional[str] = None,
 ) -> list[LoadedCase]:
-    """Load, schema-validate, and adapter-normalize all rows from case CSVs."""
+    """Load, schema-validate, and adapter-normalize selected rows from case CSVs."""
     filters = tuple(adapter_filter or ())
     unknown_filters = sorted(set(filters) - set(adapter_names()))
     if unknown_filters:
         raise ValueError(
             f"unknown adapter filter(s) {unknown_filters}; registered: {', '.join(adapter_names())}"
         )
+    selected_case_id = str(case_id).strip() if case_id is not None else ""
+    if case_id is not None and not selected_case_id:
+        raise ValueError("--case_id must not be empty")
 
     loaded: list[LoadedCase] = []
     seen_case_ids: dict[tuple[str, str], str] = {}
+    matched_case_rows = 0
+    matched_enabled_rows = 0
     for case_file in case_files:
         module, rows = load_case_rows(case_file)
         for csv_row in rows:
             source = f"{csv_row.source_file}:{csv_row.line_number}"
-            case_id = (csv_row.row.get("case_id") or "").strip()
-            if case_id:
-                identity = (module, case_id)
+            row_case_id = (csv_row.row.get("case_id") or "").strip()
+            if row_case_id:
+                identity = (module, row_case_id)
                 first_source = seen_case_ids.get(identity)
                 if first_source is not None:
                     raise ValueError(
-                        f"{source}: duplicate case_id {case_id!r} in module namespace "
+                        f"{source}: duplicate case_id {row_case_id!r} in module namespace "
                         f"{module!r}; first defined at {first_source}"
                     )
                 seen_case_ids[identity] = source
-            if not include_disabled and not _row_enabled(csv_row.row.get("enabled", "")):
+            if selected_case_id and row_case_id != selected_case_id:
                 continue
+            if selected_case_id:
+                matched_case_rows += 1
+            enabled = _row_enabled(csv_row.row.get("enabled", ""))
+            if not include_disabled and not enabled:
+                continue
+            if selected_case_id:
+                matched_enabled_rows += 1
             impl = (csv_row.row.get("impl") or "").strip()
             try:
                 adapter_name = adapter_name_for_impl(module, impl)
@@ -216,7 +234,16 @@ def load_cases(
                     source=source,
                 )
             )
-    if not loaded:
+    if selected_case_id:
+        if matched_case_rows == 0:
+            raise ValueError(f"case_id {selected_case_id!r} not found in the input case file(s)")
+        if matched_enabled_rows == 0 and not include_disabled:
+            raise ValueError(f"case_id {selected_case_id!r} is disabled; pass --include-disabled to select it")
+        if not loaded:
+            raise ValueError(
+                f"case_id {selected_case_id!r} was excluded by the adapter filter(s) {list(filters)!r}"
+            )
+    elif not loaded:
         raise ValueError("no enabled case rows selected")
     return loaded
 
@@ -324,6 +351,28 @@ def _launch_mpirun(world_size: int, original_argv: Sequence[str]) -> int:
     return int(completed.returncode)
 
 
+def _emit_final_payload(args: argparse.Namespace, payload: dict[str, Any]) -> None:
+    if args.output_file:
+        counts: dict[str, int] = {}
+        for row in payload.get("results", []):
+            status = str(row.get("status"))
+            counts[status] = counts.get(status, 0) + 1
+        print(
+            json.dumps(
+                {
+                    "moduleperf": "complete",
+                    "output_file": args.output_file,
+                    "results": len(payload.get("results", [])),
+                    "status_counts": counts,
+                },
+                indent=2,
+            ),
+            flush=True,
+        )
+    else:
+        print(json.dumps(jsonable(payload), indent=2), flush=True)
+
+
 def _run_in_current_process(
     args: argparse.Namespace,
     loaded: list[LoadedCase],
@@ -373,25 +422,58 @@ def _run_in_current_process(
         metadata=metadata,
     )
     if info.rank == 0:
-        if args.output_file:
-            counts: dict[str, int] = {}
-            for row in payload.get("results", []):
-                status = str(row.get("status"))
-                counts[status] = counts.get(status, 0) + 1
-            print(
-                json.dumps(
-                    {
-                        "moduleperf": "complete",
-                        "output_file": args.output_file,
-                        "results": len(payload.get("results", [])),
-                        "status_counts": counts,
-                    },
-                    indent=2,
-                ),
-                flush=True,
-            )
-        else:
-            print(json.dumps(jsonable(payload), indent=2), flush=True)
+        _emit_final_payload(args, payload)
+    return 0
+
+
+def _run_multi_rank_subprocess_controller(
+    args: argparse.Namespace,
+    loaded: list[LoadedCase],
+    plan: Sequence[PlanEntry],
+    *,
+    world_size: int,
+) -> int:
+    """Run a single-process controller that launches one fresh mpirun group per candidate."""
+    if not launcher_available("mpirun"):
+        raise RuntimeError(
+            "world_size > 1 subprocess isolation requires mpirun in moduleperf P0"
+        )
+    if args.version_id:
+        os.environ["MODULEPERF_VERSION_ID"] = args.version_id
+    primary_dtype = None
+    for item in loaded:
+        primary_dtype = item.case.config.get("dtype") or primary_dtype
+        if primary_dtype:
+            break
+    device = initialize_device_from_local_rank(allow_cpu=True)
+    ctx = RunContext(
+        rank=0,
+        world_size=world_size,
+        device=device,
+        act_dtype=primary_dtype or "bfloat16",
+        random_seed=int(args.random_seed),
+        isolation="subprocess",
+        work_dir=str(args.work_dir),
+        env=dict(os.environ),
+    )
+    metadata = {
+        "case_files": list(args.case_file),
+        "adapters": sorted({item.adapter_name for item in loaded}),
+        "launcher": f"{args.launcher}:subprocess_controller",
+        "world_size": world_size,
+        "nodes": int(args.nodes),
+    }
+    payload = execute_plan(
+        plan,
+        ctx,
+        output_file=args.output_file,
+        resume_from=args.resume_from,
+        time_budget_minutes=args.time_budget_minutes,
+        checkpoint_every=args.checkpoint_every,
+        per_candidate_timeout_s=args.per_candidate_timeout_s,
+        metadata=metadata,
+    )
+    _emit_final_payload(args, payload)
     return 0
 
 
@@ -402,6 +484,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.case_file,
         include_disabled=bool(args.include_disabled),
         adapter_filter=args.adapter,
+        case_id=args.case_id,
     )
     loaded = [
         LoadedCase(
@@ -428,6 +511,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _run_in_current_process(args, loaded, plan, world_size=layout.world_size)
 
     if args.launcher in {"auto", "mpirun"}:
+        requested_isolations = {
+            str(entry.case.config.get("isolation") or "inproc") for entry in plan
+        }
+        if plan and requested_isolations == {"subprocess"}:
+            return _run_multi_rank_subprocess_controller(
+                args, loaded, plan, world_size=layout.world_size
+            )
         return _launch_mpirun(layout.world_size, original_argv)
     raise ValueError(f"unsupported launcher {args.launcher!r}")
 

@@ -39,9 +39,9 @@ class RoutingPattern:
 
 
 def _split_pattern(value: str) -> tuple[str, dict[str, str]]:
-    parts = [part.strip() for part in value.split(",") if part.strip()]
-    if not parts:
-        raise ValueError("routing pattern is empty")
+    parts = [part.strip() for part in value.split(",")]
+    if not parts or any(not part for part in parts):
+        raise ValueError("routing pattern contains an empty component")
     name = parts[0]
     params: dict[str, str] = {}
     for item in parts[1:]:

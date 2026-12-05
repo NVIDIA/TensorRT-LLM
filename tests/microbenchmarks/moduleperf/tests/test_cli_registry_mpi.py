@@ -6,11 +6,12 @@
 from __future__ import annotations
 
 import csv
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
 import moduleperf.cli as cli
+import pytest
 from moduleperf.adapters.registry import adapter_name_for_impl, adapter_names, get_adapter_class
 from moduleperf.cli import build_plan, dry_run_payload, load_cases
 from moduleperf.runner.mpi import (
@@ -106,6 +107,100 @@ def test_duplicate_case_ids_across_input_files_fail_with_sources(tmp_path):
         paths.append(path)
     with pytest.raises(ValueError, match=r"second\.csv:2: duplicate case_id.*first\.csv:2"):
         load_cases(paths)
+
+
+def test_case_id_ci_invocation_selects_one_row_before_world_size_validation(tmp_path, capsys):
+    smoke = Path(__file__).resolve().parents[1] / "cases" / "smoke_moe.csv"
+    with open(smoke, newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    selected = dict(rows[0])
+    multi_rank = dict(rows[1])
+    multi_rank.update(
+        {
+            "case_id": "moe__inkling2_router_experts_nvfp4__small_ws4_smoke__moe__time",
+            "world_size": "4",
+            "simulated_parallel": "false",
+            "num_tokens": "64",
+            "per_rank_num_tokens": "[16, 16, 16, 16]",
+            "moe_ep_size": "4",
+            "moe_tp_size": "1",
+        }
+    )
+    case_file = tmp_path / "mixed_world_size.csv"
+    with open(case_file, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(MOE_CSV_COLUMNS))
+        writer.writeheader()
+        writer.writerows([selected, multi_rank])
+
+    exit_code = cli.main(
+        [
+            "--case_file",
+            str(case_file),
+            "--case_id",
+            "moe__fp4_block_scale_moe_runner__r1_window64_smoke__moe__time",
+            "--world_size",
+            "1",
+            "--output_file",
+            str(tmp_path / "results.json"),
+            "--dry_run",
+        ]
+    )
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["candidate_count"] == 1
+    assert payload["candidates"][0]["case_id"] == selected["case_id"]
+
+    with pytest.raises(ValueError, match="case_id 'missing__time' not found"):
+        load_cases([case_file], case_id="missing__time")
+
+
+def test_subprocess_only_multi_rank_invocation_uses_candidate_group_controller(
+    monkeypatch, tmp_path
+):
+    smoke = Path(__file__).resolve().parents[1] / "cases" / "smoke_moe.csv"
+    with open(smoke, newline="", encoding="utf-8") as handle:
+        row = dict(list(csv.DictReader(handle))[1])
+    row.update(
+        {
+            "case_id": "moe__inkling2_router_experts_nvfp4__small_ws4_smoke__moe__time",
+            "world_size": "4",
+            "simulated_parallel": "false",
+            "num_tokens": "64",
+            "per_rank_num_tokens": "[16, 16, 16, 16]",
+            "moe_ep_size": "4",
+            "moe_tp_size": "1",
+        }
+    )
+    case_file = tmp_path / "ws4.csv"
+    with open(case_file, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(MOE_CSV_COLUMNS))
+        writer.writeheader()
+        writer.writerow(row)
+
+    calls = []
+
+    def fake_controller(args, loaded, plan, *, world_size):
+        calls.append((args.case_id, len(plan), world_size))
+        return 0
+
+    monkeypatch.setattr(cli, "_run_multi_rank_subprocess_controller", fake_controller)
+    monkeypatch.setattr(
+        cli,
+        "_launch_mpirun",
+        lambda *args, **kwargs: pytest.fail("outer mpirun is not fresh per candidate"),
+    )
+    exit_code = cli.main(
+        [
+            "--case_file",
+            str(case_file),
+            "--case_id",
+            row["case_id"],
+            "--world_size",
+            "4",
+        ]
+    )
+    assert exit_code == 0
+    assert calls == [(row["case_id"], 1, 4)]
 
 
 def test_initialize_device_from_local_rank_sets_concrete_cuda_device():

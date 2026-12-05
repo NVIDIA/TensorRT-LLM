@@ -100,12 +100,13 @@ def test_full_selects_all_declared_axes_deterministically():
     assert first_axis_values == [("A", "X"), ("A", "Y"), ("B", "X"), ("B", "Y")]
 
 
-def test_unregistered_search_axis_is_invalid_before_expansion():
-    with pytest.raises(ValueError, match="unregistered"):
-        parse_search_spec("nonexistent_axis")
+def test_adapter_axis_passes_parsing_and_undeclared_axis_is_pruned():
+    assert parse_search_spec("nonexistent_axis") == ("nonexistent_axis",)
     runs = expand_case(_case(search="nonexistent_axis"), adapter=AxisAdapter())
     assert len(runs) == 1
-    assert runs[0].prune_reason.startswith("invalid_search:")
+    assert runs[0].prune_reason == "search_axis_not_declared:nonexistent_axis"
+    with pytest.raises(ValueError, match="identifiers"):
+        parse_search_spec("bad-axis")
 
 
 def test_max_configs_truncates_valid_candidates_into_prune_rows():

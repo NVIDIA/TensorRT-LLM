@@ -48,6 +48,9 @@ def test_closed_comm_pattern_grammar():
         parse_comm_pattern("receiver_hotspot,hotness=0.7,src=0")
     with pytest.raises(ValueError, match=r"\[0, 1\]"):
         parse_comm_pattern("receiver_hotspot,hotness=1.5")
+    for malformed in ("balanced,", "balanced,,hotness=0.5", ",balanced"):
+        with pytest.raises(ValueError, match="empty component"):
+            parse_expert_pattern(malformed)
 
 
 def test_closed_expert_pattern_grammar():

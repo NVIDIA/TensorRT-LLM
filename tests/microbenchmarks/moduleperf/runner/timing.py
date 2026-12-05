@@ -87,6 +87,41 @@ def _gpu_clock_lock_class() -> Any:
         return GPUClockLock
 
 
+def _verify_clock_lock(lock: Any) -> Tuple[bool, str]:
+    """Verify application clocks through NVML after the lock context starts."""
+    try:
+        target = lock.get_target_gpu_clocks()
+    except Exception as exc:
+        return False, f"target_clock_query_failed:{type(exc).__name__}:{exc}"
+    if not target:
+        return False, "target_clocks_unavailable"
+    target_sm, target_mem = (int(target[0]), int(target[1]))
+    try:
+        import pynvml  # type: ignore
+    except ImportError as exc:
+        return False, f"pynvml_unavailable:{exc}"
+    try:
+        gpu_ids = [int(part) for part in str(lock.get_gpu_id()).split(",")]
+    except Exception as exc:
+        return False, f"gpu_id_parse_failed:{exc}"
+
+    mismatches = []
+    for gpu_index in gpu_ids:
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByIndex(gpu_index)
+            actual_sm = int(pynvml.nvmlDeviceGetApplicationsClock(handle, pynvml.NVML_CLOCK_SM))
+            actual_mem = int(pynvml.nvmlDeviceGetApplicationsClock(handle, pynvml.NVML_CLOCK_MEM))
+        except Exception as exc:
+            return False, f"nvml_clock_verify_failed:gpu{gpu_index}:{type(exc).__name__}:{exc}"
+        if (actual_sm, actual_mem) != (target_sm, target_mem):
+            mismatches.append(
+                f"gpu{gpu_index}:sm={actual_sm}/{target_sm},mem={actual_mem}/{target_mem}"
+            )
+    if mismatches:
+        return False, "application_clocks_not_at_target:" + ";".join(mismatches)
+    return True, "verified"
+
+
 @contextmanager
 def _clock_lock_context(torch: Any, device: Any, enabled: bool, status: Dict[str, str]):
     """Apply a requested clock lock, or fail the candidate before measurement."""
@@ -100,9 +135,16 @@ def _clock_lock_context(torch: Any, device: Any, enabled: bool, status: Dict[str
         lock = lock_class(gpu_id=gpu_id, interval_ms=100.0, enable_clock_locking=True)
     except Exception as exc:
         raise RuntimeError(f"lock_clock=true requested but clock locking is unavailable: {exc}") from exc
-    status["value"] = "locked"
+    status["value"] = "verifying"
     try:
         with lock:
+            verified, detail = _verify_clock_lock(lock)
+            if not verified:
+                raise RuntimeError(
+                    "lock_clock=true requested but the GPU clock lock was not verified: "
+                    + detail
+                )
+            status["value"] = "locked"
             yield
     finally:
         try:

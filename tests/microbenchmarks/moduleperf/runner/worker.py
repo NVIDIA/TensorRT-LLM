@@ -465,22 +465,20 @@ def execute_plan(
         case_ctx = dataclasses.replace(ctx, isolation=requested_isolation)
 
         if requested_isolation == "subprocess":
-            if ctx.world_size != 1:
-                row = make_terminal_result(
-                    entry.run,
-                    case_ctx,
-                    timing,
-                    status=STATUS_SKIPPED,
-                    reason="unsupported_isolation:subprocess_world_size_gt1",
-                    instrumentation={
-                        "requested_isolation": "subprocess",
-                        "isolation_error": "per-candidate multi-rank subprocess isolation is not implemented in single-node P0",
-                    },
-                ).to_dict()
-            else:
+            if ctx.world_size == 1:
                 from .isolation import run_candidate_isolated
 
                 row = run_candidate_isolated(
+                    entry.run,
+                    entry.adapter_name,
+                    case_ctx,
+                    timing,
+                    timeout_s=per_candidate_timeout_s,
+                )
+            else:
+                from .isolation import run_candidate_isolated_multi_rank
+
+                row = run_candidate_isolated_multi_rank(
                     entry.run,
                     entry.adapter_name,
                     case_ctx,

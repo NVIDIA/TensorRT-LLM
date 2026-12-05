@@ -832,7 +832,7 @@ def resolve_parallel_mode_layout(mode: str, world_size: int) -> Optional[tuple[i
 
 
 def validate_search_grammar(value: str, *, source: str = "case row") -> str:
-    """Validate and canonicalize ``none|backend|comm|parallel|full`` or comma axes."""
+    """Validate and canonicalize ``none``/``full`` or comma-separated adapter axes."""
     text = str(value).strip()
     if not text:
         return "none"
@@ -850,13 +850,6 @@ def validate_search_grammar(value: str, *, source: str = "case row") -> str:
         raise ValueError(
             f"{source}: column 'search' axes must be identifiers separated by commas; "
             f"invalid {invalid!r}"
-        )
-    documented = {"none", "full", "backend", "comm", "parallel"}
-    unknown = [part for part in parts if part not in documented]
-    if unknown:
-        raise ValueError(
-            f"{source}: column 'search' axes must be drawn from "
-            f"{sorted(documented)}, got unregistered {unknown!r}"
         )
     return ",".join(parts)
 

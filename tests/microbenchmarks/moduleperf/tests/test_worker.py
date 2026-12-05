@@ -8,12 +8,14 @@ from __future__ import annotations
 import copy
 import dataclasses
 import json
+import sys
 from types import SimpleNamespace
 
+import moduleperf.runner.isolation as isolation_module
+import moduleperf.runner.timing as timing_module
 import pytest
 from moduleperf.adapters.base import InputPack, ModuleAdapterSkip, ModuleHandle
 from moduleperf.runner import worker
-import moduleperf.runner.timing as timing_module
 from moduleperf.runner.isolation import (
     case_spec_from_payload,
     case_spec_to_payload,
@@ -285,6 +287,7 @@ def test_clock_lock_context_enters_and_tears_down_lock(monkeypatch):
             events.append(("teardown",))
 
     monkeypatch.setattr(timing_module, "_gpu_clock_lock_class", lambda: FakeLock)
+    monkeypatch.setattr(timing_module, "_verify_clock_lock", lambda lock: (True, "verified"))
     fake_torch = SimpleNamespace(cuda=SimpleNamespace(current_device=lambda: 2))
     status = {}
     with timing_module._clock_lock_context(
@@ -301,7 +304,138 @@ def test_clock_lock_context_enters_and_tears_down_lock(monkeypatch):
     assert status["value"] == "locked"
 
 
-def test_multi_rank_subprocess_request_is_terminal_and_never_downgraded(monkeypatch, tmp_path):
+def test_clock_lock_noop_is_not_reported_locked_and_fails_before_timing(monkeypatch):
+    events = []
+
+    class NoopLock:
+        def __init__(self, gpu_id, interval_ms, enable_clock_locking):
+            events.append(("construct", gpu_id))
+
+        def __enter__(self):
+            events.append(("enter",))
+            self._clocks_locked = True
+            return self
+
+        def __exit__(self, *args):
+            events.append(("exit",))
+            return False
+
+        def teardown(self):
+            events.append(("teardown",))
+
+    monkeypatch.setattr(timing_module, "_gpu_clock_lock_class", lambda: NoopLock)
+    monkeypatch.setattr(
+        timing_module,
+        "_verify_clock_lock",
+        lambda lock: (False, "application_clocks_not_at_target:gpu0:sm=1000/2000,mem=900/950"),
+    )
+    fake_torch = SimpleNamespace(cuda=SimpleNamespace(current_device=lambda: 0))
+    status = {}
+    with pytest.raises(RuntimeError, match="clock lock was not verified"):
+        with timing_module._clock_lock_context(
+            fake_torch, SimpleNamespace(index=None), True, status
+        ):
+            events.append(("timed",))
+    assert events == [("construct", "0"), ("enter",), ("exit",), ("teardown",)]
+    assert status["value"] == "verifying"
+
+
+def test_clock_lock_verifier_rejects_nvml_application_clock_mismatch(monkeypatch):
+    class Lock:
+        @staticmethod
+        def get_target_gpu_clocks():
+            return (2000, 950)
+
+        @staticmethod
+        def get_gpu_id():
+            return "0"
+
+    clocks = {"sm": 1000, "mem": 900}
+    fake_pynvml = SimpleNamespace(
+        NVML_CLOCK_SM="sm",
+        NVML_CLOCK_MEM="mem",
+        nvmlDeviceGetHandleByIndex=lambda index: f"handle{index}",
+        nvmlDeviceGetApplicationsClock=lambda handle, clock_kind: clocks[clock_kind],
+    )
+    monkeypatch.setitem(sys.modules, "pynvml", fake_pynvml)
+    verified, detail = timing_module._verify_clock_lock(Lock())
+    assert not verified
+    assert "application_clocks_not_at_target" in detail
+    assert "sm=1000/2000" in detail
+
+    clocks.update({"sm": 2000, "mem": 950})
+    verified, detail = timing_module._verify_clock_lock(Lock())
+    assert verified
+    assert detail == "verified"
+
+
+def test_isolation_child_writes_optional_result_file(monkeypatch, tmp_path):
+    case = _case(isolation="subprocess")
+    run = make_run_spec(case)
+    ctx = _ctx(tmp_path)
+    timing = _timing()
+    expected = make_terminal_result(
+        run, ctx, timing, status="skipped", reason="child_file_write"
+    )
+
+    def fake_run_candidate(run_arg, adapter, ctx_arg, timing_arg):
+        assert ctx_arg.rank == 0
+        assert ctx_arg.world_size == 1
+        return expected
+
+    monkeypatch.setattr(worker, "run_candidate", fake_run_candidate)
+    payload_path = tmp_path / "payload.json"
+    result_path = tmp_path / "result.json"
+    payload_path.write_text(
+        json.dumps(isolation_module._isolation_payload(run, "moe_op", ctx, timing)),
+        encoding="utf-8",
+    )
+    assert isolation_module.main([str(payload_path), str(result_path)]) == 0
+    persisted = json.loads(result_path.read_text(encoding="utf-8"))
+    assert persisted["skip_reason"] == "child_file_write"
+
+
+def test_isolation_child_nonzero_catastrophic_error_exits_nonzero(monkeypatch, tmp_path):
+    case = _case(isolation="subprocess")
+    run = make_run_spec(case)
+    ctx = dataclasses.replace(_ctx(tmp_path), rank=0, world_size=2)
+    timing = _timing()
+
+    def failing_run_candidate(run_arg, adapter, ctx_arg, timing_arg):
+        raise RuntimeError("catastrophic nonzero-rank import failure")
+
+    monkeypatch.setattr(worker, "run_candidate", failing_run_candidate)
+    monkeypatch.setenv("OMPI_COMM_WORLD_RANK", "1")
+    monkeypatch.setenv("OMPI_COMM_WORLD_SIZE", "2")
+    monkeypatch.setenv("OMPI_COMM_WORLD_LOCAL_RANK", "1")
+    payload_path = tmp_path / "payload.json"
+    result_path = tmp_path / "result.json"
+    payload_path.write_text(
+        json.dumps(isolation_module._isolation_payload(run, "moe_op", ctx, timing)),
+        encoding="utf-8",
+    )
+    assert isolation_module.main([str(payload_path), str(result_path)]) == 1
+    assert not result_path.exists()
+
+
+def test_multi_rank_result_file_is_preferred_over_mpirun_stdout(tmp_path):
+    case = _case(isolation="subprocess")
+    run = make_run_spec(case)
+    ctx = _ctx(tmp_path)
+    timing = _timing()
+    row = make_terminal_result(
+        run, ctx, timing, status="skipped", reason="file_transport"
+    ).to_dict()
+    result_file = tmp_path / "result.json"
+    result_file.write_text(json.dumps(row), encoding="utf-8")
+    completed = SimpleNamespace(returncode=0, stdout="corrupt-or-interleaved-output", stderr="")
+    parsed = isolation_module._row_from_completed_process(
+        run, ctx, timing, completed, result_file=str(result_file)
+    )
+    assert parsed["skip_reason"] == "file_transport"
+
+
+def test_multi_rank_subprocess_request_launches_fresh_mpirun_group(monkeypatch, tmp_path):
     monkeypatch.setattr(worker, "time_callable", lambda *args, **kwargs: pytest.fail("timed inproc"))
     case = _case(isolation="subprocess")
     config = dict(case.config)
@@ -310,18 +444,91 @@ def test_multi_rank_subprocess_request_is_terminal_and_never_downgraded(monkeypa
     ctx = dataclasses.replace(_ctx(tmp_path), world_size=2)
     adapter = FakeAdapter()
     run = make_run_spec(case)
+    timing = timing_config_from_case(case)
+    child_row = make_terminal_result(
+        run,
+        ctx,
+        timing,
+        status="skipped",
+        reason="unit_child_complete",
+    ).to_dict()
+    child_row_json = json.dumps(child_row, separators=(",", ":"))
+    captured = {}
+
+    def fake_run_capture(command, env, timeout_s):
+        captured["command"] = list(command)
+        captured["env"] = dict(env)
+        captured["timeout"] = timeout_s
+        return SimpleNamespace(
+            returncode=0,
+            stdout="noise\n" + isolation_module.RESULT_MARKER + child_row_json + "\n",
+            stderr="",
+        )
+
+    monkeypatch.setenv("SLURM_JOB_ID", "parent-job")
+    monkeypatch.setenv("OMPI_MCA_orte", "parent-value")
+    monkeypatch.setattr(isolation_module, "launcher_available", lambda executable: True)
+    monkeypatch.setattr(isolation_module, "_run_capture", fake_run_capture)
     payload = execute_plan(
         [PlanEntry(case=case, run=run, adapter=adapter, adapter_name="fake")],
         ctx,
         output_file=None,
+        per_candidate_timeout_s=12.5,
     )
     row = payload["results"][0]
     validate_raw_row(row)
     assert row["status"] == "skipped"
-    assert row["skip_reason"] == "unsupported_isolation:subprocess_world_size_gt1"
-    assert row["instrumentation"]["requested_isolation"] == "subprocess"
-    assert "isolation_fallback" not in row["instrumentation"]
+    assert row["skip_reason"] == "unit_child_complete"
+    command = captured["command"]
+    assert command[0] == "mpirun"
+    assert command[command.index("-np") + 1] == "2"
+    assert "--bind-to" in command
+    assert command[command.index("-m") + 1] == "moduleperf.runner.isolation"
+    assert command[-1].endswith(".result.json")
+    assert captured["timeout"] == 12.5
+    assert captured["env"][isolation_module.INPROC_ENV_VAR] == "1"
+    assert "SLURM_JOB_ID" not in captured["env"]
+    assert not any(key.startswith("OMPI_") for key in captured["env"])
     assert adapter.build_calls == 0
+
+
+def test_multi_rank_subprocess_nonzero_parent_waits_for_broadcast(monkeypatch, tmp_path):
+    case = _case(isolation="subprocess")
+    config = dict(case.config)
+    config["simulated_parallel"] = True
+    case = dataclasses.replace(case, world_size=2, config=config)
+    ctx = dataclasses.replace(_ctx(tmp_path), rank=1, world_size=2)
+    run = make_run_spec(case)
+    timing = timing_config_from_case(case)
+    child_row = make_terminal_result(
+        run,
+        ctx,
+        timing,
+        status="skipped",
+        reason="broadcast_child_row",
+    ).to_dict()
+    broadcast_calls = []
+
+    def fake_bcast(value, *, root):
+        broadcast_calls.append((value, root))
+        return child_row
+
+    monkeypatch.setenv("OMPI_COMM_WORLD_RANK", "1")
+    monkeypatch.setenv("OMPI_COMM_WORLD_SIZE", "2")
+    monkeypatch.setenv("OMPI_COMM_WORLD_LOCAL_RANK", "1")
+    monkeypatch.setattr(isolation_module, "mpi_bcast", fake_bcast)
+    monkeypatch.setattr(
+        isolation_module,
+        "_run_capture",
+        lambda *args, **kwargs: pytest.fail("nonzero parent rank launched a child"),
+    )
+    payload = execute_plan(
+        [PlanEntry(case=case, run=run, adapter=FakeAdapter(), adapter_name="fake")],
+        ctx,
+        output_file=None,
+    )
+    assert broadcast_calls == [(None, 0)]
+    assert payload["results"][0]["skip_reason"] == "broadcast_child_row"
 
 
 def test_success_with_empty_introspection_is_converted_to_failed(tmp_path, monkeypatch):

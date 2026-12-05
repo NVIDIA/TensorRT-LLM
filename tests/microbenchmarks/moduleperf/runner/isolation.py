@@ -15,11 +15,12 @@
 
 """Per-case subprocess isolation protocol.
 
-A fresh child process prevents CUPTI, JIT, autotuner, allocator, and CUDA-graph
-state from leaking between candidates.  The parent and child exchange only
-JSON; the last stdout line beginning with ``MODULEPERF_RESULT_JSON:`` is the
-result envelope.  ``MODULEPERF_INPROC=1`` is the recursion guard and also the
-child-side direct execution switch.
+A fresh child process or single-node mpirun group prevents CUPTI, JIT,
+autotuner, allocator, and CUDA-graph state from leaking between candidates.
+The parent and child exchange only JSON; rank zero writes the optional result
+file and prints a stdout line beginning with ``MODULEPERF_RESULT_JSON:``.
+``MODULEPERF_INPROC=1`` is the recursion guard and also the child-side direct
+execution switch.
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ from typing import Any, Mapping, Optional
 
 from ..specs import STATUS_FAILED, CaseSpec, RunContext, RunResult, RunSpec, TimingConfig, jsonable
 from . import report
+from .mpi import build_mpirun_command, detect_rank_info, launcher_available, mpi_bcast
 
 RESULT_MARKER = "MODULEPERF_RESULT_JSON:"
 INPROC_ENV_VAR = "MODULEPERF_INPROC"
@@ -181,39 +183,9 @@ def _subprocess_failure_row(
     return result.to_dict()
 
 
-def run_candidate_isolated(
-    run: RunSpec,
-    adapter_name: str,
-    ctx: RunContext,
-    timing: TimingConfig,
-    *,
-    timeout_s: Optional[float] = None,
-) -> dict[str, Any]:
-    """Run one candidate in a fresh subprocess and return its raw row.
-
-    P0 supports subprocess isolation for world size one.  Multi-rank
-    subprocess requests are rejected by the worker as terminal skipped rows;
-    they are never silently retimed in-process.
-    """
-    if os.environ.get(INPROC_ENV_VAR) == "1":
-        from ..adapters.registry import create_adapter
-        from .worker import run_candidate
-
-        return run_candidate(run, create_adapter(adapter_name), ctx, timing).to_dict()
-    if ctx.world_size != 1:
-        raise RuntimeError(
-            "subprocess case isolation is implemented for world_size=1 in P0; "
-            "use isolation=inproc for multi-rank cases"
-        )
-
-    work_dir = Path(ctx.work_dir)
+def _write_payload_file(payload: Mapping[str, Any], work_dir: Path) -> str:
     work_dir.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "run": run_spec_to_payload(run),
-        "adapter_name": adapter_name,
-        "ctx": run_context_to_payload(ctx),
-        "timing": timing_config_to_payload(timing),
-    }
+    work_dir = work_dir.resolve()
     payload_file = tempfile.NamedTemporaryFile(
         mode="w",
         encoding="utf-8",
@@ -222,99 +194,305 @@ def run_candidate_isolated(
         suffix=".json",
         delete=False,
     )
-    try:
-        with payload_file:
-            json.dump(payload, payload_file)
-        env = dict(os.environ)
-        env[INPROC_ENV_VAR] = "1"
-        python_path_entries = [str(Path(__file__).resolve().parents[2])]
-        python_path_entries.extend(p for p in sys.path if p)
-        if env.get("PYTHONPATH"):
-            python_path_entries.append(env["PYTHONPATH"])
-        # Preserve order while removing duplicates.
-        env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(python_path_entries))
-        command = [
-            sys.executable,
-            "-m",
-            "moduleperf.runner.isolation",
-            payload_file.name,
-        ]
+    with payload_file:
+        json.dump(payload, payload_file)
+    return payload_file.name
+
+
+def _child_environment(*, scrub_launcher: bool) -> dict[str, str]:
+    env = dict(os.environ)
+    env[INPROC_ENV_VAR] = "1"
+    if scrub_launcher:
+        # A candidate launched from inside an outer mpirun/srun group must not
+        # inherit the parent rank identity.  The child mpirun establishes a new
+        # world and writes fresh OMPI/PMI variables itself.
+        exact_keys = {
+            "RANK",
+            "WORLD_SIZE",
+            "LOCAL_RANK",
+            "OMPI_COMM_WORLD_RANK",
+            "OMPI_COMM_WORLD_SIZE",
+            "OMPI_COMM_WORLD_LOCAL_RANK",
+            "PMI_RANK",
+            "PMI_SIZE",
+            "SLURM_PROCID",
+            "SLURM_NTASKS",
+            "SLURM_LOCALID",
+            "MPI_LOCALRANKID",
+        }
+        for key in list(env):
+            if key in exact_keys or key.startswith(("OMPI_", "PMI_", "PMIX_", "SLURM_")):
+                env.pop(key, None)
+    python_path_entries = [str(Path(__file__).resolve().parents[2])]
+    python_path_entries.extend(p for p in sys.path if p)
+    if env.get("PYTHONPATH"):
+        python_path_entries.append(env["PYTHONPATH"])
+    # Preserve order while removing duplicates.
+    env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(python_path_entries))
+    return env
+
+
+def _isolation_payload(
+    run: RunSpec, adapter_name: str, ctx: RunContext, timing: TimingConfig
+) -> dict[str, Any]:
+    return {
+        "run": run_spec_to_payload(run),
+        "adapter_name": adapter_name,
+        "ctx": run_context_to_payload(ctx),
+        "timing": timing_config_to_payload(timing),
+    }
+
+
+def _timeout_row(
+    run: RunSpec,
+    ctx: RunContext,
+    timing: TimingConfig,
+    timeout_s: Optional[float],
+    exc: subprocess.TimeoutExpired,
+) -> dict[str, Any]:
+    return _subprocess_failure_row(
+        run,
+        ctx,
+        timing,
+        reason=f"subprocess_timeout:{timeout_s}",
+        instrumentation={
+            "isolation": "subprocess",
+            "stdout_tail": (exc.stdout or "")[-4000:] if isinstance(exc.stdout, str) else "",
+            "stderr_tail": (exc.stderr or "")[-4000:] if isinstance(exc.stderr, str) else "",
+        },
+    )
+
+
+def _run_capture(command: list[str], env: Mapping[str, str], timeout_s: Optional[float]):
+    return subprocess.run(
+        command,
+        env=dict(env),
+        capture_output=True,
+        text=True,
+        timeout=timeout_s if timeout_s and timeout_s > 0 else None,
+    )
+
+
+def _row_from_completed_process(
+    run: RunSpec,
+    ctx: RunContext,
+    timing: TimingConfig,
+    completed: subprocess.CompletedProcess[str],
+    *,
+    result_file: Optional[str] = None,
+) -> dict[str, Any]:
+    if completed.returncode == 0 and result_file:
         try:
-            completed = subprocess.run(
-                command,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s if timeout_s and timeout_s > 0 else None,
-            )
-        except subprocess.TimeoutExpired as exc:
+            with open(result_file, encoding="utf-8") as handle:
+                row = json.load(handle)
+            if isinstance(row, dict):
+                return row
+        except (OSError, json.JSONDecodeError):
+            pass
+    marker_line = next(
+        (
+            line
+            for line in reversed(completed.stdout.splitlines())
+            if line.startswith(RESULT_MARKER)
+        ),
+        None,
+    )
+    if completed.returncode == 0 and marker_line is not None:
+        try:
+            return json.loads(marker_line[len(RESULT_MARKER) :])
+        except json.JSONDecodeError as exc:
             return _subprocess_failure_row(
                 run,
                 ctx,
                 timing,
-                reason=f"subprocess_timeout:{timeout_s}",
-                instrumentation={
-                    "isolation": "subprocess",
-                    "stdout_tail": (exc.stdout or "")[-4000:]
-                    if isinstance(exc.stdout, str)
-                    else "",
-                    "stderr_tail": (exc.stderr or "")[-4000:]
-                    if isinstance(exc.stderr, str)
-                    else "",
-                },
+                reason=f"subprocess_result_decode_failed:{exc}",
+                instrumentation={"isolation": "subprocess"},
             )
+    return _subprocess_failure_row(
+        run,
+        ctx,
+        timing,
+        reason=f"subprocess_crashed_or_no_result:rc={completed.returncode}",
+        instrumentation={
+            "isolation": "subprocess",
+            "stdout_tail": completed.stdout[-4000:],
+            "stderr_tail": completed.stderr[-4000:],
+            "returncode": completed.returncode,
+        },
+    )
 
-        marker_line = next(
-            (
-                line
-                for line in reversed(completed.stdout.splitlines())
-                if line.startswith(RESULT_MARKER)
-            ),
-            None,
+
+def run_candidate_isolated(
+    run: RunSpec,
+    adapter_name: str,
+    ctx: RunContext,
+    timing: TimingConfig,
+    *,
+    timeout_s: Optional[float] = None,
+) -> dict[str, Any]:
+    """Run one world-size-one candidate in a fresh subprocess."""
+    if os.environ.get(INPROC_ENV_VAR) == "1":
+        from ..adapters.registry import create_adapter
+        from .worker import run_candidate
+
+        return run_candidate(run, create_adapter(adapter_name), ctx, timing).to_dict()
+    if ctx.world_size != 1:
+        raise RuntimeError(
+            "run_candidate_isolated is the world_size=1 child protocol; "
+            "use run_candidate_isolated_multi_rank for multi-rank cases"
         )
-        if marker_line is not None:
+
+    payload_path = _write_payload_file(
+        _isolation_payload(run, adapter_name, ctx, timing), Path(ctx.work_dir)
+    )
+    try:
+        command = [
+            sys.executable,
+            "-m",
+            "moduleperf.runner.isolation",
+            payload_path,
+        ]
+        try:
+            completed = _run_capture(
+                command,
+                _child_environment(scrub_launcher=False),
+                timeout_s,
+            )
+        except subprocess.TimeoutExpired as exc:
+            return _timeout_row(run, ctx, timing, timeout_s, exc)
+        return _row_from_completed_process(run, ctx, timing, completed)
+    finally:
+        try:
+            os.unlink(payload_path)
+        except OSError:
+            pass
+
+
+def run_candidate_isolated_multi_rank(
+    run: RunSpec,
+    adapter_name: str,
+    ctx: RunContext,
+    timing: TimingConfig,
+    *,
+    timeout_s: Optional[float] = None,
+) -> dict[str, Any]:
+    """Run one single-node multi-rank candidate in a fresh mpirun group.
+
+    Rank zero owns the child launch.  When the caller itself is an external
+    multi-rank group, the resulting row is broadcast so every parent rank keeps
+    the same collective control flow; otherwise the caller is the single-process
+    controller and no broadcast is needed.
+    """
+    if ctx.world_size == 1:
+        return run_candidate_isolated(run, adapter_name, ctx, timing, timeout_s=timeout_s)
+
+    parent_info = detect_rank_info()
+    parent_is_group = parent_info.world_size == ctx.world_size and parent_info.world_size > 1
+    row: Optional[dict[str, Any]] = None
+    if ctx.rank == 0:
+        if not launcher_available("mpirun"):
+            row = _subprocess_failure_row(
+                run,
+                ctx,
+                timing,
+                reason="multi_rank_subprocess_launch_error:mpirun_unavailable",
+                instrumentation={"isolation": "subprocess", "requested_world_size": ctx.world_size},
+            )
+        else:
+            payload_path: Optional[str] = None
+            result_path: Optional[str] = None
             try:
-                return json.loads(marker_line[len(RESULT_MARKER) :])
-            except json.JSONDecodeError as exc:
-                return _subprocess_failure_row(
+                payload_path = _write_payload_file(
+                    _isolation_payload(run, adapter_name, ctx, timing), Path(ctx.work_dir)
+                )
+                result_path = payload_path + ".result.json"
+                command = build_mpirun_command(
+                    ctx.world_size,
+                    [
+                        sys.executable,
+                        "-m",
+                        "moduleperf.runner.isolation",
+                        payload_path,
+                        result_path,
+                    ],
+                    allow_run_as_root=True,
+                    oversubscribe=False,
+                    bind_to_none=True,
+                )
+                try:
+                    completed = _run_capture(
+                        command,
+                        _child_environment(scrub_launcher=True),
+                        timeout_s,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    row = _timeout_row(run, ctx, timing, timeout_s, exc)
+                else:
+                    row = _row_from_completed_process(
+                        run, ctx, timing, completed, result_file=result_path
+                    )
+            except Exception as exc:
+                row = _subprocess_failure_row(
                     run,
                     ctx,
                     timing,
-                    reason=f"subprocess_result_decode_failed:{exc}",
-                    instrumentation={"isolation": "subprocess"},
+                    reason=(
+                        "multi_rank_subprocess_launch_error:"
+                        f"{type(exc).__name__}:{exc}"
+                    ),
+                    instrumentation={
+                        "isolation": "subprocess",
+                        "requested_world_size": ctx.world_size,
+                        "traceback": traceback.format_exc(limit=20),
+                    },
                 )
-        return _subprocess_failure_row(
+            finally:
+                for path in (payload_path, result_path):
+                    if path:
+                        try:
+                            os.unlink(path)
+                        except OSError:
+                            pass
+
+    if parent_is_group:
+        row = mpi_bcast(row, root=0)
+    elif ctx.rank != 0:
+        raise RuntimeError(
+            "multi-rank subprocess isolation reached a nonzero rank without an "
+            "MPI-compatible parent group"
+        )
+    if row is None:
+        row = _subprocess_failure_row(
             run,
             ctx,
             timing,
-            reason=f"subprocess_crashed_or_no_result:rc={completed.returncode}",
-            instrumentation={
-                "isolation": "subprocess",
-                "stdout_tail": completed.stdout[-4000:],
-                "stderr_tail": completed.stderr[-4000:],
-                "returncode": completed.returncode,
-            },
+            reason="multi_rank_subprocess_result_missing",
+            instrumentation={"isolation": "subprocess", "requested_world_size": ctx.world_size},
         )
-    finally:
-        try:
-            os.unlink(payload_file.name)
-        except OSError:
-            pass
+    return row
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     """Child-process entry point used by ``python -m moduleperf.runner.isolation``."""
     args = list(sys.argv[1:] if argv is None else argv)
-    if len(args) != 1:
-        print("usage: python -m moduleperf.runner.isolation <payload.json>", file=sys.stderr)
+    if len(args) not in {1, 2}:
+        print(
+            "usage: python -m moduleperf.runner.isolation <payload.json> [result.json]",
+            file=sys.stderr,
+        )
         return 2
+    try:
+        child_rank = detect_rank_info().rank
+    except Exception:
+        child_rank = 0
+    exit_code = 0
     try:
         with open(args[0], encoding="utf-8") as handle:
             payload = json.load(handle)
         run = run_spec_from_payload(payload["run"])
         ctx = run_context_from_payload(payload["ctx"])
         timing = timing_config_from_payload(payload["timing"])
-        from .mpi import detect_rank_info, initialize_device_from_local_rank
+        from .mpi import initialize_device_from_local_rank
 
         info = detect_rank_info()
         if info.world_size != ctx.world_size:
@@ -325,7 +503,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         device = ctx.device
         if str(device).startswith("cuda"):
             device = initialize_device_from_local_rank()
-        ctx = dataclasses.replace(ctx, rank=info.rank, world_size=info.world_size, device=device)
+        ctx = dataclasses.replace(
+            ctx,
+            rank=info.rank,
+            world_size=info.world_size,
+            device=device,
+            env=dict(os.environ),
+        )
 
         from ..adapters.registry import create_adapter
         from .worker import run_candidate
@@ -335,7 +519,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         ).to_dict()
     except Exception as exc:
         # Even an import/serialization failure should use the wire protocol when
-        # enough payload was available to identify the candidate.
+        # enough payload was available to identify the candidate.  Nonzero ranks
+        # still exit nonzero so mpirun cannot report a partially initialized
+        # group as a successful isolated measurement.
+        exit_code = 1 if child_rank != 0 else 0
         try:
             with open(args[0], encoding="utf-8") as handle:
                 payload = json.load(handle)
@@ -352,8 +539,20 @@ def main(argv: Optional[list[str]] = None) -> int:
         except Exception:
             print(traceback.format_exc(), file=sys.stderr)
             return 1
-    print(RESULT_MARKER + json.dumps(result, separators=(",", ":")), flush=True)
-    return 0
+    if child_rank == 0:
+        encoded = json.dumps(result, separators=(",", ":"))
+        if len(args) == 2:
+            try:
+                result_path = Path(args[1])
+                temporary = result_path.with_name(result_path.name + ".tmp")
+                with open(temporary, "w", encoding="utf-8") as handle:
+                    handle.write(encoded)
+                    handle.write("\n")
+                os.replace(temporary, result_path)
+            except OSError:
+                pass
+        print(RESULT_MARKER + encoded, flush=True)
+    return exit_code
 
 
 if __name__ == "__main__":
@@ -366,6 +565,7 @@ __all__ = [
     "case_spec_from_payload",
     "case_spec_to_payload",
     "run_candidate_isolated",
+    "run_candidate_isolated_multi_rank",
     "run_context_from_payload",
     "run_context_to_payload",
     "run_spec_from_payload",

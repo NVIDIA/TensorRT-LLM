@@ -34,7 +34,7 @@ _AXIS_ALIASES = {
 }
 
 def parse_search_spec(value: str | Sequence[str] | None) -> tuple[str, ...]:
-    """Parse ``none|backend|comm|parallel|full`` or a comma-separated axis list."""
+    """Parse ``none``/``full`` or a comma-separated adapter-axis list."""
     if value is None:
         return ()
     if isinstance(value, str):
