@@ -66,6 +66,26 @@ SMALL_TEST_GEOMETRY = {
     "top_k": 2,
 }
 
+# Production routed-expert geometries from bench_moe's built-in presets.
+DEEPSEEK_V4_1_FLASH_GEOMETRY = {
+    "hidden_size": 5120,
+    "intermediate_size": 2304,
+    "num_experts": 384,
+    "top_k": 6,
+}
+KIMI_K3_1_PRO_GEOMETRY = {
+    "hidden_size": 3584,
+    "intermediate_size": 3072,
+    "num_experts": 896,
+    "top_k": 16,
+}
+GLM_5_3_FLASH_GEOMETRY = {
+    "hidden_size": 4096,
+    "intermediate_size": 2048,
+    "num_experts": 288,
+    "top_k": 8,
+}
+
 
 @dataclass(frozen=True)
 class Fp4MoeGeometry:
@@ -109,6 +129,21 @@ FP4_MODEL_GEOMETRIES = {
             "test_modeling_v2_fp4_block_scale_moe_runner.py:238-244"
         ),
         **SMALL_TEST_GEOMETRY,
+    ),
+    "deepseek_v4_1_flash": Fp4MoeGeometry(
+        key="deepseek_v4_1_flash",
+        geometry_source="tests/microbenchmarks/bench_moe/specs.py:506-519",
+        **DEEPSEEK_V4_1_FLASH_GEOMETRY,
+    ),
+    "kimi_k3_1_pro": Fp4MoeGeometry(
+        key="kimi_k3_1_pro",
+        geometry_source="tests/microbenchmarks/bench_moe/specs.py:577-590",
+        **KIMI_K3_1_PRO_GEOMETRY,
+    ),
+    "glm_5_3_flash": Fp4MoeGeometry(
+        key="glm_5_3_flash",
+        geometry_source="tests/microbenchmarks/bench_moe/specs.py:592-605",
+        **GLM_5_3_FLASH_GEOMETRY,
     ),
 }
 

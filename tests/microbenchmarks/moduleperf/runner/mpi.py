@@ -13,11 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Single-node rank layout, launch helpers, and small collective wrappers.
+"""Rank layout, launch helpers, and small collective wrappers.
 
-The interface carries node counts explicitly so multi-node support can be added
-without changing callers.  P0 intentionally implements only one node with a
-world size of one through four.
+Layouts cover single-node and evenly populated multi-node torchrun groups up to
+``MAX_WORLD_SIZE``.  Control-plane object collectives use mpi4py under an MPI
+launcher and torch.distributed under torchrun.
 """
 
 from __future__ import annotations
@@ -27,23 +27,28 @@ import shutil
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence
 
+MAX_WORLD_SIZE = 32
+MPIRUN_MAX_RANKS_PER_NODE = 4
+
+# torchrun is the innermost launcher when its variables coexist with inherited
+# SLURM allocation variables, so RANK/WORLD_SIZE/LOCAL_RANK take precedence.
 _RANK_ENV_KEYS = (
+    "RANK",
     "OMPI_COMM_WORLD_RANK",
     "PMI_RANK",
     "SLURM_PROCID",
-    "RANK",
 )
 _SIZE_ENV_KEYS = (
+    "WORLD_SIZE",
     "OMPI_COMM_WORLD_SIZE",
     "PMI_SIZE",
     "SLURM_NTASKS",
-    "WORLD_SIZE",
 )
 _LOCAL_RANK_ENV_KEYS = (
+    "LOCAL_RANK",
     "OMPI_COMM_WORLD_LOCAL_RANK",
     "MPI_LOCALRANKID",
     "SLURM_LOCALID",
-    "LOCAL_RANK",
 )
 
 
@@ -51,8 +56,9 @@ _LOCAL_RANK_ENV_KEYS = (
 class MpiLayout:
     """Requested rank layout.
 
-    ``nodes`` is part of the contract from day one, but P0 accepts only
-    ``nodes == 1`` and ``world_size`` in the inclusive range 1..4.
+    Static torchrun rendezvous requires the same number of ranks on every
+    node.  Validation therefore requires ``nodes * ranks_per_node`` to equal
+    ``world_size`` exactly.
     """
 
     world_size: int
@@ -60,14 +66,53 @@ class MpiLayout:
     ranks_per_node: Optional[int] = None
 
     def validate(self) -> "MpiLayout":
-        if self.nodes != 1:
-            raise NotImplementedError("moduleperf P0 implements single-node execution only")
-        if self.world_size < 1 or self.world_size > 4:
-            raise ValueError("moduleperf P0 world_size must be in [1, 4]")
-        ranks_per_node = self.ranks_per_node or self.world_size
-        if ranks_per_node != self.world_size:
-            raise ValueError("single-node layout requires ranks_per_node == world_size")
-        return self
+        if self.world_size < 1 or self.world_size > MAX_WORLD_SIZE:
+            raise ValueError(f"moduleperf world_size must be in [1, {MAX_WORLD_SIZE}]")
+        if self.nodes < 1:
+            raise ValueError(f"nodes must be positive, got {self.nodes}")
+        if self.nodes > self.world_size:
+            raise ValueError(
+                f"nodes ({self.nodes}) must not exceed world_size ({self.world_size})"
+            )
+        ranks_per_node = self.ranks_per_node
+        if ranks_per_node is None:
+            if self.world_size % self.nodes != 0:
+                raise ValueError(
+                    "world_size must divide evenly across nodes when ranks_per_node "
+                    f"is not explicit; got world_size={self.world_size}, nodes={self.nodes}"
+                )
+            ranks_per_node = self.world_size // self.nodes
+        if ranks_per_node < 1:
+            raise ValueError(f"ranks_per_node must be positive, got {ranks_per_node}")
+        if self.nodes * ranks_per_node != self.world_size:
+            raise ValueError(
+                "torchrun static rendezvous requires nodes * ranks_per_node == "
+                f"world_size; got {self.nodes} * {ranks_per_node} != {self.world_size}"
+            )
+        return MpiLayout(
+            world_size=self.world_size,
+            nodes=self.nodes,
+            ranks_per_node=ranks_per_node,
+        )
+
+
+def node_count_for_world_size(world_size: int, gpus_per_node: int) -> int:
+    """Return the ceiling node count for a world size and node GPU capacity."""
+    if world_size < 1:
+        raise ValueError(f"world_size must be positive, got {world_size}")
+    if gpus_per_node < 1:
+        raise ValueError(f"gpus_per_node must be positive, got {gpus_per_node}")
+    return (int(world_size) + int(gpus_per_node) - 1) // int(gpus_per_node)
+
+
+def uniform_layout_for_world_size(world_size: int, gpus_per_node: int) -> MpiLayout:
+    """Return the validated uniform torchrun layout for a node GPU capacity."""
+    nodes = node_count_for_world_size(world_size, gpus_per_node)
+    return MpiLayout(
+        world_size=int(world_size),
+        nodes=nodes,
+        ranks_per_node=min(int(world_size), int(gpus_per_node)),
+    ).validate()
 
 
 @dataclass(frozen=True)
@@ -91,7 +136,7 @@ def _read_int_env(env: Mapping[str, str], keys: Sequence[str]) -> tuple[Optional
 
 
 def detect_rank_info(env: Optional[Mapping[str, str]] = None) -> RankInfo:
-    """Detect rank information from mpirun, SLURM, PMI, or torchrun environment."""
+    """Detect rank information from torchrun, mpirun, SLURM, or PMI environment."""
     source_env = dict(os.environ if env is None else env)
     rank, rank_key = _read_int_env(source_env, _RANK_ENV_KEYS)
     size, size_key = _read_int_env(source_env, _SIZE_ENV_KEYS)
@@ -116,6 +161,11 @@ def external_launcher_active(env: Optional[Mapping[str, str]] = None) -> bool:
     """Return True when rank/size launcher variables are present."""
     info = detect_rank_info(env)
     return info.world_size > 1 or info.source != "inprocess"
+
+
+def torchrun_launcher_active(env: Optional[Mapping[str, str]] = None) -> bool:
+    """Return True when torchrun's rank variables are authoritative."""
+    return detect_rank_info(env).source == "RANK/WORLD_SIZE"
 
 
 def mpi_rank() -> int:
@@ -176,25 +226,83 @@ def initialize_device_from_local_rank(
     return f"cuda:{device_index}"
 
 
+def configure_torchrun_environment() -> RankInfo:
+    """Mark a torchrun worker as torch.distributed-orchestrated for TRT-LLM."""
+    info = detect_rank_info()
+    if torchrun_launcher_active() and info.world_size > 1:
+        os.environ["TLLM_DISABLE_MPI"] = "1"
+    return info
+
+
+def ensure_torch_distributed() -> bool:
+    """Initialize torch.distributed for a multi-rank torchrun worker.
+
+    The composite CUDA/CPU backend lets NCCL-owning modules use the default
+    group while the harness's small object collectives stay on the CPU gloo
+    backend.  The function is a no-op outside torchrun and validates an
+    already initialized group's rank geometry.
+    """
+    info = configure_torchrun_environment()
+    if not torchrun_launcher_active() or info.world_size == 1:
+        return False
+    try:
+        import torch
+        import torch.distributed as dist
+    except ImportError as exc:
+        raise RuntimeError("torchrun moduleperf execution requires torch.distributed") from exc
+    if not dist.is_available():
+        raise RuntimeError("torchrun moduleperf execution requires torch.distributed")
+    if dist.is_initialized():
+        if dist.get_rank() != info.rank or dist.get_world_size() != info.world_size:
+            raise RuntimeError(
+                "torch.distributed rank geometry does not match torchrun: "
+                f"dist rank/world={dist.get_rank()}/{dist.get_world_size()}, "
+                f"torchrun rank/world={info.rank}/{info.world_size}"
+            )
+        return True
+    missing = [key for key in ("MASTER_ADDR", "MASTER_PORT") if not os.environ.get(key)]
+    if missing:
+        raise RuntimeError(
+            "torchrun control-plane initialization requires environment variables: "
+            + ", ".join(missing)
+        )
+    backend = "cuda:nccl,cpu:gloo" if torch.cuda.is_available() else "gloo"
+    dist.init_process_group(
+        backend=backend,
+        init_method="env://",
+        rank=info.rank,
+        world_size=info.world_size,
+    )
+    return True
+
+
+def _torch_distributed_for_collectives() -> Any:
+    ensure_torch_distributed()
+    import torch.distributed as dist
+
+    return dist
+
+
 def mpi_allgather(value: Any) -> list[Any]:
     """Gather a picklable value from all ranks.
 
-    Multi-rank P0 execution is mpirun-based and uses mpi4py for control-plane
-    object gathering.  The function is intentionally small and independent of
-    tensor payloads; CUDA/NCCL communication remains adapter/module business.
+    MPI-launched groups use mpi4py.  torchrun groups use torch.distributed
+    object collectives because their workers are not MPI processes.
     """
     info = detect_rank_info()
     if info.world_size == 1:
         return [value]
+    if torchrun_launcher_active():
+        dist = _torch_distributed_for_collectives()
+        gathered = [None for _ in range(info.world_size)]
+        dist.all_gather_object(gathered, value)
+        return list(gathered)
     try:
         from mpi4py import MPI
     except ImportError as exc:
         raise RuntimeError("multi-rank moduleperf execution requires mpi4py under mpirun") from exc
     if MPI.COMM_WORLD.Get_size() != info.world_size:
-        raise RuntimeError(
-            "mpi4py world size does not match launcher world size; "
-            "use mpirun rather than torchrun for moduleperf P0"
-        )
+        raise RuntimeError("mpi4py world size does not match launcher world size")
     return list(MPI.COMM_WORLD.allgather(value))
 
 
@@ -203,6 +311,11 @@ def mpi_bcast(value: Any, *, root: int = 0) -> Any:
     info = detect_rank_info()
     if info.world_size == 1:
         return value
+    if torchrun_launcher_active():
+        dist = _torch_distributed_for_collectives()
+        values = [value if info.rank == root else None]
+        dist.broadcast_object_list(values, src=root)
+        return values[0]
     try:
         from mpi4py import MPI
     except ImportError as exc:
@@ -210,16 +323,16 @@ def mpi_bcast(value: Any, *, root: int = 0) -> Any:
             "multi-rank moduleperf execution requires mpi4py under an MPI-compatible launcher"
         ) from exc
     if MPI.COMM_WORLD.Get_size() != info.world_size:
-        raise RuntimeError(
-            "mpi4py world size does not match launcher world size; "
-            "use mpirun or an MPI-compatible srun for moduleperf P0"
-        )
+        raise RuntimeError("mpi4py world size does not match launcher world size")
     return MPI.COMM_WORLD.bcast(value, root=root)
 
 
 def mpi_barrier() -> None:
     """Barrier across ranks; a no-op for world size one."""
     if detect_rank_info().world_size == 1:
+        return
+    if torchrun_launcher_active():
+        _torch_distributed_for_collectives().barrier()
         return
     try:
         from mpi4py import MPI
@@ -239,6 +352,12 @@ def build_mpirun_command(
 ) -> list[str]:
     """Build a single-node mpirun command without executing it."""
     layout = MpiLayout(world_size=world_size).validate()
+    if layout.world_size > MPIRUN_MAX_RANKS_PER_NODE:
+        raise ValueError(
+            "the moduleperf mpirun helper is limited to "
+            f"{MPIRUN_MAX_RANKS_PER_NODE} single-node ranks; use external torchrun "
+            "for larger or multi-node layouts"
+        )
     if not argv:
         raise ValueError("argv must not be empty")
     command = [executable]
@@ -258,22 +377,30 @@ def build_torchrun_command(
     argv: Sequence[str],
     *,
     executable: str = "torchrun",
+    nodes: int = 1,
+    ranks_per_node: Optional[int] = None,
+    node_rank: int = 0,
     master_addr: str = "127.0.0.1",
     master_port: int = 29500,
 ) -> list[str]:
-    """Build a torchrun command for interface compatibility.
-
-    P0 collective gathering is mpi4py/mpirun-based, so this helper is exported
-    for launchers and tests but is not selected by the CLI's automatic path.
-    """
-    layout = MpiLayout(world_size=world_size).validate()
+    """Build a torchrun command for a validated uniform rank layout."""
+    layout = MpiLayout(
+        world_size=world_size,
+        nodes=nodes,
+        ranks_per_node=ranks_per_node,
+    ).validate()
+    if node_rank < 0 or node_rank >= layout.nodes:
+        raise ValueError(f"node_rank must be in [0, {layout.nodes}), got {node_rank}")
+    if not argv:
+        raise ValueError("argv must not be empty")
     return [
         executable,
-        "--standalone",
         "--nnodes",
-        "1",
+        str(layout.nodes),
         "--nproc-per-node",
-        str(layout.world_size),
+        str(layout.ranks_per_node),
+        "--node-rank",
+        str(node_rank),
         "--master-addr",
         master_addr,
         "--master-port",
@@ -288,11 +415,15 @@ def launcher_available(executable: str = "mpirun") -> bool:
 
 
 __all__ = [
+    "MAX_WORLD_SIZE",
+    "MPIRUN_MAX_RANKS_PER_NODE",
     "MpiLayout",
     "RankInfo",
     "build_mpirun_command",
     "build_torchrun_command",
+    "configure_torchrun_environment",
     "detect_rank_info",
+    "ensure_torch_distributed",
     "external_launcher_active",
     "initialize_device_from_local_rank",
     "launcher_available",
@@ -302,4 +433,7 @@ __all__ = [
     "mpi_bcast",
     "mpi_rank",
     "mpi_world_size",
+    "node_count_for_world_size",
+    "torchrun_launcher_active",
+    "uniform_layout_for_world_size",
 ]

@@ -467,6 +467,7 @@ def test_multi_rank_subprocess_request_launches_fresh_mpirun_group(monkeypatch, 
 
     monkeypatch.setenv("SLURM_JOB_ID", "parent-job")
     monkeypatch.setenv("OMPI_MCA_orte", "parent-value")
+    monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
     monkeypatch.setattr(isolation_module, "launcher_available", lambda executable: True)
     monkeypatch.setattr(isolation_module, "_run_capture", fake_run_capture)
     payload = execute_plan(
@@ -488,6 +489,7 @@ def test_multi_rank_subprocess_request_launches_fresh_mpirun_group(monkeypatch, 
     assert captured["timeout"] == 12.5
     assert captured["env"][isolation_module.INPROC_ENV_VAR] == "1"
     assert "SLURM_JOB_ID" not in captured["env"]
+    assert "TLLM_DISABLE_MPI" not in captured["env"]
     assert not any(key.startswith("OMPI_") for key in captured["env"])
     assert adapter.build_calls == 0
 

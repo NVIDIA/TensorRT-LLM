@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,8 +19,12 @@ from moduleperf.runner.mpi import (
     MpiLayout,
     build_mpirun_command,
     build_torchrun_command,
+    configure_torchrun_environment,
     detect_rank_info,
     initialize_device_from_local_rank,
+    node_count_for_world_size,
+    torchrun_launcher_active,
+    uniform_layout_for_world_size,
 )
 from moduleperf.specs import MOE_CSV_COLUMNS
 
@@ -46,11 +51,11 @@ def test_registry_imports_all_adapter_stubs_cleanly():
 def test_smoke_cases_validate_and_expand_without_gpu():
     cases_dir = Path(__file__).resolve().parents[1] / "cases"
     loaded = load_cases([cases_dir / "smoke_moe.csv", cases_dir / "smoke_attention.csv"])
-    assert len(loaded) == 13
+    assert len(loaded) == 17
     plan = build_plan(loaded)
-    assert len(plan) == 13
+    assert len(plan) == 17
     payload = dry_run_payload(plan)
-    assert payload["candidate_count"] == 13
+    assert payload["candidate_count"] == 17
     assert {entry["status"] for entry in payload["candidates"]} == {"planned"}
     assert all(entry["candidate_id"].endswith("__time") for entry in payload["candidates"])
     assert {entry["adapter"] for entry in payload["candidates"]} == {
@@ -62,12 +67,28 @@ def test_smoke_cases_validate_and_expand_without_gpu():
     }
 
 
-def test_mpi_layout_is_single_node_and_size_limited():
-    assert MpiLayout(world_size=4).validate().world_size == 4
-    with pytest.raises(ValueError, match=r"\[1, 4\]"):
-        MpiLayout(world_size=5).validate()
-    with pytest.raises(NotImplementedError, match="single-node"):
-        MpiLayout(world_size=4, nodes=2).validate()
+def test_mpi_layout_supports_uniform_multi_node_up_to_ws32():
+    assert MpiLayout(world_size=4).validate().ranks_per_node == 4
+    layout = MpiLayout(world_size=8, nodes=2, ranks_per_node=4).validate()
+    assert (layout.nodes, layout.ranks_per_node) == (2, 4)
+    layout = MpiLayout(world_size=32, nodes=8, ranks_per_node=4).validate()
+    assert (layout.nodes, layout.ranks_per_node) == (8, 4)
+    with pytest.raises(ValueError, match=r"\[1, 32\]"):
+        MpiLayout(world_size=33).validate()
+    with pytest.raises(ValueError, match="divide evenly"):
+        MpiLayout(world_size=5, nodes=2).validate()
+    with pytest.raises(ValueError, match=r"nodes \* ranks_per_node == world_size"):
+        MpiLayout(world_size=5, nodes=2, ranks_per_node=3).validate()
+
+
+def test_node_count_arithmetic_is_ceiling_but_torchrun_layout_requires_exact_fill():
+    assert [node_count_for_world_size(size, 4) for size in (1, 4, 5, 8, 32)] == [1, 1, 2, 2, 8]
+    layout = uniform_layout_for_world_size(8, 4)
+    assert (layout.nodes, layout.ranks_per_node) == (2, 4)
+    layout = uniform_layout_for_world_size(3, 4)
+    assert (layout.nodes, layout.ranks_per_node) == (1, 3)
+    with pytest.raises(ValueError, match=r"2 \* 4 != 5"):
+        uniform_layout_for_world_size(5, 4)
 
 
 def test_mpirun_and_torchrun_command_builders():
@@ -76,9 +97,21 @@ def test_mpirun_and_torchrun_command_builders():
     assert mpirun[2:4] == ["-np", "2"]
     assert mpirun[-4:] == ["python3", "-m", "moduleperf", "--dry_run"]
 
-    torchrun = build_torchrun_command(2, ["train.py"])
-    assert "--nnodes" in torchrun
-    assert torchrun[torchrun.index("--nproc-per-node") + 1] == "2"
+    torchrun = build_torchrun_command(
+        8,
+        ["train.py"],
+        nodes=2,
+        ranks_per_node=4,
+        node_rank=1,
+        master_addr="gb300-0001",
+        master_port=23456,
+    )
+    assert torchrun[torchrun.index("--nnodes") + 1] == "2"
+    assert torchrun[torchrun.index("--nproc-per-node") + 1] == "4"
+    assert torchrun[torchrun.index("--node-rank") + 1] == "1"
+    assert torchrun[torchrun.index("--master-addr") + 1] == "gb300-0001"
+    assert torchrun[torchrun.index("--master-port") + 1] == "23456"
+    assert "--standalone" not in torchrun
 
 
 def test_rank_detection_from_mpi_style_env():
@@ -93,6 +126,30 @@ def test_rank_detection_from_mpi_style_env():
     assert info.world_size == 4
     assert info.local_rank == 1
     assert detect_rank_info({}).world_size == 1
+
+
+def test_torchrun_rank_wins_over_inherited_slurm_allocation_env():
+    env = {
+        "SLURM_PROCID": "1",
+        "SLURM_NTASKS": "2",
+        "SLURM_LOCALID": "0",
+        "RANK": "7",
+        "WORLD_SIZE": "8",
+        "LOCAL_RANK": "3",
+    }
+    info = detect_rank_info(env)
+    assert (info.rank, info.world_size, info.local_rank) == (7, 8, 3)
+    assert torchrun_launcher_active(env)
+
+
+def test_torchrun_environment_marks_trtllm_mpi_disabled(monkeypatch):
+    monkeypatch.setenv("RANK", "1")
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    monkeypatch.delenv("TLLM_DISABLE_MPI", raising=False)
+    info = configure_torchrun_environment()
+    assert (info.rank, info.world_size) == (1, 8)
+    assert os.environ["TLLM_DISABLE_MPI"] == "1"
 
 
 def test_duplicate_case_ids_across_input_files_fail_with_sources(tmp_path):
@@ -161,7 +218,11 @@ def test_subprocess_only_multi_rank_invocation_uses_candidate_group_controller(
 ):
     smoke = Path(__file__).resolve().parents[1] / "cases" / "smoke_moe.csv"
     with open(smoke, newline="", encoding="utf-8") as handle:
-        row = dict(list(csv.DictReader(handle))[1])
+        row = next(
+            dict(item)
+            for item in csv.DictReader(handle)
+            if item["case_id"] == "moe__inkling2_router_experts_nvfp4__ep4_rank0_t64__moe__time"
+        )
     row.update(
         {
             "case_id": "moe__inkling2_router_experts_nvfp4__small_ws4_smoke__moe__time",
