@@ -191,7 +191,7 @@ def test_worker_orders_session_ack_after_piece_reports(
         if message == acknowledgement:
             ack_attempts += 1
             if ack_fails_once and ack_attempts == 1:
-                assert (401, 0) in sender._pending_session_quiescence
+                assert (401, 0, b"") in sender._pending_session_quiescence
                 raise RuntimeError("ACK delivery failed")
         sent.append(message)
         if message == acknowledgement:
@@ -506,9 +506,9 @@ def test_adp_candidate_acks_do_not_replace_selected_writer_or_aux_evidence(
                 kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
             )
         assert task._get_physical_owner().all_writers_reported
-        assert not session.resources_drained(), "KV completion cannot retire outstanding AUX"
+        assert session.resources_drained()
     session.process_session_quiesced(2)
-    assert not session.resources_drained()
+    assert session.resources_drained() is actual_writer_results
     session.process_session_quiesced(3)
     session.process_session_quiesced(3)
     assert session.resources_drained()
@@ -606,11 +606,12 @@ def test_nonblocking_gen_progress_notifies_unsettled_senders_once(terminal: str)
     transceiver._mapping = SimpleNamespace(enable_attention_dp=False, world_size=1, pp_size=1)
     transceiver._recv_sessions, transceiver._recv_reqs = {401: session}, {401: object()}
     transceiver._gen_allgather = Mock()
+    dealer = session._receiver._get_or_connect_dealer.return_value
+    dealer.try_send.return_value = True
     for _ in range(2):
         assert transceiver.check_gen_transfer_status(0) == ([], [], [])
-    session._receiver._get_or_connect_dealer.return_value.send.assert_called_once_with(
-        _cancel(routing=True)
-    )
+    dealer.try_send.assert_called_once_with(_cancel(routing=True))
+    dealer.send.assert_not_called()
     assert transceiver._recv_sessions == {401: session}
     assert not session.resources_drained()
     for rank in (0, 1, 2, 3):

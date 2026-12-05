@@ -56,6 +56,7 @@ pytestmark = pytest.mark.cpu_only
 # hand as entry points move.
 _COLLECTIVE_COORDINATOR_CALLS = {
     "handle_errors_synced",  # dist.allreduce / tp_allgather under ADP
+    "agree_pp_handoff_stops",  # all PP owners vote before a handoff retires
     "prepare_context_schedulable",  # transceiver.prepare_context_requests consensus
     "poll_gen_transfers",  # gen transfer status consensus
     "poll_progress_when_idle",  # ctx transfer status consensus
@@ -100,6 +101,11 @@ def _recording_coordinator(calls: list) -> DisaggTransferCoordinator:
         calls.append(("align_gen_admission_across_cp", admitted))
         return admitted
 
+    def agree_pp_handoff_stops(cancel, timeout, ready, failed, pending):
+        calls.append(("agree_pp_handoff_stops", cancel, timeout, ready, failed, pending))
+        return cancel, timeout, ready, failed, pending
+
+    coordinator.agree_pp_handoff_stops = agree_pp_handoff_stops
     coordinator.admit = admit
     coordinator.align_gen_admission_across_cp = align_gen_admission_across_cp
     return coordinator
@@ -193,6 +199,7 @@ def _pp_executor(monkeypatch, calls: list, *, rank: int) -> PyExecutor:
     """Idle executor on a two-stage pipeline; rank 0 schedules, rank 1 receives
     the schedule from its predecessor and re-runs the scheduler locally."""
     executor = _idle_executor(monkeypatch, calls)
+    executor._pp_handoff_vote_idle = True
     executor.dist = Mock(
         rank=rank,
         pp_rank=rank,
@@ -238,6 +245,8 @@ _SCHEDULE_HEAD = [
     ("prepare_context_schedulable", []),
     ("poll_gen_transfers",),
     ("check_transfer_timeouts",),
+    ("inflight_cancel_active",),
+    ("fail_timed_out", []),
     ("admit", []),
     ("align_gen_admission_across_cp", []),
     # No step is in flight in an idle iteration, so no receive is deferred.
@@ -566,7 +575,7 @@ def test_insufficient_kv_fail_fast_ends_the_loop_before_the_benchmark_gate(
     calls = []
     executor = _idle_executor(monkeypatch, calls)
     executor.dist = Mock(tp_size=1, world_size=1)
-    executor.active_requests = [Mock(), Mock()]
+    executor.active_requests = [Mock(py_kv_transfer_timed_out=False) for _ in range(2)]
     executor.benchmark_req_queues_size = 2  # quoted in the error message
     executor._sync_gen_only_benchmark_has_insufficient_kv = Mock(return_value=True)
     executor._handle_errors = lambda error_msg, *, requests: calls.append(
@@ -581,8 +590,7 @@ def test_insufficient_kv_fail_fast_ends_the_loop_before_the_benchmark_gate(
 
 
 def test_executor_loop_pp_transcript_on_first_rank(monkeypatch) -> None:
-    """The PP loop admits inside schedule propagation and checks transfer
-    timeouts only on the retry and executed-batch paths. Responses are flushed
+    """An idle PP loop skips the handoff vote before schedule propagation. Responses are flushed
     from executed-batch handling or, when no batch executed, from the idle
     iteration, so buffered responses do not wait for the next executed batch."""
     calls = []
@@ -594,9 +602,11 @@ def test_executor_loop_pp_transcript_on_first_rank(monkeypatch) -> None:
             ("handle_errors_synced",),
             ("prepare_context_schedulable", []),
             ("poll_gen_transfers",),
+            ("check_transfer_timeouts",),
             ("admit", []),
             ("receive_gen_init", []),
             ("poll_progress_when_idle", "batch_is_empty=True"),
+            ("handle_timeouts_synced",),
             ("flush_pending_transfer_responses",),
             ("pace_idle",),
         ]
@@ -616,9 +626,11 @@ def test_executor_loop_pp_transcript_on_non_first_rank(monkeypatch) -> None:
             ("handle_errors_synced",),
             ("prepare_context_schedulable", []),
             ("poll_gen_transfers",),
+            ("check_transfer_timeouts",),
             ("revert_deferred_gen_init", [], []),
             ("receive_gen_init", []),
             ("poll_progress_when_idle", "batch_is_empty=True"),
+            ("handle_timeouts_synced",),
             ("flush_pending_transfer_responses",),
             ("pace_idle",),
         ]

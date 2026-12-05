@@ -43,7 +43,7 @@ from tensorrt_llm._torch.pyexecutor.sampler.ops.flashinfer import (
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.trace_log_utils import log_mem_snapshot
 from tensorrt_llm._torch.pyexecutor.workspace import EagerWorkspaceReclaimer
-from tensorrt_llm._torch.speculative import get_draft_kv_cache_manager
+from tensorrt_llm._torch.speculative import get_draft_kv_for_metadata
 from tensorrt_llm._torch.speculative.utils import get_static_draft_len
 from tensorrt_llm._utils import global_mpi_rank
 from tensorrt_llm.llmapi.llm_args import MiniMaxM3SparseAttentionConfig
@@ -1140,7 +1140,7 @@ class DecoderWarmup:
             with torch.inference_mode():
                 metadata = self._metadata.setup_attention(
                     kv_cache_manager,
-                    get_draft_kv_cache_manager(self._config.spec_config, resource_manager),
+                    get_draft_kv_for_metadata(self._config.spec_config, resource_manager),
                 )
                 warmup_prims_ts_sparse_mla(self.model, metadata)
             torch.cuda.synchronize()
@@ -1173,7 +1173,7 @@ class DecoderWarmup:
         if kv_cache_manager is None:
             return
         self._metadata.setup_attention(
-            kv_cache_manager, get_draft_kv_cache_manager(self._config.spec_config, resource_manager)
+            kv_cache_manager, get_draft_kv_for_metadata(self._config.spec_config, resource_manager)
         )
 
     def _warmup_cute_dsl_radix_topk(self) -> None:

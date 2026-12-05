@@ -656,7 +656,8 @@ def test_shutdown_retains_receive_reserved_for_blocked_publication() -> None:
         assert instance._recv_reqs[12] is not None
         assert session.status is SessionStatus.CANCELLED
         assert not session.resources_drained()
-        aux.free_slot.assert_not_called()
+        assert session.aux_slot is None
+        aux.free_slot.assert_called_once_with(3)
         session._receiver._messenger.stop.assert_not_called()
     finally:
         release.set()
@@ -664,7 +665,6 @@ def test_shutdown_retains_receive_reserved_for_blocked_publication() -> None:
     assert not thread.is_alive()
     assert not errors
     task.record_writer_result(7, True)
-    session._aux_physical_owner.record_writer_result(7, True)
     instance.shutdown()
     assert session.status is SessionStatus.CANCELLED
     aux.free_slot.assert_called_once_with(3)

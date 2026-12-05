@@ -38,7 +38,7 @@ from unittest import mock
 
 import cuda.bindings.driver as drv
 import pytest
-from parameterized import parameterized_class
+from parameterized import parameterized, parameterized_class
 
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 _ADDED_TEST_DIR = _TEST_DIR not in sys.path
@@ -557,11 +557,21 @@ class TestRemoteLevelRoundTrip(_Transport, unittest.TestCase):
             base.take_poison()
             shutil.rmtree(directory, ignore_errors=True)
 
-    def test_a_page_that_supersedes_a_remote_copy_keeps_its_retention(self) -> None:
+    @parameterized.expand(
+        [
+            ("ordinary_remote", False, True),
+            ("verified_remote", True, True),
+            ("verified_hot", True, False),
+        ]
+    )
+    def test_a_page_that_supersedes_a_remote_copy_keeps_its_retention(
+        self, _case: str, verified: bool, remote: bool
+    ) -> None:
         """The committed page takes the superseded copy's retention priority, as reusing that copy would keep it."""
         cfg = self._config(with_host=True)
         self.cfg = replace(cfg, layers=self._attention_layers())
-        self.manager = KVCacheManager(self.cfg)
+        events = base.KVCacheEventManager(max_kv_event_entries=128)
+        self.manager = KVCacheManager(self.cfg, event_manager=events)
         self.engine = FakeEngine(self.cfg)
         stream_holder = base.CachedCudaStream()
         stream = cast(CudaStream, stream_holder.handle)
@@ -580,17 +590,46 @@ class TestRemoteLevelRoundTrip(_Transport, unittest.TestCase):
         kv.commit(prompt)
         kv.stop_committing()
         kv.close()
-        self._push_to_last_level(prompt, stream)
-        # A default-priority request computes the same prompt and supersedes the remote copies with its pages.
-        kv = self.manager.create_kv_cache()
-        self.assertTrue(kv.resume(stream))
-        kv.capacity = len(prompt)
-        kv.history_length = len(prompt)
-        self.engine.execute([Step(kv, prompt, [])], stream)
-        kv.commit(prompt)
-        self.assertEqual(kv.get_page_priorities(0), [31] * 4)
-        kv.stop_committing()
-        kv.close()
+        if remote:
+            self._push_to_last_level(prompt, stream)
+        # A default-priority request computes the same tokens into its own pages.
+        group = self.manager.get_layer_group_id(LayerId(0))
+        with contextlib.closing(self.manager.create_kv_cache()) as kv:
+            self.assertTrue(kv.resume(stream))
+            kv.capacity = len(prompt)
+            kv.history_length = len(prompt)
+            self.engine.execute([Step(kv, prompt, [])], stream)
+            if verified:
+                self.assertTrue(kv._accept_received_draft_pages(group, 0, len(prompt)))
+            events.flush_iteration_events()
+            events.get_latest_events(0)
+            kv.commit(prompt)
+            self.assertEqual(kv.get_page_priorities(group), [31] * 4)
+            if verified:
+                self.assertTrue(kv._accept_received_draft_pages(group, 4, len(prompt)))
+            events.flush_iteration_events()
+            commit_events = events.get_latest_events(0)
+            kv.stop_committing()
+
+        updates = []
+        for event in commit_events:
+            data = event.data
+            if isinstance(data, base.KVCacheUpdatedData) and data.cache_level is not None:
+                updates.append(
+                    (
+                        data.block_hash,
+                        event.layer_group_id,
+                        data.cache_level.old_value,
+                        data.cache_level.new_value,
+                    )
+                )
+        if remote:
+            self.assertEqual(len({block_hash for block_hash, *_ in updates}), 4)
+            self.assertEqual(
+                [entry[1:] for entry in updates], [(group, len(self.cfg.cache_tiers) - 1, 0)] * 4
+            )
+        else:
+            self.assertEqual(updates, [])
 
     def test_dead_donor_fails_the_promotion_instead_of_reusing(self) -> None:
         """The promotion itself raises."""

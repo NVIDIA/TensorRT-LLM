@@ -142,6 +142,10 @@ methods:
         annotation: Optional[tensorrt_llm.llmapi.llm_args.DwdpConfig]
         default: null
         status: prototype
+      beam_kv_cache_scale_file:
+        annotation: Optional[str]
+        default: null
+        status: prototype
       checkpoint_loader:
         annotation: Optional[tensorrt_llm._torch.models.checkpoints.BaseCheckpointLoader]
         default: null

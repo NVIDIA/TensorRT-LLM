@@ -3,12 +3,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from tensorrt_llm._torch.disaggregation.native.auxiliary import (
-    AuxBuffer,
-    AuxBufferMeta,
-    AuxSlot,
-    build_aux_transfer_layout,
-)
+from tensorrt_llm._torch.disaggregation.native.auxiliary import AuxBuffer, AuxBufferMeta, AuxSlot
 
 pytestmark = pytest.mark.cpu_only
 
@@ -88,6 +83,7 @@ def test_aux_buffer_meta_property():
     assert len(meta.ptrs) == 4
     assert len(meta.size) == 4
     assert len(meta.item_sizes) == 4
+    assert buf.get_slot_handoff(buf.alloc_slot().id) is None
     assert meta.device == "cpu"
     # Verify sizes are positive
     assert all(s > 0 for s in meta.size)
@@ -105,6 +101,7 @@ def test_fill_slot_get_slot_tokens_round_trip():
     mock_request.prompt_len = 128
     mock_request.cached_tokens = 9
     mock_request.py_disaggregated_params = None
+    mock_request.py_disagg_handoff = None
 
     buf.fill_slot(slot.id, mock_request)
     first_tokens, draft_tokens = buf.get_slot_tokens(slot.id)
@@ -151,6 +148,7 @@ def test_aux_buffer_zero_max_draft_len_round_trip():
     mock_request.prompt_len = 16
     mock_request.cached_tokens = 0
     mock_request.py_disaggregated_params = None
+    mock_request.py_disagg_handoff = None
 
     buf.fill_slot(slot.id, mock_request)
     first_tokens, draft_tokens = buf.get_slot_tokens(slot.id)
@@ -166,22 +164,25 @@ def test_aux_buffer_zero_max_draft_len_round_trip():
         buf.fill_slot(slot.id, mock_request)
 
 
-def test_aux_transfer_layout_ctx_no_spec_gen_sa():
-    """Ctx/gen spec split: ctx max_draft_len=0, gen max_draft_len=2.
-
-    A ctx server without speculative_config publishes a zero-size draft-token
-    buffer while an SA/NGram gen server sizes it by max_draft_len. The
-    empty-source entry must be dropped from the transfer layout (nothing to
-    send), while the other buffers keep each side's own slot stride.
-    """
+def test_aux_result_between_different_draft_capacities():
+    """A context worker with no draft tokens can serve a speculative generation worker."""
     ctx = AuxBuffer(max_slot_num=4, beam_width=1, max_draft_len=0, device="cpu")
     gen = AuxBuffer(max_slot_num=4, beam_width=1, max_draft_len=2, device="cpu")
-    layout = build_aux_transfer_layout(ctx.meta, gen.meta)
+    src = ctx.alloc_slot().id
+    other = gen.alloc_slot().id
+    dst = gen.alloc_slot().id
+    request = MagicMock()
+    request.get_last_tokens.return_value = [42]
+    request.py_draft_tokens = [11, 12]
+    request.prompt_len = 16
+    request.cached_tokens = 4
+    request.py_disaggregated_params = None
+    request.py_disagg_handoff = None
+    gen.fill_slot(other, request)
+    gen.fill_slot(dst, request)
+    request.py_draft_tokens = []
+    ctx.fill_slot(src, request)
 
-    # Buffer order: [first_tokens, draft_tokens, token_counts, prompt_token_counts];
-    # the draft_tokens entry (index 1) is dropped.
-    expected_keep = [0, 2, 3]
-    np.testing.assert_array_equal(layout.src_item_sizes, ctx.meta.item_sizes[expected_keep])
-    np.testing.assert_array_equal(layout.dst_item_sizes, gen.meta.item_sizes[expected_keep])
-    np.testing.assert_array_equal(layout.src_base_ptrs, ctx.meta.ptrs[expected_keep])
-    np.testing.assert_array_equal(layout.dst_base_ptrs, gen.meta.ptrs[expected_keep])
+    gen.install_payload(dst, ctx.encode_slot(src))
+    assert gen.get_slot_data(dst) == ([42], [], (16, 4))
+    assert gen.get_slot_data(other) == ([42], [11, 12], (16, 4))

@@ -8358,6 +8358,7 @@ class BaseLlmArgs(StrictBaseModel):
             config_dict = {}
         elif not isinstance(config_dict, dict):
             raise ConfigInputError("Configuration file root must be a mapping.")
+        resolve_beam_scale_path(config_dict, yaml_path)
         return cls(**config_dict)
 
     @field_validator("gpus_per_node", mode='before')
@@ -9247,6 +9248,16 @@ class TorchLlmArgs(BaseLlmArgs):
         "Keep the whole embedding table on every tensor-parallel rank instead of a vocabulary shard, so a "
         "lookup needs no all-reduce (costs vocab_size x hidden_size more memory per GPU). Used by "
         "Qwen3-Next / Qwen3.5 models without attention DP.",
+        status="prototype")
+
+    beam_kv_cache_scale_file: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        telemetry=False,
+        description=
+        "Path to the calibrated FP8 KV-cache scale JSON for checkpoint_format='beam_nvfp4'. "
+        "Relative paths in a serving YAML are resolved beside that YAML. "
+        "TRTLLM_MODELING_V2_KV_CACHE_SCALES overrides this file.",
         status="prototype")
 
     checkpoint_loader: Optional[object] = Field(
@@ -10329,22 +10340,6 @@ class TorchLlmArgs(BaseLlmArgs):
                 assert self.speculative_config.max_draft_len > 0, "PARD max_draft_len must be > 0"
 
             if isinstance(self.speculative_config, DFlashDecodingConfig):
-                if (self.cache_transceiver_config is not None
-                        and self.cache_transceiver_config.backend is not None):
-                    # The transceiver moves the target KV cache, but the
-                    # drafter's context is built from target hidden states
-                    # during prefill and is not transferred with it, so a
-                    # generation server drafts without the prompt. Drafts are
-                    # verified against the target, so this costs acceptance
-                    # rather than correctness: warn, do not reject.
-                    logger.warning(
-                        "DFlash acceptance is degraded under disaggregated "
-                        "serving: the cache transceiver moves the target KV "
-                        "cache, but the drafter's context is built during "
-                        "prefill and is not transferred, so a generation "
-                        "server drafts without the prompt context. Output is "
-                        "unaffected; expect a lower acceptance rate than the "
-                        "same configuration run aggregated.")
                 assert self.speculative_config.max_draft_len > 0, "DFlash max_draft_len must be > 0"
                 # A Hugging Face repo id is not readable yet: both calls below
                 # then run without the drafter's config.json (the budget check
@@ -10551,6 +10546,27 @@ class TorchLlmArgs(BaseLlmArgs):
         if beam_loader and self.modeling_v2 != "require":
             raise ValueError(
                 "Beam NVFP4 checkpoint loading requires modeling_v2='require'")
+        if self.beam_kv_cache_scale_file is not None and (
+                self.checkpoint_format != "beam_nvfp4"
+                or self.kv_cache_config.dtype != "fp8"):
+            raise ValueError(
+                "beam_kv_cache_scale_file requires checkpoint_format='beam_nvfp4' "
+                "and kv_cache_config.dtype='fp8'")
+        if self.beam_kv_cache_scale_file is not None:
+            self.beam_kv_cache_scale_file = os.path.abspath(
+                self.beam_kv_cache_scale_file)
+        if self.checkpoint_format == "beam_nvfp4" and self.kv_cache_config.dtype == "fp8":
+            from tensorrt_llm._torch.models.checkpoints.beam.checkpoint_loader import (
+                KV_CACHE_SCALES_ENV, resolve_kv_cache_scales)
+            table = resolve_kv_cache_scales(self.beam_kv_cache_scale_file)
+            if table is None:
+                raise ValueError(
+                    "Beam FP8 KV cache requires beam_kv_cache_scale_file or "
+                    f"{KV_CACHE_SCALES_ENV}")
+            if isinstance(self.speculative_config,
+                          DFlashDecodingConfig) and table["draft"] is None:
+                raise ValueError(
+                    f"{table['source']}: missing 'draft' scales for DFlash")
         return self
 
     @model_validator(mode="after")
@@ -10848,6 +10864,15 @@ def build_cli_config(config_name: str, **values: Any) -> BaseModel:
     })
 
 
+def resolve_beam_scale_path(config: dict, yaml_path: Union[str, Path,
+                                                           None]) -> None:
+    """Resolve the recipe's calibration file before passing arguments to workers."""
+    path = config.get("beam_kv_cache_scale_file")
+    if yaml_path is not None and isinstance(path, str) and path:
+        config["beam_kv_cache_scale_file"] = str(
+            (Path(yaml_path).absolute().parent / path).resolve())
+
+
 def update_llm_args_with_extra_dict(
         llm_args: Dict,
         llm_args_dict: Dict,
@@ -10864,6 +10889,7 @@ def update_llm_args_with_extra_dict(
     If `explicit_cli_keys` is None, YAML wins on conflicts.
     """
     llm_args_dict = dict(llm_args_dict)
+    resolve_beam_scale_path(llm_args_dict, extra_llm_api_options)
 
     # CLI scalar -> nested KvCacheConfig field. Callers add the CLI scalar
     # name to `explicit_cli_keys` to make it win over YAML's same-named

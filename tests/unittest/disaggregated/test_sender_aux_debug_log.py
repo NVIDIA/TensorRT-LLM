@@ -55,7 +55,7 @@ def test_aux_delivery_does_not_format_write_meta_when_debug_disabled(
     sender._thread_local = threading.local()
     sender._pending_settlements = [{}]
     sender._send_task_queues = [queue.Queue()]
-    sender._deliver_aux_to_agent = Mock()
+    sender._send_aux_result = Mock()
     task = Mock()
     write_meta = _aux_write_meta(task)
     sender._send_task_queues[0].put(write_meta)
@@ -72,5 +72,5 @@ def test_aux_delivery_does_not_format_write_meta_when_debug_disabled(
 
     sender._process_task_queue(0)
 
-    sender._deliver_aux_to_agent.assert_called_once_with(write_meta)
+    sender._send_aux_result.assert_called_once_with(write_meta)
     task.fail.assert_not_called()

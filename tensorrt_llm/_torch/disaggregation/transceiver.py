@@ -417,6 +417,8 @@ class _CancelledGenReceive:
 class KvCacheTransceiverV2(KvCacheTransceiver):
     # GEN idle-poll skip state; _init_gen_idle_poll sets the instance values.
     _gen_idle_poll_skip: bool = False
+    _verify_draft_page_reuse: bool = False
+    _draft_reuse_groups: frozenset[int] = frozenset()
     _gen_idle_agreed: bool = False
     # Helix GEN idle probe; _init_sync_policy sets the instance value.
     _gen_idle_probe: bool = False
@@ -438,7 +440,20 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         dist: Distributed,
         kv_cache_manager: KVCacheManagerV2,
         cache_transceiver_config: CacheTransceiverConfig,
+        cache_identity: Optional[dict] = None,
+        context_state_exporter: Optional[Callable[[LlmRequest], Optional[dict]]] = None,
+        context_state_validator: Optional[Callable[[LlmRequest], Optional[str]]] = None,
+        verify_draft_page_reuse: bool = False,
     ):
+        """``cache_identity`` is the semantic identity peers must match before any transfer;
+        draft layers the KV cache manager owns travel with the target's pages.
+        ``context_state_exporter`` returns the model's handoff record for a finished context
+        request (a dict, see ``native.auxiliary.encode_handoff_record``); it travels in the
+        request's auxiliary slot, inside the same transfer session as the KV pages.
+        ``context_state_validator`` checks the received record on the generation side once
+        the session completes, before the request becomes transmission-complete, and
+        returns an error message to fail the request, else None.
+        """
         if not isinstance(kv_cache_manager, KVCacheManagerV2):
             raise ValueError(
                 "KvCacheTransceiverV2 does not support KV cache manager V1. "
@@ -510,6 +525,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     )
         self._agent_recovery = recovery_enabled
         self._reuse_adapter: CacheReuseAdapter = create_cache_reuse_adapter(kv_cache_manager)
+        self._context_state_exporter = context_state_exporter
+        self._context_state_validator = context_state_validator
+        # Every session then moves the auxiliary slot, which carries the handoff record.
+        self._transfer_handoff_aux = (
+            context_state_exporter is not None or context_state_validator is not None
+        )
 
         self._device_id = torch.cuda.current_device()
         logger.info(f"device_id: {self._device_id} in KvCacheTransceiverV2")
@@ -546,6 +567,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 # arena shared by send and receive); 0 disables it.
                 agent_buffer_size_mb=cache_transceiver_config.kv_cache_bounce_size_mb,
                 agent_bounce_params=cache_transceiver_config.agent_bounce_params,
+                cache_identity=cache_identity,
+                transfer_handoff_aux=self._transfer_handoff_aux,
                 rank_info_auth_key=cache_transceiver_config._rank_info_auth_key,
                 recovery_fatal_callback=(
                     self._fail_unproven_transfer if recovery_enabled else None
@@ -579,6 +602,22 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         self._cancelled_receive_fences: dict[int, dict[int, _CancelledReceiveFence]] = {}
         self._wait_reqs = {}
         self._page_table = self._transfer_worker.page_table
+        self._verify_draft_page_reuse = verify_draft_page_reuse
+        if verify_draft_page_reuse:
+            # Use native buffer membership: the peer's global layer identifiers can be synthetic.
+            draft_layers = {
+                kv_cache_manager.layer_offsets[layer] for layer in kv_cache_manager.draft_layer_ids
+            }
+            self._draft_reuse_groups = frozenset(
+                idx
+                for idx, buffers in enumerate(kv_cache_manager.impl.buffer_grouping)
+                if any(int(buffer.layer_id) in draft_layers for buffer in buffers)
+            )
+            if any(
+                not self._page_table.layer_groups[idx].pool_views
+                for idx in self._draft_reuse_groups
+            ):
+                self._draft_reuse_groups = frozenset()
         try:
             self._enable_pipelined_transfer = self._resolve_pipelined_transfer(
                 cache_transceiver_config
@@ -965,6 +1004,15 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             else [0] * len(layer_groups)
         )
 
+        if is_gen_only and self._verify_draft_page_reuse:
+            req.py_disagg_draft_skipped_blocks = (
+                {idx: cached_per_lg[idx] // tpb for idx in self._draft_reuse_groups}
+                if self._draft_reuse_groups
+                and transfer_len == req.prompt_len
+                and not excluded_pool_views
+                else None
+            )
+
         empty = np.array([], dtype=np.int64)
         groups = []
         kinds = [lg.kind for lg in layer_groups]
@@ -1049,6 +1097,65 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             )
             self._context_first_ownership_logged = True
         return True
+
+    def _accept_context_state(self, session: RxSessionBase, req: LlmRequest) -> bool:
+        """Read a completed session's handoff record into ``req`` and validate it.
+
+        Runs once the session (KV pages and auxiliary slot) has completed and before the
+        request becomes transmission-complete, so a record that does not fit fails the
+        request before any received state is used. Every rank receives the same record from
+        its peer rank and checks it against the same local state.
+        """
+        if not getattr(self, "_transfer_handoff_aux", False):
+            return True
+        session.unpack_handoff(req)
+        validator = getattr(self, "_context_state_validator", None)
+        error = validator(req) if validator is not None else None
+        if error is None and self._verify_draft_page_reuse:
+            draft = req.py_disagg_handoff and req.py_disagg_handoff["draft"]
+            skipped_blocks = req.py_disagg_draft_skipped_blocks
+            valid = False
+            if draft is not None and skipped_blocks:
+                # A completely cached prompt can have no writer. Its pages must still carry
+                # their own evidence. Any newly published row needs a verified write.
+                tpb = self._reuse_adapter.tokens_per_block
+                valid = session.kv_write_verified() or all(
+                    skipped * tpb == req.prompt_len for skipped in skipped_blocks.values()
+                )
+            if valid and skipped_blocks:
+                cache = self._kv_cache_manager.kv_cache_map[req.py_request_id]
+                for group, skipped in skipped_blocks.items():
+                    if not cache._accept_received_draft_pages(group, skipped, req.prompt_len):
+                        valid = False
+            if draft is not None and not valid:
+                req.py_disagg_handoff["draft"] = None
+                error = validator(req) if validator is not None else None
+        if error is None:
+            return True
+        logger.error(
+            f"Disagg generation request {req.py_request_id}: rejecting the received context "
+            f"handoff before decoding: {error}"
+        )
+        return False
+
+    def _agree_draft_history(self, requests: list[LlmRequest]) -> None:
+        """All generation ranks choose private history if any shard lacks valid draft rows."""
+        if not self._gen_need_sync:
+            return
+        failed, private = [], []
+        for req in requests:
+            if req.state == LlmRequestState.DISAGG_TRANS_ERROR:
+                failed.append(req.py_request_id)
+            elif req.py_disagg_handoff is None or req.py_disagg_handoff["draft"] is None:
+                private.append(req.py_request_id)
+        votes = self._gen_allgather((failed, private))
+        failed_ids = self._union([errors for errors, _ in votes])
+        private_ids = self._union([ids for _, ids in votes])
+        for req in requests:
+            if req.py_request_id in failed_ids:
+                req.state = LlmRequestState.DISAGG_TRANS_ERROR
+            elif req.py_request_id in private_ids and req.py_disagg_handoff is not None:
+                req.py_disagg_handoff["draft"] = None
 
     def _ctx_consensus(self, local_ids: list) -> list:
         # TP consensus: ensure all TP ranks have peer info
@@ -1493,7 +1600,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 if self._ownership_blocks_retirement(session):
                     if isinstance(session, RxSession):
                         try:
-                            session.notify_cancel()
+                            session.notify_cancel(nonblocking=True)
                         except RuntimeError as error:
                             # Notification failure is not retirement evidence.
                             # Keep the owner under its original grace deadline.
@@ -1502,6 +1609,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                                 f"retaining resources and retrying: {error}\n{traceback.format_exc()}"
                             )
                     continue
+                if isinstance(session, RxSession):
+                    session.progress_cancel_notification()
                 if self._retirement_blocked(session):
                     continue
                 failed.append(rid)
@@ -1601,16 +1710,12 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
     def _retirement_blocked(cls, session: object) -> bool:
         """Whether a terminal session must stay open for an accessor that may still be active.
 
-        Besides ownership-held resources, this covers a failed receive whose
-        other writers have not all reported yet (see
-        ``RxSession.failed_receive_awaits_writers``).
+        Legacy receives also retain their KV and auxiliary destinations while
+        a writer can still access them.
         """
-        if cls._ownership_blocks_retirement(session):
-            return True
-        return isinstance(session, RxSession) and (
-            session.failed_receive_awaits_writers()
-            or (session.status == SessionStatus.CANCELLED and session.has_transferring_tasks())
-        )
+        if isinstance(session, RxSession):
+            return session.has_transferring_tasks()
+        return cls._ownership_blocks_retirement(session)
 
     def _close_session_or_raise(self, session: object, rid: int, outcome: str) -> None:
         """Close one terminal session or fail-stop instead of diverging locally."""
@@ -1635,6 +1740,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             deadline = started_at + timeout_s
             session.cancel()
             while self._retirement_blocked(session):
+                if isinstance(session, RxSession):
+                    session.progress_cancel_notification()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     if recovery_enabled:
@@ -1743,7 +1850,13 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         """Pack aux and set context phase params. Call after the last slice."""
         rid = get_unique_rid(req)
         assert rid is not None
-        if self._need_aux_transfer(req):
+        handoff_aux = getattr(self, "_transfer_handoff_aux", False)
+        if handoff_aux:
+            # Frozen now, after the context forward and before the request's model-side
+            # state can be recycled; the generation worker validates it on arrival.
+            exporter = self._context_state_exporter
+            req.py_disagg_handoff = exporter(req) if exporter is not None else None
+        if self._need_aux_transfer(req) or handoff_aux:
             session.pack_aux(req)
             session.send_aux()
         req.context_phase_params = ContextPhaseParams(
@@ -1927,6 +2040,15 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
 
     @nvtx_range("KvCacheTransceiverV2.request_and_receive_sync")
     def request_and_receive_sync(self, req: LlmRequest) -> None:
+        try:
+            self._request_and_receive_sync(req)
+        finally:
+            # Synchronous admissions are aligned. Vote after session cleanup, even on failure,
+            # so another generation rank cannot wait alone or import a cursor on its own.
+            if self._verify_draft_page_reuse:
+                self._agree_draft_history([req])
+
+    def _request_and_receive_sync(self, req: LlmRequest) -> None:
         # Before anything that can return or raise: every rank requests the
         # same receives, so they all resume status polling together.
         self._gen_idle_agreed = False
@@ -1977,7 +2099,9 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             self._recv_reqs[rid] = req
             result = session.wait_complete(blocking=True)
 
-            if result == WaitResult.COMPLETED:
+            if result == WaitResult.COMPLETED and not self._accept_context_state(session, req):
+                req.state = LlmRequestState.DISAGG_TRANS_ERROR
+            elif result == WaitResult.COMPLETED:
                 # Verified-range reuse admission (local verdict; this
                 # blocking path has no cross-rank outcome consensus).
                 req.py_kv_transfer_verified = session.kv_write_verified()
@@ -2037,6 +2161,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         """Retry close for synchronous receives left open by the blocking call."""
         retired = False
         for rid, session in list(self._recv_sessions.items()):
+            if isinstance(session, RxSession):
+                session.progress_cancel_notification()
             if self._retirement_blocked(session) or session.close() is False:
                 continue
             req = self._recv_reqs.pop(rid)
@@ -2437,7 +2563,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             if rid in start_failures:
                 session = self._recv_sessions.get(rid)
                 if session is not None and self._retirement_blocked(session):
-                    session.notify_cancel()
+                    session.notify_cancel(nonblocking=True)
                     continue
                 failed.append(rid)
                 continue
@@ -2461,6 +2587,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                         failed.append(rid)
             elif result == WaitResult.COMPLETED:
                 req = self._recv_reqs[rid]
+                if not self._accept_context_state(session, req):
+                    # Received, but the handoff record does not fit: fail the request
+                    # through the consensus below rather than decode from it.
+                    failed.append(rid)
+                    continue
                 if session.transfer_end_time is not None:
                     req.set_kv_cache_transfer_end(session.transfer_end_time)
                 req.set_kv_cache_transfer_local_size(session.kv_cache_size_bytes)
@@ -2527,6 +2658,8 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                     kv_cache_size=total_size,
                 )
 
+        if completed and self._verify_draft_page_reuse:
+            self._agree_draft_history([self._recv_reqs[rid] for rid in completed])
         for rid in completed:
             session = self._recv_sessions[rid]
             req = self._recv_reqs[rid]
