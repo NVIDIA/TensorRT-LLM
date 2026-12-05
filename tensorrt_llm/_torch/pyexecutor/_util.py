@@ -4647,6 +4647,11 @@ class KvCacheCreator:
                 early_donor = getattr(kv_cache_manager, "remote_donor", None)
             self._handed_remote_donor, self._remote_donor = early_donor, None
         try:
+            if has_separate_one_model_draft and not estimating_kv_cache:
+                draft_kv_cache_config = (
+                    self._cover_target_tokens_with_draft_budget(
+                        kv_cache_manager, self_kv_cache_config,
+                        draft_kv_cache_config))
             draft_kv_cache_manager, cross_kv_cache_manager = (
                 self._build_secondary_managers(
                     has_separate_one_model_draft, original_max_seq_len,
@@ -4687,6 +4692,46 @@ class KvCacheCreator:
                 and compression_manager.uses_iteration_lifecycle):
             resources[ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER] = (
                 compression_manager)
+
+    def _cover_target_tokens_with_draft_budget(
+        self, kv_cache_manager, target_kv_cache_config: KvCacheConfig,
+        draft_kv_cache_config: Optional[KvCacheConfig]
+    ) -> Optional[KvCacheConfig]:
+        """Raise the separate draft pool's GPU budget to hold every token the
+        built target pool holds.
+
+        The scheduler admits on the target pool alone, and a draft pool that
+        fills first fails the draft resize in prepare_resources, fatal to every
+        rank. The proportional split gives the draft the token count the
+        target's cost model predicts, but the target can hold more (its fixed
+        cost is an upper bound). The difference is usually a few MiB of draft
+        pages.
+        """
+        if (draft_kv_cache_config is None
+                or not draft_kv_cache_config.max_gpu_total_bytes
+                or not isinstance(kv_cache_manager, KVCacheManagerV2)
+                or os.environ.get("TLLM_DRAFT_KV_GPU_BUDGET_GIB")):
+            return draft_kv_cache_config
+        draft_cost = self._get_draft_cache_cost(
+            target_kv_cache_config, use_separate_draft_kv_cache=True)
+        if draft_cost is None or draft_cost.slope <= 0:
+            return draft_kv_cache_config
+        # The pool's whole capacity: the upper bound is the largest the C++
+        # clamp's 32-bit argument takes after the manager's extra tokens.
+        target_tokens = int(
+            kv_cache_manager.get_num_available_tokens(
+                token_num_upper_bound=(1 << 30)))
+        needed = draft_cost.slope * target_tokens + draft_cost.intercept
+        budget = int(draft_kv_cache_config.max_gpu_total_bytes)
+        if needed <= budget:
+            return draft_kv_cache_config
+        logger.info(
+            f"Raising the draft KV cache GPU budget from {budget / GB:.3f} "
+            f"GiB to {needed / GB:.3f} GiB to hold the target pool's "
+            f"{target_tokens} tokens ({draft_cost.slope} bytes/token + "
+            f"{draft_cost.intercept} bytes fixed cost).")
+        return draft_kv_cache_config.model_copy(
+            update={"max_gpu_total_bytes": int(needed)})
 
     def _build_secondary_managers(
         self, has_separate_one_model_draft: bool, original_max_seq_len: int,
