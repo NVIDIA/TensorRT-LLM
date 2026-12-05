@@ -388,6 +388,201 @@ class TestCaptureReplayStaticTensors:
         if kind == "decoder":
             assert names.count("trtllm::model_forward") == runner.WARMUP_STEPS + 1
 
+    def test_capture_skips_warmup_forwards_after_stable_warmup_pass(self) -> None:
+        """With skip_capture_warmup=True after a warmup-only pass whose buffers stayed stable,
+        capture() runs zero eager forwards before stream capture and replays identically."""
+        batch_size = 1
+        runner = create_mock_cuda_graph_runner(batch_size, use_mrope=False)
+        key = KeyType(batch_size=batch_size, draft_len=0)
+        num_tokens = runner._get_num_tokens_for_key(key)
+        attn_metadata = _MetadataStub(1)
+        capturing: list[bool] = []
+
+        def forward_fn(inputs: dict) -> torch.Tensor:
+            capturing.append(torch.cuda.is_current_stream_capturing())
+            return inputs["input_ids"].clone() + inputs["position_ids"][...,].clone()
+
+        runner.is_warmup_only = True
+        runner.capture(
+            key, forward_fn, self._make_inputs(attn_metadata, num_tokens, batch_size, value=5)
+        )
+        runner.is_warmup_only = False
+        capturing.clear()
+
+        runner.skip_capture_warmup = True
+        runner.capture(
+            key, forward_fn, self._make_inputs(attn_metadata, num_tokens, batch_size, value=5)
+        )
+        assert capturing == [True]
+
+        logits_cuda_graph = runner.replay(
+            key, self._make_inputs(attn_metadata, num_tokens, batch_size, value=2)
+        )
+        logits_eager = forward_fn(self._make_inputs(attn_metadata, num_tokens, batch_size, value=2))
+        torch.testing.assert_close(logits_cuda_graph, logits_eager)
+
+    def test_capture_retains_warmup_when_shared_buffer_resizes_after_warmup_pass(self) -> None:
+        """When a later shape's warmup-only forward reallocates a shared metadata buffer,
+        Pass 2 retains WARMUP_STEPS eager forwards for the earlier shape whose state went stale."""
+        runner = create_mock_cuda_graph_runner(2, use_mrope=False)
+        key_large = KeyType(batch_size=2, draft_len=0)
+        key_small = KeyType(batch_size=1, draft_len=0)
+        shared_ws = torch.zeros(16, device="cuda", dtype=torch.uint8)
+        meta_large = SimpleNamespace(cuda_graph_workspace=shared_ws)
+        meta_small = SimpleNamespace(cuda_graph_workspace=shared_ws)
+
+        def warmup_large(inputs: dict) -> torch.Tensor:
+            return inputs["input_ids"].clone() + inputs["position_ids"][...,].clone()
+
+        def warmup_small_grows(inputs: dict) -> torch.Tensor:
+            # Grow the shared workspace storage after key_large already finished Pass 1.
+            new_ws = torch.zeros(1 << 16, device="cuda", dtype=torch.uint8)
+            meta_large.cuda_graph_workspace = new_ws
+            meta_small.cuda_graph_workspace = new_ws
+            return inputs["input_ids"].clone() + inputs["position_ids"][...,].clone()
+
+        runner.is_warmup_only = True
+        runner.capture(
+            key_large,
+            warmup_large,
+            self._make_inputs(meta_large, runner._get_num_tokens_for_key(key_large), 2, value=5),
+        )
+        runner.capture(
+            key_small,
+            warmup_small_grows,
+            self._make_inputs(meta_small, runner._get_num_tokens_for_key(key_small), 1, value=5),
+        )
+        runner.is_warmup_only = False
+        runner.skip_capture_warmup = True
+
+        capturing_large: list[bool] = []
+        capturing_small: list[bool] = []
+
+        def capture_large(inputs: dict) -> torch.Tensor:
+            capturing_large.append(torch.cuda.is_current_stream_capturing())
+            return inputs["input_ids"].clone() + inputs["position_ids"][...,].clone()
+
+        def capture_small(inputs: dict) -> torch.Tensor:
+            capturing_small.append(torch.cuda.is_current_stream_capturing())
+            return inputs["input_ids"].clone() + inputs["position_ids"][...,].clone()
+
+        runner.capture(
+            key_large,
+            capture_large,
+            self._make_inputs(meta_large, runner._get_num_tokens_for_key(key_large), 2, value=5),
+        )
+        runner.capture(
+            key_small,
+            capture_small,
+            self._make_inputs(meta_small, runner._get_num_tokens_for_key(key_small), 1, value=5),
+        )
+        # key_large's Pass 1 workspace was replaced by key_small; key_small's own forward grew it.
+        assert capturing_large == [False] * runner.WARMUP_STEPS + [True]
+        assert capturing_small == [False] * runner.WARMUP_STEPS + [True]
+
+    def test_capture_skips_warmup_when_only_graph_temporary_attrs_rebind(self) -> None:
+        """Per-forward memo tensors listed in graph_temporary_attrs (such as DSA's pool-view
+        memo) do not mark a key unstable, so Pass 2 still skips its eager warmup forward."""
+        from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import (
+            DSAtrtllmAttentionMetadata,
+        )
+
+        assert "_cached_req_idx_gen" in DSAtrtllmAttentionMetadata.graph_temporary_attrs
+        batch_size = 1
+        runner = create_mock_cuda_graph_runner(batch_size, use_mrope=False)
+        key = KeyType(batch_size=batch_size, draft_len=0)
+        num_tokens = runner._get_num_tokens_for_key(key)
+
+        class _MemoMetadata:
+            graph_temporary_attrs = DSAtrtllmAttentionMetadata.graph_temporary_attrs
+
+            def __init__(self) -> None:
+                self.stable_buf = torch.zeros(4, device="cuda", dtype=torch.int32)
+                self._cached_req_idx_gen = torch.zeros(1, device="cuda", dtype=torch.int32)
+
+        meta = _MemoMetadata()
+        capturing: list[bool] = []
+
+        def forward_fn(inputs: dict) -> torch.Tensor:
+            # Rebind a fresh memo tensor on every forward, as DSA's _ensure_pool_view_cached does.
+            meta._cached_req_idx_gen = torch.ones(1, device="cuda", dtype=torch.int32)
+            capturing.append(torch.cuda.is_current_stream_capturing())
+            return inputs["input_ids"].clone() + inputs["position_ids"][...,].clone()
+
+        runner.is_warmup_only = True
+        runner.capture(key, forward_fn, self._make_inputs(meta, num_tokens, batch_size, value=5))
+        runner.is_warmup_only = False
+        capturing.clear()
+
+        runner.skip_capture_warmup = True
+        runner.capture(key, forward_fn, self._make_inputs(meta, num_tokens, batch_size, value=5))
+        assert capturing == [True]
+
+    @pytest.mark.parametrize(
+        "rank_needs,use_reducer",
+        [
+            ([True], False),
+            ([False], False),
+            ([False, True], True),
+            ([False, False], True),
+        ],
+        ids=["single_needs", "single_ready", "two_rank_mixed", "two_rank_ready"],
+    )
+    def test_capture_spec_metadata_warmup_and_rank_agreement(
+        self, rank_needs: list[bool], use_reducer: bool
+    ) -> None:
+        """capture() honors spec_metadata.requires_capture_warmup() and reduces per-rank
+        eligibility through skip_capture_warmup_agree_fn so peers run the same forward count."""
+        batch_size = 1
+        key = KeyType(batch_size=batch_size, draft_len=0)
+
+        class _SpecMetaStub:
+            def __init__(self, needs_warmup: bool) -> None:
+                self._needs = needs_warmup
+
+            def requires_capture_warmup(self) -> bool:
+                return self._needs
+
+        group_can_skip = all(not need for need in rank_needs)
+        observed_capturing: list[list[bool]] = []
+        for need in rank_needs:
+            runner = create_mock_cuda_graph_runner(batch_size, use_mrope=False)
+            num_tokens = runner._get_num_tokens_for_key(key)
+            attn_metadata = _MetadataStub(1)
+            spec_metadata = _SpecMetaStub(need)
+            inputs = {
+                **self._make_inputs(attn_metadata, num_tokens, batch_size, value=5),
+                "spec_metadata": spec_metadata,
+            }
+
+            def forward_fn(inp: dict, _capturing: list[bool] | None = None) -> torch.Tensor:
+                if _capturing is not None:
+                    _capturing.append(torch.cuda.is_current_stream_capturing())
+                return inp["input_ids"].clone() + inp["position_ids"][...,].clone()
+
+            runner.is_warmup_only = True
+            runner.capture(key, forward_fn, inputs)
+            runner.is_warmup_only = False
+
+            runner.skip_capture_warmup = True
+            seen_local: list[bool] = []
+            if use_reducer:
+
+                def agree_fn(local_can_skip: bool, _seen: list[bool] = seen_local) -> bool:
+                    _seen.append(local_can_skip)
+                    return group_can_skip
+
+                runner.skip_capture_warmup_agree_fn = agree_fn
+
+            capturing: list[bool] = []
+            runner.capture(key, lambda inp, _c=capturing: forward_fn(inp, _c), inputs)
+            if use_reducer:
+                assert seen_local == [not need]
+            observed_capturing.append(capturing)
+
+        expected = [True] if group_can_skip else [False] * runner.WARMUP_STEPS + [True]
+        assert observed_capturing == [expected] * len(rank_needs)
+
 
 class TestEngineBuffersAsStaticInputs:
     """With static_input_ids / static_position_ids, the graphs' static inputs are views of the engine's own buffers:
@@ -471,8 +666,11 @@ class TestEngineBuffersAsStaticInputs:
 class _MetadataStub:
     """Metadata stand-in with one graph-visible CUDA tensor; the strict check walks vars()."""
 
-    def __init__(self, value: int):
+    def __init__(self, value: int) -> None:
         self.some_buf = torch.full((1,), value, device="cuda", dtype=torch.int32)
+
+    def requires_capture_warmup(self) -> bool:
+        return False
 
 
 class _DraftReplayMetadataStub(TrtllmAttentionMetadata):

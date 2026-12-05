@@ -67,6 +67,18 @@ if TYPE_CHECKING:
     from .metadata import DecoderMetadata
 
 
+def _skip_capture_warmup_override() -> bool | None:
+    """Override for dropping Pass 2's per-shape eager warmup forward:
+    ``"1"`` drops it in both executors, ``"0"`` retains it in both executors,
+    and unset uses the default (drop in KV-cache estimation, retain in final)."""
+    val = os.environ.get("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP")
+    if val == "1":
+        return True
+    if val == "0":
+        return False
+    return None
+
+
 class AutotunerWarmupMode(Enum):
     """Batches the autotuner warmup tunes on."""
 
@@ -636,10 +648,18 @@ class DecoderWarmup:
         with self._warmup_timer.phase("fp8_low_m_gemms"):
             self._prewarm_fp8_low_m_gemms()
         with self._warmup_timer.phase("cuda_graph_capture"):
-            # KV-cache estimation always uses both passes, so the KV-cache size ignores the switch.
+            estimating = getattr(kv_cache_manager, "is_estimating_kv_cache", False)
+            # KV-cache estimation always uses both passes, so the KV-cache size ignores the
+            # single-pass switch. By default estimation skips Pass 2's eager warmup forward for
+            # shapes whose Pass 1 buffers stayed stable, while the final executor retains it.
+            # TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=1 skips it in both executors; =0 retains it in both.
+            override = _skip_capture_warmup_override()
+            skip_capture_warmup = estimating if override is None else override
             self._graphs.warmup_and_capture(
                 resource_manager,
-                allow_single_pass=not getattr(kv_cache_manager, "is_estimating_kv_cache", False),
+                allow_single_pass=not estimating,
+                warm_up_before_capture=not skip_capture_warmup,
+                warn_on_skip_capture_warmup_refusal=override is True,
             )
         log_mem_snapshot("warmup/after_cuda_graph_capture")
         with self._warmup_timer.phase("prims_ts_dense_mla_prewarm"):

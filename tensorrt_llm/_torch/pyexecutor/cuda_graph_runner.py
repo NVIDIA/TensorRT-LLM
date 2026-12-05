@@ -457,6 +457,21 @@ class CUDAGraphRunner:
         # CUDA graphs.  Use allow_capture() context manager during warmup.
         self._capture_allowed = False
         self.is_warmup_only = False
+        # Whether capture() may skip its eager warmup forwards outside a warmup-only
+        # pass when the key's warmup-only buffer state is unchanged and speculative
+        # metadata does not require an eager forward.
+        self.skip_capture_warmup: bool = False
+        # Optional forward-group consensus reducer for per-shape capture-warmup
+        # eligibility (e.g., WarmupAgreement.agree_flag) on distributed runs.
+        self.skip_capture_warmup_agree_fn: Optional[Callable[[bool],
+                                                             bool]] = None
+        # Per-key (before, after) CUDA buffer snapshots recorded during Pass 1 so
+        # Pass 2 retains its eager warmup forward for any shape whose buffers moved
+        # during or after its Pass 1 forward (e.g., PrimTS / QSA workspace growth).
+        self._warmup_buffer_states: Dict[KeyType, Tuple[Any, Any]] = {}
+        # Counters reset per capture pass to report how many shapes skipped eager warmup.
+        self._capture_warmup_skipped_count: int = 0
+        self._capture_warmup_total_count: int = 0
 
         # Attention-DP padding hint: the per-rank ``(can_run_cuda_graph,
         # batch_size, sample_tier)`` rows that ``_get_padded_batch`` otherwise
@@ -1416,18 +1431,21 @@ class CUDAGraphRunner:
         saved_kv_lens_cuda = _save_spec_decode_capture_state(
             attn_metadata, enable_spec_decode)
 
+        spec_metadata = initial_inputs.get("spec_metadata", None)
         self.graph_metadata[key] = {
             "attn_metadata": attn_metadata,
-            "spec_metadata": initial_inputs.get("spec_metadata", None),
+            "spec_metadata": spec_metadata,
         }
 
         output = None
         with with_multi_stream(True), piecewise_cuda_graph(False):
-            # We have to do a warmup run to initialize PyTorch's internal
-            # states according to the docs:
-            # https://pytorch.org/docs/stable/notes/cuda.html#cuda-graph-semantics
-            # This also lets us initialize states in the attn_metadata and
-            # resize the shared attention workspace before any graph is captured.
+            # Warmup forwards initialize PyTorch's internal states
+            # (https://pytorch.org/docs/stable/notes/cuda.html#cuda-graph-semantics),
+            # attn_metadata state, and shared workspaces before graph capture.
+            # When skip_capture_warmup is set after Pass 1 has already warmed every
+            # shape, Pass 2 skips these eager forwards for shapes whose graph-visible
+            # buffers have not moved since Pass 1 and whose spec_metadata needs no
+            # eager forward.
             def run_warmup():
                 result = forward_fn(capture_inputs)
                 if postprocess_fn is not None:
@@ -1436,15 +1454,36 @@ class CUDAGraphRunner:
                                                    saved_kv_lens_cuda)
                 return result
 
-            for _ in range(self.WARMUP_STEPS):
-                if self.is_warmup_only:
-                    output = run_warmup()
-                else:
-                    with discard_nccl_window_tensor_outputs(capture_inputs):
-                        run_warmup()
-
             if self.is_warmup_only:
+                state_before = self._snapshot_warmup_buffer_state(
+                    attn_metadata, spec_metadata)
+                for _ in range(self.WARMUP_STEPS):
+                    output = run_warmup()
+                state_after = self._snapshot_warmup_buffer_state(
+                    attn_metadata, spec_metadata)
+                self._warmup_buffer_states[key] = (state_before, state_after)
                 return output
+
+            can_skip = False
+            if self.skip_capture_warmup:
+                spec_needs_warmup = (spec_metadata is not None and
+                                     spec_metadata.requires_capture_warmup())
+                warmup_state = self._warmup_buffer_states.get(key)
+                current_state = self._snapshot_warmup_buffer_state(
+                    attn_metadata, spec_metadata)
+                buffers_stable = (warmup_state is not None
+                                  and warmup_state[0] == warmup_state[1]
+                                  and warmup_state[1] == current_state)
+                can_skip = buffers_stable and not spec_needs_warmup
+                if self.skip_capture_warmup_agree_fn is not None:
+                    can_skip = self.skip_capture_warmup_agree_fn(can_skip)
+                self._capture_warmup_total_count += 1
+                if can_skip:
+                    self._capture_warmup_skipped_count += 1
+            warmup_steps = 0 if can_skip else self.WARMUP_STEPS
+            for _ in range(warmup_steps):
+                with discard_nccl_window_tensor_outputs(capture_inputs):
+                    run_warmup()
 
             graph = torch.cuda.CUDAGraph()
             # Do not keep the eager result live from this runner across graph
@@ -1699,6 +1738,33 @@ class CUDAGraphRunner:
         padded size itself.
         """
         return min(self.max_supported_batch_size, self.config.batch_size)
+
+    @staticmethod
+    def _snapshot_tensor_storage(obj: Any) -> Dict[str, Tuple[int, int]]:
+        """Record (data_ptr, storage_nbytes) for every graph-visible CUDA tensor on obj."""
+        graph_temporary_attrs = getattr(obj, "graph_temporary_attrs", ())
+        return {
+            name: (value.data_ptr(), value.untyped_storage().nbytes())
+            for name, value in getattr(obj, "__dict__", {}).items()
+            if isinstance(value, torch.Tensor) and value.is_cuda
+            and name not in graph_temporary_attrs
+        }
+
+    def _snapshot_warmup_buffer_state(self, attn_metadata: Any,
+                                      spec_metadata: Any) -> Tuple[Any, ...]:
+        """Snapshot graph-visible buffer addresses/sizes across metadata and QSA workspace."""
+        qsa_ws = None
+        if isinstance(self.sparse_config, QSASparseAttentionConfig):
+            from ..attention.backends.sparse.qsa import prims_ts_core
+
+            ws = prims_ts_core._CORE._workspace
+            qsa_ws = None if ws is None else (ws.data_ptr(), ws.numel())
+        return (
+            self._snapshot_tensor_storage(attn_metadata),
+            None if spec_metadata is None else
+            self._snapshot_tensor_storage(spec_metadata),
+            qsa_ws,
+        )
 
     @staticmethod
     def _snapshot_graph_tensor_ptrs(obj: Any) -> Dict[str, int]:
@@ -2343,6 +2409,7 @@ class CUDAGraphRunner:
         self.graphs.clear()
         self.graph_outputs.clear()
         self.graph_metadata.clear()
+        self._warmup_buffer_states = {}
         self.forward_scratch_buffers.buffers.clear()
         self._hostfunc_graph_keys.clear()
         self._pre_replay_position_ids = None

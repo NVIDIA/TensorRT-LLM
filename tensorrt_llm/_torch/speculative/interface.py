@@ -1582,6 +1582,11 @@ class SpecMetadata:
         """
         self.prepare_rejection_sampling_buffers()
 
+    def requires_capture_warmup(self) -> bool:
+        """Whether CUDA graph capture requires an eager forward after prepare()
+        before entering stream capture."""
+        return False
+
     def create_cuda_graph_metadata(self, max_batch_size: int):
         """
         Creates metadata for CUDA graph execution.

@@ -948,7 +948,9 @@ class TestWarmupCleanup(unittest.TestCase):
             cuda_graph_runner=SimpleNamespace(enabled=True, is_warmup_only=False),
             breakable_cuda_graph_runner=None,
             config=SimpleNamespace(
-                enable_autotuner=True, prefill_cuda_graph_backend=PrefillCudaGraphBackend.PIECEWISE
+                enable_autotuner=True,
+                prefill_cuda_graph_backend=PrefillCudaGraphBackend.PIECEWISE,
+                is_disagg=False,
             ),
             mapping=Mapping(),
             model=SimpleNamespace(modules=lambda: []),
@@ -1270,3 +1272,172 @@ def test_split_warmup_skipped_after_break_graph_capture_or_without_room():
     graphs, resource_manager, forwards_small = _split_warmup_graphs(True, max_num_tokens=32)
     graphs._warm_inforward_split(resource_manager)
     assert forwards == [] and forwards_small == []
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "rank_flags,expected_skip",
+    [
+        ([True, True], True),
+        ([True, False], False),
+        ([False, True], False),
+        ([False, False], False),
+    ],
+)
+def test_skip_capture_warmup_requires_forward_group_agreement(
+    rank_flags: list[bool], expected_skip: bool
+) -> None:
+    """Pass 2 drops its eager warmup forward only when every rank of the forward group agrees;
+    a mixed pair [1, 0] retains eager warmup on both ranks."""
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import WarmupAgreement
+    from tensorrt_llm.mapping import Mapping
+
+    mapping = Mapping(world_size=2, tp_size=2)
+    for rank, flag in enumerate(rank_flags):
+        peer_dist = MagicMock(world_size=2)
+        peer_dist.allgather.side_effect = lambda value: [int(f) for f in rank_flags]
+        observed: list[tuple[bool, object]] = []
+        runner = MagicMock(
+            enabled=True,
+            is_warmup_only=False,
+            skip_capture_warmup=False,
+            skip_capture_warmup_agree_fn=None,
+        )
+        runner.allow_capture.return_value = contextlib.nullcontext()
+        graphs = decoder_graphs(
+            decoder_config(),
+            mapping=mapping,
+            cuda_graph_runner=runner,
+        )
+        graphs._agreement = WarmupAgreement(peer_dist, mapping)
+
+        def record_pass(
+            _rm: object,
+            *,
+            _runner: MagicMock = runner,
+            _observed: list[tuple[bool, object]] = observed,
+        ) -> None:
+            if not _runner.is_warmup_only:
+                _observed.append(
+                    (_runner.skip_capture_warmup, _runner.skip_capture_warmup_agree_fn)
+                )
+
+        with (
+            patch.object(graphs, "run_cuda_graph_warmup", side_effect=record_pass),
+            patch.object(graphs, "_warm_inforward_split"),
+        ):
+            graphs.warmup_and_capture(ResourceManager({}), warm_up_before_capture=not flag)
+        expected_fn = graphs._agreement.agree_flag if expected_skip else None
+        assert observed == [(expected_skip, expected_fn)], (
+            f"rank {rank} disagreed with group decision"
+        )
+        peer_dist.allgather.assert_called_once_with(int(flag))
+        assert runner.skip_capture_warmup is False
+        assert runner.skip_capture_warmup_agree_fn is None
+
+
+@pytest.mark.cpu_only
+def test_skip_capture_warmup_single_rank_does_not_install_reducer() -> None:
+    """Single-rank runs skip capture warmup without installing a distributed reducer."""
+    observed: list[tuple[bool, object]] = []
+    runner = MagicMock(
+        enabled=True,
+        is_warmup_only=False,
+        skip_capture_warmup=False,
+        skip_capture_warmup_agree_fn=None,
+    )
+    runner.allow_capture.return_value = contextlib.nullcontext()
+    graphs = decoder_graphs(decoder_config(), cuda_graph_runner=runner)
+
+    def record_pass(_rm: object) -> None:
+        if not runner.is_warmup_only:
+            observed.append((runner.skip_capture_warmup, runner.skip_capture_warmup_agree_fn))
+
+    with (
+        patch.object(graphs, "run_cuda_graph_warmup", side_effect=record_pass),
+        patch.object(graphs, "_warm_inforward_split"),
+    ):
+        graphs.warmup_and_capture(ResourceManager({}), warm_up_before_capture=False)
+
+    assert observed == [(True, None)]
+    assert runner.skip_capture_warmup is False
+    assert runner.skip_capture_warmup_agree_fn is None
+
+
+@pytest.mark.cpu_only
+def test_skip_capture_warmup_retains_eager_when_unanimity_unavailable() -> None:
+    """When a distributed forward group cannot allgather (e.g. DWDP), eager warmup is retained."""
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import WarmupAgreement
+
+    mapping = MagicMock(dwdp_enabled=True)
+    peer_dist = MagicMock(world_size=2)
+    observed_skip: list[bool] = []
+    runner = MagicMock(
+        enabled=True,
+        is_warmup_only=False,
+        skip_capture_warmup=False,
+        skip_capture_warmup_agree_fn=None,
+    )
+    runner.allow_capture.return_value = contextlib.nullcontext()
+    graphs = decoder_graphs(
+        decoder_config(),
+        mapping=mapping,
+        cuda_graph_runner=runner,
+    )
+    graphs._agreement = WarmupAgreement(peer_dist, mapping)
+
+    def record_pass(_rm: object) -> None:
+        if not runner.is_warmup_only:
+            observed_skip.append(runner.skip_capture_warmup)
+
+    with (
+        patch.object(graphs, "run_cuda_graph_warmup", side_effect=record_pass),
+        patch.object(graphs, "_warm_inforward_split"),
+    ):
+        graphs.warmup_and_capture(ResourceManager({}), warm_up_before_capture=False)
+
+    assert observed_skip == [False]
+    assert runner.skip_capture_warmup is False
+    assert runner.skip_capture_warmup_agree_fn is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "env_value,expected",
+    [(None, None), ("1", True), ("0", False), ("other", None)],
+)
+def test_skip_capture_warmup_override_env(
+    monkeypatch: pytest.MonkeyPatch, env_value: str | None, expected: bool | None
+) -> None:
+    """TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP supports '1' (skip both), '0' (retain both), and unset."""
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import (
+        _skip_capture_warmup_override,
+    )
+
+    if env_value is None:
+        monkeypatch.delenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP", raising=False)
+    else:
+        monkeypatch.setenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP", env_value)
+    assert _skip_capture_warmup_override() is expected
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "worker,expected",
+    [
+        (None, False),
+        (SimpleNamespace(_ctx_unified_cache=False), False),
+        (SimpleNamespace(_ctx_unified_cache=True), True),
+    ],
+    ids=["no_worker", "separate_cache", "unified_cache"],
+)
+def test_dflash_spec_metadata_requires_capture_warmup(
+    worker: SimpleNamespace | None, expected: bool
+) -> None:
+    """DFlashSpecMetadata requires capture warmup only when its worker uses a unified KV cache."""
+    from tensorrt_llm._torch.speculative.dflash import DFlashSpecMetadata
+
+    meta = object.__new__(DFlashSpecMetadata)
+    if worker is not None:
+        meta._dflash_worker = worker
+    assert meta.requires_capture_warmup() is expected
