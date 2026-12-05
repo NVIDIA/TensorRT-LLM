@@ -905,6 +905,10 @@ class UlyssesAttention(AttentionBackend):
         """FP8 Q/K/V pass through when the inner backend takes them and no side stream is used."""
         return self._async_side_stream is None and self.inner_backend.accepts_fp8_qkv(fp8_output)
 
+    def defer_fp8_rescale(self, enabled: bool) -> bool:
+        """The inner backend runs the FP8 attention; it decides."""
+        return self.inner_backend.defer_fp8_rescale(enabled)
+
     def fp8_v_amax(self, qkv: torch.Tensor, num_heads: int, head_dim: int) -> torch.Tensor:
         """|V| maximum over the Ulysses group, so every rank quantizes V with one scale."""
         local_amax = torch.ops.trtllm.dit_v_amax(qkv, num_heads, head_dim)
@@ -931,12 +935,20 @@ class UlyssesAttention(AttentionBackend):
         batch_size: int,
         seq_len: int,
         out_scale: Optional[torch.Tensor] = None,
+        defer_rescale: bool = False,
     ) -> torch.Tensor:
         """[B, S/P, H, D] e4m3 Q/K/V to [B, S/P, H, D]; scales are equal on every rank."""
         q, k, v = (self._fp8_all_to_all(t, scatter_dim=2, gather_dim=1) for t in (q, k, v))
         seq_len_full = q.shape[1]
         out = self.inner_backend.forward_fp8(
-            q, k, v, v_descale, batch_size, seq_len_full, out_scale=out_scale
+            q,
+            k,
+            v,
+            v_descale,
+            batch_size,
+            seq_len_full,
+            out_scale=out_scale,
+            defer_rescale=defer_rescale,
         )
         if out.dtype == torch.float8_e4m3fn:
             return self._fp8_all_to_all(out, scatter_dim=1, gather_dim=2)

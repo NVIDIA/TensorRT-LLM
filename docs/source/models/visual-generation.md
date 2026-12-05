@@ -360,17 +360,29 @@ By default, `strict=True` raises when adapter tensors cannot be matched, have un
 
 ### Static FP8 Block Fusions (Wan)
 
-For Wan 2.1 and Wan 2.2 text-to-video checkpoints with static per-tensor FP8 linear layers, `pipeline_config: {enable_fp8_block_fusions: true}` fuses each transformer block's epilogues: the projection biases and the FFN GELU run in cuBLASLt GEMM epilogues (GELU with FP8 output), and the gated residual, LayerNorm/AdaLN and FP8 quantization between projections run in one row kernel. With the FP8 Q/K/V producer on SM107, attention also writes FP8 output for `to_out`. The key defaults to `false` and takes `true` or `false` only.
+Wan 2.1 and Wan 2.2 text-to-video transformers loaded from a static per-tensor FP8 checkpoint, such as `nvidia/Wan2.2-T2V-A14B-Diffusers-FP8`, fuse each transformer block automatically; there is no option to set. The projection biases and the FFN GELU run in cuBLASLt GEMM epilogues (GELU with FP8 output), and the gated residual, LayerNorm/AdaLN and FP8 quantization between projections run in one row kernel. With the FP8 Q/K/V producer on SM107, attention also writes FP8 output for `to_out`.
 
-The key belongs to `WanPipeline` (Wan 2.1 / 2.2 T2V and Wan 2.2 TI2V-5B). The image-to-video and FastWan pipelines do not register it and reject it at load as an unknown `pipeline_config` key.
+A block fuses only when every site supports them: static per-tensor FP8 on the cuBLAS path, a hidden size that is a multiple of 1024 up to 8192, and no tensor parallelism, VSA, per-token timestep embeddings (TI2V-5B) or async Ulysses. Blocks that do not qualify run unfused; when only some blocks of a transformer fuse, a warning lists the reasons with their block counts. BF16, dynamic FP8, `FP8_BLOCK_SCALES` and NVFP4 checkpoints are not affected.
 
-The fusions apply only when every site supports them: static per-tensor FP8 on the cuBLAS path, a hidden size that is a multiple of 1024 up to 8192, and no tensor parallelism, VSA, per-token timestep embeddings (TI2V-5B) or async Ulysses. Blocks that do not qualify run unfused, and a warning lists the reasons with their block counts.
+A fused block also runs:
 
-Accuracy was validated end to end on Rubin (SM107) with the Wan 2.2 T2V A14B static FP8 checkpoint and the per-tensor FP8 attention recipe on the `TRTLLM` backend. The fusions also run on other GPUs with FP8 GEMMs and with BF16 attention; there they are covered by unit tests against the unfused block only.
+- **FFN residual handoff:** the FFN residual of one fused block runs in the next fused block's AdaLN row kernel instead of its own pass (bitwise the same result).
+- **Output-head modulation:** the output head's `x * (1 + scale) + shift` runs in one kernel with the rounding of the eager ops (bitwise the same result).
+
+`enable_fp8_lossy_attention` (default `false`, takes `true` or `false` only) is an opt-in that adds two attention steps to the fused blocks; both change the numerics. When no block of a transformer fuses, the key is ignored with a warning. The key belongs to `WanPipeline` (Wan 2.1 / 2.2 T2V and Wan 2.2 TI2V-5B); the image-to-video and FastWan pipelines reject it at load as an unknown `pipeline_config` key.
+
+- **Static-FP8 cross-attention:** when the cross-attention backend takes static FP8 input and output (cuDNN FP8, which the per-tensor FP8 recipe on SM107 uses for cross-attention), `norm_q` and the e4m3 quantization of Q run in one row kernel with a static scale, and the attention writes e4m3 for `to_out`. The scale comes from the RMSNorm bound, so Q never saturates, or from a calibrated maximum (below). It is off with attention `ignore_steps`, whose steps run BF16 attention. A log line counts the blocks that run it.
+- **Deferred attention rescale:** on the fused block path, the FP8 self-attention kernels skip the output rescale until the row maximum has grown by more than 2x. The kernels then quantize the softmax probabilities more coarsely, so this is lossy. Blocks that fall back to the unfused path keep the exact rescale.
+
+`fp8_cross_attention_q_amax` (default empty) is an optional JSON file of calibrated cross-attention Q maxima: `{"margin": m, "amax": {"transformer.blocks.0.attn2": a, "transformer_2.blocks.0.attn2": b, ...}}`, the maximum of `|norm_q(q)|` per layer over a calibration set and a headroom factor of at least 1. Layers missing from the file use the RMSNorm bound. A name with a transformer's prefix that is none of its cross-attention layers fails the load, as does a maximum that is not a positive number; a file with no name for a transformer logs a warning. The key has no effect, with a warning, without `enable_fp8_lossy_attention`.
+
+Accuracy was validated end to end on Rubin (SM107) with the Wan 2.2 T2V A14B static FP8 checkpoint, the per-tensor FP8 attention recipe on the `TRTLLM` backend, with and without `enable_fp8_lossy_attention`. The fusions also run on other GPUs with FP8 GEMMs and with BF16 attention; there they are covered by unit tests against the unfused block only.
 
 ```yaml
 pipeline_config:
-  enable_fp8_block_fusions: true
+  # Optional: the lossy attention steps, with calibrated cross-attention Q maxima.
+  enable_fp8_lossy_attention: true
+  fp8_cross_attention_q_amax: /path/to/q_amax.json
 ```
 
 ### Quantized Attention

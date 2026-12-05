@@ -13,9 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import math
 from collections import Counter
-from typing import Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -32,12 +33,14 @@ from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMod
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.models.wan.utils_wan import (
-    ResidualNormMode,
     WanPerTokenAdaLN,
     WanPerTokenAdaLNRuntime,
     apply_fused_layernorm_adaln_quant,
     apply_fused_layernorm_affine_quant,
     get_nvfp4_input_scale,
+)
+from tensorrt_llm._torch.visual_gen.modules.residual_norm_quant import (
+    ResidualNormMode,
     residual_norm_quant,
 )
 from tensorrt_llm._torch.visual_gen.modules.rms_norm import RMSNormTPAware
@@ -272,6 +275,29 @@ class WanTimeTextImageEmbedding(nn.Module):
             encoder_hidden_states_image = self.image_embedder(encoder_hidden_states_image)
 
         return temb, temb_proj, encoder_hidden_states, encoder_hidden_states_image
+
+
+class WanFfnResidual(NamedTuple):
+    """A static-FP8 block's FFN gated residual, x + gate * (y + y_bias), left to the next block.
+
+    The next block applies it in its AdaLN1 row pass instead of a separate residual pass.
+    """
+
+    y: torch.Tensor
+    y_bias: Optional[torch.Tensor]
+    gate: torch.Tensor
+
+    def apply(self, x: torch.Tensor) -> torch.Tensor:
+        """x + gate * (y + y_bias) in its own residual pass."""
+        x_out, _ = residual_norm_quant(
+            x,
+            ResidualNormMode.RESIDUAL_ONLY,
+            x.shape[1],
+            y=self.y,
+            y_bias=self.y_bias,
+            gate=self.gate,
+        )
+        return x_out
 
 
 def _default_vsa_gate(linear: Linear, bias_value: float) -> None:
@@ -516,18 +542,30 @@ class WanBlock(nn.Module):
             torch.empty(1, 6, hidden_size).normal_(std=hidden_size**-0.5)
         )
 
-    def plan_fp8_fusions(self, log: bool = False) -> bool:
+    def plan_fp8_fusions(
+        self,
+        log: bool = False,
+        cross_attention_q_amax: Optional[float] = None,
+        lossy_attention: bool = False,
+    ) -> bool:
         """Enable the static-FP8 fusions when every site supports them; returns whether it did.
 
         The sites: AdaLN1/LayerNorm2/AdaLN3 + FP8 quantization in one row kernel with the
         preceding gated residual, the projection biases in GEMM epilogues or the next row kernel,
         the FFN up-projection GELU with FP8 output, and FP8 attention output into to_out.
+
+        ``lossy_attention`` (pipeline_config enable_fp8_lossy_attention) also enables the lossy
+        attention steps where supported: the deferred FP8 self-attention output rescale (on the
+        fused path only) and the static-scale FP8 cross-attention Q (with
+        ``cross_attention_q_amax``, a calibrated Q maximum, when given).
         """
         attn1, attn2, ffn = self.attn1, self.attn2, self.ffn
         # Start from the unfused state, so a rejected or failed plan leaves no fusion enabled.
         self._fp8_block = False
         ffn._use_fp8_gelu_fusion = False
         attn1._fp8_output = False
+        attn1.defer_fp8_rescale(False)
+        attn2.disable_fp8_cross_attention()
         for linear in (getattr(attn1, "qkv_proj", None), getattr(attn2, "to_q", None)):
             if linear is not None:
                 linear._fp8_fuse_bias = False
@@ -571,10 +609,23 @@ class WanBlock(nn.Module):
         linears["attn1.qkv_proj"].enable_fp8_bias_epilogue()
         linears["attn2.to_q"].enable_fp8_bias_epilogue()
         fp8_attention_out = attn1.enable_fp8_output()
+        deferred_rescale = lossy_attention and attn1.defer_fp8_rescale(True)
+        fp8_cross_attention = lossy_attention and attn2.enable_fp8_cross_attention(
+            cross_attention_q_amax
+        )
         self._fp8_block = True
         if log:
-            logger.info(f"Wan FP8 block fusions on; FP8 attention output: {fp8_attention_out}.")
+            logger.info(
+                f"Wan FP8 block fusions on; FP8 attention output: {fp8_attention_out}; "
+                f"deferred FP8 attention rescale: {deferred_rescale}; "
+                f"static-FP8 cross-attention: {fp8_cross_attention}."
+            )
         return True
+
+    def takes_fp8_block_path(self, temb: torch.Tensor, batch_size: int) -> bool:
+        """Whether forward() runs the static-FP8 fusions for this temb: per-batch modulation with
+        one row per batch entry of x (the fused row kernels index it by batch)."""
+        return self._fp8_block and temb.ndim == 3 and temb.shape[0] == batch_size
 
     def _fused_adaln_quant(self, x, scale_msa, shift_msa, temb, fp4_scale, eps):
         """Shared norm1/norm3 path: flatten x to 2D, build the per-token or
@@ -620,13 +671,35 @@ class WanBlock(nn.Module):
 
     def forward(
         self,
-        x,
-        encoder_hidden_states,
-        temb,
-        freqs_cos,
-        freqs_sin,
-        timestep=None,
-    ):
+        x: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        temb: torch.Tensor,
+        freqs_cos: Optional[torch.Tensor],
+        freqs_sin: Optional[torch.Tensor],
+        timestep: Optional[torch.Tensor] = None,
+        ffn_residual: Optional[WanFfnResidual] = None,
+        defer_ffn_residual: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, WanFfnResidual]]:
+        """One Wan block on x [B, S, D].
+
+        ffn_residual: the previous block's deferred FFN residual; x is then that block's residual
+        stream before it. defer_ffn_residual: on the static-FP8 path, return (x, WanFfnResidual)
+        with this block's FFN residual left to the next block; otherwise x.
+        """
+        if self.takes_fp8_block_path(temb, x.shape[0]):
+            return self._forward_fp8(
+                x,
+                encoder_hidden_states,
+                temb,
+                freqs_cos,
+                freqs_sin,
+                timestep,
+                ffn_residual,
+                defer_ffn_residual,
+            )
+        if ffn_residual is not None:
+            # Only the static-FP8 AdaLN1 pass takes the residual; apply it on its own.
+            x = ffn_residual.apply(x)
         pertoken_adaln = self._pertoken_adaln.prepare(x, temb, self.scale_shift_table)
         if pertoken_adaln is None:
             if temb.ndim == 4:
@@ -647,26 +720,7 @@ class WanBlock(nn.Module):
                     self.scale_shift_table.float() + temb.float()
                 ).chunk(6, dim=1)
 
-        # The fused row kernels take one modulation row per batch entry of x.
-        fp8_block = (
-            self._fp8_block
-            and pertoken_adaln is None
-            and temb.ndim == 3
-            and temb.shape[0] == x.shape[0]
-        )
-        seq_len = x.shape[1]
-        if fp8_block:
-            # AdaLN1 + static FP8 quantization for the QKV projection.
-            _, normed = residual_norm_quant(
-                x,
-                ResidualNormMode.ADA_LAYER_NORM,
-                seq_len,
-                weight=scale_msa,
-                bias=shift_msa,
-                eps=self.norm1.variance_epsilon,
-                inv_out_scale=self.attn1.qkv_proj.inv_input_scale,
-            )
-        elif self._fused_ln_supported:
+        if self._fused_ln_supported:
             # x is [B, S, D]; flatten to 2D for the fused op, reshape output back.
             normed = self._fused_adaln_quant(
                 x, scale_msa, shift_msa, temb, self._norm1_fp4_scale, self.norm1.variance_epsilon
@@ -700,9 +754,7 @@ class WanBlock(nn.Module):
                 **attn1_kwargs,
             )
         else:
-            attn1_out = self.attn1(
-                normed, freqs=freqs, timestep=timestep, defer_out_bias=fp8_block, **attn1_kwargs
-            )
+            attn1_out = self.attn1(normed, freqs=freqs, timestep=timestep, **attn1_kwargs)
 
         fused_norm2 = (
             self._pertoken_adaln.add_self_attention_and_normalize(
@@ -711,21 +763,7 @@ class WanBlock(nn.Module):
             if pertoken_adaln is not None
             else None
         )
-        if fp8_block:
-            # to_out bias + gated residual + LayerNorm2 + FP8 quantization for the cross-attn Q.
-            x, norm_x = residual_norm_quant(
-                x,
-                ResidualNormMode.LAYER_NORM,
-                seq_len,
-                y=attn1_out,
-                y_bias=self.attn1.to_out[0].bias,
-                gate=gate_msa,
-                weight=self.norm2.weight,
-                bias=self.norm2.bias,
-                eps=self.norm2.variance_epsilon,
-                inv_out_scale=self.attn2.to_q.inv_input_scale,
-            )
-        elif fused_norm2 is not None:
+        if fused_norm2 is not None:
             norm_x, x = fused_norm2
         else:
             if pertoken_adaln is not None:
@@ -788,25 +826,11 @@ class WanBlock(nn.Module):
             attn2_output = attn2_output + attn_img_output
 
         # Apply to_out once to the combined (text + image) attention output
-        to_out = self.attn2.to_out[0]
-        attn2_proj = (to_out.forward_without_bias if fp8_block else to_out)(attn2_output)
+        attn2_proj = self.attn2.to_out[0](attn2_output)
 
         # 3. Feed-forward. Mirrors norm1: fused LN+AdaLN (with optional NVFP4
         # quant) reshaped back to [B, S, D]; self.ffn consumes it.
-        if fp8_block:
-            # to_out bias + residual + AdaLN3 + FP8 quantization for the FFN up-projection.
-            x, normed = residual_norm_quant(
-                x,
-                ResidualNormMode.ADA_LAYER_NORM,
-                seq_len,
-                y=attn2_proj,
-                y_bias=self.attn2.to_out[0].bias,
-                weight=c_scale_msa,
-                bias=c_shift_msa,
-                eps=self.norm3.variance_epsilon,
-                inv_out_scale=self.ffn.up_proj.inv_input_scale,
-            )
-        elif self._fused_ln_supported:
+        if self._fused_ln_supported:
             x = x + attn2_proj
             normed = self._fused_adaln_quant(
                 x,
@@ -828,18 +852,6 @@ class WanBlock(nn.Module):
             x = x + attn2_proj
             normed = self.norm3(x.float()) * (1 + c_scale_msa) + c_shift_msa
             normed = normed.to(x.dtype)
-        if fp8_block:
-            # down_proj bias + gated residual.
-            ffn_out = self.ffn(normed, defer_down_bias=True)
-            x, _ = residual_norm_quant(
-                x,
-                ResidualNormMode.RESIDUAL_ONLY,
-                seq_len,
-                y=ffn_out,
-                y_bias=self.ffn.down_proj.bias,
-                gate=c_gate_msa,
-            )
-            return x
         ffn_out = self.ffn(normed)
 
         if pertoken_adaln is not None:
@@ -847,6 +859,170 @@ class WanBlock(nn.Module):
         x = (x.float() + ffn_out.float() * c_gate_msa).to(x.dtype)
 
         return x
+
+    def _forward_fp8(
+        self,
+        x: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        temb: torch.Tensor,
+        freqs_cos: Optional[torch.Tensor],
+        freqs_sin: Optional[torch.Tensor],
+        timestep: Optional[torch.Tensor],
+        ffn_residual: Optional[WanFfnResidual],
+        defer_ffn_residual: bool,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, WanFfnResidual]]:
+        """The block on the static-FP8 path planned by plan_fp8_fusions().
+
+        Each row kernel adds the bias the previous projection deferred, applies the gated
+        residual, normalizes and quantizes to FP8 for the next projection, so the steps only work
+        together: AdaLN1 (after the previous block's FFN residual, when handed over) for the QKV
+        projection, LayerNorm2 after self-attention for the cross-attention Q, and AdaLN3 after
+        cross-attention for the FFN up-projection. The planner rules out per-token temb, async
+        Ulysses, VSA gates and image cross-attention, so none of them appear here.
+        """
+        # temb: batch_size, 6, hidden_size
+        shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
+            self.scale_shift_table.float() + temb.float()
+        ).chunk(6, dim=1)
+        batch_size, seq_len = x.shape[:2]
+
+        # (Previous block's FFN residual +) AdaLN1 + FP8 quantization for the QKV projection.
+        y, y_bias, gate = ffn_residual or (None, None, None)
+        x_updated, normed = residual_norm_quant(
+            x,
+            ResidualNormMode.ADA_LAYER_NORM,
+            seq_len,
+            y=y,
+            y_bias=y_bias,
+            gate=gate,
+            weight=scale_msa,
+            bias=shift_msa,
+            eps=self.norm1.variance_epsilon,
+            inv_out_scale=self.attn1.qkv_proj.inv_input_scale,
+        )
+        if x_updated is not None:
+            x = x_updated
+
+        freqs = (freqs_cos, freqs_sin) if freqs_cos is not None and freqs_sin is not None else None
+        # Only this path may take the deferred FP8 rescale that the planner enabled; forward()'s
+        # unfused path calls attn1 without it.
+        attn1_out = self.attn1(
+            normed,
+            freqs=freqs,
+            timestep=timestep,
+            defer_out_bias=True,
+            allow_deferred_fp8_rescale=True,
+        )
+
+        # to_out bias + gated residual + LayerNorm2 + FP8 quantization for the cross-attn Q.
+        x, norm_x = residual_norm_quant(
+            x,
+            ResidualNormMode.LAYER_NORM,
+            seq_len,
+            y=attn1_out,
+            y_bias=self.attn1.to_out[0].bias,
+            gate=gate_msa,
+            weight=self.norm2.weight,
+            bias=self.norm2.bias,
+            eps=self.norm2.variance_epsilon,
+            inv_out_scale=self.attn2.to_q.inv_input_scale,
+        )
+
+        q, k, v = self.attn2.get_qkv(norm_x, encoder_hidden_states)
+        kv_seq_len = encoder_hidden_states.shape[1]
+        if self.attn2.static_fp8_cross_attention:
+            # Static-FP8 Q (norm_q + quantization in one kernel); e4m3 output for to_out.
+            attn2_output = self.attn2.fp8_cross_attention(
+                q,
+                k,
+                v,
+                batch_size=batch_size,
+                seq_len=seq_len,
+                kv_seq_len=kv_seq_len,
+                timestep=timestep,
+            )
+        else:
+            q, k = self.attn2.apply_qk_norm(q, k)
+            attn2_output = self.attn2._attn_impl(
+                q,
+                k,
+                v,
+                batch_size=batch_size,
+                seq_len=seq_len,
+                kv_seq_len=kv_seq_len,
+                timestep=timestep,
+            )
+        attn2_proj = self.attn2.to_out[0].forward_without_bias(attn2_output)
+
+        # to_out bias + residual + AdaLN3 + FP8 quantization for the FFN up-projection.
+        x, normed = residual_norm_quant(
+            x,
+            ResidualNormMode.ADA_LAYER_NORM,
+            seq_len,
+            y=attn2_proj,
+            y_bias=self.attn2.to_out[0].bias,
+            weight=c_scale_msa,
+            bias=c_shift_msa,
+            eps=self.norm3.variance_epsilon,
+            inv_out_scale=self.ffn.up_proj.inv_input_scale,
+        )
+
+        # down_proj bias + gated residual, here or in the next block's AdaLN1 pass.
+        ffn_out = self.ffn(normed, defer_down_bias=True)
+        residual = WanFfnResidual(ffn_out, self.ffn.down_proj.bias, c_gate_msa)
+        if defer_ffn_residual:
+            return x, residual
+        return residual.apply(x)
+
+
+def load_cross_attention_q_amax(path: str) -> Dict[str, float]:
+    """Calibrated cross-attention Q maxima, ``{module name: amax * margin}``, from a JSON file.
+
+    The file holds ``{"margin": m, "amax": {"transformer.blocks.0.attn2": a, ...}}``: the maximum
+    of |norm_q(q)| per cross-attention layer over a calibration set, and the headroom factor
+    applied on top. An empty path returns no entries, so every layer derives its scale from
+    the RMSNorm bound.
+    """
+    if not isinstance(path, str):
+        raise ValueError(f"fp8_cross_attention_q_amax must be a file path, got {path!r}")
+    if not path:
+        return {}
+    with open(path, encoding="utf-8") as f:
+        table = json.load(f)
+    if not isinstance(table, dict) or not isinstance(table.get("amax"), dict):
+        raise ValueError(f"{path}: expected an object with an 'amax' object of layer maxima")
+    margin = table.get("margin", 1.0)
+    if not _is_finite_number(margin) or margin < 1.0:
+        raise ValueError(f"{path}: margin must be a number of at least 1, got {margin!r}")
+    invalid = sorted(
+        name for name, amax in table["amax"].items() if not _is_finite_number(amax) or amax <= 0
+    )
+    if invalid:
+        raise ValueError(f"{path}: maxima must be positive numbers; invalid entries: {invalid}")
+    return {name: float(amax) * margin for name, amax in table["amax"].items()}
+
+
+def _is_finite_number(value: object) -> bool:
+    """A JSON number (not a bool) that is finite."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _modulation_kernel_applies(
+    x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, out_dtype: torch.dtype
+) -> bool:
+    """Whether bf16(x * (1 + scale) + shift) runs as trtllm::dit_ada_modulate (per-batch fp32
+    rows, hidden a multiple of 8)."""
+    return bool(
+        x.is_cuda
+        and x.shape[-1] % 8 == 0
+        and x.dtype == torch.bfloat16
+        and out_dtype == torch.bfloat16
+        and x.dim() == 3
+        and x.is_contiguous()
+        and scale.dtype == torch.float32
+        and shift.dtype == torch.float32
+        and scale.shape == shift.shape == (x.shape[0], 1, x.shape[-1])
+    )
 
 
 class WanTransformer3DModel(BaseDiffusionModel):
@@ -977,6 +1153,9 @@ class WanTransformer3DModel(BaseDiffusionModel):
         self.scale_shift_table = nn.Parameter(
             torch.empty(1, 2, hidden_size).normal_(std=hidden_size**-0.5)
         )
+        # One-pass output-head modulation; post_load_weights turns it on with the planned
+        # static-FP8 block fusions, so other runs keep the eager ops.
+        self._fused_output_modulation = False
 
         self.__post_init__()
         self._apply_tp_layout()
@@ -1122,16 +1301,26 @@ class WanTransformer3DModel(BaseDiffusionModel):
         if not token_sharded:  # per-token AdaLN kernels stay off on token shards
             x = self._pertoken_adaln_runtime.prepare(x, temb_proj)
 
-        # Transformer blocks (attention handles distributed communication internally)
-        for block in self.blocks:
-            x = block(
+        # Transformer blocks (attention handles distributed communication internally). Between
+        # two static-FP8 blocks the FFN residual of the first runs in the AdaLN1 pass of the second.
+        handoff = self._ffn_residual_handoff(temb_proj, x.shape[0])
+        ffn_residual = None
+        for idx, block in enumerate(self.blocks):
+            block_kwargs = {}
+            if ffn_residual is not None:
+                block_kwargs["ffn_residual"] = ffn_residual
+            if handoff[idx]:
+                block_kwargs["defer_ffn_residual"] = True
+            out = block(
                 x,
                 encoder_hidden_states,
                 temb_proj,
                 freqs_cos,
                 freqs_sin,
                 timestep=timestep,
+                **block_kwargs,
             )
+            x, ffn_residual = out if isinstance(out, tuple) else (out, None)
 
         # All-gather sequence from all ranks: [B, S/P] -> [B, S] (no-op when inactive).
         x = self.sharder.gather(x, dim=1)
@@ -1146,10 +1335,39 @@ class WanTransformer3DModel(BaseDiffusionModel):
         else:
             # batch_size, hidden_size
             shift, scale = (self.scale_shift_table + temb.unsqueeze(1)).chunk(2, dim=1)
-        x = self.norm_out(x) * (1 + scale) + shift
-        x = x.to(hidden_states.dtype)
+        if self._fused_output_modulation:
+            x = self._modulate_output(self.norm_out(x), scale, shift, hidden_states.dtype)
+        else:
+            x = self.norm_out(x) * (1 + scale) + shift
+            x = x.to(hidden_states.dtype)
 
         return self.unpatchify(self.proj_out(x), original_shape)
+
+    def _modulate_output(
+        self, x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, out_dtype: torch.dtype
+    ) -> torch.Tensor:
+        """(x * (1 + scale) + shift).to(out_dtype), in one kernel when the layout allows."""
+        if _modulation_kernel_applies(x, scale, shift, out_dtype):
+            # One pass with the eager rounding of each operation. scale / shift are [B, 1, D]
+            # chunks of the modulation table; the op takes contiguous [B, D] rows.
+            batch = x.shape[0]
+            return torch.ops.trtllm.dit_ada_modulate(
+                x,
+                scale.reshape(batch, -1).contiguous(),
+                shift.reshape(batch, -1).contiguous(),
+                x.shape[1],
+            )
+        return (x * (1 + scale) + shift).to(out_dtype)
+
+    def _ffn_residual_handoff(self, temb: torch.Tensor, batch_size: int) -> List[bool]:
+        """Per block, whether it leaves its FFN residual to the next block for this temb and batch.
+
+        Both blocks must be the planned WanBlocks (possibly behind torch.compile) and both must take
+        the static-FP8 path; blocks wrapped by anything else keep their own residual pass.
+        """
+        blocks = [getattr(block, "_orig_mod", block) for block in self.blocks]
+        fp8 = [isinstance(b, WanBlock) and b.takes_fp8_block_path(temb, batch_size) for b in blocks]
+        return [fp8[i] and fp8[i + 1] for i in range(len(blocks) - 1)] + [False]
 
     def load_weights(self, weights: dict) -> None:
         # Remap checkpoint keys to match model structure
@@ -1246,22 +1464,93 @@ class WanTransformer3DModel(BaseDiffusionModel):
             block._norm2_fp4_scale = get_nvfp4_input_scale(getattr(block.attn2, "to_q", None))
             block._norm3_fp4_scale = get_nvfp4_input_scale(getattr(block.ffn, "up_proj", None))
 
-        if self.model_config.extra_attrs.get("enable_fp8_block_fusions", False):
-            blocks = [block for block in self.blocks if isinstance(block, WanBlock)]
-            planned = [block.plan_fp8_fusions() for block in blocks]
-            if all(planned):
-                logger.info(f"Wan FP8 block fusions on all {len(planned)} blocks.")
-            else:
-                blockers = Counter(
-                    reason
-                    for block, fused in zip(blocks, planned)
-                    if not fused
-                    for reason in block.fp8_fusion_blockers
-                )
-                details = "; ".join(
-                    f"{reason} ({count} blocks)" for reason, count in blockers.items()
-                )
-                logger.warning(
-                    f"enable_fp8_block_fusions is set, but {len(planned) - sum(planned)} of "
-                    f"{len(planned)} Wan blocks run unfused: {details or 'not planned'}."
-                )
+        # Blocks of a static per-tensor FP8 checkpoint fuse their GEMM epilogues and residual +
+        # norm + quantization; the others keep the unfused path.
+        self._fused_output_modulation = False
+        extra_attrs = self.model_config.extra_attrs
+        q_amax_path = extra_attrs.get("fp8_cross_attention_q_amax", "")
+        lossy_attention = extra_attrs.get("enable_fp8_lossy_attention", False)
+        if q_amax_path and not lossy_attention:
+            logger.warning(
+                "fp8_cross_attention_q_amax is set but enable_fp8_lossy_attention is off; "
+                "the calibrated maxima are unused."
+            )
+        self._plan_fp8_block_fusions(
+            load_cross_attention_q_amax(q_amax_path) if lossy_attention else {},
+            q_amax_path,
+            lossy_attention,
+        )
+
+    def _plan_fp8_block_fusions(
+        self, q_amax: Dict[str, float], q_amax_path: str, lossy_attention: bool
+    ) -> None:
+        """Plan the static-FP8 fusions of every WanBlock and log which blocks run fused.
+        ``lossy_attention`` adds the lossy attention steps (enable_fp8_lossy_attention), with
+        ``q_amax`` the calibrated cross-attention Q maxima read from ``q_amax_path``."""
+        # With a component name, names under "<component>." must be one of this transformer's
+        # cross-attention layers and other names belong to other transformers; without one,
+        # every name must be a layer here.
+        component = self.model_config.component_name
+        layer_names = {
+            block.attn2.module_name for block in self.blocks if isinstance(block, WanBlock)
+        }
+        unmatched = sorted(
+            name
+            for name in q_amax
+            if (component is None or name.startswith(f"{component}.")) and name not in layer_names
+        )
+        if unmatched:
+            raise ValueError(
+                f"fp8_cross_attention_q_amax ({q_amax_path}): no cross-attention layer named "
+                f"{unmatched}; layer names look like {sorted(layer_names)[:1]}."
+            )
+        if q_amax and not layer_names.intersection(q_amax):
+            logger.warning(
+                f"fp8_cross_attention_q_amax: none of its {len(q_amax)} layer names match "
+                "this transformer's cross-attention layers (e.g. "
+                f"{min(layer_names, default='none')}); every layer uses the RMSNorm bound."
+            )
+        planned = [
+            isinstance(block, WanBlock)
+            and block.plan_fp8_fusions(
+                cross_attention_q_amax=q_amax.get(block.attn2.module_name),
+                lossy_attention=lossy_attention,
+            )
+            for block in self.blocks
+        ]
+        wan_blocks = [
+            (block, fused)
+            for block, fused in zip(self.blocks, planned)
+            if isinstance(block, WanBlock)
+        ]
+        fused_blocks = [block for block, fused in wan_blocks if fused]
+        if fused_blocks and len(fused_blocks) < len(wan_blocks):
+            blockers = Counter(
+                reason
+                for block, fused in wan_blocks
+                if not fused
+                for reason in block.fp8_fusion_blockers
+            )
+            details = "; ".join(f"{reason} ({count} blocks)" for reason, count in blockers.items())
+            logger.warning(
+                f"Wan FP8 block fusions on {len(fused_blocks)} of {len(wan_blocks)} blocks; the "
+                f"others run unfused: {details or 'not planned'}."
+            )
+        elif fused_blocks:
+            logger.info(f"Wan FP8 block fusions on all {len(wan_blocks)} blocks.")
+        self._fused_output_modulation = bool(fused_blocks)
+        if not lossy_attention:
+            return
+        if not fused_blocks:
+            logger.warning(
+                "enable_fp8_lossy_attention is set but no Wan block runs the static-FP8 fusions; "
+                "it is ignored."
+            )
+            return
+        static_q = [block for block in fused_blocks if block.attn2.static_fp8_cross_attention]
+        calibrated = [block for block in static_q if block.attn2.module_name in q_amax]
+        logger.info(
+            f"Wan static-FP8 cross-attention on {len(static_q)} of {len(fused_blocks)} "
+            f"fused blocks ({len(calibrated)} with a calibrated Q maximum); the others "
+            "run their cross-attention backend without static FP8 I/O."
+        )
