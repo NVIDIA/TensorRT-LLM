@@ -83,10 +83,18 @@ from .k31_w4a8_moe_gemm import (
     workspace_layout,
 )
 
-#: FC2 units a CTA with one FC1 unit less takes first (an FC1 unit is 28 pipeline stages, an FC2 unit 6).
-COMP = 4
 #: Pause between two reads of the FC1 round counters by an FC2 unit that waits for its tile's FC1 rows.
 _READY_POLL_NS = 64
+#: Pipeline stages of an FC2 unit from which a read of its expert one unit ahead is back in time (a 768-wide
+#: local layer's units); shorter units read it two units ahead.
+_FC2_ONE_AHEAD_STAGES = 6
+
+
+def default_comp(inter: int, hidden: int = HIDDEN) -> int:
+    """FC2 units a CTA with one FC1 unit less takes first: as many as fill the pipeline stages of the FC1
+    unit it does not have. An FC1 unit is ``hidden / 128`` stages and an FC2 unit ``inter / 128``: 4 units of
+    6 stages for a 768-wide local layer, 9 units of 3 stages for a 384-wide one."""
+    return max(1, hidden // inter)
 
 
 @dsl_user_op
@@ -129,7 +137,8 @@ class W4A8MoeFc12Kernel(W4A8MoeKernel):
         n_tile: token rows per tile (UMMA N): 8, 16 or 32.
         inter / hidden / gate_cap / linear_cap / max_stages: as :class:`W4A8MoeKernel`.
         publish: FC2's ``(rank, ranks, capacity, buffers, passes)``, or ``None``.
-        comp: FC2 units a CTA with one FC1 unit less takes first (0: plain round-robin).
+        comp: FC2 units a CTA with one FC1 unit less takes first (0: plain round-robin; ``None``:
+            :func:`default_comp`).
     """
 
     def __init__(
@@ -141,17 +150,18 @@ class W4A8MoeFc12Kernel(W4A8MoeKernel):
         linear_cap: float = 25.0,
         max_stages: int = 16,
         publish: Optional[tuple] = None,
-        comp: int = COMP,
+        comp: Optional[int] = None,
     ):
         super().__init__(
             n_tile, inter, hidden, False, gate_cap, linear_cap, True, max_stages, False, publish
         )
         # One token-gather warp and one epilogue chunk per unit.
         assert n_tile <= 32, n_tile
-        assert comp >= 0
         self.mt1, self.kt1 = 2 * inter // MMA_M, hidden // KBLK
         self.mt2, self.kt2 = hidden // MMA_M, inter // KBLK
-        self.comp = int(comp)
+        self.comp = default_comp(inter, hidden) if comp is None else int(comp)
+        assert self.comp >= 0
+        self.fc2_two_ahead = self.kt2 < _FC2_ONE_AHEAD_STAGES
         # epilogue staging: FC1 [epi_n][_EPI_ROW] FP32 and FC2 [epi_n][128] BF16 in the same bytes
         self.epi_floats = max(self.epi_n * _EPI_ROW, self.epi_n * MMA_M // 2)
         stage = MMA_M * KBLK + self.b_stage_bytes + 2 * SF_STAGE_BYTES
@@ -449,14 +459,26 @@ class W4A8MoeFc12Kernel(W4A8MoeKernel):
                 g += 1
             u += nctas
             e_next = Int32(tile_expert[cutlass.min(u // self.mt1, last_tile)])
+        # An FC2 unit's expert is loaded one unit ahead as well; two units ahead where a unit is so few stages
+        # (3 for a 384-wide local layer) that the word would not be back when the unit before it has issued
+        # its stages.
         q = Int32(0)
         j = self._fc2_unit(q, bid, nctas, r1, kc)
         end2 = nt * self.mt2
         e_next = Int32(tile_expert[cutlass.min(j // self.mt2, last_tile)])
+        j_after = j
+        e_after = e_next
+        if cutlass.const_expr(self.fc2_two_ahead):
+            j_after = self._fc2_unit(q + 1, bid, nctas, r1, kc)
+            e_after = Int32(tile_expert[cutlass.min(j_after // self.mt2, last_tile)])
         while j < end2:
             c = j // self.mt2
             mi = j - c * self.mt2
             e = e_next
+            if cutlass.const_expr(self.fc2_two_ahead):
+                e_next = e_after
+                j_after = self._fc2_unit(q + 2, bid, nctas, r1, kc)
+                e_after = Int32(tile_expert[cutlass.min(j_after // self.mt2, last_tile)])
             for kk in cutlass.range(0, self.kt2, 1, unroll=1):
                 s = g % S
                 if g >= S:
@@ -470,7 +492,8 @@ class W4A8MoeFc12Kernel(W4A8MoeKernel):
                 g += 1
             q += 1
             j = self._fc2_unit(q, bid, nctas, r1, kc)
-            e_next = Int32(tile_expert[cutlass.min(j // self.mt2, last_tile)])
+            if cutlass.const_expr(not self.fc2_two_ahead):
+                e_next = Int32(tile_expert[cutlass.min(j // self.mt2, last_tile)])
 
     # ------------------------------------------------------------------ token gather
     @cute.jit
@@ -851,7 +874,7 @@ def run_w4a8_moe_fc12(
     linear_cap: float = 25.0,
     max_stages: int = 16,
     publish: Optional[dict] = None,
-    comp: int = COMP,
+    comp: Optional[int] = None,
 ) -> None:
     """FC1 and FC2 of the routed experts in one launch on the current stream (inputs not validated): the
     operands of :func:`.k31_w4a8_moe_gemm.run_w4a8_moe`'s FC1 launch and FC2 launch, with the same results in
@@ -860,6 +883,7 @@ def run_w4a8_moe_fc12(
     num_experts = w1.shape[0]
     inter, hidden = w1.shape[1] // 2, 2 * w1.shape[2]
     assert w2.shape[0] == num_experts and w2.shape[1] == hidden and 2 * w2.shape[2] == inter
+    comp = default_comp(inter, hidden) if comp is None else comp
     compiled = _compiled(int(n_tile), int(inter), int(hidden), float(gate_cap), float(linear_cap),
                          int(max_stages), int(comp),
                          None if publish is None else (int(publish['rank']), int(publish['ranks']),
@@ -906,4 +930,4 @@ def run_w4a8_moe_fc12(
     )
 
 
-__all__ = ["COMP", "W4A8MoeFc12Kernel", "run_w4a8_moe_fc12"]
+__all__ = ["W4A8MoeFc12Kernel", "default_comp", "run_w4a8_moe_fc12"]

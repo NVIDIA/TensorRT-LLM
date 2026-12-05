@@ -45,11 +45,13 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-#: Experts per row, rows per tile and the most rows of the smallest variant, and the most local experts.
+#: Experts per row, rows per tile and the most rows of the smallest variant, and the most local experts of the
+#: tables: MAX_LOCAL, or WIDE_MAX_LOCAL for a rank that holds more (every expert under MoE TP only).
 TOP_K = 16
 TILE = 8
 MAX_ROWS = 8
 MAX_LOCAL = 512
+WIDE_MAX_LOCAL = 1024
 #: The most rows of each variant; the widest fills a 1024-thread CTA.
 VARIANT_ROWS = (MAX_ROWS, 16, 32, 64)
 
@@ -98,17 +100,21 @@ def _or_shared(addr, value, *, loc=None, ip=None):
 
 
 class RouteTablesKernel:
-    """The routing tables of one rank for ``rows <= max_rows`` rows (see the module docstring)."""
+    """The routing tables of one rank for ``rows <= max_rows`` rows and up to ``max_local`` local experts (see the
+    module docstring)."""
 
-    def __init__(self, max_rows: int = MAX_ROWS):
+    def __init__(self, max_rows: int = MAX_ROWS, max_local: int = MAX_LOCAL):
         if max_rows not in VARIANT_ROWS:
             raise ValueError(f"route tables: {max_rows} rows, variants {VARIANT_ROWS}")
+        if max_local not in (MAX_LOCAL, WIDE_MAX_LOCAL):
+            raise ValueError(f"route tables: {max_local} local experts")
+        self.max_local = max_local
         self.picks = max_rows * TOP_K
         self.warps = self.picks // 32
         #: 32-bit row-mask words per local expert, and the tiles one expert can have.
         self.words = (max_rows + 31) // 32
         self.expert_tiles = max_rows // TILE
-        assert (self.words * MAX_LOCAL) % self.picks == 0
+        assert (self.words * max_local) % self.picks == 0
 
     @cute.jit
     def __call__(
@@ -129,7 +135,7 @@ class RouteTablesKernel:
         ).launch(
             grid=(1, 1, 1),
             block=(self.picks, 1, 1),
-            smem=4 * ((self.words + self.expert_tiles) * MAX_LOCAL + self.warps) + 64,
+            smem=4 * ((self.words + self.expert_tiles) * self.max_local + self.warps) + 64,
             stream=stream,
             use_pdl=True,
         )
@@ -152,10 +158,10 @@ class RouteTablesKernel:
         warp = i // 32
         row_of = i // TOP_K
         # Shared memory: per local expert the rows that picked it (``words`` mask words each, [0, words
-        # MAX_LOCAL)) and its tiles (``groups`` each, from words MAX_LOCAL); then per warp its picks that
+        # max_local)) and its tiles (``groups`` each, from words max_local); then per warp its picks that
         # open a tile.
         words, warps, groups = self.words, self.warps, self.expert_tiles
-        tiles_at, firsts_at = words * MAX_LOCAL, (words + groups) * MAX_LOCAL
+        tiles_at, firsts_at = words * self.max_local, (words + groups) * self.max_local
         table = cutlass.utils.SmemAllocator().allocate_tensor(
             Int32, cute.make_layout(firsts_at + warps), 16
         )
@@ -237,11 +243,11 @@ def _i32_arg(t: torch.Tensor):
 
 
 @functools.cache
-def _compiled(max_rows: int = MAX_ROWS):
+def _compiled(max_rows: int = MAX_ROWS, max_local: int = MAX_LOCAL):
     dev = torch.device("cuda")
     i32 = torch.zeros(64, dtype=torch.int32, device=dev)
     return cute.compile(
-        RouteTablesKernel(max_rows),
+        RouteTablesKernel(max_rows, max_local),
         *(_i32_arg(i32) for _ in range(5)),
         _i32_arg(i32[:1]),
         Int32(1),
@@ -285,8 +291,8 @@ def route_tables(
     rows = topk_ids.shape[0]
     if not 1 <= rows <= max_rows or topk_ids.shape[1] != TOP_K or topk_ids.dtype != torch.int32:
         raise ValueError(f"route_tables: ids {tuple(topk_ids.shape)} {topk_ids.dtype}")
-    if not 1 <= local_num <= MAX_LOCAL:
-        raise ValueError(f"route_tables: {local_num} local experts, at most {MAX_LOCAL}")
+    if not 1 <= local_num <= WIDE_MAX_LOCAL:
+        raise ValueError(f"route_tables: {local_num} local experts, at most {WIDE_MAX_LOCAL}")
     if not topk_ids.is_contiguous():
         topk_ids = topk_ids.contiguous()
     variant = variant_rows(rows, max_rows)
@@ -297,7 +303,7 @@ def route_tables(
     tile_expert = torch.empty(tiles, **i32)
     tile_limit = torch.empty(tiles, **i32)
     num_tiles = torch.empty(1, **i32)
-    _compiled(variant)(
+    _compiled(variant, MAX_LOCAL if local_num <= MAX_LOCAL else WIDE_MAX_LOCAL)(
         _i32_arg(topk_ids.view(-1)),
         _i32_arg(e2p),
         _i32_arg(p2t),
@@ -318,6 +324,7 @@ __all__ = [
     "TILE",
     "TOP_K",
     "VARIANT_ROWS",
+    "WIDE_MAX_LOCAL",
     "RouteTablesKernel",
     "buffer_tiles",
     "max_tiles",
