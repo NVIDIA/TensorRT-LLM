@@ -160,6 +160,45 @@ def push_bf16_projection(x: torch.Tensor, weight: torch.Tensor,
     return True
 
 
+# FP8 o_proj push GEMM (TRTLLM_KIMI_K31_FP8_OPROJ_AR_PUSH=1, off by default; with the BF16 o_proj's
+# deferred finish): where that deferred all-reduce follows an FP8 block-scale o_proj on rows its
+# low-M FP8 GEMM kernel serves, o_proj runs that kernel with an epilogue that pushes its output
+# into the Lamport slots (kernels/blackwell/k31_fp8_ar_push_gemm) instead of the GEMM + the copy
+# kernel. Same operands and tactic: the same bits.
+_K31_FP8_OPROJ_AR_PUSH = os.environ.get("TRTLLM_KIMI_K31_FP8_OPROJ_AR_PUSH",
+                                        "0") == "1"
+
+
+def push_fp8_projection(x: torch.Tensor, linear: torch.nn.Module,
+                        target: Optional["LamportPushTarget"]) -> bool:
+    """FP8 o_proj push GEMM: where ``linear`` (an FP8 block-scale ``Linear`` without bias)
+    forwards the 2-D ``x`` through its low-M FP8 GEMM kernel, run that GEMM as the push GEMM into
+    ``target`` (a deferred ``LamportPushTarget`` not pushed yet) and mark it pushed; False (nothing
+    launched) where that does not apply."""
+    if (not _K31_FP8_OPROJ_AR_PUSH or target is None or target.pushed
+            or not target.deferred or torch.compiler.is_compiling()):
+        return False
+    # Set by the FP8 block-scale linear once its weight is in the layout the low-M GEMM reads.
+    low_m = getattr(linear, "fp8_low_m_gemm", None)
+    if (low_m is None or getattr(linear, "bias", None) is not None
+            or x.dim() != 2 or not low_m.serves(x, kernel=True)):
+        return False
+    from ..flashinfer_utils import get_env_enable_pdl
+    from ..kernels.blackwell import k31_fp8_ar_push_gemm
+    weight, weight_scale = linear.weight, linear.weight_scale
+    if tuple(target.output.shape) != (x.shape[0], weight.shape[0]) \
+            or not k31_fp8_ar_push_gemm.can_push(x, weight, weight_scale):
+        return False
+    k31_fp8_ar_push_gemm.run_fp8_gemm_ar_push(x,
+                                              weight,
+                                              weight_scale,
+                                              target.workspace,
+                                              target.one_shot,
+                                              use_pdl=get_env_enable_pdl())
+    target.pushed = True
+    return True
+
+
 _thread_local = threading.local()
 
 # Mirrored by the autotune context so Dynamo can guard this branch without

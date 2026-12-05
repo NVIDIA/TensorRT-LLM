@@ -18,6 +18,8 @@
   push target only when A_mid finishes the all-reduce (a deferred target), and keeps its planned GEMM otherwise;
   with ``_K31_BF16_OPROJ_AR_FINISH_PUSH_ONLY`` only for the shapes the push GEMM serves;
 * the BF16 o_proj push GEMM (``_K31_BF16_OPROJ_AR_PUSH``): taken only for a deferred, not yet pushed target;
+* the FP8 o_proj push GEMM (``_K31_FP8_OPROJ_AR_PUSH``): the same, for an FP8 block-scale linear without bias on
+  rows its low-M kernel serves;
 * the mailbox fold: a fused-tail residual left in the mailbox materializes as the copy kernel's
   output plus the residual (the arithmetic of the path it replaces);
 * the PDL attn_res kernel in mode "2" beside the mailbox fold: rows the fused tail does not serve hand
@@ -153,6 +155,63 @@ def test_push_bf16_projection_gates(monkeypatch):
     # CPU tensors: the kernel does not serve them, nothing is launched or marked.
     assert not ops.push_bf16_projection(x, w, target)
     assert not target.pushed
+
+
+def test_push_fp8_projection_gates(monkeypatch):
+    from tensorrt_llm._torch.distributed import ops
+    from tensorrt_llm._torch.modules.linear import Fp8BlockScaleLowMGemmRange
+
+    def fp8_linear(kernel_max_m=64, bias=None):
+        return SimpleNamespace(
+            weight=torch.zeros(7168, 1536, dtype=torch.float8_e4m3fn),
+            weight_scale=torch.zeros(7168, 3, dtype=torch.int32),
+            bias=bias,
+            fp8_low_m_gemm=Fp8BlockScaleLowMGemmRange(max_m=256, kernel_max_m=kernel_max_m),
+        )
+
+    x = torch.zeros(8, 1536, dtype=torch.bfloat16)
+    target = _Target(deferred=True, pushed=False, output=torch.zeros(8, 7168, dtype=torch.bfloat16))
+    monkeypatch.setattr(ops, "_K31_FP8_OPROJ_AR_PUSH", False)
+    assert not ops.push_fp8_projection(x, fp8_linear(), target)
+    monkeypatch.setattr(ops, "_K31_FP8_OPROJ_AR_PUSH", True)
+    assert not ops.push_fp8_projection(x, fp8_linear(), None)
+    assert not ops.push_fp8_projection(
+        x, fp8_linear(), _Target(deferred=False, pushed=False, output=target.output)
+    )
+    assert not ops.push_fp8_projection(
+        x, fp8_linear(), _Target(deferred=True, pushed=True, output=target.output)
+    )
+    # A BF16 linear, an FP8 linear with a bias, rows its low-M kernel does not serve and a 3-D
+    # input keep their GEMM.
+    assert not ops.push_fp8_projection(x, nn.Linear(1536, 7168, bias=False), target)
+    assert not ops.push_fp8_projection(x, fp8_linear(bias=torch.zeros(7168)), target)
+    assert not ops.push_fp8_projection(x, fp8_linear(kernel_max_m=4), target)
+    assert not ops.push_fp8_projection(x[None], fp8_linear(), target)
+    # CPU tensors: the kernel does not serve them, nothing is launched or marked.
+    pytest.importorskip("cutlass")
+    assert not ops.push_fp8_projection(x, fp8_linear(), target)
+    assert not target.pushed
+
+
+def test_fp8_weight_read_linear_exposes_its_low_m_range(monkeypatch):
+    """The Kimi FP8 projection class answers ``fp8_low_m_gemm`` like the generic FP8 block-scale linear,
+    where its forward runs the low-M GEMM on its own weight and scale."""
+    from tensorrt_llm._torch.models import modeling_kimi_linear as ml
+    from tensorrt_llm._torch.modules.linear import Fp8BlockScaleLowMGemmRange
+
+    linear = ml._Fp8BlockScaleWeightReadLinear(
+        torch.zeros(256, 128, dtype=torch.float8_e4m3fn),
+        torch.zeros(256, 1, dtype=torch.int32),
+        256,
+    )
+    served = Fp8BlockScaleLowMGemmRange(max_m=256, kernel_max_m=64)
+    linear._low_m = served
+    monkeypatch.setattr(ml, "_rubin_mxfp8_is_available", lambda: False)
+    assert linear.fp8_low_m_gemm is served
+    assert getattr(linear, "bias", None) is None
+    # SM107: the low-M GEMM reads a repacked copy of the scale, not ``weight_scale``.
+    monkeypatch.setattr(ml, "_rubin_mxfp8_is_available", lambda: True)
+    assert linear.fp8_low_m_gemm == Fp8BlockScaleLowMGemmRange()
 
 
 def test_deferred_tail_residual_materializes_copy_plus_residual():

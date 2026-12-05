@@ -1842,6 +1842,12 @@ class _Fp8BlockScaleWeightReadLinear(nn.Module):
         """Whether a producer may hand this GEMM an FP8 activation in CuTe layout."""
         return _rubin_mxfp8_is_available()
 
+    @property
+    def fp8_low_m_gemm(self) -> Fp8BlockScaleLowMGemmRange:
+        """The generic FP8 block-scale ``Linear``'s attribute of this name: the rows on which forward runs the
+        low-M GEMM on ``weight`` and ``weight_scale`` (none on SM107, where that GEMM reads a repacked scale)."""
+        return Fp8BlockScaleLowMGemmRange() if _rubin_mxfp8_is_available() else self._low_m
+
     @staticmethod
     def quantize_weight(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """BF16 ``[out, in]`` weight -> (FP8 weight, backend-ready scale).
