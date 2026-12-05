@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import cutlass
@@ -13,11 +15,15 @@ from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, mak
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
+    _cluster_radix_topk_decode as _cluster_kernel,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.kernels import (
     _radix_topk_decode as _kernel,
 )
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.indexer_topk_decode import (
     indexer_topk_decode,
 )
+from tensorrt_llm.logger import logger
 
 TOP_K = _kernel.TOP_K
 _PAD_KEY = _kernel.PAD_KEY
@@ -512,35 +518,223 @@ class CuteDslRadixTopkDecode(OpWrapper):
 cute_dsl_radix_topk_decode = CuteDslRadixTopkDecode()
 
 
-@dataclass(frozen=True)
-class CompiledSplitRadixTopkDecode:
-    """Precompiled partition and merge launches; scratch is supplied by the caller."""
+#: Supported CTAs per cluster for `cluster_radix_topk_decode`.
+CLUSTER_SIZES = (2, 4, 8, 16, 32)
+#: Portable CUDA cluster limit; larger sizes require non-portable opt-in and device verification.
+_PORTABLE_MAX_CLUSTER = 8
+#: Default verification cluster ladder ordered from portable baseline to SM107 wide CGA.
+DEFAULT_VERIFY_CLUSTERS = (8, 16, 32)
+#: Minimum scorer width (columns) per cluster size so each CTA scans enough vectors to amortize
+#: DSMEM histogram reduction: C=8 through 64K, C=16 above 64K, and C=32 from 256K upward when
+#: supported by the device.
+_CLUSTER_MIN_WIDTH = {8: 20480, 16: 65537, 32: 262144}
 
-    stage1: object
-    stage2: object
+
+def select_cluster_size(
+    rows: int,
+    width: int,
+    sm_count: int,
+    available_clusters: tuple[int, ...] = DEFAULT_VERIFY_CLUSTERS,
+) -> int:
+    """Pick the largest cluster size in `available_clusters` that keeps `rows * cluster` within
+    one SM wave and gives each CTA enough columns to amortize DSMEM histogram reduction.
+
+    Pure function of host-known static shapes `(rows, width, sm_count)`, safe for CUDA-graph
+    capture without inspecting device lengths.
+    """
+    candidates = tuple(sorted({int(c) for c in available_clusters if int(c) in CLUSTER_SIZES}))
+    if not candidates:
+        raise ValueError("available_clusters must contain at least one valid cluster size")
+    if rows <= 0:
+        return candidates[0]
+    best = candidates[0]
+    for cluster in candidates:
+        if rows * cluster <= sm_count and width >= _CLUSTER_MIN_WIDTH.get(cluster, 0):
+            best = cluster
+    return best
+
+
+def reachable_cluster_sizes(
+    row_counts: tuple[int, ...],
+    width: int,
+    sm_count: int,
+    candidates: tuple[int, ...] = DEFAULT_VERIFY_CLUSTERS,
+) -> tuple[int, ...]:
+    """Sorted cluster sizes up to the widest size `select_cluster_size` can pick across
+    `row_counts` for `(width, sm_count)`, preserving smaller fallback sizes."""
+    ordered = tuple(sorted({int(c) for c in candidates if int(c) in CLUSTER_SIZES}))
+    if not ordered:
+        raise ValueError("candidates must contain at least one valid cluster size")
+    if not row_counts:
+        return (ordered[0],)
+    max_needed = max(select_cluster_size(r, width, sm_count, ordered) for r in row_counts)
+    return tuple(c for c in ordered if c <= max_needed)
+
+
+def _cluster_call_runs(
+    logits: torch.Tensor,
+    seq_lens: torch.Tensor,
+    indices: torch.Tensor,
+    aux_indices: torch.Tensor,
+    aux_logits: torch.Tensor,
+    *,
+    next_n: int,
+    device_id: int,
+    sm_count: int,
+) -> bool:
+    """Validate call operands and return whether the cluster kernel handles this shape."""
+    if logits.ndim != 2 or logits.dtype != torch.float32 or not logits.is_cuda:
+        raise ValueError("logits must be a two-dimensional CUDA float32 tensor")
+    rows, width = logits.shape
+    if not 4096 <= width <= 1048584 or rows > 64:
+        raise ValueError("cluster radix requires width 4096..1048584 and at most 64 rows")
+    if logits.stride(1) != 1 or logits.stride(0) < width:
+        raise ValueError("logits must have unit column stride and non-overlapping rows")
+    if seq_lens.shape != (rows // next_n,) or rows % next_n:
+        raise ValueError("seq_lens must contain one length per request")
+    if indices.shape != (rows, TOP_K):
+        raise ValueError(f"indices must have shape ({rows}, {TOP_K})")
+    native_partitions = blocks_per_row(rows, width, sm_count)
+    needed = rows * native_partitions * TOP_K
+    for name, tensor, dtype in (
+        ("seq_lens", seq_lens, torch.int32),
+        ("indices", indices, torch.int32),
+        ("aux_indices", aux_indices, torch.int32),
+        ("aux_logits", aux_logits, torch.float32),
+    ):
+        if tensor.dtype != dtype or tensor.device != logits.device or not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous {dtype} on {logits.device}")
+    if logits.device.index != device_id:
+        raise ValueError("compiled selector and logits must be on the same CUDA device")
+    if aux_indices.numel() < needed or aux_logits.numel() < needed:
+        raise ValueError(f"scratch must hold at least {needed} elements")
+    vector_rows = logits.data_ptr() % 32 == 0 and logits.stride(0) % 8 == 0 and width % 8 == 0
+    return native_partitions == _MAX_BLOCKS_PER_ROW and vector_rows
+
+
+@dataclass(frozen=True)
+class CompiledClusterRadixTopkDecode:
+    """The precompiled one-launch cluster selector; scratch is supplied by the caller."""
+
+    launch: object
     device_id: int
     next_n: int
-    partitions: int
+    cluster: int
+    threads: int
+    unroll: int
+    pipe: bool
+    min_blocks: int
     use_pdl: bool
     sm_count: int
 
 
-_SPLIT_COMPILED: dict[tuple[int, int, int, bool], CompiledSplitRadixTopkDecode] = {}
+_CLUSTER_COMPILED: dict[tuple, CompiledClusterRadixTopkDecode] = {}
 
 
-def build_split(
-    device_id: int, *, next_n: int = 4, partitions: int = 10, use_pdl: bool = True
-) -> CompiledSplitRadixTopkDecode:
-    """Compile a two-launch selector, before capture, for SM107 component experiments.
+def _probe_cubin_cluster_support(
+    cubin: bytes | None,
+    device_id: int,
+    cluster: int,
+    threads: int,
+) -> bool | None:
+    """Check via `cuOccupancyMaxActiveClusters` whether the compiled cubin can launch with
+    `cluster` CTAs per cluster on `device_id`. Returns `None` if probing is unavailable."""
+    if not cubin:
+        return None
+    from cuda.bindings import driver
 
-    Rows, width and row stride are symbolic. The selector retains the long-row native
-    split's ten logical partition boundaries and sentinel padding.
-    """
-    if next_n not in (1, 4) or partitions != 10:
-        raise ValueError("split radix requires next_n 1/4 and exactly 10 native partitions")
-    key = (int(device_id), int(next_n), int(partitions), bool(use_pdl))
-    if key in _SPLIT_COMPILED:
-        return _SPLIT_COMPILED[key]
+    lib = None
+    try:
+        err, dev = driver.cuDeviceGet(device_id)
+        if err != driver.CUresult.CUDA_SUCCESS:
+            return None
+        err, lib = driver.cuLibraryLoadData(cubin, None, None, 0, None, None, 0)
+        if err != driver.CUresult.CUDA_SUCCESS:
+            return None
+        err, kernels = driver.cuLibraryEnumerateKernels(1, lib)
+        if err != driver.CUresult.CUDA_SUCCESS or not kernels:
+            return None
+        err, fn = driver.cuKernelGetFunction(kernels[0])
+        if err != driver.CUresult.CUDA_SUCCESS:
+            return None
+        err, max_smem = driver.cuDeviceGetAttribute(
+            driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
+            dev,
+        )
+        if err != driver.CUresult.CUDA_SUCCESS:
+            return None
+        driver.cuFuncSetAttribute(
+            fn,
+            driver.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            max_smem,
+        )
+        err_attr = driver.cuFuncSetAttribute(
+            fn,
+            driver.CUfunction_attribute.CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED,
+            1,
+        )
+        if err_attr[0] != driver.CUresult.CUDA_SUCCESS:
+            return False
+        smem_bytes = _cluster_kernel.cluster_kernel_smem_bytes(cluster, threads)
+        cfg = driver.CUlaunchConfig()
+        cfg.gridDimX = cluster
+        cfg.gridDimY = 1
+        cfg.gridDimZ = 1
+        cfg.blockDimX = threads
+        cfg.blockDimY = 1
+        cfg.blockDimZ = 1
+        cfg.sharedMemBytes = smem_bytes
+        attr = driver.CUlaunchAttribute()
+        attr.id = driver.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
+        val = driver.CUlaunchAttributeValue()
+        val.clusterDim.x = cluster
+        val.clusterDim.y = 1
+        val.clusterDim.z = 1
+        attr.value = val
+        cfg.attrs = [attr]
+        cfg.numAttrs = 1
+        err, active = driver.cuOccupancyMaxActiveClusters(fn, cfg)
+        if err != driver.CUresult.CUDA_SUCCESS:
+            return False
+        return int(active) > 0
+    finally:
+        if lib is not None:
+            driver.cuLibraryUnload(lib)
+
+
+def build_cluster(
+    device_id: int,
+    *,
+    next_n: int = 4,
+    cluster: int = 8,
+    threads: int = 512,
+    unroll: int = 2,
+    pipe: bool = True,
+    min_blocks: int = 0,
+    use_pdl: bool = True,
+) -> CompiledClusterRadixTopkDecode:
+    """Compile `cluster_radix_topk_decode`'s launch before capture: `cluster` CTAs of `threads`
+    threads per row, `unroll` vectors per thread per batch, `pipe` and `min_blocks` as
+    `_cluster_radix_topk_decode.ClusterRadixTopkDecodeKernel` takes them. Rows, width and row
+    stride are symbolic."""
+    if next_n not in (1, 4):
+        raise ValueError("cluster radix requires next_n 1 or 4")
+    if (
+        cluster not in CLUSTER_SIZES
+        or threads not in (256, 512, 1024)
+        or unroll not in (1, 2, 4, 8)
+    ):
+        raise ValueError(
+            "cluster radix requires cluster 2/4/8/16/32, threads 256/512/1024, unroll 1/2/4/8"
+        )
+    if min_blocks not in (0, 1, 2, 4):
+        raise ValueError("cluster radix requires min_blocks 0, 1, 2 or 4")
+    key = (
+        int(device_id), int(next_n), int(cluster), int(threads), int(unroll), bool(pipe),
+        int(min_blocks), bool(use_pdl),
+    )  # fmt: skip
+    if key in _CLUSTER_COMPILED:
+        return _CLUSTER_COMPILED[key]
     with torch.cuda.device(device_id):
         rows, cols, batch, size = (cute.sym_int() for _ in range(4))
         stride = cute.sym_int64()
@@ -554,104 +748,249 @@ def build_split(
             cutlass.Int32, (rows, TOP_K), stride_order=(1, 0), assumed_align=4
         )
         stream = make_fake_stream(use_tvm_ffi_env_stream=True)
-        kernel = _kernel.SplitRadixTopkDecodeKernel(next_n, partitions, use_pdl)
-        stage1 = cute.compile(
-            kernel.split,
-            fake_logits,
-            fake_lens,
-            fake_aux_i,
-            fake_aux_l,
-            stream,
-            options="--enable-tvm-ffi",
+        kernel = _cluster_kernel.ClusterRadixTopkDecodeKernel(
+            next_n, cluster, threads, unroll, use_pdl, pipe=pipe, min_blocks=min_blocks
         )
-        stage2 = cute.compile(
-            kernel.merge,
-            fake_aux_i,
-            fake_aux_l,
-            fake_out,
-            stream,
-            options="--enable-tvm-ffi",
-        )
+        if cluster > _PORTABLE_MAX_CLUSTER:
+            with tempfile.TemporaryDirectory() as dump_dir:
+                launch = cute.compile(
+                    kernel,
+                    fake_logits,
+                    fake_lens,
+                    fake_aux_i,
+                    fake_aux_l,
+                    fake_out,
+                    stream,
+                    options=f"--enable-tvm-ffi --dump-dir={dump_dir} --keep-cubin",
+                )
+            cubin = getattr(getattr(launch, "artifacts", None), "CUBIN", None)
+            supported = _probe_cubin_cluster_support(
+                cubin, int(device_id), int(cluster), int(threads)
+            )
+            if supported is False:
+                raise RuntimeError(
+                    f"cluster size {cluster} (threads={threads}) is not supported on cuda:{device_id}"
+                )
+        else:
+            launch = cute.compile(
+                kernel,
+                fake_logits,
+                fake_lens,
+                fake_aux_i,
+                fake_aux_l,
+                fake_out,
+                stream,
+                options="--enable-tvm-ffi",
+            )
         sm_count = torch.cuda.get_device_properties(device_id).multi_processor_count
-        handle = CompiledSplitRadixTopkDecode(stage1, stage2, *key, int(sm_count))
+        handle = CompiledClusterRadixTopkDecode(launch, *key, int(sm_count))
         logits = torch.zeros((next_n, 4096), dtype=torch.float32, device="cuda")
         lens = torch.full((1,), 4096, dtype=torch.int32, device="cuda")
         out = torch.empty((next_n, TOP_K), dtype=torch.int32, device="cuda")
-        aux_i = torch.empty(next_n * partitions * TOP_K, dtype=torch.int32, device="cuda")
+        aux_i = torch.empty(next_n * _MAX_BLOCKS_PER_ROW * TOP_K, dtype=torch.int32, device="cuda")
         aux_l = torch.empty_like(aux_i, dtype=torch.float32)
-        stage1(logits, lens, aux_i, aux_l)
-        stage2(aux_i, aux_l, out)
+        launch(logits, lens, aux_i, aux_l, out)
         torch.cuda.synchronize()
-    _SPLIT_COMPILED[key] = handle
+    _CLUSTER_COMPILED[key] = handle
     return handle
 
 
-def split_radix_topk_decode(
-    logits: torch.Tensor,
-    seq_lens: torch.Tensor,
-    indices: torch.Tensor,
-    aux_indices: torch.Tensor,
-    aux_logits: torch.Tensor,
+def build_cluster_variants(
+    device_id: int,
     *,
-    compiled: CompiledSplitRadixTopkDecode,
-) -> torch.Tensor:
-    """Select K=2048 from fp32 ``logits[batch * next_n, width]`` into int32 ``indices``.
+    next_n: int = 4,
+    clusters: tuple[int, ...] = DEFAULT_VERIFY_CLUSTERS,
+    threads: int = 512,
+    unroll: int = 2,
+    pipe: bool = True,
+    min_blocks: int = 0,
+    use_pdl: bool = True,
+) -> dict[int, CompiledClusterRadixTopkDecode]:
+    """Compile each requested cluster size supported on `device_id`, keyed by cluster size.
 
-    ``seq_lens[batch]`` is int32 and read on device for each replay. Both contiguous scratch
-    buffers hold at least ``rows * partitions * 2048`` elements; their initial contents are
-    ignored. Unit-stride logits may have padded rows and nonzero storage offsets. This
-    selector uses the native op when its shape would select fewer than ten partitions,
-    preserving that shape's sentinel and nonfinite behavior, and when its rows are not
-    32-byte aligned with a width that is a multiple of 8, which its vector reads require.
+    Portable sizes (`<= 8`) propagate compilation/launch errors; non-portable sizes (`> 8`) are
+    built in ascending order and stop cleanly at the first size the device/driver rejects.
     """
-    if logits.ndim != 2 or logits.dtype != torch.float32 or not logits.is_cuda:
-        raise ValueError("logits must be a two-dimensional CUDA float32 tensor")
-    rows, width = logits.shape
-    if not 4096 <= width <= 1048584 or rows > 64:
-        raise ValueError("split radix requires width 4096..1048584 and at most 64 rows")
-    if logits.stride(1) != 1 or logits.stride(0) < width:
-        raise ValueError("logits must have unit column stride and non-overlapping rows")
-    if seq_lens.shape != (rows // compiled.next_n,) or rows % compiled.next_n:
-        raise ValueError("seq_lens must contain one length per request")
-    if indices.shape != (rows, TOP_K):
-        raise ValueError(f"indices must have shape ({rows}, {TOP_K})")
-    native_partitions = blocks_per_row(rows, width, compiled.sm_count)
-    needed = rows * native_partitions * TOP_K
-    for name, tensor, dtype in (
-        ("seq_lens", seq_lens, torch.int32),
-        ("indices", indices, torch.int32),
-        ("aux_indices", aux_indices, torch.int32),
-        ("aux_logits", aux_logits, torch.float32),
-    ):
-        if tensor.dtype != dtype or tensor.device != logits.device or not tensor.is_contiguous():
-            raise ValueError(f"{name} must be contiguous {dtype} on {logits.device}")
-    if logits.device.index != compiled.device_id:
-        raise ValueError("compiled selector and logits must be on the same CUDA device")
-    if aux_indices.numel() < needed or aux_logits.numel() < needed:
-        raise ValueError(f"scratch must hold at least {needed} elements")
-    vector_rows = logits.data_ptr() % 32 == 0 and logits.stride(0) % 8 == 0 and width % 8 == 0
-    if rows:
-        if native_partitions != compiled.partitions or not vector_rows:
-            return indexer_topk_decode(
-                logits, seq_lens, indices, compiled.next_n, TOP_K, 1, aux_indices, aux_logits
+    ordered = tuple(sorted({int(c) for c in clusters}))
+    if not ordered or any(c not in CLUSTER_SIZES for c in ordered):
+        raise ValueError(f"clusters must be non-empty subset of {CLUSTER_SIZES}, got {clusters}")
+    variants: dict[int, CompiledClusterRadixTopkDecode] = {}
+    for cluster in ordered:
+        if cluster <= _PORTABLE_MAX_CLUSTER:
+            variants[cluster] = build_cluster(
+                device_id,
+                next_n=next_n,
+                cluster=cluster,
+                threads=threads,
+                unroll=unroll,
+                pipe=pipe,
+                min_blocks=min_blocks,
+                use_pdl=use_pdl,
             )
-        flat_i, flat_l = aux_indices.view(-1), aux_logits.view(-1)
-        compiled.stage1(logits, seq_lens, flat_i, flat_l)
-        compiled.stage2(flat_i, flat_l, indices)
-    return indices
+            continue
+        try:
+            variants[cluster] = build_cluster(
+                device_id,
+                next_n=next_n,
+                cluster=cluster,
+                threads=threads,
+                unroll=unroll,
+                pipe=pipe,
+                min_blocks=min_blocks,
+                use_pdl=use_pdl,
+            )
+        except RuntimeError as exc:
+            logger.info(
+                f"cluster_radix_topk_decode: skipping non-portable cluster={cluster} on "
+                f"cuda:{device_id}: {exc}"
+            )
+            break
+    if not variants:
+        raise RuntimeError(
+            f"no requested cluster size in {ordered} could be built on cuda:{device_id}"
+        )
+    return variants
 
 
-def validate_split_radix_topk_lengths(
-    logits: torch.Tensor, seq_lens: torch.Tensor, *, next_n: int
-) -> None:
-    """Eager test guard for device metadata; never call from the production launch path.
+def resolve_compiled_cluster(
+    compiled: CompiledClusterRadixTopkDecode | Mapping[int, CompiledClusterRadixTopkDecode],
+    rows: int,
+    width: int,
+) -> CompiledClusterRadixTopkDecode:
+    """Resolve one compiled cluster launcher for `(rows, width)` from a handle or size map."""
+    if isinstance(compiled, CompiledClusterRadixTopkDecode):
+        return compiled
+    if not compiled:
+        raise ValueError("compiled cluster selector mapping must not be empty")
+    first = next(iter(compiled.values()))
+    chosen = select_cluster_size(rows, width, first.sm_count, tuple(compiled.keys()))
+    return compiled[chosen]
 
-    A legal request contains the preceding ``next_n - 1`` tokens, with its last causal end
-    within the score row. CUDA graph capture must use already validated legal metadata.
+
+class ClusterRadixTopkDecode(OpWrapper):
+    """Select each decode/verification row's top-2048 entries in one thread-block cluster launch.
+
+    One cluster of `C` CTAs (2..32) resolves each row over DSMEM histograms without host reads,
+    matching the 10-partition selection order (columns ranked by fp32 bit-pattern key, valid
+    columns first, -1 suffix for pads). Scratch buffers `aux_indices` and `aux_logits` are read
+    only on the negative-NaN fallback path (or when delegated to `indexer_topk_decode`).
+    `compiled` may be a single `CompiledClusterRadixTopkDecode` from `build_cluster` or a
+    `{cluster_size: handle}` mapping from `build_cluster_variants`.
     """
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError("validate split radix lengths before CUDA graph capture")
-    if seq_lens.numel():
-        shortest, longest = torch.aminmax(seq_lens)
-        if int(shortest) < next_n - 1 or int(longest) > logits.shape[1]:
-            raise ValueError("seq_lens must be within [next_n - 1, logits width]")
+
+    ARCHS = frozenset({Arch.SM_107})
+
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="SM107 TP4/8/16 DSpark verification (next_n=4, batch=1, width=32768, C=8, captured)",
+            spec=dict(next_n=4, batch=1, width=32768, cluster=8, graph=True),
+        ),
+        Cell(
+            why="SM107 DEP/TP DSpark verification (next_n=4, batch=4, width=131072, C=16): long context",
+            spec=dict(next_n=4, batch=4, width=131072, cluster=16, graph=True),
+        ),
+        Cell(
+            why="SM107 DEP wide-cluster 1M verification (next_n=4, batch=1, width=524288, C=32)",
+            spec=dict(next_n=4, batch=1, width=524288, cluster=32, scores="ties"),
+        ),
+        Cell(
+            why="SM107 single-token decode (next_n=1, batch=16, width=65536, C=8) with negative NaNs",
+            spec=dict(next_n=1, batch=16, width=65536, cluster=8, scores="negnan"),
+        ),
+    )
+
+    note = """
+    Single-launch DSMEM cluster radix Top-K selector (`_cluster_radix_topk_decode.py`) for
+    SM107 DEP and TP4/8/16 decode and DSpark verification. Selects the same multiset as the
+    10-partition `indexer_topk_decode` path and supports CUDA-graph capture with dynamic
+    device `seq_lens`.
+    """
+
+    def __call__(
+        self,
+        logits: torch.Tensor,
+        seq_lens: torch.Tensor,
+        indices: torch.Tensor,
+        aux_indices: torch.Tensor,
+        aux_logits: torch.Tensor,
+        *,
+        compiled: CompiledClusterRadixTopkDecode | Mapping[int, CompiledClusterRadixTopkDecode],
+    ) -> torch.Tensor:
+        selected = resolve_compiled_cluster(compiled, logits.shape[0], logits.shape[1])
+        runs = _cluster_call_runs(
+            logits, seq_lens, indices, aux_indices, aux_logits,
+            next_n=selected.next_n, device_id=selected.device_id, sm_count=selected.sm_count,
+        )  # fmt: skip
+        if logits.shape[0]:
+            if not runs:
+                return indexer_topk_decode(
+                    logits, seq_lens, indices, selected.next_n, TOP_K, 1, aux_indices, aux_logits
+                )
+            selected.launch(logits, seq_lens, aux_indices.view(-1), aux_logits.view(-1), indices)
+        return indices
+
+    def reference(
+        self,
+        logits: torch.Tensor,
+        seq_lens: torch.Tensor,
+        indices: torch.Tensor,
+        aux_indices: torch.Tensor,
+        aux_logits: torch.Tensor,
+        *,
+        compiled: CompiledClusterRadixTopkDecode | Mapping[int, CompiledClusterRadixTopkDecode],
+    ) -> torch.Tensor:
+        """Exact 10-partition (or native `blocks_per_row`) selection, returning a fresh
+        `[rows, TOP_K]` int32 tensor with valid columns sorted first and -1 pads after.
+        `indices`, `aux_indices` and `aux_logits` are not read."""
+        selected = resolve_compiled_cluster(compiled, logits.shape[0], logits.shape[1])
+        next_n = selected.next_n
+        rows, columns = logits.shape
+        bp = blocks_per_row(rows, columns, selected.sm_count)
+        out = torch.full((rows, TOP_K), -1, dtype=torch.int32, device=logits.device)
+        lens = seq_lens.tolist()
+        keys = _keys(logits.float())
+        for r in range(rows):
+            end = max(0, min(columns, lens[r // next_n] - next_n + r % next_n + 1))
+            block = end // bp
+            last = end - block * (bp - 1)
+            pad = (bp - 1) * max(0, TOP_K - block) + max(0, TOP_K - last)
+            if not bool((keys[r, :end] > _kernel.NEG_INF_KEY).any()):
+                won, _ = _top(keys[r, :end], pad, TOP_K)
+            else:
+                passed = []
+                for j in range(bp):
+                    lo, hi = j * block, (end if j == bp - 1 else (j + 1) * block)
+                    if hi - lo <= TOP_K:
+                        passed.append(torch.arange(lo, hi, device=logits.device))
+                    else:
+                        picked, _ = _stage(logits[r, lo:hi], keys[r, lo:hi], 0)
+                        passed.append(lo + picked)
+                cand = torch.cat(passed)
+                picked, _ = _stage(logits[r, cand], keys[r, cand], pad)
+                won = cand[picked]
+            won = won.sort().values
+            out[r, : won.numel()] = won.to(torch.int32)
+        return out
+
+    def is_valid(
+        self,
+        logits: torch.Tensor,
+        seq_lens: torch.Tensor,
+        indices: torch.Tensor,
+        aux_indices: torch.Tensor,
+        aux_logits: torch.Tensor,
+        *,
+        compiled: CompiledClusterRadixTopkDecode | Mapping[int, CompiledClusterRadixTopkDecode],
+    ) -> None:
+        selected = resolve_compiled_cluster(compiled, logits.shape[0], logits.shape[1])
+        _cluster_call_runs(
+            logits, seq_lens, indices, aux_indices, aux_logits,
+            next_n=selected.next_n, device_id=selected.device_id, sm_count=selected.sm_count,
+        )  # fmt: skip
+        if seq_lens.numel() and not torch.cuda.is_current_stream_capturing():
+            shortest, longest = torch.aminmax(seq_lens)
+            if int(shortest) < selected.next_n - 1 or int(longest) > logits.shape[1]:
+                raise ValueError("seq_lens must be within [next_n - 1, logits width]")
+
+
+cluster_radix_topk_decode = ClusterRadixTopkDecode()

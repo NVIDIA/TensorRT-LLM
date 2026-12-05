@@ -20,13 +20,29 @@ _INDEXER = dict(top_k=2048)
 GVR_WORKSPACE_BYTES = WS_BYTES
 
 
-#: The engine's row-count tiers (`_prefill_tier`): a launch of at most 148 rows (tier 0), of
-#: 149..296 (tier 1) or of more (tier 2); the smallest row count of each.
-_TIER_ROWS = (1, 149, 297)
 #: The widths whose tier-0 launches the engine compiles apart (its power-of-two bucket of the
 #: width, capped at 32768): (2048, 4096], (4096, 8192], (8192, 8448] (8449..16384 take tier 1's
 #: plan at top_k 2048) and from 16385 on, one each.
 _TIER0_WIDTHS = (4096, 8192, 8448, 32768)
+#: Blackwell SM100/SM103 fixed prefill wave budget (`_BLACKWELL_WAVE_SMS` in the GVR host).
+_BLACKWELL_PREFILL_WAVE_SMS = 148
+
+
+def _tier_rows_for_device(device: torch.device) -> tuple[int, int, int]:
+    """Smallest row count of each engine prefill tier on `device`.
+
+    Matches `_prefill_wave_sms` in `gvr_topk_decode_self_sampling_host.py`: SM100/SM103 use
+    a 148-SM wave budget, while other architectures (including SM107 with 212 SMs) use the
+    device's physical SM count, placing tier boundaries at `wave` and `2 * wave`.
+    """
+    props = torch.cuda.get_device_properties(device)
+    sm_version = int(props.major) * 10 + int(props.minor)
+    wave = (
+        _BLACKWELL_PREFILL_WAVE_SMS
+        if sm_version in (100, 103)
+        else int(props.multi_processor_count)
+    )
+    return (1, wave + 1, 2 * wave + 1)
 
 
 def gvr_workspace(device: torch.device) -> torch.Tensor:
@@ -45,20 +61,16 @@ def gvr_warmup(
     for calls of at most `max_cols` columns whose `[rows, W]` blocks hold at most `max_elems`
     scores (a logits budget), so that no served step compiles. Returns the warm calls made.
 
-    The engine compiles on first use, about 2 s each on sm_103: one launcher per row-count tier
-    (and, at tier 0, per width bucket), and in its deterministic mode two variants of each,
-    chosen per launch by the row stride (a bitmap-assisted one up to 256 x the tier's block
-    size of columns, 65536 at tier 2, 131072 at tier 1 and 262144 at tier 0, a plain one past
-    it; `get_compiled` in `gvr_topk_decode_self_sampling.py`). So each tier is called once at a
-    narrow stride and once at the widest its calls reach: `max_cols` at tier 0 (one row),
-    `max_elems // rows` at tiers 1 and 2, within `max_cols` (a budget of 2**28 reaches tier 1's
-    149 rows only at `max_cols` and below). Blocks of at most `top_k` columns need none
-    (`__call__` answers them without the engine). Each call scores zeros, `[rows, W]` within
-    `max(max_elems, max_cols)` elements, freed before the next; the calls run on the current
-    stream with `workspace`."""
-    calls = {(1, w) for w in _TIER0_WIDTHS}
-    calls.add((1, max_cols))
-    for rows in _TIER_ROWS[1:]:
+    The engine compiles on first use: one launcher per device-dependent row-count tier
+    (1..wave, wave+1..2*wave, >2*wave; and, at tier 0, per width bucket), and in its
+    deterministic mode two variants of each chosen by row stride (bitmap-assisted up to
+    256 x block_size columns, plain past it). So each tier is called once at a narrow stride
+    and once at the widest its calls reach within `max_cols`. Blocks of at most `top_k`
+    columns need none (`__call__` answers them without the engine)."""
+    tier_rows = _tier_rows_for_device(device)
+    calls = {(tier_rows[0], w) for w in _TIER0_WIDTHS}
+    calls.add((tier_rows[0], max_cols))
+    for rows in tier_rows[1:]:
         calls.add((rows, 2 * top_k))
         calls.add((rows, min(max_elems // rows, max_cols)))
     calls = sorted((r, w) for r, w in calls if top_k < w <= max_cols)
@@ -100,7 +112,7 @@ class CuteDslGvrTopkPrefill(OpWrapper):
     per-device one.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # The dep4 deployment's calls (dep8 alike), one per query tile of an indexer
     # prefill block, on fp8_mqa_logits' row-padded output: at the 1M envelope
@@ -298,7 +310,8 @@ class CuteDslGvrTopkPrefill(OpWrapper):
         workspace: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if input_values.shape[1] <= top_k:
-            # Every window lies inside the block, so every row is short: the identity, then -1.
+            # MV2-EXCEPTION(op): short-row fallback uses elementwise torch ops because the GVR
+            # engine does not serve blocks with width <= top_k where every row is an identity prefix
             ident = torch.arange(top_k, dtype=torch.int32, device=output_indices.device)
             empty = torch.full((), -1, dtype=torch.int32, device=output_indices.device)
             lengths = (row_ends - row_starts)[:, None]

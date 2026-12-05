@@ -35,6 +35,10 @@ ModelingV2MistralLarge4Nvfp4::dep8::dspark3:
 ModelingV2MistralLarge4Nvfp4::tp8::dspark3:
   ref_al: 3.20427002461655
   min_al: 3.044056523385722
+# SM107 TP16 uses the same independent DSpark K=3 reference (95% min_al).
+ModelingV2MistralLarge4Nvfp4::tp16::dspark3:
+  ref_al: 3.20427002461655
+  min_al: 3.044056523385722
 TestDeepSeekV3Lite::test_bfloat16:
   ref_al: 2.587694949777343
   min_al: 2.4583102022884757

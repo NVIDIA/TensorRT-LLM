@@ -717,8 +717,15 @@ class RadixTopkDecodeKernel:
         )
 
 
-class SplitRadixTopkDecodeKernel(RadixTopkDecodeKernel):
-    """Partition selection and exact radix merge, with caller-owned candidate storage.
+RadixTopkDecodeKernel.kernel.set_name_prefix(
+    RadixTopkDecodeKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
+class PartitionedRadixTopkDecodeBase(RadixTopkDecodeKernel):
+    """Shared partition selection and radix merge helpers inherited by `ClusterRadixTopkDecodeKernel`.
 
     A partition's first pass reads its scores as 256-bit vectors from the 8-column boundary
     at or below its start, so the logits rows start 32-byte aligned and every row is readable
@@ -813,30 +820,36 @@ class SplitRadixTopkDecodeKernel(RadixTopkDecodeKernel):
             )
         cute.arch.barrier()
 
-    @cute.kernel
-    def split_kernel(
-        self,
-        logits: cute.Tensor,
-        seq_lens: cute.Tensor,
-        aux_indices: cute.Tensor,
-        aux_logits: cute.Tensor,
-    ):
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_wait()
-        row, part, _ = cute.arch.block_idx()
-        tid, _, _ = cute.arch.thread_idx()
-        smem = SmemAllocator()
-        s_hist = smem.allocate_tensor(cutlass.Int32, cute.make_layout((D1_BINS,)), 128)
-        s_out = smem.allocate_tensor(cutlass.Int32, cute.make_layout((TOP_K,)), 128)
-        s_lkey = smem.allocate_tensor(cutlass.Uint32, cute.make_layout((LIST_CAPACITY,)), 128)
-        s_lcol = smem.allocate_tensor(cutlass.Int32, cute.make_layout((LIST_CAPACITY,)), 128)
-        s_warp = smem.allocate_tensor(cutlass.Int32, cute.make_layout((self.W,)), 128)
-        s_scal = smem.allocate_tensor(cutlass.Int32, cute.make_layout((_NUM_SCALARS,)), 128)
+    @cute.jit
+    def _row_end(self, logits, seq_lens, row):
+        """The causal end of `row`, 0 when it falls outside the score row."""
         cols = cute.size(logits, mode=[1])
         end = seq_lens[row // cutlass.Int32(self.next_n)] - cutlass.Int32(self.next_n)
         end = end + row % cutlass.Int32(self.next_n) + cutlass.Int32(1)
         if (end < cutlass.Int32(0)) | (end > cols):
             end = cutlass.Int32(0)
+        return end
+
+    @cute.jit
+    def _partition(
+        self,
+        logits,
+        seq_lens,
+        aux_indices,
+        aux_logits,
+        row,
+        part,
+        s_hist,
+        s_out,
+        s_lkey,
+        s_lcol,
+        s_warp,
+        s_scal,
+        tid,
+    ):
+        """Partition `part` of `row`: its top_k candidates, or its columns and their pads, into
+        the row's slots of the aux buffers."""
+        end = self._row_end(logits, seq_lens, row)
         span = end // cutlass.Int32(self.partitions)
         start = part * span
         stop = start + span
@@ -865,19 +878,11 @@ class SplitRadixTopkDecodeKernel(RadixTopkDecodeKernel):
             aux_logits[dst + k] = value
             k = k + cutlass.Int32(self.T)
 
-    @cute.kernel
-    def merge_kernel(self, aux_indices: cute.Tensor, aux_logits: cute.Tensor, out: cute.Tensor):
-        if cutlass.const_expr(self.use_pdl):
-            cute.arch.griddepcontrol_wait()
-        row, _, _ = cute.arch.block_idx()
-        tid, _, _ = cute.arch.thread_idx()
-        smem = SmemAllocator()
-        s_hist = smem.allocate_tensor(cutlass.Int32, cute.make_layout((D1_BINS,)), 128)
-        s_out = smem.allocate_tensor(cutlass.Int32, cute.make_layout((TOP_K,)), 128)
-        s_lkey = smem.allocate_tensor(cutlass.Uint32, cute.make_layout((LIST_CAPACITY,)), 128)
-        s_lcol = smem.allocate_tensor(cutlass.Int32, cute.make_layout((LIST_CAPACITY,)), 128)
-        s_warp = smem.allocate_tensor(cutlass.Int32, cute.make_layout((self.W,)), 128)
-        s_scal = smem.allocate_tensor(cutlass.Int32, cute.make_layout((_NUM_SCALARS,)), 128)
+    @cute.jit
+    def _merge(
+        self, aux_indices, aux_logits, out, row, s_hist, s_out, s_lkey, s_lcol, s_warp, s_scal, tid
+    ):
+        """The top_k of `row`'s partition candidates into `out[row]`, valid columns first."""
         length = cutlass.Int32(self.partitions * TOP_K)
         base = row * length
         score = cute.make_tensor(aux_logits.iterator + base, cute.make_layout((length,)))
@@ -899,34 +904,3 @@ class SplitRadixTopkDecodeKernel(RadixTopkDecodeKernel):
             if valid:
                 out[row, pos] = col
             k = k + cutlass.Int32(self.T)
-
-    @cute.jit
-    def split(
-        self,
-        logits: cute.Tensor,
-        seq_lens: cute.Tensor,
-        aux_indices: cute.Tensor,
-        aux_logits: cute.Tensor,
-        stream: cuda.CUstream,
-    ):
-        self.split_kernel(logits, seq_lens, aux_indices, aux_logits).launch(
-            grid=(cute.size(logits, mode=[0]), self.partitions, 1),
-            block=(self.T, 1, 1),
-            stream=stream,
-            use_pdl=self.use_pdl,
-        )
-
-    @cute.jit
-    def merge(
-        self,
-        aux_indices: cute.Tensor,
-        aux_logits: cute.Tensor,
-        out: cute.Tensor,
-        stream: cuda.CUstream,
-    ):
-        self.merge_kernel(aux_indices, aux_logits, out).launch(
-            grid=(cute.size(out, mode=[0]), 1, 1),
-            block=(self.T, 1, 1),
-            stream=stream,
-            use_pdl=self.use_pdl,
-        )

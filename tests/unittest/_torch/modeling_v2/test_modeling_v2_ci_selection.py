@@ -426,6 +426,21 @@ _NO_CI_STAGE = {
     "unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_107__tp8/ops/comm": (
         "2, 4 or 8 ranks on sm_107; CI has only the single-GPU GR100 stage (auto:gr100-x1)"
     ),
+    "unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/ops/comm": (
+        "4 or 8 ranks on sm_107 (MoE Lamport/alltoall/allgather collectives); CI has only the "
+        "single-GPU GR100 stage (auto:gr100-x1), waiting for auto:gr100-x4/x8"
+    ),
+    "unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/comm": (
+        "4, 8 or 16 ranks on sm_107 (symmetric logits gather); CI has only the single-GPU GR100 "
+        "stage (auto:gr100-x1), waiting for auto:gr100-x4/x8"
+    ),
+    (
+        "unittest/_torch/modeling_v2/models/mistral_large4/"
+        "mistral_large_4_nvfp4__sm_107__tp/ops/dsa/test_modeling_v2_hist_topk_op_matrix.py"
+    ): (
+        "4, 8 or 16 ranks on sm_107 (MNNVL histogram top-k); CI has only the single-GPU GR100 "
+        "stage (auto:gr100-x1), waiting for auto:gr100-x4/x8"
+    ),
 }
 
 

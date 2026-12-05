@@ -32,6 +32,8 @@ class DraftModel(nn.Module):
     shift_label = True
     reads_helix_sharded_ctx_pages = False
     has_markov_head = True
+    has_candidate_selector = False
+    _uses_lilicorr = False
 
     def __init__(self, shell, draft_config, *, cublas_op=None):
         super().__init__()

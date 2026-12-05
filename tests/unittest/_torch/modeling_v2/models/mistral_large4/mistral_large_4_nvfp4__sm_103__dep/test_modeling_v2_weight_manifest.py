@@ -758,7 +758,7 @@ def test_tiny_load_without_off_window_codes(world):
 
 
 def _load_raises(ck: dict, match: str, world: int, rank: int = 0) -> None:
-    with pytest.raises(AssertionError, match=match):
+    with pytest.raises(ValueError, match=match):
         W.MODEL_WEIGHTS.load(_Shell(_tiny(world), rank, world, "cpu"), ck)
 
 
@@ -767,7 +767,7 @@ def test_tiny_load_refuses_a_vocab_parallel_lm_head(world):
     """The whole `output.weight` does not fit a tensor-parallel `[vocab/world, hidden]` lm_head,
     and nothing slices it to fit."""
     model = _Shell(_tiny(world), 1, world, "cpu", lm_rows=_TINY["vocab_size"] // world)
-    with pytest.raises(AssertionError, match="output.weight"):
+    with pytest.raises(ValueError, match="output.weight"):
         W.MODEL_WEIGHTS.load(model, _tiny_checkpoint(world))
 
 

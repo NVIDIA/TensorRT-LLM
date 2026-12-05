@@ -415,11 +415,17 @@ accuracy/test_llm_api_pytorch.py::TestMistralLarge3_675B::test_fp8[latency_moe_d
 accuracy/test_llm_api_pytorch.py::TestMistralLarge3_675B::test_nvfp4_4gpus[latency_moe_trtllm]
 accuracy/test_llm_api_pytorch.py::TestMistralLarge3_675B::test_nvfp4_4gpus[latency_moe_trtllm_eagle]
 # ModelingV2 Mistral Large 4: SM103 non-speculative tp4 baseline (DSpark quick profiles run
-# in L0 pre/post-merge) and SM107 (four Rubin GPUs) tep/dep/tp quick DSpark profiles.
+# in L0 pre/post-merge) and SM107 (four Rubin GPUs) minimal deployment matrix: one quick
+# DSpark profile per ModelCore (tep4, dep4, tp4; 60 min timeout each), plus world-4 op matrices
+# for four visible VR200 GPUs (SM107).
 accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_103__tp/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm103Tp::test_gsm8k[tp4]
-accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_107__tep/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm107Tep::test_accuracy[tep4-quick] TIMEOUT (90)
-accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm107Dep::test_accuracy[dep4-quick] TIMEOUT (90)
-accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm107Tp::test_accuracy[tp4-quick] TIMEOUT (90)
+accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_107__tep/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm107Tep::test_accuracy[tep4-quick] TIMEOUT (60)
+accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm107Dep::test_accuracy[dep4-quick] TIMEOUT (60)
+accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm107Tp::test_accuracy[tp4-quick] TIMEOUT (60)
+unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__dep/ops/comm/test_modeling_v2_moe_comm.py::test_moe_comm_world4
+unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/comm/test_modeling_v2_symm_logits_gather.py::test_symm_logits_gather_world4
+unittest/_torch/modeling_v2/models/mistral_large4/mistral_large_4_nvfp4__sm_107__tp/ops/dsa/test_modeling_v2_hist_topk_op_matrix.py::test_hist_topk_op_matrix
+unittest/_torch/modeling_v2/models/mistral_large4/ops/comm/test_modeling_v2_cute_dsl_allreduce_add_rmsnorm.py::test_cute_dsl_allreduce_add_rmsnorm_op_matrix
 accuracy/test_llm_api_pytorch.py::TestNemotron35Lightning::test_nvfp4_marlin_mtp3_chunked_prefill
 accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_4gpus_block_reuse[ADP4] TIMEOUT (120)
 accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_4gpus_block_reuse[ADP4_MTP] TIMEOUT (120)
