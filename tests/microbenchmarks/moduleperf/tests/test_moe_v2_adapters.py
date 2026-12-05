@@ -631,3 +631,31 @@ def test_inkling2_adapter_chain_order_inputs_and_scalar_order(monkeypatch):
     assert inputs.seed == input_seed(run.candidate_id, 11, rank=0)
     assert torch.equal(inputs.tensors["x"], repeat_inputs.tensors["x"])
     assert not torch.equal(inputs.tensors["x"], different_inputs.tensors["x"])
+
+
+def test_inkling2_stage_callables_time_router_and_experts_separately(monkeypatch):
+    production = _install_inkling2_layout_module(monkeypatch)
+    adapter, _, run, _ = _small_inkling_case(monkeypatch)
+    events: list[str] = []
+    routed = (torch.zeros((8, 2), dtype=torch.int32), torch.full((8, 2), 0.5))
+
+    def router(*args):
+        events.append("router")
+        return routed
+
+    def experts(*args):
+        events.append("experts")
+        assert args[1] is routed[0] and args[2] is routed[1]
+        return torch.zeros_like(args[0])
+
+    monkeypatch.setattr(production, "inkling2_nvfp4_experts", experts)
+    _install_fake_inkling_router(monkeypatch, router)
+    handle = adapter.build(run, _ctx(11))
+    inputs = adapter.make_inputs(run, handle, _ctx(11))
+    stages = adapter.stage_callables(handle, inputs)
+    assert [stage.name for stage in stages] == list(v2_inkling2_moe.RECIPE.stages)
+    assert events == ["router"]
+    stages[1].call()
+    assert events == ["router", "experts"]
+    stages[0].call()
+    assert events == ["router", "experts", "router"]

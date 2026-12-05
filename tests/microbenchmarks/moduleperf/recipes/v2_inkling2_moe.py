@@ -19,8 +19,21 @@ The chain and layouts mirror the proven in-repo construction:
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
-from typing import Any, Sequence
+import importlib
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from typing import Any, Callable, Iterator, Sequence
+
+from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
+from moduleperf.adapters.moe_op import (
+    _input_seed,
+    _parallel_mapping,
+    _rank_parallel,
+    _stable_seed,
+    _tokens_for_rank,
+    _validate_parallel_geometry,
+)
+from moduleperf.recipes.subgraph import ChainStage, SubgraphRecipe, register
 
 RECIPE_NAME = "inkling2_router_experts_nvfp4"
 LAYOUT_VERSION = "inkling2_nvfp4/v1"
@@ -209,9 +222,7 @@ def make_activation_global_scale(*, device: Any) -> Any:
     )
 
     with torch.inference_mode(False):
-        return torch.full(
-            (1,), ACT_GLOBAL_SCALE, dtype=torch.float32, device=device
-        ).contiguous()
+        return torch.full((1,), ACT_GLOBAL_SCALE, dtype=torch.float32, device=device).contiguous()
 
 
 def build_expert_weights(
@@ -361,8 +372,277 @@ def chain_provenance() -> dict[str, str]:
     }
 
 
+RECIPE = register(
+    SubgraphRecipe(
+        name=RECIPE_NAME,
+        module="moe",
+        model_core="inkling2",
+        import_path=__name__,
+        stages=("router", "experts"),
+        weight_layout_source=(
+            "tests/unittest/_torch/modeling_v2/models/inkling2/ops/moe/"
+            "test_modeling_v2_inkling2_moe.py:56-97,164-183; "
+            "inkling_2_small_nvfp4__sm_103__tep4/weights.py:167-180"
+        ),
+    )
+)
+QUANT = "NVFP4"
+_EXPERTS_MODULE = "tensorrt_llm._torch.modeling_v2.models.inkling2.ops.moe.inkling2_nvfp4_experts"
+_ROUTER_MODULE = "tensorrt_llm._torch.modeling_v2.models.inkling2.ops.moe.inkling2_router"
+
+
+@dataclass(frozen=True)
+class _Inkling2Ops:
+    """Stateless op entry points composed by the timed chain."""
+
+    router: Any
+    experts: Any
+    experts_module: Any
+
+
+@contextmanager
+def _prestaged_activation_scale(
+    experts_module: Any, activation_global_scale: Any
+) -> Iterator[None]:
+    """Make the production quantizer read the persistent scale tensor."""
+    original_scale = experts_module.ACT_GLOBAL_SCALE
+    experts_module.ACT_GLOBAL_SCALE = activation_global_scale
+    try:
+        yield
+    finally:
+        experts_module.ACT_GLOBAL_SCALE = original_scale
+
+
+def specialize(case: CaseSpec) -> CaseSpec:
+    """Fill the row with the registered Inkling 2 geometry and chain constants."""
+    config = dict(case.config)
+    backend = config["backend"]
+    if backend not in {"", RECIPE_NAME, "inkling2_nvfp4_experts"}:
+        raise ValueError(
+            "v2_subgraph backend must be empty, inkling2_nvfp4_experts, or "
+            f"{RECIPE_NAME!r}; got {backend!r}"
+        )
+    routing_mode = config["routing_mode"] or "native"
+    if routing_mode != "native":
+        raise ValueError(
+            "the Inkling2 router+experts chain measures its native router; "
+            "routing_mode must be native"
+        )
+    if config["expert_pattern"]:
+        raise ValueError(
+            "expert_pattern is not applicable to the native Inkling2 router chain; leave it empty"
+        )
+    geometry = get_geometry(case.model)
+    config.update(
+        {
+            "backend": backend or RECIPE_NAME,
+            "op_name": RECIPE_NAME,
+            "routing_mode": routing_mode,
+            "route_scale": geometry.route_scale,
+            "gate_softcap": geometry.gate_softcap,
+            "up_softcap": geometry.up_softcap,
+        }
+    )
+    _validate_parallel_geometry(config, geometry, allow_tp=False)
+    config["local_num_experts"] = geometry.num_experts // config["moe_ep_size"]
+    config["local_intermediate_size"] = geometry.intermediate_size
+    workload = dict(case.workload)
+    workload.update(
+        {
+            "hidden_size": geometry.hidden_size,
+            "intermediate_size": geometry.intermediate_size,
+            "num_experts": geometry.num_experts,
+            "top_k": geometry.top_k,
+        }
+    )
+    provenance = dict(case.provenance)
+    provenance["geometry_source"] = geometry.geometry_source
+    provenance["chain"] = chain_provenance()
+    return replace(case, config=config, workload=workload, provenance=provenance)
+
+
+def validate(case: CaseSpec) -> None:
+    """Raise ValueError for a specialized row this recipe cannot measure."""
+    geometry = get_geometry(case.model)
+    validate_layout_geometry(geometry.hidden_size, geometry.intermediate_size)
+    if case.config["moe_tp_size"] != 1:
+        raise ValueError("Inkling2 NVFP4 experts do not implement moe tensor parallelism")
+
+
+def build(run: RunSpec, ctx: Any) -> ModuleHandle:
+    case = run.case
+    ep_rank, tp_rank = _rank_parallel(case.config, ctx.rank, ctx.world_size)
+    local_num_experts = case.config["local_num_experts"]
+    local_expert_offset = ep_rank * local_num_experts
+    geometry = get_geometry(case.model)
+    # Router weights are replicated, so their seed omits the EP window; expert
+    # shards include it.
+    router_seed = _stable_seed(
+        "moduleperf-weight", run.candidate_id, int(ctx.random_seed), "inkling2_router_weights"
+    )
+    expert_seed = _stable_seed(
+        "moduleperf-weight",
+        run.candidate_id,
+        int(ctx.random_seed),
+        "inkling2_expert_weights",
+        local_expert_offset,
+        local_num_experts,
+    )
+    router_weights = build_router_weights(geometry=geometry, seed=router_seed, device=ctx.device)
+    expert_weights = build_expert_weights(
+        geometry=geometry,
+        local_num_experts=local_num_experts,
+        local_expert_offset=local_expert_offset,
+        seed=expert_seed,
+        device=ctx.device,
+    )
+    experts_module = importlib.import_module(_EXPERTS_MODULE)
+    router = importlib.import_module(_ROUTER_MODULE).inkling2_router
+    parallel_mapping = _parallel_mapping(
+        config=case.config, world_size=ctx.world_size, ep_rank=ep_rank, tp_rank=tp_rank
+    )
+    provenance = weight_provenance()
+    state = {
+        **router_weights,
+        **expert_weights,
+        "local_expert_offset": local_expert_offset,
+        "local_num_experts": local_num_experts,
+        "num_experts": case.workload["num_experts"],
+        "top_k": case.workload["top_k"],
+        "route_scale": case.config["route_scale"],
+        "gate_softcap": case.config["gate_softcap"],
+        "up_softcap": case.config["up_softcap"],
+        "router_seed": router_seed,
+        "expert_seed": expert_seed,
+        "weight_provenance": provenance,
+    }
+    introspection = {
+        "actual_backend": RECIPE_NAME,
+        "op_name": RECIPE_NAME,
+        "num_chunks": 1,
+        "weight_provenance": provenance,
+        "parallel_mapping": parallel_mapping,
+        "chain": chain_provenance(),
+        "weight_shapes": {
+            name: tuple(state[name].shape)
+            for name in ("router_weight", "router_bias", "w13", "w13_sf", "w2", "w2_sf")
+        },
+        "actual_config": {
+            "backend": RECIPE_NAME,
+            "num_chunks": 1,
+            "intermediate_size": geometry.intermediate_size,
+            "local_expert_offset": local_expert_offset,
+            "local_num_experts": local_num_experts,
+            "router": "inkling2_router",
+            "experts": "inkling2_nvfp4_experts",
+            "router_seed": router_seed,
+            "expert_seed": expert_seed,
+            "synthetic_seed_policy": "candidate_id + ctx.random_seed",
+            "activation_global_scale_input": "prestaged_device_tensor",
+        },
+    }
+    module = _Inkling2Ops(
+        router=router, experts=experts_module.inkling2_nvfp4_experts, experts_module=experts_module
+    )
+    return ModuleHandle(module=module, state=state, introspection=introspection)
+
+
+def make_inputs(run: RunSpec, handle: ModuleHandle, ctx: Any) -> InputPack:
+    case = run.case
+    num_tokens = _tokens_for_rank(case, ctx.rank)
+    # Every rank of the TEP-shaped chain routes the same replicated batch.
+    input_seed = _input_seed(run.candidate_id, ctx.random_seed)
+    x = make_activation(
+        geometry=get_geometry(case.model), num_tokens=num_tokens, seed=input_seed, device=ctx.device
+    )
+    metadata = {
+        "input_seed": input_seed,
+        "run_random_seed": int(ctx.random_seed),
+        "num_tokens": num_tokens,
+        "activation_layout": {
+            "x": "bf16_rows",
+            "reference": (
+                "tests/unittest/_torch/modeling_v2/models/inkling2/ops/moe/"
+                "test_modeling_v2_inkling2_moe.py:72"
+            ),
+        },
+        "routing": {
+            "mode": "native_router",
+            "router": "inkling2_router",
+            "routing_seed": case.config["routing_seed"],
+        },
+    }
+    return InputPack(tensors={"x": x}, metadata=metadata, seed=input_seed)
+
+
+def _router_call(handle: ModuleHandle, x: Any) -> Callable[[], Any]:
+    state = handle.state
+    router = handle.module.router
+    return lambda: router(
+        x, state["router_weight"], state["router_bias"], state["top_k"], state["route_scale"]
+    )
+
+
+def _experts_call(handle: ModuleHandle, x: Any, routed: Callable[[], Any]) -> Callable[[], Any]:
+    """Experts on ``routed()``'s ids/weights.
+
+    ``quantize_activations`` reads ``ACT_GLOBAL_SCALE`` at call time; the
+    persistent device tensor replaces the Python scalar while the op runs, so
+    FlashInfer does no host->device copy inside a captured graph.
+    """
+    ops = handle.module
+    state = handle.state
+    scale = state["activation_global_scale"]
+
+    def call() -> Any:
+        topk_ids, topk_weights = routed()
+        with _prestaged_activation_scale(ops.experts_module, scale):
+            return ops.experts(
+                x,
+                topk_ids,
+                topk_weights,
+                state["w13"],
+                state["w13_sf"],
+                state["w13_alpha"],
+                state["w2"],
+                state["w2_sf"],
+                state["w2_alpha"],
+                state["fc2_scale"],
+                state["num_experts"],
+                state["local_expert_offset"],
+                state["gate_softcap"],
+                state["up_softcap"],
+            )
+
+    return call
+
+
+def chain(handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
+    """Router then experts, no all-reduce or short convolution (modeling.py:328-335)."""
+    x = inputs.tensors["x"]
+    return _experts_call(handle, x, _router_call(handle, x))
+
+
+def stages(handle: ModuleHandle, inputs: InputPack) -> Sequence[ChainStage]:
+    x = inputs.tensors["x"]
+    router = _router_call(handle, x)
+    routed = router()
+    return (
+        ChainStage("router", router),
+        ChainStage("experts", _experts_call(handle, x, lambda: routed)),
+    )
+
+
 __all__ = [
     "FC1_GROUP",
+    "QUANT",
+    "RECIPE",
+    "build",
+    "chain",
+    "make_inputs",
+    "specialize",
+    "stages",
+    "validate",
     "INKLING2_MODEL_GEOMETRIES",
     "LAYOUT_VERSION",
     "RECIPE_NAME",
