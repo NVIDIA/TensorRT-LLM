@@ -6376,8 +6376,14 @@ def _configure_k31_decode(cfg, model_config: ModelConfig) -> None:
         from ..kernels.blackwell import k3_attn_res
 
         # Early trigger: release the dependent grid right after the
-        # attn_res kernel's griddepcontrol.wait for calls of up to 8 rows.
-        k3_attn_res._EARLY_TRIGGER_MAX_M = 8
+        # attn_res kernel's griddepcontrol.wait for calls of up to 8 rows
+        # (TRTLLM_K3_ATTN_RES_EARLY_TRIGGER_MAX_M names another row limit).
+        k3_attn_res._EARLY_TRIGGER_MAX_M = k3_attn_res.early_trigger_max_m(8)
+        if k3_attn_res._EARLY_TRIGGER_MAX_M != 8:
+            logger.info(
+                f"Kimi K3.1 attn_res early trigger for calls of up to "
+                f"{k3_attn_res._EARLY_TRIGGER_MAX_M} rows ({k3_attn_res.EARLY_TRIGGER_MAX_M_ENV})"
+            )
     if k31_gen:
         logger.info(
             f"Kimi K3.1 {'attention-TP' if tep else 'attention-DP'} generation server: decode "
