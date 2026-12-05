@@ -131,6 +131,16 @@ def _make_executor(
     # the PP drain delegate to.
     exe._rebalance_kv_pools_now = lambda: PyExecutor._rebalance_kv_pools_now(exe)
     exe._pp_ring_is_quiescent = lambda: PyExecutor._pp_ring_is_quiescent(exe)
+    # Disaggregated-serving drain and back-off (no-ops without a transceiver).
+    exe._disagg_rebalance_disabled = False
+    exe._disagg_rebalance_skips = 0
+    exe._disagg_rebalance_retry_at = 0.0
+    exe._kv_pool_rebalance_allow_cross_node = False
+    exe._in_disagg_rebalance_backoff = lambda: PyExecutor._in_disagg_rebalance_backoff(exe)
+    exe._disagg_pp_termination_handler = None
+    exe._drain_disagg_transfers_for_rebalance = (
+        lambda: PyExecutor._drain_disagg_transfers_for_rebalance(exe)
+    )
 
     # KV cache manager (resource-manager wrapper).
     exe.kv_cache_manager = MagicMock()
@@ -254,8 +264,19 @@ class TestCanPauseForRebalance:
         exe = _make_executor(pp_size=2)
         assert PyExecutor._can_pause_for_rebalance(exe) is True
 
-    def test_transceiver_present_returns_false(self):
-        exe = _make_executor(kv_cache_transceiver=MagicMock())
+    def test_unsupported_transceiver_returns_false(self):
+        transceiver = MagicMock()
+        transceiver.kv_pool_rebalance_unsupported_reason.return_value = "unsupported"
+        exe = _make_executor(kv_cache_transceiver=transceiver)
+        assert PyExecutor._can_pause_for_rebalance(exe) is False
+
+    def test_supported_transceiver_returns_true(self):
+        """Context-side disaggregated rebalance: the per-rank checks run later, in the drain."""
+        transceiver = MagicMock()
+        transceiver.kv_pool_rebalance_unsupported_reason.return_value = None
+        exe = _make_executor(kv_cache_transceiver=transceiver)
+        assert PyExecutor._can_pause_for_rebalance(exe) is True
+        exe._disagg_rebalance_disabled = True
         assert PyExecutor._can_pause_for_rebalance(exe) is False
 
     def test_connector_present_returns_false(self):
@@ -331,6 +352,38 @@ class TestMaybeRebalanceKvPools:
         # Only the active request was suspended and resumed.
         exe.kv_cache_manager.suspend_request.assert_called_once_with(active)
         exe.kv_cache_manager.resume_request.assert_called_once_with(active)
+
+    def test_requests_pending_pp_termination_are_suspended(self, monkeypatch):
+        """Under PP with block reuse, a finished disagg context request waits in the
+        termination handler, outside active_requests, with its cache still ACTIVE
+        until every PP rank agrees to free it. adjust() requires every cache
+        suspended, so the rebalance must suspend (and afterwards resume) it too."""
+        active = _make_request(1)
+        pending = _make_request(2)
+        exe = _make_executor(active_requests=[active])
+        exe.kv_cache_manager.is_request_active.side_effect = lambda rid: rid in (1, 2)
+        exe._disagg_pp_termination_handler = MagicMock()
+        exe._disagg_pp_termination_handler.pending_requests.return_value = [pending]
+        order = []
+        exe.kv_cache_manager.suspend_request.side_effect = lambda r: order.append(
+            ("suspend", r.py_request_id)
+        )
+        exe.kv_cache_manager.impl.adjust.side_effect = lambda: order.append(("adjust",))
+        exe.kv_cache_manager.resume_request.side_effect = lambda r: (
+            order.append(("resume", r.py_request_id)) or True
+        )
+        exe._consume_previous_batch_for_rebalance = MagicMock()
+        monkeypatch.setattr("torch.cuda.current_stream", MagicMock())
+
+        PyExecutor._maybe_rebalance_kv_pools(exe)
+
+        assert order == [
+            ("suspend", 1),
+            ("suspend", 2),
+            ("adjust",),
+            ("resume", 1),
+            ("resume", 2),
+        ]
 
     def test_expected_adjust_failure_does_not_skip_resume(self, monkeypatch, caplog):
         """OutOfPagesError from adjust() is the one expected runtime failure.
@@ -1207,6 +1260,7 @@ def _make_pp_loop_executor(monkeypatch, *, num_micro_batches=2, agreement=(True,
     # The suspend/adjust/resume core is covered by its own tests; here we only
     # care that the loop reaches it, and on which iteration.
     exe._rebalance_kv_pools_now = MagicMock()
+    exe._drain_disagg_transfers_for_rebalance = MagicMock(return_value=True)
 
     # Per-iteration no-ops.
     exe._handle_control_request = MagicMock()
