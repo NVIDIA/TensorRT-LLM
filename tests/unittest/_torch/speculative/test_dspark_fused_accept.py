@@ -152,3 +152,320 @@ def test_capture_mean_matches_torch_mean():
     torch.mean(x, dim=1, out=want[:, hidden : 2 * hidden])
     dspark_capture_mean(x.view(rows, hc * hidden), capture[:, hidden : 2 * hidden])
     assert torch.equal(capture.view(torch.int16), want.view(torch.int16))
+
+
+@pytest.mark.parametrize("temperature_only", [False, True], ids=["greedy", "gumbel_temp"])
+def test_dspark_replicated_bf16_fused_target_head_e2e(temperature_only):
+    """Replicated BF16 DSv4DSparkWorker skips logits materialization in _verify_logits + _fused_accept."""
+    from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+    if not IS_CUTLASS_DSL_AVAILABLE:
+        pytest.skip("Fused Blackwell persistent GEMM argmax/Gumbel requires CuTe DSL")
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("Fused Blackwell persistent GEMM argmax/Gumbel requires SM100/SM103")
+    from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
+    from tensorrt_llm._torch.modules.embedding import LMHead
+    from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+    from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpeculativeDecodingMode
+    from tensorrt_llm.mapping import Mapping
+
+    num_gens, K, vocab, hidden = 4, 5, 4096, 1024
+    rows = num_gens * (K + 1)
+    device = torch.device("cuda", torch.cuda.current_device())
+    gen = torch.Generator(device=device).manual_seed(8801 + int(temperature_only))
+    with torch.inference_mode():
+        mapping = Mapping(world_size=1, tp_size=1, rank=0)
+        lm_head = LMHead(vocab, hidden, dtype=torch.bfloat16, mapping=mapping).to(device)
+        lm_head.weight.copy_(
+            torch.randn((vocab, hidden), device=device, dtype=torch.bfloat16, generator=gen) * 0.05
+        )
+        worker = DSv4DSparkWorker(
+            SimpleNamespace(
+                max_draft_len=K,
+                spec_dec_mode=SpeculativeDecodingMode.DSPARK,
+                use_rejection_sampling=False,
+                enable_penalty=False,
+            ),
+            mapping,
+        )
+        model = SimpleNamespace(
+            logits_processor=LogitsProcessor(allow_context_logits_plan=False),
+            lm_head=lm_head,
+            spec_worker=worker,
+            draft_model=None,
+        )
+        hidden_states = torch.randn(
+            (rows, hidden), device=device, dtype=torch.bfloat16, generator=gen
+        )
+        ref_logits = lm_head(hidden_states)
+        ref_argmax = torch.argmax(ref_logits, dim=-1)
+        draft = ref_argmax.view(num_gens, K + 1)[:, :K].to(torch.int32).clone()
+        draft[-1, 2:] += 1
+
+        attn = SimpleNamespace(num_seqs=num_gens, num_contexts=0)
+        spec = SimpleNamespace(
+            runtime_draft_len=K,
+            draft_tokens=draft.reshape(-1),
+            gather_ids=torch.arange(rows, device=device),
+            is_ragged_verify=False,
+            is_cuda_graph=False,
+            use_rejection_sampling=False,
+            enable_penalty=False,
+            skip_verify_row_gather=False,
+            is_all_greedy_sample=not temperature_only,
+            is_all_temperature_only=False,
+            temperature_only=temperature_only,
+            local_all_temperature_only=temperature_only,
+            watermark_ready=False,
+            temperatures=torch.full((rows,), 0.8 if temperature_only else 0.0, device=device),
+            seeds=torch.full((rows,), 4242, dtype=torch.int64, device=device),
+            offsets=torch.arange(rows, dtype=torch.int64, device=device),
+        )
+
+        def step():
+            logits, vocab_sharded = SpecDecOneEngineForCausalLM._verify_logits(
+                model, hidden_states, attn, spec
+            )
+            assert not vocab_sharded
+            # Zero-width placeholder proves no [rows, vocab] logits buffer was materialized.
+            assert logits.shape == (rows, 0)
+            return worker._fused_accept(logits, attn, spec, vocab_sharded=False)
+
+        def ref_accept(h_in):
+            if not temperature_only:
+                return worker._fused_accept(lm_head(h_in), attn, spec)
+            from tensorrt_llm._torch.attention.kernels.blackwell.dspark.generation_prepare import (
+                dspark_strict_accept,
+            )
+            from tensorrt_llm._torch.kernels.blackwell.argmax_epilogue import bf16_head_gumbel
+
+            ref_tokens = bf16_head_gumbel(
+                h_in, lm_head.weight, spec.temperatures, spec.seeds, spec.offsets, valid_n=vocab
+            )
+            return dspark_strict_accept(ref_tokens, draft)
+
+        orig_hidden = hidden_states.clone()
+        orig_offsets = spec.offsets.clone()
+        accepted, num_accepted = step()
+        assert worker._fused_target_tokens is None
+        want_accepted, want_num = ref_accept(hidden_states)
+        assert torch.equal(accepted, want_accepted)
+        assert torch.equal(num_accepted, want_num)
+
+        # Capture and replay in a CUDA graph with updated inputs and RNG offsets.
+        stream = torch.cuda.Stream()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(stream):
+            with torch.cuda.graph(graph, stream=stream):
+                g_accepted, g_num = step()
+        new_hidden = torch.randn((rows, hidden), device=device, dtype=torch.bfloat16, generator=gen)
+        hidden_states.copy_(new_hidden)
+        if temperature_only:
+            spec.offsets.add_(1024)
+        graph.replay()
+        torch.cuda.synchronize()
+        want_accepted, want_num = ref_accept(new_hidden)
+        assert torch.equal(g_accepted, want_accepted)
+        assert torch.equal(g_num, want_num)
+
+        # Restoring original inputs and RNG state reproduces the exact same sequence.
+        hidden_states.copy_(orig_hidden)
+        spec.offsets.copy_(orig_offsets)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(g_accepted, accepted)
+        assert torch.equal(g_num, num_accepted)
+
+        # Verify production SpecMetadata reachability on replicated head + prepare slot advancement.
+        if temperature_only:
+            worker.prepare_vocab_sharded_sampling(lm_head)
+            assert worker.samples_fused_target_temperature is True
+            prod_meta = SpecMetadata(
+                max_num_requests=num_gens,
+                max_draft_len=K,
+                max_total_draft_tokens=K,
+                spec_dec_mode=SpeculativeDecodingMode.DSPARK,
+            )
+            prod_meta.runtime_draft_len = K
+            prod_meta.gather_ids = torch.arange(rows, device=device)
+            prod_meta.draft_tokens = draft.reshape(-1)
+            prod_meta.is_cuda_graph = False
+            temp_reqs = [
+                SimpleNamespace(
+                    sampling_config=SimpleNamespace(
+                        temperature=0.8, top_k=0, top_p=1.0, min_p=0.0, seed=None
+                    ),
+                    state=LlmRequestState.GENERATION_IN_PROGRESS,
+                    py_seq_slot=s,
+                    py_request_id=100 + s,
+                    py_spec_sampling_params=None,
+                )
+                for s in range(num_gens)
+            ]
+            prod_meta.populate_sampling_params_for_one_model(temp_reqs)
+            assert worker.takes_fused_target_head(lm_head, attn, prod_meta) is True
+            topk_reqs = [
+                SimpleNamespace(
+                    sampling_config=SimpleNamespace(
+                        temperature=0.8, top_k=2, top_p=1.0, min_p=0.0, seed=None
+                    ),
+                    state=LlmRequestState.GENERATION_IN_PROGRESS,
+                    py_seq_slot=s,
+                    py_request_id=200 + s,
+                    py_spec_sampling_params=None,
+                )
+                for s in range(num_gens)
+            ]
+            prod_meta.populate_sampling_params_for_one_model(topk_reqs)
+            assert worker.takes_fused_target_head(lm_head, attn, prod_meta) is False
+        else:
+            # Verify cached target tokens with prepare=(position_ids, rows) advance slots identically.
+            worker._win = 16
+            worker._scratch_slot = num_gens
+            worker._position_cap = None
+            worker._batch_to_slot = torch.arange(num_gens, dtype=torch.long, device=device)
+            position_ids = torch.arange(rows, dtype=torch.int32, device=device)
+            attn_prep = SimpleNamespace(num_seqs=num_gens, num_contexts=0, num_ctx_tokens=0)
+
+            def run_with_prepare(use_fused: bool):
+                worker._ctx_len = torch.full((num_gens + 1,), 10, dtype=torch.long, device=device)
+                worker._valid_len = torch.full((num_gens + 1,), 4, dtype=torch.long, device=device)
+                worker._position_initialized = torch.ones(
+                    (num_gens + 1,), dtype=torch.bool, device=device
+                )
+                if use_fused:
+                    lg, _ = SpecDecOneEngineForCausalLM._verify_logits(
+                        model, orig_hidden, attn_prep, spec
+                    )
+                    assert lg.shape == (rows, 0)
+                else:
+                    worker._fused_target_tokens = None
+                    lg = lm_head(orig_hidden)
+                res = worker._fused_accept(
+                    lg, attn_prep, spec, vocab_sharded=False, prepare=(position_ids, rows)
+                )
+                return res[0], res[1], res[2], worker._ctx_len[:num_gens].clone()
+
+            got_acc, got_num, got_bonus, got_ctx = run_with_prepare(True)
+            want_acc, want_num, want_bonus, want_ctx = run_with_prepare(False)
+            assert torch.equal(got_acc, want_acc)
+            assert torch.equal(got_num, want_num)
+            assert torch.equal(got_bonus, want_bonus)
+            assert torch.equal(got_ctx, want_ctx)
+
+            # FP32-output LMHead must bypass BF16 fusion and preserve FP32 tie-breaking precision.
+            fp32_head = LMHead(
+                vocab, hidden, dtype=torch.bfloat16, output_dtype=torch.float32, mapping=mapping
+            ).to(device)
+            fp32_head.weight.data.zero_()
+            # Two candidates that tie after BF16 rounding (1.0 == bf16(1.0 + 2**-10)) but differ in FP32.
+            fp32_head.weight.data[10, 0] = 1.0
+            fp32_head.weight.data[20, 0] = 1.0
+            fp32_head.weight.data[20, 1] = 2.0**-10
+            fp32_hidden = torch.zeros((rows, hidden), dtype=torch.bfloat16, device=device)
+            fp32_hidden[:, 0] = 1.0
+            fp32_hidden[:, 1] = 1.0
+            assert worker.takes_fused_target_head(fp32_head, attn, spec) is False
+            fp32_model = SimpleNamespace(
+                spec_worker=worker,
+                lm_head=fp32_head,
+                logits_processor=LogitsProcessor(),
+                model_config=SimpleNamespace(mapping=mapping),
+            )
+            fp32_logits, sharded = SpecDecOneEngineForCausalLM._verify_logits(
+                fp32_model, fp32_hidden, attn, spec
+            )
+            assert not sharded and fp32_logits.dtype == torch.float32
+            assert fp32_logits.shape == (rows, vocab)
+            assert torch.all(fp32_logits.argmax(dim=-1) == 20)
+
+            # Pipeline parallelism: non-last PP stages strip LMHead weights/bias via remove_weights,
+            # and samples_fused_target_temperature must stay False on all PP stages to avoid
+            # asymmetric temperature-only CUDA graph capture warmup hangs.
+            from tensorrt_llm._torch.models.modeling_utils import remove_weights
+
+            for pp_rank in (0, 1):
+                pp_map = Mapping(world_size=2, pp_size=2, rank=pp_rank)
+                pp_worker = DSv4DSparkWorker(worker.spec_config, pp_map)
+                pp_head = LMHead(vocab, hidden, dtype=torch.bfloat16, mapping=pp_map).to(device)
+                if pp_rank == 0:
+                    remove_weights(pp_head)
+                pp_worker.prepare_vocab_sharded_sampling(pp_head)
+                assert pp_worker.samples_fused_target_temperature is False
+                assert pp_worker.takes_fused_target_head(pp_head, attn, spec) is (pp_rank == 1)
+                pp_model = SimpleNamespace(
+                    spec_worker=pp_worker,
+                    lm_head=pp_head,
+                    draft_model=None,
+                    logits_processor=LogitsProcessor(),
+                    model_config=SimpleNamespace(mapping=pp_map, max_batch_size=None),
+                )
+                if pp_rank == 0:
+                    assert (
+                        SpecDecOneEngineForCausalLM.prewarm_decode_kernels(pp_model, 64, True) == 0
+                    )
+
+            # prewarm_decode_kernels populates both greedy/Gumbel verify buckets and K=1
+            # CompactTPArgmax buckets through the DSv4DSparkForCausalLM wrapper, while
+            # spec_samples_sharded_temperature reports True for replicated fused BF16 heads.
+            from unittest.mock import patch
+
+            from tensorrt_llm._torch.kernels.blackwell.argmax_epilogue import (
+                is_bf16_argmax_ready,
+                is_mxfp8_argmax_ready,
+            )
+            from tensorrt_llm._torch.models import modeling_dspark
+            from tensorrt_llm._torch.models.modeling_dspark_v41 import DSv41DSparkDraftModel
+            from tensorrt_llm._torch.models.modeling_speculative import VanillaMarkov
+
+            worker.prepare_vocab_sharded_sampling(lm_head)
+            markov = VanillaMarkov(vocab_size=vocab, markov_rank=16).to(device)
+
+            def _make_dspark_wrapper(block_size: int):
+                draft_inner = DSv41DSparkDraftModel.__new__(DSv41DSparkDraftModel)
+                torch.nn.Module.__init__(draft_inner)
+                draft_inner.block_size = block_size
+                draft_inner.lm_head = lm_head
+                draft_inner._compact_tp_argmax = modeling_dspark.CompactTPArgmax()
+                draft_inner.mtp_layers = [SimpleNamespace(markov_head=markov, confidence_head=None)]
+                wrapper = modeling_dspark.DSv4DSparkForCausalLM.__new__(
+                    modeling_dspark.DSv4DSparkForCausalLM
+                )
+                torch.nn.Module.__init__(wrapper)
+                wrapper.dspark_model = draft_inner
+                return wrapper
+
+            k1_wrapper = _make_dspark_wrapper(block_size=1)
+            worker.set_draft_model(k1_wrapper)
+            custom_lp = type("CustomLogitsProcessor", (), {})()
+            prewarm_model = SimpleNamespace(
+                spec_worker=worker,
+                lm_head=lm_head,
+                draft_model=k1_wrapper,
+                logits_processor=custom_lp,
+                model_config=SimpleNamespace(mapping=mapping, max_batch_size=160),
+            )
+            assert SpecDecOneEngineForCausalLM.spec_samples_sharded_temperature.fget(prewarm_model)
+            k1_calls: list[int] = []
+            orig_k1 = k1_wrapper.dspark_model._compact_tp_argmax.prewarm_fused_k1
+
+            def _spy_k1(head_arg, max_rows_arg):
+                k1_calls.append(max_rows_arg)
+                return orig_k1(head_arg, max_rows_arg)
+
+            with patch.object(
+                k1_wrapper.dspark_model._compact_tp_argmax, "prewarm_fused_k1", side_effect=_spy_k1
+            ):
+                SpecDecOneEngineForCausalLM.prewarm_decode_kernels(prewarm_model, 200, True)
+            assert k1_calls == [160]
+            for check_m in (1, 64, 200):
+                assert is_bf16_argmax_ready(check_m, vocab, device, gumbel=False)
+                assert is_bf16_argmax_ready(check_m, vocab, device, gumbel=True)
+            assert is_bf16_argmax_ready(129, vocab, device, add_base=True) or is_mxfp8_argmax_ready(
+                129, vocab, device, add_base=True
+            )
+
+            # block_size=2 must skip K=1 prewarm completely.
+            k2_wrapper = _make_dspark_wrapper(block_size=2)
+            assert k2_wrapper.prewarm_greedy_proposals(160) == 0
