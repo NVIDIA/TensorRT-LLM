@@ -679,6 +679,7 @@ includes full requested and observed dispatch/expert matrices.
 | `deepseek_v4_pro` | 384 | 6 | 7168 | 3072 | pass `--quant` | `RENORMALIZE` |
 | `deepseek_v4_flash` | 256 | 6 | 4096 | 2048 | pass `--quant` | `RENORMALIZE` |
 | `deepseek_v4_1_flash` | 384 | 6 | 5120 | 2304 | pass `--quant` | `DEEPSEEK_V4` |
+| `ergo` | 256 | 8 | 8192 | 4096 | `NVFP4` | `ERGO` |
 | `qwen3_8` | 512 | 10 | 8192 | 2048 | pass `--quant` | `RENORMALIZE` |
 | `gpt_oss_120b` | 128 | 4 | 2880 | 2880 | `W4A8_MXFP4_MXFP8` | `RENORMALIZE` |
 
@@ -734,6 +735,11 @@ unquantized BF16 (omit `--quant`); other backend/quantization combinations are s
 Do not substitute a norm of the combined output for the per-expert norm.
 Its NCCL reduction rejects element counts above signed int32 so that
 overflowing counts cannot be reported as successful performance measurements.
+
+`ergo` benchmarks synthetic NVFP4 routed experts at the Amazon Ergo checkpoint shape.
+It uses sigmoid top-8 routing, ReLU² and per-expert output RMSNorm before weighted
+combine. The shared expert and router projection are outside the measurement.
+The published Amazon-FMR/Ergo checkpoint stores its routed weights in MXFP4.
 
 `mistral_large_4` uses FP32 softmax routing, normalized top-4 weights and
 plain SwiGLU. Its routed intermediate size is 6144; the dense MLP width
