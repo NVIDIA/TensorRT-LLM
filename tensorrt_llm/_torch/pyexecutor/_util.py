@@ -28,11 +28,11 @@ from torch.utils._pytree import tree_flatten
 import tensorrt_llm
 import tensorrt_llm.bindings.executor as trtllm
 from tensorrt_llm._errors import ResourceError, UnsupportedError
-from tensorrt_llm._utils import (confidential_compute_enabled, get_sm_version,
+from tensorrt_llm._utils import (confidential_compute_enabled,
+                                 get_shared_draft_kv_setting, get_sm_version,
                                  is_sm_100f, prefer_pinned,
                                  str_dtype_to_binding, torch_dtype_to_str)
 from tensorrt_llm.inputs.multimodal import MultimodalParams
-from tensorrt_llm.llmapi.disagg_utils import get_shared_draft_kv_setting
 
 # isort: off
 from tensorrt_llm.llmapi.llm_args import (
