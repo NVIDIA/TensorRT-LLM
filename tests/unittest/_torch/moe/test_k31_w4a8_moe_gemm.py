@@ -9,6 +9,8 @@
   against plain torch on the dequantized operands, with the tables of the routing kernel and with
   tables in the order of the TRTLLM-Gen runner's sort (ascending experts). The two table orders
   only change where a pick's row lives, so their rows are the same bits.
+* ``k31_w4a8_moe_fc12.run_w4a8_moe_fc12`` (FC1 and FC2 in one launch): the bits of the two launches,
+  however its FC2 units are dealt, and a workspace that is zero again after the launch.
 
 The publishing FC2 and the one-kernel tail behind it need 8 ranks:
 ``multi_gpu/test_k31_published_experts.py``.
@@ -270,6 +272,8 @@ _EXPERT_CASES += [(8, 896, 112, 112, 9), (8, 896, 112, 112, 14), (14, 896, 112, 
 @pytest.mark.parametrize("m, num_experts, offset, local, limit", _EXPERT_CASES)
 def test_experts_match_plain_torch(m, num_experts, offset, local, limit):
     gemm, route = _modules()
+    from tensorrt_llm._torch.moe.kernels.blackwell import k31_w4a8_moe_fc12 as fc12
+
     dev = torch.device("cuda")
     g = torch.Generator(device=dev).manual_seed(77 + offset)
 
@@ -285,10 +289,12 @@ def test_experts_match_plain_torch(m, num_experts, offset, local, limit):
     x = torch.randn(m, LATENT, generator=torch.Generator().manual_seed(m)) * 2
     xq, xsf = _mxfp8_quant(x.cuda())
 
-    def experts(e2p, p2t, tile_expert, tile_limit, num_tiles, max_tiles, early, buffer_tiles):
+    def experts(
+        e2p, p2t, tile_expert, tile_limit, num_tiles, max_tiles, early, buffer_tiles, comp=None
+    ):
         """``early``: FC1 releases FC2 early and FC2 loads its weights before its wait, as the model
-        launches them (the same bits as the plain launches). The buffers hold ``buffer_tiles``
-        tiles."""
+        launches them (the same bits as the plain launches). ``comp``: FC1 and FC2 in one launch
+        that deals its FC2 units with this ``comp``. The buffers hold ``buffer_tiles`` tiles."""
         max_rows = buffer_tiles * TILE
         h = torch.empty(max_rows, INTER, dtype=torch.float8_e4m3fn, device=dev)
         h_sf = torch.empty(max_rows, INTER // 32, dtype=torch.uint8, device=dev)
@@ -298,12 +304,19 @@ def test_experts_match_plain_torch(m, num_experts, offset, local, limit):
         y = torch.zeros(max_rows, LATENT, dtype=torch.bfloat16, device=dev)
         tables = (tile_expert, tile_limit, p2t, num_tiles, workspace)
         common = dict(n_tile=TILE, max_tiles=max_tiles, gate_cap=GATE_CAP, linear_cap=LINEAR_CAP)
-        gemm.run_w4a8_moe(
-            w1, w1_sf, None, None, xq, xsf, h, h_sf, None, *tables, early_release=early, **common
-        )
-        gemm.run_w4a8_moe(
-            None, None, w2, w2_sf, None, None, h, h_sf, y, *tables, early_weights=early, **common
-        )
+        if comp is not None:
+            fc12.run_w4a8_moe_fc12(
+                w1, w1_sf, w2, w2_sf, xq, xsf, h, h_sf, y, *tables, comp=comp, **common
+            )
+            # The launch counts in the workspace and leaves it zero for the next one.
+            assert not bool(workspace.any())
+        else:
+            gemm.run_w4a8_moe(
+                w1, w1_sf, None, None, xq, xsf, h, h_sf, None, *tables, early_release=early, **common
+            )  # fmt: skip
+            gemm.run_w4a8_moe(
+                None, None, w2, w2_sf, None, None, h, h_sf, y, *tables, early_weights=early, **common
+            )  # fmt: skip
         torch.cuda.synchronize()
         # The rows by pick: [M, 16, LATENT] (the rows of other ranks' picks are not compared).
         return y[e2p.view(m, TOP_K).clamp(min=0).long()]
@@ -329,3 +342,8 @@ def test_experts_match_plain_torch(m, num_experts, offset, local, limit):
     assert equal >= 0.97, equal
     # Neither where a pick's row lives nor the launch options change its value.
     assert torch.equal(got[own].view(torch.int16), got_runner_order[own].view(torch.int16))
+    # Nor do one launch for FC1 and FC2 and the way it deals its FC2 units.
+    buffer_tiles = route.buffer_tiles(limit, local)
+    for comp in (fc12.COMP, 0):
+        one = experts(*kernel_tables, kernel_tables[2].shape[0], True, buffer_tiles, comp)
+        assert torch.equal(got[own].view(torch.int16), one[own].view(torch.int16)), comp

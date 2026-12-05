@@ -292,13 +292,20 @@ _K31_MOE_HEAD_SHARD_READY: dict = {"devices": set(), "sorts": set()}
 _K31_PUBLISHED_EXPERTS_MAX_M = min(
     32, int(os.environ.get("TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_MAX_M", "0"))
 )
+# FC1 and FC2 of those experts in ONE launch (k31_w4a8_moe_fc12: the same bits) for steps of up to
+# TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_ONE_LAUNCH_MAX_M rows (default 0: the two launches). Two launches leave time
+# unused that does not depend on the bytes read: a second set-up, and SMs without work in the last FC1 round.
+_K31_PUBLISHED_ONE_LAUNCH_MAX_M = min(
+    _K31_PUBLISHED_EXPERTS_MAX_M,
+    int(os.environ.get("TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_ONE_LAUNCH_MAX_M", "0")),
+)
 _K31_PUBLISHED_TILE = 8
 # Pipeline stages of the expert kernels (their shared memory per CTA): all that fit. With 6 stages the two GEMMs
 # of a 6-row step take 5 us longer on GB300.
 _K31_PUBLISHED_STAGES = 16
 # Per device: the experts' intermediate rows and their output rows (which hold the tail's empty marker between
-# launches), shared by every layer; ``ready``: the routing-kernel variants (rows) whose launches are compiled (a
-# first eager forward).
+# launches), shared by every layer; ``ready``: the launch sets (routing-kernel variant, experts in one launch)
+# that are compiled (a first eager forward).
 _K31_PUBLISHED: dict = {"ready": set(), "buffers": {}}
 
 
@@ -3226,7 +3233,7 @@ class KimiK3MoERuntime(nn.Module):
             return False
         if torch.cuda.is_current_stream_capturing():
             # Everything the path launches must be compiled, and its buffers allocated, before a capture.
-            return tail is not None and self._k31_published_variant(m) in _K31_PUBLISHED["ready"]
+            return tail is not None and self._k31_published_launches(m) in _K31_PUBLISHED["ready"]
         return True
 
     @staticmethod
@@ -3237,6 +3244,12 @@ class KimiK3MoERuntime(nn.Module):
         return k31_w4a8_route.variant_rows(
             m, max(k31_w4a8_route.MAX_ROWS, _K31_PUBLISHED_EXPERTS_MAX_M)
         )
+
+    @classmethod
+    def _k31_published_launches(cls, m: int) -> tuple:
+        """What an ``m``-row published step launches: its routing-kernel variant, and whether its experts are
+        one launch (``TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_ONE_LAUNCH_MAX_M``)."""
+        return cls._k31_published_variant(m), m <= _K31_PUBLISHED_ONE_LAUNCH_MAX_M
 
     def _k31_published_experts(
         self, routed_in, route, fused_tail
@@ -3277,21 +3290,33 @@ class KimiK3MoERuntime(nn.Module):
         )
         tables = (t2e, t2l, p2t, num_tiles, buffers["workspace"])
         h, h_sf, y = buffers["h"], buffers["h_sf"], buffers["y"]
-        gemm.run_w4a8_moe(
-            backend.w3_w1_weight, backend.w3_w1_weight_scale, None, None,
-            routed_in.fp8_tensor, routed_in.scaling_factor.view(m, -1), h, h_sf, None, *tables,
-            early_release=True, **common,
-        )  # fmt: skip
-        gemm.run_w4a8_moe(
-            None, None, backend.w2_weight, backend.w2_weight_scale, None, None, h, h_sf, y, *tables,
-            early_weights=True, publish=dict(target, e2p=e2p, weights=topk_weights, rows=m), **common,
-        )  # fmt: skip
+        publish = dict(target, e2p=e2p, weights=topk_weights, rows=m)
+        launches = self._k31_published_launches(m)
+        if launches[1]:
+            from ..moe.kernels.blackwell import k31_w4a8_moe_fc12
+
+            k31_w4a8_moe_fc12.run_w4a8_moe_fc12(
+                backend.w3_w1_weight, backend.w3_w1_weight_scale, backend.w2_weight, backend.w2_weight_scale,
+                routed_in.fp8_tensor, routed_in.scaling_factor.view(m, -1), h, h_sf, y, *tables,
+                publish=publish, **common,
+            )  # fmt: skip
+        else:
+            gemm.run_w4a8_moe(
+                backend.w3_w1_weight, backend.w3_w1_weight_scale, None, None,
+                routed_in.fp8_tensor, routed_in.scaling_factor.view(m, -1), h, h_sf, None, *tables,
+                early_release=True, **common,
+            )  # fmt: skip
+            gemm.run_w4a8_moe(
+                None, None, backend.w2_weight, backend.w2_weight_scale, None, None, h, h_sf, y, *tables,
+                early_weights=True, publish=publish, **common,
+            )  # fmt: skip
         # The top-16 the front handed to the routing method is consumed here.
         self.routed_experts.routing_method.precomputed = None
-        _K31_PUBLISHED["ready"].add(self._k31_published_variant(m))
+        _K31_PUBLISHED["ready"].add(launches)
         captured = torch.cuda.is_current_stream_capturing()
         logger.info_once(
-            f"Kimi K3.1 publishing routed experts: {m} rows ({'captured' if captured else 'eager'})",
+            f"Kimi K3.1 publishing routed experts: {m} rows ({'captured' if captured else 'eager'}"
+            f"{', one launch' if launches[1] else ''})",
             key=f"k31_published_experts_{m}_{captured}",
         )
         return UnfinalizedRoutedOutput(y, topk_weights, e2p.view(m, -1), published=True)
