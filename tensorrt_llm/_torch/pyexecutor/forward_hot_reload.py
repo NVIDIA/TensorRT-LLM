@@ -223,6 +223,10 @@ class RankReloadProtocol:
                     )
                 pre_warmup_failed = False
 
+            adapter = getattr(self.session, "_adapter", None)
+            set_control_allgather = getattr(adapter, "set_control_allgather", None)
+            if callable(set_control_allgather):
+                set_control_allgather(exchange)
             try:
                 with PHASES.phase("install"):
                     self.session.install(before_warmup=agree_pre_warmup)
@@ -230,6 +234,9 @@ class RankReloadProtocol:
                 # Trusted candidate code can raise SystemExit/KeyboardInterrupt;
                 # every peer must still receive this rank's phase outcome.
                 error = f"{type(exc).__name__}: {exc}"
+            finally:
+                if callable(set_control_allgather):
+                    set_control_allgather(None)
             if not pre_warmup_exchanged:
                 pre = exchange("pre_warmup", dict(error=error))
                 pre_errors = [
@@ -517,13 +524,23 @@ class DecoderAdapter:
         with PHASES.phase("install.begin_install"):
             self._plan_keep_cache(kv_compatible)
 
+    def set_control_allgather(self, exchange: Callable[[str, Any], list[Any]] | None) -> None:
+        """Bind/unbind the deadline-aware control exchange for keep-cache votes."""
+        self._control_allgather = exchange
+
+    def _keep_cache_allgather(self, phase: str) -> Callable[[Any], list[Any]] | None:
+        control_exchange = getattr(self, "_control_allgather", None)
+        if control_exchange is not None:
+            return lambda value: control_exchange(phase, value)
+        return self._forward_allgather()
+
     def _plan_keep_cache(self, kv_compatible):
         # Every rank must reach the allgather, even one whose check raises.
         try:
             reason = self._keep_cache_blocker(kv_compatible)
         except Exception as error:
             reason = f"{type(error).__name__}: {error}"
-        allgather = self._forward_allgather()
+        allgather = self._keep_cache_allgather("keep_cache_plan")
         if allgather is not None:
             reasons = list(allgather(reason))
             blocked = {rank: item for rank, item in enumerate(reasons) if item is not None}
@@ -585,6 +602,33 @@ class DecoderAdapter:
             for key in ("retired", "cleaned", "bound"):
                 PHASES.marks.pop(key, None)
 
+    def _restore_remote_tail_adp(self) -> None:
+        """Restore execution-only idle rows for remote-tail attention-DP workers."""
+        if getattr(self.executor, "_enable_remote_tail_adp", False):
+            self.executor._initialize_remote_tail_adp()
+
+    def _run_counted_keep_cache_warmup(self) -> int:
+        core = self.core
+        has_instance_forward = "forward" in getattr(core, "__dict__", {})
+        original_attr = core.__dict__["forward"] if has_instance_forward else None
+        target = core.forward
+        calls = 0
+
+        def counted(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            return target(*args, **kwargs)
+
+        core.forward = counted
+        try:
+            self.engine.warmup_without_kv_cleanup(self.executor.resource_manager)
+        finally:
+            if has_instance_forward:
+                core.forward = original_attr
+            else:
+                core.__dict__.pop("forward", None)
+        return calls
+
     def warmup_and_capture(self):
         manager = self._keep_cache_manager
         if manager is None:
@@ -592,6 +636,7 @@ class DecoderAdapter:
             cleanup_before = _metric(metrics, "kv_cache_cleanup_seconds")
             with PHASES.phase("install.warmup_and_capture"):
                 self.engine.warmup(self.executor.resource_manager)
+                self._restore_remote_tail_adp()
                 self.executor._synchronize_forward_hot_reload()
             cleanup = _metric(metrics, "kv_cache_cleanup_seconds")
             if cleanup is not None:
@@ -602,7 +647,7 @@ class DecoderAdapter:
             return
         start = time.monotonic()
         try:
-            allgather = self._forward_allgather()
+            allgather = self._keep_cache_allgather("keep_cache_arm")
             if self._keep_cache_error is not None:
                 # Peers wait in their arm allgather; fail it on every rank.
                 if allgather is not None:
@@ -611,7 +656,13 @@ class DecoderAdapter:
             manager.arm_forward_hot_reload_keep_cache(allgather)
             # Run warmup without the full-pool KV scrub; the keep-cache scope
             # zeroes only the dummy pages used during warmup and graph capture.
-            self.engine.warmup_without_kv_cleanup(self.executor.resource_manager)
+            forwards = self._run_counted_keep_cache_warmup()
+            if forwards < 1:
+                raise RuntimeError(
+                    "Keep-prefix-cache warmup executed zero validation forwards; "
+                    "free KV slots are exhausted"
+                )
+            self._restore_remote_tail_adp()
         except BaseException:
             # The install fences; close the scope without zeroing so its error stays.
             self._keep_cache_manager = None
@@ -691,6 +742,9 @@ class WorkerReloadControl:
         self._pending = None
         # Set when the safe point starts: from then the install has its own timeout.
         self._safe_point_started = threading.Event()
+        self._wait_cond = threading.Condition()
+        self._safe_point_started_at: float | None = None
+        self._safe_point_completed_at: float | None = None
         self._operations = OrderedDict()
         # Small ID/hash tombstones prevent re-execution after response eviction.
         # This metadata grows with the number of distinct experiments.
@@ -726,8 +780,10 @@ class WorkerReloadControl:
         pending = self._pending
         if pending is not None and not pending[1].is_set():
             # Its control request can no longer run; stop submit waiting on it.
-            pending[2]["error"] = "Forward hot reload controller closed"
-            pending[1].set()
+            with self._wait_cond:
+                pending[2]["error"] = "Forward hot reload controller closed"
+                pending[1].set()
+                self._wait_cond.notify_all()
         # A sleep RPC racing shutdown may hold the lock; do not wait forever.
         if not executor._sleep_wakeup_lock.acquire(timeout=self.timeout_s):
             raise RuntimeError("Forward hot reload close timed out on the sleep/wakeup lock")
@@ -857,20 +913,42 @@ class WorkerReloadControl:
             done = threading.Event()
             self._submitted_at = time.monotonic()
             self._pending = (command, done, record)
-            self._safe_point_started.clear()
+            with self._wait_cond:
+                self._safe_point_started.clear()
+                self._safe_point_started_at = None
+                self._safe_point_completed_at = None
             with self._status_lock:
                 self._operation_id, self._phase = operation_id, "DRAINING"
             try:
+                drain_deadline = time.monotonic() + self.timeout_s
                 executor.executor_request_queue.enqueue_control_request(
                     drain=True,
                     control_id=operation_id,
                     strict_transfer_drain=True,
                     handler=CONTROL_HANDLER,
                 )
-                # The drain and the install each get timeout_s.
-                if not done.wait(self.timeout_s) and not (
-                    self._safe_point_started.is_set() and done.wait(self.timeout_s)
-                ):
+                # The drain and the safe-point execution each get timeout_s, with
+                # the install deadline measured strictly from safe-point entry.
+                with self._wait_cond:
+                    while not done.is_set() and not self._safe_point_started.is_set():
+                        remaining = drain_deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self._wait_cond.wait(remaining)
+                    started_at = self._safe_point_started_at
+                    timed_out = not done.is_set() and started_at is None
+                    if not timed_out and started_at is not None:
+                        install_deadline = started_at + self.timeout_s
+                        while not done.is_set():
+                            remaining = install_deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            self._wait_cond.wait(remaining)
+                        completed_at = self._safe_point_completed_at
+                        timed_out = not done.is_set() or (
+                            completed_at is not None and completed_at > install_deadline
+                        )
+                if timed_out:
                     error = TimeoutError(
                         "Forward hot reload timed out; worker group restart required"
                     )
@@ -903,10 +981,14 @@ class WorkerReloadControl:
 
     def execute_safe_point(self, operation_id: str) -> None:
         executor = self.executor
-        deadline = time.monotonic() + self.timeout_s
+        started_at = time.monotonic()
+        deadline = started_at + self.timeout_s
         pending = self._pending if executor.dist.rank == 0 else None
         command = pending[0] if pending else None
-        self._safe_point_started.set()
+        with self._wait_cond:
+            self._safe_point_started_at = started_at
+            self._safe_point_started.set()
+            self._wait_cond.notify_all()
         PHASES.start()
         submitted = getattr(self, "_submitted_at", None)
         if pending and submitted is not None:
@@ -966,7 +1048,10 @@ class WorkerReloadControl:
                 raise
         finally:
             if pending:
-                pending[1].set()
+                with self._wait_cond:
+                    self._safe_point_completed_at = time.monotonic()
+                    pending[1].set()
+                    self._wait_cond.notify_all()
 
 
 def _metric(metrics: dict[str, Any] | None, name: str) -> Any:

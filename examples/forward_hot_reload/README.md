@@ -269,8 +269,11 @@ every KV pool. A host may opt in to keeping the prefix cache:
 export TLLM_FORWARD_HOT_RELOAD_KEEP_PREFIX_CACHE=1
 ```
 
-A candidate keeps it only if its module declares that it reads and writes KV in
-the installed forward's layout and format:
+A candidate keeps the prefix cache only if its module declares that its cached
+K/V values for any prefix are interchangeable with the baseline forward in both
+directions (baseline-populated prefixes consumed after `install`, and
+candidate-populated prefixes consumed after `restore` — not merely matching
+layout and dtype):
 
 ```python
 FORWARD_HOT_RELOAD_KV_COMPATIBLE = True   # exactly True; anything else resets

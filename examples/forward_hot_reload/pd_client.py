@@ -291,9 +291,10 @@ class _RpcEndpoint:
 
     def __call__(self, method: str, **kwargs: Any) -> Any:
         with self._lock:
-            if self._closed:
+            closed = self._closed
+            if closed and method != "forward_hot_reload_fence":
                 raise RuntimeError("RPC endpoint is closed")
-            client = self._kept.pop() if self._kept else None
+            client = None if closed else (self._kept.pop() if self._kept else None)
         if client is None:
             client = self._connect()
         try:
@@ -302,10 +303,11 @@ class _RpcEndpoint:
             client.close()
             raise
         keep = False
-        with self._lock:
-            if not self._closed and not self._kept:
-                self._kept.append(client)
-                keep = True
+        if not closed:
+            with self._lock:
+                if not self._closed and not self._kept:
+                    self._kept.append(client)
+                    keep = True
         if not keep:
             client.close()
         return result

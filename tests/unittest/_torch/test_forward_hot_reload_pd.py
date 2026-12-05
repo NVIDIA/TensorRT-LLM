@@ -248,6 +248,60 @@ class PDTests(unittest.TestCase):
             self.assertEqual(len(closed_clients), 1)
             self.assertTrue(closed_clients[0].closed)
 
+    def test_delayed_hold_through_cli_rpc_endpoint_fences_after_exit_stack_closes(self):
+        from contextlib import ExitStack
+
+        finish, fenced = threading.Event(), threading.Event()
+        self.addCleanup(finish.set)
+        closed_clients = []
+
+        def make_client(controller, delay_hold=False):
+            class Client:
+                def __getattr__(self, method):
+                    def call(**kwargs):
+                        def remote():
+                            if delay_hold and method == "forward_hot_reload_hold":
+                                finish.wait(5)
+                            if method == "forward_hot_reload_hold":
+                                return controller.hold(**kwargs)
+                            if method == "forward_hot_reload_fence":
+                                try:
+                                    return controller.fence(RuntimeError(kwargs["reason"]))
+                                finally:
+                                    if delay_hold:
+                                        fenced.set()
+                            if method == "forward_hot_reload_status":
+                                return controller.status()
+                            raise AssertionError(f"unexpected {method}")
+
+                        return SimpleNamespace(remote=remote)
+
+                    return call
+
+                def close(self):
+                    closed_clients.append(self)
+
+            return Client
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p_file = Path(tmpdir) / "p.json"
+            d_file = Path(tmpdir) / "d.json"
+            payload = json.dumps({"address": "ipc://fake", "hmac_key_hex": "00"})
+            p_file.write_text(payload)
+            d_file.write_text(payload)
+            with self.assertRaises(RuntimeError):
+                with ExitStack() as stack:
+                    p_ep = stack.enter_context(pd.rpc_endpoint(p_file, timeout_s=5))
+                    d_ep = stack.enter_context(pd.rpc_endpoint(d_file, timeout_s=5))
+                    p_ep._connect = make_client(self.workers[0].controller, delay_hold=False)
+                    d_ep._connect = make_client(self.workers[1].controller, delay_hold=True)
+                    pd.reload_pd({"prefill": p_ep, "decode": d_ep}, self.ingress, timeout_s=0.1)
+            # ExitStack has closed both _RpcEndpoints; release delayed hold now.
+            finish.set()
+            self.assertTrue(fenced.wait(5))
+            self.assertEqual(self.admission(), ["failed", "failed"])
+            self.assertGreaterEqual(len(closed_clients), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

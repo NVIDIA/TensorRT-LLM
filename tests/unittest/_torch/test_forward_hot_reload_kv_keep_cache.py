@@ -45,12 +45,15 @@ class FakeManager:
         self.impl = SimpleNamespace(
             get_life_cycle_pool_group_indices=lambda level: [0, 0, 1],
             cache_tier_list=[object(), object()],
-            layer_grouping=[[0], [1], [2]],
+            buffer_grouping=[
+                [SimpleNamespace(layer_id=0, role=0), SimpleNamespace(layer_id=0, role=1)],
+                [SimpleNamespace(layer_id=1, role=0)],
+                [SimpleNamespace(layer_id=2, role=0)],
+            ],
             pool_group_descs=[
                 SimpleNamespace(num_slots=6, slot_desc=slots(0, 1)),
                 SimpleNamespace(num_slots=6, slot_desc=slots(2)),
             ],
-            all_buffer_ids=[SimpleNamespace(layer_id=i) for i in range(3)],
             get_aggregated_pages=lambda ids: [
                 # Layer group 0 has two buffers (e.g. KV and an index cache) in one region.
                 SimpleNamespace(layer_group_id=0, base=100, size=2, stride=4),
@@ -146,6 +149,142 @@ class KeepCacheScopeTests(unittest.TestCase):
         # Bytes between a slot's size and the stride are not part of the page.
         self.assertEqual(int((self.buffers[100] == 0).sum()), 2 * 2)
         self.assertEqual(report["zeroed_pages"], 4)
+
+    def test_split_layer_roles_across_groups_use_buffer_grouping(self):
+        # Layer 0 has role 0 in group 0 and role 1 in group 1; layer_grouping raises.
+        class SplitImpl:
+            get_life_cycle_pool_group_indices = staticmethod(lambda level: [0, 1])
+            cache_tier_list = [object()]
+            buffer_grouping = [
+                [SimpleNamespace(layer_id=0, role=0)],
+                [SimpleNamespace(layer_id=0, role=1)],
+            ]
+            pool_group_descs = [
+                SimpleNamespace(
+                    num_slots=6,
+                    slot_desc=SimpleNamespace(variants=[SimpleNamespace(layer_group_id=0)]),
+                ),
+                SimpleNamespace(
+                    num_slots=6,
+                    slot_desc=SimpleNamespace(variants=[SimpleNamespace(layer_group_id=1)]),
+                ),
+            ]
+
+            @property
+            def layer_grouping(self):
+                raise RuntimeError("split layer cannot use layer_grouping")
+
+            @staticmethod
+            def get_aggregated_pages(ids):
+                by_role = {
+                    0: SimpleNamespace(layer_group_id=0, base=100, size=2, stride=4),
+                    1: SimpleNamespace(layer_group_id=1, base=200, size=3, stride=3),
+                }
+                return [by_role[b.role] for b in ids]
+
+        self.manager.impl = SplitImpl()
+        self.manager.free = [4, 4]
+        self.manager.evictable = [[2, 2]]
+        scope = self.Scope(self.manager)
+        scope.arm()
+        pages = {0: [2], 1: [3]}
+        scope.record_kv_cache(
+            SimpleNamespace(
+                num_blocks=1,
+                beam_width=1,
+                get_aggregated_page_indices=lambda group, beam, valid_only: pages[group],
+            )
+        )
+        report = scope.finish()
+        self.assertEqual(report["zeroed_pages"], 2)
+        self.assertEqual(int((self.buffers[100][2 * 4 : 2 * 4 + 2] == 0).sum()), 2)
+        self.assertEqual(int((self.buffers[200][3 * 3 : 3 * 3 + 3] == 0).sum()), 3)
+
+    def test_kv_compatible_warmed_prefix_matches_cold_prefill_after_install_and_restore(self):
+        import hashlib
+        import importlib.util
+        import pathlib
+        import sys
+
+        rt_path = (
+            pathlib.Path(__file__).resolve().parents[3]
+            / "tensorrt_llm/_torch/_experimental/forward_hot_reload.py"
+        )
+        spec = importlib.util.spec_from_file_location("hot_reload_rt_kv_test", rt_path)
+        runtime = importlib.util.module_from_spec(spec)
+        sys.modules["hot_reload_rt_kv_test"] = runtime
+        self.addCleanup(sys.modules.pop, "hot_reload_rt_kv_test", None)
+        spec.loader.exec_module(runtime)
+
+        class PrefixCore:
+            def __init__(self):
+                self.kv_cache = {}
+
+            def forward(self, prefix, suffix, use_cache=True):
+                kv = self.kv_cache.get(prefix) if use_cache else None
+                if kv is None:
+                    kv = tuple(x * 2 + 1 for x in prefix)
+                    if use_cache:
+                        self.kv_cache[prefix] = kv
+                return sum(kv) + sum(suffix)
+
+        class KeepAdapter:
+            def __init__(self, core):
+                self._core = core
+
+            @property
+            def core(self):
+                return self._core
+
+            def check_supported(self):
+                pass
+
+            def retire_graphs(self):
+                pass
+
+            def reset_state(self):
+                pass
+
+            def warmup_and_capture(self):
+                pass
+
+            def reset_captured_state(self):
+                pass
+
+            def close(self):
+                pass
+
+        core = PrefixCore()
+        session = runtime.ForwardHotReload(KeepAdapter(core))
+        source = (
+            b"FORWARD_HOT_RELOAD_KV_COMPATIBLE = True\n"
+            b"def forward(core, prefix, suffix, use_cache=True):\n"
+            b"    kv = core.kv_cache.get(prefix) if use_cache else None\n"
+            b"    if kv is None:\n"
+            b"        kv = tuple((x << 1) + 1 for x in prefix)\n"
+            b"        if use_cache:\n"
+            b"            core.kv_cache[prefix] = kv\n"
+            b"    return sum(kv) + sum(suffix)\n"
+        )
+        # Warm prefix under baseline, install KV-compatible candidate, compare warmed vs cold.
+        warmed_before = core.forward((1, 2, 3), (4,))
+        session.prepare(source, hashlib.sha256(source).hexdigest())
+        session.install()
+        session.publish_ready()
+        self.assertEqual(core.forward((1, 2, 3), (4,), use_cache=True), warmed_before)
+        self.assertEqual(
+            core.forward((1, 2, 3), (4,), use_cache=True),
+            core.forward((1, 2, 3), (4,), use_cache=False),
+        )
+        # Warm a second prefix under candidate, restore baseline, compare warmed vs cold.
+        core.forward((5, 6), (7,), use_cache=True)
+        session.prepare_restore()
+        session.install()
+        session.publish_ready()
+        self.assertEqual(
+            core.forward((5, 6), (7,), use_cache=True),
+            core.forward((5, 6), (7,), use_cache=False),
+        )
 
 
 class KeepCacheSupportTests(unittest.TestCase):

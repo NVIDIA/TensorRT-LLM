@@ -229,11 +229,29 @@ class ControllerTests(unittest.TestCase):
         w = self.worker
         w.controller.timeout_s = 0.5
         w.adapter.warmup_and_capture = lambda: time.sleep(0.3)
-        w.queue.enqueue_control_request = lambda **kw: threading.Timer(
-            0.3, w.commands.put, args=(kw["control_id"],)
-        ).start()  # requests still draining
-        w.submit()
+        timers = []
+
+        def delayed_enqueue(**kw):
+            t = threading.Timer(0.3, w.commands.put, args=(kw["control_id"],))
+            timers.append(t)
+            t.start()
+
+        w.queue.enqueue_control_request = delayed_enqueue  # requests still draining
+        try:
+            w.submit()
+        finally:
+            for t in timers:
+                t.cancel()
+                t.join(2)
         self.assertEqual((w.adapter.core.forward(3), w.queue.state), (12, "running"))
+        # A fast drain must not give the install two timeout periods: overrun fences.
+        w_over = self.new_worker()
+        w_over.controller.timeout_s = 0.15
+        w_over.adapter.warmup_and_capture = lambda: time.sleep(0.25)
+        with self.assertRaises(TimeoutError):
+            w_over.submit("install-overrun")
+        self.assertEqual(w_over.queue.state, "failed")
+        self.assertEqual(w_over.controller.status()["state"], "FAILED")
         # A control request that never reaches the safe point times out and fences.
         w.queue.enqueue_control_request = lambda **kw: None
         w.controller.timeout_s = 0.02
@@ -551,6 +569,29 @@ def forward(core, value):
         self.assertEqual(self.root.controller.status()["state"], "FAILED")
         self.assertIsNone(self.root.controller._operations["op-ack-timeout"]["result"])
         self.assertEqual(self.root.queue.state, "failed")
+
+    def test_rank_zero_fence_after_prepare_vote_does_not_stall_keep_cache_peer(self):
+        # Peers running keep-cache plan must use the bounded control exchange,
+        # not a blocking inference collective, so a rank-0 fence exits every rank.
+        for worker in self.workers:
+            worker.adapter._control_allgather = None
+            worker.adapter.set_control_allgather = lambda ex, a=worker.adapter: setattr(
+                a, "_control_allgather", ex
+            )
+            worker.adapter.begin_install = lambda kv_compatible, a=worker.adapter: (
+                a._control_allgather("keep_cache_plan", None) if a._control_allgather else None
+            )
+
+        def fence_root_after_prepare(transport, phase, value, deadline):
+            result = self.exchange(transport, phase, value, deadline)
+            if phase == "prepare" and transport.rank == 0:
+                self.root.controller.fence(RuntimeError("rank 0 fenced after prepare"))
+            return result
+
+        with patch.object(control.MPIControlTransport, "exchange", fence_root_after_prepare):
+            with self.assertRaises((RuntimeError, TimeoutError)):
+                self.root.submit("op-keep-fence")
+        self.wait_for_all_failed()
 
 
 class MailboxComm:
@@ -885,6 +926,7 @@ class KeepPrefixCacheTests(unittest.TestCase):
 
         class Engine(SimpleNamespace):
             def warmup_without_kv_cleanup(self, resources):
+                self.model.model.forward(1)
                 EVENTS.append("capture")
 
             def warmup(self, resources):
@@ -980,6 +1022,40 @@ class KeepPrefixCacheTests(unittest.TestCase):
                     # The error stands in for this rank's arm vote, so peers fail too.
                     self.assertEqual(self.gathered, [None, "RuntimeError: boom"])
                     self.assertNotIn("capture", EVENTS)
+
+    def test_keep_cache_requires_validation_forward_and_catches_broken_candidate(self):
+        # Full prefix cache: warmup skips every forward -> install must fail, not report kept.
+        adapter = self.adapter()
+        adapter.engine.warmup_without_kv_cleanup = lambda resources: EVENTS.append("skipped-all")
+        with self.assertRaisesRegex(RuntimeError, "zero validation forwards"):
+            self.install(adapter)
+        self.assertEqual(adapter.install_report()["prefix_cache"], "failed")
+        # When warmup does run a forward, a candidate raising on first forward fails install.
+        adapter = self.adapter()
+        adapter.core.forward = lambda *args, **kwargs: (_ for _ in ()).throw(
+            RuntimeError("broken candidate forward")
+        )
+        with self.assertRaisesRegex(RuntimeError, "broken candidate forward"):
+            self.install(adapter)
+        self.assertEqual(adapter.install_report()["prefix_cache"], "failed")
+
+    def test_remote_tail_adp_idle_rows_restored_on_both_warmup_paths(self):
+        for keep_cache in ("", "1"):
+            with self.subTest(keep_cache=keep_cache):
+                EVENTS.clear()
+                adapter = self.adapter(value=keep_cache)
+                reserved = {}
+                adapter.executor._enable_remote_tail_adp = True
+
+                def init_remote_tail():
+                    for draft_len in (0, 1):
+                        reserved[draft_len] = f"dummy-{draft_len}"
+                    EVENTS.append("restore-remote-tail-adp")
+
+                adapter.executor._initialize_remote_tail_adp = init_remote_tail
+                self.install(adapter)
+                self.assertEqual(reserved, {0: "dummy-0", 1: "dummy-1"})
+                self.assertIn("restore-remote-tail-adp", EVENTS)
 
 
 def production_method(path, owner, name=None, **namespace):

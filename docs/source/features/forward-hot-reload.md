@@ -34,7 +34,7 @@ propagate them through `llm_args.env_overrides`):
 | `TLLM_FORWARD_HOT_RELOAD_ADAPTER` | Set to `default` (built-in `DecoderAdapter`) or `module:factory`. Unset disables hot reload. |
 | `TLLM_FORWARD_HOT_RELOAD_STATELESS` | Set to `1` only when the model has no forward-state owners (e.g., standard stateless models such as TinyLlama). |
 | `TLLM_FORWARD_HOT_RELOAD_TIMEOUT_S` | Per-phase timeout in seconds (default `300`; drain and install each get `timeout_s`). |
-| `TLLM_FORWARD_HOT_RELOAD_KEEP_PREFIX_CACHE` | Set to `1` to preserve reusable KV prefix pages across installs of candidates declaring top-level `FORWARD_HOT_RELOAD_KV_COMPATIBLE = True` on `KVCacheManagerV2`. |
+| `TLLM_FORWARD_HOT_RELOAD_KEEP_PREFIX_CACHE` | Set to `1` to preserve reusable KV prefix pages across installs of candidates declaring top-level `FORWARD_HOT_RELOAD_KV_COMPATIBLE = True` on `KVCacheManagerV2` (guaranteeing cached prefix K/V values are interchangeable with baseline in both directions: after `install` and after `restore`). |
 
 OpenEngine-server-only variable (not part of rank-agreed `STARTUP_ENV`):
 

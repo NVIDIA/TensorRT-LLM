@@ -479,7 +479,7 @@ class _ForwardHotReloadKeepCacheScope:
     def record_kv_cache(self, kv_cache) -> None:
         if int(kv_cache.num_blocks) <= 0:
             return
-        for layer_group_id in range(len(self.manager.impl.layer_grouping)):
+        for layer_group_id in range(len(self.manager.impl.buffer_grouping)):
             for beam in range(max(int(kv_cache.beam_width), 1)):
                 indices = kv_cache.get_aggregated_page_indices(
                     layer_group_id, BeamIndex(beam), valid_only=False
@@ -495,14 +495,10 @@ class _ForwardHotReloadKeepCacheScope:
         for pool_group in impl.pool_group_descs:
             for variant in pool_group.slot_desc.variants:
                 slots_by_group[int(variant.layer_group_id)] = int(pool_group.num_slots)
-        buffers_by_layer: Dict[int, list] = defaultdict(list)
-        for buffer_id in impl.all_buffer_ids:
-            buffers_by_layer[int(buffer_id.layer_id)].append(buffer_id)
-        for layer_group_id, local_layer_ids in enumerate(impl.layer_grouping):
+        for layer_group_id, group_buffers in enumerate(impl.buffer_grouping):
             if not self.pages.get(layer_group_id):
                 continue
-            buffer_ids = [b for lid in local_layer_ids for b in buffers_by_layer.get(int(lid), ())]
-            for desc in impl.get_aggregated_pages(buffer_ids):
+            for desc in impl.get_aggregated_pages(list(group_buffers)):
                 if int(desc.layer_group_id) != layer_group_id:
                     continue
                 yield (

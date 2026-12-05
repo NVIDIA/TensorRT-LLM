@@ -37,10 +37,10 @@ from typing import Any, Callable, Protocol
 
 __all__ = ["Candidate", "ForwardHotReload", "ForwardHotReloadAdapter", "KV_COMPATIBLE_ATTR"]
 
-# A candidate module sets this to True to declare that it reads and writes the KV
-# cache in the installed forward's layout and format. Only then may a host that
-# opted in keep the prefix cache across the install (small numeric differences
-# between forwards are accepted). Any other value keeps the reset behaviour.
+# A candidate module sets this to True to guarantee that its cached prefix K/V
+# values are interchangeable with the baseline forward in both directions
+# (after install and after restore, not merely matching layout and dtype). Any
+# other value keeps the reset behaviour.
 KV_COMPATIBLE_ATTR = "FORWARD_HOT_RELOAD_KV_COMPATIBLE"
 
 
