@@ -3,9 +3,14 @@
 
 """MXFP8 GEMM implementations with explicit, externally selected tactics.
 
-Candidates accumulate over K in FP32 without split-K. The SM107 native backend can differ from
-the Blackwell backends at BF16 rounding boundaries; its accuracy contract is the MXFP8 operator
-tolerance against dequantized operands, rather than equality to another backend's output bytes.
+All backends in ``MXFP8_DEFAULT_BACKENDS`` (including ``cutedsl_dense``) accumulate over K in
+FP32 without split-K and match each other bit for bit on Blackwell. The optional
+``cutedsl_splitk`` backend keeps native MXFP8 operands (no weight/activation down-quantization)
+and reduces K slices through hardware TMA BF16 atomic add; it is non-deterministic and
+automatically disabled (with cached tactics falling back to a deterministic backend) when
+``FORCE_DETERMINISTIC=1``. The SM107 native backend can differ from Blackwell backends at BF16
+rounding boundaries; its accuracy contract is the MXFP8 operator tolerance against dequantized
+operands, rather than equality to another backend's output bytes.
 """
 
 from functools import lru_cache
@@ -24,15 +29,21 @@ from ..autotuner import (
     TunableRunner,
     TuningConfig,
 )
-from ..modules.mxfp8_swapab import MXFP8SwapABGemmRunner
+from ..modules.mxfp8_swapab import (
+    MXFP8DenseCuTeDSLRunner,
+    MXFP8SplitKCuTeDSLRunner,
+    MXFP8SwapABGemmRunner,
+    is_force_deterministic,
+)
 
 MXFP8_DEFAULT_BACKENDS = (
     "flashinfer_cutlass",
     "flashinfer_cute_dsl",
     "cutedsl_swap_ab",
+    "cutedsl_dense",
     "trtllm_cutlass",
 )
-_MXFP8_SUPPORTED_BACKENDS = (*MXFP8_DEFAULT_BACKENDS, "cutedsl_sm107")
+_MXFP8_SUPPORTED_BACKENDS = (*MXFP8_DEFAULT_BACKENDS, "cutedsl_splitk", "cutedsl_sm107")
 # Decode-graph GEMMs read their weights from HBM on every use: profile with a cold L2.
 _COLD_L2_FLUSH_BYTES = 256 << 20  # 256 MiB
 
@@ -319,6 +330,10 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
             backend: (
                 MXFP8SwapABGemmRunner(output_dtype)
                 if backend == "cutedsl_swap_ab"
+                else MXFP8DenseCuTeDSLRunner(output_dtype)
+                if backend == "cutedsl_dense"
+                else MXFP8SplitKCuTeDSLRunner(output_dtype)
+                if backend == "cutedsl_splitk"
                 else TrtllmMXFP8GemmRunner(output_dtype)
                 if backend == "trtllm_cutlass"
                 else Sm107MXFP8GemmRunner(output_dtype)
@@ -357,30 +372,43 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
 
     def forward(self, inputs: list[torch.Tensor], tactic=-1) -> torch.Tensor:
         if tactic == -1:
-            for backend, runner in self.runners.items():
+            for runner in self.runners.values():
                 supported = (
-                    bool(runner.get_valid_tactics(inputs, None))
-                    if backend in ("cutedsl_swap_ab", "trtllm_cutlass", "cutedsl_sm107")
-                    else runner._supports(inputs)
+                    runner._supports(inputs)
+                    if isinstance(runner, FlashInferMXFP8GemmRunner)
+                    else bool(runner.get_valid_tactics(inputs, None))
                 )
                 if supported:
                     return runner(inputs, tactic=-1)
             raise ValueError("No allowed MXFP8 GEMM backend supports these inputs")
         backend, sub_tactic = tactic
+        if backend == "cutedsl_splitk" and is_force_deterministic():
+            # A profiling cache written without determinism must not launch non-deterministic
+            # Split-K under FORCE_DETERMINISTIC=1; fall back to an allowed deterministic backend.
+            return self.forward(inputs, tactic=-1)
         return self.runners[backend](inputs, tactic=sub_tactic)
 
 
 def agree_mxfp8_tactics(custom_op: str) -> None:
-    """Make the tuner's tensor-parallel ranks hold the tactics most of them chose for ``custom_op``
-    and the MXFP8 quantizer tuned with it, since a step waits for its slowest rank. Collective.
+    """Make the tuner's tensor-parallel ranks hold the tactics most of them chose for ``custom_op``,
+    the MXFP8 quantizer, and the CSA2 dense projection ops tuned with it, since a step waits for
+    its slowest rank. Collective.
 
     The GEMM's PARALLEL tuning already left every rank of the group the fastest entry of each
     profile that all of them tuned; the vote settles the quantizer, which each rank tunes on its
     own, and any GEMM profile only some ranks tuned."""
+    from ..attention.backends.sparse.csa2.projection import CSA2_GROUPED_OUTPUT_AUTOTUNED_OP
+    from ..attention.backends.sparse.csa2.query_projection import CSA2_FP8_QUERY_AUTOTUNED_OP
     from .torch_custom_ops import _MXFP8_QUANTIZE_AUTOTUNED_OP
 
     changed = AutoTuner.get().post_tune_merge_tactics(
-        {custom_op, _MXFP8_QUANTIZE_AUTOTUNED_OP}, majority=True
+        {
+            custom_op,
+            _MXFP8_QUANTIZE_AUTOTUNED_OP,
+            CSA2_GROUPED_OUTPUT_AUTOTUNED_OP,
+            CSA2_FP8_QUERY_AUTOTUNED_OP,
+        },
+        majority=True,
     )
     if changed:
         logger.info(f"[MXFP8] {changed} quantize/GEMM tactics set to the ranks' majority")

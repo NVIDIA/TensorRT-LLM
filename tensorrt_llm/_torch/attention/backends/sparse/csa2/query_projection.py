@@ -3,12 +3,29 @@
 """MXFP8 query projection with BF16 RoPE and speculative unit-scale FP8 output."""
 
 from functools import cache
+from typing import ClassVar, NamedTuple
 
 import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._utils import is_blackwell_datacenter
+from tensorrt_llm import _jit_share as jit_share
+from tensorrt_llm._torch.autotuner import (
+    AutoTuner,
+    BuildStrategy,
+    DistributedTuningStrategy,
+    OptimizationProfile,
+    TunableRunner,
+    TuningConfig,
+    autotune,
+)
+from tensorrt_llm._torch.modules.mxfp8_swapab import (
+    alloc_tma_padded,
+    can_tma_pad_input,
+    tma_padded_row_target,
+)
+from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter
+from tensorrt_llm.logger import logger
 
 
 @cache
@@ -81,6 +98,7 @@ def _kernel_type() -> type:
         def wrapper_query_fp8(
             self,
             m: cutlass.Int64,
+            m_exec: cutlass.Int64,
             sf_m: cutlass.Int64,
             cos_sin_rows: cutlass.Int64,
             n: cutlass.Constexpr,
@@ -98,10 +116,11 @@ def _kernel_type() -> type:
             max_active_clusters: cutlass.Constexpr,
             stream: cuda.CUstream,
         ):
-            # ``shape`` only sizes the never-stored BF16 output (and the tile grid); ``amax``
-            # is read only by a kernel built with ``q_fp8_amax``.
+            # ``m_exec`` sizes the TMA-aligned input/output tiles (e.g. 64 for M=48 on SM103),
+            # while ``position_ids_tensor`` stays sized to the real token count ``m`` so padding
+            # rows never read positions/cos_sin or contribute to ``q_amax``.
             self(
-                cute.make_tensor(a, cute.make_ordered_layout((m, k, 1), order=(1, 0, 2))),
+                cute.make_tensor(a, cute.make_ordered_layout((m_exec, k, 1), order=(1, 0, 2))),
                 cute.make_tensor(b, cute.make_ordered_layout((n, k, 1), order=(1, 0, 2))),
                 cute.make_tensor(
                     sa,
@@ -115,7 +134,7 @@ def _kernel_type() -> type:
                         (32, 4, n // 128, 4, k // 128, 1), order=(2, 1, 4, 0, 3, 5)
                     ),
                 ),
-                cute.make_tensor(shape, cute.make_ordered_layout((m, n, 1), order=(1, 0, 2))),
+                cute.make_tensor(shape, cute.make_ordered_layout((m_exec, n, 1), order=(1, 0, 2))),
                 alpha,
                 max_active_clusters,
                 stream,
@@ -124,7 +143,7 @@ def _kernel_type() -> type:
                     cos_sin, cute.make_ordered_layout((cos_sin_rows, 64), order=(1, 0))
                 ),
                 q_fp8_tensor=cute.make_tensor(
-                    q_fp8, cute.make_ordered_layout((m, n, 1), order=(1, 0, 2))
+                    q_fp8, cute.make_ordered_layout((m_exec, n, 1), order=(1, 0, 2))
                 ),
                 q_amax_tensor=(
                     cute.make_tensor(amax, cute.make_layout((1,))) if self.q_fp8_amax else None
@@ -346,7 +365,49 @@ def fp8_query_single_tile_row(m: int) -> bool:
     return m <= _fp8_query_tile(m)[0]
 
 
-def fp8_query_gemm(
+CSA2_FP8_QUERY_AUTOTUNED_OP = "trtllm::csa2_fp8_query_gemm"
+_COLD_L2_FLUSH_BYTES = 256 << 20  # 256 MiB
+
+
+class _FP8QueryTactic(NamedTuple):
+    tile: tuple[int, int]
+    cluster: tuple[int, int]
+    swizzle_size: int = 1
+    raster_along_m: bool = True
+    b_evict_first: bool = False
+    early_pdl_mode: int = 0
+    pdl_prefetch_b: int = 0
+    min_rows: int = 1
+    max_rows: int | None = None
+
+
+# Curated Low-M / Mid-M / High-M FP8 Q-B persistent CuTe DSL tactics.
+# Indices are stable for AutoTuner JSON cache serialization (append-only).
+_FP8_QUERY_TACTICS: tuple[_FP8QueryTactic, ...] = (
+    # Low-M (m <= 128)
+    _FP8QueryTactic((128, 256), (1, 1), 1, True, True, 0, 0, min_rows=1, max_rows=128),
+    _FP8QueryTactic((128, 256), (1, 1), 1, True, True, 1, 4, min_rows=1, max_rows=128),
+    _FP8QueryTactic((128, 128), (1, 1), 1, True, True, 0, 0, min_rows=1, max_rows=128),
+    _FP8QueryTactic((128, 128), (1, 1), 1, True, True, 1, 4, min_rows=1, max_rows=128),
+    # Mid-M 1-CTA option (256 < m <= 384) and 2-CTA / 4-CTA High-M persistent schedules
+    _FP8QueryTactic((128, 128), (1, 1), 1, True, False, 0, 0, min_rows=257, max_rows=384),
+    _FP8QueryTactic((256, 192), (2, 1), 1, True, True, 0, 0, min_rows=129),
+    _FP8QueryTactic((256, 192), (2, 1), 1, True, False, 0, 4, min_rows=129),
+    _FP8QueryTactic((256, 256), (2, 1), 1, True, False, 0, 0, min_rows=129),
+    _FP8QueryTactic((256, 256), (2, 1), 4, True, False, 0, 0, min_rows=1024),
+    _FP8QueryTactic((256, 256), (2, 1), 8, False, False, 0, 0, min_rows=4096),
+    _FP8QueryTactic((256, 192), (4, 1), 32, False, False, 0, 0, min_rows=4096),
+)
+
+
+def _zero_positions_pre_hook(inputs: list[torch.Tensor]) -> list[torch.Tensor]:
+    # Profiling inputs are allocated uninitialized; zero positions so cos_sin[pos] stays in bounds.
+    out = list(inputs)
+    out[5] = torch.zeros_like(inputs[5])
+    return out
+
+
+def _run_fp8_query_gemm(
     activation: torch.Tensor,
     activation_scale: torch.Tensor,
     weight: torch.Tensor,
@@ -355,59 +416,36 @@ def fp8_query_gemm(
     positions: torch.Tensor,
     cos_sin: torch.Tensor,
     quant_q: torch.Tensor,
-    amax: torch.Tensor | None = None,
+    amax: torch.Tensor | None,
     *,
-    tile: tuple[int, int] | None = None,
-    cluster: tuple[int, int] | None = None,
+    tile: tuple[int, int],
+    cluster: tuple[int, int],
+    swizzle_size: int = 1,
+    raster_along_m: bool = True,
+    b_evict_first: bool = False,
+    early_pdl_mode: int = 0,
+    pdl_prefetch_b: int = 0,
+    use_sm107_mma: bool = False,
+    output_padded_rows: int = 0,
+    cache: dict | None = None,
 ) -> bool:
-    """``query_gemm_rope`` emitting only its unit-scale E4M3 Q, and optionally Q's amax.
-
-    Writes ``static_quantize_e4m3_per_tensor(q, 1)`` into ``quant_q`` without storing
-    ``q``. With ``amax`` (int32), also raises ``amax[0]`` (zero on entry) to the FP32 bits
-    of ``amax(|q|)``. Returns False, writing nothing, while a graph capture would have to
-    compile it.
-    """
     import cutlass
     import cutlass.cute as cute
 
-    from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
     from tensorrt_llm._torch.kernels.blackwell.utils import make_ptr
-    from tensorrt_llm._utils import get_sm_version
 
-    _check_query_inputs(
-        activation, activation_scale, weight, weight_scale, alpha, positions, cos_sin
-    )
     m, k = activation.shape
     n = weight.shape[0]
-    # SM107 runs the prefill-sized DS-V4.1 Q-B on its K64 MXFP8 MMA with 256x256 tiles.
-    use_sm107_mma = (
-        IS_CUTLASS_DSL_RUBIN_AVAILABLE
-        and get_sm_version() == 107
-        and 1024 <= m <= 2048
-        and n == 32768
-        and k == 1280
-    )
-    if use_sm107_mma:
-        tile = tile or (256, 256)
-    if (
-        quant_q.shape != (m, n)
-        or quant_q.dtype != torch.float8_e4m3fn
-        or quant_q.device != activation.device
-        or not quant_q.is_contiguous()
-        or (
-            amax is not None
-            and (amax.dtype != torch.int32 or amax.device != activation.device or amax.numel() < 1)
-        )
-    ):
-        raise ValueError("CSA2 FP8 query needs a contiguous E4M3 [M, N] output and an int32 word")
-    tile = tile or _fp8_query_tile(m, n)
-    cluster = cluster or (tile[0] // 128, 1)
     active = _max_active_clusters(cluster[0] * cluster[1])
     if cluster == (tile[0] // 128, 1) and m <= tile[0]:
         # With every row in one row of tiles, the fewest clusters that finish in as many rounds
         # leave the other SMs to the KV-cache write and staging running beside Q-B.
         tiles = triton.cdiv(n, tile[1])
         active = triton.cdiv(tiles, triton.cdiv(tiles, active))
+    reclaim_sc = not use_sm107_mma
+    wide_fp8_epi = not use_sm107_mma and tile[1] % 64 == 0 and n % 64 == 0
+    store = cache if isinstance(cache, jit_share.SharedKernelCache) else _COMPILED
+    # Keep ``active`` as the final key element (asserted by cluster-count unit tests).
     key = (
         "fp8",
         use_sm107_mma,
@@ -415,14 +453,42 @@ def fp8_query_gemm(
         activation.device.index,
         tile,
         cluster,
+        swizzle_size,
+        raster_along_m,
+        b_evict_first,
+        early_pdl_mode,
+        pdl_prefetch_b,
+        reclaim_sc,
+        wide_fp8_epi,
         positions.dtype,
         n,
         k,
         active,
     )
-    if key not in _COMPILED and torch.cuda.is_current_stream_capturing():
+    if key not in store and torch.cuda.is_current_stream_capturing():
+        logger.warning(
+            "[CSA2] Skipping fp8_query_gemm during CUDA graph capture: uncompiled kernel for "
+            "tile=%s cluster=%s shape=(m=%d, n=%d, k=%d)",
+            tile,
+            cluster,
+            m,
+            n,
+            k,
+        )
         return False
-    shape_args = (m, triton.cdiv(m, 128), cos_sin.numel() // 64)
+    target_m = tma_padded_row_target(m)
+    m_exec = (
+        target_m
+        if (
+            not use_sm107_mma
+            and target_m > m
+            and output_padded_rows >= target_m
+            and can_tma_pad_input(activation, target_m)
+            and can_tma_pad_input(quant_q, target_m)
+        )
+        else m
+    )
+    shape_args = (m, m_exec, triton.cdiv(m_exec, 128), cos_sin.numel() // 64)
     tensors = (
         activation,
         weight,
@@ -434,7 +500,7 @@ def fp8_query_gemm(
         cos_sin,
         positions if amax is None else amax,
     )
-    if key not in _COMPILED:
+    if key not in store:
         dtypes = (
             cutlass.Float8E4M3FN,
             cutlass.Float8E4M3FN,
@@ -459,12 +525,20 @@ def fp8_query_gemm(
             32,
             tile,
             cluster,
+            swizzle_size=swizzle_size,
+            raster_along_m=raster_along_m,
             q_rope_fusion=True,
             q_fp8_amax=amax is not None,
             q_fp8_only=True,
             use_sm107_mma=use_sm107_mma,
+            reclaim_sc=reclaim_sc,
+            b_evict_first=b_evict_first,
+            wide_fp8_epi=wide_fp8_epi,
+            early_pdl=early_pdl_mode > 0,
+            early_pdl_mode=early_pdl_mode if early_pdl_mode > 0 else 1,
+            pdl_prefetch_b=pdl_prefetch_b,
         )
-        _COMPILED[key] = cute.compile(
+        store[key] = cute.compile(
             kernel.wrapper_query_fp8,
             *shape_args,
             n,
@@ -475,8 +549,188 @@ def fp8_query_gemm(
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--opt-level 2 --enable-tvm-ffi",
         )
-    _COMPILED[key](*shape_args, *(tensor.data_ptr() for tensor in tensors), alpha)
+    store[key](*shape_args, *(tensor.data_ptr() for tensor in tensors), alpha)
     return True
+
+
+class FP8QueryGemmRunner(TunableRunner):
+    """AutoTuner runner for the fused MXFP8 Q-B + GPT-J RoPE + FP8 output GEMM."""
+
+    # Tune independently per rank so attention-DP ranks that take different Q branches never stall
+    # on host collectives inside choose_one; agree_mxfp8_tactics() merges winners after warmup.
+    tuning_config = TuningConfig(
+        cold_l2_flush_bytes=_COLD_L2_FLUSH_BYTES,
+        distributed_tuning_strategy=DistributedTuningStrategy.INDEPENDENT,
+        build_strategy=BuildStrategy.SHARED,
+        inputs_pre_hook=_zero_positions_pre_hook,
+    )
+    kernel_cache: ClassVar[dict] = _COMPILED
+    primes_cached_tactics: ClassVar[bool] = True
+
+    def __init__(self, with_amax: bool, positions_dtype: torch.dtype) -> None:
+        self.with_amax = with_amax
+        self.positions_dtype = positions_dtype
+
+    def unique_id(self) -> tuple[bool, torch.dtype]:
+        return (self.with_amax, self.positions_dtype)
+
+    def get_valid_tactics(
+        self, inputs: list[torch.Tensor], profile: OptimizationProfile | None, **kwargs
+    ) -> list[int]:
+        activation, _, weight, _, _, _, _ = inputs
+        m = activation.shape[0]
+        n = weight.shape[0]
+        valid: list[int] = []
+        for idx, tactic in enumerate(_FP8_QUERY_TACTICS):
+            if m < tactic.min_rows or (tactic.max_rows is not None and m > tactic.max_rows):
+                continue
+            if tactic.tile[1] == 256 and n % 256 != 0:
+                continue
+            valid.append(idx)
+        return valid
+
+    def forward(
+        self,
+        inputs: list[torch.Tensor],
+        *,
+        tactic: int = -1,
+        quant_q: torch.Tensor | None = None,
+        amax: torch.Tensor | None = None,
+        output_padded_rows: int = 0,
+    ) -> bool:
+        activation, activation_scale, weight, weight_scale, alpha, positions, cos_sin = inputs
+        m = activation.shape[0]
+        n = weight.shape[0]
+        if quant_q is None:
+            quant_q, output_padded_rows = alloc_tma_padded(
+                m, n, dtype=torch.float8_e4m3fn, device=activation.device
+            )
+            if self.with_amax and amax is None:
+                amax = torch.zeros(1, dtype=torch.int32, device=activation.device)
+        if tactic == -1:
+            tile = _fp8_query_tile(m, n)
+            cluster = (tile[0] // 128, 1)
+            cfg = _FP8QueryTactic(tile, cluster, b_evict_first=(m <= 1408))
+        else:
+            cfg = _FP8_QUERY_TACTICS[tactic]
+        return _run_fp8_query_gemm(
+            activation,
+            activation_scale,
+            weight,
+            weight_scale,
+            alpha,
+            positions,
+            cos_sin,
+            quant_q,
+            amax,
+            tile=cfg.tile,
+            cluster=cfg.cluster,
+            swizzle_size=cfg.swizzle_size,
+            raster_along_m=cfg.raster_along_m,
+            b_evict_first=cfg.b_evict_first,
+            early_pdl_mode=cfg.early_pdl_mode,
+            pdl_prefetch_b=cfg.pdl_prefetch_b,
+            output_padded_rows=output_padded_rows,
+            cache=self.kernel_cache,
+        )
+
+
+def fp8_query_gemm(
+    activation: torch.Tensor,
+    activation_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    alpha: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin: torch.Tensor,
+    quant_q: torch.Tensor,
+    amax: torch.Tensor | None = None,
+    *,
+    tile: tuple[int, int] | None = None,
+    cluster: tuple[int, int] | None = None,
+    output_padded_rows: int = 0,
+    tune: bool | None = None,
+) -> bool:
+    """``query_gemm_rope`` emitting only its unit-scale E4M3 Q, and optionally Q's amax.
+
+    Writes ``static_quantize_e4m3_per_tensor(q, 1)`` into ``quant_q`` without storing
+    ``q``. With ``amax`` (int32), also raises ``amax[0]`` (zero on entry) to the FP32 bits
+    of ``amax(|q|)``. Returns False, writing nothing, while a graph capture would have to
+    compile it.
+    """
+    from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
+
+    _check_query_inputs(
+        activation, activation_scale, weight, weight_scale, alpha, positions, cos_sin
+    )
+    m, k = activation.shape
+    n = weight.shape[0]
+    if (
+        quant_q.shape != (m, n)
+        or quant_q.dtype != torch.float8_e4m3fn
+        or quant_q.device != activation.device
+        or not quant_q.is_contiguous()
+        or (
+            amax is not None
+            and (amax.dtype != torch.int32 or amax.device != activation.device or amax.numel() < 1)
+        )
+    ):
+        raise ValueError("CSA2 FP8 query needs a contiguous E4M3 [M, N] output and an int32 word")
+    # SM107 runs the prefill-sized DS-V4.1 Q-B on its K64 MXFP8 MMA with 256x256 tiles.
+    use_sm107_mma = (
+        IS_CUTLASS_DSL_RUBIN_AVAILABLE
+        and get_sm_version() == 107
+        and 1024 <= m <= 2048
+        and n == 32768
+        and k == 1280
+    )
+    if use_sm107_mma or tile is not None or cluster is not None:
+        resolved_tile = tile or ((256, 256) if use_sm107_mma else _fp8_query_tile(m, n))
+        resolved_cluster = cluster or (resolved_tile[0] // 128, 1)
+        return _run_fp8_query_gemm(
+            activation,
+            activation_scale,
+            weight,
+            weight_scale,
+            alpha,
+            positions,
+            cos_sin,
+            quant_q,
+            amax,
+            tile=resolved_tile,
+            cluster=resolved_cluster,
+            use_sm107_mma=use_sm107_mma,
+            output_padded_rows=output_padded_rows,
+        )
+    if tune is None:
+        from tensorrt_llm._torch.modules.linear import _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE
+
+        tune = _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.get() or AutoTuner.get().is_tuning_mode
+    runner = FP8QueryGemmRunner(amax is not None, positions.dtype)
+    inputs = [activation, activation_scale, weight, weight_scale, alpha, positions, cos_sin]
+    tuner = AutoTuner.get()
+    if tune:
+        with autotune(tune_mode=True, skip_dynamic_tuning_buckets=True, quiet=True):
+            _, tactic = tuner.choose_one(
+                CSA2_FP8_QUERY_AUTOTUNED_OP, [runner], runner.tuning_config, inputs
+            )
+    else:
+        hit, _, tactic, _ = tuner.profiling_cache.search_cache(
+            CSA2_FP8_QUERY_AUTOTUNED_OP,
+            [runner],
+            tuple(t.shape for t in inputs),
+            runner.tuning_config,
+            apply_map_to_tuning_buckets=False,
+        )
+        if not hit:
+            tactic = -1
+    return runner(
+        inputs,
+        tactic=tactic,
+        quant_q=quant_q,
+        amax=amax,
+        output_padded_rows=output_padded_rows,
+    )
 
 
 @triton.jit

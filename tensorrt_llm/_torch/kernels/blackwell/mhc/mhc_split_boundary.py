@@ -521,7 +521,7 @@ class MhcPostCollapseNormKernel:
         # Also write ``out`` quantized for its consumer, byte for byte what the native quantizer
         # returns for the M rows:
         # "mxfp8": torch.ops.trtllm.mxfp8_quantize(out, True), E4M3 [M, H] at ``q_addr`` and UE8M0
-        #     scales in the 128x4 swizzled layout at ``sf_addr`` (padding rows' scales not written);
+        #     scales in the 128x4 swizzled layout at ``sf_addr`` (padding rows zeroed in-kernel);
         # "nvfp4": fp4_quantize(out, global scale at ``scale_addr``, 16, False, False), E2M1
         #     [M, H / 2] at ``q_addr`` and row-major E4M3 scales [M, H / 16] at ``sf_addr``.
         self.quant = quant
@@ -899,7 +899,9 @@ class MhcPostCollapseNormKernel:
                     [o_words[p] for p in range(VEC // 2)],
                 )
                 if const_expr(self.quant == "mxfp8"):
-                    self._store_mxfp8(tok, vi, out_bf, q_addr, sf_addr)
+                    self._store_mxfp8(
+                        Int32(cute.size(gOut, mode=[0])), tok, vi, out_bf, q_addr, sf_addr
+                    )
                 elif const_expr(self.quant == "nvfp4"):
                     self._store_nvfp4(tok, vi, out_bf, q_addr, sf_addr, gscale)
 
@@ -1111,14 +1113,17 @@ class MhcPostCollapseNormKernel:
             out_bf[v] = o.to(BFloat16)
         cute.copy(store_bf16, out_bf, gOut_v[tok, (None, vi)])
         if const_expr(self.quant == "mxfp8"):
-            self._store_mxfp8(tok, vi, out_bf, q_addr, sf_addr)
+            self._store_mxfp8(Int32(cute.size(gOut_v, mode=[0])), tok, vi, out_bf, q_addr, sf_addr)
         elif const_expr(self.quant == "nvfp4"):
             self._store_nvfp4(tok, vi, out_bf, q_addr, sf_addr, gscale)
 
     @cute.jit
-    def _store_mxfp8(self, tok, vi, out_bf: cute.Tensor, q_addr: Int64, sf_addr: Int64) -> None:
+    def _store_mxfp8(
+        self, m: Int32, tok, vi, out_bf: cute.Tensor, q_addr: Int64, sf_addr: Int64
+    ) -> None:
         """MXFP8 of the token's 8 output values: the 4 threads of a 32-element block share its
-        absolute maximum, its first thread stores the scale."""
+        absolute maximum, its first thread stores the scale. Active token CTAs also zero trailing
+        128-row padding scales ``[m, pad_up(m, 128))`` in-kernel with coalesced 32-bit stores."""
         vals = [out_bf[v].to(Float32) for v in range(VEC)]
         amax = Float32(0.0)
         for v in cutlass.range_constexpr(VEC):
@@ -1138,6 +1143,20 @@ class MhcPostCollapseNormKernel:
                 + k % 4
             )
             stg_u8(sf_addr + Int64(off), sf)
+        m_rem = m % Int32(128)
+        if m_rem != Int32(0):
+            # Coalesced 32-bit zeroing of padding rows [m, pad_up(m, 128)) in the final 128x4 tile.
+            total_words: cutlass.Constexpr = k_tiles * 128
+            vecs: cutlass.Constexpr = self.hidden // VEC
+            tile_base = sf_addr + Int64(m // Int32(128)) * Int64(k_tiles * 512)
+            g_stride = m * Int32(vecs)
+            idx = Int32(tok) * Int32(vecs) + Int32(vi)
+            while idx < Int32(total_words):
+                w = idx & Int32(127)
+                r = (w & Int32(3)) * Int32(32) + (w >> Int32(2))
+                if r >= m_rem:
+                    _st_s32(tile_base + Int64(idx) * Int64(4), Int32(0))
+                idx = idx + g_stride
 
     @cute.jit
     def _store_nvfp4(
