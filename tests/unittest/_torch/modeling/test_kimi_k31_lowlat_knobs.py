@@ -50,6 +50,7 @@ _DECODE_SWITCHES = (
     "_K3_ATTN_RES_PDL",
     "_K3_ATTN_RES_PDL_MAX_M",
     "_K3_FUSE_MOE_RESIDUAL",
+    "_K31_MOE_HEAD_SHARD",
 )
 
 
@@ -86,11 +87,61 @@ def test_configure_k31_decode(monkeypatch, cfg, role, adp, max_num_tokens, expec
     for name in _DECODE_SWITCHES[:7] + _DECODE_SWITCHES[8:11]:
         assert getattr(mkl, name) is tep, name
     assert mkl._K31_SHARDED_MOE_FRONT_SORT is sort
+    assert mkl._K31_MOE_HEAD_SHARD is tep
     assert mkl._K3_ATTN_RES_PDL_MODE == mode
     assert mkl._K3_ATTN_RES_PDL is (layout is not None)
     assert mkl._K3_ATTN_RES_PDL_MAX_M == max_m
     assert mkl._K3_FUSE_MOE_RESIDUAL is (layout == "dep")
     assert ops._K3_AR_PUSH is ops._K31_BF16_OPROJ_AR_FINISH is ops._K31_BF16_OPROJ_AR_PUSH is tep
+
+
+@pytest.mark.parametrize("server, max_m", [(False, 96), (True, 0), (True, 32)])
+def test_moe_head_shard_stays_off(monkeypatch, server, max_m):
+    """The sharded MoE head is opt-in: on another server, with TRTLLM_KIMI_K31_MOE_HEAD_SHARD_MAX_M unset, or with a
+    maximum below the head's first row count (33), a layer keeps the replicated head and is asked nothing else (the
+    stand-in has no other attribute)."""
+    monkeypatch.setattr(mkl, "_K31_MOE_HEAD_SHARD", server)
+    monkeypatch.setattr(mkl, "_K31_MOE_HEAD_SHARD_MAX_M", max_m)
+    layer = SimpleNamespace(_k31_head_shard=object())
+    assert mkl.KimiK3MoERuntime.prepare_k31_moe_head_shard(layer) is False
+    assert layer._k31_head_shard is None
+    assert mkl.KimiK3MoERuntime._k31_moe_head_shard_plan(layer, torch.zeros(48, 7168)) is None
+
+
+def test_moe_head_shard_needs_the_fused_tail(monkeypatch):
+    """The head's all-gather uses the routed all-reduce's workspace on the main stream. Without the fused MoE tail the
+    shared expert all-reduces on its own stream on that workspace, so such a layer keeps the replicated head, and a
+    layer with the head keeps it for a step the fused tail does not take."""
+    layer = SimpleNamespace(
+        _reduce_routed_output=True,
+        _decode_gemm_plan=object(),
+        _k31_router_sort_wanted=True,
+        _fused_tail_wanted=False,
+    )
+    assert mkl.KimiK3MoERuntime._k31_moe_head_shard_unsupported(layer) == "no fused MoE tail"
+
+    from tensorrt_llm._torch.modules import kimi_k31_moe_head_shard as head
+
+    monkeypatch.setattr(head, "check_inputs", lambda *args: None)
+    monkeypatch.setattr(head, "rank_rows", lambda *args: (None, None))
+    weight = SimpleNamespace(weight=None, e_score_correction_bias=None)
+    workspace = []
+    mnnvl = SimpleNamespace(
+        mapping=SimpleNamespace(tp_size=8, tp_rank=0),
+        lamport_workspace=lambda *args: workspace.append(args) or "view",
+    )
+    for fused_tail, expected in ((None, None), (object(), ("view",) + _SORT[:3])):
+        layer = SimpleNamespace(
+            _k31_head_shard=(mnnvl, 0, 96),
+            routed_expert_down_proj=weight,
+            gate=weight,
+            _k31_runner_sort_target=lambda num_tokens, do_finalize: _SORT,
+            _select_fused_tail=lambda hidden_states: fused_tail,
+        )
+        plan = mkl.KimiK3MoERuntime._k31_moe_head_shard_plan(layer, torch.zeros(48, 7168))
+        assert plan == expected
+        # The workspace is re-armed only for a step that runs the head.
+        assert len(workspace) == (0 if fused_tail is None else 1)
 
 
 _SORT = (16, 0, 112, 112, 129)  # (tile, slot start, local experts, slots, multi-CTA from)

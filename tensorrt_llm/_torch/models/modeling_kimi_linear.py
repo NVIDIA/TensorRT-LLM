@@ -260,6 +260,24 @@ _K31_SHARDED_MOE_FRONT_SHARED_MAX_M = 16
 # shared output and the MoE tail come later (TEP16 B1 nsys: tail +5 us per MoE layer, and a shorter step without
 # it); TEP32 gains from it.
 _K31_SHARDED_MOE_FRONT_SORT = False
+# Sharded MoE head (K3.1 TEP gen on GB300; BF16 router / latent_down, routed experts on the TRTLLM-Gen MXFP4 x MXFP8
+# runner with KIMI_K31_ROUTER_SORT, the fused MoE tail): MoE forwards of 33 .. TRTLLM_KIMI_K31_MOE_HEAD_SHARD_MAX_M
+# rows (at most 96; default 0, and any value below 33: off) run the head of modules/kimi_k31_moe_head_shard over the
+# routed all-reduce's TP group: every rank multiplies by its 1 / TP of the router and latent_down rows in one launch,
+# with K summed in the chunks of the two cuBLAS GEMMs it replaces, one launch all-gathers the slices through the
+# group's MNNVL workspace, takes the top-16 and MXFP8-quantizes the latent, and the runner sort
+# (moe/kernels/blackwell/k31_runner_sort) writes the runner's routing. The same logits, latent, experts, expert order
+# and MXFP8 bytes as the replicated head; the routing weights are the runner's own arithmetic (FP32 at unit scale, the
+# sigmoid recovered as (sigmoid + bias) - bias): within one BF16 step of the routing tail's, plus that round trip's
+# error for an expert whose sigmoid is below about 2^-15. The head's gather uses the routed all-reduce's workspace,
+# so it runs only in steps the fused MoE tail takes: there the shared expert, on its own stream, does no all-reduce.
+_K31_MOE_HEAD_SHARD = False
+_K31_MOE_HEAD_SHARD_MAX_M = min(
+    int(os.environ.get("TRTLLM_KIMI_K31_MOE_HEAD_SHARD_MAX_M", "0")), 96
+)
+# Devices whose sharded-head kernels are compiled, and the runner sort launches (k31_runner_sort.plan) that ran
+# eagerly: a kernel compiles on its first call, which must not fall into a CUDA graph capture.
+_K31_MOE_HEAD_SHARD_READY: dict = {"devices": set(), "sorts": set()}
 # Routed experts that publish (K3.1 TEP gen at TP 8 behind the sharded MoE front; forwards of 1 ..
 # TRTLLM_KIMI_K31_PUBLISHED_EXPERTS_MAX_M rows, at most 32; default 0: off). The CuTe DSL W4A8 expert GEMMs
 # (moe/kernels/blackwell/k31_w4a8_moe_gemm: the TRTLLM-Gen runner's arithmetic on its own weights) replace the
@@ -2243,6 +2261,9 @@ class KimiK3MoERuntime(nn.Module):
     _router_exact = False
     # TRTLLM_K3_L2PF_V2: the model's decode L2 prefetch controller (``None``: off).
     _l2pf: Optional[L2PrefetchController] = None
+    # Sharded MoE head: (the routed all-reduce's MNNVL module, the gather's BF16 width per rank, the largest row
+    # count), set post-load by ``prepare_k31_moe_head_shard`` (``None``: off).
+    _k31_head_shard: Optional[Tuple[Any, int, int]] = None
 
     def __init__(
         self,
@@ -2818,10 +2839,210 @@ class KimiK3MoERuntime(nn.Module):
     def post_load_weights(self) -> None:
         self.prepare_packed_front()
         self.prepare_k31_sharded_front()
+        self.prepare_k31_moe_head_shard()
 
     def cache_derived_state(self) -> None:
         self.prepare_packed_front()
         self.prepare_k31_sharded_front()
+        self.prepare_k31_moe_head_shard()
+
+    def _k31_moe_head_shard_unsupported(self) -> Optional[str]:
+        """Why this layer cannot run the sharded MoE head, or ``None``."""
+        from ..modules import kimi_k31_moe_head_shard as head
+
+        if not (
+            self._reduce_routed_output
+            and self._decode_gemm_plan is not None
+            and self._k31_router_sort_wanted
+        ):
+            return "not a Kimi K3.1 TEP MoE layer with KIMI_K31_ROUTER_SORT"
+        if not self._fused_tail_wanted:
+            # Without it the shared expert all-reduces on its own stream, beside the head's gather, on the
+            # workspace the two share.
+            return "no fused MoE tail"
+        moe = self.routed_experts
+        mnnvl = getattr(moe.all_reduce, "mnnvl_allreduce", None)
+        if mnnvl is None or mnnvl.dtype != torch.bfloat16:
+            return "no BF16 MNNVL routed all-reduce"
+        if not head.shard_serves(head.MIN_ROWS, mnnvl.mapping.tp_size):
+            return f"the sharded head does not serve a TP group of {mnnvl.mapping.tp_size} ranks"
+        if moe.use_dp or moe.comm is not None:
+            return "attention DP or a dispatching MoE"
+        if (
+            not isinstance(moe.routing_method, _KimiK3RoutingMethod)
+            or moe.apply_router_weight_on_input
+        ):
+            return "the routing is not the Kimi-K3 routing method"
+        if not getattr(moe.backend, "accepts_mxfp8_input", False):
+            return "the routed experts do not take an MXFP8 input"
+        if (
+            _K3_FUSED_ROUTER != "0"
+            or _K3_ROUTE_TAIL != "0"
+            or self._router_exact
+            or self._merge_moe_allreduce
+        ):
+            return "another opt-in MoE front / tail path is on"
+        down = self.routed_expert_down_proj
+        if (
+            self.gate.weight.dtype != torch.bfloat16
+            or getattr(down, "weight", None) is None
+            or down.weight.dtype != torch.bfloat16
+            or getattr(down, "bias", None) is not None
+            or getattr(down, "has_any_quant", False)
+        ):
+            return "the router or latent_down is not a plain BF16 projection"
+        if (
+            tuple(self.gate.weight.shape) != (head.ROUTER_ROWS, head.HIDDEN)
+            or tuple(down.weight.shape) != (head.LATENT_ROWS, head.HIDDEN)
+            or self.top_k != head.TOP_K
+        ):
+            return "not the 896-expert top-16 latent MoE of 3584 latent columns"
+        if float(self.gate.routed_scaling_factor) != 1.0:
+            return "the routed scaling factor is not 1 (the head routes with the runner's weights at unit scale)"
+        if torch.cuda.get_device_capability(self.gate.weight.device) != (10, 3):
+            return "the head sums K in cuBLAS's chunks on SM103 (GB300)"
+        return None
+
+    def prepare_k31_moe_head_shard(self) -> bool:
+        """Sharded MoE head (``TRTLLM_KIMI_K31_MOE_HEAD_SHARD_MAX_M``): decide whether this layer runs it and compile
+        its kernels once per device. Runs post-load, before CUDA graph capture."""
+        self._k31_head_shard = None
+        # Below 33 rows (kimi_k31_moe_head_shard.MIN_ROWS) the head has no row to serve: off.
+        if not _K31_MOE_HEAD_SHARD or _K31_MOE_HEAD_SHARD_MAX_M < 33:
+            return False
+        from ..modules import kimi_k31_moe_head_shard as head
+
+        reason = self._k31_moe_head_shard_unsupported()
+        if reason is not None:
+            logger.info_once(
+                f"Kimi K3.1 sharded MoE head: MoE layers keep the replicated head: {reason}",
+                key=f"k31_moe_head_shard_off_{reason}",
+            )
+            return False
+        mnnvl = self.routed_experts.all_reduce.mnnvl_allreduce
+        world, rank = mnnvl.mapping.tp_size, mnnvl.mapping.tp_rank
+        max_rows = _K31_MOE_HEAD_SHARD_MAX_M
+        device = self.gate.weight.device
+        if device.index not in _K31_MOE_HEAD_SHARD_READY["devices"]:
+            w_latent, w_router = head.rank_rows(
+                self.routed_expert_down_proj.weight, self.gate.weight, rank, world
+            )
+            x = torch.zeros((max_rows, head.HIDDEN), dtype=torch.bfloat16, device=device)
+            seen = set()
+            with torch.no_grad():
+                for rows in range(head.MIN_ROWS, max_rows + 1):
+                    config = head.shard_config(rows)
+                    if config not in seen:
+                        seen.add(config)
+                        head.compile_shard(world, x[:rows], w_latent, w_router, config, routed=True)
+            torch.cuda.synchronize(device)
+            _K31_MOE_HEAD_SHARD_READY["devices"].add(device.index)
+        # The gather's BF16 width per rank (never more than the routed all-reduce's own rows).
+        width = 2 * head.gather_bytes(1, world) // (4 * world)
+        self._k31_head_shard = (mnnvl, width, max_rows)
+        logger.info_once(
+            f"Kimi K3.1 sharded MoE head: head sharded over TP {world} at {head.MIN_ROWS}-{max_rows} rows",
+            key="k31_moe_head_shard_on",
+        )
+        return True
+
+    def _k31_moe_head_shard_plan(self, hidden_states: torch.Tensor) -> Optional[tuple]:
+        """``(workspace view, tile, local_expert_offset, local_num_experts)`` if this forward runs the sharded MoE
+        head, else ``None``: its rows, an input the head takes, the TRTLLM-Gen MXFP4 runner's routing for the tile of
+        its tuned tactic (finalized and unfinalized routed outputs alike, see ``_k31_runner_sort_target``), a step
+        the fused MoE tail takes and, under CUDA graph capture, kernels that ran before."""
+        if self._k31_head_shard is None or torch.compiler.is_compiling():
+            return None
+        from ..modules import kimi_k31_moe_head_shard as head
+
+        mnnvl, width, max_rows = self._k31_head_shard
+        m = hidden_states.shape[0]
+        world, rank = mnnvl.mapping.tp_size, mnnvl.mapping.tp_rank
+        if (
+            hidden_states.dim() != 2
+            or not head.MIN_ROWS <= m <= max_rows
+            or head.check_inputs(
+                hidden_states,
+                *head.rank_rows(self.routed_expert_down_proj.weight, self.gate.weight, rank, world),
+                world,
+                self.gate.e_score_correction_bias,
+            )
+            is not None
+        ):
+            return None
+        targets = [self._k31_runner_sort_target(m, f) for f in (True, False)]
+        if targets[0] is None or targets[0][:4] != (targets[1] or (None,))[:4]:
+            return None
+        tile, slot_start, num_local, _, _ = targets[0]
+        from ..moe.kernels.blackwell import k31_runner_sort
+
+        if tile < 8 or tile > 256 or num_local > k31_runner_sort.MAX_LOCAL:
+            return None
+        sort = k31_runner_sort.plan(m, num_local, tile)
+        if (
+            torch.cuda.is_current_stream_capturing()
+            and sort not in _K31_MOE_HEAD_SHARD_READY["sorts"]
+        ):
+            return None
+        # Only in a step the fused tail takes: otherwise the shared expert's own all-reduce, on its stream, would
+        # run beside the head's gather on the same workspace.
+        if self._select_fused_tail(hidden_states) is None:
+            return None
+        view = mnnvl.lamport_workspace(m, width, True)
+        if view is None:
+            return None
+        return view, tile, slot_start, num_local
+
+    def _k31_moe_head_shard(
+        self, hidden_states: torch.Tensor, plan: tuple
+    ) -> Tuple[torch.Tensor, MxFp8QuantizedTensor]:
+        """Run the sharded MoE head and the runner sort: hands the top-16 and the runner's routing to the routing
+        method and returns ``(router_logits placeholder, MXFP8 routed input)``."""
+        from ..modules import kimi_k31_moe_head_shard as head
+        from ..moe.kernels.blackwell import k31_runner_sort
+
+        view, tile, slot_start, num_local = plan
+        mnnvl = self._k31_head_shard[0]
+        world, rank = mnnvl.mapping.tp_size, mnnvl.mapping.tp_rank
+        m = hidden_states.shape[0]
+        device = hidden_states.device
+        topk_ids, topk_weights, quantized, scales = head.k31_moe_head_shard_routed(
+            hidden_states,
+            *head.rank_rows(self.routed_expert_down_proj.weight, self.gate.weight, rank, world),
+            self.gate.e_score_correction_bias,
+            world,
+            view,
+        )
+        # The runner's routing tables, in the sizes it checks (see k3_route_tail.run_k3_route_runner).
+        from ..custom_ops.trtllm_gen_custom_ops import mxfp4_prerouted_buffer_sizes
+
+        expanded, route_map, max_ctas = mxfp4_prerouted_buffer_sizes(
+            m, self.top_k, self.gate.num_experts, tile
+        )
+        i32 = dict(dtype=torch.int32, device=device)
+        e2p = torch.empty((expanded,), **i32)
+        p2t = torch.empty((route_map,), **i32)
+        total = torch.empty((1,), **i32)
+        cta_expert = torch.empty((max_ctas,), **i32)
+        cta_limit = torch.empty((max_ctas,), **i32)
+        num_ctas = torch.empty((1,), **i32)
+        k31_runner_sort.run_runner_sort(
+            topk_ids, slot_start, num_local, tile, e2p, p2t, total, cta_expert, cta_limit, num_ctas
+        )
+        captured = torch.cuda.is_current_stream_capturing()
+        if not captured:
+            _K31_MOE_HEAD_SHARD_READY["sorts"].add(k31_runner_sort.plan(m, num_local, tile))
+        routing = self.routed_experts.routing_method
+        routing.precomputed = (topk_ids, topk_weights)
+        routing.presorted = ([e2p, p2t, total, cta_expert, cta_limit, num_ctas], tile, topk_ids)
+        self._k31_published_route = None
+        logger.info_once(
+            f"Kimi K3.1 sharded MoE head: {m} rows, tile {tile} ({'captured' if captured else 'eager'})",
+            key=f"k31_moe_head_shard_{m}_{captured}",
+        )
+        # The routing method returns the precomputed top-k; the logits only carry the shape.
+        logits = torch.empty((m, self.gate.num_experts), dtype=torch.float32, device=device)
+        return logits, MxFp8QuantizedTensor(quantized, scales)
 
     def _k31_sharded_front_unsupported(self) -> Optional[str]:
         """Why this layer cannot run the sharded MoE front, or ``None``."""
@@ -4119,6 +4340,7 @@ class KimiK3MoERuntime(nn.Module):
         route_target = self._route_tail_target(hidden_states.shape[0])
         packed_tactic = self._packed_front_tactic(hidden_states)
         k31_front_routed = False
+        head_plan = None
         self._packed_shared_gate_up = None
         gemv_route = False
         tail_order = False
@@ -4137,6 +4359,16 @@ class KimiK3MoERuntime(nn.Module):
         ):
             # Sharded MoE front: top-16 + the MXFP8 routed input from the sharded front.
             router_logits, projected_input = self._k31_sharded_front(hidden_states)
+            k31_front_routed = True
+        elif (
+            route_target is None
+            and merged is None
+            and pending_clear is None
+            and (head_plan := self._k31_moe_head_shard_plan(hidden_states)) is not None
+        ):
+            # Sharded MoE head: top-16, the runner's routing and the MXFP8 routed input from the sharded head,
+            # issued in _routed_output (after the shared expert's fork, so the shared expert runs beside it).
+            router_logits = None
             k31_front_routed = True
         elif self._can_fuse_router_down(hidden_states):
             router_logits, projected_input = torch.ops.trtllm.dsv3_router_latent_gemm_op(
@@ -4230,14 +4462,16 @@ class KimiK3MoERuntime(nn.Module):
             # replaced the projection module, call it directly: its weight is
             # an e4m3 buffer the bf16 dsv3 op must not read, and its forward
             # is already a single fused GEMM (fp8_swap_ab_gemm).
-            logits = router_logits
+            logits, front_input = router_logits, projected_input
+            if head_plan is not None:
+                logits, front_input = self._k31_moe_head_shard(hidden_states, head_plan)
             if logits is None:
                 logits = self._fused_route(hidden_states)
                 if logits is None:
                     logits = self.gate.compute_logits(hidden_states)
             moe_kwargs = {}
-            if projected_input is not None:
-                routed_in = projected_input
+            if front_input is not None:
+                routed_in = front_input
             elif early_routed_in is not None:
                 routed_in = early_routed_in
                 # ConfigurableMoE joins the event before its first read of x.
@@ -6091,7 +6325,8 @@ def _configure_k31_decode(cfg, model_config: ModelConfig) -> None:
     A Kimi K3.1 (DSA) generation server of a disaggregated deployment runs the decode fusions:
 
     - attention TP: the latent_down stream, the fused MoE tail, separated routing, the packed and
-      sharded MoE fronts (with the front's shared-expert part; its routing sort at TP 32), the decode
+      sharded MoE fronts (with the front's shared-expert part; its routing sort at TP 32), the sharded MoE head
+      where ``TRTLLM_KIMI_K31_MOE_HEAD_SHARD_MAX_M`` asks for it, the decode
       L2 prefetch, the PDL attn_res kernel (mode 1), the o_proj all-reduce chain (pushed all-reduces,
       the BF16 push GEMM, A_mid's in-place read, fused finish and early poll) and, at TP <= 16, the
       attn_res kernel's early release up to 8 rows;
@@ -6107,6 +6342,7 @@ def _configure_k31_decode(cfg, model_config: ModelConfig) -> None:
     """
     global _K31_LATENT_DOWN_STREAM, _K31_FUSED_MOE_TAIL, _K31_SEPARATED_ROUTING, _K31_L2PF
     global _K31_PACKED_MOE_FRONT, _K31_SHARDED_MOE_FRONT, _K31_SHARDED_MOE_FRONT_SHARED
+    global _K31_MOE_HEAD_SHARD
     global \
         _K31_SHARDED_MOE_FRONT_SORT, \
         _K3_AR_PUSH_AMID, \
@@ -6122,6 +6358,7 @@ def _configure_k31_decode(cfg, model_config: ModelConfig) -> None:
     _K31_LATENT_DOWN_STREAM = _K31_FUSED_MOE_TAIL = _K31_SEPARATED_ROUTING = _K31_L2PF = tep
     _K31_PACKED_MOE_FRONT = _K31_SHARDED_MOE_FRONT = _K31_SHARDED_MOE_FRONT_SHARED = tep
     _K31_SHARDED_MOE_FRONT_SORT = tep and mapping.tp_size == 32
+    _K31_MOE_HEAD_SHARD = tep
     _K3_AR_PUSH_AMID = _K3_AR_FINISH_FUSED = _K3_ULL_OPROJ_SANDWICH = tep
     _K3_ATTN_RES_PDL_MODE = "1" if tep else "2" if dep else "0"
     _K3_ATTN_RES_PDL = k31_gen
