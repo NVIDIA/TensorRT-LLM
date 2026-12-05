@@ -60,7 +60,7 @@ def _weight_bank(seed: int, width: int = _LOGICAL) -> dict[str, torch.Tensor]:
     return weights
 
 
-def _make_moe(width: int, activation: MoEActivation) -> ConfigurableMoE:
+def _make_moe(width: int, activation: MoEActivation, *, device: str = "cuda") -> ConfigurableMoE:
     config = ModelConfig(
         pretrained_config=PretrainedConfig(),
         moe_backend="TRTLLM",
@@ -79,7 +79,7 @@ def _make_moe(width: int, activation: MoEActivation) -> ConfigurableMoE:
     )
     assert isinstance(moe, ConfigurableMoE)
     assert isinstance(moe.backend, TrtllmTrtllmGenNvfp4Impl)
-    return moe.cuda()
+    return moe.to(device=device)
 
 
 def _load(
@@ -101,6 +101,42 @@ def _inputs(width: int = _LOGICAL, rows: int = 5) -> tuple[torch.Tensor, torch.T
 
 def _state_dict_signature(moe: ConfigurableMoE) -> dict[str, tuple[torch.Size, torch.dtype]]:
     return {name: (value.shape, value.dtype) for name, value in moe.state_dict().items()}
+
+
+@torch.inference_mode()
+def test_packed_v1_weights_follow_parameter_replacement():
+    """Keep the native expert operands current after conversion and assignment."""
+    width = _REFIT_WIDTH
+    activation = SwigluActivation()
+    weights = _weight_bank(seed=7, width=width)
+    replacement = _load(_weight_bank(seed=11, width=width), width, activation)
+    moe = _make_moe(width, activation, device="cpu")
+    moe.load_weights([weights])
+    moe.post_load_weights()
+    source_weight = moe.backend.w3_w1_weight
+    assert source_weight.device.type == "cpu"
+
+    overwrite = torch.__future__.get_overwrite_module_params_on_conversion()
+    swap = torch.__future__.get_swap_module_params_on_conversion()
+    try:
+        torch.__future__.set_overwrite_module_params_on_conversion(True)
+        torch.__future__.set_swap_module_params_on_conversion(False)
+        moe.cuda()
+    finally:
+        torch.__future__.set_overwrite_module_params_on_conversion(overwrite)
+        torch.__future__.set_swap_module_params_on_conversion(swap)
+
+    assert moe.backend.w3_w1_weight is not source_weight
+    assert moe.backend._nvfp4_weights.fc1_weight is moe.backend.w3_w1_weight
+    x, logits = _inputs(width=width, rows=2)
+    expected_original = _load(weights, width, activation)(x, logits)
+    torch.testing.assert_close(moe(x, logits), expected_original, rtol=0, atol=0)
+    expected_replacement = replacement(x, logits)
+    assert not torch.equal(expected_original, expected_replacement)
+
+    moe.load_state_dict(replacement.state_dict(), assign=True)
+    assert moe.backend._nvfp4_weights.fc1_weight is moe.backend.w3_w1_weight
+    torch.testing.assert_close(moe(x, logits), expected_replacement, rtol=0, atol=0)
 
 
 @torch.inference_mode()

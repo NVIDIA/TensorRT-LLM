@@ -82,24 +82,39 @@ class TrtllmTrtllmGenNvfp4Impl(TRTLLMGenNvfp4Base):
         method.use_shared_nvfp4_core = self.use_shared_nvfp4_core
         return method
 
+    def _bind_nvfp4_weights(self) -> None:
+        self._nvfp4_weights = TrtllmGenNvfp4Weights(
+            fc1_weight=self.w3_w1_weight,
+            fc1_weight_scale=self.w3_w1_weight_scale,
+            fc2_weight=self.w2_weight,
+            fc2_weight_scale=self.w2_weight_scale,
+            fc1_quant_scale=self.fc31_input_scale,
+            fc1_gate_alpha=self.fc31_alpha,
+            fc1_scale_c=self.fc31_scale_c,
+            fc2_alpha=self.fc2_alpha,
+            hidden_size=self.hidden_size,
+            intermediate_size_per_partition=self.intermediate_size_per_partition,
+            fc1_bias=self.w3_w1_bias if self.bias else None,
+            fc2_bias=self.w2_bias if self.bias else None,
+        )
+
+    def _apply(self, fn, recurse: bool = True):
+        result = super()._apply(fn, recurse=recurse)
+        # Module conversions can replace Parameters while the bundle retains the old objects.
+        if self._nvfp4_weights is not None:
+            self._bind_nvfp4_weights()
+        return result
+
+    def _load_from_state_dict(self, *args, **kwargs) -> None:
+        super()._load_from_state_dict(*args, **kwargs)
+        if self._nvfp4_weights is not None:
+            self._bind_nvfp4_weights()
+
     def cache_derived_state(self) -> None:
         """Also decide, once loaded, whether routing fuses with the input quantization."""
         super().cache_derived_state()
         if self.use_shared_nvfp4_core:
-            self._nvfp4_weights = TrtllmGenNvfp4Weights(
-                fc1_weight=self.w3_w1_weight,
-                fc1_weight_scale=self.w3_w1_weight_scale,
-                fc2_weight=self.w2_weight,
-                fc2_weight_scale=self.w2_weight_scale,
-                fc1_quant_scale=self.fc31_input_scale,
-                fc1_gate_alpha=self.fc31_alpha,
-                fc1_scale_c=self.fc31_scale_c,
-                fc2_alpha=self.fc2_alpha,
-                hidden_size=self.hidden_size,
-                intermediate_size_per_partition=self.intermediate_size_per_partition,
-                fc1_bias=self.w3_w1_bias if self.bias else None,
-                fc2_bias=self.w2_bias if self.bias else None,
-            )
+            self._bind_nvfp4_weights()
         self._fuses_route = (
             IS_CUTLASS_DSL_AVAILABLE and self.routing_method.sqrt_softplus_bias_selection
         )
