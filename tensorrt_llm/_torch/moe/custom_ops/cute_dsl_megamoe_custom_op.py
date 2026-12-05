@@ -653,8 +653,8 @@ _SM107_DSV41_FLASH_DEFAULT_TACTICS: dict[Tuple, Tuple] = {
 }
 
 
-# Static defaults for the SM103 DeepSeek-V4.1-Flash shapes at DEP2/4/8/16, also with one extra slot
-# per rank (warmup placement with hot-expert copies): above
+# Static defaults for the SM103 DeepSeek-V4.1-Flash shapes at DEP2/4/8/16/32, also with up to three
+# extra slots per rank (warmup placement with hot-expert copies): above
 # _SM103_DSV41_FLASH_GROUPED_MAX_ROWS_PER_EXPERT, the phase-interleaved cluster-4 schedule with one FC2
 # TMA stage; the key omits max_tokens_per_rank (index 7 of the runner key) and covers every bucket.
 _SM103_DSV41_FLASH_DEFAULT_TACTICS: dict[Tuple, Tuple] = {
@@ -688,8 +688,8 @@ _SM103_DSV41_FLASH_DEFAULT_TACTICS: dict[Tuple, Tuple] = {
         1,
         (1, 4),
     )
-    for world_size in (2, 4, 8, 16)
-    for extra_slots in (0, 1)
+    for world_size in (2, 4, 8, 16, 32)
+    for extra_slots in (0, 1, 2, 3)
 }
 # Mean routed rows per local expert at the rung (max_tokens_per_rank x top-k / experts per rank) up to
 # which the grouped schedule of _SM103_DSV41_FLASH_SMALL_RUNG_TACTICS beats phase interleave.
@@ -1346,6 +1346,38 @@ def _megamoe_ugpu_tactic() -> tuple:
     )
 
 
+_NVLINK_BARRIER_MODE_ENV = "TRTLLM_MEGAMOE_NVLINK_BARRIER_MODE"
+_NVLINK_BARRIER_MAX_LOCKFREE_WORLD_SIZE = 32
+
+
+def _megamoe_nvlink_barrier_mode(sm_version: int, world_size: int) -> str:
+    """Resolve the Blackwell MegaMoE NVLink tail barrier protocol.
+
+    Default on SM100/SM103 with ``world_size <= 32`` is ``"lockfree_double_buffered"``
+    (lock-free 32-byte-strided NVLink barrier + one-way CTA-0 gather + double-buffered
+    local tail counters). Setting ``TRTLLM_MEGAMOE_NVLINK_BARRIER_MODE=standard`` falls
+    back to the original sense-reversing ``red.add.relaxed.sys`` barrier. Always fails
+    closed to ``"standard"`` on SM107 or ``world_size > 32``.
+    """
+    import os
+
+    raw = os.environ.get(_NVLINK_BARRIER_MODE_ENV, "auto").strip().lower()
+    if raw in ("", "auto", "lockfree_double_buffered", "v6"):
+        requested = "lockfree_double_buffered"
+    elif raw in ("lockfree", "v5"):
+        requested = "lockfree"
+    elif raw in ("standard", "0", "off", "false"):
+        requested = "standard"
+    else:
+        raise ValueError(
+            f"Invalid {_NVLINK_BARRIER_MODE_ENV}={raw!r}; expected one of "
+            "'auto', 'lockfree_double_buffered', 'lockfree', or 'standard'."
+        )
+    if sm_version == 107 or world_size > _NVLINK_BARRIER_MAX_LOCKFREE_WORLD_SIZE:
+        return "standard"
+    return requested
+
+
 def _construct_megamoe_kernel(
     *, sm_version: int, common: dict, combine_format: str, ugpu_weight_layout: str = "none"
 ) -> Any:
@@ -1431,6 +1463,10 @@ def _construct_megamoe_kernel(
         impl_values["fc2_tma_stages"] = int(common["fc2_tma_stages"])
     if sm_version != 107:
         impl_values["weight_evict_first"] = bool(common["weight_evict_first"])
+        impl_values["nvlink_barrier_mode"] = _megamoe_nvlink_barrier_mode(
+            sm_version, int(common["world_size"])
+        )
+        impl_values["sm_arch"] = f"sm_{sm_version}"
     bucket = _sm107_tactic_bucket(int(common["max_tokens_per_rank"])) if sm_version == 107 else None
     genphase = bucket is not None and bucket not in _SM107_GENERIC_KERNEL_BUCKETS
     if common.get("combine_dedup", False):
@@ -1530,7 +1566,64 @@ def _megamoe_tmp_buffer_span(kernel: Any) -> Tuple[int, int]:
 
 def _megamoe_barrier_reset_slices(kernel) -> Tuple[int, int, int, int, str]:
     local_bytes, shared_bytes = kernel.require_zero_workspace_leading_bytes
-    return 0, int(local_bytes), 0, int(shared_bytes), f"export-{type(kernel).__name__}"
+    barrier_mode = getattr(kernel, "nvlink_barrier_mode", "standard")
+    return (
+        0,
+        int(local_bytes),
+        0,
+        int(shared_bytes),
+        f"export-{type(kernel).__name__}-{barrier_mode}",
+    )
+
+
+def _megamoe_protocol_tag_code(tag: str) -> int:
+    """Map a protocol/layout tag to a deterministic positive 62-bit integer."""
+    import hashlib
+
+    digest = hashlib.blake2b(tag.encode("utf-8"), digest_size=8).digest()
+    return (int.from_bytes(digest, "little") & ((1 << 62) - 1)) or 1
+
+
+def _verify_megamoe_barrier_protocol_consensus(
+    dist_mod,
+    world_size: int,
+    barrier_protocol: str,
+    *,
+    device: Optional[torch.device] = None,
+    group=None,
+) -> None:
+    """Fail fast if ranks in an EP group resolved incompatible barrier protocols.
+
+    Exchanges a fixed-width int64 ``[code, -code]`` MAX all-reduce rather than
+    an object collective so no peer Python object deserialization occurs.
+    """
+    if world_size <= 1:
+        return
+    code = _megamoe_protocol_tag_code(barrier_protocol)
+    backend = ""
+    if hasattr(dist_mod, "get_backend"):
+        try:
+            backend = str(
+                dist_mod.get_backend(group) if group is not None else dist_mod.get_backend()
+            ).lower()
+        except TypeError:
+            backend = str(dist_mod.get_backend()).lower()
+    use_cuda = device is not None and (
+        "nccl" in backend or (backend != "" and backend not in ("gloo", "mpi"))
+    )
+    tensor_device = device if use_cuda else torch.device("cpu")
+    probe = torch.tensor([code, -code], dtype=torch.int64, device=tensor_device)
+    if group is not None:
+        dist_mod.all_reduce(probe, op=dist_mod.ReduceOp.MAX, group=group)
+    else:
+        dist_mod.all_reduce(probe, op=dist_mod.ReduceOp.MAX)
+    max_code, neg_min_code = probe.tolist()
+    if max_code != -neg_min_code:
+        raise RuntimeError(
+            "MegaMoE-CuteDSL: ranks resolved mismatched NVLink barrier protocols or "
+            f"workspace layouts (local={barrier_protocol!r}). Set "
+            f"{_NVLINK_BARRIER_MODE_ENV} identically across all ranks in the EP group."
+        )
 
 
 def _require_megamoe_shared_workspace(
@@ -2474,6 +2567,13 @@ if IS_MEGAMOE_OP_AVAILABLE:
             torch_symm_mem.enable_symm_mem_for_group(self.group_name)
 
             device = torch.device(f"cuda:{torch.cuda.current_device()}")
+            _verify_megamoe_barrier_protocol_consensus(
+                dist,
+                self.world_size,
+                f"symm-{total_bytes}-{_megamoe_nvlink_barrier_mode(get_sm_version(), self.world_size)}",
+                device=device,
+                group=self.process_group,
+            )
             self._buf = torch_symm_mem.empty(total_bytes, device=device, dtype=torch.uint8)
             # Zero the symmetric buffer once at construction so peers
             # read deterministic 0 in the TMA OOB-fill region (the
@@ -3474,6 +3574,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 bool(combine_dedup),
                 launch_config,
                 self.weight_evict_first,
+                _megamoe_nvlink_barrier_mode(self.sm_version, self.world_size),
                 # The SM-to-die mask is per device, so it stays out of the rank-identical
                 # unique_id() but must split these process-wide caches.
                 _megamoe_ugpu_die_smid_mask() if self.ugpu_weight_layout != "none" else None,
@@ -3674,6 +3775,12 @@ if IS_MEGAMOE_OP_AVAILABLE:
                     )
                 torch.cuda.current_stream().synchronize()
                 if _have_dist:
+                    _verify_megamoe_barrier_protocol_consensus(
+                        _dist,
+                        int(self.world_size),
+                        _barrier_protocol,
+                        device=local_workspace.device,
+                    )
                     _dist.barrier()
                 # Reset BOTH sides to phase 0. The local counter can be
                 # ALREADY-ADVANCED here (at the profiling->real transition the

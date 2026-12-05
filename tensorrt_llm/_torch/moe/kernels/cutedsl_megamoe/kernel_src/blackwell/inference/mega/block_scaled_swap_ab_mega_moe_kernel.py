@@ -185,6 +185,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             # Combine dedup: fc2_done poll backoff cap in ns (default 1000; MEGA_DEDUP_WAIT_SLEEP_MAX_NS overrides).
             "dedup_poll_max_sleep_ns": OptionalRequirement(int),
             "ring_token_blocks": OptionalRequirement(Optional[int]),
+            "nvlink_barrier_mode": OptionalRequirement(str),
+            "grid_sync_spin_ns": OptionalRequirement(int),
+            "sm_arch": OptionalRequirement(Optional[str]),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -311,6 +314,14 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
 
         self.occupancy = 1
         self.architecture = "sm_100"
+        self.sm_arch = impl_desc.get("sm_arch")
+        self.grid_sync_spin_ns = max(0, int(impl_desc.get("grid_sync_spin_ns", 64)))
+        requested_barrier_mode = str(impl_desc.get("nvlink_barrier_mode", "lockfree_double_buffered"))
+        if requested_barrier_mode not in ("standard", "lockfree", "lockfree_double_buffered"):
+            raise ValueError(
+                f"Unsupported nvlink_barrier_mode {requested_barrier_mode!r}; "
+                "expected 'standard', 'lockfree', or 'lockfree_double_buffered'."
+            )
         self.local_expert_count = self.expert_count // self.world_size
         if self.helper_expert_count > 0:
             helper_topology = derive_helper_weight_ready_topology(
@@ -445,6 +456,25 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 * self.cluster_shape_mn[0]
                 * self.cluster_shape_mn[1]
             )
+        # Resolve NVLink barrier mode with strict fail-closed guards:
+        # - world_size > 32, internode, combine_dedup, or ring workspace -> standard
+        # - persistent topk_reduce resolves topk_reduce_counter_region on host (read_epoch=False),
+        #   so local_tail_parity must not double-buffer local tail_reset -> downgrade V6 to V5.
+        if (
+            requested_barrier_mode == "standard"
+            or self.internode
+            or self.combine_dedup
+            or bool(self.ring_token_blocks)
+            or self.world_size > 32
+        ):
+            self.nvlink_barrier_mode = "standard"
+        elif requested_barrier_mode == "lockfree_double_buffered" and (
+            not self.tail_parity or self.topk_reduce_persistent
+        ):
+            self.nvlink_barrier_mode = "lockfree"
+        else:
+            self.nvlink_barrier_mode = requested_barrier_mode
+
         token_comm_impl_desc = ImplDesc(
             {
                 **impl_desc,
@@ -456,6 +486,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 "promised_launchable_sm_count": self.mixed_cga_config.total_cta_cnt,
                 "token_back_schedule_mode": self.token_back_schedule_mode,
                 "tail_parity": self.tail_parity,
+                "nvlink_barrier_mode": self.nvlink_barrier_mode,
+                "grid_sync_spin_ns": self.grid_sync_spin_ns,
                 "one_round_dispatch": self.one_round_dispatch,
                 "one_round_cta_count": self.one_round_cta_count,
                 # sm_100 / sm_103 have no fma.f32x2.bf16x2: the dedup combine reduce widens bf16 first.
@@ -588,6 +620,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 self.hidden_size,
                 self.topk,
                 self.combine_format,
+                sm_arch=self.sm_arch,
                 num_experts=routed_ids,
                 internode=internode_reduce,
                 persistent=self.topk_reduce_persistent,
@@ -1025,7 +1058,9 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
 
         device_workspace = DeviceWorkspace(separate_tmp=self.separate_tmp_buffer)
         if self.tail_parity:
-            device_workspace.enable_tail_parity()
+            device_workspace.enable_tail_parity(
+                local_tail_parity=bool(getattr(self.token_comm, "use_local_tail_parity", False))
+            )
         device_workspace.register(
             self.fc1_output_region,
             self.epilogue.fc1_output_dtype,
@@ -1217,6 +1252,14 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             + ("_diagskiptb" if self._diag_skip_token_back else "")
             # The ring size is baked into the pool layouts and the slot arithmetic.
             + (f"_ring{self.ring_token_blocks}_v1" if self.ring_token_blocks else "")
+            + (f"_nvlbar_{self.nvlink_barrier_mode}" if self.nvlink_barrier_mode != "standard" else "")
+            + (f"_gss{self.grid_sync_spin_ns}" if self.grid_sync_spin_ns > 0 else "")
+            + ("_fc2wr" if getattr(self.epilogue, "fc2_wait_read", False) else "")
+            + (
+                f"_{self.sm_arch}"
+                if self.sm_arch is not None and self.combine_format.is_quantized
+                else ""
+            )
         )
 
     def _shared_name_suffix(self) -> str:
@@ -1939,6 +1982,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                     topk_indices=topk_indices,
                     shared_term=shared_term,
                     **shared_bound_args,
+                    use_pdl=self.use_pdl,
                 )
             else:
                 self._topk_reduce(
@@ -1953,6 +1997,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                     local_rank=local_rank,
                     shared_term=shared_term,
                     **shared_bound_args,
+                    use_pdl=self.use_pdl and (not self.internode),
                 )
 
     @cute.jit
@@ -2423,7 +2468,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                     iket.range_pop()
                 finalize_barrier.arrive_and_wait()
                 iket.range_push("mega.tail_reset")
-                self.token_comm.reset_tail()
+                self.token_comm.reset_tail(pdl_after_drain=self.use_pdl)
                 iket.range_pop()
             elif cutlass.const_expr(self.token_back_mode in ("standalone_warps", "hybrid_warps")):  # nosec B105
                 iket.range_push("mega.token_back_standalone")
