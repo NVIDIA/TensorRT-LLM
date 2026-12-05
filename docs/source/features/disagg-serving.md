@@ -201,7 +201,15 @@ The Python transceiver (`transceiver_runtime: PYTHON`, `KvCacheTransceiverV2`) r
 
 By default, only writes with at least 1024 descriptors averaging at most 16 KiB use the bounce buffer, so head-matched layouts (MLA, symmetric TP) stay on standard NIXL. To change this, set `agent_bounce_params`: lower `min_descriptor_count` (`0` means no minimum) or raise `max_average_descriptor_size` (for example `4MB`). Setting `max_average_descriptor_size: 0` stops this worker from sending through the bounce buffer; it still allocates the buffer and still receives bounced writes from peers. To turn the feature off entirely, set `kv_cache_bounce_size_mb: 0`.
 
-The two sides must also agree on `request_timeout_ms` (an `agent_bounce_params` key) and on the effective chunk size, `min(max_chunk_size, buffer size rounded down to a power of two)`. With the default `max_chunk_size` (32 MiB), the chunk sizes can only differ when a buffer is smaller than 32 MiB. If either value differs, the worker logs a WARNING when it first loads the peer's metadata, and then uses standard NIXL for that peer without further messages.
+The two sides must also agree on `request_timeout_ms` (an `agent_bounce_params` key) and on the effective chunk size, `min(max_chunk_size, buffer size rounded down to a power of two)`. With the default `max_chunk_size` (32 MiB), the chunk sizes can only differ when a buffer is smaller than 32 MiB. If either value differs, or the two sides run releases with different bounce protocols, the worker logs a WARNING when it first loads the peer's metadata, and then uses standard NIXL for that peer without further messages.
+
+A worker scatters bounced data only into the GPU memory it registered for KV cache transfer. A bounce message that asks a worker to receive data must carry the worker's receive token, a random value the worker publishes in its transfer-agent metadata next to the NIXL metadata with which a standard NIXL writer can already write that memory. Every reply must carry the random token of the request it answers. The tokens need no configuration.
+
+Security notes:
+
+- Set `internal_request_auth_key` when untrusted parties can connect to the workers. The rank-0 worker of each instance serves its transfer-agent metadata, receive token included, to every peer that passes the rank-info exchange, which without the key is anyone who can connect to it.
+- Nothing is encrypted, so neither the key nor the tokens protect against a party that can observe the traffic.
+- A holder of a worker's receive token can take another sender's request ids at that worker first, so that sender's transfers fail. While the worker has no current registration of a sender's metadata (it never loaded it, as is usual for generation workers, forgot it, or failed to reload it), the holder can also intercept or forge that sender's replies.
 
 `agent_bounce_buffer_enable` is deprecated and ignored. Remove it from existing configs.
 

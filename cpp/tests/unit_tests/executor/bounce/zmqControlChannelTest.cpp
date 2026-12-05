@@ -30,6 +30,10 @@ namespace b = tensorrt_llm::executor::kv_cache::bounce;
 
 namespace
 {
+// The channel does not read message tokens.
+constexpr b::ReceiveToken kReceiveToken{};
+constexpr b::RequestToken kRequestToken{};
+
 // recv with a few retries to absorb zmq connection-establishment latency.
 bool recvRetry(b::ZmqControlChannel& ch, std::string& peer, std::string& blob, int totalMs)
 {
@@ -54,7 +58,9 @@ TEST(ZmqControlChannel, BidirectionalMessagesOverTcp)
     bch.addPeer("agentA", a.localEndpoint());
 
     // A -> B : WANT(rid=42, chunk sizes [4096, 8192, 1024])
-    a.sendTo("agentB", b::encodeWant(42, std::vector<std::uint32_t>{4096, 8192, 1024}, a.localEndpoint()));
+    a.sendTo("agentB",
+        b::encodeWant(
+            42, kReceiveToken, kRequestToken, std::vector<std::uint32_t>{4096, 8192, 1024}, a.localEndpoint()));
     std::string from, blob;
     ASSERT_TRUE(recvRetry(bch, from, blob, 4000)) << "B never received A's WANT";
     EXPECT_EQ(from, "agentA");
@@ -69,7 +75,7 @@ TEST(ZmqControlChannel, BidirectionalMessagesOverTcp)
     EXPECT_EQ(ep, a.localEndpoint());
 
     // B -> A : GRANT(rid=42, {region handle 3 @ 0x3000, len 4096}) -- {addr, len, devId, regionHandle}
-    bch.sendTo("agentA", b::encodeGrant(42, {{0x3000, 4096, 0, 3}}));
+    bch.sendTo("agentA", b::encodeGrant(42, kRequestToken, {{0x3000, 4096, 0, 3}}));
     ASSERT_TRUE(recvRetry(a, from, blob, 4000)) << "A never received B's GRANT";
     EXPECT_EQ(from, "agentB");
     ASSERT_TRUE(b::decodeHeader(blob, h));
@@ -107,7 +113,8 @@ TEST(ZmqControlChannel, ManyMessagesPreserveOrderAndContent)
     constexpr int kN = 50;
     for (int i = 0; i < kN; ++i)
     {
-        a.sendTo("ordB", b::encodeAck(/*rid=*/static_cast<std::uint64_t>(i), /*chunk=*/i, /*regionHandle=*/i));
+        a.sendTo("ordB",
+            b::encodeAck(/*rid=*/static_cast<std::uint64_t>(i), kRequestToken, /*chunk=*/i, /*regionHandle=*/i));
     }
     // Per-peer FIFO: messages from a single DEALER arrive in order.
     for (int i = 0; i < kN; ++i)
@@ -140,7 +147,7 @@ TEST(ZmqControlChannel, SendToDoesNotBlockWhenPeerQueueFull)
         {
             for (int i = 0; i < 200000; ++i)
             {
-                a->sendTo("floodB", b::encodeAck(static_cast<std::uint64_t>(i), i, i));
+                a->sendTo("floodB", b::encodeAck(static_cast<std::uint64_t>(i), kRequestToken, i, i));
             }
             done.set_value();
         });
@@ -176,7 +183,8 @@ TEST(ZmqControlChannel, BidirectionalMessagesOverIPv6)
     ASSERT_NE(a->localEndpoint().find('['), std::string::npos) << "expected IPv6 endpoint, got " << a->localEndpoint();
     a->addPeer("v6B", bch->localEndpoint());
 
-    a->sendTo("v6B", b::encodeWant(7, std::vector<std::uint32_t>{2048}, a->localEndpoint()));
+    a->sendTo(
+        "v6B", b::encodeWant(7, kReceiveToken, kRequestToken, std::vector<std::uint32_t>{2048}, a->localEndpoint()));
     std::string from, blob;
     ASSERT_TRUE(recvRetry(*bch, from, blob, 4000)) << "B never received A's WANT over IPv6";
     EXPECT_EQ(from, "v6A");
