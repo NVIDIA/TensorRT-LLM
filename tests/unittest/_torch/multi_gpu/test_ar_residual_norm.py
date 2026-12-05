@@ -27,6 +27,7 @@ from mpi4py.futures import MPIPoolExecutor
 
 import tensorrt_llm
 from tensorrt_llm._torch.compilation.backend import Backend
+from tensorrt_llm._torch.distributed import AllReduceFusionOp, AllReduceParams
 from tensorrt_llm._torch.modules.linear import Linear, TensorParallelMode
 from tensorrt_llm._torch.modules.rms_norm import RMSNorm
 from tensorrt_llm.mapping import Mapping
@@ -44,6 +45,63 @@ def rms_norm(x: torch.Tensor, weight: torch.Tensor = None, eps: float = 1e-6):
     if weight is not None:
         y = y * weight
     return y
+
+
+@torch.inference_mode()
+def _check_eager_row_linear_residual_norm(tp_size):
+    rank = tensorrt_llm.mpi_rank()
+    torch.cuda.set_device(rank)
+    dtype = torch.bfloat16
+    hidden_size = 5120
+    eps = 1e-6
+    # Small integers keep both partial dot products and their sum exact in BF16.
+    rng = torch.Generator().manual_seed(42)
+    x = torch.randint(-1, 2, (4, 128), generator=rng).to("cuda", dtype)
+    weight = torch.randint(-1, 2, (hidden_size, 128),
+                           generator=rng).to("cuda", dtype)
+    residual = torch.randint(-4, 5, (4, hidden_size),
+                             generator=rng).to("cuda", dtype)
+    norm_weight = torch.linspace(0.5,
+                                 1.5,
+                                 hidden_size,
+                                 device="cuda",
+                                 dtype=dtype)
+
+    expected_residual = nn.functional.linear(x.float(),
+                                             weight.float()) + residual.float()
+    expected_hidden = rms_norm(expected_residual, norm_weight.float(), eps)
+    linear = Linear(in_features=x.size(-1),
+                    out_features=hidden_size,
+                    bias=False,
+                    dtype=dtype,
+                    mapping=Mapping(world_size=tp_size,
+                                    tp_size=tp_size,
+                                    rank=rank),
+                    tensor_parallel_mode=TensorParallelMode.ROW).cuda()
+    linear.load_weights([{"weight": weight}])
+    hidden, updated_residual = linear(
+        x.chunk(tp_size, dim=-1)[rank].contiguous(),
+        all_reduce_params=AllReduceParams(
+            enable_allreduce=True,
+            fusion_op=AllReduceFusionOp.RESIDUAL_RMS_NORM,
+            residual=residual,
+            norm_weight=norm_weight,
+            eps=eps))
+    torch.testing.assert_close(updated_residual,
+                               expected_residual.to(dtype),
+                               rtol=0,
+                               atol=0)
+    torch.testing.assert_close(hidden, expected_hidden.to(dtype))
+    return rank
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs")
+@pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
+def test_eager_row_linear_residual_norm(mpi_pool_executor):
+    tp_size = mpi_pool_executor.num_workers
+    ranks = mpi_pool_executor.map(_check_eager_row_linear_residual_norm,
+                                  [tp_size] * tp_size)
+    assert sorted(ranks) == list(range(tp_size))
 
 
 def run_single_rank(tensor_parallel_size, single_rank_forward_func, input,
