@@ -86,8 +86,15 @@ def run_fp4_block_scale_moe(
     """Launch the regular op over packed weights and final per-slot scales.
 
     Activations are [T, H/2] packed FP4 bytes with a flat e4m3fn scale tensor.
-    Weight block scales are already in the kernel's packed e4m3fn layout.
-    Return the native finalized or unfinalized output list.
+    FC1 and FC2 weights store packed FP4 bytes in local expert slot order.
+    Each weight block scale covers 16 logical values and uses the kernel's
+    packed e4m3fn layout. Precomputed top-k routing takes [T, top_k] int32
+    global slot IDs and BF16 combine weights.
+
+    A finalized call returns a one-tensor list. Its element is the [T, H] BF16
+    result, or an empty tensor when the caller supplied an output buffer.
+    Unfinalized calls return local expert rows with any routing metadata
+    produced by the selected mode.
     """
     op = (
         _CACHED_OVERLOAD
