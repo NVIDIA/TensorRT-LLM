@@ -74,7 +74,7 @@ from tensorrt_llm.llmapi.llm_args import (
 from tensorrt_llm.mapping import CpType, Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
-from tensorrt_llm.runtime.kv_cache_manager_v2 import ReusePolicy
+from tensorrt_llm.runtime.kv_cache_manager_v2 import GPU_LEVEL, CacheTier, ReusePolicy
 
 pytestmark = pytest.mark.cpu_only
 
@@ -692,6 +692,78 @@ def _no_gpu():
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
+
+
+def test_sparse_decode_profile_sizes_from_warmup_before_releasing_cache(monkeypatch):
+    sparse = DeepSeekSparseAttentionConfig(
+        index_n_heads=64, index_head_dim=128, index_topk=2048, enable_kv_cache_offload=True
+    )
+    model = _TextModel(0)
+    model.model_config.pretrained_config = PretrainedConfig(vocab_size=128, num_hidden_layers=2)
+    model.model_config.attn_backend = "TRTLLM"
+    engine = SimpleNamespace(
+        model=model,
+        batch_size=8,
+        max_seq_len=128,
+        max_cuda_graph_batch_size=8,
+        mm_encoder_output_budget_bytes=None,
+        mm_encoder_cache=None,
+    )
+    config = KvCacheConfig(free_gpu_memory_fraction=0.9, use_kv_cache_manager_v2=True)
+    monkeypatch.setattr(
+        KvCacheCreator, "_get_model_kv_cache_manager_cls", lambda _: KVCacheManagerV2
+    )
+    creator = KvCacheCreator(
+        model_engine=engine,
+        mapping=Mapping(),
+        net_max_seq_len=128,
+        kv_connector_manager=None,
+        max_num_tokens=32,
+        max_beam_width=1,
+        tokens_per_block=32,
+        max_seq_len=128,
+        max_batch_size=8,
+        kv_cache_config=config,
+        llm_args=TorchLlmArgs(model="dummy", checkpoint_format="HF"),
+        speculative_config=MTPDecodingConfig(max_draft_len=3),
+        sparse_attention_config=sparse,
+        profiling_stage_data={},
+        is_disagg=True,
+        profile_sparse_decode=True,
+    )
+    prefill = Mock(side_effect=AssertionError("Prefill on decode-only worker"))
+    monkeypatch.setattr(creator, "_create_dummy_context_requests", prefill)
+    assert creator.try_prepare_estimation()
+    assert config.max_tokens >= 8 * 32
+
+    manager = object.__new__(KVCacheManagerV2)
+    manager.impl = Mock()
+    manager.impl.get_num_bytes.return_value = 32
+    manager.max_batch_size = 8
+    manager.kv_cache_manager_py_config = Mock()
+    manager._sparse_batch_buffer_bytes = 48
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2.sparse_arena_bytes",
+        lambda config, leases: leases * 10,
+    )
+    executor = Mock(kv_cache_manager=manager, sampler=None)
+    creator._decode_profile_start_bytes = 128
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (512, 1024))
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda: {"allocated_bytes.all.current": 256})
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 384)
+    reset = Mock()
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", reset)
+
+    creator.configure_kv_cache_capacity(executor)
+    # Peak torch 384, other live device bytes 256, replaceable device KV 160.
+    assert config.max_gpu_total_bytes == int((1024 - 384 - 256 + 160) * 0.9)
+    assert config.max_tokens is None
+    assert creator._profiling_stage_data["activation_bytes"] == 384 - 128
+    manager.impl.get_num_bytes.assert_called_once_with(GPU_LEVEL, CacheTier.GPU_MEM)
+    executor.enqueue_requests.assert_not_called()
+    executor.release_resources.assert_called_once_with()
+    reset.assert_not_called()
 
 
 def test_adp_reduces_blocks_to_per_rank_share():

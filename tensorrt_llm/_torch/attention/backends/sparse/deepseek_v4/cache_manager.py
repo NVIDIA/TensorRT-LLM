@@ -31,7 +31,6 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     get_scratch_entry,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import ByHead, PageTableSpec
-from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import sparse_cache_config
 from tensorrt_llm._torch.pyexecutor.resource_manager import scan_kv_buffer_for_invalid_values
 from tensorrt_llm._utils import (
     TensorWrapper,
@@ -320,6 +319,10 @@ def _get_index_mode(attn_type: DeepseekV4AttentionType) -> PageIndexMode:
 class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
     _supports_reuse_match_backoff = False
     _supports_draft_reuse_match_backoff = False
+    # Offload resolves every verify token of a request in one selection, and the
+    # compressor writes each unit those tokens complete. MTP layers are sliding-window
+    # only, so draft steps read no offloaded history.
+    _sparse_offload_allows_speculation = True
 
     # This tensor is for compatibility with AttentionOp, it only contains swa attention.
     # kv_cache_pool_pointers contains one virtual attention-op pool per local
@@ -428,6 +431,17 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
         # per-layer ratios are never modified, so a real layer with ratio==1
         # stays SWA-only.
         if self._max_draft_len > 0:
+            pretrained_config = kwargs.get("pretrained_config") or getattr(
+                kwargs.get("model_config"), "pretrained_config", None
+            )
+            base_layers = getattr(pretrained_config, "num_hidden_layers", num_layers)
+            if (
+                self._enable_kv_cache_offload
+                and DEEPSEEK_V4_SPARSE_RATIO in self._compress_ratios[base_layers:]
+            ):
+                raise ValueError(
+                    "DeepSeek-V4 KV cache offload requires MTP draft layers without ratio-4 compression"
+                )
             self._compress_ratios = self._compress_ratios + [self._compress_ratios[-1]] * (
                 self._max_draft_len - 1
             )
@@ -1193,12 +1207,7 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
             if topk is None or topk <= 0:
                 raise ValueError("Sparse compressed KV requires a positive index_topk")
             # A selection names compressed rows of four original tokens each.
-            return sparse_cache_config(
-                num_selected_units=topk,
-                unit_tokens=DEEPSEEK_V4_SPARSE_RATIO,
-                tokens_per_block=self.tokens_per_block,
-                gpu_cache_factor=self._sparse_kv_offload.gpu_cache_factor,
-            )
+            return self._sparse_offload_cache_config(config, unit_tokens=DEEPSEEK_V4_SPARSE_RATIO)
 
         def _add_layer(
             layer_idx: int,
@@ -1906,12 +1915,12 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
     ) -> torch.Tensor:
         """Reserve this layer's pinned destinations on the compressor's stream.
 
-        Returns :meth:`prepare_sparse_write_indices`'s int32[B, F], in Batch and
+        Returns :meth:`prepare_sparse_write_indices`'s int32[B, F, U], in Batch and
         descriptor buffer order, under the same stream contract. The fused compressor
-        uses the data column as a one-row page table for both the data and the NVFP4
-        scales; that is sound because their arena geometry matches, which building the
-        sparse descriptors checks. Each buffer still uses its own arena base and byte
-        stride.
+        uses the entries of the data column as a page table of one-row pages for both
+        the data and the NVFP4 scales; that is sound because their arena geometry
+        matches, which building the sparse descriptors checks. Each buffer still uses
+        its own arena base and byte stride.
         """
         return self.prepare_sparse_write_indices(state, layer_idx)
 

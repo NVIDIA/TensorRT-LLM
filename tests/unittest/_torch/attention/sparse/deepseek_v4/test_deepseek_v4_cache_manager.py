@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
 from unittest.mock import Mock, patch
@@ -43,8 +44,10 @@ from tensorrt_llm._torch.kv_cache_compression.quantization_for_cold_page.nvfp4_q
     Nvfp4ColdPageQuantizationCompression,
 )
 from tensorrt_llm._torch.pyexecutor._util import CacheCost
+from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import cuda_graph_dummy_request_id
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv_cache_v2_module
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    _GUARD_PAGE_REQUEST_ID,
     CUDA_GRAPH_DUMMY_REQUEST_ID,
     BlockReusePolicy,
     KVCacheManagerV2,
@@ -54,7 +57,11 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.sparse_offload_memory import (
     sparse_arena_shapes,
     sparse_history_bytes_per_block,
 )
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
+from tensorrt_llm._torch.pyexecutor.llm_request import (
+    ATTENTION_DP_DUMMY_REQUEST_ID,
+    LlmRequest,
+    LlmRequestState,
+)
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._utils import binding_to_torch_dtype
 from tensorrt_llm.bindings import DataType, SamplingConfig
@@ -103,6 +110,8 @@ class _SparseRuntime:
         self.expansions = {41: tokens_per_block // 4, 19: tokens_per_block // 4}
         self.pool_indices = {}
         self.layers = {}
+        # Query tokens a request feeds a step: one, or with MTP the sampled token and drafts.
+        self.sparse_queries_per_request = 1
         for layer_id in (41, 19):
             self.configure_buffers(layer_id, [(DeepseekV4AttentionType.COMPRESS.role, 0)])
 
@@ -138,6 +147,8 @@ class _SparseRuntime:
                 SimpleNamespace(kv_caches=[None] * 2),
                 SimpleNamespace(kv_caches=[None] * 6),
             ],
+            sparse_max_in_flight_tokens=1,
+            sparse_queries_per_request=self.sparse_queries_per_request,
         )
 
     @property
@@ -653,10 +664,18 @@ class _HistoryCache:
         self.calls: list[tuple[int | None, int | None]] = []
         self.fail_resize = False
 
+    def suspend(self) -> None:
+        self.is_active = False
+
+    def resume(self, stream: int) -> bool:
+        self.cuda_stream = stream
+        self.is_active = True
+        return True
+
     def resize(
         self,
         capacity: int | None,
-        history_length: int | None,
+        history_length: int | None = None,
         *,
         complete_optional_recovery: bool = False,
     ) -> bool:
@@ -823,11 +842,28 @@ class _SchedulingBatch:
         self.snapshots = []
         self.upload_pending = False
         self.flushes = []
+        self.advances = []
+        # The histories the device would hold: a row's member's own when it is seated, then
+        # whatever the advances add to it.
+        self.device_history = [0] * max_batch_size
         self.joins = []
         self.leaves = []
 
     def row_of(self, cache):
         return self.rows.index(cache) if cache in self.rows else -1
+
+    def advance_sparse_history(self, advances, batch_rows):
+        assert advances.dtype == batch_rows.dtype == torch.int32
+        assert advances.shape == batch_rows.shape
+        counts = [0] * self.max_batch_size
+        for row, kept in zip(batch_rows.tolist(), advances.tolist(), strict=True):
+            assert self.rows[row] is not None
+            counts[row] = kept
+            self.device_history[row] += kept
+        self.advances.append(counts)
+
+    def history_lengths(self):
+        return torch.tensor(self.device_history, dtype=torch.int32)
 
     def flush_sparse_units(self, new_history_lengths):
         # Recorded rather than performed: what matters here is that the write-back is asked
@@ -843,6 +879,7 @@ class _SchedulingBatch:
         assert cache.page_index_owner == "runtime"
         row = self.rows.index(None)
         self.rows[row] = cache
+        self.device_history[row] = cache.history_length
         cache.page_index_owner = "batch"
         self.joins.append(cache.id)
         return row
@@ -850,7 +887,9 @@ class _SchedulingBatch:
     def remove_kv_cache(self, cache):
         assert not self.upload_pending
         assert cache.page_index_owner == "batch"
-        self.rows[self.rows.index(cache)] = None
+        row = self.rows.index(cache)
+        self.rows[row] = None
+        self.device_history[row] = 0
         cache.page_index_owner = "cache"
         self.leaves.append(cache.id)
 
@@ -922,6 +961,10 @@ def sparse_scheduling_case():
             current_stream=current_stream,
             capturing=capturing,
         )
+
+
+# The padding dummy of a one-token draft, as MTP with one draft token uses.
+_MTP_PADDING_ID = cuda_graph_dummy_request_id(1, variant=0, max_draft_len=1)
 
 
 @pytest.mark.cpu_only
@@ -1027,17 +1070,20 @@ def test_sparse_batch_metadata_joins_scheduler_or_prepares_warmup(sparse_schedul
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("dummy_count", [0, 1, 4])
-def test_sparse_batch_clears_rows_for_empty_or_padded_schedule(sparse_scheduling_case, dummy_count):
+@pytest.mark.parametrize(
+    "dummy_count, padding_id",
+    [(0, CUDA_GRAPH_DUMMY_REQUEST_ID), (1, CUDA_GRAPH_DUMMY_REQUEST_ID), (4, _MTP_PADDING_ID)],
+)
+def test_sparse_batch_clears_rows_for_empty_or_padded_schedule(
+    sparse_scheduling_case, dummy_count, padding_id
+):
     case = sparse_scheduling_case
     case.manager.prepare_resources(case.scheduled)
     case.scheduled.generation_requests = [
-        SimpleNamespace(
-            py_request_id=CUDA_GRAPH_DUMMY_REQUEST_ID, is_disagg_generation_init_state=False
-        )
+        SimpleNamespace(py_request_id=padding_id, is_disagg_generation_init_state=False)
     ] * dummy_count
     case.manager.prepare_resources(case.scheduled)
-    batch = case.manager.get_sparse_batch([CUDA_GRAPH_DUMMY_REQUEST_ID] * dummy_count)
+    batch = case.manager.get_sparse_batch([padding_id] * dummy_count)
     assert all(row == (None, 0, 0, (-1,) * 6) for row in batch.snapshots[-1])
     assert all(cache.page_index_owner == "runtime" for cache in case.manager.kv_cache_map.values())
 
@@ -1101,7 +1147,9 @@ def test_sparse_batch_rejects_invalid_schedule_before_binding(sparse_scheduling_
         [20, -1, 10],
         [20, 10] + [-1] * 3,
         [CUDA_GRAPH_DUMMY_REQUEST_ID, 20, 10],
+        [_MTP_PADDING_ID, 20, 10],
         [20, 10] + [CUDA_GRAPH_DUMMY_REQUEST_ID] * 3,
+        [20, 10, _GUARD_PAGE_REQUEST_ID],
     ],
 )
 def test_sparse_batch_checks_consumer_requests(sparse_scheduling_case, request_ids):
@@ -1112,7 +1160,16 @@ def test_sparse_batch_checks_consumer_requests(sparse_scheduling_case, request_i
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("request_ids", [[20, 10], [10, 20], [10, 20, CUDA_GRAPH_DUMMY_REQUEST_ID]])
+@pytest.mark.parametrize(
+    "request_ids",
+    [
+        [20, 10],
+        [10, 20],
+        [10, 20, CUDA_GRAPH_DUMMY_REQUEST_ID],
+        # Speculative decoding pads with one dummy ID per draft length.
+        [20, 10, _MTP_PADDING_ID, _MTP_PADDING_ID],
+    ],
+)
 def test_sparse_batch_accepts_members_in_any_order(sparse_scheduling_case, request_ids):
     case = sparse_scheduling_case
     case.manager.prepare_resources(case.scheduled)
@@ -1573,6 +1630,443 @@ def test_non_offload_history_still_follows_sampling() -> None:
 
 
 @pytest.mark.cpu_only
+def test_resident_request_keeps_its_history_on_rebalance_after_a_suspended_step() -> None:
+    manager, cache, request, batch = _history_case()
+    manager._init_sparse_offload(enabled=False, topk=None)
+    manager._sparse_history_follows_acceptance = True
+    manager._on_allocation_stream = set()
+    manager._windowed_layer_group_sizes = {}
+    manager._fresh_page_fill = None
+    request.py_beam_width = 1
+    request.py_draft_tokens = [7, 8, 9]
+    request.py_rewind_len = len(request.py_draft_tokens)
+    batch.context_requests, batch.generation_requests = [], [request]
+    manager._inflight_draft_lens[request.py_request_id] = [len(request.py_draft_tokens)]
+
+    with patch.object(manager, "_restore_page_index_bufs"):
+        manager.suspend_request(request)
+        manager.update_resources(batch)
+        assert manager.try_allocate_generation(request)
+        request.max_beam_num_tokens += 1
+        manager.update_resources(batch)
+        assert cache.history_length == request.max_beam_num_tokens - 1
+
+        # Pool rebalance suspends and resumes the active request a second time.
+        manager.suspend_request(request)
+        assert manager.resume_request(request)
+    assert cache.history_length == request.max_beam_num_tokens - 1
+    assert manager._sparse_settlement is None or not manager._sparse_settlement.suspended
+
+
+# A step of one-engine speculative decoding: one input token and DRAFT_SLOTS drafts per
+# request, of which the forward keeps a prefix.
+DRAFT_SLOTS = 3
+
+
+def _speculative_request(request_id: int, num_tokens: int) -> SimpleNamespace:
+    """A generation request holding ``num_tokens`` tokens, the last of them without KV yet."""
+    return SimpleNamespace(
+        py_request_id=request_id,
+        is_dummy_request=False,
+        is_attention_dp_dummy=False,
+        is_disagg_generation_init_state=False,
+        py_num_accepted_draft_tokens=0,
+        py_num_accepted_draft_tokens_indices=[],
+        py_rewind_len=0,
+        state=LlmRequestState.GENERATION_IN_PROGRESS,
+        max_beam_num_tokens=num_tokens,
+    )
+
+
+@pytest.fixture
+def speculative_offload_case(sparse_scheduling_case):
+    """Two requests whose history follows what each step keeps, as with speculative decoding.
+
+    Request 20 holds 100 tokens of history and request 10 a full block. Each has taken up
+    everything it has run, so capacity equals history.
+    """
+    case = sparse_scheduling_case
+    manager = case.manager
+    manager._sparse_history_follows_acceptance = True
+    manager._sparse_settlement = sparse_offload._SparseSettlement()
+    # What a step reserves above history with MTP: its 1 + D input tokens and the
+    # drafter's D - 1 extra KV positions.
+    manager._generation_kv_capacity_headroom = 2 * DRAFT_SLOTS
+    caches = {20: case.cache, 10: manager.kv_cache_map[10]}
+    caches[20].history_length = caches[20].capacity = 100
+    caches[10].capacity = caches[10].history_length
+    requests = {
+        request_id: _speculative_request(request_id, cache.history_length + 1)
+        for request_id, cache in caches.items()
+    }
+
+    def schedule(*request_ids: int) -> SimpleNamespace:
+        """Reserve a step for each request, as try_allocate_generation does."""
+        for request_id in request_ids:
+            cache = caches[request_id]
+            assert cache.resize(cache.capacity + 1 + DRAFT_SLOTS, None)
+            manager._allocated_draft_lens[request_id] = DRAFT_SLOTS
+            manager._inflight_draft_lens.setdefault(request_id, []).append(DRAFT_SLOTS)
+        return SimpleNamespace(
+            context_requests=[],
+            generation_requests=[requests[request_id] for request_id in request_ids],
+        )
+
+    def forward(scheduled: SimpleNamespace, kept: list[int]) -> None:
+        """Queue what the forward kept: one count per scheduled request, then graph padding."""
+        rows = [
+            manager._sparse_batch_members[req.py_request_id].row
+            for req in scheduled.generation_requests
+        ]
+        outputs = {
+            "new_tokens_lens": torch.tensor(kept + [9], dtype=torch.int32),
+            "sparse_batch_rows": torch.tensor(rows + [-1], dtype=torch.int32),
+        }
+        manager.update_forward_resources(
+            scheduled,
+            wait_for_input_copy=Mock(side_effect=AssertionError("no host table is written")),
+            forward_outputs=outputs,
+        )
+
+    def read_results(scheduled: SimpleNamespace, kept: list[int]) -> None:
+        """What the sampler does once the host has read a step: add its tokens to each request."""
+        for request, count in zip(scheduled.generation_requests, kept):
+            request.py_num_accepted_draft_tokens = count - 1
+            request.max_beam_num_tokens += count
+
+    with (
+        patch("torch.cuda.stream", return_value=nullcontext()),
+        patch.object(torch.Tensor, "record_stream"),
+    ):
+        yield SimpleNamespace(
+            manager=manager,
+            caches=caches,
+            requests=requests,
+            schedule=schedule,
+            forward=forward,
+            read_results=read_results,
+            settlement=manager._sparse_settlement,
+        )
+
+
+@pytest.mark.cpu_only
+def test_sparse_history_follows_what_each_step_keeps_under_the_overlap_scheduler(
+    speculative_offload_case: SimpleNamespace,
+) -> None:
+    """The device is given each step's count at once; the caches follow a step later.
+
+    Three passes of the overlap loop. A step is enqueued before the host has read what the
+    step before it kept, so the caches' own histories are one step behind when the next
+    Batch is published, and catch up when the delayed results are processed.
+    """
+    case = speculative_offload_case
+    manager, caches = case.manager, case.caches
+    # Admission reserves the drafter's D - 1 extra KV positions above the history, and every
+    # settlement below must leave them in place.
+    extra = DRAFT_SLOTS - 1
+    for cache in caches.values():
+        cache.capacity = cache.history_length + extra
+
+    first = case.schedule(20, 10)
+    manager.prepare_resources(first)
+    batch = manager.get_sparse_batch([20, 10])
+    case.forward(first, [2, 4])
+    # By Batch row, and nothing for the rows without a member or for the graph padding.
+    assert batch.advances == [[2, 4, 0, 0]]
+    assert not batch.flushes
+    assert (caches[20].history_length, caches[10].history_length) == (100, 128)
+    assert not caches[20].calls[1:] and not caches[10].calls[1:], "only the reservation resized"
+    assert case.settlement.unsettled_steps == {20: 1, 10: 1}
+
+    # The second step is reserved, published and enqueued before the first is read. Its
+    # requests run in another order, and each row is still given its own request's count.
+    second = case.schedule(10, 20)
+    manager.prepare_resources(second)
+    assert not batch.leaves and batch.joins == [20, 10]
+    case.forward(second, [3, 1])
+    assert batch.advances[-1] == [1, 3, 0, 0]
+
+    def resized_after_upload(cache):
+        resize = cache.resize
+
+        def checked(capacity, history_length):
+            assert not batch.upload_pending, "the resize must not race the staged table upload"
+            return resize(capacity, history_length)
+
+        return checked
+
+    for cache in caches.values():
+        cache.resize = resized_after_upload(cache)
+    case.read_results(first, [2, 4])
+    manager.update_resources(first)
+    # History is what the first step kept, and capacity keeps the second step's tokens and
+    # the drafter's positions.
+    assert (caches[20].history_length, caches[20].capacity) == (102, 102 + 1 + DRAFT_SLOTS + extra)
+    assert (caches[10].history_length, caches[10].capacity) == (132, 132 + 1 + DRAFT_SLOTS + extra)
+    # The delayed update leaves both requests seated for the step in flight.
+    assert batch.rows[:2] == [caches[20], caches[10]] and not batch.leaves
+    assert case.settlement.unsettled_steps == {20: 1, 10: 1}
+
+    case.read_results(second, [3, 1])
+    manager.update_resources(second)
+    assert (caches[20].history_length, caches[20].capacity) == (103, 103 + extra)
+    assert (caches[10].history_length, caches[10].capacity) == (135, 135 + extra)
+    assert not case.settlement.unsettled_steps
+    assert not manager._inflight_draft_lens
+    # Each cache ends where the device advanced its row to.
+    assert batch.device_history == [103, 135, 0, 0]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("problem", ["no_outputs", "no_count", "too_few_rows"])
+def test_sparse_history_advance_needs_the_forwards_count(
+    speculative_offload_case: SimpleNamespace, problem: str
+) -> None:
+    case = speculative_offload_case
+    scheduled = case.schedule(20, 10)
+    case.manager.prepare_resources(scheduled)
+    batch = case.manager.get_sparse_batch([20, 10])
+    outputs = {
+        "no_outputs": None,
+        "no_count": {"logits": torch.zeros(2)},
+        "too_few_rows": {
+            "new_tokens_lens": torch.ones(1, dtype=torch.int32),
+            "sparse_batch_rows": torch.arange(2, dtype=torch.int32),
+        },
+    }[problem]
+    with pytest.raises((RuntimeError, ValueError), match="new_tokens_lens|fewer than"):
+        case.manager.update_forward_resources(
+            scheduled, wait_for_input_copy=Mock(), forward_outputs=outputs
+        )
+    assert not batch.advances
+    assert not case.settlement.unsettled_steps
+
+
+@pytest.mark.cpu_only
+def test_sparse_history_advance_refuses_a_forward_that_ran_context_requests(
+    speculative_offload_case: SimpleNamespace,
+) -> None:
+    """The forward's counts and the row map both start at the first live member's row."""
+    case = speculative_offload_case
+    scheduled = case.schedule(20, 10)
+    case.manager.prepare_resources(scheduled)
+    batch = case.manager.get_sparse_batch([20, 10])
+    context = SimpleNamespace(is_disagg_generation_init_state=False)
+    with pytest.raises(RuntimeError, match="context requests"):
+        case.forward(
+            SimpleNamespace(
+                context_requests=[context], generation_requests=scheduled.generation_requests
+            ),
+            [2, 4],
+        )
+    assert not batch.advances
+    assert not case.settlement.unsettled_steps
+
+
+@pytest.mark.cpu_only
+def test_sparse_request_is_not_seated_again_before_its_last_step_is_taken_up(
+    speculative_offload_case: SimpleNamespace,
+) -> None:
+    """A row is seeded from the cache's history, which is behind until the step is read.
+
+    The request leaves the Batch with its last step unread, which the write-back already
+    queued allows, and may not return until the host has taken that step up.
+    """
+    case = speculative_offload_case
+    manager, caches = case.manager, case.caches
+    first = case.schedule(20, 10)
+    manager.prepare_resources(first)
+    batch = manager.get_sparse_batch([20, 10])
+    case.forward(first, [2, 4])
+
+    without = SimpleNamespace(context_requests=[], generation_requests=[case.requests[10]])
+    manager.prepare_resources(without)
+    assert batch.leaves == [20]
+    rows = list(batch.rows)
+    assert manager.defers_generation_resume(case.requests[20])
+
+    again = SimpleNamespace(
+        context_requests=[], generation_requests=[case.requests[20], case.requests[10]]
+    )
+    with pytest.raises(RuntimeError, match="before the host has taken up"):
+        manager.prepare_resources(again)
+    assert batch.rows == rows, "a refused request must leave the Batch as it was"
+
+    case.read_results(first, [2, 4])
+    manager.update_resources(first)
+    assert caches[20].history_length == 102
+    manager.prepare_resources(again)
+    assert batch.joins == [20, 10, 20]
+    assert batch.device_history[batch.row_of(caches[20])] == 102
+
+
+@pytest.mark.cpu_only
+def test_sparse_request_suspended_with_a_step_unread_takes_it_up_when_it_resumes(
+    speculative_offload_case: SimpleNamespace,
+) -> None:
+    """A suspended cache cannot be resized, so the step is recorded and applied on resume."""
+    case = speculative_offload_case
+    manager, request, cache = case.manager, case.requests[20], case.caches[20]
+    first = case.schedule(20, 10)
+    manager.prepare_resources(first)
+    batch = manager.get_sparse_batch([20, 10])
+    case.forward(first, [2, 4])
+
+    def suspend(req):
+        manager.kv_cache_map[req.py_request_id].is_active = False
+
+    with patch.object(KVCacheManagerV2, "suspend_request", side_effect=suspend):
+        manager.suspend_request(request)
+    assert batch.leaves == [20]
+    assert manager.defers_generation_resume(request)
+    assert not manager.defers_generation_resume(case.requests[10])
+
+    case.read_results(first, [2, 4])
+    calls = list(cache.calls)
+    manager.update_resources(first)
+    assert cache.calls == calls, "a suspended cache is not resized"
+    # Two of the three draft slots the step reserved went unused.
+    assert case.settlement.suspended == {20: (102, 2)}
+    assert not manager.defers_generation_resume(request)
+    assert 20 not in case.settlement.unsettled_steps
+
+    again = SimpleNamespace(context_requests=[], generation_requests=[request])
+    with pytest.raises(ValueError, match="active scheduled request caches"):
+        manager.prepare_resources(again)
+
+    def resume(req_id, kv_cache, optional_reuse_groups=None, *, optional_reuse_endpoints=None):
+        kv_cache.is_active = True
+        return True
+
+    with (
+        patch.object(KVCacheManagerV2, "_resume_and_restore", side_effect=resume),
+        patch.object(KVCacheManagerV2, "try_allocate_generation", return_value=True) as grow,
+    ):
+        assert manager.try_allocate_generation(request)
+    # Brought up to date before the next step's tokens are reserved.
+    assert cache.calls[-1] == (100 + 1 + DRAFT_SLOTS - 2, 102)
+    assert (cache.history_length, cache.capacity) == (102, 102)
+    assert not case.settlement.suspended
+    grow.assert_called_once_with(request)
+
+
+@pytest.mark.cpu_only
+def test_sparse_request_whose_resume_fails_reserves_nothing(
+    speculative_offload_case: SimpleNamespace,
+) -> None:
+    case = speculative_offload_case
+    manager, request, cache = case.manager, case.requests[20], case.caches[20]
+    # Suspended with a step the host had not read: the resume is what fails.
+    cache.is_active = False
+    case.settlement.suspended[20] = (102, 2)
+    before = (cache.capacity, cache.history_length, list(cache.calls))
+    with (
+        patch.object(KVCacheManagerV2, "_resume_and_restore", return_value=False) as resume,
+        patch.object(KVCacheManagerV2, "try_allocate_generation") as grow,
+    ):
+        assert not manager.try_allocate_generation(request)
+    resume.assert_called_once_with(20, cache, None, optional_reuse_endpoints=None)
+    grow.assert_not_called()
+    assert (cache.capacity, cache.history_length, cache.calls) == before
+    assert case.settlement.suspended == {20: (102, 2)}
+
+
+@pytest.mark.cpu_only
+def test_sparse_step_reserves_its_tokens_while_capacity_leads_a_history_that_is_behind(
+    speculative_offload_case: SimpleNamespace,
+) -> None:
+    """Capacity above history is a step the host has not read, not this step's reservation."""
+    case = speculative_offload_case
+    manager, request, cache = case.manager, case.requests[20], case.caches[20]
+    # The unread step is in flight. With the drafter's extra KV positions its capacity
+    # covers a whole step above history, as the overlap scheduler finds it.
+    case.schedule(20)
+    cache.capacity = cache.history_length + manager._generation_kv_capacity_headroom
+    with (
+        patch.object(KVCacheManagerV2, "_resume_and_restore", return_value=True),
+        patch.object(KVCacheManagerV2, "try_allocate_generation", return_value=True) as grow,
+    ):
+        assert manager.try_allocate_generation(request)
+    grow.assert_called_once_with(request)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("short_of_a_step", "connector_retained", "needs_base_allocation"),
+    [(0, False, False), (1, False, True), (0, True, True)],
+)
+def test_sparse_step_reserved_before_scheduling_is_not_reserved_again(
+    speculative_offload_case: SimpleNamespace,
+    short_of_a_step: int,
+    connector_retained: bool,
+    needs_base_allocation: bool,
+) -> None:
+    """With no step in flight, capacity covering a whole step above history is this step's.
+
+    An attention-DP padding dummy is created holding its step that way. A cache one token
+    short of a step reserves it as usual. A connector-retained step goes through the base
+    manager so the retry consumes the existing reservation.
+    """
+    case = speculative_offload_case
+    manager, request, cache = case.manager, case.requests[20], case.caches[20]
+    request.is_attention_dp_dummy = True
+    if connector_retained:
+        manager._retained_generation_allocations[request.py_request_id] = DRAFT_SLOTS
+    cache.capacity = (
+        cache.history_length + manager._generation_kv_capacity_headroom - short_of_a_step
+    )
+    with (
+        patch.object(KVCacheManagerV2, "_resume_and_restore", return_value=True),
+        patch.object(KVCacheManagerV2, "try_allocate_generation", return_value=True) as grow,
+    ):
+        assert manager.try_allocate_generation(request)
+    assert grow.called == needs_base_allocation
+
+
+@pytest.mark.cpu_only
+def test_sparse_freed_request_leaves_nothing_to_take_up(
+    speculative_offload_case: SimpleNamespace,
+) -> None:
+    case = speculative_offload_case
+    manager = case.manager
+    scheduled = case.schedule(20, 10)
+    manager.prepare_resources(scheduled)
+    case.forward(scheduled, [2, 4])
+    case.settlement.suspended[20] = (102, 2)
+    with patch.object(KVCacheManagerV2, "free_resources"):
+        manager.free_resources(case.requests[20])
+    assert case.settlement.unsettled_steps == {10: 1}
+    assert not case.settlement.suspended
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("agrees", [True, False])
+def test_sparse_debug_check_compares_the_caches_history_with_the_devices(
+    speculative_offload_case: SimpleNamespace, agrees: bool
+) -> None:
+    """Opt-in: the device's history is read before each advance and compared at the take-up."""
+    case = speculative_offload_case
+    manager = case.manager
+    with patch.object(sparse_offload, "SPARSE_OFFLOAD_DEBUG_ASSERT", True):
+        first = case.schedule(20, 10)
+        manager.prepare_resources(first)
+        case.forward(first, [2, 4])
+        second = case.schedule(20, 10)
+        manager.prepare_resources(second)
+        case.forward(second, [1, 1])
+        assert case.settlement.expected_history == {20: 102, 10: 132}
+
+        # The host reads one token fewer than the device kept for request 20.
+        case.read_results(first, [2 if agrees else 1, 4])
+        if agrees:
+            manager.update_resources(first)
+            assert not case.settlement.expected_history
+        else:
+            with pytest.raises(RuntimeError, match="101 tokens on the host and 102 on the device"):
+                manager.update_resources(first)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("offload", [False, True])
 def test_sparse_batch_not_allocated_without_local_sparse_layers(sparse_scheduling_case, offload):
     case = sparse_scheduling_case
@@ -1806,6 +2300,215 @@ def test_sparse_offload_initializes_host_history_and_gpu_arena(
         else:
             assert scales is None
     finally:
+        manager.shutdown()
+
+
+@skip_pre_blackwell
+def test_sparse_offload_initializes_for_mtp_verify_tokens() -> None:
+    # One-model MTP1: DeepSeek-V4 takes the fixed-length draft, its MTP layer stays
+    # sliding-window only, and each ratio-4 layer's cache holds both verify tokens'
+    # selections.
+    sparse_config = DeepSeekV4SparseAttentionConfig(
+        enable_kv_cache_offload=True,
+        compress_ratios=[4, 128, 0],
+        index_topk=8,
+        kv_cache_offload_config={"host_history_size": 64 << 20},
+    )
+    manager = DeepseekV4CacheManager(
+        kv_cache_config=KvCacheConfig(enable_block_reuse=False, max_tokens=1024, host_cache_size=0),
+        kv_cache_type=CacheTypeCpp.SELFKONLY,
+        num_layers=2,
+        head_dim=512,
+        max_batch_size=1,
+        tokens_per_block=128,
+        max_seq_len=512,
+        max_num_tokens=512,
+        vocab_size=128,
+        mapping=Mapping(),
+        dtype=DataType.FP8,
+        sparse_attn_config=sparse_config,
+        spec_config=MTPDecodingConfig(max_draft_len=1),
+    )
+    try:
+        config = manager.impl.init_config
+        assert config.sparse_queries_per_request == 2
+        assert set(manager.get_sparse_offload_descriptors()) == {0}
+        caches = {
+            layer.sparse_cache.max_cached_units
+            for layer in config.layers
+            if isinstance(layer, AttentionLayerConfig) and layer.sparse_cache is not None
+        }
+        # Both eight-unit selections and the units in flight fit in one 32-unit cell.
+        assert caches == {32}
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.cpu_only
+def test_offload_rejects_ratio_four_mtp_draft_layer() -> None:
+    with (
+        patch.object(deepseek_v4_cache, "get_sm_version", return_value=100),
+        pytest.raises(ValueError, match="draft layers without ratio-4"),
+    ):
+        _mtp_offload_manager(1, disable_overlap_scheduler=False, draft_ratio=4)
+
+
+def _mtp_offload_manager(
+    draft_len: int, *, disable_overlap_scheduler: bool, draft_ratio: int = 0
+) -> DeepseekV4CacheManager:
+    """A one-request DeepSeek-V4 offload manager for MTP with ``draft_len`` drafts."""
+    sparse_config = DeepSeekV4SparseAttentionConfig(
+        enable_kv_cache_offload=True,
+        compress_ratios=[4, 128, draft_ratio],
+        index_topk=8,
+        kv_cache_offload_config={"host_history_size": 64 << 20},
+    )
+    return DeepseekV4CacheManager(
+        kv_cache_config=KvCacheConfig(enable_block_reuse=False, max_tokens=1024, host_cache_size=0),
+        kv_cache_type=CacheTypeCpp.SELFKONLY,
+        num_layers=2,
+        head_dim=512,
+        max_batch_size=1,
+        tokens_per_block=128,
+        max_seq_len=512,
+        max_num_tokens=512,
+        vocab_size=128,
+        mapping=Mapping(),
+        dtype=DataType.FP8,
+        sparse_attn_config=sparse_config,
+        spec_config=MTPDecodingConfig(max_draft_len=draft_len),
+        disable_overlap_scheduler=disable_overlap_scheduler,
+    )
+
+
+@skip_pre_blackwell
+@pytest.mark.parametrize("disable_overlap_scheduler", [True, False])
+def test_mtp_offload_disagg_request_stays_within_the_in_flight_bound(
+    disable_overlap_scheduler: bool,
+) -> None:
+    # MTP3 on a disaggregated decode worker. A step reserves its 1 + D input tokens on
+    # top of the D - 1 extra KV positions, so capacity leads history by 2D during a step,
+    # and by 3D + 1 when the overlap scheduler reserves the next step first. Admission
+    # reserves no draft slots of its own, so the first step starts from the same gap as
+    # every later one.
+    draft_len = 3
+    manager = _mtp_offload_manager(draft_len, disable_overlap_scheduler=disable_overlap_scheduler)
+    step_span = 2 * draft_len
+    bound = step_span if disable_overlap_scheduler else step_span + 1 + draft_len
+    prompt_len = 200
+    request = LlmRequest(
+        request_id=0,
+        max_new_tokens=16,
+        input_tokens=list(range(prompt_len)),
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+    )
+    request.state = LlmRequestState.DISAGG_GENERATION_INIT
+    # The executor gives a generation-init request placeholder drafts before scheduling.
+    request.py_draft_tokens = [0] * draft_len
+    admitted = False
+    try:
+        assert manager.impl.init_config.sparse_max_in_flight_tokens == bound
+        assert manager.prepare_disagg_gen_init(request)
+        admitted = True
+        cache = manager.kv_cache_map[request.py_request_id]
+        assert cache.history_length == prompt_len
+        assert cache.capacity == prompt_len + draft_len - 1
+
+        request.state = LlmRequestState.GENERATION_IN_PROGRESS
+        assert manager.try_allocate_generation(request)
+        assert cache.capacity - cache.history_length == step_span
+        if not disable_overlap_scheduler:
+            assert manager.try_allocate_generation(request)
+        assert cache.capacity - cache.history_length == bound
+        with pytest.raises(RuntimeError, match="can hold in flight"):
+            cache.resize(cache.capacity + 1)
+    finally:
+        if admitted:
+            manager.free_resources(request)
+        manager.shutdown()
+
+
+@skip_pre_blackwell
+@pytest.mark.parametrize("disable_overlap_scheduler", [True, False])
+@pytest.mark.parametrize("prompt_len", [120, 124, 127])
+def test_mtp_offload_admission_reserves_every_page_the_last_step_reaches(
+    disable_overlap_scheduler: bool, prompt_len: int
+) -> None:
+    # With no tier below the GPU, admission reserves a request's host history to its end.
+    # The context worker produced the first of two output tokens, so the first decode step
+    # is also the last. It reserves its 1 + D input tokens on top of the D - 1 extra KV
+    # positions, and with the overlap scheduler the next step's tokens as well, before
+    # either settles. For some of these prompts that crosses a page boundary the last
+    # token and its extra positions do not.
+    draft_len = 3
+    manager = _mtp_offload_manager(draft_len, disable_overlap_scheduler=disable_overlap_scheduler)
+    request = LlmRequest(
+        request_id=0,
+        max_new_tokens=2,
+        input_tokens=list(range(prompt_len)),
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+    )
+    request.state = LlmRequestState.DISAGG_GENERATION_INIT
+    request.py_draft_tokens = [0] * draft_len
+    admitted = False
+    try:
+        reservations = manager._host_history_reservations
+        assert reservations is not None
+        assert manager.prepare_disagg_gen_init(request)
+        admitted = True
+        reserved_tokens = reservations.reserved_blocks * manager.tokens_per_block
+        cache = manager.kv_cache_map[request.py_request_id]
+
+        request.state = LlmRequestState.GENERATION_IN_PROGRESS
+        assert manager.try_allocate_generation(request)
+        if not disable_overlap_scheduler:
+            assert manager.try_allocate_generation(request)
+        # Every allocation grew the cache: its capacity leads the prompt by the whole bound.
+        assert cache.capacity == prompt_len + manager.impl.init_config.sparse_max_in_flight_tokens
+        assert cache.capacity <= reserved_tokens
+    finally:
+        if admitted:
+            manager.free_resources(request)
+        manager.shutdown()
+
+
+@skip_pre_blackwell
+@pytest.mark.parametrize("disable_overlap_scheduler", [True, False])
+def test_mtp_offload_attention_dp_dummy_keeps_its_reserved_step(
+    disable_overlap_scheduler: bool,
+) -> None:
+    # An idle attention-DP rank pads with a generation dummy that is created holding its
+    # step: history D, and capacity for the 1 + D input tokens and the D - 1 extra KV
+    # positions above it. The scheduler then allocates the dummy's step as it does any
+    # request's. Reserving the step again would leave capacity 3D + 1 past history, which
+    # is past the 2D bound without the overlap scheduler.
+    draft_len = 3
+    manager = _mtp_offload_manager(draft_len, disable_overlap_scheduler=disable_overlap_scheduler)
+    dummy = None
+    try:
+        dummies = manager.add_dummy_requests(
+            [ATTENTION_DP_DUMMY_REQUEST_ID], is_gen=True, max_num_draft_tokens=draft_len
+        )
+        assert dummies
+        (dummy,) = dummies
+        dummy.is_attention_dp_dummy = True
+        cache = manager.kv_cache_map[dummy.py_request_id]
+        reserved = cache.capacity
+        assert reserved - cache.history_length == 2 * draft_len
+
+        assert manager.try_allocate_generation(dummy)
+        assert cache.capacity == reserved
+        # A forward vetoed on every rank reverts the schedule and keeps the dummy for
+        # the next iteration, which schedules it again.
+        manager.revert_allocate_generation(dummy)
+        assert cache.capacity == reserved
+        assert manager.try_allocate_generation(dummy)
+        assert cache.capacity == reserved
+    finally:
+        if dummy is not None:
+            manager.free_resources(dummy)
         manager.shutdown()
 
 
@@ -4128,7 +4831,7 @@ def test_offload_scratch_counts_both_attention_metadata_copies() -> None:
     # A copy holds 64 MiB of FP8 rows dequantized from NVFP4, [256, 512, 512], with a
     # zeroed tail of one FMHA KV tile (128 rows of 512), and int32 indices: the
     # selections [256, 512], the fetch outputs [256, 2, 512] and write destinations
-    # [256, 2] of the data and scale buffers, the scatter start positions [256], the
+    # [256, 2, 1] of the data and scale buffers, the scatter start positions [256], the
     # Batch row map [256] and the active count.
     per_copy = (256 * 512 + 128) * 512 + 4 * (256 * 512 + 256 * 2 * 512 + 256 * 2 + 256 + 256 + 1)
     assert per_copy == 68_751_364

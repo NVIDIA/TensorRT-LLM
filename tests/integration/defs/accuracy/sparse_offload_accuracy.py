@@ -177,16 +177,29 @@ def assert_concurrent_decode(
     stats: list[dict],
     *,
     min_batched_steps: int,
+    min_batched_tokens: int = 0,
     require_retirement: bool = False,
     expected_initial_batch_size: int | None = None,
     expected_batch_sizes: list[int] | None = None,
 ) -> list[int]:
-    """Check sustained overlap and any expected decode schedule."""
+    """Check sustained overlap, retirement, and any expected decode schedule.
+
+    A batched step decodes one token per request plus, with speculative decoding, its
+    share of the step's accepted drafts. ``min_batched_steps`` bounds the batched steps
+    and ``min_batched_tokens`` the tokens a request decoded in them.
+    """
     active_counts = [
         stat.get("inflightBatchingStats", {}).get("numGenRequests", 0) for stat in stats
     ]
     batched = [i for i, count in enumerate(active_counts) if count > 1]
     assert len(batched) >= min_batched_steps, f"Only {len(batched)} batched decode iterations"
+    batched_tokens = sum(
+        1 + (stats[i].get("specDecodingStats") or {}).get("numAcceptedTokens", 0) / active_counts[i]
+        for i in batched
+    )
+    assert batched_tokens >= min_batched_tokens, (
+        f"Only {batched_tokens} tokens decoded in batched steps; need {min_batched_tokens}"
+    )
     if require_retirement:
         assert 1 in active_counts[batched[-1] + 1 :], (
             "Mixed-length wave did not decode after one request retired: "
@@ -214,8 +227,12 @@ def assert_host_fetches(
     world_size: int,
     index_topk: int,
     unit_tokens: int,
+    queries_per_request: int = 1,
 ) -> None:
     """Require fetch participation and positive native misses on every rank.
+
+    A request's selectable history at its first fetch is its prompt plus the
+    ``queries_per_request`` tokens that step feeds.
 
     Counters are per native Batch. Serial requests get individual evidence;
     concurrent requests have overlapping counter intervals, which must not be
@@ -239,7 +256,10 @@ def assert_host_fetches(
             )
             assert row["index_topk"] == index_topk and row["unit_tokens"] == unit_tokens
             assert any(
-                abs(units - length // unit_tokens) <= 1 for units in row["selectable_units"]
+                (length - 1) // unit_tokens
+                <= units
+                <= (length + queries_per_request) // unit_tokens
+                for units in row["selectable_units"]
             ), (
                 f"rank {rank}: selectable history {row['selectable_units']} does not match prompt {length}"
             )

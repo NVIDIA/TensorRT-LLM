@@ -76,6 +76,7 @@ from tensorrt_llm.llmapi.llm_args import (
     KVEventsConfig,
     RemoteCacheConfig,
     SparseKvCacheOffloadConfig,
+    sparse_offload_speculation_error,
 )
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -235,6 +236,18 @@ _GUARD_PAGE_REQUEST_ID = CUDA_GRAPH_DUMMY_REQUEST_ID - _CUDA_GRAPH_DUMMY_RESERVE
 # Caches the manager holds for itself rather than for a request. Anything that
 # reasons about "no request is active" has to exclude these.
 _RESERVED_REQUEST_IDS = frozenset({_GUARD_PAGE_REQUEST_ID})
+
+
+def is_cuda_graph_dummy_request_id(request_id: int) -> bool:
+    """Whether ``request_id`` belongs to a CUDA-graph padding dummy.
+
+    Padding dummies take one ID per draft length and variant from the window
+    reserved below ``CUDA_GRAPH_DUMMY_REQUEST_ID`` (``cuda_graph_dummy_request_id``
+    in cuda_graph_runner.py), so with speculative decoding they are not all
+    ``CUDA_GRAPH_DUMMY_REQUEST_ID`` itself. The guard page sits below the window.
+    """
+    return _GUARD_PAGE_REQUEST_ID < request_id <= CUDA_GRAPH_DUMMY_REQUEST_ID
+
 
 # Storage dtypes accepted as the history half of a mixed-precision KV cache.
 _MIXED_PRECISION_LOW_DTYPES = {"nvfp4": DataType.NVFP4}
@@ -2509,9 +2522,17 @@ class KVCacheManagerV2(BaseResourceManager):
     # offload. Declared on the class so it is present even when an instance is
     # built without running __init__.
     _sparse_kv_offload: Optional[SparseKvCacheOffloadConfig] = None
-    # Host history pages admitted requests hold through their last token; None
+    # Query tokens a sparse member feeds one forward; one without speculative decoding.
+    _sparse_queries_per_request: int = 1
+    # A subclass whose sparse backend reads several query tokens per request
+    # sets this to accept a fixed-length speculative decoding config.
+    _sparse_offload_allows_speculation: bool = False
+    # Host history pages admitted requests hold through their last decoding step; None
     # unless offload runs with no host or disk level below the hot one.
     _host_history_reservations: Optional[HostHistoryReservations] = None
+    # The most a sparse cache's capacity may lead its history: one token, unless
+    # speculative decoding widens each step.
+    _sparse_max_in_flight_tokens: int = 1
     # Whether the configured tiers have a level below the GPU, and whether all of them are remote levels, which retire
     # at run time when a transfer or their donor fails (see can_evict).
     _can_evict: bool = False
@@ -2638,7 +2659,12 @@ class KVCacheManagerV2(BaseResourceManager):
         # memory passes their sizing; the manager then accounts for that memory.
         if sparse_kv_offload_config is not None:
             self._check_sparse_kv_offload_config(
-                sparse_kv_offload_config, kv_cache_config, mapping, spec_config=spec_config
+                sparse_kv_offload_config,
+                kv_cache_config,
+                mapping,
+                spec_config=spec_config,
+                allow_speculation=self._sparse_offload_allows_speculation,
+                max_batch_size=max_batch_size,
             )
         self._sparse_kv_offload = sparse_kv_offload_config
         self._validate_speculative_config(spec_config)
@@ -2929,6 +2955,28 @@ class KVCacheManagerV2(BaseResourceManager):
                 layer_specs=draft_layer_specs,
                 shared_draft_block_width=self._shared_draft_block_width,
             )
+        )
+        # In ordinary decode, a sparse member's KV history advances by one token per step.
+        # With speculative decoding, it advances by one plus the number of accepted drafts.
+        # Advance history on the GPU so the next forward has its KV write position even
+        # when overlap scheduling enqueues that forward before the host reads the result.
+        self._sparse_history_follows_acceptance = spec_config is not None
+
+        # Bound the gap between reserved capacity and the history length known to the host.
+        # A step holds the generation headroom: its input tokens and the extra KV positions
+        # the drafter writes past them. With overlap, the next step reserves its input
+        # tokens before the host updates the previous step's history.
+        self._sparse_max_in_flight_tokens = 1
+        if spec_config is not None:
+            self._sparse_max_in_flight_tokens = self._generation_kv_capacity_headroom
+            if not disable_overlap_scheduler:
+                self._sparse_max_in_flight_tokens += spec_config.tokens_per_gen_step
+
+        # Query tokens a sparse member feeds one forward: the sampled token and its drafts.
+        # Each selects its own top-k, and one fetch resolves the request's selections
+        # together.
+        self._sparse_queries_per_request = (
+            1 if spec_config is None else spec_config.tokens_per_gen_step
         )
 
         self.event_buffer_max_size = kv_cache_config.event_buffer_max_size
@@ -3726,7 +3774,17 @@ class KVCacheManagerV2(BaseResourceManager):
         self._log_kv_cache_pool_lifecycle_mapping()
         self._reserve_guard_page()
         if self._sparse_kv_offload is not None:
-            self._setup_sparse_kv_offload(kv_cache_config, max_seq_len, num_reserved_index_slots)
+            # The executor padded its model limit for speculative positions before
+            # constructing the manager. Admission adds its own lead to the user limit.
+            net_max_seq_len = max_seq_len
+            if spec_config is not None:
+                draft_positions = spec_config.tokens_per_gen_step - 1
+                net_max_seq_len -= self.num_extra_kv_tokens + draft_positions
+                if not disable_overlap_scheduler:
+                    net_max_seq_len -= draft_positions
+            self._setup_sparse_kv_offload(
+                kv_cache_config, net_max_seq_len, num_reserved_index_slots
+            )
 
         # Last: bind the publisher socket and start its thread only once every check
         # above has passed. Constructing the manager is side-effect free, so a failure
@@ -5203,6 +5261,13 @@ class KVCacheManagerV2(BaseResourceManager):
                     )
                 )
 
+        sparse_offload_kwargs = {}
+        if self._sparse_kv_offload is not None:
+            # _build_cache_config sizes each layer's sparse_cache from this bound, and the
+            # native manager checks the two against each other.
+            sparse_offload_kwargs["sparse_max_in_flight_tokens"] = self._sparse_max_in_flight_tokens
+            sparse_offload_kwargs["sparse_queries_per_request"] = self._sparse_queries_per_request
+
         rebalance_cfg = kv_cache_config.kv_pool_rebalance_config
         reuse_match_alignment = self._connector_reuse_match_alignment()
         return KVCacheManagerConfigPy(
@@ -5253,6 +5318,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 if kv_cache_config.cold_tier_offload_min_priority is None
                 else kv_cache_config.cold_tier_offload_min_priority
             ),
+            **sparse_offload_kwargs,
         )
 
     def _get_external_cache_bytes(self, cache: KVCacheManagerPy) -> int:
@@ -5547,6 +5613,8 @@ class KVCacheManagerV2(BaseResourceManager):
             tokens_per_block=config.tokens_per_block,
             max_batch_size=self.max_batch_size,
             max_blocks_per_seq=self._get_max_blocks_per_seq(self.max_seq_len),
+            max_in_flight_tokens=config.sparse_max_in_flight_tokens,
+            queries_per_request=config.sparse_queries_per_request,
         )
         device_bytes = batch.device_bytes + self.get_sparse_offload_scratch_bytes(config)
         return device_bytes, batch.staging_bytes
@@ -6959,6 +7027,10 @@ class KVCacheManagerV2(BaseResourceManager):
             slots = max(slots, self._kv_reserve_draft_tokens)
         return slots
 
+    def defers_generation_resume(self, req: LlmRequest) -> bool:
+        """Whether resuming this request must wait for its previous step to settle."""
+        return False
+
     def try_allocate_generation(self, req: LlmRequest) -> bool:
         """Try to allocate one additional KV cache slot for a generation request.
 
@@ -7755,14 +7827,17 @@ class KVCacheManagerV2(BaseResourceManager):
     def prepare_disagg_gen_init(self, req: LlmRequest) -> bool:
         """Prepare KV cache for a disagg generation init request.
 
-        Allocates capacity for the full prompt (+ draft) and sets
-        ``kv_cache.history_length`` to ``prompt_len``. Returns True on
+        Allocates capacity for the full prompt and the extra KV positions a
+        drafter writes past it, and sets ``kv_cache.history_length`` to
+        ``prompt_len``. Draft tokens get no capacity here: the first generation
+        step reserves its own input tokens, drafts included, like every step
+        after it, and only that step's unused slots are given back. Returns True on
         success, False if preparation or resize failed (cache is suspended
         on resize failure).
 
         With sparse KV cache offload and no cache tier below the GPU, the
-        request is admitted only if the host history pool holds its history
-        through its last output token, since no running request could give up
+        request is admitted only if the host history pool holds every page its
+        last decoding step reaches, since no running request could give up
         host pages. With a tier below, it is admitted like any other, and the
         scheduler suspends a request when history slots run short. A request
         larger than the pool is rejected when it arrives either way; see
@@ -7785,10 +7860,21 @@ class KVCacheManagerV2(BaseResourceManager):
         reservations.reserve(req.py_request_id, num_blocks)
         return True
 
+    def _host_history_lead(self) -> int:
+        """Return how far past its prompt and max_tokens a request's history can reach.
+
+        Its allocation reaches the extra KV positions past its last token. Its last decoding
+        step can reach further: that step starts with at least one token left to generate,
+        so at a history of at most ``prompt + max_tokens - 2``, and its capacity may run up
+        to ``sparse_max_in_flight_tokens`` past history, which speculative decoding widens
+        to cover the step's drafts and, with the overlap scheduler, the next step.
+        """
+        return max(self._kv_alloc_extra_tokens, self._sparse_max_in_flight_tokens - 2)
+
     def _get_host_history_blocks(self, req: LlmRequest) -> int:
-        """Return the host history pages ``req`` reaches by its last output token."""
+        """Return the host history pages ``req`` reaches by its last decoding step."""
         return ceil_div(
-            req.prompt_len + max(0, req.max_new_tokens) + self._kv_alloc_extra_tokens,
+            req.prompt_len + max(0, req.max_new_tokens) + self._host_history_lead(),
             self.tokens_per_block,
         )
 
@@ -7821,7 +7907,7 @@ class KVCacheManagerV2(BaseResourceManager):
             else (req.total_input_len_cp if self._has_cp_helix else req.prompt_len)
         )
         prompt_len = req.total_input_len_cp if self._has_cp_helix else req.prompt_len
-        target = prompt_len + get_draft_token_length(req) + self._kv_alloc_extra_tokens
+        target = prompt_len + self._kv_alloc_extra_tokens
         capacity = max(kv_cache.capacity, target)
         pre_cap = kv_cache.capacity
 
@@ -9323,6 +9409,12 @@ class KVCacheManagerV2(BaseResourceManager):
                 ]
         return pool_utilization
 
+    def get_sparse_offload_device_bytes(self) -> int:
+        """Device KV pool, sparse arenas and batch buffers charged to the KV budget."""
+        arena = sparse_arena_bytes(self.kv_cache_manager_py_config, self.max_batch_size)
+        pools = self.impl.get_num_bytes(GPU_LEVEL, CacheTier.GPU_MEM)
+        return pools + arena + self._sparse_batch_buffer_bytes
+
     def get_kv_cache_stats(self):
         kv_cache_stats = KvCacheStats()
         pool_group_stats = self._get_storage_statistics(GPU_LEVEL)
@@ -9369,15 +9461,23 @@ class KVCacheManagerV2(BaseResourceManager):
         mapping: Mapping,
         *,
         spec_config: Optional["DecodingBaseConfig"],
+        allow_speculation: bool = False,
+        max_batch_size: int | None = None,
     ) -> None:
         """Reject sparse KV cache offload settings any rank cannot honor.
 
         Host memory differs by node, so every rank calls this at the same point,
         and all of them raise when any rank cannot honor the settings.
 
+        Args:
+            allow_speculation: The sparse backend reads several query tokens per
+                request, as a fixed-length draft step feeds them. Offload then takes
+                one-model MTP-Eagle drafting a linear chain: it writes a step's tokens at
+                consecutive positions and keeps the prefix of them the step accepts.
+
         Raises:
-            ValueError: KV pool rebalancing, speculative decoding or pipeline
-                parallelism is enabled, or the host history size, with an explicit
+            ValueError: KV pool rebalancing, unsupported speculative decoding or
+                pipeline parallelism is enabled, or the host history size, with an explicit
                 host cache tier, exceeds this rank's share of available host memory or
                 the pinned-memory limit.
             RuntimeError: Another rank cannot honor the settings.
@@ -9391,12 +9491,12 @@ class KVCacheManagerV2(BaseResourceManager):
                 "take their pool group's slot count, so a rebalance would resize pinned host "
                 "memory outside the host budget."
             )
-        elif spec_config is not None:
-            error = ValueError(
-                "Sparse KV cache offload does not support speculative decoding: a sparse cache "
-                "takes one input token per decode step. Remove speculative_config or disable "
-                "sparse_attention_config.enable_kv_cache_offload."
+        elif spec_config is not None and (
+            reason := sparse_offload_speculation_error(
+                spec_config, allow_speculation=allow_speculation, max_batch_size=max_batch_size
             )
+        ):
+            error = ValueError(reason)
         elif mapping.pp_size > 1:
             error = ValueError(
                 "Sparse KV cache offload does not support pipeline parallelism: its attention "
@@ -9490,7 +9590,7 @@ class KVCacheManagerV2(BaseResourceManager):
         These are the CUDA-graph padding dummies, one per reserved index slot,
         an attention-DP dummy when attention DP is on, and the guard page when
         it is held. Each holds one token plus its draft and extra tokens.
-        Offload rejects speculative decoding (``_check_sparse_kv_offload_config``),
+        Offload rejects a variable draft length (``_check_sparse_kv_offload_config``),
         so padding uses one draft length and needs one dummy; the count relies
         on that.
         """
@@ -9510,10 +9610,11 @@ class KVCacheManagerV2(BaseResourceManager):
         Requests of up to ``max_seq_len`` tokens reach the executor, which
         rejects on arrival those whose history does not fit.
         """
-        needed_blocks = ceil_div(max_seq_len + self._kv_alloc_extra_tokens, self.tokens_per_block)
+        lead = self._host_history_lead()
+        needed_blocks = ceil_div(max_seq_len + lead, self.tokens_per_block)
         if capacity_blocks >= needed_blocks:
             return
-        max_request_tokens = capacity_blocks * self.tokens_per_block - self._kv_alloc_extra_tokens
+        max_request_tokens = capacity_blocks * self.tokens_per_block - lead
         logger.warning(
             f"Sparse KV cache offload rejects requests whose prompt and max_tokens exceed "
             f"{max_request_tokens} tokens: the smallest host history pool has room for "
@@ -10804,8 +10905,8 @@ class KVCacheManagerV2(BaseResourceManager):
     def get_request_kv_block_budget(self, request: LlmRequest) -> Optional[Tuple[int, int]]:
         """Return the host history pages ``request`` needs and the most it can be given.
 
-        With sparse KV cache offload, a request must hold its history through
-        its last output token in the history pool when it runs alone. One that
+        With sparse KV cache offload, a request must hold every history page its
+        last decoding step reaches in the history pool when it runs alone. One that
         needs more pages than the smallest rank's pool holds would wait forever,
         so the executor rejects it when it arrives. Returns ``None`` without
         offload.
@@ -11237,7 +11338,11 @@ class KVCacheManagerV2(BaseResourceManager):
         return quota if quota > 0 else None
 
     def update_forward_resources(
-        self, scheduled_batch: ScheduledRequests, *, wait_for_input_copy: Callable[[], None]
+        self,
+        scheduled_batch: ScheduledRequests,
+        *,
+        wait_for_input_copy: Callable[[], None],
+        forward_outputs: Optional[Dict[str, object]] = None,
     ) -> None:
         """Update resources after a successful model forward has been enqueued.
 
@@ -11247,6 +11352,10 @@ class KVCacheManagerV2(BaseResourceManager):
         can override it; ordinary caches update history after sampling.
         Overrides must call wait_for_input_copy before changing host page tables
         that the model's input preparation may still be copying to the device.
+
+        ``forward_outputs`` is what the forward returned when that is a dict of
+        device tensors, for a manager that takes a step's result from the device
+        instead of waiting for the host to read it.
         """
 
     def update_context_resources(self, scheduled_batch: ScheduledRequests):
@@ -11325,6 +11434,35 @@ class KVCacheManagerV2(BaseResourceManager):
                 f"{req.py_request_id} to {history_length} tokens at context update"
             )
 
+    def _generation_step_rewind(
+        self, req: LlmRequest, step_draft_slots: int | None
+    ) -> tuple[int, int]:
+        """Return the reserved draft width and its unused portion for this completed step."""
+        accepted_draft_len = req.py_num_accepted_draft_tokens
+        runtime_draft_len = req.py_rewind_len + accepted_draft_len
+        if step_draft_slots is not None:
+            # The width this step was allocated with. Under the overlap
+            # scheduler _allocated_draft_lens already holds step N+1's
+            # width; rewinding by that would free pages step N+1 is still
+            # writing whenever the draft width grows between steps.
+            allocated_draft_slots = step_draft_slots
+        else:
+            # No entry: this manager did not grow through the scheduler
+            # (e.g. disagg), so fall back to _generation_draft_slots' width.
+            allocated_draft_slots = self._allocated_draft_lens.get(
+                req.py_request_id,
+                max(runtime_draft_len, self._kv_reserve_draft_tokens)
+                if self.is_draft
+                else runtime_draft_len,
+            )
+        # Reclaim every reserved slot that was not occupied by an accepted
+        # draft token.
+        rewind_len = max(allocated_draft_slots - accepted_draft_len, 0)
+        return allocated_draft_slots, rewind_len
+
+    def _update_suspended_generation(self, req: LlmRequest, step_draft_slots: int | None) -> None:
+        """Account for an update that arrives while the cache cannot be resized."""
+
     def update_resources(
         self,
         scheduled_batch: ScheduledRequests,
@@ -11361,27 +11499,9 @@ class KVCacheManagerV2(BaseResourceManager):
             # needs to process it. Skip suspended caches — the request
             # will be resumed by the scheduler on the next iteration.
             if not kv_cache.is_active:
+                self._update_suspended_generation(req, step_draft_slots)
                 continue
-            accepted_draft_len = req.py_num_accepted_draft_tokens
-            runtime_draft_len = req.py_rewind_len + accepted_draft_len
-            if step_draft_slots is not None:
-                # The width this step was allocated with. Under the overlap
-                # scheduler _allocated_draft_lens already holds step N+1's
-                # width; rewinding by that would free pages step N+1 is still
-                # writing whenever the draft width grows between steps.
-                allocated_draft_slots = step_draft_slots
-            else:
-                # No entry: this manager did not grow through the scheduler
-                # (e.g. disagg), so fall back to _generation_draft_slots' width.
-                allocated_draft_slots = self._allocated_draft_lens.get(
-                    req.py_request_id,
-                    max(runtime_draft_len, self._kv_reserve_draft_tokens)
-                    if self.is_draft
-                    else runtime_draft_len,
-                )
-            # Reclaim every reserved slot that was not occupied by an accepted
-            # draft token.
-            rewind_len = max(allocated_draft_slots - accepted_draft_len, 0)
+            allocated_draft_slots, rewind_len = self._generation_step_rewind(req, step_draft_slots)
             if req.state in (LlmRequestState.GENERATION_COMPLETE, LlmRequestState.CONTEXT_INIT):
                 new_capacity = None
             elif self._keep_growth_block and not self.kv_compression_manages_history:

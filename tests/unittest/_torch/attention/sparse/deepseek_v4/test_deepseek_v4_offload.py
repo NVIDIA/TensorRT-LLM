@@ -71,10 +71,7 @@ def _metadata(manager, *, enabled=True, graph=False, buffers=None, initialize=Tr
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("local_csa", [False, True])
-@pytest.mark.parametrize(
-    "unsupported",
-    ["beam", "configured_beam", "draft", "configured_draft", "draft_tree", "draft_cache"],
-)
+@pytest.mark.parametrize("unsupported", ["beam", "configured_beam", "draft_cache"])
 def test_sparse_offload_rejects_configuration_before_allocation(
     unsupported: str, local_csa: bool
 ) -> None:
@@ -86,16 +83,50 @@ def test_sparse_offload_rejects_configuration_before_allocation(
         metadata.beam_width = 2
     elif unsupported == "configured_beam":
         manager.max_beam_width = 2
-    elif unsupported == "draft":
-        metadata.max_draft_tokens = 1
-    elif unsupported == "configured_draft":
-        manager.max_draft_len = 1
-    elif unsupported == "draft_tree":
-        manager.max_total_draft_tokens = 1
     else:
         metadata.draft_kv_cache_manager = object()
     with patch.object(metadata, "get_empty") as allocate:
         with pytest.raises(NotImplementedError, match="single-beam, non-speculative"):
+            metadata._init_sparse_offload_state()
+        allocate.assert_not_called()
+    assert metadata.sparse_offload_state is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("configured", [False, True])
+def test_sparse_offload_takes_the_drafts_its_manager_was_sized_for(configured: bool) -> None:
+    # MTP verifies its drafts beside the sampled token, each selecting its own top-k.
+    manager = _manager()
+    metadata = _metadata(manager, initialize=False)
+    if configured:
+        manager.max_draft_len = manager.max_total_draft_tokens = 1
+    else:
+        metadata.max_draft_tokens = 1
+    with patch.object(metadata, "get_empty") as allocate:
+        with pytest.raises(NotImplementedError, match="sized for 1 query tokens"):
+            metadata._init_sparse_offload_state()
+        allocate.assert_not_called()
+
+    manager.impl.sparse_queries_per_request = 2
+    with patch.object(
+        metadata,
+        "get_empty",
+        side_effect=lambda buffers, shape, **kwargs: torch.empty(shape, dtype=torch.int32),
+    ):
+        metadata._init_sparse_offload_state()
+    state = metadata.sparse_offload_state
+    assert state.queries_per_request == 2
+    # A request's row holds a segment of top-k per verify token.
+    assert state.selected_history_units.shape == (4, 16)
+    assert state.fetched_indices[1].shape == (4, 1, 16)
+
+
+@pytest.mark.cpu_only
+def test_sparse_offload_rejects_ragged_verification() -> None:
+    metadata = _metadata(_manager(), initialize=False)
+    metadata.enable_ragged_verification = True
+    with patch.object(metadata, "get_empty") as allocate:
+        with pytest.raises(NotImplementedError, match="ragged speculative verification"):
             metadata._init_sparse_offload_state()
         allocate.assert_not_called()
     assert metadata.sparse_offload_state is None
@@ -132,6 +163,7 @@ def test_sparse_metadata_uses_native_capacity_and_configured_width():
     state = metadata.sparse_offload_state
     assert state.selected_history_units.shape == (4, 8)
     assert state.fetched_indices[1].shape == (4, 1, 8)
+    assert state.write_indices[1].shape == (4, 1, 1)
     assert state.scatter_start_positions.shape == (4,)
     assert (state.scatter_start_positions == 0).all()
     assert state.batch_rows.shape == (4,) and (state.batch_rows == -1).all()
@@ -140,7 +172,9 @@ def test_sparse_metadata_uses_native_capacity_and_configured_width():
 
 
 @pytest.mark.cpu_only
-def test_nvfp4_scratch_keeps_a_zeroed_tail_past_its_rows():
+@pytest.mark.parametrize("queries_per_request", [1, 3])
+@pytest.mark.parametrize("max_in_flight_units", [1, 3])
+def test_nvfp4_scratch_keeps_a_zeroed_tail_past_its_rows(max_in_flight_units, queries_per_request):
     """The sparse MLA FMHA can read one KV tile past the last row its indices name."""
     allocated = {}
 
@@ -154,17 +188,30 @@ def test_nvfp4_scratch_keeps_a_zeroed_tail_past_its_rows():
 
     layers = {2: SimpleNamespace(buffer_ids=(None, None))}
     state = allocate_sparse_offload_state(
-        allocate, layers, max_batch_size=4, topk=8, nvfp4_head_dim=512
+        allocate,
+        layers,
+        max_batch_size=4,
+        topk=8,
+        max_in_flight_units=max_in_flight_units,
+        nvfp4_head_dim=512,
+        queries_per_request=queries_per_request,
     )
-    rows = 4 * 8
+    # One row of top-k per query token a request feeds a step.
+    rows = 4 * queries_per_request * 8
     flat = allocated["nvfp4_scratch"]
     assert flat.shape == (rows + NVFP4_SCRATCH_TAIL_ROWS, 512)
-    assert state.nvfp4_scratch.shape == (4, 8, 512)
+    assert state.nvfp4_scratch.shape == (4 * queries_per_request, 8, 512)
     assert state.nvfp4_scratch.data_ptr() == flat.data_ptr()
     assert (flat[:rows].view(torch.uint8) == 0x7F).all()
     assert (flat[rows:].view(torch.uint8) == 0).all()
+    assert state.write_indices[2].shape == (4, 2, max_in_flight_units)
     assert SparseOffloadState.device_bytes(
-        max_batch_size=4, topk=8, buffer_counts={2}, nvfp4_head_dim=512
+        max_batch_size=4,
+        topk=8,
+        max_in_flight_units=max_in_flight_units,
+        buffer_counts={2},
+        nvfp4_head_dim=512,
+        queries_per_request=queries_per_request,
     ) == sum(tensor.numel() * tensor.element_size() for tensor in allocated.values())
 
 
@@ -450,13 +497,13 @@ def test_prepare_writes_and_attention_merge_on_ordered_streams(rows):
     seen = []
 
     def prepare(*, buffers, out, stream):
-        assert out.shape == (4, 1) and out.is_contiguous()
+        assert out.shape == (4, 1, 1) and out.is_contiguous()
         assert stream == producer.cuda_stream
         assert buffers == case.state.layers[2].buffer_ids
         seen.append(out.data_ptr())
         out.fill_(-1)
         # Request 20 has history 7 and capacity 8, so its unit 1 is newly complete.
-        out[row_20, 0] = 77
+        out[row_20, 0, 0] = 77
 
     case.manager._sparse_batch.prepare_sparse_write_indices = prepare
     producer.wait_stream(torch.cuda.current_stream())
@@ -480,7 +527,7 @@ def test_prepare_writes_and_attention_merge_on_ordered_streams(rows):
             num_compressed_indices=8,
             compressed_local_indices=case.topk,
             compressed_fetched_indices=fetched[:, 0],
-            compressed_write_indices=writes[:, 0],
+            compressed_write_indices=writes[:, 0, 0],
             compressed_history_lengths=case.state.history_lengths,
             compressed_lengths=case.lengths,
             compressed_batch_rows=case.state.batch_rows,
@@ -531,6 +578,7 @@ def test_attention_uses_arena_base_and_physical_indices_without_host_pages(nvfp4
         out_slots={2: tuple(range(physical.shape[1]))},
         nvfp4_scratch=torch.empty(1, 8, 512, dtype=torch.float8_e4m3fn) if nvfp4 else None,
         coverage=None,
+        queries_per_request=1,
     )
     descriptor = state.layers[2]
     if nvfp4:
@@ -611,9 +659,11 @@ def test_attention_uses_arena_base_and_physical_indices_without_host_pages(nvfp4
     torch.testing.assert_close(
         converted["compressed_fetched_indices"], physical[:, descriptor.data_buffer_index]
     )
+    # Every in-flight entry of the data column, and the queries a request feeds a step.
     torch.testing.assert_close(
-        converted["compressed_write_indices"], writes[:, descriptor.data_buffer_index]
+        converted["compressed_write_indices"], writes[:, descriptor.data_buffer_index, :]
     )
+    assert converted["queries_per_request"] == 1
     assert converted["compressed_history_lengths"] is state.history_lengths
     assert converted["compressed_batch_rows"] is state.batch_rows
     torch.testing.assert_close(
@@ -755,7 +805,7 @@ def _host_batch(*, prefill=False):
         cache.history_length = 0
     metadata = SimpleNamespace(
         sparse_metadata_params=SimpleNamespace(enable_kv_cache_offload=True),
-        sparse_offload_state=SimpleNamespace(prepared=True),
+        sparse_offload_state=SimpleNamespace(prepared=True, queries_per_request=1),
         kv_cache_manager=manager,
         request_ids=[20, 10],
         beam_width=1,

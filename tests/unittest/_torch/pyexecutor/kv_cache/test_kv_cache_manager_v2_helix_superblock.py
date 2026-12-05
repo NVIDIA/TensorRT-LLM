@@ -242,6 +242,9 @@ def test_update_resources_leaves_history_untouched_under_helix() -> None:
         # No lender attached, so a resize has no one to tell.
         _sharing=None,
     )
+    mgr._generation_step_rewind = lambda request, slots: KVCacheManagerV2._generation_step_rewind(
+        mgr, request, slots
+    )
     mgr._generation_history_length = lambda request: KVCacheManagerV2._generation_history_length(
         mgr, request
     )
@@ -513,6 +516,7 @@ def _failing_gen_scheduler(
         enable_recompute_pause=enable_recompute_pause,
         _single_beam=False,
         kv_cache_manager=SimpleNamespace(
+            defers_generation_resume=lambda req: False,
             try_allocate_generation=lambda req: False,
             is_request_active=lambda request_id: True,
             has_cache_tier_below_gpu=has_cache_tier_below_gpu,
