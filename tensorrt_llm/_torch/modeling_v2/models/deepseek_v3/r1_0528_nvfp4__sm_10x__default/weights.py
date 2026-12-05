@@ -84,6 +84,12 @@ import torch
 import torch.nn as nn
 
 from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import eplb_mode, eplb_slots
+from tensorrt_llm._torch.moe.core.trtllm_gen.nvfp4 import (
+    pack_trtllm_gen_nvfp4_fc1_scale,
+    pack_trtllm_gen_nvfp4_fc1_weight,
+    pack_trtllm_gen_nvfp4_fc2_scale,
+    pack_trtllm_gen_nvfp4_fc2_weight,
+)
 
 #: `layers=ALL_LAYERS` is the common case and the default. A sentinel rather
 #: than a lambda so the table reads as data, and rather than `True` so the
@@ -608,7 +614,7 @@ class DeepseekV3DefaultWeights:
             dtype=torch.uint8,
             src=_expert_window("gate_proj.weight", pair_with="up_proj.weight"),
             cut=_rows(_expert_rows),
-            transform=_expert_fc1_w,
+            transform=lambda t, core: pack_trtllm_gen_nvfp4_fc1_weight(t[0], t[1]),
             layers=_moe_layers,
         ),
         W(
@@ -617,7 +623,7 @@ class DeepseekV3DefaultWeights:
             dtype=torch.uint8,
             src=_expert_window("gate_proj.weight_scale", pair_with="up_proj.weight_scale"),
             cut=_rows(_expert_rows),
-            transform=_expert_fc1_s,
+            transform=lambda t, core: pack_trtllm_gen_nvfp4_fc1_scale(t[0], t[1]),
             layers=_moe_layers,
         ),
         W(
@@ -626,7 +632,7 @@ class DeepseekV3DefaultWeights:
             dtype=torch.uint8,
             src=_expert_window("down_proj.weight"),
             cut=_cols(_expert_cols_w),
-            transform=_expert_fc2_w,
+            transform=lambda t, core: pack_trtllm_gen_nvfp4_fc2_weight(t),
             layers=_moe_layers,
         ),
         W(
@@ -635,7 +641,7 @@ class DeepseekV3DefaultWeights:
             dtype=torch.uint8,
             src=_expert_window("down_proj.weight_scale"),
             cut=_cols(_expert_cols_s),
-            transform=_expert_fc2_s,
+            transform=lambda t, core: pack_trtllm_gen_nvfp4_fc2_scale(t),
             layers=_moe_layers,
         ),
         # --- the routed experts' per-tensor scalars, over the whole routing space ---
