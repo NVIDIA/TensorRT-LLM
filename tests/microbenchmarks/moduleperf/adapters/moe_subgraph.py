@@ -10,9 +10,11 @@ from typing import Any, Callable, Iterable, Mapping
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
 from moduleperf.adapters.moe_op import (
     _expand_single,
+    _input_seed,
     _parallel_mapping,
     _rank_parallel,
     _reset_module_handle,
+    _stable_seed,
     _tokens_for_rank,
     _validate_common_row,
     _validate_parallel_geometry,
@@ -75,9 +77,7 @@ class MoeV2SubgraphAdapter:
         _validate_parallel_geometry(config, geometry, allow_tp=False)
         config["local_num_experts"] = geometry.num_experts // config["moe_ep_size"]
         config["local_intermediate_size"] = geometry.intermediate_size
-        v2_inkling2_moe.validate_layout_geometry(
-            geometry.hidden_size, geometry.intermediate_size
-        )
+        v2_inkling2_moe.validate_layout_geometry(geometry.hidden_size, geometry.intermediate_size)
 
         workload = dict(common["workload"])
         workload.update(
@@ -122,12 +122,20 @@ class MoeV2SubgraphAdapter:
         local_expert_offset = ep_rank * local_num_experts
         geometry = v2_inkling2_moe.get_geometry(case.model)
 
-        # Router weights are replicated, so their seed intentionally does not
-        # include the expert-parallel rank.  Expert weights are rank shards and
-        # do include the window identity.
-        router_seed = v2_inkling2_moe.stable_seed(run.candidate_id, "inkling2_router_weights")
-        expert_seed = v2_inkling2_moe.stable_seed(
+        # Synthetic weights follow the same run-seed policy as inputs: one CLI
+        # seed reproduces the complete operand set, while a different run seed
+        # redraws both.  Router weights are replicated, so their seed does not
+        # include the expert-parallel rank; expert shards include the window.
+        router_seed = _stable_seed(
+            "moduleperf-weight",
             run.candidate_id,
+            int(ctx.random_seed),
+            "inkling2_router_weights",
+        )
+        expert_seed = _stable_seed(
+            "moduleperf-weight",
+            run.candidate_id,
+            int(ctx.random_seed),
             "inkling2_expert_weights",
             local_expert_offset,
             local_num_experts,
@@ -192,6 +200,9 @@ class MoeV2SubgraphAdapter:
                 "local_num_experts": local_num_experts,
                 "router": "inkling2_router",
                 "experts": "inkling2_nvfp4_experts",
+                "router_seed": router_seed,
+                "expert_seed": expert_seed,
+                "synthetic_seed_policy": "candidate_id + ctx.random_seed",
             },
         }
         module = _Inkling2Ops(router=inkling2_router, experts=inkling2_nvfp4_experts)
@@ -200,11 +211,10 @@ class MoeV2SubgraphAdapter:
     def make_inputs(self, run: RunSpec, handle: ModuleHandle, ctx: Any) -> InputPack:
         case = run.case
         num_tokens = _tokens_for_rank(case, ctx.rank)
-        # In the TEP-shaped chain every rank routes the same token batch, so the
-        # seed intentionally does not include the rank.
-        input_seed = v2_inkling2_moe.stable_seed(
-            run.candidate_id, "inputs", case.config["routing_seed"]
-        )
+        # routing_seed is part of run.candidate_id through the normalized
+        # requested config.  Rank stays 0 because every rank in the TEP-shaped
+        # chain routes the same replicated token batch.
+        input_seed = _input_seed(run.candidate_id, ctx.random_seed)
         x = v2_inkling2_moe.make_activation(
             geometry=v2_inkling2_moe.get_geometry(case.model),
             num_tokens=num_tokens,
@@ -213,6 +223,7 @@ class MoeV2SubgraphAdapter:
         )
         metadata = {
             "input_seed": input_seed,
+            "run_random_seed": int(ctx.random_seed),
             "num_tokens": num_tokens,
             "activation_layout": {
                 "x": "bf16_rows",

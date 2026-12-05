@@ -294,12 +294,16 @@ def make_activation(
         raise ValueError("num_tokens must be positive")
     torch = _torch()
     generator = torch.Generator(device=device).manual_seed(seed)
-    return torch.randn(
-        (num_tokens, geometry.hidden_size),
-        generator=generator,
-        device=device,
-        dtype=torch.float32,
-    ).to(torch.bfloat16).contiguous()
+    return (
+        torch.randn(
+            (num_tokens, geometry.hidden_size),
+            generator=generator,
+            device=device,
+            dtype=torch.float32,
+        )
+        .to(torch.bfloat16)
+        .contiguous()
+    )
 
 
 def weight_provenance() -> dict[str, Any]:

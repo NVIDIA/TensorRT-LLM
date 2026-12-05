@@ -16,6 +16,13 @@ The layout mirrors the proven in-repo construction rather than re-deriving it:
   ``tests/unittest/_torch/modeling_v2/moe/_fp4_moe_test_utils.py:299-359`` and
   the production call in
   ``tensorrt_llm/_torch/modeling_v2/models/deepseek_v3/r1_0528_nvfp4__sm_10x__default/modeling.py:681-713``.
+
+Input-distribution boundary: the closed P0 CSV grammar has no token or payload
+column for explicit expert ids, so the executable harness exposes ``balanced``,
+``random`` and ``hotspot`` through ``expert_pattern``.  ``fixed_ids`` remains a
+direct recipe API for tests and future recipe-specific configuration; the CSV
+adapter rejects that token rather than silently inventing an unregistered
+schema extension.
 """
 
 from __future__ import annotations
@@ -76,16 +83,14 @@ FP4_MODEL_GEOMETRIES = {
     "fp4_block_scale_moe_runner": Fp4MoeGeometry(
         key="fp4_block_scale_moe_runner",
         geometry_source=(
-            "tensorrt_llm/_torch/modeling_v2/catalog/moe/"
-            "fp4_block_scale_moe_runner.py:131-152"
+            "tensorrt_llm/_torch/modeling_v2/catalog/moe/fp4_block_scale_moe_runner.py:131-152"
         ),
         **R1_GEOMETRY,
     ),
     "deepseek_r1_nvfp4": Fp4MoeGeometry(
         key="deepseek_r1_nvfp4",
         geometry_source=(
-            "tensorrt_llm/_torch/modeling_v2/catalog/moe/"
-            "fp4_block_scale_moe_runner.py:131-152"
+            "tensorrt_llm/_torch/modeling_v2/catalog/moe/fp4_block_scale_moe_runner.py:131-152"
         ),
         **R1_GEOMETRY,
     ),

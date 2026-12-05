@@ -6,11 +6,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
+from dataclasses import replace
 from typing import Any, Callable, Iterable, Mapping, Optional
 
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
 from moduleperf.recipes import v2_moe_fp4
+
+try:
+    from moduleperf.inputs.synthetic import input_seed as _core_input_seed
+    from moduleperf.inputs.synthetic import stable_seed as _core_stable_seed
+    from moduleperf.specs import make_candidate_id as _core_make_candidate_id
+    from moduleperf.specs import requested_config_for_case as _core_requested_config_for_case
+except ModuleNotFoundError as exc:
+    if exc.name not in {"moduleperf.inputs", "moduleperf.inputs.synthetic", "moduleperf.specs"}:
+        raise
+    _core_input_seed = None
+    _core_stable_seed = None
+    _core_make_candidate_id = None
+    _core_requested_config_for_case = None
 
 MOE_CSV_COLUMNS = (
     "case_id",
@@ -53,6 +68,106 @@ MOE_CSV_COLUMNS = (
 _FP4_OP_NAME = "fp4_block_scale_moe_runner"
 _DEFAULT_ACTIVATION_GLOBAL_SCALE = 137.0
 _DEFAULT_FC2_GLOBAL_SCALE = 1.0 / 32.0
+_MAX_SEED = (1 << 31) - 1
+_CONTROL_CONFIG_KEYS = frozenset({"search", "max_configs", "time_budget_minutes", "isolation"})
+_SAFE_ID_CHARS = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+# These fallbacks implement the core canonicalization contract for the
+# scalar/container values used here when only the MoE slice is present.  When
+# the core package is importable, the functions above are always used instead.
+def _canonicalize(value: Any, *, omit_none: bool) -> Any:
+    if isinstance(value, Mapping):
+        items = []
+        for key in sorted(value, key=str):
+            item = value[key]
+            if omit_none and item is None:
+                continue
+            items.append((str(key), _canonicalize(item, omit_none=omit_none)))
+        return dict(items)
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize(item, omit_none=omit_none) for item in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted((_canonicalize(item, omit_none=omit_none) for item in value), key=repr)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite float {value!r} cannot be canonicalized")
+        return value
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(
+        _canonicalize(value, omit_none=True),
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+
+
+def _fallback_stable_seed(*parts: Any) -> int:
+    payload = _canonical_json(list(parts)).encode("utf-8")
+    digest = hashlib.blake2b(payload, digest_size=8).digest()
+    return 1 + (int.from_bytes(digest, "big") % (_MAX_SEED - 1))
+
+
+def _stable_seed(*parts: Any) -> int:
+    if _core_stable_seed is not None:
+        return _core_stable_seed(*parts)
+    return _fallback_stable_seed(*parts)
+
+
+def _input_seed(candidate_id: str, random_seed: int) -> int:
+    if _core_input_seed is not None:
+        return _core_input_seed(candidate_id, random_seed, rank=0)
+    return _fallback_stable_seed("moduleperf-input", candidate_id, int(random_seed), 0)
+
+
+def _compact(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(key): _compact(item) for key, item in value.items() if item is not None}
+    if isinstance(value, (list, tuple)):
+        return [_compact(item) for item in value]
+    return value
+
+
+def _fallback_requested_config_for_case(case: CaseSpec) -> dict[str, Any]:
+    requested = {
+        "module": case.module,
+        "impl": case.impl,
+        "model": case.model,
+        "recipe": case.recipe,
+        "world_size": int(case.world_size),
+        "phase": case.phase,
+    }
+    requested.update(dict(case.workload))
+    requested.update(
+        {key: value for key, value in dict(case.config).items() if key not in _CONTROL_CONFIG_KEYS}
+    )
+    return _compact(requested)
+
+
+def _safe_id_part(value: Any) -> str:
+    text = str(value or "custom").strip()
+    text = _SAFE_ID_CHARS.sub("-", text).strip("-")
+    return text or "custom"
+
+
+def _fallback_short_config_hash(requested_config: Mapping[str, Any]) -> str:
+    canonical = _canonical_json(requested_config)
+    return hashlib.blake2b(canonical.encode("utf-8"), digest_size=6).hexdigest()
+
+
+def _fallback_make_candidate_id(case: CaseSpec, requested_config: Mapping[str, Any]) -> str:
+    digest = _fallback_short_config_hash(requested_config)
+    model_or_op = case.model or case.recipe or "custom"
+    return (
+        f"{_safe_id_part(case.module)}__{_safe_id_part(case.impl)}__"
+        f"{_safe_id_part(model_or_op)}__ws{int(case.world_size)}__"
+        f"tok{int(case.workload['num_tokens'])}__{digest}__time"
+    )
 
 
 def _text(row: Mapping[str, str], key: str) -> str:
@@ -359,30 +474,18 @@ def _tokens_for_rank(case: CaseSpec, rank: int) -> int:
 
 
 def _requested_config(case: CaseSpec) -> dict[str, Any]:
-    requested = {
-        "impl": case.impl,
-        "model": case.model,
-        "recipe": case.recipe,
-        "world_size": case.world_size,
-    }
-    requested.update(case.workload)
-    requested.update(case.config)
-    return requested
+    """Return the normalized series identity for this measured candidate."""
+    if _core_requested_config_for_case is not None:
+        return _core_requested_config_for_case(case)
+    return _fallback_requested_config_for_case(case)
 
 
 def _candidate_id(case: CaseSpec, requested_config: Mapping[str, Any], display_name: str) -> str:
-    normalized = json.dumps(
-        requested_config,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    )
-    digest = hashlib.blake2b(normalized.encode("utf-8"), digest_size=6).hexdigest()
-    display = re.sub(r"[^A-Za-z0-9_.-]+", "_", display_name)
-    return (
-        f"{case.module}__{case.impl}__{display}__ws{case.world_size}"
-        f"__tok{case.workload['num_tokens']}__{digest}__time"
-    )
+    """Build the core candidate id while displaying the measured op/chain name."""
+    identity_case = replace(case, model=display_name)
+    if _core_make_candidate_id is not None:
+        return _core_make_candidate_id(identity_case, requested_config)
+    return _fallback_make_candidate_id(identity_case, requested_config)
 
 
 def _expand_single(case: CaseSpec, *, display_name: str) -> Iterable[RunSpec]:
@@ -460,9 +563,7 @@ class MoeV2OpAdapter:
         _validate_parallel_geometry(config, geometry, allow_tp=True)
         config["local_num_experts"] = geometry.num_experts // config["moe_ep_size"]
         config["local_intermediate_size"] = geometry.intermediate_size // config["moe_tp_size"]
-        v2_moe_fp4.validate_layout_geometry(
-            geometry.hidden_size, config["local_intermediate_size"]
-        )
+        v2_moe_fp4.validate_layout_geometry(geometry.hidden_size, config["local_intermediate_size"])
 
         workload = dict(common["workload"])
         workload.update(
@@ -503,8 +604,14 @@ class MoeV2OpAdapter:
         local_num_experts = case.config["local_num_experts"]
         local_expert_offset = ep_rank * local_num_experts
         geometry = v2_moe_fp4.get_geometry(case.model)
-        weight_seed = v2_moe_fp4.stable_seed(
+        # Synthetic weights follow the same run-seed policy as inputs: one CLI
+        # seed reproduces the complete operand set, while a different run seed
+        # redraws both.  Window and TP coordinates stay in the weight seed so
+        # rank shards remain distinct.
+        weight_seed = _stable_seed(
+            "moduleperf-weight",
             run.candidate_id,
+            int(ctx.random_seed),
             "fp4_weights",
             local_expert_offset,
             local_num_experts,
@@ -579,6 +686,8 @@ class MoeV2OpAdapter:
                 "intermediate_size": weights["intermediate_size"],
                 "local_expert_offset": local_expert_offset,
                 "local_num_experts": local_num_experts,
+                "weight_seed": weight_seed,
+                "synthetic_seed_policy": "candidate_id + ctx.random_seed",
             },
         }
         return ModuleHandle(
@@ -588,12 +697,10 @@ class MoeV2OpAdapter:
     def make_inputs(self, run: RunSpec, handle: ModuleHandle, ctx: Any) -> InputPack:
         case = run.case
         num_tokens = _tokens_for_rank(case, ctx.rank)
-        # EP/TP ranks in the measured op see the same pre-routed token batch
-        # (attention DP is outside the P0 contract), so the input seed is
-        # intentionally rank-independent.
-        input_seed = v2_moe_fp4.stable_seed(
-            run.candidate_id, "inputs", case.config["routing_seed"]
-        )
+        # routing_seed is part of run.candidate_id through the normalized
+        # requested config.  Rank stays 0 because EP/TP ranks in this P0 batch
+        # measure the same replicated pre-routed token batch.
+        input_seed = _input_seed(run.candidate_id, ctx.random_seed)
         hidden_states, hidden_states_scale = v2_moe_fp4.make_activation(
             num_tokens=num_tokens,
             hidden_size=case.workload["hidden_size"],
@@ -610,6 +717,7 @@ class MoeV2OpAdapter:
         )
         metadata = {
             "input_seed": input_seed,
+            "run_random_seed": int(ctx.random_seed),
             "num_tokens": num_tokens,
             "activation_layout": v2_moe_fp4.activation_provenance(),
             "routing": {
