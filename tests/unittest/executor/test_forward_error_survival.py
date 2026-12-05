@@ -645,15 +645,14 @@ def test_pp_shutdown_discards_unhandled_microbatch_and_retires_id(
         rank=int(peer_owned),
         pp_rank=0,
         pp_size=2,
-        tp_size=1,
+        tp_size=2 if peer_owned else 1,
         cp_size=1,
         world_size=4 if peer_owned else 2,
         is_first_pp_rank=True,
         mapping=SimpleNamespace(pp_rank=0, cp_rank=0),
     )
     executor.enable_attention_dp = peer_owned
-    if peer_owned:
-        executor.scheduler = Mock()
+    assert executor._pp_rank_schedules()
     executor._pp_rebalance_drain_iters = None
     executor.num_micro_batches = 2
     executor.unhandled_batch_counter = 0

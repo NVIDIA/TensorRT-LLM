@@ -383,6 +383,34 @@ def test_enqueue_shutdown_request(executor_queue):
     assert item.is_shutdown_request
 
 
+def test_shutdown_closes_admission_before_fast_consumer_sees_sentinel(
+        executor_queue, monkeypatch):
+    observed = []
+    consumed = threading.Event()
+
+    def consume_shutdown():
+        item = executor_queue.request_queue.get(timeout=5)
+        observed.append((item.is_shutdown_request, executor_queue.active))
+        consumed.set()
+
+    consumer = threading.Thread(target=consume_shutdown)
+    consumer.start()
+    original_put = executor_queue.request_queue.put
+
+    def put_then_wait(item):
+        original_put(item)
+        assert consumed.wait(timeout=5)
+
+    monkeypatch.setattr(executor_queue.request_queue, "put", put_then_wait)
+    try:
+        executor_queue.enqueue_shutdown_request()
+    finally:
+        consumer.join(timeout=5)
+
+    assert not consumer.is_alive()
+    assert observed == [(True, False)]
+
+
 def test_enqueue_request_after_shutdown(executor_queue):
     """Test that enqueuing fails after shutdown."""
     executor_queue.enqueue_shutdown_request()

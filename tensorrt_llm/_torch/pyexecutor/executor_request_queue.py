@@ -600,8 +600,8 @@ class ExecutorRequestQueue:
 
     def enqueue_shutdown_request(self):
         with self.enqueue_lock:
-            self.request_queue.put(RequestQueueItem(SHUTDOWN_REQUEST_ID))
             self.active = False
+            self.request_queue.put(RequestQueueItem(SHUTDOWN_REQUEST_ID))
 
     def can_enqueue_request(self) -> bool:
         with self.enqueue_lock:
