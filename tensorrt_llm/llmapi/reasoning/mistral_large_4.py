@@ -50,6 +50,8 @@ class MistralLarge4ReasoningParser(BaseReasoningParser):
     """
 
     needs_raw_special_tokens = True
+    # The content it returns has the final </s> removed already; see apply_tool_parser.
+    drops_final_eos = True
 
     THINK_START = "[THINK]"
     THINK_END = "[/THINK]"

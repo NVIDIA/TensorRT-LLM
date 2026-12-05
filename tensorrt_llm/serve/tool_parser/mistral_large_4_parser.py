@@ -125,12 +125,17 @@ class MistralLarge4ToolParser(BaseToolParser):
         self._state = _CONTENT
         self._held_space = ""
         self._arguments = _Arguments()
+        # Drop a final </s>. The serving glue clears this when the reasoning parser ran
+        # first and already dropped it, so a literal </s> just before it is kept.
+        self.drop_final_eos = True
 
     def has_tool_call(self, text: str) -> bool:
         return TOOL_CALLS in text
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
-        result = MistralLarge4ToolParser()._feed(text, final=True)
+        parser = MistralLarge4ToolParser()
+        parser.drop_final_eos = self.drop_final_eos
+        result = parser._feed(text, final=True)
         calls: List[ToolCallItem] = []
         for item in result.calls:
             if item.name is None:
@@ -163,7 +168,7 @@ class MistralLarge4ToolParser(BaseToolParser):
 
     def _feed(self, text: str, final: bool) -> StreamingParseResult:
         self._buffer += text
-        if final and self._buffer.endswith(EOS):
+        if final and self.drop_final_eos and self._buffer.endswith(EOS):
             self._buffer = self._buffer[: -len(EOS)]
         content: List[str] = []
         calls: List[ToolCallItem] = []

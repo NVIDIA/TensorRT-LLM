@@ -222,6 +222,9 @@ LITERAL_EOS_CASES = [
         "Close the turn with </s>.",
         [],
     ),
+    # A literal </s> right before the end of sequence is dropped only once.
+    ("<s>x</s></s>", "", "<s>x</s>", []),
+    ("[THINK]a[/THINK]<s>x</s></s>", "a", "<s>x</s>", []),
 ]
 
 
