@@ -1087,7 +1087,9 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
         """Test NVFP4 with CuTe DSL blockscaling mm (GEMM+SwiGLU fusion for shared experts)."""
         sm_version = get_sm_version()
         if not is_sm_100f(sm_version):
-            pytest.skip("CuTe DSL blockscaling mm only supports SM 100 family")
+            pytest.skip(
+                "CuTe DSL NVFP4 GEMM+SwiGLU act fusion supports the SM 100 family only"
+            )
 
         kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.9)
         torch_compile_config = _get_default_torch_compile_config(torch_compile)
@@ -1139,7 +1141,9 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
         """Test NVFP4 4 GPUs with CuTe DSL blockscaling mm (GEMM+SwiGLU fusion for shared experts)."""
         sm_version = get_sm_version()
         if not is_sm_100f(sm_version):
-            pytest.skip("CuTe DSL blockscaling mm only supports SM 100 family")
+            pytest.skip(
+                "CuTe DSL NVFP4 GEMM+SwiGLU act fusion supports the SM 100 family only"
+            )
 
         kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.9)
         torch_compile_config = _get_default_torch_compile_config(torch_compile)
