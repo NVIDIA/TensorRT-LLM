@@ -102,8 +102,9 @@ def _sm103(device_index: int) -> bool:
     return torch.cuda.get_device_capability(device_index) == (10, 3)
 
 
-# The roles ``TLLM_DSPARK_DRAFT_FP8=1`` reads as FP8: each streams 15 MB or more per GEMM as BF16. q_b (2.4 MB)
-# stays in L2 between steps and keeps its BF16 kernel.
+# The roles ``TLLM_DSPARK_DRAFT_FP8=1`` reads as FP8: each streams 15 MB or more per GEMM as BF16. q_b keeps its
+# BF16 kernel: a TP rank's shard (2.4 MB) stays in L2 between steps, and on a Helix decode rank, which projects
+# all heads (38 MB), an FP8 copy shortened the GEMM but not the decode step.
 _FP8_ROLES = frozenset({"q_kv_a", "gate_up", "down", "o_proj", "ctx_latent", "lm_head"})
 # BF16 weight (storage address, rows, columns) -> (the weight, its FP8 copy). An entry keeps its weight alive, so
 # the address stays that weight's.

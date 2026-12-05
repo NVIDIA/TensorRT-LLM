@@ -286,6 +286,8 @@ l0_b200:
   - unittest/_torch/speculative/test_lilicorr_loading.py
   - unittest/_torch/speculative/test_dspark_cute_dsl_attention.py
   - unittest/_torch/speculative/test_dspark_cute_dsl_rmsnorm_rope.py
+  # FP8 weight copies of the DSpark drafter's projections (FP8 block-scale GEMMs).
+  - unittest/_torch/speculative/test_dspark_draft_fp8.py
   # Fused strict acceptance and DFlash paged-latent drafter bookkeeping vs
   # their eager paths.
   - unittest/_torch/speculative/test_spec_tail_kernels.py
