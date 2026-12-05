@@ -5,6 +5,7 @@
 ``TLLM_K31_LOAD_QUANTIZE=1`` selects NVFP4 experts and block-scaled FP8 attention.
 ``TLLM_K31_LOAD_QUANTIZE=kda`` selects block-scaled FP8 for the KDA q/k/v/g/o projections
 only: the routed experts and every other projection keep the checkpoint precision.
+``TLLM_K31_LOAD_QUANTIZE=kda+mla_o`` adds the output projection of the MLA layers to ``kda``.
 The adapter owns source-format handling; runtime modules use the native loaders.
 """
 
@@ -46,6 +47,10 @@ class _Scope(NamedTuple):
 _SCOPES = {
     "1": _Scope(experts=True, kda_projections=_KDA_PROJECTIONS, mla_projections=_MLA_PROJECTIONS),
     "kda": _Scope(experts=False, kda_projections=_KDA_FP8_PROJECTIONS, mla_projections=()),
+    # The MLA output projection is the row-parallel GEMM the KDA one is: same shape, same kernels.
+    "kda+mla_o": _Scope(
+        experts=False, kda_projections=_KDA_FP8_PROJECTIONS, mla_projections=("o_proj",)
+    ),
 }
 
 

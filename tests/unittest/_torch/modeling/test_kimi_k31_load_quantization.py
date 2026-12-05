@@ -78,6 +78,7 @@ def _attention_keys(*names):
         ("1", False, True),
         ("1", True, False),
         ("kda", False, True),
+        ("kda+mla_o", False, True),
     ],
 )
 def test_k31_construction_switch(monkeypatch, setting, native, converts, ssm_dtype):
@@ -122,13 +123,16 @@ def test_k31_construction_switch(monkeypatch, setting, native, converts, ssm_dty
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("setting,mla_converted", [("kda", ()), ("kda+mla_o", ("o_proj",))])
 @pytest.mark.parametrize("kda", [True, False])
-def test_k31_kda_scope_resolves_everything_else_as_the_source(monkeypatch, kda):
-    monkeypatch.setenv("TLLM_K31_LOAD_QUANTIZE", "kda")
+def test_k31_kda_scope_resolves_everything_else_as_the_source(
+    monkeypatch, kda, setting, mla_converted
+):
+    monkeypatch.setenv("TLLM_K31_LOAD_QUANTIZE", setting)
     # A source checkpoint excludes attention from its quantization; the rewrite drops that list.
     config = _config(kda=kda, exclude_modules=["*self_attn*"])
     adapter = K31LoadQuantization.configure(config)
-    converted = _KDA_FP8_NAMES if kda else ()
+    converted = _KDA_FP8_NAMES if kda else mla_converted
     assert set(config.quant_config_dict) == _attention_keys(*converted)
     assert adapter.attention_keys == {f"{name}.weight" for name in config.quant_config_dict}
     assert not adapter.convert_experts
@@ -141,7 +145,7 @@ def test_k31_kda_scope_resolves_everything_else_as_the_source(monkeypatch, kda):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("setting,accepted", [("1", False), ("kda", True)])
+@pytest.mark.parametrize("setting,accepted", [("1", False), ("kda", True), ("kda+mla_o", True)])
 def test_k31_moe_backend_limit_follows_scope(monkeypatch, setting, accepted):
     # Only the expert conversion is limited to the TRTLLM and CUTLASS MoE backends.
     monkeypatch.setenv("TLLM_K31_LOAD_QUANTIZE", setting)
@@ -154,7 +158,7 @@ def test_k31_moe_backend_limit_follows_scope(monkeypatch, setting, accepted):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("setting", ["1", "kda"])
+@pytest.mark.parametrize("setting", ["1", "kda", "kda+mla_o"])
 def test_k31_prepare_weights_follows_scope(monkeypatch, setting):
     monkeypatch.setenv("TLLM_K31_LOAD_QUANTIZE", setting)
     adapter = K31LoadQuantization.configure(_config())
@@ -170,7 +174,7 @@ def test_k31_prepare_weights_follows_scope(monkeypatch, setting):
     }
     weights = adapter.prepare_weights(llm, source)
     # The routed experts stream through the native loader unless the scope converts them.
-    assert (layer.block_sparse_moe.expert_ckpt_spec is native_spec) == (setting == "kda")
+    assert (layer.block_sparse_moe.expert_ckpt_spec is native_spec) == (setting != "1")
     for name in _KDA_NAMES:
         key = f"model.layers.0.self_attn.{name}.weight"
         if name in converted:
@@ -260,7 +264,7 @@ def test_attention_conversion_handles_partial_and_zero_blocks():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not is_sm_100f(), reason="requires Blackwell")
-@pytest.mark.parametrize("setting", ["1", "kda"])
+@pytest.mark.parametrize("setting", ["1", "kda", "kda+mla_o"])
 @pytest.mark.parametrize("kda", [True, False])
 @pytest.mark.parametrize("tp,rank", [(1, 0), (2, 1)])
 def test_k31_wrapper_loads_bf16_attention_into_fp8(monkeypatch, setting, kda, tp, rank):
@@ -286,7 +290,9 @@ def test_k31_wrapper_loads_bf16_attention_into_fp8(monkeypatch, setting, kda, tp
     monkeypatch.setenv("TLLM_K31_LOAD_QUANTIZE", setting)
     model = KimiK31ForConditionalGeneration(_config(kda=kda))
     model.load_weights({"language_model." + key: value for key, value in checkpoint.items()})
-    assert len(declared) == ((8 if kda else 6) if setting == "1" else (5 if kda else 0))
+    # Converted projections of a KDA layer and of an MLA layer.
+    counts = {"1": (8, 6), "kda": (5, 0), "kda+mla_o": (5, 1)}[setting]
+    assert len(declared) == counts[0 if kda else 1]
 
     # Load an independently prepared native-FP8 checkpoint through the same text model.
     reference = _model(kda=kda, tp_size=tp, tp_rank=rank, quantized=tuple(declared))

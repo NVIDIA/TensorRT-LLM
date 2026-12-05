@@ -23,7 +23,7 @@ from ...attention.backends import AttentionMetadata, TrtllmAttention
 from ...attention.backends.interface import PositionalEmbeddingParams, RopeParams
 from ...attention.mla import MLA
 from ...distributed import AllReduceParams
-from ...distributed.ops import push_bf16_projection
+from ...distributed.ops import push_bf16_projection, push_fp8_projection
 from ...flashinfer_utils import IS_FLASHINFER_AVAILABLE, get_env_enable_pdl
 from ...model_config import ModelConfig
 from ...pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
@@ -635,9 +635,12 @@ class KimiK3MLAAttention(MLA):
             target is not None
             and not helix_dp
             and attn_output.dim() == 2
-            and push_bf16_projection(attn_output, self.o_proj.weight, target)
+            and (
+                push_bf16_projection(attn_output, self.o_proj.weight, target)
+                or push_fp8_projection(attn_output, self.o_proj, target)
+            )
         ):
-            # BF16 o_proj push GEMM: o_proj stored its rows into the Lamport slots of the
+            # BF16 (or FP8) o_proj push GEMM: o_proj stored its rows into the Lamport slots of the
             # all-reduce the runtime defers to A_mid; the runtime returns its LamportPending.
             return target.output
         return super()._project_output_impl(
