@@ -37,6 +37,10 @@ from .helix_fused_value import get_helix_fused_value, helix_fused_value_rows
 from .output_gate import sigmoid_gate_mul
 from .vup_gate import VUP_GATE_MAX_ROWS, vup_gate
 
+#: Opt-in switch of the q_a norm's release at launch for FP8 block-scale [q_b | wq_b] rows
+#: (``KimiK3MLAAttention._k31_q_norm_release_fp8``).
+Q_NORM_RELEASE_FP8_ENV = "TRTLLM_KIMI_K31_Q_NORM_RELEASE_FP8"
+
 
 def _make_pos_embd_params(
     *,
@@ -168,6 +172,10 @@ class KimiK3MLAAttention(MLA):
     # projections for it (TLLM_K31_LOAD_QUANTIZE=kda+mla); a layer that got its FP8 projections otherwise
     # keeps its indexer in BF16 and stays unpacked.
     dsa_pack_fp8_projections: bool = False
+    # Whether the DSA q_a_layernorm also releases, at launch, the FP8 block-scale GEMM for few rows that runs on
+    # its output where the layer's [q_b | wq_b] rows are FP8 block-scale rows (_packed_q_b_runs_fp8_low_m). Opt-in:
+    # TRTLLM_KIMI_K31_Q_NORM_RELEASE_FP8=1; set in __init__ beside _k31_q_norm_release.
+    _k31_q_norm_release_fp8: bool = False
 
     def __init__(
         self,
@@ -314,6 +322,13 @@ class KimiK3MLAAttention(MLA):
         # activation after) releases that GEMM at launch (q_norm_pdl, the same bits), so its weight stages fill while
         # the norm runs.
         self._k31_q_norm_release = sparse_config is not None and role != "context"
+        # Opt-in (TRTLLM_KIMI_K31_Q_NORM_RELEASE_FP8=1, off by default): the same release where the [q_b | wq_b]
+        # rows are FP8 block-scale rows. The GEMM behind the norm is then the FP8 block-scale GEMM for few rows,
+        # which also streams its weight before its griddepcontrol.wait and reads the activation after it; without
+        # the release it launches only when the norm has finished. The norm's output keeps its bits.
+        self._k31_q_norm_release_fp8 = (
+            self._k31_q_norm_release and os.environ.get(Q_NORM_RELEASE_FP8_ENV, "0") == "1"
+        )
         # Generation server under Helix (every head on every rank, the MNNVL exchange, no attention DP): a
         # generation step of at most this many query rows exchanges its latent partials, combines them, applies the
         # V up-projection and the packed output gate as one kernel (_helix_fused_value_override) instead of the V
@@ -674,6 +689,22 @@ class KimiK3MLAAttention(MLA):
         choice = next((c for bound, c in bounds if rows <= bound), None) if bounds else None
         return choice is not None and choice[0] == "tgv"
 
+    def _packed_q_b_runs_fp8_low_m(self, rows: int) -> bool:
+        """Whether the GEMMs on the DSA q_a norm of ``rows`` rows are the FP8 block-scale GEMM for few rows.
+
+        FP8 block-scale [q_b | wq_b] rows run as two GEMMs on the norm's output, the MLA rows and the indexer
+        rows; which of the two follows the norm depends on the path (``_project_packed_q``, ``forward_dsa_proj``).
+        True, with the opt-in, when the GEMM for few rows is selected for both: its low-M kernel streams the
+        weight before its ``griddepcontrol.wait`` and loads the activation after it, and its mid-M path starts
+        with a quantization kernel that reads the activation after its own wait.
+        """
+        packed_q = getattr(self, "dsa_packed_q_weight", None)
+        if not self._k31_q_norm_release_fp8 or not isinstance(packed_q, Fp8PackedRows):
+            return False
+        num_mla_q = packed_q.shape[0] - self.mqa.indexer.wq_b.weight.shape[0]
+        parts = (packed_q[:num_mla_q], packed_q[num_mla_q:])
+        return all(1 <= rows <= part.low_m.max_m for part in parts)
+
     def _q_a_layernorm_maybe_fused(self, q: torch.Tensor, return_norm_out: bool = False):
         norm = self.q_a_layernorm
         if (
@@ -682,10 +713,12 @@ class KimiK3MLAAttention(MLA):
             and self._runs_flashinfer_rmsnorm(norm)
             and get_env_enable_pdl()
             and self._resolve_qa_fused_scale() is None
-            and self._packed_q_b_runs_tgv(q.shape[0])
+            and (
+                self._packed_q_b_runs_tgv(q.shape[0]) or self._packed_q_b_runs_fp8_low_m(q.shape[0])
+            )
         ):
             # The DSA projection's norm: its only programmatic dependent is the packed q_b GEMM (the planned TGV
-            # GEMM).
+            # GEMM, or with the opt-in the FP8 block-scale GEMM for few rows).
             from .q_norm_pdl import can_use, rmsnorm_release_at_launch
 
             if can_use(q, norm.weight):

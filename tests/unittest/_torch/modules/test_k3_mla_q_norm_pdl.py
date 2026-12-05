@@ -87,3 +87,58 @@ def test_graph_chain_with_pdl_gemms():
         graph.replay()
         torch.cuda.synchronize()
         assert torch.equal(qb, ref)
+
+
+@pytest.mark.parametrize("m", [1, 6, 24, 48, 96])
+def test_graph_chain_with_fp8_low_m_gemms(m):
+    """In a CUDA graph between FP8 block-scale GEMMs for few rows (hidden rows -> norm -> indexer rows -> MLA
+    rows), the released norm changes no result: every replay, on new inputs, equals the chain with FlashInfer's
+    norm."""
+    from flashinfer.norm import rmsnorm
+
+    from tensorrt_llm._torch.kernels.blackwell.dspark_draft_gemm_push import ensure_cute_runtime
+    from tensorrt_llm._torch.modules.fp8_packed_rows import Fp8PackedRows
+    from tensorrt_llm._torch.modules.kimi_k3_mla import q_norm_pdl
+
+    ensure_cute_runtime()
+    gen = torch.Generator(device="cuda").manual_seed(11 + m)
+    k, n_mla, n_index = 7168, 3072, 8192
+
+    def weight(n, kk):
+        return (torch.randn((n, kk), device="cuda", generator=gen) * 0.02).to(torch.bfloat16)
+
+    hidden_rows = Fp8PackedRows.pack([weight(2304, k)])
+    q_rows = Fp8PackedRows.pack([weight(n_mla, 1536), weight(n_index, 1536)])
+    mla_rows, index_rows = q_rows[:n_mla], q_rows[n_mla:]
+    if min(part.low_m.max_m for part in (hidden_rows, mla_rows, index_rows)) < m:
+        pytest.skip("the FP8 block-scale GEMM for few rows is not selected for these rows here")
+    norm_w = (1 + 0.1 * torch.randn(1536, device="cuda", generator=gen)).to(torch.bfloat16)
+    x = torch.randn((m, k), device="cuda", generator=gen).to(torch.bfloat16)
+
+    def step(norm):
+        qr = norm(hidden_rows.linear(x)[:, :1536])
+        return index_rows.linear(qr), mla_rows.linear(qr)
+
+    def plain(t):
+        return rmsnorm(t, norm_w, 1e-6, enable_pdl=True)
+
+    def released(t):
+        assert q_norm_pdl.can_use(t, norm_w)
+        return q_norm_pdl.rmsnorm_release_at_launch(t, norm_w, 1e-6)
+
+    want = step(plain)
+    got = step(released)
+    torch.cuda.synchronize()
+    assert all(torch.equal(a, b) for a, b in zip(got, want))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = step(released)
+    for _ in range(8):
+        x.copy_(torch.randn((m, k), device="cuda", generator=gen).to(torch.bfloat16))
+        want = step(plain)
+        torch.cuda.synchronize()
+        for t in out:
+            t.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert all(torch.equal(a, b) for a, b in zip(out, want))
