@@ -555,6 +555,14 @@ private:
     //! slot floors off it.
     [[nodiscard]] size_t minQuotaForLevel(CacheLevel level) const;
 
+    //! Raise the hot-level slot floors (the ones built from the construction constraints, which
+    //! slotCountsForLevel and constrainPoolGroupRatio clamp rebalancing targets to) to what `batch` needs,
+    //! scaled by 1/maxUtilForResume like the construction constraints. Each raised floor is capped at the
+    //! group's current slot count, so the current layout stays feasible and nothing has to move. Floors
+    //! never drop. Returns the resulting hot-level floors.
+    TypedVec<PoolGroupIndex, SlotCount> raiseHotMinSlots(
+        BatchDesc const& batch, int tokensPerBlock, float maxUtilForResume);
+
     //! Slot counts `quota` buys at `ratio`, for a level that exists. Fixed hot-tier groups keep
     //! their fixed slot count.
     [[nodiscard]] TypedVec<PoolGroupIndex, SlotCount> slotCountsForLevel(
@@ -729,8 +737,9 @@ private:
     TypedVec<CacheLevel, TypedVec<PoolGroupIndex, SlotDesc>> mSlotDescLists;
     // Slot sizes per (level, pool group), built from mSlotDescLists.
     TypedVec<CacheLevel, TypedVec<PoolGroupIndex, TypedVec<PoolIndex, size_t>>> mSlotSizes;
-    //! Hot-level slot floors, from the batch constraints and scaled by 1/maxUtilForResume. A
-    //! fixed-capacity group's floor is its fixed slot count.
+    //! Hot-level slot floors: the batch constraints (warmup, model constraints) scaled by
+    //! 1/maxUtilForResume, the structural window floors, a fixed-capacity group's fixed slot count,
+    //! and whatever raiseHotMinSlots() adds after construction. Rebalancing never goes below them.
     TypedVec<PoolGroupIndex, SlotCount> mHotMinSlots;
     //! Hot-level fixed slot counts, one entry per pool group.
     FixedSlotCounts mFixedSlots;
