@@ -5078,6 +5078,39 @@ class TestNemotron35SuperVLToolParserFactory:
 
         assert resolve_auto_tool_parser(str(model_dir)) == "qwen3_coder"
 
+    @pytest.mark.parametrize(
+        ("chat_template", "expected"),
+        [
+            # Nemotron 3 Nano/Super write the Qwen3-Coder XML shape.
+            pytest.param(
+                "<tool_call>\n<function=example_function_name>\n"
+                "<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+                "</function>\n</tool_call>",
+                "qwen3_coder",
+                id="nemotron-3",
+            ),
+            # Nemotron Nano 2 shares nemotron_h but writes <TOOLCALL> JSON.
+            pytest.param(
+                '<TOOLCALL>[{"name": "fn", "arguments": {}}]</TOOLCALL>',
+                None,
+                id="nemotron-nano-2",
+            ),
+            pytest.param(None, None, id="no-template"),
+        ],
+    )
+    def test_auto_detect_nemotron_h(self, tmp_path, chat_template, expected):
+        """`nemotron_h` resolves from the chat template, not the type."""
+        from tensorrt_llm.serve.tool_parser.tool_parser_factory import \
+            resolve_auto_tool_parser
+        model_dir = tmp_path / "Nemotron"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(
+            json.dumps({"model_type": "nemotron_h"}))
+        if chat_template is not None:
+            (model_dir / "chat_template.jinja").write_text(chat_template)
+
+        assert resolve_auto_tool_parser(str(model_dir)) == expected
+
 
 # ============================================================================
 # Integration Tests
