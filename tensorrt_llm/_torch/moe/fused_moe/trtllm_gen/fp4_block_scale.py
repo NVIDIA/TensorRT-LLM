@@ -301,6 +301,7 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
             decode_spare_sms=self._concurrent_sm_reserve,
             routing_tables=ctx.routing_tables,
             cute_fc2_rows=self.cute_fc2_rows,
+            sm103_lowm_moe_rows=self.sm103_lowm_moe_rows,
             **dynamic_kwargs,
         )
 
