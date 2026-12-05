@@ -176,9 +176,11 @@ async def test_http_failure_reaches_paired_worker_abort(
     sibling_started = asyncio.Event()
     engine_cancelled = asyncio.Event()
     sibling_finished = asyncio.Event()
-    engine = mock.Mock()
+    engine = mock.Mock(spec=["can_enqueue_requests", "cancel_request", "cancel_request_for_client"])
     engine.can_enqueue_requests.return_value = True
-    engine.cancel_request.side_effect = lambda request_id: engine_cancelled.set()
+    engine.cancel_request_for_client.side_effect = (
+        lambda request_id, client_id: engine_cancelled.set()
+    )
     worker = object.__new__(BaseWorker)
     worker.doing_shutdown = True
     worker.engine = engine
@@ -316,7 +318,8 @@ async def test_http_failure_reaches_paired_worker_abort(
 
             await asyncio.wait_for(engine_cancelled.wait(), timeout=3)
             await asyncio.wait_for(sibling_finished.wait(), timeout=3)
-            engine.cancel_request.assert_called_once_with(101)
+            engine.cancel_request_for_client.assert_called_once_with(101, 42)
+            engine.cancel_request.assert_not_called()
             assert failed_requests == 1
             assert promise.aborted()
             assert not promise.finished

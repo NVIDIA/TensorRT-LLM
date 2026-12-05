@@ -341,6 +341,33 @@ def test_enqueue_cancel_request(executor_queue):
     assert item.is_canceled_request
 
 
+def test_cancel_request_tracks_the_admission_after_id_reuse(integration_queue):
+    request_id = 1 << 40
+    prior_request = _native_request(request_id)
+    prior_request.client_id = 101
+    integration_queue.enqueue_request(prior_request)
+    prior = integration_queue.request_queue.get_nowait()
+    integration_queue.enqueue_cancel_request(request_id)
+    prior_cancel = integration_queue.request_queue.get_nowait()
+    assert prior_cancel.cancel_admission_id == prior.admission_id
+
+    integration_queue.release_request_id(request_id)
+    replacement_request = _native_request(request_id)
+    replacement_request.client_id = 202
+    integration_queue.enqueue_request(replacement_request)
+    replacement = integration_queue.request_queue.get_nowait()
+    assert integration_queue.enqueue_cancel_request(
+        request_id, expected_client_id=101) is None
+    assert integration_queue.request_queue.empty()
+    assert (integration_queue.enqueue_cancel_request(
+        request_id, expected_client_id=202) == replacement.admission_id)
+    replacement_cancel = integration_queue.request_queue.get_nowait()
+
+    assert replacement.admission_id != prior.admission_id
+    assert replacement_cancel.cancel_admission_id == replacement.admission_id
+    assert prior_cancel.cancel_admission_id != replacement_cancel.cancel_admission_id
+
+
 def test_enqueue_shutdown_request(executor_queue):
     """Test enqueuing a shutdown request."""
     assert executor_queue.active

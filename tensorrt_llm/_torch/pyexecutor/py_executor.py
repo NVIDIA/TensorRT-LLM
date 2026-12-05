@@ -3037,6 +3037,10 @@ class PyExecutor:
         """
         self.executor_request_queue.enqueue_cancel_request(id)
 
+    def cancel_request_for_client(self, id: int, client_id: int) -> None:
+        self.executor_request_queue.enqueue_cancel_request(
+            id, expected_client_id=client_id)
+
     def _cancel_context_transfer(self, client_id: int) -> None:
         """Request cleanup after a CTX result has left frontend routing.
 
@@ -4441,15 +4445,24 @@ class PyExecutor:
             with request_queue.mutex:
                 intake_items = list(request_queue.queue)
             intake_items.extend(self.request_accumulated)
-            canceled_ids.update(item.id for item in intake_items
-                                if item.is_canceled_request)
             waiting_load = self.waiting_queue.queued_load
+            canceled_owners = {
+                (item.id, item.cancel_admission_id)
+                for item in intake_items
+                if item.is_canceled_request and item.cancel_context_client_id is
+                None and item.cancel_admission_id is not None
+            }
+            canceled_ids.update(
+                request_id for request_id, admission_id in canceled_owners
+                if self.executor_request_queue.matches_admission(
+                    request_id, admission_id))
             (num_queued_context_requests, num_queued_ctx_tokens,
              num_queued_gen_requests,
              num_queued_gen_kv_tokens) = waiting_load.totals(canceled_ids)
             for item in intake_items:
                 if (not item.is_normal_request or item.request is None
-                        or item.id in seen_queued_ids or item.id in canceled_ids
+                        or item.id in seen_queued_ids
+                        or (item.id, item.admission_id) in canceled_owners
                         or item.id in waiting_load):
                     continue
                 seen_queued_ids.add(item.id)
@@ -11386,6 +11399,9 @@ class PyExecutor:
         """Handle special signals."""
         accepted_new_requests = []
         finished_prefix_load_ids = []
+        pending_cancellations = list(self.canceled_req_ids)
+        pending_cancel_ids = set(pending_cancellations)
+        cancellation_cutoffs = {}
         for idx, req_item in enumerate(new_requests):
             if req_item.is_prefix_load_completion_request:
                 finished_prefix_load_ids.extend(
@@ -11395,7 +11411,9 @@ class PyExecutor:
                 break
             elif req_item.is_canceled_request:
                 if req_item.cancel_context_client_id is None:
-                    self.canceled_req_ids.append(req_item.id)
+                    if req_item.cancel_admission_id is not None:
+                        pending_cancellations.append(req_item.id)
+                        pending_cancel_ids.add(req_item.id)
                 else:
                     # Never reinterpret a client ID as an executor ID. A late
                     # abort applies only to its still-retained CTX transfer.
@@ -11406,9 +11424,11 @@ class PyExecutor:
                                     == req_item.cancel_context_client_id
                                     and self.disagg.
                                     supports_logical_context_cancellation(req)):
-                                self.canceled_req_ids.append(
-                                    req.parent_request_id if req.
-                                    is_child else req.py_request_id)
+                                request_id = (req.parent_request_id
+                                              if req.is_child else
+                                              req.py_request_id)
+                                pending_cancellations.append(request_id)
+                                pending_cancel_ids.add(request_id)
             elif req_item.is_control_request:
                 self.control_requests.append(req_item)
                 if self.dist.rank == 0:
@@ -11425,8 +11445,16 @@ class PyExecutor:
             elif req_item.is_benchmark_stage_vote_request:
                 self._benchmark_stage_vote_pending = True
             else:
+                if req_item.is_normal_request and req_item.id in pending_cancel_ids:
+                    cancellation_cutoffs[req_item.id] = len(
+                        pending_cancellations)
+                    pending_cancel_ids.remove(req_item.id)
                 accepted_new_requests.append(req_item)
 
+        self.canceled_req_ids[:] = [
+            request_id for index, request_id in enumerate(pending_cancellations)
+            if index >= cancellation_cutoffs.get(request_id, 0)
+        ]
         if finished_prefix_load_ids:
             self._defer_connector_load_cancellations()
             self.kv_connector_manager.finish_prefix_loads(

@@ -440,7 +440,11 @@ def test_cancellation_in_completion_envelope_is_seen_before_resumption() -> None
     executor._handle_special_queue_items(
         [
             RequestQueueItem(PREFIX_LOAD_COMPLETION_REQUEST_ID, finished_prefix_load_ids=[17]),
-            RequestQueueItem(req.py_request_id, is_canceled_request=True),
+            RequestQueueItem(
+                req.py_request_id,
+                is_canceled_request=True,
+                cancel_admission_id=req.py_request_id,
+            ),
         ]
     )
 

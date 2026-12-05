@@ -632,6 +632,7 @@ def _worker(args: argparse.Namespace) -> None:
     executor.gather_all_responses = False
     executor._disagg_pp_termination_handler = None
     executor._response_channel = ResponseChannel()
+    executor._pending_request_id_releases = []
     if rank == 0:
         executor.executor_request_queue = Mock(spec=["release_request_id"])
     world.Barrier()

@@ -38,6 +38,7 @@ from tensorrt_llm._torch.pyexecutor.scheduled_encoder_executor import (
 from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm.bindings.executor import FinishReason, OutputConfig, Request, SamplingConfig
+from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.executor.utils import is_context_length_exceeded_message
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
@@ -129,7 +130,7 @@ def test_encoder_request_retirement_releases_parent_and_child_ids(outcome: str) 
         assert len(executor._response_channel.responses[parent_id]) == 1
     elif outcome == "cancellation":
         executor._waiting_queue.add_request(item)
-        executor._cancel_waiting({parent_id})
+        executor._cancel_waiting({(parent_id, item.admission_id)})
     else:
         executor._respond_with_errors([(item, "Request rejected")])
 
@@ -281,7 +282,7 @@ class _Harness:
 
         def receive_and_report():
             receive()
-            if request_id in executor._cancelled_after_launch:
+            if any(owner_id == request_id for owner_id, _ in executor._cancelled_after_launch):
                 taken.set()
 
         def cancel_once_taken(flight):
@@ -351,7 +352,8 @@ def test_completed_encoder_sequences_release_their_request_id():
 
         def record_publish(*args, **kwargs):
             publish(*args, **kwargs)
-            published.set()
+            if args[0]:
+                published.set()
 
         h.executor._publish = record_publish
         assert (
@@ -401,9 +403,9 @@ def test_the_next_batch_is_launched_while_the_previous_one_runs_and_two_are_in_f
         published, published_at_launch = [], []
         publish = h.executor._publish
 
-        def record_publish(responses, finished_ids):
+        def record_publish(responses, finished_ids, queued_items=()):
             finished_ids = list(finished_ids)
-            publish(responses, finished_ids)
+            publish(responses, finished_ids, queued_items=queued_items)
             published.extend(finished_ids)
 
         h.executor._publish = record_publish
@@ -438,7 +440,7 @@ def test_the_next_forward_waits_until_the_previous_inputs_are_staged():
 def test_a_failure_after_the_launch_ends_the_loop_and_wakes_waiters():
     with _harness() as h:
 
-        def fail(responses, finished_ids):
+        def fail(responses, finished_ids, queued_items=()):
             # The loop also publishes an empty list each pass; only a batch's responses fail.
             if responses:
                 raise RuntimeError("the device was lost")
@@ -591,6 +593,119 @@ def test_cancelling_a_queued_request_finishes_it_once_as_cancelled(completion):
         assert h.responses(running, NO_WAIT) == []
         assert h.responses(queued, NO_WAIT) == []
         assert h.runner.batches == [[running], [later]]
+
+
+@pytest.mark.parametrize("cancel_replacement", [False, True], ids=["prior-only", "replacement"])
+def test_encoder_cancellation_keeps_reused_id_owners_separate(monkeypatch, cancel_replacement):
+    request_id = 1 << 40
+    with _harness(max_batch_size=1) as harness:
+        harness.runner.hold()
+        allow_replacement = threading.Event()
+        allow_next_fetch = threading.Event()
+        published_prior = threading.Event()
+        receive = harness.executor._receive
+        publish = harness.executor._publish
+
+        def gated_receive():
+            if len(harness.runner.batches) == 1:
+                assert allow_replacement.wait(timeout=WAIT.total_seconds())
+            if len(harness.runner.batches) == 2:
+                assert allow_next_fetch.wait(timeout=WAIT.total_seconds())
+            return receive()
+
+        def observe_publication(responses, finished_ids, queued_items=()):
+            finished_ids = list(finished_ids)
+            publish(responses, finished_ids, queued_items=queued_items)
+            if request_id in finished_ids:
+                published_prior.set()
+
+        monkeypatch.setattr(harness.executor, "_receive", gated_receive)
+        monkeypatch.setattr(harness.executor, "_publish", observe_publication)
+        prior = harness.submit(disagg_request_id=request_id)
+        harness.executor.start_worker()
+        try:
+            assert harness.runner.entered.wait(timeout=WAIT.total_seconds())
+            harness.executor.cancel_request(prior)
+            harness.runner.release.set()
+            (prior_response,) = harness.responses(prior)
+            assert prior_response.result.finish_reasons == [FinishReason.CANCELLED]
+            assert published_prior.wait(timeout=WAIT.total_seconds())
+
+            replacement = harness.submit(disagg_request_id=request_id)
+            if cancel_replacement:
+                broadcast = harness.executor._broadcaster.broadcast
+
+                def cancel_during_broadcast(items, *, prefer_cpu):
+                    if any(item.is_canceled_request for item in items) and any(
+                        item.is_normal_request for item in items
+                    ):
+                        harness.executor.cancel_request(replacement)
+                    return broadcast(items, prefer_cpu=prefer_cpu)
+
+                monkeypatch.setattr(
+                    harness.executor._broadcaster, "broadcast", cancel_during_broadcast
+                )
+            allow_replacement.set()
+            (response,) = harness.responses(replacement)
+            assert response.error_msg is None
+            assert response.result.is_final
+            expected_reason = FinishReason.CANCELLED if cancel_replacement else FinishReason.LENGTH
+            assert response.result.finish_reasons == [expected_reason]
+            assert harness.runner.batches == [[request_id], [request_id]]
+        finally:
+            allow_replacement.set()
+            allow_next_fetch.set()
+            harness.runner.release.set()
+
+
+def test_worker_abort_preserves_a_replacement_encoder_result(monkeypatch):
+    request_id = 1 << 40
+    worker = BaseWorker()
+    with _harness(max_batch_size=1) as harness:
+        worker.engine = harness.executor
+        published = threading.Event()
+        publish = harness.executor._publish
+
+        def observe_publication(responses, finished_ids, queued_items=()):
+            finished_ids = list(finished_ids)
+            publish(responses, finished_ids, queued_items=queued_items)
+            if request_id in finished_ids:
+                published.set()
+
+        monkeypatch.setattr(harness.executor, "_publish", observe_publication)
+        try:
+            prior_client_id, replacement_client_id = 101, 202
+            prior = harness.submit(client_id=prior_client_id, disagg_request_id=request_id)
+            worker._client_id_to_request_id[prior_client_id] = prior
+            harness.executor.start_worker()
+            assert harness.result(prior).finish_reasons == [FinishReason.LENGTH]
+            assert published.wait(timeout=WAIT.total_seconds())
+
+            published.clear()
+            harness.runner.hold()
+            replacement = harness.submit(
+                client_id=replacement_client_id, disagg_request_id=request_id
+            )
+            worker._client_id_to_request_id[replacement_client_id] = replacement
+            assert harness.runner.entered.wait(timeout=WAIT.total_seconds())
+            worker.abort_request(prior_client_id)
+            harness.runner.release.set()
+            assert harness.result(replacement).finish_reasons == [FinishReason.LENGTH]
+            assert published.wait(timeout=WAIT.total_seconds())
+
+            published.clear()
+            harness.runner.hold()
+            current_client_id = 303
+            current = harness.submit(client_id=current_client_id, disagg_request_id=request_id)
+            worker._client_id_to_request_id[current_client_id] = current
+            assert harness.runner.entered.wait(timeout=WAIT.total_seconds())
+            worker.abort_request(current_client_id)
+            harness.runner.release.set()
+            assert harness.result(current).finish_reasons == [FinishReason.CANCELLED]
+            assert published.wait(timeout=WAIT.total_seconds())
+        finally:
+            harness.runner.release.set()
+            worker.engine = None
 
 
 def test_cancelling_a_launched_request_finishes_it_once_as_cancelled(completion):
@@ -959,11 +1074,11 @@ def test_host_crash_finishes_response_publication_before_shutdown(
         receive = h.executor._receive
         publish = h.executor._publish
 
-        def hold_publication(responses, finished_ids) -> None:
+        def hold_publication(responses, finished_ids, queued_items=()) -> None:
             if responses:
                 publish_started.set()
                 assert release_publish.wait(timeout=WAIT.total_seconds())
-            publish(responses, finished_ids)
+            publish(responses, finished_ids, queued_items=queued_items)
 
         def crash_after_launch() -> None:
             if not h.runner.batches:

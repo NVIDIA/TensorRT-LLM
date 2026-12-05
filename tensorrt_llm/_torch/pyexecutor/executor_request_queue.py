@@ -48,8 +48,10 @@ class RequestQueueItem:
     request: Optional[ExecutorRequest] = None
     _ = dataclasses.KW_ONLY
     child_req_ids: Optional[list] = None
+    admission_id: Optional[int] = None
     locality_domain_id: Optional[int] = None
     is_canceled_request: bool = False
+    cancel_admission_id: Optional[int] = None
     # A completed frontend result may no longer map its client identity to an
     # engine request. Resolve this only against retained CTX transfers.
     cancel_context_client_id: Optional[int] = None
@@ -142,6 +144,8 @@ class ExecutorRequestQueue:
         self._inflight_request_ids: set[int] = set()
         self._remaining_request_ids: dict[int, set[int]] = {}
         self._parent_request_ids: dict[int, int] = {}
+        self._next_admission_id = 0
+        self._admission_ids: dict[int, tuple[int, int | None]] = {}
         self.active = True
         self.admission_state = RequestAdmissionState.RUNNING
         self._admission_failure_reason: Literal["checkpoint",
@@ -390,6 +394,7 @@ class ExecutorRequestQueue:
                 supplied_ids.append(supplied_id)
 
             next_request_id = self.next_request_id
+            next_admission_id = self._next_admission_id
             staged_start_times = {}
             items = []
 
@@ -418,15 +423,20 @@ class ExecutorRequestQueue:
                     req_id,
                     request,
                     child_req_ids=child_req_ids,
+                    admission_id=next_admission_id,
                     num_input_tokens=request.num_input_tokens)
+                next_admission_id += 1
                 if self._stamp_admission_times is not None:
                     self._stamp_admission_times(item, time.monotonic())
                 items.append(item)
 
             self.next_request_id = next_request_id
+            self._next_admission_id = next_admission_id
             self._inflight_request_ids.update(staged_ids)
             self.start_times.update(staged_start_times)
             for item in items:
+                self._admission_ids[item.id] = (item.admission_id,
+                                                item.request.client_id)
                 self._remaining_request_ids[item.id] = {
                     item.id, *(item.child_req_ids or ())
                 }
@@ -451,6 +461,7 @@ class ExecutorRequestQueue:
             if not remaining:
                 self._remaining_request_ids.pop(parent_id)
                 self._inflight_request_ids.discard(parent_id)
+                self._admission_ids.pop(parent_id, None)
 
     def enqueue_requests(self, requests: List[ExecutorRequest]) -> List[int]:
         """
@@ -464,12 +475,30 @@ class ExecutorRequestQueue:
         """
         return self._enqueue_impl([request])[0]
 
-    def enqueue_cancel_request(self, req_id: int):
+    def matches_admission(self, request_id: int, admission_id: int) -> bool:
+        with self.enqueue_lock:
+            owner = self._admission_ids.get(request_id)
+            return owner is not None and owner[0] == admission_id
+
+    def enqueue_cancel_request(
+            self,
+            req_id: int,
+            *,
+            expected_client_id: int | None = None) -> Optional[int]:
         with self.enqueue_lock:
             if not self._can_enqueue_cancellation():
-                return
+                return None
+            parent_id = self._parent_request_ids.get(req_id, req_id)
+            owner = self._admission_ids.get(parent_id)
+            if expected_client_id is not None and (owner is None or owner[1]
+                                                   != expected_client_id):
+                return None
+            admission_id = owner[0] if owner is not None else None
             self.request_queue.put(
-                RequestQueueItem(req_id, is_canceled_request=True))
+                RequestQueueItem(req_id,
+                                 is_canceled_request=True,
+                                 cancel_admission_id=admission_id))
+            return admission_id
 
     def enqueue_context_transfer_cancel(self, client_id: int) -> None:
         """Queue a late CTX cancellation in the client-ID namespace.

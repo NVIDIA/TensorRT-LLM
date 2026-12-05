@@ -8,6 +8,7 @@ qualify in-flight transfer cancellation or GPU/NIXL retirement.
 """
 
 import datetime
+import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -40,6 +41,7 @@ from tensorrt_llm.bindings.executor import (
     RequestType,
     SamplingConfig,
 )
+from tensorrt_llm.executor.base_worker import BaseWorker
 
 pytestmark = pytest.mark.cpu_only
 
@@ -119,6 +121,7 @@ def executor() -> PyExecutor:
     engine.control_requests = []
     engine.request_accumulated = []
     engine.is_shutdown = False
+    engine._event_loop_error_delivered = threading.Event()
     engine._disable_mpi = False
     engine._has_pending_connector_transfers = Mock(return_value=False)
     engine.hang_detector = SimpleNamespace(pause=nullcontext)
@@ -281,6 +284,117 @@ def test_queued_cancellation_allows_request_id_reuse(executor: PyExecutor) -> No
         == request_id
     )
     _assert_no_resource_cleanup(executor)
+
+
+@pytest.mark.parametrize("cancel_replacement", [False, True], ids=["prior-only", "replacement"])
+def test_queued_cancellation_keeps_reused_id_owners_separate(
+    executor: PyExecutor, cancel_replacement: bool
+) -> None:
+    request_id = 1 << 40
+    executor._free_request_resources = Mock()
+    executor._release_multimodal_resources = Mock()
+    assert (
+        executor.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+        == request_id
+    )
+    prior_item = executor.executor_request_queue.request_queue.get_nowait()
+    prior = executor_request_to_llm_request(
+        prior_item.id,
+        prior_item.request,
+        prior_item.child_req_ids,
+        exclude_last_generation_logits=False,
+    )
+    executor.executor_request_queue.enqueue_cancel_request(request_id)
+    prior.finish_by_reason(FinishReason.LENGTH)
+    prior_result = prior.create_response()
+    assert prior_result is not None
+    executor._response_channel.publish([(request_id, prior_result)])
+    executor._do_terminate_request(prior)
+    (prior_response,) = _results(executor, request_id)
+    assert prior_response.result.finish_reasons == [FinishReason.LENGTH]
+    assert executor.await_responses(request_id, timeout=datetime.timedelta(0)) == [prior_response]
+
+    assert (
+        executor.executor_request_queue.enqueue_request(
+            _request(client_id=202, disagg_request_id=request_id)
+        )
+        == request_id
+    )
+    if cancel_replacement:
+        executor.executor_request_queue.enqueue_cancel_request(request_id)
+    assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+
+    if cancel_replacement:
+        assert not executor.waiting_queue
+        (response,) = _results(executor, request_id)
+        assert response.result.finish_reasons == [FinishReason.CANCELLED]
+    else:
+        (replacement_item,) = list(executor.waiting_queue)
+        replacement = executor_request_to_llm_request(
+            replacement_item.id,
+            replacement_item.request,
+            replacement_item.child_req_ids,
+            exclude_last_generation_logits=False,
+        )
+        replacement.finish_by_reason(FinishReason.LENGTH)
+        replacement_result = replacement.create_response()
+        assert replacement_result is not None
+        executor._response_channel.publish([(request_id, replacement_result)])
+        executor._do_terminate_request(replacement)
+        (response,) = _results(executor, request_id)
+        assert response.result.finish_reasons == [FinishReason.LENGTH]
+    assert executor.await_responses(request_id, timeout=datetime.timedelta(0)) == [response]
+    assert response.client_id == 202
+    assert response.result.is_final
+
+
+def test_worker_abort_does_not_cancel_another_clients_reused_id(executor: PyExecutor) -> None:
+    request_id = 1 << 40
+    prior_client_id, replacement_client_id = 101, 202
+    worker = BaseWorker()
+    worker.engine = executor
+    try:
+        worker._client_id_to_request_id[prior_client_id] = request_id
+        executor._free_request_resources = Mock()
+        executor._release_multimodal_resources = Mock()
+        assert (
+            executor.executor_request_queue.enqueue_request(
+                _request(client_id=prior_client_id, disagg_request_id=request_id)
+            )
+            == request_id
+        )
+        prior_item = executor.executor_request_queue.request_queue.get_nowait()
+        prior = executor_request_to_llm_request(
+            prior_item.id,
+            prior_item.request,
+            prior_item.child_req_ids,
+            exclude_last_generation_logits=False,
+        )
+        prior.finish_by_reason(FinishReason.LENGTH)
+        prior_response = prior.create_response()
+        assert prior_response is not None
+        executor._response_channel.publish([(request_id, prior_response)])
+        executor._do_terminate_request(prior)
+        assert worker._client_id_to_request_id[prior_client_id] == request_id
+
+        assert (
+            executor.executor_request_queue.enqueue_request(
+                _request(client_id=replacement_client_id, disagg_request_id=request_id)
+            )
+            == request_id
+        )
+        worker._client_id_to_request_id[replacement_client_id] = request_id
+        worker.abort_request(prior_client_id)
+        assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+        assert [item.id for item in executor.waiting_queue] == [request_id]
+        assert executor.executor_request_queue._inflight_request_ids == {request_id}
+
+        worker.abort_request(replacement_client_id)
+        assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+        assert not executor.waiting_queue
+        assert _results(executor, request_id)[-1].result.finish_reasons == [FinishReason.CANCELLED]
+    finally:
+        worker.engine = None
 
 
 def test_request_id_reuse_waits_for_all_sequences(executor: PyExecutor) -> None:

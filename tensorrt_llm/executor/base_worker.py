@@ -353,7 +353,12 @@ class BaseWorker(GenerationExecutor):
                     f"Request of client_id {client_id} is finished, cannot abort it."
                 )
                 return
-            self.engine.cancel_request(request_id)
+            cancel_for_client = getattr(self.engine,
+                                        "cancel_request_for_client", None)
+            if cancel_for_client is not None:
+                cancel_for_client(request_id, client_id)
+            else:
+                self.engine.cancel_request(request_id)
 
     def _has_background_error(self) -> bool:
         return not self._error_queue.empty()
