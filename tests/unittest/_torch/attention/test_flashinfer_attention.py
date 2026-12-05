@@ -672,6 +672,120 @@ class TestFlashInferAttention(unittest.TestCase):
         finally:
             kv_cache_manager.shutdown()
 
+    def test_fp8_kv_prefill_runs_on_prims_on_sm120(self):
+        """SM120 + FP8 KV: paged prefill takes cute-dsl-prims, survives a
+        re-plan, and matches an fp32 reference (Qwen3.6-35B-A3B attention
+        shape: a short query over a long cached prefix, a longer chunk, and a
+        decode request in the same batch)."""
+        if not flashinfer_backend._is_sm120_prims_prefill_arch():
+            self.skipTest("cute-dsl-prims needs SM120")
+
+        num_heads, num_kv_heads, head_dim = 16, 2, 256
+        cached = [2048, 96, 300]
+        new_tokens = [8, 64, 1]
+        num_contexts = 2
+        request_ids = [0, 1, 2]
+        kv_cache_manager = KVCacheManagerV2(
+            KvCacheConfig(max_tokens=4096),
+            tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
+            num_layers=1,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            tokens_per_block=32,
+            max_seq_len=4096,
+            max_batch_size=3,
+            mapping=Mapping(world_size=1, tp_size=1, rank=0),
+            dtype=tensorrt_llm.bindings.DataType.FP8,
+        )
+        try:
+            kv_cache_manager.add_dummy_requests(
+                request_ids, [c + n for c, n in zip(cached, new_tokens)])
+            cache = kv_cache_manager.get_buffers(0, kv_layout="HND")
+            assert cache is not None
+            generator = torch.Generator(device="cuda")
+            generator.manual_seed(0)
+            randn = functools.partial(torch.randn,
+                                      dtype=torch.bfloat16,
+                                      device="cuda",
+                                      generator=generator)
+            cache.copy_(randn(cache.shape).to(cache.dtype))
+            initial_kv = cache.clone()
+            num_tokens = sum(new_tokens)
+            q = randn(num_tokens, num_heads * head_dim)
+            k = randn(num_tokens, num_kv_heads * head_dim)
+            v = randn(k.shape)
+
+            # fp32 causal attention over each request's FP8 cache, with Q
+            # rounded to e4m3 as prims computes it.
+            q_fp8 = q.to(torch.float8_e4m3fn).float()
+            pages = kv_cache_manager.get_batch_cache_indices(request_ids)
+            expected, start = [], 0
+            for num_cached, num_new, ids in zip(cached[:num_contexts],
+                                                new_tokens, pages):
+                rows = slice(start, start + num_new)
+                start += num_new
+                cached_kv = cache[torch.tensor(ids)].permute(1, 0, 3, 2, 4)
+                cached_kv = cached_kv.flatten(1, 2)[:, :num_cached]
+                new_kv = torch.stack(
+                    (k[rows], v[rows])).view(2, num_new, num_kv_heads,
+                                             head_dim).to(cache.dtype)
+                key, value = torch.cat(
+                    (cached_kv, new_kv),
+                    dim=1).float().repeat_interleave(num_heads // num_kv_heads,
+                                                     dim=2)
+                query = q_fp8[rows].view(num_new, num_heads, head_dim)
+                scores = torch.einsum("qhd,khd->hqk", query,
+                                      key) / head_dim**0.5
+                key_pos = torch.arange(num_cached + num_new, device="cuda")
+                probs = scores.masked_fill(key_pos > key_pos[num_cached:, None],
+                                           float("-inf")).softmax(-1)
+                expected.append(
+                    torch.einsum("hqk,khd->qhd", probs,
+                                 value).reshape(num_new, -1))
+            expected = torch.cat(expected)
+
+            layer = FlashInferAttention(
+                layer_idx=0,
+                num_heads=num_heads,
+                head_dim=head_dim,
+                num_kv_heads=num_kv_heads,
+                quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8))
+            metadata = FlashInferAttentionMetadata(
+                seq_lens=torch.tensor(new_tokens, dtype=torch.int32),
+                num_contexts=num_contexts,
+                kv_cache_params=KVCacheParams(use_cache=True,
+                                              num_cached_tokens_per_seq=cached),
+                max_num_requests=3,
+                max_num_tokens=num_tokens,
+                kv_cache_manager=kv_cache_manager,
+                request_ids=request_ids,
+            )
+            metadata.prepare()
+            out = layer.forward(q, k, v, metadata)
+            # A second step re-plans the cached wrappers with the decode
+            # wrapper's backend ("auto" on SM120, not "fa2"); the prefill
+            # wrapper must keep prims and the dtypes it was built for.
+            cache.copy_(initial_kv)
+            metadata.prepare()
+            torch.testing.assert_close(layer.forward(q, k, v, metadata),
+                                       out,
+                                       rtol=0,
+                                       atol=0)
+            self.assertEqual(
+                {
+                    w.prefill_wrapper._backend
+                    for w in metadata._plan_params_to_wrappers.values()
+                    if w.prefill_wrapper is not None
+                }, {flashinfer_backend._PRIMS_PREFILL_BACKEND})
+            ctx = out[:start].float()
+            # Measured 2.13e-2 on RTX PRO 6000 (FlashInfer 0.7.3): only the
+            # e4m3 softmax weights differ from fp32 (these random inputs have
+            # far flatter scores than a model's).
+            self.assertLess(((ctx - expected).norm() / expected.norm()).item(),
+                            3e-2)
+        finally:
+            kv_cache_manager.shutdown()
+
     def test_separate_kv_draft_metadata_uses_draft_manager(self):
         if not torch.cuda.is_available():
             self.skipTest("CUDA is required for FlashInfer metadata")
@@ -1829,3 +1943,43 @@ def test_no_generations_clears_the_recorded_page_tuple():
 
     assert meta.replanned == []
     assert cache[params].fa2_plan_num_blocks is None
+
+
+_PRIMS_ELIGIBLE = dict(num_heads=16,
+                       num_kv_heads=2,
+                       head_dim=256,
+                       q_dtype=torch.bfloat16,
+                       kv_dtype=torch.float8_e4m3fn,
+                       attention_mask_type=AttentionMaskType.causal,
+                       window_left=-1)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "plan_overrides, expected", [
+        ({}, True),
+        ({
+            "kv_dtype": torch.bfloat16
+        }, False),
+        ({
+            "attention_mask_data": object()
+        }, False),
+        ({
+            "head_dim": 80
+        }, False),
+        ({
+            "page_size": 256
+        }, False),
+    ],
+    ids=["fp8_kv", "bf16_kv", "custom_mask", "head_dim_80", "page_size_256"])
+def test_prims_fp8_prefill_routing(monkeypatch, plan_overrides, expected):
+    """FP8-KV paged prefill moves from FA2 to cute-dsl-prims only where prims
+    serves the same call."""
+    monkeypatch.setattr(flashinfer_backend, "_is_sm120_prims_prefill_arch",
+                        lambda: True)
+    overrides = dict(plan_overrides)
+    page_size = overrides.pop("page_size", 32)
+    plan_params = PlanParams(**{**_PRIMS_ELIGIBLE, **overrides})
+    assert flashinfer_backend._use_prims_fp8_prefill(plan_params, "fa2", "HND",
+                                                     page_size,
+                                                     False) is expected
