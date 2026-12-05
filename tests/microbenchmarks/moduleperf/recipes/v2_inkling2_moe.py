@@ -197,6 +197,23 @@ def build_router_weights(
     return {"router_weight": weight.contiguous(), "router_bias": bias.contiguous()}
 
 
+def make_activation_global_scale(*, device: Any) -> Any:
+    """Create the initial NVFP4 activation scale as one persistent device tensor.
+
+    ``fc2_input_scale`` has the same numeric value, but the activation operand is
+    kept distinct so each use has an explicit owner in the adapter state.
+    """
+    torch = _torch()
+    from tensorrt_llm._torch.modeling_v2.models.inkling2.ops.moe.inkling2_nvfp4_experts import (
+        ACT_GLOBAL_SCALE,
+    )
+
+    with torch.inference_mode(False):
+        return torch.full(
+            (1,), ACT_GLOBAL_SCALE, dtype=torch.float32, device=device
+        ).contiguous()
+
+
 def build_expert_weights(
     *,
     geometry: Inkling2MoeGeometry,
@@ -272,6 +289,7 @@ def build_expert_weights(
         "w2_sf": w2_sf,
         "w2_alpha": w2_alpha.contiguous(),
         "fc2_scale": fc2_input_scale(scale_device).contiguous(),
+        "activation_global_scale": make_activation_global_scale(device=scale_device),
     }
     del w13_checkpoint, w13_sf_checkpoint, w2_sf_linear
     return result
@@ -357,6 +375,7 @@ __all__ = [
     "fc1_row_order_indices",
     "get_geometry",
     "make_activation",
+    "make_activation_global_scale",
     "stable_seed",
     "swizzled_scale_flat_index",
     "validate_layout_geometry",

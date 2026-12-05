@@ -169,6 +169,21 @@ def _install_fake_inkling_router(monkeypatch: pytest.MonkeyPatch, router) -> Non
     monkeypatch.setitem(sys.modules, _INKLING_ROUTER_MODULE, module)
 
 
+def _install_fake_nvfp4_quantize(monkeypatch: pytest.MonkeyPatch, calls: list) -> None:
+    module = types.ModuleType("flashinfer")
+
+    class SfLayout:
+        layout_linear = "linear"
+
+    def nvfp4_quantize(*args, **kwargs):
+        calls.append((args, kwargs))
+        return "values", "scales", "per_token"
+
+    module.SfLayout = SfLayout
+    module.nvfp4_quantize = nvfp4_quantize
+    monkeypatch.setitem(sys.modules, "flashinfer", module)
+
+
 def _small_inkling_case(monkeypatch: pytest.MonkeyPatch):
     geometry = _small_inkling_geometry()
     monkeypatch.setitem(
@@ -491,12 +506,27 @@ def test_inkling2_weight_shapes_dtypes_contiguity_and_determinism(monkeypatch):
     assert expert_first["w2_alpha"].dtype == torch.float32
     assert expert_first["fc2_scale"].shape == (1,)
     assert expert_first["fc2_scale"][0].item() == pytest.approx(1.0 / (6.0 * 256.0))
+    activation_scale = expert_first["activation_global_scale"]
+    assert activation_scale.shape == (1,)
+    assert activation_scale.dtype == torch.float32
+    assert activation_scale.device.type == "cpu"
+    assert not activation_scale.is_inference()
+    assert activation_scale[0].item() == pytest.approx(1.0 / (6.0 * 256.0))
     for mapping in (router_first, expert_first):
         for tensor in mapping.values():
             assert tensor.is_contiguous()
     for name in ("router_weight", "router_bias"):
         assert torch.equal(router_first[name], router_repeat[name])
-    for name in ("w13", "w13_sf", "w13_alpha", "w2", "w2_sf", "w2_alpha", "fc2_scale"):
+    for name in (
+        "w13",
+        "w13_sf",
+        "w13_alpha",
+        "w2",
+        "w2_sf",
+        "w2_alpha",
+        "fc2_scale",
+        "activation_global_scale",
+    ):
         assert torch.equal(expert_first[name], expert_repeat[name])
 
 
@@ -505,6 +535,13 @@ def test_inkling2_adapter_chain_order_inputs_and_scalar_order(monkeypatch):
     adapter, _, run, geometry = _small_inkling_case(monkeypatch)
     events: list[str] = []
     expert_calls: list[tuple] = []
+    quantize_calls: list[tuple] = []
+    scales_in_experts: list[object] = []
+    _install_fake_nvfp4_quantize(monkeypatch, quantize_calls)
+    recipe_marker = object()
+    monkeypatch.setattr(production, "recipe", lambda: recipe_marker)
+    original_quantize_activations = production.quantize_activations
+    original_activation_scale = production.ACT_GLOBAL_SCALE
     routed_ids = torch.tensor([[0, 1]] * 8, dtype=torch.int32)
     routed_weights = torch.full((8, 2), 0.5, dtype=torch.float32)
 
@@ -520,6 +557,8 @@ def test_inkling2_adapter_chain_order_inputs_and_scalar_order(monkeypatch):
     def experts(*args):
         events.append("experts")
         expert_calls.append(args)
+        scales_in_experts.append(production.ACT_GLOBAL_SCALE)
+        production.quantize_activations(args[0])
         return torch.zeros_like(args[0])
 
     monkeypatch.setattr(production, "inkling2_nvfp4_experts", experts)
@@ -550,6 +589,20 @@ def test_inkling2_adapter_chain_order_inputs_and_scalar_order(monkeypatch):
     assert args[3] is handle.state["w13"]
     assert args[9] is handle.state["fc2_scale"]
     assert args[10:] == (4, 0, 4.0, 25.0)
+    assert len(scales_in_experts) == 1
+    assert scales_in_experts[0] is handle.state["activation_global_scale"]
+    assert production.ACT_GLOBAL_SCALE is original_activation_scale
+    assert production.quantize_activations is original_quantize_activations
+    assert len(quantize_calls) == 1
+    quantize_args, quantize_kwargs = quantize_calls[0]
+    assert quantize_args[0] is inputs.tensors["x"]
+    assert quantize_args[1] is handle.state["activation_global_scale"]
+    assert quantize_kwargs == {
+        "sfLayout": "linear",
+        "per_token_activation": True,
+        "backend": "cute-dsl",
+        "nvfp4_4over6": recipe_marker,
+    }
     assert inputs.seed == input_seed(run.candidate_id, 11, rank=0)
     assert torch.equal(inputs.tensors["x"], repeat_inputs.tensors["x"])
     assert not torch.equal(inputs.tensors["x"], different_inputs.tensors["x"])

@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import importlib
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from moduleperf.adapters.base import CaseSpec, InputPack, ModuleHandle, RunSpec
 from moduleperf.adapters.moe_op import (
@@ -30,6 +32,20 @@ class _Inkling2Ops:
 
     router: Any
     experts: Any
+    experts_module: Any
+
+
+@contextmanager
+def _prestaged_activation_scale(
+    experts_module: Any, activation_global_scale: Any
+) -> Iterator[None]:
+    """Make the production quantizer read the persistent scale tensor."""
+    original_scale = experts_module.ACT_GLOBAL_SCALE
+    experts_module.ACT_GLOBAL_SCALE = activation_global_scale
+    try:
+        yield
+    finally:
+        experts_module.ACT_GLOBAL_SCALE = original_scale
 
 
 class MoeV2SubgraphAdapter:
@@ -153,9 +169,10 @@ class MoeV2SubgraphAdapter:
             device=ctx.device,
         )
 
-        from tensorrt_llm._torch.modeling_v2.models.inkling2.ops.moe.inkling2_nvfp4_experts import (
-            inkling2_nvfp4_experts,
+        experts_module = importlib.import_module(
+            "tensorrt_llm._torch.modeling_v2.models.inkling2.ops.moe.inkling2_nvfp4_experts"
         )
+        inkling2_nvfp4_experts = experts_module.inkling2_nvfp4_experts
         from tensorrt_llm._torch.modeling_v2.models.inkling2.ops.moe.inkling2_router import (
             inkling2_router,
         )
@@ -203,9 +220,14 @@ class MoeV2SubgraphAdapter:
                 "router_seed": router_seed,
                 "expert_seed": expert_seed,
                 "synthetic_seed_policy": "candidate_id + ctx.random_seed",
+                "activation_global_scale_input": "prestaged_device_tensor",
             },
         }
-        module = _Inkling2Ops(router=inkling2_router, experts=inkling2_nvfp4_experts)
+        module = _Inkling2Ops(
+            router=inkling2_router,
+            experts=inkling2_nvfp4_experts,
+            experts_module=experts_module,
+        )
         return ModuleHandle(module=module, state=state, introspection=introspection)
 
     def make_inputs(self, run: RunSpec, handle: ModuleHandle, ctx: Any) -> InputPack:
@@ -244,6 +266,7 @@ class MoeV2SubgraphAdapter:
         ops = handle.module
         state = handle.state
         x = inputs.tensors["x"]
+        activation_global_scale = state["activation_global_scale"]
 
         def timed_call() -> Any:
             # This is the production chain boundary: router first, experts second,
@@ -256,22 +279,28 @@ class MoeV2SubgraphAdapter:
                 state["top_k"],
                 state["route_scale"],
             )
-            return ops.experts(
-                x,
-                topk_ids,
-                topk_weights,
-                state["w13"],
-                state["w13_sf"],
-                state["w13_alpha"],
-                state["w2"],
-                state["w2_sf"],
-                state["w2_alpha"],
-                state["fc2_scale"],
-                state["num_experts"],
-                state["local_expert_offset"],
-                state["gate_softcap"],
-                state["up_softcap"],
-            )
+            # quantize_activations reads ACT_GLOBAL_SCALE from its module at call
+            # time.  Give the production helper the persistent device tensor while
+            # the experts op runs; the Python scalar would make FlashInfer copy it
+            # to the GPU inside every call, which graph capture rejects.  The
+            # dynamic extent is Python-only and enters no extra GPU operation.
+            with _prestaged_activation_scale(ops.experts_module, activation_global_scale):
+                return ops.experts(
+                    x,
+                    topk_ids,
+                    topk_weights,
+                    state["w13"],
+                    state["w13_sf"],
+                    state["w13_alpha"],
+                    state["w2"],
+                    state["w2_sf"],
+                    state["w2_alpha"],
+                    state["fc2_scale"],
+                    state["num_experts"],
+                    state["local_expert_offset"],
+                    state["gate_softcap"],
+                    state["up_softcap"],
+                )
 
         return timed_call
 
