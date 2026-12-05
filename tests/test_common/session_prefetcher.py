@@ -200,6 +200,36 @@ def _models_root():
         return None
 
 
+def _declared_model_dir(item):
+    """The model dir of the ``prefetch_model_dir`` marker, else of a ``MODEL_PATH`` class attribute."""
+    marker = item.get_closest_marker("prefetch_model_dir")
+    if marker is not None and marker.args:
+        return marker.args[0]
+    model_path = getattr(getattr(item, "cls", None), "MODEL_PATH", None)
+    if isinstance(model_path, str):
+        return model_path
+    return None
+
+
+def model_ref_of(item):
+    """The model a test item loads, as the test declares it, without resolving it on this host.
+
+    Same discovery order as ``_model_dir_of``, but a relative ``model_folder``-style parameter
+    stays relative instead of being joined to the models root. The CI shard split
+    (``test_common/split_by_model.py``) groups tests by this value; every shard of a stage
+    computes the split on its own host, so the value must not depend on the host's environment.
+    """
+    declared = _declared_model_dir(item)
+    if declared is not None:
+        return declared
+    params = getattr(getattr(item, "callspec", None), "params", None) or {}
+    for name in _MODEL_PARAM_NAMES:
+        value = params.get(name)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
 def _model_dir_of(item):
     """A test item's model dir: marker, else class or parameter convention.
 
@@ -211,12 +241,9 @@ def _model_dir_of(item):
     weight files (e.g. an HF model id) makes ``warm_page_cache`` a silent
     no-op, so a wrong guess costs nothing.
     """
-    marker = item.get_closest_marker("prefetch_model_dir")
-    if marker is not None and marker.args:
-        return marker.args[0]
-    model_path = getattr(getattr(item, "cls", None), "MODEL_PATH", None)
-    if isinstance(model_path, str):
-        return model_path
+    declared = _declared_model_dir(item)
+    if declared is not None:
+        return declared
     params = getattr(getattr(item, "callspec", None), "params", None) or {}
     for name in _MODEL_PARAM_NAMES:
         value = params.get(name)
