@@ -99,7 +99,11 @@ _USE_PDL = os.environ.get("TRTLLM_ENABLE_PDL", "1") == "1"
 #: next attn_res starts only after this grid completed.
 #:
 #: The row limit: with more rows the grid has more CTAs, and a dependent GEMM resident beside it
-#: early takes SM slots its CTAs still need. The release point does not change any result.
+#: early takes SM slots its CTAs still need. The release point does not change any result. That holds
+#: for any limit as long as every variant of the kernels named above keeps to the rule (the row count
+#: picks other variants: this kernel's one- and two-CTA clusters, other forms of the GEMMs and of the
+#: MoE front): nothing but weights and metadata before the wait, and for the all-reduces the wait
+#: before the trigger.
 #: A server that sets a limit takes it from TRTLLM_K3_ATTN_RES_EARLY_TRIGGER_MAX_M when that is set
 #: (``early_trigger_max_m``); the variable does not turn the early trigger on anywhere else.
 _EARLY_TRIGGER_MAX_M = 0

@@ -227,11 +227,14 @@ def test_early_trigger_max_m_env(monkeypatch):
             k3.early_trigger_max_m(8)
 
 
-@pytest.mark.parametrize("m", [12, 24, 48])
-def test_early_trigger_more_rows(monkeypatch, m: int):
+@pytest.mark.parametrize(
+    "m, cluster", [(12, None), (24, None), (48, None), (24, 1), (48, 1), (48, 2)]
+)
+def test_early_trigger_more_rows(monkeypatch, m: int, cluster):
     """A row limit above one request (2, 4 and 8 requests of 6 rows): the calls release their dependents
     right after the wait, and a CUDA graph of a chain of them replays the results of the kernel without
-    the early release."""
+    the early release. One and two CTAs per token are what ``tuned_cluster_size`` picks from 22 rows on,
+    so those kernels take the early release only with such a limit."""
     k3 = _k3()
     seen = []
     compiled = k3._compiled
@@ -249,7 +252,14 @@ def test_early_trigger_more_rows(monkeypatch, m: int):
         for _ in range(4):
             out, updated = torch.empty_like(a), torch.empty_like(a)
             k3.run_k3_attn_res(
-                t["layer"], (a,), t["block"], *_weights(t), out, updated, exact=False
+                t["layer"],
+                (a,),
+                t["block"],
+                *_weights(t),
+                out,
+                updated,
+                exact=False,
+                cluster=cluster,
             )
             outs.append((updated, out))
             a = out
@@ -278,8 +288,9 @@ def test_early_trigger_more_rows(monkeypatch, m: int):
         assert seen == [False] * 4, seen
         monkeypatch.setattr(k3, "_EARLY_TRIGGER_MAX_M", 48)
         for i, ((u, o), (ru, ro)) in enumerate(zip(outs, refs)):
-            assert _mismatches(o, ro) == 0, f"{m} rows, replay {seed} stage {i} output"
-            assert _mismatches(u, ru) == 0, f"{m} rows, replay {seed} stage {i} updated prefix"
+            what = f"{m} rows, cluster {cluster}, replay {seed} stage {i}"
+            assert _mismatches(o, ro) == 0, f"{what} output"
+            assert _mismatches(u, ru) == 0, f"{what} updated prefix"
 
 
 @pytest.mark.parametrize("n", [4, 9])

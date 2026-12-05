@@ -6329,7 +6329,8 @@ def _configure_k31_decode(cfg, model_config: ModelConfig) -> None:
       where ``TRTLLM_KIMI_K31_MOE_HEAD_SHARD_MAX_M`` asks for it, the decode
       L2 prefetch, the PDL attn_res kernel (mode 1), the o_proj all-reduce chain (pushed all-reduces,
       the BF16 push GEMM, A_mid's in-place read, fused finish and early poll) and, at TP <= 16, the
-      attn_res kernel's early release up to 8 rows;
+      attn_res kernel's early release up to 8 rows (or up to the row count
+      ``TRTLLM_K3_ATTN_RES_EARLY_TRIGGER_MAX_M`` names);
     - attention DP: the PDL attn_res kernel that defers the MoE residual (mode 2) and the MoE block's
       fused residual update.
 
