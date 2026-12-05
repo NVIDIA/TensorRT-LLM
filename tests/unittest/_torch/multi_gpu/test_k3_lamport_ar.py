@@ -332,6 +332,128 @@ def _run_rank_amid(world_size):
     return True
 
 
+def _run_rank_amid_border(world_size):
+    """Block-border A_mid: o_proj push GEMM -> A_mid on a zero prefix, against o_proj -> C++
+    all-reduce -> the mix on the reduced rows (a block-border layer without the switch). Both
+    forms of the pushed call: finished in place and read by A_mid, and finished by A_mid itself
+    (without and with A_mid's early poll)."""
+    os.environ["TLLM_TEST_MNNVL"] = "1"
+    os.environ["TRTLLM_FORCE_MNNVL_AR"] = "1"
+    import importlib
+
+    from torch import nn
+
+    from tensorrt_llm._torch.distributed import AllReduce, AllReduceStrategy
+    from tensorrt_llm._torch.kernels.blackwell import k31_bf16_ar_push_gemm as pg
+    from tensorrt_llm._torch.kernels.blackwell.dspark_draft_gemm_push import ensure_cute_runtime
+    from tensorrt_llm._torch.models import modeling_kimi_linear as kimi
+
+    # Not ``from ... import ops``: see _run_rank.
+    dist_ops = importlib.import_module("tensorrt_llm._torch.distributed.ops")
+    from tensorrt_llm._torch.modules.rms_norm import RMSNorm
+    from tensorrt_llm.mapping import Mapping
+
+    comm = MPI.COMM_WORLD
+    rank = comm.Get_rank()
+    torch.cuda.set_device(rank)
+    switches = {
+        (dist_ops, "_K3_AR_PUSH"): True,
+        (dist_ops, "_K31_BF16_OPROJ_AR_PUSH"): True,
+        (kimi, "_K3_AR_PUSH_AMID"): True,
+        (kimi, "_K3_ATTN_RES_PDL"): True,
+        (kimi, "_K3_ATTN_RES_PDL_MAX_M"): 64,
+        (kimi, "_K3_ULL_OPROJ_SANDWICH"): False,
+        (kimi, "_K31_BLOCK_BORDER_AR_PUSH"): True,
+    }
+    saved = {key: getattr(*key) for key in switches}
+    try:
+        for (module, name), value in switches.items():
+            setattr(module, name, value)
+        ensure_cute_runtime()
+        mapping = Mapping(world_size=world_size, tp_size=world_size, rank=rank)
+        allreduce = AllReduce(
+            mapping=mapping, strategy=AllReduceStrategy.MNNVL, dtype=torch.bfloat16
+        )
+        hidden, k = _PUSH_SHAPES[0]
+        w = _bf16_weight(hidden, k, 31 + rank)
+        wt = w.t().contiguous()
+        gen = torch.Generator(device="cuda").manual_seed(5)
+        proj = nn.Linear(hidden, 1, bias=False, dtype=torch.bfloat16, device="cuda")
+        proj.weight.data.copy_(torch.randn(1, hidden, device="cuda", generator=gen) * 0.05)
+        norm = kimi.KimiK3RMSNorm(hidden, eps=1e-6, dtype=torch.bfloat16, device="cuda")
+        norm.weight.data.copy_(1 + 0.1 * torch.randn(hidden, device="cuda", generator=gen))
+        out_norm = RMSNorm(hidden_size=hidden, eps=1e-6, dtype=torch.bfloat16).cuda()
+        out_norm.weight.data.copy_(1 + 0.1 * torch.randn(hidden, device="cuda", generator=gen))
+        bad = 0
+        kinds = []
+        cases = 0
+
+        def check(ref, got):
+            return sum(
+                int((a.view(torch.int16) != b.view(torch.int16)).sum()) for a, b in zip(ref, got)
+            )
+
+        for m in _PUSH_ROWS:
+            for snapshots in (1, 4, 8):
+                x = _input(m, k, 13 * m + snapshots, rank, 0)
+                block = torch.randn(snapshots, m, hidden, device="cuda", generator=gen).to(
+                    torch.bfloat16
+                )
+                tactic = _push_tactic(pg, x, w)
+                reduced = allreduce(_splitk_gemm(x, wt, tactic, x.new_empty(m, hidden)))
+                ref = (
+                    reduced,
+                    kimi._apply_attn_res_and_rmsnorm(reduced, block, proj, norm, out_norm),
+                )
+                zeros = kimi._k31_block_border_zero_prefix(reduced, block, proj, norm, out_norm)
+                assert zeros is not None and tuple(zeros.shape) == (m, hidden)
+                # The in-place two-shot finish; A_mid polls the result rows.
+                target = allreduce.lamport_push_target(m, hidden, in_place=True)
+                pg.run_bf16_gemm_ar_push(x, w, target.workspace, target.one_shot, target.output)
+                target.pushed = True
+                result = allreduce.finish_lamport_push(target, in_place=True)
+                kinds.append(type(result))
+                got = kimi._k3_attn_res_pdl_lamport(zeros, result, block, proj, norm, out_norm)
+                assert got is not None
+                bad += check(ref, got)
+                # A_mid finishes the pushed call (the attention o_proj path of the model).
+                for sandwich in (False, True):
+                    kimi._K3_ULL_OPROJ_SANDWICH = sandwich
+                    target = allreduce.lamport_push_target(m, hidden, deferred=True)
+                    assert dist_ops.push_bf16_projection(x, w, target)
+                    pending = allreduce.finish_lamport_push(target, deferred=True)
+                    kinds.append(type(pending))
+                    got = kimi._k3_attn_res_pdl_lamport(zeros, pending, block, proj, norm, out_norm)
+                    assert got is not None
+                    bad += check(ref, got)
+                assert not bool(zeros.any()), "the shared zero prefix was written"
+                cases += 1
+        torch.cuda.synchronize()
+        assert comm.allreduce(bad) == 0, f"rank {rank}: {bad} values differ"
+        expected = [dist_ops.LamportResult, dist_ops.LamportPending, dist_ops.LamportPending]
+        assert kinds == expected * cases, kinds
+    except Exception:
+        traceback.print_exc()
+        raise
+    finally:
+        for (module, name), value in saved.items():
+            setattr(module, name, value)
+    return True
+
+
+@skip_pre_blackwell
+@pytest.mark.parametrize("mpi_pool_executor", [2, 4], indirect=True)
+def test_k3_ar_push_amid_block_border(mpi_pool_executor):
+    world_size = mpi_pool_executor.num_workers
+    if torch.cuda.device_count() < world_size:
+        pytest.skip(f"needs {world_size} GPUs")
+    if not _push_gemm_supported():
+        pytest.skip("the BF16 push GEMM runs on SM100 / SM103")
+    results = mpi_pool_executor.map(_run_rank_amid_border, *zip(*[(world_size,)] * world_size))
+    for r in results:
+        assert r is True
+
+
 @skip_pre_blackwell
 @pytest.mark.parametrize("mpi_pool_executor", [2, 4], indirect=True)
 def test_k3_ar_push_amid(mpi_pool_executor):
