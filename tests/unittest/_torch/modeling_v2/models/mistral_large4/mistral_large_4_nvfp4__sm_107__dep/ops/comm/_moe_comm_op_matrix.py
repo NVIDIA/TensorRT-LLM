@@ -72,10 +72,16 @@ def _dispatch_inputs(n: int, seed: int, rank: int, bits: bool = False):
 def _combine_inputs(counts, seed: int, rank: int, bits: bool = False):
     g = _gen(seed, rank)
     total, n = sum(counts), counts[rank]
-    partial = (torch.randn((total, HIDDEN), device="cuda", generator=g) * 0.3).to(torch.bfloat16)
     if bits:
+        partial = torch.empty((total, HIDDEN), dtype=torch.bfloat16, device="cuda")
         words = torch.arange(total * HIDDEN, device="cuda", dtype=torch.int64) + rank * 7
         partial.view(torch.int16).view(-1)[:] = (words % 65536 - 32768).to(torch.int16)
+    else:
+        # Multiples of 1/8 with |x| <= 31/8: every partial sum is exact in bf16,
+        # so the NCCL reduce and the fp32 reference agree bitwise instead of
+        # drifting by reduction-order rounding (which `_within_one_ulp` rejects).
+        raw = torch.randint(-31, 32, (total, HIDDEN), generator=g, device="cuda", dtype=torch.int32)
+        partial = (raw.float() / 8.0).to(torch.bfloat16)
     shared = (torch.randn((n, HIDDEN), device="cuda", generator=g) * 0.3).to(torch.bfloat16)
     residual = (torch.randn((n, HIDDEN), device="cuda", generator=g) * 4).to(torch.bfloat16)
     return partial, shared, residual
