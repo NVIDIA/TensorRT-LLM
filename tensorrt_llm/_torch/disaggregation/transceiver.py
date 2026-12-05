@@ -596,7 +596,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         logger.info(f"KvCacheTransceiverV2 setup: rank={rank} complete")
 
         self._send_sessions: Dict[int, TxSessionBase] = {}
-        self._recv_sessions: Dict[int, RxSessionBase] = {}
+        self._recv_sessions: Dict[int, RxSession] = {}
         self._send_reqs = {}
         self._recv_reqs = {}
         self._cancelled_receive_fences: dict[int, dict[int, _CancelledReceiveFence]] = {}
