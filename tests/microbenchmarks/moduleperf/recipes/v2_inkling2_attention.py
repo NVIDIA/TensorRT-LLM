@@ -146,15 +146,18 @@ def step_plan(case: Any) -> dict[str, Any]:
 def build(run: Any, ctx: Any) -> Any:
     import torch
 
+    from ..adapters.attention_subgraph import weight_seed
     from ..adapters.base import ModuleHandle
+    from .v2_thop_attention import _torch_device
 
     prologue_mod = importlib.import_module(f"{_OPS}.ops.attention.inkling2_attention_prologue")
     paged_mod = importlib.import_module(f"{_OPS}.ops.attention.inkling2_paged_attention")
     kernels = importlib.import_module(f"{_OPS}.kernels.paged_attention")
     catalog = importlib.import_module("tensorrt_llm._torch.modeling_v2.catalog._op")
     plan = step_plan(run.case)
-    device = torch.device("cuda")
-    g = torch.Generator(device=device).manual_seed(int(run.seed))
+    device = _torch_device(torch, ctx.device)
+    seed = weight_seed(run, ctx, RECIPE)
+    g = torch.Generator(device=device).manual_seed(seed)
     h, d, d_rel = GEOMETRY["num_heads"], GEOMETRY["head_dim"], GEOMETRY["d_rel"]
     weights = {
         # Clip scales near one, as the prologue unit test draws them.
@@ -188,6 +191,7 @@ def build(run: Any, ctx: Any) -> Any:
             "geometry": dict(GEOMETRY),
             "step": dict(plan),
             "weight_semantics": RECIPE.weight_semantics,
+            "weight_seed": seed,
         },
     )
 
@@ -195,19 +199,19 @@ def build(run: Any, ctx: Any) -> Any:
 def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
     import torch
 
+    from ..adapters.attention_subgraph import inputs_seed
     from ..adapters.base import InputPack
+    from .v2_thop_attention import _torch_device
 
     s, plan = handle.state, handle.state["plan"]
-    device = torch.device("cuda")
-    seed = int(run.seed)
-    g = torch.Generator(device=device).manual_seed(seed + 1)
-    cpu = torch.Generator().manual_seed(seed + 1)
+    device = _torch_device(torch, ctx.device)
+    seed = inputs_seed(run, ctx)
+    g = torch.Generator(device=device).manual_seed(seed)
+    cpu = torch.Generator().manual_seed(seed)
     h, kvh, d = GEOMETRY["num_heads"], GEOMETRY["num_kv_heads"], GEOMETRY["head_dim"]
     tpb, batch = GEOMETRY["tokens_per_block"], plan["batch"]
     # _build: shuffled pages whose cached positions already hold keys and values.
-    pool = torch.randn(
-        plan["num_pages"], 2, kvh, tpb, d, generator=g, device=device
-    )
+    pool = torch.randn(plan["num_pages"], 2, kvh, tpb, d, generator=g, device=device)
     pool[:, 0] *= 1.5
     pool = pool.to(torch.bfloat16)
     order = torch.randperm(plan["num_pages"], generator=cpu)
@@ -244,10 +248,15 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
             else None
         ),
     }
-    torch.cuda.synchronize()
+    torch.cuda.synchronize(device)
     return InputPack(
         tensors=tensors,
-        metadata={"block_t": block_t, "window": plan["window"], "tokens": t},
+        metadata={
+            "block_t": block_t,
+            "window": plan["window"],
+            "tokens": t,
+            "input_seed": seed,
+        },
         seed=seed,
     )
 

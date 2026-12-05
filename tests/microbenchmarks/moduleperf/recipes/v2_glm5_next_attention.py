@@ -42,7 +42,9 @@ from typing import Any, Mapping
 from .subgraph import ChainStage, SubgraphRecipe, register
 
 MODEL = "glm_5_3_flash_fp8__sm_10x__tp4"
-_OPS = "tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.attention"
+_OPS = (
+    "tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.attention"
+)
 
 RECIPE = register(
     SubgraphRecipe(
@@ -174,12 +176,14 @@ def build(run: Any, ctx: Any) -> Any:
 def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
     import torch
 
+    from ..adapters.attention_subgraph import inputs_seed
     from ..adapters.base import InputPack
+    from .v2_thop_attention import _torch_device
 
     s, plan, geo = handle.state, handle.state["plan"], GEOMETRY
-    device = torch.device("cuda")
-    seed = int(run.seed)
-    g = torch.Generator(device=device).manual_seed(seed + 1)
+    device = _torch_device(torch, ctx.device)
+    seed = inputs_seed(run, ctx)
+    g = torch.Generator(device=device).manual_seed(seed)
     tpb, hd, ih = geo["tokens_per_block"], geo["index_head_dim"], geo["index_n_heads"]
     batch, pages, slots = plan["batch"], plan["pages"], plan["slots"]
     rows = batch
@@ -196,9 +200,8 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
         slots, geo["latent_subpages"], tpb, geo["kv_lora_rank"], generator=g, device=device
     )
     kv_rows = latent.to(torch.float8_e4m3fn).view(-1, 1, geo["kv_lora_rank"])
-    query = torch.randn(
-        rows, geo["num_heads"], geo["kv_lora_rank"], generator=g, device=device
-    ).to(torch.float8_e4m3fn)
+    query = torch.randn(rows, geo["num_heads"], geo["kv_lora_rank"], generator=g, device=device)
+    query = query.to(torch.float8_e4m3fn)
     sm_count = torch.cuda.get_device_properties(device).multi_processor_count
     tensors = {
         "q_index": q_index,
@@ -214,8 +217,12 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
         ),
         "bmm2_scale": torch.tensor([geo["kv_scale"]], dtype=torch.float32, device=device),
     }
-    torch.cuda.synchronize()
-    return InputPack(tensors=tensors, metadata={"rows": rows, "sm_count": sm_count}, seed=seed)
+    torch.cuda.synchronize(device)
+    return InputPack(
+        tensors=tensors,
+        metadata={"rows": rows, "sm_count": sm_count, "input_seed": seed},
+        seed=seed,
+    )
 
 
 def _indexer(handle: Any, inputs: Any) -> Any:

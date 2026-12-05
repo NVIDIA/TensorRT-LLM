@@ -18,19 +18,21 @@
 from __future__ import annotations
 
 import csv
+import dataclasses
+import importlib
 import subprocess
 import sys
 import types
 from pathlib import Path
 
 import pytest
-
 from moduleperf.adapters import attention_subgraph as dispatch
 from moduleperf.adapters.base import InputPack, ModuleHandle
 from moduleperf.adapters.registry import create_adapter_for_impl
 from moduleperf.recipes import subgraph
 from moduleperf.recipes import v2_glm5_next_attention as glm
 from moduleperf.recipes import v2_inkling2_attention as inkling
+from moduleperf.recipes import v2_minimax_m3_attention as minimax
 
 ROOT = Path(__file__).resolve().parents[1]
 CSV_PATH = ROOT / "cases" / "smoke_attention_subgraph.csv"
@@ -65,6 +67,7 @@ def test_every_recipe_is_registered_with_layout_and_semantics():
             assert callable(getattr(impl, fn))
     assert inkling.RECIPE.stages == ("prologue", "attention")
     assert glm.RECIPE.stages == ("indexer", "attention")
+    assert minimax.RECIPE.stages == ("indexer", "attention")
     assert {r["recipe"] for r in _rows()} == set(dispatch.recipe_names())
 
 
@@ -102,6 +105,14 @@ def test_rows_route_and_carry_e2e_and_provenance():
         ("glm5_next_sparse_mla_decode", {"index_topk": "1024"}, "index_topk=2048"),
         ("glm5_next_sparse_mla_decode", {"model": "custom"}, "model="),
         ("glm5_next_sparse_mla_decode", {"world_size": "4"}, "world_size=1"),
+        ("glm5_next_sparse_mla_decode", {"dtype": "float16"}, "bfloat16"),
+        ("inkling2_prologue_paged_attention", {"dtype": "float16"}, "bfloat16"),
+        ("minimax_m3_sparse_decode", {"num_heads": "64"}, "num_heads=16"),
+        ("minimax_m3_sparse_decode", {"index_n_heads": "4"}, "index_n_heads=1"),
+        ("minimax_m3_sparse_decode", {"num_cached_tokens": "1000"}, "2048 <"),
+        ("minimax_m3_sparse_decode", {"num_cached_tokens": "40000"}, "32768"),
+        ("minimax_m3_sparse_decode", {"kv_cache_dtype": "fp8"}, "NVFP4"),
+        ("minimax_m3_sparse_decode", {"dtype": "float16"}, "bfloat16"),
     ],
 )
 def test_non_production_geometry_is_rejected(recipe, overrides, match):
@@ -141,7 +152,6 @@ def test_glm5_next_step_plan_matches_op_tests():
 
 
 def test_dispatch_delegates_to_recipe(monkeypatch):
-    calls = []
     recipe = subgraph.register(
         subgraph.SubgraphRecipe(
             name="fake_attention_chain",
@@ -154,7 +164,6 @@ def test_dispatch_delegates_to_recipe(monkeypatch):
     )
     fake = types.ModuleType("fake_attention_recipe")
     fake.RECIPE = recipe
-    fake.validate = lambda case: calls.append("validate")
     fake.build = lambda run, ctx: ModuleHandle(None, {"recipe": recipe.name}, {})
     fake.make_inputs = lambda run, handle, ctx: InputPack({}, {}, 0)
     fake.chain = lambda handle, inputs: (lambda: "chain")
@@ -163,18 +172,192 @@ def test_dispatch_delegates_to_recipe(monkeypatch):
         subgraph.ChainStage("b", lambda: 2),
     )
     monkeypatch.setitem(sys.modules, "fake_attention_recipe", fake)
-    monkeypatch.setattr(
-        dispatch, "_RECIPE_MODULES", {**dispatch._RECIPE_MODULES, recipe.name: recipe.import_path}
-    )
     adapter = dispatch.AttentionSubgraphAdapter()
-    run = types.SimpleNamespace(case=types.SimpleNamespace(recipe=recipe.name))
-    handle = adapter.build(run, None)
-    inputs = adapter.make_inputs(run, handle, None)
+    case = adapter.validate_row(_row(glm.RECIPE.name))
+    run = next(iter(adapter.expand(dataclasses.replace(case, recipe=recipe.name))))
+    handle = adapter.build(run, _ctx())
+    assert handle.introspection["weight_provenance"]["recipe"] == recipe.name
+    inputs = adapter.make_inputs(run, handle, _ctx())
     assert adapter.run(handle, inputs)() == "chain"
     assert [s.name for s in adapter.stage_callables(handle, inputs)] == ["a", "b"]
     fake.stages = lambda handle, inputs: (subgraph.ChainStage("b", lambda: 2),)
     with pytest.raises(ValueError, match="stages must be"):
         adapter.stage_callables(handle, inputs)
+
+
+def test_table_lists_each_recipe_import_path():
+    for path in dispatch._RECIPE_MODULES:
+        assert importlib.import_module(path).RECIPE.import_path == path
+
+
+class _Any:
+    """Stand-in for torch tensors and op results: every use returns another stand-in."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __getattr__(self, name):
+        return _Any()
+
+    def __call__(self, *args, **kwargs):
+        return _Any()
+
+    def __getitem__(self, key):
+        return _Any()
+
+    def __setitem__(self, key, value):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def item(self):
+        return 1.0
+
+    def __bool__(self):
+        return True
+
+    __add__ = __radd__ = __sub__ = __rsub__ = __mul__ = __rmul__ = __call__
+    __truediv__ = __rtruediv__ = __neg__ = __matmul__ = __call__
+
+    def __imul__(self, other):
+        return self
+
+
+#: Ops whose result the recipes unpack, and its length.
+_TUPLE_RESULTS = {"tile_plan": 2, "inkling2_attention_prologue": 4, "kpool_select": 3}
+
+
+class _FakeModule(types.ModuleType):
+    def __init__(self, name, calls):
+        super().__init__(name)
+        self._calls = calls
+
+    def __getattr__(self, attr):
+        if attr.startswith("__"):
+            raise AttributeError(attr)
+        arity = _TUPLE_RESULTS.get(attr)
+
+        def op(*args, **kwargs):
+            self._calls.append(attr)
+            return tuple(_Any() for _ in range(arity)) if arity else _Any()
+
+        return op
+
+
+_OP_MODULES = {
+    inkling.RECIPE.name: (
+        "tensorrt_llm._torch.modeling_v2.models.inkling2.ops.attention.inkling2_attention_prologue",
+        "tensorrt_llm._torch.modeling_v2.models.inkling2.ops.attention.inkling2_paged_attention",
+        "tensorrt_llm._torch.modeling_v2.models.inkling2.kernels.paged_attention",
+        "tensorrt_llm._torch.modeling_v2.catalog._op",
+    ),
+    glm.RECIPE.name: tuple(
+        f"{glm._OPS}.{m}" for m in ("kpool_score", "kpool_select", "sparse_mla_decode")
+    ),
+    minimax.RECIPE.name: (
+        f"{minimax._TARGET}.ops.attention.m3_index_score",
+        f"{minimax._TARGET}.ops.long_select",
+        f"{minimax._TARGET}.ops.attention.m3_sparse_decode",
+        minimax._WRITER,
+        "tensorrt_llm._torch.flashinfer_utils",
+    ),
+}
+
+#: Ops each chain launches, in order (stage callables included).
+_CHAIN_OPS = {
+    inkling.RECIPE.name: ["inkling2_attention_prologue", "inkling2_paged_attention"],
+    glm.RECIPE.name: ["kpool_score", "kpool_select", "sparse_mla_decode"],
+    minimax.RECIPE.name: ["m3_index_score", "long_select_blocks", "m3_sparse_decode"],
+}
+
+
+def _ctx(random_seed: int = 0):
+    from moduleperf.specs import RunContext
+
+    return RunContext(
+        rank=0,
+        world_size=1,
+        device="cuda:0",
+        act_dtype=None,
+        random_seed=random_seed,
+        isolation="subprocess",
+        work_dir="/tmp",
+        env={},
+    )
+
+
+@pytest.mark.parametrize("row", _rows(), ids=lambda r: r["case_id"])
+def test_real_runspec_builds_and_succeeds_with_complete_provenance(row, monkeypatch):
+    from moduleperf.runner import report, worker
+
+    calls: list[str] = []
+    fake_torch = _Any()
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    for name in _OP_MODULES[row["recipe"]]:
+        monkeypatch.setitem(sys.modules, name, _FakeModule(name, calls))
+    adapter = dispatch.AttentionSubgraphAdapter()
+    case = adapter.validate_row(row)
+    run = next(iter(adapter.expand(case)))
+    ctx = _ctx(random_seed=7)
+    handle = adapter.build(run, ctx)
+    inputs = adapter.make_inputs(run, handle, ctx)
+    assert inputs.seed == dispatch.inputs_seed(run, ctx)
+    if "weight_seed" in handle.introspection:
+        recipe = subgraph.get_recipe("attention", row["recipe"])
+        assert handle.introspection["weight_seed"] == dispatch.weight_seed(run, ctx, recipe)
+    calls.clear()
+    adapter.run(handle, inputs)()
+    assert [c for c in calls if c in _CHAIN_OPS[row["recipe"]]] == _CHAIN_OPS[row["recipe"]]
+    assert [s.name for s in adapter.stage_callables(handle, inputs)] == list(
+        case.provenance["stages"]
+    )
+
+    result = types.SimpleNamespace(
+        actual_config={},
+        weight_provenance=report.default_weight_provenance(case),
+        parallel_mapping=report.default_parallel_mapping(case, ctx.world_size),
+        instrumentation={},
+    )
+    worker._merge_success_metadata(result, handle, inputs.seed)
+    success = {
+        "status": "success",
+        "requested_config": dict(run.requested_config),
+        "actual_config": result.actual_config,
+        "weight_provenance": result.weight_provenance,
+        "parallel_mapping": result.parallel_mapping,
+    }
+    assert report.success_reproducibility_errors(success) == []
+    assert result.weight_provenance["weight_layout"] == case.provenance["weight_layout_source"]
+    assert result.actual_config["recipe"] == row["recipe"]
+
+
+def test_seeds_follow_candidate_and_run_seed():
+    adapter = dispatch.AttentionSubgraphAdapter()
+    run = next(iter(adapter.expand(adapter.validate_row(_row(inkling.RECIPE.name)))))
+    assert dispatch.inputs_seed(run, _ctx(0)) != dispatch.inputs_seed(run, _ctx(1))
+    assert dispatch.weight_seed(run, _ctx(0), inkling.RECIPE) == dispatch.weight_seed(
+        run, _ctx(0), inkling.RECIPE
+    )
+
+
+def test_minimax_step_plan_and_cache_layout_match_op_tests():
+    case = dispatch.AttentionSubgraphAdapter().validate_row(_row(minimax.RECIPE.name))
+    plan = minimax.step_plan(case)
+    assert plan["kv_len"] == 8192 and plan["pages_per_request"] == 64
+    assert plan["k_tiles"] == 257 and not plan["index_score_early"]
+    assert plan["select_early_trigger"] and plan["sm_scale"] == pytest.approx(128**-0.5)
+    shapes = minimax.cache_shapes(plan)
+    # _m3_nvfp4_cache.build_step: data [pages, 2, 1, PAGE, HEAD_DIM // 2], scales [..., HEAD_DIM // 16].
+    assert shapes["kv_data"] == (8 * 64, 2, 1, 128, 64)
+    assert shapes["kv_block_scale"] == (8 * 64, 2, 1, 128, 8)
+    # test_modeling_v2_m3_index_score._inputs / _score: index_k [pages, PAGE, 128], score [HEADS, tiles, T].
+    assert shapes["index_k"] == (8 * 64, 128, 128)
+    assert shapes["max_score"] == (1, 257, 8)
+    assert shapes["block_table"] == (8, 64)
 
 
 def test_build_import_failure_becomes_version_skip(monkeypatch):
