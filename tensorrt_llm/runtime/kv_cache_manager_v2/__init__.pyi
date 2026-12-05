@@ -418,15 +418,18 @@ class SparseCacheConfig:
     Its presence is what configures the fetch path. A sparse buffer in a layer without it
     still gets sparse storage and locking; it simply has no GPU cache to read through.
 
-    Layers sharing a life cycle must agree on width, capacity and unit size, since they
-    share one arena; their ``selection_id`` values may differ. Batch construction checks
+    Layers sharing a life cycle must agree on every field except ``selection_id``, since
+    they share one arena. Batch construction checks
     the rounded cache capacity and selection width against the resolve kernel's available
     shared memory on the current device.
     """
 
     @property
     def max_unit_ordinal(self) -> int:
-        """Largest zero-based unit ordinal supported by the sparse probe index."""
+        """Largest zero-based unit ordinal the sparse probe index supports.
+
+        262,142, or 1,048,576 with ``wide_probe``.
+        """
         ...
 
     num_selected_blocks: int
@@ -464,8 +467,7 @@ class SparseCacheConfig:
 
     ``None`` means the layer selects for itself, and is read as the layer's own id -- so a
     layer that names nothing never shares, and an explicit id that names such a layer is
-    rejected. Layers that do share must agree on ``num_selected_blocks``,
-    ``max_cached_units`` and ``unit_tokens``.
+    rejected. Layers that do share must agree on every field except ``selection_id``.
     """
 
     include_partial_units: bool = False
@@ -477,6 +479,12 @@ class SparseCacheConfig:
     only when complete. Partial units
     require an independent selection per layer (``selection_id=None``).
     """
+
+    wide_probe: bool = False
+    """Use 8-byte probe-table positions, which raise ``max_unit_ordinal`` from 262,142 to
+    1,048,576 at twice the probe table's shared memory per resolve. Set it only when
+    ``max_seq_len // unit_tokens`` exceeds 262,142. Layers sharing a ``selection_id`` or a
+    life cycle must agree."""
 
 class ReusePolicy(enum.IntEnum):
     REQUIRED = 0

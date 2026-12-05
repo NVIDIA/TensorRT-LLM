@@ -53,6 +53,7 @@ NVFP4_SCALE_BYTES = (HEAD_DIM + NVFP4_RESIDUAL_DIM) // 16
 def _pretrained_config(num_layers: int = NUM_LAYERS) -> SimpleNamespace:
     # GLM-5.2's indexer pattern: a full layer every fourth from layer 3 on.
     return SimpleNamespace(
+        architectures=["GlmMoeDsaForCausalLM"],
         num_hidden_layers=num_layers,
         index_topk_freq=4,
         index_skip_topk_offset=3,
@@ -160,6 +161,16 @@ def test_offload_puts_every_latent_in_host_memory_and_keeps_the_indexer(manager)
     assert manager._sparse_offload_nvfp4_head_dim() is None
 
 
+def test_glm52_uses_the_wide_probe_only_for_long_contexts(
+    manager: DSACacheManagerV2, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = manager.kv_cache_manager_py_config
+    for length, wide in ((262_142, False), (262_143, True), (1 << 20, True)):
+        monkeypatch.setattr(manager, "max_seq_len", length)
+        layers = manager._build_cache_config(config).layers
+        assert all(layer.sparse_cache.wide_probe == wide for layer in layers)
+
+
 def test_nvfp4_offload_puts_block_scales_in_host_memory_beside_the_latent():
     manager = _manager(dtype=DataType.NVFP4)
     try:
@@ -225,7 +236,9 @@ def test_shared_indexer_layers_name_one_selection(manager):
     assert {layer: d.selection_owner for layer, d in descriptors.items()} == expected_owner
 
 
-def test_a_model_without_indexer_sharing_shares_no_selection():
+def test_a_model_without_indexer_sharing_shares_no_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Every layer owning an indexer leaves every selection a layer's own."""
     manager = _manager(pretrained_config=_pretrained_config_all_full())
     try:
@@ -234,6 +247,9 @@ def test_a_model_without_indexer_sharing_shares_no_selection():
             assert layer.sparse_cache.selection_id is None
         for descriptor in manager.get_sparse_offload_descriptors().values():
             assert descriptor.selection_owner is None
+        monkeypatch.setattr(manager, "max_seq_len", 1 << 20)
+        layers = manager._build_cache_config(manager.kv_cache_manager_py_config).layers
+        assert all(not layer.sparse_cache.wide_probe for layer in layers)
     finally:
         manager.shutdown()
 
