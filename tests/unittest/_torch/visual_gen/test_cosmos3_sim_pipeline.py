@@ -244,8 +244,9 @@ def test_serving_config_reaches_the_pipeline(tmp_path, monkeypatch):
     checks them against the registered defaults and fills in the unset ones, the
     constructor takes the cache's share of memory and the decode GPU, and loading
     applies the window to the checkpoint's rollout and puts a second VAE on the
-    decode GPU. The generic constructor and component loading are replaced by the
-    little of them the Sim pipeline builds on."""
+    decode GPU, which leaves the first one with its encoder alone. The generic
+    constructor and component loading are replaced by the little of them the Sim
+    pipeline builds on."""
     assert PIPELINE_REGISTRY["Cosmos3NanoSimBimanualPipeline"].defaults == PIPELINE_CONFIG_DEFAULTS
     (tmp_path / "model_index.json").write_text(
         json.dumps({"_class_name": "Cosmos3NanoSimBimanualPipeline"})
@@ -268,11 +269,13 @@ def test_serving_config_reaches_the_pipeline(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Cosmos3OmniMoTPipeline, "__init__", generic_init)
     monkeypatch.setattr(Cosmos3OmniMoTPipeline, "load_standard_components", generic_load)
-    monkeypatch.setattr(
-        Cosmos3SimPipeline,
-        "_load_vae",
-        lambda self, checkpoint_dir, device: SimpleNamespace(device=device),
-    )
+
+    def load_vae(self, checkpoint_dir, device):
+        vae = SimpleNamespace(device=device, has_decoder=True)
+        vae.release_decoder = lambda: setattr(vae, "has_decoder", False)
+        return vae
+
+    monkeypatch.setattr(Cosmos3SimPipeline, "_load_vae", load_vae)
 
     transformer_config = SimpleNamespace(
         quant_config=None,
@@ -301,6 +304,7 @@ def test_serving_config_reaches_the_pipeline(tmp_path, monkeypatch):
     assert pipe._kv_fraction == PIPELINE_CONFIG_DEFAULTS["kv_cache_free_gpu_memory_fraction"]
     assert (pipe.sim.history_frames, pipe.sim.sink_frames) == (95, 0)
     assert pipe._decode_device is None and pipe._decode_vae is None
+    assert pipe.vae.has_decoder
 
     pipe = load(
         kv_cache_free_gpu_memory_fraction=0.5,
@@ -312,6 +316,8 @@ def test_serving_config_reaches_the_pipeline(tmp_path, monkeypatch):
     assert (pipe.sim.history_frames, pipe.sim.sink_frames) == (55, 8)
     assert pipe.vae.device == torch.device("cuda:0")
     assert pipe._decode_vae.device == torch.device("cuda:1")
+    # Every chunk is decoded on the decode GPU: the rollout's GPU keeps no decoder.
+    assert pipe._decode_vae.has_decoder and not pipe.vae.has_decoder
     # A rank that loads no VAE gets none for the decode GPU either.
     assert load(["vae"], vae_decode_device="cuda:1")._decode_vae is None
 
