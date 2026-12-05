@@ -355,6 +355,8 @@ async def test_cluster_worker_heartbeat(cluster_manager, storage_client,
                 pass
         return new_worker_ids, dead_workers_ids
 
+    ctx_worker = None
+    gen_worker = None
     try:
         await cluster_manager.start()
         await cluster_manager.watch_workers()
@@ -384,9 +386,19 @@ async def test_cluster_worker_heartbeat(cluster_manager, storage_client,
         assert len(dead_workers_ids) == 2
         assert set(dead_workers_ids) == worker_ids
         assert await cluster_manager.is_ready() == False
+
+        # resume heartbeat, both workers should detect expiry and re-register
+        keep_heartbeat = True
+        new_worker_ids, dead_workers_ids = await asyncio.wait_for(
+            wait_for_worker_events(2, 0), timeout=2 * INACTIVE_TIMEOUT)
+        assert set(new_worker_ids) == worker_ids
+        assert len(dead_workers_ids) == 0
+        assert await cluster_manager.is_ready() is True
     finally:
-        await ctx_worker.deregister_worker()
-        await gen_worker.deregister_worker()
+        if ctx_worker is not None:
+            await ctx_worker.deregister_worker()
+        if gen_worker is not None:
+            await gen_worker.deregister_worker()
 
 
 @pytest.mark.parametrize("config", ["etcd-signed"], indirect=True)
