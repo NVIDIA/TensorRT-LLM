@@ -1035,6 +1035,8 @@ class TestKVCacheV2SchedulerCrossParam:
 
     def _make_mock_kv_mgr(self, tokens_per_block=64):
         mgr = Mock(spec=KVCacheManagerV2)
+        mgr.mapping = Mapping()
+        mgr.has_cache_tier_below_gpu = False
         mgr.tokens_per_block = tokens_per_block
         mgr._has_cp_helix = False
         mgr.enable_joint_kv_cache_reuse = False
