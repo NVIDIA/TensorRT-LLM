@@ -310,7 +310,30 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             conv_dim = conv_dim // tp_size
             nheads = nheads // tp_size
             self.conv_state_shape = [conv_dim, mamba_params.conv_kernel - 1]
-            self.ssm_state_shape = [nheads, mamba_params.head_dim, mamba_params.state_size]
+            ssm_state_pool_geometry = mamba_params.ssm_state_pool_geometry
+            self.ssm_state_pool_geometry = ssm_state_pool_geometry
+            if (
+                ssm_state_pool_geometry is not None
+                and ssm_state_pool_geometry.dtype != self.ssm_state_dtype
+            ):
+                raise ValueError("SSM state geometry dtype differs from the cache dtype")
+            if self.ssm_state_dtype == torch.int8 and ssm_state_pool_geometry is None:
+                raise ValueError("An int8 SSM pool requires target-declared state-pool geometry")
+            state_shape = (
+                ssm_state_pool_geometry.shape
+                if ssm_state_pool_geometry is not None
+                else (mamba_params.head_dim, mamba_params.state_size)
+            )
+            self.ssm_state_shape = [nheads, *state_shape]
+            if self.ssm_state_dtype == torch.int8 and (
+                spec_config is not None
+                or kwargs.get("is_disagg", False)
+                or conv_state_layout != "q_k_v"
+            ):
+                raise NotImplementedError(
+                    "mamba_ssm_cache_dtype=int8 supports only Gated-DeltaNet models without "
+                    "speculative decoding or disaggregated serving"
+                )
             # TP-mismatch disaggregated transfers split the flat convolution
             # state at the semantic boundaries selected by the layout.
             if conv_state_layout == "x_b_c":
