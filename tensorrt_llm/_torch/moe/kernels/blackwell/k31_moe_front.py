@@ -187,12 +187,23 @@ def max_rows() -> int:
     return WIDE_MAX_ROWS if wide_launches() else MAX_ROWS
 
 
-def two_half_clusters(world: int, shared_cols: int, max_clusters: int) -> int:
+def role_clusters_by_rows() -> bool:
+    """``TRTLLM_KIMI_K31_SHARDED_MOE_FRONT_ROLES_BY_ROWS=1`` (default off; only with :func:`wide_launches`): a
+    17..24-row launch of two token halves on whole tiles takes the role clusters of 24 rows instead of 32, which may
+    leave each half one more GEMV cluster (TP8 with 768 shared columns: 6 instead of 5, so the 17 tiles take three
+    rounds with the full weight ring instead of four with ``WIDE_RING`` stages)."""
+    return os.environ.get("TRTLLM_KIMI_K31_SHARDED_MOE_FRONT_ROLES_BY_ROWS", "0") == "1"
+
+
+def two_half_clusters(
+    world: int, shared_cols: int, max_clusters: int, role_rows: int = 2 * 16
+) -> int:
     """GEMV clusters per token half of a 17..32-row launch on whole 128-row tiles, or 0 where such a launch does not
-    fit: both halves' clusters and the role clusters of 32 rows are on the GPU at once, and the tiles must fit the
-    ``WIDE_MAX_ROUNDS`` rounds of one half's clusters (TP8 with 768 shared columns: 17 tiles on 5 clusters)."""
+    fit: both halves' clusters and the role clusters of ``role_rows`` rows are on the GPU at once, and the tiles must
+    fit the ``WIDE_MAX_ROUNDS`` rounds of one half's clusters (TP8 with 768 shared columns: 17 tiles on 5 clusters,
+    on 6 next to the role clusters of 24 rows)."""
     tiles = head_tiles(world) + shared_cols // 64
-    clusters = min(tiles, (max_clusters - role_clusters_of(2 * 16)) // 2)
+    clusters = min(tiles, (max_clusters - role_clusters_of(role_rows)) // 2)
     return clusters if clusters >= 1 and tiles <= WIDE_MAX_ROUNDS * clusters else 0
 
 
@@ -392,6 +403,7 @@ def k31_moe_front_kernel(
     do_sort: cutlass.Constexpr[bool],
     mma_n: cutlass.Constexpr[int],
     halves: cutlass.Constexpr[int],
+    role_clusters: cutlass.Constexpr[int],
 ):
     WL = HIDDEN_SIZE // world
     # The first router row: WL unless WL is not a multiple of 32 rows (32 ranks: 112 -> 128).
@@ -407,8 +419,8 @@ def k31_moe_front_kernel(
     k_tiles = k_in // CTA_K
     my_tiles = k_tiles // SPLIT
     rounds_max = (n_tiles + gemv_clusters - 1) // gemv_clusters
-    # Token slots of this launch (the MMA N): 8 or 16; the route + quantization CTAs of 2 * mma_n roles come first.
-    role_clusters = role_clusters_of(mma_n * halves)
+    # Token slots of this launch (the MMA N): 8 or 16; the route + quantization CTAs come first, in role_clusters
+    # clusters (`role_clusters_of` the launch's slots, or of fewer rows with `role_clusters_by_rows`).
     tmem_cols = 32 if rounds_max * mma_n <= 32 else 64
     b_half_elems = mma_n * TMA_K_BOX
     b_box = b_half_elems >> 3
@@ -1357,6 +1369,7 @@ def k31_moe_front_jit(
     do_sort: cutlass.Constexpr[bool],
     mma_n: cutlass.Constexpr[int],
     halves: cutlass.Constexpr[int],
+    role_clusters: cutlass.Constexpr[int],
     stream: cuda_driver.CUstream,
 ) -> None:
     rows = _weight_rows(world, n_head_tiles, n_tiles, head_half)
@@ -1369,9 +1382,9 @@ def k31_moe_front_jit(
         sort_tile_limit, sort_num_tiles, num_tokens, tp_rank, routed_scaling_factor, local_offset, local_num,
         tile_log2, sort_tokens, world,
         shared_cols, n_head_tiles, n_tiles, gemv_clusters, k_in, ring, gate_cap, linear_cap, publish, head_half,
-        do_sort, mma_n, halves,
+        do_sort, mma_n, halves, role_clusters,
     ).launch(
-        grid=((gemv_clusters * halves + role_clusters_of(mma_n * halves)) * SPLIT, 1, 1),
+        grid=((gemv_clusters * halves + role_clusters) * SPLIT, 1, 1),
         block=(THREADS, 1, 1),
         cluster=(SPLIT, 1, 1),
         stream=stream,
@@ -1502,7 +1515,7 @@ def _launch_config(
     num_tokens: int, k_in: int, world: int, shared_cols: int, ring: int, device: torch.device
 ):
     """The launch of ``num_tokens <= _chunk_rows(...)`` rows: (world, shared_cols, head tiles, tiles, GEMV clusters per
-    token half, k_in, ring, PDL, head_half, MMA token slots, token halves)."""
+    token half, k_in, ring, PDL, head_half, MMA token slots, token halves, role clusters)."""
     mma_n = mma_n_of(min(num_tokens, 16))
     halves = 2 if num_tokens > 16 else 1
     capacity = max_clusters(device)
@@ -1510,9 +1523,12 @@ def _launch_config(
     half = half_geometry(world, shared_cols, capacity, k_in, ring, mma_n, halves)
     head_half = half is not None
     ht, st, clusters = half if head_half else geometry(world, shared_cols, capacity, mma_n)
+    role_rows = mma_n * halves
     if halves == 2 and not head_half:
         # A wide launch (`_chunk_rows`): each token half has its own GEMV clusters on whole tiles.
-        clusters = two_half_clusters(world, shared_cols, capacity)
+        if role_clusters_by_rows():
+            role_rows = -(-num_tokens // SPLIT) * SPLIT
+        clusters = two_half_clusters(world, shared_cols, capacity, role_rows)
         if ht + st > MAX_ROUNDS * clusters:
             ring = min(ring, WIDE_RING)
     use_pdl = os.environ.get("TRTLLM_ENABLE_PDL", "1") == "1"
@@ -1528,6 +1544,7 @@ def _launch_config(
         head_half,
         mma_n,
         halves,
+        role_clusters_of(role_rows),
     )
 
 
@@ -1603,8 +1620,9 @@ def run_k31_moe_front(
     permuted_idx_to_token_idx, total_num_padded_tokens, cta_idx_xy_to_batch_idx, cta_idx_xy_to_mn_limit,
     num_non_exiting_ctas]``, ``k3_route_tail.run_k3_route_runner``'s layout and sizes), else ``None``. One launch
     per 32 rows (8 or 16 MMA token slots, one or two token halves of GEMV clusters; 16 rows per launch where two
-    halves do not fit the GPU, see :func:`wide_launches`); the last one also writes the routing. The kernel compiles
-    on the first call for each configuration, which must not be under graph capture."""
+    halves do not fit the GPU, see :func:`wide_launches` and :func:`role_clusters_by_rows`); the last one also writes
+    the routing. The kernel compiles on the first call for each configuration, which must not be under graph
+    capture."""
     world = ws["world"]
     if not can_run(x, w_front, world, shared_cols, ring):
         raise ValueError(
@@ -1700,7 +1718,7 @@ def _launch(x, w_front, bias, routed_scaling_factor, ws, shared_cols, gate_cap, 
         *(arg(t.reshape(-1)) for t in sort_args),
     )
     cfg = _launch_config(num_tokens, k_in, world, shared_cols, ring, device)
-    _, _, ht, n_tiles, clusters, _, ring, use_pdl, head_half, mma_n, halves = cfg
+    _, _, ht, n_tiles, clusters, _, ring, use_pdl, head_half, mma_n, halves, roles = cfg
     stream = cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
     do_sort = sort is not None
     key = (cfg, float(gate_cap), float(linear_cap), do_sort)
@@ -1716,7 +1734,8 @@ def _launch(x, w_front, bias, routed_scaling_factor, ws, shared_cols, gate_cap, 
                 fn = _compiled[key] = cute.compile(
                     k31_moe_front_jit, *args, num_tokens, rank, float(routed_scaling_factor), local_offset,
                     local_num, tile_log2, sort_tokens, world, shared_cols, ht, n_tiles, clusters, k_in, ring,
-                    float(gate_cap), float(linear_cap), False, use_pdl, head_half, do_sort, mma_n, halves, stream,
+                    float(gate_cap), float(linear_cap), False, use_pdl, head_half, do_sort, mma_n, halves, roles,
+                    stream,
                 )  # fmt: skip
     fn(
         *args, num_tokens, rank, float(routed_scaling_factor), local_offset, local_num, tile_log2, sort_tokens,
