@@ -31,6 +31,7 @@ from tensorrt_llm._torch.modules.linear import Linear, WeightMode
 from tensorrt_llm._torch.modules.mlp import MLP
 from tensorrt_llm._torch.utils import relu2
 from tensorrt_llm._torch.visual_gen.attention.attention import Attention, QKVMode
+from tensorrt_llm._torch.visual_gen.attention.backends.parallel import UlyssesAttention
 from tensorrt_llm._torch.visual_gen.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.visual_gen.cache import BlockCausalKVCacheManager, ForwardPlan
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
@@ -46,7 +47,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.step_precision import (
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm._torch.visual_gen.quantization.loader import DynamicLinearWeightLoader
 from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
-from tensorrt_llm._utils import maybe_pin_memory
+from tensorrt_llm._utils import async_tensor_h2d
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
@@ -1501,7 +1502,6 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         # K/V heads one rank's attention backend holds: tensor parallelism shards
         # the projections, Ulysses splits what is left across its ranks.
         self.cache_kv_heads = self.num_kv_heads // head_divisibility_factor
-        self._ulysses_rank = vgm.ulysses_rank if vgm else 0
         self._sim_rope: Optional[tuple] = None  # (key, (cos, sin)) of the current chunk shape
         # (key, (cos, sin)) of the prompt tower's positions; the same for every prompt
         self._prompt_rope: Optional[tuple] = None
@@ -1704,14 +1704,18 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         text_pos_ids = torch.stack(text_pos_list, dim=1).to(device)  # [3, B, S_text]
         vis_pos_ids = torch.stack(vis_pos_list, dim=1).to(device)  # [3, B, S_vis]
 
-        rotary_emb = self.language_model.rotary_emb
-        _dummy = torch.tensor([], dtype=dtype, device=device)
-        cos_und, sin_und = rotary_emb(_dummy, position_ids=text_pos_ids)
-        cos_gen, sin_gen = rotary_emb(_dummy, position_ids=vis_pos_ids)
-
-        freqs_und = (cos_und.unsqueeze(2), sin_und.unsqueeze(2))  # (B, S, 1, 128)
-        freqs_gen = (cos_gen.unsqueeze(2), sin_gen.unsqueeze(2))
+        freqs_und = self._rope_tables(text_pos_ids, dtype)  # (B, S, 1, 128)
+        freqs_gen = self._rope_tables(vis_pos_ids, dtype)
         return freqs_und, freqs_gen
+
+    def _rope_tables(
+        self, position_ids: torch.Tensor, dtype: torch.dtype
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Rotary cos/sin ``[B, S, 1, D]`` in ``dtype`` of the positions ``[3, B, S]``
+        (or ``[B, S]``: the same on the three axes), on the positions' device."""
+        like = torch.empty(0, dtype=dtype, device=position_ids.device)
+        cos, sin = self.language_model.rotary_emb(like, position_ids=position_ids)
+        return cos.unsqueeze(2), sin.unsqueeze(2)
 
     # -------------------------------------------------------------------------
     # Audio helpers
@@ -1753,10 +1757,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             audio_pos_list.append(s_pos)
 
         audio_pos_ids = torch.stack(audio_pos_list, dim=1).to(device)  # [3, B, T_audio]
-        rotary_emb = self.language_model.rotary_emb
-        _dummy = torch.tensor([], dtype=dtype, device=device)
-        cos_a, sin_a = rotary_emb(_dummy, position_ids=audio_pos_ids)
-        return cos_a.unsqueeze(2), sin_a.unsqueeze(2)  # [B, T_audio, 1, head_dim]
+        return self._rope_tables(audio_pos_ids, dtype)  # [B, T_audio, 1, head_dim]
 
     def pack_audio_latents(self, audio_latents: torch.Tensor) -> torch.Tensor:
         """[B, audio_dim, T_audio] → [B, T_audio, audio_dim]."""
@@ -1798,10 +1799,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             action_pos_list.append(a_pos)
 
         action_pos_ids = torch.stack(action_pos_list, dim=1).to(device)
-        rotary_emb = self.language_model.rotary_emb
-        _dummy = torch.tensor([], dtype=dtype, device=device)
-        cos_a, sin_a = rotary_emb(_dummy, position_ids=action_pos_ids)
-        return cos_a.unsqueeze(2), sin_a.unsqueeze(2)
+        return self._rope_tables(action_pos_ids, dtype)
 
     def pack_action(self, action_latents: torch.Tensor) -> torch.Tensor:
         if action_latents.ndim != 3:
@@ -1963,21 +1961,15 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         if self._prompt_rope is None or self._prompt_rope[0] != key:
             # Text tokens count up from 0 on all three rotary axes.
             position_ids = torch.arange(tower_len, device=device).unsqueeze(0)
-            cos, sin = self.language_model.rotary_emb(
-                torch.empty(0, dtype=dtype, device=device), position_ids=position_ids
-            )
-            self._prompt_rope = (key, (cos.unsqueeze(2), sin.unsqueeze(2)))
+            self._prompt_rope = (key, self._rope_tables(position_ids, dtype))
         with offload_context("reasoner"):
             layers_kv = self.language_model(ids, mask, self._prompt_rope[1])
-        heads = self.cache_kv_heads
-        first = self._ulysses_rank * heads
+        # The tower computes every head; this rank's cache holds the ones its attention
+        # keeps after the sequence-parallel exchange.
+        backend = self.gen_layers[0].cross_attention.attn
+        heads = backend.local_kv_heads if isinstance(backend, UlyssesAttention) else slice(None)
         for layer, (k, v) in enumerate(layers_kv):
-            kv_cache.write_range(
-                layer,
-                0,
-                k[0, :text_len, first : first + heads],
-                v[0, :text_len, first : first + heads],
-            )
+            kv_cache.write_range(layer, 0, k[0, :text_len, heads], v[0, :text_len, heads])
 
     @torch.no_grad()
     def embed_action_rows(
@@ -2214,10 +2206,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         )
         # Pinned, so the copy is queued behind the previous chunk's work instead of the
         # host waiting for it.
-        position_ids = maybe_pin_memory(ids.unsqueeze(1)).to(device, non_blocking=True)
-        _dummy = torch.tensor([], dtype=dtype, device=device)
-        cos, sin = self.language_model.rotary_emb(_dummy, position_ids=position_ids)
-        tables = (cos.unsqueeze(2), sin.unsqueeze(2))
+        tables = self._rope_tables(async_tensor_h2d(ids.unsqueeze(1), ids.dtype, device), dtype)
         self._sim_rope = (key, tables)
         return tables
 

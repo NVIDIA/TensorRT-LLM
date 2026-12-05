@@ -17,6 +17,7 @@
 import pytest
 import torch
 
+from tensorrt_llm._torch.visual_gen.attention.backends.parallel import UlyssesAttention
 from tensorrt_llm._torch.visual_gen.models.cosmos3.frame_packing import FramePacking
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
     compute_mrope_position_ids_action,
@@ -178,3 +179,13 @@ def test_positions_match_one_long_clip():
         torch.testing.assert_close(
             ids[:, a_slice], clip_action[:, (f - 1) * A : f * A].to(ids.dtype)
         )
+
+
+@pytest.mark.parametrize("rank, heads", [(0, slice(0, 4)), (1, slice(4, 8)), (3, slice(12, 16))])
+def test_a_ulysses_rank_holds_a_run_of_the_kv_heads(rank, heads):
+    """After the all-to-all a rank holds ``sharded_num_kv_heads`` K/V heads, its own run
+    of the heads before the exchange: the slice the Sim cuts the prompt's K/V to before
+    it writes them into the rank's cache."""
+    wrapper = UlyssesAttention.__new__(UlyssesAttention)
+    wrapper._ulysses_rank, wrapper.sharded_num_kv_heads = rank, 4
+    assert wrapper.local_kv_heads == heads
