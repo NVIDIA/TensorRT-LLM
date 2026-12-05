@@ -42,7 +42,8 @@ def _stub(n_out=5248, plan=KIMI_K31_DECODE_PLAN, device="cpu"):
 
 def _fp8_stub(max_m=(64, 64), enabled=True, k=256, device="cpu"):
     """A layer whose [q_b | wq_b] rows are FP8 block-scale rows: 128 MLA rows, then 128 indexer rows, whose
-    GEMMs for few rows are selected up to ``max_m`` rows (MLA rows, indexer rows)."""
+    GEMMs for few rows are selected up to ``max_m`` rows (MLA rows, indexer rows). Packing the rows asks for
+    the current GPU (the range of its GEMM for few rows), so the tests that use it need one."""
     gen = torch.Generator().manual_seed(3)
     parts = [(torch.randn(128, k, generator=gen) * 0.05).to(torch.bfloat16) for _ in range(2)]
     packed = Fp8PackedRows.pack([part.to(device) for part in parts])
@@ -109,6 +110,7 @@ def test_released_norm_is_the_norm(monkeypatch, rows):
     torch.testing.assert_close(out, norm(x), rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 @pytest.mark.parametrize(
     "rows,expect", [(0, False), (1, True), (6, True), (48, True), (49, False), (64, False)]
 )
@@ -118,11 +120,16 @@ def test_fp8_rows_release_in_the_range_of_both_gemms(rows, expect):
     assert K3._packed_q_b_runs_fp8_low_m(_fp8_stub(max_m=(48, 64)), rows) is expect
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_fp8_rows_do_not_release_without_the_opt_in():
+    assert not K3._packed_q_b_runs_fp8_low_m(_fp8_stub(enabled=False), 6)
+    # FP8 rows are not the plan's TGV rows either.
+    assert not K3._packed_q_b_runs_tgv(_fp8_stub(), 6)
+
+
 def test_fp8_rows_release_is_an_opt_in():
     assert K3._k31_q_norm_release_fp8 is False
-    assert not K3._packed_q_b_runs_fp8_low_m(_fp8_stub(enabled=False), 6)
-    # FP8 rows are not the plan's, and plain BF16 rows are not this release's.
-    assert not K3._packed_q_b_runs_tgv(_fp8_stub(), 6)
+    # Plain BF16 rows, and a layer without packed rows, are not this release's.
     plain = _stub()
     plain._k31_q_norm_release_fp8 = True
     assert not K3._packed_q_b_runs_fp8_low_m(plain, 6)
