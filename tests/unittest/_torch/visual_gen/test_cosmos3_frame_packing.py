@@ -109,6 +109,26 @@ def test_positions_follow_the_spec(first_frame, num_frames, fps):
         assert torch.all(ids[1:, a_slice] == 0)
 
 
+def test_positions_need_one_action_row_per_source_frame():
+    """An action row is placed on one source frame, so a frame's rows must be as many
+    as the source frames a latent frame packs."""
+    packing = FramePacking(num_frames=2, action_tokens=A - 1, vision_tokens=H * W)
+    with pytest.raises(ValueError, match=f"{A - 1} action rows per latent frame"):
+        sim_rotary_positions(
+            packing,
+            first_frame=1,
+            grid_h=H,
+            grid_w=W,
+            text_len=TEXT_LEN,
+            temporal_modality_margin=MARGIN,
+            fps=24.0,
+            action_fps=24.0,
+            base_fps=BASE_FPS,
+            temporal_compression_factor=TCF,
+            enable_fps_modulation=True,
+        )
+
+
 def test_positions_match_one_long_clip():
     """A chunk at frame f0 takes exactly the positions frames f0.. would have in a
     single bidirectional clip with action_start_frame_offset = 1: eviction never

@@ -470,9 +470,15 @@ def sim_rotary_positions(
             f"grid {grid_h}x{grid_w} has {grid_h * grid_w} tokens, packing expects "
             f"{packing.vision_tokens}"
         )
+    n, a = packing.num_frames, packing.action_tokens
+    if a != temporal_compression_factor:
+        raise ValueError(
+            f"{a} action rows per latent frame with a temporal compression of "
+            f"{temporal_compression_factor}: a row stands for one source frame, so the two "
+            "must be equal"
+        )
     # The prompt's text positions run 0 .. text_len - 1 on every axis.
     media_offset = text_len + temporal_modality_margin
-    n, a = packing.num_frames, packing.action_tokens
     vision, _ = compute_mrope_position_ids_vision(
         n,
         grid_h,

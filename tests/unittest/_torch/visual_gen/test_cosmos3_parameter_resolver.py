@@ -416,6 +416,36 @@ class TestSim:
         assert rollout.history_frames == 55
         assert rollout == cfg.require_rollout().with_window(64, 8)
 
+    def test_window_declared_twice_is_compared(self, tmp_path):
+        """The training config's size and the block's window are one quantity: the
+        training config's wins, and a block that says otherwise is recorded with it."""
+        files = _sim_files(window_frames=96)
+        files[CONFIG_FILE]["model"]["config"].update(kv_cache_inference_size=64)
+        cfg = _resolve(tmp_path, files)
+        assert cfg.require_rollout().inference_size == 64
+        assert cfg.resolved["rollout.inference_size"].disagreeing == (
+            f"{TRANSFORMER_FILE}:{SIM_CONFIG_KEY}.window_frames=96",
+        )
+        files[CONFIG_FILE]["model"]["config"].update(kv_cache_inference_size=96)
+        assert _resolve(tmp_path, files).resolved["rollout.inference_size"].disagreeing == ()
+
+    def test_embodiment_names_are_keyed_as_requests_name_them(self, tmp_path):
+        """The table's names and a request's go through one normalization, so padding
+        and case in either do not keep them apart; a blank name keys nothing."""
+        conditioning = dict(
+            SIM_CONDITIONING,
+            embodiments={" AgiBotWorld ": {"domain_id": 15, "input_action_dim": 59}},
+            default_embodiment="AGIBOTWORLD ",
+        )
+        rollout = _resolve(tmp_path, _sim_files(conditioning=conditioning)).require_rollout()
+        assert list(rollout.embodiments) == ["agibotworld"]
+        assert rollout.default_embodiment == "agibotworld"
+        assert rollout.row_domain_ids([" AgiBotWorld", "agibotworld"]) == (15, 15)
+        assert rollout.resolve_embodiment("AgiBotWorld ", None, None) == ("agibotworld", 15, 59)
+        conditioning["embodiments"] = {" ": {"domain_id": 15}}
+        with pytest.raises(ValueError, match="an embodiment has a blank name"):
+            _resolve(tmp_path, _sim_files(conditioning=conditioning))
+
     def test_schedule_copies_must_agree(self, tmp_path):
         files = _sim_files(fixed_step_sampler_config={"t_list": [1.0, 0.5]})
         with pytest.raises(ValueError, match="sampling.fixed_sigmas"):

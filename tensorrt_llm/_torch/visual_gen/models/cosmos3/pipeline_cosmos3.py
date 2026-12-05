@@ -2451,7 +2451,10 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
             waveform = self.decode_audio(audio_latents)
 
         if self.rank == 0:
-            logger.info(f"Video decoded in {time.time() - decode_start:.2f}s")
+            if prepared.decoded_video is None:
+                logger.info(f"Video decoded in {time.time() - decode_start:.2f}s")
+            else:
+                logger.info("Video decoded while it was generated")
             logger.info(f"Total pipeline time: {time.time() - pipeline_start:.2f}s")
             if use_guardrails and self.safety_checker is not None:
                 with self.offloader.context_if_requested(COSMOS3_VIDEO_GUARDRAIL_OFFLOAD_COMPONENT):
