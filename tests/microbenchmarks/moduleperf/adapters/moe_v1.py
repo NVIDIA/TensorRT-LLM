@@ -42,7 +42,13 @@ from ..specs import (
     make_run_spec,
     resolve_parallel_mode_layout,
 )
-from .base import InputPack, ModuleAdapterBase, ModuleAdapterSkip, ModuleHandle
+from .base import (
+    InputPack,
+    ModuleAdapterBase,
+    ModuleAdapterSkip,
+    ModuleHandle,
+    version_incompatible_errors_as_skip,
+)
 
 # Keep this fallback aligned with bench_moe.backend.MoeBackendType
 # (tests/microbenchmarks/bench_moe/backend.py:34-44). Runtime construction still
@@ -734,6 +740,7 @@ class MoeV1Adapter(ModuleAdapterBase):
         )
         return act_dtype, torch.float32 if fp32_routing else act_dtype
 
+    @version_incompatible_errors_as_skip
     def build(self, run: RunSpec, ctx: RunContext) -> ModuleHandle:
         if int(ctx.world_size) != int(run.case.world_size):
             raise ValueError(
@@ -927,6 +934,7 @@ class MoeV1Adapter(ModuleAdapterBase):
             raise ModuleAdapterSkip(reason)
         return handle
 
+    @version_incompatible_errors_as_skip
     def make_inputs(self, run: RunSpec, handle: ModuleHandle, ctx: RunContext) -> InputPack:
         from bench_moe.case_runner import _select_routing_inputs
         from bench_moe.utils import _make_inputs
@@ -1018,6 +1026,7 @@ class MoeV1Adapter(ModuleAdapterBase):
                 actual_config["routing_warnings"] = list(routing_inputs.warnings)
         return InputPack(tensors=tensors, metadata=metadata, seed=int(input_seed))
 
+    @version_incompatible_errors_as_skip
     def run(self, handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
         moe = handle.module
         x = inputs.tensors["x"]

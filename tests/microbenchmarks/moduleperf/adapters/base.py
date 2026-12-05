@@ -23,8 +23,9 @@ under test is an ``nn.Module``, an ``OpWrapper``, or a recipe closure bundle.
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Mapping, Protocol
+from typing import Any, Callable, Iterable, Mapping, Protocol, TypeVar, cast
 
 from ..specs import CaseSpec, RunContext, RunSpec, case_spec_from_row
 
@@ -69,6 +70,24 @@ class ModuleAdapterSkip(RuntimeError):
     """Raise for a well-defined unsupported case; the runner records skipped."""
 
 
+_AdapterMethod = TypeVar("_AdapterMethod", bound=Callable[..., Any])
+
+
+def version_incompatible_errors_as_skip(func: _AdapterMethod) -> _AdapterMethod:
+    """Convert wheel/API mismatch signatures at an adapter runtime boundary."""
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return func(*args, **kwargs)
+        except (ImportError, AttributeError) as exc:
+            raise ModuleAdapterSkip(
+                f"version_incompatible:{type(exc).__name__}: {exc}"
+            ) from exc
+
+    return cast(_AdapterMethod, wrapper)
+
+
 class ModuleAdapterBase:
     """Convenience implementation of the module-independent parts of the contract.
 
@@ -111,4 +130,5 @@ __all__ = [
     "ModuleAdapterError",
     "ModuleAdapterSkip",
     "ModuleHandle",
+    "version_incompatible_errors_as_skip",
 ]

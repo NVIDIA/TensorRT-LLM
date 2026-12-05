@@ -22,6 +22,7 @@ from types import SimpleNamespace
 
 import pytest
 from moduleperf.adapters.attention_v1 import AttentionV1Adapter
+from moduleperf.adapters.base import ModuleAdapterSkip
 from moduleperf.specs import ATTENTION_CSV_COLUMNS, RunContext, make_run_spec, measured_token_count
 
 pytestmark = pytest.mark.cpu_only
@@ -299,6 +300,59 @@ def test_build_uses_requested_config_candidate_identity(monkeypatch):
     assert captured[0][0].num_heads == 8
     assert captured[0][1] == "cuda:0"
     assert handle.introspection["actual_config"]["num_heads"] == 8
+
+
+@pytest.mark.parametrize("exc_type", (ImportError, AttributeError))
+def test_build_runtime_api_mismatch_becomes_version_incompatible_skip(monkeypatch, tmp_path, exc_type):
+    adapter = AttentionV1Adapter()
+    case = adapter.validate_row(_row())
+    run = make_run_spec(case)
+    message = "unit runtime API is absent from this wheel"
+
+    def fake_build_fixture(config, *, device):
+        raise exc_type(message)
+
+    monkeypatch.setattr(
+        "moduleperf.adapters.attention_v1.build_fixture", fake_build_fixture
+    )
+    ctx = RunContext(
+        rank=0,
+        world_size=1,
+        device="cuda:0",
+        act_dtype=None,
+        random_seed=0,
+        isolation="subprocess",
+        work_dir=str(tmp_path),
+        env={},
+    )
+    with pytest.raises(ModuleAdapterSkip) as caught:
+        adapter.build(run, ctx)
+    assert str(caught.value) == f"version_incompatible:{exc_type.__name__}: {message}"
+
+
+def test_build_runtime_logic_error_is_not_converted_to_skip(monkeypatch, tmp_path):
+    adapter = AttentionV1Adapter()
+    case = adapter.validate_row(_row())
+    run = make_run_spec(case)
+
+    def fake_build_fixture(config, *, device):
+        raise RuntimeError("unit genuine construction bug")
+
+    monkeypatch.setattr(
+        "moduleperf.adapters.attention_v1.build_fixture", fake_build_fixture
+    )
+    ctx = RunContext(
+        rank=0,
+        world_size=1,
+        device="cuda:0",
+        act_dtype=None,
+        random_seed=0,
+        isolation="subprocess",
+        work_dir=str(tmp_path),
+        env={},
+    )
+    with pytest.raises(RuntimeError, match="unit genuine construction bug"):
+        adapter.build(run, ctx)
 
 
 def test_closed_row_shape_is_enforced_without_cuda_import():

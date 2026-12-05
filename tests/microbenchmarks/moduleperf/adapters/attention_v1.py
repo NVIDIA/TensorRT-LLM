@@ -55,7 +55,13 @@ from ..specs import (
     case_spec_from_row,
     make_run_spec,
 )
-from .base import InputPack, ModuleAdapterBase, ModuleAdapterSkip, ModuleHandle
+from .base import (
+    InputPack,
+    ModuleAdapterBase,
+    ModuleAdapterSkip,
+    ModuleHandle,
+    version_incompatible_errors_as_skip,
+)
 
 _ALLOWED_IMPLS = {GQA_IMPL, MLA_IMPL, DSA_IMPL}
 _ALLOWED_PRIORITY_GROUPS = {"p0", "p1", "manual", "smoke"}
@@ -287,6 +293,7 @@ class AttentionV1Adapter(ModuleAdapterBase):
             prune_reason=";".join(reasons) if reasons else None,
         )
 
+    @version_incompatible_errors_as_skip
     def build(self, run: RunSpec, ctx: RunContext) -> ModuleHandle:
         """Build the backend, V2 KV-cache fixture and prepared metadata."""
         if run.prune_reason:
@@ -327,6 +334,7 @@ class AttentionV1Adapter(ModuleAdapterBase):
             introspection=introspection,
         )
 
+    @version_incompatible_errors_as_skip
     def make_inputs(self, run: RunSpec, handle: ModuleHandle, ctx: RunContext) -> InputPack:
         """Materialize deterministic operands outside the measured region."""
         seed = input_seed(run.candidate_id, int(getattr(ctx, "random_seed", 0)), rank=int(ctx.rank))
@@ -341,6 +349,7 @@ class AttentionV1Adapter(ModuleAdapterBase):
         )
         return InputPack(tensors=tensors, metadata=metadata, seed=seed)
 
+    @version_incompatible_errors_as_skip
     def run(self, handle: ModuleHandle, inputs: InputPack) -> Callable[[], Any]:
         """Return the zero-argument callable measured by the shared runner."""
         fixture = handle.state["fixture"]

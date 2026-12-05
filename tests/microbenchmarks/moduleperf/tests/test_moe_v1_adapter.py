@@ -10,10 +10,10 @@ import types
 from contextlib import contextmanager
 
 import pytest
-from moduleperf.adapters.base import InputPack, ModuleHandle
+from moduleperf.adapters.base import InputPack, ModuleAdapterSkip, ModuleHandle
 from moduleperf.adapters.moe_v1 import MoeV1Adapter, v1_weight_provenance
 from moduleperf.recipes.moe_v1_models import get_v1_model_info
-from moduleperf.specs import MOE_CSV_COLUMNS
+from moduleperf.specs import MOE_CSV_COLUMNS, RunContext
 
 pytestmark = pytest.mark.cpu_only
 
@@ -120,6 +120,36 @@ def test_search_none_valid_declaration_candidate_is_unpruned():
     assert runs[0].requested_config["backend"] == "TRTLLM"
     assert runs[0].requested_config["moe_ep_size"] == 4
     assert runs[0].requested_config["moe_tp_size"] == 1
+
+
+def test_build_missing_bench_moe_api_becomes_version_incompatible_skip(monkeypatch, tmp_path):
+    torch_mod = types.ModuleType("torch")
+    bench_pkg = types.ModuleType("bench_moe")
+    bench_pkg.__path__ = []
+    build_mod = types.ModuleType("bench_moe.build")
+    bench_pkg.build = build_mod
+    monkeypatch.setitem(sys.modules, "torch", torch_mod)
+    monkeypatch.setitem(sys.modules, "bench_moe", bench_pkg)
+    monkeypatch.setitem(sys.modules, "bench_moe.build", build_mod)
+
+    adapter = MoeV1Adapter()
+    case = adapter.validate_row(_row())
+    run = list(adapter.expand(case))[0]
+    ctx = RunContext(
+        rank=0,
+        world_size=4,
+        device="cuda:0",
+        act_dtype=None,
+        random_seed=0,
+        isolation="subprocess",
+        work_dir=str(tmp_path),
+        env={},
+    )
+    with pytest.raises(ModuleAdapterSkip) as caught:
+        adapter.build(run, ctx)
+    reason = str(caught.value)
+    assert reason.startswith("version_incompatible:ImportError:")
+    assert "_backend_name_from_module" in reason
 
 
 def test_forced_comm_on_custom_non_dp_candidate_is_recorded_as_pruned():

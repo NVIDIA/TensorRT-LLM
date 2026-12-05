@@ -192,6 +192,18 @@ def test_adapter_skip_and_not_implemented_become_skipped_rows(monkeypatch, tmp_p
     assert result.status == "skipped"
     assert result.skip_reason == "unsupported-shape"
 
+    class VersionMismatchAdapter(FakeAdapter):
+        def build(self, run, ctx):
+            raise ModuleAdapterSkip(
+                "version_incompatible:ImportError: cannot import name 'DeviceSleepCtl' "
+                "from 'tensorrt_llm._torch.hostfunc'"
+            )
+
+    result = run_candidate(make_run_spec(_case()), VersionMismatchAdapter(), _ctx(tmp_path), _timing())
+    assert result.status == "skipped"
+    assert result.skip_reason.startswith("version_incompatible:ImportError:")
+    assert "DeviceSleepCtl" in result.skip_reason
+
     class P1Adapter(FakeAdapter):
         def build(self, run, ctx):
             raise NotImplementedError("P1 scope")
