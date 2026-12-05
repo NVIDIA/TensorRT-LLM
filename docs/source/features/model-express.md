@@ -260,9 +260,9 @@ configurations to match.
 The Qwen3.5 dense vision-language profile carries the vision encoder together
 with the language model and realizes interleaved M-RoPE (`rope_type=mrope`),
 applied by the fused QK-norm/RoPE kernel (`rope_fusion=False`). A YaRN
-`rope_parameters` entry also realizes `mrope`, so the RoPE constraint alone does
-not exclude it; the transferred tensor layout is the same, and `SourceIdentity`
-still requires donor and receiver configurations to match.
+`rope_parameters` entry keeps `rope_type=yarn` next to the M-RoPE keys, so the
+RoPE constraint excludes it and such a checkpoint uses the Hugging Face
+fallback.
 
 ### Adding a Model Family
 
