@@ -219,6 +219,7 @@ def _child_environment(*, scrub_launcher: bool) -> dict[str, str]:
             "SLURM_NTASKS",
             "SLURM_LOCALID",
             "MPI_LOCALRANKID",
+            "TLLM_DISABLE_MPI",
         }
         for key in list(env):
             if key in exact_keys or key.startswith(("OMPI_", "PMI_", "PMIX_", "SLURM_")):

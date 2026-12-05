@@ -32,6 +32,7 @@ from .runner.mpi import (
     MpiLayout,
     build_mpirun_command,
     detect_rank_info,
+    ensure_torch_distributed,
     external_launcher_active,
     initialize_device_from_local_rank,
     launcher_available,
@@ -78,13 +79,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--world_size",
         type=int,
         default=None,
-        help="single-node world size (1-4); must match the case rows",
+        help="world size (1-32); must match the case rows",
     )
     parser.add_argument(
         "--nodes",
         type=int,
         default=1,
-        help="node count interface for future multi-node support; P0 accepts only 1",
+        help="node count; multi-node execution must be launched by external torchrun",
+    )
+    parser.add_argument(
+        "--ranks_per_node",
+        type=int,
+        default=None,
+        help="uniform ranks per node; inferred as world_size/nodes when divisible",
     )
     parser.add_argument("--iters", type=int, default=None, help="override timed iterations")
     parser.add_argument("--warmup", type=int, default=None, help="override warmup iterations")
@@ -128,7 +135,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--launcher",
         choices=("auto", "inproc", "mpirun", "external"),
         default="auto",
-        help="multi-rank launcher; auto uses in-process for ws1 and mpirun for ws2-4",
+        help="multi-rank launcher; auto uses in-process for ws1 and single-node mpirun otherwise",
     )
     parser.add_argument("--resume_from", default=None, help="prior raw JSON used for resume")
     parser.add_argument(
@@ -330,11 +337,20 @@ def _external_child_argv(original_argv: Sequence[str]) -> list[str]:
     ]
 
 
+def _layout_from_args(world_size: int, args: argparse.Namespace) -> MpiLayout:
+    ranks_per_node = getattr(args, "ranks_per_node", None)
+    return MpiLayout(
+        world_size=world_size,
+        nodes=int(args.nodes),
+        ranks_per_node=int(ranks_per_node) if ranks_per_node is not None else None,
+    ).validate()
+
+
 def _launch_mpirun(world_size: int, original_argv: Sequence[str]) -> int:
     if not launcher_available("mpirun"):
         raise RuntimeError(
-            "world_size > 1 requires mpirun in moduleperf P0; alternatively launch "
-            "this command yourself under mpirun with --launcher external"
+            "world_size > 1 requires mpirun for the moduleperf single-node launcher; "
+            "multi-node layouts require an external torchrun launch with --launcher external"
         )
     command = build_mpirun_command(
         world_size,
@@ -385,7 +401,21 @@ def _run_in_current_process(
         raise ValueError(
             f"launcher world_size={info.world_size} does not match case world_size={world_size}"
         )
-    layout = MpiLayout(world_size=world_size, nodes=int(args.nodes)).validate()
+    layout = _layout_from_args(world_size, args)
+    if layout.nodes > 1:
+        subprocess_cases = sorted(
+            {
+                item.case.case_id
+                for item in loaded
+                if str(item.case.config.get("isolation") or "inproc") == "subprocess"
+            }
+        )
+        if subprocess_cases:
+            raise ValueError(
+                "multi-node torchrun execution requires isolation=inproc because the "
+                "per-candidate isolation relauncher is single-node; affected cases: "
+                + ", ".join(subprocess_cases)
+            )
     if args.version_id:
         os.environ["MODULEPERF_VERSION_ID"] = args.version_id
     primary_dtype = None
@@ -394,6 +424,7 @@ def _run_in_current_process(
         if primary_dtype:
             break
     device = initialize_device_from_local_rank(allow_cpu=True)
+    ensure_torch_distributed()
     ctx = RunContext(
         rank=info.rank,
         world_size=layout.world_size,
@@ -410,6 +441,7 @@ def _run_in_current_process(
         "launcher": args.launcher,
         "world_size": layout.world_size,
         "nodes": layout.nodes,
+        "ranks_per_node": layout.ranks_per_node,
     }
     payload = execute_plan(
         plan,
@@ -434,10 +466,12 @@ def _run_multi_rank_subprocess_controller(
     world_size: int,
 ) -> int:
     """Run a single-process controller that launches one fresh mpirun group per candidate."""
-    if not launcher_available("mpirun"):
+    if int(args.nodes) != 1:
         raise RuntimeError(
-            "world_size > 1 subprocess isolation requires mpirun in moduleperf P0"
+            "multi-node subprocess isolation requires external torchrun with isolation=inproc"
         )
+    if not launcher_available("mpirun"):
+        raise RuntimeError("world_size > 1 subprocess isolation requires mpirun")
     if args.version_id:
         os.environ["MODULEPERF_VERSION_ID"] = args.version_id
     primary_dtype = None
@@ -462,6 +496,7 @@ def _run_multi_rank_subprocess_controller(
         "launcher": f"{args.launcher}:subprocess_controller",
         "world_size": world_size,
         "nodes": int(args.nodes),
+        "ranks_per_node": world_size,
     }
     payload = execute_plan(
         plan,
@@ -496,7 +531,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for item in loaded
     ]
     world_size = _validate_uniform_world_size([item.case for item in loaded], args.world_size)
-    layout = MpiLayout(world_size=world_size, nodes=int(args.nodes)).validate()
+    layout = _layout_from_args(world_size, args)
     plan = build_plan(loaded)
 
     if args.dry_run or args.list_candidates:
@@ -511,6 +546,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _run_in_current_process(args, loaded, plan, world_size=layout.world_size)
 
     if args.launcher in {"auto", "mpirun"}:
+        if layout.nodes != 1:
+            raise RuntimeError(
+                "moduleperf multi-node execution must be launched by torchrun on every node; "
+                "the internal mpirun launcher is single-node"
+            )
         requested_isolations = {
             str(entry.case.config.get("isolation") or "inproc") for entry in plan
         }
