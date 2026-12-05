@@ -1,12 +1,30 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # Adapted from
 # https://github.com/deepseek-ai/DeepEP/blob/aae9fa9a6dd0fec2a723fbb85ec4b22460fab670/README.md
 import os
 import weakref
-from typing import List, Optional, Tuple, Union
+from contextlib import contextmanager
+from typing import Iterator, List, Optional, Tuple, Union
 
 import torch
+from torch.utils._python_dispatch import _disable_current_modes
 
-from tensorrt_llm._utils import mpi_comm
+from tensorrt_llm._errors import CollectiveInitError
+from tensorrt_llm._utils import mpi_comm, mpi_disabled
 from tensorrt_llm.mapping import Mapping
 
 from .moe_comm_timeout_guard import register_moe_comm_timeout_proxy
@@ -57,18 +75,95 @@ class _DeepEpSizeRecord:
         self.num_rdma_bytes = num_rdma_bytes
 
 
-class VariableLengthBuffer:
+class DeepEPBootstrapError(CollectiveInitError):
+    """Collective initialization failed; continuing with another backend is unsafe."""
+
+
+def get_deep_ep_group(mapping: Mapping) -> torch.distributed.ProcessGroup:
+    """Resolve EP-only MoE layers against the executor's TP mesh."""
+    if mapping.moe_tp_size != 1 or mapping.moe_ep_size != mapping.tp_size:
+        raise RuntimeError(
+            "DeepEP requires an EP group matching the TP group (moe_tp_size=1)")
+    group = mapping.tp_group_pg
+    if group.size() != mapping.moe_ep_size or group.rank(
+    ) != mapping.moe_ep_rank:
+        raise RuntimeError(
+            "DeepEP's TP process group does not match the layer's EP mapping")
+    return group
+
+
+@contextmanager
+def deep_ep_preflight(mapping: Mapping) -> Iterator[None]:
+    """Agree on local validation failures before any rank allocates a native buffer."""
+    if not mpi_disabled():
+        yield
+        return
+    group = get_deep_ep_group(mapping)
+    reason = None
+    try:
+        yield
+    except Exception as exc:
+        reason = str(exc)
+    reasons = [None] * group.size()
+    try:
+        with _disable_current_modes():
+            torch.distributed.all_gather_object(reasons, reason, group=group)
+    except Exception as exc:
+        raise DeepEPBootstrapError(
+            "DeepEP preflight collective failed") from exc
+    for reason in reasons:
+        if reason is not None:
+            raise RuntimeError(f"DeepEP unavailable on an EP rank: {reason}")
+
+
+class _DeepEPBufferGroup:
+    """Own the bootstrap communicator shared by normal and low-latency buffers."""
+
+    def __init__(self, mapping: Mapping) -> None:
+        self.comm = None
+        self.group = None
+        self.buffer = None
+        self._bootstrap_error: DeepEPBootstrapError | None = None
+        self._monitor_record: _DeepEpSizeRecord | None = None
+        if mpi_disabled():
+            self.group = get_deep_ep_group(mapping)
+            self.world_size = self.group.size()
+        else:
+            self.comm = mpi_comm().Split(mapping.pp_rank, mapping.moe_ep_rank)
+            self.world_size = self.comm.Get_size()
+
+    def __del__(self) -> None:
+        if getattr(self, "comm", None) is not None:
+            self.comm.Free()
+
+    def _create_buffer(self, num_nvl_bytes: int, num_rdma_bytes: int,
+                       **kwargs) -> None:
+        if self._bootstrap_error is not None:
+            raise self._bootstrap_error
+        del self.buffer  # Destruct before Construct.
+        self.buffer = None
+        self._monitor_record = None
+        try:
+            # Object collectives stage real tensors even during meta model construction.
+            with _disable_current_modes():
+                self.buffer = Buffer(self.group,
+                                     num_nvl_bytes,
+                                     num_rdma_bytes,
+                                     comm=self.comm,
+                                     **kwargs)
+        except Exception as exc:
+            self._bootstrap_error = DeepEPBootstrapError(
+                f"DeepEP native buffer initialization failed: {exc}")
+            raise self._bootstrap_error from exc
+
+
+class VariableLengthBuffer(_DeepEPBufferGroup):
     """ A wrapper of deep_ep.Buffer that accepts future size change
     """
 
     def __init__(self, mapping: Mapping):
+        super().__init__(mapping)
         register_moe_comm_timeout_proxy(_TIMEOUT_PROXY)
-        self.comm = mpi_comm().Split(mapping.pp_rank, mapping.moe_ep_rank)
-        self.buffer = None
-        self._monitor_record: _DeepEpSizeRecord | None = None
-
-    def __del__(self):
-        self.comm.Free()
 
     def reserve(self, hidden_size: int, hidden_dtype: torch.dtype):
         """ Ensure the buffer capacity is large enough.
@@ -79,7 +174,7 @@ class VariableLengthBuffer:
         num_nvl_bytes, num_rdma_bytes = 0, 0
         hidden_bytes = hidden_size * max(hidden_dtype.itemsize,
                                          torch.bfloat16.itemsize)
-        world_size = self.comm.Get_size()
+        world_size = self.world_size
         for config in (Buffer.get_dispatch_config(world_size),
                        Buffer.get_combine_config(world_size)):
             num_nvl_bytes = max(
@@ -94,13 +189,7 @@ class VariableLengthBuffer:
             if self.buffer is not None:
                 num_nvl_bytes = max(num_nvl_bytes, self.buffer.num_nvl_bytes)
                 num_rdma_bytes = max(num_rdma_bytes, self.buffer.num_rdma_bytes)
-            del self.buffer  # Destruct before Construct
-            self.buffer = None
-            self._monitor_record = None
-            self.buffer = Buffer(None,
-                                 num_nvl_bytes,
-                                 num_rdma_bytes,
-                                 comm=self.comm)
+            self._create_buffer(num_nvl_bytes, num_rdma_bytes)
             self._monitor_record = _DeepEpSizeRecord(
                 int(self.buffer.num_nvl_bytes), int(self.buffer.num_rdma_bytes))
         elif getattr(self, "_monitor_record", None) is None:
@@ -151,18 +240,13 @@ class VariableLengthBuffer:
         return combined_x
 
 
-class VariableLengthLowLatencyBuffer:
+class VariableLengthLowLatencyBuffer(_DeepEPBufferGroup):
     """ A wrapper of deep_ep.Buffer that accepts future size change
     """
 
     def __init__(self, mapping: Mapping):
-        self.comm = mpi_comm().Split(mapping.pp_rank, mapping.moe_ep_rank)
-        self.buffer = None
+        super().__init__(mapping)
         self.num_experts = None
-        self._monitor_record: _DeepEpSizeRecord | None = None
-
-    def __del__(self):
-        self.comm.Free()
 
     def reserve(self, num_max_dispatch_tokens_per_rank: int, hidden_size: int,
                 num_experts: int):
@@ -172,7 +256,7 @@ class VariableLengthLowLatencyBuffer:
         """
         # NOTES: the low-latency mode will consume much more space than the normal mode
         # So we recommend that `num_max_dispatch_tokens_per_rank` (the actual batch size in the decoding engine) should be less than 256
-        world_size = self.comm.Get_size()
+        world_size = self.world_size
         num_rdma_bytes = Buffer.get_low_latency_rdma_size_hint(
             num_max_dispatch_tokens_per_rank, hidden_size, world_size,
             num_experts)
@@ -184,17 +268,12 @@ class VariableLengthLowLatencyBuffer:
         if self.buffer is None or self.buffer.num_rdma_bytes < num_rdma_bytes:
             # NOTES: for best performance, the QP number **must** be equal to the number of the local experts
             assert num_experts % world_size == 0
-            del self.buffer  # Destruct before Construct
-            self.buffer = None
-            self._monitor_record = None
-            self.buffer = Buffer(None,
-                                 0,
-                                 num_rdma_bytes,
-                                 low_latency_mode=True,
-                                 num_qps_per_rank=num_experts // world_size,
-                                 allow_nvlink_for_low_latency_mode=
-                                 allow_nvlink_for_low_latency_mode,
-                                 comm=self.comm)
+            self._create_buffer(0,
+                                num_rdma_bytes,
+                                low_latency_mode=True,
+                                num_qps_per_rank=num_experts // world_size,
+                                allow_nvlink_for_low_latency_mode=
+                                allow_nvlink_for_low_latency_mode)
             self.num_experts = num_experts
             self._monitor_record = _DeepEpSizeRecord(
                 int(self.buffer.num_nvl_bytes), int(self.buffer.num_rdma_bytes))

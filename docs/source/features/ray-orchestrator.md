@@ -28,6 +28,14 @@ Currently available:
 
 *Initial testing has been focused on LLaMA and DeepSeek variants. Please open an Issue if you encounter problems with other models so we can prioritize support.*
 
+## Expert-parallel communication
+
+DeepEP and DeepEP low-latency bootstrap through torch process groups under Ray, including during meta model initialization. DeepEP requires MoE tensor parallelism of one, so its EP group matches the pipeline stage's TP group.
+
+Normal DeepEP validates the actual EP rank placement. It supports 2, 4, or 8 ranks on one host, or 2, 4, 8, or 16 hosts with consecutive blocks of eight EP ranks per host. Configuring `gpus_per_node` does not establish this placement; custom Ray placement groups must preserve it. Unsupported layouts are declined consistently across EP ranks before native buffer allocation, allowing automatic selection to try another backend.
+
+A failure after collective initialization starts stops startup. It cannot safely trigger backend fallback or a second model-construction attempt while peers may still be initializing.
+
 ## Roadmap
 - Performance optimization
 - Integration with RLHF frameworks, such as [Verl](https://github.com/volcengine/verl) and [NVIDIA NeMo-RL](https://github.com/NVIDIA-NeMo/RL).
