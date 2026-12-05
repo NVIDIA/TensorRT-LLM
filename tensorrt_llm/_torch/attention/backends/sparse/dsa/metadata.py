@@ -159,18 +159,9 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
     # Number of compressed KV tokens for context requests
     num_ctx_kv_tokens: int = 0
     gen_indexer_kv_lens_cuda_runtime: Optional[torch.Tensor] = None
-    # gen_indexer_kv_lens_cuda_runtime is rebound by on_update_kv_lens(); the decode graph
-    # recomputes it. The _cached_* pool-view memo is cleared by on_update_kv_lens() at the
-    # start of every forward and rebuilt from block_table / req_idx_per_token inside the forward.
+    # Rebound by on_update_kv_lens(); the decode graph recomputes it.
     graph_temporary_attrs: ClassVar[FrozenSet[str]] = frozenset(
-        {
-            "gen_indexer_kv_lens_cuda_runtime",
-            "_cached_pool_view",
-            "_cached_block_table_ctx",
-            "_cached_block_table_gen",
-            "_cached_req_idx_ctx",
-            "_cached_req_idx_gen",
-        }
+        {"gen_indexer_kv_lens_cuda_runtime"}
     )
     # Temporal-GVR prior state: allocated only when the two-level dispatch
     # selects the temporal engine (the self-sampling engine keeps no

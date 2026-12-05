@@ -207,9 +207,14 @@ curl http://localhost:8000/server_info
 
 By default the model engine captures its generation CUDA graphs in two passes: the warmup-only pass
 runs every graph shape once, so that shared buffers such as the attention workspace reach their
-largest size before any graph bakes in their addresses, and the capture pass then warms up and
-captures each shape. Setting `TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1` on every rank lets the final model
-engine skip the warmup-only pass:
+largest size before any graph bakes in their addresses, and the capture pass then captures each
+shape. A capture runs no eager forward of its shape first, since the warmup-only pass ran one. It
+does run one when that pass did not run the kernels the capture will: when it ran in the
+autotuner's tuning mode (LoRA CUDA graphs), or when the ranks' agreement at its end still changed
+some of the tactics it tuned. It also runs one when the ranks of the forward group cannot agree on
+skipping it (DWDP). Setting `TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=0` runs an eager forward of each shape
+right before its capture. Setting `TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1` on every rank lets the final
+model engine skip the warmup-only pass:
 
 - Each shape still runs one eager warmup forward right before its capture. These forwards keep the
   warmup MoE communication timeouts, each capture uses the serving ones, and the ranks line up
@@ -224,24 +229,10 @@ engine skip the warmup-only pass:
 - The switch is ignored, with a warning, for LoRA CUDA graphs, FlashInfer MXFP8 decode GEMMs that
   need autotuning, `TLLM_CUDA_GRAPH_GEMM_TUNING=1` on a single rank, encoder-decoder models, DWDP
   and pipeline parallelism, and when not every rank sets it. The KV cache estimation executor
-  always uses both passes, so the KV cache size does not depend on the switch; by default its
-  capture pass skips per-shape eager warmup forwards where the warmup-only pass's buffers remained
-  stable and no speculative metadata requires them.
+  always uses both passes, so the KV cache size does not depend on the switch.
 - With the switch, the final model engine's `gen_cuda_graph_capture_seconds` includes each shape's
   eager warmup forward and, after a fallback, the discarded pass; `gen_cuda_graph_warmup_seconds`
   then covers only a fallback's warmup-only pass.
-
-### Capturing Generation CUDA Graphs Without the Capture Pass's Warmup Forwards (Prototype)
-
-Setting `TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=1` keeps both passes in both executors, and skips each
-shape's eager warmup forward in the final model engine's capture pass too (by default only the
-KV-cache estimation executor skips it; set `TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=0` to retain eager
-warmup forwards in both executors). Any shape whose warmup-only forward moved or resized a
-graph-visible buffer (for example shared workspaces grown during Pass 1), any unified-KV DFlash /
-DSpark drafter, and any distributed run where forward-group unanimity cannot be established (such as
-mixed rank flags or DWDP) retain the eager warmup forward. When
-`TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1` captures in one pass, this switch has no effect: each shape's
-eager warmup forward is then the only one it runs.
 
 ## Unified Cache for Compiled Artifacts
 

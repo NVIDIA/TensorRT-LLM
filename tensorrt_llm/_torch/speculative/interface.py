@@ -739,6 +739,9 @@ class SpecMetadata:
     num_generations: int = 0
     # Whether CUDA graph is enabled.
     is_cuda_graph: bool = field(default=False, repr=False)
+    # Whether this step is a warmup forward. Its dummy requests reuse request ids across
+    # batches, so an id does not identify one request's state. Set before prepare().
+    is_warmup: bool = field(default=False, repr=False)
     # The mode of speculative decoding.
     spec_dec_mode: SpeculativeDecodingMode = SpeculativeDecodingMode.NONE
     # Draft tokens.
@@ -1581,11 +1584,6 @@ class SpecMetadata:
         Hook to be called before the forward step of the model.
         """
         self.prepare_rejection_sampling_buffers()
-
-    def requires_capture_warmup(self) -> bool:
-        """Whether CUDA graph capture requires an eager forward after prepare()
-        before entering stream capture."""
-        return False
 
     def create_cuda_graph_metadata(self, max_batch_size: int):
         """
