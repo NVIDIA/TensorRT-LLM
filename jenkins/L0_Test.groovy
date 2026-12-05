@@ -368,8 +368,8 @@ def isCbtsStage(String stageName) {
     if (!(testFilter[(CBTS_COVERAGE)] ?: false)) {
         return false
     }
-    // PerfSanity stages skip coverage to avoid skewing measurements.
-    if (stageName.contains("Perf")) {
+    // Skip performance measurements and keep functional-only disaggregated tests eligible.
+    if (stageName.contains("Perf") && !stageName.contains("-Disagg-PerfSanity-FUNCTIONAL-ONLY-")) {
         return false
     }
     if (stageName.contains("-Ray-")) {
@@ -377,10 +377,6 @@ def isCbtsStage(String stageName) {
     }
     // Skip stages with no product Python coverage: TensorRT (legacy) and CPP (gtest).
     if (stageName.contains("TensorRT") || stageName.contains("CPP")) {
-        return false
-    }
-    // The context channel is limited to a single node.
-    if (stageName.contains("_Nodes")) {
         return false
     }
     return !CBTS_EXCLUDE_STAGES.contains(stageName)
@@ -410,6 +406,31 @@ def scpFromRemoteCmd(Map remote, String remotePath, String localPath) {
         return "scp -i ${remote.privateKeyPath} ${portOpt}-r -p ${COMMON_SSH_OPTIONS} ${remote.user}@${remote.host}:${remotePath} ${localPath}"
     }
     return "sshpass -p '${remote.passwd}' scp ${portOpt}-r -p ${COMMON_SSH_OPTIONS} ${remote.user}@${remote.host}:${remotePath} ${localPath}"
+}
+
+// Return-status failures need an explicit retry loop; only publish validated archives.
+def pullCbtsCoverageArchive(pipeline, Map remote, String remoteArchive, String localArchive, String stageName) {
+    def gotArchive = false
+    for (int attempt = 1; attempt <= 3 && !gotArchive; attempt++) {
+        def partial = "${localArchive}.partial"
+        sh "rm -f '${partial}'"
+        def transferStatus = Utils.exec(
+            pipeline,
+            script: scpFromRemoteCmd(remote, remoteArchive, partial),
+            returnStatus: true,
+            numRetries: 1,
+        )
+        gotArchive = transferStatus == 0 && sh(
+            returnStatus: true,
+            script: "tar tzf '${partial}' >/dev/null && " +
+                "mv '${partial}' '${localArchive}'",
+        ) == 0
+        if (!gotArchive && attempt < 3) {
+            echo "CBTS: coverage transfer attempt ${attempt} failed for ${stageName}; retrying."
+            sleep(time: 5 * attempt, unit: 'SECONDS')
+        }
+    }
+    return gotArchive
 }
 
 // Print the last `lines` lines of the remote Slurm job log file to the console when the Slurm job fails.
@@ -642,12 +663,9 @@ def uploadResults(def pipeline, SlurmCluster cluster, String clusterName, String
                             if (archiveStatus != 0) {
                                 echo "CBTS: no coverage archive created for ${stageName} (remote status ${archiveStatus})."
                             } else {
-                                def gotArchive = Utils.exec(
-                                    pipeline,
-                                    script: scpFromRemoteCmd(remote, "${remoteWs}/${cbtsArchive}", "${cbtsLocalDir}/"),
-                                    returnStatus: true,
-                                    numRetries: 3,
-                                ) == 0
+                                def gotArchive = pullCbtsCoverageArchive(
+                                    pipeline, remote, "${remoteWs}/${cbtsArchive}",
+                                    "${cbtsLocalDir}/${cbtsArchive}", stageName)
                                 if (gotArchive) {
                                     // Aggregation flattens directories; tag retry filenames too.
                                     def coverageTransformOpt = postTag ? "--transform 's|[.]sqlite\$|${postTag}.sqlite|'" : ""
@@ -1758,6 +1776,7 @@ def getPytestBaseCommandLine(
     def extraInternalEnv = ""
     def pytestTestTimeout = "3600"
     def cbtsMode = isCbtsStage(stageName)
+    def cbtsMpiLauncher = cbtsMode && pytestUtil.endsWith("/trtllm-llmapi-launch")
 
     // TRT uses half of the host logic cores for engine building which is bad for multi-GPU machines.
     extraInternalEnv = "__LUNOWUD=\"-thread_pool_size=${TESTER_CORES}\""
@@ -1793,7 +1812,9 @@ def getPytestBaseCommandLine(
         // process is. sitecustomize.py consumes the role, so the pool workers and servers this
         // pytest spawns start unlabelled and are treated as product processes.
         extraInternalEnv += " CBTS_STAGE=${stageName}"
-        extraInternalEnv += " CBTS_PROCESS_ROLE=outer_pytest"
+        if (!cbtsMpiLauncher) {
+            extraInternalEnv += " CBTS_PROCESS_ROLE=outer_pytest"
+        }
     }
 
     // Container port allocation environment variables for avoiding port conflicts
@@ -1816,7 +1837,7 @@ def getPytestBaseCommandLine(
         extraInternalEnv,
         portEnvVars,
         pytestUtil,
-        "pytest",
+        cbtsMpiLauncher ? "env CBTS_PROCESS_ROLE=outer_pytest pytest" : "pytest",
         "-vv",
         testFilter[(DETAILED_LOG)] ? "-s" : "",
         "--timeout-method=thread",

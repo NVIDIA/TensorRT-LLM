@@ -28,6 +28,11 @@ from typing import TYPE_CHECKING, Iterable, Mapping, Optional
 
 from cbts.coverage.collection import hooks, process_roles
 from cbts.coverage.collection.import_watch import ImportCompletionWatcher
+from cbts.coverage.collection.multi_node import (
+    RankSynchronization,
+    is_disagg_functional_stage,
+    process_role,
+)
 from cbts.coverage.collection.pystart import PyStartTracker, read_source_config
 
 if TYPE_CHECKING:
@@ -96,6 +101,7 @@ if os.getenv("CBTS_COVERAGE_CONFIG"):
     # Named by whoever renders the rcfile (make_coveragerc.sh writes it into data_file too, but
     # that copy is a filename, not an interface).
     _stage = os.environ.get("CBTS_STAGE", "").strip() or "stage"
+    _efa_functional = is_disagg_functional_stage(_stage)
 
     try:
         _PERIODIC_SAVE_SECONDS = max(0.1, float(os.environ.get("CBTS_PERIODIC_SAVE_SECONDS", "5")))
@@ -106,9 +112,19 @@ if os.getenv("CBTS_COVERAGE_CONFIG"):
     # process exit sends LEAVE instead of leaving the producer to infer a crash from a bare EOF.
     _subscriber: Optional["ContextSubscriber"] = None
 
-    _tracker = PyStartTracker(
-        _src, _data_dir, _stage, repository_root=_repository_root, include=_include
+    _multi_role = process_role(
+        getattr(sys, "orig_argv", sys.argv), outer_pytest=_ROLE == _OUTER_PYTEST
     )
+    _tracker = PyStartTracker(
+        _src,
+        _data_dir,
+        _stage,
+        repository_root=_repository_root,
+        include=_include,
+        process_role=_multi_role,
+    )
+
+    _rank_sync = RankSynchronization(_tracker, _multi_role) if _multi_role else None
 
     def _log_taint(nodeid: Optional[str], kind: str, reason: str) -> None:
         """Record and log a taint this process observed about itself.
@@ -140,6 +156,11 @@ if os.getenv("CBTS_COVERAGE_CONFIG"):
         Every method no-ops once ``_stop_event`` is set, rather than recording (or worse,
         enabling PY_START to record) into a tracker that has already taken its final save.
         """
+
+        def synchronize_multi_node(self, nodeid: str, phase: str) -> Optional[bool]:
+            if _rank_sync is None or not _multi_role.startswith("mpi-coordinator,"):
+                return None
+            return _rank_sync.synchronize(nodeid, phase)
 
         def switch_test_context(self, nodeid: Optional[str]) -> None:
             if _stop_event.is_set():
@@ -203,22 +224,59 @@ if os.getenv("CBTS_COVERAGE_CONFIG"):
         if _stop_event.is_set():
             return
         _stop_event.set()
+        saved = False
         try:
-            _tracker.save()
+            saved = _tracker.save() is not None
             _tracker.stop()
         except Exception as e:
             safe_print(f"[cbts] final save failed in pid {os.getpid()}: {e!r}")
         if _subscriber is not None:
-            _subscriber.close()
+            if saved or not _efa_functional:
+                _subscriber.close()
+            else:
+                _subscriber.close(acknowledge=False)
 
     atexit.register(_final_save)
+
+    if _efa_functional and any(
+        os.path.basename(argument) == "trtllm-serve"
+        for argument in getattr(sys, "orig_argv", sys.argv)
+    ):
+        import signal
+
+        def _save_before_sigterm(signum: int, frame: object) -> None:
+            """Persist before default termination, retaining the original signal exit status.
+
+            Uvicorn restores its inherited handler and replays SIGTERM after
+            graceful shutdown. That replay bypasses atexit, so leave the context
+            channel only after the final snapshot has actually been published.
+            """
+            del frame
+            try:
+                _final_save()
+            finally:
+                signal.signal(signum, signal.SIG_DFL)
+                os.kill(os.getpid(), signum)
+
+        if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+            signal.signal(signal.SIGTERM, _save_before_sigterm)
 
     # Subprocesses inherit the current nodeid via CBTS_TEST_ID; the outer pytest re-switches per test via the plugin.
     _initial_nodeid = os.environ.get("CBTS_TEST_ID", "").strip()
     if _initial_nodeid:
         _active_hooks.switch_test_context(_initial_nodeid)
 
-    if _IS_PYTEST_PROCESS:
+    if _multi_role.startswith("mpi-rank="):
+        # MGMN services are launched before pytest can advertise its node-local
+        # channel. Their context and flush acknowledgments use the shared workspace.
+        _tracker.start()
+
+        def _poll_rank_requests() -> None:
+            while not _stop_event.wait(0.1):
+                _rank_sync.poll()
+
+        threading.Thread(target=_poll_rank_requests, daemon=True, name="cbts-rank-sync").start()
+    elif _IS_PYTEST_PROCESS:
         # A pytest process is already running product-independent code worth recording (collection,
         # fixtures), and an inner pytest carries a real CBTS_TEST_ID from the start, so its import
         # phase belongs to that entry.
