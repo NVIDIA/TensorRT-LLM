@@ -53,6 +53,8 @@ import torch
 from cutlass import dsl_user_op
 from cutlass.experimental import primitives as prims
 
+from tensorrt_llm.logger import logger
+
 from . import k31_route_quant as _ag
 from . import k31_route_quant as _rq
 
@@ -1737,6 +1739,12 @@ def _launch(x, w_front, bias, routed_scaling_factor, ws, shared_cols, gate_cap, 
                     float(gate_cap), float(linear_cap), False, use_pdl, head_half, do_sort, mma_n, halves, roles,
                     stream,
                 )  # fmt: skip
+                if rank == 0 and roles != role_clusters_of(mma_n * halves):
+                    logger.info_once(
+                        f"Kimi K3.1 sharded MoE front: role clusters by the rows: a {num_tokens}-row launch takes "
+                        f"{roles} role clusters and {clusters} GEMV clusters per token half",
+                        key="k31_moe_front_roles_by_rows",
+                    )
     fn(
         *args, num_tokens, rank, float(routed_scaling_factor), local_offset, local_num, tile_log2, sort_tokens,
         stream,
