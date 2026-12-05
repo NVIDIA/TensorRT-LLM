@@ -75,7 +75,8 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
         all = T
         T = eos - bos
     else:
-        bos, eos = i_n * T, i_n * T + T
+        bos = i_n.to(tl.int64) * T
+        eos = bos + T
         all = B * T
     o_k = i_k * BK + tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
