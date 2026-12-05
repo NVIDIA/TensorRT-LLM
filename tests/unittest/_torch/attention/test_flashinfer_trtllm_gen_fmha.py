@@ -19,6 +19,7 @@ import pytest
 import torch
 from fmha_test_utils import FakeAttention
 
+from tensorrt_llm._torch.attention.backends.fmha import phased
 from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
     FlashInferTrtllmGenFmha,
 )
@@ -34,6 +35,17 @@ from tensorrt_llm.bindings import DataType
 from tensorrt_llm.quantization.mode import QuantMode
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.fixture(autouse=True)
+def _no_kv_pool_growth_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the V2 page extent to the current page bound, without a CUDA device.
+
+    ``_get_total_num_blocks`` takes the larger of the current bound and a growth bound
+    no pool can outgrow; test_phased_fmha_kv_extent.py covers the growth bound.
+    """
+    monkeypatch.setattr(phased, "get_current_kv_pool_growth_bound_bytes", lambda: 0)
+
 
 _FLASHINFER_TRTLLM_GEN_MODULE = "tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen"
 
@@ -84,7 +96,9 @@ def test_small_context_fallback_preserves_mixed_batch_generation(
     manager.dtype = None
     manager._use_per_layer_page_tables = False
     manager.trtllm_gen_extra_tokens_per_block = frozenset({128})
-    manager.impl = SimpleNamespace(get_page_index_upper_bound=lambda *args: 32)
+    manager.impl = SimpleNamespace(
+        get_page_index_upper_bound=lambda *args: 32, get_page_stride=lambda *args: 1
+    )
     metadata = SimpleNamespace(
         num_contexts=num_contexts,
         num_generations=num_generations,

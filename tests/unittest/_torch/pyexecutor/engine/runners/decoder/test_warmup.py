@@ -1596,7 +1596,8 @@ class TestWarmupCleanup(unittest.TestCase):
         calls = []
 
         @contextlib.contextmanager
-        def flashinfer_autotune() -> Iterator[None]:
+        def flashinfer_autotune(**kwargs) -> Iterator[None]:
+            assert kwargs == {"skip_ops": {"trtllm_batch_decode_mla"}}
             calls.append("flashinfer_autotune_enter")
             yield
             calls.append("flashinfer_autotune_exit")
@@ -1660,7 +1661,8 @@ class TestWarmupCleanup(unittest.TestCase):
             calls.append("trtllm_autotune_exit")
 
         @contextlib.contextmanager
-        def flashinfer_autotune() -> Iterator[None]:
+        def flashinfer_autotune(**kwargs) -> Iterator[None]:
+            assert kwargs == {"skip_ops": {"trtllm_batch_decode_mla"}}
             calls.append("flashinfer_autotune_enter")
             yield
             calls.append("flashinfer_autotune_exit")
@@ -1788,7 +1790,8 @@ class TestWarmupCleanup(unittest.TestCase):
             calls.append("autotune_exit")
 
         @contextlib.contextmanager
-        def flashinfer_autotune() -> Iterator[None]:
+        def flashinfer_autotune(**kwargs) -> Iterator[None]:
+            assert kwargs == {"skip_ops": {"trtllm_batch_decode_mla"}}
             calls.append("flashinfer_autotune_enter")
             yield
             calls.append("flashinfer_autotune_exit")

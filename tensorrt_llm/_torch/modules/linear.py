@@ -3862,6 +3862,15 @@ def flashinfer_mxfp8_decode_graph_capture_active() -> bool:
     return _FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE.get()
 
 
+FLASHINFER_MXFP8_AUTOTUNE_SKIP_OPS = frozenset({"trtllm_batch_decode_mla"})
+"""FlashInfer ops ``flashinfer_mxfp8_autotune`` keeps out of profiling.
+
+``trtllm_batch_decode_mla``: FlashInfer profiles MLA decode with page tables of random
+pages below ``kv_cache.shape[0]``, the attention extent, which with KV pool rebalancing
+is a bound the pool may grow into, not the mapped pool. The trtllm-gen backend TRT-LLM
+calls it with has one tactic, so skipping it loses no tuning."""
+
+
 @contextmanager
 def flashinfer_mxfp8_autotune() -> Iterator[None]:
     """Tune FlashInfer MXFP8 tactics while enabling auto-dispatched calls."""
@@ -3869,7 +3878,8 @@ def flashinfer_mxfp8_autotune() -> Iterator[None]:
 
     token = _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.set(True)
     try:
-        with autotune(), no_eager_forks():
+        with autotune(skip_ops=set(
+                FLASHINFER_MXFP8_AUTOTUNE_SKIP_OPS)), no_eager_forks():
             yield
     finally:
         _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.reset(token)

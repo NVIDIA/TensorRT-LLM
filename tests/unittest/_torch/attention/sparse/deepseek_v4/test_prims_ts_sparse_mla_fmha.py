@@ -134,26 +134,98 @@ def test_pool_view_cache_follows_the_owning_manager() -> None:
         manager.get_buffers = lambda layer, attn_type: manager.pool
         return manager
 
+    def covers(view: torch.Tensor, rows: int) -> bool:
+        return tuple(view.shape[1:]) == (1, LATENT) and view.shape[0] >= rows
+
     attn = _Owner()
     fmha = PrimsTSSparseMlaFmha(attn)
     first = make_manager(8)
     view = fmha._pool_view(first, DeepseekV4AttentionType.SWA, 1)
     assert view.data_ptr() == first.swa_pool_ptr
-    assert tuple(view.shape) == (8, 1, LATENT)
+    assert covers(view, 8)
     assert fmha._pool_view(first, DeepseekV4AttentionType.SWA, 1) is view
 
     second = make_manager(16)
     other = fmha._pool_view(second, DeepseekV4AttentionType.SWA, 1)
     assert other is not view
     assert other.data_ptr() == second.swa_pool_ptr
-    assert tuple(other.shape) == (16, 1, LATENT)
+    assert covers(other, 16)
     assert fmha._pool_views_owner() is second
 
     del second
     gc.collect()
     assert fmha._pool_views_owner() is None
     third = make_manager(4)
-    assert tuple(fmha._pool_view(third, DeepseekV4AttentionType.SWA, 1).shape) == (4, 1, LATENT)
+    assert covers(fmha._pool_view(third, DeepseekV4AttentionType.SWA, 1), 4)
+
+
+def test_pool_view_covers_rows_a_rebalance_grows_into(monkeypatch) -> None:
+    """A cached pool view keeps covering a pool that KV pool rebalancing grows in place.
+
+    The kernel bounds every read by the view's rows, and the view is cached (and
+    captured by decode CUDA graphs) for the manager's lifetime. A view sized to
+    the buffers at first use would cut off the rows a later in-place grow adds,
+    which silently drops them from attention.
+    """
+    from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import (
+        DeepseekV4AttentionType,
+    )
+
+    class _Owner:  # weak-referenceable stand-in for TrtllmAttention
+        pass
+
+    class _Manager:
+        """Weak-referenceable DeepseekV4CacheManager stand-in: the fields ``_pool_view`` reads."""
+
+        def __init__(self, storage: torch.Tensor) -> None:
+            self.storage = storage
+            self.live_rows = 8
+            self.swa_pool_ptr = storage.data_ptr()
+            self.compress_pool_ptrs = {4: storage.data_ptr()}
+            self.pp_layers = [0]
+            self._compress_ratios = {0: 4}
+            self.dtype = torch.bfloat16
+            self.enable_kv_pool_rebalance = True
+
+        def get_buffers(self, layer: int, attn_type: object) -> torch.Tensor:
+            # VMM growth keeps the base address and extends the buffer behind it.
+            return self.storage[: self.live_rows]
+
+    manager = _Manager(torch.empty(64, 1, LATENT, dtype=torch.bfloat16, device="cuda"))
+    storage = manager.storage
+
+    fmha = PrimsTSSparseMlaFmha(_Owner())
+    for attn_type, ratio in (
+        (DeepseekV4AttentionType.SWA, 1),
+        (DeepseekV4AttentionType.COMPRESS, 4),
+    ):
+        manager.live_rows = 8
+        view = fmha._pool_view(manager, attn_type, ratio)
+        rows_at_first_use = view.shape[0]
+        manager.live_rows = 64
+        assert fmha._pool_view(manager, attn_type, ratio) is view
+        assert view.data_ptr() == storage.data_ptr()
+        assert view.shape[0] == rows_at_first_use >= 64
+        assert view.shape[0] <= (1 << 31) - 2
+
+    # Without rebalancing the pools keep their startup size: the view is the buffers.
+    manager.enable_kv_pool_rebalance = False
+    manager.live_rows = 8
+    fmha = PrimsTSSparseMlaFmha(_Owner())
+    for attn_type, ratio in (
+        (DeepseekV4AttentionType.SWA, 1),
+        (DeepseekV4AttentionType.COMPRESS, 4),
+    ):
+        assert tuple(fmha._pool_view(manager, attn_type, ratio).shape) == (8, 1, LATENT)
+
+    # A bound past the int32 row range clamps one row below what the PrimTS wrapper accepts.
+    import tensorrt_llm._torch.attention.backends.fmha.prims_ts_sparse_mla as mod
+
+    monkeypatch.setattr(mod, "get_current_kv_pool_growth_bound_bytes", lambda: 1 << 50)
+    manager.enable_kv_pool_rebalance = True
+    fmha = PrimsTSSparseMlaFmha(_Owner())
+    view = fmha._pool_view(manager, DeepseekV4AttentionType.SWA, 1)
+    assert view.shape[0] == (1 << 31) - 2
 
 
 def test_plans_are_shared_through_the_metadata_cache(monkeypatch) -> None:

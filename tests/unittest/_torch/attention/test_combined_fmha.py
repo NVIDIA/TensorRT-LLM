@@ -19,6 +19,7 @@ import pytest
 import torch
 from fmha_test_utils import FakeAttention, FakePhasedFmha
 
+from tensorrt_llm._torch.attention.backends.fmha import phased
 from tensorrt_llm._torch.attention.backends.fmha.combined import (
     CombinedFmha,
     generation_rows_uniform,
@@ -29,6 +30,17 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
+
+
+@pytest.fixture(autouse=True)
+def _no_kv_pool_growth_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the V2 page extent to the current page bound, without a CUDA device.
+
+    ``_get_total_num_blocks`` takes the larger of the current bound and a growth bound
+    no pool can outgrow; test_phased_fmha_kv_extent.py covers the growth bound.
+    """
+    monkeypatch.setattr(phased, "get_current_kv_pool_growth_bound_bytes", lambda: 0)
+
 
 pytestmark = pytest.mark.cpu_only
 
@@ -107,7 +119,10 @@ def test_combined_fmha_uses_flattened_v2_page_bound() -> None:
 
     kv_cache_manager = object.__new__(KVCacheManagerV2)
     kv_cache_manager._use_per_layer_page_tables = False
-    kv_cache_manager.impl = SimpleNamespace(get_page_index_upper_bound=get_page_index_upper_bound)
+    kv_cache_manager.impl = SimpleNamespace(
+        get_page_index_upper_bound=get_page_index_upper_bound,
+        get_page_stride=lambda *args: 1,
+    )
 
     assert (
         combined_fmha._get_total_num_blocks(SimpleNamespace(kv_cache_manager=kv_cache_manager))
