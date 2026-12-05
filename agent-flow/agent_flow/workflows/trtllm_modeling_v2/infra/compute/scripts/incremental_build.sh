@@ -38,9 +38,10 @@
 #                 venv the build's own is made beside; MV2FLOW_BUILD_ISOLATED=0
 #                 builds in it directly
 #
-# The build needs the user site (the CUTLASS configure step imports
-# cutlass_library from it), so PYTHONNOUSERSITE and PYTHONPATH are unset for
-# the build and only the import check runs with PYTHONNOUSERSITE=1.
+# PYTHONNOUSERSITE and PYTHONPATH are unset for the build, which then runs with
+# Python's default import paths; only the import check runs with
+# PYTHONNOUSERSITE=1. The CUTLASS configure step does not need the user site: it
+# imports cutlass_library from the pinned checkout through PYTHONPATH.
 set -u
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
