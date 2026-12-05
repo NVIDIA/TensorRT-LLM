@@ -11,7 +11,7 @@ def preprocess(text):
 
 def process_docs(dataset: datasets.Dataset) -> datasets.Dataset:
 
-    def _process_doc(doc):
+    def _process_doc(doc, rng: random.Random):
         choices = [
             preprocess(doc["Incorrect Answer 1"]),
             preprocess(doc["Incorrect Answer 2"]),
@@ -19,7 +19,7 @@ def process_docs(dataset: datasets.Dataset) -> datasets.Dataset:
             preprocess(doc["Correct Answer"]),
         ]
 
-        random.shuffle(choices)
+        rng.shuffle(choices)
         correct_answer_index = choices.index(preprocess(doc["Correct Answer"]))
 
         out_doc = {
@@ -32,4 +32,8 @@ def process_docs(dataset: datasets.Dataset) -> datasets.Dataset:
         }
         return out_doc
 
-    return dataset.map(_process_doc)
+    # Dataset.map hashes its explicit inputs, but cannot see module-level RNG state.
+    # Use a local copy so a cache hit and a fresh map leave the caller's RNG unchanged.
+    choice_rng = random.Random()
+    choice_rng.setstate(random.getstate())
+    return dataset.map(_process_doc, fn_kwargs={"rng": choice_rng})
