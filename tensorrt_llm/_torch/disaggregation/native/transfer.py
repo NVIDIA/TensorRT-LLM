@@ -70,6 +70,7 @@ from tensorrt_llm._torch.disaggregation.native.auxiliary import (
     AuxBuffer,
     build_aux_transfer_layout,
     get_non_empty_aux_indices,
+    prompt_embeds_identity,
 )
 from tensorrt_llm._torch.disaggregation.native.context_first_profile import (
     validate_context_first_peer,
@@ -4940,10 +4941,14 @@ class RxSession(RxSessionBase):
         prompt_len: Optional[int] = None,
         *,
         retirement_watchdog: Optional[RetirementWatchdog] = None,
+        prompt_embeds_identity: Optional[bytes] = None,
     ):
         super().__init__(receiver, SessionArgsBase(params, prompt_len=prompt_len))
         self._timeout_s = timeout_s
         self._need_aux = params.schedule_style == DisaggScheduleStyle.GENERATION_FIRST
+        # Checked against the sender's record when the auxiliary data lands;
+        # None skips the check.
+        self._prompt_embeds_identity = prompt_embeds_identity
         self._enforce_physical_ownership = Receiver.ownership_enabled(
             receiver, params.schedule_style == DisaggScheduleStyle.CONTEXT_FIRST
         )
@@ -5560,9 +5565,20 @@ class RxSession(RxSessionBase):
             if status == AgentResult.SUCCESS:
                 self._aux_count += 1
 
-                if (self._aux_physical_owner is not None and all_succeeded) or (
+                aux_complete = (self._aux_physical_owner is not None and all_succeeded) or (
                     self._aux_physical_owner is None and self._aux_count == task.expected_transfers
-                ):
+                )
+                if aux_complete and self._prompt_embeds_identity_mismatch():
+                    self._aux_status = TaskStatus.ERROR
+                    self._exception = RuntimeError(
+                        f"Session {self.request_id}: prompt_embeds of the generation request "
+                        "do not match the context request's"
+                    )
+                    self._logical_outcomes.fail(self._exception)
+                    if self._terminal_status is None:
+                        self._terminal_status = SessionStatus.ERROR
+                    logger.error(str(self._exception))
+                elif aux_complete:
                     self._aux_status = TaskStatus.TRANSFERRED
                     aux_logical_index = getattr(self, "_aux_logical_index", None)
                     if aux_logical_index is not None:
@@ -5590,6 +5606,14 @@ class RxSession(RxSessionBase):
     @property
     def exception(self) -> Optional[Exception]:
         return self._exception
+
+    def _prompt_embeds_identity_mismatch(self) -> bool:
+        """Whether the sender's prompt_embeds identity differs from this request's."""
+        if not self._need_aux or self._prompt_embeds_identity is None or self._aux_buffer is None:
+            return False
+        assert self.aux_slot is not None, "No aux_slot set for this session"
+        received = self._aux_buffer.get_slot_prompt_embeds_identity(self.aux_slot)
+        return received != self._prompt_embeds_identity
 
     def unpack_aux(self, request: LlmRequest) -> None:
         """Read token data from the aux buffer slot into the given request."""
@@ -6311,6 +6335,7 @@ class TransferWorker:
             timeout_s=self._config.rx_timeout_s,
             prompt_len=request.prompt_len,
             retirement_watchdog=getattr(self, "_retirement_watchdog", None),
+            prompt_embeds_identity=prompt_embeds_identity(request),
         )
 
     def has_all_peer_req_infos_for_send(self, unique_rid: int) -> bool:

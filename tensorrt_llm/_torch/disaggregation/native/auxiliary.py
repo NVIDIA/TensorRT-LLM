@@ -114,6 +114,18 @@ def build_aux_transfer_layout(
 
 AuxSlot = namedtuple("AuxSlot", ["id", "buffer"])
 
+# One flag byte (1 when the request carries prompt_embeds) followed by the
+# 32-byte SHA-256 digest of its identity, or all zeros without prompt_embeds.
+PROMPT_EMBEDS_IDENTITY_SIZE = 33
+
+
+def prompt_embeds_identity(request: LlmRequest) -> bytes:
+    """Return the fixed-size prompt_embeds identity record of ``request``."""
+    prompt_embeds = getattr(request, "py_prompt_embeds", None)
+    if prompt_embeds is None:
+        return bytes(PROMPT_EMBEDS_IDENTITY_SIZE)
+    return b"\x01" + bytes.fromhex(prompt_embeds.digest)
+
 
 class AuxBufferBase(ABC):
     """
@@ -199,6 +211,11 @@ class AuxBuffer(AuxBufferBase):
         self._prompt_token_counts_buffer = torch.zeros(
             self._max_slot_num, 2, dtype=data_type, device=self._device
         )
+        # Lets a generation_first receiver check that the context worker keyed
+        # the KV by the same prompt_embeds; nothing else carries it there.
+        self._prompt_embeds_identity_buffer = torch.zeros(
+            self._max_slot_num, PROMPT_EMBEDS_IDENTITY_SIZE, dtype=torch.uint8, device=self._device
+        )
 
         self._meta = AuxBufferMeta(
             ptrs=np.array(
@@ -207,6 +224,7 @@ class AuxBuffer(AuxBufferBase):
                     self._draft_tokens_buffer.data_ptr(),
                     self._token_counts_buffer.data_ptr(),
                     self._prompt_token_counts_buffer.data_ptr(),
+                    self._prompt_embeds_identity_buffer.data_ptr(),
                 ],
                 dtype=np.int64,
             ),
@@ -217,6 +235,8 @@ class AuxBuffer(AuxBufferBase):
                     self._token_counts_buffer.numel() * self._token_counts_buffer.element_size(),
                     self._prompt_token_counts_buffer.numel()
                     * self._prompt_token_counts_buffer.element_size(),
+                    self._prompt_embeds_identity_buffer.numel()
+                    * self._prompt_embeds_identity_buffer.element_size(),
                 ],
                 dtype=np.int64,
             ),
@@ -227,6 +247,8 @@ class AuxBuffer(AuxBufferBase):
                     self._token_counts_buffer[0].numel() * self._token_counts_buffer.element_size(),
                     self._prompt_token_counts_buffer[0].numel()
                     * self._prompt_token_counts_buffer.element_size(),
+                    self._prompt_embeds_identity_buffer[0].numel()
+                    * self._prompt_embeds_identity_buffer.element_size(),
                 ],
                 dtype=np.int64,
             ),
@@ -305,6 +327,9 @@ class AuxBuffer(AuxBufferBase):
         self._prompt_token_counts_buffer[slot].copy_(
             torch.tensor([prompt_tokens, cached_tokens], dtype=torch.int32, device=self._device)
         )
+        self._prompt_embeds_identity_buffer[slot].copy_(
+            torch.frombuffer(bytearray(prompt_embeds_identity(request)), dtype=torch.uint8)
+        )
 
     @staticmethod
     def _resolve_prompt_token_counts(request: LlmRequest) -> tuple[int, int]:
@@ -335,3 +360,9 @@ class AuxBuffer(AuxBufferBase):
         first_gen_tokens, draft_tokens = self.get_slot_tokens(slot)
         prompt_tokens, cached_tokens = self._prompt_token_counts_buffer[slot].tolist()
         return first_gen_tokens, draft_tokens, (int(prompt_tokens), int(cached_tokens))
+
+    def get_slot_prompt_embeds_identity(self, slot: int) -> bytes:
+        """Return the prompt_embeds identity record the sender wrote to ``slot``."""
+        if slot not in self._occupied_slots:
+            raise ValueError(f"Cannot read slot {slot}: slot is not currently allocated.")
+        return bytes(self._prompt_embeds_identity_buffer[slot].tolist())
