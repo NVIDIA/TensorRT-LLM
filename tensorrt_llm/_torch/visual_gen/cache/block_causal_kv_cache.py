@@ -268,19 +268,34 @@ class BlockCausalKVCacheManager(KVCacheManagerV2, RolloutKVCacheInterface):
         return (resident + private) * tokens_per_page
 
     @staticmethod
+    def window_tokens_for(pool_tokens: int, spec: RolloutSpec, *, tokens_per_page: int) -> int:
+        """The largest window, in tokens, a pool of ``pool_tokens`` can open ``spec`` with:
+        the inverse of ``pool_tokens_for`` in ``spec.window_tokens``, whose own value is
+        ignored. 0 when the pool cannot hold the rest of the spec."""
+        _, private = BlockCausalKVCacheManager._spec_pages(tokens_per_page, spec)
+        resident_pages = pool_tokens // tokens_per_page - private - 1
+        fixed = spec.max_pin_tokens + spec.max_staged_tokens
+        return max(0, resident_pages * tokens_per_page - fixed)
+
+    @staticmethod
+    def bytes_per_token(
+        *, num_layers: int, num_kv_heads: int, head_dim: int, dtype: torch.dtype
+    ) -> int:
+        """K and V bytes one token holds across every layer, before the pool allocator
+        rounds a pool up to whole physical chunks."""
+        return (
+            num_layers * 2 * num_kv_heads * head_dim * torch.tensor([], dtype=dtype).element_size()
+        )
+
+    @staticmethod
     def bytes_for_pool_tokens(
         pool_tokens: int, *, num_layers: int, num_kv_heads: int, head_dim: int, dtype: torch.dtype
     ) -> int:
         """Device bytes a pool of ``pool_tokens`` takes from the GPU: K and V of every
         token in every layer, rounded up to the pool allocator's physical chunk size,
         since the pool is mapped in whole chunks."""
-        raw = (
-            pool_tokens
-            * num_layers
-            * 2
-            * num_kv_heads
-            * head_dim
-            * torch.tensor([], dtype=dtype).element_size()
+        raw = pool_tokens * BlockCausalKVCacheManager.bytes_per_token(
+            num_layers=num_layers, num_kv_heads=num_kv_heads, head_dim=head_dim, dtype=dtype
         )
         return ceil_div(raw, _gpu_alloc_granularity(raw)) * _gpu_alloc_granularity(raw)
 

@@ -1,11 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prompt resolution in the Cosmos3 example CLI.
+"""Prompt and action-file resolution in the Cosmos3 example CLI.
 
 ``--prompt``/``--negative_prompt`` take literal text or a file path; the
 ``*_file`` variants take a path only. Passing a checkpoint's structured caption
 file to ``--prompt`` used to silently generate from the path string itself.
+
+``--action_json`` takes the trajectory itself, or an object that also names the
+embodiment of each action row.
 """
 
 import importlib.util
@@ -242,6 +245,129 @@ class TestNegativePromptFile:
     def test_missing_file_raises(self):
         with pytest.raises(ValueError, match="does not exist"):
             cosmos3.load_negative_prompt_file("no/such/negative.json")
+
+
+class TestActionJson:
+    """``--action_json`` holds the trajectory itself, or an object with the trajectory
+    and the embodiment of each action row."""
+
+    ROWS = [[0.0, 0.5], [1.0, 1.5], [2.0, 2.5]]
+
+    def _extra_params(self, tmp_path, payload):
+        path = tmp_path / "action.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return cosmos3._action_extra_params(str(path))
+
+    def test_bare_trajectory_is_the_action(self, tmp_path):
+        assert self._extra_params(tmp_path, self.ROWS) == {"action": self.ROWS}
+
+    def test_row_names_become_the_domain_name_list(self, tmp_path):
+        """The names go out under the request's ``domain_name``; other keys are dropped."""
+        names = ["agibotworld", "agibotworld", "abc_yam"]
+        payload = {"action": self.ROWS, "domain_names": names, "fps": 30}
+
+        assert self._extra_params(tmp_path, payload) == {"action": self.ROWS, "domain_name": names}
+
+    @pytest.mark.parametrize("row_names", [{}, {"domain_names": []}, {"domain_names": None}])
+    def test_object_without_row_names_sets_no_domain(self, tmp_path, row_names):
+        """No ``domain_name`` entry, so one given on the command line stays in the request."""
+        payload = {"action": self.ROWS, **row_names}
+
+        assert self._extra_params(tmp_path, payload) == {"action": self.ROWS}
+
+    def test_object_without_action_raises(self, tmp_path):
+        payload = {"trajectory": self.ROWS, "domain_names": ["agibotworld"]}
+        with pytest.raises(
+            ValueError,
+            match=r"without an 'action' or 'data' key \(keys: \['domain_names', 'trajectory'\]\)",
+        ):
+            self._extra_params(tmp_path, payload)
+
+    @pytest.mark.parametrize(
+        "in_file",
+        [{"domain_names": ["agibotworld", "agibotworld", "abc_yam"]}, {"domain_id": 15}],
+    )
+    def test_file_embodiment_replaces_the_command_lines(self, tmp_path, in_file):
+        """Whichever selector the file uses, the request ends with the file's alone: both
+        of the command line's are dropped."""
+        path = tmp_path / "action.json"
+        path.write_text(json.dumps({"action": self.ROWS, **in_file}), encoding="utf-8")
+        extra_params = {
+            "action_mode": "forward_dynamics",
+            "domain_name": "abc_yam",
+            "domain_id": 16,
+        }
+        cosmos3._apply_action_json(extra_params, str(path))
+        expected = (
+            {"domain_name": in_file["domain_names"]} if "domain_names" in in_file else in_file
+        )
+        assert extra_params == {"action_mode": "forward_dynamics", "action": self.ROWS, **expected}
+
+    @staticmethod
+    def _policy_args(action_json, **selectors):
+        import argparse
+
+        fields = dict(
+            action_mode="policy",
+            action_json=action_json,
+            image_path=None,
+            video_path=None,
+            enable_audio=False,
+            output_type="video",
+            raw_action_dim=None,
+            domain_name=None,
+            domain_id=None,
+        )
+        return argparse.Namespace(**{**fields, **selectors})
+
+    @pytest.mark.parametrize("in_file", [{"domain_name": "abc_yam"}, {"domain_id": 16}])
+    @pytest.mark.parametrize("mode", ["policy", "inverse_dynamics"])
+    def test_file_embodiment_satisfies_the_embodiment_requirement(self, tmp_path, mode, in_file):
+        """A state file that names the embodiment needs no embodiment flag."""
+        path = tmp_path / "state.json"
+        path.write_text(json.dumps({"action": self.ROWS, **in_file}), encoding="utf-8")
+        args = self._policy_args(str(path), action_mode=mode, video_path="clip.mp4")
+        cosmos3._validate_action_args(args, resolved_image_path="first_frame.png")
+
+    @pytest.mark.parametrize("state", [ROWS, {"action": ROWS}])
+    def test_policy_without_any_embodiment_is_rejected(self, tmp_path, state):
+        path = tmp_path / "state.json"
+        path.write_text(json.dumps(state), encoding="utf-8")
+        with pytest.raises(SystemExit, match="names the embodiment"):
+            cosmos3._validate_action_args(
+                self._policy_args(str(path)), resolved_image_path="first_frame.png"
+            )
+
+    def test_file_without_embodiment_keeps_the_command_lines(self, tmp_path):
+        path = tmp_path / "action.json"
+        path.write_text(json.dumps(self.ROWS), encoding="utf-8")
+        extra_params = {"domain_name": "abc_yam", "domain_id": 16}
+        cosmos3._apply_action_json(extra_params, str(path))
+        assert extra_params == {"domain_name": "abc_yam", "domain_id": 16, "action": self.ROWS}
+
+    @pytest.mark.parametrize(
+        "request_embodiment",
+        [
+            {"domain_name": ["agibotworld", "agibotworld", "abc_yam"]},
+            {"domain_name": "agibotworld"},
+            {"domain_id": 15},
+            {"domain_name": "agibotworld", "domain_id": 15},
+        ],
+    )
+    def test_saved_action_file_reads_back(self, tmp_path, request_embodiment):
+        """What ``_save_action_output`` writes for a request, ``--action_json`` reads back
+        as that request's trajectory and embodiment."""
+        import torch
+
+        path = tmp_path / "saved.json"
+        output = type("Output", (), {"action": torch.tensor([self.ROWS])})()
+        cosmos3._save_action_output(
+            output, str(path), dict(request_embodiment), action_mode="forward_dynamics"
+        )
+        assert cosmos3._action_extra_params(str(path)) == {
+            "action": self.ROWS,
+            **request_embodiment,
+        }
 
 
 class TestShippedPromptFiles:
