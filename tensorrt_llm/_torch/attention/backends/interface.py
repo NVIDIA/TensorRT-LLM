@@ -558,6 +558,12 @@ class AttentionMetadata:
 
         self.mamba_metadata.prepare(self)
 
+    def is_cuda_graph_capture_ready(self) -> bool:
+        """Whether eager warmup has prepared every backend plan for capture."""
+        cross = self.cross
+        return (cross is None or cross is self
+                or cross.is_cuda_graph_capture_ready())
+
     def create_cuda_graph_metadata(
             self,
             max_batch_size: int,
@@ -697,11 +703,16 @@ class AttentionMetadata:
         these rows to align with the XQA kernel's expected row layout.
         """
 
+    @property
+    def needs_helix_global_prompt_lens(self) -> bool:
+        return False
+
     def update_helix_param(
         self,
         helix_position_offsets: List[int],
         helix_is_inactive_rank: List[bool],
         helix_owned_new_tokens: Optional[List[int]] = None,
+        helix_global_prompt_lens: Optional[List[int]] = None,
     ) -> None:
         """
         Hook to be called when using helix parallelism.

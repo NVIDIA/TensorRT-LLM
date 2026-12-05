@@ -1305,7 +1305,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         self.total_input_len_cp = self.prompt_len
         self.py_helix_is_inactive_rank = False
         # Manager-owned helix decode-step counter; see
-        # KVCacheManagerV2._set_helix_rank_fields.
+        # KVCacheManager.prepare_resources and KVCacheManagerV2._set_helix_rank_fields.
         self.py_helix_decode_group_index = 0
         self.py_batch_idx = None
         # The request's sequence slot ID, an index between 0 (inclusive) and max_batch_size (exclusive).

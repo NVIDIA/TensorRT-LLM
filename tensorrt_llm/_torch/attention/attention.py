@@ -1021,6 +1021,11 @@ class Attention(nn.Module):
 
     def create_output(self, q: torch.Tensor, attn_metadata: AttentionMetadata,
                       mask_type: str):
+        if self.mapping.has_cp_helix() and attn_metadata.num_contexts == 0:
+            return [
+                q.new_empty((q.shape[0], self.num_heads_tp_cp * self.head_dim),
+                            dtype=self.o_proj.dtype)
+            ]
         # Attention is treated as mixed request by default.
         return self.attn.create_output(
             q,
@@ -1029,9 +1034,12 @@ class Attention(nn.Module):
             attention_mask=mask_type,
             is_gen_only=False)
 
-    def _helix_post_process(self, partial_o: torch.Tensor,
+    def _helix_post_process(self,
+                            partial_o: torch.Tensor,
                             softmax_stats: torch.Tensor,
-                            attn_metadata: AttentionMetadata) -> torch.Tensor:
+                            attn_metadata: AttentionMetadata,
+                            *,
+                            is_lse: bool = False) -> torch.Tensor:
         """Helix CP post-processing: all-to-all exchange and combine partial
         attention outputs across CP ranks."""
         zero_kv_mask = _helix_zero_kv_mask(attn_metadata, partial_o.shape[0])
@@ -1041,7 +1049,8 @@ class Attention(nn.Module):
                                    self.num_heads_tp_cp,
                                    self.head_dim,
                                    zero_kv_mask=zero_kv_mask,
-                                   is_cuda_graph=attn_metadata.is_cuda_graph)
+                                   is_cuda_graph=attn_metadata.is_cuda_graph,
+                                   is_lse=is_lse)
 
     def _attn_impl(
         self,
@@ -1092,37 +1101,39 @@ class Attention(nn.Module):
         # so it produces BF16 output. After combining, the downstream o_proj
         # linear layer handles quantization (FP8/NVFP4) in its apply() method.
         if self.mapping.has_cp_helix() and attn_metadata.num_contexts == 0:
-            assert output is None, (
-                "Helix produces BF16 partial outputs which may not match a pre-allocated FP8/NVFP4 buffer for torch.compile inplace output."
-            )
             softmax_stats = torch.empty((num_tokens, self.num_heads, 2),
                                         device=q.device,
                                         dtype=torch.float32)
-            attn_output = self.attn.forward(
-                q,
-                k,
-                v,
-                attn_metadata,
-                forward_args=AttentionForwardArgs(
-                    attention_mask=attention_mask,
-                    mrope_rotary_cos_sin=mrope_rotary_cos_sin,
-                    mrope_position_deltas=mrope_position_deltas,
-                    attention_window_size=attention_window_size,
-                    attention_mask_data=attention_mask_data,
-                    variable_window_token_starts=variable_window_token_starts,
-                    variable_window_token_ends=variable_window_token_ends,
-                    softmax_stats_tensor=softmax_stats,
-                    attention_sinks=attention_sinks,
-                    relative_attention_bias=relative_attention_bias,
-                    relative_attention_max_distance=
-                    relative_attention_max_distance,
-                ))
+            forward_args = AttentionForwardArgs(
+                attention_mask=attention_mask,
+                mrope_rotary_cos_sin=mrope_rotary_cos_sin,
+                mrope_position_deltas=mrope_position_deltas,
+                attention_window_size=attention_window_size,
+                attention_mask_data=attention_mask_data,
+                variable_window_token_starts=variable_window_token_starts,
+                variable_window_token_ends=variable_window_token_ends,
+                softmax_stats_tensor=softmax_stats,
+                attention_sinks=attention_sinks,
+                relative_attention_bias=relative_attention_bias,
+                relative_attention_max_distance=relative_attention_max_distance,
+            )
+            attn_output = self.attn.forward(q,
+                                            k,
+                                            v,
+                                            attn_metadata,
+                                            forward_args=forward_args)
             if isinstance(attn_output, tuple):
                 attn_output = attn_output[0]
-            attn_output = self._helix_post_process(attn_output, softmax_stats,
-                                                   attn_metadata)
+            attn_output = self._helix_post_process(
+                attn_output,
+                forward_args.softmax_stats,
+                attn_metadata,
+                is_lse=forward_args.softmax_stats_is_lse)
             if output_gate is not None:
                 attn_output = self.apply_output_gate(attn_output, output_gate)
+            if output is not None:
+                output[:num_tokens].copy_(attn_output)
+                attn_output = output
             return attn_output, None
 
         # Don't set out_scale if o_proj has pre_quant_scale — this prevents

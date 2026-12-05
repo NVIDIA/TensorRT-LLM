@@ -237,21 +237,38 @@ class WarmupAgreement:
         )
 
     def agree_capture_batch(
-        self, batch: ScheduledRequests | None, label: str, batch_size: int, draft_len: int
+        self,
+        batch: ScheduledRequests | None,
+        label: str,
+        batch_size: int,
+        draft_len: int,
+        *,
+        short_seq_len_mode: bool | None = None,
     ) -> bool:
         """Whether every rank of the forward group captures this generation graph: free KV
-        differs per rank under attention DP, so a graph any rank cannot fit is skipped on all."""
+        differs per rank under attention DP. Every rank needs a batch and the same graph family.
+
+        The gathered state is zero without a batch, one for the long or single family,
+        and two for the short family.
+        """
         allgather = self.allgather()
-        flags = [int(batch is not None)]
+        states = [0 if batch is None else 2 if short_seq_len_mode else 1]
         if allgather is not None:
-            flags = list(allgather(flags[0]))
-        if all(flags):
-            return True
+            states = list(allgather(states[0]))
+        if all(states):
+            if all(state == states[0] for state in states):
+                return True
+            logger.warning(
+                f"Skipping CUDA graph warmup ({label}) for batch size={batch_size}, "
+                f"draft_len={draft_len}: short/long sequence modes differ across ranks "
+                f"(long=1, short=2): {states}."
+            )
+            return False
         # During KV cache estimation a skip makes the profiling peak unrepresentative (the
         # final executor still captures this graph), so it is never silent.
         where = ""
-        if len(flags) > 1:
-            where = f" on rank(s) {[rank for rank, flag in enumerate(flags) if not flag]}"
+        if len(states) > 1:
+            where = f" on rank(s) {[rank for rank, state in enumerate(states) if not state]}"
         logger.warning(
             f"Skipping CUDA graph warmup ({label}) for batch size={batch_size}, "
             f"draft_len={draft_len}: not enough KV cache space{where}."

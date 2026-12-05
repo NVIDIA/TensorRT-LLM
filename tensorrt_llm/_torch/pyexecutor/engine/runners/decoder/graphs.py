@@ -825,6 +825,9 @@ class DecoderCudaGraphs:
                     # Serving replays the timeouts current at capture.
                     capture_scope=functools.partial(moe_comm_serving_timeouts, quiet=True),
                     record_tensor_ptrs=self._capturing_in_one_pass,
+                    can_capture=lambda: self._agreement.agree_flag(
+                        attn_metadata.is_cuda_graph_capture_ready()
+                    ),
                 )
 
             if self.cuda_graph_runner.is_warmup_only:
@@ -1056,13 +1059,7 @@ class DecoderCudaGraphs:
         graphs_to_capture = self._get_graphs_to_capture(cuda_graph_batch_sizes)
         graphs_to_capture = sorted(graphs_to_capture, reverse=True)
         # Create CUDA graphs for short and long sequences separately for sparse attention.
-        # self.max_seq_len is the global max sequence length. For Helix CP each
-        # rank only holds max_seq_len / cp_size tokens, so scale accordingly to
-        # avoid creating warmup requests whose position_ids exceed the RoPE
-        # table (max_position_embeddings).
         effective_max_seq_len = self._config.max_seq_len
-        if self.mapping.has_cp_helix():
-            effective_max_seq_len = self._config.max_seq_len // self.mapping.cp_size
 
         short_long_seq_len_threshold = self.cuda_graph_runner.short_long_seq_len_threshold
         if short_long_seq_len_threshold is not None:
@@ -1141,7 +1138,16 @@ class DecoderCudaGraphs:
                         with self._dummy_requests.release_batch_context(
                             warmup_request, resource_manager
                         ) as batch:
-                            if not self._agreement.agree_capture_batch(batch, label, bs, draft_len):
+                            short_seq_len_mode = None
+                            if short_long_seq_len_threshold is not None and batch is not None:
+                                short_seq_len_mode = self.cuda_graph_runner._get_seq_len_mode(batch)
+                            if not self._agreement.agree_capture_batch(
+                                batch,
+                                label,
+                                bs,
+                                draft_len,
+                                short_seq_len_mode=short_seq_len_mode,
+                            ):
                                 continue
                             if verify_bucket is not None:
                                 self._set_warmup_ragged_windows(batch, verify_bucket, draft_len)

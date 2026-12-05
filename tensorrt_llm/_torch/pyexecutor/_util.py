@@ -488,8 +488,9 @@ def get_kv_cache_manager_cls(
             return family_cls
 
         # Helix x speculation bookkeeping (per-token verify groups on the
-        # superblock ledger, py_helix_decode_group_index advancement) exists
-        # only in KVCacheManagerV2. The V1-family hybrid managers account
+        # superblock ledger and per-token ownership) exists only in
+        # KVCacheManagerV2. Both managers advance their decode counter;
+        # the V1-family hybrid managers account
         # helix decode one token per iteration and have no helix-x-spec
         # path, so selecting V1 would run silently wrong.
         if (model_config.mapping is not None
