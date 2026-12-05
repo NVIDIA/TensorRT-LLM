@@ -1988,8 +1988,9 @@ class WinoVae(WanVAE):
     Beyond the ``AutoencoderKLWan`` interface: ``encode_mode(x)`` returns the posterior mean
     directly, ``fold_latent_affine(mean, std)`` folds the
     latent de-normalization into ``post_quant_conv`` so ``decode`` takes the model's raw
-    latents, and ``decode_stream_start`` / ``decode_stream_step`` / ``decode_stream_end``
-    decode a clip a few latent frames at a time.
+    latents, ``decode_stream_start`` / ``decode_stream_step`` / ``decode_stream_end``
+    decode a clip a few latent frames at a time, and ``release_decoder`` frees the decoder
+    of a model that only encodes.
     """
 
     _encoder_cls = WinoVaeEncoder3d
@@ -2213,6 +2214,7 @@ class WinoVae(WanVAE):
         *,
         temporal_chunk_size: int = 1,
     ) -> DecoderOutput | tuple[torch.Tensor]:
+        self._require_decoder("decode")
         self._check_dtype(z)
         if self._stream_feat_map is not None:
             raise RuntimeError(
@@ -2268,6 +2270,26 @@ class WinoVae(WanVAE):
         """Whether ``decode`` and ``decode_stream_step`` take the model's normalized
         latents: ``fold_latent_affine`` is in effect."""
         return self._post_quant_folded is not None
+
+    def release_decoder(self) -> None:
+        """Free the decoder of a model that only encodes from here on. ``decode`` and
+        ``decode_stream_start`` raise ``RuntimeError`` afterwards; ``encode``,
+        ``encode_mode`` and ``latent_affine_folded`` are unchanged. The decoder's weights
+        are gone from the model and its state dict: decoding again takes a newly loaded
+        model.
+
+        Raises:
+            RuntimeError: If a clip opened by ``decode_stream_start`` is open.
+        """
+        if self._stream_feat_map is not None:
+            raise RuntimeError("release_decoder: a clip is open; call decode_stream_end first")
+        self.decoder = None
+
+    def _require_decoder(self, call: str) -> None:
+        if self.decoder is None:
+            raise RuntimeError(
+                f"{call}: this WinoVae has released its decoder (release_decoder) and only encodes"
+            )
 
     def _post_quant(self, z: torch.Tensor) -> torch.Tensor:
         if self._post_quant_folded is None:
@@ -2332,9 +2354,10 @@ class WinoVae(WanVAE):
         unaffected.
 
         Raises:
-            RuntimeError: If a clip is already open.
+            RuntimeError: If a clip is already open, or the decoder was released.
             ValueError: If the model is spatially sharded.
         """
+        self._require_decoder("decode_stream_start")
         if self._stream_feat_map is not None:
             raise RuntimeError(
                 "decode_stream_start: a clip is already open; call decode_stream_end first"

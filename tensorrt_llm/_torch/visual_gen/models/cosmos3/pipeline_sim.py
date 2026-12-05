@@ -78,7 +78,8 @@ PIPELINE_CONFIG_DEFAULTS = {
     # Leading latent frames kept visible once the window slides past them. Needs a
     # window. None: what the checkpoint declares.
     "attention_sink_size": None,
-    # GPU that decodes finished chunks, e.g. "cuda:1". None: the generator's own.
+    # GPU that decodes finished chunks, e.g. "cuda:1"; the generator's GPU then holds the
+    # VAE's encoder alone. None: the generator's own.
     "vae_decode_device": None,
 }
 """The ``pipeline_config`` keys of the Sim pipeline. All are fixed for the engine's
@@ -536,6 +537,10 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 )
             logger.info(f"Cosmos3 Sim: decoding on {self._decode_device}")
             self._decode_vae = self._load_vae(checkpoint_dir, self._decode_device)
+            # The decode GPU's VAE decodes every chunk, and _check_decode_device refuses
+            # the configurations that decode after the rollout: this GPU's VAE encodes
+            # first frames and nothing else.
+            self.vae.release_decoder()
 
     def _check_decode_device(self) -> None:
         """A decode GPU takes the chunks as they finish. Component offloading and

@@ -267,6 +267,39 @@ def test_encode_between_steps_leaves_the_clip_alone() -> None:
     assert torch.equal(torch.cat(parts, dim=2), whole)
 
 
+def test_released_decoder_leaves_a_model_that_encodes() -> None:
+    """``release_decoder`` drops the decoder's weights and nothing else: the model encodes
+    as before and still reports the folded latent statistics, an open clip refuses the
+    release, and afterwards every decode entry point is refused by name."""
+    vae = _model(identity_post_quant=False)
+    z_dim = SMALL_CONFIG["z_dim"]
+    vae.fold_latent_affine(torch.zeros(z_dim), torch.ones(z_dim))
+    gen = torch.Generator().manual_seed(2)
+    image = (torch.rand(1, 3, 1, 64, 96, generator=gen) * 2 - 1).to(DEVICE, DTYPE)
+    with torch.inference_mode():
+        vae.encode_mode(image)  # the first call picks the convs' algorithms
+        before = vae.encode_mode(image)
+        vae.decode_stream_start()
+        with pytest.raises(RuntimeError, match="release_decoder: a clip is open"):
+            vae.release_decoder()
+        vae.decode_stream_end()
+        decoder_weights = sum(p.numel() for p in vae.decoder.parameters())
+        all_weights = sum(p.numel() for p in vae.parameters())
+        assert decoder_weights > 0
+
+        vae.release_decoder()
+        assert sum(p.numel() for p in vae.parameters()) == all_weights - decoder_weights
+        assert not any(name.startswith("decoder.") for name in vae.state_dict())
+        assert torch.equal(vae.encode_mode(image), before)
+        assert vae.latent_affine_folded
+        with pytest.raises(RuntimeError, match="decode: this WinoVae has released its decoder"):
+            vae.decode(_latents(3), return_dict=False)
+        with pytest.raises(RuntimeError, match="decode_stream_start: this WinoVae has released"):
+            vae.decode_stream_start()
+        with pytest.raises(RuntimeError, match="no clip is open"):
+            vae.decode_stream_step(_latents(1))
+
+
 def test_step_needs_an_open_clip() -> None:
     vae = _model(identity_post_quant=False)
     frame = _latents(1)
