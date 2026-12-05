@@ -10,6 +10,7 @@ delivered (``contract.Milestone``).
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Sequence
@@ -18,11 +19,11 @@ from rich.markup import escape as escape_markup
 
 from agent_flow.console import print_message, print_rule
 
-from ...checks import test_results
+from ...checks import e2e, test_results
 from ...checks.accuracy import resolve_model_key
 from ...checks.delivery import Check as DeliveryCheck
 from ...checks.delivery import DeliveryReport, accuracy_test_path, verify_delivery
-from ...infra.git import CommitPolicy
+from ...infra.git import CommitPolicy, git_output
 from ...operators.coverage import model_ops_tests_dir
 from ...spec.task_schema import (
     PROFILE_BRINGUP,
@@ -31,7 +32,7 @@ from ...spec.task_schema import (
     profile_of,
     resolve_per_unit,
 )
-from ..records.state import WorkflowState
+from ..records.state import STATE_FILENAME, WorkflowState, load_state
 from . import contract as contract_mod
 from . import requirements as requirements_mod
 from . import test_jobs
@@ -169,12 +170,16 @@ def delivery_report(workflow, *, run_tests: bool = False) -> DeliveryReport:
     Cheap, and safe to repeat, unless ``run_tests`` has the delivered tests
     run first (:func:`tests_check`).
     """
+    commit_policy = CommitPolicy.from_task(workflow.task_data, workspace=workflow.workspace)
+    gate_env = getattr(workflow, "_gate_env", None)
+    world_size = gate_env().world_size if callable(gate_env) else 1
+    accuracy = workflow.task_data.get("accuracy") or {}
     report = verify_delivery(
         repo_root=workflow.task_data["trtllm_repo_path"],
         target_rel=workflow._preflight.target_rel,
         family=workflow._preflight.family,
         reference_yaml=resolve_per_unit(
-            workflow.task_data["accuracy"],
+            accuracy,
             "reference_yaml",
             (assembly_units(workflow.task_data) or [None])[-1],
         ),
@@ -184,7 +189,9 @@ def delivery_report(workflow, *, run_tests: bool = False) -> DeliveryReport:
             workflow._preflight.family,
             Path(workflow._preflight.target_rel).name,
         ),
-        commit_policy=CommitPolicy.from_task(workflow.task_data, workspace=workflow.workspace),
+        commit_policy=commit_policy,
+        task_data=workflow.task_data,
+        world_size=world_size,
     )
     waiver = ci_waiver(workflow.task_data)
     if waiver:
@@ -201,11 +208,88 @@ def delivery_report(workflow, *, run_tests: bool = False) -> DeliveryReport:
     )
     if modules is not None:
         report = DeliveryReport(checks=(*report.checks, modules))
+    extra_audit = extra_checks_audit_check(
+        workflow.task_data["trtllm_repo_path"],
+        workflow._preflight.family,
+        workflow._preflight.target_rel,
+        workspace=workflow.workspace,
+    )
+    if extra_audit is not None:
+        report = DeliveryReport(checks=(extra_audit, *report.checks))
     tested = tests_check(workflow, report, run=run_tests)
     if run_tests:
         report = delivery_report(workflow)
         report = DeliveryReport(checks=tuple(c for c in report.checks if c.name != "tests"))
     return DeliveryReport(checks=(*report.checks, *((tested,) if tested else ())))
+
+
+#: Append-only workspace record of task commits that modified extra-check judging files.
+JUDGE_EDITS_FILENAME = "judge_edits.jsonl"
+
+
+def record_judge_edit(
+    workspace: Path, task_id: str, files: Sequence[str], *, tip: str = ""
+) -> None:
+    """Persist one task's modification of extra-check judging files so later reverts stay audited."""
+    path = Path(workspace) / JUDGE_EDITS_FILENAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entry = {"task_id": task_id, "files": sorted(set(files)), "tip": tip}
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry) + "\n")
+
+
+def extra_checks_audit_check(
+    repo_root: str | Path,
+    family: str,
+    target_rel: str,
+    *,
+    starting_commit: str = "",
+    workspace: Path | None = None,
+) -> DeliveryCheck | None:
+    """Report any commit in this run that modified extra-check judging files, even if later reverted."""
+    root = Path(repo_root)
+    if not family or not target_rel:
+        return None
+    extra_files = e2e.extra_check_files(family, target_rel)
+    touched: set[str] = set()
+    recorded_tasks: list[str] = []
+    if workspace is not None:
+        state_path = Path(workspace) / STATE_FILENAME
+        if not starting_commit and state_path.is_file():
+            starting_commit = load_state(state_path).starting_commit
+        audit_file = Path(workspace) / JUDGE_EDITS_FILENAME
+        if audit_file.is_file():
+            for line in audit_file.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                files = [str(f) for f in entry.get("files") or () if str(f) in extra_files]
+                if files:
+                    touched.update(files)
+                    tid = str(entry.get("task_id") or "")
+                    if tid and tid not in recorded_tasks:
+                        recorded_tasks.append(tid)
+    net_modified: set[str] = set()
+    if starting_commit and (root / ".git").exists():
+        span = f"{starting_commit}..HEAD"
+        history = git_output(root, "log", "--format=", "--name-only", span, "--", *extra_files)
+        touched.update((history or "").splitlines())
+        touched.discard("")
+        changed = git_output(root, "diff", "--name-only", span, "--", *extra_files)
+        net_modified.update((changed or "").splitlines())
+    if not touched:
+        return None
+    reverted = sorted(touched - net_modified) if starting_commit else []
+    parts = [f"WARNING: this run modified judging file(s): {', '.join(sorted(touched))}"]
+    if recorded_tasks:
+        parts.append(f"task(s): {', '.join(recorded_tasks)}")
+    if reverted:
+        parts.append(f"reverted before HEAD: {', '.join(reverted)}")
+    parts.append("review commit history before merging")
+    return DeliveryCheck("audit:extra-checks", True, " — ".join(parts))
 
 
 def target_test_modules_check(repo_root: str | Path, target_rel: str) -> DeliveryCheck | None:

@@ -30,6 +30,7 @@ import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ..agents import decisions as decision_table
@@ -183,6 +184,8 @@ class Services:
     #: Whether a verdict recorded on another state of the target holds on it as it
     #: is now: what it read of the tree is unchanged.
     holds: Callable[[contract_mod.Verdict], bool] | None = None
+    #: Content digest of the extra-check files judging a check at a commit (None = current tree).
+    judge_digest: Callable[[contract_mod.Check, str | None], str] | None = None
 
 
 #: What a ``check`` task ends with once its checks are in; no worker writes it.
@@ -267,8 +270,9 @@ class GraphOrchestrator:
     ) -> None:
         self.s = services
         self.contract = contract
-        #: The full benchmarks, which run again at milestones only (:meth:`_settle`).
-        self._accuracy_keys = {c.key for c in contract.checks if c.gate.startswith("accuracy[")}
+        #: The checks that score the engine (a benchmark), which run again at milestones
+        #: only (:meth:`_settle`).
+        self._accuracy_keys = {c.key for c in contract.checks if c.scores}
         #: State writes a full filesystem refused, by what they write: each is tried
         #: again as the loop goes round, and nothing new starts until all have landed.
         self._unwritten: dict[str, Callable[[], None]] = {}
@@ -501,13 +505,13 @@ class GraphOrchestrator:
         return next((c for c in self.contract.checks if c.key == key), None)
 
     def _delivery_keys(self) -> set[str]:
-        return {c.key for c in self.contract.by_tier(contract_mod.TIER_DELIVERY)}
+        return {c.key for c in self.contract.by_stage(contract_mod.STAGE_DELIVERY)}
 
     def _check_lock(self, key: str) -> threading.RLock:
         with self._check_locks_guard:
             return self._check_locks.setdefault(key, threading.RLock())
 
-    def _run_check(self, check: contract_mod.Check) -> bool:
+    def _run_check(self, check: contract_mod.Check, answer_run: Future | None = None) -> bool:
         """One check, in a pool thread, recorded under the target as it was when it started.
 
         A check that already passed on this very target does not run again;
@@ -518,9 +522,15 @@ class GraphOrchestrator:
         task that claims it and has just landed, or the final tree. A check that
         needs another's verdict first (:attr:`Check.after`: a relative
         variant's benchmark, judged against its unit's) has it on this target
-        before it starts, the other run here if it has none.
+        before it starts, the other run here if it has none. A check another
+        answers (:attr:`Check.answered_by`) takes that one's pass on this
+        target, waiting for a run of it in flight, and runs itself only
+        without one.
         """
         try:
+            if answer_run is not None:
+                # An unsuccessful or inconclusive answer still lets this check run.
+                wait([answer_run])
             first = self._check_by_key(check.after) if check.after else None
             if first is not None:
                 with self._check_lock(first.key):
@@ -529,8 +539,9 @@ class GraphOrchestrator:
                         had = contract_mod.verdict_on(self.status, first.key, marker, self.s.holds)
                     if had is None:
                         self._run_check(first)
+            answer = self._check_by_key(check.answered_by) if check.answered_by else None
             with self._check_lock(check.key):
-                return self._run_check_once(check)
+                return self._run_check_once(check, answer)
         except Exception:
             # No verdict (its session was lost): whoever asked, the check is owed
             # still, whatever an earlier pass of it says.
@@ -545,37 +556,103 @@ class GraphOrchestrator:
                 self._owed.add(key)
                 self._claims[key] = self._claims.get(key, 0) + 1
 
-    def _run_check_once(self, check: contract_mod.Check) -> bool:
+    def _judge(self, check: contract_mod.Check, commit: str | None = None) -> str:
+        return self.s.judge_digest(check, commit) if self.s.judge_digest is not None else ""
+
+    def _run_check_once(
+        self, check: contract_mod.Check, answer: contract_mod.Check | None = None
+    ) -> bool:
         # The claims are read before the target: one that lands after this read is not
         # answered by a pass on the state read next, nor by the run that follows.
         with self._status_lock:
             claims = self._claims.get(check.key, 0)
         marker = self.s.marker()
+        judge_fn = (lambda c: self._judge(c)) if self.s.judge_digest is not None else None
         with self._status_lock:
             here = bool(marker) and contract_mod.passed_here(
-                self.contract, self.status, check, marker, self.s.holds
+                self.contract, self.status, check, marker, self.s.holds, judge_fn
             )
             if here and self._claims.get(check.key, 0) == claims:
                 self._owed.discard(check.key)
         if here:
             return True
+        if answer is not None:
+            with self._check_lock(answer.key):
+                marker = self.s.marker()
+                if self._answered(check, answer, marker, claims):
+                    return True
         result = self.s.check(check)
         reads = self.s.narrow(result) if self.s.narrow is not None else ("", "")
+        commit = getattr(result, "requested_commit", "") or None
+        judge = self._judge(check, commit) if check.extra_checks else ""
         with self._status_lock:
-            self.status.record(check.unit, result, marker=marker, inputs=check.inputs, reads=reads)
+            verdict = self.status.record(
+                check.unit,
+                result,
+                marker=marker,
+                inputs=check.inputs,
+                reads=reads,
+                judge_digest=judge,
+            )
             if self._claims.get(check.key, 0) == claims:
                 self._owed.discard(check.key)
-        return bool(result.passed)
+        return verdict.passed and verdict.has_scores(check)
+
+    def _answered(
+        self, check: contract_mod.Check, answer: contract_mod.Check, marker: str, claims: int
+    ) -> bool:
+        """Record ``answer``'s pass on the target at ``marker`` as ``check``'s, if it has one.
+
+        The verdict is ``answer``'s, under its name: the same state of the target,
+        the same files read, the same score.
+        """
+        cur_judge = self._judge(check) if check.extra_checks else ""
+        with self._status_lock:
+            verdict = contract_mod.verdict_on(self.status, answer.key, marker, self.s.holds)
+            if (
+                not marker
+                or verdict is None
+                or not verdict.passed
+                or not verdict.has_scores(answer)
+                or (verdict.inputs and answer.inputs and verdict.inputs != answer.inputs)
+                or (cur_judge and verdict.judge_digest != cur_judge)
+            ):
+                return False
+            said = SimpleNamespace(
+                name=check.gate,
+                member=check.member,
+                passed=True,
+                detail=f"answered by {answer.key}'s pass on this tree: {verdict.detail}",
+                tree_state=verdict.tree_state,
+                marker=verdict.marker,
+                imported=list(verdict.imported),
+                measured=verdict.measured if check.scores else None,
+                benchmark_scores=verdict.benchmark_scores if check.scores else {},
+            )
+            reads = (verdict.reads, verdict.reads_marker)
+            self.status.record(
+                check.unit,
+                said,
+                marker=marker,
+                inputs=check.inputs,
+                reads=reads,
+                judge_digest=verdict.judge_digest,
+            )
+            if self._claims.get(check.key, 0) == claims:
+                self._owed.discard(check.key)
+        self.s.log(f"[check] {check.key}: answered by {answer.key}'s pass on this tree")
+        return True
 
     def _submit_checks(
         self, pool: ThreadPoolExecutor, keys: Iterable[str]
     ) -> list[tuple[str, Future]]:
-        submitted = []
-        for key in keys:
-            check = self._check_by_key(key)
-            if check is not None:
-                submitted.append((key, pool.submit(self._run_check, check)))
-        return submitted
+        checks = [check for key in keys if (check := self._check_by_key(key)) is not None]
+        futures: dict[str, Future] = {}
+        # An answering check has no answer of its own. Queue it before its dependents,
+        # so even a single-worker pool can finish it before they wait on its future.
+        for check in sorted(checks, key=lambda check: bool(check.answered_by)):
+            futures[check.key] = pool.submit(self._run_check, check, futures.get(check.answered_by))
+        return [(check.key, futures[check.key]) for check in checks]
 
     def _run_checks(self, keys: Iterable[str]) -> list[str]:
         """Run the named checks at once, record their verdicts, and return the keys that failed.
@@ -595,7 +672,7 @@ class GraphOrchestrator:
     def _run_task(self, task: graph_mod.Task) -> tuple[str, list[str]]:
         """A task's worker, then, in the same thread, the checks it claims.
 
-        The delivery-tier checks it claims wait for the delivery tier. They are
+        The delivery-stage checks it claims wait for their stage. They are
         owed from here on: an earlier pass of one does not answer for the tree
         this task left.
         """
@@ -657,9 +734,14 @@ class GraphOrchestrator:
     def _evaluated(self) -> tuple[str, contract_mod.Evaluation]:
         """The target's marker now, and the contract evaluated on it."""
         marker = self.s.marker()
+        judge_fn = (lambda c: self._judge(c)) if self.s.judge_digest is not None else None
         with self._status_lock:
             return marker, contract_mod.evaluate(
-                self.contract, self.status, marker=marker, holds=self.s.holds
+                self.contract,
+                self.status,
+                marker=marker,
+                holds=self.s.holds,
+                judge_digest=judge_fn,
             )
 
     def _completion(
@@ -698,8 +780,11 @@ class GraphOrchestrator:
 
     def _confirmed(self, marker: str) -> bool:
         """Whether the target as it is was measured before delivery (``contract.confirmed``)."""
+        judge_fn = (lambda c: self._judge(c)) if self.s.judge_digest is not None else None
         with self._status_lock:
-            return contract_mod.confirmed(self.contract, self.status, marker, self.s.holds)
+            return contract_mod.confirmed(
+                self.contract, self.status, marker, self.s.holds, judge_fn
+            )
 
     def completion(self, files: Sequence[str]) -> Completion:
         """Final delivery re-evaluates current verdicts and the graph."""
@@ -798,9 +883,9 @@ class GraphOrchestrator:
           ran it): every required check passes once, whoever claimed it.
           ``busy``, with foreground work running, these run once per landing;
           otherwise at once. A benchmark among them waits until no required
-          task is open, unless the bring-up still needs it;
+          task is open, unless the bring-up still needs it (it has never passed);
         - with no required task open and every other required check passed,
-          the delivery tier: its checks with no pass, and those a task that
+          the delivery stage: its checks with no pass, and those a task that
           landed since claims;
         - then, when no benchmark has scored the target as it is, the one check
           that confirms the final tree (:attr:`~.contract.Contract.confirm`).
@@ -822,8 +907,11 @@ class GraphOrchestrator:
         due = [c.key for c in evaluation.missing if c.key in claimed and c.key not in delivery]
         due += [c.key for c in self.contract.checks if c.key in owed - set(due)]
         if open_work:
+            # The bring-up still needs a benchmark of its that has never passed; one that has
+            # proved it, whether or not its milestone is written yet, waits like any other.
+            proved = {c.key for c in evaluation.passed}
             bringup = (
-                {c.key for c in contract_mod.bringup_checks(self.contract)}
+                {c.key for c in contract_mod.bringup_checks(self.contract)} - proved
                 if contract_mod.bringup_milestone(self.workspace) is None
                 else set()
             )
@@ -1341,8 +1429,8 @@ class GraphOrchestrator:
         No agent turn runs and no task slot is taken: its checks wait for
         devices on the check pool as every check does.
         The future holds what a worker's thread returns, :data:`CHECKED` and
-        the keys that failed, once every check is in. Its delivery-tier checks
-        wait for the delivery tier, as any task's do.
+        the keys that failed, once every check is in. Its delivery-stage checks
+        wait for their stage, as any task's do.
         """
         delivery = self._delivery_keys()
         self._claim(k for k in task.satisfies if k in delivery)
@@ -1618,7 +1706,7 @@ class GraphOrchestrator:
             )
             # What is due with no task to ask for it: a failed check once the target
             # has changed, a check whose run was lost, and, once no required task is
-            # open, the delivery tier and the check of the final tree.
+            # open, the delivery stage and the check of the final tree.
             if self._settling is None:
                 self._settle(busy=bool(running))
             spent = not running and self._settling is None and self._planner is None

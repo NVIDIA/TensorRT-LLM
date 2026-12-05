@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,9 +29,9 @@ from agent_flow.workflows.trtllm_modeling_v2.run.workspace.integration import Ta
 
 _orchestrator_CONTRACT = c.Contract(
     checks=(
-        c.Check("core", "boot", "tp1", c.TIER_INNER),
-        c.Check("core", "accuracy[gsm8k]", "tp1", c.TIER_INNER),
-        c.Check("core", "serve", "tp1", c.TIER_DELIVERY),
+        c.Check("core", "boot", "tp1", c.STAGE_LANDING),
+        c.Check("core", "e2e", "tp1", c.STAGE_LANDING, scores=True),
+        c.Check("core", "serve", "tp1", c.STAGE_DELIVERY),
     )
 )
 
@@ -72,7 +73,7 @@ def _services(plan, *, decisions=None, failing=(), gpus=4):
     def check(chk):
         ran_checks.append(chk.key)
         return SimpleNamespace(name=chk.gate, member=chk.member, passed=chk.key not in failing,
-                               detail="", tree_state="")  # fmt: skip
+                               detail="", tree_state="", measured=80.0 if chk.scores else None)  # fmt: skip
 
     services = Services(
         plan=plan,
@@ -113,23 +114,23 @@ def test_a_failed_check_wakes_the_planner_with_the_evidence(tmp_path):
             )
         return PlannerAnswer("CEILING", "no attention kernel")
 
-    services = _services(plan, failing={"core:accuracy[gsm8k]@tp1"})
+    services = _services(plan, failing={"core:e2e@tp1"})
     assert _orchestrator_orchestrator(tmp_path, services).run() == "ceiling"
-    assert any("checks failed: core:accuracy[gsm8k]@tp1" in e for e in turns[1].events)
-    assert "FAILED core:accuracy[gsm8k]@tp1" in turns[1].evaluation.render()
+    assert any("checks failed: core:e2e@tp1" in e for e in turns[1].events)
+    assert "FAILED core:e2e@tp1" in turns[1].evaluation.render()
 
 
 _STANDING = c.Contract(
     checks=(
-        c.Check("core", "boot", "tp1", c.TIER_INNER),
-        c.Check("core", "accuracy[gsm8k]", "tp1", c.TIER_INNER),
-        c.Check("mtp", "accuracy[gsm8k]", "tp1", c.TIER_INNER),
-        c.Check("mtp", "acceptance", "tp1", c.TIER_PROOF),
+        c.Check("core", "boot", "tp1", c.STAGE_LANDING),
+        c.Check("core", "e2e", "tp1", c.STAGE_LANDING, scores=True),
+        c.Check("mtp", "e2e", "tp1", c.STAGE_LANDING, scores=True),
+        c.Check("mtp", "acceptance", "tp1", c.STAGE_LANDING),
     ),
-    confirm="mtp:accuracy[gsm8k]@tp1",
+    confirm="mtp:e2e@tp1",
 )
-_CORE = ["core:boot@tp1", "core:accuracy[gsm8k]@tp1"]
-_MTP = ["mtp:accuracy[gsm8k]@tp1", "mtp:acceptance@tp1"]
+_CORE = ["core:boot@tp1", "core:e2e@tp1"]
+_MTP = ["mtp:e2e@tp1", "mtp:acceptance@tp1"]
 
 
 def _moving_target(plan, *, failing=lambda key, marker: False, lost=()):
@@ -152,7 +153,7 @@ def _moving_target(plan, *, failing=lambda key, marker: False, lost=()):
             lost.remove((chk.key, marker))
             raise RuntimeError("the session was lost")
         return SimpleNamespace(name=chk.gate, member=chk.member, detail="", tree_state="",
-                               passed=not failing(chk.key, marker))  # fmt: skip
+                               passed=not failing(chk.key, marker), measured=80.0 if chk.scores else None)  # fmt: skip
 
     services = Services(
         plan=plan, work=work, check=check, free_gpus=lambda: 4, marker=lambda: f"m{len(landed)}"
@@ -186,14 +187,14 @@ def test_the_final_tree_is_confirmed_by_one_check_when_none_ran_on_it(tmp_path):
     services = _moving_target(plan)
     assert _standing_run(tmp_path, services) == "delivered"
     # `tidy` claims no check and changed the target last: one check runs on what it left.
-    assert services.ran[-1] == ("mtp:accuracy[gsm8k]@tp1", "m3")
+    assert services.ran[-1] == ("mtp:e2e@tp1", "m3")
     assert sorted(services.ran[:-1]) == sorted(
         [(k, "m1") for k in _CORE] + [(k, "m2") for k in _MTP]
     )
 
 
 def test_a_check_that_only_shows_the_engine_answering_does_not_confirm_the_final_tree(tmp_path):
-    serve = c.Check("core", "serve", "tp1", c.TIER_DELIVERY)
+    serve = c.Check("core", "serve", "tp1", c.STAGE_DELIVERY)
     contract = c.Contract(checks=(*_STANDING.checks[:2], serve), confirm=_CORE[1])
     plan = _plan_once(
         _task("core", "assemble", [*_CORE, serve.key]),
@@ -211,7 +212,7 @@ def test_a_check_that_only_shows_the_engine_answering_does_not_confirm_the_final
 def test_a_delivery_check_runs_again_only_when_a_task_that_claims_it_lands(
     tmp_path, claims, served_on
 ):
-    serve = c.Check("core", "serve", "tp1", c.TIER_DELIVERY)
+    serve = c.Check("core", "serve", "tp1", c.STAGE_DELIVERY)
     contract = c.Contract(checks=(_STANDING.checks[1], serve), confirm=_CORE[1])
     repaired = []
 
@@ -301,7 +302,7 @@ def test_the_worker_names_the_checks_its_landing_runs():
 
 
 def test_a_check_task_owes_the_delivery_checks_it_names(tmp_path):
-    serve = c.Check("core", "serve", "tp1", c.TIER_DELIVERY)
+    serve = c.Check("core", "serve", "tp1", c.STAGE_DELIVERY)
     contract = c.Contract(checks=(_STANDING.checks[1], serve), confirm=_CORE[1])
     status = c.ContractStatus.load(tmp_path)
     orchestrator = GraphOrchestrator(_moving_target(_plan_once()), contract, status, tmp_path)
@@ -312,7 +313,7 @@ def test_a_check_task_owes_the_delivery_checks_it_names(tmp_path):
 
 
 def test_a_claim_that_lands_while_its_check_runs_stays_owed(tmp_path):
-    serve = c.Check("core", "serve", "tp1", c.TIER_DELIVERY)
+    serve = c.Check("core", "serve", "tp1", c.STAGE_DELIVERY)
     state = {"tree": 1, "land": ""}  # land: where a task lands and claims the serve
     runs = []
 
@@ -380,7 +381,13 @@ def test_a_pass_stands_and_a_failure_counts_where_it_was_measured(tmp_path):
     status = c.ContractStatus.load(tmp_path)
 
     def result(check, passed):
-        return SimpleNamespace(name=check.gate, member=check.member, passed=passed, detail="")
+        return SimpleNamespace(
+            name=check.gate,
+            member=check.member,
+            passed=passed,
+            detail="",
+            measured=80.0 if check.scores else None,
+        )
 
     status.record("core", result(boot, True), marker="m1")
     status.record("core", result(benchmark, False), marker="m1")
@@ -488,7 +495,13 @@ def test_an_owed_check_that_passed_on_this_tree_is_owed_no_more(tmp_path):
     contract = c.Contract(checks=_STANDING.checks[:2], confirm=_CORE[1])
     status = c.ContractStatus.load(tmp_path)
     for check in contract.checks:
-        result = SimpleNamespace(name=check.gate, member=check.member, passed=True, detail="")
+        result = SimpleNamespace(
+            name=check.gate,
+            member=check.member,
+            passed=True,
+            detail="",
+            measured=80.0 if check.scores else None,
+        )
         status.record("core", result, marker="m1")
     # What an earlier process left: the boot owed, though it has passed on this tree since.
     (tmp_path / "planner_events.json").write_text('{"owed": ["core:boot@tp1"]}')
@@ -499,7 +512,13 @@ def test_an_owed_check_that_passed_on_this_tree_is_owed_no_more(tmp_path):
 
     def check(chk):
         ran.append(chk.key)
-        return SimpleNamespace(name=chk.gate, member=chk.member, passed=True, detail="")
+        return SimpleNamespace(
+            name=chk.gate,
+            member=chk.member,
+            passed=True,
+            detail="",
+            measured=80.0 if chk.scores else None,
+        )
 
     services = Services(
         plan=plan, work=lambda task: "UNIT_READY", check=check, free_gpus=lambda: 4,
@@ -510,10 +529,95 @@ def test_an_owed_check_that_passed_on_this_tree_is_owed_no_more(tmp_path):
     assert ran == [] and not orchestrator._owed
 
 
+_ANSWERED = c.Contract(
+    checks=(
+        c.Check("mtp", "e2e", "tp1", c.STAGE_LANDING, scores=True),
+        c.Check("mtp", "gsm8k", "tp1", c.STAGE_DELIVERY, scores=True, answered_by="mtp:e2e@tp1"),
+    ),
+    confirm="mtp:e2e@tp1",
+)
+
+
+def test_a_check_another_answers_takes_its_pass_on_the_same_tree(tmp_path):
+    plan = _plan_once(_task("mtp", "feature", [c.key for c in _ANSWERED.checks]))
+    services = _moving_target(plan)
+    status = c.ContractStatus.load(tmp_path)
+    assert GraphOrchestrator(services, _ANSWERED, status, tmp_path, poll_s=0).run() == "delivered"
+    assert services.ran == [("mtp:e2e@tp1", "m1")]
+    answered = status.latest()["mtp:gsm8k@tp1"]
+    assert answered.passed and answered.marker == "m1"
+    assert answered.detail.startswith("answered by mtp:e2e@tp1's pass on this tree")
+
+
+@pytest.mark.parametrize("answer_passes", [True, False])
+def test_same_stage_superset_runs_first_and_answers_only_on_success(tmp_path, answer_passes):
+    task = {
+        "parallel": "tp1",
+        "checkpoint_path": "/ckpt/model",
+        "verification": {
+            "core": {
+                "full": {"purpose": "full score", "datasets": ["generate", "gsm8k", "mmlu"]},
+            }
+        },
+    }
+    contract = c.compile_contract(task, world_size=1)
+    subset, full = contract.checks
+    assert subset.answered_by == full.key and subset.stage == full.stage
+    services = _services(_plan_once())
+    ran = []
+
+    def can_acquire_answer_lock():
+        lock = orch._check_lock(full.key)
+        if not lock.acquire(blocking=False):
+            return False
+        lock.release()
+        return True
+
+    def measure(check):
+        ran.append(check.key)
+        if check == subset:
+            # A different landing can start the full check during this fallback.
+            with ThreadPoolExecutor(max_workers=1) as other:
+                assert other.submit(can_acquire_answer_lock).result()
+        return SimpleNamespace(
+            name=check.gate,
+            member=check.member,
+            passed=answer_passes or check == subset,
+            measured=80.0,
+            benchmark_scores={name: 80.0 for name in check.benchmarks},
+            detail="measured",
+            tree_state="m1",
+        )
+
+    services.check = measure
+    services.marker = lambda: "m1"
+    status = c.ContractStatus.load(tmp_path)
+    orch = GraphOrchestrator(services, contract, status, tmp_path, max_parallel_checks=2)
+    failed = orch._run_checks([subset.key, full.key])
+    assert failed == ([] if answer_passes else [full.key])
+    assert ran == ([full.key] if answer_passes else [full.key, subset.key])
+    verdict = status.latest()[subset.key]
+    assert verdict.passed and verdict.benchmark_scores["gsm8k"] == 80.0
+    assert (f"answered by {full.key}" in verdict.detail) == answer_passes
+
+
+def test_a_check_another_answers_runs_itself_where_that_one_has_not_passed(tmp_path):
+    plan = _plan_once(
+        _task("mtp", "feature", [c.key for c in _ANSWERED.checks]),
+        _task("tidy", "kernel", deps=["mtp"], touches=["catalog/k.py"]),
+    )
+    services = _moving_target(plan)
+    status = c.ContractStatus.load(tmp_path)
+    assert GraphOrchestrator(services, _ANSWERED, status, tmp_path, poll_s=0).run() == "delivered"
+    # mtp's e2e passed on m1; on m2, which tidy left, the delivery check runs itself, and
+    # its score confirms the final tree.
+    assert services.ran == [("mtp:e2e@tp1", "m1"), ("mtp:gsm8k@tp1", "m2")]
+
+
 def _three_benchmarks():
     """Three units' benchmarks at tp1, as a spec with one `accuracy` block for every unit owes."""
     checks = tuple(
-        c.Check(unit, "accuracy[gsm8k]", "tp1", c.TIER_INNER)
+        c.Check(unit, "e2e", "tp1", c.STAGE_LANDING, scores=True)
         for unit in ("core", "multimodal", "mtp")
     )
     return c.Contract(checks=checks, confirm=checks[-1].key)
@@ -525,7 +629,13 @@ def test_a_check_passes_by_its_own_verdict_only(tmp_path):
     status = c.ContractStatus.load(tmp_path)
 
     def result(check, passed):
-        return SimpleNamespace(name=check.gate, member=check.member, passed=passed, detail="")
+        return SimpleNamespace(
+            name=check.gate,
+            member=check.member,
+            passed=passed,
+            detail="",
+            measured=80.0 if check.scores else None,
+        )
 
     status.record("core", result(core, True), marker="m1")
     status.record("multimodal", result(multimodal, False), marker="m2")
@@ -569,7 +679,7 @@ def test_a_run_is_not_delivered_on_a_failure_it_measured(tmp_path):
         # The multimodal landing broke the text benchmark served without drafts, from then on.
         broken = chk.key in (core, multimodal) and len(landed) >= 2
         return SimpleNamespace(name=chk.gate, member=chk.member, detail="", tree_state="",
-                               passed=not broken)  # fmt: skip
+                               passed=not broken, measured=80.0 if chk.scores else None)  # fmt: skip
 
     services = Services(
         plan=plan, work=work, check=check, free_gpus=lambda: 4, marker=lambda: f"m{len(landed)}"
@@ -583,37 +693,56 @@ def test_a_run_is_not_delivered_on_a_failure_it_measured(tmp_path):
     assert any("the contract does not hold" in e for turn in turns for e in turn.events)
 
 
-def test_a_boot_is_owed_only_where_no_stronger_check_loads_the_same_engine():
+def test_each_feature_owes_one_e2e_and_a_boot_only_where_it_scores_nothing():
     spec = {
         "checkpoint_path": "/ckpt/m",
         "parallel": "unified",
         "features": ["mtp"],
         "members": ["tp1", "tp4"],
-        "accuracy": {"benchmark": "gsm8k"},
+        "accuracy": {},
     }
 
-    def boots(data):
-        return [x.key for x in c.compile_contract(data, world_size=4).checks if x.gate == "boot"]
+    def tests(data):
+        return {x.key: x for x in c.compile_contract(data, world_size=4).checks}
 
-    # The core's benchmark and the drafter's acceptance load every member's engine.
-    assert boots(spec) == []
-    assert c.compile_contract(spec, world_size=4).confirm == "mtp:accuracy[gsm8k]@tp1"
-    # The reuse probe is the boot's (and the acceptance gate's), not the benchmark's.
-    reuse = {**spec, "runtime": {"default": {"kv_cache_reuse": True}}}
-    assert boots(reuse) == ["core:boot@tp1", "core:boot@tp4"]
-    # A variant boots at the members its benchmark does not run at.
+    def datasets(data):
+        return {(t.feature, t.name): t.datasets for t in c.run_tests(data, world_size=4)}
+
+    # One engine per member: the boot prompts, the benchmark and, on a drafter, its acceptance.
+    owed = tests(spec)
+    assert list(owed) == ["core:e2e@tp1", "core:e2e@tp4", "mtp:e2e@tp1", "mtp:e2e@tp4"]
+    assert all(x.scores and x.runner == "datasets" for x in owed.values())
+    assert datasets(spec) == {
+        ("core", "e2e"): ("generate", "gsm8k"),
+        ("mtp", "e2e"): ("generate", "gsm8k", "acceptance"),
+    }
+    assert c.compile_contract(spec, world_size=4).confirm == "mtp:e2e@tp1"
+    # Narrowing e2e to one member via verification runs e2e there only.
+    one = {
+        **spec,
+        "verification": {
+            "core": {"e2e": {"members": ["tp4"]}},
+            "mtp": {"e2e": {"members": ["tp4"]}},
+        },
+    }
+    assert list(tests(one)) == ["core:e2e@tp4", "mtp:e2e@tp4"]
+    # A variant scores at one member and boots at its others.
     fp8 = {"base": "core", "gates": ["boot", "accuracy"]}
     fp8["llm_api_options"] = {"kv_cache_config": {"dtype": "fp8"}}
-    assert boots({**spec, "features": [], "variants": {"kv_fp8": fp8}}) == ["kv_fp8:boot@tp1"]
+    variant_only = {**spec, "features": [], "variants": {"kv_fp8": fp8}}
+    assert [k for k in tests(variant_only) if k.startswith("kv_fp8")] == [
+        "kv_fp8:e2e@tp4",
+        "kv_fp8:boot@tp1",
+    ]
     # The smoke profile owes the boot alone, which then confirms the final tree.
     smoke = c.compile_contract({**spec, "features": [], "profile": "smoke"}, world_size=4)
     assert [x.gate for x in smoke.checks] == ["boot", "boot"] and smoke.confirm == "core:boot@tp1"
     # A later unit on the smoke profile does not take the confirmation from a benchmark.
     mixed = {**spec, "features": ["multimodal"], "profile": {"multimodal": "smoke"}}
-    assert c.compile_contract(mixed, world_size=4).confirm == "core:accuracy[gsm8k]@tp1"
+    assert c.compile_contract(mixed, world_size=4).confirm == "core:e2e@tp1"
     # Where no unit owes a benchmark, a variant's confirms it, not the core's boot.
     variant = {**spec, "features": [], "profile": {"core": "smoke"}, "variants": {"kv_fp8": fp8}}
-    assert c.compile_contract(variant, world_size=4).confirm == "kv_fp8:accuracy[gsm8k]@tp4"
+    assert c.compile_contract(variant, world_size=4).confirm == "kv_fp8:e2e@tp4"
 
 
 def test_a_failed_check_runs_again_with_its_repair_and_nothing_else_does(tmp_path):
@@ -637,7 +766,7 @@ def test_a_failed_check_runs_again_with_its_repair_and_nothing_else_does(tmp_pat
     # The repair claims the boot, which runs on what it left. The benchmark that passed
     # beside the failure stands; it runs once more, to score the final tree.
     assert services.ran[-2:] == [(_CORE[0], "m2"), (_CORE[1], "m2")]
-    assert sorted(services.ran[:-2]) == [(_CORE[1], "m1"), (_CORE[0], "m1")]
+    assert sorted(services.ran[:-2]) == sorted([(_CORE[1], "m1"), (_CORE[0], "m1")])
 
 
 @pytest.mark.parametrize(
@@ -798,8 +927,8 @@ def test_an_attempt_the_environment_ended_does_not_spend_a_worker_run(tmp_path, 
 
 _CONCURRENT_CONTRACT = c.Contract(
     checks=(
-        c.Check("core", "boot", "tp1", c.TIER_INNER),
-        c.Check("core", "accuracy[gsm8k]", "tp1", c.TIER_INNER),
+        c.Check("core", "boot", "tp1", c.STAGE_LANDING),
+        c.Check("core", "e2e", "tp1", c.STAGE_LANDING, scores=True),
     )
 )
 
@@ -808,7 +937,13 @@ _CONCURRENT_KEYS = [check.key for check in _CONCURRENT_CONTRACT.checks]
 
 
 def _passed(check):
-    return SimpleNamespace(name=check.gate, member=check.member, passed=True, detail="")
+    return SimpleNamespace(
+        name=check.gate,
+        member=check.member,
+        passed=True,
+        detail="",
+        measured=80.0 if check.scores else None,
+    )
 
 
 def _concurrent_orchestrator(tmp_path, plan, work, **kw):

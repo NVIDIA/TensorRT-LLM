@@ -181,6 +181,8 @@ def share_batch(options: dict[str, Any], member: str | None, ranks: int | None =
         limit = min(limit or options["max_batch_size"], options["max_batch_size"])
     if limit is None:
         return
+    # A variant may supply this mapping directly from the spec.
+    graphs = options["cuda_graph_config"] = dict(graphs)
     if graphs.get("max_batch_size"):
         graphs["max_batch_size"] = limit
     if isinstance(graphs.get("batch_sizes"), list):
@@ -285,7 +287,19 @@ def launch_conflicts(task_data: Mapping[str, Any], unit: str | None) -> list[str
 
 
 def _unit_options(task_data: Mapping[str, Any], unit: str | None) -> dict[str, Any]:
-    return load_llm_api_options(resolve_llm_api_options(task_data.get("accuracy") or {}, unit))
+    options = load_llm_api_options(resolve_llm_api_options(task_data.get("accuracy") or {}, unit))
+    if is_variant(task_data, unit):
+        options = merge_options(
+            options, variants(task_data)[str(unit)].get("llm_api_options") or {}
+        )
+    return options
+
+
+def evaluator_kwargs(
+    spec: Mapping[str, Any], overrides: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """The effective benchmark protocol in a unit or variant spec, with its test overrides."""
+    return {**((spec.get("accuracy") or {}).get("evaluator_kwargs") or {}), **(overrides or {})}
 
 
 def merge_options(base: Mapping[str, Any], overlay: Mapping[str, Any]) -> dict[str, Any]:
@@ -321,14 +335,11 @@ def resolve_max_draft_len(accuracy: Mapping[str, Any], unit: str | None) -> int:
     the engine resolves it: ``max_draft_len``, its deprecated MTP alias
     ``num_nextn_predict_layers``, and a DSpark drafter's ``block_size``.
     """
-    options = resolve_llm_api_options(accuracy, unit)
-    if not options:
-        return 1
-    source = Path(options)
-    if not source.is_file():
-        return 1
-    data = yaml.safe_load(source.read_text(encoding="utf-8")) or {}
-    spec = data.get("speculative_config") or {}
+    options = load_llm_api_options(resolve_llm_api_options(accuracy, unit))
+    return _draft_len(options.get("speculative_config") or {})
+
+
+def _draft_len(spec: Mapping[str, Any]) -> int:
     for key in ("max_draft_len", "num_nextn_predict_layers", "block_size"):
         try:
             return max(1, int(spec[key]))
@@ -634,6 +645,7 @@ def check_configuration(
     features: Any | None,
     max_tokens: int,
     member: str | None,
+    use_accuracy_limits: bool = False,
 ) -> dict[str, Any]:
     """One public API configuration for request and eval checks.
 
@@ -682,6 +694,11 @@ def check_configuration(
         moe_expert_parallel_size=size if kind in ("tep", "dep") else 1,
         enable_attention_dp=kind == "dep",
     )
+    if use_accuracy_limits:
+        accuracy = task_data.get("accuracy") or {}
+        for key in ("max_seq_len", "max_batch_size"):
+            if accuracy.get(key) is not None:
+                options[key] = accuracy[key]
     share_batch(options, member or str(task_data["parallel"]), size)
     if features is None:
         actual_unit = base_unit(task_data, unit) if is_variant(task_data, unit) else unit
@@ -698,9 +715,7 @@ def check_configuration(
         if str(stated).lower() != algorithm.lower():
             raise ValueError(f"{unit}: {algorithm} feature conflicts with decoding_type {stated}")
         speculative["decoding_type"] = algorithm
-        speculative.setdefault(
-            "max_draft_len", resolve_max_draft_len(task_data.get("accuracy") or {}, unit)
-        )
+        speculative.setdefault("max_draft_len", _draft_len(speculative))
         if algorithm == "MTP":
             speculative.setdefault("speculative_model", str(task_data["checkpoint_path"]))
     else:
@@ -778,8 +793,7 @@ def variant_spec(
     block, ``members``) then answers for the variant's name what it answers
     for its unit, except where the variant says otherwise. With
     ``options_dir`` the unit's LLM-API YAML merged with the variant's options
-    is written there; without it (compiling the contract) the options are not
-    resolved.
+    is written there. Case generation applies the same overlay in memory.
     """
     entry = variants(data)[name]
     unit = base_unit(data, name)
@@ -803,6 +817,10 @@ def variant_spec(
             "llm_api_options", accuracy.get("llm_api_options"), name, str(path)
         )
     for key, value in (entry.get("accuracy") or {}).items():
+        if key == "evaluator_kwargs":
+            # Run-wide, and this spec is the variant's alone: its protocol replaces the unit's.
+            accuracy[key] = copy.deepcopy(dict(value or {}))
+            continue
         if key == "discriminators" and isinstance(value, Mapping):
             # Over the unit's row: a KV-dtype variant adds `kv_cache_quant_algo` to the
             # unit's `quant_algo`, it does not drop it.

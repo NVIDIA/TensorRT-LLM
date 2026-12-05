@@ -4,12 +4,12 @@
 """The serve gate: ``trtllm-serve`` starts the unit's target and answers over HTTP.
 
 The gate starts ``trtllm-serve <checkpoint>`` on the tree under test with the
-accuracy gate's LLM-API options, at the member's topology, waits for
+LLM-API options the e2e test builds its engine from, at the member's topology, waits for
 ``/health`` and sends one ``/v1/completions`` request, then the image prompts
 of the unit's boot workload as chats. It passes when the server became
 healthy and every answer is HTTP 200 with non-empty text. The job is
 ``serve_driver.py``, run under the
-tree's interpreter. Owed only when ``accuracy.serve.enabled`` says so.
+tree's interpreter. Owed only when ``verification.<feature>.serve`` or ``profile`` says so.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import shlex
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -26,7 +26,15 @@ import yaml
 from ..infra.compute import steps
 from ..infra.compute.commands import ended_early
 from ..infra.compute.environment import LLMAPI_LAUNCH, RunEnvironment
-from ..spec.task_schema import TaskSchemaError, parse_parallel_segment
+from ..spec.task_schema import (
+    PROFILE_BRINGUP,
+    PROFILE_CERTIFIED,
+    PROFILE_SMOKE,
+    TaskSchemaError,
+    bounds_server_length,
+    parse_parallel_segment,
+    profile_of,
+)
 from .boot import DEFAULT_BOOT_IMAGE_PROMPT, BootSpec, resolve_boot_spec
 from .check_config import check_configuration, order_members_by_cost
 from .check_runtime import (
@@ -61,23 +69,38 @@ TEARDOWN_S = 600
 
 @dataclass(frozen=True)
 class ServeSpec:
-    """``accuracy.serve``: whether the contract owes the serve gate, and what it sends."""
+    """``verification.<feature>.serve``: whether the contract owes the serve gate, and what it sends."""
 
     enabled: bool = False
     prompt: str = DEFAULT_PROMPT
     max_tokens: int = DEFAULT_MAX_TOKENS
     #: Seconds the server may take to answer ``/health``.
     timeout: int = BOOT_TIMEOUT_S
+    #: Environment variables the server runs under.
+    env: Mapping[str, str] | None = None
 
     @classmethod
-    def from_task(cls, task_data: Mapping[str, Any]) -> "ServeSpec":
-        block = dict((task_data.get("accuracy") or {}).get("serve") or {})
+    def from_task(cls, task_data: Mapping[str, Any], unit: str | None = None) -> "ServeSpec":
+        """Default serve settings derived from ``profile`` and bounded sequence length."""
+        level = profile_of(task_data, unit)
+        if level in (PROFILE_SMOKE, PROFILE_BRINGUP):
+            enabled = False
+        elif level == PROFILE_CERTIFIED:
+            enabled = True
+        else:
+            enabled = bounds_server_length(task_data.get("accuracy") or {})
+        return cls(enabled=enabled)
+
+    @classmethod
+    def from_test(cls, test: Any) -> "ServeSpec":
+        """Serve settings from a ``verification.Test``."""
         default = cls()
         return cls(
-            enabled=bool(block.get("enabled", default.enabled)),
-            prompt=str(block.get("prompt") or default.prompt),
-            max_tokens=int(block.get("max_tokens") or default.max_tokens),
-            timeout=int(block.get("timeout") or default.timeout),
+            enabled=True,
+            prompt=str(test.prompt or default.prompt),
+            max_tokens=int(test.max_tokens or default.max_tokens),
+            timeout=int(test.timeout or default.timeout),
+            env={str(k): str(v) for k, v in (test.env or {}).items()} if test.env else None,
         )
 
 
@@ -117,11 +140,10 @@ def write_serve_options(
     unit: str | None,
     member: str | None,
 ) -> Path:
-    """The unit's LLM-API options as the accuracy gate serves them, as one ``--config`` file.
+    """The unit's LLM-API options as the e2e test builds its engine, as one ``--config`` file.
 
-    What :func:`~.accuracy.eval_command` gives ``trtllm-eval``, written in the
-    gate's own directory so neither gate rewrites a file the other's job may
-    be reading.
+    Written in the serve check's own directory, so no other check rewrites a
+    file its job may be reading.
     """
     config = check_configuration(
         task_data, environment, unit=unit, features=None, max_tokens=64, member=member
@@ -303,10 +325,10 @@ def run_serve_gate(
     ``boot`` is the unit's boot workload (default :func:`~.boot.resolve_boot_spec`
     over ``features``).
     """
-    spec = spec or ServeSpec.from_task(task_data)
+    spec = spec or ServeSpec.from_task(task_data, unit)
     _verdict = verdict_factory(inspect_tree(task_data))
 
-    env = with_mode(environment, MODE_REQUIRE)
+    env = with_mode(replace(environment, env={**environment.env, **(spec.env or {})}), MODE_REQUIRE)
     if boot is None:
         boot = resolve_boot_spec(
             task_data, unit, task_data.get("features") if features is None else features
