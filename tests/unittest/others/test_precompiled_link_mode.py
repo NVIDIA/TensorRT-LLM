@@ -14,6 +14,7 @@ import json
 import os
 import re
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -80,6 +81,235 @@ def _run(extract, source, workspace, link):
             os.environ.pop("TRTLLM_PRECOMPILED_LINK", None)
         else:
             os.environ["TRTLLM_PRECOMPILED_LINK"] = previous
+
+
+@pytest.fixture(scope="module")
+def linux_package_data() -> list[str]:
+    """Return the Linux platform block of ``package_data`` in ``setup.py``.
+
+    Only the top-level ``if on_windows: ... else: ...`` block is executed, with
+    ``on_windows`` forced to False, so the test sees the real patterns without
+    running ``setup()``. The entries ``setup.py`` appends after that block are
+    not included.
+    """
+    tree = ast.parse(_SETUP_PY.read_text(encoding="utf-8"))
+    platform_branch = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Name)
+        and node.test.id == "on_windows"
+    )
+    namespace = {"on_windows": False}
+    exec(
+        compile(ast.Module(body=[platform_branch], type_ignores=[]), str(_SETUP_PY), "exec"),
+        namespace,
+    )
+    return namespace["package_data"]
+
+
+def _write_wheel(path: Path, members: dict[str, str]) -> Path:
+    """Write a minimal precompiled wheel holding ``members`` (name -> content)."""
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("fmha_sm100/__init__.py", "")
+        for name, content in members.items():
+            archive.writestr(name, content)
+    return path
+
+
+def _install(
+    extract: Callable[[str, list[str], str], None],
+    package_data: list[str],
+    build_tree: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source_kind: str,
+    contents: dict[str, str],
+) -> None:
+    """Install ``contents`` from a wheel, or by copying or linking ``build_tree``.
+
+    For the copy and link sources the files must already exist in ``build_tree``.
+    """
+    source = build_tree
+    if source_kind == "wheel":
+        source = _write_wheel(tmp_path / "precompiled.whl", contents)
+    monkeypatch.setenv("TRTLLM_PRECOMPILED_LINK", "1" if source_kind == "link" else "0")
+    extract(str(source), package_data, str(tmp_path))
+
+
+def _assert_installed(contents: dict[str, str], source_kind: str) -> None:
+    """Check that every path in ``contents`` holds its content, linked in link mode."""
+    for name, content in contents.items():
+        artifact = Path(name)
+        assert artifact.read_text() == content, name
+        assert artifact.is_symlink() == (source_kind == "link"), name
+
+
+# NIXL and UCX in their own installed layout, as in /usr/local/ucx/lib:
+# libraries directly under libs/nixl and libs/ucx, plugins in subdirectories,
+# versioned SONAMEs and a SONAME symlink chain.
+_TRANSPORT_FILES = (
+    "tensorrt_llm/libs/nixl/libnixl.so",
+    "tensorrt_llm/libs/nixl/plugins/libplugin_UCX.so",
+    "tensorrt_llm/libs/ucx/libucp.so.0.0.0",
+    "tensorrt_llm/libs/ucx/libucs.so.0",
+    "tensorrt_llm/libs/ucx/ucx/libuct_cuda.so.0",
+)
+_TRANSPORT_SYMLINKS = {
+    "tensorrt_llm/libs/ucx/libucp.so.0": "libucp.so.0.0.0",
+    "tensorrt_llm/libs/ucx/libucp.so": "libucp.so.0",
+}
+_UCP_REAL = "tensorrt_llm/libs/ucx/libucp.so.0.0.0"
+
+
+def _transport_contents() -> dict[str, str]:
+    """Map every transport path to the content it must resolve to."""
+    contents = {name: name for name in _TRANSPORT_FILES}
+    contents.update({name: _UCP_REAL for name in _TRANSPORT_SYMLINKS})
+    return contents
+
+
+def _make_transport_tree(root: Path) -> None:
+    """Create the NIXL/UCX files and SONAME symlinks below ``root``."""
+    for name in _TRANSPORT_FILES:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+    for name, target in _TRANSPORT_SYMLINKS.items():
+        (root / name).symlink_to(target)
+
+
+@pytest.mark.parametrize("source_kind", ["wheel", "copy", "link"])
+def test_precompiled_keeps_direct_and_nested_transport_libraries(
+    extract_from_precompiled: Callable[[str, list[str], str], None],
+    linux_package_data: list[str],
+    build_tree: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source_kind: str,
+) -> None:
+    """Precompiled installs keep NIXL/UCX libraries at every depth.
+
+    ``libs/nixl/**/*`` and ``libs/ucx/**/*`` must select the libraries directly
+    in ``libs/nixl`` and ``libs/ucx`` as well as the nested plugins. Versioned
+    SONAMEs and the symlink chain to them must also arrive, resolving to the
+    real library. Wheels store the symlinks as regular files.
+    """
+    contents = _transport_contents()
+    _make_transport_tree(build_tree)
+    _install(
+        extract_from_precompiled,
+        linux_package_data,
+        build_tree,
+        tmp_path,
+        monkeypatch,
+        source_kind,
+        contents,
+    )
+    _assert_installed(contents, source_kind)
+
+
+# build_wheel.py installs these CUDA headers directly in tensorrt_llm/include,
+# where DeepGEMM's NVRTC compilation looks for them.
+_CUDA_HEADERS = tuple(
+    f"tensorrt_llm/include/cuda_{kind}.{suffix}"
+    for kind in ("fp16", "bf16", "fp8")
+    for suffix in ("h", "hpp")
+)
+
+
+@pytest.mark.parametrize("source_kind", ["wheel", "copy", "link"])
+def test_precompiled_keeps_the_cuda_headers_directly_in_include(
+    extract_from_precompiled: Callable[[str, list[str], str], None],
+    linux_package_data: list[str],
+    build_tree: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source_kind: str,
+) -> None:
+    """``include/**/*`` selects the headers directly in ``include`` and nested ones."""
+    contents = {
+        name: name for name in (*_CUDA_HEADERS, "tensorrt_llm/include/deep_gemm/impls/a.cuh")
+    }
+    for name in contents:
+        path = build_tree / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+    _install(
+        extract_from_precompiled,
+        linux_package_data,
+        build_tree,
+        tmp_path,
+        monkeypatch,
+        source_kind,
+        contents,
+    )
+    _assert_installed(contents, source_kind)
+
+
+def _setuptools_selection(package_data: list[str], root: Path) -> set[str]:
+    """Return the ``tensorrt_llm`` files below ``root`` that setuptools packages.
+
+    This is the selection ``build_py`` makes when ``setup.py`` builds a wheel.
+    """
+    from setuptools import Distribution
+    from setuptools.command.build_py import build_py
+
+    command = build_py(
+        Distribution(
+            {
+                "packages": ["tensorrt_llm"],
+                "package_dir": {"tensorrt_llm": str(root / "tensorrt_llm")},
+                "package_data": {"tensorrt_llm": package_data},
+            }
+        )
+    )
+    command.ensure_finalized()
+    ((package, _, _, filenames),) = command.data_files
+    return {f"{package}/{Path(name).as_posix()}" for name in filenames}
+
+
+@pytest.mark.parametrize("source_kind", ["wheel", "copy", "link"])
+def test_precompiled_extracts_everything_setuptools_packages_below_recursive_patterns(
+    extract_from_precompiled: Callable[[str, list[str], str], None],
+    linux_package_data: list[str],
+    build_tree: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source_kind: str,
+) -> None:
+    """Precompiled installs select what setuptools selects under every ``X/**/*``.
+
+    The tree holds a file directly under, and a file nested below, the root of
+    every ``X/**/*`` pattern in the Linux platform block of ``package_data``.
+    Every file setuptools' ``build_py`` selects in the tree must also be installed.
+    """
+    roots = [
+        pattern[: -len("/**/*")] for pattern in linux_package_data if pattern.endswith("/**/*")
+    ]
+    assert {"include", "libs/nixl", "libs/ucx"} <= set(roots)
+    contents = {}
+    for root in roots:
+        for name in ("direct.bin", "nested/inner.bin"):
+            contents[f"tensorrt_llm/{root}/{name}"] = f"{root}/{name}"
+    for name, content in contents.items():
+        path = build_tree / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+
+    selected = _setuptools_selection(linux_package_data, build_tree)
+    assert set(contents) <= selected
+    expected = {name: (build_tree / name).read_text() for name in selected}
+    _install(
+        extract_from_precompiled,
+        linux_package_data,
+        build_tree,
+        tmp_path,
+        monkeypatch,
+        source_kind,
+        expected,
+    )
+    _assert_installed(expected, source_kind)
 
 
 def test_link_mode_symlinks_the_artifacts(extract_from_precompiled, build_tree, tmp_path):
