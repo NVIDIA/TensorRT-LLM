@@ -7,9 +7,7 @@ from threading import Barrier, Lock
 
 import pytest
 
-from tensorrt_llm._torch.models.modeling_kimi_k3_loader import (
-    _load_shared_expert_shard_waves,
-)
+from tensorrt_llm._torch.models.modeling_kimi_k3_loader import _load_shared_expert_shard_waves
 
 
 @pytest.mark.cpu_only
