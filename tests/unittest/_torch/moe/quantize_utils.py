@@ -2921,7 +2921,7 @@ class W4A8AWQRefGatedMLPFusedMoE(nn.Module):
         unpacker = torch.ops.trtllm.unpack_int4_packed_tensor_to_int8
         # ModelOpt W4A8 packs pairs of 4b weights in the output dimension into one 8b element.
         if self.weight_loading_mode == MoEWeightLoadingMode.VANILLA:
-            return unpacker(weight.T.contiguous()).cuda()
+            return unpacker(weight.T.contiguous().view(torch.int8)).cuda()
         # The custom W4A8 quantization script packs pairs of 4b weight in the input dimension.
         else:
             return unpacker(weight.contiguous()).T.contiguous().cuda()

@@ -750,7 +750,9 @@ def _test_moe_worker_impl(
 
             if without_pre_quant_scale or omitted_pre_quant_scale_flag:
                 for name, value in weights.items():
-                    if name.endswith(".weight_scale"):
+                    if name.endswith(".weight") and not required_pre_quant_scale:
+                        weights[name] = value.view(torch.uint8)
+                    elif name.endswith(".weight_scale"):
                         weights[name] = torch.full_like(value, 0.00390625)
                     elif name.endswith(".weight_scale_2"):
                         weights[name] = torch.full_like(value, 0.125)
