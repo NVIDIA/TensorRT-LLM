@@ -31,7 +31,6 @@ import logging
 import os
 import pickle
 import sys
-import tempfile
 import traceback
 from collections.abc import Sequence
 from contextlib import nullcontext
@@ -281,6 +280,12 @@ def _setup_autotuner_for_test(mapping):
     autotuner.stream_delay_micro_secs = 10  # default: 1000
 
 
+@pytest.fixture
+def isolated_autotuner():
+    with patch.object(AutoTuner, "_instance", AutoTuner()):
+        yield
+
+
 def _create_model_config(
     num_experts,
     hidden_size,
@@ -351,8 +356,7 @@ def _run_autotune_test(
         run_all_tactics: If False, skip full tactic replay and only run simple accuracy check
     """
     # Autotune phase
-    cache_path = os.path.join(tempfile.gettempdir(), "moe_module_autotuner_cache.json")
-    with torch.inference_mode(), autotune(cache_path=cache_path):
+    with torch.inference_mode(), autotune():
         _ = run_forward_fn()
 
     # Check if we should run full tactic replay
@@ -753,11 +757,31 @@ def _test_moe_worker_impl(
                     if name.endswith(".weight") and not required_pre_quant_scale:
                         weights[name] = value.view(torch.uint8)
                     elif name.endswith(".weight_scale"):
-                        weights[name] = torch.full_like(value, 0.00390625)
+                        expert_id, projection, _ = name.split(".")
+                        channels = torch.arange(
+                            value.shape[0], device=value.device, dtype=torch.float32
+                        ).unsqueeze(1)
+                        groups = torch.arange(
+                            value.shape[1], device=value.device, dtype=torch.float32
+                        ).unsqueeze(0)
+                        weights[name] = (
+                            0.001953125
+                            * (1 + int(expert_id) / 2)
+                            * (1 + int(projection[1:]) / 4)
+                            * (1 + groups / value.shape[1] + channels / (4 * value.shape[0]))
+                        )
+                        kernel_dtype = torch.float16 if get_sm_version() == 89 else torch.bfloat16
+                        weights[name][0, 0] = 0.001953125 * (
+                            1 + 0.375 * torch.finfo(kernel_dtype).eps
+                        )
                     elif name.endswith(".weight_scale_2"):
-                        weights[name] = torch.full_like(value, 0.125)
+                        weights[name] = torch.full_like(
+                            value, 0.09375 * (1 + int(name.split(".")[0])), dtype=torch.float32
+                        )
                     elif name.endswith(".input_scale"):
-                        weights[name] = torch.full_like(value, 0.125)
+                        weights[name] = torch.full_like(
+                            value, 0.125 * (1 + int(name.split(".")[0])), dtype=torch.float32
+                        )
             if without_pre_quant_scale:
                 ref_weights = {
                     key: torch.ones_like(value) if key.endswith(".pre_quant_scale") else value
@@ -1716,6 +1740,7 @@ def test_configurable_moe_single_gpu(
 
 @pytest.mark.parametrize("required_pre_quant_scale", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.usefixtures("isolated_autotuner")
 def test_cutlass_w4a8_without_pre_quant_scale(
     required_pre_quant_scale: bool, dtype: torch.dtype
 ) -> None:
@@ -1735,6 +1760,7 @@ def test_cutlass_w4a8_without_pre_quant_scale(
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.usefixtures("isolated_autotuner")
 def test_cutlass_w4a8_undeclared_pre_quant_scale(dtype: torch.dtype) -> None:
     if not torch.cuda.is_available() or get_sm_version() not in (89, 90):
         pytest.skip("CUTLASS W4A8 ModelOpt scales require SM89 or SM90")
@@ -1807,21 +1833,23 @@ def test_vanilla_w4a8_without_pre_quant_scale() -> None:
 
 
 @pytest.mark.parametrize("has_pre_quant_scale", [False, True])
-def test_cutlass_w4a8_sharded_vanilla_scales(has_pre_quant_scale: bool) -> None:
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_cutlass_w4a8_sharded_vanilla_scales(has_pre_quant_scale: bool, dtype: torch.dtype) -> None:
     if not torch.cuda.is_available():
-        pytest.skip("CUTLASS W4A8 ModelOpt scales require SM90")
+        pytest.skip("CUTLASS W4A8 ModelOpt scales require SM89 or SM90")
     with torch.cuda.device(0):
-        _check_cutlass_w4a8_sharded_vanilla_scales(has_pre_quant_scale)
+        _check_cutlass_w4a8_sharded_vanilla_scales(has_pre_quant_scale, dtype)
 
 
-def _check_cutlass_w4a8_sharded_vanilla_scales(has_pre_quant_scale: bool) -> None:
-    if get_sm_version() != 90:
-        pytest.skip("CUTLASS W4A8 ModelOpt scales require SM90")
+def _check_cutlass_w4a8_sharded_vanilla_scales(
+    has_pre_quant_scale: bool, dtype: torch.dtype
+) -> None:
+    if get_sm_version() not in (89, 90):
+        pytest.skip("CUTLASS W4A8 ModelOpt scales require SM89 or SM90")
     if not collect_moe_environment().oss_cutlass_moe:
         pytest.skip("CUTLASS W4A8 requires an OSS CUTLASS build")
 
     num_experts, hidden_size, intermediate_size = 4, 256, 256
-    dtype = torch.bfloat16
     mapping = Mapping(
         world_size=4,
         rank=3,
@@ -1918,6 +1946,67 @@ def _check_cutlass_w4a8_sharded_vanilla_scales(has_pre_quant_scale: bool) -> Non
         torch.testing.assert_close(
             fused_moe.backend.fc2_act_scale, expected_fc2.to(dtype), rtol=0, atol=0
         )
+
+        backend = fused_moe.backend
+        kernel_dtype = torch.float16 if get_sm_version() == 89 else torch.bfloat16
+        for name, value in weights.items():
+            if name.endswith(".weight_scale"):
+                expert_id, projection, _ = name.split(".")
+                channels = torch.arange(
+                    value.shape[0], device=value.device, dtype=torch.float32
+                ).unsqueeze(1)
+                groups = torch.arange(
+                    value.shape[1], device=value.device, dtype=torch.float32
+                ).unsqueeze(0)
+                weights[name] = (
+                    2.0**-26
+                    * (1 + int(expert_id) / 4 + int(projection[1:]) / 8)
+                    * (1 + groups / 4 + channels / (2 * value.shape[0]))
+                )
+                weights[name][value.shape[0] // 2, -1] = (
+                    3 * 2.0**-26 * (1 + 0.375 * torch.finfo(kernel_dtype).eps)
+                )
+            elif name.endswith(".input_scale"):
+                weights[name] = torch.full_like(value, 2.0**-13, dtype=torch.float32)
+            elif name.endswith(".weight_scale_2"):
+                weights[name] = torch.full_like(
+                    value,
+                    2.0**-13 if ".w2." in name else 3 * 2.0**-25,
+                    dtype=torch.float32,
+                )
+        fused_moe.load_weights([weights])
+        torch.testing.assert_close(
+            backend.fc2_alpha, torch.full_like(backend.fc2_alpha, 2.0**-26), rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            backend.fc31_alpha,
+            torch.full_like(backend.fc31_alpha, 3 * 2.0**-38),
+            rtol=0,
+            atol=0,
+        )
+        for local_id, expert_id in enumerate((2, 3)):
+            expected_fc31_weights = torch.cat(
+                [
+                    weights[f"{expert_id}.{projection}.weight_scale"][intermediate_size // 2 :]
+                    for projection in ("w3", "w1")
+                ]
+            ).double() / (3 * 2.0**-25)
+            expected_fc2_weights = (
+                weights[f"{expert_id}.w2.weight_scale"][:, 1:].double() / 2.0**-13
+            )
+            for buffer, expected, interleave in (
+                (backend.fc31_weight_scale, expected_fc31_weights, backend.interleave[0]),
+                (backend.fc2_weight_scale, expected_fc2_weights, backend.interleave[1]),
+            ):
+                for group_id in range(expected.shape[1]):
+                    torch.testing.assert_close(
+                        buffer.view(kernel_dtype)[
+                            local_id, group_id // interleave, group_id % interleave :: interleave
+                        ],
+                        expected[:, group_id].to(kernel_dtype),
+                        rtol=0,
+                        atol=0,
+                    )
 
 
 def test_cutlass_w4a8_sm89_without_pre_quant_scale() -> None:

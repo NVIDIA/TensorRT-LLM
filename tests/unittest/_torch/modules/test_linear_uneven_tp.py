@@ -1166,18 +1166,18 @@ class _AWQMLPMixin:
         x = torch.randn(3, dim, dtype=dtype, device="cuda")
         outputs = []
         for rank in range(tp_size):
+            quant_config = QuantConfig(
+                quant_algo=self.quant_algo, group_size=128, has_zero_point=False
+            )
+            if self.quant_algo == QuantAlgo.W4A8_AWQ:
+                quant_config.pre_quant_scale = has_scale
             linear = Linear(
                 dim,
                 dim,
                 bias=False,
                 dtype=dtype,
                 mapping=FakeMapping(tp_size, rank),
-                quant_config=QuantConfig(
-                    quant_algo=self.quant_algo,
-                    group_size=128,
-                    has_zero_point=False,
-                    pre_quant_scale=has_scale,
-                ),
+                quant_config=quant_config,
                 tensor_parallel_mode=tp_mode,
                 reduce_output=False,
             )
@@ -1195,7 +1195,8 @@ class _AWQMLPMixin:
                 unscaled_weights = [
                     {key: value for key, value in weights[0].items() if key != "pre_quant_scale"}
                 ]
-                linear.quant_config.pre_quant_scale = False
+                if self.quant_algo == QuantAlgo.W4A8_AWQ:
+                    linear.quant_config.pre_quant_scale = False
                 linear.load_weights(unscaled_weights)
                 linear.post_load_weights()
                 assert linear.pre_quant_scale is None
@@ -1232,6 +1233,55 @@ class TestW4A8AWQMLP(_AWQMLPMixin):
     """W4A8 AWQ with grouped scales."""
 
     quant_algo = QuantAlgo.W4A8_AWQ
+
+    @pytest.mark.parametrize(
+        "weight_mode",
+        [WeightMode.VANILLA, WeightMode.FUSED_QKV_LINEAR, WeightMode.FUSED_GATE_UP_LINEAR],
+    )
+    def test_fp32_group_scale_normalization(self, weight_mode: WeightMode) -> None:
+        dim = 256
+        dtype = torch.bfloat16
+        weights = [
+            build_weights(dim, dim, self.quant_algo, bias=False)[0]
+            for _ in (weight_mode.shard_keys or [None])
+        ]
+        for index, weight in enumerate(weights):
+            values = torch.arange(dim * 2, dtype=torch.float32, device="cuda").reshape(dim, 2)
+            weight["weight_scale"] = 2.0**-26 * (1 + index + values / (dim * 2))
+            weight["weight_scale"][0, 0] = 2.0**-26 * (1 + 0.375 * torch.finfo(torch.float16).eps)
+            weight["weight_scale_2"] = torch.tensor(2.0**-25, dtype=torch.float32)
+            weight["input_scale"] = torch.tensor(0.125, dtype=torch.float32)
+            weight.pop("pre_quant_scale")
+        linear = Linear(
+            dim,
+            dim * len(weights),
+            bias=False,
+            dtype=dtype,
+            quant_config=QuantConfig(
+                quant_algo=self.quant_algo, group_size=128, pre_quant_scale=False
+            ),
+            weights_loading_config=WeightsLoadingConfig(weight_mode=weight_mode),
+            tensor_parallel_mode=TensorParallelMode.COLUMN,
+        )
+        linear.load_weights(weights)
+        linear.post_load_weights()
+        linear.cuda()
+        expected_scales = (
+            torch.cat([weight["weight_scale"].double() for weight in weights]).T / 2.0**-25
+        ).to(torch.float16)
+        torch.testing.assert_close(linear.weight_scale, expected_scales, rtol=0, atol=0)
+        inputs = torch.randn(3, dim, dtype=dtype, device="cuda")
+        quantized_inputs = (inputs / 0.125).to(torch.float8_e4m3fn).float()
+        unit_weight = torch.diag(torch.ones(dim - 1, device="cuda"), diagonal=-1)
+        reference_weight = (
+            unit_weight.repeat(len(weights), 1)
+            * expected_scales.T.repeat_interleave(128, dim=1).float()
+        )
+        reference_weight = reference_weight.to(torch.float8_e4m3fn).float()
+        expected = (
+            torch.nn.functional.linear(quantized_inputs, reference_weight) * (0.125 * 2.0**-25)
+        ).to(dtype)
+        torch.testing.assert_close(linear(inputs), expected, rtol=1e-2, atol=0)
 
     @pytest.mark.parametrize("declared_required", [False, True])
     def test_required_pre_quant_scale(self, declared_required: bool) -> None:

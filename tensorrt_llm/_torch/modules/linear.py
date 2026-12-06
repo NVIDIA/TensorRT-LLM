@@ -3630,7 +3630,7 @@ class W4A8_AWQ_LinearMethod(LinearMethodBase):
                                        name=shard_key,
                                        scale_span=scale_span)
 
-                weight_scale.append(ws.to(torch.float16))
+                weight_scale.append(ws.float())
             if "weight_scale_2" in w:
                 if weight_scale_2 is None:
                     weight_scale_2 = w["weight_scale_2"][...]

@@ -2182,7 +2182,7 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
                 torch.stack([
                     torch.stack(all_w3_input_scales),
                     torch.stack(all_w1_input_scales)
-                ]).to(module.dtype),
+                ]).float(),
                 dim=0,
             ).values
             input_scale_reciprocals = 1 / all_w3_w1_input_scales_greater.reshape(
@@ -2232,7 +2232,7 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
             all_w3_w1_weight_scale_2 = torch.stack([
                 torch.stack(all_w3_weight_scale_2),
                 torch.stack(all_w1_weight_scale_2)
-            ]).to(module.dtype)
+            ]).float()
             all_w3_w1_weight_scale_2_greater = torch.max(
                 all_w3_w1_weight_scale_2, dim=0).values
 
@@ -2266,13 +2266,14 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
             [torch.stack(all_w3_scales),
              torch.stack(all_w1_scales)], dim=-2)
         scale_dtype = torch.float16 if module.sm_version == 89 else torch.bfloat16
-        w3_w1_scales = all_w3_w1_scales.to(scale_dtype)
+        w3_w1_scales = all_w3_w1_scales.float()
         if module.weight_loading_mode == MoEWeightLoadingMode.VANILLA:
             w3_w1_scales = w3_w1_scales.permute(1, 2, 0)
             w3_w1_scales /= all_w3_w1_weight_scale_2_greater.reshape(
                 module.expert_size_per_partition).float()
             w3_w1_scales = w3_w1_scales.permute(2, 0, 1)
 
+        w3_w1_scales = w3_w1_scales.to(scale_dtype)
         w3_w1_s_shape = w3_w1_scales.shape
         w3_w1_scales_interleaved = w3_w1_scales.reshape(
             w3_w1_s_shape[0], w3_w1_s_shape[1],
@@ -2290,8 +2291,7 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
                               device=self.device)
             for expert_id in module.initial_local_expert_ids
         ]
-        all_w2_input_scales_max = torch.stack(all_w2_input_scales).to(
-            module.dtype).max()
+        all_w2_input_scales_max = torch.stack(all_w2_input_scales).float().max()
 
         if w4a8_custom:
             # In custom W4A8 ckpt, per-tensor input_scale and per-channel pre_quant_scale are fused into input_scale
@@ -2303,8 +2303,7 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
                 (torch.ones_like(module.fc2_alpha, device=self.device) *
                  all_w2_input_scales_max).float())
         else:
-            all_w2_input_scales = torch.stack(all_w2_input_scales).to(
-                module.dtype)
+            all_w2_input_scales = torch.stack(all_w2_input_scales).float()
             input_scale_reciprocals = 1 / all_w2_input_scales.reshape(
                 module.expert_size_per_partition, 1, 1).float()
             if has_pre_quant_scale:
@@ -2330,8 +2329,7 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
                                   device=self.device)
                 for expert_id in module.initial_local_expert_ids
             ]
-            all_w2_weight_scale_2 = torch.stack(all_w2_weight_scale_2).to(
-                module.dtype)
+            all_w2_weight_scale_2 = torch.stack(all_w2_weight_scale_2).float()
             all_w2_weight_scale_2_mul_input_scales = (
                 all_w2_weight_scale_2.reshape(module.expert_size_per_partition,
                                               1) *
@@ -2348,7 +2346,7 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
                               device=self.device)
             for expert_id in module.initial_local_expert_ids
         ]
-        w2_scales = torch.stack(all_w2_scales).to(scale_dtype)
+        w2_scales = torch.stack(all_w2_scales).float()
 
         if module.weight_loading_mode == MoEWeightLoadingMode.VANILLA:
             w2_scales = w2_scales.permute(1, 2, 0)
@@ -2356,6 +2354,7 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
                 module.expert_size_per_partition)
             w2_scales /= (all_w2_weight_scale_2.float())
             w2_scales = w2_scales.permute(2, 0, 1)
+        w2_scales = w2_scales.to(scale_dtype)
         w2_s_shape = w2_scales.shape
         w2_scales_interleaved = w2_scales.reshape(
             w2_s_shape[0], w2_s_shape[1],
