@@ -100,7 +100,14 @@ def _as_state_payload(values):
     return np.asarray(values, dtype=np.int64)
 
 
-def _cp_rank_row(requests=0, tokens=0, pending=0, releases=(), retiring=0):
+def _cp_rank_row(
+    requests: int = 0,
+    tokens: int = 0,
+    pending: int = 0,
+    releases: tuple[tuple[int, int | None], ...] = (),
+    retiring: int = 0,
+    holds: int = 0,
+) -> list[int]:
     fits_inline = len(releases) <= 32 and all(
         0 <= request_id < 1 << 63 and (parent is None or 0 <= parent < 1 << 63)
         for request_id, parent in releases
@@ -112,7 +119,15 @@ def _cp_rank_row(requests=0, tokens=0, pending=0, releases=(), retiring=0):
         for value in (request_id, -1 if parent is None else parent)
     ]
     values.extend([0, -1] * (32 - len(values) // 2))
-    return [requests, tokens, retiring, pending, len(releases) if fits_inline else -1, *values]
+    return [
+        requests,
+        tokens,
+        retiring,
+        pending,
+        len(releases) if fits_inline else -1,
+        *values,
+        holds,
+    ]
 
 
 def _assert_allgathered_state(dist, expected_values):
@@ -1080,7 +1095,7 @@ class TestDefaultADPRouter:
             dist = _mock_dist(tp_rank=0, tp_size=2, has_cp_helix=has_cp_helix)
             dist.cp_size = 2
             dist.cp_allgather_int64.return_value = np.array(
-                [_cp_rank_row(), _cp_rank_row(retiring=1)]
+                [_cp_rank_row(), _cp_rank_row(retiring=1, holds=1)]
             )
             dist.tp_allgather_int64.side_effect = lambda payload: np.asarray([payload])
 
@@ -1089,10 +1104,28 @@ class TestDefaultADPRouter:
             )
 
             dist.cp_allgather_int64.assert_called_once_with(
-                _cp_rank_row(retiring=int(cp_rank == 1))
+                _cp_rank_row(retiring=int(cp_rank == 1), holds=int(cp_rank == 1))
             )
             assert state.num_retiring_requests == 1
+            assert RankState.deserialize(state.serialize()).num_retiring_requests == 1
             assert state.num_pending_request_id_releases == 0
+
+    def test_cp_hold_keeps_real_retirement_visible_across_replicas(self) -> None:
+        for cp_rank in range(2):
+            dist = _mock_dist(tp_rank=0, tp_size=2, has_cp_helix=True)
+            dist.cp_size = 2
+            dist.cp_allgather_int64.return_value = np.asarray(
+                [_cp_rank_row(retiring=1), _cp_rank_row(retiring=1, holds=1)]
+            )
+            dist.tp_allgather_int64.side_effect = lambda payload: np.asarray([payload])
+            active = [_retiring_request()] if cp_rank == 0 else []
+
+            [state] = DefaultADPRouter(
+                dist=dist, has_seq_slot_headroom=True
+            ).gather_all_rank_states(active, num_retiring_request_id_holds=int(cp_rank == 1))
+
+            assert state.num_retiring_requests == 2
+            assert RankState.deserialize(state.serialize()).num_retiring_requests == 2
 
     @pytest.mark.parametrize("helix", [False, True])
     def test_cp_retirements_share_load_exchange_without_an_object_gather(self, helix):

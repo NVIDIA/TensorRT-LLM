@@ -524,7 +524,9 @@ class ADPRouter(ABC):
         local_state.connector_poll_failed = connector_poll_failed
         local_state.num_pending_request_id_releases = num_pending_request_id_releases
         if self.dist.cp_size > 1:
-            self._use_max_load_across_cp(local_state, local_request_id_releases)
+            self._use_max_load_across_cp(
+                local_state, local_request_id_releases, num_retiring_request_id_holds
+            )
         return local_state
 
     def gather_iter_stats(self, iter_stats_payload: RankIterStatsPayload | None) -> list[RankState]:
@@ -548,6 +550,7 @@ class ADPRouter(ABC):
         self,
         local_state: RankState,
         local_request_id_releases: tuple[tuple[int, int | None], ...],
+        num_retiring_request_id_holds: int,
     ) -> None:
         """Synchronize CP retirement liveness and helix routing loads.
 
@@ -584,13 +587,16 @@ class ADPRouter(ABC):
                 local_state.num_pending_request_id_releases,
                 len(local_request_id_releases) if fits_inline else -1,
                 *encoded,
+                num_retiring_request_id_holds,
             ]
         )
         if self.dist.has_cp_helix:
             max_requests, max_tokens = states_per_cp_rank[:, :2].max(axis=0)
             local_state.num_active_requests = int(max_requests)
             local_state.num_active_tokens = int(max_tokens)
-        local_state.num_retiring_requests = int(states_per_cp_rank[:, 2].max())
+        local_state.num_retiring_requests = int(
+            (states_per_cp_rank[:, 2] - states_per_cp_rank[:, -1]).max()
+        ) + int(states_per_cp_rank[:, -1].max())
         local_state.num_pending_request_id_releases = int(states_per_cp_rank[:, 3].max())
         if (states_per_cp_rank[:, 4] < 0).any():
             self._cp_request_id_releases = None

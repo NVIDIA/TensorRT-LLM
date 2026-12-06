@@ -10580,6 +10580,10 @@ class PyExecutor:
         # Validate and filter requests
         new_requests = self._handle_special_queue_items(new_requests)
 
+        if (self.dist.rank == 0 and self.dist.world_size > 1
+                and not self.enable_attention_dp and new_requests):
+            self.executor_request_queue.mark_dispatched_request_ids(
+                new_requests)
         waiting_queue.add_requests(new_requests)
         if (idle and not new_requests and not self.control_requests
                 and self.enable_iter_perf_stats):
@@ -11374,16 +11378,17 @@ class PyExecutor:
 
         # 2. Fetch and enqueue to waiting queue
         if self.enable_attention_dp:
-            pending_request_id_releases = any(
-                state.num_pending_request_id_releases
-                for state in all_rank_states)
-            request_id_vote_needed = (self.dist.pp_size > 1
-                                      and pending_request_id_releases)
+            votes_pending = any(state.num_pending_request_id_releases
+                                for state in all_rank_states)
+            retiring_only = (not total_num_active_requests
+                             and bool(total_num_live_requests))
+            pending_request_id_releases = votes_pending or retiring_only
+            request_id_vote_needed = (self.dist.pp_size > 1 and votes_pending)
         else:
             root_has_unfinished_id = (
                 self.dist.world_size > 1 and self.dist.rank == 0
                 and not total_num_live_requests and not len(waiting_queue)
-                and self.executor_request_queue.has_dequeued_request_ids())
+                and self.executor_request_queue.has_dispatched_request_ids())
             pending_request_id_releases = replica_retirement_pending or bool(
                 getattr(self, "_overlap_deferred_request_id_releases",
                         {})) or bool(
@@ -11394,6 +11399,7 @@ class PyExecutor:
                                            or root_has_unfinished_id))
         self._fetch_and_enqueue_requests(
             waiting_queue,
+            0 if self.enable_attention_dp and retiring_only else
             total_num_live_requests,
             new_requests_hint=new_requests_hint,
             pending_request_id_releases=pending_request_id_releases,

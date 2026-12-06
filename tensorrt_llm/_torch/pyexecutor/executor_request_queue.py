@@ -148,7 +148,7 @@ class ExecutorRequestQueue:
         self.enable_iter_perf_stats = enable_iter_perf_stats
         self.start_times = {}
         self._inflight_request_ids: set[int] = set()
-        self._dequeued_request_ids: set[int] = set()
+        self._dispatched_request_ids: set[int] = set()
         self._remaining_request_ids: dict[int, set[int]] = {}
         self._parent_request_ids: dict[int, int] = {}
         self._next_admission_id = 0
@@ -480,7 +480,7 @@ class ExecutorRequestQueue:
             if not remaining:
                 self._remaining_request_ids.pop(parent_id)
                 self._inflight_request_ids.discard(parent_id)
-                self._dequeued_request_ids.discard(parent_id)
+                self._dispatched_request_ids.discard(parent_id)
                 self._admission_ids.pop(parent_id, None)
 
     def release_remaining_request_ids_at_shutdown(self) -> set[int]:
@@ -494,7 +494,7 @@ class ExecutorRequestQueue:
                 raise RuntimeError("Cannot release request IDs before shutdown")
             remaining_ids = self._inflight_request_ids.copy()
             self._inflight_request_ids.clear()
-            self._dequeued_request_ids.clear()
+            self._dispatched_request_ids.clear()
             self._remaining_request_ids.clear()
             self._parent_request_ids.clear()
             self._admission_ids.clear()
@@ -690,14 +690,6 @@ class ExecutorRequestQueue:
                 except queue.Empty:
                     break
 
-        if items:
-            with self.enqueue_lock:
-                for item in items:
-                    if (isinstance(item, RequestQueueItem)
-                            and item.is_normal_request
-                            and item.id in self._remaining_request_ids):
-                        self._dequeued_request_ids.add(item.id)
-
         return items
 
     def _get_between_idle_ticks(
@@ -726,10 +718,22 @@ class ExecutorRequestQueue:
     def get_request_queue_size(self) -> int:
         return self.request_queue.qsize()
 
-    def has_dequeued_request_ids(self) -> bool:
-        """Whether a dequeued admission still owns an ID."""
+    def mark_dispatched_request_ids(self,
+                                    items: List[RequestQueueItem]) -> None:
+        """Record admissions accepted for distribution to execution ranks.
+
+        Args:
+            items: Intake items accepted before waiting-queue publication.
+        """
         with self.enqueue_lock:
-            return bool(self._dequeued_request_ids)
+            self._dispatched_request_ids.update(
+                item.id for item in items if item.is_normal_request
+                and item.id in self._remaining_request_ids)
+
+    def has_dispatched_request_ids(self) -> bool:
+        """Whether a dispatched admission still owns an ID."""
+        with self.enqueue_lock:
+            return bool(self._dispatched_request_ids)
 
     def get_request_queue(self) -> queue.Queue[RequestQueueItem]:
         return self.request_queue

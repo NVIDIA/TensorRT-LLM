@@ -9,9 +9,11 @@ qualify in-flight transfer cancellation or GPU/NIXL retirement.
 
 import datetime
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock
+from typing import Callable
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -20,6 +22,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.pp_termination import (
     DisaggPPTerminationHandler,
 )
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
+    CONTROL_REQUEST_ID,
     REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID,
     ExecutorRequestQueue,
     RequestQueueItem,
@@ -216,6 +219,7 @@ def test_fetch_completes_queued_context_cancel_without_admission(
     request_id = executor.executor_request_queue.enqueue_request(_request())
     if already_waiting:
         executor._fetch_and_enqueue_requests(executor.waiting_queue, 0)
+        assert not executor.executor_request_queue.has_dispatched_request_ids()
     executor.executor_request_queue.enqueue_cancel_request(request_id)
 
     def no_capacity(waiting_queue: WaitingQueue, *_: object) -> tuple[list, dict]:
@@ -764,6 +768,177 @@ def test_adp_held_lane_shares_idle_decision_before_transfer_poll() -> None:
         assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
 
 
+@pytest.mark.parametrize("cp_size,pp_size", [(1, 2), (2, 1)])
+def test_adp_held_lane_skips_batch_fill_without_owner_vote(cp_size: int, pp_size: int) -> None:
+    tp_size = 2
+    engines = [_make_executor() for _ in range(tp_size * cp_size)]
+    root = engines[0]
+    held_request = LlmRequest(
+        request_id=42,
+        max_new_tokens=1,
+        input_tokens=[1],
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+    )
+    batch = ScheduledRequests()
+    batch.append_context_request(held_request)
+    engines[-1]._hold_overlap_request_ids(batch)
+
+    def group_gather(ranks: list[int]) -> Callable[[int, list[int]], np.ndarray]:
+        barrier = threading.Barrier(len(ranks))
+        rows = {}
+
+        def gather(rank: int, row: list[int]) -> np.ndarray:
+            rows[rank] = np.asarray(row)
+            barrier.wait(timeout=5)
+            return np.asarray([rows[peer_rank] for peer_rank in ranks])
+
+        return gather
+
+    cp_gathers = {
+        dp_rank: group_gather([dp_rank * cp_size + cp_rank for cp_rank in range(cp_size)])
+        for dp_rank in range(tp_size)
+    }
+    tp_gathers = {
+        cp_rank: group_gather([dp_rank * cp_size + cp_rank for dp_rank in range(tp_size)])
+        for cp_rank in range(cp_size)
+    }
+    broadcast_barrier = threading.Barrier(len(engines))
+    broadcast_items = {}
+
+    def broadcast(
+        rank: int, requests: list[RequestQueueItem], **_kwargs: object
+    ) -> list[RequestQueueItem]:
+        broadcast_items[rank] = requests
+        broadcast_barrier.wait(timeout=15)
+        return broadcast_items[0]
+
+    for rank, engine in enumerate(engines):
+        dp_rank, cp_rank = divmod(rank, cp_size)
+        engine.dist.rank, engine.dist.tp_rank, engine.dist.cp_rank = rank, dp_rank, cp_rank
+        engine.dist.world_size = tp_size * cp_size * pp_size
+        engine.dist.tp_size, engine.dist.cp_size, engine.dist.pp_size = tp_size, cp_size, pp_size
+        engine.dist.has_cp_helix = cp_size > 1
+        engine.dist.has_pp = pp_size > 1
+        engine.dist.mapping = SimpleNamespace(
+            tp_group=[peer_rank * cp_size + cp_rank for peer_rank in range(tp_size)],
+            pp_rank=0,
+            cp_rank=cp_rank,
+        )
+        engine.dist.cp_allgather_int64 = lambda row, gather=cp_gathers[dp_rank], rank=rank: gather(
+            rank, row
+        )
+        engine.dist.tp_allgather_int64 = lambda row, gather=tp_gathers[cp_rank], rank=rank: gather(
+            rank, row
+        )
+        engine.dist.pp_allgather = Mock(return_value=[[], []])
+        engine.dist.tp_allreduce = Mock(side_effect=AssertionError("unshared idle poll"))
+        engine.enable_attention_dp = True
+        engine._kv_connector_deadlines = {}
+        engine._fetch_hint_enabled = False
+        engine._prefetched_rank_states = None
+        engine._enable_non_overlap_adp_forward_intent = True
+        engine._disagg_coordinator = Mock(has_retiring_gen_receives=False)
+        engine._maybe_advance_benchmark_stage = Mock()
+        engine.async_transfer_manager = SimpleNamespace(
+            has_any_inflight_requests=lambda: True,
+            requests_in_transfer=lambda: {},
+        )
+        engine.kv_cache_transceiver = SimpleNamespace(kv_transfer_poll_interval_ms=1000)
+        engine.adp_router = DefaultADPRouter(engine.dist)
+        engine.max_num_active_requests = 8
+        engine.num_fetch_requests_cur_rank = 0
+        engine.executor_request_queue.batch_wait_timeout_ms = 10_000
+        engine.request_broadcaster = SimpleNamespace(
+            broadcast=lambda requests, rank=rank, **kwargs: broadcast(rank, requests, **kwargs),
+            deliver_prompts=lambda _requests: None,
+        )
+
+    def fetch(engine: PyExecutor) -> list[LlmRequest]:
+        return engine._fetch_new_requests(engine.waiting_queue, [])
+
+    root.executor_request_queue.max_batch_size = 1
+    request_queue = root.executor_request_queue.request_queue
+    original_get = request_queue.get
+
+    def reject_blocking_get(block: bool = True, timeout: float | None = None) -> RequestQueueItem:
+        assert not block, f"held-only fetch blocked on the intake queue: {timeout}"
+        return original_get(block=block, timeout=timeout)
+
+    with patch.object(request_queue, "get", side_effect=reject_blocking_get):
+        with ThreadPoolExecutor(max_workers=len(engines)) as pool:
+            results = [pool.submit(fetch, engine) for engine in engines]
+            assert [result.result(timeout=12) for result in results] == [[]] * len(engines)
+
+    for engine in engines:
+        engine.dist.tp_allreduce.assert_not_called()
+        engine.dist.pp_allgather.assert_not_called()
+    assert all(not requests for requests in broadcast_items.values())
+
+
+def test_control_deferred_admission_waits_to_fill_batch_without_owner_vote(
+    executor: PyExecutor,
+) -> None:
+    root, peer = executor, _make_executor()
+    request_id = 1 << 40
+    root.executor_request_queue.enqueue_request(_request(disagg_request_id=request_id))
+    control = RequestQueueItem(CONTROL_REQUEST_ID, control_requires_drain=True)
+    barrier = threading.Barrier(2)
+    shared = {}
+
+    def broadcast(
+        rank: int, requests: list[RequestQueueItem], **_kwargs: object
+    ) -> list[RequestQueueItem]:
+        shared[rank] = requests
+        barrier.wait(timeout=5)
+        return shared[0]
+
+    for rank, engine in enumerate((root, peer)):
+        engine.dist.rank = rank
+        engine.dist.world_size = engine.dist.tp_size = 2
+        engine.kv_cache_transceiver = None
+        engine.adp_router = DefaultADPRouter(engine.dist)
+        engine.async_transfer_manager = SimpleNamespace(requests_in_transfer=lambda: {})
+        engine._disagg_coordinator = Mock(has_retiring_gen_receives=False)
+        engine.control_requests = [control]
+        engine.dist.allgather = Mock(side_effect=AssertionError("premature owner vote"))
+        engine.request_broadcaster = SimpleNamespace(
+            broadcast=lambda requests, rank=rank, **kwargs: broadcast(rank, requests, **kwargs)
+        )
+
+    def fetch(engine: PyExecutor) -> list[LlmRequest]:
+        return engine._fetch_new_requests(engine.waiting_queue, [])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(fetch, (root, peer))) == [[], []]
+    assert [item.id for item in root.request_accumulated] == [request_id]
+    for engine in (root, peer):
+        engine.control_requests.clear()
+    root.executor_request_queue.max_batch_size = 2
+    root.executor_request_queue.batch_wait_timeout_ms = 250
+    followup_id = request_id + 1
+    request_queue = root.executor_request_queue.request_queue
+    original_get = request_queue.get
+    blocking_gets = []
+
+    def add_followup_when_blocking(
+        block: bool = True, timeout: float | None = None
+    ) -> RequestQueueItem:
+        if block:
+            blocking_gets.append(timeout)
+            if len(blocking_gets) == 1:
+                root.executor_request_queue.enqueue_request(_request(disagg_request_id=followup_id))
+        return original_get(block=block, timeout=timeout)
+
+    with patch.object(request_queue, "get", side_effect=add_followup_when_blocking):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert list(pool.map(fetch, (root, peer), timeout=5)) == [[], []]
+    assert blocking_gets
+    assert [item.id for item in shared[0]] == [request_id, followup_id]
+    root.dist.allgather.assert_not_called()
+    peer.dist.allgather.assert_not_called()
+
+
 def test_ray_broadcast_transport_remains_shared_while_owner_is_busy() -> None:
     root = _make_executor()
     peer = _make_executor()
@@ -1001,6 +1176,7 @@ def test_plain_tp_parked_owner_keeps_fetch_nonidle(executor: PyExecutor) -> None
     (item,) = executor.executor_request_queue.get_from_request_queue(
         datetime.timedelta(0), wait_for_batch=False
     )
+    executor.executor_request_queue.mark_dispatched_request_ids([item])
     peer_request = executor_request_to_llm_request(
         item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
     )
