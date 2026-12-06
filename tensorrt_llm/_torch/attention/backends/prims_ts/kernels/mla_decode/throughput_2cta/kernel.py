@@ -2718,3 +2718,20 @@ class MlaDecodeTs(Nvfp4KVConfig):
             split_divisor=split_divisor,
             cp_rank=cp_rank,
         )
+
+
+MlaDecodeTs.split_kv_kernel.set_name_prefix(
+    MlaDecodeTs.split_kv_kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+MlaDecodeTs.reduction_kernel.set_name_prefix(
+    MlaDecodeTs.reduction_kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+MlaDecodeTs.parallel_reduction_kernel.set_name_prefix(
+    MlaDecodeTs.parallel_reduction_kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

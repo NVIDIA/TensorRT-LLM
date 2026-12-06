@@ -1006,6 +1006,13 @@ def k3_mla_q_kernel(
                     )
 
 
+k3_mla_q_kernel.set_name_prefix(
+    k3_mla_q_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 def _weight_map(w, n_rows, k_in, box_rows):
     """W [n_rows, k_in] as five TMA dimensions (64-column chunk, row, chunk index, 1, 1): one call per 128-column
     k-tile lands both 128-byte-swizzled halves of `box_rows` rows."""

@@ -847,6 +847,13 @@ def kda_verify_rec_kernel(
                 o[0, i_n * NT + j, hv + vr] = cutlass.BFloat16(gated * inv_rms)
 
 
+kda_verify_rec_kernel.set_name_prefix(
+    kda_verify_rec_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Specialized warps
 #
@@ -1306,6 +1313,13 @@ def kda_verify_rec_ws_kernel(
             st_global_b16(gaddr(cs_v, (slot, hv + vr, 3 + pd)), vst[NUM_SPEC + pd])
         for w in cutlass.range_constexpr(3):
             st_global_b16(gaddr(cs_v, (slot, hv + vr, w)), vst[2 * NUM_SPEC + w])
+
+
+kda_verify_rec_ws_kernel.set_name_prefix(
+    kda_verify_rec_ws_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 # ---------------------------------------------------------------------------------------------------------------

@@ -48,6 +48,8 @@ from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import BaseDSL
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from .mla_helpers import (LOG2_E, MAX_SPLITS, MLAStaticTileScheduler,
                           MLAStaticTileSchedulerParams, ceil_div,
                           compute_q_tile_layout,
@@ -4277,6 +4279,12 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
             return False
 
         return True
+
+
+set_attention_kernel_name(
+    BlackwellMultiHeadLatentAttentionForwardFP16.split_kv_kernel)
+set_attention_kernel_name(
+    BlackwellMultiHeadLatentAttentionForwardFP16.reduction_kernel)
 
 
 def run(

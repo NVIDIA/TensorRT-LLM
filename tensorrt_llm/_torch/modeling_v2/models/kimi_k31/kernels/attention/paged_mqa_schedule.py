@@ -230,6 +230,13 @@ class PagedMqaScheduleKernel:
             _stg_v2_b32(out_addr + Int64(tidx) * Int64(8), first_tok, split)
 
 
+PagedMqaScheduleKernel.kernel.set_name_prefix(
+    PagedMqaScheduleKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @functools.cache
 def _compiled():
     kernel = PagedMqaScheduleKernel()

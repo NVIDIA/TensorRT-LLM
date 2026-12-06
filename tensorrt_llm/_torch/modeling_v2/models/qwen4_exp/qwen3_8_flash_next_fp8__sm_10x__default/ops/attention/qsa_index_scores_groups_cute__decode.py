@@ -334,6 +334,13 @@ class _IdxGroupsKernel:
                         _stg1(out_b + cutlass.Int64(col) * 4, _f32_bits(sc[2] * scale))
 
 
+_IdxGroupsKernel.kernel.set_name_prefix(
+    _IdxGroupsKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 _COMPILED: dict = {}
 
 

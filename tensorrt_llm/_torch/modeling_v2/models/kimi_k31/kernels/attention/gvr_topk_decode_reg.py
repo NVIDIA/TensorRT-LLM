@@ -1777,6 +1777,13 @@ class GvrTopkRegKernel:
         )
 
 
+GvrTopkRegKernel.kern.set_name_prefix(
+    f"{GvrTopkRegKernel.kern.__qualname__.replace('.', '_')}_kimi_k31",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 # ---------------------------------------------------------------------------
 # host wrapper: compile cache + route()-driven entry
 # ---------------------------------------------------------------------------

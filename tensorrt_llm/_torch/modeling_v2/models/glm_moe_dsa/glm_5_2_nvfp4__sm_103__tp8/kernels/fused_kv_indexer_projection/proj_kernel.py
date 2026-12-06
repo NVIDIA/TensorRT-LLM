@@ -809,6 +809,13 @@ class FusedKvProjKernel:
         _stamp(self.debug_ts, ts, bid, tid, 5)
 
 
+FusedKvProjKernel.kernel.set_name_prefix(
+    FusedKvProjKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 _COMPILED = {}
 
 

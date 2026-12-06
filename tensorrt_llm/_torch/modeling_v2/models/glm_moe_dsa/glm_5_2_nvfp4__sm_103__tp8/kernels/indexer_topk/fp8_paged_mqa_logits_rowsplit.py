@@ -771,3 +771,10 @@ class FP8MQALogitsRowSplitKernel:
 
         else:
             cute.arch.warpgroup_reg_dealloc(_PRODUCER_REGS)
+
+
+FP8MQALogitsRowSplitKernel.kernel.set_name_prefix(
+    FP8MQALogitsRowSplitKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

@@ -194,6 +194,13 @@ class DSparkRMSNormRoPEKernel:
                 output[row, out_imag] = (imag * cos + real * sin).to(output.element_type)
 
 
+DSparkRMSNormRoPEKernel.kernel.set_name_prefix(
+    f"{DSparkRMSNormRoPEKernel.kernel.__qualname__.replace('.', '_')}_kimi_k3_vl",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @functools.cache
 def _is_dspark_rmsnorm_rope_sm_supported(sm_version: int | None = None) -> bool:
     """Return whether the fused RMSNorm/RoPE kernels support this GPU."""

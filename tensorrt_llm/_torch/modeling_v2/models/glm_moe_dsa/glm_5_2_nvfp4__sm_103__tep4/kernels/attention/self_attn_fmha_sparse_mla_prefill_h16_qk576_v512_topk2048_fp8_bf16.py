@@ -3177,6 +3177,13 @@ def glm52_self_attn_fmha_sparse_mla_prefill_kernel(
         prims.tcgen05_dealloc(tmem_ptr, num_tmem_cols, group="cta_1")
 
 
+glm52_self_attn_fmha_sparse_mla_prefill_kernel.set_name_prefix(
+    glm52_self_attn_fmha_sparse_mla_prefill_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def _fragment_max4(values):
     return cutlass.Vector.from_elements(

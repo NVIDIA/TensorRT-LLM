@@ -3963,3 +3963,10 @@ def ordered_v30_six_yield_kernel(
     cute.arch.cluster_arrive_relaxed()
     cute.arch.cluster_wait()
     _dealloc_tmem_cluster(bars.subview(4), tmem, warp, rank, dealloc_warp_id=8)
+
+
+ordered_v30_six_yield_kernel.set_name_prefix(
+    ordered_v30_six_yield_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

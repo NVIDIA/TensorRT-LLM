@@ -1505,7 +1505,7 @@ def benchmark_fp4_paged_mqa_logits(
                 base_us = (
                     _bench_kineto(
                         _make_dsl_fn(base_t, dsl_schedule_meta_base),
-                        "kernel_cutlass_kernel",
+                        "FP4MQALogitsKernel_kernel",
                         num_iterations,
                     )
                     * 1e6
@@ -1514,7 +1514,7 @@ def benchmark_fp4_paged_mqa_logits(
                     exp_us = (
                         _bench_kineto(
                             _make_dsl_fn(exp_t, dsl_schedule_meta_exp),
-                            "kernel_cutlass_kernel",
+                            "FP4MQALogitsKernel_kernel",
                             num_iterations,
                         )
                         * 1e6

@@ -879,6 +879,13 @@ def k3_drafter_attn_kernel(
         prims.tcgen05_dealloc(cutlass.inttoptr(tmem_base, 6, cutlass.Int32), TMEM_COLS)
 
 
+k3_drafter_attn_kernel.set_name_prefix(
+    k3_drafter_attn_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 def _q_map(qkv, num_rows, total_heads, kv_heads):
     """qkv's query columns as (64 columns, token, head): one call at (token r T, head 6 g) lands the group's
     [6 heads][8 tokens][64] of request r (row 8 h + t; rows past the last token zero)."""

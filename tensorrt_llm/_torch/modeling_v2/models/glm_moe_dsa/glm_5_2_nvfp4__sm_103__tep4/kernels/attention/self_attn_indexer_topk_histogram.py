@@ -1300,4 +1300,10 @@ def _make_prefill_histogram_topk_class():
                 stream=stream,
             )
 
+    IndexerTopKPrefillHistogram.histogram_topk_prefill_kernel.set_name_prefix(
+        f"{IndexerTopKPrefillHistogram.__name__}_{IndexerTopKPrefillHistogram.histogram_topk_prefill_kernel.__name__}",
+        remove_cutlass_symbol=True,
+        keep_mangled_name=False,
+    )
+
     return IndexerTopKPrefillHistogram

@@ -3061,3 +3061,22 @@ class ThroughputLatencyMlaDecodeTs(Nvfp4KVConfig):
             requested_splits=requested_splits,
             cp_rank=cp_rank,
         )
+
+
+ThroughputLatencyMlaDecodeTs.dense_kernel.set_name_prefix(
+    ThroughputLatencyMlaDecodeTs.dense_kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+ThroughputLatencyMlaDecodeTs.gmem_reduction_kernel.set_name_prefix(
+    ThroughputLatencyMlaDecodeTs.gmem_reduction_kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+ThroughputLatencyMlaDecodeTs.parallel_gmem_reduction_kernel.set_name_prefix(
+    ThroughputLatencyMlaDecodeTs.parallel_gmem_reduction_kernel.__qualname__.replace(
+        ".", "_"
+    ),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

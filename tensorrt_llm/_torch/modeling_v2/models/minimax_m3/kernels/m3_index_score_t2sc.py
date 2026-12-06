@@ -952,6 +952,18 @@ class IndexDecodeScoreKernel:
                     cute.arch.mbarrier_wait(tma_full_mbar + 1, 0)
 
 
+IndexDecodeScoreKernel.kernel.set_name_prefix(
+    f"{IndexDecodeScoreKernel.kernel.__qualname__.replace('.', '_')}_m3_t2sc",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+IndexDecodeScoreKernel.kernel_qown.set_name_prefix(
+    IndexDecodeScoreKernel.kernel_qown.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 class IndexDecodeScoreKernelQown(IndexDecodeScoreKernel):
     """``IndexDecodeScoreKernel`` with ``qown``: launches ``kernel_qown`` (the same call as the default kernel)."""
 

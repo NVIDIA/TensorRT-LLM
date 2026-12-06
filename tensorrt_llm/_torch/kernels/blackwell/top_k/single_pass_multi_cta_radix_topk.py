@@ -27,6 +27,8 @@ from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.utils.distributed import atomicAdd
 from cutlass.utils.smem_allocator import SmemAllocator
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 from ....kernels.blackwell.utils import (
     TRTLLM_ENABLE_PDL,
     griddepcontrol_launch_dependents,
@@ -1789,3 +1791,6 @@ class SinglePassMultiCTARadixTopKKernel:
             stream=stream,
             use_pdl=TRTLLM_ENABLE_PDL,
         )
+
+
+set_attention_kernel_name(SinglePassMultiCTARadixTopKKernel.single_pass_multi_cta_topk_kernel)

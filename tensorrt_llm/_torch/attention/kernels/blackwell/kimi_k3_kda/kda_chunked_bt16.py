@@ -10819,6 +10819,27 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+packed_metadata_kernel.set_name_prefix(
+    f"KdaChunkedBt16_{packed_metadata_kernel.__name__}",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+kernel.set_name_prefix(
+    f"KdaChunkedBt16_{kernel.__name__}",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+kernel_prep.set_name_prefix(
+    f"KdaChunkedBt16_{kernel_prep.__name__}",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+kernel_chain_dv2.set_name_prefix(
+    f"KdaChunkedBt16_{kernel_chain_dv2.__name__}",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
 if __name__ == "__main__":
     args = _parse_args()
     verify(

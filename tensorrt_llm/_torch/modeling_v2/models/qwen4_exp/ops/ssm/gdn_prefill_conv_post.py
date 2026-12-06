@@ -574,6 +574,13 @@ class _ConvPassKernel:
                 _st_v2(o_base + cutlass.Int64(t) * o_stride, p01, p23)
 
 
+_ConvPassKernel.kernel.set_name_prefix(
+    _ConvPassKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @triton.jit
 def _gdn_gates_kernel(
     a_ptr,

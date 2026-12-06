@@ -801,6 +801,13 @@ class _NormRopeRing:
         _cp_wait(0)
 
 
+_NormRopeRing.kernel.set_name_prefix(
+    _NormRopeRing.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 _RING_KERNELS: Dict[tuple, object] = {}
 _SM_COUNT: Dict[int, int] = {}
 

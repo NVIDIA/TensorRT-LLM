@@ -82,6 +82,8 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 try:
     from cutlass.utils import SmemAllocator
 except ImportError:  # pragma: no cover - older CuTe DSL
@@ -2951,3 +2953,7 @@ class GqaKvReplicaPartialAttnKernel:
         if warp == 1:
             cute.arch.relinquish_tmem_alloc_permit()
             cute.arch.dealloc_tmem(tmem_ptr, TMEM_COLS)
+
+
+set_attention_kernel_name(GqaKvReplicaPartialAttnKernel.kernel)
+set_attention_kernel_name(GqaKvReplicaPartialAttnKernel.kernel_two)

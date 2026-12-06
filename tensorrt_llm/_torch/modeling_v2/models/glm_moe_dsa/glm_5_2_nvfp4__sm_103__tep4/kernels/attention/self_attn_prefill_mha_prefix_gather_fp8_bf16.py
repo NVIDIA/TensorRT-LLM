@@ -124,6 +124,13 @@ def glm52_self_attn_prefill_mha_kv_prefix_gather_kernel(
             _store_bf16x8(lat.iterator, dst * lat_row_stride + col, values)
 
 
+glm52_self_attn_prefill_mha_kv_prefix_gather_kernel.set_name_prefix(
+    glm52_self_attn_prefill_mha_kv_prefix_gather_kernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 @cute.jit
 def _launch(
     pool: cute.Tensor,

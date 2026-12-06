@@ -64,6 +64,8 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_fake_tensor
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from tensorrt_llm._torch._cute_dsl_kernel_name import set_attention_kernel_name
+
 WARPS = 4
 THREADS = WARPS * 32
 VEC = 8  # channels per lane
@@ -1089,6 +1091,9 @@ class KdaConv:
         self.kernel(src, weight, state, starts, slots, has_init, q, k, v).launch(
             grid=grid, block=(self.W * 32, 1, 1), min_blocks_per_mp=self.MB, stream=stream
         )
+
+
+set_attention_kernel_name(KdaConv.kernel)
 
 
 MAX_GRID_YZ = 65535  # grid.y/z launch limit; the kernel grid-strides past it

@@ -1390,3 +1390,10 @@ class MlaDecodeTs:
             )
         prims.barrier_cluster_arrive()
         prims.barrier_cluster_wait()
+
+
+MlaDecodeTs.split_kv_kernel.set_name_prefix(
+    f"{MlaDecodeTs.split_kv_kernel.__qualname__.replace('.', '_')}_kimi_k31_sm103",
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)

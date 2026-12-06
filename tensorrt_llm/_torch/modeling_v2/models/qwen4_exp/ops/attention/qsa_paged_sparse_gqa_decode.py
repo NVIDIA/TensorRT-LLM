@@ -416,6 +416,13 @@ class _SplitKKernel:
             mLse[split, row, kvh * group + tidx] = lse
 
 
+_SplitKKernel.kernel.set_name_prefix(
+    _SplitKKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
+
+
 class _MergeKernel:
     def __init__(self, *, heads, dim, splits, gated, pdl):
         assert dim % CHUNK == 0 and 1 < splits <= MAX_SPLITS
@@ -512,6 +519,13 @@ class _MergeKernel:
                 att = merged.to(cutlass.BFloat16).to(cutlass.Float32)
                 merged = att * (1.0 / (1.0 + cute.math.exp(-g)))
             mOut[row, head, c0 + tidx] = merged.to(mOut.element_type)
+
+
+_MergeKernel.kernel.set_name_prefix(
+    _MergeKernel.kernel.__qualname__.replace(".", "_"),
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 def _dl(t: torch.Tensor, align: int = 4):
