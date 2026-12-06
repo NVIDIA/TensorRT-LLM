@@ -306,7 +306,7 @@ def test_external_embeddings_reuse_common_item_metadata(model):
     processor._tokenizer.assert_called_once_with(image + " and " + image, return_tensors="pt")
     assert result == [11, *([_IMAGE_TOKEN_ID] * 4), 12, *([_IMAGE_TOKEN_ID] * 9), 13]
     assert params.get_item_layout() == ((("image", 0), ("image", 1)), (4, 9))
-    assert params.multimodal_data["multimodal_embedding"] == embeddings
+    torch.testing.assert_close(params.multimodal_data["multimodal_embedding"], embeddings)
     assert params.multimodal_data["mrope_config"] is mrope_config
     assert params.multimodal_input.multimodal_positions == [1, 6]
     assert params.multimodal_input.multimodal_lengths == [4, 9]

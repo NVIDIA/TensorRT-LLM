@@ -20,6 +20,7 @@ import importlib
 import threading
 import traceback
 from abc import ABC, abstractmethod
+from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -69,6 +70,48 @@ ExtraProcessedInputs = Dict[str, Any]
 # Serializes the first-time hashing probes, which run on preprocessing thread
 # pools and share an input processor's multimodal_hashing_supported latch.
 _HASHING_PROBE_LOCK = threading.Lock()
+
+# Sampled Qwen2.5-VL and Qwen3-VL projector outputs, including deepstack,
+# peaked at 38. This allows over 26x that value while leaving headroom for
+# FP16 residual additions (max 65504) and FP32 RMSNorm squares.
+_MAX_EMBEDDING_MAGNITUDE = 1024
+
+
+def _validate_embedding_items(items: Any) -> Any:
+    """Validate each tensor while preserving metadata and packed inputs."""
+    # A string, such as an undecoded payload, would be split per character.
+    is_text = isinstance(items, (str, bytes, bytearray))
+    if is_text or not isinstance(items, Iterable):
+        raise ValueError(
+            "Expected a multimodal embedding tensor or a sequence of items")
+    tensors, metadata = split_multimodal_embedding_items(items)
+    validated = []
+    for tensor, extra in zip(tensors, metadata):
+        if (not isinstance(tensor, torch.Tensor)
+                or tensor.layout != torch.strided or tensor.is_nested
+                or tensor.is_meta):
+            raise ValueError("Multimodal embedding must be a dense tensor")
+        if tensor.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            raise ValueError("Multimodal embedding must have dtype float16, "
+                             "bfloat16 or float32")
+        tensor = tensor.detach()
+        # A value within the bound stays within it when the model later
+        # casts it to FP16, BF16 or FP32.
+        if tensor.numel():
+            minimum, maximum = torch.aminmax(tensor)
+            if not ((minimum >= -_MAX_EMBEDDING_MAGNITUDE)
+                    & (maximum <= _MAX_EMBEDDING_MAGNITUDE)):
+                raise ValueError("Multimodal embedding values must be finite "
+                                 "and have magnitude at most "
+                                 f"{_MAX_EMBEDDING_MAGNITUDE}")
+        # A request retaining a slice needs only the slice's storage.
+        if tensor.untyped_storage().nbytes() > tensor.nbytes:
+            tensor = tensor.clone(memory_format=torch.contiguous_format)
+        validated.append({
+            "mm_embeddings": tensor,
+            **extra
+        } if extra else tensor)
+    return validated[0] if isinstance(items, torch.Tensor) else validated
 
 
 def _hash_mm_processor_kwargs(mm_processor_kwargs: Dict[str, Any],
@@ -374,6 +417,12 @@ class BaseMultimodalInputProcessor(ABC):
         `apply_mm_hashes` keys media items, so KV-cache reuse matches only
         identical embeddings.
         """
+        if not isinstance(multimodal_embedding, dict):
+            raise ValueError("multimodal_embedding must be a dictionary")
+        multimodal_embedding = {
+            modality: _validate_embedding_items(items)
+            for modality, items in multimodal_embedding.items()
+        }
         if (inputs.get("prompt_token_ids") is not None
                 and inputs.get("prompt") is None
                 and not self.supports_token_id_mm_expansion):

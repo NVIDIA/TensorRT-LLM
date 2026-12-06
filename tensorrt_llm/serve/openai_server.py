@@ -98,8 +98,11 @@ from tensorrt_llm.serve.anthropic_protocol import (AnthropicBatchDeleteResponse,
                                                    AnthropicCreateBatchRequest,
                                                    AnthropicMessagesRequest)
 from tensorrt_llm.serve.chat_tokenization import tokenize_harmony_chat_request
-from tensorrt_llm.serve.chat_utils import (load_chat_template,
+from tensorrt_llm.serve.chat_utils import (close_media_loads,
+                                           conversation_media,
+                                           load_chat_template,
                                            parse_chat_messages_coroutines,
+                                           reject_mixed_media,
                                            resolve_top_level_model_type)
 from tensorrt_llm.serve.cluster_storage import create_cluster_storage_client
 from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
@@ -2800,6 +2803,9 @@ class OpenAIServer(_VideoRoutesMixin):
                     resolve_media=resolve_media,
                 )
 
+            if resolve_media:
+                reject_mixed_media(conversation, mm_coroutines)
+
             # Decode base64 int32 prompt_token_ids relayed by the orchestrator.
             if request.prompt_token_ids is None and request.prompt_token_ids_b64:
                 import numpy as np
@@ -2864,10 +2870,6 @@ class OpenAIServer(_VideoRoutesMixin):
                                              mm_item_order)
             if mm_embeddings:
                 prompt["multi_modal_embeddings"] = mm_embeddings
-            if mm_data and mm_embeddings:
-                raise ValueError(
-                    "Passing 'multi_modal_data' and 'multi_modal_embeddings' at the same time is not supported."
-                )
 
             if request.mm_processor_kwargs:
                 prompt["mm_processor_kwargs"] = request.mm_processor_kwargs
@@ -3424,6 +3426,12 @@ class OpenAIServer(_VideoRoutesMixin):
                     request_media_io_kwargs=request.media_io_kwargs,
                 )
 
+            # Reject embeddings before any media is loaded or decoded.
+            if any(item["is_embedding"]
+                   for item in conversation_media(conversation)):
+                close_media_loads(conversation, mm_coroutines)
+                raise ValueError("Cannot use multimodal embeddings as input")
+
             if request.prompt_token_ids is not None:
                 prompt = request.prompt_token_ids
             else:
@@ -3448,8 +3456,6 @@ class OpenAIServer(_VideoRoutesMixin):
 
             if request.prompt_token_ids is not None:
                 mm_data, mm_embeddings = await mm_coroutines
-            if mm_embeddings:
-                raise ValueError("Cannot use multimodal embeddings as input")
             if mm_data is not None:
                 self._attach_multimodal_data(prompt, request, mm_data,
                                              mm_item_order)
