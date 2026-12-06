@@ -22,7 +22,7 @@ from tensorrt_llm._torch.pyexecutor.model_loader import (
     construct_checkpoint_loader,
     load_model_from_auto_load_format,
 )
-from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+from tensorrt_llm.llmapi.llm_args import CheckpointIOPolicy, TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
@@ -73,7 +73,7 @@ def test_auto_load_populates_beam_target_once():
         model_config=Mock(),
         model=model,
         mapping=Mapping(),
-        llm_args=None,
+        llm_args=SimpleNamespace(checkpoint_io_policy=CheckpointIOPolicy.AUTO),
         spec_config=None,
         source_identity=None,
         qualification=None,

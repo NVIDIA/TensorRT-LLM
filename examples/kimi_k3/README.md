@@ -162,6 +162,30 @@ sbatch --partition=PARTITION --account=ACCOUNT --time=04:00:00 \
     SCRIPT --model MODEL --image IMAGE
 ```
 
+### Optional Model Streamer weight loading
+
+This prototype feature uses NVIDIA DSX AI Factory
+[Model Streamer](https://github.com/dsx-ai-factory/model-streamer) for faster
+weight loading. Need to install runai-model-streamer 0.17.2 or later in
+`.venv-3.12`:
+
+```bash
+.venv-3.12/bin/python -m pip install "runai-model-streamer>=0.17.2,<0.18"
+```
+
+Set `checkpoint_io_policy: model_streamer` in the `trtllm-serve --config`
+YAML to use the Kimi K3 streamer. Keep `load_format: AUTO` and
+`checkpoint_format: HF` (their defaults).
+
+```yaml
+checkpoint_io_policy: model_streamer
+load_format: AUTO
+checkpoint_format: HF
+```
+
+The streamer reads only tensors needed by the ranks on each node and uses
+node-local distributed streaming.
+
 ## Troubleshooting
 
 ### The job reaches its time limit

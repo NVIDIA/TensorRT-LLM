@@ -33,6 +33,7 @@ distro==1.9.0
 # (pyyaml issue #891).
 pyyaml>=6.0.1,<6.0.3
 requests>=2.32.4,<3
+runai-model-streamer>=0.17.2,<0.18
 boto3
 einops
 lpips

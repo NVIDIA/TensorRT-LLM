@@ -36,6 +36,8 @@ reuses everything numerically identical from the K2.5 implementation:
     text backbone         | DeepseekV3ForCausalLM      | KimiLinearForCausalLM
 """
 
+from __future__ import annotations
+
 import copy
 from typing import TYPE_CHECKING, Any, Optional, Tuple
 
@@ -55,9 +57,12 @@ from ..model_config import ModelConfig
 from ..modules.linear import Linear, TensorParallelMode
 from ..modules.mlp import MLP
 from ..pyexecutor.config_utils import resolve_hf_torch_dtype
+from .checkpoints.model_streamer.model_loading import ModelStreamerPlan
 from .kimi_k3_processor_utils import KimiK3TokenIdExpansionMixin
 from .modeling_kimi_k25 import (
     _MEDIA_PLACEHOLDER_TOKEN_ID,
+    _PROJECTOR_WEIGHT_PREFIXES,
+    _VISION_WEIGHT_PREFIXES,
     DISAGG,
     KimiK25ForConditionalGeneration,
     KimiK25InputProcessor,
@@ -464,8 +469,8 @@ class KimiK3ForConditionalGeneration(KimiK25ForConditionalGeneration):
 
     Reuses the K2.5 wrapper's spec-dec / weight-loading property forwarding,
     :meth:`forward`, and :meth:`load_weights` (which builds the tower through
-    ``_VISION_MODEL_CLS``); only ``__init__`` differs (vision encoder + text
-    backbone classes).
+    ``_VISION_MODEL_CLS``). It changes ``__init__`` (vision encoder + text
+    backbone classes) and adds :meth:`plan_model_streamer_load`.
     """
 
     # fmt: off
@@ -530,10 +535,10 @@ class KimiK3ForConditionalGeneration(KimiK25ForConditionalGeneration):
         self.model_config = model_config
         self._vlm_pretrained_config = config
 
-        # --- Vision encoder (deferred under MetaInitMode, recreated in
-        # load_weights) ---
+        # --- Vision encoder (deferred under MetaInitMode; _ensure_mm_encoder()
+        # builds it before its weights load) ---
         self.mm_encoder = None
-        if not DISAGG:
+        if not DISAGG and not model_config.disable_mm_encoder:
             try:
                 mm_encoder = self._VISION_MODEL_CLS(model_config)
                 if _has_meta_tensors(mm_encoder):
@@ -542,6 +547,11 @@ class KimiK3ForConditionalGeneration(KimiK25ForConditionalGeneration):
                     self.mm_encoder = mm_encoder
             except MetaInitException:
                 logger.info("Vision encoder deferred to load_weights() (MetaInitMode active)")
+        elif model_config.disable_mm_encoder:
+            logger.info(
+                f"{type(self).__name__}: multimodal encoder disabled "
+                "(disable_mm_encoder=True); serving text-only requests."
+            )
 
         text_model_config = copy.copy(model_config)
         assert hasattr(config, "text_config"), "Kimi K3 config must have text_config"
@@ -584,3 +594,42 @@ class KimiK3ForConditionalGeneration(KimiK25ForConditionalGeneration):
     # load_weights is inherited from KimiK25ForConditionalGeneration: the
     # MetaInitMode deferral/recreation logic is identical and constructs the
     # tower via _VISION_MODEL_CLS, which this class overrides above.
+
+    def plan_model_streamer_load(self, checkpoint_keys: set[str]) -> ModelStreamerPlan:
+        """Tell the streaming code which text and vision tensors to stream and how to load them.
+
+        Called by `load_weights_with_model_streamer` for
+        ``checkpoint_io_policy="model_streamer"``. Takes the text model's plan
+        from `KimiLinearForCausalLM.plan_model_streamer_load()` and adds one
+        group with every vision and projector tensor, which
+        ``mm_encoder.load_weights()`` loads together. Every rank loads its vision
+        encoder along with text encoder, replicated or TP-sharded, from the full vision tensors.
+
+        Without a vision encoder (``disable_mm_encoder`` or disaggregated
+        serving), the plan holds only the text tensors.
+
+        Args:
+            checkpoint_keys: names of all tensors in the checkpoint, e.g.
+                ``{"language_model.lm_head.weight", "vision_tower.<name>", "mm_projector.<name>", ...}``.
+
+        Raises:
+            KeyError: If the model has a vision encoder but the checkpoint has
+                no vision tensors.
+        """
+        plan: ModelStreamerPlan = self.llm.plan_model_streamer_load(checkpoint_keys)
+        # Build the vision encoder if meta init deferred it.
+        self._ensure_mm_encoder()
+        if self.mm_encoder is not None:
+            # Name prefixes of vision encoder and projector tensors.
+            vision_prefixes = (*_VISION_WEIGHT_PREFIXES, *_PROJECTOR_WEIGHT_PREFIXES)
+            vision_keys: set[str] = {
+                key for key in checkpoint_keys if key.startswith(vision_prefixes)
+            }
+            if not vision_keys:
+                raise KeyError(
+                    "Kimi K3 Model Streamer found no checkpoint tensors starting with "
+                    f"{list(vision_prefixes)}. Set disable_mm_encoder: true to load "
+                    "only the language model."
+                )
+            plan.groups.append((vision_keys, self.mm_encoder.load_weights))
+        return plan
