@@ -5580,14 +5580,14 @@ xml = ["lxml (>=6.0.0)"]
 
 [[package]]
 name = "pangu"
-version = "6.1.0"
+version = "7.0.0"
 description = "Paranoid text spacing for good readability, to automatically insert whitespace between CJK (Chinese, Japanese, Korean) and half-width characters (alphabetical letters, numerical digits and symbols)."
 optional = false
 python-versions = ">=3.8"
 groups = ["main"]
 files = [
-    {file = "pangu-6.1.0-py3-none-any.whl", hash = "sha256:39e06483e647da65b4600d2804a208c4f599f14396b0a1fe491b59717a371a58"},
-    {file = "pangu-6.1.0.tar.gz", hash = "sha256:ac6f361aedc0da8706518c4eb515d81d81825d4ae0b3bfba22f7817b0c7d8362"},
+    {file = "pangu-7.0.0-py3-none-any.whl", hash = "sha256:b20afc8f6b38555962e79a688ae6581fd60f1c56d6a6842d6b714d73c4424c9d"},
+    {file = "pangu-7.0.0.tar.gz", hash = "sha256:e8e6ad4cc87573c78e623a4b0295717ca69fdf528a8830724df63c48926428b8"},
 ]
 
 [[package]]
