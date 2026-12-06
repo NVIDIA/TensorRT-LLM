@@ -262,6 +262,8 @@ class VCQuantAttentionConfig(BaseQuantAttentionConfig):
 
 
 _DECO_MAX_COMPENSATION_CHANNELS = 128
+DeCoChannels = Annotated[int, Field(ge=0, multiple_of=16, strict=True)]
+DeCoSampleRate = Annotated[float, Field(gt=0.0, le=1.0, strict=True, allow_inf_nan=False)]
 
 
 class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
@@ -295,10 +297,8 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
             "on every supported GPU; nvfp4 is a block-scaled format, on SM120."
         ),
     )
-    q_channels: Optional[int] = Field(
+    q_channels: Optional[DeCoChannels] = Field(
         None,
-        ge=0,
-        multiple_of=16,
         status="prototype",
         description=(
             "Compensation channels of the Q-residual term, a multiple of 16; 0 drops the "
@@ -306,10 +306,8 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
             "32 of 64, or 64 of 128."
         ),
     )
-    k_channels: Optional[int] = Field(
+    k_channels: Optional[DeCoChannels] = Field(
         None,
-        ge=0,
-        multiple_of=16,
         status="prototype",
         description=(
             "Compensation channels of the K-residual term, a multiple of 16; 0 drops the "
@@ -339,22 +337,16 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
             "and audio group receives the remaining weight. A sole valid group receives weight 1."
         ),
     )
-    q_sample_rate: float = Field(
+    q_sample_rate: DeCoSampleRate = Field(
         1 / 64,
-        gt=0.0,
-        le=1.0,
-        strict=True,
         status="prototype",
         description=(
             "Fraction of the full sequence length, including padding, used to set the Q Gram "
             "sample budget. In tagged sequences the budget applies to visual rows."
         ),
     )
-    k_sample_rate: float = Field(
+    k_sample_rate: DeCoSampleRate = Field(
         1 / 64,
-        gt=0.0,
-        le=1.0,
-        strict=True,
         status="prototype",
         description=(
             "Fraction of the full sequence length, including padding, used to set the K Gram "
@@ -364,6 +356,7 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
     min_sample_rows: Optional[int] = Field(
         1024,
         ge=1,
+        strict=True,
         status="prototype",
         description=(
             "Minimum sample budget per Gram matrix. Tagged sequences use at most the available "
@@ -371,14 +364,6 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
             "to null to use twice the channels of the larger compensation term, at least 64."
         ),
     )
-
-    @field_validator("q_channels", "k_channels", "min_sample_rows", mode="before")
-    @classmethod
-    def _require_integer_number(cls, value: object) -> object:
-        # JSON Schema accepts whole numbers such as 32.0 as integers.
-        if isinstance(value, (bool, str, bytes, bytearray)):
-            raise ValueError("expected an integer")
-        return value
 
     @model_validator(mode="after")
     def _validate_deco_attention(self) -> "DeCoQuantAttentionConfig":

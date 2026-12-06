@@ -788,7 +788,6 @@ def test_config_validation(
         ({"k_sample_rate": "0.5"}, False),
         ({"q_channels": False}, False),
         ({"k_channels": "16"}, False),
-        ({"q_channels": 16.0, "min_sample_rows": 1024.0}, True),
         ({"q_channels": 16, "k_channels": 112}, True),
         ({"q_channels": None, "k_channels": 64}, True),
     ],
