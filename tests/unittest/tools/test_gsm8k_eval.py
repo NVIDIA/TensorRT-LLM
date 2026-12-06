@@ -927,6 +927,7 @@ with open(sys.argv[1], 'a') as lock:
                 str(tmp_path / ".lock"),
             ],
             check=False,
+            timeout=60,
         )
         assert child.returncode == 23
         with pytest.raises(runner.EvaluationError, match="already in use"):

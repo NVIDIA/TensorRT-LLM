@@ -3128,7 +3128,8 @@ def test_deep_gemm_jit_share_builds_each_kernel_once(tmp_path, monkeypatch):
                               argv,
                               env=dict(env, **extra_env),
                               capture_output=True,
-                              text=True)
+                              text=True,
+                              timeout=60)
 
     def builds() -> int:
         return calls.read_text().count("--cubin") if calls.exists() else 0
@@ -3197,7 +3198,8 @@ def test_deep_gemm_jit_share_builds_here_when_the_directory_fails(
                          argv,
                          env=env,
                          capture_output=True,
-                         text=True)
+                         text=True,
+                         timeout=60)
     assert run.returncode == 0, run.stderr
     assert output.read_text() == "eno lenrek"
     assert calls.read_text().count("--cubin") == 1

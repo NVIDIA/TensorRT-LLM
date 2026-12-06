@@ -17,12 +17,21 @@
 import asyncio
 import json
 import os
+import selectors
+import signal
+import subprocess
+import sys
 import threading
+import time
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
+import psutil
 import pytest
 from fastapi import APIRouter, FastAPI
 from prometheus_client import REGISTRY
+from test_common.serve import cpu_tests
 from test_common.serve.app_factory import AggConfig, isolated_serve_env
 from test_common.serve.cpu_tests import select_entries
 from test_common.serve.fakes import (
@@ -303,6 +312,512 @@ def test_cpu_tests_selection_keeps_node_ids(tmp_path):
         assert "unittest/serve/test_agents_md.py" in targets
         assert not any(target.startswith("unittest/serve/api/visual_gen/") for target in targets)
         assert not notes, notes
+
+
+@pytest.mark.parametrize(
+    "initial_returncode,expires,interruption_point,expected",
+    [
+        (4, True, None, 4),
+        (0, True, None, 124),
+        (0, False, None, 0),
+        (0, False, "wait", None),
+        (0, False, "publication", None),
+    ],
+)
+def test_cpu_tests_expiration_keeps_running(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    initial_returncode: int,
+    expires: bool,
+    interruption_point: str | None,
+    expected: int | None,
+) -> None:
+    test_path = Path(__file__).resolve().relative_to(cpu_tests.REPO_ROOT / "tests")
+    targets = [
+        f"{test_path}::test_cpu_tests_selection",
+        f"{test_path}::test_cpu_tests_selection_keeps_node_ids",
+        f"{test_path}::test_scripted_chat_non_streaming",
+    ]
+    cpu_list = tmp_path / "l0_cpu.yml"
+    cpu_list.write_text("l0_cpu:\n- tests:\n" + "".join(f"  - {target}\n" for target in targets))
+    monkeypatch.setattr(cpu_tests, "select_entries", partial(cpu_tests.select_entries, cpu_list))
+    entries, _ = cpu_tests.select_entries()
+    attempted = []
+    workers = []
+    unpublished_workers = []
+    real_popen = subprocess.Popen
+    ready = tmp_path / "workers.json"
+    writer_open = tmp_path / "pid-writer-open"
+    writer_release = tmp_path / "pid-writer-release"
+    real_monotonic = time.monotonic
+    elapsed_seconds = 0.0
+
+    class BoundedSelector(selectors.DefaultSelector):
+        def select(self, timeout=None):
+            nonlocal elapsed_seconds
+            assert timeout is not None and 0 < timeout <= 1
+            if len(attempted) == 2 and interruption_point == "wait":
+                raise KeyboardInterrupt
+            result = super().select(min(timeout, 0.2))
+            if len(attempted) == 2 and expires and not result:
+                elapsed_seconds += 3600
+            return result
+
+    monkeypatch.setattr(
+        cpu_tests,
+        "time",
+        SimpleNamespace(monotonic=lambda: real_monotonic() + elapsed_seconds),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        cpu_tests,
+        "selectors",
+        SimpleNamespace(DefaultSelector=BoundedSelector, EVENT_READ=selectors.EVENT_READ),
+    )
+
+    def launch(command: list[str], **kwargs: object) -> subprocess.Popen:
+        if len(attempted) == 2:
+            assert all(
+                not worker.is_running() or worker.status() == psutil.STATUS_ZOMBIE
+                for worker in workers
+            ), "a timed-out entry left a worker alive before the next entry"
+        script = f"import sys; sys.exit({initial_returncode if not attempted else 0})"
+        if len(attempted) == 1 and (expires or interruption_point is not None):
+            script = (
+                "import json, signal, subprocess, sys\n"
+                "from pathlib import Path\n"
+                "workers = [subprocess.Popen([sys.executable, '-c', "
+                "'import signal; signal.pause()'], start_new_session=detached) "
+                "for detached in (False, True)]\n"
+                f"temporary = Path({str(ready.with_suffix('.json.tmp'))!r})\n"
+                "with temporary.open('w') as stream:\n"
+                f"    Path({str(writer_open)!r}).touch()\n"
+                "    import time\n"
+                "    deadline = time.monotonic() + 20\n"
+                f"    while not Path({str(writer_release)!r}).exists():\n"
+                "        assert time.monotonic() < deadline\n"
+                "        time.sleep(0.01)\n"
+                "    stream.write(json.dumps([worker.pid for worker in workers]))\n"
+                f"temporary.replace({str(ready)!r})\n"
+                "signal.pause()\n"
+            )
+        assert command[2] == "--entry-owner"
+        process = real_popen([*command[:4], sys.executable, "-c", script], **kwargs)
+        attempted.append(process)
+        if len(attempted) == 2 and (expires or interruption_point is not None):
+            deadline = time.monotonic() + 20
+            while (
+                not writer_open.exists() and process.poll() is None and time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
+            assert writer_open.exists()
+            assert not ready.exists(), "a partially written PID file became visible"
+            if interruption_point == "publication":
+                payloads = psutil.Process(process.pid).children()
+                assert len(payloads) == 1
+                unpublished_workers.extend(payloads[0].children())
+                assert len(unpublished_workers) == 2
+                raise KeyboardInterrupt
+            writer_release.touch()
+            while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists()
+            workers.extend(psutil.Process(pid) for pid in json.loads(ready.read_text()))
+        return process
+
+    monkeypatch.setenv("LLM_MODELS_ROOT", str(tmp_path))
+    monkeypatch.setattr(cpu_tests.subprocess, "Popen", launch)
+    try:
+        if interruption_point is not None:
+            with pytest.raises(KeyboardInterrupt):
+                cpu_tests.main([])
+        else:
+            assert cpu_tests.main([]) == expected
+        assert all(
+            not worker.is_running() or worker.status() == psutil.STATUS_ZOMBIE for worker in workers
+        )
+    finally:
+        for process in attempted:
+            if process.returncode is None:
+                try:
+                    workers.extend(psutil.Process(process.pid).children(recursive=True))
+                except psutil.NoSuchProcess:
+                    pass
+        for worker in workers:
+            try:
+                worker.kill()
+            except psutil.NoSuchProcess:
+                pass
+        for process in attempted:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=20)
+        psutil.wait_procs(workers, timeout=5)
+    if interruption_point == "publication":
+        assert len(unpublished_workers) == 2
+        assert all(
+            not worker.is_running() or worker.status() == psutil.STATUS_ZOMBIE
+            for worker in unpublished_workers
+        )
+    assert len(attempted) == (2 if interruption_point is not None else len(entries))
+    assert ("timed out" in capfd.readouterr().err) is expires
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires POSIX process groups")
+@pytest.mark.parametrize(
+    "interruption_point",
+    ["launch", "wait", "cleanup", "leader-exit", "leader-sigkill", "cleanup-error"],
+)
+def test_cpu_tests_group_sigterm_stops_owned_processes(
+    tmp_path: Path, interruption_point: str
+) -> None:
+    source = tmp_path / "source"
+    tests_root = source / "tests"
+    runner = tests_root / "test_common" / "serve" / "cpu_tests.py"
+    runner.parent.mkdir(parents=True)
+    runner.write_text(Path(cpu_tests.__file__).read_text())
+    serve_tests = tests_root / "unittest" / "serve"
+    serve_tests.mkdir(parents=True)
+    cpu_list = tests_root / "integration" / "test_lists" / "test-db" / "l0_cpu.yml"
+    cpu_list.parent.mkdir(parents=True)
+    cpu_list.write_text(
+        "l0_cpu:\n- tests:\n  - unittest/serve/test_first.py\n  - unittest/serve/test_second.py\n"
+    )
+    ready = tmp_path / "owned-processes.json"
+    next_entry = tmp_path / "next-entry-ran"
+    writer_open = tmp_path / "pid-writer-open"
+    writer_release = tmp_path / "pid-writer-release"
+    (serve_tests / "test_first.py").write_text(
+        "import json, os, signal, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "import pytest\n"
+        "@pytest.mark.cpu_only\n"
+        "def test_wait():\n"
+        "    workers = [subprocess.Popen([sys.executable, '-c', "
+        "'import signal; signal.pause()'], start_new_session=detached) "
+        "for detached in (False, True)]\n"
+        f"    temporary = Path({str(ready.with_suffix('.json.tmp'))!r})\n"
+        "    with temporary.open('w') as stream:\n"
+        f"        Path({str(writer_open)!r}).touch()\n"
+        "        deadline = time.monotonic() + 20\n"
+        f"        while not Path({str(writer_release)!r}).exists():\n"
+        "            assert time.monotonic() < deadline\n"
+        "            time.sleep(0.01)\n"
+        "        stream.write(json.dumps([os.getpid(), *[worker.pid for worker in workers]]))\n"
+        f"    temporary.replace({str(ready)!r})\n"
+        f"    if {interruption_point!r} in ('leader-exit', 'leader-sigkill'):\n"
+        f"        while not Path({str(tmp_path / 'release-entry')!r}).exists():\n"
+        "            assert time.monotonic() < deadline\n"
+        "            time.sleep(0.01)\n"
+        "    else:\n"
+        "        signal.pause()\n"
+    )
+    (serve_tests / "test_second.py").write_text(
+        "from pathlib import Path\n"
+        "import pytest\n"
+        "@pytest.mark.cpu_only\n"
+        "def test_next():\n"
+        f"    Path({str(next_entry)!r}).touch()\n"
+    )
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    (hooks / "sitecustomize.py").write_text(
+        "import os, signal, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        f"if sys.argv[0] == {str(runner)!r}:\n"
+        "    import psutil\n"
+        "    is_owner = sys.argv[1:2] == ['--entry-owner']\n"
+        f"    root = Path({str(tmp_path)!r})\n"
+        "    def wait_for(path):\n"
+        "        deadline = time.monotonic() + 20\n"
+        "        while not path.exists():\n"
+        "            assert time.monotonic() < deadline\n"
+        "            time.sleep(0.01)\n"
+        "    entry_pid = None\n"
+        "    deliveries = 0\n"
+        "    observation_blocked = False\n"
+        "    def observe_entry_wait():\n"
+        "        global observation_blocked\n"
+        f"        if {interruption_point!r} in ('leader-exit', 'leader-sigkill') and not observation_blocked:\n"
+        "            observation_blocked = True\n"
+        "            (root / 'wait-blocked').touch()\n"
+        "            wait_for(root / 'release-observation')\n"
+        "    original_popen = subprocess.Popen\n"
+        "    class ObservedPopen(original_popen):\n"
+        "        def __init__(self, *args, **kwargs):\n"
+        "            global entry_pid\n"
+        "            super().__init__(*args, **kwargs)\n"
+        "            entry_pid = self.pid\n"
+        "            if is_owner:\n"
+        "                return\n"
+        "            original_handler = signal.getsignal(signal.SIGTERM)\n"
+        "            def observed(signum, frame):\n"
+        "                global deliveries\n"
+        "                deliveries += 1\n"
+        "                try:\n"
+        "                    return original_handler(signum, frame)\n"
+        "                finally:\n"
+        "                    (root / f'signal-{deliveries}').touch()\n"
+        "            signal.signal(signal.SIGTERM, observed)\n"
+        "            (root / 'observer-ready').touch()\n"
+        f"            if {interruption_point!r} == 'launch':\n"
+        f"                wait_for(Path({str(ready)!r}))\n"
+        "                (root / 'launch-blocked').touch()\n"
+        "                wait_for(root / 'release-launch')\n"
+        "        def wait(self, *args, **kwargs):\n"
+        "            if self.pid == entry_pid:\n"
+        "                observe_entry_wait()\n"
+        "            return super().wait(*args, **kwargs)\n"
+        "    subprocess.Popen = ObservedPopen\n"
+        "    original_waitid = os.waitid\n"
+        "    def observed_waitid(idtype, pid, options):\n"
+        "        if pid == entry_pid:\n"
+        "            observe_entry_wait()\n"
+        "        return original_waitid(idtype, pid, options)\n"
+        "    os.waitid = observed_waitid\n"
+        "    original_children = psutil.Process.children\n"
+        "    def observed_children(self, *args, **kwargs):\n"
+        "        owns_entry = self.pid == (os.getpid() if is_owner else entry_pid)\n"
+        f"        if is_owner and owns_entry and {interruption_point!r} == 'cleanup-error':\n"
+        "            raise RuntimeError('injected owner cleanup failure')\n"
+        f"        if owns_entry and {interruption_point!r} == 'cleanup':\n"
+        "            (root / 'cleanup-blocked').touch()\n"
+        "            wait_for(root / 'release-cleanup')\n"
+        "        return original_children(self, *args, **kwargs)\n"
+        "    psutil.Process.children = observed_children\n"
+    )
+    environment = dict(
+        os.environ,
+        PYTHONPATH=os.pathsep.join((str(hooks), os.environ.get("PYTHONPATH", ""))),
+        LLM_MODELS_ROOT=str(tmp_path),
+        PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+        PYTEST_ADDOPTS="",
+        PYTEST_PLUGINS="",
+    )
+    owned = []
+    with subprocess.Popen(
+        [sys.executable, str(runner)],
+        env=environment,
+        start_new_session=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    ) as process:
+        try:
+            deadline = time.monotonic() + 20
+            while (
+                not writer_open.exists() and process.poll() is None and time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
+            assert writer_open.exists()
+            assert not ready.exists(), "a partially written PID file became visible"
+            writer_release.touch()
+            while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists()
+            owned = [psutil.Process(pid) for pid in json.loads(ready.read_text())]
+            barrier = tmp_path / (
+                "launch-blocked"
+                if interruption_point == "launch"
+                else "wait-blocked"
+                if interruption_point in ("leader-exit", "leader-sigkill")
+                else "observer-ready"
+            )
+            while not barrier.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert barrier.exists()
+            os.killpg(process.pid, signal.SIGTERM)
+            while not (tmp_path / "signal-1").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert (tmp_path / "signal-1").exists()
+            if interruption_point == "launch":
+                (tmp_path / "release-launch").touch()
+            if interruption_point in ("leader-exit", "leader-sigkill"):
+                if interruption_point == "leader-exit":
+                    (tmp_path / "release-entry").touch()
+                else:
+                    owned[0].kill()
+                while owned[0].status() != psutil.STATUS_ZOMBIE and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert owned[0].status() == psutil.STATUS_ZOMBIE
+                assert all(
+                    worker.is_running() and worker.status() != psutil.STATUS_ZOMBIE
+                    for worker in owned[1:]
+                )
+                (tmp_path / "release-observation").touch()
+            if interruption_point == "cleanup":
+                while not (tmp_path / "cleanup-blocked").exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert (tmp_path / "cleanup-blocked").exists()
+                os.killpg(process.pid, signal.SIGTERM)
+                while not (tmp_path / "signal-2").exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert (tmp_path / "signal-2").exists()
+                (tmp_path / "release-cleanup").touch()
+            process.wait(timeout=30)
+            if interruption_point == "cleanup-error":
+                assert process.returncode == 1, "cleanup failure was reported as cancellation"
+                assert not next_entry.exists()
+            else:
+                assert all(
+                    not child.is_running() or child.status() == psutil.STATUS_ZOMBIE
+                    for child in owned
+                ), "SIGTERM left the entry or an owned worker running"
+                output, _ = process.communicate(timeout=10)
+                assert process.returncode == 128 + signal.SIGTERM, output
+                assert not next_entry.exists(), output
+        finally:
+            try:
+                owned.extend(psutil.Process(process.pid).children(recursive=True))
+            except psutil.NoSuchProcess:
+                pass
+            for child in owned:
+                try:
+                    child.kill()
+                except psutil.NoSuchProcess:
+                    pass
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=10)
+            psutil.wait_procs(owned, timeout=5)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux child ownership")
+@pytest.mark.parametrize(
+    "mode,entry_code,descriptor_floor",
+    [
+        ("cli", 0, 0),
+        ("imported", 0, 0),
+        ("imported", 4, 0),
+        ("imported-handler", 0, 0),
+        ("imported", 0, 1030),
+    ],
+)
+def test_cpu_tests_sigchld_policy(
+    tmp_path: Path, mode: str, entry_code: int, descriptor_floor: int
+) -> None:
+    if descriptor_floor:
+        import resource
+
+        hard_limit = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+        if hard_limit != resource.RLIM_INFINITY and hard_limit < descriptor_floor + 6:
+            pytest.skip("requires high control sockets and space for launcher descriptors")
+    source = tmp_path / "source"
+    tests_root = source / "tests"
+    runner = tests_root / "test_common" / "serve" / "cpu_tests.py"
+    runner.parent.mkdir(parents=True)
+    runner.write_text(Path(cpu_tests.__file__).read_text())
+    serve_tests = tests_root / "unittest" / "serve"
+    serve_tests.mkdir(parents=True)
+    cpu_list = tests_root / "integration" / "test_lists" / "test-db" / "l0_cpu.yml"
+    cpu_list.parent.mkdir(parents=True)
+    cpu_list.write_text("l0_cpu:\n- tests:\n  - unittest/serve/test_entry.py\n")
+    (serve_tests / "test_entry.py").write_text(
+        "import pytest\n"
+        "@pytest.mark.cpu_only\n"
+        "def test_entry():\n"
+        f"    if {entry_code}:\n"
+        f"        pytest.exit('selected entry result', returncode={entry_code})\n"
+    )
+    launcher = tmp_path / "launch.py"
+    policies_checked = tmp_path / "policies-checked"
+    group_signal = tmp_path / "group-signal-attempted"
+    launcher.write_text(
+        "import ctypes, os, resource, runpy, signal, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "def caller_handler(signum, frame):\n"
+        "    pass\n"
+        f"mode = {mode!r}\n"
+        "signal.signal(signal.SIGCHLD, caller_handler if mode == 'imported-handler' else signal.SIG_IGN)\n"
+        f"if mode == 'cli':\n"
+        f"    os.execv(sys.executable, [sys.executable, {str(runner)!r}])\n"
+        "signal.signal(signal.SIGINT, caller_handler)\n"
+        "signal.signal(signal.SIGTERM, caller_handler)\n"
+        "expected = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGCHLD)}\n"
+        "libc = ctypes.CDLL(None, use_errno=True)\n"
+        "def subreaper():\n"
+        "    value = ctypes.c_int()\n"
+        "    assert libc.prctl(37, ctypes.byref(value), 0, 0, 0) == 0\n"
+        "    return value.value\n"
+        "if mode == 'imported-handler':\n"
+        "    assert libc.prctl(36, 1, 0, 0, 0) == 0\n"
+        "original_subreaper = subreaper()\n"
+        "original_limits = resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+        f"if {descriptor_floor}:\n"
+        "    soft_limit, hard_limit = original_limits\n"
+        "    target_limit = 2048 if hard_limit == resource.RLIM_INFINITY else min(2048, hard_limit)\n"
+        "    if soft_limit != resource.RLIM_INFINITY and soft_limit < target_limit:\n"
+        "        resource.setrlimit(resource.RLIMIT_NOFILE, (target_limit, hard_limit))\n"
+        "descriptors = []\n"
+        f"while {descriptor_floor} and (not descriptors or descriptors[-1] < {descriptor_floor}):\n"
+        "    descriptors.append(os.open(os.devnull, os.O_RDONLY))\n"
+        f"namespace = runpy.run_path({str(runner)!r})\n"
+        "original_popen = subprocess.Popen\n"
+        "def assert_policies():\n"
+        "    assert all(signal.getsignal(signum) is handler for signum, handler in expected.items())\n"
+        "    assert subreaper() == original_subreaper\n"
+        "    assert resource.getrlimit(resource.RLIMIT_NOFILE)[1] == original_limits[1]\n"
+        f"    assert {descriptor_floor} or resource.getrlimit(resource.RLIMIT_NOFILE)[0] == original_limits[0]\n"
+        "def checked_popen(*args, **kwargs):\n"
+        "    assert_policies()\n"
+        "    control_fd, = kwargs['pass_fds']\n"
+        f"    assert control_fd > 1030 if {descriptor_floor} else control_fd < 1024\n"
+        "    return original_popen(*args, **kwargs)\n"
+        "subprocess.Popen = checked_popen\n"
+        "original_killpg = os.killpg\n"
+        "def observed_killpg(pgid, signum):\n"
+        "    try:\n"
+        "        os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOHANG | os.WNOWAIT)\n"
+        "    except ChildProcessError:\n"
+        f"        Path({str(group_signal)!r}).touch()\n"
+        "    return original_killpg(pgid, signum)\n"
+        "os.killpg = observed_killpg\n"
+        "try:\n"
+        "    code = namespace['main']([])\n"
+        "    assert_policies()\n"
+        f"    Path({str(policies_checked)!r}).touch()\n"
+        "finally:\n"
+        "    for descriptor in descriptors:\n"
+        "        os.close(descriptor)\n"
+        "sys.exit(code)\n"
+    )
+    environment = dict(
+        os.environ,
+        LLM_MODELS_ROOT=str(tmp_path),
+        PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+        PYTEST_ADDOPTS="",
+        PYTEST_PLUGINS="",
+    )
+    owned = []
+    with subprocess.Popen(
+        [sys.executable, str(launcher)],
+        env=environment,
+        start_new_session=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    ) as process:
+        try:
+            output, _ = process.communicate(timeout=30)
+            assert process.returncode == entry_code, output
+            assert not group_signal.exists(), "cleanup signalled an unowned process group"
+            assert mode == "cli" or policies_checked.exists(), output
+        finally:
+            if process.returncode is None:
+                try:
+                    owned.extend(psutil.Process(process.pid).children(recursive=True))
+                except psutil.NoSuchProcess:
+                    pass
+            for child in owned:
+                try:
+                    child.kill()
+                except psutil.NoSuchProcess:
+                    pass
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=10)
+            psutil.wait_procs(owned, timeout=5)
 
 
 # ---------------------------------------------------------------------------

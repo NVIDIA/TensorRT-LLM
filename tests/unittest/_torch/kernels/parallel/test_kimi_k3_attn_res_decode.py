@@ -441,7 +441,7 @@ def test_pdl_disabled_matches(tmp_path):
     if not utils.TRTLLM_ENABLE_PDL:
         pytest.skip("compares against PDL launches; TRTLLM_ENABLE_PDL=0 is set")
     env = dict(os.environ, TRTLLM_ENABLE_PDL="0")
-    subprocess.run([sys.executable, "-c", script], env=env, check=True)
+    subprocess.run([sys.executable, "-c", script], env=env, check=True, timeout=600)
     expected = pdl_switch_outputs()
     actual = torch.load(result)
     assert len(actual) == len(expected)

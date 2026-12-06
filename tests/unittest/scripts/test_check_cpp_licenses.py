@@ -290,7 +290,7 @@ def test_cli_exit_status_and_paths_outside_cwd(
         command += ["--files", str(path.relative_to(tmp_path))]
     for content, expected in ((HEADER, 0), ("int value;\n", 1)):
         path.write_text(content)
-        result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+        result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=60)
         assert result.returncode == expected, result.stdout + result.stderr
         assert "filecount: 1" in result.stdout
 
