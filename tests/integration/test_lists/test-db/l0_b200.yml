@@ -192,6 +192,8 @@ l0_b200:
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/test_kimi_k3_mla_steps.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/test_modeling_v2_k3_dspark_mla_ops.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/test_modeling_v2_kimi_k3_mla_drafter.py
+  # The Kimi K3.1 family's deterministic GVR top-K kernels on tie-heavy rows (sm_100 / sm_103).
+  - unittest/_torch/modeling_v2/models/kimi_k31/kernels/attention/test_modeling_v2_gvr_topk_decode_tie_rows.py
   # The family's attention-residual CUDA against the built-in ops it was copied from, on the targets' SM.
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/norm/test_attn_res_v1_parity.py
   - unittest/_torch/modules/kimi_k3_attn_res/test_attn_res_op.py
