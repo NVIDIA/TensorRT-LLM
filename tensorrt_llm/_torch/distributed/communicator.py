@@ -1679,24 +1679,39 @@ class TorchDist(Distributed):
             result = reduced.cpu().item()
         return int(result) if isinstance(obj, int) else result
 
+    def _allreduce_scalar(self,
+                          obj: int | float,
+                          op: ReduceOp,
+                          dim: str,
+                          cpu_group=None):
+        if op in self._CUDA_SCALAR_REDUCE_OPS:
+            vote_pg = self._cuda_obj_pg(dim)
+            if vote_pg is not None:
+                return self._cuda_allreduce_scalar(obj, op, vote_pg)
+            # Match _cuda_allreduce_scalar on the CPU fallback path: use a
+            # rank-uniform float64 wire dtype so mixed int/float scalars across
+            # ranks do not mismatch byte widths in Gloo (int64 vs float32).
+            reduced = torch.tensor(float(obj), dtype=torch.float64)
+            dist.all_reduce(reduced, op=reduce_op_to_torch(op), group=cpu_group)
+            result = reduced.item()
+            return int(result) if isinstance(obj, int) else result
+
+        # Bitwise reduce ops (BAND, BOR, BXOR) reject float64 and have no NCCL
+        # support; keep an integer/bool CPU tensor on the Gloo path.
+        reduced = torch.tensor(obj)
+        dist.all_reduce(reduced, op=reduce_op_to_torch(op), group=cpu_group)
+        return reduced.item()
+
     @log_op
     def allreduce(
         self,
         obj: int | float | torch.Tensor,
         op: ReduceOp = ReduceOp.SUM,
     ):
-        is_base_type = isinstance(obj, int) or isinstance(obj, float)
-        if is_base_type:
-            vote_pg = self._cuda_obj_pg("world")
-            if op in self._CUDA_SCALAR_REDUCE_OPS and vote_pg is not None:
-                return self._cuda_allreduce_scalar(obj, op, vote_pg)
-            obj = torch.tensor(obj)
+        if isinstance(obj, (int, float)):
+            return self._allreduce_scalar(obj, op, "world")
 
         dist.all_reduce(obj, op=reduce_op_to_torch(op))
-
-        if is_base_type:
-            obj = obj.item()
-
         return obj
 
     @log_op
@@ -1705,20 +1720,15 @@ class TorchDist(Distributed):
         obj: int | float | torch.Tensor,
         op: ReduceOp = ReduceOp.SUM,
     ):
-        is_base_type = isinstance(obj, int) or isinstance(obj, float)
-        if is_base_type:
-            vote_pg = self._cuda_obj_pg("tp")
-            if op in self._CUDA_SCALAR_REDUCE_OPS and vote_pg is not None:
-                return self._cuda_allreduce_scalar(obj, op, vote_pg)
-            obj = torch.tensor(obj)
+        if isinstance(obj, (int, float)):
+            return self._allreduce_scalar(obj,
+                                          op,
+                                          "tp",
+                                          cpu_group=self.mapping.tp_group_pg)
 
         dist.all_reduce(obj,
                         op=reduce_op_to_torch(op),
                         group=self.mapping.tp_group_pg)
-
-        if is_base_type:
-            obj = obj.item()
-
         return obj
 
     @log_op
