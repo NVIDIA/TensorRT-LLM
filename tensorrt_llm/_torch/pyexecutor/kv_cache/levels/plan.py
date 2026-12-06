@@ -17,6 +17,7 @@ configuration and what the family's KV cache manager class declares (``cache_lev
 from __future__ import annotations
 
 import os
+from copy import copy
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
@@ -622,34 +623,13 @@ def plan_levels(
     )
 
 
-#: The constructor fields of each native tier configuration besides its quota.
-_TIER_FIELDS = {
-    "GpuCacheTierConfig": ("enable_locality_domains",),
-    "HostCacheTierConfig": ("max_quota", "allow_remote_numa_fallback"),
-    "DiskCacheTierConfig": (
-        "path",
-        "num_io_threads",
-        "keep_copy_after_restore",
-        "write_through",
-        "protected_copy_fraction",
-    ),
-}
-
-
-def _tier_with_quota(tier: object, quota: int) -> object:
-    fields = {name: getattr(tier, name) for name in _TIER_FIELDS[type(tier).__name__]}
-    if fields.get("max_quota") is not None:
-        # Each level of a growing host tier keeps its share of the room.
-        fields["max_quota"] = max(quota, int(fields["max_quota"] * quota / max(1, int(tier.quota))))
-    return type(tier)(quota=quota, **fields)
-
-
 def level_plan_tiers(cache_tiers: Sequence[object], plan: LevelPlan) -> Tuple[list, list, list]:
     """Main's tier list split into the plan's levels: (tiers, precisions, native transition cells)."""
     from tensorrt_llm.runtime.kv_cache_manager_v2 import (
         CachePrecision,
         CacheTier,
         GpuCacheTierConfig,
+        HostCacheTierConfig,
     )
 
     hardware_of = {
@@ -663,7 +643,12 @@ def level_plan_tiers(cache_tiers: Sequence[object], plan: LevelPlan) -> Tuple[li
         if spec.hardware is Hardware.GPU and spec.precision is Precision.LO:
             tiers.append(GpuCacheTierConfig(quota=int(spec.quota)))
         else:
-            tiers.append(_tier_with_quota(base[spec.hardware], int(spec.quota)))
+            tier = copy(base[spec.hardware])
+            if isinstance(tier, HostCacheTierConfig) and tier.max_quota is not None:
+                # Split the growing host tier's cap in the same proportion as its initial quota.
+                tier.max_quota = max(spec.quota, tier.max_quota * spec.quota // max(1, tier.quota))
+            tier.quota = spec.quota
+            tiers.append(tier)
         precisions.append(
             CachePrecision.HIGH if spec.precision is Precision.HI else CachePrecision.LOW
         )
