@@ -28,10 +28,17 @@ metadata without checking or downloading the PR diff. `--print-selection` also
 checks diff compatibility and stops. `--prepare DIR` downloads, unpacks, and
 validates its DB, drops that JSON beside it, and prints the two paths consumed
 by CBTS.
+
+Two more serve the native analysis. `--native-inputs DIR --build N` saves its inputs
+beside the DB `--prepare` placed in DIR: the prebuilt imports manifest and the build
+records of build N, each else the newest of an earlier build. `--previous-prebuilt-imports
+FILE` saves the newest prebuilt imports manifest of the last builds, which the x86_64
+post-merge build extends with its revision's.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -49,6 +56,7 @@ from typing import Literal, NoReturn, Optional
 import click
 
 from cbts.coverage.collection.compact_db import validate_database
+from cbts.coverage.selection import native_build, native_prebuilt
 
 # Merged-artifact base for the main-branch L0_PostMerge job.
 ARTIFACT_BASE = "sw-tensorrt-generic/llm-artifacts/LLM/main/L0_PostMerge"
@@ -56,6 +64,14 @@ FULL_TARBALL_NAME = "cbts_pystart_report.tar.gz"
 # sqlite at the tar root, and the selection JSON `prepare` drops beside it.
 DB_NAME = "cbts_touchmap.sqlite"
 META_NAME = "cbts_coverage_db.json"
+# The inputs of the native analysis the post-merge job publishes beside the archives, each
+# with the format the analysis reads: the prebuilt imports manifest of the x86_64 build stage
+# and the build record of each architecture's build stage. `save_native_inputs` saves them
+# beside the DB.
+NATIVE_INPUTS = (
+    (native_prebuilt.MANIFEST_NAME, native_prebuilt.FORMAT),
+    *((native_build.record_name(arch), native_build.FORMAT) for arch in native_build.ARCHS),
+)
 # Per-build metadata carrying `commit=<sha>`; absent on some builds.
 BUILD_INFO_NAME = "build_info.txt"
 
@@ -86,6 +102,8 @@ _FETCH_REJECTED = 3
 _FETCH_TRANSFER_FAILED = 4
 # Cover missing or unsuccessful recent builds.
 _MAX_PROBE = 50
+# The builds searched for each native input, the first one included.
+_NATIVE_INPUTS_PROBE = 10
 # Per-request timeout in seconds, for the small JSON/metadata calls.
 _TIMEOUT = 15
 # Timeout for local Git operations and the small fetches used by the patch check.
@@ -137,7 +155,10 @@ def latest_build_number(jenkins_base: str = _JENKINS_BASE) -> Optional[int]:
 # Exceptions for the read helper's failure exit statuses, with what each status means.
 _HELPER_FAILURES = {
     _FETCH_REJECTED: (ArtifactAuthError, "the location rejected the request"),
-    _FETCH_TRANSFER_FAILED: (ArtifactTransferError, "the transfer failed after retries"),
+    _FETCH_TRANSFER_FAILED: (
+        ArtifactTransferError,
+        "the transfer failed after retries",
+    ),
 }
 
 
@@ -425,7 +446,10 @@ def _compare(base: str, head: str) -> Optional[dict]:
     try:
         return json.loads(data)
     except json.JSONDecodeError as e:
-        print(f"[artifact] compare {base[:10]}...{head[:10]}: bad response: {e}", file=sys.stderr)
+        print(
+            f"[artifact] compare {base[:10]}...{head[:10]}: bad response: {e}",
+            file=sys.stderr,
+        )
         return None
 
 
@@ -438,7 +462,10 @@ def compare_distance(commit: str, branch: str = COVERAGE_BRANCH) -> Optional[int
         # `ahead_by` counts the full range; only the `commits` array is truncated at 250.
         return int(payload["ahead_by"])
     except (KeyError, TypeError, ValueError) as e:
-        print(f"[artifact] compare {commit[:10]}...{branch}: no ahead_by: {e}", file=sys.stderr)
+        print(
+            f"[artifact] compare {commit[:10]}...{branch}: no ahead_by: {e}",
+            file=sys.stderr,
+        )
         return None
 
 
@@ -449,7 +476,10 @@ def merge_base(head: str, branch: str = COVERAGE_BRANCH) -> Optional[str]:
         return None
     sha = (payload.get("merge_base_commit") or {}).get("sha")
     if not sha:
-        print(f"[artifact] compare {branch}...{head[:10]}: no merge_base_commit", file=sys.stderr)
+        print(
+            f"[artifact] compare {branch}...{head[:10]}: no merge_base_commit",
+            file=sys.stderr,
+        )
         return None
     return sha
 
@@ -512,14 +542,20 @@ def _patch_apply_status(
         or checked_out_head.returncode != 0
         or checked_out_head.stdout.decode("ascii", "replace").strip() != pr_head
     ):
-        print(f"[artifact] checked-out revision is not PR head {pr_head[:10]}", file=sys.stderr)
+        print(
+            f"[artifact] checked-out revision is not PR head {pr_head[:10]}",
+            file=sys.stderr,
+        )
         return "unknown"
     with tempfile.TemporaryDirectory(prefix="cbts_patch_check_") as temp_dir:
         temp = Path(temp_dir)
         repo = temp / "repo"
         initialized = _run_git(["init", str(repo)], cwd=temp)
         if initialized is None or initialized.returncode != 0:
-            print("[artifact] could not initialize the patch-check repository", file=sys.stderr)
+            print(
+                "[artifact] could not initialize the patch-check repository",
+                file=sys.stderr,
+            )
             return "unknown"
 
         # The PR head is guaranteed to be the checked-out revision. The base and coverage
@@ -651,7 +687,10 @@ def select_tarball(
         except ArtifactTransferError as e:
             # The helper's message above says why; the probe moves on to an older build.
             print(f"[artifact] {e}", file=sys.stderr)
-            print(f"[artifact] build {b}: coverage archive unreadable; skipped", file=sys.stderr)
+            print(
+                f"[artifact] build {b}: coverage archive unreadable; skipped",
+                file=sys.stderr,
+            )
             unreadable_archives += 1
             continue
         if urls is None:
@@ -721,10 +760,16 @@ def select_build(
         urls = _coverage_archive_urls(build, artifact_base)
     except ArtifactTransferError as e:
         print(f"[artifact] {e}", file=sys.stderr)
-        print(f"[artifact] pinned build {build}: coverage archive unreadable", file=sys.stderr)
+        print(
+            f"[artifact] pinned build {build}: coverage archive unreadable",
+            file=sys.stderr,
+        )
         return None
     if urls is None:
-        print(f"[artifact] pinned build {build}: final coverage report is absent", file=sys.stderr)
+        print(
+            f"[artifact] pinned build {build}: final coverage report is absent",
+            file=sys.stderr,
+        )
         return None
     commit = build_commit(build, artifact_base)
     if not commit:
@@ -866,6 +911,78 @@ def prepare(
     return {"path": str(db), "meta": str(meta)}
 
 
+def save_native_inputs(dest_dir: str, build: int) -> dict[str, Optional[int]]:
+    """Save each of `NATIVE_INPUTS` in `dest_dir`, beside the DB `prepare` placed there."""
+    dest = Path(dest_dir)
+    for name, _ in NATIVE_INPUTS:
+        with contextlib.suppress(OSError):
+            (dest / name).unlink(missing_ok=True)
+    return {name: _save_newest(build, name, fmt, dest / name) for name, fmt in NATIVE_INPUTS}
+
+
+def _save_newest(build: int, name: str, fmt: int, target: Path) -> Optional[int]:
+    """Save as `target` the newest `name` of the format `fmt` of the builds up to `build`."""
+    partial = target.with_name(f"{target.name}.partial")
+    try:
+        target.unlink(missing_ok=True)
+        found = _newest(build, name, fmt)
+        if found is None:
+            print(f"[artifact] no {name} up to build {build}", file=sys.stderr)
+            return None
+        served, content = found
+        if served != build:
+            print(f"[artifact] {name} of build {served}", file=sys.stderr)
+        with contextlib.suppress(UnicodeDecodeError, json.JSONDecodeError):
+            obj = json.loads(content)
+            if isinstance(obj, dict) and obj.get("build") != served:
+                obj["build"] = served
+                content = (json.dumps(obj, indent=1, sort_keys=True) + "\n").encode("utf-8")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        partial.write_bytes(content)
+        partial.replace(target)
+    except OSError as e:
+        print(f"[artifact] {name} not saved as {target}: {e}", file=sys.stderr)
+        with contextlib.suppress(OSError):
+            partial.unlink(missing_ok=True)
+        return None
+    return served
+
+
+def _newest(build: int, name: str, fmt: int) -> Optional[tuple[int, bytes]]:
+    """The newest `name` of the format `fmt` of the `_NATIVE_INPUTS_PROBE` builds to `build`."""
+    for candidate in range(build, max(0, build - _NATIVE_INPUTS_PROBE), -1):
+        try:
+            content = _fetch_build_artifact(_coverage_archive_path(candidate, name))
+        except ArtifactError as e:
+            print(f"[artifact] {e}; no {name}", file=sys.stderr)
+            return None
+        if content is None:
+            continue
+        try:
+            data = json.loads(content)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            data = None
+        if not isinstance(data, dict) or data.get("format") != fmt:
+            print(
+                f"[artifact] build {candidate}: {name} is not of format {fmt}; skipped",
+                file=sys.stderr,
+            )
+            continue
+        return candidate, content
+    return None
+
+
+def previous_prebuilt_imports(target: Path, jenkins_base: str = _JENKINS_BASE) -> Optional[int]:
+    """Save the newest prebuilt imports manifest of the last builds as `target`."""
+    with contextlib.suppress(OSError):
+        target.unlink(missing_ok=True)
+    build = latest_build_number(jenkins_base)
+    if build is None:
+        print("[artifact] could not resolve latest build number", file=sys.stderr)
+        return None
+    return _save_newest(build, native_prebuilt.MANIFEST_NAME, native_prebuilt.FORMAT, target)
+
+
 def _load_paths_json(path: Optional[str]) -> Optional[list[str]]:
     """Load the non-empty JSON list of repository-relative Tier-2 paths."""
     if not path:
@@ -876,7 +993,10 @@ def _load_paths_json(path: Optional[str]) -> Optional[list[str]]:
         print(f"[artifact] residual paths unreadable ({path}): {e}", file=sys.stderr)
         return None
     if not isinstance(data, list) or not data or not all(isinstance(item, str) for item in data):
-        print("[artifact] residual paths must be a non-empty JSON string list", file=sys.stderr)
+        print(
+            "[artifact] residual paths must be a non-empty JSON string list",
+            file=sys.stderr,
+        )
         return None
     return sorted(set(data))
 
@@ -932,6 +1052,23 @@ def _load_paths_json(path: Optional[str]) -> Optional[list[str]]:
     default=None,
     help="JSON list of Tier-2 residual paths; required for the compatibility check",
 )
+@click.option(
+    "--native-inputs",
+    "native_inputs_dir",
+    metavar="DIR",
+    default=None,
+    help="save the inputs of the native analysis in DIR, beside the DB --prepare placed there: "
+    "the prebuilt imports manifest and the build records of --build, each else the newest of "
+    "an earlier build; print {name: build saved or null} as JSON",
+)
+@click.option(
+    "--previous-prebuilt-imports",
+    "previous_prebuilt_imports_file",
+    metavar="FILE",
+    default=None,
+    help="save the newest prebuilt imports manifest of the last builds to FILE and print "
+    "{path, build} as JSON",
+)
 def main(
     resolve_pin_file,
     resolve_build,
@@ -942,10 +1079,34 @@ def main(
     pr_head,
     pr_number,
     paths_json,
+    native_inputs_dir,
+    previous_prebuilt_imports_file,
 ):
     """Resolve which post-merge CBTS touch DBs to use."""
+    native = (native_inputs_dir is not None, previous_prebuilt_imports_file is not None)
+    if any(native):
+        entries = (
+            *native,
+            resolve_pin_file is not None,
+            resolve_build,
+            print_selection,
+            prepare_dir is not None,
+        )
+        if sum(entries) != 1:
+            raise click.UsageError(
+                "exactly one of --resolve-pin / --resolve-build / --print-selection / "
+                "--prepare / --native-inputs / --previous-prebuilt-imports is required"
+            )
+        _run_native_entry_point(native_inputs_dir, previous_prebuilt_imports_file, build)
     if (
-        sum((resolve_pin_file is not None, resolve_build, print_selection, prepare_dir is not None))
+        sum(
+            (
+                resolve_pin_file is not None,
+                resolve_build,
+                print_selection,
+                prepare_dir is not None,
+            )
+        )
         != 1
     ):
         raise click.UsageError(
@@ -970,6 +1131,24 @@ def main(
         for line in str(e).splitlines():
             print(f"[artifact] {line}", file=sys.stderr)
         sys.exit(1)
+
+
+def _run_native_entry_point(
+    native_inputs_dir: Optional[str],
+    previous_prebuilt_imports_file: Optional[str],
+    build: Optional[int],
+) -> NoReturn:
+    """Run the entry point of the native analysis `main` selected and exit with its status."""
+    if native_inputs_dir is not None:
+        if build is None:
+            raise click.UsageError("--native-inputs requires --build")
+        print(json.dumps(save_native_inputs(native_inputs_dir, build)))
+        sys.exit(0)
+    served = previous_prebuilt_imports(Path(previous_prebuilt_imports_file))
+    if served is None:
+        sys.exit(1)
+    print(json.dumps({"path": previous_prebuilt_imports_file, "build": served}))
+    sys.exit(0)
 
 
 def _run_entry_point(

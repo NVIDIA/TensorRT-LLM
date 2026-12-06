@@ -18,6 +18,7 @@
 
 import java.lang.InterruptedException
 import groovy.transform.Field
+import org.jenkinsci.plugins.workflow.steps.FlowInterruptedException
 import com.nvidia.bloom.FailureEvidenceCollector
 import trtllm.FailureClassifier
 import trtllm.exceptions.InfraFailure
@@ -94,6 +95,11 @@ BOLT_PINNED_BRANCH = ""
 // stated rather than inferred; see applyLatestBolt. Empty means unrestricted,
 // which is the behaviour for a job run directly instead of from the pipeline.
 BOLT_CONSUME_TRIPLES = ""
+// Whether a successful build records what it compiled beyond the checkout for the CBTS
+// native analysis, and the x86_64 one also its prebuilt imports manifest (recordCbtsBuild),
+// hoisted from globalVars in launchStages. The post-merge pipeline sets it where CBTS coverage
+// runs; off for a job run directly.
+CBTS_BUILD_RECORD = false
 
 // Literals for easier access.
 @Field
@@ -179,6 +185,8 @@ def BOLT_PUBLISH_VARIANT_KEY = "bolt_publish_variant"
 def BOLT_PROFILE_BRANCH = "bolt_profile_branch"
 @Field
 def BOLT_CONSUME_TRIPLES_KEY = "bolt_consume_triples"
+@Field
+def CBTS_BUILD_RECORD_KEY = "cbts_build_record"
 def globalVars = [
     (GITHUB_PR_API_URL): null,
     (CACHED_CHANGED_FILE_LIST): null,
@@ -196,6 +204,9 @@ def globalVars = [
     (BOLT_PUBLISH_VARIANT_KEY): false,
     (BOLT_PROFILE_BRANCH): "",
     (BOLT_CONSUME_TRIPLES_KEY): "",
+    // Pre-declared so updateMapWithJson() populates it from the parent (see
+    // CBTS_BUILD_RECORD).
+    (CBTS_BUILD_RECORD_KEY): false,
 ]
 
 // TODO: Move common variables to an unified location
@@ -549,9 +560,17 @@ def prepareLLMBuild(pipeline, config, versionOverride)
     if (buildFlags[CPP_TEST_BUNDLE]) {
         artifacts["cpp-tests-${tarName}"] = "cpp-tests-${tarName}"
     }
+    // The CBTS build record describes one build per architecture: the one the tests run.
+    def cbtsArch = null
+    if (CBTS_BUILD_RECORD && config == CONFIG_LINUX_X86_64_VANILLA) {
+        cbtsArch = "x86_64"
+    } else if (CBTS_BUILD_RECORD && config == CONFIG_LINUX_AARCH64) {
+        cbtsArch = "SBSA"
+    }
     def runner = {
         runLLMBuild(
-            pipeline, buildFlags, tarName, is_linux_x86_64, versionOverride, typeCheck, artifacts)
+            pipeline, buildFlags, tarName, is_linux_x86_64, versionOverride, typeCheck, artifacts,
+            cbtsArch)
     }
 
     return [artifacts, runner]
@@ -570,7 +589,8 @@ def matchRetryableBuildFailure(pipeline, Throwable e)
 }
 
 def runLLMBuild(
-    pipeline, buildFlags, tarName, is_linux_x86_64, versionOverride, typeCheck=false, artifacts=null)
+    pipeline, buildFlags, tarName, is_linux_x86_64, versionOverride, typeCheck=false, artifacts=null,
+    cbtsArch=null)
 {
     // Step 1: cloning tekit source code
     sh "pwd && ls -alh"
@@ -656,6 +676,21 @@ def runLLMBuild(
         )
     }
 
+    if (cbtsArch) {
+        // A failed packaging fails the build at once: the CBTS branch is stopped instead of
+        // awaited. That branch never fails the build itself.
+        parallel(
+            "Package": { packageLLMBuild(pipeline, buildFlags, tarName, is_linux_x86_64, artifacts) },
+            "CBTS Build Record": { recordCbtsBuild(pipeline, cbtsArch) },
+            failFast: true
+        )
+    } else {
+        packageLLMBuild(pipeline, buildFlags, tarName, is_linux_x86_64, artifacts)
+    }
+}
+
+def packageLLMBuild(pipeline, buildFlags, tarName, is_linux_x86_64, artifacts)
+{
     // Step 3: packaging wheels into tarfile
     sh "cp ${LLM_ROOT}/build/tensorrt_llm-*.whl TensorRT-LLM/"
     if (buildFlags[CPP_TEST_BUNDLE]) {
@@ -702,6 +737,145 @@ def runLLMBuild(
     // resolveBoltConsume in L0_MergeRequest.groovy.
     if (BOLT_CONSUME_ENABLED) {
         applyLatestBolt(pipeline, tarName, is_linux_x86_64, artifacts)
+    }
+}
+
+// Records, for the CBTS native analysis, what the build just finished compiled beyond the
+// checkout and what the environment this step shares with the build gives the compilers
+// (cbts.command coverage selection native-build-record), and uploads it beside the
+// coverage DB; the x86_64 build then writes the prebuilt imports manifest there too
+// (writeCbtsPrebuiltImportsManifest), whether or not the record was made. It runs beside the
+// packaging and writes nothing the packaging reads, but the build's upload (buildOrCache's
+// "Upload") waits for both, so a slow step delays it, by 15 minutes at most. Without a record
+// the enabled analysis declines every C++ change it walks, the environment not being known,
+// and the enhanced one reads what writes the generated files; without a manifest it counts
+// every prebuilt library as unknown; so every failure or timeout here costs precision only. Each
+// command has its own limit (420 s for the record; 60, 240 and 120 s for the manifest's three),
+// which together leave a minute of the 15 to the install and the uploads: a command past its
+// limit loses its own result, and a manifest that is not written takes with it the third-party
+// roots that would extend it, a step then skipped.
+def recordCbtsBuild(pipeline, String arch)
+{
+    def cbts = "${pwd()}/cbts-build"
+    def pythonPath = "${LLM_ROOT}/jenkins/scripts/cbts:${cbts}/site"
+    boolean interruptionWasActualInsideTimeout = false
+    try {
+        timeout(time: 15, unit: 'MINUTES') {
+            try {
+                stage("CBTS Build Record (${arch})") {
+                    sh "rm -rf '${cbts}' && mkdir -p '${cbts}'"
+                    trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install --no-cache-dir --target '${cbts}/site' -r ${LLM_ROOT}/jenkins/scripts/cbts/requirements.txt")
+                    try {
+                        sh """
+                            PYTHONPATH=${pythonPath} timeout 420 \
+                            python3 -m cbts.command coverage selection native-build-record \
+                                --repo-root ${LLM_ROOT} --build-dir cpp/build --arch ${arch} \
+                                --out '${cbts}/native_build_record_${arch}.json'
+                        """
+                        trtllm_utils.uploadArtifacts("${cbts}/native_build_record_${arch}.json",
+                            trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/cbts-coverage/"), "aws")
+                    } catch (InterruptedException e) {
+                        throw e
+                    } catch (Exception e) {
+                        echo "CBTS build record (${arch}) failed (non-fatal): ${e.toString()}"
+                    }
+                    if (arch == "x86_64") {
+                        writeCbtsPrebuiltImportsManifest(cbts, pythonPath)
+                    }
+                }
+            } catch (FlowInterruptedException e) {
+                interruptionWasActualInsideTimeout = e.isActualInterruption()
+                throw e
+            }
+        }
+    } catch (FlowInterruptedException e) {
+        // Jenkins marks this timeout non-actual only after leaving its own block.
+        if (interruptionWasActualInsideTimeout && !e.isActualInterruption() &&
+            e.causes && e.causes.every { it.class.simpleName == 'ExceededTimeout' }) {
+            echo "CBTS build step (${arch}) timed out (non-fatal): skipping the rest."
+        } else {
+            throw e
+        }
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        echo "CBTS build step (${arch}) failed (non-fatal): ${e.toString()}"
+    }
+}
+
+// Writes the prebuilt imports manifest of the CBTS native analysis
+// (cbts.command coverage selection native-prebuilt-imports) from this build's own files, and
+// uploads it beside the coverage DB: the prebuilt libraries and Git LFS sources the checkout holds,
+// read with nm, and the dependencies CMake fetched and patched into cpp/build/_deps. It extends the
+// newest manifest of the last post-merge builds, so only the objects that one does not record are
+// read; besides that manifest it downloads only the sources of nvtx, eigen and fmt, when it keeps
+// no current record of them (below). Runs inside recordCbtsBuild's time limit; without a manifest
+// every prebuilt library counts as unknown, so every failure here is non-fatal.
+def writeCbtsPrebuiltImportsManifest(String cbts, String pythonPath)
+{
+    // The newest manifest of the last builds, read with jenkins/scripts/fetch_build_artifact.sh,
+    // which authenticates to artifactory.nvidia.com with this netrc. Without one every object is
+    // read again from the checkout, which costs time only.
+    def netrcPath = "${pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
+    try {
+        trtllm_utils.writeArtifactoryNetrc(netrcPath)
+        withEnv([
+            "ARTIFACTORY_NETRC=${netrcPath}",
+            "ARTIFACTORY_CREDENTIAL_ID=${LLM_ARTIFACTS_LOCATIONS.aws.credential}",
+        ]) {
+            sh """
+                PYTHONPATH=${pythonPath} timeout 60 \
+                python3 -m cbts.command coverage selection artifact \
+                    --previous-prebuilt-imports '${cbts}/previous/native_prebuilt_imports.json'
+            """
+        }
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        echo "CBTS previous prebuilt imports manifest unavailable (non-fatal): ${e.toString()}"
+    } finally {
+        sh(label: "Remove Artifactory netrc", script: "rm -f '${netrcPath}'")
+    }
+    try {
+        sh """
+            PYTHONPATH=${pythonPath} timeout 240 \
+            python3 -m cbts.command coverage selection native-prebuilt-imports \
+                --repo-root ${LLM_ROOT} --out '${cbts}/native_prebuilt_imports.json' \
+                --previous '${cbts}/previous/native_prebuilt_imports.json'
+        """
+        trtllm_utils.uploadArtifacts("${cbts}/native_prebuilt_imports.json",
+            trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/cbts-coverage/"), "aws")
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        echo "CBTS prebuilt imports manifest failed (non-fatal): ${e.toString()}"
+        return
+    }
+    // Then the root namespaces of the third-party headers the checkout includes, read where CMake
+    // fetched and patched each dependency for this build, unless the manifest already records them
+    // for the same dependencies and includes. Of those this build does not fetch, nvtx, eigen and
+    // fmt are fetched (a shallow git fetch of each pinned git_tag, a commit for fmt, within 60 s
+    // each and this command's 120 s in all: nvtx and fmt through GITHUB_MIRROR, although the build
+    // would fetch the github.com URLs their entries spell out from GitHub, as it replaces only
+    // ${github_base_url}; eigen from gitlab.com; about 0.1, 3.5 and 0.8 MB), unless this manifest
+    // or the previous one keeps a current record of them; any other is left out. Without them a
+    // run knows none of those namespaces where code may see their headers, so a failure keeps the
+    // manifest uploaded above and costs precision only.
+    try {
+        sh """
+            PYTHONPATH=${pythonPath} timeout 120 \
+            python3 -m cbts.command coverage selection native-prebuilt-imports \
+                --repo-root ${LLM_ROOT} --third-party '${cbts}/native_prebuilt_imports.json' \
+                --deps-dir ${LLM_ROOT}/cpp/build/_deps \
+                --previous '${cbts}/previous/native_prebuilt_imports.json' \
+                --fetch nvtx --fetch eigen --fetch fmt
+        """
+        trtllm_utils.uploadArtifacts("${cbts}/native_prebuilt_imports.json",
+            trtllm_utils.llmArtifactsRepoPath("aws", "${UPLOAD_PATH}/cbts-coverage/"), "aws")
+    } catch (InterruptedException e) {
+        throw e
+    } catch (Exception e) {
+        echo "CBTS third-party namespaces skipped (non-fatal): ${e.toString()}"
     }
 }
 
@@ -946,6 +1120,10 @@ def launchStages(pipeline, cpu_arch, enableFailFast, globalVars)
         if (globalVars[BOLT_CONSUME_TRIPLES_KEY]) {
             BOLT_CONSUME_TRIPLES = globalVars[BOLT_CONSUME_TRIPLES_KEY].toString()
             echo "[bolt-consume] scoped to ${BOLT_CONSUME_TRIPLES}"
+        }
+        if (globalVars[CBTS_BUILD_RECORD_KEY]?.toString() == "true") {
+            CBTS_BUILD_RECORD = true
+            echo "[cbts] the build records what it compiles beyond the checkout"
         }
         // Same reason as boltConsume directly above: boltPublishVariant is not
         // registered on the remote build jobs, so the Parameterized Remote
