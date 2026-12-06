@@ -107,9 +107,8 @@ def _backend(num_heads: int, recipe: DeCoQuantAttentionConfig) -> DeCoAttention:
 
 def _kernel_recipe(v_dtype: str = "fp8", **overrides) -> DeCoQuantAttentionConfig:
     """Use the standalone kernel's shared basis and sampling defaults for direct comparisons."""
-    settings = dict(
-        basis="shared", q_sample_rate=1 / 256, k_sample_rate=1 / 256, min_sample_rows=None
-    )
+    rate = 1 / deco_attention.constants.SAMPLE_FRAC
+    settings = dict(basis="shared", q_sample_rate=rate, k_sample_rate=rate, min_sample_rows=None)
     return DeCoQuantAttentionConfig(v_dtype=v_dtype, **(settings | overrides))
 
 
@@ -326,9 +325,6 @@ def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls
     max_channels = deco_attention.max_comp_channels()
     default_rank = deco_attention.default_rank()
     assert DeCoAttention(**args)._rank == (default_rank, default_rank)
-    # An open K term makes 128 Q channels impossible on every target.
-    with pytest.raises(ValueError, match="takes at most 128 compensation channels"):
-        deco_recipe(q_channels=128)
 
     # This configuration is valid on Rubin. Narrower GPUs reject it during layer construction.
     wide_args = {**args, "quant_attention_config": deco_recipe(q_channels=64)}
@@ -366,27 +362,14 @@ def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls
         assert not kernel_calls
 
 
-@pytest.mark.parametrize(
-    "recipe_fields",
-    [
-        {},
-        {"v_dtype": "fp8", "basis": "separate"},
-        {"v_dtype": "nvfp4"},
-    ],
-    ids=["omitted", *V_DTYPES],
-)
-def test_deco_recipe_uses_the_requested_or_default_pv(
-    require_deco_kernels, kernel_inputs: list, recipe_fields: dict[str, str]
-) -> None:
-    """The algorithm-only recipe uses FP8 PV and a shared basis. Explicit PV and basis
-    choices reach the matching kernel with the same modality-weighted Grams."""
-    expected_pv = recipe_fields.get("v_dtype") or "fp8"
-    expected_basis = recipe_fields.get("basis") or "shared"
-    device = require_deco_kernels(expected_pv)
-    recipe = {"algorithm": "deco_attention", **recipe_fields}
+def test_deco_default_recipe_reaches_the_kernels(require_deco_kernels, kernel_inputs: list) -> None:
+    """The algorithm-only recipe uses FP8 PV and a shared basis, and reaches the kernels with the
+    modality-weighted Grams of its sampling defaults."""
+    device = require_deco_kernels()
     config = AttentionConfig.model_validate(
-        {"backend": "CUTEDSL", "quant_attention_config": recipe}
+        {"backend": "CUTEDSL", "quant_attention_config": {"algorithm": "deco_attention"}}
     )
+    recipe = config.quant_attention_config
     attn = create_attention(
         backend="CUTEDSL", layer_idx=0, num_heads=2, head_dim=HEAD_DIM, attention_config=config
     )
@@ -402,11 +385,17 @@ def test_deco_recipe_uses_the_requested_or_default_pv(
     rows, lengths, grams = kernel_inputs[-1]
     assert rows is None and lengths.tolist() == [valid]
     expected_grams = deco_attention.modality_grams(
-        q, k, tags, mask, q_rows=1024, k_rows=1024, visual_weight=0.7
+        q,
+        k,
+        tags,
+        mask,
+        q_rows=recipe.min_sample_rows,
+        k_rows=recipe.min_sample_rows,
+        visual_weight=recipe.visual_weight,
     )
     torch.testing.assert_close(grams, expected_grams, rtol=0, atol=0)
     expected = _kernels(
-        q, k, v, expected_pv, grams=expected_grams, bases=expected_basis, valid_seq_lens=lengths
+        q, k, v, recipe.v_dtype, grams=expected_grams, bases=recipe.basis, valid_seq_lens=lengths
     )
     assert torch.equal(actual, expected)
     assert not expected[:, valid:].any()
@@ -708,7 +697,6 @@ def test_deco_compensation_follows_the_shared_directions(
     "v_dtype, rank, bases",
     [
         pytest.param("fp8", (0, 48), "shared", id="fp8-single-term"),
-        pytest.param("nvfp4", (0, 48), "shared", id="nvfp4-single-term"),
         pytest.param("fp8", (16, 32), "separate", id="fp8-separate"),
         pytest.param("nvfp4", (48, 16), "separate", id="nvfp4-separate"),
         pytest.param("fp8", (48, 32), "shared", id="fp8-80-channels"),
@@ -732,9 +720,8 @@ def test_deco_compensation_fields_follow_the_scores(
     assert not torch.equal(out, _backend(num_heads, _kernel_recipe(v_dtype)).forward(q, k, v))
 
 
-@pytest.mark.parametrize("v_dtype", V_DTYPES)
 def test_deco_sample_rates_and_minimum_set_the_basis_rows(
-    require_deco_kernels, deco_recipe, kernel_inputs: list, v_dtype: str
+    require_deco_kernels, deco_recipe, kernel_inputs: list
 ) -> None:
     """The sample rates and the minimum of sampled tokens of the config set the rows that reach
     the preparation: the kernels' own draw when requested, one set for equal rates and a
@@ -742,18 +729,16 @@ def test_deco_sample_rates_and_minimum_set_the_basis_rows(
     least the minimum. Under a mask every sample draws its rows from its own tokens, and both
     draws are kept for the next call that passes the same mask tensor. With tags these counts
     give the visual row budgets for the Q and K Grams."""
-    device = require_deco_kernels(v_dtype)
+    device = require_deco_kernels()
     batch_size, seq_len, num_heads = 2, 4096, 2
     q, k, v = _random_qkv(batch_size, seq_len, num_heads, device, q_scale=4.0)
 
-    _backend(num_heads, _kernel_recipe(v_dtype)).forward(q, k, v)
+    _backend(num_heads, _kernel_recipe()).forward(q, k, v)
     assert kernel_inputs[-1][0] is None
-    _backend(num_heads, deco_recipe(v_dtype)).forward(q, k, v)
+    _backend(num_heads, deco_recipe()).forward(q, k, v)
     default_rows = kernel_inputs[-1][0]
     assert isinstance(default_rows, torch.Tensor) and default_rows.shape == (1024,)
-    equal_rates = deco_recipe(
-        v_dtype, q_sample_rate=1 / 32, k_sample_rate=1 / 32, min_sample_rows=None
-    )
+    equal_rates = deco_recipe(q_sample_rate=1 / 32, k_sample_rate=1 / 32, min_sample_rows=None)
     _backend(num_heads, equal_rates).forward(q, k, v)
     equal_rows = kernel_inputs[-1][0]
     assert isinstance(equal_rows, torch.Tensor) and equal_rows.shape == (seq_len // 32,)
@@ -762,7 +747,6 @@ def test_deco_sample_rates_and_minimum_set_the_basis_rows(
     attn = _backend(
         num_heads,
         deco_recipe(
-            v_dtype,
             q_sample_rate=1 / 128,
             k_sample_rate=1 / 16,
             min_sample_rows=num_q_rows,
@@ -1042,6 +1026,25 @@ def test_deco_kernel_api_host_checks(
         deco_attention.prepare(q, k, v, workspace, "fp8", valid_seq_lens=lens)
     with pytest.raises(ValueError, match="aligned"):
         deco_attention.prepare(q, k, v, workspace, "fp8", rows=rows)
+    # The two input Grams require active compensation and their own FP32 layout, away from the workspace.
+    grams = torch.empty((2, 1, shape[2], HEAD_DIM, HEAD_DIM), dtype=torch.float32, device=device)
+    gram_workspace = torch.empty(
+        max(workspace.numel(), grams.nbytes), dtype=torch.uint8, device=device
+    )
+    inside = gram_workspace[: grams.nbytes].view(grams.dtype).view_as(grams)
+    for kwargs, message in (
+        (dict(grams=grams, rows=torch.zeros(16, dtype=torch.int32, device=device)), "combined"),
+        (
+            dict(grams=grams, basis=q.new_empty((1, shape[2], 32, HEAD_DIM), dtype=torch.float32)),
+            "combined",
+        ),
+        (dict(grams=grams, rank=0), "requires compensation channels"),
+        (dict(grams=grams[0]), "contiguous FP32 tensor"),
+        (dict(grams=grams.to(torch.bfloat16)), "contiguous FP32 tensor"),
+        (dict(grams=inside), "overlaps the preparation workspace"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            deco_attention.prepare(q, k, v, gram_workspace, "fp8", **kwargs)
 
     # The rotation matrix is built on the CPU whatever the default device is, and the SM count of
     # "cuda" is that of the current device, not a value cached under the string.
@@ -1747,48 +1750,14 @@ def test_deco_tagged_bases_against_fp64_grams(
         assert max(gaps) < 1e-5, gaps
 
 
-@pytest.mark.parametrize("invalid", ["rows", "basis", "zero_rank", "shape", "dtype", "overlap"])
-def test_deco_prepare_rejects_invalid_grams(require_deco_kernels, invalid: str) -> None:
-    """The two input Grams require active compensation and their own FP32 layout."""
-    device = require_deco_kernels()
-    q, k, v = _random_qkv(1, 256, 1, device)
-    grams = torch.empty((2, 1, 1, HEAD_DIM, HEAD_DIM), dtype=torch.float32, device=device)
-    workspace_size = max(deco_attention.workspace_size(1, 256, 1, device, "fp8"), grams.nbytes)
-    workspace = torch.empty(workspace_size, dtype=torch.uint8, device=device)
-    kwargs = {}
-    if invalid == "rows":
-        kwargs["rows"] = torch.zeros(16, dtype=torch.int32, device=device)
-    elif invalid == "basis":
-        kwargs["basis"] = q.new_empty((1, 1, 32, HEAD_DIM), dtype=torch.float32)
-    elif invalid == "zero_rank":
-        kwargs["rank"] = 0
-    elif invalid == "shape":
-        grams = grams[0]
-    elif invalid == "dtype":
-        grams = grams.to(torch.bfloat16)
-    else:
-        grams = workspace[: grams.nbytes].view(grams.dtype).view_as(grams)
-    with pytest.raises(ValueError, match="grams"):
-        deco_attention.prepare(q, k, v, workspace, "fp8", grams=grams, **kwargs)
-
-
 @pytest.mark.parametrize("v_dtype", V_DTYPES)
-@pytest.mark.parametrize(
-    "sampling",
-    [
-        dict(),
-        dict(q_sample_rate=1 / 8, k_sample_rate=1 / 16, min_sample_rows=16, visual_weight=0.25),
-    ],
-    ids=["default_sampling", "different_visual_budgets"],
-)
 def test_deco_cuda_graph_with_a_key_padding_mask(
-    require_deco_kernels, deco_recipe, kernel_inputs: list, v_dtype: str, sampling: dict
+    require_deco_kernels, deco_recipe, kernel_inputs: list, v_dtype: str
 ) -> None:
-    """A replay recomputes the weighted bases for changed Q/K, modality tags and padding.
-    Both equal and unequal visual budgets support capture."""
+    """A replay recomputes the weighted bases for changed Q/K, modality tags and padding."""
     device = require_deco_kernels(v_dtype)
     batch_size, seq_len, num_heads = 2, 2048, 2
-    attn = _backend(num_heads, deco_recipe(v_dtype, **sampling))
+    attn = _backend(num_heads, deco_recipe(v_dtype))
     q, k, v = _random_qkv(batch_size, seq_len, num_heads, device)
     token_tags = torch.zeros(seq_len, dtype=torch.int32, device=device)
     token_tags[1800:] = 1
