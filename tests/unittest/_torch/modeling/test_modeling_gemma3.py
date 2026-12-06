@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from unittest.mock import patch
 
+import pytest
 import torch
 from _torch.helpers import make_hf_hybrid_cache_for_tests
 from parameterized import parameterized
@@ -24,6 +25,7 @@ from tensorrt_llm._torch.models.checkpoints.hf.gemma3_weight_mapper import \
 from tensorrt_llm._torch.models.modeling_gemma3 import (
     _MIN_COMPACT_IMAGE_MASK_EFFECTIVE_TOKENS, Gemma3ForCausalLM,
     _use_compact_image_mask_for_lengths)
+from tensorrt_llm._torch.models.modeling_gemma3vl import Gemma3VLM
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
     KVCacheManagerV2
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
@@ -755,3 +757,11 @@ class TestGemma3(unittest.TestCase):
             ],
             device=device).bool()
         torch.testing.assert_close(attention_mask, expected_attention_mask)
+
+
+@pytest.mark.cpu_only
+def test_gemma3_vlm_rejects_non_flashinfer_attn_backend() -> None:
+    config = Gemma3Config.from_dict(deepcopy(GEMMA3_27B_CONFIG))
+    model_config = ModelConfig(pretrained_config=config, attn_backend="TRTLLM")
+    with pytest.raises(ValueError, match="requires attn_backend='FLASHINFER'"):
+        Gemma3VLM(model_config)
