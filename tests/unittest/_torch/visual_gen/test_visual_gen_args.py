@@ -439,6 +439,13 @@ class TestAttentionConfigQuantValidation:
                 None,
                 "at most 128 compensation channels",
             ),
+            (
+                "CUTEDSL",
+                107,
+                dict(algorithm="deco_attention", q_channels=80),
+                None,
+                "at most 128 compensation channels",
+            ),
         ],
         ids=[
             "sage_int8_on_sm103",
@@ -471,6 +478,7 @@ class TestAttentionConfigQuantValidation:
             "deco_sage_smoothing",
             "deco_sparse_attention",
             "deco_too_many_channels",
+            "deco_wide_term_with_unset_partner",
         ],
     )
     def test_algorithm_config_rejections(self, backend, sm_ver, quant, sparse, match):
