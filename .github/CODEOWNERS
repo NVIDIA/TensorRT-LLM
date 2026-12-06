@@ -111,6 +111,7 @@
 
 # ===== RUNTIME =====
 /contracts/engine/v1 @NVIDIA/trt-llm-runtime-devs
+/custom_engines @NVIDIA/trt-llm-runtime-devs
 /cpp/include/tensorrt_llm/batch_manager @NVIDIA/trt-llm-runtime-devs
 /cpp/include/tensorrt_llm/common @NVIDIA/trt-llm-runtime-devs
 /cpp/include/tensorrt_llm/executor @NVIDIA/trt-llm-runtime-devs
@@ -158,6 +159,7 @@
 /tests/unittest/_torch/speculative_hw_agnostic @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/contracts @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/executor @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/grpc/engine @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/grpc/openengine @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-dynamo-devs
 /tests/unittest/inputs @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/llmapi @NVIDIA/trt-llm-runtime-devs

@@ -1,0 +1,1492 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Parity, GIL-isolation, coalescing, and backpressure tests for the native C++ nanobind gRPC server."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import threading
+import time
+from collections.abc import AsyncIterator
+
+import grpc
+import pytest
+from conftest import FakeLLM, FakeOutput, FakeRequestHandle, FakeResult
+from google.protobuf.message import Message as ProtoMessage
+from grpc_health.v1 import health_pb2, health_pb2_grpc
+
+from tensorrt_llm.contracts.engine.v1 import bindings as pb
+from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
+from tensorrt_llm.grpc.engine import EngineGrpcServer, NativeEngineTransport, is_native_available
+from tensorrt_llm.grpc.engine.blob_store import BlobServiceServicer, BlobStore
+from tensorrt_llm.grpc.engine.session_servicer import _SessionState
+
+# grpc.aio's CyGRPC poller thread (_poll_wrapper) outlives individual asyncio.run() loops.
+pytestmark = [
+    pytest.mark.cpu_only,
+    pytest.mark.threadleak(enabled=False),
+]
+
+_requires_native = pytest.mark.skipif(
+    not is_native_available(),
+    reason="Native nanobind C++ gRPC module (engine_service / _engine_service_native) not built",
+)
+
+
+async def _run_single_prompt(
+    address: str, prompt_tokens: list[int], max_tokens: int = 4
+) -> tuple[list[int], int]:
+    async with grpc.aio.insecure_channel(address) as ch:
+        stub = grpc_stubs.SessionServiceStub(ch)
+        out_q: asyncio.Queue[ProtoMessage | None] = asyncio.Queue()
+
+        async def _req_iter() -> AsyncIterator[ProtoMessage]:
+            while True:
+                item = await out_q.get()
+                if item is None:
+                    return
+                yield item
+
+        stream = stub.Stream(_req_iter())
+        await out_q.put(
+            pb.session_pb2.ClientMessage(
+                open=pb.session_pb2.SessionOpen(
+                    version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
+                    frontend_label="test-native",
+                )
+            )
+        )
+        accepted = await stream.read()
+        assert accepted.WhichOneof("payload") == "accepted"
+
+        await out_q.put(
+            pb.session_pb2.ClientMessage(
+                submit_batch=pb.session_pb2.SubmitBatch(
+                    requests=[
+                        pb.request_pb2.Request(
+                            handle=101,
+                            prompt_tokens=prompt_tokens,
+                            streaming=True,
+                            stop=pb.request_pb2.StopParams(max_tokens=max_tokens, end_id=2),
+                        )
+                    ],
+                )
+            )
+        )
+
+        tokens: list[int] = []
+        finish_reason = 0
+        while True:
+            msg = await stream.read()
+            if msg == grpc.aio.EOF:
+                break
+            kind = msg.WhichOneof("payload")
+            if kind == "frame":
+                rows = wire_codec.decode_frame(msg.frame)
+                for row in rows:
+                    if row.handle == 101:
+                        tokens.extend(row.tokens)
+                        if row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE:
+                            finish_reason = row.finish
+                            await out_q.put(
+                                pb.session_pb2.ClientMessage(
+                                    progress=pb.session_pb2.Progress(
+                                        consumed_frame_seq=msg.frame.frame_seq
+                                    )
+                                )
+                            )
+                            await out_q.put(None)
+                            return tokens, finish_reason
+                await out_q.put(
+                    pb.session_pb2.ClientMessage(
+                        progress=pb.session_pb2.Progress(consumed_frame_seq=msg.frame.frame_seq)
+                    )
+                )
+        return tokens, finish_reason
+
+
+@_requires_native
+def test_native_cpp_matches_python_parity() -> None:
+    """C++ nanobind gRPC server produces identical outputs and RPC behavior to Python reference."""
+
+    async def _run() -> None:
+        steps = [
+            FakeResult(
+                prompt_token_ids=[1, 2, 3], outputs=[FakeOutput(index=0, token_ids=[11])], iter=1
+            ),
+            FakeResult(
+                prompt_token_ids=[1, 2, 3],
+                outputs=[FakeOutput(index=0, token_ids=[11, 12])],
+                iter=2,
+            ),
+            FakeResult(
+                prompt_token_ids=[1, 2, 3],
+                outputs=[FakeOutput(index=0, token_ids=[11, 12, 13], finish_reason="length")],
+                finished=True,
+                iter=3,
+            ),
+        ]
+
+        llm_py = FakeLLM()
+        llm_cpp = FakeLLM()
+        llm_py.custom_handler = lambda _inp, **_kw: FakeRequestHandle(steps)
+        llm_cpp.custom_handler = lambda _inp, **_kw: FakeRequestHandle(steps)
+
+        srv_py = EngineGrpcServer(
+            "127.0.0.1", 0, llm_py, model="parity-model", server_impl="python"
+        )
+        srv_cpp = EngineGrpcServer("127.0.0.1", 0, llm_cpp, model="parity-model", server_impl="cpp")
+        assert srv_py.server_impl == "python"
+        assert srv_cpp.server_impl == "cpp"
+
+        await srv_py.start()
+        await srv_cpp.start()
+        try:
+            toks_py, fin_py = await _run_single_prompt(srv_py.address, [1, 2, 3], max_tokens=3)
+            toks_cpp, fin_cpp = await _run_single_prompt(srv_cpp.address, [1, 2, 3], max_tokens=3)
+            assert toks_cpp == toks_py == [11, 12, 13]
+            assert fin_cpp == fin_py == pb.common_pb2.FINISH_REASON_LENGTH
+
+            # Verify GetInfo + Health + grpc.health.v1 + BlobService on C++ server.
+            async with grpc.aio.insecure_channel(srv_cpp.address) as ch:
+                ctl = grpc_stubs.ControlServiceStub(ch)
+                hlth = health_pb2_grpc.HealthStub(ch)
+                blob = grpc_stubs.BlobServiceStub(ch)
+
+                info = await ctl.GetInfo(pb.control_pb2.GetInfoRequest())
+                assert info.server.host_build.endswith("-cpp")
+                assert info.capabilities.model.name == "parity-model"
+
+                h_std = await hlth.Check(health_pb2.HealthCheckRequest(service="readiness"))
+                assert h_std.status == health_pb2.HealthCheckResponse.SERVING
+
+                h_ctl = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
+                assert h_ctl.state == pb.control_pb2.HEALTH_STATE_SERVING
+
+                await asyncio.sleep(0.05)
+                load = await ctl.GetLoad(pb.control_pb2.GetLoadRequest())
+                assert load.sampled_at_unix_nanos > 0
+
+                payload = b"hello-native-cpp-blob-payload" * 1024
+
+                async def _upload_chunks() -> AsyncIterator[ProtoMessage]:
+                    yield pb.control_pb2.UploadBlobRequest(
+                        header=pb.control_pb2.UploadBlobHeader(
+                            session_id=77,
+                            total_size=len(payload),
+                        )
+                    )
+                    yield pb.control_pb2.UploadBlobRequest(chunk=payload[:4096])
+                    yield pb.control_pb2.UploadBlobRequest(chunk=payload[4096:])
+
+                up_resp = await blob.UploadBlob(_upload_chunks())
+                assert up_resp.blob.blob_id > 0
+
+                fetched = bytearray()
+                async for chnk in blob.FetchBlob(
+                    pb.control_pb2.FetchBlobRequest(session_id=77, blob_id=up_resp.blob.blob_id)
+                ):
+                    fetched.extend(chnk.data)
+                assert bytes(fetched) == payload
+
+                rel = await blob.ReleaseBlobs(
+                    pb.control_pb2.ReleaseBlobsRequest(
+                        session_id=77, blob_ids=[up_resp.blob.blob_id]
+                    )
+                )
+                assert rel.released_count == 1
+        finally:
+            await srv_py.stop(grace=1.0)
+            await srv_cpp.stop(grace=1.0)
+
+    asyncio.run(_run())
+
+
+@_requires_native
+def test_native_cpp_health_and_load_bypass_gil() -> None:
+    """Verify health and cached GetLoad respond in milliseconds even while the Python GIL is held."""
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        srv = EngineGrpcServer("127.0.0.1", 0, llm, model="gil-test", server_impl="cpp")
+        await srv.start()
+        try:
+            await asyncio.sleep(0.35)
+            addr = srv.address
+
+            results: dict[str, int | float] = {}
+
+            def _probe_from_thread() -> None:
+                time.sleep(0.05)
+                with grpc.insecure_channel(addr) as ch:
+                    hlth = health_pb2_grpc.HealthStub(ch)
+                    ctl = grpc_stubs.ControlServiceStub(ch)
+                    t0 = time.monotonic()
+                    r1 = hlth.Check(health_pb2.HealthCheckRequest(service="readiness"), timeout=1.0)
+                    t1 = time.monotonic()
+                    r2 = ctl.Health(pb.control_pb2.HealthRequest(probe=False), timeout=1.0)
+                    t2 = time.monotonic()
+                    r3 = ctl.GetLoad(pb.control_pb2.GetLoadRequest(), timeout=1.0)
+                    t3 = time.monotonic()
+                    results["std_health_status"] = int(r1.status)
+                    results["std_health_ms"] = (t1 - t0) * 1000.0
+                    results["ctl_health_state"] = int(r2.state)
+                    results["ctl_health_ms"] = (t2 - t1) * 1000.0
+                    results["load_ts"] = int(r3.sampled_at_unix_nanos)
+                    results["load_ms"] = (t3 - t2) * 1000.0
+
+            t = threading.Thread(target=_probe_from_thread)
+            t.start()
+
+            deadline = time.monotonic() + 0.40
+            acc = 0
+            while time.monotonic() < deadline:
+                acc += 1
+            _ = acc
+
+            t.join(timeout=3.0)
+            assert not t.is_alive()
+            assert results["std_health_status"] == health_pb2.HealthCheckResponse.SERVING
+            assert results["ctl_health_state"] == pb.control_pb2.HEALTH_STATE_SERVING
+            assert results["load_ts"] > 0
+            assert results["std_health_ms"] < 150.0
+            assert results["ctl_health_ms"] < 150.0
+            assert results["load_ms"] < 150.0
+        finally:
+            await srv.stop(grace=1.0)
+
+    asyncio.run(_run())
+
+
+@_requires_native
+def test_native_cpp_getload_counters_visible_immediately_without_sleep() -> None:
+    """disagg_counters must sync immediately into the C++ GetLoad snapshot on request acceptance."""
+
+    async def _run() -> None:
+        steps = [
+            FakeResult(
+                prompt_token_ids=[1, 2],
+                outputs=[FakeOutput(index=0, token_ids=[11], finish_reason="length")],
+                finished=True,
+                iter=1,
+            ),
+        ]
+        llm = FakeLLM()
+        llm.custom_handler = lambda _inp, **_kw: FakeRequestHandle(steps)
+        srv = EngineGrpcServer("127.0.0.1", 0, llm, model="counter-sync-test", server_impl="cpp")
+        await srv.start()
+        try:
+            await asyncio.sleep(0.05)
+            async with grpc.aio.insecure_channel(srv.address) as ch:
+                ctl = grpc_stubs.ControlServiceStub(ch)
+                before = await ctl.GetLoad(pb.control_pb2.GetLoadRequest())
+                assert before.disagg.accepted_aggregated == 0
+
+                toks, fin = await _run_single_prompt(srv.address, [1, 2], max_tokens=1)
+                assert toks == [11]
+                assert fin == pb.common_pb2.FINISH_REASON_LENGTH
+
+                after = await ctl.GetLoad(pb.control_pb2.GetLoadRequest())
+                assert after.disagg.accepted_aggregated == 1
+        finally:
+            await srv.stop(grace=1.0)
+
+    asyncio.run(_run())
+
+
+class _FakeNativeMod:
+    """Minimal stand-in for the compiled nanobind module to test bridge dispatch logic on CPU."""
+
+    EVT_SESSION_OPENED = 1
+    EVT_SESSION_MESSAGE = 2
+    EVT_SESSION_CLIENT_EOF = 3
+    EVT_SESSION_CANCELLED = 4
+    EVT_UNARY_CALL = 5
+    EVT_SERVER_STREAM_OPEN = 6
+    EVT_CLIENT_STREAM_MSG = 7
+    EVT_CLIENT_STREAM_EOF = 8
+    EVT_CALL_CANCELLED = 9
+    EVT_SESSION_UNSENT_FRAME = 10
+
+    def __init__(self) -> None:
+        self.configured_sessions: list[tuple[int, int, int, int, int, int, int]] = []
+        self.finished_sessions: list[tuple[int, int, str]] = []
+        self.failed_calls: list[tuple[int, int, str]] = []
+        self.replied_unaries: list[tuple[int, bytes]] = []
+        self.finished_server_streams: list[tuple[int, int, str]] = []
+        self.session_event_responses: list[object] = []
+        self.control_event_responses: list[object] = []
+        self.health_states: list[tuple[int, str, str, int]] = []
+        self.load_snapshots: list[bytes] = []
+
+    def NativeEngineGrpcServer(self, _bind: str, _max_bytes: int, _affinity: str) -> _FakeNativeMod:
+        return self
+
+    @property
+    def port(self) -> int:
+        return 43210
+
+    @property
+    def coalesced_frame_count(self) -> int:
+        return 7
+
+    def set_health_state(
+        self,
+        health_state: int,
+        message: str = "",
+        transfer_backend: str = "",
+        active_handoffs: int = 0,
+    ) -> None:
+        self.health_states.append((health_state, message, transfer_backend, active_handoffs))
+
+    def set_load_snapshot(self, data: bytes) -> None:
+        self.load_snapshots.append(bytes(data))
+
+    def configure_session(
+        self,
+        stream_id: int,
+        max_rows_per_frame: int,
+        max_frame_bytes: int,
+        merge_unconsumed_frames: int,
+        merge_unconsumed_bytes: int,
+        hard_unconsumed_bytes: int,
+        stall_timeout_ms: int,
+    ) -> None:
+        self.configured_sessions.append(
+            (
+                stream_id,
+                max_rows_per_frame,
+                max_frame_bytes,
+                merge_unconsumed_frames,
+                merge_unconsumed_bytes,
+                hard_unconsumed_bytes,
+                stall_timeout_ms,
+            )
+        )
+
+    def take_session_events(self, _timeout: float = 0.2) -> object:
+        if not self.session_event_responses:
+            return None
+        nxt = self.session_event_responses.pop(0)
+        if isinstance(nxt, BaseException):
+            raise nxt
+        return nxt
+
+    def take_control_events(self, _timeout: float = 0.2) -> object:
+        if not self.control_event_responses:
+            return None
+        nxt = self.control_event_responses.pop(0)
+        if isinstance(nxt, BaseException):
+            raise nxt
+        return nxt
+
+    def send_session_message(self, *_args: object) -> bool:
+        return True
+
+    def finish_session(self, stream_id: int, code: int, message: str) -> None:
+        self.finished_sessions.append((stream_id, code, message))
+
+    def fail_call(self, call_id: int, code: int, message: str) -> None:
+        self.failed_calls.append((call_id, code, message))
+
+    def reply_unary(self, call_id: int, data: bytes) -> None:
+        self.replied_unaries.append((call_id, data))
+
+    def send_server_stream(self, _call_id: int, _data: bytes) -> bool:
+        return True
+
+    def finish_server_stream(self, call_id: int, code: int, message: str) -> None:
+        self.finished_server_streams.append((call_id, code, message))
+
+    def stop(self, _grace: float = 1.0) -> None:
+        return None
+
+
+def _make_stub_transport(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    session_servicer: object | None = None,
+    control_servicer: object | None = None,
+    blob_servicer: object | None = None,
+) -> tuple[NativeEngineTransport, _FakeNativeMod]:
+    fake_mod = _FakeNativeMod()
+    monkeypatch.setattr(
+        "tensorrt_llm.grpc.engine.native_server.load_native_module",
+        lambda: fake_mod,
+    )
+
+    class _DummySession:
+        async def Stream(
+            self, req_iter: AsyncIterator[ProtoMessage], _ctx: object
+        ) -> AsyncIterator[ProtoMessage]:
+            async for _ in req_iter:
+                pass
+            if False:
+                yield pb.session_pb2.ServerMessage()
+
+    class _DummyControl:
+        async def GetInfo(self, _req: object, _ctx: object) -> ProtoMessage:
+            return pb.control_pb2.GetInfoResponse()
+
+        async def Health(self, _req: object, _ctx: object) -> ProtoMessage:
+            return pb.control_pb2.HealthResponse()
+
+        async def GetLoad(self, _req: object, _ctx: object) -> ProtoMessage:
+            return pb.control_pb2.LoadInfo()
+
+        async def GetKvCapacity(self, _req: object, _ctx: object) -> ProtoMessage:
+            return pb.control_pb2.KvCapacityResponse()
+
+        async def GetIterationStats(self, _req: object, _ctx: object) -> ProtoMessage:
+            return pb.control_pb2.GetIterationStatsResponse()
+
+        async def GetKvEvents(self, _req: object, _ctx: object) -> ProtoMessage:
+            return pb.stats_pb2.KvEventBatch()
+
+        async def ReleaseHandoffs(self, _req: object, _ctx: object) -> ProtoMessage:
+            return pb.control_pb2.ReleaseHandoffsResponse()
+
+        async def GetTransceiverState(self, _req: object, _ctx: object) -> ProtoMessage:
+            return pb.control_pb2.GetTransceiverStateResponse()
+
+        async def LoraLoad(self, _req: object, _ctx: object) -> ProtoMessage:
+            return pb.control_pb2.LoraLoadResponse()
+
+        async def LoraUnload(self, _req: object, _ctx: object) -> ProtoMessage:
+            return pb.control_pb2.LoraUnloadResponse()
+
+        async def LoraList(self, _req: object, _ctx: object) -> ProtoMessage:
+            return pb.control_pb2.LoraListResponse()
+
+        async def Admin(self, _req: object, _ctx: object) -> ProtoMessage:
+            return pb.control_pb2.AdminResponse()
+
+        async def SubscribeKvEvents(
+            self, _req: object, _ctx: object
+        ) -> AsyncIterator[ProtoMessage]:
+            if False:
+                yield pb.stats_pb2.KvEventBatch()
+
+    blob = blob_servicer or BlobServiceServicer(BlobStore())
+    transport = NativeEngineTransport(
+        bind_address="127.0.0.1:0",
+        session_servicer=session_servicer or _DummySession(),  # type: ignore[arg-type]
+        control_servicer=control_servicer or _DummyControl(),  # type: ignore[arg-type]
+        blob_servicer=blob,  # type: ignore[arg-type]
+    )
+    return transport, fake_mod
+
+
+def test_native_bridge_empty_client_stream_eof_aborts_without_hanging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty UploadBlob stream (EVT_CLIENT_STREAM_EOF before any msg) fails with INVALID_ARGUMENT."""
+
+    async def _run() -> None:
+        transport, fake_mod = _make_stub_transport(monkeypatch)
+        transport._loop = asyncio.get_running_loop()
+
+        transport._dispatch_control_events(
+            [
+                (
+                    fake_mod.EVT_CLIENT_STREAM_EOF,
+                    42,
+                    "/trtllm.engine.v1.BlobService/UploadBlob",
+                    b"",
+                    [],
+                ),
+            ]
+        )
+        for _ in range(10):
+            await asyncio.sleep(0.01)
+            if fake_mod.failed_calls:
+                break
+
+        assert len(fake_mod.failed_calls) == 1
+        call_id, code, details = fake_mod.failed_calls[0]
+        assert call_id == 42
+        assert code == grpc.StatusCode.INVALID_ARGUMENT.value[0]
+        assert "header" in details.lower() or "empty" in details.lower()
+        assert 42 not in transport._client_streams
+
+    asyncio.run(_run())
+
+
+def test_native_bridge_malformed_protobuf_does_not_drop_healthy_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Malformed protobuf in a batch only aborts the bad stream/call; healthy events still dispatch."""
+
+    async def _run() -> None:
+        received_sessions: dict[int, list[int]] = {1: [], 2: []}
+        session_done = asyncio.Event()
+
+        class _RecordingSession:
+            async def Stream(
+                self, req_iter: AsyncIterator[ProtoMessage], _ctx: object
+            ) -> AsyncIterator[ProtoMessage]:
+                async for msg in req_iter:
+                    if msg.WhichOneof("payload") == "progress":
+                        received_sessions[2].append(msg.progress.consumed_frame_seq)
+                        session_done.set()
+                if False:
+                    yield pb.session_pb2.ServerMessage()
+
+        transport, fake_mod = _make_stub_transport(
+            monkeypatch, session_servicer=_RecordingSession()
+        )
+        transport._loop = asyncio.get_running_loop()
+
+        valid_client_msg = pb.session_pb2.ClientMessage(
+            progress=pb.session_pb2.Progress(consumed_frame_seq=9)
+        ).SerializeToString()
+        bad_payload = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
+
+        # 1) Session batch: open stream 1 & 2, corrupt message on stream 1, valid message on stream 2.
+        transport._dispatch_session_events(
+            [
+                (fake_mod.EVT_SESSION_OPENED, 1, "", b"", []),
+                (fake_mod.EVT_SESSION_OPENED, 2, "", b"", []),
+                (fake_mod.EVT_SESSION_MESSAGE, 1, "", bad_payload, []),
+                (fake_mod.EVT_SESSION_MESSAGE, 2, "", valid_client_msg, []),
+            ]
+        )
+        await asyncio.wait_for(session_done.wait(), timeout=2.0)
+        assert received_sessions[2] == [9]
+        assert any(
+            sid == 1 and code == grpc.StatusCode.INVALID_ARGUMENT.value[0]
+            for sid, code, _ in fake_mod.finished_sessions
+        )
+        assert 1 not in transport._session_streams
+        assert 2 in transport._session_streams
+
+        # 2) Control batch: corrupt UploadBlob chunk on call 10, followed by healthy UploadBlob on call 11
+        #    and corrupt unary / server-stream requests.
+        payload = b"ok-blob"
+        hdr_bytes = pb.control_pb2.UploadBlobRequest(
+            header=pb.control_pb2.UploadBlobHeader(session_id=7, total_size=len(payload))
+        ).SerializeToString()
+        chk_bytes = pb.control_pb2.UploadBlobRequest(chunk=payload).SerializeToString()
+
+        transport._dispatch_control_events(
+            [
+                (
+                    fake_mod.EVT_CLIENT_STREAM_MSG,
+                    10,
+                    "/trtllm.engine.v1.BlobService/UploadBlob",
+                    bad_payload,
+                    [],
+                ),
+                (
+                    fake_mod.EVT_CLIENT_STREAM_EOF,
+                    10,
+                    "/trtllm.engine.v1.BlobService/UploadBlob",
+                    b"",
+                    [],
+                ),
+                (
+                    fake_mod.EVT_CLIENT_STREAM_MSG,
+                    11,
+                    "/trtllm.engine.v1.BlobService/UploadBlob",
+                    hdr_bytes,
+                    [],
+                ),
+                (
+                    fake_mod.EVT_CLIENT_STREAM_MSG,
+                    11,
+                    "/trtllm.engine.v1.BlobService/UploadBlob",
+                    chk_bytes,
+                    [],
+                ),
+                (
+                    fake_mod.EVT_CLIENT_STREAM_EOF,
+                    11,
+                    "/trtllm.engine.v1.BlobService/UploadBlob",
+                    b"",
+                    [],
+                ),
+                (
+                    fake_mod.EVT_UNARY_CALL,
+                    12,
+                    "/trtllm.engine.v1.ControlService/GetInfo",
+                    bad_payload,
+                    [],
+                ),
+                (
+                    fake_mod.EVT_SERVER_STREAM_OPEN,
+                    13,
+                    "/trtllm.engine.v1.BlobService/FetchBlob",
+                    bad_payload,
+                    [],
+                ),
+            ]
+        )
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+            if fake_mod.replied_unaries and fake_mod.finished_server_streams:
+                break
+
+        call10_fails = [f for f in fake_mod.failed_calls if f[0] == 10]
+        assert len(call10_fails) == 1
+        assert call10_fails[0][1] == grpc.StatusCode.INVALID_ARGUMENT.value[0]
+        assert any(cid == 11 for cid, _ in fake_mod.replied_unaries)
+        assert any(
+            cid == 12 and code == grpc.StatusCode.INVALID_ARGUMENT.value[0]
+            for cid, code, _ in fake_mod.failed_calls
+        )
+        assert any(
+            cid == 13 and code == grpc.StatusCode.INVALID_ARGUMENT.value[0]
+            for cid, code, _ in fake_mod.finished_server_streams
+        )
+
+        transport._dispatch_session_events([(fake_mod.EVT_SESSION_CLIENT_EOF, 2, "", b"", [])])
+        await asyncio.sleep(0.02)
+
+    asyncio.run(_run())
+
+
+def test_coalesced_frame_seq_max_drains_python_unacked_accounting() -> None:
+    """Preserving max Python frame_seq across coalesced frames drains Python unacked_frames to 0."""
+
+    async def _run() -> None:
+        limits = pb.session_pb2.SessionLimits(
+            max_rows_per_frame=64,
+            max_frame_bytes=1024 * 1024,
+            merge_unconsumed_frames=2,
+            merge_unconsumed_bytes=1024 * 1024,
+            session_hard_unconsumed_bytes=16 * 1024 * 1024,
+            session_stall_timeout_ms=30_000,
+        )
+        sess = _SessionState(
+            servicer=None,  # type: ignore[arg-type]
+            session_id=1,
+            frontend_label="coalesce-test",
+            effective_minor=1,
+            capabilities=pb.capabilities_pb2.Capabilities(),
+            limits=limits,
+            preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+            want_iteration_stats=False,
+        )
+
+        emitted: list[ProtoMessage] = []
+        for step in range(1, 6):
+            sess.enqueue_rows(
+                [
+                    wire_codec.FrameRow(
+                        handle=101,
+                        seq=0,
+                        tokens=[10 + step],
+                        finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+                        row_flags=0,
+                        avg_decoded_tokens_per_iter=float(step) * 0.5 if step % 2 == 1 else None,
+                    )
+                ],
+                iter_no=step,
+            )
+            msg = sess.pop_next_server_message()
+            assert msg is not None and msg.WhichOneof("payload") == "frame"
+            emitted.append(msg.frame)
+
+        assert [f.frame_seq for f in emitted] == [1, 2, 3, 4, 5]
+        assert len(sess.unacked_frames) == 5
+
+        coalesced_wire_seq = max(f.frame_seq for f in emitted[1:])
+        assert coalesced_wire_seq == 5
+
+        sess.advance_progress(emitted[0].frame_seq)
+        assert len(sess.unacked_frames) == 4
+        sess.advance_progress(coalesced_wire_seq)
+        assert len(sess.unacked_frames) == 0
+        assert sess.unacked_bytes == 0
+        assert sess.unconsumed_frames == 0
+        assert not sess.slow_consumer_tripped
+
+    asyncio.run(_run())
+
+
+@_requires_native
+def test_native_cpp_empty_upload_blob_returns_invalid_argument() -> None:
+    """End-to-end C++ native server rejects empty UploadBlob stream without hanging."""
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        srv = EngineGrpcServer("127.0.0.1", 0, llm, model="empty-blob-test", server_impl="cpp")
+        await srv.start()
+        try:
+            async with grpc.aio.insecure_channel(srv.address) as ch:
+                blob = grpc_stubs.BlobServiceStub(ch)
+
+                async def _empty_iter() -> AsyncIterator[ProtoMessage]:
+                    if False:
+                        yield pb.control_pb2.UploadBlobRequest()
+
+                with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                    await asyncio.wait_for(blob.UploadBlob(_empty_iter()), timeout=3.0)
+                assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+        finally:
+            await srv.stop(grace=1.0)
+
+    asyncio.run(_run())
+
+
+@_requires_native
+def test_native_cpp_coalescing_preserves_max_frame_seq_avg_decoded_and_drains_unacked() -> None:
+    """Under C++ frame coalescing, avg_decoded_tokens_per_iter is preserved and unacked_frames drains to 0."""
+
+    async def _run() -> None:
+        num_steps = 12
+        steps = [
+            FakeResult(
+                prompt_token_ids=[1, 2],
+                avg_decoded_tokens_per_iter=(float(s) * 0.25 if s % 2 == 1 else None),
+                outputs=[
+                    FakeOutput(
+                        index=0,
+                        token_ids=[100 + i for i in range(1, s + 1)],
+                        finish_reason="length" if s == num_steps else None,
+                    )
+                ],
+                finished=(s == num_steps),
+                iter=s,
+            )
+            for s in range(1, num_steps + 1)
+        ]
+        llm = FakeLLM()
+        llm.custom_handler = lambda _inp, **_kw: FakeRequestHandle(steps)
+        srv = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            model="coalesce-native-test",
+            server_impl="cpp",
+            limits_overrides={"merge_unconsumed_frames": 2, "merge_unconsumed_bytes": 1},
+        )
+        await srv.start()
+        try:
+            async with grpc.aio.insecure_channel(srv.address) as ch:
+                stub = grpc_stubs.SessionServiceStub(ch)
+                out_q: asyncio.Queue[ProtoMessage | None] = asyncio.Queue()
+
+                async def _req_iter() -> AsyncIterator[ProtoMessage]:
+                    while True:
+                        item = await out_q.get()
+                        if item is None:
+                            return
+                        yield item
+
+                stream = stub.Stream(_req_iter())
+                await out_q.put(
+                    pb.session_pb2.ClientMessage(
+                        open=pb.session_pb2.SessionOpen(
+                            version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
+                            frontend_label="coalesce-native",
+                        )
+                    )
+                )
+                accepted = await stream.read()
+                assert accepted.WhichOneof("payload") == "accepted"
+
+                await out_q.put(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(
+                            requests=[
+                                pb.request_pb2.Request(
+                                    handle=201,
+                                    prompt_tokens=[1, 2],
+                                    streaming=True,
+                                    stop=pb.request_pb2.StopParams(max_tokens=num_steps, end_id=2),
+                                )
+                            ],
+                        )
+                    )
+                )
+
+                # Delay reading briefly so frames accumulate in C++ outbox before draining.
+                await asyncio.sleep(0.05)
+
+                tokens: list[int] = []
+                avgs: list[float | None] = []
+                last_seq = 0
+                while True:
+                    msg = await stream.read()
+                    if msg == grpc.aio.EOF:
+                        break
+                    if msg.WhichOneof("payload") != "frame":
+                        continue
+                    assert msg.frame.frame_seq > last_seq
+                    last_seq = int(msg.frame.frame_seq)
+                    rows = wire_codec.decode_frame(msg.frame)
+                    done = False
+                    for row in rows:
+                        if row.handle == 201:
+                            tokens.extend(row.tokens)
+                            avgs.append(row.avg_decoded_tokens_per_iter)
+                            if row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE:
+                                done = True
+                    if done:
+                        break
+
+                assert tokens == [100 + i for i in range(1, num_steps + 1)]
+                assert len(avgs) == num_steps
+                for idx, val in enumerate(avgs, start=1):
+                    if idx % 2 == 1:
+                        assert val is not None and math.isclose(val, idx * 0.25, rel_tol=1e-6)
+                    else:
+                        assert val is None
+
+                await out_q.put(
+                    pb.session_pb2.ClientMessage(
+                        progress=pb.session_pb2.Progress(consumed_frame_seq=last_seq)
+                    )
+                )
+                await asyncio.sleep(0.05)
+                for sess in srv.session_servicer._sessions.values():
+                    assert len(sess.unacked_frames) == 0
+                    assert sess.unacked_bytes == 0
+                    assert sess.emitted_frame_seq == sess.consumed_frame_seq
+                await out_q.put(None)
+        finally:
+            await srv.stop(grace=1.0)
+
+    asyncio.run(_run())
+
+
+def test_native_bridge_configure_session_preserves_explicit_zero_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """configure_session forwards explicit 0 for disabled limits while keeping positive frame caps."""
+
+    async def _run() -> None:
+        class _AcceptZeroLimitsSession:
+            async def Stream(
+                self, req_iter: AsyncIterator[ProtoMessage], ctx: object
+            ) -> AsyncIterator[ProtoMessage]:
+                yield pb.session_pb2.ServerMessage(
+                    accepted=pb.session_pb2.SessionAccepted(
+                        limits=pb.session_pb2.SessionLimits(
+                            max_rows_per_frame=0,
+                            max_frame_bytes=0,
+                            merge_unconsumed_frames=0,
+                            merge_unconsumed_bytes=0,
+                            session_hard_unconsumed_bytes=0,
+                            session_stall_timeout_ms=0,
+                        )
+                    )
+                )
+                ctx.set_code(grpc.StatusCode.RESOURCE_EXHAUSTED)  # type: ignore[attr-defined]
+                ctx.set_details("session limit reached")  # type: ignore[attr-defined]
+                if False:
+                    async for _ in req_iter:
+                        pass
+
+        transport, fake_mod = _make_stub_transport(
+            monkeypatch, session_servicer=_AcceptZeroLimitsSession()
+        )
+        transport._loop = asyncio.get_running_loop()
+
+        transport._dispatch_session_events([(fake_mod.EVT_SESSION_OPENED, 5, "", b"", [])])
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+            if fake_mod.finished_sessions:
+                break
+
+        assert fake_mod.configured_sessions == [
+            (5, 1024, 16 * 1024 * 1024, 0, 0, 0, 0),
+        ]
+        assert fake_mod.finished_sessions == [
+            (5, grpc.StatusCode.RESOURCE_EXHAUSTED.value[0], "session limit reached"),
+        ]
+
+    asyncio.run(_run())
+
+
+def test_native_bridge_run_unary_cancelled_error_calls_fail_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling an in-flight _run_unary task notifies C++ via fail_call(CANCELLED)."""
+
+    async def _run() -> None:
+        started = asyncio.Event()
+        gate = asyncio.Event()
+
+        class _SlowControl:
+            async def GetInfo(self, _req: object, _ctx: object) -> ProtoMessage:
+                started.set()
+                await gate.wait()
+                return pb.control_pb2.GetInfoResponse()
+
+            async def Health(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.HealthResponse()
+
+            async def GetLoad(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.LoadInfo()
+
+            async def GetKvCapacity(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.KvCapacityResponse()
+
+            async def GetIterationStats(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.GetIterationStatsResponse()
+
+            async def GetKvEvents(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.stats_pb2.KvEventBatch()
+
+            async def ReleaseHandoffs(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.ReleaseHandoffsResponse()
+
+            async def GetTransceiverState(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.GetTransceiverStateResponse()
+
+            async def LoraLoad(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.LoraLoadResponse()
+
+            async def LoraUnload(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.LoraUnloadResponse()
+
+            async def LoraList(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.LoraListResponse()
+
+            async def Admin(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.AdminResponse()
+
+            async def SubscribeKvEvents(
+                self, _req: object, _ctx: object
+            ) -> AsyncIterator[ProtoMessage]:
+                if False:
+                    yield pb.stats_pb2.KvEventBatch()
+
+        transport, fake_mod = _make_stub_transport(monkeypatch, control_servicer=_SlowControl())
+        transport._loop = asyncio.get_running_loop()
+
+        transport._dispatch_control_events(
+            [
+                (
+                    fake_mod.EVT_UNARY_CALL,
+                    77,
+                    "/trtllm.engine.v1.ControlService/GetInfo",
+                    pb.control_pb2.GetInfoRequest().SerializeToString(),
+                    [],
+                )
+            ]
+        )
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        assert len(transport._unary_tasks) == 1
+        task = next(iter(transport._unary_tasks))
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+        assert fake_mod.failed_calls == [
+            (77, grpc.StatusCode.CANCELLED.value[0], "cancelled"),
+        ]
+
+    asyncio.run(_run())
+
+
+def test_native_bridge_server_stream_propagates_non_ok_ctx_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_run_server_stream forwards non-OK ctx.set_code()/set_details() instead of OK."""
+
+    async def _run() -> None:
+        class _StatusBlobServicer:
+            async def ReleaseBlobs(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.ReleaseBlobsResponse()
+
+            async def UploadBlob(self, _req_iter: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.UploadBlobResponse()
+
+            async def FetchBlob(self, _req: object, ctx: object) -> AsyncIterator[ProtoMessage]:
+                ctx.set_code(grpc.StatusCode.NOT_FOUND)  # type: ignore[attr-defined]
+                ctx.set_details("blob missing")  # type: ignore[attr-defined]
+                if False:
+                    yield pb.control_pb2.BlobChunk()
+
+        transport, fake_mod = _make_stub_transport(monkeypatch, blob_servicer=_StatusBlobServicer())
+        transport._loop = asyncio.get_running_loop()
+
+        transport._dispatch_control_events(
+            [
+                (
+                    fake_mod.EVT_SERVER_STREAM_OPEN,
+                    88,
+                    "/trtllm.engine.v1.BlobService/FetchBlob",
+                    pb.control_pb2.FetchBlobRequest(session_id=1, blob_id=9).SerializeToString(),
+                    [],
+                )
+            ]
+        )
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+            if fake_mod.finished_server_streams:
+                break
+
+        assert fake_mod.finished_server_streams == [
+            (88, grpc.StatusCode.NOT_FOUND.value[0], "blob missing"),
+        ]
+
+    asyncio.run(_run())
+
+
+def test_native_bridge_pump_survives_exception_and_dispatches_binary_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pump threads survive transient exceptions and preserve binary *-bin metadata bytes."""
+
+    async def _run() -> None:
+        observed_session_meta: list[tuple[tuple[str, str | bytes], ...]] = []
+        observed_control_meta: list[tuple[tuple[str, str | bytes], ...]] = []
+        session_done = asyncio.Event()
+        control_done = asyncio.Event()
+
+        class _MetaSession:
+            async def Stream(self, _req_iter: object, ctx: object) -> AsyncIterator[ProtoMessage]:
+                observed_session_meta.append(ctx.invocation_metadata())  # type: ignore[attr-defined]
+                session_done.set()
+                if False:
+                    yield pb.session_pb2.ServerMessage()
+
+        class _MetaControl:
+            async def GetInfo(self, _req: object, ctx: object) -> ProtoMessage:
+                observed_control_meta.append(ctx.invocation_metadata())  # type: ignore[attr-defined]
+                control_done.set()
+                return pb.control_pb2.GetInfoResponse()
+
+            async def Health(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.HealthResponse()
+
+            async def GetLoad(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.LoadInfo()
+
+            async def GetKvCapacity(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.KvCapacityResponse()
+
+            async def GetIterationStats(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.GetIterationStatsResponse()
+
+            async def GetKvEvents(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.stats_pb2.KvEventBatch()
+
+            async def ReleaseHandoffs(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.ReleaseHandoffsResponse()
+
+            async def GetTransceiverState(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.GetTransceiverStateResponse()
+
+            async def LoraLoad(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.LoraLoadResponse()
+
+            async def LoraUnload(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.LoraUnloadResponse()
+
+            async def LoraList(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.LoraListResponse()
+
+            async def Admin(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.AdminResponse()
+
+            async def SubscribeKvEvents(
+                self, _req: object, _ctx: object
+            ) -> AsyncIterator[ProtoMessage]:
+                if False:
+                    yield pb.stats_pb2.KvEventBatch()
+
+        transport, fake_mod = _make_stub_transport(
+            monkeypatch,
+            session_servicer=_MetaSession(),
+            control_servicer=_MetaControl(),
+        )
+        transport._loop = asyncio.get_running_loop()
+
+        bin_meta: list[tuple[str, str | bytes]] = [
+            ("x-trace-bin", b"\x80\xff\xfe\x00"),
+            ("x-text", "ok"),
+        ]
+        fake_mod.session_event_responses = [
+            UnicodeDecodeError("utf-8", b"\x80", 0, 1, "transient"),
+            [(fake_mod.EVT_SESSION_OPENED, 11, "", b"", bin_meta)],
+            None,
+        ]
+        fake_mod.control_event_responses = [
+            RuntimeError("transient"),
+            [
+                (
+                    fake_mod.EVT_UNARY_CALL,
+                    12,
+                    "/trtllm.engine.v1.ControlService/GetInfo",
+                    pb.control_pb2.GetInfoRequest().SerializeToString(),
+                    bin_meta,
+                )
+            ],
+            None,
+        ]
+
+        t_sess = threading.Thread(target=transport._pump_session_events, daemon=True)
+        t_ctrl = threading.Thread(target=transport._pump_control_events, daemon=True)
+        t_sess.start()
+        t_ctrl.start()
+
+        await asyncio.wait_for(session_done.wait(), timeout=2.0)
+        await asyncio.wait_for(control_done.wait(), timeout=2.0)
+        t_sess.join(timeout=2.0)
+        t_ctrl.join(timeout=2.0)
+        assert not t_sess.is_alive()
+        assert not t_ctrl.is_alive()
+
+        assert observed_session_meta == [tuple(bin_meta)]
+        assert observed_control_meta == [tuple(bin_meta)]
+
+    asyncio.run(_run())
+
+
+def test_native_bridge_abort_rpc_bypasses_except_exception_and_drains_unsent_handoffs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_AbortRpc inherits BaseException (not swallowed by except Exception) and C++ unsent frames release handoffs."""
+
+    async def _run() -> None:
+        released_batches: list[list[bytes]] = []
+
+        class _CatchAllControl:
+            async def GetInfo(self, _req: object, ctx: object) -> ProtoMessage:
+                try:
+                    await ctx.abort(grpc.StatusCode.INVALID_ARGUMENT, "bad arg")  # type: ignore[attr-defined]
+                except Exception:
+                    await ctx.abort(grpc.StatusCode.INTERNAL, "must not swallow _AbortRpc")  # type: ignore[attr-defined]
+                return pb.control_pb2.GetInfoResponse()
+
+            async def Health(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.HealthResponse()
+
+            async def GetLoad(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.LoadInfo()
+
+            async def GetKvCapacity(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.KvCapacityResponse()
+
+            async def GetIterationStats(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.GetIterationStatsResponse()
+
+            async def GetKvEvents(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.stats_pb2.KvEventBatch()
+
+            async def ReleaseHandoffs(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.ReleaseHandoffsResponse()
+
+            async def GetTransceiverState(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.GetTransceiverStateResponse()
+
+            async def LoraLoad(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.LoraLoadResponse()
+
+            async def LoraUnload(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.LoraUnloadResponse()
+
+            async def LoraList(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.LoraListResponse()
+
+            async def Admin(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.AdminResponse()
+
+            async def SubscribeKvEvents(
+                self, _req: object, _ctx: object
+            ) -> AsyncIterator[ProtoMessage]:
+                if False:
+                    yield pb.stats_pb2.KvEventBatch()
+
+        class _UnsentHandoffSession:
+            async def Stream(self, _req_iter: object, _ctx: object) -> AsyncIterator[ProtoMessage]:
+                yield pb.session_pb2.ServerMessage(
+                    frame=wire_codec.encode_frame(
+                        [wire_codec.FrameRow(handle=1, tokens=[])],
+                        frame_seq=1,
+                        iter_first=1,
+                    )
+                )
+
+            async def release_undelivered_raw_messages(self, raws: list[bytes]) -> int:
+                released_batches.append(list(raws))
+                return len(raws)
+
+        transport, fake_mod = _make_stub_transport(
+            monkeypatch,
+            session_servicer=_UnsentHandoffSession(),
+            control_servicer=_CatchAllControl(),
+        )
+        transport._loop = asyncio.get_running_loop()
+
+        await transport._run_unary(
+            55,
+            "/trtllm.engine.v1.ControlService/GetInfo",
+            pb.control_pb2.GetInfoRequest().SerializeToString(),
+            [],
+        )
+        assert fake_mod.failed_calls[-1] == (
+            55,
+            grpc.StatusCode.INVALID_ARGUMENT.value[0],
+            "bad arg",
+        )
+
+        fake_cpp_unsent = [b"cpp-dropped-frame-bytes"]
+        fake_mod.send_session_message = lambda *_a: False  # type: ignore[method-assign]
+        fake_mod.drain_unsent_session_messages = lambda _sid: list(fake_cpp_unsent)  # type: ignore[attr-defined]
+        transport._dispatch_session_events([(fake_mod.EVT_SESSION_OPENED, 99, "", b"", [])])
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+            if released_batches:
+                break
+        assert len(released_batches) == 1
+        assert fake_cpp_unsent[0] in released_batches[0]
+        assert len(released_batches[0]) == 2
+
+    asyncio.run(_run())
+
+
+def test_native_bridge_clean_ok_skips_drain_and_unsent_event_and_post_stop_safe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Clean Status::OK does not steal outbox frames; EVT_SESSION_UNSENT_FRAME releases handoffs; stop() guards _cpp."""
+
+    async def _run() -> None:
+        drain_called = 0
+        ok_stream_done = asyncio.Event()
+        released_event = asyncio.Event()
+        released_frames: list[bytes] = []
+
+        class _CleanSession:
+            async def Stream(self, _req_iter: object, _ctx: object) -> AsyncIterator[ProtoMessage]:
+                yield pb.session_pb2.ServerMessage(
+                    frame=wire_codec.encode_frame(
+                        [wire_codec.FrameRow(handle=1, tokens=[42])],
+                        frame_seq=1,
+                        iter_first=1,
+                    )
+                )
+                ok_stream_done.set()
+
+            async def release_undelivered_raw_messages(self, raws: list[bytes]) -> int:
+                released_frames.extend(raws)
+                released_event.set()
+                return len(raws)
+
+        transport, fake_mod = _make_stub_transport(
+            monkeypatch,
+            session_servicer=_CleanSession(),
+        )
+        transport._loop = asyncio.get_running_loop()
+
+        def _fail_if_drained(_sid: int) -> list[bytes]:
+            nonlocal drain_called
+            drain_called += 1
+            return [b"should-not-be-drained-on-ok"]
+
+        fake_mod.drain_unsent_session_messages = _fail_if_drained  # type: ignore[attr-defined]
+
+        transport._dispatch_session_events([(fake_mod.EVT_SESSION_OPENED, 77, "", b"", [])])
+        await asyncio.wait_for(ok_stream_done.wait(), timeout=2.0)
+        task = transport._session_streams.get(77)
+        if task is not None:
+            await asyncio.wait_for(task[2], timeout=2.0)
+        assert drain_called == 0
+        assert released_frames == []
+        assert fake_mod.finished_sessions[-1] == (77, 0, "")
+
+        late_inflight_frame = b"late-inflight-handoff-frame"
+        transport._dispatch_session_events(
+            [(fake_mod.EVT_SESSION_UNSENT_FRAME, 77, "", late_inflight_frame, [])]
+        )
+        await asyncio.wait_for(released_event.wait(), timeout=2.0)
+        assert released_frames == [late_inflight_frame]
+
+        await transport.stop(grace=0.1)
+        assert transport._cpp is None
+        assert transport.port == 43210
+        assert transport.coalesced_frame_count == 7
+        transport.set_health_state(3, "dead")
+        transport.set_load_snapshot(pb.control_pb2.LoadInfo())
+        transport._dispatch_session_events([(fake_mod.EVT_SESSION_OPENED, 88, "", b"", [])])
+        transport._dispatch_control_events(
+            [
+                (
+                    fake_mod.EVT_UNARY_CALL,
+                    88,
+                    "/trtllm.engine.v1.ControlService/GetInfo",
+                    b"",
+                    [],
+                )
+            ]
+        )
+
+    asyncio.run(_run())
+
+
+def test_native_bridge_cancelled_stream_reports_cancelled_and_stop_awaits_release_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelled session stream finishes with CANCELLED (not OK); stop() awaits shielded release task."""
+
+    async def _run() -> None:
+        release_started = asyncio.Event()
+        allow_release_finish = asyncio.Event()
+        release_completed = False
+
+        class _SlowReleaseSession:
+            async def Stream(
+                self, req_iter: AsyncIterator[ProtoMessage], _ctx: object
+            ) -> AsyncIterator[ProtoMessage]:
+                async for _ in req_iter:
+                    pass
+                yield pb.session_pb2.ServerMessage(
+                    frame=wire_codec.encode_frame(
+                        [wire_codec.FrameRow(handle=1, tokens=[7])],
+                        frame_seq=1,
+                        iter_first=1,
+                    )
+                )
+
+            async def release_undelivered_raw_messages(self, raws: list[bytes]) -> int:
+                nonlocal release_completed
+                release_started.set()
+                await allow_release_finish.wait()
+                release_completed = True
+                return len(raws)
+
+        transport, fake_mod = _make_stub_transport(
+            monkeypatch,
+            session_servicer=_SlowReleaseSession(),
+        )
+        transport._loop = asyncio.get_running_loop()
+
+        transport._dispatch_session_events([(fake_mod.EVT_SESSION_OPENED, 41, "", b"", [])])
+        transport._dispatch_session_events([(fake_mod.EVT_SESSION_CANCELLED, 41, "", b"", [])])
+        stream_entry = transport._session_streams.get(41)
+        assert stream_entry is not None
+        await asyncio.wait_for(stream_entry[2], timeout=2.0)
+        assert fake_mod.finished_sessions[-1] == (
+            41,
+            grpc.StatusCode.CANCELLED.value[0],
+            "cancelled",
+        )
+
+        fake_mod.send_session_message = lambda *_a: False  # type: ignore[method-assign]
+        transport._dispatch_session_events([(fake_mod.EVT_SESSION_OPENED, 42, "", b"", [])])
+        transport._dispatch_session_events([(fake_mod.EVT_SESSION_CLIENT_EOF, 42, "", b"", [])])
+        await asyncio.wait_for(release_started.wait(), timeout=2.0)
+
+        stop_task = asyncio.create_task(transport.stop(grace=1.0))
+        await asyncio.sleep(0.05)
+        assert not stop_task.done(), "stop() must wait for tracked release_undelivered task"
+        assert release_completed is False
+        allow_release_finish.set()
+        await asyncio.wait_for(stop_task, timeout=2.0)
+        assert release_completed is True
+
+    asyncio.run(_run())
+
+
+def test_native_bridge_closes_generators_on_break_and_reports_cancelled_server_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaking out of Stream/server-stream closes generators immediately; cancelled stream returns CANCELLED."""
+
+    async def _run() -> None:
+        session_finally_ran = False
+        server_finally_ran = False
+
+        class _ClosableSession:
+            async def Stream(self, _req_iter: object, _ctx: object) -> AsyncIterator[ProtoMessage]:
+                nonlocal session_finally_ran
+                try:
+                    yield pb.session_pb2.ServerMessage(
+                        frame=wire_codec.encode_frame(
+                            [wire_codec.FrameRow(handle=1, tokens=[1])],
+                            frame_seq=1,
+                            iter_first=1,
+                        )
+                    )
+                    await asyncio.sleep(10)
+                finally:
+                    session_finally_ran = True
+
+            async def release_undelivered_raw_messages(self, raws: list[bytes]) -> int:
+                return len(raws)
+
+        class _ClosableControl:
+            async def GetInfo(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.GetInfoResponse()
+
+            async def Health(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.HealthResponse()
+
+            async def GetLoad(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.LoadInfo()
+
+            async def GetKvCapacity(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.KvCapacityResponse()
+
+            async def GetIterationStats(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.GetIterationStatsResponse()
+
+            async def GetKvEvents(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.stats_pb2.KvEventBatch()
+
+            async def ReleaseHandoffs(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.ReleaseHandoffsResponse()
+
+            async def GetTransceiverState(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.GetTransceiverStateResponse()
+
+            async def LoraLoad(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.LoraLoadResponse()
+
+            async def LoraUnload(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.LoraUnloadResponse()
+
+            async def LoraList(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.LoraListResponse()
+
+            async def Admin(self, _req: object, _ctx: object) -> ProtoMessage:
+                return pb.control_pb2.AdminResponse()
+
+            async def SubscribeKvEvents(
+                self, _req: object, ctx: object
+            ) -> AsyncIterator[ProtoMessage]:
+                nonlocal server_finally_ran
+                try:
+                    yield pb.stats_pb2.KvEventBatch()
+                    if ctx.cancelled():  # type: ignore[attr-defined]
+                        return
+                    yield pb.stats_pb2.KvEventBatch()
+                finally:
+                    server_finally_ran = True
+
+        transport, fake_mod = _make_stub_transport(
+            monkeypatch,
+            session_servicer=_ClosableSession(),
+            control_servicer=_ClosableControl(),
+        )
+        transport._loop = asyncio.get_running_loop()
+
+        fake_mod.send_session_message = lambda *_a: False  # type: ignore[method-assign]
+        transport._dispatch_session_events([(fake_mod.EVT_SESSION_OPENED, 101, "", b"", [])])
+        entry = transport._session_streams.get(101)
+        assert entry is not None
+        await asyncio.wait_for(entry[2], timeout=2.0)
+        assert session_finally_ran is True
+
+        from tensorrt_llm.grpc.engine.native_server import _NativeServicerContext
+
+        fake_mod.send_server_stream = lambda *_a: False  # type: ignore[method-assign]
+        await transport._run_server_stream(
+            102,
+            "/trtllm.engine.v1.ControlService/SubscribeKvEvents",
+            pb.control_pb2.SubscribeKvEventsRequest().SerializeToString(),
+            _NativeServicerContext([]),
+        )
+        assert server_finally_ran is True
+        assert fake_mod.finished_server_streams[-1] == (
+            102,
+            grpc.StatusCode.CANCELLED.value[0],
+            "cancelled",
+        )
+
+    asyncio.run(_run())

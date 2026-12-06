@@ -94,6 +94,15 @@
       "git_shallow": true
     },
     {
+      "name": "grpc",
+      "git_repository": "https://github.com/grpc/grpc",
+      "git_tag": "v1.80.0",
+      "git_shallow": true,
+      "git_submodules": "third_party/cares/cares;third_party/re2;third_party/zlib",
+      "source_subdir": "dont-add-this-project-with-add-subdirectory",
+      "_comment": "Builds on the abseil-cpp and protobuf entries, so its own abseil-cpp (third_party/abseil-cpp) must match the abseil-cpp entry's tag."
+    },
+    {
       "name": "json",
       "git_repository": "https://github.com/nlohmann/json",
       "git_tag": "v3.12.0",

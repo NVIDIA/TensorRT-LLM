@@ -1,0 +1,2948 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Capabilities synthesis (CAP-01..CAP-21) and pre-admission Request validator.
+
+Implements:
+  - ``build_capabilities(...)`` / ``CapabilitiesBuilder``: constructs the full
+    strongly-typed ``capabilities_pb2.Capabilities`` snapshot from a TRT-LLM
+    LLM / AsyncLLM / fake engine instance.
+  - ``filter_capabilities_for_minor(caps, minor)``: filters v1.1-only fields when
+    a client negotiates effective_minor == 0.
+  - ``build_session_limits(...)``: constructs the 15-field ``session_pb2.SessionLimits``.
+  - ``validate_request(req, capabilities, limits, ...)``: strict pre-admission gate
+    returning ``common_pb2.ErrorInfo | None`` with exact ``ErrorCode``, ``field``,
+    and phase-aware ``RetryScope``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import math
+import os
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from urllib.parse import urlparse
+
+from google.protobuf.message import Message as ProtoMessage
+
+from tensorrt_llm.contracts.engine.v1 import bindings as pb
+from tensorrt_llm.contracts.engine.v1 import wire_codec
+
+logger = logging.getLogger(__name__)
+
+# Standard default session limits (15 fields of SessionLimits).
+DEFAULT_SESSION_LIMITS: dict[str, int] = {
+    "max_rows_per_frame": 1024,
+    "max_frame_bytes": 16 * 1024 * 1024,  # 16 MiB
+    "max_inflight_requests": 4096,
+    "max_submit_batch": 256,
+    "max_submit_bytes": 32 * 1024 * 1024,  # 32 MiB
+    "max_request_bytes": 16 * 1024 * 1024,  # 16 MiB
+    "max_inline_tensor_bytes": 256 * 1024,  # 256 KiB
+    "progress_interval_frames": 8,
+    "merge_unconsumed_frames": 4,
+    "merge_unconsumed_bytes": 4 * 1024 * 1024,  # 4 MiB
+    "session_soft_unconsumed_bytes": 32 * 1024 * 1024,  # 32 MiB
+    "session_hard_unconsumed_bytes": 128 * 1024 * 1024,  # 128 MiB
+    "session_stall_timeout_ms": 30_000,
+    "session_blob_quota_bytes": 256 * 1024 * 1024,  # 256 MiB
+    "progress_interval_ms": 5_000,
+}
+
+# Tokenizer files hashed into the canonical TokenizerFingerprint digest.
+_TOKENIZER_FINGERPRINT_FILES: tuple[str, ...] = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "chat_template.jinja",
+    "chat_template.json",
+)
+
+_MAX_TOP_LOGPROBS = 100
+_MAX_NUM_SEQUENCES = 16
+_MAX_STOP_SEQUENCES = 64
+_MAX_STOP_SEQUENCE_LEN = 128
+_MAX_LOGIT_BIAS_ENTRIES = 300
+_MAX_KV_HINTS_BYTES = 64 * 1024
+_MAX_EXTENSION_BYTES = 64 * 1024
+_MAX_HANDOFF_BYTES = 16 * 1024 * 1024
+_MAX_CACHE_SALT_BYTES = 256
+_DEFAULT_KV_TRANSFER_TIMEOUT_MS = 60_000
+
+# Guided backend -> supported GuidedDecodingKind list.
+_GUIDED_KINDS_BY_BACKEND: dict[str, tuple[int, ...]] = {
+    "xgrammar": (
+        pb.capabilities_pb2.GUIDED_DECODING_KIND_JSON_SCHEMA,
+        pb.capabilities_pb2.GUIDED_DECODING_KIND_JSON_OBJECT,
+        pb.capabilities_pb2.GUIDED_DECODING_KIND_REGEX,
+        pb.capabilities_pb2.GUIDED_DECODING_KIND_EBNF_GRAMMAR,
+        pb.capabilities_pb2.GUIDED_DECODING_KIND_STRUCTURAL_TAG,
+        pb.capabilities_pb2.GUIDED_DECODING_KIND_CHOICE,
+    ),
+    "llguidance": (
+        pb.capabilities_pb2.GUIDED_DECODING_KIND_JSON_SCHEMA,
+        pb.capabilities_pb2.GUIDED_DECODING_KIND_JSON_OBJECT,
+        pb.capabilities_pb2.GUIDED_DECODING_KIND_REGEX,
+        pb.capabilities_pb2.GUIDED_DECODING_KIND_EBNF_GRAMMAR,
+        pb.capabilities_pb2.GUIDED_DECODING_KIND_CHOICE,
+    ),
+}
+
+_GUIDED_ONEOF_TO_KIND: dict[str, int] = {
+    "json_schema": pb.capabilities_pb2.GUIDED_DECODING_KIND_JSON_SCHEMA,
+    "json_object": pb.capabilities_pb2.GUIDED_DECODING_KIND_JSON_OBJECT,
+    "regex": pb.capabilities_pb2.GUIDED_DECODING_KIND_REGEX,
+    "ebnf_grammar": pb.capabilities_pb2.GUIDED_DECODING_KIND_EBNF_GRAMMAR,
+    "structural_tag": pb.capabilities_pb2.GUIDED_DECODING_KIND_STRUCTURAL_TAG,
+    "choice": pb.capabilities_pb2.GUIDED_DECODING_KIND_CHOICE,
+}
+
+_MEDIA_ONEOF_TO_SOURCE_KIND: dict[str, int] = {
+    "url": pb.capabilities_pb2.MEDIA_SOURCE_KIND_URL,
+    "data": pb.capabilities_pb2.MEDIA_SOURCE_KIND_DATA,
+    "blob": pb.capabilities_pb2.MEDIA_SOURCE_KIND_BLOB,
+}
+
+_TYPED_VALUE_ONEOF_TO_KIND: dict[str, int] = {
+    "bool_value": pb.common_pb2.TYPED_VALUE_KIND_BOOL,
+    "i64_value": pb.common_pb2.TYPED_VALUE_KIND_I64,
+    "f64_value": pb.common_pb2.TYPED_VALUE_KIND_F64,
+    "string_value": pb.common_pb2.TYPED_VALUE_KIND_STRING,
+    "bytes_value": pb.common_pb2.TYPED_VALUE_KIND_BYTES,
+    "i64_list": pb.common_pb2.TYPED_VALUE_KIND_I64_LIST,
+    "f64_list": pb.common_pb2.TYPED_VALUE_KIND_F64_LIST,
+    "json": pb.common_pb2.TYPED_VALUE_KIND_JSON,
+}
+
+_MODEL_INPUT_ONEOF_TO_KIND: dict[str, int] = {
+    "tensor": pb.capabilities_pb2.MODEL_INPUT_VALUE_KIND_TENSOR,
+    "i64_list": pb.capabilities_pb2.MODEL_INPUT_VALUE_KIND_I64_LIST,
+    "f64_list": pb.capabilities_pb2.MODEL_INPUT_VALUE_KIND_F64_LIST,
+    "bool_value": pb.capabilities_pb2.MODEL_INPUT_VALUE_KIND_BOOL,
+    "i64_value": pb.capabilities_pb2.MODEL_INPUT_VALUE_KIND_I64,
+    "f64_value": pb.capabilities_pb2.MODEL_INPUT_VALUE_KIND_F64,
+    "string_value": pb.capabilities_pb2.MODEL_INPUT_VALUE_KIND_STRING,
+}
+
+_MODALITY_NAME_TO_ENUM: dict[str, int] = {
+    "image": pb.common_pb2.MODALITY_IMAGE,
+    "video": pb.common_pb2.MODALITY_VIDEO,
+    "audio": pb.common_pb2.MODALITY_AUDIO,
+}
+
+# Standard CAP-20 mm.io extension keys supported by ImageMediaIO / VideoMediaIO in MEDIA mode.
+_DEFAULT_MM_IO_KEYS: tuple[tuple[int, str, int], ...] = (
+    (pb.common_pb2.MODALITY_IMAGE, "image.format", pb.common_pb2.TYPED_VALUE_KIND_STRING),
+    (pb.common_pb2.MODALITY_IMAGE, "image.device", pb.common_pb2.TYPED_VALUE_KIND_STRING),
+    (pb.common_pb2.MODALITY_VIDEO, "video.num_frames", pb.common_pb2.TYPED_VALUE_KIND_I64),
+    (pb.common_pb2.MODALITY_VIDEO, "video.fps", pb.common_pb2.TYPED_VALUE_KIND_F64),
+    (pb.common_pb2.MODALITY_VIDEO, "video.format", pb.common_pb2.TYPED_VALUE_KIND_STRING),
+    (pb.common_pb2.MODALITY_VIDEO, "video.device", pb.common_pb2.TYPED_VALUE_KIND_STRING),
+    (pb.common_pb2.MODALITY_VIDEO, "video.extract_audio", pb.common_pb2.TYPED_VALUE_KIND_BOOL),
+    (
+        pb.common_pb2.MODALITY_VIDEO,
+        "video.max_decoded_frame_bytes",
+        pb.common_pb2.TYPED_VALUE_KIND_I64,
+    ),
+)
+
+
+def _positive_int(value: object, default: int = 0) -> int:
+    try:
+        if isinstance(value, bool):
+            return default
+        n = int(value)  # type: ignore[arg-type]
+        return n if n > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _nonneg_int(value: object, default: int = 0) -> int:
+    try:
+        if isinstance(value, bool):
+            return default
+        n = int(value)  # type: ignore[arg-type]
+        return n if n >= 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _int_or_none(value: object) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def _token_ids_list(value: object) -> list[int]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        return [int(v) for v in value if isinstance(v, int) and not isinstance(v, bool)]
+    if isinstance(value, int) and not isinstance(value, bool):
+        return [int(value)]
+    return []
+
+
+def compute_tokenizer_fingerprint_pb(
+    tokenizer: object,
+    model_dir: str | os.PathLike[str] | None = None,
+    *,
+    tokenizer_dir: str | os.PathLike[str] | None = None,
+) -> ProtoMessage:
+    """Compute the CAP-02 TokenizerFingerprint using canonical SHA-256 hashing."""
+    if tokenizer is None:
+        return pb.capabilities_pb2.TokenizerFingerprint()
+
+    hf_tok = getattr(tokenizer, "tokenizer", None) or tokenizer
+    try:
+        vocab_size = len(hf_tok)  # type: ignore[arg-type]
+    except Exception:
+        vocab_size = _positive_int(getattr(hf_tok, "vocab_size", 0), 0)
+
+    eos_set = set(_token_ids_list(getattr(hf_tok, "eos_token_id", None)))
+    files_pairs: list[tuple[str, str]] = []
+    tok_root = (
+        Path(tokenizer_dir)
+        if tokenizer_dir is not None
+        else (Path(model_dir) if model_dir is not None else None)
+    )
+    mdl_root = Path(model_dir) if model_dir is not None else tok_root
+    gen_cfg: Path | None = None
+    if tok_root is not None:
+        cand = tok_root / "generation_config.json"
+        if cand.is_file():
+            gen_cfg = cand
+    if gen_cfg is None and mdl_root is not None and mdl_root != tok_root:
+        cand = mdl_root / "generation_config.json"
+        if cand.is_file():
+            gen_cfg = cand
+    if gen_cfg is not None:
+        try:
+            data = json.loads(gen_cfg.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                eos_set.update(_token_ids_list(data.get("eos_token_id")))
+        except (OSError, ValueError):
+            pass
+    if tok_root is not None:
+        for fname in _TOKENIZER_FINGERPRINT_FILES:
+            fpath = tok_root / fname
+            if fpath.is_file():
+                h = hashlib.sha256()
+                with fpath.open("rb") as f:
+                    for chunk in iter(lambda: f.read(1 << 20), b""):
+                        h.update(chunk)
+                files_pairs.append((fname, h.hexdigest()))
+        files_pairs.sort(key=lambda kv: kv[0])
+    eos_ids = sorted(eos_set)
+    bos_id = _int_or_none(getattr(hf_tok, "bos_token_id", None))
+
+    # Canonical 32-byte digest across all hashed tokenizer files (sorted by filename).
+    files_digest = b""
+    if files_pairs:
+        agg = hashlib.sha256()
+        for fname, hex_sha in sorted(files_pairs):
+            agg.update(fname.encode("utf-8"))
+            agg.update(b"\x00")
+            agg.update(hex_sha.encode("ascii"))
+            agg.update(b"\n")
+        files_digest = agg.digest()
+
+    msg = pb.capabilities_pb2.TokenizerFingerprint(
+        vocab_size=vocab_size,
+        eos_token_ids=eos_ids,
+        files_sha256=files_digest,
+    )
+    if bos_id is not None:
+        msg.bos_token_id = bos_id
+    return msg
+
+
+def _detect_speculative_info(args: object) -> tuple[int, int, object]:
+    """Return ``(SpeculativeMode enum, max_draft_len, raw_spec_config)``."""
+    spec_cfg = getattr(args, "speculative_config", None)
+    if spec_cfg is None:
+        return pb.capabilities_pb2.SPECULATIVE_MODE_NONE, 0, None
+
+    max_draft_len = _nonneg_int(
+        getattr(spec_cfg, "max_draft_len", getattr(spec_cfg, "num_nextn_predict_layers", 0)),
+        0,
+    )
+
+    spec_mode_attr = getattr(spec_cfg, "spec_dec_mode", None)
+    use_one_engine = getattr(spec_mode_attr, "use_one_engine", None)
+    if callable(use_one_engine):
+        is_one = bool(use_one_engine())
+        return (
+            pb.capabilities_pb2.SPECULATIVE_MODE_ONE_MODEL
+            if is_one
+            else pb.capabilities_pb2.SPECULATIVE_MODE_TWO_MODEL,
+            max_draft_len,
+            spec_cfg,
+        )
+
+    # Support duck-typed / mock spec_config in unit tests.
+    mode_str = str(getattr(spec_cfg, "mode", getattr(spec_cfg, "decoding_type", "")) or "").lower()
+    if getattr(spec_cfg, "is_one_model", False) or mode_str in (
+        "one_model",
+        "mtp",
+        "eagle3_one_model",
+        "ngram",
+        "medusa",
+        "lookahead",
+    ):
+        return pb.capabilities_pb2.SPECULATIVE_MODE_ONE_MODEL, max_draft_len, spec_cfg
+    if mode_str in ("two_model", "draft_target", "eagle", "eagle3"):
+        return pb.capabilities_pb2.SPECULATIVE_MODE_TWO_MODEL, max_draft_len, spec_cfg
+    return pb.capabilities_pb2.SPECULATIVE_MODE_ONE_MODEL, max_draft_len, spec_cfg
+
+
+def _make_float_domain(
+    kind: int,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    min_exclusive: bool = False,
+    max_exclusive: bool = False,
+    values: Sequence[float] = (),
+    default_value: float | None = None,
+) -> ProtoMessage:
+    msg = pb.capabilities_pb2.FloatParamDomain(
+        kind=kind,
+        min_exclusive=min_exclusive,
+        max_exclusive=max_exclusive,
+        values=list(values),
+    )
+    if min_value is not None:
+        msg.min_value = float(min_value)
+    if max_value is not None:
+        msg.max_value = float(max_value)
+    if default_value is not None:
+        msg.default_value = float(default_value)
+    return msg
+
+
+def _make_u32_domain(
+    kind: int,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+    values: Sequence[int] = (),
+    default_value: int | None = None,
+) -> ProtoMessage:
+    msg = pb.capabilities_pb2.Uint32ParamDomain(kind=kind, values=list(values))
+    if min_value is not None:
+        msg.min_value = int(min_value)
+    if max_value is not None:
+        msg.max_value = int(max_value)
+    if default_value is not None:
+        msg.default_value = int(default_value)
+    return msg
+
+
+def _make_i32_domain(
+    kind: int,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+    values: Sequence[int] = (),
+    default_value: int | None = None,
+) -> ProtoMessage:
+    msg = pb.capabilities_pb2.Int32ParamDomain(kind=kind, values=list(values))
+    if min_value is not None:
+        msg.min_value = int(min_value)
+    if max_value is not None:
+        msg.max_value = int(max_value)
+    if default_value is not None:
+        msg.default_value = int(default_value)
+    return msg
+
+
+def _make_u64_domain(
+    kind: int,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+    values: Sequence[int] = (),
+    default_value: int | None = None,
+) -> ProtoMessage:
+    msg = pb.capabilities_pb2.Uint64ParamDomain(kind=kind, values=list(values))
+    if min_value is not None:
+        msg.min_value = int(min_value)
+    if max_value is not None:
+        msg.max_value = int(max_value)
+    if default_value is not None:
+        msg.default_value = int(default_value)
+    return msg
+
+
+def _kv_transfer_backend(args: object) -> str:
+    transceiver = getattr(args, "cache_transceiver_config", None)
+    if transceiver is None:
+        return ""
+    backend = getattr(transceiver, "backend", None)
+    return str(backend) if backend else "DEFAULT"
+
+
+def _vocab_size(llm: object) -> int:
+    cfg = getattr(llm, "_hf_model_config", None)
+    for cand in (cfg, getattr(cfg, "text_config", None)):
+        v = _positive_int(getattr(cand, "vocab_size", None), 0)
+        if v > 0:
+            return v
+    tok = getattr(llm, "tokenizer", None)
+    if tok is not None:
+        hf_tok = getattr(tok, "tokenizer", None) or tok
+        try:
+            v = len(hf_tok)  # type: ignore[arg-type]
+            if v > 0:
+                return v
+        except Exception:
+            pass
+        v = _positive_int(getattr(hf_tok, "vocab_size", None), 0)
+        if v > 0:
+            return v
+    return _positive_int(getattr(getattr(llm, "args", None), "vocab_size", None), 0)
+
+
+def _model_architecture(llm: object) -> str:
+    cfg = getattr(llm, "_hf_model_config", None)
+    archs = getattr(cfg, "architectures", None)
+    if isinstance(archs, (list, tuple)) and archs:
+        return str(archs[0])
+    arch = getattr(cfg, "architecture", None) or getattr(llm, "architecture", None)
+    return str(arch) if arch else ""
+
+
+def _resolve_modalities(llm: object) -> list[int]:
+    """Detect supported multimodal modalities from input_processor or explicit llm metadata."""
+    args = getattr(llm, "args", None)
+    if getattr(args, "disable_mm_encoder", False):
+        return []
+    raw = getattr(llm, "supported_modalities", None)
+    if raw is None:
+        ip = getattr(llm, "input_processor", None)
+        raw = getattr(ip, "supported_modalities", None)
+    if not raw:
+        return []
+    out: list[int] = []
+    for item in raw:
+        if isinstance(item, int) and item in (
+            pb.common_pb2.MODALITY_IMAGE,
+            pb.common_pb2.MODALITY_VIDEO,
+            pb.common_pb2.MODALITY_AUDIO,
+        ):
+            if item not in out:
+                out.append(item)
+        else:
+            ev = _MODALITY_NAME_TO_ENUM.get(str(item).lower())
+            if ev is not None and ev not in out:
+                out.append(ev)
+    return out
+
+
+def _image_routing_version(llm: object, modalities: Sequence[int]) -> int:
+    """Compute v1.1 P-3 image_routing_version (0 = unsupported)."""
+    explicit = getattr(llm, "image_routing_version", None)
+    if explicit is not None:
+        return _nonneg_int(explicit, 0)
+    if pb.common_pb2.MODALITY_IMAGE not in modalities:
+        return 0
+    args = getattr(llm, "args", None)
+    if getattr(args, "cache_transceiver_config", None) is not None:
+        return 0
+    cache = getattr(args, "kv_cache_config", None)
+    if not (
+        getattr(cache, "use_kv_cache_manager_v2", False) is True
+        and getattr(cache, "enable_block_reuse", False) is True
+    ):
+        return 0
+    kv_events = getattr(cache, "kv_events_config", None)
+    if kv_events is None or not getattr(kv_events, "enable_kv_cache_events", False):
+        return 0
+    cfg = getattr(getattr(llm, "input_processor", None), "config", None) or getattr(
+        llm, "_hf_model_config", None
+    )
+    model_type = str(getattr(cfg, "model_type", "") or "").lower()
+    if model_type == "qwen3_vl":
+        return 1
+    return 0
+
+
+class CapabilitiesBuilder:
+    """Builds and validates a complete CAP-01..CAP-21 ``capabilities_pb2.Capabilities`` snapshot."""
+
+    def __init__(
+        self,
+        llm: object,
+        *,
+        model_name: str = "",
+        served_names: Sequence[str] = (),
+        instance_id: str = "",
+        engine_name: str = "trtllm-pytorch",
+        engine_build: str = "",
+        loaded_loras: Sequence[ProtoMessage] = (),
+        registered_logits_processors: Sequence[str] = (),
+        additional_outputs: Sequence[ProtoMessage] = (),
+        extension_namespaces: Sequence[ProtoMessage] = (),
+        kv_event_sources: Sequence[ProtoMessage] = (),
+        blob_store: object | None = None,
+        enable_shm: bool = True,
+        enable_cuda_ipc: bool = False,
+        admin_capabilities: Mapping[str, bool] | None = None,
+        server_role: object | None = None,
+    ) -> None:
+        self._llm = llm
+        self._model_name = model_name
+        self._served_names = list(served_names)
+        self._instance_id = instance_id
+        self._engine_name = engine_name
+        self._engine_build = engine_build
+        self._loaded_loras = list(loaded_loras)
+        self._registered_logits_processors = list(registered_logits_processors)
+        self._additional_outputs = list(additional_outputs)
+        self._extension_namespaces = list(extension_namespaces)
+        self._kv_event_sources = list(kv_event_sources)
+        self._blob_store = blob_store
+        self._enable_shm = enable_shm
+        self._enable_cuda_ipc = enable_cuda_ipc
+        self._admin_capabilities = dict(admin_capabilities) if admin_capabilities else {}
+        self._server_role = server_role
+
+    def build(self) -> ProtoMessage:
+        llm = self._llm
+        args = getattr(llm, "args", None)
+        tokenizer = getattr(llm, "tokenizer", None)
+        model_dir = getattr(llm, "_hf_model_dir", None) or getattr(args, "model", None)
+
+        spec_mode, max_draft_len, spec_cfg = _detect_speculative_info(args)
+        is_one_model_spec = spec_mode == pb.capabilities_pb2.SPECULATIVE_MODE_ONE_MODEL
+
+        # CAP-02 TokenizerFingerprint: resolve tokenizer_dir separately from model_dir because
+        # TorchLlmArgs.validate_and_init_tokenizer() replaces args.tokenizer with a tokenizer
+        # object in place, so prefer hf_tok.name_or_path when it points to a local directory.
+        hf_tok = getattr(tokenizer, "tokenizer", None) or tokenizer
+        tok_dir_candidates = (
+            getattr(hf_tok, "name_or_path", None),
+            getattr(args, "tokenizer", None)
+            if isinstance(getattr(args, "tokenizer", None), (str, os.PathLike))
+            else None,
+            model_dir,
+        )
+        resolved_tok_dir = next(
+            (cand for cand in tok_dir_candidates if cand and os.path.isdir(str(cand))),
+            None,
+        )
+        resolved_model_dir = model_dir if (model_dir and os.path.isdir(str(model_dir))) else None
+        tok_fp = compute_tokenizer_fingerprint_pb(
+            tokenizer,
+            resolved_model_dir,
+            tokenizer_dir=resolved_tok_dir,
+        )
+
+        # CAP-01 ModelCapabilities
+        vocab_size = _vocab_size(llm) or int(tok_fp.vocab_size)
+        model_name = self._model_name or str(
+            getattr(args, "model", "") or getattr(llm, "model", "") or "unknown"
+        )
+        served_names = self._served_names or [model_name]
+        engine_build = self._engine_build
+        if not engine_build:
+            try:
+                import tensorrt_llm
+
+                engine_build = str(getattr(tensorrt_llm, "__version__", "dev"))
+            except Exception:
+                engine_build = "dev"
+
+        raw_max_seq_len = getattr(args, "max_seq_len", None)
+        if raw_max_seq_len is None or int(raw_max_seq_len) <= 0:
+            hf_cfg = getattr(llm, "_hf_model_config", None)
+            if hf_cfg is None:
+                hf_cfg = getattr(getattr(llm, "input_processor", None), "config", None)
+            cfg_candidates = []
+            if hf_cfg is not None:
+                cfg_candidates.append(hf_cfg)
+                for _sub_name in ("text_config", "llm_config", "language_config"):
+                    _sub = getattr(hf_cfg, _sub_name, None)
+                    if _sub is not None:
+                        cfg_candidates.append(_sub)
+            for _cfg_obj in cfg_candidates:
+                for _cfg_attr in (
+                    "max_position_embeddings",
+                    "n_positions",
+                    "max_seq_len",
+                    "seq_length",
+                ):
+                    _cand = getattr(_cfg_obj, _cfg_attr, None)
+                    if _cand is not None and int(_cand) > 0:
+                        raw_max_seq_len = int(_cand)
+                        break
+                if raw_max_seq_len is not None and int(raw_max_seq_len) > 0:
+                    break
+        if raw_max_seq_len is None or int(raw_max_seq_len) <= 0:
+            # Fallback to executor/model_engine inferred max_seq_len if available
+            _exec = getattr(llm, "_executor", None)
+            for _obj in (llm, _exec, getattr(_exec, "engine", None)):
+                _cand = getattr(_obj, "max_seq_len", None)
+                if _cand is not None and int(_cand) > 0:
+                    raw_max_seq_len = int(_cand)
+                    break
+        if raw_max_seq_len is None or int(raw_max_seq_len) <= 0:
+            # Also try reading config.json from model_dir when _hf_model_config is absent
+            _mdir = getattr(args, "model", None) or getattr(llm, "_model", None) or self._model_name
+            if _mdir and os.path.isdir(str(_mdir)):
+                _cfg_path = Path(str(_mdir)) / "config.json"
+                if _cfg_path.is_file():
+                    try:
+                        _raw = json.loads(_cfg_path.read_text(encoding="utf-8"))
+                        if isinstance(_raw, dict):
+                            for _d in (
+                                _raw,
+                                _raw.get("text_config"),
+                                _raw.get("llm_config"),
+                            ):
+                                if not isinstance(_d, dict):
+                                    continue
+                                for _k in (
+                                    "max_position_embeddings",
+                                    "n_positions",
+                                    "max_seq_len",
+                                    "seq_length",
+                                ):
+                                    _v = _d.get(_k)
+                                    if isinstance(_v, int) and not isinstance(_v, bool) and _v > 0:
+                                        raw_max_seq_len = _v
+                                        break
+                                if raw_max_seq_len is not None and int(raw_max_seq_len) > 0:
+                                    break
+                    except (OSError, ValueError):
+                        pass
+        max_seq_len = _positive_int(raw_max_seq_len, 0)
+        max_num_tokens = _positive_int(getattr(args, "max_num_tokens", None), 8192)
+        max_batch_size = _positive_int(getattr(args, "max_batch_size", None), 256)
+        chunked_prefill = bool(getattr(args, "enable_chunked_prefill", True))
+        is_enc_dec = bool(
+            getattr(llm, "is_encoder_decoder", False)
+            or getattr(getattr(llm, "_hf_model_config", None), "is_encoder_decoder", False)
+        )
+        stream_interval = _positive_int(getattr(args, "stream_interval", None), 1)
+        eos_ids = list(tok_fp.eos_token_ids)
+        if not eos_ids:
+            eos_ids = _token_ids_list(
+                getattr(getattr(llm, "_hf_model_config", None), "eos_token_id", None)
+            )
+        bos_id = (
+            int(tok_fp.bos_token_id)
+            if tok_fp.HasField("bos_token_id")
+            else _int_or_none(getattr(getattr(llm, "_hf_model_config", None), "bos_token_id", None))
+        )
+        pad_id = _int_or_none(
+            getattr(tokenizer, "pad_token_id", None)
+            if tokenizer is not None
+            else getattr(getattr(llm, "_hf_model_config", None), "pad_token_id", None)
+        )
+
+        cap_model = pb.capabilities_pb2.ModelCapabilities(
+            name=model_name,
+            served_names=served_names,
+            architecture=_model_architecture(llm),
+            engine_name=self._engine_name,
+            engine_build=engine_build,
+            vocab_size=vocab_size,
+            is_encoder_decoder=is_enc_dec,
+            max_seq_len=max_seq_len,
+            max_num_tokens=max_num_tokens,
+            max_batch_size=max_batch_size,
+            chunked_prefill=chunked_prefill,
+            eos_token_ids=eos_ids,
+            stream_interval=stream_interval,
+        )
+        if bos_id is not None:
+            cap_model.bos_token_id = bos_id
+        if pad_id is not None:
+            cap_model.pad_token_id = pad_id
+        rp = getattr(args, "reasoning_parser", None)
+        if rp:
+            cap_model.reasoning_parser = str(rp)
+        tcp = getattr(args, "tool_call_parser", None)
+        if tcp:
+            cap_model.tool_call_parser = str(tcp)
+
+        # CAP-03 SamplingCapabilities (dynamically tightened for one-model speculation)
+        pp_size = _positive_int(getattr(args, "pipeline_parallel_size", None), 1)
+        max_num_sequences = min(_MAX_NUM_SEQUENCES, max_batch_size * pp_size)
+
+        adv_mode = getattr(spec_cfg, "advanced_sampling_mode", None) if spec_cfg else None
+        skips_top_k = bool(getattr(adv_mode, "skips_top_k", False)) if is_one_model_spec else False
+        skips_top_p = bool(getattr(adv_mode, "skips_top_p", False)) if is_one_model_spec else False
+
+        PK = pb.capabilities_pb2
+        dom_temperature = _make_float_domain(
+            PK.PARAM_DOMAIN_KIND_RANGE, min_value=0.0, default_value=1.0
+        )
+        dom_top_k = (
+            _make_u32_domain(PK.PARAM_DOMAIN_KIND_NO_EFFECT_ONLY, values=(0,), default_value=0)
+            if skips_top_k
+            else _make_u32_domain(PK.PARAM_DOMAIN_KIND_ANY, default_value=0)
+        )
+        dom_top_p = (
+            _make_float_domain(
+                PK.PARAM_DOMAIN_KIND_NO_EFFECT_ONLY, values=(1.0,), default_value=1.0
+            )
+            if skips_top_p
+            else _make_float_domain(
+                PK.PARAM_DOMAIN_KIND_RANGE,
+                min_value=0.0,
+                max_value=1.0,
+                min_exclusive=True,
+                default_value=1.0,
+            )
+        )
+        dom_top_p_decay = (
+            _make_float_domain(PK.PARAM_DOMAIN_KIND_UNSUPPORTED)
+            if is_one_model_spec
+            else _make_float_domain(
+                PK.PARAM_DOMAIN_KIND_RANGE,
+                min_value=0.0,
+                max_value=1.0,
+                min_exclusive=True,
+                default_value=1.0,
+            )
+        )
+        dom_top_p_min = (
+            _make_float_domain(PK.PARAM_DOMAIN_KIND_UNSUPPORTED)
+            if is_one_model_spec
+            else _make_float_domain(
+                PK.PARAM_DOMAIN_KIND_RANGE,
+                min_value=0.0,
+                max_value=1.0,
+                min_exclusive=True,
+                default_value=1e-6,
+            )
+        )
+        dom_top_p_reset_ids = (
+            _make_i32_domain(PK.PARAM_DOMAIN_KIND_UNSUPPORTED)
+            if is_one_model_spec
+            else _make_i32_domain(PK.PARAM_DOMAIN_KIND_RANGE, min_value=0)
+        )
+        dom_min_p = (
+            _make_float_domain(
+                PK.PARAM_DOMAIN_KIND_NO_EFFECT_ONLY, values=(0.0,), default_value=0.0
+            )
+            if is_one_model_spec
+            else _make_float_domain(
+                PK.PARAM_DOMAIN_KIND_RANGE, min_value=0.0, max_value=1.0, default_value=0.0
+            )
+        )
+        dom_seed = _make_u64_domain(PK.PARAM_DOMAIN_KIND_ANY, default_value=0)
+        dom_rep_pen = (
+            _make_float_domain(
+                PK.PARAM_DOMAIN_KIND_NO_EFFECT_ONLY, values=(1.0,), default_value=1.0
+            )
+            if is_one_model_spec
+            else _make_float_domain(
+                PK.PARAM_DOMAIN_KIND_RANGE,
+                min_value=0.0,
+                min_exclusive=True,
+                default_value=1.0,
+            )
+        )
+        dom_pres_pen = (
+            _make_float_domain(
+                PK.PARAM_DOMAIN_KIND_NO_EFFECT_ONLY, values=(0.0,), default_value=0.0
+            )
+            if is_one_model_spec
+            else _make_float_domain(PK.PARAM_DOMAIN_KIND_ANY, default_value=0.0)
+        )
+        dom_freq_pen = (
+            _make_float_domain(
+                PK.PARAM_DOMAIN_KIND_NO_EFFECT_ONLY, values=(0.0,), default_value=0.0
+            )
+            if is_one_model_spec
+            else _make_float_domain(PK.PARAM_DOMAIN_KIND_ANY, default_value=0.0)
+        )
+        dom_prompt_ignore = (
+            _make_u32_domain(PK.PARAM_DOMAIN_KIND_UNSUPPORTED)
+            if is_one_model_spec
+            else _make_u32_domain(PK.PARAM_DOMAIN_KIND_ANY, default_value=0)
+        )
+        dom_no_repeat = (
+            _make_u32_domain(PK.PARAM_DOMAIN_KIND_UNSUPPORTED)
+            if is_one_model_spec
+            else _make_u32_domain(PK.PARAM_DOMAIN_KIND_ANY, default_value=0)
+        )
+
+        logit_bias_supported = vocab_size > 0 and not is_one_model_spec
+        cap_sampling = pb.capabilities_pb2.SamplingCapabilities(
+            max_num_sequences=max_num_sequences,
+            temperature=dom_temperature,
+            top_k=dom_top_k,
+            top_p=dom_top_p,
+            top_p_decay=dom_top_p_decay,
+            top_p_min=dom_top_p_min,
+            top_p_reset_ids=dom_top_p_reset_ids,
+            min_p=dom_min_p,
+            seed=dom_seed,
+            seed_scope=pb.capabilities_pb2.SEED_SCOPE_BATCH_DEPENDENT,
+            repetition_penalty=dom_rep_pen,
+            presence_penalty=dom_pres_pen,
+            frequency_penalty=dom_freq_pen,
+            prompt_ignore_length=dom_prompt_ignore,
+            no_repeat_ngram_size=dom_no_repeat,
+            logit_bias=pb.capabilities_pb2.LogitBiasCapability(
+                supported=logit_bias_supported,
+                max_entries=_MAX_LOGIT_BIAS_ENTRIES if logit_bias_supported else 0,
+            ),
+        )
+
+        # CAP-04 BeamCapabilities
+        max_beam_width = _positive_int(getattr(args, "max_beam_width", None), 1)
+        beam_enabled = max_beam_width > 1
+        cap_beam = pb.capabilities_pb2.BeamCapabilities(
+            max_beam_width=max_beam_width,
+            beam_width=(
+                _make_u32_domain(
+                    PK.PARAM_DOMAIN_KIND_RANGE,
+                    min_value=1,
+                    max_value=max_beam_width,
+                    default_value=1,
+                )
+                if beam_enabled
+                else _make_u32_domain(
+                    PK.PARAM_DOMAIN_KIND_VALUES,
+                    values=(1,),
+                    default_value=1,
+                )
+            ),
+            width_array=beam_enabled,
+            length_penalty=(
+                _make_float_domain(PK.PARAM_DOMAIN_KIND_RANGE, min_value=0.0, default_value=0.0)
+                if beam_enabled
+                else _make_float_domain(PK.PARAM_DOMAIN_KIND_UNSUPPORTED)
+            ),
+            early_stopping=(
+                _make_i32_domain(PK.PARAM_DOMAIN_KIND_VALUES, values=(0, 1, 2), default_value=1)
+                if beam_enabled
+                else _make_i32_domain(PK.PARAM_DOMAIN_KIND_UNSUPPORTED)
+            ),
+            diversity_rate=(
+                _make_float_domain(PK.PARAM_DOMAIN_KIND_RANGE, min_value=0.0, default_value=0.0)
+                if beam_enabled
+                else _make_float_domain(PK.PARAM_DOMAIN_KIND_UNSUPPORTED)
+            ),
+        )
+
+        # CAP-05 StopCapabilities
+        cap_stop = pb.capabilities_pb2.StopCapabilities(
+            min_tokens=(
+                _make_u32_domain(PK.PARAM_DOMAIN_KIND_UNSUPPORTED)
+                if is_one_model_spec
+                else _make_u32_domain(PK.PARAM_DOMAIN_KIND_ANY, default_value=1)
+            ),
+            max_sequences=_MAX_STOP_SEQUENCES,
+            max_sequence_len=_MAX_STOP_SEQUENCE_LEN,
+            bad_sequences=not is_one_model_spec,
+            max_bad_sequences=0 if is_one_model_spec else _MAX_STOP_SEQUENCES,
+            max_bad_sequence_len=0 if is_one_model_spec else _MAX_STOP_SEQUENCE_LEN,
+        )
+
+        # CAP-06 LogprobsCapabilities
+        logprobs_supported = not is_one_model_spec
+        cap_logprobs = pb.capabilities_pb2.LogprobsCapabilities(
+            rank=logprobs_supported,
+            prompt=pb.capabilities_pb2.PromptLogprobsCapability(
+                supported=logprobs_supported,
+                max_top_k=_MAX_TOP_LOGPROBS if logprobs_supported else 0,
+                cached_prefix=(
+                    pb.capabilities_pb2.PROMPT_LOGPROBS_CACHED_PREFIX_BYPASS_REUSE
+                    if logprobs_supported
+                    else pb.capabilities_pb2.PROMPT_LOGPROBS_CACHED_PREFIX_UNSPECIFIED
+                ),
+            ),
+            modes=(
+                [
+                    pb.request_pb2.LOGPROBS_MODE_RAW,
+                    pb.request_pb2.LOGPROBS_MODE_PROCESSED,
+                ]
+                if logprobs_supported
+                else []
+            ),
+        )
+        if logprobs_supported:
+            cap_logprobs.max_top_k = _MAX_TOP_LOGPROBS
+
+        # CAP-07 OutputTensorCapabilities
+        gather_context_logits = bool(getattr(args, "gather_context_logits", False))
+        gather_gen_logits = bool(getattr(args, "gather_generation_logits", False))
+        enable_routed_experts = bool(getattr(args, "enable_return_routed_experts", False))
+        cap_outputs = pb.capabilities_pb2.OutputTensorCapabilities(
+            context_logits=gather_context_logits,
+            generation_logits=gather_gen_logits,
+            encoder_output=is_enc_dec,
+            routed_experts=enable_routed_experts,
+            routed_experts_streaming=False,
+            additional_names=list(self._additional_outputs),
+        )
+
+        # CAP-08 MetricsCapabilities
+        iter_stats_enabled = bool(getattr(args, "enable_iter_perf_stats", True))
+        iter_stats_max = _nonneg_int(getattr(args, "iter_stats_max_iterations", 1000), 1000)
+        return_perf_metrics = bool(getattr(args, "return_perf_metrics", False))
+        cap_metrics = pb.capabilities_pb2.MetricsCapabilities(
+            perf=True,
+            time_breakdown=return_perf_metrics,
+            decoding_stats=True,
+            forced_perf=return_perf_metrics,
+            iteration_stats=iter_stats_enabled,
+            iteration_stats_max=iter_stats_max if iter_stats_enabled else 0,
+            request_stats=bool(getattr(args, "enable_iter_req_stats", False)),
+        )
+
+        # CAP-09 ProcessorCapabilities (thinking_budget moved to client common layer)
+        reg_names = list(self._registered_logits_processors)
+        if not reg_names:
+            blp_names = getattr(llm, "registered_logits_processors", None)
+            if blp_names:
+                reg_names = [str(n) for n in blp_names]
+            elif getattr(args, "batched_logits_processor", None) is not None:
+                reg_names = ["default"]
+        cap_proc = pb.capabilities_pb2.ProcessorCapabilities(
+            registered_names=reg_names,
+        )
+
+        # CAP-10 GuidedDecodingCapabilities
+        guided_backend = str(getattr(args, "guided_decoding_backend", "") or "").strip()
+        guided_kinds = list(_GUIDED_KINDS_BY_BACKEND.get(guided_backend.lower(), ()))
+        cap_guided = pb.capabilities_pb2.GuidedDecodingCapabilities(
+            kinds=guided_kinds,
+            backend=guided_backend,
+        )
+
+        # CAP-11 LoraCapabilities
+        lora_cfg = getattr(args, "lora_config", None)
+        lora_supported = lora_cfg is not None
+        lora_max = _positive_int(getattr(lora_cfg, "max_loras", None), 0) if lora_supported else 0
+        lora_formats: list[int] = []
+        if lora_supported:
+            ckpt_src = str(getattr(lora_cfg, "lora_ckpt_source", "hf") or "hf").lower()
+            if ckpt_src == "nemo":
+                lora_formats = [pb.common_pb2.LORA_FORMAT_NEMO, pb.common_pb2.LORA_FORMAT_HF]
+            else:
+                lora_formats = [pb.common_pb2.LORA_FORMAT_HF, pb.common_pb2.LORA_FORMAT_NEMO]
+        cap_lora = pb.capabilities_pb2.LoraCapabilities(
+            supported=lora_supported,
+            max_loras=lora_max,
+            path_loading=lora_supported,
+            preload=lora_supported,
+            formats=lora_formats,
+            loaded=list(self._loaded_loras),
+        )
+
+        # CAP-12 MultimodalCapabilities (with v1.1 P-3 image_routing_version; mm.io and
+        # mm.processor keys live exclusively in CAP-20 Capabilities.ext.namespaces).
+        modalities = _resolve_modalities(llm)
+        mm_supported = bool(modalities)
+        mm_modes = (
+            [
+                pb.request_pb2.MULTIMODAL_MODE_MEDIA,
+                pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            ]
+            if mm_supported
+            else []
+        )
+        # Host overlays MEDIA_SOURCE_KIND_BLOB when BlobService is enabled (20_proto-spec §2.7).
+        mm_sources = (
+            [
+                pb.capabilities_pb2.MEDIA_SOURCE_KIND_URL,
+                pb.capabilities_pb2.MEDIA_SOURCE_KIND_DATA,
+                pb.capabilities_pb2.MEDIA_SOURCE_KIND_BLOB,
+            ]
+            if mm_supported
+            else []
+        )
+        default_mm_io_keys: list[ProtoMessage] = []
+        if mm_supported:
+            for mod_enum, key_name, val_kind in _DEFAULT_MM_IO_KEYS:
+                if mod_enum in modalities:
+                    default_mm_io_keys.append(
+                        pb.capabilities_pb2.ExtensionKeySpec(key=key_name, kind=val_kind)
+                    )
+
+        model_input_specs = list(getattr(llm, "mm_model_input_specs", None) or ())
+        cap_mm = pb.capabilities_pb2.MultimodalCapabilities(
+            modes=mm_modes,
+            modalities=modalities,
+            media_sources=mm_sources,
+            model_input_names=model_input_specs,
+            item_metadata=bool(getattr(llm, "mm_require_item_metadata", False)),
+            precomputed_embeddings=mm_supported,
+            max_items=64 if mm_supported else 0,
+            image_routing_version=_image_routing_version(llm, modalities),
+        )
+
+        # CAP-13 SchedulingCapabilities
+        sched_cfg = getattr(args, "scheduler_config", None)
+        waiting_policy = str(getattr(sched_cfg, "waiting_queue_policy", "") or "").lower()
+        priority_effective = "priority" in waiting_policy
+        adp_enabled = bool(getattr(args, "enable_attention_dp", False))
+        reorder_cfg = getattr(args, "reorder_policy_config", None)
+        agent_hierarchy_supported = bool(
+            getattr(getattr(reorder_cfg, "policy_args", None), "agent_types", None)
+        )
+        adp_cfg = getattr(args, "attention_dp_config", None)
+        subagent_affinity_supported = bool(
+            adp_enabled and getattr(adp_cfg, "kv_cache_routing_conversation_affinity", False)
+        )
+        cap_sched = pb.capabilities_pb2.SchedulingCapabilities(
+            priority=pb.capabilities_pb2.PriorityCapability(
+                supported=True,
+                effective=priority_effective,
+            ),
+            dp_targeting=adp_enabled,
+            agent_hierarchy=agent_hierarchy_supported,
+            subagent_affinity=subagent_affinity_supported,
+            conversation_id=True,
+            queue_age=True,
+        )
+
+        # CAP-14 KvCapabilities (with v1.1 P-4 sources)
+        kv_cfg = getattr(args, "kv_cache_config", None)
+        executor = getattr(llm, "_executor", None)
+        kv_cap_dict: dict[str, object] = {}
+        cap_getter = getattr(executor, "get_kv_cache_capacity", None)
+        if callable(cap_getter):
+            try:
+                res = cap_getter()
+                if isinstance(res, dict):
+                    kv_cap_dict = res
+            except Exception:
+                kv_cap_dict = {}
+
+        tokens_per_block = _positive_int(
+            kv_cap_dict.get("tokensPerBlock"),
+            _positive_int(getattr(kv_cfg, "tokens_per_block", None), 32),
+        )
+        total_blocks = _nonneg_int(kv_cap_dict.get("maxNumBlocks"), 0)
+        host_blocks = _nonneg_int(kv_cap_dict.get("hostMaxNumBlocks"), 0)
+        block_reuse = bool(getattr(kv_cfg, "enable_block_reuse", True))
+        kv_events_cfg = getattr(kv_cfg, "kv_events_config", None)
+        kv_events_enabled = bool(
+            kv_events_cfg is not None and getattr(kv_events_cfg, "enable_kv_cache_events", False)
+        )
+        event_buf_max = _nonneg_int(getattr(kv_cfg, "event_buffer_max_size", 0), 0)
+        if event_buf_max > 0 or kv_events_enabled:
+            ev_mode = pb.capabilities_pb2.KV_EVENTS_MODE_BOTH
+        else:
+            ev_mode = pb.capabilities_pb2.KV_EVENTS_MODE_NONE
+
+        event_sources = list(self._kv_event_sources)
+        if not event_sources and kv_events_enabled:
+            disc_getter = getattr(executor, "get_openengine_discovery", None)
+            if callable(disc_getter):
+                try:
+                    disc = disc_getter()
+                    if isinstance(disc, dict):
+                        for src in disc.get("sources") or ():
+                            s_msg = pb.capabilities_pb2.KvEventSourceInfo(
+                                transport=str(src.get("transport", "zmq")),
+                                encoding=str(src.get("encoding", "msgpack")),
+                                schema_version=_nonneg_int(src.get("schema_version", 1), 1),
+                                endpoint=str(src.get("endpoint", "")),
+                                topic=str(src.get("topic", "")),
+                            )
+                            if src.get("data_parallel_rank") is not None:
+                                s_msg.dp_rank = int(src["data_parallel_rank"])
+                            elif src.get("dp_rank") is not None:
+                                s_msg.dp_rank = int(src["dp_rank"])
+                            event_sources.append(s_msg)
+                except Exception:
+                    pass
+
+        cap_kv = pb.capabilities_pb2.KvCapabilities(
+            tokens_per_block=tokens_per_block,
+            total_blocks=total_blocks,
+            host_blocks=host_blocks,
+            block_reuse=block_reuse,
+            hash_algo="v2_sha256_64" if block_reuse else "none",
+            events=pb.capabilities_pb2.KvEventsCapability(
+                mode=ev_mode,
+                buffer_max=event_buf_max,
+                sources=event_sources,
+            ),
+            cache_salt=True,
+            retention=True,
+            hints=pb.capabilities_pb2.KvHintsCapability(
+                versions=["0.1"],
+                max_bytes=_MAX_KV_HINTS_BYTES,
+            ),
+        )
+
+        # CAP-15 DisaggCapabilities (11-26 narrowed scope: integrity=NONE, supports_release=false)
+        transfer_backend = _kv_transfer_backend(args)
+        disagg_enabled = bool(transfer_backend)
+        instance_id = self._instance_id or str(
+            getattr(llm, "llm_id", "") or f"trtllm-{os.getpid()}"
+        )
+        transceiver_cfg = getattr(args, "cache_transceiver_config", None)
+        kv_timeout_ms = _positive_int(
+            getattr(transceiver_cfg, "kv_transfer_timeout_ms", None),
+            _DEFAULT_KV_TRANSFER_TIMEOUT_MS,
+        )
+        supports_release = bool(
+            callable(getattr(llm, "release_handoffs", None))
+            or callable(getattr(executor, "release_handoffs", None))
+        )
+        if disagg_enabled:
+            role_name = ""
+            if self._server_role is not None:
+                role_name = (
+                    str(getattr(self._server_role, "name", self._server_role)).strip().upper()
+                )
+            if role_name == "CONTEXT":
+                phases = [pb.common_pb2.PHASE_CONTEXT_ONLY]
+            elif role_name == "GENERATION":
+                phases = [pb.common_pb2.PHASE_GENERATION_ONLY]
+            else:
+                phases = [
+                    pb.common_pb2.PHASE_AGGREGATED,
+                    pb.common_pb2.PHASE_CONTEXT_ONLY,
+                    pb.common_pb2.PHASE_GENERATION_ONLY,
+                ]
+            schedule_styles = [
+                pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+                pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST,
+            ]
+        else:
+            phases = [pb.common_pb2.PHASE_AGGREGATED]
+            schedule_styles = []
+
+        rendezvous_list: list[ProtoMessage] = []
+        if disagg_enabled:
+            try:
+                getter = getattr(executor, "get_disaggregated_params", None)
+                dparams = getter() if callable(getter) else {}
+                raw_eps = dparams.get("ctx_info_endpoint") if isinstance(dparams, dict) else None
+                if isinstance(raw_eps, str):
+                    raw_eps = [raw_eps]
+                ctx_dp_rank = dparams.get("ctx_dp_rank") if isinstance(dparams, dict) else None
+                for ep_str in raw_eps or ():
+                    if ep_str:
+                        t_msg = pb.disagg_pb2.RendezvousTicket(
+                            ctx_instance_id=instance_id,
+                            transfer_backend=transfer_backend,
+                            endpoint=str(ep_str),
+                        )
+                        if ctx_dp_rank is not None:
+                            t_msg.attention_dp_rank = int(ctx_dp_rank)
+                        rendezvous_list.append(t_msg)
+            except Exception:
+                pass
+
+        cap_disagg = pb.capabilities_pb2.DisaggCapabilities(
+            instance_id=instance_id,
+            phases=phases,
+            schedule_styles=schedule_styles,
+            transfer_backend=transfer_backend,
+            rendezvous=rendezvous_list,
+            handoff_ttl_ms=kv_timeout_ms if disagg_enabled else 0,
+            kv_transfer_timeout_ms=kv_timeout_ms if disagg_enabled else 0,
+            gen_max_wait_ms=(kv_timeout_ms + 30_000) if disagg_enabled else 0,
+            supports_release=supports_release,
+            max_beam_width=max_beam_width if disagg_enabled else 1,
+            max_num_sequences=1,  # v1 mandate: disagg n>1 always rejected with UNSUPPORTED_IN_DISAGG
+            first_gen_logits=bool(disagg_enabled and gather_gen_logits),
+            remote_tail=bool(disagg_enabled and getattr(llm, "supports_remote_tail", False)),
+            multimodal_pd=bool(disagg_enabled and mm_supported),
+            encoder_disagg=False,
+            queue_age=disagg_enabled,
+            pipelined_transfer=bool(
+                disagg_enabled and getattr(transceiver_cfg, "enable_pipelined_transfer", False)
+            ),
+            gen_first_first_token_logprobs=bool(
+                disagg_enabled and getattr(llm, "gen_first_first_token_logprobs", False)
+            ),
+            routed_experts=bool(disagg_enabled and enable_routed_experts),
+            max_handoff_bytes=_MAX_HANDOFF_BYTES if disagg_enabled else 0,
+            digest_versions=[],  # 11-26: trtllm-engine does not compute/verify HO-15 digest
+            uses_engine_state=False,
+            ctx_forces_single_token=True,
+            integrity=pb.capabilities_pb2.IntegrityCapability(
+                scheme=pb.capabilities_pb2.INTEGRITY_SCHEME_NONE,
+                key_ids=[],
+            ),
+            benchmark_gen_only=os.environ.get("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY") == "1",
+        )
+
+        # CAP-16 ParallelCapabilities
+        tp = _positive_int(getattr(args, "tensor_parallel_size", None), 1)
+        pp = _positive_int(getattr(args, "pipeline_parallel_size", None), 1)
+        cp = _positive_int(getattr(args, "context_parallel_size", None), 1)
+        ep = _positive_int(getattr(args, "moe_expert_parallel_size", None), 1)
+        adp_size = tp if adp_enabled else 1
+        cap_parallel = pb.capabilities_pb2.ParallelCapabilities(
+            tp=tp,
+            pp=pp,
+            cp=cp,
+            ep=ep,
+            attention_dp_size=adp_size,
+            attention_dp_enabled=adp_enabled,
+        )
+
+        # CAP-17 TensorCapabilities
+        deliveries = [pb.common_pb2.TENSOR_DELIVERY_INLINE]
+        if self._enable_shm:
+            deliveries.append(pb.common_pb2.TENSOR_DELIVERY_SHM)
+        if self._enable_cuda_ipc:
+            deliveries.append(pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC)
+        deliveries.append(pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH)
+
+        session_quota = (
+            getattr(self._blob_store, "session_quota_bytes", None)
+            if self._blob_store is not None
+            else DEFAULT_SESSION_LIMITS["session_blob_quota_bytes"]
+        )
+        host_quota = (
+            getattr(self._blob_store, "host_quota_bytes", None)
+            if self._blob_store is not None
+            else 2 * 1024 * 1024 * 1024
+        )
+        blob_ttl_ms = (
+            getattr(self._blob_store, "blob_ttl_ms", 300_000)
+            if self._blob_store is not None
+            else 300_000
+        )
+        cap_tensor = pb.capabilities_pb2.TensorCapabilities(
+            deliveries=deliveries,
+            max_inline_bytes=DEFAULT_SESSION_LIMITS["max_inline_tensor_bytes"],
+            blob_ttl_ms=int(blob_ttl_ms),
+            session_blob_quota_bytes=int(
+                session_quota or DEFAULT_SESSION_LIMITS["session_blob_quota_bytes"]
+            ),
+            host_blob_quota_bytes=int(host_quota or (2 * 1024 * 1024 * 1024)),
+        )
+
+        # CAP-18 TraceCapabilities
+        cap_trace = pb.capabilities_pb2.TraceCapabilities(
+            engine_spans=bool(getattr(args, "enable_telemetry", False)),
+        )
+
+        # CAP-19 AdminCapabilities (explicit opt-in only; default ALL False).
+        def _has_admin(cap_key: str, *method_names: str) -> bool:
+            if not self._admin_capabilities.get(cap_key, False):
+                return False
+            return any(
+                callable(getattr(llm, m, None)) or callable(getattr(executor, m, None))
+                for m in method_names
+            )
+
+        cap_admin = pb.capabilities_pb2.AdminCapabilities(
+            profile=_has_admin("profile", "start_profile", "stop_profile"),
+            sleep_wakeup=_has_admin("sleep_wakeup", "sleep", "wakeup"),
+            update_weights=_has_admin("update_weights", "update_weights"),
+            reset_prefix_cache=_has_admin("reset_prefix_cache", "reset_prefix_cache"),
+            truncate_kv=_has_admin("truncate_kv", "truncate_kv_cache"),
+            memory_status=_has_admin("memory_status", "get_memory_status"),
+            memory_report=_has_admin("memory_report", "get_memory_report"),
+        )
+
+        # CAP-20 ExtensionCapabilities (sole run-time gate for mm.io / mm.processor / diag)
+        ext_namespaces: list[ProtoMessage] = []
+        ns_by_name: dict[str, ProtoMessage] = {}
+        ns_key_kinds: dict[str, dict[str, int]] = {}
+        for ns_spec in self._extension_namespaces:
+            ns_name = str(ns_spec.ext_namespace)
+            existing_ns = ns_by_name.get(ns_name)
+            if existing_ns is None:
+                ns_copy = pb.capabilities_pb2.ExtensionNamespaceSpec(ext_namespace=ns_name)
+                ns_by_name[ns_name] = ns_copy
+                ns_key_kinds[ns_name] = {}
+                ext_namespaces.append(ns_copy)
+                existing_ns = ns_copy
+            key_map = ns_key_kinds[ns_name]
+            for key_spec in ns_spec.keys:
+                prev_kind = key_map.get(key_spec.key)
+                if prev_kind is not None:
+                    if prev_kind != int(key_spec.kind):
+                        raise ValueError(
+                            f"CAP-20 conflict for {ns_name}.{key_spec.key}: "
+                            f"{key_spec.kind} vs {prev_kind}"
+                        )
+                    continue
+                existing_ns.keys.add().CopyFrom(key_spec)
+                key_map[key_spec.key] = int(key_spec.kind)
+
+        if default_mm_io_keys:
+            mm_io_ns = ns_by_name.get("mm.io")
+            if mm_io_ns is None:
+                mm_io_ns = pb.capabilities_pb2.ExtensionNamespaceSpec(ext_namespace="mm.io")
+                ns_by_name["mm.io"] = mm_io_ns
+                ns_key_kinds["mm.io"] = {}
+                ext_namespaces.append(mm_io_ns)
+            mm_io_map = ns_key_kinds["mm.io"]
+            for key_spec in default_mm_io_keys:
+                if key_spec.key not in mm_io_map:
+                    mm_io_ns.keys.add().CopyFrom(key_spec)
+                    mm_io_map[key_spec.key] = int(key_spec.kind)
+
+        if "diag" not in ns_by_name:
+            ext_namespaces.append(pb.capabilities_pb2.ExtensionNamespaceSpec(ext_namespace="diag"))
+
+        cap_ext = pb.capabilities_pb2.ExtensionCapabilities(
+            namespaces=ext_namespaces,
+            max_bytes=_MAX_EXTENSION_BYTES,
+        )
+
+        # CAP-21 SpeculativeCapabilities
+        cap_spec = pb.capabilities_pb2.SpeculativeCapabilities(
+            mode=spec_mode,
+            max_draft_len=max_draft_len,
+        )
+
+        return pb.capabilities_pb2.Capabilities(
+            model=cap_model,
+            tokenizer=tok_fp,
+            sampling=cap_sampling,
+            beam=cap_beam,
+            stop=cap_stop,
+            logprobs=cap_logprobs,
+            outputs=cap_outputs,
+            metrics=cap_metrics,
+            proc=cap_proc,
+            guided=cap_guided,
+            lora=cap_lora,
+            mm=cap_mm,
+            sched=cap_sched,
+            kv=cap_kv,
+            disagg=cap_disagg,
+            parallel=cap_parallel,
+            tensor=cap_tensor,
+            trace=cap_trace,
+            admin=cap_admin,
+            ext=cap_ext,
+            spec=cap_spec,
+        )
+
+
+def build_capabilities(llm: object, **kwargs: object) -> ProtoMessage:
+    """Convenience wrapper around :class:`CapabilitiesBuilder`."""
+    return CapabilitiesBuilder(llm, **kwargs).build()  # type: ignore[arg-type]
+
+
+def filter_capabilities_for_minor(capabilities: ProtoMessage, effective_minor: int) -> ProtoMessage:
+    """Return a copy of ``capabilities`` stripped of fields introduced after ``effective_minor``."""
+    out = pb.capabilities_pb2.Capabilities()
+    out.CopyFrom(capabilities)
+    if effective_minor < 1:
+        # v1.1 additions: P-3 (mm.image_routing_version), P-4 (kv.events.sources).
+        if out.HasField("mm"):
+            out.mm.image_routing_version = 0
+        if out.HasField("kv") and out.kv.HasField("events"):
+            del out.kv.events.sources[:]
+    return out
+
+
+def build_session_limits(
+    *,
+    overrides: Mapping[str, int] | None = None,
+    capabilities: ProtoMessage | None = None,
+    client_max_inline_bytes: int = 0,
+) -> ProtoMessage:
+    """Construct the 15-field ``session_pb2.SessionLimits`` message."""
+    vals = dict(DEFAULT_SESSION_LIMITS)
+    if capabilities is not None and capabilities.HasField("tensor"):
+        if capabilities.tensor.max_inline_bytes > 0:
+            vals["max_inline_tensor_bytes"] = int(capabilities.tensor.max_inline_bytes)
+        if capabilities.tensor.session_blob_quota_bytes > 0:
+            vals["session_blob_quota_bytes"] = int(capabilities.tensor.session_blob_quota_bytes)
+    if overrides:
+        for k, v in overrides.items():
+            if k in vals:
+                vals[k] = int(v)
+    if client_max_inline_bytes > 0:
+        vals["max_inline_tensor_bytes"] = min(
+            vals["max_inline_tensor_bytes"], int(client_max_inline_bytes)
+        )
+    return pb.session_pb2.SessionLimits(**vals)
+
+
+# ============================================================================
+# Pre-admission ParamDomain & Request validator
+# ============================================================================
+
+
+def _err(
+    code: int,
+    message: str,
+    *,
+    field: str | None = None,
+    retry_scope: int = pb.common_pb2.RETRY_SCOPE_NONE,
+    engine_fatal: bool = False,
+) -> ProtoMessage:
+    info = pb.common_pb2.ErrorInfo(
+        code=code,
+        retry_scope=retry_scope,
+        message=message,
+        engine_fatal=engine_fatal,
+    )
+    if field is not None:
+        info.field = field
+    return info
+
+
+def _check_float_domain(value: float, domain: ProtoMessage, field: str) -> ProtoMessage | None:
+    if not math.isfinite(value):
+        return _err(
+            pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+            f"{field} must be finite, got {value!r}",
+            field=field,
+        )
+    kind = int(domain.kind)
+    PK = pb.capabilities_pb2
+    if kind == PK.PARAM_DOMAIN_KIND_UNSUPPORTED:
+        return _err(
+            pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+            f"{field} is not supported by this engine",
+            field=field,
+        )
+    if kind == PK.PARAM_DOMAIN_KIND_ANY:
+        return None
+    if kind == PK.PARAM_DOMAIN_KIND_RANGE:
+        if domain.HasField("min_value"):
+            lo = float(domain.min_value)
+            if (value <= lo) if domain.min_exclusive else (value < lo):
+                op = ">" if domain.min_exclusive else ">="
+                return _err(
+                    pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    f"{field}={value} violates declared domain ({op} {lo})",
+                    field=field,
+                )
+        if domain.HasField("max_value"):
+            hi = float(domain.max_value)
+            if (value >= hi) if domain.max_exclusive else (value > hi):
+                op = "<" if domain.max_exclusive else "<="
+                return _err(
+                    pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    f"{field}={value} violates declared domain ({op} {hi})",
+                    field=field,
+                )
+        return None
+    if kind in (PK.PARAM_DOMAIN_KIND_VALUES, PK.PARAM_DOMAIN_KIND_NO_EFFECT_ONLY):
+        allowed = list(domain.values)
+        if not allowed and domain.HasField("default_value"):
+            allowed = [float(domain.default_value)]
+        if not any(math.isclose(value, float(a), rel_tol=1e-6, abs_tol=1e-9) for a in allowed):
+            return _err(
+                pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                f"{field}={value} is not in allowed values {allowed}",
+                field=field,
+            )
+        return None
+    return _err(
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        f"{field} has unknown ParamDomain kind {kind}",
+        field=field,
+    )
+
+
+def _check_int_domain(value: int, domain: ProtoMessage, field: str) -> ProtoMessage | None:
+    kind = int(domain.kind)
+    PK = pb.capabilities_pb2
+    if kind == PK.PARAM_DOMAIN_KIND_UNSUPPORTED:
+        return _err(
+            pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+            f"{field} is not supported by this engine",
+            field=field,
+        )
+    if kind == PK.PARAM_DOMAIN_KIND_ANY:
+        return None
+    if kind == PK.PARAM_DOMAIN_KIND_RANGE:
+        if domain.HasField("min_value") and value < int(domain.min_value):
+            return _err(
+                pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                f"{field}={value} < min {domain.min_value}",
+                field=field,
+            )
+        if domain.HasField("max_value") and value > int(domain.max_value):
+            return _err(
+                pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                f"{field}={value} > max {domain.max_value}",
+                field=field,
+            )
+        return None
+    if kind in (PK.PARAM_DOMAIN_KIND_VALUES, PK.PARAM_DOMAIN_KIND_NO_EFFECT_ONLY):
+        allowed = [int(v) for v in domain.values]
+        if not allowed and domain.HasField("default_value"):
+            allowed = [int(domain.default_value)]
+        if value not in allowed:
+            return _err(
+                pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                f"{field}={value} is not in allowed values {allowed}",
+                field=field,
+            )
+        return None
+    return _err(
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        f"{field} has unknown ParamDomain kind {kind}",
+        field=field,
+    )
+
+
+def _has_unknown_fields(msg: ProtoMessage) -> bool:
+    """Recursively check whether any protobuf message contains unknown fields (P6/P7)."""
+    try:
+        from google.protobuf import unknown_fields as pb_unknown_fields
+
+        if len(pb_unknown_fields.UnknownFieldSet(msg)) > 0:
+            return True
+    except Exception:
+        if hasattr(msg, "UnknownFields"):
+            try:
+                if len(msg.UnknownFields()) > 0:
+                    return True
+            except NotImplementedError:
+                pass
+    for desc, val in msg.ListFields():
+        if desc.type == desc.TYPE_MESSAGE:
+            if desc.label == desc.LABEL_REPEATED:
+                if hasattr(val, "values"):
+                    for sub in val.values():
+                        if hasattr(sub, "ListFields") and _has_unknown_fields(sub):
+                            return True
+                else:
+                    for sub in val:
+                        if hasattr(sub, "ListFields") and _has_unknown_fields(sub):
+                            return True
+            else:
+                if _has_unknown_fields(val):
+                    return True
+    return False
+
+
+def _validate_typed_extension(
+    ext: ProtoMessage,
+    expected_namespace: str,
+    cap_ext: ProtoMessage,
+    field_prefix: str,
+) -> tuple[ProtoMessage | None, int]:
+    """Validate a TypedExtension against CAP-20. Returns ``(ErrorInfo | None, byte_size)``."""
+    if ext.ext_namespace != expected_namespace:
+        return (
+            _err(
+                pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                f"{field_prefix}.ext_namespace must be {expected_namespace!r}, got {ext.ext_namespace!r}",
+                field=f"{field_prefix}.ext_namespace",
+            ),
+            0,
+        )
+    ns_keys: dict[str, int] | None = None
+    for ns in cap_ext.namespaces:
+        if ns.ext_namespace == expected_namespace:
+            ns_keys = {k.key: int(k.kind) for k in ns.keys}
+            break
+    if ns_keys is None:
+        return (
+            _err(
+                pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                f"extension namespace {expected_namespace!r} is not declared in CAP-20",
+                field=expected_namespace,
+            ),
+            0,
+        )
+    seen: set[str] = set()
+    for entry in ext.entries:
+        full_key = f"{expected_namespace}.{entry.key}"
+        if entry.key in seen:
+            return (
+                _err(
+                    pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                    f"duplicate extension key {full_key!r}",
+                    field=full_key,
+                ),
+                0,
+            )
+        seen.add(entry.key)
+        expected_kind = ns_keys.get(entry.key)
+        if expected_kind is None:
+            return (
+                _err(
+                    pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    f"unregistered extension key {full_key!r}",
+                    field=full_key,
+                ),
+                0,
+            )
+        actual_oneof = entry.value.WhichOneof("value")
+        actual_kind = _TYPED_VALUE_ONEOF_TO_KIND.get(actual_oneof or "", 0)
+        if actual_kind != expected_kind:
+            return (
+                _err(
+                    pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                    f"extension key {full_key!r} value kind mismatch: got {actual_kind}, expected {expected_kind}",
+                    field=full_key,
+                ),
+                0,
+            )
+        if actual_oneof == "json":
+            try:
+                json.loads(entry.value.json)
+            except ValueError as exc:
+                return (
+                    _err(
+                        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                        f"extension key {full_key!r} invalid JSON: {exc}",
+                        field=full_key,
+                    ),
+                    0,
+                )
+    return None, ext.ByteSize()
+
+
+def _validate_tensor_ref_location(
+    ref: ProtoMessage,
+    *,
+    field: str,
+    allowed_deliveries: set[int],
+    blob_store: object | None,
+    session_id: int,
+) -> ProtoMessage | None:
+    """Validate a TensorRef's location against negotiated deliveries and SHM/CUDA_IPC bounds."""
+    EC = pb.common_pb2
+    loc_kind = ref.WhichOneof("location")
+    if loc_kind is None:
+        return _err(
+            EC.ERROR_CODE_INVALID_ARGUMENT,
+            f"{field} TensorRef has no location set",
+            field=field,
+        )
+    if loc_kind == "inline_bytes":
+        if allowed_deliveries and EC.TENSOR_DELIVERY_INLINE not in allowed_deliveries:
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED,
+                f"{field} uses inline_bytes delivery which is not negotiated",
+                field=field,
+            )
+        return None
+    if loc_kind == "shm":
+        if EC.TENSOR_DELIVERY_SHM not in allowed_deliveries:
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED,
+                f"{field} uses shm delivery which is not enabled/negotiated",
+                field=field,
+            )
+        try:
+            wire_codec._shm_path_for_name(ref.shm.name)
+            if int(ref.shm.offset) < 0 or int(ref.shm.size) < 0:
+                raise ValueError("negative shm offset or size")
+        except ValueError as exc:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                f"{field} invalid SHM location: {exc}",
+                field=field,
+            )
+        return None
+    if loc_kind == "cuda_ipc":
+        if EC.TENSOR_DELIVERY_CUDA_IPC not in allowed_deliveries:
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED,
+                f"{field} uses cuda_ipc delivery which is not enabled/negotiated",
+                field=field,
+            )
+        loc = ref.cuda_ipc
+        if len(loc.mem_handle) != 64:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                f"{field} cuda_ipc.mem_handle must be 64 bytes, got {len(loc.mem_handle)}",
+                field=field,
+            )
+        if len(loc.event_handle) not in (0, 64):
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                f"{field} cuda_ipc.event_handle must be 0 or 64 bytes, got {len(loc.event_handle)}",
+                field=field,
+            )
+        if int(loc.device) < 0 or int(loc.offset) < 0 or int(loc.size) < 0:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                f"{field} cuda_ipc has negative device/offset/size",
+                field=field,
+            )
+        return None
+    if loc_kind == "blob":
+        if allowed_deliveries and EC.TENSOR_DELIVERY_BLOB_FETCH not in allowed_deliveries:
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED,
+                f"{field} uses blob delivery which is not negotiated",
+                field=field,
+            )
+        if blob_store is not None:
+            get_bytes = getattr(blob_store, "get_bytes", None)
+            if callable(get_bytes):
+                try:
+                    get_bytes(int(ref.blob.blob_id), session_id=session_id)
+                except Exception as exc:
+                    return _err(
+                        EC.ERROR_CODE_BLOB_UNAVAILABLE,
+                        f"{field} blob unavailable: {exc}",
+                        field=field,
+                    )
+        return None
+    return _err(
+        EC.ERROR_CODE_INVALID_ARGUMENT,
+        f"{field} unknown TensorRef location {loc_kind!r}",
+        field=field,
+    )
+
+
+def _validate_contained_directory(
+    directory: str,
+    allowed_dir: str | None,
+    *,
+    field_label: str,
+    config_label: str,
+    resolve_relative_under_root: bool = False,
+) -> tuple[str | None, str | None]:
+    """Validate that ``directory`` is non-empty, NUL-free, and contained within ``allowed_dir``.
+
+    Returns ``(resolved_path, None)`` on success or ``(None, error_message)`` on rejection.
+    """
+    if not directory or not directory.strip():
+        return None, f"{field_label} must be a non-empty path"
+    if "\x00" in directory:
+        return None, f"{field_label} must not contain NUL bytes"
+    if not allowed_dir or not allowed_dir.strip():
+        return (
+            None,
+            f"{field_label} is not permitted unless server configures {config_label}",
+        )
+    if "\x00" in allowed_dir:
+        return None, f"{config_label} must not contain NUL bytes"
+    try:
+        base_real = os.path.realpath(allowed_dir)
+        candidate = (
+            os.path.join(base_real, directory)
+            if resolve_relative_under_root and not os.path.isabs(directory)
+            else directory
+        )
+        target_real = os.path.realpath(candidate)
+        if os.path.commonpath([base_real, target_real]) != base_real:
+            return None, f"{field_label} escapes {config_label}"
+    except ValueError:
+        return None, f"{field_label} escapes {config_label}"
+    return target_real, None
+
+
+def _validate_kv_offload_directory(
+    directory: str,
+    allowed_dir: str | None,
+) -> str | None:
+    """Return error message if ``directory`` is not contained within ``allowed_dir``, else None."""
+    _, err = _validate_contained_directory(
+        directory,
+        allowed_dir,
+        field_label="kv.retention.directory",
+        config_label="allowed_kv_offload_dir",
+    )
+    return err
+
+
+def validate_request(
+    req: ProtoMessage,
+    capabilities: ProtoMessage,
+    limits: ProtoMessage | None = None,
+    *,
+    effective_minor: int = pb.PROTOCOL_MINOR,
+    blob_store: object | None = None,
+    session_id: int = 0,
+    lora_registry: object | None = None,
+    active_disagg_ids: set[int] | None = None,
+    negotiated_deliveries: Sequence[int] | None = None,
+    allowed_kv_offload_dir: str | None = None,
+    allowed_lora_dir: str | None = None,
+) -> ProtoMessage | None:
+    """Validate a ``request_pb2.Request`` against CAP-01..CAP-21 and ``SessionLimits``.
+
+    Returns ``None`` if valid, or a ``common_pb2.ErrorInfo`` describing the exact
+    rejection reason (``ErrorCode``, ``field``, ``retry_scope``).
+    """
+    del effective_minor
+    EC = pb.common_pb2
+
+    # 1. Unknown fields check (P6/P7: never silently ignore unknown fields on request path).
+    if _has_unknown_fields(req):
+        return _err(
+            EC.ERROR_CODE_UNSUPPORTED,
+            "request contains unknown protobuf fields for the negotiated protocol minor",
+            field="request",
+        )
+
+    # 1b. Explicit handle presence check (request.proto: optional uint64 handle = 1; handle=0 is valid).
+    if not req.HasField("handle"):
+        return _err(
+            EC.ERROR_CODE_INVALID_ARGUMENT,
+            "request.handle is required",
+            field="handle",
+        )
+
+    # 2. Request byte size check against limits.max_request_bytes.
+    if limits is not None and limits.max_request_bytes > 0:
+        req_bytes = req.ByteSize()
+        if req_bytes > limits.max_request_bytes:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                f"request size {req_bytes} exceeds limits.max_request_bytes ({limits.max_request_bytes})",
+                field="request",
+            )
+
+    # 3. Identity & prompt tokens.
+    if len(req.request_id.encode("utf-8")) > 128:
+        return _err(
+            EC.ERROR_CODE_INVALID_ARGUMENT,
+            "request_id must be <= 128 bytes",
+            field="request_id",
+        )
+    if not req.prompt_tokens:
+        return _err(
+            EC.ERROR_CODE_INVALID_ARGUMENT,
+            "prompt_tokens must be non-empty",
+            field="prompt_tokens",
+        )
+    vocab_size = int(capabilities.model.vocab_size) if capabilities.HasField("model") else 0
+    if vocab_size > 0:
+        for tid in req.prompt_tokens:
+            if tid < 0 or tid >= vocab_size:
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    f"prompt token id {tid} out of vocabulary range [0, {vocab_size})",
+                    field="prompt_tokens",
+                )
+    if req.encoder_input_tokens:
+        if not (capabilities.HasField("model") and capabilities.model.is_encoder_decoder):
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED,
+                "encoder_input_tokens is only supported for encoder-decoder models",
+                field="encoder_input_tokens",
+            )
+
+    # 4. Phase validation (CAP-15).
+    phase = int(req.phase)
+    valid_phases = (
+        EC.PHASE_AGGREGATED,
+        EC.PHASE_CONTEXT_ONLY,
+        EC.PHASE_GENERATION_ONLY,
+    )
+    if phase not in valid_phases:
+        return _err(
+            EC.ERROR_CODE_UNSUPPORTED,
+            f"unknown phase value {phase}",
+            field="phase",
+        )
+    is_disagg = phase in (EC.PHASE_CONTEXT_ONLY, EC.PHASE_GENERATION_ONLY)
+    cap_disagg = capabilities.disagg if capabilities.HasField("disagg") else None
+    disagg_available = cap_disagg is not None and bool(cap_disagg.transfer_backend)
+
+    if is_disagg:
+        if not disagg_available:
+            return _err(
+                EC.ERROR_CODE_DISAGG_UNAVAILABLE,
+                "engine has no KV cache transceiver configured for disaggregated requests",
+                field="phase",
+            )
+        if phase not in list(cap_disagg.phases):
+            return _err(
+                EC.ERROR_CODE_PHASE_NOT_SUPPORTED,
+                f"phase {phase} is not in declared CAP-15 phases {list(cap_disagg.phases)}",
+                field="phase",
+            )
+    else:
+        if cap_disagg is not None and cap_disagg.phases and phase not in list(cap_disagg.phases):
+            return _err(
+                EC.ERROR_CODE_PHASE_NOT_SUPPORTED,
+                f"phase {phase} is not in declared CAP-15 phases",
+                field="phase",
+            )
+        if req.HasField("disagg"):
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                "disagg field must not be set for PHASE_AGGREGATED",
+                field="disagg",
+            )
+
+    # 5. queue_age_us (CAP-13).
+    if req.HasField("queue_age_us"):
+        if not (capabilities.HasField("sched") and capabilities.sched.queue_age):
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED,
+                "queue_age_us is not supported by this engine",
+                field="queue_age_us",
+            )
+
+    # 6. StopParams (REQ-40..REQ-46, CAP-05): end_id is mandatory.
+    if not req.HasField("stop") or not req.stop.HasField("end_id"):
+        return _err(
+            EC.ERROR_CODE_INVALID_ARGUMENT,
+            "stop.end_id is required",
+            field="stop.end_id",
+        )
+    stop = req.stop
+    if stop.HasField("max_tokens") and stop.max_tokens == 0:
+        return _err(
+            EC.ERROR_CODE_INVALID_ARGUMENT,
+            "stop.max_tokens must be >= 1 when set",
+            field="stop.max_tokens",
+        )
+
+    # Prompt length admission check (for non-MEDIA modes where prompt length is already known).
+    mm_mode = int(req.mm.mode) if req.HasField("mm") else pb.request_pb2.MULTIMODAL_MODE_NONE
+    if mm_mode != pb.request_pb2.MULTIMODAL_MODE_MEDIA and capabilities.HasField("model"):
+        cp_size = max(1, int(capabilities.parallel.cp)) if capabilities.HasField("parallel") else 1
+        max_seq_len = int(capabilities.model.max_seq_len)
+        max_num_tokens = int(capabilities.model.max_num_tokens)
+        eff_prompt_len = len(req.prompt_tokens) // cp_size
+        if max_seq_len > 0 and eff_prompt_len >= max_seq_len:
+            return _err(
+                EC.ERROR_CODE_CONTEXT_TOO_LONG,
+                f"prompt length {len(req.prompt_tokens)} (effective {eff_prompt_len}) >= max_seq_len {max_seq_len}",
+                field="prompt_tokens",
+            )
+        if (
+            not capabilities.model.chunked_prefill
+            and max_num_tokens > 0
+            and eff_prompt_len > max_num_tokens
+        ):
+            return _err(
+                EC.ERROR_CODE_CONTEXT_TOO_LONG,
+                f"prompt length {len(req.prompt_tokens)} exceeds max_num_tokens {max_num_tokens} "
+                "without chunked_prefill",
+                field="prompt_tokens",
+            )
+
+    cap_stop = capabilities.stop if capabilities.HasField("stop") else None
+    if stop.HasField("min_tokens"):
+        if cap_stop is None:
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED, "stop.min_tokens unsupported", field="stop.min_tokens"
+            )
+        e = _check_int_domain(int(stop.min_tokens), cap_stop.min_tokens, "stop.min_tokens")
+        if e is not None:
+            return e
+    if stop.sequences:
+        max_seqs = int(cap_stop.max_sequences) if cap_stop is not None else 0
+        max_seq_len_stop = int(cap_stop.max_sequence_len) if cap_stop is not None else 0
+        if max_seqs == 0:
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED,
+                "stop.sequences is not supported by this engine",
+                field="stop.sequences",
+            )
+        if len(stop.sequences) > max_seqs:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                f"stop.sequences has {len(stop.sequences)} items, exceeds max {max_seqs}",
+                field="stop.sequences",
+            )
+        for idx, seq in enumerate(stop.sequences):
+            if not seq.tokens:
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    f"stop.sequences[{idx}] must be non-empty",
+                    field="stop.sequences",
+                )
+            if max_seq_len_stop > 0 and len(seq.tokens) > max_seq_len_stop:
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    f"stop.sequences[{idx}] length {len(seq.tokens)} exceeds max {max_seq_len_stop}",
+                    field="stop.sequences",
+                )
+    if stop.bad_sequences:
+        if cap_stop is None or not cap_stop.bad_sequences:
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED,
+                "stop.bad_sequences is not supported by this engine",
+                field="stop.bad_sequences",
+            )
+        max_bad = int(cap_stop.max_bad_sequences or cap_stop.max_sequences)
+        if max_bad > 0 and len(stop.bad_sequences) > max_bad:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                f"stop.bad_sequences has {len(stop.bad_sequences)} items, exceeds max {max_bad}",
+                field="stop.bad_sequences",
+            )
+        for idx, seq in enumerate(stop.bad_sequences):
+            if not seq.tokens:
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    f"stop.bad_sequences[{idx}] must be non-empty",
+                    field="stop.bad_sequences",
+                )
+
+    # 7. SamplingParams & BeamCapabilities (REQ-20..REQ-35, CAP-03/04/06).
+    num_sequences = 1
+    beam_width = 1
+    if req.HasField("sampling"):
+        s = req.sampling
+        cap_samp = capabilities.sampling if capabilities.HasField("sampling") else None
+        cap_beam = capabilities.beam if capabilities.HasField("beam") else None
+
+        num_sequences = int(s.num_sequences) if s.num_sequences > 0 else 1
+        beam_width = int(s.beam_width) if s.beam_width > 0 else 1
+        use_beam_search = bool(s.use_beam_search) if s.HasField("use_beam_search") else False
+
+        if beam_width > 1 and num_sequences > 1:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                "sampling.num_sequences must be 1 when sampling.beam_width > 1",
+                field="sampling.num_sequences",
+            )
+        if use_beam_search and num_sequences > 1:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                "sampling.num_sequences must be 1 when sampling.use_beam_search is true",
+                field="sampling.use_beam_search",
+            )
+        if use_beam_search:
+            beam_supported = cap_beam is not None and int(cap_beam.max_beam_width) > 1
+            if not beam_supported:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "sampling.use_beam_search is not supported by this engine (max_beam_width <= 1)",
+                    field="sampling.use_beam_search",
+                )
+
+        if cap_samp is not None and num_sequences > max(1, int(cap_samp.max_num_sequences)):
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED,
+                f"sampling.num_sequences={num_sequences} exceeds max_num_sequences={cap_samp.max_num_sequences}",
+                field="sampling.num_sequences",
+            )
+
+        if cap_beam is not None:
+            if beam_width > max(1, int(cap_beam.max_beam_width)):
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    f"sampling.beam_width={beam_width} exceeds max_beam_width={cap_beam.max_beam_width}",
+                    field="sampling.beam_width",
+                )
+            if s.beam_width > 0 or int(cap_beam.max_beam_width) > 1:
+                e = _check_int_domain(beam_width, cap_beam.beam_width, "sampling.beam_width")
+                if e is not None:
+                    return e
+
+        if s.HasField("num_return_beams"):
+            if s.num_return_beams == 0 or s.num_return_beams > beam_width:
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    f"sampling.num_return_beams ({s.num_return_beams}) must be in [1, {beam_width}]",
+                    field="sampling.num_return_beams",
+                )
+
+        if s.beam_width_array:
+            if cap_beam is None or not cap_beam.width_array:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "sampling.beam_width_array is not supported by this engine",
+                    field="sampling.beam_width_array",
+                )
+            arr = list(s.beam_width_array)
+            if any(a == 0 for a in arr) or any(arr[i] > arr[i + 1] for i in range(len(arr) - 1)):
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    "sampling.beam_width_array must be positive and non-decreasing",
+                    field="sampling.beam_width_array",
+                )
+            if max(arr) > int(cap_beam.max_beam_width):
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    f"sampling.beam_width_array max {max(arr)} exceeds max_beam_width {cap_beam.max_beam_width}",
+                    field="sampling.beam_width_array",
+                )
+
+        if cap_samp is not None:
+            for fname, dom in (
+                ("temperature", cap_samp.temperature),
+                ("top_p", cap_samp.top_p),
+                ("top_p_decay", cap_samp.top_p_decay),
+                ("top_p_min", cap_samp.top_p_min),
+                ("min_p", cap_samp.min_p),
+                ("repetition_penalty", cap_samp.repetition_penalty),
+                ("presence_penalty", cap_samp.presence_penalty),
+                ("frequency_penalty", cap_samp.frequency_penalty),
+            ):
+                if s.HasField(fname):
+                    e = _check_float_domain(float(getattr(s, fname)), dom, f"sampling.{fname}")
+                    if e is not None:
+                        return e
+            for fname, dom in (
+                ("top_k", cap_samp.top_k),
+                ("top_p_reset_ids", cap_samp.top_p_reset_ids),
+                ("seed", cap_samp.seed),
+                ("prompt_ignore_length", cap_samp.prompt_ignore_length),
+                ("no_repeat_ngram_size", cap_samp.no_repeat_ngram_size),
+            ):
+                if s.HasField(fname):
+                    e = _check_int_domain(int(getattr(s, fname)), dom, f"sampling.{fname}")
+                    if e is not None:
+                        return e
+
+        if cap_beam is not None:
+            for fname, dom in (
+                ("length_penalty", cap_beam.length_penalty),
+                ("beam_search_diversity_rate", cap_beam.diversity_rate),
+            ):
+                if s.HasField(fname):
+                    e = _check_float_domain(float(getattr(s, fname)), dom, f"sampling.{fname}")
+                    if e is not None:
+                        return e
+            if s.HasField("early_stopping"):
+                e = _check_int_domain(
+                    int(s.early_stopping), cap_beam.early_stopping, "sampling.early_stopping"
+                )
+                if e is not None:
+                    return e
+
+        if s.logit_bias:
+            lb_cap = cap_samp.logit_bias if cap_samp is not None else None
+            if lb_cap is None or not lb_cap.supported:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "sampling.logit_bias is not supported by this engine",
+                    field="sampling.logit_bias",
+                )
+            if lb_cap.max_entries > 0 and len(s.logit_bias) > lb_cap.max_entries:
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    f"sampling.logit_bias has {len(s.logit_bias)} entries, exceeds max {lb_cap.max_entries}",
+                    field="sampling.logit_bias",
+                )
+            seen_tids: set[int] = set()
+            for entry in s.logit_bias:
+                tid = int(entry.token_id)
+                if tid in seen_tids:
+                    return _err(
+                        EC.ERROR_CODE_INVALID_ARGUMENT,
+                        f"duplicate token_id {tid} in sampling.logit_bias",
+                        field="sampling.logit_bias",
+                    )
+                seen_tids.add(tid)
+                if tid < 0 or (vocab_size > 0 and tid >= vocab_size):
+                    return _err(
+                        EC.ERROR_CODE_INVALID_ARGUMENT,
+                        f"sampling.logit_bias token_id {tid} outside [0, {vocab_size})",
+                        field="sampling.logit_bias",
+                    )
+                if not math.isfinite(entry.bias) or not (-100.0 <= entry.bias <= 100.0):
+                    return _err(
+                        EC.ERROR_CODE_INVALID_ARGUMENT,
+                        f"sampling.logit_bias bias {entry.bias} must be finite in [-100, 100]",
+                        field="sampling.logit_bias",
+                    )
+
+        if s.logprobs_mode != pb.request_pb2.LOGPROBS_MODE_UNSPECIFIED:
+            valid_modes = (
+                list(capabilities.logprobs.modes) if capabilities.HasField("logprobs") else []
+            )
+            if int(s.logprobs_mode) not in valid_modes:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    f"sampling.logprobs_mode={s.logprobs_mode} is not in declared CAP-06 modes",
+                    field="sampling.logprobs_mode",
+                )
+
+    # 8. OutputOptions (REQ-47..REQ-51, REQ-56, CAP-06/07/08).
+    if req.HasField("output"):
+        out = req.output
+        cap_lp = capabilities.logprobs if capabilities.HasField("logprobs") else None
+        if out.HasField("logprobs"):
+            if cap_lp is None or not cap_lp.HasField("max_top_k"):
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "output.logprobs is not supported by this engine",
+                    field="output.logprobs",
+                )
+            if int(out.logprobs) > int(cap_lp.max_top_k):
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    f"output.logprobs={out.logprobs} exceeds max_top_k={cap_lp.max_top_k}",
+                    field="output.logprobs",
+                )
+        if out.HasField("logprob_rank") and out.logprob_rank:
+            if cap_lp is None or not cap_lp.rank:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "output.logprob_rank is not supported by this engine",
+                    field="output.logprob_rank",
+                )
+        if out.HasField("prompt_logprobs"):
+            if cap_lp is None or not cap_lp.prompt.supported:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "output.prompt_logprobs is not supported by this engine",
+                    field="output.prompt_logprobs",
+                )
+            if int(out.prompt_logprobs) > int(cap_lp.prompt.max_top_k):
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    f"output.prompt_logprobs={out.prompt_logprobs} exceeds max_top_k={cap_lp.prompt.max_top_k}",
+                    field="output.prompt_logprobs",
+                )
+        if out.HasField("prompt_logprob_rank") and out.prompt_logprob_rank:
+            if cap_lp is None or not cap_lp.rank:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "output.prompt_logprob_rank is not supported by this engine",
+                    field="output.prompt_logprob_rank",
+                )
+        if out.HasField("tensors"):
+            treq = out.tensors
+            cap_out = capabilities.outputs if capabilities.HasField("outputs") else None
+            if treq.context_logits and (cap_out is None or not cap_out.context_logits):
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "output.tensors.context_logits is not supported",
+                    field="output.tensors.context_logits",
+                )
+            if treq.generation_logits and (cap_out is None or not cap_out.generation_logits):
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "output.tensors.generation_logits is not supported",
+                    field="output.tensors.generation_logits",
+                )
+            if treq.encoder_output and (cap_out is None or not cap_out.encoder_output):
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "output.tensors.encoder_output is not supported",
+                    field="output.tensors.encoder_output",
+                )
+            if treq.routed_experts and (cap_out is None or not cap_out.routed_experts):
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "output.tensors.routed_experts is not supported",
+                    field="output.tensors.routed_experts",
+                )
+            ctx_names = {
+                a.name
+                for a in (cap_out.additional_names if cap_out else ())
+                if a.axis == pb.capabilities_pb2.ADDITIONAL_OUTPUT_AXIS_CONTEXT
+            }
+            gen_names = {
+                a.name
+                for a in (cap_out.additional_names if cap_out else ())
+                if a.axis == pb.capabilities_pb2.ADDITIONAL_OUTPUT_AXIS_GENERATION
+            }
+            for name in treq.additional_context:
+                if name not in ctx_names:
+                    return _err(
+                        EC.ERROR_CODE_UNSUPPORTED,
+                        f"additional_context output {name!r} is not declared in CAP-07",
+                        field="output.tensors.additional_context",
+                    )
+            for name in treq.additional_generation:
+                if name not in gen_names:
+                    return _err(
+                        EC.ERROR_CODE_UNSUPPORTED,
+                        f"additional_generation output {name!r} is not declared in CAP-07",
+                        field="output.tensors.additional_generation",
+                    )
+            # Pre-admission output tensor quota estimate (20_proto-spec §2.5).
+            if blob_store is not None and vocab_size > 0:
+                check_quota = getattr(blob_store, "check_quota", None)
+                est_bytes = 0
+                if treq.context_logits:
+                    est_bytes += len(req.prompt_tokens) * vocab_size * 4
+                if treq.generation_logits:
+                    est_max = int(stop.max_tokens) if stop.HasField("max_tokens") else 32
+                    est_bytes += est_max * vocab_size * 4 * max(beam_width, num_sequences)
+                if (
+                    est_bytes > 0
+                    and callable(check_quota)
+                    and not check_quota(session_id, est_bytes)
+                ):
+                    # Allow small inline tensors even when blob quota is tiny.
+                    inline_lim = int(limits.max_inline_tensor_bytes) if limits is not None else 0
+                    if est_bytes > inline_lim:
+                        return _err(
+                            EC.ERROR_CODE_OVERLOADED,
+                            f"estimated output tensor size ({est_bytes} B) exceeds blob quota",
+                            field="output.tensors",
+                            retry_scope=pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
+                            if not is_disagg
+                            else pb.common_pb2.RETRY_SCOPE_NONE,
+                        )
+        if out.HasField("metrics"):
+            mreq = out.metrics
+            cap_m = capabilities.metrics if capabilities.HasField("metrics") else None
+            if mreq.perf and (cap_m is None or not cap_m.perf):
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "output.metrics.perf is not supported",
+                    field="output.metrics.perf",
+                )
+            if mreq.time_breakdown and (cap_m is None or not cap_m.time_breakdown):
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "output.metrics.time_breakdown is not supported",
+                    field="output.metrics.time_breakdown",
+                )
+            if mreq.decoding_stats and (cap_m is None or not cap_m.decoding_stats):
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "output.metrics.decoding_stats is not supported",
+                    field="output.metrics.decoding_stats",
+                )
+        if out.return_expanded_prompt:
+            mm_modes = list(capabilities.mm.modes) if capabilities.HasField("mm") else []
+            if pb.request_pb2.MULTIMODAL_MODE_MEDIA not in mm_modes:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "output.return_expanded_prompt requires CAP-12 MEDIA mode",
+                    field="output.return_expanded_prompt",
+                )
+
+    # 9. Named logits_processors (REQ-53, CAP-09).
+    cap_proc = capabilities.proc if capabilities.HasField("proc") else None
+    if req.logits_processors:
+        allowed_procs = set(cap_proc.registered_names) if cap_proc is not None else set()
+        for pname in req.logits_processors:
+            if pname not in allowed_procs:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    f"logits_processor {pname!r} is not in CAP-09 registered_names",
+                    field="logits_processors",
+                )
+
+    # 10. GuidedDecoding (REQ-54, CAP-10).
+    if req.HasField("guided"):
+        g_oneof = req.guided.WhichOneof("kind")
+        if g_oneof is None:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                "guided must set oneof kind",
+                field="guided",
+            )
+        g_kind = _GUIDED_ONEOF_TO_KIND.get(g_oneof, 0)
+        allowed_kinds = list(capabilities.guided.kinds) if capabilities.HasField("guided") else []
+        if g_kind not in allowed_kinds:
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED,
+                f"guided.{g_oneof} is not supported by this engine",
+                field=f"guided.{g_oneof}",
+            )
+        if g_oneof == "json_object" and not req.guided.json_object:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                "guided.json_object must be true when set",
+                field="guided.json_object",
+            )
+        if g_oneof == "choice" and not req.guided.choice.choices:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                "guided.choice.choices must be non-empty",
+                field="guided.choice",
+            )
+
+    # 11. LoRA (REQ-55, CAP-11).
+    if req.HasField("lora"):
+        cap_lora = capabilities.lora if capabilities.HasField("lora") else None
+        if cap_lora is None or not cap_lora.supported:
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED,
+                "LoRA is not supported by this engine",
+                field="lora",
+            )
+        lora = req.lora
+        if lora.format != pb.common_pb2.LORA_FORMAT_UNSPECIFIED:
+            if int(lora.format) not in list(cap_lora.formats):
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    f"lora.format={lora.format} is not in CAP-11 formats",
+                    field="lora.format",
+                )
+        if lora.HasField("path"):
+            if not cap_lora.path_loading:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "on-demand lora.path loading is not supported by this engine",
+                    field="lora.path",
+                )
+            if not lora.path:
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    "lora.path must be non-empty when set",
+                    field="lora.path",
+                )
+            effective_lora_dir = allowed_lora_dir
+            if effective_lora_dir is None and lora_registry is not None:
+                reg_dir = getattr(lora_registry, "allowed_lora_dir", None)
+                if isinstance(reg_dir, str) and reg_dir.strip():
+                    effective_lora_dir = reg_dir
+            if effective_lora_dir is not None:
+                _, lora_dir_err = _validate_contained_directory(
+                    lora.path,
+                    effective_lora_dir,
+                    field_label="lora.path",
+                    config_label="allowed_lora_dir",
+                )
+                if lora_dir_err is not None:
+                    return _err(
+                        EC.ERROR_CODE_INVALID_ARGUMENT,
+                        lora_dir_err,
+                        field="lora.path",
+                    )
+            if lora_registry is not None:
+                check_conflict = getattr(lora_registry, "check_path_conflict", None)
+                if callable(check_conflict):
+                    conflict = check_conflict(int(lora.adapter_id), lora.path)
+                    if conflict is not None:
+                        return _err(
+                            EC.ERROR_CODE_LORA_CONFLICT,
+                            conflict,
+                            field="lora",
+                        )
+        else:
+            has_adapter = getattr(lora_registry, "has_adapter", None)
+            if callable(has_adapter) and not has_adapter(int(lora.adapter_id)):
+                return _err(
+                    EC.ERROR_CODE_LORA_NOT_LOADED,
+                    f"LoRA adapter_id={lora.adapter_id} is not preloaded",
+                    field="lora",
+                )
+
+    # 12. Multimodal (REQ-10..REQ-17, CAP-12, CAP-20).
+    if req.HasField("mm") and req.mm.mode != pb.request_pb2.MULTIMODAL_MODE_NONE:
+        mm = req.mm
+        cap_mm = capabilities.mm if capabilities.HasField("mm") else None
+        cap_ext = (
+            capabilities.ext
+            if capabilities.HasField("ext")
+            else pb.capabilities_pb2.ExtensionCapabilities()
+        )
+        if cap_mm is None or int(mm.mode) not in list(cap_mm.modes):
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED,
+                f"mm.mode={mm.mode} is not supported by this engine",
+                field="mm.mode",
+            )
+        ext_total_bytes = 0
+        if mm.HasField("io_options"):
+            e, nbytes = _validate_typed_extension(mm.io_options, "mm.io", cap_ext, "mm.io_options")
+            if e is not None:
+                return e
+            ext_total_bytes += nbytes
+        if mm.HasField("processor_options"):
+            e, nbytes = _validate_typed_extension(
+                mm.processor_options, "mm.processor", cap_ext, "mm.processor_options"
+            )
+            if e is not None:
+                return e
+            ext_total_bytes += nbytes
+        if cap_ext.max_bytes > 0 and ext_total_bytes > cap_ext.max_bytes:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                f"total extension bytes ({ext_total_bytes}) exceeds CAP-20 max_bytes ({cap_ext.max_bytes})",
+                field="mm",
+            )
+
+        if mm.mode == pb.request_pb2.MULTIMODAL_MODE_MEDIA:
+            if mm.model_inputs or mm.embeddings or mm.items or mm.HasField("item_metadata"):
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    "mm.model_inputs, mm.embeddings, mm.items, and mm.item_metadata are not permitted in MEDIA mode",
+                    field="mm",
+                )
+            if cap_mm.max_items > 0 and len(mm.media) > cap_mm.max_items:
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    f"mm.media count {len(mm.media)} exceeds max_items {cap_mm.max_items}",
+                    field="mm.media",
+                )
+            for idx, item in enumerate(mm.media):
+                if int(item.modality) not in list(cap_mm.modalities):
+                    return _err(
+                        EC.ERROR_CODE_UNSUPPORTED,
+                        f"mm.media[{idx}].modality={item.modality} not in CAP-12 modalities",
+                        field="mm.media",
+                    )
+                src_oneof = item.WhichOneof("source")
+                src_kind = _MEDIA_ONEOF_TO_SOURCE_KIND.get(src_oneof or "", 0)
+                if src_kind not in list(cap_mm.media_sources):
+                    return _err(
+                        EC.ERROR_CODE_UNSUPPORTED,
+                        f"mm.media[{idx}] source {src_oneof!r} not in CAP-12 media_sources",
+                        field="mm.media",
+                    )
+                if src_oneof == "url":
+                    raw_url = item.url
+                    parsed_u = urlparse(raw_url)
+                    scheme = parsed_u.scheme.lower()
+                    if scheme not in ("http", "https"):
+                        return _err(
+                            EC.ERROR_CODE_INVALID_ARGUMENT,
+                            f"mm.media[{idx}].url only permits http/https schemes (got {scheme!r}); "
+                            "local media must be loaded by the frontend and sent as data or blob",
+                            field="mm.media",
+                        )
+                elif src_oneof == "blob" and blob_store is not None:
+                    get_bytes = getattr(blob_store, "get_bytes", None)
+                    if callable(get_bytes):
+                        try:
+                            get_bytes(int(item.blob.blob_id), session_id=session_id)
+                        except Exception as exc:
+                            return _err(
+                                EC.ERROR_CODE_BLOB_UNAVAILABLE,
+                                f"mm.media[{idx}].blob unavailable: {exc}",
+                                field="mm.media",
+                            )
+        elif mm.mode == pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED:
+            if mm.media:
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    "mm.media is not permitted in PREPROCESSED mode",
+                    field="mm.media",
+                )
+            if negotiated_deliveries is not None:
+                allowed_deliveries = {int(d) for d in negotiated_deliveries}
+            elif capabilities.HasField("tensor"):
+                allowed_deliveries = {int(d) for d in capabilities.tensor.deliveries}
+            else:
+                allowed_deliveries = {
+                    EC.TENSOR_DELIVERY_INLINE,
+                    EC.TENSOR_DELIVERY_BLOB_FETCH,
+                }
+            if cap_mm.item_metadata and not mm.HasField("item_metadata"):
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    "mm.item_metadata is required in PREPROCESSED mode",
+                    field="mm.item_metadata",
+                )
+            if mm.embeddings and not cap_mm.precomputed_embeddings:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "mm.embeddings is not supported by this engine",
+                    field="mm.embeddings",
+                )
+            spec_by_path = {sp.path: sp for sp in cap_mm.model_input_names}
+            for mi in mm.model_inputs:
+                val_oneof = mi.WhichOneof("value")
+                if val_oneof is None:
+                    return _err(
+                        EC.ERROR_CODE_INVALID_ARGUMENT,
+                        f"mm.model_inputs[{mi.path!r}] has no value set",
+                        field="mm.model_inputs",
+                    )
+                if spec_by_path:
+                    sp = spec_by_path.get(mi.path)
+                    if sp is None:
+                        return _err(
+                            EC.ERROR_CODE_UNSUPPORTED,
+                            f"mm.model_inputs path {mi.path!r} is not declared in CAP-12",
+                            field="mm.model_inputs",
+                        )
+                    if _MODEL_INPUT_ONEOF_TO_KIND.get(val_oneof, 0) != int(sp.kind):
+                        return _err(
+                            EC.ERROR_CODE_UNSUPPORTED,
+                            f"mm.model_inputs[{mi.path!r}] kind mismatch",
+                            field="mm.model_inputs",
+                        )
+                if val_oneof == "tensor":
+                    t_err = _validate_tensor_ref_location(
+                        mi.tensor,
+                        field=f"mm.model_inputs[{mi.path!r}]",
+                        allowed_deliveries=allowed_deliveries,
+                        blob_store=blob_store,
+                        session_id=session_id,
+                    )
+                    if t_err is not None:
+                        return t_err
+            for emb in mm.embeddings:
+                t_err = _validate_tensor_ref_location(
+                    emb.tensor,
+                    field=f"mm.embeddings[{emb.item_index}]",
+                    allowed_deliveries=allowed_deliveries,
+                    blob_store=blob_store,
+                    session_id=session_id,
+                )
+                if t_err is not None:
+                    return t_err
+
+    # 13. SchedulingParams (REQ-60..REQ-65, CAP-13).
+    if req.HasField("sched"):
+        sc = req.sched
+        cap_sc = capabilities.sched if capabilities.HasField("sched") else None
+        if sc.HasField("priority"):
+            if cap_sc is None or not cap_sc.priority.supported:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "sched.priority is not supported",
+                    field="sched.priority",
+                )
+            if not math.isfinite(sc.priority) or not (0.0 <= sc.priority <= 1.0):
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    f"sched.priority must be in [0, 1], got {sc.priority}",
+                    field="sched.priority",
+                )
+        if sc.HasField("attention_dp_rank"):
+            if cap_sc is None or not cap_sc.dp_targeting:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "sched.attention_dp_rank is not supported",
+                    field="sched.attention_dp_rank",
+                )
+            dp_size = (
+                max(1, int(capabilities.parallel.attention_dp_size))
+                if capabilities.HasField("parallel")
+                else 1
+            )
+            if int(sc.attention_dp_rank) >= dp_size:
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    f"sched.attention_dp_rank={sc.attention_dp_rank} >= attention_dp_size={dp_size}",
+                    field="sched.attention_dp_rank",
+                )
+            if num_sequences > 1:
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    "sched.attention_dp_rank cannot be combined with num_sequences > 1",
+                    field="sched.attention_dp_rank",
+                )
+        if sc.HasField("attention_dp_relax"):
+            if cap_sc is None or not cap_sc.dp_targeting:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "sched.attention_dp_relax is not supported",
+                    field="sched.attention_dp_relax",
+                )
+        if sc.agent_hierarchy:
+            if cap_sc is None or not cap_sc.agent_hierarchy:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "sched.agent_hierarchy is not supported",
+                    field="sched.agent_hierarchy",
+                )
+        if sc.HasField("subagent_affinity_id"):
+            if cap_sc is None or not cap_sc.subagent_affinity:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "sched.subagent_affinity_id is not supported",
+                    field="sched.subagent_affinity_id",
+                )
+            parent_id = sc.subagent_affinity_id
+            if not parent_id.strip() or parent_id != parent_id.strip():
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    "sched.subagent_affinity_id must be non-empty and trimmed",
+                    field="sched.subagent_affinity_id",
+                )
+            conv_id = sc.conversation_id if sc.HasField("conversation_id") else ""
+            if not conv_id.strip() or conv_id != conv_id.strip():
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    "sched.subagent_affinity_id requires a non-empty trimmed sched.conversation_id",
+                    field="sched.conversation_id",
+                )
+            if int(req.phase) != EC.PHASE_CONTEXT_ONLY:
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    "sched.subagent_affinity_id is supported on PHASE_CONTEXT_ONLY requests only",
+                    field="sched.subagent_affinity_id",
+                )
+        if sc.HasField("conversation_id"):
+            if cap_sc is None or not cap_sc.conversation_id:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "sched.conversation_id is not supported",
+                    field="sched.conversation_id",
+                )
+            if not sc.conversation_id.strip():
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    "sched.conversation_id must be non-empty",
+                    field="sched.conversation_id",
+                )
+
+    # 14. KvParams (REQ-66..REQ-68, CAP-14).
+    if req.HasField("kv"):
+        kv = req.kv
+        cap_kv = capabilities.kv if capabilities.HasField("kv") else None
+        if kv.HasField("cache_salt"):
+            if cap_kv is None or not cap_kv.cache_salt:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "kv.cache_salt is not supported",
+                    field="kv.cache_salt",
+                )
+            if len(kv.cache_salt.encode("utf-8")) > _MAX_CACHE_SALT_BYTES:
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    f"kv.cache_salt exceeds {_MAX_CACHE_SALT_BYTES} bytes",
+                    field="kv.cache_salt",
+                )
+        if kv.HasField("retention"):
+            if cap_kv is None or not cap_kv.retention:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "kv.retention is not supported",
+                    field="kv.retention",
+                )
+            ret = kv.retention
+            if ret.decode_priority > 100:
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    f"kv.retention.decode_priority ({ret.decode_priority}) must be in [0, 100]",
+                    field="kv.retention.decode_priority",
+                )
+            for idx, rng in enumerate(ret.ranges):
+                if rng.priority > 100:
+                    return _err(
+                        EC.ERROR_CODE_INVALID_ARGUMENT,
+                        f"kv.retention.ranges[{idx}].priority ({rng.priority}) must be in [0, 100]",
+                        field="kv.retention.ranges",
+                    )
+                if rng.HasField("token_end") and rng.token_end < rng.token_start:
+                    return _err(
+                        EC.ERROR_CODE_INVALID_ARGUMENT,
+                        f"kv.retention.ranges[{idx}] token_end < token_start",
+                        field="kv.retention.ranges",
+                    )
+            tmode = int(ret.transfer_mode)
+            if tmode in (
+                pb.request_pb2.KV_TRANSFER_MODE_GDS,
+                pb.request_pb2.KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK,
+            ):
+                if not allowed_kv_offload_dir:
+                    return _err(
+                        EC.ERROR_CODE_UNSUPPORTED,
+                        f"kv.retention.transfer_mode={tmode} is disabled unless server configures "
+                        "allowed_kv_offload_dir",
+                        field="kv.retention.transfer_mode",
+                    )
+                if not ret.HasField("directory") or not ret.directory:
+                    return _err(
+                        EC.ERROR_CODE_INVALID_ARGUMENT,
+                        "kv.retention.directory is required for disk/GDS transfer_mode",
+                        field="kv.retention.directory",
+                    )
+            if ret.HasField("directory") and ret.directory:
+                dir_err = _validate_kv_offload_directory(ret.directory, allowed_kv_offload_dir)
+                if dir_err is not None:
+                    return _err(
+                        EC.ERROR_CODE_INVALID_ARGUMENT
+                        if allowed_kv_offload_dir
+                        else EC.ERROR_CODE_UNSUPPORTED,
+                        dir_err,
+                        field="kv.retention.directory",
+                    )
+        if kv.HasField("hints"):
+            if cap_kv is None or not cap_kv.hints.versions:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "kv.hints is not supported",
+                    field="kv.hints",
+                )
+            if kv.hints.protocol_version not in list(cap_kv.hints.versions):
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    f"kv.hints.protocol_version {kv.hints.protocol_version!r} not in {list(cap_kv.hints.versions)}",
+                    field="kv.hints.protocol_version",
+                )
+            max_hb = int(cap_kv.hints.max_bytes)
+            if max_hb > 0 and kv.hints.ByteSize() > max_hb:
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    f"kv.hints size {kv.hints.ByteSize()} exceeds max_bytes {max_hb}",
+                    field="kv.hints",
+                )
+
+    # 15. DisaggParams & disagg combination gates (REQ-70..REQ-73, CAP-15).
+    if is_disagg:
+        assert cap_disagg is not None
+        # v1 mandate: disagg n>1 always rejected with UNSUPPORTED_IN_DISAGG.
+        if num_sequences > max(1, int(cap_disagg.max_num_sequences)):
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+                f"num_sequences={num_sequences} > 1 is not supported in disaggregated mode",
+                field="sampling.num_sequences",
+            )
+        if beam_width > max(1, int(cap_disagg.max_beam_width)):
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+                f"beam_width={beam_width} exceeds CAP-15 max_beam_width={cap_disagg.max_beam_width}",
+                field="sampling.beam_width",
+            )
+        if mm_mode != pb.request_pb2.MULTIMODAL_MODE_NONE and not cap_disagg.multimodal_pd:
+            return _err(
+                EC.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+                "multimodal requests are not supported in disaggregated mode on this engine",
+                field="mm",
+            )
+        if req.HasField("output") and req.output.HasField("tensors"):
+            if req.output.tensors.routed_experts and not cap_disagg.routed_experts:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+                    "routed_experts is not supported in disaggregated mode",
+                    field="output.tensors.routed_experts",
+                )
+            if (
+                phase == EC.PHASE_CONTEXT_ONLY
+                and req.output.tensors.generation_logits
+                and not cap_disagg.first_gen_logits
+            ):
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+                    "first_gen_logits is not supported in disaggregated mode",
+                    field="output.tensors.generation_logits",
+                )
+
+        if not req.HasField("disagg"):
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                "disagg field is required for disaggregated requests",
+                field="disagg",
+            )
+        dp = req.disagg
+
+        if phase == EC.PHASE_CONTEXT_ONLY:
+            if dp.HasField("handoff"):
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    "disagg.handoff must not be set on PHASE_CONTEXT_ONLY",
+                    field="disagg.handoff",
+                )
+            style = int(dp.schedule_style)
+            if style == EC.SCHEDULE_STYLE_UNSPECIFIED:
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    "disagg.schedule_style is required on PHASE_CONTEXT_ONLY",
+                    field="disagg.schedule_style",
+                )
+            if style not in list(cap_disagg.schedule_styles):
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    f"disagg.schedule_style={style} not in CAP-15 schedule_styles",
+                    field="disagg.schedule_style",
+                )
+            if style == EC.SCHEDULE_STYLE_GENERATION_FIRST and not dp.HasField("request_id"):
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    "disagg.request_id is required for CONTEXT_ONLY + GENERATION_FIRST",
+                    field="disagg.request_id",
+                )
+            if (
+                dp.HasField("request_id")
+                and active_disagg_ids is not None
+                and int(dp.request_id) in active_disagg_ids
+            ):
+                return _err(
+                    EC.ERROR_CODE_ALREADY_EXISTS,
+                    f"disagg.request_id={dp.request_id} is already active on this ctx instance",
+                    field="disagg.request_id",
+                    retry_scope=EC.RETRY_SCOPE_NEW_DISAGG_ID,
+                )
+
+        elif phase == EC.PHASE_GENERATION_ONLY:
+            if not dp.HasField("handoff") or not dp.handoff.handoff_bytes:
+                return _err(
+                    EC.ERROR_CODE_HANDOFF_INVALID,
+                    "PHASE_GENERATION_ONLY requires non-empty disagg.handoff",
+                    field="disagg.handoff",
+                )
+            if (
+                cap_disagg.max_handoff_bytes > 0
+                and dp.handoff.ByteSize() > cap_disagg.max_handoff_bytes
+            ):
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+                    f"disagg.handoff size {dp.handoff.ByteSize()} exceeds max_handoff_bytes "
+                    f"{cap_disagg.max_handoff_bytes}",
+                    field="disagg.handoff",
+                )
+            if (
+                cap_disagg.HasField("integrity")
+                and cap_disagg.integrity.scheme == pb.capabilities_pb2.INTEGRITY_SCHEME_NONE
+                and (dp.handoff.mac or dp.handoff.key_id)
+            ):
+                return _err(
+                    EC.ERROR_CODE_HANDOFF_INVALID,
+                    "SignedHandoff carries mac/key_id while engine CAP-15 integrity.scheme=NONE",
+                    field="disagg.handoff",
+                )
+            if dp.handoff.key_id and not dp.handoff.mac:
+                return _err(
+                    EC.ERROR_CODE_HANDOFF_INVALID,
+                    "SignedHandoff carries key_id with empty mac",
+                    field="disagg.handoff",
+                )
+            handoff = pb.disagg_pb2.KvHandoff()
+            try:
+                handoff.ParseFromString(dp.handoff.handoff_bytes)
+            except Exception as exc:
+                return _err(
+                    EC.ERROR_CODE_HANDOFF_INVALID,
+                    f"failed to parse KvHandoff: {exc}",
+                    field="disagg.handoff",
+                )
+            if (
+                dp.HasField("request_id")
+                and handoff.disagg_request_id != 0
+                and int(dp.request_id) != int(handoff.disagg_request_id)
+            ):
+                return _err(
+                    EC.ERROR_CODE_HANDOFF_INVALID,
+                    f"disagg.request_id ({dp.request_id}) != handoff.disagg_request_id ({handoff.disagg_request_id})",
+                    field="disagg.request_id",
+                )
+            if (
+                handoff.transfer_backend
+                and cap_disagg.transfer_backend
+                and handoff.transfer_backend.lower() != cap_disagg.transfer_backend.lower()
+                and handoff.transfer_backend.upper() != "DEFAULT"
+                and cap_disagg.transfer_backend.upper() != "DEFAULT"
+            ):
+                return _err(
+                    EC.ERROR_CODE_PEER_INCOMPATIBLE,
+                    f"handoff transfer_backend {handoff.transfer_backend!r} incompatible with "
+                    f"{cap_disagg.transfer_backend!r}",
+                    field="disagg.handoff",
+                )
+            if (
+                not cap_disagg.benchmark_gen_only
+                and not handoff.ctx_endpoint
+                and not handoff.opaque_state
+            ):
+                return _err(
+                    EC.ERROR_CODE_HANDOFF_INVALID,
+                    "handoff carries neither ctx_endpoint nor opaque_state",
+                    field="disagg.handoff",
+                )
+            if (
+                handoff.schedule_style == EC.SCHEDULE_STYLE_GENERATION_FIRST
+                and beam_width > 1
+                and not cap_disagg.gen_first_first_token_logprobs
+            ):
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+                    "beam_width > 1 with GENERATION_FIRST requires CAP-15 gen_first_first_token_logprobs",
+                    field="sampling.beam_width",
+                )
+            if handoff.HasField("remote_tail_start") and not cap_disagg.remote_tail:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+                    "remote_tail handoff is not supported by this gen engine",
+                    field="disagg.handoff",
+                )
+
+    return None
+
+
+__all__ = [
+    "CapabilitiesBuilder",
+    "DEFAULT_SESSION_LIMITS",
+    "build_capabilities",
+    "build_session_limits",
+    "compute_tokenizer_fingerprint_pb",
+    "filter_capabilities_for_minor",
+    "validate_request",
+]

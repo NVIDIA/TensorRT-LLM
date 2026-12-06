@@ -24,6 +24,7 @@ import pytest
 from google.protobuf import descriptor_pb2
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
+from tensorrt_llm.contracts.engine.v1 import grpc_stubs
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
 
 pytestmark = pytest.mark.cpu_only
@@ -488,23 +489,31 @@ def test_generator_roundtrip_and_import_isolation(tmp_path: Path) -> None:
     assert probe.returncode == 0, f"Fresh import of generated bindings failed:\n{probe.stderr}"
 
 
-class _FakeCudaStorage:
-    def __init__(self, ref_counter_handle: bytes) -> None:
-        self._ref_counter_handle = ref_counter_handle
+class _FakeCudaDeviceCtx:
+    def __init__(self, idx: int) -> None:
+        self.idx = idx
 
-    def _share_cuda_(
-        self,
-    ) -> tuple[int, bytes, int, int, bytes, int, bytes, bool]:
-        return (0, b"\x11" * 64, 16, 0, self._ref_counter_handle, 0, b"", False)
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *_args: object) -> None:
+        return None
 
 
 class _FakeCudaTensor:
     is_cuda: bool = True
     dtype: str = "torch.float32"
-    shape: tuple[int, ...] = (4,)
 
-    def __init__(self, ref_counter_handle: bytes) -> None:
-        self._storage = _FakeCudaStorage(ref_counter_handle)
+    def __init__(
+        self,
+        shape: tuple[int, ...] = (4,),
+        *,
+        ptr: int = 0x10008,
+        device_index: int = 0,
+    ) -> None:
+        self.shape = shape
+        self._ptr = ptr
+        self.device = types.SimpleNamespace(index=device_index)
 
     def detach(self) -> _FakeCudaTensor:
         return self
@@ -512,73 +521,162 @@ class _FakeCudaTensor:
     def contiguous(self) -> _FakeCudaTensor:
         return self
 
-    def untyped_storage(self) -> _FakeCudaStorage:
-        return self._storage
-
-    def storage_offset(self) -> int:
-        return 0
+    def data_ptr(self) -> int:
+        return self._ptr
 
     def element_size(self) -> int:
         return 4
 
     def numel(self) -> int:
-        return 4
+        n = 1
+        for d in self.shape:
+            n *= d
+        return n
 
 
-def test_make_cuda_ipc_ref_skips_caching_allocator_refcounter() -> None:
-    # Non-empty ref_counter_handle (info[4]) cannot be carried in CudaIpcLocation;
-    # make_cuda_ipc_ref must return None so callers fall back to SHM/INLINE/BLOB_FETCH.
-    fake_with_refcnt = _FakeCudaTensor(ref_counter_handle=b"\x22" * 64)
-    assert wc.make_cuda_ipc_ref(fake_with_refcnt) is None
+def test_make_cuda_ipc_ref_raw_export_and_zero_byte_tensor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    destroyed: list[object] = []
 
-    # Positive control: empty ref_counter_handle builds a TensorRef with cuda_ipc set.
-    fake_without_refcnt = _FakeCudaTensor(ref_counter_handle=b"")
-    res = wc.make_cuda_ipc_ref(fake_without_refcnt)
+    class _FakeStream:
+        cuda_stream = 0x5555
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        current_device=lambda: 0,
+        device=_FakeCudaDeviceCtx,
+        current_stream=lambda _dev: _FakeStream(),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    class _FakeExportBackend:
+        def get_address_range(self, ptr: int) -> tuple[int, int]:
+            assert ptr == 0x10008
+            return 0x10000, 64
+
+        def get_mem_handle(self, base_ptr: int) -> bytes:
+            assert base_ptr == 0x10000
+            return b"\x11" * 64
+
+        def record_ipc_event(
+            self, stream_ptr: int, *, device_index: int | None = None
+        ) -> tuple[bytes, wc._CudaIpcEventKeepalive]:
+            assert stream_ptr == 0x5555
+            return (
+                b"\x22" * 64,
+                wc._CudaIpcEventKeepalive(destroyed.append, "ev-export", device_index=device_index),
+            )
+
+    monkeypatch.setattr(wc, "_CUDA_IPC", _FakeExportBackend())
+
+    # Non-empty tensor exports raw CUDA IPC mem_handle + event_handle + keepalive tuple.
+    tensor = _FakeCudaTensor(shape=(4,), ptr=0x10008, device_index=0)
+    res = wc.make_cuda_ipc_ref(tensor)
     assert res is not None
     ref, keepalive = res
-    assert keepalive is fake_without_refcnt
+    assert isinstance(keepalive, tuple) and keepalive[0] is tensor
     assert ref.WhichOneof("location") == "cuda_ipc"
     assert ref.cuda_ipc.device == 0
     assert ref.cuda_ipc.mem_handle == b"\x11" * 64
+    assert ref.cuda_ipc.offset == 8
     assert ref.cuda_ipc.size == 16
+    assert ref.cuda_ipc.event_handle == b"\x22" * 64
+    wc.close_cuda_ipc_keepalive(keepalive)
+    assert destroyed == ["ev-export"]
+
+    # Zero-byte tensor skips CUDA IPC handle export and returns zeroed 64B mem_handle.
+    empty_tensor = _FakeCudaTensor(shape=(0, 4), ptr=0, device_index=0)
+    empty_res = wc.make_cuda_ipc_ref(empty_tensor)
+    assert empty_res is not None
+    empty_ref, empty_keepalive = empty_res
+    assert empty_keepalive is empty_tensor
+    assert empty_ref.cuda_ipc.mem_handle == b"\x00" * 64
+    assert empty_ref.cuda_ipc.size == 0
 
 
-def test_open_cuda_ipc_ref_raises_not_implemented(monkeypatch: pytest.MonkeyPatch) -> None:
-    def _unexpected_new_shared_cuda(*_args: object, **_kwargs: object) -> object:
-        raise AssertionError("_new_shared_cuda must not be called without refcounter metadata")
+def test_open_cuda_ipc_ref_copy_and_close_with_mocked_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify open_cuda_ipc_ref validates slices, copies with base+slice offset, and closes handle."""
 
-    class _FakeTorchModule(types.ModuleType):
-        cuda: types.SimpleNamespace
-        UntypedStorage: types.SimpleNamespace
+    class _FakeStream:
+        cuda_stream = 0xCAFE
 
-        def __init__(self) -> None:
-            super().__init__("torch")
-            self.cuda = types.SimpleNamespace(device_count=lambda: 1)
-            self.UntypedStorage = types.SimpleNamespace(
-                _new_shared_cuda=_unexpected_new_shared_cuda
-            )
+    class _FakeAllocTensor:
+        def __init__(self, shape: tuple[int, ...], dtype: str, device: str, ptr: int) -> None:
+            self.shape = shape
+            self.dtype = dtype
+            self.device = device
+            self._ptr = ptr
 
-    monkeypatch.setitem(sys.modules, "torch", _FakeTorchModule())
+        def data_ptr(self) -> int:
+            return self._ptr
 
-    valid_ref = pb.common_pb2.TensorRef(
+    fake_torch = types.ModuleType("torch")
+    fake_torch.float32 = "float32"  # type: ignore[attr-defined]
+    fake_torch.empty = (  # type: ignore[attr-defined]
+        lambda shape, dtype, device: _FakeAllocTensor(shape, dtype, device, 0x20000)
+    )
+    fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        device_count=lambda: 2,
+        device=_FakeCudaDeviceCtx,
+        current_stream=lambda _dev: _FakeStream(),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    events: list[tuple[object, ...]] = []
+
+    class _FakeBackend:
+        def open_mem_handle(self, h: bytes) -> int:
+            events.append(("open", len(h)))
+            return 0x10000
+
+        def get_address_range(self, ptr: int) -> tuple[int, int]:
+            events.append(("range", ptr))
+            return ptr, 64
+
+        def wait_ipc_event(self, ev: bytes, stream: int) -> None:
+            events.append(("wait", len(ev), stream))
+
+        def memcpy_d2d_and_sync(self, dst: int, src: int, nbytes: int, stream: int) -> None:
+            events.append(("copy", dst, src, nbytes, stream))
+
+        def close_mem_handle(self, ptr: int) -> None:
+            events.append(("close", ptr))
+
+    monkeypatch.setattr(wc, "_CUDA_IPC", _FakeBackend())
+
+    ref = pb.common_pb2.TensorRef(
         dtype=pb.common_pb2.DTYPE_F32,
         shape=[4],
+        device=1,
         cuda_ipc=pb.common_pb2.CudaIpcLocation(
-            device=0,
-            mem_handle=b"\x33" * 64,
-            offset=0,
+            device=1,
+            mem_handle=b"M" * 64,
+            offset=13,  # intentionally unaligned relative to float32
             size=16,
-            event_handle=b"",
+            event_handle=b"E" * 64,
         ),
-        device=0,
     )
-    with pytest.raises(NotImplementedError, match="refcounter"):
-        wc.open_cuda_ipc_ref(valid_ref)
 
-    # Validation still rejects malformed handles with ValueError before NotImplementedError.
+    out = wc.open_cuda_ipc_ref(ref, byte_offset=4, byte_length=8, shape_override=[2])
+    assert out.shape == (2,)  # type: ignore[attr-defined]
+    assert out.device == "cuda:1"  # type: ignore[attr-defined]
+    assert events == [
+        ("open", 64),
+        ("range", 0x10000),
+        ("wait", 64, 0xCAFE),
+        ("copy", 0x20000, 0x10000 + 13 + 4, 8, 0xCAFE),
+        ("close", 0x10000),
+    ]
+
+    # Malformed mem_handle fails before opening IPC handle.
+    events.clear()
     bad_ref = pb.common_pb2.TensorRef(
         dtype=pb.common_pb2.DTYPE_F32,
         shape=[4],
+        device=0,
         cuda_ipc=pb.common_pb2.CudaIpcLocation(
             device=0,
             mem_handle=b"short",
@@ -586,10 +684,307 @@ def test_open_cuda_ipc_ref_raises_not_implemented(monkeypatch: pytest.MonkeyPatc
             size=16,
             event_handle=b"",
         ),
-        device=0,
     )
     with pytest.raises(ValueError, match="mem_handle"):
         wc.open_cuda_ipc_ref(bad_ref)
+    assert events == []
+
+    # Out-of-bounds slice must fail before opening IPC handle.
+    with pytest.raises(ValueError, match="exceeds location size"):
+        wc.open_cuda_ipc_ref(ref, byte_offset=12, byte_length=8, shape_override=[2])
+    assert events == []
+
+    # max_bytes cap must reject before opening IPC handle.
+    with pytest.raises(ValueError, match="exceeds max_bytes"):
+        wc.open_cuda_ipc_ref(ref, max_bytes=8)
+    assert events == []
+
+    # Mapped allocation OOB (offset + size > mapped_size) must reject AND close handle.
+    class _SmallMappedBackend(_FakeBackend):
+        def get_address_range(self, ptr: int) -> tuple[int, int]:
+            events.append(("range", ptr))
+            return ptr, 20  # offset 13 + size 16 = 29 > 20
+
+    monkeypatch.setattr(wc, "_CUDA_IPC", _SmallMappedBackend())
+    with pytest.raises(ValueError, match="exceeds mapped allocation size"):
+        wc.open_cuda_ipc_ref(ref)
+    assert events == [("open", 64), ("range", 0x10000), ("close", 0x10000)]
+
+    # Close must still run if memcpy raises.
+    events.clear()
+
+    class _FailingCopyBackend(_FakeBackend):
+        def memcpy_d2d_and_sync(self, dst: int, src: int, nbytes: int, stream: int) -> None:
+            raise RuntimeError("simulated copy failure")
+
+    monkeypatch.setattr(wc, "_CUDA_IPC", _FailingCopyBackend())
+    with pytest.raises(RuntimeError, match="simulated copy failure"):
+        wc.open_cuda_ipc_ref(ref)
+    assert ("close", 0x10000) in events
+
+
+def test_cuda_ipc_ctypes_handle_struct_and_event_keepalive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ctypes ABI uses by-value 64B Structure and record_ipc_event defers cudaEventDestroy."""
+    import ctypes
+
+    assert issubclass(wc._CudaIpcHandleStruct, ctypes.Structure)
+    assert ctypes.sizeof(wc._CudaIpcHandleStruct) == 64
+
+    destroyed: list[int] = []
+
+    class _FakeCudart:
+        def cudaEventCreateWithFlags(self, ev_ptr: object, flags: object) -> int:
+            ev_ptr._obj.value = 0xBEEF  # type: ignore[attr-defined]
+            return 0
+
+        def cudaEventRecord(self, _ev: object, _stream: object) -> int:
+            return 0
+
+        def cudaIpcGetEventHandle(self, buf_ptr: object, _ev: object) -> int:
+            buf_ptr._obj.value = b"E" * 64  # type: ignore[attr-defined]
+            return 0
+
+        def cudaEventDestroy(self, ev: object) -> int:
+            destroyed.append(int(ev.value if hasattr(ev, "value") else ev))  # type: ignore[arg-type]
+            return 0
+
+        def cudaIpcOpenMemHandle(self, dev_ptr: object, handle: object, _flags: object) -> int:
+            assert isinstance(handle, wc._CudaIpcHandleStruct)
+            assert bytes(handle.reserved) == b"M" * 64
+            dev_ptr._obj.value = 0x30000  # type: ignore[attr-defined]
+            return 0
+
+        def cudaIpcOpenEventHandle(self, ev_ptr: object, handle: object) -> int:
+            assert isinstance(handle, wc._CudaIpcHandleStruct)
+            assert bytes(handle.reserved) == b"E" * 64
+            ev_ptr._obj.value = 0xCAFE  # type: ignore[attr-defined]
+            return 0
+
+        def cudaStreamWaitEvent(self, _stream: object, _ev: object, _flags: object) -> int:
+            return 0
+
+    backend = wc._CudaIpcBackend()
+    backend._mode = "ctypes"
+    backend._cudart = _FakeCudart()
+    backend._cuda = None
+
+    ev_bytes, ev_keepalive = backend.record_ipc_event(0x1234, device_index=0)
+    assert len(ev_bytes) == 64
+    assert ev_keepalive._device_index == 0
+    assert destroyed == []
+    ev_keepalive.close()
+    assert destroyed == [0xBEEF]
+    ev_keepalive.close()  # idempotent
+    assert destroyed == [0xBEEF]
+
+    entered_devices: list[int] = []
+    dev_destroyed: list[object] = []
+
+    class _RecordingDeviceCtx:
+        def __init__(self, idx: int) -> None:
+            self._idx = idx
+
+        def __enter__(self) -> None:
+            entered_devices.append(self._idx)
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        is_initialized=lambda: True,
+        device=lambda idx: _RecordingDeviceCtx(idx),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    ev_dev = wc._CudaIpcEventKeepalive(dev_destroyed.append, 0xFACE, device_index=3)
+    wc.close_cuda_ipc_keepalive((object(), ev_dev))
+    assert entered_devices == [3]
+    assert dev_destroyed == [0xFACE]
+
+    assert backend.open_mem_handle(b"M" * 64) == 0x30000
+    backend.wait_ipc_event(b"E" * 64, 0x1234)
+    assert destroyed[-1] == 0xCAFE
+
+    dummy_rt = types.SimpleNamespace(
+        **{
+            fn: types.SimpleNamespace()
+            for fn in (
+                "cudaIpcGetMemHandle",
+                "cudaIpcOpenMemHandle",
+                "cudaIpcCloseMemHandle",
+                "cudaEventCreateWithFlags",
+                "cudaEventRecord",
+                "cudaEventDestroy",
+                "cudaIpcGetEventHandle",
+                "cudaIpcOpenEventHandle",
+                "cudaStreamWaitEvent",
+                "cudaMemcpyAsync",
+                "cudaStreamSynchronize",
+            )
+        }
+    )
+    wc._CudaIpcBackend._configure_ctypes(dummy_rt, None)
+    assert dummy_rt.cudaIpcOpenMemHandle.argtypes[1] is wc._CudaIpcHandleStruct
+    assert dummy_rt.cudaIpcOpenEventHandle.argtypes[1] is wc._CudaIpcHandleStruct
+
+
+def test_grpc_stubs_descriptor_parity_and_registration() -> None:
+    """Verify handwritten grpc_stubs matches all 17 RPCs in the compiled proto descriptors."""
+    import grpc
+    from google.protobuf import message_factory
+
+    expected_services = {
+        "SessionService": (
+            pb.session_pb2.DESCRIPTOR.services_by_name["SessionService"],
+            grpc_stubs.SESSION_SERVICE_NAME,
+            grpc_stubs.SESSION_SERVICE_METHODS,
+            grpc_stubs.SessionServiceStub,
+            grpc_stubs.SessionServiceServicer,
+            grpc_stubs.add_SessionServiceServicer_to_server,
+            1,
+        ),
+        "ControlService": (
+            pb.control_pb2.DESCRIPTOR.services_by_name["ControlService"],
+            grpc_stubs.CONTROL_SERVICE_NAME,
+            grpc_stubs.CONTROL_SERVICE_METHODS,
+            grpc_stubs.ControlServiceStub,
+            grpc_stubs.ControlServiceServicer,
+            grpc_stubs.add_ControlServiceServicer_to_server,
+            13,
+        ),
+        "BlobService": (
+            pb.control_pb2.DESCRIPTOR.services_by_name["BlobService"],
+            grpc_stubs.BLOB_SERVICE_NAME,
+            grpc_stubs.BLOB_SERVICE_METHODS,
+            grpc_stubs.BlobServiceStub,
+            grpc_stubs.BlobServiceServicer,
+            grpc_stubs.add_BlobServiceServicer_to_server,
+            3,
+        ),
+    }
+
+    # Verify top-level SERVICE_METHODS registry covers exactly the 3 services (17 RPCs total).
+    assert set(grpc_stubs.SERVICE_METHODS.keys()) == {
+        grpc_stubs.SESSION_SERVICE_NAME,
+        grpc_stubs.CONTROL_SERVICE_NAME,
+        grpc_stubs.BLOB_SERVICE_NAME,
+    }
+
+    total_rpcs = 0
+
+    class _FakeChannel:
+        def __init__(self) -> None:
+            self.calls: dict[str, tuple[str, str, object, object]] = {}
+
+        def _record(
+            self,
+            cardinality: str,
+            method: str,
+            request_serializer: object = None,
+            response_deserializer: object = None,
+            **_kwargs: object,
+        ) -> tuple[str, str, object, object]:
+            entry = (cardinality, method, request_serializer, response_deserializer)
+            self.calls[method] = entry
+            return entry
+
+        def unary_unary(self, method: str, **kwargs: object) -> tuple[str, str, object, object]:
+            return self._record("unary_unary", method, **kwargs)
+
+        def unary_stream(self, method: str, **kwargs: object) -> tuple[str, str, object, object]:
+            return self._record("unary_stream", method, **kwargs)
+
+        def stream_unary(self, method: str, **kwargs: object) -> tuple[str, str, object, object]:
+            return self._record("stream_unary", method, **kwargs)
+
+        def stream_stream(self, method: str, **kwargs: object) -> tuple[str, str, object, object]:
+            return self._record("stream_stream", method, **kwargs)
+
+    class _FakeServer:
+        def __init__(self) -> None:
+            self.generic_handlers: list[grpc.GenericRpcHandler] = []
+            self.registered_handlers: dict[str, dict[str, grpc.RpcMethodHandler]] = {}
+
+        def add_generic_rpc_handlers(self, handlers: tuple[grpc.GenericRpcHandler, ...]) -> None:
+            self.generic_handlers.extend(handlers)
+
+        def add_registered_method_handlers(
+            self,
+            service_name: str,
+            method_handlers: dict[str, grpc.RpcMethodHandler],
+        ) -> None:
+            self.registered_handlers[service_name] = dict(method_handlers)
+
+    fake_server = _FakeServer()
+
+    for (
+        svc_short_name,
+        (
+            svc_desc,
+            svc_full_name,
+            methods_map,
+            stub_cls,
+            servicer_cls,
+            add_fn,
+            expected_count,
+        ),
+    ) in expected_services.items():
+        assert svc_desc.full_name == f"trtllm.engine.v1.{svc_short_name}"
+        assert svc_full_name == svc_desc.full_name
+        assert len(svc_desc.methods) == expected_count
+        assert set(methods_map.keys()) == set(svc_desc.methods_by_name.keys())
+        total_rpcs += len(svc_desc.methods)
+
+        fake_channel = _FakeChannel()
+        stub = stub_cls(fake_channel)  # type: ignore[arg-type]
+        servicer = servicer_cls()
+        add_fn(servicer, fake_server)  # type: ignore[arg-type]
+
+        registered = fake_server.registered_handlers[svc_full_name]
+        assert set(registered.keys()) == set(svc_desc.methods_by_name.keys())
+
+        for method_desc in svc_desc.methods:
+            mname = method_desc.name
+            spec = methods_map[mname]
+            expected_path = f"/{svc_desc.full_name}/{mname}"
+            expected_cardinality = (
+                ("stream" if method_desc.client_streaming else "unary")
+                + "_"
+                + ("stream" if method_desc.server_streaming else "unary")
+            )
+            expected_req_cls = message_factory.GetMessageClass(method_desc.input_type)
+            expected_resp_cls = message_factory.GetMessageClass(method_desc.output_type)
+
+            # 1) Spec matches protobuf descriptor 100%.
+            assert spec.service_name == svc_desc.full_name
+            assert spec.method_name == mname
+            assert spec.full_path == expected_path
+            assert spec.cardinality == expected_cardinality
+            assert spec.request_type is expected_req_cls
+            assert spec.response_type is expected_resp_cls
+
+            # 2) Stub exposes matching attribute wired with exact cardinality, path, and codecs.
+            stub_entry = getattr(stub, mname)
+            assert stub_entry == (
+                expected_cardinality,
+                expected_path,
+                expected_req_cls.SerializeToString,
+                expected_resp_cls.FromString,
+            )
+
+            # 3) Servicer exposes matching method and registered handler matches streaming flags & codecs.
+            assert callable(getattr(servicer, mname))
+            handler = registered[mname]
+            assert handler.request_streaming is method_desc.client_streaming
+            assert handler.response_streaming is method_desc.server_streaming
+            assert handler.request_deserializer == expected_req_cls.FromString
+            assert handler.response_serializer == expected_resp_cls.SerializeToString
+
+    assert total_rpcs == 17
+    assert len(fake_server.generic_handlers) == 3
+    assert sum(len(m) for m in fake_server.registered_handlers.values()) == 17
 
 
 def test_write_shm_bytes_unlinks_on_write_failure(monkeypatch: pytest.MonkeyPatch) -> None:

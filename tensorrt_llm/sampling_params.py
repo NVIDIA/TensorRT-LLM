@@ -653,6 +653,8 @@ class SamplingParams:
             words = [[i] for i in self.bad_token_ids]
 
         if self.bad is None:
+            if self._bad_word_ids:
+                return words + list(self._bad_word_ids)
             return words
         else:
             if self._bad_word_ids is None:
@@ -668,6 +670,8 @@ class SamplingParams:
             words = [[i] for i in self.stop_token_ids]
 
         if self.stop is None:
+            if self._stop_word_ids:
+                return words + list(self._stop_word_ids)
             return words
         else:
             if self._stop_word_ids is None:

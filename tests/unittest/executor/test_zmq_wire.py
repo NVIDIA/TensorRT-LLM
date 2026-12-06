@@ -8302,20 +8302,24 @@ def test_empty_multidim_and_scalar_bf16_tensors_and_cuda_ipc_refcounter_release(
         assert tuple(rt_s.shape) == () and rt_s.dtype == torch.bfloat16
         assert float(rt_s.item()) == pytest.approx(1.5)
 
-        # make_cuda_ipc_ref releases PyTorch caching-allocator refcounter when returning None.
-        released_calls: list[tuple[object, object, object]] = []
+        # make_cuda_ipc_ref returns None cleanly when raw CUDA IPC export fails (no event leak).
+        import types
 
-        def _fake_release_ipc_counter(
-            handle: object, offset: object, *, device: object = None
-        ) -> None:
-            released_calls.append((handle, offset, device))
+        class _FakeCudaDeviceCtx:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
 
-        class _FakeCudaStorage:
-            def _share_cuda_(self) -> tuple[object, ...]:
-                return (0, b"\x11" * 64, 128, 0, b"\x22" * 64, 16, b"", False)
+            def __enter__(self) -> None:
+                return None
+
+            def __exit__(self, *_args: object) -> None:
+                return None
 
         class _FakeCudaTensor:
             is_cuda = True
+            dtype = "torch.float32"
+            shape = (4,)
+            device = types.SimpleNamespace(index=0)
 
             def detach(self) -> "_FakeCudaTensor":
                 return self
@@ -8323,14 +8327,22 @@ def test_empty_multidim_and_scalar_bf16_tensors_and_cuda_ipc_refcounter_release(
             def contiguous(self) -> "_FakeCudaTensor":
                 return self
 
-            def untyped_storage(self) -> _FakeCudaStorage:
-                return _FakeCudaStorage()
+            def numel(self) -> int:
+                return 4
 
-        monkeypatch.setattr(
-            torch.UntypedStorage, "_release_ipc_counter", staticmethod(_fake_release_ipc_counter)
-        )
+            def element_size(self) -> int:
+                return 4
+
+            def data_ptr(self) -> int:
+                return 0x10008
+
+        class _FailingIpcBackend:
+            def get_address_range(self, _ptr: int) -> tuple[int, int]:
+                raise RuntimeError("CUDA IPC unavailable on CPU")
+
+        monkeypatch.setattr(torch.cuda, "device", _FakeCudaDeviceCtx)
+        monkeypatch.setattr(wc, "_CUDA_IPC", _FailingIpcBackend())
         assert wc.make_cuda_ipc_ref(_FakeCudaTensor()) is None
-        assert released_calls == [(b"\x22" * 64, 16, 0)]
 
 
 def test_worker_publish_responses_isolates_unexpected_per_response_encode_failure(

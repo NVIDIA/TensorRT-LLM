@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import array
 import contextlib
+import ctypes
 import dataclasses
 import errno
 import hashlib
@@ -24,9 +25,9 @@ import sys
 import tempfile
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Mapping, Sequence, TypeVar
+from typing import Protocol, TypeVar
 
 from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
@@ -42,6 +43,10 @@ _SHM_SAFE_BASENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SHM_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 _SHM_PREFIX_LOCAL = threading.local()
 _CUDA_IPC_HANDLE_BYTES = 64
+_CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 0x1
+_CUDA_MEMCPY_DEVICE_TO_DEVICE = 3
+_CUDA_EVENT_DISABLE_TIMING = 0x2
+_CUDA_EVENT_INTERPROCESS = 0x4
 
 # RowFlag bit constants matching common.proto RowFlag
 ROW_FLAG_NONE = 0
@@ -843,7 +848,7 @@ def tensor_to_raw_view(tensor: object) -> tuple[int, list[int], memoryview]:
     dt = dtype_from_tensor(tensor)
     itemsize = DTYPE_INFO[dt][2]
     if itemsize > 1 and not _IS_LITTLE_ENDIAN:
-        raise NotImplementedError("serve_engine.v1 wire codec requires a little-endian host")
+        raise NotImplementedError("trtllm.engine.v1 wire codec requires a little-endian host")
     shape = [int(d) for d in tensor.shape]
     numel = math.prod(shape)
     if numel == 0:
@@ -1034,12 +1039,19 @@ def sweep_shm_token(token: str) -> int:
     return removed
 
 
-def _read_shm_into_bytearray(loc: ProtoMessage, *, unlink: bool = False) -> bytearray:
+def _read_shm_into_bytearray(
+    loc: ProtoMessage,
+    *,
+    unlink: bool = False,
+    max_bytes: int | None = None,
+) -> bytearray:
     path = _shm_path_for_name(loc.name)
     offset = int(loc.offset)
     size = int(loc.size)
     if offset < 0 or size < 0:
         raise ValueError(f"Invalid SHM bounds: offset={offset}, size={size}")
+    if max_bytes is not None and size > max_bytes:
+        raise ValueError(f"SHM slice size {size} exceeds max_bytes={max_bytes}")
 
     open_flags = (
         os.O_RDONLY
@@ -1077,13 +1089,23 @@ def _read_shm_into_bytearray(loc: ProtoMessage, *, unlink: bool = False) -> byte
     return buf
 
 
-def read_shm_bytes(loc: ProtoMessage, *, unlink: bool = False) -> bytes:
-    return bytes(_read_shm_into_bytearray(loc, unlink=unlink))
+def read_shm_bytes(
+    loc: ProtoMessage,
+    *,
+    unlink: bool = False,
+    max_bytes: int | None = None,
+) -> bytes:
+    return bytes(_read_shm_into_bytearray(loc, unlink=unlink, max_bytes=max_bytes))
 
 
-def read_shm_bytearray(loc: ProtoMessage, *, unlink: bool = False) -> bytearray:
+def read_shm_bytearray(
+    loc: ProtoMessage,
+    *,
+    unlink: bool = False,
+    max_bytes: int | None = None,
+) -> bytearray:
     """Read an SHM slice directly into a fresh mutable bytearray (avoids bytes->bytearray copy)."""
-    return _read_shm_into_bytearray(loc, unlink=unlink)
+    return _read_shm_into_bytearray(loc, unlink=unlink, max_bytes=max_bytes)
 
 
 def unlink_shm(loc: ProtoMessage) -> None:
@@ -1104,39 +1126,463 @@ def unlink_shm(loc: ProtoMessage) -> None:
         pass
 
 
-def make_cuda_ipc_ref(tensor: object) -> tuple[ProtoMessage, object] | None:
-    """Create a TensorRef using CUDA IPC if `tensor` is a CUDA torch.Tensor.
+class _CudaIpcHandleStruct(ctypes.Structure):
+    """By-value 64-byte ABI wrapper matching ``cudaIpcMemHandle_t`` / ``cudaIpcEventHandle_t``."""
 
-    Returns (TensorRef, keepalive_tensor) or None if unavailable.
+    _fields_ = [("reserved", ctypes.c_char * _CUDA_IPC_HANDLE_BYTES)]
+
+
+class _CudaBindingsHandle(Protocol):
+    def getPtr(self) -> int: ...
+
+
+class _CudaIpcEventKeepalive:
+    """Owns a producer-side interprocess ``cudaEvent_t`` until the consumer releases it."""
+
+    def __init__(
+        self,
+        destroy_fn: Callable[[object], object],
+        event: object,
+        device_index: int | None = None,
+    ) -> None:
+        self._destroy_fn = destroy_fn
+        self._event: object | None = event
+        self._device_index = device_index
+        self._closed = False
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        ev = self._event
+        self._event = None
+        if ev is None or sys.is_finalizing():
+            return
+        dev_idx = self._device_index
+        try:
+            if dev_idx is not None:
+                torch_mod = sys.modules.get("torch")
+                cuda_mod = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
+                if (
+                    cuda_mod is not None
+                    and callable(getattr(cuda_mod, "is_initialized", None))
+                    and cuda_mod.is_initialized()
+                ):
+                    with cuda_mod.device(dev_idx):
+                        self._destroy_fn(ev)
+                    return
+            self._destroy_fn(ev)
+        except Exception as exc:
+            logger.debug("Failed to destroy producer CUDA IPC event during cleanup: %s", exc)
+
+    def __del__(self) -> None:
+        self.close()
+
+
+def close_cuda_ipc_keepalive(keepalive: object) -> None:
+    """Explicitly close any ``_CudaIpcEventKeepalive`` carried by a ``make_cuda_ipc_ref`` keepalive."""
+    if keepalive is None:
+        return
+    if isinstance(keepalive, _CudaIpcEventKeepalive):
+        keepalive.close()
+        return
+    if isinstance(keepalive, tuple):
+        for item in keepalive:
+            if isinstance(item, _CudaIpcEventKeepalive):
+                item.close()
+
+
+class _CudaIpcBackend:
+    """Lazy wrapper around CUDA Runtime + Driver IPC primitives (no hard CUDA dep on CPU hosts)."""
+
+    def __init__(self) -> None:
+        self._mode: str | None = None
+        self._cudart: object = None
+        self._cuda: object = None
+
+    def _ensure_loaded(self) -> None:
+        if self._mode is not None:
+            return
+        try:
+            from cuda.bindings import driver as cuda_drv
+            from cuda.bindings import runtime as cuda_rt
+
+            self._cuda = cuda_drv
+            self._cudart = cuda_rt
+            self._mode = "cuda_bindings"
+            return
+        except ImportError:
+            pass
+        try:
+            from cuda import cuda as legacy_cuda_drv
+            from cuda import cudart as legacy_cuda_rt
+
+            self._cuda = legacy_cuda_drv
+            self._cudart = legacy_cuda_rt
+            self._mode = "cuda_bindings"
+            return
+        except ImportError:
+            pass
+
+        libcudart = self._load_cdll(("libcudart.so", "libcudart.so.13", "libcudart.so.12"))
+        libcuda = self._load_cdll(("libcuda.so.1", "libcuda.so"))
+        if libcudart is None:
+            raise RuntimeError(
+                "CUDA IPC requires cuda-bindings or libcudart.so, neither of which is available"
+            )
+        self._configure_ctypes(libcudart, libcuda)
+        self._cudart = libcudart
+        self._cuda = libcuda
+        self._mode = "ctypes"
+
+    @staticmethod
+    def _load_cdll(names: tuple[str, ...]) -> ctypes.CDLL | None:
+        for name in names:
+            try:
+                return ctypes.CDLL(name)
+            except OSError:
+                continue
+        return None
+
+    @staticmethod
+    def _configure_ctypes(libcudart: object, libcuda: object | None) -> None:
+        def _bind_rt(name: str, argtypes: list[object]) -> None:
+            fn = getattr(libcudart, name)
+            setattr(fn, "argtypes", argtypes)
+            setattr(fn, "restype", ctypes.c_int)
+
+        _bind_rt("cudaIpcGetMemHandle", [ctypes.c_void_p, ctypes.c_void_p])
+        _bind_rt(
+            "cudaIpcOpenMemHandle",
+            [ctypes.POINTER(ctypes.c_void_p), _CudaIpcHandleStruct, ctypes.c_uint],
+        )
+        _bind_rt("cudaIpcCloseMemHandle", [ctypes.c_void_p])
+        _bind_rt(
+            "cudaEventCreateWithFlags",
+            [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint],
+        )
+        _bind_rt("cudaEventRecord", [ctypes.c_void_p, ctypes.c_void_p])
+        _bind_rt("cudaEventDestroy", [ctypes.c_void_p])
+        _bind_rt("cudaIpcGetEventHandle", [ctypes.c_void_p, ctypes.c_void_p])
+        _bind_rt(
+            "cudaIpcOpenEventHandle",
+            [ctypes.POINTER(ctypes.c_void_p), _CudaIpcHandleStruct],
+        )
+        _bind_rt("cudaStreamWaitEvent", [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint])
+        _bind_rt(
+            "cudaMemcpyAsync",
+            [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_int,
+                ctypes.c_void_p,
+            ],
+        )
+        _bind_rt("cudaStreamSynchronize", [ctypes.c_void_p])
+
+        if libcuda is not None:
+            for fn_name in ("cuMemGetAddressRange_v2", "cuMemGetAddressRange"):
+                fn = getattr(libcuda, fn_name, None)
+                if fn is not None:
+                    setattr(
+                        fn,
+                        "argtypes",
+                        [
+                            ctypes.POINTER(ctypes.c_uint64),
+                            ctypes.POINTER(ctypes.c_size_t),
+                            ctypes.c_uint64,
+                        ],
+                    )
+                    setattr(fn, "restype", ctypes.c_int)
+                    break
+
+    def _check_rt(self, err: object, op: str) -> None:
+        if self._mode == "cuda_bindings":
+            cuda_error_t = getattr(self._cudart, "cudaError_t")
+            if err != getattr(cuda_error_t, "cudaSuccess"):
+                raise RuntimeError(f"{op} failed: {err!r}")
+        elif int(err) != 0:
+            raise RuntimeError(f"{op} failed with cudaError_t={int(err)}")
+
+    def _check_drv(self, err: object, op: str) -> None:
+        if self._mode == "cuda_bindings":
+            cu_result = getattr(self._cuda, "CUresult")
+            if err != getattr(cu_result, "CUDA_SUCCESS"):
+                raise RuntimeError(f"{op} failed: {err!r}")
+        elif int(err) != 0:
+            raise RuntimeError(f"{op} failed with CUresult={int(err)}")
+
+    @staticmethod
+    def _handle_to_bytes(handle: _CudaBindingsHandle) -> bytes:
+        reserved = getattr(handle, "reserved", None)
+        if reserved is not None:
+            return bytes(reserved)
+        return ctypes.string_at(handle.getPtr(), _CUDA_IPC_HANDLE_BYTES)
+
+    @staticmethod
+    def _bytes_to_handle(handle_cls: Callable[[], object], data: bytes) -> object:
+        if len(data) != _CUDA_IPC_HANDLE_BYTES:
+            raise ValueError(
+                f"CUDA IPC handle must be {_CUDA_IPC_HANDLE_BYTES} bytes, got {len(data)}"
+            )
+        handle = handle_cls()
+        if hasattr(handle, "reserved"):
+            try:
+                setattr(handle, "reserved", data)
+            except TypeError:
+                setattr(handle, "reserved", list(data))
+        else:
+            ctypes.memmove(getattr(handle, "getPtr")(), data, _CUDA_IPC_HANDLE_BYTES)
+        return handle
+
+    def get_address_range(self, ptr: int) -> tuple[int, int]:
+        self._ensure_loaded()
+        if self._mode == "cuda_bindings":
+            err, base_ptr, base_size = getattr(self._cuda, "cuMemGetAddressRange")(int(ptr))
+            self._check_drv(err, "cuMemGetAddressRange")
+            return int(base_ptr), int(base_size)
+        if self._cuda is None:
+            raise RuntimeError("libcuda.so is required for cuMemGetAddressRange")
+        fn = getattr(self._cuda, "cuMemGetAddressRange_v2", None) or getattr(
+            self._cuda, "cuMemGetAddressRange", None
+        )
+        if fn is None:
+            raise RuntimeError("cuMemGetAddressRange symbol not found in libcuda")
+        base_ptr = ctypes.c_uint64(0)
+        base_size = ctypes.c_size_t(0)
+        err = fn(ctypes.byref(base_ptr), ctypes.byref(base_size), ctypes.c_uint64(int(ptr)))
+        self._check_drv(err, "cuMemGetAddressRange")
+        return int(base_ptr.value), int(base_size.value)
+
+    def get_mem_handle(self, base_ptr: int) -> bytes:
+        self._ensure_loaded()
+        get_handle_fn = getattr(self._cudart, "cudaIpcGetMemHandle")
+        if self._mode == "cuda_bindings":
+            err, handle = get_handle_fn(int(base_ptr))
+            self._check_rt(err, "cudaIpcGetMemHandle")
+            return self._handle_to_bytes(handle)
+        buf = (ctypes.c_char * _CUDA_IPC_HANDLE_BYTES)()
+        err = get_handle_fn(ctypes.byref(buf), ctypes.c_void_p(int(base_ptr)))
+        self._check_rt(err, "cudaIpcGetMemHandle")
+        return bytes(buf)
+
+    def open_mem_handle(self, handle_bytes: bytes) -> int:
+        self._ensure_loaded()
+        if len(handle_bytes) != _CUDA_IPC_HANDLE_BYTES:
+            raise ValueError(
+                f"CUDA IPC handle must be {_CUDA_IPC_HANDLE_BYTES} bytes, got {len(handle_bytes)}"
+            )
+        open_fn = getattr(self._cudart, "cudaIpcOpenMemHandle")
+        if self._mode == "cuda_bindings":
+            handle = self._bytes_to_handle(
+                getattr(self._cudart, "cudaIpcMemHandle_t"), handle_bytes
+            )
+            err, ptr = open_fn(handle, getattr(self._cudart, "cudaIpcMemLazyEnablePeerAccess"))
+            self._check_rt(err, "cudaIpcOpenMemHandle")
+            return int(ptr)
+        raw_handle = _CudaIpcHandleStruct.from_buffer_copy(handle_bytes)
+        dev_ptr = ctypes.c_void_p(0)
+        err = open_fn(
+            ctypes.byref(dev_ptr), raw_handle, ctypes.c_uint(_CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS)
+        )
+        self._check_rt(err, "cudaIpcOpenMemHandle")
+        return int(dev_ptr.value or 0)
+
+    def close_mem_handle(self, ptr: int) -> None:
+        if not ptr:
+            return
+        self._ensure_loaded()
+        close_fn = getattr(self._cudart, "cudaIpcCloseMemHandle")
+        if self._mode == "cuda_bindings":
+            (err,) = close_fn(int(ptr))
+            self._check_rt(err, "cudaIpcCloseMemHandle")
+            return
+        err = close_fn(ctypes.c_void_p(int(ptr)))
+        self._check_rt(err, "cudaIpcCloseMemHandle")
+
+    def record_ipc_event(
+        self, stream_ptr: int, *, device_index: int | None = None
+    ) -> tuple[bytes, _CudaIpcEventKeepalive]:
+        """Record an interprocess CUDA event on `stream_ptr` and return `(handle_bytes, keepalive)`.
+
+        The caller MUST keep the returned ``_CudaIpcEventKeepalive`` alive until the consumer has
+        opened the event handle; destroying the event immediately would let the driver reclaim the
+        interprocess event as soon as the producer stream finishes.
+        """
+        self._ensure_loaded()
+        flags = _CUDA_EVENT_DISABLE_TIMING | _CUDA_EVENT_INTERPROCESS
+        create_fn = getattr(self._cudart, "cudaEventCreateWithFlags")
+        record_fn = getattr(self._cudart, "cudaEventRecord")
+        get_ev_handle_fn = getattr(self._cudart, "cudaIpcGetEventHandle")
+        destroy_fn = getattr(self._cudart, "cudaEventDestroy")
+        if self._mode == "cuda_bindings":
+            err, ev = create_fn(flags)
+            self._check_rt(err, "cudaEventCreateWithFlags")
+            try:
+                (err,) = record_fn(ev, int(stream_ptr))
+                self._check_rt(err, "cudaEventRecord")
+                err, ev_handle = get_ev_handle_fn(ev)
+                self._check_rt(err, "cudaIpcGetEventHandle")
+                handle_bytes = self._handle_to_bytes(ev_handle)
+            except BaseException:
+                try:
+                    destroy_fn(ev)
+                except Exception as exc:
+                    logger.debug("Failed to destroy CUDA event after export error: %s", exc)
+                raise
+            return handle_bytes, _CudaIpcEventKeepalive(destroy_fn, ev, device_index=device_index)
+        ev = ctypes.c_void_p(0)
+        err = create_fn(ctypes.byref(ev), ctypes.c_uint(flags))
+        self._check_rt(err, "cudaEventCreateWithFlags")
+        try:
+            err = record_fn(ev, ctypes.c_void_p(int(stream_ptr)))
+            self._check_rt(err, "cudaEventRecord")
+            buf = (ctypes.c_char * _CUDA_IPC_HANDLE_BYTES)()
+            err = get_ev_handle_fn(ctypes.byref(buf), ev)
+            self._check_rt(err, "cudaIpcGetEventHandle")
+            handle_bytes = bytes(buf)
+        except BaseException:
+            if ev.value:
+                destroy_fn(ev)
+            raise
+        return handle_bytes, _CudaIpcEventKeepalive(destroy_fn, ev, device_index=device_index)
+
+    def wait_ipc_event(self, event_handle_bytes: bytes, stream_ptr: int) -> None:
+        if not event_handle_bytes:
+            return
+        self._ensure_loaded()
+        if len(event_handle_bytes) != _CUDA_IPC_HANDLE_BYTES:
+            raise ValueError(
+                f"CUDA IPC event_handle must be {_CUDA_IPC_HANDLE_BYTES} bytes, "
+                f"got {len(event_handle_bytes)}"
+            )
+        open_ev_fn = getattr(self._cudart, "cudaIpcOpenEventHandle")
+        wait_fn = getattr(self._cudart, "cudaStreamWaitEvent")
+        destroy_fn = getattr(self._cudart, "cudaEventDestroy")
+        if self._mode == "cuda_bindings":
+            ev_handle = self._bytes_to_handle(
+                getattr(self._cudart, "cudaIpcEventHandle_t"), event_handle_bytes
+            )
+            err, ev = open_ev_fn(ev_handle)
+            self._check_rt(err, "cudaIpcOpenEventHandle")
+            try:
+                (err,) = wait_fn(int(stream_ptr), ev, 0)
+                self._check_rt(err, "cudaStreamWaitEvent")
+            finally:
+                try:
+                    destroy_fn(ev)
+                except Exception as exc:
+                    logger.debug("Failed to destroy opened CUDA IPC event: %s", exc)
+            return
+        raw_handle = _CudaIpcHandleStruct.from_buffer_copy(event_handle_bytes)
+        ev = ctypes.c_void_p(0)
+        err = open_ev_fn(ctypes.byref(ev), raw_handle)
+        self._check_rt(err, "cudaIpcOpenEventHandle")
+        try:
+            err = wait_fn(ctypes.c_void_p(int(stream_ptr)), ev, ctypes.c_uint(0))
+            self._check_rt(err, "cudaStreamWaitEvent")
+        finally:
+            if ev.value:
+                destroy_fn(ev)
+
+    def memcpy_d2d_and_sync(self, dst_ptr: int, src_ptr: int, nbytes: int, stream_ptr: int) -> None:
+        self._ensure_loaded()
+        memcpy_fn = getattr(self._cudart, "cudaMemcpyAsync")
+        sync_fn = getattr(self._cudart, "cudaStreamSynchronize")
+        if self._mode == "cuda_bindings":
+            memcpy_kind = getattr(self._cudart, "cudaMemcpyKind")
+            (err,) = memcpy_fn(
+                int(dst_ptr),
+                int(src_ptr),
+                int(nbytes),
+                getattr(memcpy_kind, "cudaMemcpyDeviceToDevice"),
+                int(stream_ptr),
+            )
+            self._check_rt(err, "cudaMemcpyAsync")
+            (err,) = sync_fn(int(stream_ptr))
+            self._check_rt(err, "cudaStreamSynchronize")
+            return
+        err = memcpy_fn(
+            ctypes.c_void_p(int(dst_ptr)),
+            ctypes.c_void_p(int(src_ptr)),
+            ctypes.c_size_t(int(nbytes)),
+            ctypes.c_int(_CUDA_MEMCPY_DEVICE_TO_DEVICE),
+            ctypes.c_void_p(int(stream_ptr)),
+        )
+        self._check_rt(err, "cudaMemcpyAsync")
+        err = sync_fn(ctypes.c_void_p(int(stream_ptr)))
+        self._check_rt(err, "cudaStreamSynchronize")
+
+
+_CUDA_IPC = _CudaIpcBackend()
+
+
+def close_cuda_ipc_handle(ptr: int) -> None:
+    """Explicitly close a raw CUDA IPC pointer obtained via ``cudaIpcOpenMemHandle``."""
+    _CUDA_IPC.close_mem_handle(ptr)
+
+
+def make_cuda_ipc_ref(tensor: object) -> tuple[ProtoMessage, object] | None:
+    """Create a TensorRef using raw CUDA Runtime IPC if ``tensor`` is a CUDA torch.Tensor.
+
+    Returns ``(TensorRef, keepalive)`` or ``None`` if CUDA IPC is unavailable, where ``keepalive``
+    is an opaque reference (the tensor for zero-byte tensors, or ``(tensor, event_keepalive)`` for
+    non-empty tensors). The caller MUST keep ``keepalive`` alive until the consumer releases it
+    (e.g., via ``BlobService.ReleaseBlobs`` or session teardown) and should call
+    ``close_cuda_ipc_keepalive(keepalive)`` when releasing it so the producer CUDA event is
+    destroyed promptly on the originating device.
     """
     if not (hasattr(tensor, "is_cuda") and tensor.is_cuda):
         return None
-    t = tensor.detach().contiguous()
-    storage = t.untyped_storage()
-    try:
-        # _share_cuda_() tuple:
-        # (device, handle, size, offset, ref_cnt_handle, ref_cnt_offset, event_handle, sync)
-        info = storage._share_cuda_()
-    except RuntimeError as exc:
-        logger.debug("CUDA IPC _share_cuda_ unavailable: %s", exc)
-        return None
-    if len(info) > 4 and info[4]:
-        try:
-            import torch
+    import torch
 
-            torch.UntypedStorage._release_ipc_counter(info[4], info[5], device=info[0])
-        except (ImportError, AttributeError, RuntimeError, TypeError) as exc:
-            logger.warning("Failed to release CUDA IPC refcounter before fallback: %s", exc)
-        logger.debug(
-            "CUDA IPC skipped: storage carries a PyTorch caching-allocator ref_counter_handle, "
-            "which CudaIpcLocation cannot transport; falling back to non-IPC delivery"
-        )
-        return None
-    dev_idx = int(info[0])
-    mem_handle = bytes(info[1])
-    offset_bytes = int(info[3]) + int(t.storage_offset()) * int(t.element_size())
-    event_handle = bytes(info[6]) if info[6] else b""
+    t = tensor.detach().contiguous()
+    dev_idx = (
+        int(t.device.index) if t.device.index is not None else int(torch.cuda.current_device())
+    )
+    nbytes = int(t.numel()) * int(t.element_size())
     dt = dtype_from_tensor(t)
+
+    if nbytes == 0:
+        # Zero-byte tensors have no device bytes to map; emit an empty zeroed 64-byte handle so
+        # consumers can reconstruct the empty tensor directly without calling cudaIpcOpenMemHandle.
+        ref = pb.common_pb2.TensorRef(
+            dtype=dt,
+            shape=[int(d) for d in t.shape],
+            cuda_ipc=pb.common_pb2.CudaIpcLocation(
+                device=dev_idx,
+                mem_handle=b"\x00" * _CUDA_IPC_HANDLE_BYTES,
+                offset=0,
+                size=0,
+                event_handle=b"",
+            ),
+            device=dev_idx,
+        )
+        return ref, t
+
+    data_ptr = int(t.data_ptr())
+    event_keepalive: _CudaIpcEventKeepalive | None = None
+    try:
+        with torch.cuda.device(dev_idx):
+            base_ptr, base_size = _CUDA_IPC.get_address_range(data_ptr)
+            offset_bytes = data_ptr - base_ptr
+            if offset_bytes < 0 or offset_bytes + nbytes > base_size:
+                raise RuntimeError(
+                    f"CUDA tensor ptr {data_ptr:#x} (+{nbytes}) outside allocation "
+                    f"[{base_ptr:#x}, {base_ptr + base_size:#x})"
+                )
+            mem_handle = _CUDA_IPC.get_mem_handle(base_ptr)
+            stream_ptr = int(torch.cuda.current_stream(dev_idx).cuda_stream)
+            event_handle, event_keepalive = _CUDA_IPC.record_ipc_event(
+                stream_ptr, device_index=dev_idx
+            )
+    except (RuntimeError, OSError, ValueError) as exc:
+        if event_keepalive is not None:
+            event_keepalive.close()
+        logger.debug("Raw CUDA IPC handle export unavailable: %s", exc)
+        return None
+
     ref = pb.common_pb2.TensorRef(
         dtype=dt,
         shape=[int(d) for d in t.shape],
@@ -1144,22 +1590,40 @@ def make_cuda_ipc_ref(tensor: object) -> tuple[ProtoMessage, object] | None:
             device=dev_idx,
             mem_handle=mem_handle,
             offset=offset_bytes,
-            size=t.numel() * t.element_size(),
+            size=nbytes,
             event_handle=event_handle,
         ),
         device=dev_idx,
     )
-    return ref, t
+    return ref, (t, event_keepalive)
 
 
-def open_cuda_ipc_ref(ref: ProtoMessage) -> object:
-    """Validate TensorRef.cuda_ipc and reject PyTorch caching-allocator reconstruction."""
+def open_cuda_ipc_ref(
+    ref: ProtoMessage,
+    *,
+    byte_offset: int = 0,
+    byte_length: int = 0,
+    shape_override: Sequence[int] | None = None,
+    max_bytes: int | None = None,
+) -> object:
+    """Reconstruct a CUDA torch.Tensor from ``TensorRef.cuda_ipc`` via raw CUDA Runtime IPC.
+
+    Opens the raw ``cudaIpcMemHandle_t``, waits on ``event_handle`` when present, copies the
+    requested byte range into a newly allocated owning CUDA tensor (avoiding unaligned-offset
+    ``view()`` failures and decoupling consumer lifetime from the producer), synchronizes the
+    copy stream, and immediately closes the IPC handle in a ``finally`` block.
+
+    Note: CUDA Runtime prohibits calling ``cudaIpcOpenMemHandle`` in the same process that
+    exported the handle (it raises ``cudaErrorInvalidContext`` / ``cudaErrorInvalidValue`` /
+    ``cudaErrorPeerAccessUnsupported``); CUDA IPC is strictly cross-process.
+    """
     import torch
 
     loc = ref.cuda_ipc
     info = DTYPE_INFO.get(int(ref.dtype))
     if info is None:
         raise ValueError(f"Unsupported DType enum for CUDA IPC: {ref.dtype}")
+    _, torch_name, itemsize = info
     dev_idx = int(loc.device)
     dev_count = torch.cuda.device_count()
     if dev_idx < 0 or dev_idx >= dev_count:
@@ -1173,28 +1637,71 @@ def open_cuda_ipc_ref(ref: ProtoMessage) -> object:
             f"CUDA IPC event_handle must be 0 or {_CUDA_IPC_HANDLE_BYTES} bytes, "
             f"got {len(loc.event_handle)}"
         )
-    offset = int(loc.offset)
-    size = int(loc.size)
-    if offset < 0 or size < 0:
-        raise ValueError(f"Invalid CUDA IPC bounds: offset={offset}, size={size}")
+
+    base_offset = int(loc.offset)
+    loc_size = int(loc.size)
+    req_offset = int(byte_offset)
+    req_length = int(byte_length)
+    if base_offset < 0 or loc_size < 0:
+        raise ValueError(f"Invalid CUDA IPC bounds: offset={base_offset}, size={loc_size}")
+    if req_offset < 0 or req_length < 0:
+        raise ValueError(
+            f"Invalid CUDA IPC slice bounds: byte_offset={req_offset}, byte_length={req_length}"
+        )
+    if req_offset > loc_size:
+        raise ValueError(f"CUDA IPC byte_offset {req_offset} exceeds location size {loc_size}")
+    eff_len = req_length if req_length > 0 else (loc_size - req_offset)
+    if req_offset + eff_len > loc_size:
+        raise ValueError(
+            f"CUDA IPC slice [{req_offset}, {req_offset + eff_len}) "
+            f"exceeds location size {loc_size}"
+        )
+
+    raw_shape = shape_override if shape_override is not None else ref.shape
+    dims: list[int] = []
     numel = 1
-    for d in ref.shape:
+    for d in raw_shape:
         di = int(d)
         if di < 0:
-            raise ValueError(f"Invalid negative dimension in CUDA IPC shape: {list(ref.shape)}")
+            raise ValueError(f"Invalid negative dimension in CUDA IPC shape: {list(raw_shape)}")
+        dims.append(di)
         numel *= di
-    expected_bytes = numel * info[2]
-    if size != expected_bytes:
+    expected_bytes = numel * itemsize
+    if eff_len != expected_bytes:
         raise ValueError(
-            f"CUDA IPC size {size} != expected {expected_bytes} for shape={list(ref.shape)} "
-            f"dtype={info[1]}"
+            f"CUDA IPC size {eff_len} != expected {expected_bytes} for shape={dims} "
+            f"dtype={torch_name}"
         )
-    raise NotImplementedError(
-        "CudaIpcLocation does not carry PyTorch CUDA IPC refcounter metadata "
-        "(ref_counter_handle / ref_counter_offset) required by "
-        "torch.UntypedStorage._new_shared_cuda; CUDA IPC tensors cannot be safely "
-        "reconstructed via the PyTorch caching allocator without refcounter handles"
-    )
+    if max_bytes is not None and max_bytes > 0 and eff_len > max_bytes:
+        raise ValueError(f"CUDA IPC size {eff_len} exceeds max_bytes={max_bytes}")
+
+    tdtype = getattr(torch, torch_name)
+    if eff_len == 0:
+        return torch.empty(tuple(dims), dtype=tdtype, device=f"cuda:{dev_idx}")
+
+    with torch.cuda.device(dev_idx):
+        opened_ptr = _CUDA_IPC.open_mem_handle(bytes(loc.mem_handle))
+        try:
+            mapped_base, mapped_size = _CUDA_IPC.get_address_range(opened_ptr)
+            opened_delta = opened_ptr - mapped_base
+            if (
+                opened_delta < 0
+                or mapped_size <= 0
+                or opened_delta + base_offset + req_offset + eff_len > mapped_size
+            ):
+                raise ValueError(
+                    f"CUDA IPC range [offset={base_offset + req_offset}, len={eff_len}) "
+                    f"exceeds mapped allocation size {mapped_size}"
+                )
+            dst = torch.empty(tuple(dims), dtype=tdtype, device=f"cuda:{dev_idx}")
+            stream_ptr = int(torch.cuda.current_stream(dev_idx).cuda_stream)
+            if loc.event_handle:
+                _CUDA_IPC.wait_ipc_event(bytes(loc.event_handle), stream_ptr)
+            src_ptr = opened_ptr + base_offset + req_offset
+            _CUDA_IPC.memcpy_d2d_and_sync(int(dst.data_ptr()), src_ptr, eff_len, stream_ptr)
+        finally:
+            close_cuda_ipc_handle(opened_ptr)
+    return dst
 
 
 # ============================================================================
@@ -1202,11 +1709,27 @@ def open_cuda_ipc_ref(ref: ProtoMessage) -> object:
 # ============================================================================
 
 
-def python_to_typed_value(value: object) -> ProtoMessage:
-    """Convert a Python scalar/bytes/list/JSON value to common_pb2.TypedValue."""
+def python_to_typed_value(
+    value: object,
+    *,
+    expected_kind: int | None = None,
+) -> ProtoMessage:
+    """Convert a Python scalar/bytes/list/JSON value to common_pb2.TypedValue.
+
+    When ``value`` is an empty list/tuple, ``expected_kind`` disambiguates between ``I64List``
+    (``TYPED_VALUE_KIND_I64_LIST``), ``F64List`` (``TYPED_VALUE_KIND_F64_LIST``), and JSON;
+    without a list hint, an empty list encodes as canonical JSON ``"[]"`` rather than vacuously
+    defaulting to ``I64List``.
+    """
+    if expected_kind == pb.common_pb2.TYPED_VALUE_KIND_JSON:
+        return pb.common_pb2.TypedValue(
+            json=json.dumps(value, sort_keys=True, separators=(",", ":"))
+        )
     if isinstance(value, bool):
         return pb.common_pb2.TypedValue(bool_value=value)
     if isinstance(value, int):
+        if expected_kind == pb.common_pb2.TYPED_VALUE_KIND_F64:
+            return pb.common_pb2.TypedValue(f64_value=float(value))
         return pb.common_pb2.TypedValue(i64_value=value)
     if isinstance(value, float):
         return pb.common_pb2.TypedValue(f64_value=value)
@@ -1215,6 +1738,18 @@ def python_to_typed_value(value: object) -> ProtoMessage:
     if isinstance(value, (bytes, bytearray)):
         return pb.common_pb2.TypedValue(bytes_value=bytes(value))
     if isinstance(value, (list, tuple)):
+        if len(value) == 0:
+            if expected_kind == pb.common_pb2.TYPED_VALUE_KIND_I64_LIST:
+                return pb.common_pb2.TypedValue(i64_list=pb.common_pb2.I64List(values=[]))
+            if expected_kind == pb.common_pb2.TYPED_VALUE_KIND_F64_LIST:
+                return pb.common_pb2.TypedValue(f64_list=pb.common_pb2.F64List(values=[]))
+            return pb.common_pb2.TypedValue(json="[]")
+        if expected_kind == pb.common_pb2.TYPED_VALUE_KIND_F64_LIST and all(
+            isinstance(x, (int, float)) and not isinstance(x, bool) for x in value
+        ):
+            return pb.common_pb2.TypedValue(
+                f64_list=pb.common_pb2.F64List(values=[float(x) for x in value])
+            )
         if all(isinstance(x, int) and not isinstance(x, bool) for x in value):
             return pb.common_pb2.TypedValue(i64_list=pb.common_pb2.I64List(values=list(value)))
         if all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in value):
@@ -1245,9 +1780,20 @@ def typed_value_to_python(tv: ProtoMessage) -> object:
     return None
 
 
-def dict_to_typed_extension(namespace: str, mapping: Mapping[str, object]) -> ProtoMessage:
+def dict_to_typed_extension(
+    namespace: str,
+    mapping: Mapping[str, object],
+    *,
+    key_kinds: Mapping[str, int] | None = None,
+) -> ProtoMessage:
     entries = [
-        pb.common_pb2.ExtensionEntry(key=str(k), value=python_to_typed_value(v))
+        pb.common_pb2.ExtensionEntry(
+            key=str(k),
+            value=python_to_typed_value(
+                v,
+                expected_kind=key_kinds.get(str(k)) if key_kinds is not None else None,
+            ),
+        )
         for k, v in sorted(mapping.items())
     ]
     return pb.common_pb2.TypedExtension(ext_namespace=namespace, entries=entries)
