@@ -229,6 +229,8 @@ For the protected native context-first HTTP path, configure the same `internal_r
 
 If a metadata poll fails or the etcd autoscaling watch reports a disconnect, the coordinator stops placing new protected CTX requests. For an etcd watch, reconnecting is not enough: the coordinator must read the current registrations and verify each worker again before routing to it, even if its address and registration did not change. Fleet frontends that use local round-robin routing can still select a cached CTX address until their next coordinator refresh. The receiving worker still checks each reservation. Requests already accepted keep their original owners for cancellation and retirement.
 
+On the classic executor IPC path, `TLLM_ENGINE_PROTO_MODE=auto` sends a CTX request that carries a cancellation token through the existing pickle transport. The protobuf frame cannot carry the token. A `strict` proxy therefore does not advertise protected CTX cancellation and rejects a token-bearing request before sending it. Requests without a token keep their existing transport selection.
+
 Configure the final worker URL when sending internally signed HTTP requests. The frontend does not follow redirects for these requests, including signed GEN handoffs when lifecycle enforcement is off. An unexpected redirect returns `502` to the client. Unsigned worker requests retain their existing redirect behavior.
 
 #### Basic serving example
