@@ -1733,18 +1733,27 @@ def serve(
     logger.set_level(log_level)
     # Fail fast on invalid TLLM_ENGINE_TRANSPORT / TLLM_ENGINE_PROTO_MODE
     # combinations before loading configs or starting any engine process.
-    engine_transport, _engine_proto_mode = (
-        validate_engine_transport_and_proto_mode())
+    try:
+        engine_transport, _engine_proto_mode = (
+            validate_engine_transport_and_proto_mode())
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
     explicit_cli_keys = collect_explicit_cli_keys(
         exclude=("extra_llm_api_options", "config", "config_overrides"))
+    managed_grpc_mode = (engine_transport == "grpc" and engine_endpoint is None
+                         and not grpc and not is_visual_gen)
+    uses_engine_grpc_frontend = (engine_endpoint is not None
+                                 or managed_grpc_mode)
     for param_name, flag, timeout in (
         ("engine_ready_timeout", "--engine-ready-timeout",
          engine_ready_timeout),
         ("engine_control_timeout", "--engine-control-timeout",
          engine_control_timeout),
     ):
-        if param_name in explicit_cli_keys and engine_endpoint is None:
-            raise click.UsageError(f"{flag} requires --engine-endpoint")
+        if param_name in explicit_cli_keys and not uses_engine_grpc_frontend:
+            raise click.UsageError(
+                f"{flag} requires --engine-endpoint or TLLM_ENGINE_TRANSPORT=grpc"
+            )
         # Infinity would overflow the gRPC deadline; NaN fails both checks.
         if not 0 < timeout < float("inf"):
             raise click.UsageError(
@@ -1759,7 +1768,7 @@ def serve(
             "--visual_gen_args": visual_gen_args,
             "--enable_visual_gen": enable_visual_gen,
             # The engine decodes the media; it has no carrier for these.
-            "--media_io_kwargs": media_io_kwargs,
+            "--media_io_kwargs": media_io_kwargs is not None,
         }
         used = [name for name, value in conflicting.items() if value]
         if used:
@@ -1789,6 +1798,20 @@ def serve(
         if gpus_per_node is None:
             # No executor runs here, so the node needs no GPU.
             gpus_per_node = 1
+    elif managed_grpc_mode:
+        conflicting = {
+            "--enable_sleep_mode": enable_sleep_mode,
+            "--enable_checkpoint_mode": enable_checkpoint_mode,
+            # The frontend has no llm_id to register in the metadata server.
+            "--metadata_server_config_file": metadata_server_config_file,
+            # The managed engine does not receive multimodal_server_config.
+            "--media_io_kwargs": media_io_kwargs is not None,
+        }
+        used = [name for name, value in conflicting.items() if value]
+        if used:
+            raise click.UsageError(
+                "TLLM_ENGINE_TRANSPORT=grpc cannot be combined with "
+                f"{', '.join(used)}")
     if enable_checkpoint_mode and enable_sleep_mode:
         raise click.UsageError(
             "--enable_checkpoint_mode and --enable_sleep_mode cannot be combined. "
@@ -2254,6 +2277,10 @@ def serve(
                 raise click.UsageError(
                     "TLLM_ENGINE_TRANSPORT=grpc cannot be combined with "
                     "--metadata_server_config_file.")
+            if media_io_kwargs is not None:
+                raise click.UsageError(
+                    "TLLM_ENGINE_TRANSPORT=grpc cannot be combined with "
+                    "--media_io_kwargs.")
             if server_role not in (None, ServerRole.CONTEXT,
                                    ServerRole.GENERATION):
                 raise click.UsageError(
@@ -2282,7 +2309,8 @@ def serve(
                 multimodal_server_config=multimodal_server_config,
                 num_input_processor_workers=num_input_processor_workers,
                 num_media_load_workers=num_media_load_workers,
-                ready_timeout=engine_ready_timeout,
+                ready_timeout=(engine_ready_timeout if "engine_ready_timeout"
+                               in explicit_cli_keys else None),
                 control_timeout=engine_control_timeout,
                 report_addr=report_addr,
                 server_role=server_role,
@@ -2342,6 +2370,10 @@ def serve(
         if engine_endpoint is not None:
             raise click.UsageError(
                 "--engine-endpoint is not supported by the VisualGen server")
+        if engine_transport == "grpc":
+            raise click.UsageError(
+                "TLLM_ENGINE_TRANSPORT=grpc is not supported by the VisualGen server"
+            )
         _serve_visual_gen()
     else:
         _serve_llm()

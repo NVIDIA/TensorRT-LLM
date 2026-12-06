@@ -20,8 +20,11 @@ import binascii
 import dataclasses
 import enum
 import json
+import math
+import struct
 from collections.abc import Mapping, Sequence
 
+from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
@@ -42,6 +45,7 @@ __all__ = [
 
 _ENGINE_STATE_ATTR_KEY = "_engine_handoff_state_b64"
 _LEGACY_ENGINE_STATE_ATTR_KEY = "_serve_engine_state_b64"
+_SIGNED_HANDOFF_ATTR_KEY = "_engine_signed_handoff_b64"
 
 
 class ClientScheduleStyle(enum.IntEnum):
@@ -83,6 +87,15 @@ class ClientDisaggregatedParams:
     engine_handoff_attributes: str | None = None
     return_prompt_token_ids_b64: bool = False
     resolved_thinking: bool | None = None
+    signed_handoff_bytes: bytes | None = None
+    ctx_instance_id: str | None = None
+    transfer_backend: str | None = None
+    request_digest: bytes | None = None
+    digest_version: int | None = None
+    expires_after_ms: int | None = None
+    effective_max_tokens: int | None = None
+    effective_max_tokens_clamped: bool | None = None
+    rendezvous_ticket: bytes | None = None
 
 
 _ExtendedDisaggregatedParams: type | None = None
@@ -112,6 +125,15 @@ def _get_extended_disagg_cls() -> type | None:
         engine_handoff_attributes: str | None = None
         return_prompt_token_ids_b64: bool = False
         resolved_thinking: bool | None = None
+        signed_handoff_bytes: bytes | None = None
+        ctx_instance_id: str | None = None
+        transfer_backend: str | None = None
+        request_digest: bytes | None = None
+        digest_version: int | None = None
+        expires_after_ms: int | None = None
+        effective_max_tokens: int | None = None
+        effective_max_tokens_clamped: bool | None = None
+        rendezvous_ticket: bytes | None = None
 
         def __reduce__(self) -> tuple[object, tuple[dict[str, object]]]:
             state = {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
@@ -137,8 +159,8 @@ def _make_disagg_params(**kwargs: object) -> object:
     """Create native LLM DisaggregatedParams if importable, otherwise ClientDisaggregatedParams.
 
     Any extra fields not in native DisaggregatedParams (e.g. engine_state, mrope_position_ids,
-    expanded_prompt_tokens, engine_handoff_attributes, resolved_thinking) are kept on a cached
-    module-level picklable subclass or ClientDisaggregatedParams.
+    expanded_prompt_tokens, engine_handoff_attributes, resolved_thinking, signed_handoff_bytes)
+    are kept on a cached module-level picklable subclass or ClientDisaggregatedParams.
     """
     extra_keys = (
         "encoded_opaque_state",
@@ -149,6 +171,15 @@ def _make_disagg_params(**kwargs: object) -> object:
         "engine_handoff_attributes",
         "return_prompt_token_ids_b64",
         "resolved_thinking",
+        "signed_handoff_bytes",
+        "ctx_instance_id",
+        "transfer_backend",
+        "request_digest",
+        "digest_version",
+        "expires_after_ms",
+        "effective_max_tokens",
+        "effective_max_tokens_clamped",
+        "rendezvous_ticket",
     )
     extra = {k: kwargs.pop(k, None) for k in extra_keys if k in kwargs}
     try:
@@ -331,6 +362,29 @@ def _native_tensor_to_inline_proto(tensor: object) -> ProtoMessage:
     return pb.common_pb2.InlineTensor(dtype=dt, shape=shape, data=raw)
 
 
+def _bf16_bytes_to_fp16_bytes(raw: bytes) -> bytes:
+    """Convert raw little-endian bfloat16 bytes to IEEE 754 float16 bytes."""
+    if len(raw) % 2 != 0:
+        raise ValueError(f"BF16 tensor byte length must be even, got {len(raw)}")
+    n = len(raw) // 2
+    if n == 0:
+        return b""
+    f32_buf = bytearray(n * 4)
+    f32_buf[2::4] = raw[0::2]
+    f32_buf[3::4] = raw[1::2]
+    try:
+        import numpy as np
+
+        return np.frombuffer(f32_buf, dtype="<f4").astype("<f2").tobytes()
+    except ImportError:
+        vals = struct.unpack(f"<{n}f", f32_buf)
+        safe_vals = [
+            math.copysign(math.inf, v) if (math.isfinite(v) and abs(v) >= 65520.0) else v
+            for v in vals
+        ]
+        return struct.pack(f"<{n}e", *safe_vals)
+
+
 # ============================================================================
 # Context direction: SignedHandoff -> Native DisaggregatedParams
 # ============================================================================
@@ -347,6 +401,7 @@ def signed_handoff_to_disaggregated_params(
     """Unpack SignedHandoff -> native DisaggregatedParams (18 native fields).
 
     Compatible with unsigned envelopes (mac=b"") and signed envelopes when verify_keys are provided.
+    Preserves the original SignedHandoff envelope bytes and forward-only metadata for round-trip.
     """
     if verify_keys is not None or require_signature:
         kv = wire_codec.verify_and_unpack_handoff(
@@ -356,7 +411,10 @@ def signed_handoff_to_disaggregated_params(
         )
     else:
         kv = pb.disagg_pb2.KvHandoff()
-        kv.ParseFromString(signed_handoff.handoff_bytes)
+        try:
+            kv.ParseFromString(signed_handoff.handoff_bytes)
+        except DecodeError as exc:
+            raise ValueError(f"Invalid KvHandoff protobuf bytes: {exc}") from exc
 
     disagg_req_id: int | None = (
         int(kv.disagg_request_id) if kv.disagg_request_id else fallback_request_id
@@ -390,9 +448,12 @@ def signed_handoff_to_disaggregated_params(
     mrope_deltas: object = None
     if kv.HasField("multimodal"):
         mm = kv.multimodal
-        if mm.positions or mm.lengths:
-            mm_positions = [int(p) for p in mm.positions]
-            mm_lengths = [int(length) for length in mm.lengths]
+        if mm.positions and mm.lengths and len(mm.positions) == len(mm.lengths):
+            pos_list = [int(p) for p in mm.positions]
+            len_list = [int(length) for length in mm.lengths]
+            if all(p >= 0 for p in pos_list) and all(length > 0 for length in len_list):
+                mm_positions = pos_list
+                mm_lengths = len_list
         if mm.HasField("mrope_position_ids") and mm.mrope_position_ids.data:
             mrope_ids = _proto_inline_tensor_to_native(mm.mrope_position_ids)
         if mm.HasField("mrope_position_deltas") and mm.mrope_position_deltas.data:
@@ -413,13 +474,31 @@ def signed_handoff_to_disaggregated_params(
             },
         }
 
+    raw_signed_bytes: bytes | None = (
+        signed_handoff.SerializeToString() if signed_handoff.handoff_bytes else None
+    )
+    ctx_instance_id: str | None = kv.ctx_instance_id if kv.ctx_instance_id else None
+    ctx_transfer_backend: str | None = kv.transfer_backend if kv.transfer_backend else None
+    request_digest: bytes | None = bytes(kv.request_digest) if kv.request_digest else None
+    digest_version: int | None = int(kv.digest_version) if kv.digest_version else None
+    expires_after_ms: int | None = int(kv.expires_after_ms) if kv.expires_after_ms else None
+    effective_max_tokens: int | None = (
+        int(kv.effective_max_tokens.value) if kv.HasField("effective_max_tokens") else None
+    )
+    effective_max_tokens_clamped: bool | None = (
+        bool(kv.effective_max_tokens.clamped) if kv.HasField("effective_max_tokens") else None
+    )
+    rendezvous_ticket: bytes | None = (
+        kv.rendezvous_ticket.SerializeToString() if kv.HasField("rendezvous_ticket") else None
+    )
+
     engine_state: bytes | None = bytes(kv.engine_state) if kv.engine_state else None
-    extra_attrs: str | None = None
+    attrs_dict: dict[str, str] = {}
     if engine_state is not None:
-        extra_attrs = json.dumps(
-            {_ENGINE_STATE_ATTR_KEY: base64.b64encode(engine_state).decode("ascii")},
-            separators=(",", ":"),
-        )
+        attrs_dict[_ENGINE_STATE_ATTR_KEY] = base64.b64encode(engine_state).decode("ascii")
+    if raw_signed_bytes is not None:
+        attrs_dict[_SIGNED_HANDOFF_ATTR_KEY] = base64.b64encode(raw_signed_bytes).decode("ascii")
+    extra_attrs: str | None = json.dumps(attrs_dict, separators=(",", ":")) if attrs_dict else None
 
     return _make_disagg_params(
         request_type="context_only",
@@ -442,6 +521,15 @@ def signed_handoff_to_disaggregated_params(
         expanded_prompt_tokens=expanded_prompt_tokens,
         engine_state=engine_state,
         engine_handoff_attributes=extra_attrs,
+        signed_handoff_bytes=raw_signed_bytes,
+        ctx_instance_id=ctx_instance_id,
+        transfer_backend=ctx_transfer_backend,
+        request_digest=request_digest,
+        digest_version=digest_version,
+        expires_after_ms=expires_after_ms,
+        effective_max_tokens=effective_max_tokens,
+        effective_max_tokens_clamped=effective_max_tokens_clamped,
+        rendezvous_ticket=rendezvous_ticket,
     )
 
 
@@ -489,6 +577,15 @@ def signed_handoff_to_http_dict(
         serialized_logits = []
         for tensor in fg_logits:
             dt, shape, raw = encode_tensor_raw(tensor)
+            if dt == pb.common_pb2.DTYPE_BF16:
+                to_fn = getattr(tensor, "to", None)
+                if callable(to_fn) and str(getattr(tensor, "dtype", "")) == "torch.bfloat16":
+                    import torch
+
+                    dt, shape, raw = encode_tensor_raw(to_fn(torch.float16))
+                else:
+                    raw = _bf16_bytes_to_fp16_bytes(raw)
+                    dt = pb.common_pb2.DTYPE_F16
             dtype_name = wire_codec.DTYPE_INFO[dt][0]
             serialized_logits.append(
                 {
@@ -563,6 +660,46 @@ def _extract_engine_state(disagg_params: object, extra_attrs_json: str | None = 
     return b""
 
 
+def _extract_signed_handoff(
+    disagg_params: object, extra_attrs_json: str | None = None
+) -> ProtoMessage | None:
+    raw = getattr(disagg_params, "signed_handoff_bytes", None)
+    raw_bytes: bytes | None = None
+    if isinstance(raw, (bytes, bytearray, memoryview)) and raw:
+        raw_bytes = bytes(raw)
+    else:
+        for attrs_str in (
+            extra_attrs_json,
+            getattr(disagg_params, "engine_handoff_attributes", None),
+        ):
+            if not isinstance(attrs_str, str) or not attrs_str:
+                continue
+            try:
+                parsed = json.loads(attrs_str)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, Mapping):
+                b64_val = parsed.get(_SIGNED_HANDOFF_ATTR_KEY)
+                if isinstance(b64_val, str) and b64_val:
+                    try:
+                        raw_bytes = base64.b64decode(b64_val, validate=True)
+                    except binascii.Error as exc:
+                        raise ValueError(
+                            f"Invalid base64 {_SIGNED_HANDOFF_ATTR_KEY}: {exc}"
+                        ) from None
+                    break
+    if not raw_bytes:
+        return None
+    signed = pb.disagg_pb2.SignedHandoff()
+    try:
+        signed.ParseFromString(raw_bytes)
+    except DecodeError as exc:
+        raise ValueError(f"Invalid SignedHandoff bytes: {exc}") from exc
+    if not signed.handoff_bytes:
+        return None
+    return signed
+
+
 def _extract_prefill_usage(ctx_usage: object) -> ProtoMessage | None:
     if ctx_usage is None:
         return None
@@ -601,7 +738,10 @@ def disaggregated_params_to_proto(
     - CONTEXT_ONLY -> (PHASE_CONTEXT_ONLY, DisaggParams(request_id, schedule_style))
       (schedule_style defaults to CONTEXT_FIRST if unspecified)
     - GENERATION_ONLY -> (PHASE_GENERATION_ONLY, DisaggParams(request_id, schedule_style,
-      SignedHandoff(KvHandoff, mac=b"", key_id=""), prefill_usage))
+      SignedHandoff, prefill_usage)). Preserves any carried SignedHandoff envelope verbatim
+      (mac, key_id, raw handoff_bytes, ctx transfer_backend, request_digest, effective_max_tokens,
+      rendezvous_ticket) and only uses ``transfer_backend`` as a fallback when ctx transfer_backend
+      is empty.
     """
     if disagg_params is None:
         return pb.common_pb2.PHASE_AGGREGATED, None
@@ -641,83 +781,128 @@ def disaggregated_params_to_proto(
             "expected 'context_only', 'generation_only', or 'context_and_generation'"
         )
 
-    if proto_style == pb.common_pb2.SCHEDULE_STYLE_UNSPECIFIED:
-        proto_style = pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST
+    orig_signed = _extract_signed_handoff(disagg_params, extra_handoff_attributes)
+    if orig_signed is not None:
+        orig_kv = pb.disagg_pb2.KvHandoff()
+        try:
+            orig_kv.ParseFromString(orig_signed.handoff_bytes)
+        except DecodeError as exc:
+            raise ValueError(f"Invalid KvHandoff bytes inside SignedHandoff: {exc}") from exc
+        if effective_id is None and orig_kv.disagg_request_id:
+            effective_id = int(orig_kv.disagg_request_id)
+        if raw_style is None and orig_kv.schedule_style != pb.common_pb2.SCHEDULE_STYLE_UNSPECIFIED:
+            proto_style = int(orig_kv.schedule_style)
+        if proto_style == pb.common_pb2.SCHEDULE_STYLE_UNSPECIFIED:
+            proto_style = pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST
+        signed = orig_signed
+    else:
+        if proto_style == pb.common_pb2.SCHEDULE_STYLE_UNSPECIFIED:
+            proto_style = pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST
 
-    kv = pb.disagg_pb2.KvHandoff(
-        schedule_style=proto_style,
-    )
-    if effective_id is not None:
-        kv.disagg_request_id = int(effective_id)
-    if ctx_instance_id:
-        kv.ctx_instance_id = ctx_instance_id
-    if ctx_req_id is not None:
-        kv.ctx_engine_request_id = int(ctx_req_id)
-    ctx_dp_rank = getattr(disagg_params, "ctx_dp_rank", None)
-    if ctx_dp_rank is not None:
-        kv.ctx_dp_rank = int(ctx_dp_rank)
-    ctx_endpoint = getattr(disagg_params, "ctx_info_endpoint", None)
-    if ctx_endpoint:
-        kv.ctx_endpoint = str(ctx_endpoint)
-    if transfer_backend:
-        kv.transfer_backend = transfer_backend
-    opaque = _extract_opaque_bytes(disagg_params)
-    if opaque:
-        kv.opaque_state = opaque
-
-    first_gen_tokens = getattr(disagg_params, "first_gen_tokens", None)
-    if first_gen_tokens:
-        kv.first_gen_tokens.extend(int(t) for t in first_gen_tokens)
-
-    first_gen_log_probs = getattr(disagg_params, "first_gen_log_probs", None)
-    if first_gen_log_probs:
-        kv.first_gen_logprobs.extend(
-            _native_first_gen_logprobs_to_proto(first_gen_log_probs, first_gen_tokens)
+        kv = pb.disagg_pb2.KvHandoff(
+            schedule_style=proto_style,
         )
+        if effective_id is not None:
+            kv.disagg_request_id = int(effective_id)
+        eff_ctx_instance_id = getattr(disagg_params, "ctx_instance_id", None) or ctx_instance_id
+        if eff_ctx_instance_id:
+            kv.ctx_instance_id = str(eff_ctx_instance_id)
+        if ctx_req_id is not None:
+            kv.ctx_engine_request_id = int(ctx_req_id)
+        ctx_dp_rank = getattr(disagg_params, "ctx_dp_rank", None)
+        if ctx_dp_rank is not None:
+            kv.ctx_dp_rank = int(ctx_dp_rank)
+        ctx_endpoint = getattr(disagg_params, "ctx_info_endpoint", None)
+        if ctx_endpoint:
+            kv.ctx_endpoint = str(ctx_endpoint)
+        ctx_tb = getattr(disagg_params, "transfer_backend", None) or ""
+        if ctx_tb:
+            kv.transfer_backend = str(ctx_tb)
+        elif transfer_backend:
+            kv.transfer_backend = transfer_backend
+        opaque = _extract_opaque_bytes(disagg_params)
+        if opaque:
+            kv.opaque_state = opaque
 
-    first_gen_logits = getattr(disagg_params, "first_gen_logits", None)
-    if first_gen_logits:
-        for tensor in first_gen_logits:
-            kv.first_gen_logits.append(_native_tensor_to_inline_proto(tensor))
+        first_gen_tokens = getattr(disagg_params, "first_gen_tokens", None)
+        if first_gen_tokens:
+            kv.first_gen_tokens.extend(int(t) for t in first_gen_tokens)
 
-    draft_tokens = getattr(disagg_params, "draft_tokens", None)
-    if draft_tokens:
-        kv.draft_tokens.extend(int(t) for t in draft_tokens)
+        first_gen_log_probs = getattr(disagg_params, "first_gen_log_probs", None)
+        if first_gen_log_probs:
+            kv.first_gen_logprobs.extend(
+                _native_first_gen_logprobs_to_proto(first_gen_log_probs, first_gen_tokens)
+            )
 
-    remote_tail_start = getattr(disagg_params, "remote_tail_start", None)
-    if remote_tail_start is not None:
-        kv.remote_tail_start = int(remote_tail_start)
+        first_gen_logits = getattr(disagg_params, "first_gen_logits", None)
+        if first_gen_logits:
+            for tensor in first_gen_logits:
+                kv.first_gen_logits.append(_native_tensor_to_inline_proto(tensor))
 
-    mm_positions = getattr(disagg_params, "multimodal_positions", None)
-    mm_lengths = getattr(disagg_params, "multimodal_lengths", None)
-    mrope_ids = getattr(disagg_params, "mrope_position_ids", None)
-    mrope_deltas = getattr(disagg_params, "mrope_position_deltas", None)
-    if (
-        mm_positions is not None
-        or mm_lengths is not None
-        or mrope_ids is not None
-        or mrope_deltas is not None
-    ):
-        mm_ho = pb.disagg_pb2.MultimodalHandoff()
-        if mm_positions is not None:
-            mm_ho.positions.extend(int(p) for p in mm_positions)
-        if mm_lengths is not None:
-            mm_ho.lengths.extend(int(length) for length in mm_lengths)
-        if mrope_ids is not None:
-            mm_ho.mrope_position_ids.CopyFrom(_native_tensor_to_inline_proto(mrope_ids))
-        if mrope_deltas is not None:
-            mm_ho.mrope_position_deltas.CopyFrom(_native_tensor_to_inline_proto(mrope_deltas))
-        kv.multimodal.CopyFrom(mm_ho)
+        draft_tokens = getattr(disagg_params, "draft_tokens", None)
+        if draft_tokens:
+            kv.draft_tokens.extend(int(t) for t in draft_tokens)
 
-    expanded_prompt = getattr(disagg_params, "expanded_prompt_tokens", None)
-    if expanded_prompt:
-        kv.expanded_prompt_tokens.tokens.extend(int(t) for t in expanded_prompt)
+        remote_tail_start = getattr(disagg_params, "remote_tail_start", None)
+        if remote_tail_start is not None:
+            kv.remote_tail_start = int(remote_tail_start)
 
-    engine_state = _extract_engine_state(disagg_params, extra_handoff_attributes)
-    if engine_state:
-        kv.engine_state = engine_state
+        mm_positions = getattr(disagg_params, "multimodal_positions", None)
+        mm_lengths = getattr(disagg_params, "multimodal_lengths", None)
+        valid_mm_spans = bool(mm_positions and mm_lengths and len(mm_positions) == len(mm_lengths))
+        mrope_ids = getattr(disagg_params, "mrope_position_ids", None)
+        mrope_deltas = getattr(disagg_params, "mrope_position_deltas", None)
+        if valid_mm_spans or mrope_ids is not None or mrope_deltas is not None:
+            mm_ho = pb.disagg_pb2.MultimodalHandoff()
+            if valid_mm_spans:
+                mm_ho.positions.extend(int(p) for p in mm_positions)
+                mm_ho.lengths.extend(int(length) for length in mm_lengths)
+            if mrope_ids is not None:
+                mm_ho.mrope_position_ids.CopyFrom(_native_tensor_to_inline_proto(mrope_ids))
+            if mrope_deltas is not None:
+                mm_ho.mrope_position_deltas.CopyFrom(_native_tensor_to_inline_proto(mrope_deltas))
+            kv.multimodal.CopyFrom(mm_ho)
 
-    signed = wire_codec.sign_handoff(kv, key=None, key_id="")
+        expanded_prompt = getattr(disagg_params, "expanded_prompt_tokens", None)
+        if expanded_prompt:
+            kv.expanded_prompt_tokens.tokens.extend(int(t) for t in expanded_prompt)
+
+        request_digest = getattr(disagg_params, "request_digest", None)
+        if isinstance(request_digest, (bytes, bytearray, memoryview)) and request_digest:
+            kv.request_digest = bytes(request_digest)
+        digest_version = getattr(disagg_params, "digest_version", None)
+        if digest_version is not None and int(digest_version) > 0:
+            kv.digest_version = int(digest_version)
+        expires_after_ms = getattr(disagg_params, "expires_after_ms", None)
+        if expires_after_ms is not None and int(expires_after_ms) > 0:
+            kv.expires_after_ms = int(expires_after_ms)
+        eff_max_tok = getattr(disagg_params, "effective_max_tokens", None)
+        if eff_max_tok is not None:
+            if isinstance(eff_max_tok, pb.disagg_pb2.EffectiveMaxTokens):
+                kv.effective_max_tokens.CopyFrom(eff_max_tok)
+            elif isinstance(eff_max_tok, Mapping):
+                kv.effective_max_tokens.value = int(eff_max_tok.get("value", 0))  # type: ignore[arg-type]
+                kv.effective_max_tokens.clamped = bool(eff_max_tok.get("clamped", False))
+            else:
+                kv.effective_max_tokens.value = int(eff_max_tok)
+                kv.effective_max_tokens.clamped = bool(
+                    getattr(disagg_params, "effective_max_tokens_clamped", False)
+                )
+        rticket = getattr(disagg_params, "rendezvous_ticket", None)
+        if rticket is not None:
+            if isinstance(rticket, pb.disagg_pb2.RendezvousTicket):
+                kv.rendezvous_ticket.CopyFrom(rticket)
+            elif isinstance(rticket, (bytes, bytearray, memoryview)) and rticket:
+                try:
+                    kv.rendezvous_ticket.ParseFromString(bytes(rticket))
+                except DecodeError as exc:
+                    raise ValueError(f"Invalid rendezvous_ticket bytes: {exc}") from exc
+
+        engine_state = _extract_engine_state(disagg_params, extra_handoff_attributes)
+        if engine_state:
+            kv.engine_state = engine_state
+
+        signed = wire_codec.sign_handoff(kv, key=None, key_id="")
 
     dp = pb.request_pb2.DisaggParams(
         schedule_style=proto_style,

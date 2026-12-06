@@ -11,13 +11,16 @@ import gc
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess  # nosec B404
 import sys
 import tempfile
+import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
+from types import FrameType
 
 from tensorrt_llm.llmapi.engine_client.grpc.errors import EngineStartupError
 from tensorrt_llm.logger import logger
@@ -188,6 +191,7 @@ def launch_engine_frontend(
     disagg_cluster_config: object = None,
     internal_disagg_auth_key: str | None = None,
     graceful_shutdown_timeout: int | None = None,
+    reraise_sigterm: bool = True,
 ) -> None:
     """Launch 1 or N OpenAIServer frontends against an external ``trtllm.engine.v1`` endpoint.
 
@@ -217,6 +221,7 @@ def launch_engine_frontend(
             disagg_cluster_config=disagg_cluster_config,
             internal_disagg_auth_key=internal_disagg_auth_key,
             graceful_shutdown_timeout=graceful_shutdown_timeout,
+            reraise_sigterm=reraise_sigterm,
         )
     )
 
@@ -236,7 +241,11 @@ def _json_safe(value: object) -> object:
         return value.value
     model_dump = getattr(value, "model_dump", None)
     if callable(model_dump):
-        return _json_safe(model_dump(mode="json"))
+        try:
+            dumped = model_dump(mode="json", exclude_unset=True)
+        except TypeError:
+            dumped = model_dump(mode="json")
+        return _json_safe(dumped)
     if isinstance(value, Mapping):
         return {str(k): _json_safe(v) for k, v in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):
@@ -312,16 +321,54 @@ def _write_json_atomic(path: str, payload: Mapping[str, object], *, mode: int = 
         raise
 
 
+class _ManagedStartupInterrupted(BaseException):
+    """Internal sentinel raised when SIGTERM/SIGINT interrupts managed engine startup."""
+
+    def __init__(self, signum: int | None = None) -> None:
+        super().__init__(f"Managed engine startup interrupted by signal {signum}")
+        self.signum = signum
+
+
+@contextlib.contextmanager
+def _managed_startup_signal_guard() -> Iterator[list[int]]:
+    """Intercept SIGTERM/SIGINT during managed engine startup so cleanup ``finally:`` runs."""
+    received: list[int] = []
+    if threading.current_thread() is not threading.main_thread():
+        yield received
+        return
+    owner_pid = os.getpid()
+
+    def _handle(signum: int, _frame: FrameType | None) -> None:
+        if os.getpid() != owner_pid:
+            signal.signal(signum, signal.SIG_DFL)
+            signal.raise_signal(signum)
+            return
+        if not received:
+            received.append(signum)
+
+    prev_sigterm = signal.signal(signal.SIGTERM, _handle)
+    prev_sigint = signal.signal(signal.SIGINT, _handle)
+    try:
+        yield received
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if prev_sigterm is None else prev_sigterm)
+        signal.signal(signal.SIGINT, signal.SIG_DFL if prev_sigint is None else prev_sigint)
+
+
 def _wait_for_managed_engine_ready(
     proc: subprocess.Popen[bytes],
     ready_file: str,
     *,
     timeout: float,
+    stop_check: Callable[[], bool] | None = None,
 ) -> str:
     """Wait until the managed engine child writes its bound endpoint or exits prematurely."""
     deadline = time.monotonic() + max(0.1, float(timeout))
     ready_path = Path(ready_file)
     while True:
+        if stop_check is not None and stop_check():
+            raise _ManagedStartupInterrupted()
+
         if ready_path.is_file():
             try:
                 data = json.loads(ready_path.read_text(encoding="utf-8"))
@@ -445,6 +492,7 @@ def launch_managed_grpc_serve(
     os.chmod(tmp_dir, 0o700)
     proc: subprocess.Popen[bytes] | None = None
     prev_managed_env = os.environ.get(MANAGED_ENGINE_ENDPOINT_ENV)
+    interrupted_sig: int | None = None
     try:
         bind_host = _choose_managed_bind_host(tmp_dir)
         config_path = os.path.join(tmp_dir, "engine_config.json")
@@ -480,8 +528,26 @@ def launch_managed_grpc_serve(
         logger.info(
             f"Spawning managed trtllm.engine.v1 gRPC engine subprocess (preferred bind={bind_host})"
         )
-        proc = subprocess.Popen(cmd, env=child_env)  # nosec B603
-        endpoint = _wait_for_managed_engine_ready(proc, ready_file, timeout=eff_ready_timeout)
+        with _managed_startup_signal_guard() as startup_signals:
+            if startup_signals:
+                raise _ManagedStartupInterrupted(startup_signals[0])
+            proc = subprocess.Popen(cmd, env=child_env)  # nosec B603
+            try:
+                endpoint = _wait_for_managed_engine_ready(
+                    proc,
+                    ready_file,
+                    timeout=eff_ready_timeout,
+                    stop_check=lambda: bool(startup_signals),
+                )
+            except _ManagedStartupInterrupted as exc:
+                sig = (
+                    exc.signum
+                    if exc.signum is not None
+                    else (startup_signals[0] if startup_signals else int(signal.SIGTERM))
+                )
+                raise _ManagedStartupInterrupted(sig) from None
+            if startup_signals:
+                raise _ManagedStartupInterrupted(startup_signals[0])
         logger.info(
             f"Managed trtllm.engine.v1 gRPC engine subprocess (pid={proc.pid}) ready at {endpoint}"
         )
@@ -507,7 +573,10 @@ def launch_managed_grpc_serve(
             disagg_cluster_config=disagg_cluster_config,
             internal_disagg_auth_key=internal_disagg_auth_key,
             graceful_shutdown_timeout=graceful_shutdown_timeout,
+            reraise_sigterm=False,
         )
+    except _ManagedStartupInterrupted as exc:
+        interrupted_sig = exc.signum if exc.signum is not None else int(signal.SIGTERM)
     finally:
         if prev_managed_env is None:
             os.environ.pop(MANAGED_ENGINE_ENDPOINT_ENV, None)
@@ -516,3 +585,8 @@ def launch_managed_grpc_serve(
         if proc is not None:
             _terminate_managed_engine(proc)
         shutil.rmtree(tmp_dir, ignore_errors=True)
+    if interrupted_sig is not None:
+        for stream in (sys.stdout, sys.stderr):
+            with contextlib.suppress(AttributeError, OSError, ValueError):
+                stream.flush()
+        signal.raise_signal(interrupted_sig)

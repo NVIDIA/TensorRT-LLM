@@ -4334,6 +4334,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 start_step=request.start_step,
                 activities=request.activities,
             )
+        except NotImplementedError:
+            raise
         except RuntimeError as e:
             # ``PyExecutor.start_profile`` raises RuntimeError when a
             # profile window is already active or pending. Surface this
@@ -4387,6 +4389,8 @@ class OpenAIServer(_VideoRoutesMixin):
         """
         try:
             await asyncio.to_thread(self.generator.stop_profile)
+        except NotImplementedError:
+            raise
         except (RuntimeError, OSError, TimeoutError) as e:
             # RuntimeError: backend rejected the stop or broadcast
             # enqueue failed. OSError: filesystem error flushing the
@@ -4471,6 +4475,8 @@ class OpenAIServer(_VideoRoutesMixin):
             # Shielded: a client that disconnects must not cancel the
             # gather other requests are waiting on.
             reports = await asyncio.shield(task)
+        except NotImplementedError:
+            raise
         except Exception as error:
             return JSONResponse(status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
                                 content={"error": {

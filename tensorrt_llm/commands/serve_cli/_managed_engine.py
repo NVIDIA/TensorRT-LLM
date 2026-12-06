@@ -29,13 +29,16 @@ import gc
 import json
 import os
 import signal
+import sys
 import tempfile
+import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from tensorrt_llm.logger import logger
 
 _PARENT_POLL_INTERVAL_S = 1.0
+_LOAD_ABORT_GRACE_S = 5.0
 
 
 def _write_json_atomic(path: str, payload: Mapping[str, object], *, mode: int = 0o600) -> None:
@@ -125,86 +128,217 @@ def _run_managed_engine_from_config(config_path: str) -> None:
 
         stop_event = asyncio.Event()
         loop = asyncio.get_running_loop()
+        stop_thread_event = threading.Event()
+        loading_done = threading.Event()
+        llm_lock = threading.Lock()
+        abandoned_load = False
+        load_thread: threading.Thread | None = None
+        llm: object = None
 
         def _on_signal() -> None:
             stop_event.set()
 
+        sigterm_handled = False
         for sig in (signal.SIGTERM, signal.SIGINT):
             with contextlib.suppress(NotImplementedError):
                 loop.add_signal_handler(sig, _on_signal)
+                if sig == signal.SIGTERM:
+                    sigterm_handled = True
 
-        async def _watch_parent() -> None:
-            if parent_pid <= 1:
-                return
-            while not stop_event.is_set():
+        def _watch_parent_loop() -> None:
+            while True:
                 if os.getppid() != parent_pid:
                     logger.info(
                         f"Managed engine parent (pid={parent_pid}) exited; shutting down engine"
                     )
-                    stop_event.set()
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(stop_event.set)
+                    if sigterm_handled:
+                        with contextlib.suppress(OSError):
+                            os.kill(os.getpid(), signal.SIGTERM)
+                    # Backstop if both the event loop and blocking model load are wedged.
+                    if not loading_done.wait(_LOAD_ABORT_GRACE_S + 2.0):
+                        logger.warning(
+                            "Managed engine parent exited while model load is still blocked; "
+                            "forcing exit to avoid an orphaned GPU process"
+                        )
+                        for stream in (sys.stdout, sys.stderr):
+                            with contextlib.suppress(AttributeError, OSError, ValueError):
+                                stream.flush()
+                        os._exit(128 + int(signal.SIGTERM))
                     return
-                await asyncio.sleep(_PARENT_POLL_INTERVAL_S)
+                if stop_thread_event.wait(_PARENT_POLL_INTERVAL_S):
+                    return
 
-        watcher: asyncio.Task[None] | None = None
-        llm: object = None
-        server: EngineGrpcServer | None = None
-        uds_path: str | None = None
-        try:
-            with _provision_kv_cache_pool(llm_args, owns_engine=True) as active_args:
+        def _swallow_abandoned_exc(fut: asyncio.Future[object]) -> None:
+            if not fut.cancelled():
+                with contextlib.suppress(BaseException):
+                    fut.exception()
+
+        def _load_llm_worker(
+            load_args: dict[str, object],
+            load_fut: asyncio.Future[object],
+        ) -> None:
+            nonlocal llm
+
+            def _resolve_ok(value: object) -> None:
+                if not load_fut.done():
+                    load_fut.set_result(value)
+
+            def _resolve_exc(exc: BaseException) -> None:
+                if not load_fut.done():
+                    load_fut.set_exception(exc)
+
+            try:
+                loaded_llm = PyTorchLLM(**load_args)  # type: ignore[arg-type]
+            except BaseException as exc:
+                with llm_lock:
+                    was_abandoned = abandoned_load
+                loading_done.set()
+                if not was_abandoned:
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(_resolve_exc, exc)
+                return
+
+            with llm_lock:
+                if abandoned_load:
+                    should_shutdown_here = True
+                else:
+                    should_shutdown_here = False
+                    llm = loaded_llm
+            loading_done.set()
+
+            if should_shutdown_here:
+                shutdown_fn = getattr(loaded_llm, "shutdown", None)
+                if callable(shutdown_fn):
+                    with contextlib.suppress(Exception):
+                        shutdown_fn()
+                return
+
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(_resolve_ok, loaded_llm)
+
+        with _provision_kv_cache_pool(llm_args, owns_engine=True) as active_args:
+            parent_watcher: threading.Thread | None = None
+            server: EngineGrpcServer | None = None
+            uds_path: str | None = None
+            try:
+                if parent_pid > 1:
+                    parent_watcher = threading.Thread(
+                        target=_watch_parent_loop,
+                        name="grpc-managed-parent-watch",
+                        daemon=True,
+                    )
+                    parent_watcher.start()
+
                 args_copy = dict(active_args)
                 args_copy.pop("build_config", None)
                 model = served_model_name or str(args_copy.get("model", ""))
-                llm = PyTorchLLM(**args_copy)  # type: ignore[arg-type]
 
-                try:
-                    server = EngineGrpcServer(
-                        host=bind_host,
-                        port=bind_port,
-                        llm=llm,
-                        model=model,
-                        server_role=server_role,
-                    )
-                    if bind_host.startswith("unix://"):
-                        uds_path = bind_host[len("unix://") :]
-                except RuntimeError as exc:
-                    if not bind_host.startswith(("unix:", "unix-abstract:")):
-                        raise
-                    logger.warning(
-                        f"Managed EngineGrpcServer could not bind {bind_host} ({exc}); "
-                        "falling back to loopback 127.0.0.1:0"
-                    )
-                    server = EngineGrpcServer(
-                        host="127.0.0.1",
-                        port=0,
-                        llm=llm,
-                        model=model,
-                        server_role=server_role,
-                    )
-
-                if os.getenv("TRTLLM_SERVER_DISABLE_GC", "0") == "1":
-                    gc.disable()
-                await server.start()
-                _write_json_atomic(
-                    ready_file,
-                    {"endpoint": server.address, "pid": os.getpid()},
-                    mode=0o600,
+                load_fut: asyncio.Future[object] = loop.create_future()
+                load_thread = threading.Thread(
+                    target=_load_llm_worker,
+                    args=(args_copy, load_fut),
+                    name="grpc-managed-llm-load",
+                    daemon=True,
                 )
-                watcher = asyncio.create_task(_watch_parent(), name="grpc-managed-parent-watch")
-                await stop_event.wait()
-        finally:
-            if watcher is not None and not watcher.done():
-                watcher.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await watcher
-            if server is not None:
-                await server.stop()
-            if llm is not None:
-                shutdown = getattr(llm, "shutdown", None)
-                if callable(shutdown):
-                    await asyncio.to_thread(shutdown)
-            if uds_path:
-                with contextlib.suppress(OSError):
-                    os.unlink(uds_path)
+                load_thread.start()
+
+                stop_wait = asyncio.create_task(stop_event.wait(), name="grpc-managed-load-stop")
+                try:
+                    done, _pending = await asyncio.wait(
+                        {load_fut, stop_wait},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    if not stop_wait.done():
+                        stop_wait.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await stop_wait
+
+                if load_fut not in done:
+                    logger.info(
+                        "Shutdown requested while managed engine is loading; "
+                        f"waiting up to {_LOAD_ABORT_GRACE_S:.1f}s for load to settle"
+                    )
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(load_fut), timeout=_LOAD_ABORT_GRACE_S
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+                    except Exception as exc:
+                        logger.warning(f"Managed engine model load failed during shutdown: {exc}")
+                    with llm_lock:
+                        if llm is None and not load_fut.done():
+                            abandoned_load = True
+                            load_fut.add_done_callback(_swallow_abandoned_exc)
+                else:
+                    loaded = load_fut.result()
+                    with llm_lock:
+                        if llm is None:
+                            llm = loaded
+                    if not stop_event.is_set():
+                        try:
+                            server = EngineGrpcServer(
+                                host=bind_host,
+                                port=bind_port,
+                                llm=loaded,
+                                model=model,
+                                server_role=server_role,
+                            )
+                            if bind_host.startswith("unix://"):
+                                uds_path = bind_host[len("unix://") :]
+                        except RuntimeError as exc:
+                            if not bind_host.startswith(("unix:", "unix-abstract:")):
+                                raise
+                            logger.warning(
+                                f"Managed EngineGrpcServer could not bind {bind_host} ({exc}); "
+                                "falling back to loopback 127.0.0.1:0"
+                            )
+                            server = EngineGrpcServer(
+                                host="127.0.0.1",
+                                port=0,
+                                llm=loaded,
+                                model=model,
+                                server_role=server_role,
+                            )
+
+                        if os.getenv("TRTLLM_SERVER_DISABLE_GC", "0") == "1":
+                            gc.disable()
+                        await server.start()
+                        _write_json_atomic(
+                            ready_file,
+                            {"endpoint": server.address, "pid": os.getpid()},
+                            mode=0o600,
+                        )
+                        await stop_event.wait()
+            finally:
+                stop_thread_event.set()
+                loading_done.set()
+                if parent_watcher is not None and parent_watcher.is_alive():
+                    await asyncio.to_thread(parent_watcher.join, 2.0)
+                if server is not None:
+                    await server.stop()
+                with llm_lock:
+                    llm_to_shutdown = llm
+                if llm_to_shutdown is not None:
+                    shutdown = getattr(llm_to_shutdown, "shutdown", None)
+                    if callable(shutdown):
+                        await asyncio.to_thread(shutdown)
+                if uds_path:
+                    with contextlib.suppress(OSError):
+                        os.unlink(uds_path)
+
+        if abandoned_load and load_thread is not None and load_thread.is_alive():
+            logger.warning(
+                "Managed engine model load did not settle within "
+                f"{_LOAD_ABORT_GRACE_S:.1f}s after shutdown request; forcing exit"
+            )
+            for stream in (sys.stdout, sys.stderr):
+                with contextlib.suppress(AttributeError, OSError, ValueError):
+                    stream.flush()
+            os._exit(128 + int(signal.SIGTERM))
 
     try:
         import uvloop

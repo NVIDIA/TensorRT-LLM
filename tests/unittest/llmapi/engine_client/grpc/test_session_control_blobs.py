@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import importlib.util
 import math
 import struct
@@ -1190,5 +1191,903 @@ def test_client_loopback_against_real_engine_grpc_server(server_impl: str) -> No
         finally:
             await channel.close()
             await server.stop(grace=1.0)
+
+    asyncio.run(_run())
+
+
+# ============================================================================
+# 6. Cluster-2 regression tests: O(1) handles, unknown-handle cleanup,
+#    RequestStream unretrieved Future warning, iteration_stats native keys,
+#    BlobClient streaming cap / EOF / short-read / gating / cleanup resilience,
+#    FrameDecoder omit_first_logprob beam alignment & streaming SHM OutputTensor
+# ============================================================================
+
+
+def test_session_o1_handle_tracking_deferred_remote_blobs_and_unknown_handle_cleanup() -> None:
+    async def _run() -> None:
+        class _DummyChannel:
+            def stream_stream(self, *_a: object, **_kw: object) -> object:
+                return lambda *_args, **_kwargs: None
+
+            def unary_unary(self, *_a: object, **_kw: object) -> object:
+                return lambda *_args, **_kwargs: None
+
+            def unary_stream(self, *_a: object, **_kw: object) -> object:
+                return lambda *_args, **_kwargs: None
+
+            def stream_unary(self, *_a: object, **_kw: object) -> object:
+                return lambda *_args, **_kwargs: None
+
+        sc = SessionClient(_DummyChannel(), endpoint="127.0.0.1:0")  # type: ignore[arg-type]
+        sc._connected = True
+        sc._state = SessionState(
+            session_id=7,
+            version_major=1,
+            version_minor=1,
+            limits=pb.session_pb2.SessionLimits(max_submit_bytes=64, max_submit_batch=4),
+            host_clock_ns=0,
+        )
+
+        # 1) O(1) contiguous watermark for monotonic handles 1..1000
+        for expected_h in range(1, 1001):
+            h = sc.allocate_handle()
+            assert h == expected_h
+            sc._record_used_handle(h)
+        assert sc._contiguous_used_max == 1000
+        assert len(sc._used_handles_above) == 0
+        assert sc._is_handle_used(500) is True
+        assert sc._is_handle_used(1001) is False
+
+        # 2) Out-of-order handle + release_allocated_handle compacts watermark
+        h1001 = sc.allocate_handle()
+        h1002 = sc.allocate_handle()
+        assert (h1001, h1002) == (1001, 1002)
+        sc._record_used_handle(h1002)
+        assert sc._contiguous_used_max == 1000
+        assert sc._used_handles_above == {1002}
+        # Pre-submit failure retires h1001 -> compacts both 1001 and 1002 out of sparse set
+        sc.release_allocated_handle(h1001)
+        assert sc._contiguous_used_max == 1002
+        assert len(sc._used_handles_above) == 0
+
+        # Duplicate submit of retired/used handle rejected with DUPLICATE_HANDLE
+        with pytest.raises(EngineRequestError) as dup_exc:
+            sc.submit(
+                pb.request_pb2.Request(
+                    handle=1001,
+                    prompt_tokens=[1],
+                    stop=pb.request_pb2.StopParams(end_id=2),
+                ),
+                validate=False,
+            )
+        assert dup_exc.value.code == pb.common_pb2.ERROR_CODE_DUPLICATE_HANDLE
+
+        # Auto-allocated handle retired and cleared on early submit() failure (max_submit_bytes)
+        oversized = pb.request_pb2.Request(
+            prompt_tokens=list(range(200)),
+            stop=pb.request_pb2.StopParams(end_id=2),
+        )
+        with pytest.raises(ValueError, match="max_submit_bytes"):
+            sc.submit(oversized, validate=False)
+        assert not oversized.HasField("handle")
+        assert sc._contiguous_used_max == 1003
+        assert len(sc._used_handles_above) == 0
+
+        # 3) Unknown / non-inflight handle rows must not leak FrameDecoder state or remote blobs
+        unknown_extra = pb.output_pb2.RowExtra(
+            tensors=[
+                pb.output_pb2.OutputTensor(
+                    kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                    token_range=pb.common_pb2.TokenRange(begin=0, end=1),
+                    ref=pb.common_pb2.TensorRef(
+                        dtype=pb.common_pb2.DTYPE_F32,
+                        shape=[1, 2],
+                        blob=pb.common_pb2.BlobLocation(blob_id=999, size=8),
+                    ),
+                )
+            ]
+        )
+        unknown_frame = wire_codec.encode_frame(
+            [
+                wire_codec.FrameRow(
+                    handle=9999,
+                    seq=0,
+                    tokens=[10, 11],
+                    row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                    extra=unknown_extra,
+                )
+            ],
+            frame_seq=1,
+            iter_first=1,
+        )
+        await sc._apply_frame(unknown_frame)
+        assert sc._decoder.get_state(9999, 0) is None
+        assert 9999 not in sc._handles_with_remote_blobs
+
+        # Pre-existing stale decoder state for non-inflight handle is cleared when a row arrives
+        sc._decoder._get_or_create_state(9998, 0).token_ids.append(42)
+        stale_frame = wire_codec.encode_frame(
+            [
+                wire_codec.FrameRow(
+                    handle=9998,
+                    seq=0,
+                    tokens=[12],
+                    row_flags=wire_codec.ROW_FLAG_NONE,
+                )
+            ],
+            frame_seq=2,
+            iter_first=2,
+        )
+        await sc._apply_frame(stale_frame)
+        assert sc._decoder.get_state(9998, 0) is None
+
+        # 4) defer_remote_blob_release / release_deferred_remote_blobs pins remote release
+        srv = MockEngineGrpcServer()
+        ep = await srv.start()
+        ch = grpc.aio.insecure_channel(ep)
+        try:
+            sess = SessionClient(ch, endpoint=ep)
+            await sess.open()
+            blob_payload = struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)
+            blob_id = srv._next_blob_id
+            srv._next_blob_id += 1
+            srv.blobs[blob_id] = blob_payload
+
+            async def remote_blob_handler(req, ack, send_msg, frame_seq_ref):
+                frame_seq_ref[0] += 1
+                extra = pb.output_pb2.RowExtra(
+                    tensors=[
+                        pb.output_pb2.OutputTensor(
+                            kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                            token_range=pb.common_pb2.TokenRange(begin=0, end=1),
+                            ref=pb.common_pb2.TensorRef(
+                                dtype=pb.common_pb2.DTYPE_F32,
+                                shape=[1, 4],
+                                blob=pb.common_pb2.BlobLocation(
+                                    blob_id=blob_id, size=len(blob_payload)
+                                ),
+                            ),
+                        )
+                    ]
+                )
+                row = wire_codec.FrameRow(
+                    handle=req.handle,
+                    seq=0,
+                    tokens=[10],
+                    finish=pb.common_pb2.FINISH_REASON_END_ID,
+                    row_flags=(
+                        wire_codec.ROW_FLAG_FIRST_ROW
+                        | wire_codec.ROW_FLAG_SEQ_FINAL
+                        | wire_codec.ROW_FLAG_REQUEST_DONE
+                        | wire_codec.ROW_FLAG_HAS_EXTRA
+                    ),
+                    extra=extra,
+                )
+                acks = [ack] if ack is not None else []
+                await send_msg(
+                    pb.session_pb2.ServerMessage(
+                        frame=wire_codec.encode_frame(
+                            [row], frame_seq=frame_seq_ref[0], iter_first=1, acks=acks
+                        )
+                    )
+                )
+
+            srv.custom_request_handler = remote_blob_handler
+            pinned_h = sess.allocate_handle()
+            sess.defer_remote_blob_release(pinned_h)
+            stream = sess.submit(
+                pb.request_pb2.Request(
+                    handle=pinned_h,
+                    prompt_tokens=[1, 10],
+                    streaming=True,
+                    stop=pb.request_pb2.StopParams(end_id=2),
+                )
+            )
+            rows = [r async for r in stream]
+            assert len(rows) == 1 and rows[0].is_request_done is True
+            await asyncio.sleep(0.05)
+            assert srv.released_blobs_calls == []
+
+            sess.release_deferred_remote_blobs(pinned_h)
+            for _ in range(50):
+                if srv.released_blobs_calls:
+                    break
+                await asyncio.sleep(0.01)
+            assert len(srv.released_blobs_calls) == 1
+            assert list(srv.released_blobs_calls[0].handles) == [pinned_h]
+            await sess.close()
+        finally:
+            await ch.close()
+            await srv.stop()
+
+    asyncio.run(_run())
+
+
+def test_request_stream_rejected_no_unretrieved_future_warning_and_duplicate_guard() -> None:
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        loop_errors: list[dict[str, object]] = []
+        orig_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _lp, ctx: loop_errors.append(dict(ctx)))
+        try:
+
+            class _DummySession:
+                def cancel(self, _handle: int, *, reason: int = 0) -> None:
+                    del reason
+
+            dummy_sess = _DummySession()
+
+            # 1) Rejected stream iterated without calling wait_accepted() must not trigger
+            #    "Future exception was never retrieved", and duplicate _mark_rejected is a no-op.
+            s_rej = RequestStream(dummy_sess, 1, pb.common_pb2.PHASE_AGGREGATED)  # type: ignore[arg-type]
+            err1 = EngineRequestError(pb.common_pb2.ERROR_CODE_OVERLOADED, "first reject")
+            err2 = EngineRequestError(pb.common_pb2.ERROR_CODE_INTERNAL, "duplicate reject")
+            s_rej._mark_rejected(err1)
+            s_rej._mark_rejected(err2)
+            assert s_rej._accepted_future is None
+
+            with pytest.raises(EngineRequestError, match="first reject"):
+                await s_rej.__anext__()
+            with pytest.raises(StopAsyncIteration):
+                await s_rej.__anext__()
+
+            # 2) Failed stream iterated without calling wait_accepted() also emits zero warnings.
+            s_fail = RequestStream(dummy_sess, 2, pb.common_pb2.PHASE_AGGREGATED)  # type: ignore[arg-type]
+            s_fail._fail(EngineRequestError(pb.common_pb2.ERROR_CODE_ENGINE_DEAD, "dead"))
+            with pytest.raises(EngineRequestError, match="dead"):
+                await s_fail.__anext__()
+
+            # 3) wait_accepted() still works both before and after rejection, and after accept+fail.
+            s_wait_after = RequestStream(dummy_sess, 3, pb.common_pb2.PHASE_AGGREGATED)  # type: ignore[arg-type]
+            s_wait_after._mark_rejected(
+                EngineRequestError(pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT, "bad arg")
+            )
+            with pytest.raises(EngineRequestError, match="bad arg"):
+                await s_wait_after.wait_accepted()
+
+            s_wait_before = RequestStream(dummy_sess, 4, pb.common_pb2.PHASE_AGGREGATED)  # type: ignore[arg-type]
+            waiter = asyncio.create_task(s_wait_before.wait_accepted())
+            await asyncio.sleep(0)
+            s_wait_before._mark_rejected(
+                EngineRequestError(pb.common_pb2.ERROR_CODE_DRAINING, "draining")
+            )
+            with pytest.raises(EngineRequestError, match="draining"):
+                await waiter
+
+            s_acc_then_fail = RequestStream(dummy_sess, 5, pb.common_pb2.PHASE_AGGREGATED)  # type: ignore[arg-type]
+            s_acc_then_fail._mark_accepted()
+            s_acc_then_fail._fail(
+                EngineRequestError(pb.common_pb2.ERROR_CODE_ENGINE_DEAD, "later failure")
+            )
+            await s_acc_then_fail.wait_accepted()
+
+            del s_rej, s_fail, s_wait_after, s_wait_before, s_acc_then_fail
+            gc.collect()
+            await asyncio.sleep(0)
+            assert loop_errors == []
+        finally:
+            loop.set_exception_handler(orig_handler)
+
+    asyncio.run(_run())
+
+
+def test_iteration_stats_native_keys_and_memory_report_fallback_timeout() -> None:
+    stat = pb.stats_pb2.IterationStats(
+        iter=42,
+        wall_time_unix_ms=1700000000000,
+        iter_latency_ms=3.25,
+        max_batch_size_static=64,
+        max_batch_size_tuner_recommended=48,
+        max_batch_size_runtime=32,
+        max_num_tokens_static=8192,
+        max_num_tokens_tuner_recommended=4096,
+        max_num_tokens_runtime=2048,
+        host_step_ms=1.2,
+        prev_device_step_ms=2.3,
+        gpu_forward_ms=1.9,
+        scheduler_mode=pb.stats_pb2.SCHEDULER_MODE_OVERLAP,
+        rank=2,
+        request_stats=[
+            pb.stats_pb2.RequestIterationStats(
+                engine_request_id=101,
+                stage=pb.stats_pb2.REQUEST_STAGE_QUEUED,
+            ),
+            pb.stats_pb2.RequestIterationStats(
+                engine_request_id=102,
+                stage=pb.stats_pb2.REQUEST_STAGE_ENCODER_IN_PROGRESS,
+            ),
+            pb.stats_pb2.RequestIterationStats(
+                engine_request_id=103,
+                stage=pb.stats_pb2.REQUEST_STAGE_CONTEXT_IN_PROGRESS,
+            ),
+            pb.stats_pb2.RequestIterationStats(
+                engine_request_id=104,
+                stage=pb.stats_pb2.REQUEST_STAGE_GENERATION_IN_PROGRESS,
+            ),
+            pb.stats_pb2.RequestIterationStats(
+                engine_request_id=105,
+                stage=pb.stats_pb2.REQUEST_STAGE_GENERATION_COMPLETE,
+            ),
+            pb.stats_pb2.RequestIterationStats(
+                engine_request_id=106,
+                stage=pb.stats_pb2.REQUEST_STAGE_UNSPECIFIED,
+            ),
+        ],
+    )
+    native = iteration_stats_proto_to_native(stat)
+    assert native["maxBatchSizeRuntime"] == 32
+    assert native["maxNumTokensRuntime"] == 2048
+    assert native["hostStepTimeMS"] == pytest.approx(1.2)
+    assert native["prevDeviceStepTimeMS"] == pytest.approx(2.3)
+    assert native["gpuForwardTimeMS"] == pytest.approx(1.9)
+    assert native["schedulerMode"] == "overlap"
+    assert native["rank"] == 2
+    assert native["attentionDpRank"] == 2
+    for legacy_wrong_key in (
+        "maxBatchSizeRuntimeEffective",
+        "maxNumTokensRuntimeEffective",
+        "hostStepMS",
+        "prevDeviceStepMS",
+        "gpuForwardMS",
+    ):
+        assert legacy_wrong_key not in native
+
+    req_stats = native["requestStats"]
+    assert isinstance(req_stats, list)
+    assert [rs["stage"] for rs in req_stats] == [
+        "QUEUED",
+        "ENCODER_IN_PROGRESS",
+        "CONTEXT_IN_PROGRESS",
+        "GENERATION_IN_PROGRESS",
+        "GENERATION_COMPLETE",
+        "UNSPECIFIED",
+    ]
+
+    stat_non_overlap = pb.stats_pb2.IterationStats(
+        iter=43,
+        scheduler_mode=pb.stats_pb2.SCHEDULER_MODE_NON_OVERLAP,
+    )
+    native_non_overlap = iteration_stats_proto_to_native(stat_non_overlap)
+    assert native_non_overlap["schedulerMode"] == "non_overlap"
+    assert "attentionDpRank" not in native_non_overlap
+
+    # A-36: admin_get_memory_report fallback BlobClient keeps 30s timeout when timeout=None
+    async def _run_timeout_check() -> None:
+        captured_fetch_timeouts: list[float | None] = []
+        report_bytes = b'[{"rank":0,"used":123}]'
+
+        class _FakeFetchCall:
+            def __init__(self) -> None:
+                self._sent = False
+
+            def __aiter__(self) -> _FakeFetchCall:
+                return self
+
+            async def __anext__(self) -> ProtoMessage:
+                if self._sent:
+                    raise StopAsyncIteration
+                self._sent = True
+                return pb.control_pb2.BlobChunk(data=report_bytes, offset=0, eof=True)
+
+            def cancel(self) -> None:
+                return None
+
+        class _FakeChannel:
+            def unary_unary(self, method: str, **_kw: object) -> object:
+                if method.endswith("/Admin"):
+
+                    async def _admin(
+                        _req: ProtoMessage, *, timeout: float | None = None
+                    ) -> ProtoMessage:
+                        del timeout
+                        return pb.control_pb2.AdminResponse(
+                            memory_report=pb.control_pb2.MemoryReportInfo(
+                                blob_session_id=99,
+                                blob=pb.common_pb2.BlobLocation(blob_id=7, size=len(report_bytes)),
+                            )
+                        )
+
+                    return _admin
+
+                async def _release(
+                    _req: ProtoMessage, *, timeout: float | None = None
+                ) -> ProtoMessage:
+                    del timeout
+                    return pb.control_pb2.ReleaseBlobsResponse(released_count=1)
+
+                return _release
+
+            def unary_stream(self, _method: str, **_kw: object) -> object:
+                def _fetch(_req: ProtoMessage, *, timeout: float | None = None) -> _FakeFetchCall:
+                    captured_fetch_timeouts.append(timeout)
+                    return _FakeFetchCall()
+
+                return _fetch
+
+            def stream_unary(self, *_a: object, **_kw: object) -> object:
+                return lambda *_args, **_kwargs: None
+
+            def stream_stream(self, *_a: object, **_kw: object) -> object:
+                return lambda *_args, **_kwargs: None
+
+        ctl = ControlClient(_FakeChannel(), timeout=5.0)  # type: ignore[arg-type]
+        reports = await ctl.admin_get_memory_report()
+        assert reports == ['{"rank":0,"used":123}']
+        assert captured_fetch_timeouts == [30.0]
+
+        reports_explicit = await ctl.admin_get_memory_report(timeout=12.0)
+        assert reports_explicit == ['{"rank":0,"used":123}']
+        assert captured_fetch_timeouts == [30.0, 12.0]
+
+    asyncio.run(_run_timeout_check())
+
+
+def test_blob_client_fetch_cap_eof_short_read_gating_and_cleanup_resilience(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _run() -> None:
+        class _ScriptedFetchCall:
+            def __init__(self, chunks: list[ProtoMessage]) -> None:
+                self._chunks = list(chunks)
+                self._idx = 0
+                self.cancelled = False
+                self.yielded = 0
+
+            def __aiter__(self) -> _ScriptedFetchCall:
+                return self
+
+            async def __anext__(self) -> ProtoMessage:
+                if self._idx >= len(self._chunks):
+                    raise StopAsyncIteration
+                item = self._chunks[self._idx]
+                self._idx += 1
+                self.yielded += 1
+                return item
+
+            def cancel(self) -> None:
+                self.cancelled = True
+
+        active_call: list[_ScriptedFetchCall] = []
+
+        class _FakeStub:
+            def FetchBlob(
+                self, _req: ProtoMessage, *, timeout: float | None = None
+            ) -> _ScriptedFetchCall:
+                del timeout
+                return active_call[-1]
+
+        bc = BlobClient(None, session_id=11, max_shm_bytes=12)
+        bc._stub = _FakeStub()  # type: ignore[assignment]
+
+        # 1) Streaming byte cap enforced INSIDE loop + call.cancel() called immediately
+        call_overflow = _ScriptedFetchCall(
+            [
+                pb.control_pb2.BlobChunk(data=b"12345678", offset=0, eof=False),
+                pb.control_pb2.BlobChunk(data=b"ABCDEFGH", offset=8, eof=False),
+                pb.control_pb2.BlobChunk(data=b"ZZZZZZZZ", offset=16, eof=True),
+            ]
+        )
+        active_call.append(call_overflow)
+        with pytest.raises(EngineProtocolError, match="exceeds limit"):
+            await bc.fetch_blob(1, offset=0, length=0)
+        assert call_overflow.cancelled is True
+        assert call_overflow.yielded == 2
+
+        # 2) Requested length exceeding max_bytes rejected fail-fast
+        with pytest.raises(EngineProtocolError, match="exceeds max_bytes"):
+            await bc.fetch_blob(1, offset=0, length=64)
+
+        # 3) Explicit max_bytes kwarg overrides default cap for large blobs
+        call_override = _ScriptedFetchCall(
+            [
+                pb.control_pb2.BlobChunk(data=b"a" * 10, offset=0, eof=False),
+                pb.control_pb2.BlobChunk(data=b"b" * 10, offset=10, eof=True),
+            ]
+        )
+        active_call.append(call_override)
+        got_override = await bc.fetch_blob(1, offset=0, length=20, max_bytes=32)
+        assert got_override == (b"a" * 10) + (b"b" * 10)
+
+        # 4) Missing eof=True raises EngineProtocolError
+        call_no_eof = _ScriptedFetchCall(
+            [pb.control_pb2.BlobChunk(data=b"1234", offset=0, eof=False)]
+        )
+        active_call.append(call_no_eof)
+        with pytest.raises(EngineProtocolError, match="before eof=True"):
+            await bc.fetch_blob(2, offset=0, length=4)
+
+        # 5) Short read (len(raw) < requested length even with eof=True) raises EngineProtocolError
+        call_short = _ScriptedFetchCall([pb.control_pb2.BlobChunk(data=b"12", offset=0, eof=True)])
+        active_call.append(call_short)
+        with pytest.raises(EngineProtocolError, match="returned 2 bytes != requested 4"):
+            await bc.fetch_blob(3, offset=0, length=4)
+
+        # 6) BLOB_FETCH gating in read_tensor_ref & read_payload_ref
+        inline_only_bc = BlobClient(
+            None,
+            session_id=11,
+            allowed_deliveries=[pb.common_pb2.TENSOR_DELIVERY_INLINE],
+        )
+        inline_only_bc._stub = _FakeStub()  # type: ignore[assignment]
+        blob_loc = pb.common_pb2.BlobLocation(blob_id=9, size=4)
+        with pytest.raises(EngineProtocolError, match="TENSOR_DELIVERY_BLOB_FETCH"):
+            await inline_only_bc.read_tensor_ref(
+                pb.common_pb2.TensorRef(dtype=pb.common_pb2.DTYPE_U8, shape=[4], blob=blob_loc)
+            )
+        with pytest.raises(EngineProtocolError, match="TENSOR_DELIVERY_BLOB_FETCH"):
+            await inline_only_bc.read_payload_ref(blob=blob_loc)
+
+        # 7) FrameDecoder(blob_client=None) defaults fallback BlobClient to INLINE-only (rejects SHM)
+        shm_loc = wire_codec.write_shm_bytes(b"abcd")
+        try:
+            dec_no_bc = FrameDecoder(blob_client=None)
+            shm_frame = wire_codec.encode_frame(
+                [
+                    wire_codec.FrameRow(
+                        handle=1,
+                        seq=0,
+                        tokens=[10],
+                        row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                        extra=pb.output_pb2.RowExtra(
+                            final_info=pb.output_pb2.FinalInfo(
+                                tensors=[
+                                    pb.output_pb2.OutputTensor(
+                                        kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                                        ref=pb.common_pb2.TensorRef(
+                                            dtype=pb.common_pb2.DTYPE_U8,
+                                            shape=[4],
+                                            shm=shm_loc,
+                                        ),
+                                    )
+                                ]
+                            )
+                        ),
+                    )
+                ],
+                frame_seq=1,
+                iter_first=1,
+            )
+            with pytest.raises(EngineProtocolError, match="TENSOR_DELIVERY_SHM"):
+                await dec_no_bc.decode(shm_frame)
+        finally:
+            wire_codec.unlink_shm(shm_loc)
+
+        # 8) cleanup_handle_shm & cleanup_shm isolate per-segment OSError so remaining segments unlink
+        loc_a = wire_codec.write_shm_bytes(b"aaaa")
+        loc_b = wire_codec.write_shm_bytes(b"bbbb")
+        loc_c = wire_codec.write_shm_bytes(b"cccc")
+        loc_d = wire_codec.write_shm_bytes(b"dddd")
+        path_a = wire_codec._shm_path_for_name(loc_a.name)
+        path_b = wire_codec._shm_path_for_name(loc_b.name)
+        path_c = wire_codec._shm_path_for_name(loc_c.name)
+        path_d = wire_codec._shm_path_for_name(loc_d.name)
+        orig_unlink = wire_codec.unlink_shm
+
+        def _flaky_unlink(loc: ProtoMessage) -> None:
+            if loc.name in (loc_a.name, loc_c.name):
+                raise OSError(f"simulated unlink failure for {loc.name}")
+            orig_unlink(loc)
+
+        bc_clean = BlobClient(None)
+        bc_clean.register_owned_shm(loc_a, handle=5)
+        bc_clean.register_owned_shm(loc_b, handle=5)
+        bc_clean.register_owned_shm(loc_c, handle=0)
+        bc_clean.register_owned_shm(loc_d, handle=0)
+        try:
+            monkeypatch.setattr(wire_codec, "unlink_shm", _flaky_unlink)
+            bc_clean.cleanup_handle_shm(5)
+            assert not path_b.exists()
+            bc_clean.cleanup_shm()
+            assert not path_d.exists()
+        finally:
+            monkeypatch.setattr(wire_codec, "unlink_shm", orig_unlink)
+            for loc in (loc_a, loc_b, loc_c, loc_d):
+                orig_unlink(loc)
+            assert not path_a.exists() and not path_c.exists()
+
+    asyncio.run(_run())
+
+
+def test_frame_decoder_omit_first_logprob_beam_alignment_and_streaming_shm_tensors() -> None:
+    async def _run() -> None:
+        blobs = BlobClient(
+            None,
+            allowed_deliveries=[
+                pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                pb.common_pb2.TENSOR_DELIVERY_SHM,
+            ],
+        )
+        dec = FrameDecoder(blobs)
+
+        # 1) ROW_FLAG_OMIT_FIRST_LOGPROB alignment preserved across beam replace_from
+        f1 = wire_codec.encode_frame(
+            [
+                wire_codec.FrameRow(
+                    handle=50,
+                    seq=0,
+                    tokens=[10, 11, 12],
+                    replace_from=0,
+                    row_flags=(
+                        wire_codec.ROW_FLAG_FIRST_ROW
+                        | wire_codec.ROW_FLAG_HAS_LOGPROBS
+                        | wire_codec.ROW_FLAG_OMIT_FIRST_LOGPROB
+                    ),
+                    lp_sampled=[float("nan"), -0.4, -0.5],
+                    lp_rank=[0, 2, 3],
+                    lp_topk=[[], [(11, -0.4)], [(12, -0.5)]],
+                )
+            ],
+            frame_seq=1,
+            iter_first=1,
+        )
+        r1 = await dec.decode(f1)
+        assert r1[0].omit_first_logprob is True
+        assert r1[0].lp_sampled == pytest.approx([-0.4, -0.5])
+        st = dec.get_state(50, 0)
+        assert st is not None
+        assert st.token_ids == [10, 11, 12]
+        assert len(st.lp_sampled) == len(st.token_ids) == 3
+        assert st.lp_sampled[0] is None
+        assert st.lp_sampled[1:] == pytest.approx([-0.4, -0.5])
+        assert st.lp_rank == [None, 2, 3]
+        assert st.lp_topk[0] is None
+
+        f2 = wire_codec.encode_frame(
+            [
+                wire_codec.FrameRow(
+                    handle=50,
+                    seq=0,
+                    tokens=[20, 21, 22],
+                    replace_from=1,
+                    row_flags=wire_codec.ROW_FLAG_HAS_LOGPROBS,
+                    lp_sampled=[-0.1, -0.2, -0.3],
+                    lp_rank=[1, 1, 2],
+                    lp_topk=[[(20, -0.1)], [(21, -0.2)], [(22, -0.3)]],
+                )
+            ],
+            frame_seq=2,
+            iter_first=2,
+        )
+        r2 = await dec.decode(f2)
+        assert r2[0].omit_first_logprob is False
+        assert r2[0].all_token_ids == [10, 20, 21, 22]
+        st_after = dec.get_state(50, 0)
+        assert st_after is not None
+        assert st_after.token_ids == [10, 20, 21, 22]
+        assert len(st_after.lp_sampled) == len(st_after.token_ids) == 4
+        assert st_after.lp_sampled[0] is None
+        assert st_after.lp_sampled[1:] == pytest.approx([-0.1, -0.2, -0.3])
+        assert st_after.lp_rank == [None, 1, 1, 2]
+        assert st_after.lp_topk[0] is None and len(st_after.lp_topk) == 4
+        dec.clear_handle(50)
+
+        # 2) Preallocated streaming SHM OutputTensor: sliced to [begin, end) on row 1,
+        #    NOT prematurely unlinked on row 1 even with unlink_shm=True, unlinked on final row.
+        gen_raw = struct.pack("<6f", 1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+        prealloc_loc = wire_codec.write_shm_bytes(gen_raw)
+        prealloc_path = wire_codec._shm_path_for_name(prealloc_loc.name)
+        try:
+            fa = wire_codec.encode_frame(
+                [
+                    wire_codec.FrameRow(
+                        handle=60,
+                        seq=0,
+                        tokens=[10],
+                        row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                        extra=pb.output_pb2.RowExtra(
+                            tensors=[
+                                pb.output_pb2.OutputTensor(
+                                    kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                                    token_range=pb.common_pb2.TokenRange(begin=0, end=1),
+                                    ref=pb.common_pb2.TensorRef(
+                                        dtype=pb.common_pb2.DTYPE_F32,
+                                        shape=[2, 3],
+                                        shm=prealloc_loc,
+                                    ),
+                                )
+                            ]
+                        ),
+                    )
+                ],
+                frame_seq=3,
+                iter_first=3,
+            )
+            ra = await dec.decode(fa, unlink_shm=True)
+            assert prealloc_path.exists()
+            assert encode_tensor_raw(ra[0].tensors[0][4]) == (
+                pb.common_pb2.DTYPE_F32,
+                [1, 3],
+                gen_raw[:12],
+            )
+
+            fb = wire_codec.encode_frame(
+                [
+                    wire_codec.FrameRow(
+                        handle=60,
+                        seq=0,
+                        tokens=[11],
+                        finish=pb.common_pb2.FINISH_REASON_END_ID,
+                        row_flags=(
+                            wire_codec.ROW_FLAG_SEQ_FINAL
+                            | wire_codec.ROW_FLAG_REQUEST_DONE
+                            | wire_codec.ROW_FLAG_HAS_EXTRA
+                        ),
+                        extra=pb.output_pb2.RowExtra(
+                            tensors=[
+                                pb.output_pb2.OutputTensor(
+                                    kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                                    token_range=pb.common_pb2.TokenRange(begin=1, end=2),
+                                )
+                            ]
+                        ),
+                    )
+                ],
+                frame_seq=4,
+                iter_first=4,
+            )
+            rb = await dec.decode(fb, unlink_shm=True)
+            assert not prealloc_path.exists()
+            assert encode_tensor_raw(rb[0].tensors[0][4]) == (
+                pb.common_pb2.DTYPE_F32,
+                [1, 3],
+                gen_raw[12:24],
+            )
+        finally:
+            wire_codec.unlink_shm(prealloc_loc)
+
+        # 3) Growing streaming SHM OutputTensor: segment grows past initial base_ref.shm.size
+        grow_loc = wire_codec.write_shm_bytes(gen_raw[:12])
+        grow_path = wire_codec._shm_path_for_name(grow_loc.name)
+        try:
+            fg1 = wire_codec.encode_frame(
+                [
+                    wire_codec.FrameRow(
+                        handle=61,
+                        seq=0,
+                        tokens=[10],
+                        row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                        extra=pb.output_pb2.RowExtra(
+                            tensors=[
+                                pb.output_pb2.OutputTensor(
+                                    kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                                    token_range=pb.common_pb2.TokenRange(begin=0, end=1),
+                                    ref=pb.common_pb2.TensorRef(
+                                        dtype=pb.common_pb2.DTYPE_F32,
+                                        shape=[1, 3],
+                                        shm=grow_loc,
+                                    ),
+                                )
+                            ]
+                        ),
+                    )
+                ],
+                frame_seq=5,
+                iter_first=5,
+            )
+            rg1 = await dec.decode(fg1, unlink_shm=True)
+            assert grow_path.exists()
+            assert encode_tensor_raw(rg1[0].tensors[0][4]) == (
+                pb.common_pb2.DTYPE_F32,
+                [1, 3],
+                gen_raw[:12],
+            )
+
+            # Server appends second step's slice to the shared SHM segment (size 12 -> 24)
+            with open(grow_path, "ab") as f_shm:
+                f_shm.write(gen_raw[12:24])
+
+            fg2 = wire_codec.encode_frame(
+                [
+                    wire_codec.FrameRow(
+                        handle=61,
+                        seq=0,
+                        tokens=[11],
+                        finish=pb.common_pb2.FINISH_REASON_END_ID,
+                        row_flags=(
+                            wire_codec.ROW_FLAG_SEQ_FINAL
+                            | wire_codec.ROW_FLAG_REQUEST_DONE
+                            | wire_codec.ROW_FLAG_HAS_EXTRA
+                        ),
+                        extra=pb.output_pb2.RowExtra(
+                            tensors=[
+                                pb.output_pb2.OutputTensor(
+                                    kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                                    token_range=pb.common_pb2.TokenRange(begin=1, end=2),
+                                )
+                            ]
+                        ),
+                    )
+                ],
+                frame_seq=6,
+                iter_first=6,
+            )
+            rg2 = await dec.decode(fg2, unlink_shm=True)
+            assert not grow_path.exists()
+            assert encode_tensor_raw(rg2[0].tensors[0][4]) == (
+                pb.common_pb2.DTYPE_F32,
+                [1, 3],
+                gen_raw[12:24],
+            )
+        finally:
+            wire_codec.unlink_shm(grow_loc)
+
+        # 4) Inverted token_range (end < begin) raises EngineProtocolError instead of returning None
+        inv_frame = wire_codec.encode_frame(
+            [
+                wire_codec.FrameRow(
+                    handle=62,
+                    seq=0,
+                    tokens=[10],
+                    row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                    extra=pb.output_pb2.RowExtra(
+                        tensors=[
+                            pb.output_pb2.OutputTensor(
+                                kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                                token_range=pb.common_pb2.TokenRange(begin=3, end=1),
+                                ref=pb.common_pb2.TensorRef(
+                                    dtype=pb.common_pb2.DTYPE_F32,
+                                    shape=[1, 3],
+                                    inline_bytes=gen_raw[:12],
+                                ),
+                            )
+                        ]
+                    ),
+                )
+            ],
+            frame_seq=7,
+            iter_first=7,
+        )
+        with pytest.raises(EngineProtocolError, match="inverted token_range"):
+            await dec.decode(inv_frame)
+
+        # Also check inverted token_range on continuation row (has_ref=False)
+        ok_first = wire_codec.encode_frame(
+            [
+                wire_codec.FrameRow(
+                    handle=63,
+                    seq=0,
+                    tokens=[10],
+                    row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                    extra=pb.output_pb2.RowExtra(
+                        tensors=[
+                            pb.output_pb2.OutputTensor(
+                                kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                                token_range=pb.common_pb2.TokenRange(begin=0, end=1),
+                                ref=pb.common_pb2.TensorRef(
+                                    dtype=pb.common_pb2.DTYPE_F32,
+                                    shape=[1, 3],
+                                    inline_bytes=gen_raw[:12],
+                                ),
+                            )
+                        ]
+                    ),
+                )
+            ],
+            frame_seq=8,
+            iter_first=8,
+        )
+        await dec.decode(ok_first)
+        inv_cont = wire_codec.encode_frame(
+            [
+                wire_codec.FrameRow(
+                    handle=63,
+                    seq=0,
+                    tokens=[11],
+                    row_flags=wire_codec.ROW_FLAG_HAS_EXTRA,
+                    extra=pb.output_pb2.RowExtra(
+                        tensors=[
+                            pb.output_pb2.OutputTensor(
+                                kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                                token_range=pb.common_pb2.TokenRange(begin=2, end=1),
+                            )
+                        ]
+                    ),
+                )
+            ],
+            frame_seq=9,
+            iter_first=9,
+        )
+        with pytest.raises(EngineProtocolError, match="inverted token_range"):
+            await dec.decode(inv_cont)
 
     asyncio.run(_run())

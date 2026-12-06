@@ -123,6 +123,53 @@ class _CompletionOutputLike(Protocol):
     _last_token_ids_len: int
     _last_logprobs_len: int
     _postprocess_result: object
+    _spec_dec_counters: object
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _SpecDecCountersCompat:
+    """Lightweight mirror of executor.result._SpecDecCounters for _build_spec_decode_stats."""
+
+    per_pos_drafted: list[int] | None = None
+    per_pos_accepted: list[int] | None = None
+    spec_dec_totals: tuple[int, int] | None = None
+
+
+def _spec_proto_to_counters(
+    spec: ProtoMessage,
+) -> tuple[object, dict[str, object]] | None:
+    """Convert FinalInfo.spec to (CompletionOutput._spec_dec_counters, plain PP dict)."""
+    total_d = int(spec.total_drafted)
+    total_a = int(spec.total_accepted)
+    drafted_per_pos = [int(x) for x in spec.drafted_per_pos]
+    accepted_per_pos = [int(x) for x in spec.accepted_per_pos]
+    if total_d <= 0 and not drafted_per_pos and not accepted_per_pos:
+        return None
+    if not drafted_per_pos and total_d > 0:
+        drafted_per_pos = [total_d]
+    if not accepted_per_pos and total_d > 0:
+        accepted_per_pos = [total_a]
+    totals = (total_a, total_d)
+    plain: dict[str, object] = {
+        "spec_dec_totals": totals,
+        "per_pos_drafted": tuple(drafted_per_pos),
+        "per_pos_accepted": tuple(accepted_per_pos),
+    }
+    try:
+        from tensorrt_llm.executor.result import _SpecDecCounters
+
+        counters: object = _SpecDecCounters(
+            per_pos_drafted=drafted_per_pos,
+            per_pos_accepted=accepted_per_pos,
+            spec_dec_totals=totals,
+        )
+    except (ImportError, ModuleNotFoundError):
+        counters = _SpecDecCountersCompat(
+            per_pos_drafted=drafted_per_pos,
+            per_pos_accepted=accepted_per_pos,
+            spec_dec_totals=totals,
+        )
+    return counters, plain
 
 
 class _AdaptableServer(Protocol):
@@ -149,6 +196,7 @@ DEFAULT_CONTROL_TIMEOUT_S = 5.0
 DEFAULT_ENGINE_LOST_TIMEOUT_S = 30.0
 HEALTH_POLL_SECONDS = 5.0
 _KV_EVENTS_BUFFER_MAXLEN = 65536
+_MAX_DISAGG_INSPECT_BYTES = 1024 * 1024  # 1 MiB cap for ASGI body bucket inspection
 
 
 def _steady_clock_now_seconds() -> float:
@@ -242,8 +290,22 @@ class _CountGenerationRequests:
             await self.app(scope, receive, send)
             return
 
-        msgpack = dict(scope.get("headers") or ()).get(b"x-trtllm-msgpack") == b"1"
+        raw_headers = scope.get("headers")
+        msgpack = False
+        if isinstance(raw_headers, Iterable):
+            for entry in raw_headers:
+                if (
+                    isinstance(entry, Sequence)
+                    and len(entry) == 2
+                    and isinstance(entry[0], bytes)
+                    and entry[0].lower() == b"x-trtllm-msgpack"
+                    and entry[1] == b"1"
+                ):
+                    msgpack = True
+                    break
         chunks: list[bytes] = []
+        buffered_bytes = 0
+        inspect_abandoned = False
         request = _HttpRequest()
         received = False
         ended = False
@@ -252,7 +314,10 @@ class _CountGenerationRequests:
             nonlocal received
             if not received:
                 received = True
-                bucket = _http_bucket(b"".join(chunks), msgpack)
+                if inspect_abandoned:
+                    bucket = BUCKET_AGGREGATED
+                else:
+                    bucket = _http_bucket(b"".join(chunks), msgpack)
                 chunks.clear()
                 self._facade._count(SERVE_COUNTER_HTTP_RECEIVED_BUCKETS[bucket])
 
@@ -265,11 +330,18 @@ class _CountGenerationRequests:
                     self._facade._count(SERVE_COUNTER_HTTP_REJECTED)
 
         async def receive_counting() -> _AsgiMessage:
+            nonlocal buffered_bytes, inspect_abandoned
             message = await receive()
             if message.get("type") == "http.request" and not received:
-                body = message.get("body", b"")
-                if isinstance(body, (bytes, bytearray)):
-                    chunks.append(bytes(body))
+                if not inspect_abandoned:
+                    body = message.get("body", b"")
+                    if isinstance(body, (bytes, bytearray)):
+                        if buffered_bytes + len(body) > _MAX_DISAGG_INSPECT_BYTES:
+                            inspect_abandoned = True
+                            chunks.clear()
+                        elif body:
+                            buffered_bytes += len(body)
+                            chunks.append(bytes(body))
                 if not message.get("more_body", False):
                     count_received()
             return message
@@ -290,6 +362,7 @@ class _CountGenerationRequests:
 _ERROR_TYPES: dict[HTTPStatus, str] = {
     HTTPStatus.BAD_REQUEST: "BadRequestError",
     HTTPStatus.CONFLICT: "ConflictError",
+    HTTPStatus.NOT_IMPLEMENTED: "NotImplementedError",
     HTTPStatus.SERVICE_UNAVAILABLE: "ServiceUnavailableError",
     HTTPStatus.GATEWAY_TIMEOUT: "GatewayTimeoutError",
     HTTPStatus.INTERNAL_SERVER_ERROR: "InternalServerError",
@@ -615,6 +688,7 @@ def _trim_stop_sequence(
     stop_index: int,
     stop_entries: Sequence[tuple[int | str, tuple[int, ...]]],
     include_stop: bool,
+    detok_trimmed_stop: bool = False,
 ) -> None:
     """Apply frontend stop trimming based on ``Frame.stop_index`` and ``stop_sequence_entries``.
 
@@ -627,9 +701,11 @@ def _trim_stop_sequence(
         output.stop_reason = label
         if not include_stop:
             seq_len = len(seq_tokens)
+            tokens_trimmed = False
             if seq_len > 0 and len(output.token_ids) >= seq_len:
                 if tuple(output.token_ids[-seq_len:]) == seq_tokens:
                     del output.token_ids[-seq_len:]
+                    tokens_trimmed = True
                     if output.logprobs and len(output.logprobs) >= seq_len:
                         del output.logprobs[-seq_len:]
                     if output.generation_logits is not None:
@@ -643,14 +719,26 @@ def _trim_stop_sequence(
                                     v, seq_len
                                 )
             if isinstance(label, str) and label:
-                if output.text.endswith(label):
-                    output.text = output.text[: -len(label)]
-                elif label in output.text:
-                    output.text = output.text.rsplit(label, 1)[0]
-                else:
-                    output.text = detok.decode_full(output.token_ids)
-            else:
+                if not detok_trimmed_stop:
+                    if output.text.endswith(label):
+                        output.text = output.text[: -len(label)]
+                    elif label in output.text:
+                        output.text = output.text.rsplit(label, 1)[0]
+                    elif tokens_trimmed:
+                        output.text = detok.decode_full(output.token_ids)
+            elif tokens_trimmed:
                 output.text = detok.decode_full(output.token_ids)
+            if hasattr(output, "_last_token_ids_len"):
+                output._last_token_ids_len = min(output._last_token_ids_len, len(output.token_ids))
+            if hasattr(output, "_last_logprobs_len"):
+                output._last_logprobs_len = min(output._last_logprobs_len, len(output.logprobs))
+            if hasattr(output, "_last_text_len"):
+                output._last_text_len = min(output._last_text_len, len(output.text))
+        return
+
+    if detok_trimmed_stop:
+        if detok.stop_match_str is not None and output.stop_reason is None:
+            output.stop_reason = detok.stop_match_str
         return
 
     for label, _seq in stop_entries:
@@ -658,6 +746,8 @@ def _trim_stop_sequence(
             output.stop_reason = label
             if not include_stop:
                 output.text = output.text.rsplit(label, 1)[0]
+                if hasattr(output, "_last_text_len"):
+                    output._last_text_len = min(output._last_text_len, len(output.text))
             return
 
 
@@ -701,17 +791,24 @@ def _format_prompt_logprobs(
 
 
 def _aligned_row_logprobs(
-    row: DecodedRow, tokens: Sequence[int]
+    row: DecodedRow, tokens: Sequence[int], *, pad_omitted: bool = True
 ) -> list[tuple[int, float, int | None, Sequence[tuple[int, float]] | None]]:
-    """Pair ``tokens`` with ``row.lp_*`` honoring ``ROW_FLAG_OMIT_FIRST_LOGPROB``."""
+    """Pair ``tokens`` with ``row.lp_*`` honoring ``ROW_FLAG_OMIT_FIRST_LOGPROB``.
+
+    When ``pad_omitted`` is True and ``row.omit_first_logprob`` is set, slot 0 is
+    padded with ``(tokens[0], 0.0, None, None)`` so ``len(token_ids) == len(logprobs)``
+    always holds for OpenAI logprobs postprocessors.
+    """
     if row.lp_sampled is None or not tokens:
         return []
+    pairs: list[tuple[int, float, int | None, Sequence[tuple[int, float]] | None]] = []
     offset = 1 if row.omit_first_logprob else 0
+    if row.omit_first_logprob and pad_omitted:
+        pairs.append((int(tokens[0]), 0.0, None, None))
     if offset >= len(tokens):
-        return []
+        return pairs
     aligned_tokens = tokens[offset:]
     count = min(len(aligned_tokens), len(row.lp_sampled))
-    pairs: list[tuple[int, float, int | None, Sequence[tuple[int, float]] | None]] = []
     for i in range(count):
         rank_val = row.lp_rank[i] if (row.lp_rank is not None and i < len(row.lp_rank)) else None
         topk_val = row.lp_topk[i] if (row.lp_topk is not None and i < len(row.lp_topk)) else None
@@ -810,7 +907,10 @@ class ServeEngineRequestOutput:
         else:
             self._streaming = False
         self._include_stop = bool(getattr(sampling_params, "include_stop_str_in_output", False))
-        self._detokenize = bool(getattr(sampling_params, "detokenize", True))
+        has_postproc_hook = bool(
+            getattr(getattr(facade, "args", None), "post_processor_hook", None)
+        )
+        self._detokenize = bool(getattr(sampling_params, "detokenize", True)) or has_postproc_hook
         self._logprobs_simple = bool(getattr(sampling_params, "logprobs_simple_format", False))
         self._prompt_logprobs_simple = bool(
             getattr(sampling_params, "prompt_logprobs_simple_format", False)
@@ -861,8 +961,11 @@ class ServeEngineRequestOutput:
             else None
         )
         self._pinned_shm_handle: int = 0
+        self._pinned_remote_blob_handles: list[int] = []
         if self._thinking_monitor is not None and self._stream is not None:
-            self._pin_handle_shm_for_thinking(int(getattr(self._stream, "handle", 0) or 0))
+            stream_h = int(getattr(self._stream, "handle", 0) or 0)
+            self._pin_handle_shm_for_thinking(stream_h)
+            self._pin_remote_blobs_for_thinking(stream_h)
 
         self._pp_session: _ProtocolPostprocSession | None = None
         self._pp_results: asyncio.Queue[PPResult | BaseException | None] | None = None
@@ -874,11 +977,53 @@ class ServeEngineRequestOutput:
                 self._deferred_submit_task = loop.create_task(
                     self._deferred_submit_coro, name=f"se-deferred-submit-{self.id}"
                 )
+                self._deferred_submit_task.add_done_callback(self._on_deferred_submit_done)
                 self._deferred_submit_coro = None
             except RuntimeError:
                 pass
         if self._stream is not None and self.uses_postproc_pool:
             self._init_postproc_pool(_postproc_params)
+
+    @property
+    def sampling_params(self) -> object:
+        return self._sampling_params
+
+    def _on_deferred_submit_done(
+        self, task: asyncio.Task[tuple[MappedRequest, RequestStream]]
+    ) -> None:
+        if not self._aborted:
+            return
+        if task.cancelled():
+            return
+        try:
+            exc = task.exception()
+        except Exception:
+            return
+        if exc is not None:
+            return
+        try:
+            mapped, stream = task.result()
+        except Exception:
+            return
+        if stream is not None:
+            stream.cancel(reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
+            stream_h = int(getattr(stream, "handle", 0) or 0)
+            if stream_h != 0:
+                sess = getattr(self._facade, "_session", None)
+                rel_shm = getattr(sess, "release_handle_shm_cleanup", None)
+                if callable(rel_shm):
+                    rel_shm(stream_h, cleanup=True)
+                rel_remote = getattr(sess, "release_deferred_remote_blobs", None)
+                if callable(rel_remote):
+                    rel_remote(stream_h)
+        if mapped is not None and mapped.tensor_keepalives:
+            for ka in mapped.tensor_keepalives:
+                wire_codec.close_cuda_ipc_keepalive(ka)
+            mapped.tensor_keepalives.clear()
+
+    def _will_use_pool(self) -> bool:
+        """Whether this request uses or will use ``PostprocPool`` once submitted."""
+        return self.uses_postproc_pool
 
     @property
     def uses_postproc_pool(self) -> bool:
@@ -903,6 +1048,7 @@ class ServeEngineRequestOutput:
             self._deferred_submit_task = asyncio.create_task(
                 self._deferred_submit_coro, name=f"se-deferred-submit-{self.id}"
             )
+            self._deferred_submit_task.add_done_callback(self._on_deferred_submit_done)
             self._deferred_submit_coro = None
         if self._deferred_submit_task is None:
             raise EngineClientError(f"Request {self.id} has neither a stream nor deferred submit")
@@ -936,7 +1082,9 @@ class ServeEngineRequestOutput:
                 if mapped.request.stop.HasField("max_tokens")
                 else None
             )
-            self._pin_handle_shm_for_thinking(int(getattr(stream, "handle", 0) or 0))
+            stream_h = int(getattr(stream, "handle", 0) or 0)
+            self._pin_handle_shm_for_thinking(stream_h)
+            self._pin_remote_blobs_for_thinking(stream_h)
         if self._stop_strs and self._detoks:
             for seq_idx in list(self._detoks):
                 self._detoks[seq_idx] = _SeqDetokenizer(
@@ -981,19 +1129,34 @@ class ServeEngineRequestOutput:
         ]
 
     def _send_pp_prompt_info(self, row: DecodedRow) -> None:
-        if row.prompt_logprobs is None or self._thinking_continuations > 0:
+        if self._thinking_continuations > 0:
+            return
+        expanded_toks = (
+            row.prompt_info.expanded_prompt_tokens
+            if row.prompt_info is not None and row.prompt_info.expanded_prompt_tokens
+            else None
+        )
+        has_expanded = bool(expanded_toks)
+        if row.prompt_logprobs is None and not has_expanded:
             return
         assert self._pp_session is not None
-        plp_objs = []
-        plp_ranks = row.prompt_logprobs.ranks
-        plp_topk = row.prompt_logprobs.topk
-        for pos_idx, tid in enumerate(row.prompt_logprobs.ids):
-            lp_val = row.prompt_logprobs.sampled[pos_idx]
-            rk_raw = plp_ranks[pos_idx] if pos_idx < len(plp_ranks) else 0
-            rk = int(rk_raw) if rk_raw and int(rk_raw) > 0 else None
-            topk = tuple(plp_topk[pos_idx]) if pos_idx < len(plp_topk) else ()
-            plp_objs.append(PPTokenLogprob(int(tid), float(lp_val), rk, topk))
-        self._pp_session.send(PPPromptInfo(token_logprobs=tuple(plp_objs)))
+        plp_objs: list[PPTokenLogprob] = []
+        if row.prompt_logprobs is not None:
+            plp_ranks = row.prompt_logprobs.ranks
+            plp_topk = row.prompt_logprobs.topk
+            for pos_idx, tid in enumerate(row.prompt_logprobs.ids):
+                lp_val = row.prompt_logprobs.sampled[pos_idx]
+                rk_raw = plp_ranks[pos_idx] if pos_idx < len(plp_ranks) else 0
+                rk = int(rk_raw) if rk_raw and int(rk_raw) > 0 else None
+                topk = tuple(plp_topk[pos_idx]) if pos_idx < len(plp_topk) else ()
+                plp_objs.append(PPTokenLogprob(int(tid), float(lp_val), rk, topk))
+        expanded_len = len(expanded_toks) if expanded_toks is not None else None
+        self._pp_session.send(
+            PPPromptInfo(
+                token_logprobs=tuple(plp_objs),
+                num_prompt_tokens=expanded_len,
+            )
+        )
 
     def _apply_row_level_metadata(
         self, row: DecodedRow, out: _CompletionOutputLike, *, format_prompt_logprobs: bool
@@ -1101,7 +1264,8 @@ class ServeEngineRequestOutput:
                 except StopAsyncIteration:
                     break
                 if (
-                    self._thinking_monitor is not None
+                    not self._aborted
+                    and self._thinking_monitor is not None
                     and row.seq == 0
                     and row.tokens
                     and row.replace_from == wire_codec.NO_REPLACE_FROM
@@ -1116,19 +1280,18 @@ class ServeEngineRequestOutput:
                         if emitted:
                             lps: tuple[PPTokenLogprob, ...] | None = None
                             if row.lp_sampled is not None:
-                                kept_pairs = _aligned_row_logprobs(row, emitted[:kept_count])
-                                lp_items: list[PPTokenLogprob] = []
-                                if row.omit_first_logprob and kept_count > 0:
-                                    lp_items.append(PPTokenLogprob(int(emitted[0]), 0.0, None, ()))
-                                for tid, lp_v, rk_v, topk_v in kept_pairs:
-                                    lp_items.append(
-                                        PPTokenLogprob(
-                                            tid,
-                                            lp_v,
-                                            rk_v,
-                                            tuple(topk_v) if topk_v is not None else (),
-                                        )
+                                kept_pairs = _aligned_row_logprobs(
+                                    row, emitted[:kept_count], pad_omitted=True
+                                )
+                                lp_items: list[PPTokenLogprob] = [
+                                    PPTokenLogprob(
+                                        tid,
+                                        lp_v,
+                                        rk_v,
+                                        tuple(topk_v) if topk_v is not None else (),
                                     )
+                                    for tid, lp_v, rk_v, topk_v in kept_pairs
+                                ]
                                 for tok in emitted[len(lp_items) :]:
                                     lp_items.append(PPTokenLogprob(int(tok), 0.0, None, ()))
                                 lps = tuple(lp_items)
@@ -1141,6 +1304,11 @@ class ServeEngineRequestOutput:
                             )
                         if not continued:
                             out = self._all_outputs.get(row.seq)
+                            spec_dict: dict[str, object] | None = None
+                            if row.final_info is not None and row.final_info.HasField("spec"):
+                                converted = _spec_proto_to_counters(row.final_info.spec)
+                                if converted is not None:
+                                    spec_dict = converted[1]
                             self._pp_session.send(
                                 PPOutputFinished(
                                     output_index=row.seq,
@@ -1152,6 +1320,7 @@ class ServeEngineRequestOutput:
                                         ),
                                         cached_prompt_tokens=self.cached_tokens,
                                     ),
+                                    spec_dec_counters=spec_dict,
                                 )
                             )
                             break
@@ -1189,7 +1358,7 @@ class ServeEngineRequestOutput:
                 if delta_tokens:
                     lps_delta: tuple[PPTokenLogprob, ...] | None = None
                     if row.lp_sampled is not None:
-                        pairs = _aligned_row_logprobs(row, delta_tokens)
+                        pairs = _aligned_row_logprobs(row, delta_tokens, pad_omitted=True)
                         if pairs:
                             lps_delta = tuple(
                                 PPTokenLogprob(
@@ -1245,6 +1414,11 @@ class ServeEngineRequestOutput:
                         completion_tokens=len(out.token_ids) if out is not None else 0,
                         cached_prompt_tokens=self.cached_tokens,
                     )
+                    spec_dict: dict[str, object] | None = None
+                    if row.final_info is not None and row.final_info.HasField("spec"):
+                        converted = _spec_proto_to_counters(row.final_info.spec)
+                        if converted is not None:
+                            spec_dict = converted[1]
                     self._pp_session.send(
                         PPOutputFinished(
                             output_index=row.seq,
@@ -1255,6 +1429,7 @@ class ServeEngineRequestOutput:
                             stop_token_ids=() if trimmed_in_frame else stop_seq_toks,
                             stop_trimmed=trimmed_in_frame,
                             usage=usage,
+                            spec_dec_counters=spec_dict,
                         )
                     )
             if not self._pp_closed:
@@ -1332,6 +1507,31 @@ class ServeEngineRequestOutput:
     def _done(self) -> bool:
         return self.finished
 
+    def _pin_remote_blobs_for_thinking(self, handle: int) -> None:
+        h = int(handle)
+        if h == 0:
+            return
+        sess = getattr(self._facade, "_session", None)
+        defer_fn = getattr(sess, "defer_remote_blob_release", None)
+        if callable(defer_fn):
+            defer_fn(h)
+            if h not in self._pinned_remote_blob_handles:
+                self._pinned_remote_blob_handles.append(h)
+
+    def _release_pinned_remote_blobs(self) -> None:
+        if not self._pinned_remote_blob_handles:
+            return
+        handles = list(self._pinned_remote_blob_handles)
+        self._pinned_remote_blob_handles.clear()
+        sess = getattr(self._facade, "_session", None)
+        rel_fn = getattr(sess, "release_deferred_remote_blobs", None)
+        if callable(rel_fn):
+            for h in handles:
+                try:
+                    rel_fn(h)
+                except Exception:
+                    pass
+
     def _pin_handle_shm_for_thinking(self, handle: int) -> None:
         h = int(handle)
         if h == 0:
@@ -1367,8 +1567,10 @@ class ServeEngineRequestOutput:
     def _cleanup_active_resources(self, *, push_sentinel: bool = True) -> None:
         """Cancel any active engine stream, postproc session, tasks, and deferred upload."""
         self._stream_finished = True
+        deferred_running = False
         if self._deferred_submit_task is not None:
             if not self._deferred_submit_task.done():
+                deferred_running = True
                 self._deferred_submit_task.cancel()
             elif self._stream is None and not self._deferred_submit_task.cancelled():
                 try:
@@ -1387,17 +1589,25 @@ class ServeEngineRequestOutput:
         if self._deferred_submit_coro is not None:
             self._deferred_submit_coro.close()
             self._deferred_submit_coro = None
-        if self._deferred_handle is not None:
-            dh = int(self._deferred_handle)
-            self._deferred_handle = None
-            sess = getattr(self._facade, "_session", None)
-            rel_fn = getattr(sess, "release_handle_shm_cleanup", None)
-            if callable(rel_fn):
-                rel_fn(dh, cleanup=True)
-            elif self._facade._blob_client is not None:
-                self._facade._blob_client.cleanup_handle_shm(dh)
-        self._release_pinned_shm(cleanup=True)
-        self._close_cuda_keepalives()
+        if not deferred_running:
+            if self._deferred_handle is not None:
+                dh = int(self._deferred_handle)
+                self._deferred_handle = None
+                sess = getattr(self._facade, "_session", None)
+                rel_alloc = getattr(sess, "release_allocated_handle", None)
+                if callable(rel_alloc):
+                    rel_alloc(dh)
+                rel_fn = getattr(sess, "release_handle_shm_cleanup", None)
+                if callable(rel_fn):
+                    rel_fn(dh, cleanup=True)
+                elif self._facade._blob_client is not None:
+                    self._facade._blob_client.cleanup_handle_shm(dh)
+                rel_remote = getattr(sess, "release_deferred_remote_blobs", None)
+                if callable(rel_remote):
+                    rel_remote(dh)
+            self._close_cuda_keepalives()
+        self._release_pinned_shm(cleanup=not deferred_running)
+        self._release_pinned_remote_blobs()
         if self._stream is not None:
             self._stream.cancel(reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
         if self._pp_session is not None and not self._pp_closed:
@@ -1480,7 +1690,8 @@ class ServeEngineRequestOutput:
             out.token_ids.extend(emitted)
             if not pooled:
                 if row.lp_sampled is not None:
-                    for tid, lp_v, rk_v, topk_v in _aligned_row_logprobs(row, kept_row_tokens):
+                    kept_pairs = _aligned_row_logprobs(row, kept_row_tokens, pad_omitted=True)
+                    for tid, lp_v, rk_v, topk_v in kept_pairs:
                         out.logprobs.append(
                             _format_token_logprob(
                                 tid,
@@ -1490,7 +1701,7 @@ class ServeEngineRequestOutput:
                                 simple=self._logprobs_simple,
                             )
                         )
-                    for tok in injected:
+                    for tok in emitted[len(kept_pairs) :]:
                         out.logprobs.append(
                             _format_token_logprob(
                                 tok, 0.0, None, None, simple=self._logprobs_simple
@@ -1571,29 +1782,59 @@ class ServeEngineRequestOutput:
         base_prompt = self._raw_prompt_token_ids if is_media_mm else self.prompt_token_ids
         cont_prompt = list(base_prompt) + list(out.token_ids)
 
+        del cont_req.prompt_tokens[:]
+        cont_req.prompt_tokens.extend(cont_prompt)
+        if remaining_max is not None:
+            cont_req.stop.max_tokens = remaining_max
+        if cont_req.stop.HasField("min_tokens"):
+            rem_min = max(0, int(cont_req.stop.min_tokens) - total_generated)
+            if rem_min == 0:
+                cont_req.stop.ClearField("min_tokens")
+            else:
+                cont_req.stop.min_tokens = rem_min
+
+        # Validate continuation prompt length & serialized size before mutating state or submitting.
+        caps = self._facade._capabilities.capabilities
+        if caps.HasField("model"):
+            max_seq_len = int(caps.model.max_seq_len)
+            if max_seq_len > 0 and len(cont_prompt) > max_seq_len:
+                if not row.is_request_done:
+                    self._stream.cancel(reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
+                raise EngineRequestError(
+                    pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG,
+                    f"Thinking-budget continuation prompt length ({len(cont_prompt)}) "
+                    f"exceeds max_seq_len ({max_seq_len})",
+                    field="prompt_tokens",
+                )
+        sess_limits = self._facade._session.limits
+        max_req_bytes = int(sess_limits.max_request_bytes) if sess_limits else 0
+        if max_req_bytes > 0 and cont_req.ByteSize() > max_req_bytes:
+            if not row.is_request_done:
+                self._stream.cancel(reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
+            raise EngineRequestError(
+                pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                f"Thinking-budget continuation request size ({cont_req.ByteSize()} bytes) "
+                f"exceeds max_request_bytes ({max_req_bytes})",
+            )
+
         old_handle = int(getattr(self._stream, "handle", 0) or 0)
+        if old_handle != 0:
+            self._pin_remote_blobs_for_thinking(old_handle)
         new_handle = self._facade._session.allocate_handle()
         if self._facade._blob_client is not None and old_handle != 0:
             self._facade._blob_client.transfer_handle_shm(old_handle, new_handle)
         self._release_pinned_shm(cleanup=False)
         self._pin_handle_shm_for_thinking(new_handle)
+        self._pin_remote_blobs_for_thinking(new_handle)
 
+        submitted = False
         try:
             if not row.is_request_done:
                 self._stream.cancel(reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
 
             cont_req.handle = new_handle
-            del cont_req.prompt_tokens[:]
-            cont_req.prompt_tokens.extend(cont_prompt)
-            if remaining_max is not None:
-                cont_req.stop.max_tokens = remaining_max
-            if cont_req.stop.HasField("min_tokens"):
-                rem_min = max(0, int(cont_req.stop.min_tokens) - total_generated)
-                if rem_min == 0:
-                    cont_req.stop.ClearField("min_tokens")
-                else:
-                    cont_req.stop.min_tokens = rem_min
-
+            new_stream = self._facade._session.submit(cont_req, validate=False)
+            submitted = True
             self._thinking_continuations += 1
             self._thinking_leg_base_gen_len = total_generated
             self._thinking_leg_base_logits_len = _tensor_len_dim0(out.generation_logits)
@@ -1604,9 +1845,14 @@ class ServeEngineRequestOutput:
             }
             self._thinking_leg_start_time = _steady_clock_now_seconds()
             self._thinking_monitor.reset_for_continuation(cont_prompt)
-            self._stream = self._facade._session.submit(cont_req, validate=False)
+            self._stream = new_stream
         except BaseException:
+            if not submitted:
+                rel_alloc = getattr(self._facade._session, "release_allocated_handle", None)
+                if callable(rel_alloc):
+                    rel_alloc(new_handle)
             self._release_pinned_shm(cleanup=True)
+            self._release_pinned_remote_blobs()
             raise
         self._facade._record_generate_sent(int(cont_req.phase))
         return emitted, kept_count, True
@@ -1642,7 +1888,12 @@ class ServeEngineRequestOutput:
                 raise
             if item is None:
                 self.finished = True
+                for task in list(self._pp_tasks):
+                    if not task.done():
+                        task.cancel()
+                self._pp_tasks.clear()
                 self._release_pinned_shm(cleanup=True)
+                self._release_pinned_remote_blobs()
                 self._close_cuda_keepalives()
                 raise StopAsyncIteration
             if isinstance(item, BaseException):
@@ -1694,7 +1945,21 @@ class ServeEngineRequestOutput:
             self.outputs[0]._postprocess_result = chunks
             if item.is_final:
                 self.finished = True
+                self._stream_finished = True
+                if self._stream is not None:
+                    self._stream.cancel(reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
+                if self._pp_session is not None and not self._pp_closed:
+                    self._pp_closed = True
+                    try:
+                        self._pp_session.close("done")
+                    except Exception:
+                        pass
+                for task in list(self._pp_tasks):
+                    if not task.done():
+                        task.cancel()
+                self._pp_tasks.clear()
                 self._release_pinned_shm(cleanup=True)
+                self._release_pinned_remote_blobs()
                 self._close_cuda_keepalives()
             return self
         assert self._stream is not None
@@ -1702,7 +1967,8 @@ class ServeEngineRequestOutput:
             while True:
                 row = await self._stream.__anext__()
                 if (
-                    self._thinking_monitor is not None
+                    not self._aborted
+                    and self._thinking_monitor is not None
                     and row.seq == 0
                     and row.tokens
                     and row.replace_from == wire_codec.NO_REPLACE_FROM
@@ -1755,7 +2021,7 @@ class ServeEngineRequestOutput:
         if is_beam_replace:
             out.token_ids = list(row.all_token_ids)
             if row.lp_sampled is not None:
-                pos = int(row.replace_from) + (1 if row.omit_first_logprob else 0)
+                pos = int(row.replace_from)
                 new_lps = [
                     _format_token_logprob(
                         tid,
@@ -1764,14 +2030,18 @@ class ServeEngineRequestOutput:
                         topk_v,
                         simple=self._logprobs_simple,
                     )
-                    for tid, lp_v, rk_v, topk_v in _aligned_row_logprobs(row, row.tokens)
+                    for tid, lp_v, rk_v, topk_v in _aligned_row_logprobs(
+                        row, row.tokens, pad_omitted=True
+                    )
                 ]
                 out.logprobs[pos:] = new_lps
             out.text = detok.step(row.tokens, replaced_all_tokens=out.token_ids)
         elif row.tokens:
             out.token_ids.extend(row.tokens)
             if row.lp_sampled is not None:
-                for tid, lp_v, rk_v, topk_v in _aligned_row_logprobs(row, row.tokens):
+                for tid, lp_v, rk_v, topk_v in _aligned_row_logprobs(
+                    row, row.tokens, pad_omitted=True
+                ):
                     out.logprobs.append(
                         _format_token_logprob(
                             tid,
@@ -1843,6 +2113,7 @@ class ServeEngineRequestOutput:
                     stop_index=row.stop_index,
                     stop_entries=self._stop_entries,
                     include_stop=self._include_stop,
+                    detok_trimmed_stop=(detok.stop_match_str is not None),
                 )
             elif row.finish == pb.common_pb2.FINISH_REASON_END_ID:
                 if self._mapped is not None and self._mapped.request.stop.HasField("end_id"):
@@ -1857,6 +2128,48 @@ class ServeEngineRequestOutput:
                 # leading-space BPE merge), report finish_reason="stop" and stop_reason=stop_str.
                 out.finish_reason = "stop"
                 out.stop_reason = detok.stop_match_str
+
+            # Parity with executor/result.py:1169-1176: omit trailing EOS from decoded text
+            # when _omit_chat_eos is set on a natural EOS stop with skip_special_tokens=False.
+            if (
+                bool(getattr(self._sampling_params, "_omit_chat_eos", False))
+                and not bool(getattr(self._sampling_params, "skip_special_tokens", True))
+                and not self._include_stop
+                and out.finish_reason == "stop"
+                and (out.stop_reason is None or row.finish == pb.common_pb2.FINISH_REASON_END_ID)
+                and out.token_ids
+            ):
+                sp_end_id = getattr(self._sampling_params, "end_id", None)
+                if (
+                    sp_end_id is None
+                    and self._mapped is not None
+                    and self._mapped.request.stop.HasField("end_id")
+                ):
+                    sp_end_id = int(self._mapped.request.stop.end_id)
+                hf_tok = (
+                    getattr(self._facade.tokenizer, "tokenizer", None) or self._facade.tokenizer
+                )
+                tok_eos_raw = getattr(hf_tok, "eos_token_id", None) if hf_tok is not None else None
+                if isinstance(tok_eos_raw, (list, tuple)):
+                    tok_eos_ids = {int(x) for x in tok_eos_raw if isinstance(x, int)}
+                elif isinstance(tok_eos_raw, int) and not isinstance(tok_eos_raw, bool):
+                    tok_eos_ids = {int(tok_eos_raw)}
+                else:
+                    tok_eos_ids = set()
+                tail_tok = out.token_ids[-1]
+                if (
+                    sp_end_id is not None
+                    and tail_tok == int(sp_end_id)
+                    and (not tok_eos_ids or tail_tok in tok_eos_ids)
+                ):
+                    del out.token_ids[-1]
+                    if out.logprobs and len(out.logprobs) > len(out.token_ids):
+                        del out.logprobs[-1]
+                    if self._detokenize:
+                        out.text = detok.decode_full(out.token_ids)
+                    out._last_token_ids_len = min(out._last_token_ids_len, len(out.token_ids))
+                    out._last_logprobs_len = min(out._last_logprobs_len, len(out.logprobs))
+                    out._last_text_len = min(out._last_text_len, len(out.text))
 
             if row.final_info is not None:
                 self._apply_final_info(out, row.final_info, row.time_breakdown)
@@ -1881,6 +2194,10 @@ class ServeEngineRequestOutput:
         if fi.HasField("decoding"):
             self.decoding_iter = max(self.decoding_iter, int(fi.decoding.decoding_iter))
             self.avg_decoded_tokens_per_iter = float(fi.decoding.avg_decoded_tokens_per_iter)
+        if fi.HasField("spec"):
+            converted = _spec_proto_to_counters(fi.spec)
+            if converted is not None:
+                out._spec_dec_counters = converted[0]
         if fi.HasField("timing"):
             t = fi.timing
             has_sched = t.HasField("first_scheduled_us")
@@ -2126,6 +2443,7 @@ class ServeEngineRequestOutput:
         if mark_finished:
             self.finished = True
         self._release_pinned_shm(cleanup=True)
+        self._release_pinned_remote_blobs()
         self._close_cuda_keepalives()
         all_seq = [self._all_outputs[i] for i in sorted(self._all_outputs)]
         if not self._use_beam and self._best_of > self._n and len(all_seq) > self._n:
@@ -2214,6 +2532,8 @@ class ServeEngineLLM:
             maxlen=_KV_EVENTS_BUFFER_MAXLEN
         )
         self._kv_events_task: asyncio.Task[None] | None = None
+        self._kv_events_last_id: int | None = None
+        self._kv_events_subscribe_enabled = False
         self._counter: GenerateCounter | None = None
         try:
             self._counter = GenerateCounter()
@@ -2250,26 +2570,72 @@ class ServeEngineLLM:
 
         llm_args = dict(llm_args)
         llm_args.pop("build_config", None)
-        model_dir = Path(str(llm_args.get("model", "")))
-        if not model_dir.is_dir():
-            raise ValueError(
-                "--engine-endpoint needs a local model directory for tokenizer/config, "
-                f"got {llm_args.get('model')!r}"
-            )
+        raw_model = llm_args.get("model", "")
+        model_str = str(raw_model) if raw_model is not None else ""
+        if not model_str:
+            raise ValueError("ServeEngineLLM.from_llm_args requires a non-empty 'model' argument")
+
+        is_managed = bool(
+            os.environ.get("TLLM_ENGINE_GRPC_MANAGED_ENDPOINT")
+            or os.environ.get("TLLM_ENGINE_TRANSPORT", "").strip().lower() == "grpc"
+        )
+        mode_label = "managed gRPC serving" if is_managed else "--engine-endpoint"
+
+        model_path = Path(model_str)
+        tok_arg = llm_args.get("tokenizer")
+        tok_arg_path = Path(tok_arg) if isinstance(tok_arg, (str, Path)) and str(tok_arg) else None
+        # Allow local directories, an explicit tokenizer path/ID, or an HF Hub repo ID
+        # (resolved from HF cache/hub without downloading full model weights).
+        resolved_model_dir: str = model_str
+        if not model_path.is_dir():
+            # Try resolving cached HF snapshot if available so local fingerprint/config files work.
+            try:
+                from tensorrt_llm.llmapi.utils import download_hf_partial
+
+                cached_dir = download_hf_partial(
+                    model_str,
+                    allow_patterns=[
+                        "config.json",
+                        "generation_config.json",
+                        "tokenizer*",
+                        "special_tokens_map.json",
+                        "vocab*",
+                        "merges.txt",
+                        "chat_template*",
+                        "preprocessor_config.json",
+                        "processor_config.json",
+                        "tekken.json",
+                    ],
+                    revision=str(llm_args["revision"]) if llm_args.get("revision") else None,
+                )
+                if cached_dir.is_dir():
+                    resolved_model_dir = str(cached_dir)
+            except Exception:
+                # Fall through and let tokenizer/config loaders resolve model_str directly.
+                resolved_model_dir = model_str
+
         args = TorchLlmArgs(**llm_args)
         if args.skip_tokenizer_init:
-            raise ValueError("--engine-endpoint requires tokenizer; do not set skip_tokenizer_init")
+            raise ValueError(f"{mode_label} requires tokenizer; do not set skip_tokenizer_init")
         tokenizer = args.tokenizer
+        tokenizer_source = str(tok_arg_path) if tok_arg_path is not None else resolved_model_dir
         if tokenizer is None:
             tokenizer = ModelLoader.load_hf_tokenizer(
-                str(model_dir),
+                tokenizer_source,
                 trust_remote_code=args.trust_remote_code,
                 use_fast=args.tokenizer_mode != "slow",
             )
         if tokenizer is None:
-            raise ValueError(f"Could not load tokenizer from {model_dir}")
+            if not Path(resolved_model_dir).is_dir() and not (
+                tok_arg_path is not None and tok_arg_path.is_dir()
+            ):
+                raise ValueError(
+                    f"{mode_label} could not load tokenizer/config for {raw_model!r} "
+                    "(not a local directory and could not be resolved from Hugging Face Hub/cache)"
+                )
+            raise ValueError(f"Could not load tokenizer from {tokenizer_source}")
         input_processor = create_input_processor(
-            str(model_dir),
+            resolved_model_dir,
             tokenizer,
             getattr(args, "checkpoint_format", None),
             trust_remote_code=args.trust_remote_code,
@@ -2277,18 +2643,23 @@ class ServeEngineLLM:
         )
         if getattr(input_processor, "tokenizer", None) is not None:
             tokenizer = tokenizer_factory(input_processor.tokenizer)
-        tok_arg = llm_args.get("tokenizer")
         tok_dir = (
-            str(tok_arg)
-            if isinstance(tok_arg, (str, Path)) and Path(tok_arg).is_dir()
-            else str(model_dir)
+            str(tok_arg_path)
+            if tok_arg_path is not None and tok_arg_path.is_dir()
+            else (
+                resolved_model_dir
+                if Path(resolved_model_dir).is_dir()
+                else str(tok_arg_path)
+                if tok_arg_path is not None
+                else resolved_model_dir
+            )
         )
         return cls(
             endpoint=endpoint,
             args=args,
             tokenizer=tokenizer,
             input_processor=input_processor,
-            hf_model_dir=str(model_dir),
+            hf_model_dir=resolved_model_dir if Path(resolved_model_dir).is_dir() else "",
             tokenizer_dir=tok_dir,
             **kwargs,
         )
@@ -2387,6 +2758,26 @@ class ServeEngineLLM:
             except Exception:
                 pass
 
+        self._build_request_mapper()
+        await self._refresh_lora_cache()
+
+        self._healthy = True
+        self._kv_events_subscribe_enabled = bool(subscribe_kv_events)
+        if self._counter is not None:
+            try:
+                self._counter.start()
+            except Exception as exc:
+                logger.warning(f"Could not start ServeEngineLLM generate_sent counter: {exc}")
+        if start_health_watcher:
+            self._health_task = asyncio.create_task(self._watch_health(), name="se-health-watcher")
+        if subscribe_kv_events:
+            self._kv_events_task = asyncio.create_task(
+                self._kv_event_subscriber_loop(), name="se-kv-events"
+            )
+
+    def _build_request_mapper(self) -> None:
+        """Build or refresh ``RequestMapper`` from current capabilities, deliveries, and limits."""
+        assert self._blob_client is not None
         reasoning_parser = (
             getattr(self.args, "reasoning_parser", None) if self.args is not None else None
         )
@@ -2399,7 +2790,7 @@ class ServeEngineLLM:
             else []
         )
         negotiated_deliv = set(self._blob_client._allowed_deliveries)
-        self._mapper = RequestMapper(
+        mapper = RequestMapper(
             self._capabilities,
             tokenizer=self.tokenizer,
             blob_client=self._blob_client,
@@ -2410,7 +2801,15 @@ class ServeEngineLLM:
             allow_cuda_ipc=(pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC in negotiated_deliv),
             return_perf_metrics_default=return_perf_metrics_default,
         )
+        set_limits = getattr(mapper, "set_session_limits", None)
+        if callable(set_limits):
+            sess_limits = self._session.limits if self._session is not None else None
+            set_limits(sess_limits, allowed_deliveries=negotiated_deliv)
+        self._mapper = mapper
 
+    async def _refresh_lora_cache(self) -> None:
+        if self._control is None:
+            return
         if (
             self._capabilities.capabilities.HasField("lora")
             and self._capabilities.capabilities.lora.supported
@@ -2421,19 +2820,40 @@ class ServeEngineLLM:
                 self._capabilities.sync_loras(loras)
             except grpc.aio.AioRpcError:
                 pass
+        else:
+            self._capabilities.sync_loras(())
 
-        self._healthy = True
-        if self._counter is not None:
+    async def _on_session_reconnected(self) -> None:
+        """Re-verify fingerprint and refresh mapper, info, LoRAs, and cursors after reconnect."""
+        if self._control is not None:
             try:
-                self._counter.start()
-            except Exception as exc:
-                logger.warning(f"Could not start ServeEngineLLM generate_sent counter: {exc}")
-        if start_health_watcher:
-            self._health_task = asyncio.create_task(self._watch_health(), name="se-health-watcher")
-        if subscribe_kv_events:
-            self._kv_events_task = asyncio.create_task(
-                self._kv_event_subscriber_loop(), name="se-kv-events"
+                info_resp = await self._control.get_info(timeout=self._control_timeout)
+                self._server_info_cache = info_resp
+                self._capabilities.update(info_resp.capabilities)
+            except grpc.aio.AioRpcError:
+                pass
+        if self._check_fingerprint and self.tokenizer is not None:
+            self._capabilities.check_tokenizer_fingerprint(
+                self.tokenizer,
+                self._hf_model_dir or None,
+                tokenizer_dir=self._tokenizer_dir or None,
+                strict=True,
             )
+        self._build_request_mapper()
+        await self._refresh_lora_cache()
+        self._last_iter_seen = None
+        self._last_load_stat_key = None
+        self._kv_events_last_id = None
+        if self._kv_events_task is not None and not self._kv_events_task.done():
+            self._kv_events_task.cancel()
+            try:
+                await self._kv_events_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            if not self._closing and self._kv_events_subscribe_enabled:
+                self._kv_events_task = asyncio.create_task(
+                    self._kv_event_subscriber_loop(), name="se-kv-events"
+                )
 
     async def _wait_until_ready(self) -> None:
         assert self._control is not None
@@ -2510,6 +2930,10 @@ class ServeEngineLLM:
             if ok and self._session is not None and not self._session.connected:
                 try:
                     await self._session.reconnect(timeout=self._control_timeout, max_attempts=1)
+                    await self._on_session_reconnected()
+                except EngineStartupError as exc:
+                    self._mark_engine_lost(f"post-reconnect verification failed: {exc}")
+                    return
                 except Exception as exc:
                     ok = False
                     reason = f"session reconnect failed: {exc}"
@@ -2548,13 +2972,15 @@ class ServeEngineLLM:
         ):
             return
         hash_algo = caps.kv.hash_algo or None
-        last_event_id: int | None = None
+        self._kv_events_last_id = None
         while not self._closing:
             try:
-                async for batch in self._control.subscribe_kv_events(from_event_id=last_event_id):
+                async for batch in self._control.subscribe_kv_events(
+                    from_event_id=self._kv_events_last_id
+                ):
                     entries = kv_event_batch_proto_to_native(batch, default_hash_algo=hash_algo)
                     if entries:
-                        last_event_id = int(entries[-1]["event_id"])  # type: ignore[arg-type]
+                        self._kv_events_last_id = int(entries[-1]["event_id"])  # type: ignore[arg-type]
                         self._kv_events_buffer.extend(entries)
             except asyncio.CancelledError:
                 raise
@@ -2900,15 +3326,45 @@ class ServeEngineLLM:
                 {"prompt": text} if isinstance(inputs, str) else inputs, sampling_params
             )
             if isinstance(extra, Mapping) and extra:
+                extra_enc = extra.get("encoder_prompt_token_ids") or extra.get(
+                    "encoder_input_tokens"
+                )
+                if isinstance(extra_enc, Iterable) and not isinstance(extra_enc, (str, bytes)):
+                    enc_ids = [int(t) for t in extra_enc]
                 mm_input = dict(mm_input) if mm_input is not None else {}
+                consumed_mm_data = False
                 for k, v in extra.items():
-                    if v is None:
+                    if v is None or k in ("encoder_prompt_token_ids", "encoder_input_tokens"):
                         continue
-                    if k == "multimodal_input" and isinstance(v, Mapping):
-                        mm_input.update(v)
+                    if k == "multimodal_input":
+                        consumed_mm_data = True
+                        if isinstance(v, Mapping):
+                            mm_input.update(v)
+                        else:
+                            # Pass the MultimodalInput dataclass through directly; RequestMapper
+                            # unpacks hashes (signed/unsigned int32), positions, lengths, uuids,
+                            # and run spans with length validation.
+                            mm_input["multimodal_input"] = v
+                    elif k == "multimodal_data":
+                        consumed_mm_data = True
+                        # Pass multimodal_data through directly so RequestMapper's
+                        # _flatten_multimodal_data owns dotted-path flattening, __list__.{i}
+                        # splitting, tensor-dict preservation, metadata, and embeddings.
+                        mm_input["multimodal_data"] = v
                     else:
                         mm_input.setdefault(k, v)
-            return [int(t) for t in prompt_ids], enc_ids, mm_input
+                if consumed_mm_data:
+                    # Raw PIL/media payloads have been consumed by input_processor; drop
+                    # multi_modal_data so RequestMapper selects PREPROCESSED rather than MEDIA.
+                    mm_input.pop("multi_modal_data", None)
+                    mm_input.setdefault("mode", "preprocessed")
+                if not mm_input:
+                    mm_input = None
+            return (
+                [int(t) for t in prompt_ids],
+                [int(t) for t in enc_ids] if enc_ids is not None else None,
+                mm_input,
+            )
 
         if self.tokenizer is not None:
             hf_tok = getattr(self.tokenizer, "tokenizer", None) or self.tokenizer
@@ -2917,7 +3373,11 @@ class ServeEngineLLM:
                 ids = hf_tok.encode(text, add_special_tokens=add_special)
             except TypeError:
                 ids = hf_tok.encode(text)
-            return [int(t) for t in ids], None, mm_input
+            return (
+                [int(t) for t in ids],
+                [int(t) for t in enc_ids] if enc_ids is not None else None,
+                mm_input,
+            )
 
         raise ValueError("Cannot tokenize text prompt without input_processor or tokenizer")
 
@@ -2979,38 +3439,46 @@ class ServeEngineLLM:
         handle = self._session.allocate_handle()
         max_req_bytes = int(self._session.limits.max_request_bytes) if self._session.limits else 0
 
-        mapped, pending_uploads = self._mapper.prepare_request(
-            handle=handle,
-            request_id=req_id,
-            prompt_token_ids=truncated_prompt_ids,
-            encoder_input_tokens=enc_ids,
-            sampling_params=sampling_params,
-            streaming=streaming,
-            lora_request=lora_request,
-            disaggregated_params=disaggregated_params,
-            multimodal_input=mm_input,
-            cache_salt=cache_salt,
-            kv_cache_retention_config=kv_cache_retention_config,
-            kv_hints=kv_hints,
-            conversation_params=conversation_params,
-            scheduling_params=scheduling_params,
-            priority=priority,
-            queue_age_us=queue_age_us,
-            arrival_time_ns=arrival_time_ns,
-            trace_headers=trace_headers,
-            logit_bias=logit_bias,
-            logits_processor_names=logits_processor_names,
-            reasoning_parser=reasoning_parser,
-            chat_template_kwargs=chat_template_kwargs,
-            tokenizer=tokenizer,
-            prompt_adapter_request=prompt_adapter_request,
-            return_expanded_prompt=return_expanded_prompt,
-            return_time_breakdown=return_time_breakdown,
-            return_decoding_stats=return_decoding_stats,
-            extra_handoff_attributes=engine_handoff_attributes,
-            validate=True,
-            max_request_bytes=max_req_bytes,
-        )
+        try:
+            mapped, pending_uploads = self._mapper.prepare_request(
+                handle=handle,
+                request_id=req_id,
+                prompt_token_ids=truncated_prompt_ids,
+                encoder_input_tokens=enc_ids,
+                sampling_params=sampling_params,
+                streaming=streaming,
+                lora_request=lora_request,
+                disaggregated_params=disaggregated_params,
+                multimodal_input=mm_input,
+                cache_salt=cache_salt,
+                kv_cache_retention_config=kv_cache_retention_config,
+                kv_hints=kv_hints,
+                conversation_params=conversation_params,
+                scheduling_params=scheduling_params,
+                priority=priority,
+                queue_age_us=queue_age_us,
+                arrival_time_ns=arrival_time_ns,
+                trace_headers=trace_headers,
+                logit_bias=logit_bias,
+                logits_processor_names=logits_processor_names,
+                reasoning_parser=reasoning_parser,
+                chat_template_kwargs=chat_template_kwargs,
+                tokenizer=tokenizer,
+                prompt_adapter_request=prompt_adapter_request,
+                return_expanded_prompt=return_expanded_prompt,
+                return_time_breakdown=return_time_breakdown,
+                return_decoding_stats=return_decoding_stats,
+                extra_handoff_attributes=engine_handoff_attributes,
+                validate=True,
+                max_request_bytes=max_req_bytes,
+            )
+        except BaseException:
+            rel_alloc = getattr(self._session, "release_allocated_handle", None)
+            if callable(rel_alloc):
+                rel_alloc(handle)
+            if self._blob_client is not None:
+                self._blob_client.cleanup_handle_shm(handle)
+            raise
 
         def _will_monitor_thinking(m: MappedRequest | None) -> bool:
             if m is None or m.thinking_budget_spec is None:
@@ -3033,6 +3501,8 @@ class ServeEngineLLM:
                 assert self._session is not None and self._mapper is not None
                 deferred_mapped: MappedRequest | None = None
                 pinned = False
+                remote_pinned = False
+                submitted = False
                 try:
                     deferred_mapped = await self._mapper.complete_request_uploads(
                         mapped,
@@ -3046,12 +3516,27 @@ class ServeEngineLLM:
                         if callable(defer_fn):
                             defer_fn(handle)
                             pinned = True
+                        defer_remote_fn = getattr(self._session, "defer_remote_blob_release", None)
+                        if callable(defer_remote_fn):
+                            defer_remote_fn(handle)
+                            remote_pinned = True
                     deferred_stream = self._session.submit(deferred_mapped.request, validate=False)
+                    submitted = True
                 except BaseException:
+                    if not submitted:
+                        rel_alloc = getattr(self._session, "release_allocated_handle", None)
+                        if callable(rel_alloc):
+                            rel_alloc(handle)
                     if pinned:
                         rel_fn = getattr(self._session, "release_handle_shm_cleanup", None)
                         if callable(rel_fn):
                             rel_fn(handle, cleanup=False)
+                    if remote_pinned:
+                        rel_remote_fn = getattr(
+                            self._session, "release_deferred_remote_blobs", None
+                        )
+                        if callable(rel_remote_fn):
+                            rel_remote_fn(handle)
                     if self._blob_client is not None:
                         self._blob_client.cleanup_handle_shm(handle)
                         blob_ids = (
@@ -3065,6 +3550,7 @@ class ServeEngineLLM:
                             )
                     for ka in mapped.tensor_keepalives:
                         wire_codec.close_cuda_ipc_keepalive(ka)
+                    mapped.tensor_keepalives.clear()
                     raise
                 self._record_generate_sent(int(deferred_mapped.request.phase))
                 return deferred_mapped, deferred_stream
@@ -3086,12 +3572,17 @@ class ServeEngineLLM:
 
         self._dump_request_if_configured(mapped.request, disaggregated_params)
         pinned = False
+        remote_pinned = False
         stream: RequestStream | None = None
         if _will_monitor_thinking(mapped) and self._session is not None:
             defer_fn = getattr(self._session, "defer_handle_shm_cleanup", None)
             if callable(defer_fn):
                 defer_fn(handle)
                 pinned = True
+            defer_remote_fn = getattr(self._session, "defer_remote_blob_release", None)
+            if callable(defer_remote_fn):
+                defer_remote_fn(handle)
+                remote_pinned = True
         try:
             stream = self._session.submit(mapped.request, validate=False)
             out = ServeEngineRequestOutput(
@@ -3108,10 +3599,18 @@ class ServeEngineLLM:
         except BaseException:
             if stream is not None:
                 stream.cancel(reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
+            elif self._session is not None:
+                rel_alloc = getattr(self._session, "release_allocated_handle", None)
+                if callable(rel_alloc):
+                    rel_alloc(handle)
             if pinned and self._session is not None:
                 rel_fn = getattr(self._session, "release_handle_shm_cleanup", None)
                 if callable(rel_fn):
                     rel_fn(handle, cleanup=False)
+            if remote_pinned and self._session is not None:
+                rel_remote_fn = getattr(self._session, "release_deferred_remote_blobs", None)
+                if callable(rel_remote_fn):
+                    rel_remote_fn(handle)
             if self._blob_client is not None:
                 self._blob_client.cleanup_handle_shm(handle)
             for ka in mapped.tensor_keepalives:
@@ -3130,6 +3629,7 @@ class ServeEngineLLM:
         if self._session is None or self._mapper is None:
             raise EngineClientError("ServeEngineLLM is not started; call await start() first")
         prompt_ids, enc_ids, mm_input = self._extract_prompt_tokens(inputs, sampling_params)
+        truncated_prompt_ids = apply_prompt_truncation(prompt_ids, sampling_params)
         req_id = kwargs.pop("request_id", None) or f"req-{uuid.uuid4().hex}"
         postproc_params = kwargs.pop("_postproc_params", None)
         engine_handoff_attributes = kwargs.pop("engine_handoff_attributes", None)
@@ -3140,11 +3640,12 @@ class ServeEngineLLM:
         mapped: MappedRequest | None = None
         stream: RequestStream | None = None
         pinned = False
+        remote_pinned = False
         try:
             mapped = await self._mapper.map_request(
                 handle=handle,
                 request_id=req_id,
-                prompt_token_ids=prompt_ids,
+                prompt_token_ids=truncated_prompt_ids,
                 encoder_input_tokens=enc_ids,
                 sampling_params=sampling_params,
                 multimodal_input=mm_input,
@@ -3168,6 +3669,10 @@ class ServeEngineLLM:
                 if callable(defer_fn):
                     defer_fn(handle)
                     pinned = True
+                defer_remote_fn = getattr(self._session, "defer_remote_blob_release", None)
+                if callable(defer_remote_fn):
+                    defer_remote_fn(handle)
+                    remote_pinned = True
             stream = self._session.submit(mapped.request, validate=False)
             out = ServeEngineRequestOutput(
                 facade=self,
@@ -3183,10 +3688,18 @@ class ServeEngineLLM:
         except BaseException:
             if stream is not None:
                 stream.cancel(reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
+            else:
+                rel_alloc = getattr(self._session, "release_allocated_handle", None)
+                if callable(rel_alloc):
+                    rel_alloc(handle)
             if pinned:
                 rel_fn = getattr(self._session, "release_handle_shm_cleanup", None)
                 if callable(rel_fn):
                     rel_fn(handle, cleanup=False)
+            if remote_pinned:
+                rel_remote_fn = getattr(self._session, "release_deferred_remote_blobs", None)
+                if callable(rel_remote_fn):
+                    rel_remote_fn(handle)
             if self._blob_client is not None:
                 self._blob_client.cleanup_handle_shm(handle)
                 if mapped is not None and mapped.uploaded_blob_ids:
@@ -3287,9 +3800,9 @@ class ServeEngineLLM:
             return
         mode = caps.kv.events.mode
         hash_algo = caps.kv.hash_algo or None
-        if mode in (
-            pb.capabilities_pb2.KV_EVENTS_MODE_PULL,
-            pb.capabilities_pb2.KV_EVENTS_MODE_BOTH,
+        push_active = self._kv_events_task is not None and not self._kv_events_task.done()
+        if mode == pb.capabilities_pb2.KV_EVENTS_MODE_PULL or (
+            mode == pb.capabilities_pb2.KV_EVENTS_MODE_BOTH and not push_active
         ):
             try:
                 batch = await self._control.get_kv_events(timeout=self._control_timeout)
@@ -3363,6 +3876,108 @@ class ServeEngineLLM:
         )
         return fut.result(rpc_timeout + 2.0)
 
+    async def astart_profile(
+        self,
+        *,
+        output_dir: str | None = None,
+        num_steps: int | None = None,
+        start_step: int = 0,
+        activities: Sequence[str] | None = None,
+        timeout: float | None = None,
+    ) -> None:
+        """Start engine profiling via ``ControlService.Admin(start_profile)``."""
+        if self._control is None or self._closing:
+            raise EngineUnsupportedError("/start_profile unavailable")
+        caps = self._capabilities.capabilities
+        if caps.HasField("admin") and not caps.admin.profile:
+            raise EngineUnsupportedError("/start_profile is not supported by this engine")
+        eff_timeout = max(60.0, self._control_timeout) if timeout is None else float(timeout)
+        try:
+            await self._control.admin_start_profile(
+                output_dir=output_dir,
+                num_steps=num_steps,
+                start_step=start_step,
+                activities=tuple(activities) if activities is not None else (),
+                timeout=eff_timeout,
+            )
+        except grpc.aio.AioRpcError as exc:
+            if exc.code() == grpc.StatusCode.UNIMPLEMENTED:
+                raise EngineUnsupportedError(
+                    "/start_profile is not supported by this engine"
+                ) from exc
+            if exc.code() in (
+                grpc.StatusCode.ALREADY_EXISTS,
+                grpc.StatusCode.FAILED_PRECONDITION,
+            ):
+                raise RuntimeError(exc.details() or "Profiling is already in progress") from exc
+            if exc.code() == grpc.StatusCode.INVALID_ARGUMENT:
+                raise ValueError(exc.details() or "Invalid /start_profile request") from exc
+            if exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+                raise TimeoutError(exc.details() or "/start_profile timed out") from exc
+            raise RuntimeError(
+                exc.details() or f"/start_profile failed: {exc.code().name}"
+            ) from exc
+
+    def start_profile(
+        self,
+        output_dir: str | None = None,
+        num_steps: int | None = None,
+        start_step: int = 0,
+        activities: Sequence[str] | None = None,
+    ) -> None:
+        """Synchronous ``LLM.start_profile(...)`` wrapper for ``OpenAIServer.start_profile``."""
+        if self._loop is None or self._control is None or self._closing:
+            raise EngineUnsupportedError("/start_profile unavailable")
+        self._check_not_on_event_loop("start_profile")
+        rpc_timeout = max(60.0, self._control_timeout)
+        fut = asyncio.run_coroutine_threadsafe(
+            self.astart_profile(
+                output_dir=output_dir,
+                num_steps=num_steps,
+                start_step=start_step,
+                activities=activities,
+                timeout=rpc_timeout,
+            ),
+            self._loop,
+        )
+        try:
+            fut.result(rpc_timeout + 2.0)
+        except concurrent.futures.TimeoutError as exc:
+            fut.cancel()
+            raise TimeoutError("/start_profile timed out") from exc
+
+    async def astop_profile(self, *, timeout: float | None = None) -> None:
+        """Stop engine profiling via ``ControlService.Admin(stop_profile)``."""
+        if self._control is None or self._closing:
+            raise EngineUnsupportedError("/stop_profile unavailable")
+        caps = self._capabilities.capabilities
+        if caps.HasField("admin") and not caps.admin.profile:
+            raise EngineUnsupportedError("/stop_profile is not supported by this engine")
+        eff_timeout = max(60.0, self._control_timeout) if timeout is None else float(timeout)
+        try:
+            await self._control.admin_stop_profile(timeout=eff_timeout)
+        except grpc.aio.AioRpcError as exc:
+            if exc.code() == grpc.StatusCode.UNIMPLEMENTED:
+                raise EngineUnsupportedError(
+                    "/stop_profile is not supported by this engine"
+                ) from exc
+            if exc.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+                raise TimeoutError(exc.details() or "/stop_profile timed out") from exc
+            raise RuntimeError(exc.details() or f"/stop_profile failed: {exc.code().name}") from exc
+
+    def stop_profile(self) -> None:
+        """Synchronous ``LLM.stop_profile()`` wrapper for ``OpenAIServer.stop_profile``."""
+        if self._loop is None or self._control is None or self._closing:
+            raise EngineUnsupportedError("/stop_profile unavailable")
+        self._check_not_on_event_loop("stop_profile")
+        rpc_timeout = max(60.0, self._control_timeout)
+        fut = asyncio.run_coroutine_threadsafe(self.astop_profile(timeout=rpc_timeout), self._loop)
+        try:
+            fut.result(rpc_timeout + 2.0)
+        except concurrent.futures.TimeoutError as exc:
+            fut.cancel()
+            raise TimeoutError("/stop_profile timed out") from exc
+
 
 EngineGrpcLLM = ServeEngineLLM
 
@@ -3425,7 +4040,10 @@ def adapt_server(server: _AdaptableServer, facade: ServeEngineLLM) -> None:
         status_code: HTTPStatus = HTTPStatus.BAD_REQUEST,
     ) -> Response:
         err = sys.exc_info()[1]
-        if (
+        if isinstance(err, EngineUnsupportedError) and status_code == HTTPStatus.BAD_REQUEST:
+            status_code = HTTPStatus(getattr(err, "http_status", HTTPStatus.NOT_IMPLEMENTED))
+            err_type = _ERROR_TYPES.get(status_code, "NotImplementedError")
+        elif (
             isinstance(err, (EngineRequestError, PostprocError))
             and status_code == HTTPStatus.BAD_REQUEST
         ):

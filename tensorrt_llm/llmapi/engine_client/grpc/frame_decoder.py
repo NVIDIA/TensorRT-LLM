@@ -5,6 +5,9 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
+from collections.abc import Collection
+from typing import TypeVar
 
 from google.protobuf.message import Message as ProtoMessage
 
@@ -13,6 +16,9 @@ from tensorrt_llm.contracts.engine.v1 import wire_codec
 
 from .blobs import BlobClient
 from .errors import EngineProtocolError
+
+logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 __all__ = [
     "DecodedPromptLogprobs",
@@ -121,6 +127,54 @@ def decode_prompt_logprobs_proto(plp: ProtoMessage) -> DecodedPromptLogprobs:
     )
 
 
+def _replace_aligned(
+    target: list[_T | None],
+    pos: int,
+    values: list[_T | None] | None,
+) -> None:
+    """Overwrite ``target[pos:]`` keeping 1-to-1 per-token alignment with ``token_ids``."""
+    if values is not None:
+        if len(target) < pos:
+            target.extend([None] * (pos - len(target)))
+        target[pos:] = values
+    elif pos < len(target):
+        del target[pos:]
+
+
+def _extend_aligned(
+    target: list[_T | None],
+    prev_len: int,
+    values: list[_T | None] | None,
+) -> None:
+    """Append ``values`` to ``target`` keeping 1-to-1 alignment with ``token_ids``."""
+    if values is not None:
+        if len(target) < prev_len:
+            target.extend([None] * (prev_len - len(target)))
+        target.extend(values)
+
+
+def _compute_token_range_slice(
+    ref: ProtoMessage,
+    begin: int,
+    end: int,
+) -> tuple[int, int, list[int]]:
+    """Compute ``(byte_offset, byte_length, slice_shape)`` for ``[begin, end)`` of *ref*."""
+    info = wire_codec.DTYPE_INFO.get(int(ref.dtype))
+    if info is None:
+        raise EngineProtocolError(f"Unsupported DType {ref.dtype} in OutputTensor")
+    itemsize = info[2]
+    n_toks = end - begin
+    tail_dims = list(ref.shape[1:]) if len(ref.shape) > 1 else []
+    row_elems = 1
+    for d in tail_dims:
+        row_elems *= int(d)
+    row_bytes = row_elems * itemsize
+    byte_offset = begin * row_bytes
+    byte_length = n_toks * row_bytes
+    slice_shape = [n_toks, *tail_dims] if ref.shape else [n_toks]
+    return byte_offset, byte_length, slice_shape
+
+
 @dataclasses.dataclass
 class TensorSegmentTracker:
     """Tracks streaming append-only base ref for a single (handle, seq, kind, name)."""
@@ -128,6 +182,8 @@ class TensorSegmentTracker:
     kind: int
     name: str
     base_ref: ProtoMessage | None = None
+    shm_unlinked: bool = False
+    shm_validated: bool = False
 
 
 @dataclasses.dataclass
@@ -137,9 +193,11 @@ class SequenceAssemblyState:
     handle: int
     seq: int
     token_ids: list[int] = dataclasses.field(default_factory=list)
-    lp_sampled: list[float] = dataclasses.field(default_factory=list)
-    lp_rank: list[int] = dataclasses.field(default_factory=list)
-    lp_topk: list[list[tuple[int, float]]] = dataclasses.field(default_factory=list)
+    # Per-token logprobs aligned 1-to-1 with `token_ids`; omitted slots (such as
+    # ROW_FLAG_OMIT_FIRST_LOGPROB slot 0) hold None so beam replace_from indices match.
+    lp_sampled: list[float | None] = dataclasses.field(default_factory=list)
+    lp_rank: list[int | None] = dataclasses.field(default_factory=list)
+    lp_topk: list[list[tuple[int, float]] | None] = dataclasses.field(default_factory=list)
     cum_logprob: float | None = None
     has_cum_logprob: bool = False
     decoding_iter: int = 0
@@ -254,6 +312,7 @@ class FrameDecoder:
         *,
         resolve_tensors: bool = True,
         unlink_shm: bool = False,
+        active_handles: Collection[int] | None = None,
     ) -> list[DecodedRow]:
         """Decode all rows of an output_pb2.Frame in wire order."""
         try:
@@ -269,6 +328,9 @@ class FrameDecoder:
         iter_last = int(frame.iter_last)
 
         for row in raw_rows:
+            if active_handles is not None and row.handle not in active_handles:
+                self.clear_handle(row.handle)
+                continue
             drow = await self._apply_row(
                 row,
                 frame_seq=frame_seq,
@@ -297,8 +359,10 @@ class FrameDecoder:
         row_flags = int(row.row_flags)
 
         has_logprobs = bool(row_flags & wire_codec.ROW_FLAG_HAS_LOGPROBS)
-        omit_first_logprob = has_logprobs and bool(
-            row_flags & wire_codec.ROW_FLAG_OMIT_FIRST_LOGPROB
+        omit_first_logprob = (
+            has_logprobs
+            and bool(row_flags & wire_codec.ROW_FLAG_OMIT_FIRST_LOGPROB)
+            and bool(row.tokens)
         )
         has_cum_logprob = bool(row_flags & wire_codec.ROW_FLAG_HAS_CUM_LOGPROB)
 
@@ -317,33 +381,33 @@ class FrameDecoder:
             if row.lp_topk is not None:
                 row_lp_topk = list(row.lp_topk[1:]) if omit_first_logprob else list(row.lp_topk)
 
-        # Apply token append or beam replace_from overwrite semantics
+        st_lp_sampled: list[float | None] | None = None
+        st_lp_rank: list[int | None] | None = None
+        st_lp_topk: list[list[tuple[int, float]] | None] | None = None
+        if row_lp_sampled is not None:
+            st_lp_sampled = [None, *row_lp_sampled] if omit_first_logprob else list(row_lp_sampled)
+        if row_lp_rank is not None:
+            st_lp_rank = [None, *row_lp_rank] if omit_first_logprob else list(row_lp_rank)
+        if row_lp_topk is not None:
+            st_lp_topk = [None, *row_lp_topk] if omit_first_logprob else list(row_lp_topk)
+
+        # Apply token append or beam replace_from overwrite semantics, preserving
+        # 1-to-1 per-token alignment in `st.lp_*` even when slot 0 is omitted.
         if row.replace_from != wire_codec.NO_REPLACE_FROM:
             pos = int(row.replace_from)
             if pos > len(st.token_ids):
                 pos = len(st.token_ids)
             st.token_ids[pos:] = row.tokens
-            if row_lp_sampled is not None:
-                st.lp_sampled[pos:] = row_lp_sampled
-            elif pos < len(st.lp_sampled):
-                del st.lp_sampled[pos:]
-            if row_lp_rank is not None:
-                st.lp_rank[pos:] = row_lp_rank
-            elif pos < len(st.lp_rank):
-                del st.lp_rank[pos:]
-            if row_lp_topk is not None:
-                st.lp_topk[pos:] = row_lp_topk
-            elif pos < len(st.lp_topk):
-                del st.lp_topk[pos:]
+            _replace_aligned(st.lp_sampled, pos, st_lp_sampled)
+            _replace_aligned(st.lp_rank, pos, st_lp_rank)
+            _replace_aligned(st.lp_topk, pos, st_lp_topk)
         else:
+            prev_len = len(st.token_ids)
             if row.tokens:
                 st.token_ids.extend(row.tokens)
-            if row_lp_sampled is not None:
-                st.lp_sampled.extend(row_lp_sampled)
-            if row_lp_rank is not None:
-                st.lp_rank.extend(row_lp_rank)
-            if row_lp_topk is not None:
-                st.lp_topk.extend(row_lp_topk)
+            _extend_aligned(st.lp_sampled, prev_len, st_lp_sampled)
+            _extend_aligned(st.lp_rank, prev_len, st_lp_rank)
+            _extend_aligned(st.lp_topk, prev_len, st_lp_topk)
 
         # Honor ROW_FLAG_HAS_CUM_LOGPROB so a genuine NaN cum_logprob is preserved and
         # an absent row padded with NaN does not overwrite prior state.
@@ -436,6 +500,27 @@ class FrameDecoder:
                 error_info = extra.error
             if extra.HasField("handoff"):
                 handoff_msg = extra.handoff
+
+        is_final = bool(
+            row_flags & (wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE)
+        )
+        if unlink_shm and is_final and st.tensor_segments:
+            for seg in st.tensor_segments.values():
+                if (
+                    seg.shm_validated
+                    and not seg.shm_unlinked
+                    and seg.base_ref is not None
+                    and seg.base_ref.WhichOneof("location") == "shm"
+                ):
+                    try:
+                        wire_codec.unlink_shm(seg.base_ref.shm)
+                    except (OSError, ValueError) as exc:
+                        logger.warning(
+                            "Failed to unlink streaming SHM segment %r: %s",
+                            getattr(seg.base_ref.shm, "name", ""),
+                            exc,
+                        )
+                    seg.shm_unlinked = True
 
         return DecodedRow(
             frame_seq=frame_seq,
@@ -589,8 +674,14 @@ class FrameDecoder:
         """Resolve an output_pb2.OutputTensor, supporting append-only streaming segment continuation."""
         kind = int(out_tensor.kind)
         name = out_tensor.name if out_tensor.HasField("name") else ""
-        begin = int(out_tensor.token_range.begin) if out_tensor.HasField("token_range") else 0
-        end = int(out_tensor.token_range.end) if out_tensor.HasField("token_range") else 0
+        has_range = out_tensor.HasField("token_range")
+        begin = int(out_tensor.token_range.begin) if has_range else 0
+        end = int(out_tensor.token_range.end) if has_range else 0
+        if has_range and end < begin:
+            raise EngineProtocolError(
+                f"OutputTensor(kind={kind}, name={name!r}) has inverted token_range "
+                f"[{begin}, {end})"
+            )
         has_ref = out_tensor.HasField("ref") and out_tensor.ref.WhichOneof("location") is not None
 
         key = (kind, name)
@@ -601,35 +692,59 @@ class FrameDecoder:
                 st.tensor_segments[key] = seg
             if has_ref:
                 ref = out_tensor.ref
+                if has_range:
+                    n_toks = end - begin
+                    if n_toks == 0:
+                        seg.base_ref = ref
+                        seg.shm_unlinked = False
+                        seg.shm_validated = False
+                        return None
+                    if len(ref.shape) >= 1:
+                        dim0 = int(ref.shape[0])
+                        if begin == 0 and dim0 == n_toks:
+                            tensor = await self._read_ref(ref, unlink_shm=False)
+                        elif dim0 >= end:
+                            byte_offset, byte_length, slice_shape = _compute_token_range_slice(
+                                ref, begin, end
+                            )
+                            tensor = await self._read_ref(
+                                ref,
+                                byte_offset=byte_offset,
+                                byte_length=byte_length,
+                                shape_override=slice_shape,
+                                unlink_shm=False,
+                            )
+                        elif dim0 == n_toks:
+                            tensor = await self._read_ref(ref, unlink_shm=False)
+                        else:
+                            raise EngineProtocolError(
+                                f"Streaming OutputTensor(kind={kind}, name={name!r}) ref.shape[0]="
+                                f"{dim0} does not cover token_range [{begin}, {end})"
+                            )
+                    else:
+                        tensor = await self._read_ref(ref, unlink_shm=False)
+                else:
+                    tensor = await self._read_ref(ref, unlink_shm=False)
                 seg.base_ref = ref
-                tensor = await self._read_ref(ref, unlink_shm=unlink_shm)
+                seg.shm_unlinked = False
+                seg.shm_validated = ref.WhichOneof("location") == "shm"
             else:
                 if seg.base_ref is None:
                     raise EngineProtocolError(
                         f"Streaming OutputTensor(kind={kind}, name={name!r}) omitted ref before any base ref"
                     )
                 ref = seg.base_ref
-                n_toks = max(0, end - begin)
+                n_toks = end - begin
                 if n_toks == 0:
                     return None
-                info = wire_codec.DTYPE_INFO.get(int(ref.dtype))
-                if info is None:
-                    raise EngineProtocolError(f"Unsupported DType {ref.dtype} in OutputTensor")
-                itemsize = info[2]
-                tail_dims = list(ref.shape[1:]) if len(ref.shape) > 1 else []
-                row_elems = 1
-                for d in tail_dims:
-                    row_elems *= int(d)
-                row_bytes = row_elems * itemsize
-                byte_offset = begin * row_bytes
-                byte_length = n_toks * row_bytes
-                slice_shape = [n_toks, *tail_dims] if ref.shape else [n_toks]
+                byte_offset, byte_length, slice_shape = _compute_token_range_slice(ref, begin, end)
                 tensor = await self._read_ref(
                     ref,
                     byte_offset=byte_offset,
                     byte_length=byte_length,
                     shape_override=slice_shape,
                     unlink_shm=False,
+                    allow_grow=True,
                 )
             return (kind, name, begin, end, tensor)
 
@@ -646,6 +761,7 @@ class FrameDecoder:
         byte_length: int = 0,
         shape_override: list[int] | None = None,
         unlink_shm: bool = False,
+        allow_grow: bool = False,
     ) -> object:
         if self._blob_client is not None:
             return await self._blob_client.read_tensor_ref(
@@ -654,15 +770,22 @@ class FrameDecoder:
                 byte_length=byte_length,
                 shape_override=shape_override,
                 unlink_shm=unlink_shm,
+                allow_grow=allow_grow,
             )
         loc_kind = ref.WhichOneof("location")
-        temp_client = BlobClient(None)
         if loc_kind == "blob":
             raise EngineProtocolError("Cannot fetch TensorRef.blob without a BlobClient")
+        # Without a negotiated BlobClient, default to INLINE-only so unnegotiated SHM/CUDA_IPC
+        # paths are never opened implicitly.
+        temp_client = BlobClient(
+            None,
+            allowed_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+        )
         return await temp_client.read_tensor_ref(
             ref,
             byte_offset=byte_offset,
             byte_length=byte_length,
             shape_override=shape_override,
             unlink_shm=unlink_shm,
+            allow_grow=allow_grow,
         )

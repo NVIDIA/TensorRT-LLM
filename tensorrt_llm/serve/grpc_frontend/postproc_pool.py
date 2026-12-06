@@ -21,10 +21,10 @@ import queue
 import sys
 import time
 import traceback
-from collections.abc import AsyncIterator, Callable, Iterable, Sequence
-from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, TypeVar, cast
+from collections.abc import AsyncIterator, Callable, Sequence
+from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, Protocol, TypeVar, cast
 
-from .postproc_dispatch import PostprocResultView, postprocess_step
+from .postproc_dispatch import PostprocResultView, postprocess_step, run_hook
 
 if TYPE_CHECKING:
     from tensorrt_llm.executor.postprocessor_hook import PostProcessorHook
@@ -55,6 +55,66 @@ class _WorkerCompletionOutput(Protocol):
     _last_token_ids_len: int
     _last_logprobs_len: int
     _postprocess_result: object
+    _spec_dec_counters: object
+
+
+class _WorkerSpecDecCounters(NamedTuple):
+    """Lightweight spec-decode counters matching ``executor.result._SpecDecCounters``."""
+
+    per_pos_drafted: list[int] | None = None
+    per_pos_accepted: list[int] | None = None
+    spec_dec_totals: tuple[int, int] | None = None
+
+
+def _int_list_or_none(value: object) -> list[int] | None:
+    if not isinstance(value, (list, tuple)):
+        return None
+    return [int(x) for x in value if isinstance(x, (int, float)) and not isinstance(x, bool)]
+
+
+def _build_worker_spec_dec_counters(raw: dict[str, object]) -> _WorkerSpecDecCounters | None:
+    """Convert plain-data ``PPOutputFinished.spec_dec_counters`` for ``_build_spec_decode_stats``."""
+    raw_drafted = raw.get("per_pos_drafted")
+    if raw_drafted is None:
+        raw_drafted = raw.get("drafted_per_pos")
+    raw_accepted = raw.get("per_pos_accepted")
+    if raw_accepted is None:
+        raw_accepted = raw.get("accepted_per_pos")
+    per_pos_drafted = _int_list_or_none(raw_drafted)
+    per_pos_accepted = _int_list_or_none(raw_accepted)
+
+    raw_totals = raw.get("spec_dec_totals")
+    totals: tuple[int, int] | None = None
+    if (
+        isinstance(raw_totals, (list, tuple))
+        and len(raw_totals) == 2
+        and isinstance(raw_totals[0], (int, float))
+        and not isinstance(raw_totals[0], bool)
+        and isinstance(raw_totals[1], (int, float))
+        and not isinstance(raw_totals[1], bool)
+    ):
+        totals = (int(raw_totals[0]), int(raw_totals[1]))
+    else:
+        tot_a = raw.get("total_accepted")
+        tot_d = raw.get("total_drafted")
+        if tot_a is not None or tot_d is not None:
+            totals = (
+                int(tot_a)
+                if isinstance(tot_a, (int, float)) and not isinstance(tot_a, bool)
+                else 0,
+                int(tot_d)
+                if isinstance(tot_d, (int, float)) and not isinstance(tot_d, bool)
+                else 0,
+            )
+        elif per_pos_accepted is not None and per_pos_drafted is not None:
+            totals = (sum(per_pos_accepted), sum(per_pos_drafted))
+    if not totals and not per_pos_drafted and not per_pos_accepted:
+        return None
+    return _WorkerSpecDecCounters(
+        per_pos_drafted=per_pos_drafted,
+        per_pos_accepted=per_pos_accepted,
+        spec_dec_totals=totals,
+    )
 
 
 __all__ = [
@@ -93,6 +153,9 @@ logger = logging.getLogger(__name__)
 
 # Maximum unacknowledged events per request before raising PostprocOverflowError.
 POSTPROC_PENDING_EVENT_LIMIT = 4096
+
+# Batch threshold for emitting lightweight ack-only PPResults during non-streaming or held steps.
+_ACK_ONLY_BATCH_SIZE = 64
 
 # Allowed module prefix for postprocessors imported by dotted path in worker processes.
 POST_PROCESSOR_MODULE_PREFIX = "tensorrt_llm.serve."
@@ -314,9 +377,10 @@ class PPUsage:
 
 @dataclasses.dataclass(frozen=True)
 class PPPromptInfo:
-    """Prompt token logprobs sent once before generated tokens."""
+    """Prompt token logprobs (and optional expanded prompt length) sent before generated tokens."""
 
     token_logprobs: tuple[PPTokenLogprob, ...] = ()
+    num_prompt_tokens: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -340,6 +404,7 @@ class PPOutputFinished:
     stop_token_ids: tuple[int, ...] = ()
     stop_trimmed: bool = False
     usage: PPUsage | None = None
+    spec_dec_counters: dict[str, object] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -406,6 +471,8 @@ class PPResult:
     is_final: bool
     stop_hit: tuple[int, ...] | None = None
     usage_fix: PPUsage | None = None
+    acked_events: int = 1
+    ack_only: bool = False
 
 
 PPMessage = PPOpen | PPEvent | PPClose | PPResult
@@ -459,6 +526,15 @@ class StepJoiner:
         self._max_tokens = list(max_tokens)
         self._tokens_received = [0] * len(assembler.outputs)
         self._held_starts: list[tuple[int, int, int]] | None = None
+        self._held_events: int = 0
+
+    @property
+    def has_held(self) -> bool:
+        return self._held_starts is not None
+
+    @property
+    def held_events(self) -> int:
+        return self._held_events
 
     def apply(self, event: PPEngineEvent) -> bool:
         changed = self.assembler.apply(event)
@@ -471,6 +547,10 @@ class StepJoiner:
                 (output._last_text_len, output._last_token_ids_len, output._last_logprobs_len)
                 for output in self.assembler.outputs
             ]
+            self._held_events = 1
+        else:
+            if not isinstance(event, PPPromptInfo):
+                self._held_events += 1
         if self._finish_due():
             return False
         self.release()
@@ -484,11 +564,16 @@ class StepJoiner:
             output._last_token_ids_len = token_ids
             output._last_logprobs_len = logprobs
         self._held_starts = None
+        self._held_events = 0
         return True
 
     def _finish_due(self) -> bool:
         return any(
-            output.finish_reason is None and limit is not None and received >= limit
+            output.finish_reason is None
+            and (
+                (limit is not None and received >= limit)
+                or self.assembler._may_omit_chat_eos_token(output)
+            )
             for output, limit, received in zip(
                 self.assembler.outputs, self._max_tokens, self._tokens_received
             )
@@ -530,21 +615,30 @@ class _WorkerResponseAssembler:
         tokenizer: object,
         num_outputs: int,
         engine_stop_texts: bool = False,
+        has_hook: bool = False,
     ) -> None:
         from tensorrt_llm.llmapi.engine_client.grpc.errors import make_completion_output
 
+        self.sampling_params = sampling_params
         self.outputs: list[_WorkerCompletionOutput] = [
             cast("_WorkerCompletionOutput", make_completion_output(i)) for i in range(num_outputs)
         ]
         self._held: list[tuple[list[int], list[object]]] = [([], []) for _ in range(num_outputs)]
         self.cached_tokens = 0
+        self.prompt_tokens: int | None = None
         self._usage_seen = False
         self._engine_stop = bool(engine_stop_texts)
+        self._has_hook = bool(has_hook)
         self._include_stop = bool(getattr(sampling_params, "include_stop_str_in_output", False))
-        self._detokenize = bool(getattr(sampling_params, "detokenize", True))
+        # Detokenize whenever a post_processor_hook is configured so clients cannot bypass text
+        # guardrails via detokenize=False (matches tensorrt_llm/executor/result.py:1115-1120).
+        self._detokenize = bool(getattr(sampling_params, "detokenize", True)) or self._has_hook
         self._skip_special = bool(getattr(sampling_params, "skip_special_tokens", True))
         self._spaces_between = bool(getattr(sampling_params, "spaces_between_special_tokens", True))
         self._ignore_eos = bool(getattr(sampling_params, "ignore_eos", False))
+        self._omit_chat_eos = bool(getattr(sampling_params, "_omit_chat_eos", False))
+        raw_end_id = getattr(sampling_params, "end_id", None)
+        self._end_id: int | None = None if raw_end_id is None else int(raw_end_id)
         raw_stop = getattr(sampling_params, "stop", None)
         if self._ignore_eos or raw_stop is None:
             self._stop: tuple[str, ...] = ()
@@ -590,28 +684,35 @@ class _WorkerResponseAssembler:
         if isinstance(event, PPTokenDelta):
             return self._apply_tokens(event)
         if isinstance(event, (PPOutputFinished, PPPrefillReady)):
-            if event.usage is not None and not self._usage_seen:
-                self._usage_seen = True
-                self.cached_tokens = event.usage.cached_prompt_tokens or 0
+            if event.usage is not None:
+                if not self._usage_seen:
+                    self._usage_seen = True
+                    self.cached_tokens = event.usage.cached_prompt_tokens or 0
+                if event.usage.prompt_tokens > 0:
+                    self.prompt_tokens = int(event.usage.prompt_tokens)
             if isinstance(event, PPPrefillReady):
                 return self._apply_prefill_ready(event)
             return self._apply_finished(event)
         if isinstance(event, PPPromptInfo):
+            if event.num_prompt_tokens is not None and event.num_prompt_tokens > 0:
+                self.prompt_tokens = int(event.num_prompt_tokens)
             self._apply_prompt(event)
         return False
 
-    def finish_cancelled(self) -> None:
-        self._start_step()
+    def finish_cancelled(self, *, reset_step: bool = True, flush_unvetted: bool = True) -> None:
+        if reset_step:
+            self._start_step()
         for index, (output, detok) in enumerate(zip(self.outputs, self._detokenizers)):
             if output.finish_reason is not None:
                 continue
-            if detok is not None:
-                delta = detok.finish()
-                output.text += delta.text
-                if delta.stop is not None and not self._engine_stop:
-                    self._end_at_stop(index, delta.stop)
-                    continue
-            self._release_tokens(index, 0)
+            if flush_unvetted:
+                if detok is not None:
+                    delta = detok.finish()
+                    output.text += delta.text
+                    if delta.stop is not None and not self._engine_stop:
+                        self._end_at_stop(index, delta.stop)
+                        continue
+                self._release_tokens(index, 0)
             output.finish_reason = "cancelled"
 
     def _detokenizer(self, index: int) -> IncrementalDetokenizer | None:
@@ -692,6 +793,57 @@ class _WorkerResponseAssembler:
                 )
         return True
 
+    def _tokenizer_eos_token_ids(self) -> set[int]:
+        hf_tok = getattr(self._tokenizer, "tokenizer", None) or self._tokenizer
+        raw = getattr(hf_tok, "eos_token_id", None) if hf_tok is not None else None
+        if isinstance(raw, (list, tuple)):
+            return {int(x) for x in raw if isinstance(x, int) and not isinstance(x, bool)}
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return {int(raw)}
+        return set()
+
+    def _may_omit_chat_eos_token(self, output: _WorkerCompletionOutput) -> bool:
+        if (
+            not self._omit_chat_eos
+            or self._skip_special
+            or self._include_stop
+            or self._ignore_eos
+            or not output.token_ids
+        ):
+            return False
+        tok_eos_ids = self._tokenizer_eos_token_ids()
+        if self._end_id is not None and tok_eos_ids:
+            if self._end_id not in tok_eos_ids:
+                return False
+            return output.token_ids[-1] == self._end_id
+        if tok_eos_ids:
+            return output.token_ids[-1] in tok_eos_ids
+        if self._end_id is not None:
+            return output.token_ids[-1] == self._end_id
+        return False
+
+    def _should_omit_chat_eos(
+        self, event: PPOutputFinished, output: _WorkerCompletionOutput
+    ) -> bool:
+        if (
+            not self._omit_chat_eos
+            or self._skip_special
+            or self._include_stop
+            or event.reason != "stop"
+            or event.stop_token_id is not None
+            or event.stop_text is not None
+            or event.eos_token_id is None
+            or not output.token_ids
+        ):
+            return False
+        eos_id = int(event.eos_token_id)
+        if self._end_id is not None and eos_id != self._end_id:
+            return False
+        tok_eos_ids = self._tokenizer_eos_token_ids()
+        if tok_eos_ids and eos_id not in tok_eos_ids:
+            return False
+        return output.token_ids[-1] == eos_id
+
     def _trim_trailing_stop(
         self,
         output: _WorkerCompletionOutput,
@@ -700,9 +852,9 @@ class _WorkerResponseAssembler:
         stop_text: str | None,
         stop_token_ids: tuple[int, ...],
         redecode_text: bool,
-    ) -> None:
+    ) -> bool:
         if self._include_stop:
-            return
+            return False
         seq_tokens = stop_token_ids
         if not seq_tokens and stop_token_id is not None:
             seq_tokens = (int(stop_token_id),)
@@ -717,12 +869,15 @@ class _WorkerResponseAssembler:
                 output._last_token_ids_len = min(output._last_token_ids_len, len(output.token_ids))
                 output._last_logprobs_len = min(output._last_logprobs_len, len(output.logprobs))
                 trimmed = True
+        redecoded = False
         if redecode_text and self._detokenize:
             if isinstance(stop_text, str) and stop_text:
                 if output.text.endswith(stop_text):
                     output.text = output.text[: -len(stop_text)]
+                    redecoded = True
                 elif stop_text in output.text:
                     output.text = output.text.rsplit(stop_text, 1)[0]
+                    redecoded = True
                 elif trimmed:
                     output.text = _decode_fallback(
                         self._tokenizer,
@@ -730,6 +885,7 @@ class _WorkerResponseAssembler:
                         skip_special_tokens=self._skip_special,
                         spaces_between_special_tokens=self._spaces_between,
                     )
+                    redecoded = True
             elif trimmed:
                 output.text = _decode_fallback(
                     self._tokenizer,
@@ -737,18 +893,27 @@ class _WorkerResponseAssembler:
                     skip_special_tokens=self._skip_special,
                     spaces_between_special_tokens=self._spaces_between,
                 )
+                redecoded = True
             output._last_text_len = min(output._last_text_len, len(output.text))
+        return redecoded
 
     def _apply_finished(self, event: PPOutputFinished) -> bool:
         output = self.outputs[event.output_index]
         if output.finish_reason is not None:
             return False
         self._start_step()
+        if event.spec_dec_counters is not None:
+            output._spec_dec_counters = _build_worker_spec_dec_counters(event.spec_dec_counters)
         detok = self._detokenizers[event.output_index]
+        detok_stopped = False
         if detok is not None:
             delta = detok.finish()
             output.text += delta.text
-            if delta.stop is not None and not (self._engine_stop and event.reason == "cancelled"):
+            if (
+                delta.stop is not None
+                and event.stop_token_id is None
+                and not (self._engine_stop and event.reason == "cancelled")
+            ):
                 self._end_at_stop(event.output_index, delta.stop)
                 # Under engine_stop=True, IncrementalDetokenizer.finish() reports num_stop_tokens=0
                 # (it trims text only); also trim trailing stop token_ids/logprobs when supplied.
@@ -756,17 +921,19 @@ class _WorkerResponseAssembler:
                     not self._include_stop
                     and not event.stop_trimmed
                     and self._engine_stop
-                    and (event.stop_token_ids or event.stop_token_id is not None)
+                    and event.stop_token_ids
                 ):
                     self._trim_trailing_stop(
                         output,
-                        stop_token_id=event.stop_token_id,
+                        stop_token_id=None,
                         stop_text=event.stop_text,
                         stop_token_ids=event.stop_token_ids,
                         redecode_text=False,
                     )
                 return True
+            detok_stopped = delta.stop is not None
         self._release_tokens(event.output_index, 0)
+        text_redecoded = False
         if (
             not self._include_stop
             and not event.stop_trimmed
@@ -776,11 +943,34 @@ class _WorkerResponseAssembler:
                 or event.stop_token_ids
             )
         ):
-            self._trim_trailing_stop(
+            text_redecoded = self._trim_trailing_stop(
                 output,
                 stop_token_id=event.stop_token_id,
                 stop_text=event.stop_text,
                 stop_token_ids=event.stop_token_ids,
+                redecode_text=True,
+            )
+        if (
+            detok_stopped
+            and event.stop_token_id is not None
+            and not text_redecoded
+            and self._detokenize
+        ):
+            # detok.finish() cut text at a stop string even though the engine explicitly stopped
+            # on stop_token_id; restore decoded text matching output.token_ids.
+            output.text = _decode_fallback(
+                self._tokenizer,
+                output.token_ids,
+                skip_special_tokens=self._skip_special,
+                spaces_between_special_tokens=self._spaces_between,
+            )
+            output._last_text_len = min(output._last_text_len, len(output.text))
+        if self._should_omit_chat_eos(event, output) and event.eos_token_id is not None:
+            self._trim_trailing_stop(
+                output,
+                stop_token_id=event.eos_token_id,
+                stop_text=None,
+                stop_token_ids=(int(event.eos_token_id),),
                 redecode_text=True,
             )
         output.finish_reason = event.reason
@@ -788,6 +978,8 @@ class _WorkerResponseAssembler:
             output.stop_reason = event.stop_token_id
         elif event.stop_text is not None:
             output.stop_reason = event.stop_text
+        elif event.eos_token_id is not None:
+            output.stop_reason = event.eos_token_id
         return True
 
     def _apply_prefill_ready(self, event: PPPrefillReady) -> bool:
@@ -855,13 +1047,18 @@ class _RequestRecord:
             tokenizer=tokenizer,
             num_outputs=message.n,
             engine_stop_texts=message.detok.engine_stop,
+            has_hook=hook is not None,
         )
         self._abort_requested = False
         self.result = PostprocResultView(
-            message.request_id, self.assembler.outputs, abort=self._request_abort
+            message.request_id,
+            self.assembler.outputs,
+            abort=self._request_abort,
+            sampling_params=message.sampling_params,
         )
         self.final = False
         self._stop_hit: list[int] = []
+        self._unacked_events: int = 0
         max_tokens = message.max_tokens
         if max_tokens is None:
             max_tokens = (getattr(message.sampling_params, "max_tokens", None),) * message.n
@@ -870,10 +1067,23 @@ class _RequestRecord:
     def _request_abort(self) -> None:
         self._abort_requested = True
 
+    def _consume_acked_events(self) -> int:
+        acked = self._unacked_events
+        self._unacked_events = 0
+        return acked
+
     def on_event(self, event: PPEngineEvent) -> PPResult | None:
+        if not isinstance(event, PPPromptInfo):
+            self._unacked_events += 1
         before = [output.finish_reason for output in self.assembler.outputs]
         changed = self._steps.apply(event)
         self.result.cached_tokens = self.assembler.cached_tokens
+        if (
+            self.args is not None
+            and self.assembler.prompt_tokens is not None
+            and self.assembler.prompt_tokens > 0
+        ):
+            setattr(self.args, "num_prompt_tokens", int(self.assembler.prompt_tokens))
         finished_index = event.output_index if isinstance(event, PPOutputFinished) else None
         for output, previous in zip(self.assembler.outputs, before):
             if (
@@ -902,21 +1112,65 @@ class _RequestRecord:
             return None
         done = closing or self.assembler.finished
         if not done and self.streaming and not changed:
+            if self._unacked_events > 0 and (
+                not self._steps.has_held or self._unacked_events >= _ACK_ONLY_BATCH_SIZE
+            ):
+                return PPResult(
+                    self.request_id,
+                    None,
+                    False,
+                    acked_events=self._consume_acked_events(),
+                    ack_only=True,
+                )
             return None
         stop_hit = tuple(self._stop_hit) or None
         self._stop_hit = []
         if not done and not self.streaming:
-            return PPResult(self.request_id, None, False, stop_hit=stop_hit) if stop_hit else None
+            if stop_hit:
+                return PPResult(
+                    self.request_id,
+                    None,
+                    False,
+                    stop_hit=stop_hit,
+                    acked_events=self._consume_acked_events(),
+                )
+            if self._unacked_events >= _ACK_ONLY_BATCH_SIZE:
+                return PPResult(
+                    self.request_id,
+                    None,
+                    False,
+                    acked_events=self._consume_acked_events(),
+                    ack_only=True,
+                )
+            return None
         self.result._done = done
-        chunks = self._postprocess()
-        if self._abort_requested and not self.result._done:
+        if self.hook is not None:
+            run_hook(self.result, self.hook, streaming=self.streaming)
+            if self._abort_requested and not self.assembler.finished:
+                # A TERMINATE verdict sets result._done=True while sibling outputs (n > 1) may
+                # still have finish_reason=None; finalize unfinished siblings without flushing
+                # unvetted decoder text before formatting the final response/chunks.
+                self.assembler.finish_cancelled(reset_step=False, flush_unvetted=False)
+                self.result._done = True
+            chunks = self.post_processor(self.result, self.args)
+        else:
+            chunks = self._postprocess()
+        if self._abort_requested and (not self.result._done or not self.assembler.finished):
             self.assembler.finish_cancelled()
             self.result._done = True
             final_chunks = self._postprocess()
-            assert isinstance(chunks, Iterable) and isinstance(final_chunks, Iterable)
-            chunks = [*chunks, *final_chunks]
+            if isinstance(chunks, (list, tuple)) and isinstance(final_chunks, (list, tuple)):
+                chunks = [*chunks, *final_chunks]
+            else:
+                chunks = final_chunks
         self.final = self.result._done
-        return PPResult(self.request_id, chunks, self.final, stop_hit=stop_hit)
+        return PPResult(
+            self.request_id,
+            chunks,
+            self.final,
+            stop_hit=stop_hit,
+            acked_events=self._consume_acked_events(),
+        )
 
     def _postprocess(self) -> object:
         return postprocess_step(
@@ -969,23 +1223,43 @@ class _ProtocolHandlerFactory:
 
     def __call__(self) -> Callable[[PostprocWorkItem], PostprocResult | None]:
         tokenizer = self._tokenizer_spec.load() if self._tokenizer_spec is not None else None
-        hook = None
+        hook: PostProcessorHook | None = None
+        end_hook_fn: Callable[[PostProcessorHook | None, int, str], None] | None = None
         if self._hook_path:
-            from tensorrt_llm.executor.postprocessor_hook import load_post_processor_hook
+            from tensorrt_llm.executor.postprocessor_hook import (
+                end_post_processor_hook,
+                load_post_processor_hook,
+            )
 
             hook = load_post_processor_hook(self._hook_path)
+            end_hook_fn = end_post_processor_hook
         records: dict[str, _RequestRecord] = {}
+
+        def _notify_hook_end(request_id: object, reason: str) -> None:
+            if hook is not None and end_hook_fn is not None:
+                end_hook_fn(hook, cast("int", request_id), reason)
+
+        def _drop_record(request_id: str, reason: str) -> None:
+            dropped = records.pop(request_id, None)
+            if dropped is not None:
+                _notify_hook_end(dropped.result.id, reason)
 
         def _handle_item(item: PostprocWorkItem) -> PostprocResult | None:
             msg = item.payload
             if isinstance(msg, PPOpen):
+                if msg.request_id in records:
+                    _drop_record(msg.request_id, "cancelled")
                 records[msg.request_id] = _RequestRecord(msg, tokenizer, hook)
                 return None
             if isinstance(msg, PPEvent):
                 rec = records.get(msg.request_id)
                 if rec is None:
                     return None
-                pp_res = rec.on_event(msg.event)
+                try:
+                    pp_res = rec.on_event(msg.event)
+                except Exception:
+                    _drop_record(msg.request_id, "postprocessing_error")
+                    raise
                 if rec.final:
                     records.pop(msg.request_id, None)
                 if pp_res is None:
@@ -995,8 +1269,14 @@ class _ProtocolHandlerFactory:
                 rec = records.get(msg.request_id)
                 if rec is None:
                     return None
-                pp_res = rec.on_close(msg.reason)
+                try:
+                    pp_res = rec.on_close(msg.reason)
+                except Exception:
+                    _drop_record(msg.request_id, "postprocessing_error")
+                    raise
                 records.pop(msg.request_id, None)
+                if msg.reason == "cancelled":
+                    _notify_hook_end(rec.result.id, "cancelled")
                 if pp_res is None:
                     return None
                 return PostprocResult(handle=item.handle, output=pp_res, is_final=pp_res.is_final)
@@ -1168,7 +1448,7 @@ class _ProtocolPostprocSession:
             raise PostprocWorkerError(f"Postproc session {self.request_id!r} has already failed")
         if self._closed or self._ended:
             return
-        if self._streaming and not isinstance(event, PPPromptInfo):
+        if not isinstance(event, PPPromptInfo):
             if self._pending >= POSTPROC_PENDING_EVENT_LIMIT:
                 err = PostprocOverflowError(
                     f"postprocessing fell {self._pending} events behind on one request"
@@ -1196,15 +1476,19 @@ class _ProtocolPostprocSession:
     async def __aiter__(self) -> AsyncIterator[PPResult]:
         try:
             async for res in self._raw:
-                self._pending = max(0, self._pending - 1)
                 pp_res = res.output
                 if isinstance(pp_res, PPResult):
+                    acked = max(0, int(pp_res.acked_events))
+                    self._pending = max(0, self._pending - acked)
+                    if pp_res.ack_only and not pp_res.is_final:
+                        continue
                     if pp_res.is_final:
                         self._ended = True
                     yield pp_res
                     if pp_res.is_final:
                         return
                 else:
+                    self._pending = max(0, self._pending - 1)
                     if res.is_final:
                         self._ended = True
                     yield PPResult(self.request_id, pp_res, res.is_final)
@@ -1212,6 +1496,36 @@ class _ProtocolPostprocSession:
                         return
         finally:
             self._ended = True
+
+
+def _reap_worker_proc(
+    proc: multiprocessing.process.BaseProcess,
+    *,
+    join_timeout: float = 2.0,
+    term_timeout: float = 1.0,
+) -> None:
+    """Cleanly join, terminate, and if needed kill a worker process before dropping its handle."""
+    try:
+        if proc.is_alive():
+            proc.join(join_timeout)
+        else:
+            proc.join(0)
+    except Exception:
+        pass
+    try:
+        if proc.is_alive():
+            proc.terminate()
+            proc.join(term_timeout)
+    except Exception:
+        pass
+    try:
+        if proc.is_alive():
+            kill = getattr(proc, "kill", None)
+            if callable(kill):
+                kill()
+                proc.join(term_timeout)
+    except Exception:
+        pass
 
 
 class PostprocPool:
@@ -1408,6 +1722,74 @@ class PostprocPool:
         except Exception as exc:
             raise PostprocWorkerError(f"Postproc worker {shard} enqueue failed: {exc}") from exc
 
+    def _shutdown_workers_sync(self) -> None:
+        """Terminate and join all remaining worker processes and close pool queues."""
+        procs = list(self._procs)
+        in_queues = list(self._in_queues)
+        out_queue = self._out_queue
+        ctrl_queue = self._ctrl_queue
+        self._procs.clear()
+        self._in_queues.clear()
+        self._worker_ready.clear()
+        self._out_queue = None
+        self._ctrl_queue = None
+
+        for inq in in_queues:
+            try:
+                inq.put_nowait(None)
+            except Exception:
+                pass
+        join_deadline = time.monotonic() + 2.0
+        for proc in procs:
+            remaining = max(0.0, join_deadline - time.monotonic())
+            try:
+                if proc.is_alive():
+                    proc.join(remaining)
+                else:
+                    proc.join(0)
+            except Exception:
+                pass
+        for proc in procs:
+            try:
+                if proc.is_alive():
+                    proc.terminate()
+            except Exception:
+                pass
+        term_deadline = time.monotonic() + 1.0
+        for proc in procs:
+            remaining = max(0.0, term_deadline - time.monotonic())
+            try:
+                if proc.is_alive():
+                    proc.join(remaining)
+            except Exception:
+                pass
+        for proc in procs:
+            try:
+                if proc.is_alive():
+                    kill = getattr(proc, "kill", None)
+                    if callable(kill):
+                        kill()
+            except Exception:
+                pass
+        kill_deadline = time.monotonic() + 1.0
+        for proc in procs:
+            remaining = max(0.0, kill_deadline - time.monotonic())
+            try:
+                if proc.is_alive():
+                    proc.join(remaining)
+            except Exception:
+                pass
+        for q in (*in_queues, out_queue, ctrl_queue):
+            if q is not None:
+                try:
+                    q.close()
+                except Exception:
+                    pass
+                try:
+                    q.cancel_join_thread()
+                except Exception:
+                    pass
+
     def _handle_dead_worker(
         self,
         wid: int,
@@ -1416,14 +1798,13 @@ class PostprocPool:
         error_message: str | None = None,
     ) -> None:
         """Fail sessions on dead shard *wid* and respawn its worker subject to rate limiting."""
+        if not (0 <= wid < len(self._procs)):
+            return
         proc = self._procs[wid]
-        exitcode = proc.exitcode
         if wid < len(self._worker_ready):
             self._worker_ready[wid] = False
-        try:
-            proc.join(0)
-        except Exception:
-            pass
+        _reap_worker_proc(proc, join_timeout=2.0, term_timeout=1.0)
+        exitcode = proc.exitcode
         fail_msg = (
             error_message
             if error_message
@@ -1462,6 +1843,7 @@ class PostprocPool:
                 self._respawn_window_s,
             )
             self._closed = True
+            self._startup_init_failed.clear()
             for handle, sess in list(self._sessions.items()):
                 if exclude_handles and handle in exclude_handles:
                     continue
@@ -1471,6 +1853,7 @@ class PostprocPool:
                     else f"PostprocPool closed after repeated crashes on worker {wid}"
                 )
             self._sessions.clear()
+            self._shutdown_workers_sync()
             return
 
         window_starts.append(now)
@@ -1489,11 +1872,13 @@ class PostprocPool:
         except Exception as exc:
             logger.error("Failed to respawn postproc worker %d: %r; closing PostprocPool", wid, exc)
             self._closed = True
+            self._startup_init_failed.clear()
             for handle, sess in list(self._sessions.items()):
                 if exclude_handles and handle in exclude_handles:
                     continue
                 sess._fail(f"Postproc worker {wid} respawn failed: {exc}")
             self._sessions.clear()
+            self._shutdown_workers_sync()
 
     def _check_dead_workers(self) -> None:
         """Detect unexpectedly dead workers, fail their active sessions, and respawn them."""
@@ -1531,6 +1916,7 @@ class PostprocPool:
         for sess in list(self._sessions.values()):
             sess._fail(error_message)
         self._sessions.clear()
+        self._shutdown_workers_sync()
 
     def _flush_deferred_startup_failures(self) -> None:
         """Recover shards whose cold-start init failure arrived before a healthy peer became ready."""
@@ -1660,14 +2046,11 @@ class PostprocPool:
                         if self._worker_ever_ready:
                             logger.error("PostprocPool worker init failure: %s", res.error)
                             try:
-                                await asyncio.to_thread(proc.join, 2.0)
-                                if proc.is_alive():
-                                    proc.terminate()
-                                    await asyncio.to_thread(proc.join, 1.0)
+                                await asyncio.to_thread(_reap_worker_proc, proc)
                             except Exception:
                                 pass
                             # Re-verify shard wid wasn't already replaced while we awaited proc.join().
-                            if self._procs[wid] is proc:
+                            if wid < len(self._procs) and self._procs[wid] is proc:
                                 self._handle_dead_worker(wid, error_message=res.error)
                             continue
                     if self._process_init_failure_sync(res):
@@ -1684,17 +2067,21 @@ class PostprocPool:
                     if res.is_final:
                         self._sessions.pop(res.handle, None)
         finally:
+            unexpected_exit = not self._closed
             self._closed = True
             self._startup_init_failed.clear()
             for sess in list(self._sessions.values()):
                 sess._fail("PostprocPool drain loop exited")
             self._sessions.clear()
+            if unexpected_exit:
+                self._shutdown_workers_sync()
 
     def _poll_out_queue(self) -> PostprocResult | None:
-        if self._out_queue is None:
+        out_q = self._out_queue
+        if out_q is None:
             return None
         try:
-            res: PostprocResult = self._out_queue.get(timeout=0.05)
+            res: PostprocResult = out_q.get(timeout=0.05)
             return res
         except queue.Empty:
             return None
@@ -1710,7 +2097,9 @@ class PostprocPool:
             and not self._in_queues
             and self._out_queue is None
             and self._ctrl_queue is None
+            and (self._drain_task is None or self._drain_task.done())
         ):
+            self._drain_task = None
             return
         if self._drain_task is not None and not self._drain_task.done():
             self._drain_task.cancel()
@@ -1725,18 +2114,20 @@ class PostprocPool:
             except Exception:
                 pass
         for proc in self._procs:
-            await asyncio.to_thread(proc.join, 2.0)
-            if proc.is_alive():
-                proc.terminate()
-                await asyncio.to_thread(proc.join, 1.0)
+            await asyncio.to_thread(_reap_worker_proc, proc)
         for q in (*self._in_queues, self._out_queue, self._ctrl_queue):
             if q is not None:
                 try:
                     q.close()
                 except Exception:
                     pass
+                try:
+                    q.cancel_join_thread()
+                except Exception:
+                    pass
         self._in_queues.clear()
         self._procs.clear()
+        self._worker_ready.clear()
         self._out_queue = None
         self._ctrl_queue = None
         for sess in list(self._sessions.values()):

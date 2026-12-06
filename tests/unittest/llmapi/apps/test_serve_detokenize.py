@@ -675,3 +675,23 @@ def test_finish_without_detokenizing_holding_part_of_a_stop(
     assert detokenizer.held_tokens == 2
     assert detokenizer.finish() == DetokenizeDelta("")
     assert detokenizer.stop_match is None
+
+
+def test_spaces_between_special_tokens_false_disables_decode_stream() -> None:
+    """``spaces_between_special_tokens=False`` falls back from ``DecodeStream`` to preserve compact special tokens."""
+    backend_tok = Tokenizer(
+        WordLevel({"<|open|>": 0, "tools": 1, "<|sep|>": 2, "<unk>": 3}, unk_token="<unk>")
+    )
+    backend_tok.decoder = Sequence([ByteFallback(), Fuse()])
+    backend_tok.add_special_tokens(["<|open|>", "<|sep|>"])
+    tok = TransformersTokenizer(PreTrainedTokenizerFast(tokenizer_object=backend_tok))
+
+    detok_compact = IncrementalDetokenizer(
+        tok, skip_special_tokens=False, spaces_between_special_tokens=False
+    )
+    assert detok_compact._use_decode_stream is False
+    text_compact = "".join(_run(detok_compact, [[0], [1], [2]]))
+    assert text_compact == tok.decode(
+        [0, 1, 2], skip_special_tokens=False, spaces_between_special_tokens=False
+    )
+    assert text_compact == "<|open|>tools<|sep|>"

@@ -36,6 +36,19 @@ HEALTH_SERVICE_LIVENESS = "liveness"
 HEALTH_SERVICE_READINESS = "readiness"
 HEALTH_SERVICE_INFERENCE_ALIAS = "inference"
 
+_SCHEDULER_MODE_ENUM_TO_STR: dict[int, str] = {
+    pb.stats_pb2.SCHEDULER_MODE_NON_OVERLAP: "non_overlap",
+    pb.stats_pb2.SCHEDULER_MODE_OVERLAP: "overlap",
+}
+
+_REQUEST_STAGE_ENUM_TO_STR: dict[int, str] = {
+    pb.stats_pb2.REQUEST_STAGE_QUEUED: "QUEUED",
+    pb.stats_pb2.REQUEST_STAGE_ENCODER_IN_PROGRESS: "ENCODER_IN_PROGRESS",
+    pb.stats_pb2.REQUEST_STAGE_CONTEXT_IN_PROGRESS: "CONTEXT_IN_PROGRESS",
+    pb.stats_pb2.REQUEST_STAGE_GENERATION_IN_PROGRESS: "GENERATION_IN_PROGRESS",
+    pb.stats_pb2.REQUEST_STAGE_GENERATION_COMPLETE: "GENERATION_COMPLETE",
+}
+
 
 def _kv_cache_stats_to_dict(kv: ProtoMessage) -> dict[str, int | float]:
     return {
@@ -72,10 +85,10 @@ def iteration_stats_proto_to_native(stat: ProtoMessage) -> dict[str, object]:
         "maxNumActiveRequests": int(stat.max_num_active_requests),
         "maxBatchSizeStatic": int(stat.max_batch_size_static),
         "maxBatchSizeTunerRecommended": int(stat.max_batch_size_tuner_recommended),
-        "maxBatchSizeRuntimeEffective": int(stat.max_batch_size_runtime),
+        "maxBatchSizeRuntime": int(stat.max_batch_size_runtime),
         "maxNumTokensStatic": int(stat.max_num_tokens_static),
         "maxNumTokensTunerRecommended": int(stat.max_num_tokens_tuner_recommended),
-        "maxNumTokensRuntimeEffective": int(stat.max_num_tokens_runtime),
+        "maxNumTokensRuntime": int(stat.max_num_tokens_runtime),
         "gpuMemUsage": int(stat.gpu_mem_usage_bytes),
         "cpuMemUsage": int(stat.cpu_mem_usage_bytes),
         "pinnedMemUsage": int(stat.pinned_mem_usage_bytes),
@@ -122,13 +135,18 @@ def iteration_stats_proto_to_native(stat: ProtoMessage) -> dict[str, object]:
             "draftOverhead": float(sd.draft_overhead),
         }
     if stat.HasField("host_step_ms"):
-        out["hostStepMS"] = float(stat.host_step_ms)
+        out["hostStepTimeMS"] = float(stat.host_step_ms)
     if stat.HasField("prev_device_step_ms"):
-        out["prevDeviceStepMS"] = float(stat.prev_device_step_ms)
+        out["prevDeviceStepTimeMS"] = float(stat.prev_device_step_ms)
     if stat.HasField("gpu_forward_ms"):
-        out["gpuForwardMS"] = float(stat.gpu_forward_ms)
+        out["gpuForwardTimeMS"] = float(stat.gpu_forward_ms)
+    sched_mode = _SCHEDULER_MODE_ENUM_TO_STR.get(int(stat.scheduler_mode))
+    if sched_mode is not None:
+        out["schedulerMode"] = sched_mode
     if stat.HasField("rank"):
-        out["rank"] = int(stat.rank)
+        rank_val = int(stat.rank)
+        out["rank"] = rank_val
+        out["attentionDpRank"] = rank_val
     if stat.HasField("kv_iter_stats_json") and stat.kv_iter_stats_json:
         try:
             out["kvCacheIterationStats"] = json.loads(stat.kv_iter_stats_json.decode("utf-8"))
@@ -139,7 +157,7 @@ def iteration_stats_proto_to_native(stat: ProtoMessage) -> dict[str, object]:
         for rs in stat.request_stats:
             entry: dict[str, object] = {
                 "id": int(rs.engine_request_id),
-                "stage": int(rs.stage),
+                "stage": _REQUEST_STAGE_ENUM_TO_STR.get(int(rs.stage), "UNSPECIFIED"),
                 "contextPrefillPosition": int(rs.context_prefill_position),
                 "numGeneratedTokens": int(rs.num_generated_tokens),
                 "avgNumDecodedTokensPerIter": float(rs.avg_decoded_tokens_per_iter),
@@ -385,8 +403,15 @@ class ControlClient:
         if from_event_id is not None:
             req.from_event_id = int(from_event_id)
         call = self._stub.SubscribeKvEvents(req, timeout=timeout)
-        async for batch in call:
-            yield batch
+        try:
+            async for batch in call:
+                yield batch
+        except BaseException:
+            try:
+                call.cancel()
+            except Exception:
+                pass
+            raise
 
     # --- CTL-07 GetKvEvents ---------------------------------------------------
 
@@ -580,6 +605,7 @@ class ControlClient:
         if not info.HasField("blob"):
             return []
 
+        blob_timeout: float | None = float(timeout) if timeout is not None else None
         bc = (
             blob_client
             if blob_client is not None
@@ -591,7 +617,6 @@ class ControlClient:
         )
         loc = info.blob
         blob_sid = int(info.blob_session_id)
-        eff_timeout = self._eff_timeout(timeout)
         try:
             raw = await bc.fetch_blob(
                 int(loc.blob_id),
@@ -599,7 +624,7 @@ class ControlClient:
                 length=int(loc.size),
                 session_id=blob_sid,
                 expected_digest=bytes(loc.digest) if loc.digest else b"",
-                timeout=eff_timeout,
+                timeout=blob_timeout,
             )
         finally:
             if release_blob and int(loc.blob_id) != 0:
@@ -607,7 +632,7 @@ class ControlClient:
                     await bc.release_blobs(
                         blob_ids=[int(loc.blob_id)],
                         session_id=blob_sid,
-                        timeout=eff_timeout,
+                        timeout=blob_timeout,
                     )
                 except (grpc.aio.AioRpcError, EngineClientError):
                     pass

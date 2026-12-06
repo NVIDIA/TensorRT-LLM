@@ -11,7 +11,9 @@ import math
 import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from urllib.parse import urlparse
 
+from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
@@ -526,6 +528,9 @@ class CapabilityCache:
 
         # Prompt length & token-id range vs CAP-01/CAP-02 (pure text / preprocessed; media expands on engine)
         mm_mode = req.mm.mode if req.HasField("mm") else pb.request_pb2.MULTIMODAL_MODE_NONE
+        if req.encoder_input_tokens:
+            if not (caps.HasField("model") and caps.model.is_encoder_decoder):
+                raise ValueError("encoder_input_tokens is only supported on encoder-decoder models")
         if caps.HasField("model"):
             vocab_limit = int(caps.model.vocab_size) if caps.model.vocab_size > 0 else 0
             if vocab_limit > 0:
@@ -534,23 +539,27 @@ class CapabilityCache:
                         raise ValueError(
                             f"prompt token id {tok} is out of vocab range [0, {vocab_limit})"
                         )
-            if req.encoder_input_tokens and not caps.model.is_encoder_decoder:
-                raise ValueError("encoder_input_tokens is only supported on encoder-decoder models")
             cp_size = (
                 max(1, int(caps.parallel.cp))
                 if caps.HasField("parallel") and caps.parallel.cp
                 else 1
             )
             eff_prompt = len(req.prompt_tokens) // cp_size
-            if (
-                mm_mode != pb.request_pb2.MULTIMODAL_MODE_MEDIA
-                and caps.model.max_seq_len > 0
-                and eff_prompt >= caps.model.max_seq_len
-            ):
-                raise ValueError(
-                    f"This model's maximum context length is {caps.model.max_seq_len} tokens. "
-                    f"However, your messages resulted in {len(req.prompt_tokens)} tokens."
-                )
+            if mm_mode != pb.request_pb2.MULTIMODAL_MODE_MEDIA:
+                if caps.model.max_seq_len > 0 and eff_prompt >= caps.model.max_seq_len:
+                    raise ValueError(
+                        f"This model's maximum context length is {caps.model.max_seq_len} tokens. "
+                        f"However, your messages resulted in {len(req.prompt_tokens)} tokens."
+                    )
+                if (
+                    not caps.model.chunked_prefill
+                    and caps.model.max_num_tokens > 0
+                    and eff_prompt > caps.model.max_num_tokens
+                ):
+                    raise ValueError(
+                        f"prompt length {len(req.prompt_tokens)} exceeds max_num_tokens "
+                        f"{caps.model.max_num_tokens} without chunked_prefill"
+                    )
 
         # Stop params (REQ-40..46 / CAP-05)
         if not req.HasField("stop") or not req.stop.HasField("end_id"):
@@ -558,41 +567,43 @@ class CapabilityCache:
         stop = req.stop
         if stop.HasField("max_tokens") and stop.max_tokens < 1:
             raise ValueError(f"stop.max_tokens must be >= 1, got {stop.max_tokens}")
-        if caps.HasField("stop"):
-            sc = caps.stop
-            if stop.HasField("min_tokens") and stop.min_tokens > 0:
-                if sc.HasField("min_tokens"):
-                    check_param_domain("stop.min_tokens", stop.min_tokens, sc.min_tokens)
-                else:
-                    raise ValueError("stop.min_tokens is not supported by this engine")
-            if stop.sequences:
-                if sc.max_sequences == 0:
-                    raise ValueError("stop.sequences is not supported by this engine")
-                if len(stop.sequences) > sc.max_sequences:
+        sc = caps.stop if caps.HasField("stop") else None
+        if stop.HasField("min_tokens"):
+            if sc is None or not sc.HasField("min_tokens"):
+                raise ValueError("stop.min_tokens is not supported by this engine")
+            check_param_domain("stop.min_tokens", stop.min_tokens, sc.min_tokens)
+        if stop.sequences:
+            max_seqs = int(sc.max_sequences) if sc is not None else 0
+            if max_seqs == 0:
+                raise ValueError("stop.sequences is not supported by this engine")
+            if len(stop.sequences) > max_seqs:
+                raise ValueError(
+                    f"stop.sequences has {len(stop.sequences)} entries, max is {max_seqs}"
+                )
+            max_seq_len_stop = int(sc.max_sequence_len) if sc is not None else 0
+            for i, seq in enumerate(stop.sequences):
+                if not seq.tokens:
+                    raise ValueError(f"stop.sequences[{i}] must be non-empty")
+                if max_seq_len_stop > 0 and len(seq.tokens) > max_seq_len_stop:
                     raise ValueError(
-                        f"stop.sequences has {len(stop.sequences)} entries, max is {sc.max_sequences}"
+                        f"stop.sequences[{i}] length {len(seq.tokens)} > max {max_seq_len_stop}"
                     )
-                if sc.max_sequence_len > 0:
-                    for i, seq in enumerate(stop.sequences):
-                        if len(seq.tokens) > sc.max_sequence_len:
-                            raise ValueError(
-                                f"stop.sequences[{i}] length {len(seq.tokens)} > max {sc.max_sequence_len}"
-                            )
-            if stop.bad_sequences:
-                if not sc.bad_sequences:
-                    raise ValueError("stop.bad_sequences is not supported by this engine")
-                max_bad = sc.max_bad_sequences or sc.max_sequences
-                if max_bad > 0 and len(stop.bad_sequences) > max_bad:
+        if stop.bad_sequences:
+            if sc is None or not sc.bad_sequences:
+                raise ValueError("stop.bad_sequences is not supported by this engine")
+            max_bad = int(sc.max_bad_sequences or sc.max_sequences)
+            if max_bad > 0 and len(stop.bad_sequences) > max_bad:
+                raise ValueError(
+                    f"stop.bad_sequences has {len(stop.bad_sequences)} entries, max is {max_bad}"
+                )
+            max_bad_len = int(sc.max_bad_sequence_len or sc.max_sequence_len)
+            for i, seq in enumerate(stop.bad_sequences):
+                if not seq.tokens:
+                    raise ValueError(f"stop.bad_sequences[{i}] must be non-empty")
+                if max_bad_len > 0 and len(seq.tokens) > max_bad_len:
                     raise ValueError(
-                        f"stop.bad_sequences has {len(stop.bad_sequences)} entries, max is {max_bad}"
+                        f"stop.bad_sequences[{i}] length {len(seq.tokens)} > max {max_bad_len}"
                     )
-                max_bad_len = sc.max_bad_sequence_len or sc.max_sequence_len
-                if max_bad_len > 0:
-                    for i, seq in enumerate(stop.bad_sequences):
-                        if len(seq.tokens) > max_bad_len:
-                            raise ValueError(
-                                f"stop.bad_sequences[{i}] length {len(seq.tokens)} > max {max_bad_len}"
-                            )
 
         # Sampling & Beam (REQ-20..35 / CAP-03, CAP-04)
         self._validate_sampling_and_beam(req)
@@ -640,10 +651,12 @@ class CapabilityCache:
         self._validate_disagg(req)
 
     def _validate_sampling_and_beam(self, req: ProtoMessage) -> None:
+        if not req.HasField("sampling"):
+            return
         caps = self._caps
-        has_sampling_cap = caps.HasField("sampling")
-        has_beam_cap = caps.HasField("beam")
-        sp = req.sampling if req.HasField("sampling") else pb.request_pb2.SamplingParams()
+        sc = caps.sampling if caps.HasField("sampling") else None
+        bc = caps.beam if caps.HasField("beam") else None
+        sp = req.sampling
 
         num_seq = int(sp.num_sequences) if sp.num_sequences else 1
         beam_w = int(sp.beam_width) if sp.beam_width else 1
@@ -656,30 +669,42 @@ class CapabilityCache:
                 "sampling.num_sequences must be 1 when sampling.use_beam_search is true"
             )
 
-        if has_sampling_cap and caps.sampling.max_num_sequences > 0:
-            if num_seq > caps.sampling.max_num_sequences:
-                raise ValueError(
-                    f"sampling.num_sequences={num_seq} exceeds engine max_num_sequences="
-                    f"{caps.sampling.max_num_sequences}"
-                )
+        max_num_seq = max(1, int(sc.max_num_sequences)) if sc is not None else 1
+        if num_seq > max_num_seq:
+            raise ValueError(
+                f"sampling.num_sequences={num_seq} exceeds engine max_num_sequences={max_num_seq}"
+            )
 
-        if has_beam_cap:
-            bc = caps.beam
+        if bc is not None:
             if use_beam_search and bc.max_beam_width <= 1:
                 raise ValueError("sampling.use_beam_search is not supported by this engine")
             if beam_w > 1 and bc.max_beam_width <= 1:
                 raise ValueError(f"sampling.beam_width={beam_w} is not supported by this engine")
-            if bc.max_beam_width > 0 and beam_w > bc.max_beam_width:
+            if beam_w > max(1, int(bc.max_beam_width)):
                 raise ValueError(
                     f"sampling.beam_width={beam_w} exceeds engine max_beam_width={bc.max_beam_width}"
                 )
-            if (
-                bc.HasField("beam_width")
-                and bc.beam_width.kind != pb.capabilities_pb2.PARAM_DOMAIN_KIND_UNSUPPORTED
-            ):
-                check_param_domain("sampling.beam_width", beam_w, bc.beam_width)
-            if sp.beam_width_array and not bc.width_array:
-                raise ValueError("sampling.beam_width_array is not supported by this engine")
+            if sp.beam_width > 0 or int(bc.max_beam_width) > 1:
+                check_param_domain(
+                    "sampling.beam_width",
+                    beam_w,
+                    bc.beam_width if bc.HasField("beam_width") else None,
+                )
+            if sp.beam_width_array:
+                if not bc.width_array:
+                    raise ValueError("sampling.beam_width_array is not supported by this engine")
+                arr = [int(a) for a in sp.beam_width_array]
+                if any(a == 0 for a in arr) or any(
+                    arr[i] > arr[i + 1] for i in range(len(arr) - 1)
+                ):
+                    raise ValueError(
+                        "sampling.beam_width_array must be positive and non-decreasing"
+                    )
+                if max(arr) > int(bc.max_beam_width):
+                    raise ValueError(
+                        f"sampling.beam_width_array max {max(arr)} exceeds engine max_beam_width="
+                        f"{bc.max_beam_width}"
+                    )
             if sp.HasField("length_penalty"):
                 check_param_domain(
                     "sampling.length_penalty",
@@ -700,17 +725,27 @@ class CapabilityCache:
                     bc.diversity_rate if bc.HasField("diversity_rate") else None,
                     is_float=True,
                 )
-        elif beam_w > 1 or use_beam_search:
-            raise ValueError(f"sampling.beam_width={beam_w} is not supported by this engine")
+        else:
+            if beam_w > 1 or use_beam_search:
+                raise ValueError(f"sampling.beam_width={beam_w} is not supported by this engine")
+            if sp.beam_width_array:
+                raise ValueError("sampling.beam_width_array is not supported by this engine")
+            if sp.HasField("length_penalty"):
+                raise ValueError("sampling.length_penalty is not supported by this engine")
+            if sp.HasField("early_stopping"):
+                raise ValueError("sampling.early_stopping is not supported by this engine")
+            if sp.HasField("beam_search_diversity_rate"):
+                raise ValueError(
+                    "sampling.beam_search_diversity_rate is not supported by this engine"
+                )
 
-        if sp.HasField("num_return_beams") and sp.num_return_beams > beam_w:
+        if sp.HasField("num_return_beams") and (
+            sp.num_return_beams == 0 or sp.num_return_beams > beam_w
+        ):
             raise ValueError(
-                f"sampling.num_return_beams={sp.num_return_beams} > beam_width={beam_w}"
+                f"sampling.num_return_beams ({sp.num_return_beams}) must be in [1, {beam_w}]"
             )
 
-        if not has_sampling_cap:
-            return
-        sc = caps.sampling
         float_fields = (
             ("temperature", "temperature"),
             ("top_p", "top_p"),
@@ -723,7 +758,7 @@ class CapabilityCache:
         )
         for req_f, cap_f in float_fields:
             if sp.HasField(req_f):
-                dom = getattr(sc, cap_f) if sc.HasField(cap_f) else None
+                dom = getattr(sc, cap_f) if (sc is not None and sc.HasField(cap_f)) else None
                 check_param_domain(f"sampling.{req_f}", getattr(sp, req_f), dom, is_float=True)
 
         int_fields = (
@@ -735,59 +770,69 @@ class CapabilityCache:
         )
         for req_f, cap_f in int_fields:
             if sp.HasField(req_f):
-                dom = getattr(sc, cap_f) if sc.HasField(cap_f) else None
+                dom = getattr(sc, cap_f) if (sc is not None and sc.HasField(cap_f)) else None
                 check_param_domain(f"sampling.{req_f}", getattr(sp, req_f), dom, is_float=False)
 
         if sp.logit_bias:
-            if not (sc.HasField("logit_bias") and sc.logit_bias.supported):
+            if sc is None or not (sc.HasField("logit_bias") and sc.logit_bias.supported):
                 raise ValueError("sampling.logit_bias is not supported by this engine")
             if sc.logit_bias.max_entries > 0 and len(sp.logit_bias) > sc.logit_bias.max_entries:
                 raise ValueError(
                     f"sampling.logit_bias has {len(sp.logit_bias)} entries, max is {sc.logit_bias.max_entries}"
                 )
+            vocab_limit = (
+                int(caps.model.vocab_size)
+                if caps.HasField("model") and caps.model.vocab_size > 0
+                else 0
+            )
             seen_ids: set[int] = set()
             for entry in sp.logit_bias:
                 tid = int(entry.token_id)
                 if tid in seen_ids:
                     raise ValueError(f"Duplicate token_id {tid} in sampling.logit_bias")
                 seen_ids.add(tid)
+                if tid < 0 or (vocab_limit > 0 and tid >= vocab_limit):
+                    raise ValueError(
+                        f"sampling.logit_bias token_id {tid} is outside [0, {vocab_limit})"
+                    )
+                if not math.isfinite(entry.bias) or not (-100.0 <= entry.bias <= 100.0):
+                    raise ValueError(
+                        f"sampling.logit_bias bias {entry.bias} must be finite in [-100, 100]"
+                    )
 
         if sp.logprobs_mode != pb.request_pb2.LOGPROBS_MODE_UNSPECIFIED:
-            if caps.HasField("logprobs") and caps.logprobs.modes:
-                if sp.logprobs_mode not in caps.logprobs.modes:
-                    raise ValueError(
-                        f"sampling.logprobs_mode={sp.logprobs_mode} is not supported by this engine"
-                    )
+            valid_modes = list(caps.logprobs.modes) if caps.HasField("logprobs") else []
+            if int(sp.logprobs_mode) not in valid_modes:
+                raise ValueError(
+                    f"sampling.logprobs_mode={sp.logprobs_mode} is not supported by this engine"
+                )
 
     def _validate_output_options(self, req: ProtoMessage) -> None:
         if not req.HasField("output"):
             return
         caps = self._caps
         out = req.output
+        caps_lp = caps.logprobs if caps.HasField("logprobs") else None
         if out.HasField("logprobs"):
-            if not (caps.HasField("logprobs") and caps.logprobs.HasField("max_top_k")):
+            if caps_lp is None or not caps_lp.HasField("max_top_k"):
                 raise ValueError("output.logprobs is not supported by this engine")
-            if out.logprobs > caps.logprobs.max_top_k:
+            if out.logprobs > caps_lp.max_top_k:
                 raise ValueError(
-                    f"output.logprobs={out.logprobs} exceeds engine max_top_k={caps.logprobs.max_top_k}"
+                    f"output.logprobs={out.logprobs} exceeds engine max_top_k={caps_lp.max_top_k}"
                 )
         if out.HasField("logprob_rank") and out.logprob_rank:
-            if caps.HasField("logprobs") and not caps.logprobs.rank:
+            if caps_lp is None or not caps_lp.rank:
                 raise ValueError("output.logprob_rank is not supported by this engine")
         if out.HasField("prompt_logprobs"):
-            if not (
-                caps.HasField("logprobs")
-                and caps.logprobs.HasField("prompt")
-                and caps.logprobs.prompt.supported
-            ):
+            if caps_lp is None or not (caps_lp.HasField("prompt") and caps_lp.prompt.supported):
                 raise ValueError("output.prompt_logprobs is not supported by this engine")
-            if out.prompt_logprobs > caps.logprobs.prompt.max_top_k:
+            if out.prompt_logprobs > caps_lp.prompt.max_top_k:
                 raise ValueError(
                     f"output.prompt_logprobs={out.prompt_logprobs} exceeds engine max_top_k="
-                    f"{caps.logprobs.prompt.max_top_k}"
+                    f"{caps_lp.prompt.max_top_k}"
                 )
         if out.HasField("prompt_logprob_rank") and out.prompt_logprob_rank:
-            if caps.HasField("logprobs") and not caps.logprobs.rank:
+            if caps_lp is None or not caps_lp.rank:
                 raise ValueError("output.prompt_logprob_rank is not supported by this engine")
         if out.HasField("tensors"):
             t = out.tensors
@@ -817,7 +862,7 @@ class CapabilityCache:
         if out.HasField("metrics"):
             m = out.metrics
             mc = caps.metrics if caps.HasField("metrics") else None
-            if m.perf and mc is not None and not (mc.perf or mc.forced_perf):
+            if m.perf and (mc is None or not mc.perf):
                 raise ValueError("output.metrics.perf is not supported by this engine")
             if m.time_breakdown and not (mc and mc.time_breakdown):
                 raise ValueError("output.metrics.time_breakdown is not supported by this engine")
@@ -835,8 +880,8 @@ class CapabilityCache:
         if not (caps.HasField("lora") and caps.lora.supported):
             raise ValueError("lora is not supported by this engine")
         lc = caps.lora
-        if lora.format != pb.common_pb2.LORA_FORMAT_UNSPECIFIED and lc.formats:
-            if lora.format not in lc.formats:
+        if lora.format != pb.common_pb2.LORA_FORMAT_UNSPECIFIED:
+            if int(lora.format) not in list(lc.formats):
                 raise ValueError(f"lora.format={lora.format} is not supported by this engine")
         has_path = lora.HasField("path") and bool(lora.path)
         existing = self._loras_by_id.get(int(lora.adapter_id))
@@ -869,22 +914,34 @@ class CapabilityCache:
         if mm.mode not in mc.modes:
             raise ValueError(f"mm.mode={mm.mode} is not supported by this engine")
         if mm.mode == pb.request_pb2.MULTIMODAL_MODE_MEDIA:
+            if mm.model_inputs or mm.embeddings or mm.items or mm.HasField("item_metadata"):
+                raise ValueError(
+                    "mm.model_inputs, mm.embeddings, mm.items, and mm.item_metadata are not permitted in MEDIA mode"
+                )
             if mc.max_items > 0 and len(mm.media) > mc.max_items:
                 raise ValueError(f"mm.media has {len(mm.media)} items, max is {mc.max_items}")
             allowed_mod = set(mc.modalities)
             allowed_src = set(mc.media_sources)
             for idx, item in enumerate(mm.media):
-                if allowed_mod and item.modality not in allowed_mod:
+                if item.modality not in allowed_mod:
                     raise ValueError(
                         f"mm.media[{idx}].modality={item.modality} is not supported by this engine"
                     )
                 src = item.WhichOneof("source")
                 src_kind = _MEDIA_SOURCE_ONEOF_TO_CAP_KIND.get(src or "", 0)
-                if allowed_src and src_kind not in allowed_src:
+                if src_kind not in allowed_src:
                     raise ValueError(
                         f"mm.media[{idx}].source={src!r} is not supported by this engine"
                     )
+                if src == "url":
+                    scheme = urlparse(item.url).scheme.lower()
+                    if scheme not in ("http", "https"):
+                        raise ValueError(
+                            f"mm.media[{idx}].url only permits http/https schemes (got {scheme!r})"
+                        )
         elif mm.mode == pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED:
+            if mm.media:
+                raise ValueError("mm.media is not permitted in PREPROCESSED mode")
             if mc.max_items > 0 and len(mm.items) > mc.max_items:
                 raise ValueError(f"mm.items has {len(mm.items)} items, max is {mc.max_items}")
             if mc.item_metadata and not mm.HasField("item_metadata"):
@@ -932,23 +989,44 @@ class CapabilityCache:
         caps = self._caps
         sc = caps.sched if caps.HasField("sched") else None
         if req.HasField("queue_age_us"):
-            if sc is not None and not sc.queue_age:
+            if sc is None or not sc.queue_age:
                 raise ValueError("queue_age_us is not supported by this engine")
         if not req.HasField("sched"):
             return
         sched = req.sched
         if sched.HasField("priority"):
-            if not (0.0 <= sched.priority <= 1.0):
-                raise ValueError(f"sched.priority must be in [0, 1], got {sched.priority}")
-            if sc is not None and not (sc.HasField("priority") and sc.priority.supported):
+            if sc is None or not (sc.HasField("priority") and sc.priority.supported):
                 raise ValueError("sched.priority is not supported by this engine")
+            if not math.isfinite(sched.priority) or not (0.0 <= sched.priority <= 1.0):
+                raise ValueError(f"sched.priority must be in [0, 1], got {sched.priority}")
         if sched.HasField("attention_dp_rank"):
-            if sc is not None and not sc.dp_targeting:
+            if sc is None or not sc.dp_targeting:
                 raise ValueError("sched.attention_dp_rank is not supported by this engine")
-        if sched.agent_hierarchy and sc is not None and not sc.agent_hierarchy:
-            raise ValueError("sched.agent_hierarchy is not supported by this engine")
+            dp_size = (
+                max(1, int(caps.parallel.attention_dp_size)) if caps.HasField("parallel") else 1
+            )
+            if int(sched.attention_dp_rank) >= dp_size:
+                raise ValueError(
+                    f"sched.attention_dp_rank={sched.attention_dp_rank} >= "
+                    f"attention_dp_size={dp_size}"
+                )
+            num_sequences = (
+                int(req.sampling.num_sequences)
+                if (req.HasField("sampling") and req.sampling.num_sequences > 0)
+                else 1
+            )
+            if num_sequences > 1:
+                raise ValueError(
+                    "sched.attention_dp_rank cannot be combined with num_sequences > 1"
+                )
+        if sched.HasField("attention_dp_relax"):
+            if sc is None or not sc.dp_targeting:
+                raise ValueError("sched.attention_dp_relax is not supported by this engine")
+        if sched.agent_hierarchy:
+            if sc is None or not sc.agent_hierarchy:
+                raise ValueError("sched.agent_hierarchy is not supported by this engine")
         if sched.HasField("subagent_affinity_id"):
-            if sc is not None and not sc.subagent_affinity:
+            if sc is None or not sc.subagent_affinity:
                 raise ValueError("sched.subagent_affinity_id is not supported by this engine")
             parent_id = sched.subagent_affinity_id
             if not parent_id.strip() or parent_id != parent_id.strip():
@@ -963,7 +1041,7 @@ class CapabilityCache:
                     "sched.subagent_affinity_id is supported on PHASE_CONTEXT_ONLY requests only"
                 )
         if sched.HasField("conversation_id"):
-            if sc is not None and not sc.conversation_id:
+            if sc is None or not sc.conversation_id:
                 raise ValueError("sched.conversation_id is not supported by this engine")
             if not sched.conversation_id.strip():
                 raise ValueError("sched.conversation_id must not be empty")
@@ -975,13 +1053,25 @@ class CapabilityCache:
         kc = caps.kv if caps.HasField("kv") else None
         kv = req.kv
         if kv.HasField("cache_salt"):
+            if kc is None or not kc.cache_salt:
+                raise ValueError("kv.cache_salt is not supported by this engine")
             if len(kv.cache_salt.encode("utf-8")) > 256:
                 raise ValueError("kv.cache_salt must be <= 256 bytes")
-            if kc is not None and not kc.cache_salt:
-                raise ValueError("kv.cache_salt is not supported by this engine")
         if kv.HasField("retention"):
-            if kc is not None and not kc.retention:
+            if kc is None or not kc.retention:
                 raise ValueError("kv.retention is not supported by this engine")
+            ret = kv.retention
+            if ret.decode_priority > 100:
+                raise ValueError(
+                    f"kv.retention.decode_priority ({ret.decode_priority}) must be in [0, 100]"
+                )
+            for idx, rng in enumerate(ret.ranges):
+                if rng.priority > 100:
+                    raise ValueError(
+                        f"kv.retention.ranges[{idx}].priority ({rng.priority}) must be in [0, 100]"
+                    )
+                if rng.HasField("token_end") and rng.token_end < rng.token_start:
+                    raise ValueError(f"kv.retention.ranges[{idx}] token_end < token_start")
         if kv.HasField("hints"):
             if kc is None or not kc.HasField("hints") or not kc.hints.versions:
                 raise ValueError("kv.hints is not supported by this engine")
@@ -997,24 +1087,36 @@ class CapabilityCache:
     def _validate_disagg(self, req: ProtoMessage) -> None:
         caps = self._caps
         phase = int(req.phase)
+        if phase not in (
+            pb.common_pb2.PHASE_AGGREGATED,
+            pb.common_pb2.PHASE_CONTEXT_ONLY,
+            pb.common_pb2.PHASE_GENERATION_ONLY,
+        ):
+            raise ValueError(f"Unknown disagg phase={phase}")
         if phase == pb.common_pb2.PHASE_AGGREGATED:
+            if caps.HasField("disagg") and caps.disagg.phases and phase not in caps.disagg.phases:
+                raise ValueError(
+                    f"phase={phase} is not in engine CAP-15 phases={list(caps.disagg.phases)}"
+                )
             if req.HasField("disagg"):
                 raise ValueError("disagg must not be set when phase is PHASE_AGGREGATED")
             return
         if not caps.HasField("disagg"):
             raise ValueError(f"disagg phase={phase} is not supported by this engine")
         dc = caps.disagg
-        if dc.phases and phase not in dc.phases:
+        if phase not in dc.phases:
             raise ValueError(f"phase={phase} is not in engine CAP-15 phases={list(dc.phases)}")
         if not req.HasField("disagg"):
             raise ValueError(f"disagg params are required for phase={phase}")
         dp = req.disagg
         if phase == pb.common_pb2.PHASE_CONTEXT_ONLY:
+            if dp.HasField("handoff"):
+                raise ValueError("disagg.handoff must not be set on PHASE_CONTEXT_ONLY")
             if dp.schedule_style == pb.common_pb2.SCHEDULE_STYLE_UNSPECIFIED:
                 raise ValueError(
                     "disagg.schedule_style must be explicitly set for PHASE_CONTEXT_ONLY"
                 )
-            if dc.schedule_styles and dp.schedule_style not in dc.schedule_styles:
+            if dp.schedule_style not in dc.schedule_styles:
                 raise ValueError(
                     f"disagg.schedule_style={dp.schedule_style} not supported by engine"
                 )
@@ -1031,7 +1133,7 @@ class CapabilityCache:
             kv_check = pb.disagg_pb2.KvHandoff()
             try:
                 kv_check.ParseFromString(dp.handoff.handoff_bytes)
-            except Exception as exc:
+            except (DecodeError, ValueError) as exc:
                 raise ValueError(f"invalid disagg.handoff payload: {exc}") from exc
             gen_first = pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST
             dp_is_gen_first = dp.schedule_style == gen_first
@@ -1050,6 +1152,8 @@ class CapabilityCache:
                 raise ValueError(
                     "disagg.handoff.first_gen_tokens must be non-empty for PHASE_GENERATION_ONLY"
                 )
+            if kv_check.HasField("remote_tail_start") and not dc.remote_tail:
+                raise ValueError("remote_tail handoff is not supported by this gen engine")
             if dc.max_handoff_bytes > 0:
                 hsize = dp.handoff.ByteSize()
                 if hsize > dc.max_handoff_bytes:
@@ -1079,6 +1183,12 @@ class CapabilityCache:
         if req.HasField("output") and req.output.HasField("tensors"):
             if req.output.tensors.routed_experts and not dc.routed_experts:
                 raise ValueError("routed_experts in disagg is not supported by this engine")
+            if (
+                phase == pb.common_pb2.PHASE_CONTEXT_ONLY
+                and req.output.tensors.generation_logits
+                and not dc.first_gen_logits
+            ):
+                raise ValueError("first_gen_logits in disagg is not supported by this engine")
 
 
 ClientCapabilities = CapabilityCache

@@ -679,3 +679,70 @@ def test_thinking_budget_terminal_row_defers_shm_cleanup_across_continuation(
         assert leg2_handle not in session._deferred_shm_handles
 
     asyncio.run(_run())
+
+
+def test_p10_thinking_budget_parser_support_and_inspect_prefix_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1) Parser with supports_thinking_budget=False must be rejected by resolve_thinking_budget_spec.
+    from tensorrt_llm.llmapi import reasoning_parser as rp_mod
+
+    class _UnsupportedParser:
+        supports_thinking_budget = False
+        reasoning_start = "<think>"
+        reasoning_end = "</think>"
+
+    monkeypatch.setattr(
+        rp_mod.ReasoningParserFactory,
+        "create_reasoning_parser",
+        staticmethod(lambda name, kwargs=None: _UnsupportedParser()),
+    )
+    with pytest.raises(ValueError, match="not supported"):
+        resolve_thinking_budget_spec(
+            _SP(thinking_token_budget=4),
+            MockTokenizer(),
+            reasoning_parser="fake_unsupported",
+        )
+
+    # 2) Multi-token start_seq / end_seq overlap: end_seq overlapping start_seq must NOT close
+    #    the reasoning block before reasoning_start.
+    # start_seq=(10, 20), end_seq=(20, 30): [10, 20] alone contains 20 at index 1 (< reasoning_start=2).
+    spec_overlap = ThinkingBudgetSpec(budget=2, start_tokens=(10, 20), end_tokens=(20, 30))
+    mon_ov = ThinkingBudgetMonitor(spec_overlap, prompt_token_ids=[1, 10, 20])
+    # Single token 30 right after start_seq=(10, 20): full tokens=[1, 10, 20, 30] has end_seq=(20, 30)
+    # starting at index 2 (inside start_seq!), NOT at reasoning_start=3 -> block is STILL open!
+    assert mon_ov.check_step([30]) is None
+    trig_ov = mon_ov.check_step([40])
+    assert trig_ov is not None
+    assert trig_ov.keep_generated_len == 2
+    assert trig_ov.append_end_tokens == (20, 30)
+
+    # 3) partial_end must be checked on tokens[reasoning_start:] only (not bleeding into start_seq).
+    # prompt ends with start_seq=(10, 20); end_seq=(20, 30); budget=0 -> must NOT treat 20 from
+    # start_seq as partial_end!
+    spec_zero = ThinkingBudgetSpec(budget=0, start_tokens=(10, 20), end_tokens=(20, 30))
+    mon_zero = ThinkingBudgetMonitor(spec_zero, prompt_token_ids=[1, 10, 20])
+    trig_zero = mon_zero.check_step([99])
+    assert trig_zero is not None
+    assert trig_zero.keep_generated_len == 0
+    assert trig_zero.append_end_tokens == (20, 30)
+
+    # 4) 3+ token end_seq natural completion on small budget (budget=1, end_seq=(200, 201, 202)).
+    spec_3tok = ThinkingBudgetSpec(budget=1, start_tokens=(100,), end_tokens=(200, 201, 202))
+    mon_3nat = ThinkingBudgetMonitor(spec_3tok, prompt_token_ids=[1, 100])
+    assert mon_3nat.check_step([200]) is None
+    assert mon_3nat.check_step([201]) is None
+    assert mon_3nat.check_step([202]) is None  # closed naturally!
+    assert mon_3nat.check_step([50, 51, 52]) is None
+
+    # 5) Multi-token step / overshoot cutoff deduplicates suffix-prefix overlap at cut_len.
+    # start_seq=(100,), end_seq=(200, 201, 202), budget=3;
+    # batch=[50, 51, 200, 999] -> reasoning_tokens[:3] == [50, 51, 200] overlaps end_seq by 1 ->
+    # must cut at keep_generated_len=3 and append ONLY (201, 202), not duplicate 200!
+    spec_dedup = ThinkingBudgetSpec(budget=3, start_tokens=(100,), end_tokens=(200, 201, 202))
+    mon_dedup = ThinkingBudgetMonitor(spec_dedup, prompt_token_ids=[1, 100])
+    trig_dedup = mon_dedup.check_step([50, 51, 200, 999])
+    assert trig_dedup is not None
+    assert trig_dedup.keep_generated_len == 3
+    assert trig_dedup.append_end_tokens == (201, 202)
+    assert trig_dedup.overshoot_tokens == 1

@@ -117,9 +117,10 @@ class IncrementalDetokenizer:
     :meth:`finish` releases it.
 
     **Decoding.** Tokens are decoded one at a time. When the tokenizer wraps a
-    Hugging Face ``tokenizers`` backend (``tokenizer.tokenizer._tokenizer``) and
-    ``DecodeStream`` is available, ``DecodeStream`` decodes them; otherwise the
-    tokenizer's ``trtllm_decode_incrementally`` does. Both hold back decoded
+    Hugging Face ``tokenizers`` backend (``tokenizer.tokenizer._tokenizer``),
+    ``DecodeStream`` is available, and ``spaces_between_special_tokens`` is True,
+    ``DecodeStream`` decodes them; otherwise the tokenizer's
+    ``trtllm_decode_incrementally`` does. Both hold back decoded
     text while it ends in an incomplete multi-byte character; in byte-level
     vocabularies a token can carry complete characters before such a partial
     one, and those are held back with it. ``trtllm_decode_incrementally`` also
@@ -139,8 +140,9 @@ class IncrementalDetokenizer:
         include_stop_str_in_output: Keep the matched stop string (and, for a
             match on token ids, its tokens) in the output instead of cutting it off.
         skip_special_tokens: Leave special tokens out of the decoded text.
-        spaces_between_special_tokens: Passed to ``trtllm_decode_incrementally``;
-            ``DecodeStream`` ignores it.
+        spaces_between_special_tokens: Passed to ``trtllm_decode_incrementally``.
+            When False, ``DecodeStream`` is disabled so special-token spacing is
+            preserved, matching ``TransformersTokenizer.decode_incrementally``.
         min_tokens: A single-token stop string's token generated before the
             output has this many tokens does not end it; see above.
         engine_stop: The engine matches the stop strings; see above.
@@ -175,9 +177,13 @@ class IncrementalDetokenizer:
                 f"tokenizer must be a TransformersTokenizer, got {type(tokenizer).__name__}"
             )
         self._tokenizer = tokenizer
-        # DecodeStream works on the Hugging Face tokenizers backend in this attribute.
-        self._use_decode_stream = DecodeStream is not None and hasattr(
-            tokenizer.tokenizer, "_tokenizer"
+        # DecodeStream works on the Hugging Face tokenizers backend in this attribute,
+        # but it ignores spaces_between_special_tokens; match TransformersTokenizer.decode_incrementally
+        # by falling back to trtllm_decode_incrementally when spaces_between_special_tokens is False.
+        self._use_decode_stream = (
+            DecodeStream is not None
+            and hasattr(tokenizer.tokenizer, "_tokenizer")
+            and bool(spaces_between_special_tokens)
         )
         self._skip_special_tokens = skip_special_tokens
         self._spaces_between_special_tokens = spaces_between_special_tokens

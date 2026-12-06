@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import subprocess
 import sys
 import textwrap
@@ -44,6 +45,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from click.testing import CliRunner
+from pydantic import BaseModel, Field
 
 from tensorrt_llm.executor.zmq_wire.transport import (
     ENGINE_TRANSPORT_ENV_VAR,
@@ -259,8 +261,10 @@ def test_serve_cli_fails_fast_on_grpc_without_strict(monkeypatch: pytest.MonkeyP
         env={ENGINE_TRANSPORT_ENV_VAR: "grpc", "TLLM_ENGINE_PROTO_MODE": "auto"},
     )
     assert result.exit_code != 0
-    assert isinstance(result.exception, ValueError)
-    assert "TLLM_ENGINE_PROTO_MODE=strict" in str(result.exception)
+    # Invalid transport/proto env combination surfaces as click.UsageError (exit code 2), not raw ValueError.
+    assert result.exit_code == 2
+    assert not isinstance(result.exception, ValueError)
+    assert "TLLM_ENGINE_PROTO_MODE=strict" in result.output
     assert all(not v for v in calls.values())
 
 
@@ -278,6 +282,61 @@ def test_serve_cli_routes_managed_grpc_serve_under_strict_dual_switch(
     assert not calls["launch_engine_frontend"]
     kw = calls["launch_managed_grpc_serve"][0]["kwargs"]
     assert kw["port"] == 8123
+    # When --engine-ready-timeout is omitted in managed mode, forward None so launcher keeps 1800s default.
+    assert kw["ready_timeout"] is None
+
+
+def test_serve_cli_managed_grpc_allows_timeouts_and_rejects_media_io_kwargs_and_visual_gen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Managed gRPC CLI validation (P2/A-03): timeouts allowed; media_io_kwargs & VisualGen rejected."""
+    strict_env = {ENGINE_TRANSPORT_ENV_VAR: "grpc", "TLLM_ENGINE_PROTO_MODE": "strict"}
+
+    # 1) Explicit --engine-ready-timeout & --engine-control-timeout are accepted in managed gRPC mode.
+    res_ok, calls_ok = _run_serve_cli_with_mocks(
+        monkeypatch,
+        [
+            "dummy-model",
+            "--gpus_per_node",
+            "1",
+            "--engine-ready-timeout",
+            "600",
+            "--engine-control-timeout",
+            "15",
+        ],
+        env=strict_env,
+    )
+    assert res_ok.exit_code == 0, f"Unexpected CLI failure: {res_ok.output} / {res_ok.exception!r}"
+    assert len(calls_ok["launch_managed_grpc_serve"]) == 1
+    kw = calls_ok["launch_managed_grpc_serve"][0]["kwargs"]
+    assert kw["ready_timeout"] == 600.0
+    assert kw["control_timeout"] == 15.0
+
+    # 2) --media_io_kwargs is rejected in managed gRPC mode.
+    res_media, calls_media = _run_serve_cli_with_mocks(
+        monkeypatch,
+        [
+            "dummy-model",
+            "--gpus_per_node",
+            "1",
+            "--media_io_kwargs",
+            '{"image": {"resize": true}}',
+        ],
+        env=strict_env,
+    )
+    assert res_media.exit_code == 2
+    assert "--media_io_kwargs" in res_media.output
+    assert all(not v for v in calls_media.values())
+
+    # 3) VisualGen is rejected under TLLM_ENGINE_TRANSPORT=grpc.
+    res_vg, calls_vg = _run_serve_cli_with_mocks(
+        monkeypatch,
+        ["dummy-model", "--gpus_per_node", "1", "--enable_visual_gen"],
+        env=strict_env,
+    )
+    assert res_vg.exit_code == 2
+    assert "VisualGen" in res_vg.output
+    assert all(not v for v in calls_vg.values())
 
 
 def test_serve_cli_routes_engine_endpoint_to_launch_engine_frontend(
@@ -412,12 +471,118 @@ def test_launch_managed_grpc_serve_child_env_and_clean_teardown(
     assert spawned, "launch_managed_grpc_serve must spawn a managed engine child process"
     assert len(frontend_calls) == 1
     assert frontend_calls[0]["kwargs"]["endpoint"] == "unix:///tmp/fake-managed-engine.sock"
+    assert frontend_calls[0]["kwargs"].get("reraise_sigterm") is False
     first = spawned[0]
     assert first["kind"] == "popen"
     child_env = first["kwargs"].get("env")
     assert isinstance(child_env, dict)
     assert child_env.get(ENGINE_TRANSPORT_ENV_VAR) == "zmq"
-    assert fake_child.terminated or fake_child.killed or fake_child.waited
+    assert fake_child.terminated is True
+    assert fake_child.waited is True
+
+
+def test_json_safe_preserves_unset_nested_pydantic_fields() -> None:
+    """_json_safe dumps Pydantic models with exclude_unset=True so unset defaults stay unset (P19)."""
+    launch_mod = pytest.importorskip("tensorrt_llm.serve.grpc_frontend.launch")
+
+    class _NestedCfg(BaseModel):
+        periodic_snapshot_interval: int | None = None
+        enable_branch_snapshot: bool = False
+
+    class _OuterCfg(BaseModel):
+        mamba_state_cache_interval: int | None = None
+        mamba_state_config: _NestedCfg = Field(default_factory=_NestedCfg)
+
+    cfg = _OuterCfg(mamba_state_cache_interval=4)
+    dumped = launch_mod._json_safe(cfg)
+    assert isinstance(dumped, dict)
+    assert dumped == {"mamba_state_cache_interval": 4}
+    rebuilt = _OuterCfg.model_validate(dumped)
+    assert "periodic_snapshot_interval" not in rebuilt.mamba_state_config.model_fields_set
+    assert "enable_branch_snapshot" not in rebuilt.mamba_state_config.model_fields_set
+
+
+def test_managed_engine_tears_down_server_and_llm_before_kv_cache_pool_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_managed_engine exits _provision_kv_cache_pool AFTER server.stop() and llm.shutdown() (P37)."""
+    serve_mod = pytest.importorskip("tensorrt_llm.commands.serve")
+    managed_mod = pytest.importorskip("tensorrt_llm.commands.serve_cli._managed_engine")
+    grpc_server_mod = pytest.importorskip("tensorrt_llm.grpc.engine.server")
+    import tensorrt_llm as trtllm_pkg
+
+    events: list[str] = []
+
+    @contextmanager
+    def _tracking_pool(
+        llm_args: dict[str, object], owns_engine: bool = True
+    ) -> Iterator[dict[str, object]]:
+        assert owns_engine is True
+        events.append("pool_enter")
+        try:
+            yield llm_args
+        finally:
+            events.append("pool_exit")
+
+    class _FakeLLM:
+        def __init__(self, **_kwargs: object) -> None:
+            events.append("llm_init")
+
+        def shutdown(self) -> None:
+            events.append("llm_shutdown")
+
+    class _FakeEngineGrpcServer:
+        def __init__(self, **_kwargs: object) -> None:
+            self.address = "127.0.0.1:50099"
+            events.append("server_init")
+
+        async def start(self) -> None:
+            events.append("server_start")
+            # Trigger graceful SIGTERM right after startup so _serve_engine enters teardown.
+            asyncio.get_running_loop().call_soon(os.kill, os.getpid(), signal.SIGTERM)
+
+        async def stop(self) -> None:
+            events.append("server_stop")
+
+    monkeypatch.setattr(serve_mod, "_provision_kv_cache_pool", _tracking_pool)
+    monkeypatch.setattr(serve_mod, "_check_context_only_settings", lambda *_a, **_kw: None)
+    monkeypatch.setattr(grpc_server_mod, "EngineGrpcServer", _FakeEngineGrpcServer)
+    monkeypatch.setattr(trtllm_pkg, "LLM", _FakeLLM, raising=False)
+
+    cfg_path = tmp_path / "managed_engine.json"
+    ready_file = tmp_path / "engine.ready"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "llm_args": {"model": "dummy-model"},
+                "served_model_name": "dummy-model",
+                "server_role_name": None,
+                "internal_disagg_auth_key": None,
+                "bind_host": "127.0.0.1",
+                "bind_port": 0,
+                "ready_file": str(ready_file),
+                "parent_pid": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    prev_handler = signal.getsignal(signal.SIGTERM)
+    try:
+        managed_mod._run_managed_engine_from_config(str(cfg_path))
+    finally:
+        signal.signal(signal.SIGTERM, prev_handler)
+
+    assert ready_file.is_file()
+    assert events == [
+        "pool_enter",
+        "llm_init",
+        "server_init",
+        "server_start",
+        "server_stop",
+        "llm_shutdown",
+        "pool_exit",
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -934,6 +1099,11 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(tmp_path: Path) -> No
                     assert r_info.status_code == 200
                     info_body = r_info.json()
                     assert isinstance(info_body, dict)
+                    engine_block = info_body.get("engine")
+                    assert isinstance(engine_block, dict), info_body
+                    assert engine_block.get("kind") == "trtllm.engine.v1"
+                    assert engine_block.get("endpoint") == endpoint
+                    assert int(engine_block.get("session_id", 0)) > 0
 
                     # 2. /v1/completions (non-streaming)
                     r_comp = await client.post(

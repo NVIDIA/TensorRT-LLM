@@ -8,20 +8,24 @@ import asyncio
 import dataclasses
 import importlib.util
 import json
+import signal
 import struct
 import sys
 import types
+from collections.abc import Mapping
 from http import HTTPStatus
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec
 from tensorrt_llm.llmapi.engine_client.grpc.blobs import TensorData
-from tensorrt_llm.llmapi.engine_client.grpc.errors import EngineRequestError
+from tensorrt_llm.llmapi.engine_client.grpc.errors import EngineRequestError, EngineUnsupportedError
 from tensorrt_llm.llmapi.engine_client.grpc.handoff import (
     ClientDisaggregatedParams,
     ClientScheduleStyle,
@@ -29,17 +33,25 @@ from tensorrt_llm.llmapi.engine_client.grpc.handoff import (
 from tensorrt_llm.metrics.enums import MetricNames
 from tensorrt_llm.serve.grpc_frontend import postproc_pool as pp_mod
 from tensorrt_llm.serve.grpc_frontend.facade import (
+    _MAX_DISAGG_INSPECT_BYTES,
+    SERVE_COUNTER_HTTP_RECEIVED_BUCKETS,
     ServeEngineLLM,
     _concat_streaming_tensors,
+    _CountGenerationRequests,
     _SeqDetokenizer,
     _slice_tensor_head,
     _trim_stop_sequence,
     adapt_server,
 )
 from tensorrt_llm.serve.grpc_frontend.media import chat_media_references
-from tensorrt_llm.serve.grpc_frontend.multi_frontend import _SigtermGuard, postproc_share
+from tensorrt_llm.serve.grpc_frontend.multi_frontend import (
+    _SigtermGuard,
+    _stopped_by_sigterm,
+    postproc_share,
+)
 from tensorrt_llm.serve.grpc_frontend.postproc_dispatch import (
     GenerateCounter,
+    PostprocResultView,
     create_postproc_dispatch,
     read_generate_sent,
     read_serve_counters,
@@ -47,6 +59,7 @@ from tensorrt_llm.serve.grpc_frontend.postproc_dispatch import (
 )
 from tensorrt_llm.serve.grpc_frontend.postproc_pool import (
     POSTPROC_PENDING_EVENT_LIMIT,
+    DetokOptions,
     PostprocOverflowError,
     PostprocPool,
     PostprocResult,
@@ -54,6 +67,7 @@ from tensorrt_llm.serve.grpc_frontend.postproc_pool import (
     PostprocWorkerError,
     PostprocWorkItem,
     PPClose,
+    PPOpen,
     PPOutputFinished,
     PPPrefillReady,
     PPPromptInfo,
@@ -62,6 +76,7 @@ from tensorrt_llm.serve.grpc_frontend.postproc_pool import (
     PPUsage,
     StepJoiner,
     _ProtocolPostprocSession,
+    _RequestRecord,
     _WorkerResponseAssembler,
     shard_for_handle,
 )
@@ -808,12 +823,15 @@ def test_lori_66c42f62_agenerate_sigterm_guard_and_beam_fallback(
 
         task = asyncio.create_task(_worker())
         guard = _SigtermGuard()
-        guard.bind_loop(loop, task)
-        # Simulate signal arriving from another thread / signal handler context
-        guard._cancel_task()
-        await asyncio.wait_for(cancelled.wait(), timeout=2.0)
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        try:
+            guard.bind_loop(loop, task)
+            # Simulate signal arriving from another thread / signal handler context
+            guard._cancel_task()
+            await asyncio.wait_for(cancelled.wait(), timeout=2.0)
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            guard.restore()
 
     asyncio.run(_check_sigterm_guard())
 
@@ -1025,3 +1043,430 @@ def test_text_level_stop_string_sets_finish_reason_stop_on_length() -> None:
             await srv.stop()
 
     asyncio.run(_run())
+
+
+# ============================================================================
+# 4. Regression tests for R1 self-review fixes (P4/P5/P7/P13/P14/P18/P24/P25/P40)
+# ============================================================================
+
+
+def test_start_stop_profile_and_unsupported_error_http_501() -> None:
+    """ServeEngineLLM exposes start_profile/stop_profile and maps EngineUnsupportedError to 501."""
+
+    async def _run() -> None:
+        tok = MockTokenizer()
+        caps = make_full_capabilities(vocab_size=len(tok), eos_token_ids=[2], bos_token_id=1)
+        srv = MockEngineGrpcServer(capabilities=caps)
+        endpoint = await srv.start()
+        facade = ServeEngineLLM(
+            endpoint=endpoint,
+            tokenizer=tok,
+            check_tokenizer_fingerprint=False,
+            ready_timeout=5.0,
+            control_timeout=2.0,
+        )
+        try:
+            await facade.start(wait_ready=True, start_health_watcher=False)
+
+            # Sync wrappers reject calling on the facade event loop, and forward Admin RPCs from worker thread.
+            with pytest.raises(RuntimeError, match="cannot be called synchronously"):
+                facade.start_profile()
+            with pytest.raises(RuntimeError, match="cannot be called synchronously"):
+                facade.stop_profile()
+
+            await asyncio.to_thread(
+                facade.start_profile,
+                output_dir="/tmp/prof",
+                num_steps=3,
+                start_step=1,
+                activities=["CPU", "CUDA"],
+            )
+            await asyncio.to_thread(facade.stop_profile)
+            cmds = [req.WhichOneof("command") for req in srv.received_admin]
+            assert cmds == ["start_profile", "stop_profile"]
+            start_cmd = srv.received_admin[0].start_profile
+            assert start_cmd.output_dir == "/tmp/prof"
+            assert start_cmd.num_steps == 3
+            assert start_cmd.start_step == 1
+            assert list(start_cmd.activities) == ["CPU", "CUDA"]
+
+            # Capability-disabled profile raises EngineUnsupportedError.
+            facade._capabilities.capabilities.admin.profile = False
+            with pytest.raises(EngineUnsupportedError):
+                await asyncio.to_thread(facade.start_profile)
+            with pytest.raises(EngineUnsupportedError):
+                await asyncio.to_thread(facade.stop_profile)
+
+            # adapt_server maps EngineUnsupportedError to HTTP 501 inside create_error_response.
+            class _FakeOpenAIServer:
+                def __init__(self) -> None:
+                    self.app = FastAPI()
+                    self._is_visual_gen = False
+                    self.app.add_api_route("/server_info", self.get_server_info, methods=["GET"])
+
+                async def get_server_info(self) -> JSONResponse:
+                    return JSONResponse({})
+
+                def create_error_response(
+                    self,
+                    message: str,
+                    err_type: str = "BadRequestError",
+                    status_code: HTTPStatus = HTTPStatus.BAD_REQUEST,
+                ) -> JSONResponse:
+                    return JSONResponse(
+                        {"message": message, "type": err_type},
+                        status_code=status_code.value,
+                    )
+
+                def _create_not_supported_error(self, message: str) -> JSONResponse:
+                    return JSONResponse({"message": message}, status_code=501)
+
+            server = _FakeOpenAIServer()
+            adapt_server(server, facade)
+            try:
+                raise EngineUnsupportedError("/memory_report is not supported by this engine")
+            except Exception as exc:
+                resp = server.create_error_response(str(exc))
+                assert resp.status_code == 501
+                assert json.loads(resp.body)["type"] == "NotImplementedError"
+        finally:
+            await facade.aclose()
+            await srv.stop()
+
+    asyncio.run(_run())
+
+
+def test_count_generation_requests_caps_body_buffering() -> None:
+    """_CountGenerationRequests stops buffering oversized bodies and falls back to aggregated."""
+
+    async def _run() -> None:
+        recorded: list[str] = []
+
+        class _StubFacade:
+            def _counts_disaggregated(self) -> bool:
+                return True
+
+            def _count(self, key: str, delta: int = 1) -> None:
+                recorded.append(f"{key}:{delta}")
+
+        seen_bodies: list[bytes] = []
+
+        async def _downstream_app(
+            scope: Mapping[str, object],
+            receive: object,
+            send: object,
+        ) -> None:
+            del scope
+            recv_fn = receive  # type: ignore[assignment]
+            send_fn = send  # type: ignore[assignment]
+            parts: list[bytes] = []
+            while True:
+                msg = await recv_fn()  # type: ignore[operator]
+                parts.append(bytes(msg.get("body", b"")))
+                if not msg.get("more_body", False):
+                    break
+            seen_bodies.append(b"".join(parts))
+            await send_fn(  # type: ignore[operator]
+                {"type": "http.response.body", "body": b"{}", "more_body": False}
+            )
+
+        middleware = _CountGenerationRequests(_downstream_app, _StubFacade())  # type: ignore[arg-type]
+
+        # Small context_only body is inspected and counted in the context_only bucket.
+        small_payload = json.dumps(
+            {"disaggregated_params": {"request_type": "context_only"}, "prompt": "hi"}
+        ).encode("utf-8")
+        small_messages = iter([{"type": "http.request", "body": small_payload, "more_body": False}])
+
+        async def _recv_small() -> dict[str, object]:
+            return next(small_messages)
+
+        async def _send_noop(_msg: Mapping[str, object]) -> None:
+            return None
+
+        scope: dict[str, object] = {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/completions",
+            "headers": [],
+        }
+        await middleware(scope, _recv_small, _send_noop)
+        assert SERVE_COUNTER_HTTP_RECEIVED_BUCKETS["context_only"] + ":1" in recorded
+
+        # Oversized body exceeding _MAX_DISAGG_INSPECT_BYTES abandons inspection without
+        # dropping bytes forwarded to the downstream app, and falls back to aggregated.
+        recorded.clear()
+        seen_bodies.clear()
+        chunk_size = (_MAX_DISAGG_INSPECT_BYTES // 2) + 1024
+        chunk_a = b'{"disaggregated_params":{"request_type":"context_only"},"pad":"' + (
+            b"x" * chunk_size
+        )
+        chunk_b = (b"y" * chunk_size) + b'"}'
+        assert len(chunk_a) + len(chunk_b) > _MAX_DISAGG_INSPECT_BYTES
+        large_messages = iter(
+            [
+                {"type": "http.request", "body": chunk_a, "more_body": True},
+                {"type": "http.request", "body": chunk_b, "more_body": False},
+            ]
+        )
+
+        async def _recv_large() -> dict[str, object]:
+            return next(large_messages)
+
+        await middleware(scope, _recv_large, _send_noop)
+        assert seen_bodies == [chunk_a + chunk_b]
+        assert SERVE_COUNTER_HTTP_RECEIVED_BUCKETS["aggregated"] + ":1" in recorded
+
+    asyncio.run(_run())
+
+
+def test_chat_media_references_readonly_null_image_and_audio_format_validation() -> None:
+    """chat_media_references handles read-only mappings, model objects, null image_url, and bad audio format."""
+
+    class _UrlObj(BaseModel):
+        url: str
+
+    class _ImagePart(BaseModel):
+        type: str = "image_url"
+        image_url: _UrlObj | None = None
+
+    class _MessageObj(BaseModel):
+        role: str = "user"
+        content: list[_ImagePart]
+
+    # 1) Read-only MappingProxyType with single-pass generator content must not mutate in place.
+    ro_parts = (
+        p
+        for p in (
+            MappingProxyType({"type": "text", "text": "describe"}),
+            MappingProxyType({"type": "image_url", "image_url": None}),
+            MappingProxyType(
+                {
+                    "type": "image_url",
+                    "image_url": MappingProxyType({"url": "https://example.com/a.png"}),
+                }
+            ),
+            MappingProxyType(
+                {
+                    "type": "input_audio",
+                    "input_audio": MappingProxyType({"data": "QUJD", "format": "wav"}),
+                }
+            ),
+        )
+    )
+    ro_msg = MappingProxyType({"role": "user", "content": ro_parts})
+    refs = chat_media_references([ro_msg])
+    assert refs == {
+        "image": ["https://example.com/a.png"],
+        "audio": ["data:audio/wav;base64,QUJD"],
+    }
+
+    # 2) Pydantic message/part objects with both null and valid image_url.
+    model_msg = _MessageObj(
+        content=[
+            _ImagePart(image_url=None),
+            _ImagePart(image_url=_UrlObj(url="https://example.com/b.png")),
+        ]
+    )
+    assert chat_media_references([model_msg]) == {"image": ["https://example.com/b.png"]}
+
+    # 3) Injected MIME delimiter or control characters in input_audio.format must be rejected.
+    for bad_fmt in ("wav;base64,AAAA", "mp3/evil", "wav\nfoo", "a" * 33):
+        with pytest.raises(ValueError, match="format"):
+            chat_media_references(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_audio",
+                                "input_audio": {"data": "QUJD", "format": bad_fmt},
+                            }
+                        ],
+                    }
+                ]
+            )
+
+
+def test_postproc_pool_eos_omit_chat_eos_expanded_prompt_hook_detok_and_sampling_params() -> None:
+    """Verify P4, P5, P24, and P25 regressions across PostprocPool, PostprocDispatch, and Facade."""
+    tok = MockTokenizer()
+
+    # 1) P4: _WorkerResponseAssembler sets stop_reason from eos_token_id and honors _omit_chat_eos.
+    sp_eos = SimpleSP(end_id=2, skip_special_tokens=True)
+    asm_eos = _WorkerResponseAssembler(sampling_params=sp_eos, tokenizer=tok, num_outputs=1)
+    asm_eos.apply(PPTokenDelta(output_index=0, token_ids=(10, 11, 12, 2)))
+    asm_eos.apply(
+        PPOutputFinished(
+            output_index=0,
+            reason="stop",
+            eos_token_id=2,
+            usage=PPUsage(prompt_tokens=64, completion_tokens=4, cached_prompt_tokens=8),
+        )
+    )
+    assert asm_eos.outputs[0].finish_reason == "stop"
+    assert asm_eos.outputs[0].stop_reason == 2
+    assert asm_eos.prompt_tokens == 64
+
+    sp_omit = types.SimpleNamespace(
+        end_id=2,
+        pad_id=0,
+        max_tokens=16,
+        stop=None,
+        include_stop_str_in_output=False,
+        detokenize=True,
+        skip_special_tokens=False,
+        spaces_between_special_tokens=True,
+        ignore_eos=False,
+        _omit_chat_eos=True,
+    )
+    asm_omit = _WorkerResponseAssembler(sampling_params=sp_omit, tokenizer=tok, num_outputs=1)
+    asm_omit.apply(PPTokenDelta(output_index=0, token_ids=(10, 2)))
+    assert asm_omit.outputs[0].text == "Hello<eos>"
+    asm_omit.apply(
+        PPOutputFinished(
+            output_index=0,
+            reason="stop",
+            eos_token_id=2,
+            usage=PPUsage(prompt_tokens=12, completion_tokens=2, cached_prompt_tokens=0),
+        )
+    )
+    assert asm_omit.outputs[0].token_ids == [10]
+    assert asm_omit.outputs[0].text == "Hello"
+    assert asm_omit.outputs[0].stop_reason == 2
+
+    # 2) P25: has_hook=True forces detokenize even when sampling_params.detokenize=False.
+    sp_nodetok = SimpleSP(detokenize=False)
+    asm_hook = _WorkerResponseAssembler(
+        sampling_params=sp_nodetok, tokenizer=tok, num_outputs=1, has_hook=True
+    )
+    asm_hook.apply(PPTokenDelta(output_index=0, token_ids=(10, 11, 12)))
+    assert asm_hook.outputs[0].text == "Hello world"
+
+    # 3) P5 & P24: _RequestRecord updates postproc_args.num_prompt_tokens on expanded prompt_tokens
+    #    and exposes sampling_params on PostprocResultView.
+    captured_views: list[tuple[object, int | None]] = []
+
+    def _capture_pp(result: object, args: object) -> str:
+        captured_views.append(
+            (getattr(result, "sampling_params", None), getattr(args, "num_prompt_tokens", None))
+        )
+        return "ok"
+
+    pp_args = types.SimpleNamespace(tokenizer=None, num_prompt_tokens=None)
+    msg_open = PPOpen(
+        request_id="req-p5-p24",
+        streaming=False,
+        n=1,
+        post_processor="tensorrt_llm.serve.postprocess_handlers.completion_response_post_processor",
+        postproc_args=pp_args,
+        detok=DetokOptions(),
+        num_prompt_tokens=15,
+        sampling_params=sp_eos,
+    )
+    rec = _RequestRecord(msg_open, tok, hook=None)
+    rec.post_processor = _capture_pp
+    assert rec.result.sampling_params is sp_eos
+    assert rec.args.num_prompt_tokens == 15
+    rec.on_event(PPTokenDelta(output_index=0, token_ids=(10,)))
+    rec.on_event(
+        PPOutputFinished(
+            output_index=0,
+            reason="stop",
+            eos_token_id=2,
+            usage=PPUsage(prompt_tokens=576, completion_tokens=1, cached_prompt_tokens=0),
+        )
+    )
+    assert rec.args.num_prompt_tokens == 576
+    assert captured_views == [(sp_eos, 576)]
+
+    # 4) P5 & P24 (in-process FacadePostprocDispatch): refreshes num_prompt_tokens after expansion
+    #    and exposes sampling_params on ServeEngineRequestOutput & PostprocResultView.
+    class _StubFacadeHost:
+        takes_request_data = True
+        postproc_host = True
+        postproc_pool = None
+        args = types.SimpleNamespace(post_processor_hook=None)
+
+    dispatch = create_postproc_dispatch(_StubFacadeHost(), is_visual_gen=False)
+    inproc_args = types.SimpleNamespace(tokenizer=None, num_prompt_tokens=None)
+    fake_promise = types.SimpleNamespace(
+        id="req-inproc-p5",
+        prompt_token_ids=[1, 2, 3],
+        outputs=[types.SimpleNamespace(text="ok", _postprocess_result=None)],
+        cached_tokens=0,
+        _done=True,
+        _aborted=False,
+        sampling_params=sp_eos,
+        abort=lambda: None,
+    )
+    dispatch.prepare(inproc_args, fake_promise, tokenizer=tok)
+    assert inproc_args.num_prompt_tokens == 3
+    # Simulate MULTIMODAL_MODE_MEDIA expanding prompt_token_ids after prepare().
+    fake_promise.prompt_token_ids = list(range(128))
+    seen_num_prompt: list[int] = []
+    pp_params = types.SimpleNamespace(
+        post_processor=lambda _out, a: seen_num_prompt.append(a.num_prompt_tokens) or "done",
+        postproc_args=inproc_args,
+    )
+    assert dispatch.result(fake_promise, pp_params) == "done"
+    assert inproc_args.num_prompt_tokens == 128
+    assert seen_num_prompt == [128]
+    view = PostprocResultView("req-view", [], sampling_params=sp_eos)
+    assert view.sampling_params is sp_eos
+
+    # 5) P24 & P25 on non-pooled ServeEngineRequestOutput: sampling_params exposed, hook forces detokenize.
+    async def _run_facade_checks() -> None:
+        caps = make_full_capabilities(vocab_size=len(tok), eos_token_ids=[2], bos_token_id=1)
+        srv = MockEngineGrpcServer(capabilities=caps)
+        endpoint = await srv.start()
+        facade = ServeEngineLLM(
+            endpoint=endpoint,
+            tokenizer=tok,
+            args=types.SimpleNamespace(post_processor_hook="dummy.module.Hook"),
+            check_tokenizer_fingerprint=False,
+            ready_timeout=5.0,
+            control_timeout=2.0,
+        )
+        try:
+            await facade.start(wait_ready=True, start_health_watcher=False)
+            sp_client = SimpleSP(detokenize=False)
+            prom = facade.generate_async(
+                {"prompt_token_ids": [1, 10]},
+                sampling_params=sp_client,
+                streaming=False,
+            )
+            assert prom.sampling_params is sp_client
+            res = await prom.aresult()
+            # Hook configured on facade.args forces detokenize even with detokenize=False.
+            assert res.outputs[0].text == "Hello world"
+        finally:
+            await facade.aclose()
+            await srv.stop()
+
+    asyncio.run(_run_facade_checks())
+
+
+def test_stopped_by_sigterm_reraise_false_runs_outer_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_stopped_by_sigterm(reraise_sigterm=False) suppresses re-raise so outer finally runs."""
+    reraised: list[int] = []
+    monkeypatch.setattr(signal, "raise_signal", lambda sig: reraised.append(int(sig)))
+
+    outer_finally_ran = False
+    try:
+        with _stopped_by_sigterm(reraise_sigterm=False) as guard:
+            guard.received = True
+            raise asyncio.CancelledError
+    finally:
+        outer_finally_ran = True
+
+    assert outer_finally_ran is True
+    assert reraised == []
+
+    # Default reraise_sigterm=True still re-raises SIGTERM after restoring handler.
+    with _stopped_by_sigterm() as guard_default:
+        guard_default.received = True
+        raise asyncio.CancelledError
+    assert reraised == [int(signal.SIGTERM)]

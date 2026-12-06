@@ -62,6 +62,35 @@ class ThinkingBudgetSpec:
     end_tokens: tuple[int, ...]
 
 
+def _get_reasoning_boundary(parser: object, boundary: str) -> str:
+    candidates = (
+        ("reasoning_start", "CHANNEL_OPEN")
+        if boundary == "start"
+        else ("reasoning_end", "CHANNEL_CLOSE")
+    )
+    for attr in candidates:
+        value = getattr(parser, attr, None)
+        if isinstance(value, str) and value:
+            return value
+    raise ValueError(
+        f"Reasoning parser {type(parser).__name__} does not define a reasoning {boundary} string"
+    )
+
+
+def _encode_boundary_token_ids(tokenizer: object, text: str) -> list[int]:
+    hf_tok = getattr(tokenizer, "tokenizer", None) or tokenizer
+    encode_fn = getattr(hf_tok, "encode", None)
+    if not callable(encode_fn):
+        raise TypeError(f"Tokenizer {type(tokenizer).__name__} does not implement encode()")
+    try:
+        ids = encode_fn(text, add_special_tokens=False)
+    except TypeError:
+        ids = encode_fn(text)
+    if not isinstance(ids, Sequence):
+        raise ValueError(f"Tokenizer encode() returned non-sequence: {type(ids).__name__}")
+    return [int(t) for t in ids]
+
+
 def resolve_thinking_budget_spec(
     sampling_params: object | None,
     tokenizer: object | None,
@@ -82,22 +111,28 @@ def resolve_thinking_budget_spec(
     if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0:
         raise ValueError(f"thinking_token_budget must be a non-negative int, got {budget!r}")
 
-    start_ids = getattr(sampling_params, "_thinking_start_token_ids", None)
-    end_ids = getattr(sampling_params, "_thinking_end_token_ids", None)
-    if start_ids is None or end_ids is None:
-        if not reasoning_parser:
-            raise ValueError("thinking_token_budget requires a configured reasoning_parser")
-        if tokenizer is None:
-            raise ValueError("thinking_token_budget requires a tokenizer")
+    parser: object | None = None
+    if reasoning_parser:
         from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
-        from tensorrt_llm.llmapi.thinking_budget import _encode_token_ids, _get_reasoning_boundary
 
         parser = ReasoningParserFactory.create_reasoning_parser(
             reasoning_parser,
             dict(chat_template_kwargs) if chat_template_kwargs is not None else None,
         )
-        start_ids = list(_encode_token_ids(tokenizer, _get_reasoning_boundary(parser, "start")))
-        end_ids = list(_encode_token_ids(tokenizer, _get_reasoning_boundary(parser, "end")))
+        if not getattr(parser, "supports_thinking_budget", True):
+            raise ValueError(
+                f"thinking_token_budget is not supported with the {reasoning_parser} reasoning parser"
+            )
+
+    start_ids = getattr(sampling_params, "_thinking_start_token_ids", None)
+    end_ids = getattr(sampling_params, "_thinking_end_token_ids", None)
+    if start_ids is None or end_ids is None:
+        if parser is None:
+            raise ValueError("thinking_token_budget requires a configured reasoning_parser")
+        if tokenizer is None:
+            raise ValueError("thinking_token_budget requires a tokenizer")
+        start_ids = _encode_boundary_token_ids(tokenizer, _get_reasoning_boundary(parser, "start"))
+        end_ids = _encode_boundary_token_ids(tokenizer, _get_reasoning_boundary(parser, "end"))
 
     start_t = tuple(int(t) for t in start_ids)
     end_t = tuple(int(t) for t in end_ids)
@@ -138,13 +173,24 @@ class ThinkingBudgetMonitor:
         start_seq = self.spec.start_tokens
         end_seq = self.spec.end_tokens
         budget = self.spec.budget
-        gen_before = len(self._all_tokens) - self._prompt_len
+        prev_all_len = len(self._all_tokens)
+        gen_before = prev_all_len - self._prompt_len
 
         for tok in new_tokens:
             self._all_tokens.append(int(tok))
             trigger = self._inspect_prefix(self._all_tokens, start_seq, end_seq, budget)
             if trigger is not None:
                 keep_all_len, append_end = trigger
+                if keep_all_len < prev_all_len:
+                    keep_all_len = prev_all_len
+                    start_idx = _find_last_sequence_index(
+                        self._all_tokens[:keep_all_len], start_seq
+                    )
+                    reasoning_start = start_idx + len(start_seq) if start_idx != -1 else 0
+                    overlap = _longest_suffix_prefix_len(
+                        self._all_tokens[reasoning_start:keep_all_len], end_seq
+                    )
+                    append_end = end_seq[overlap:]
                 keep_gen_len = max(0, keep_all_len - self._prompt_len)
                 total_gen_after = gen_before + len(new_tokens)
                 overshoot = max(0, total_gen_after - keep_gen_len)
@@ -170,30 +216,36 @@ class ThinkingBudgetMonitor:
         start_idx = _find_last_sequence_index(tokens, start_seq)
         if start_idx == -1:
             return None
-        end_idx = _find_last_sequence_index(tokens, end_seq)
-        if end_idx > start_idx:
+        reasoning_start = start_idx + len(start_seq)
+        reasoning_tokens = tokens[reasoning_start:]
+        if _find_last_sequence_index(reasoning_tokens, end_seq) != -1:
             return None
 
-        reasoning_start = start_idx + len(start_seq)
-        reasoning_len = len(tokens) - reasoning_start
-        partial_end = _longest_suffix_prefix_len(tokens, end_seq)
+        reasoning_len = len(reasoning_tokens)
+        partial_end = _longest_suffix_prefix_len(reasoning_tokens, end_seq)
 
         # If the model is currently mid-way through naturally emitting end_seq:
-        #   - Allow natural completion while reasoning_len <= budget and tokens BEFORE the
-        #     partial end-tag are still < budget (preserves the zero-cost fast path for
-        #     2-token end_seq when reasoning_len == budget, partial_end == 1).
-        #   - Trigger and complete end_seq[partial_end:] as soon as either tokens before the
-        #     partial end-tag reach budget OR reasoning_len exceeds budget (prevents 3+ token
-        #     end_seq from streaming past budget and later underflowing keep_generated_len).
+        #   - Allow natural completion when reasoning_len <= budget and tokens before the
+        #     partial end-tag are still < budget, or when no reasoning content preceded the
+        #     closing tag yet (before_partial == 0 < budget, so a 3+ token end_seq can still
+        #     close naturally on small budgets such as budget=1).
+        #   - Trigger and complete end_seq[partial_end:] once tokens before the partial end-tag
+        #     reach budget, or once reasoning_len exceeds budget after reasoning content.
         if partial_end > 0:
-            if (reasoning_len - partial_end) >= budget or reasoning_len > budget:
+            before_partial = reasoning_len - partial_end
+            if before_partial >= budget:
                 return len(tokens), end_seq[partial_end:]
-            return None
+            if reasoning_len <= budget or before_partial == 0:
+                return None
+            return len(tokens), end_seq[partial_end:]
 
         # Not mid-way through end_seq: trigger once reasoning_len reaches budget.
+        # Compute suffix-prefix overlap on tokens[reasoning_start:cut_len] so any partial
+        # closing-tag prefix already present at cut_len is completed rather than duplicated.
         if reasoning_len >= budget:
             cut_len = reasoning_start + budget
-            return cut_len, end_seq
+            overlap = _longest_suffix_prefix_len(reasoning_tokens[:budget], end_seq)
+            return cut_len, end_seq[overlap:]
         return None
 
 

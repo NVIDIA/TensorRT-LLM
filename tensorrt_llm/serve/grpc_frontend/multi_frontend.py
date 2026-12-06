@@ -74,6 +74,7 @@ class FrontendLaunchConfig:
     disagg_cluster_config: object = None
     internal_disagg_auth_key: str | None = None
     graceful_shutdown_timeout: int | None = None
+    reraise_sigterm: bool = True
 
 
 def postproc_share(total: int, num_frontends: int, frontend_id: int) -> int:
@@ -140,6 +141,7 @@ def _bind_launcher_socket(ipc_dir: str, uds_name: str) -> tuple[socket.socket, s
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         sock.bind(path)
+        sock.listen(socket.SOMAXCONN)
     except BaseException:
         sock.close()
         raise
@@ -203,7 +205,7 @@ class _SigtermGuard:
 
 
 @contextlib.contextmanager
-def _stopped_by_sigterm() -> Iterator[_SigtermGuard]:
+def _stopped_by_sigterm(reraise_sigterm: bool = True) -> Iterator[_SigtermGuard]:
     guard = _SigtermGuard()
     try:
         yield guard
@@ -216,7 +218,8 @@ def _stopped_by_sigterm() -> Iterator[_SigtermGuard]:
         for stream in (sys.stdout, sys.stderr):
             with contextlib.suppress(AttributeError, OSError, ValueError):
                 stream.flush()
-        signal.raise_signal(signal.SIGTERM)
+        if reraise_sigterm:
+            signal.raise_signal(signal.SIGTERM)
 
 
 async def _serve_with_sigterm(
@@ -305,6 +308,19 @@ def launch_frontends(config: FrontendLaunchConfig) -> None:
         _serve_launcher(config, num_frontends)
 
 
+def _close_tokenization_owners(server: object) -> None:
+    """Close ``OpenAIServer._tokenization_owners`` if created (idempotent)."""
+    owners = getattr(server, "_tokenization_owners", None)
+    if owners is None:
+        return
+    close = getattr(owners, "close", None)
+    if callable(close):
+        with contextlib.suppress(Exception):
+            close()
+    with contextlib.suppress(AttributeError, TypeError):
+        setattr(server, "_tokenization_owners", None)
+
+
 def _build_frontend(
     config: FrontendLaunchConfig,
     *,
@@ -331,6 +347,7 @@ def _build_frontend(
         server_role=config.server_role,
         want_iteration_stats=want_iteration_stats,
     )
+    server: OpenAIServer | None = None
     try:
         if before_server is not None:
             before_server(facade)
@@ -358,6 +375,8 @@ def _build_frontend(
         adapt_server(server, facade)
         _apply_fastapi_middlewares(server.app, config.middleware)
     except BaseException:
+        if server is not None:
+            _close_tokenization_owners(server)
         with contextlib.suppress(Exception):
             asyncio.run(facade.aclose())
         raise
@@ -393,9 +412,26 @@ def _serve_launcher(config: FrontendLaunchConfig, num_frontends: int) -> None:
     family = _address_family(host, port)
     mode = MultiFrontendMode(num_frontends, is_attached_frontend=False)
 
-    with _stopped_by_sigterm() as sigterm, contextlib.ExitStack() as stack:
+    with (
+        _stopped_by_sigterm(reraise_sigterm=config.reraise_sigterm) as sigterm,
+        contextlib.ExitStack() as stack,
+    ):
         ipc_dir = tempfile.mkdtemp(prefix="tllm-grpc-frontends-")
-        stack.callback(shutil.rmtree, ipc_dir, ignore_errors=True)
+        os.chmod(ipc_dir, 0o700)
+        prev_prometheus_dir = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+
+        def _cleanup_ipc_dir() -> None:
+            cur_prometheus_dir = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+            if cur_prometheus_dir and (
+                cur_prometheus_dir == ipc_dir or cur_prometheus_dir.startswith(ipc_dir + os.sep)
+            ):
+                if prev_prometheus_dir is None:
+                    os.environ.pop("PROMETHEUS_MULTIPROC_DIR", None)
+                else:
+                    os.environ["PROMETHEUS_MULTIPROC_DIR"] = prev_prometheus_dir
+            shutil.rmtree(ipc_dir, ignore_errors=True)
+
+        stack.callback(_cleanup_ipc_dir)
         stack.enter_context(_reserve_multi_frontend_port(host, port, family))
         sock = stack.enter_context(_bind_shared_port(host, port, family))
         affinity_sock, attached_affinity = stack.enter_context(
@@ -422,6 +458,7 @@ def _serve_launcher(config: FrontendLaunchConfig, num_frontends: int) -> None:
             want_iteration_stats=True,
             before_server=lambda f: _share_prometheus_multiproc_dir(f, ipc_dir),
         )
+        stack.callback(_close_tokenization_owners, server)
         sockets = [sock, uds_sock]
         if affinity_sock is not None:
             sockets.append(affinity_sock)
@@ -469,7 +506,10 @@ def _serve_launcher(config: FrontendLaunchConfig, num_frontends: int) -> None:
                         if children:
                             await asyncio.to_thread(_terminate_attached_frontends, children)
                     finally:
-                        await facade.aclose()
+                        try:
+                            await facade.aclose()
+                        finally:
+                            await asyncio.to_thread(_close_tokenization_owners, server)
 
                 await _finish_shielded(stop_all())
 
@@ -501,7 +541,10 @@ def _serve_attached(config: FrontendLaunchConfig, num_frontends: int, launcher_u
     family = _address_family(host, port)
     mode = MultiFrontendMode(num_frontends=num_frontends, is_attached_frontend=True)
 
-    with _stopped_by_sigterm() as sigterm, contextlib.ExitStack() as stack:
+    with (
+        _stopped_by_sigterm(reraise_sigterm=config.reraise_sigterm) as sigterm,
+        contextlib.ExitStack() as stack,
+    ):
         sock = stack.enter_context(_bind_shared_port(host, port, family))
         affinity_sock, _ = stack.enter_context(
             _frontend_affinity_sockets(
@@ -525,6 +568,7 @@ def _serve_attached(config: FrontendLaunchConfig, num_frontends: int, launcher_u
             ),
             want_iteration_stats=False,
         )
+        stack.callback(_close_tokenization_owners, server)
         sockets = [sock]
         if affinity_sock is not None:
             sockets.append(affinity_sock)
@@ -539,6 +583,13 @@ def _serve_attached(config: FrontendLaunchConfig, num_frontends: int, launcher_u
                 await _serve_with_sigterm(server, config, sockets, sigterm)
             finally:
                 sigterm.stop_cancelling()
-                await _finish_shielded(facade.aclose())
+
+                async def stop_attached() -> None:
+                    try:
+                        await facade.aclose()
+                    finally:
+                        await asyncio.to_thread(_close_tokenization_owners, server)
+
+                await _finish_shielded(stop_attached())
 
         _run_event_loop(run_attached())

@@ -151,8 +151,21 @@ class _ManagedSubprocess:
         except psutil.Error:
             return []
 
-    def terminate(self, *, grace_s: float = _SHUTDOWN_GRACE_S, check_clean: bool = False) -> None:
-        """Send SIGTERM to the process group and verify clean exit."""
+    def terminate(
+        self,
+        *,
+        grace_s: float = _SHUTDOWN_GRACE_S,
+        check_clean: bool = False,
+        signal_parent_only: bool = False,
+    ) -> None:
+        """Send SIGTERM and verify clean exit.
+
+        When ``signal_parent_only=True``, SIGTERM is sent only to the top-level
+        parent process (``self.proc.terminate()``) so managed launchers and
+        multi-frontend groups must tear down their own child processes instead
+        of relying on ``os.killpg`` masking leaks. Process-group ``SIGKILL`` is
+        still used as a safety fallback on timeout.
+        """
         if self.proc is None:
             return
         descendants = self.collect_descendants()
@@ -160,7 +173,10 @@ class _ManagedSubprocess:
         timed_out = False
         if exit_code is None:
             try:
-                os.killpg(self.proc.pid, signal.SIGTERM)
+                if signal_parent_only:
+                    self.proc.terminate()
+                else:
+                    os.killpg(self.proc.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
             try:
@@ -493,7 +509,7 @@ class TestManagedGrpcServeE2E:
             "--max_num_tokens",
             "1024",
             "--num_serve_frontends",
-            "1",
+            "2",
             "--extra_llm_api_options",
             str(extra_cfg),
         ]
@@ -509,11 +525,26 @@ class TestManagedGrpcServeE2E:
         )
         proc = _ManagedSubprocess(cmd, env=env, log_path=tmp_dir / "managed_grpc.log")
         base_url = f"http://{_HOST}:{port}"
+        started_ok = False
         try:
             _wait_http_health(base_url, proc)
+            # Wait until both managed SO_REUSEPORT frontends are bound on port.
+            deadline = time.monotonic() + 60.0
+            while _count_tcp_listeners(port) < 2:
+                assert time.monotonic() < deadline, (
+                    f"Expected 2 listeners on managed gRPC port {port}, "
+                    f"got {_count_tcp_listeners(port)}.\n"
+                    f"Log tail:\n{_read_log_tail(proc.log_path)}"
+                )
+                time.sleep(0.25)
+            started_ok = True
             yield base_url, model_path, is_qwen3, proc
         finally:
-            proc.terminate(check_clean=False)
+            proc.terminate(
+                grace_s=_SHUTDOWN_GRACE_S,
+                check_clean=started_ok,
+                signal_parent_only=True,
+            )
 
     def test_health_and_server_info(
         self, managed_server: tuple[str, str, bool, _ManagedSubprocess]
@@ -720,22 +751,24 @@ class TestManagedGrpcServeE2E:
         base_text = baseline.json()["choices"][0]["text"]
         # Pick a substring produced by the greedy baseline as a deterministic stop marker.
         stop_marker = next((tok for tok in base_text.split() if len(tok) >= 2), base_text[:2])
-        if stop_marker:
-            stopped = requests.post(
-                f"{base_url}/v1/completions",
-                json={
-                    "model": model_path,
-                    "prompt": "One, two, three, four,",
-                    "max_tokens": 12,
-                    "temperature": 0.0,
-                    "stop": [stop_marker],
-                },
-                timeout=_REQUEST_TIMEOUT_S,
-            )
-            assert stopped.status_code == 200, stopped.text
-            stopped_choice = stopped.json()["choices"][0]
-            assert stop_marker not in stopped_choice["text"], stopped_choice
-            assert stopped_choice["finish_reason"] == "stop"
+        assert stop_marker, (
+            f"Expected non-empty greedy baseline stop marker, got text={base_text!r}"
+        )
+        stopped = requests.post(
+            f"{base_url}/v1/completions",
+            json={
+                "model": model_path,
+                "prompt": "One, two, three, four,",
+                "max_tokens": 12,
+                "temperature": 0.0,
+                "stop": [stop_marker],
+            },
+            timeout=_REQUEST_TIMEOUT_S,
+        )
+        assert stopped.status_code == 200, stopped.text
+        stopped_choice = stopped.json()["choices"][0]
+        assert stop_marker not in stopped_choice["text"], stopped_choice
+        assert stopped_choice["finish_reason"] == "stop"
 
         # 3. Sparse logit_bias (positive bias forces token, negative suppresses it)
         bias_ids = _pick_bias_token_ids(model_path)
@@ -872,15 +905,18 @@ class TestManagedGrpcServeE2E:
         reasoning = msg.get("reasoning_content") or ""
         content = msg.get("content") or ""
         assert content, f"Expected continuation content after thinking_token_budget, got: {body}"
+        assert reasoning, (
+            f"Expected non-empty reasoning_content under thinking_token_budget, got: {body}"
+        )
         tokenizer = _load_tokenizer(model_path)
-        if tokenizer is not None and reasoning:
-            encode = getattr(tokenizer, "encode", None)
-            if callable(encode):
-                reasoning_len = len(encode(reasoning, add_special_tokens=False))
-                # Allow small boundary overhead around forced closing tag.
-                assert reasoning_len <= 20, (
-                    f"Reasoning exceeded budget (got {reasoning_len} tokens): {reasoning!r}"
-                )
+        assert tokenizer is not None, f"Failed to load tokenizer from {model_path!r}"
+        encode = getattr(tokenizer, "encode", None)
+        assert callable(encode), f"Tokenizer {type(tokenizer).__name__!r} has no callable encode"
+        reasoning_len = len(encode(reasoning, add_special_tokens=False))
+        # Allow small boundary overhead around forced closing tag.
+        assert reasoning_len <= 20, (
+            f"Reasoning exceeded budget (got {reasoning_len} tokens): {reasoning!r}"
+        )
 
     def test_greedy_parity_against_default_zmq(
         self,
@@ -1169,14 +1205,18 @@ class TestSeparatedMultiFrontendGrpcServeE2E:
                         f"CPU-only frontend allocated GPU compute context: {fe_pids & gpu_pids}"
                     )
 
-            # Send SIGTERM to frontend first, then engine, asserting clean exit and zero
-            # lingering child processes within grace period.
+            # Send SIGTERM to frontend parent first, then engine parent, asserting clean
+            # exit and zero lingering child processes without killpg masking leaks.
             fe_to_stop = fe_proc
             fe_proc = None
-            fe_to_stop.terminate(grace_s=_SHUTDOWN_GRACE_S, check_clean=True)
+            fe_to_stop.terminate(
+                grace_s=_SHUTDOWN_GRACE_S, check_clean=True, signal_parent_only=True
+            )
             eng_to_stop = eng_proc
             eng_proc = None
-            eng_to_stop.terminate(grace_s=_SHUTDOWN_GRACE_S, check_clean=True)
+            eng_to_stop.terminate(
+                grace_s=_SHUTDOWN_GRACE_S, check_clean=True, signal_parent_only=True
+            )
         finally:
             if fe_proc is not None:
                 fe_proc.terminate(check_clean=False)

@@ -48,6 +48,7 @@ _RECORDED_REQUEST_FIELDS = _GENERATION_CONFIG_SAMPLING_FIELDS | frozenset(
     {
         "beam_search_diversity_rate",
         "frequency_penalty",
+        "logprobs_mode",
         "presence_penalty",
         "prompt_ignore_length",
         "seed",

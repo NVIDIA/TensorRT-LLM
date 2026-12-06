@@ -71,7 +71,7 @@ class RequestStream:
         self.handle = int(handle)
         self.phase = int(phase)
         self._queue: asyncio.Queue[DecodedRow | BaseException | object] = asyncio.Queue()
-        self._accepted_future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._accepted_future: asyncio.Future[None] | None = None
         self.accepted = False
         self.done = False
         self.cancelled_by_client = False
@@ -79,18 +79,28 @@ class RequestStream:
 
     async def wait_accepted(self) -> None:
         """Wait until SubmitAck confirms acceptance (or raises EngineRequestError if rejected)."""
+        if self.accepted:
+            return
+        if self._terminal_error is not None:
+            raise self._terminal_error
+        if self.done:
+            return
+        if self._accepted_future is None or self._accepted_future.cancelled():
+            self._accepted_future = asyncio.get_running_loop().create_future()
         await self._accepted_future
 
     def _mark_accepted(self) -> None:
         if not self.accepted:
             self.accepted = True
-        if not self._accepted_future.done():
+        if self._accepted_future is not None and not self._accepted_future.done():
             self._accepted_future.set_result(None)
 
     def _mark_rejected(self, exc: EngineRequestError) -> None:
+        if self.done:
+            return
         self.done = True
         self._terminal_error = exc
-        if not self._accepted_future.done():
+        if self._accepted_future is not None and not self._accepted_future.done():
             self._accepted_future.set_exception(exc)
         self._queue.put_nowait(exc)
 
@@ -108,7 +118,7 @@ class RequestStream:
             return
         self.done = True
         self._terminal_error = exc
-        if not self._accepted_future.done():
+        if self._accepted_future is not None and not self._accepted_future.done():
             self._accepted_future.set_exception(exc)
         self._queue.put_nowait(exc)
 
@@ -195,8 +205,13 @@ class SessionClient:
         self._progress_task: asyncio.Task[None] | None = None
 
         self._next_handle = 1
-        self._used_handles: set[int] = set()
-        self._allocated_handles: set[int] = set()
+        # O(1)-memory handle tracking for monotonic runs (same pattern as PR-1 K17):
+        # all positive handles in [1, _contiguous_used_max] are recorded without storing
+        # them in a set, while out-of-order handles above the watermark stay in a sparse set
+        # until gaps close.
+        self._has_zero_handle = False
+        self._contiguous_used_max = 0
+        self._used_handles_above: set[int] = set()
         self._inflight: dict[int, RequestStream] = {}
         # Pending SubmitBatch handle lists in FIFO order for O1 SubmitAck matching
         self._pending_batches: collections.deque[tuple[int, list[int]]] = collections.deque()
@@ -227,6 +242,8 @@ class SessionClient:
         self._release_tasks: set[asyncio.Task[object]] = set()
         self._handles_with_remote_blobs: set[int] = set()
         self._deferred_shm_handles: set[int] = set()
+        self._deferred_remote_blob_handles: set[int] = set()
+        self._pending_deferred_remote_releases: set[int] = set()
 
     @property
     def state(self) -> SessionState | None:
@@ -278,18 +295,45 @@ class SessionClient:
         self._iteration_stats_buffer.clear()
         return out
 
+    def _is_handle_used(self, handle: int) -> bool:
+        """Return True if *handle* has already been used or retired in this session."""
+        h = int(handle)
+        if h == 0:
+            return self._has_zero_handle
+        if 1 <= h <= self._contiguous_used_max:
+            return True
+        return h in self._used_handles_above
+
+    def _record_used_handle(self, handle: int) -> None:
+        """Record *handle* as used in O(1) memory for monotonic runs (PR-1 K17 pattern)."""
+        h = int(handle)
+        if h == 0:
+            self._has_zero_handle = True
+            return
+        if h <= self._contiguous_used_max:
+            return
+        if h == self._contiguous_used_max + 1:
+            self._contiguous_used_max = h
+            while (self._contiguous_used_max + 1) in self._used_handles_above:
+                self._contiguous_used_max += 1
+                self._used_handles_above.remove(self._contiguous_used_max)
+            return
+        self._used_handles_above.add(h)
+
     def allocate_handle(self) -> int:
         """Allocate a strictly monotonic, non-reusing uint64 handle for this session."""
-        while (
-            self._next_handle in self._used_handles
-            or self._next_handle in self._allocated_handles
-            or self._next_handle in self._inflight
-        ):
+        while self._is_handle_used(self._next_handle) or self._next_handle in self._inflight:
             self._next_handle += 1
         h = self._next_handle
         self._next_handle += 1
-        self._allocated_handles.add(h)
         return h
+
+    def release_allocated_handle(self, handle: int) -> None:
+        """Retire an allocated handle that was never submitted so the watermark can compact."""
+        h = int(handle)
+        if h <= 0 or h in self._inflight or self._is_handle_used(h):
+            return
+        self._record_used_handle(h)
 
     # --- Handshake & lifecycle ------------------------------------------------
 
@@ -309,8 +353,13 @@ class SessionClient:
         self._pending_cancel_all = None
         self._next_batch_seq = 1
         self._next_handle = 1
-        self._used_handles.clear()
-        self._allocated_handles.clear()
+        self._has_zero_handle = False
+        self._contiguous_used_max = 0
+        self._used_handles_above.clear()
+        self._handles_with_remote_blobs.clear()
+        self._deferred_shm_handles.clear()
+        self._deferred_remote_blob_handles.clear()
+        self._pending_deferred_remote_releases.clear()
         self._local_consumed_frame_seq = 0
         self._last_reported_frame_seq = 0
         self._unreported_frame_bytes = 0
@@ -488,6 +537,8 @@ class SessionClient:
             self._release_tasks.clear()
         self._handles_with_remote_blobs.clear()
         self._deferred_shm_handles.clear()
+        self._deferred_remote_blob_handles.clear()
+        self._pending_deferred_remote_releases.clear()
         self._decoder.clear_all()
         self._blob_client.cleanup_shm()
 
@@ -517,42 +568,50 @@ class SessionClient:
                 retry_scope=pb.common_pb2.RETRY_SCOPE_SAME_REQUEST,
             )
 
+        auto_allocated = False
         if not request.HasField("handle"):
             request.handle = self.allocate_handle()
             h = int(request.handle)
-            self._allocated_handles.discard(h)
+            auto_allocated = True
         else:
             h = int(request.handle)
-            if h in self._inflight or h in self._used_handles:
+            if h in self._inflight or self._is_handle_used(h):
                 raise EngineRequestError(
                     pb.common_pb2.ERROR_CODE_DUPLICATE_HANDLE,
                     f"Handle {h} has already been used in this session",
                 )
-            self._allocated_handles.discard(h)
             if h >= self._next_handle:
                 self._next_handle = h + 1
 
-        if validate:
-            max_req_bytes = int(self._state.limits.max_request_bytes) if self._state.limits else 0
-            self._capabilities.validate_request(request, max_request_bytes=max_req_bytes)
-
-        max_submit_bytes = (
-            int(self._state.limits.max_submit_bytes)
-            if (self._state.limits and self._state.limits.max_submit_bytes > 0)
-            else 0
-        )
-        if max_submit_bytes > 0:
-            single_sb_size = pb.session_pb2.SubmitBatch(
-                requests=[request],
-                consumed_frame_seq=self._local_consumed_frame_seq,
-            ).ByteSize()
-            if single_sb_size > max_submit_bytes:
-                raise ValueError(
-                    f"Single request SubmitBatch size {single_sb_size} exceeds session limit "
-                    f"max_submit_bytes={max_submit_bytes}"
+        try:
+            if validate:
+                max_req_bytes = (
+                    int(self._state.limits.max_request_bytes) if self._state.limits else 0
                 )
+                self._capabilities.validate_request(request, max_request_bytes=max_req_bytes)
 
-        self._used_handles.add(h)
+            max_submit_bytes = (
+                int(self._state.limits.max_submit_bytes)
+                if (self._state.limits and self._state.limits.max_submit_bytes > 0)
+                else 0
+            )
+            if max_submit_bytes > 0:
+                single_sb_size = pb.session_pb2.SubmitBatch(
+                    requests=[request],
+                    consumed_frame_seq=self._local_consumed_frame_seq,
+                ).ByteSize()
+                if single_sb_size > max_submit_bytes:
+                    raise ValueError(
+                        f"Single request SubmitBatch size {single_sb_size} exceeds session limit "
+                        f"max_submit_bytes={max_submit_bytes}"
+                    )
+        except BaseException:
+            if auto_allocated:
+                request.ClearField("handle")
+                self.release_allocated_handle(h)
+            raise
+
+        self._record_used_handle(h)
         stream = RequestStream(self, h, int(request.phase))
         self._inflight[h] = stream
         self._pending_submits.append((request, stream))
@@ -1013,19 +1072,32 @@ class SessionClient:
         if cleanup:
             self._blob_client.cleanup_handle_shm(h)
 
-    def _cleanup_handle_resources(
-        self, handle: int, *, release_remote: bool, force_shm: bool = False
-    ) -> None:
-        """Reclaim client-owned input SHM and release remote output blobs for *handle*."""
+    def defer_remote_blob_release(self, handle: int) -> None:
+        """Pin *handle* so terminal wire rows do not call ReleaseBlobs prematurely.
+
+        Used by thinking-budget continuation legs that share remote blobs from an earlier leg.
+        Callers MUST pair this with :meth:`release_deferred_remote_blobs`.
+        """
         h = int(handle)
-        if force_shm:
-            self._deferred_shm_handles.discard(h)
-            self._blob_client.cleanup_handle_shm(h)
-        elif h not in self._deferred_shm_handles:
-            self._blob_client.cleanup_handle_shm(h)
-        had_remote = h in self._handles_with_remote_blobs
-        self._handles_with_remote_blobs.discard(h)
-        if not (release_remote and had_remote and self._connected and not self._closing):
+        if h != 0:
+            self._deferred_remote_blob_handles.add(h)
+
+    def release_deferred_remote_blobs(self, handle: int, *, release: bool = True) -> None:
+        """Release a prior :meth:`defer_remote_blob_release` pin and optionally trigger ReleaseBlobs."""
+        h = int(handle)
+        if h == 0:
+            return
+        self._deferred_remote_blob_handles.discard(h)
+        had_pending = h in self._pending_deferred_remote_releases
+        self._pending_deferred_remote_releases.discard(h)
+        if not release:
+            return
+        if had_pending or (h not in self._inflight and h in self._handles_with_remote_blobs):
+            self._handles_with_remote_blobs.discard(h)
+            self._schedule_remote_blob_release(h)
+
+    def _schedule_remote_blob_release(self, handle: int) -> None:
+        if not (self._connected and not self._closing):
             return
         if self._blob_client._stub is None or self.session_id == 0:
             return
@@ -1042,21 +1114,49 @@ class SessionClient:
                     "ReleaseBlobs(handle=%d) after completion failed: %r", target_handle, exc
                 )
 
-        task: asyncio.Task[object] = loop.create_task(_release_one(h, self.session_id))
+        task: asyncio.Task[object] = loop.create_task(_release_one(int(handle), self.session_id))
         self._release_tasks.add(task)
         task.add_done_callback(self._release_tasks.discard)
+
+    def _cleanup_handle_resources(
+        self, handle: int, *, release_remote: bool, force_shm: bool = False
+    ) -> None:
+        """Reclaim client-owned input SHM and release remote output blobs for *handle*."""
+        h = int(handle)
+        if force_shm:
+            self._deferred_shm_handles.discard(h)
+            self._blob_client.cleanup_handle_shm(h)
+        elif h not in self._deferred_shm_handles:
+            self._blob_client.cleanup_handle_shm(h)
+        had_remote = h in self._handles_with_remote_blobs
+        self._handles_with_remote_blobs.discard(h)
+        if not (release_remote and had_remote):
+            return
+        if h in self._deferred_remote_blob_handles:
+            self._pending_deferred_remote_releases.add(h)
+            return
+        self._schedule_remote_blob_release(h)
 
     async def _apply_frame(self, frame: ProtoMessage) -> None:
         # O1: Apply piggybacked acks BEFORE frame rows.
         for ack in frame.acks:
             self._apply_submit_ack(ack)
 
-        self._handles_with_remote_blobs.update(self._frame_references_remote_blobs(frame))
+        # Only track remote blobs and retain decoder state for handles currently inflight.
+        self._handles_with_remote_blobs.update(
+            h for h in self._frame_references_remote_blobs(frame) if h in self._inflight
+        )
 
-        decoded_rows = await self._decoder.decode(frame, resolve_tensors=self._resolve_tensors)
+        decoded_rows = await self._decoder.decode(
+            frame,
+            resolve_tensors=self._resolve_tensors,
+            active_handles=self._inflight,
+        )
         for row in decoded_rows:
             stream = self._inflight.get(row.handle)
             if stream is None:
+                self._decoder.clear_handle(row.handle)
+                self._handles_with_remote_blobs.discard(row.handle)
                 continue
             if row.finish == pb.common_pb2.FINISH_REASON_ERROR:
                 self._inflight.pop(row.handle, None)

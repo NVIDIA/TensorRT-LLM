@@ -198,6 +198,7 @@ class PostprocResultView:
         context_logits: object = None,
         avg_decoded_tokens_per_iter: float | None = None,
         disaggregated_params: object = None,
+        sampling_params: object = None,
     ) -> None:
         self.id = request_id
         self.request_id = request_id
@@ -206,9 +207,14 @@ class PostprocResultView:
         self.context_logits = context_logits
         self.avg_decoded_tokens_per_iter = avg_decoded_tokens_per_iter
         self.disaggregated_params = disaggregated_params
+        self._sampling_params = sampling_params
         self._done = done
         self._aborted = False
         self._abort = abort
+
+    @property
+    def sampling_params(self) -> object:
+        return self._sampling_params
 
     @property
     def finished(self) -> bool:
@@ -321,9 +327,9 @@ class FacadePostprocDispatch(DefaultPostprocDispatch):
             return False
         if getattr(promise, "_pp_session", None) is not None:
             return True
-        # Deferred-upload promises do not open a pool session until _ensure_submitted() runs.
-        # Populate postproc_args eagerly so an in-process fallback remains valid if the pool
-        # closes before submission completes.
+        will_use_pool = getattr(promise, "_will_use_pool", None)
+        if callable(will_use_pool):
+            return bool(will_use_pool())
         if hasattr(promise, "_pp_session"):
             return False
         return bool(getattr(promise, "uses_postproc_pool", self.enabled))
@@ -367,12 +373,10 @@ class FacadePostprocDispatch(DefaultPostprocDispatch):
             raise TypeError("postproc_params.post_processor must be callable")
         postproc_args = postproc_params.postproc_args
         prompt_token_ids = getattr(output, "prompt_token_ids", None)
-        if (
-            postproc_args is not None
-            and getattr(postproc_args, "num_prompt_tokens", None) is None
-            and prompt_token_ids is not None
-        ):
-            postproc_args.num_prompt_tokens = len(prompt_token_ids)
+        if postproc_args is not None and prompt_token_ids is not None:
+            cur_len = len(prompt_token_ids)
+            if getattr(postproc_args, "num_prompt_tokens", None) != cur_len:
+                postproc_args.num_prompt_tokens = cur_len
         post_processor = postproc_params.post_processor
         if self.hook is None:
             return post_processor(output, postproc_args)
@@ -409,6 +413,7 @@ class FacadePostprocDispatch(DefaultPostprocDispatch):
             context_logits=getattr(output, "context_logits", None),
             avg_decoded_tokens_per_iter=getattr(output, "avg_decoded_tokens_per_iter", None),
             disaggregated_params=getattr(output, "disaggregated_params", None),
+            sampling_params=getattr(output, "sampling_params", None),
         )
         view._aborted = bool(getattr(output, "_aborted", False))
         return view

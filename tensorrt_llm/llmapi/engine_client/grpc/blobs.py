@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import logging
 from collections.abc import AsyncIterator, Sequence
 
 import grpc
@@ -27,7 +28,9 @@ __all__ = [
 ]
 
 DEFAULT_UPLOAD_CHUNK_BYTES = 1 << 20  # 1 MiB chunks for UploadBlob streaming
-DEFAULT_MAX_SHM_BYTES = 256 << 20  # 256 MiB fallback cap for inbound SHM reads
+DEFAULT_MAX_SHM_BYTES = 256 << 20  # 256 MiB fallback cap for inbound SHM/blob reads
+
+logger = logging.getLogger(__name__)
 
 
 class TensorData:
@@ -214,40 +217,79 @@ class BlobClient:
         session_id: int | None = None,
         expected_digest: bytes = b"",
         timeout: float | None = None,
+        max_bytes: int | None = None,
     ) -> bytes:
         """Fetch raw bytes from BlobService.FetchBlob, validating chunk continuity and SHA-256."""
         stub = self._require_stub()
         sid = self.session_id if session_id is None else int(session_id)
+        req_offset = int(offset)
+        req_length = int(length)
+        if req_offset < 0 or req_length < 0:
+            raise EngineProtocolError(
+                f"BlobService.FetchBlob({blob_id}) invalid bounds: "
+                f"offset={req_offset}, length={req_length}"
+            )
+        cap = self._max_shm_bytes if (max_bytes is None or int(max_bytes) <= 0) else int(max_bytes)
+        if req_length > 0 and req_length > cap:
+            raise EngineProtocolError(
+                f"BlobService.FetchBlob({blob_id}) requested length {req_length} "
+                f"exceeds max_bytes={cap}"
+            )
+        effective_max = min(req_length, cap) if req_length > 0 else cap
+
         req = pb.control_pb2.FetchBlobRequest(
             session_id=sid,
             blob_id=int(blob_id),
-            offset=int(offset),
-            length=int(length),
+            offset=req_offset,
+            length=req_length,
         )
         chunks: list[bytes] = []
-        expected_offset = int(offset)
+        total_bytes = 0
+        expected_offset = req_offset
         final_digest = b""
         saw_eof = False
         call = stub.FetchBlob(req, timeout=self._timeout if timeout is None else timeout)
-        async for chunk in call:
-            if saw_eof:
-                raise EngineProtocolError(f"BlobService.FetchBlob({blob_id}) sent chunk after eof")
-            if chunk.offset != expected_offset:
-                raise EngineProtocolError(
-                    f"BlobService.FetchBlob({blob_id}) offset mismatch: "
-                    f"got {chunk.offset}, expected {expected_offset}"
-                )
-            if chunk.data:
-                chunks.append(chunk.data)
-                expected_offset += len(chunk.data)
-            if chunk.eof:
-                saw_eof = True
-                if chunk.digest:
-                    final_digest = bytes(chunk.digest)
-        raw = b"".join(chunks)
-        if length > 0 and len(raw) > length:
+        try:
+            async for chunk in call:
+                if saw_eof:
+                    raise EngineProtocolError(
+                        f"BlobService.FetchBlob({blob_id}) sent chunk after eof"
+                    )
+                if chunk.offset != expected_offset:
+                    raise EngineProtocolError(
+                        f"BlobService.FetchBlob({blob_id}) offset mismatch: "
+                        f"got {chunk.offset}, expected {expected_offset}"
+                    )
+                if chunk.data:
+                    chunk_len = len(chunk.data)
+                    if total_bytes + chunk_len > effective_max:
+                        raise EngineProtocolError(
+                            f"BlobService.FetchBlob({blob_id}) streamed bytes "
+                            f"{total_bytes + chunk_len} exceeds limit {effective_max}"
+                        )
+                    chunks.append(chunk.data)
+                    total_bytes += chunk_len
+                    expected_offset += chunk_len
+                if chunk.eof:
+                    saw_eof = True
+                    if chunk.digest:
+                        final_digest = bytes(chunk.digest)
+        except BaseException:
+            try:
+                call.cancel()
+            except Exception:
+                pass
+            raise
+
+        if not saw_eof:
             raise EngineProtocolError(
-                f"BlobService.FetchBlob({blob_id}) returned {len(raw)} bytes > requested {length}"
+                f"BlobService.FetchBlob({blob_id}) stream ended before eof=True "
+                f"(received {total_bytes} bytes)"
+            )
+        raw = b"".join(chunks)
+        if req_length > 0 and len(raw) != req_length:
+            raise EngineProtocolError(
+                f"BlobService.FetchBlob({blob_id}) returned {len(raw)} bytes != requested {req_length}"
             )
         digest_to_check = expected_digest or final_digest
         if digest_to_check:
@@ -368,6 +410,8 @@ class BlobClient:
         prefer_torch: bool = True,
         allow_shm: bool | None = None,
         allow_cuda_ipc: bool | None = None,
+        allow_blob: bool | None = None,
+        allow_grow: bool = False,
     ) -> object:
         """Resolve a common_pb2.TensorRef (INLINE / SHM / CUDA_IPC / BLOB_FETCH) into a tensor."""
         loc_kind = ref.WhichOneof("location")
@@ -396,15 +440,18 @@ class BlobClient:
                     raise EngineProtocolError(
                         f"Invalid SHM slice bounds: byte_offset={byte_offset}, byte_length={byte_length}"
                     )
-                if byte_offset > int(loc.size):
-                    raise EngineProtocolError(
-                        f"SHM byte_offset {byte_offset} exceeds location size {loc.size}"
-                    )
-                eff_len = byte_length if byte_length > 0 else (int(loc.size) - byte_offset)
-                if byte_offset + eff_len > int(loc.size):
-                    raise EngineProtocolError(
-                        f"SHM slice [{byte_offset}, {byte_offset + eff_len}) exceeds location size {loc.size}"
-                    )
+                if allow_grow and byte_length > 0:
+                    eff_len = byte_length
+                else:
+                    if byte_offset > int(loc.size):
+                        raise EngineProtocolError(
+                            f"SHM byte_offset {byte_offset} exceeds location size {loc.size}"
+                        )
+                    eff_len = byte_length if byte_length > 0 else (int(loc.size) - byte_offset)
+                    if byte_offset + eff_len > int(loc.size):
+                        raise EngineProtocolError(
+                            f"SHM slice [{byte_offset}, {byte_offset + eff_len}) exceeds location size {loc.size}"
+                        )
                 slice_loc = pb.common_pb2.ShmLocation(
                     name=loc.name,
                     offset=int(loc.offset) + byte_offset,
@@ -454,6 +501,16 @@ class BlobClient:
             )
 
         if loc_kind == "blob":
+            blob_ok = (
+                (pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH in self._allowed_deliveries)
+                if allow_blob is None
+                else bool(allow_blob)
+            )
+            if not blob_ok:
+                raise EngineProtocolError(
+                    "Received TensorRef with blob location but TENSOR_DELIVERY_BLOB_FETCH "
+                    "was not negotiated"
+                )
             loc = ref.blob
             expected_digest = (
                 bytes(loc.digest)
@@ -481,6 +538,7 @@ class BlobClient:
         blob: ProtoMessage | None = None,
         unlink_shm: bool = False,
         allow_shm: bool | None = None,
+        allow_blob: bool | None = None,
     ) -> bytes:
         """Read raw serialized protobuf payload from PromptLogprobs/TimeBreakdown payload_ref."""
         if shm is not None:
@@ -495,6 +553,16 @@ class BlobClient:
                 )
             return wire_codec.read_shm_bytes(shm, unlink=unlink_shm, max_bytes=self._max_shm_bytes)
         if blob is not None:
+            blob_ok = (
+                (pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH in self._allowed_deliveries)
+                if allow_blob is None
+                else bool(allow_blob)
+            )
+            if not blob_ok:
+                raise EngineProtocolError(
+                    "Received payload_ref with blob location but TENSOR_DELIVERY_BLOB_FETCH "
+                    "was not negotiated"
+                )
             return await self.fetch_blob(
                 blob.blob_id,
                 offset=0,
@@ -505,16 +573,40 @@ class BlobClient:
 
     def cleanup_handle_shm(self, handle: int) -> None:
         """Unlink client-created SHM segments belonging to one completed/aborted request handle."""
-        locs = self._owned_shm_by_handle.pop(int(handle), ())
+        h = int(handle)
+        locs = self._owned_shm_by_handle.pop(h, ())
         for loc in locs:
-            wire_codec.unlink_shm(loc)
+            try:
+                wire_codec.unlink_shm(loc)
+            except (OSError, ValueError) as exc:
+                logger.warning(
+                    "Failed to unlink SHM segment %r for handle %d: %s",
+                    getattr(loc, "name", ""),
+                    h,
+                    exc,
+                )
 
     def cleanup_shm(self) -> None:
         """Unlink any client-created SHM segments."""
-        for locs in list(self._owned_shm_by_handle.values()):
+        for handle, locs in list(self._owned_shm_by_handle.items()):
             for loc in locs:
-                wire_codec.unlink_shm(loc)
+                try:
+                    wire_codec.unlink_shm(loc)
+                except (OSError, ValueError) as exc:
+                    logger.warning(
+                        "Failed to unlink SHM segment %r for handle %d: %s",
+                        getattr(loc, "name", ""),
+                        handle,
+                        exc,
+                    )
         self._owned_shm_by_handle.clear()
         while self._owned_shm:
             loc = self._owned_shm.pop()
-            wire_codec.unlink_shm(loc)
+            try:
+                wire_codec.unlink_shm(loc)
+            except (OSError, ValueError) as exc:
+                logger.warning(
+                    "Failed to unlink SHM segment %r: %s",
+                    getattr(loc, "name", ""),
+                    exc,
+                )

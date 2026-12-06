@@ -931,3 +931,600 @@ def test_request_mapper_disagg_rules_local_media_guard_and_upload_rollback(
         assert released_ids == [901]
 
     asyncio.run(_check_upload_rollback())
+
+
+# ============================================================================
+# Cluster 1 regression tests (P10, P13, P14, P15, P21, P22, P26, P33, P34, P6)
+# ============================================================================
+
+
+def test_p21_context_only_preserves_caller_max_tokens() -> None:
+    tok = MockTokenizer()
+    mapper = RequestMapper(CapabilityCache(make_full_capabilities()), tokenizer=tok)
+    dp = ClientDisaggregatedParams(request_type="context_only")
+    mapped = asyncio.run(
+        mapper.map_request(
+            handle=21,
+            prompt_token_ids=[1, 10, 11],
+            sampling_params=FakeSamplingParams(max_tokens=128),
+            disaggregated_params=dp,
+        )
+    )
+    assert mapped.request.phase == pb.common_pb2.PHASE_CONTEXT_ONLY
+    assert mapped.request.stop.max_tokens == 128
+
+    # When caller leaves max_tokens unset, do not force max_tokens=1 either.
+    mapped_unset = asyncio.run(
+        mapper.map_request(
+            handle=22,
+            prompt_token_ids=[1, 10, 11],
+            sampling_params=FakeSamplingParams(max_tokens=None),
+            disaggregated_params=dp,
+        )
+    )
+    assert mapped_unset.request.phase == pb.common_pb2.PHASE_CONTEXT_ONLY
+    assert not mapped_unset.request.stop.HasField("max_tokens")
+
+
+def test_p22_signed_handoff_byte_identical_roundtrip_and_transfer_backend() -> None:
+    secret = b"ctx-signing-secret-key-0123456789"
+    ticket = pb.disagg_pb2.RendezvousTicket(
+        ctx_instance_id="ctx-node-7",
+        transfer_backend="ucx",
+        endpoint="10.1.2.3:9090",
+        issued_at_unix_ms=1700000000000,
+        ttl_ms=60000,
+        key_id="k-prod-1",
+        mac=b"\xab" * 32,
+    )
+    kv = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=4242,
+        ctx_instance_id="ctx-node-7",
+        schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+        transfer_backend="ucx",
+        opaque_state=b"opaque-kv-state",
+        first_gen_tokens=[10],
+        ctx_dp_rank=2,
+        ctx_endpoint="10.1.2.3:9090",
+        request_digest=b"digest-bytes-1234",
+        digest_version=3,
+        expires_after_ms=60000,
+        effective_max_tokens=pb.disagg_pb2.EffectiveMaxTokens(value=256, clamped=True),
+        rendezvous_ticket=ticket,
+    )
+    signed = wire_codec.sign_handoff(kv, key=secret, key_id="k-prod-1")
+    assert signed.mac
+    assert signed.key_id == "k-prod-1"
+
+    params = signed_handoff_to_disaggregated_params(signed)
+    assert params.signed_handoff_bytes == signed.SerializeToString()
+    assert params.transfer_backend == "ucx"
+    assert params.ctx_instance_id == "ctx-node-7"
+    assert params.request_digest == b"digest-bytes-1234"
+    assert params.digest_version == 3
+    assert params.expires_after_ms == 60000
+    assert params.effective_max_tokens == 256
+    assert params.effective_max_tokens_clamped is True
+    assert params.rendezvous_ticket == ticket.SerializeToString()
+
+    # Re-mapping to proto with a DIFFERENT gen engine transfer_backend must keep
+    # the original SignedHandoff bytes, MAC, key_id, and ctx transfer_backend intact.
+    gen_params = dataclasses.replace(params, request_type="generation_only")
+    phase, disagg_proto = disaggregated_params_to_proto(
+        gen_params, transfer_backend="nixl", ctx_instance_id="gen-node-override"
+    )
+    assert phase == pb.common_pb2.PHASE_GENERATION_ONLY
+    assert disagg_proto is not None
+    assert disagg_proto.handoff.SerializeToString() == signed.SerializeToString()
+    assert disagg_proto.handoff.mac == signed.mac
+    assert disagg_proto.handoff.key_id == "k-prod-1"
+    kv_out = wire_codec.verify_and_unpack_handoff(
+        disagg_proto.handoff, keys={"k-prod-1": secret}, require_signature=True
+    )
+    assert kv_out.transfer_backend == "ucx"
+    assert kv_out.ctx_instance_id == "ctx-node-7"
+    assert kv_out.request_digest == b"digest-bytes-1234"
+    assert kv_out.digest_version == 3
+    assert kv_out.expires_after_ms == 60000
+    assert kv_out.effective_max_tokens.value == 256
+    assert kv_out.effective_max_tokens.clamped is True
+    assert kv_out.rendezvous_ticket.SerializeToString() == ticket.SerializeToString()
+
+    # HTTP JSON dict roundtrip (stripped of Python object attrs) must ALSO preserve SignedHandoff
+    # via engine_handoff_attributes without exposing top-level signed_handoff_b64.
+    http_dict = signed_handoff_to_http_dict(signed)
+    assert "signed_handoff_b64" not in http_dict
+    http_params = ClientDisaggregatedParams(
+        request_type="generation_only",
+        first_gen_tokens=list(http_dict["first_gen_tokens"]),  # type: ignore[arg-type]
+        ctx_request_id=int(http_dict["ctx_request_id"]),  # type: ignore[arg-type]
+        opaque_state=base64.b64decode(str(http_dict["encoded_opaque_state"])),
+        engine_handoff_attributes=str(http_dict["engine_handoff_attributes"]),
+    )
+    _, disagg_from_http = disaggregated_params_to_proto(http_params, transfer_backend="nixl")
+    assert disagg_from_http is not None
+    assert disagg_from_http.handoff.SerializeToString() == signed.SerializeToString()
+    wire_codec.verify_and_unpack_handoff(
+        disagg_from_http.handoff, keys={"k-prod-1": secret}, require_signature=True
+    )
+
+    # Field-only rebuild (no original signed bytes) must prefer ctx transfer_backend over fallback.
+    plain_ctx = ClientDisaggregatedParams(
+        request_type="generation_only",
+        disagg_request_id=99,
+        first_gen_tokens=[10],
+        transfer_backend="ucx",
+        ctx_instance_id="ctx-manual",
+        request_digest=b"abcd",
+        digest_version=2,
+        expires_after_ms=1234,
+        effective_max_tokens=50,
+        effective_max_tokens_clamped=True,
+        rendezvous_ticket=ticket.SerializeToString(),
+    )
+    _, disagg_rebuilt = disaggregated_params_to_proto(plain_ctx, transfer_backend="nixl")
+    assert disagg_rebuilt is not None
+    kv_rebuilt = wire_codec.verify_and_unpack_handoff(disagg_rebuilt.handoff)
+    assert kv_rebuilt.transfer_backend == "ucx"
+    assert kv_rebuilt.ctx_instance_id == "ctx-manual"
+    assert kv_rebuilt.request_digest == b"abcd"
+    assert kv_rebuilt.digest_version == 2
+    assert kv_rebuilt.expires_after_ms == 1234
+    assert kv_rebuilt.effective_max_tokens.value == 50
+    assert kv_rebuilt.effective_max_tokens.clamped is True
+    assert kv_rebuilt.rendezvous_ticket.SerializeToString() == ticket.SerializeToString()
+
+
+def test_p26_handoff_bf16_logits_to_fp16_and_mm_span_guards() -> None:
+    # BF16 representations of [1.5, -2.0, 0.0, 1e30] (upper 16 bits of IEEE float32).
+    f32_vals = [1.5, -2.0, 0.0, 1e30]
+    bf16_raw = b"".join(struct.pack("<f", v)[2:4] for v in f32_vals)
+    kv = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=88,
+        schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+        first_gen_tokens=[10],
+        first_gen_logits=[
+            pb.common_pb2.InlineTensor(
+                dtype=pb.common_pb2.DTYPE_BF16,
+                shape=[1, 4],
+                data=bf16_raw,
+            )
+        ],
+        multimodal=pb.disagg_pb2.MultimodalHandoff(
+            positions=[1, 5],
+            lengths=[4],  # mismatched length -> must not pass invalid spans
+        ),
+    )
+    signed = wire_codec.sign_handoff(kv)
+    http_dict = signed_handoff_to_http_dict(signed)
+    logits_list = http_dict["first_gen_logits"]
+    assert isinstance(logits_list, list) and len(logits_list) == 1
+    assert logits_list[0]["dtype"] == "float16"
+    assert logits_list[0]["shape"] == [1, 4]
+    fp16_decoded = struct.unpack("<4e", base64.b64decode(str(logits_list[0]["data"])))
+    assert fp16_decoded[0] == pytest.approx(1.5)
+    assert fp16_decoded[1] == pytest.approx(-2.0)
+    assert fp16_decoded[2] == pytest.approx(0.0)
+    assert fp16_decoded[3] == float("inf")
+    assert http_dict["multimodal_positions"] is None
+    assert http_dict["multimodal_lengths"] is None
+
+    params = signed_handoff_to_disaggregated_params(signed)
+    assert params.multimodal_positions is None
+    assert params.multimodal_lengths is None
+
+    # Empty multimodal spans must also map to None rather than empty lists.
+    kv_empty_mm = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=89,
+        schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+        first_gen_tokens=[10],
+        multimodal=pb.disagg_pb2.MultimodalHandoff(),
+    )
+    params_empty = signed_handoff_to_disaggregated_params(wire_codec.sign_handoff(kv_empty_mm))
+    assert params_empty.multimodal_positions is None
+    assert params_empty.multimodal_lengths is None
+
+
+def test_p33_metrics_perf_default_and_explicit_queue_age_and_conversation_id() -> None:
+    tok = MockTokenizer()
+    caps = make_full_capabilities()
+    caps.metrics.perf = False
+    caps.sched.queue_age = False
+    caps.sched.conversation_id = False
+    cache = CapabilityCache(caps)
+
+    # Default return_perf_metrics_default=True must NOT trigger perf validation error when unsupported.
+    mapper = RequestMapper(cache, tokenizer=tok, return_perf_metrics_default=True)
+    mapped = asyncio.run(
+        mapper.map_request(
+            handle=33, prompt_token_ids=[1, 10], sampling_params=FakeSamplingParams()
+        )
+    )
+    assert not (mapped.request.HasField("output") and mapped.request.output.metrics.perf)
+
+    # Explicit per-request return_perf_metrics=True MUST be rejected when caps.metrics.perf is False.
+    with pytest.raises(ValueError, match="output.metrics.perf"):
+        asyncio.run(
+            mapper.map_request(
+                handle=34,
+                prompt_token_ids=[1, 10],
+                sampling_params=FakeSamplingParams(return_perf_metrics=True),
+            )
+        )
+
+    # Explicit queue_age_us must be populated and rejected (not silently dropped).
+    with pytest.raises(ValueError, match="queue_age_us"):
+        asyncio.run(
+            mapper.map_request(
+                handle=35,
+                prompt_token_ids=[1, 10],
+                sampling_params=FakeSamplingParams(),
+                queue_age_us=500,
+            )
+        )
+
+    # Explicit conversation_id must be populated and rejected (not silently dropped).
+    with pytest.raises(ValueError, match="conversation_id"):
+        asyncio.run(
+            mapper.map_request(
+                handle=36,
+                prompt_token_ids=[1, 10],
+                sampling_params=FakeSamplingParams(),
+                conversation_params="conv-123",
+            )
+        )
+
+
+def test_p34_capabilities_parity_fail_closed_and_validation_rules() -> None:
+    # 1) Missing submessages fail closed.
+    empty_cache = CapabilityCache(pb.capabilities_pb2.Capabilities())
+    with pytest.raises(ValueError, match="encoder_input_tokens"):
+        empty_cache.validate_request(
+            pb.request_pb2.Request(handle=1, prompt_tokens=[1], encoder_input_tokens=[2])
+        )
+    with pytest.raises(ValueError, match="stop.min_tokens"):
+        empty_cache.validate_request(
+            pb.request_pb2.Request(
+                handle=1,
+                prompt_tokens=[1],
+                stop=pb.request_pb2.StopParams(end_id=2, min_tokens=4),
+            )
+        )
+    with pytest.raises(ValueError, match="sampling.temperature"):
+        empty_cache.validate_request(
+            pb.request_pb2.Request(
+                handle=1,
+                prompt_tokens=[1],
+                stop=pb.request_pb2.StopParams(end_id=2),
+                sampling=pb.request_pb2.SamplingParams(temperature=0.5),
+            )
+        )
+
+    # 2) PHASE_AGGREGATED validated against caps.disagg.phases.
+    caps_gen_only = make_full_capabilities()
+    caps_gen_only.disagg.ClearField("phases")
+    caps_gen_only.disagg.phases.append(pb.common_pb2.PHASE_GENERATION_ONLY)
+    with pytest.raises(ValueError, match="phase="):
+        CapabilityCache(caps_gen_only).validate_request(
+            pb.request_pb2.Request(
+                handle=1,
+                prompt_tokens=[1],
+                phase=pb.common_pb2.PHASE_AGGREGATED,
+                stop=pb.request_pb2.StopParams(end_id=2),
+            )
+        )
+
+    # 3) Non-UNSPECIFIED logprobs_mode rejected when caps.logprobs.modes is empty.
+    caps_no_lp_modes = make_full_capabilities()
+    caps_no_lp_modes.logprobs.ClearField("modes")
+    with pytest.raises(ValueError, match="logprobs_mode"):
+        CapabilityCache(caps_no_lp_modes).validate_request(
+            pb.request_pb2.Request(
+                handle=1,
+                prompt_tokens=[1],
+                stop=pb.request_pb2.StopParams(end_id=2),
+                sampling=pb.request_pb2.SamplingParams(
+                    logprobs_mode=pb.request_pb2.LOGPROBS_MODE_RAW
+                ),
+            )
+        )
+    # Default RequestMapper with FakeSamplingParams(logprobs_mode="raw") must still succeed
+    # when caps.logprobs.modes is empty (no explicit logprobs requested).
+    m_no_modes = RequestMapper(CapabilityCache(caps_no_lp_modes), tokenizer=MockTokenizer())
+    res_no_modes = asyncio.run(
+        m_no_modes.map_request(
+            handle=2, prompt_token_ids=[1, 10], sampling_params=FakeSamplingParams()
+        )
+    )
+    assert res_no_modes.request.sampling.logprobs_mode == pb.request_pb2.LOGPROBS_MODE_UNSPECIFIED
+
+    # 4) chunked_prefill=False rejects eff_prompt > max_num_tokens.
+    caps_no_chunk = make_full_capabilities()
+    caps_no_chunk.model.chunked_prefill = False
+    caps_no_chunk.model.max_num_tokens = 4
+    with pytest.raises(ValueError, match="without chunked_prefill"):
+        CapabilityCache(caps_no_chunk).validate_request(
+            pb.request_pb2.Request(
+                handle=1,
+                prompt_tokens=[1, 2, 3, 4, 5],
+                stop=pb.request_pb2.StopParams(end_id=2),
+            )
+        )
+
+    # 5) logit_bias vocab_size and [-100, 100] bounds.
+    caps = make_full_capabilities()
+    cache = CapabilityCache(caps)
+    with pytest.raises(ValueError, match="outside"):
+        cache.validate_request(
+            pb.request_pb2.Request(
+                handle=1,
+                prompt_tokens=[1],
+                stop=pb.request_pb2.StopParams(end_id=2),
+                sampling=pb.request_pb2.SamplingParams(
+                    logit_bias=[pb.request_pb2.LogitBias(token_id=999999, bias=1.0)]
+                ),
+            )
+        )
+    with pytest.raises(ValueError, match="-100, 100"):
+        cache.validate_request(
+            pb.request_pb2.Request(
+                handle=1,
+                prompt_tokens=[1],
+                stop=pb.request_pb2.StopParams(end_id=2),
+                sampling=pb.request_pb2.SamplingParams(
+                    logit_bias=[pb.request_pb2.LogitBias(token_id=5, bias=150.0)]
+                ),
+            )
+        )
+    with pytest.raises(ValueError, match="-100, 100"):
+        _materialize_logit_bias(None, ((5, -101.0),))
+
+    # 6) attention_dp_relax, attention_dp_rank < attention_dp_size, and num_sequences == 1.
+    caps_dp = make_full_capabilities()
+    caps_dp.parallel.attention_dp_size = 2
+    caps_dp.sched.dp_targeting = True
+    cache_dp = CapabilityCache(caps_dp)
+    with pytest.raises(ValueError, match="attention_dp_rank"):
+        cache_dp.validate_request(
+            pb.request_pb2.Request(
+                handle=1,
+                prompt_tokens=[1],
+                stop=pb.request_pb2.StopParams(end_id=2),
+                sched=pb.request_pb2.SchedulingParams(attention_dp_rank=2),
+            )
+        )
+    with pytest.raises(ValueError, match="num_sequences > 1"):
+        cache_dp.validate_request(
+            pb.request_pb2.Request(
+                handle=1,
+                prompt_tokens=[1],
+                stop=pb.request_pb2.StopParams(end_id=2),
+                sampling=pb.request_pb2.SamplingParams(num_sequences=2),
+                sched=pb.request_pb2.SchedulingParams(attention_dp_rank=0),
+            )
+        )
+    caps_no_dp = make_full_capabilities()
+    caps_no_dp.sched.dp_targeting = False
+    with pytest.raises(ValueError, match="attention_dp_relax"):
+        CapabilityCache(caps_no_dp).validate_request(
+            pb.request_pb2.Request(
+                handle=1,
+                prompt_tokens=[1],
+                stop=pb.request_pb2.StopParams(end_id=2),
+                sched=pb.request_pb2.SchedulingParams(attention_dp_relax=True),
+            )
+        )
+
+    # 7) beam_width validated even when domain kind == UNSUPPORTED.
+    caps_no_beam = make_full_capabilities()
+    caps_no_beam.beam.beam_width.kind = pb.capabilities_pb2.PARAM_DOMAIN_KIND_UNSUPPORTED
+    with pytest.raises(ValueError, match="sampling.beam_width"):
+        CapabilityCache(caps_no_beam).validate_request(
+            pb.request_pb2.Request(
+                handle=1,
+                prompt_tokens=[1],
+                stop=pb.request_pb2.StopParams(end_id=2),
+                sampling=pb.request_pb2.SamplingParams(beam_width=2),
+            )
+        )
+
+
+def test_p14_p6_p13_session_limits_media_guards_preprocessed_mm_and_kv_retention(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tok = MockTokenizer()
+
+    # 1) SessionLimits.max_inline_tensor_bytes tightens inline threshold.
+    caps = make_full_capabilities()
+    caps.tensor.max_inline_bytes = 1024 * 1024
+    cache = CapabilityCache(caps)
+    blob_client = BlobClient(None)
+    mapper = RequestMapper(cache, blob_client=blob_client, tokenizer=tok)
+    mapper.set_session_limits(pb.session_pb2.SessionLimits(max_inline_tensor_bytes=16))
+
+    media_bytes = b"\x89PNG" + b"\x00" * 32
+    mapped, pending = mapper.prepare_request(
+        handle=61,
+        prompt_token_ids=[1, 10],
+        sampling_params=FakeSamplingParams(),
+        multimodal_input={"mode": "media", "media": [{"modality": "image", "data": media_bytes}]},
+    )
+    assert len(pending) == 1
+    assert mapped.request.mm.media[0].WhichOneof("source") == "blob"
+
+    # 2) MEDIA_SOURCE_KIND_BLOB not advertised -> reject oversized media instead of creating blob.
+    caps_no_blob = make_full_capabilities()
+    caps_no_blob.mm.ClearField("media_sources")
+    caps_no_blob.mm.media_sources.append(pb.capabilities_pb2.MEDIA_SOURCE_KIND_DATA)
+    mapper_no_blob = RequestMapper(
+        CapabilityCache(caps_no_blob),
+        blob_client=blob_client,
+        tokenizer=tok,
+        max_inline_tensor_bytes=16,
+    )
+    with pytest.raises(ValueError, match="MEDIA_SOURCE_KIND_BLOB"):
+        mapper_no_blob.prepare_request(
+            handle=62,
+            prompt_token_ids=[1, 10],
+            sampling_params=FakeSamplingParams(),
+            multimodal_input={
+                "mode": "media",
+                "media": [{"modality": "image", "data": media_bytes}],
+            },
+        )
+
+    # 3) SEC-04: data: URL validation (non-base64 rejected locally, invalid b64 -> ValueError,
+    #    oversized base64 rejected BEFORE b64decode).
+    with pytest.raises(ValueError, match="base64-encoded"):
+        mapper.prepare_request(
+            handle=63,
+            prompt_token_ids=[1, 10],
+            sampling_params=FakeSamplingParams(),
+            multimodal_input={
+                "mode": "media",
+                "media": [{"modality": "image", "url": "data:image/png,not-base64"}],
+            },
+        )
+    with pytest.raises(ValueError, match="Invalid base64"):
+        mapper.prepare_request(
+            handle=64,
+            prompt_token_ids=[1, 10],
+            sampling_params=FakeSamplingParams(),
+            multimodal_input={
+                "mode": "media",
+                "media": [{"modality": "image", "url": "data:image/png;base64,!!!notb64!!!"}],
+            },
+        )
+    monkeypatch.setattr(rm_mod, "_MAX_LOCAL_MEDIA_BYTES", 12)
+    b64_called = False
+    orig_b64decode = rm_mod.base64.b64decode
+
+    def _spy_b64decode(*a: object, **kw: object) -> bytes:
+        nonlocal b64_called
+        b64_called = True
+        return orig_b64decode(*a, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(rm_mod.base64, "b64decode", _spy_b64decode)
+    oversized_b64 = base64.b64encode(b"x" * 64).decode("ascii")
+    with pytest.raises(ValueError, match="exceeds maximum allowed size"):
+        mapper.prepare_request(
+            handle=65,
+            prompt_token_ids=[1, 10],
+            sampling_params=FakeSamplingParams(),
+            multimodal_input={
+                "mode": "media",
+                "media": [{"modality": "image", "url": f"data:image/png;base64,{oversized_b64}"}],
+            },
+        )
+    assert not b64_called
+
+    # 4) P6-part: real TRT-LLM input_processor outputs (multimodal_data + MultimodalInput dataclass).
+    @dataclasses.dataclass
+    class _FakePartition:
+        item_axis: int | None = 0
+        item_lengths: list[int] = dataclasses.field(default_factory=lambda: [2])
+
+    @dataclasses.dataclass
+    class _FakeItemMeta:
+        item_refs: list[tuple[str, int]] = dataclasses.field(default_factory=lambda: [("image", 0)])
+        encoder_token_lengths: list[int] = dataclasses.field(default_factory=lambda: [4])
+        output_embedding_lengths: list[int] = dataclasses.field(default_factory=lambda: [2])
+        input_partitions: dict[str, dict[str, _FakePartition]] = dataclasses.field(
+            default_factory=lambda: {"image": {"pixel_values": _FakePartition()}}
+        )
+
+    @dataclasses.dataclass
+    class _FakeMMInput:
+        multimodal_hashes: list[list[int]]
+        multimodal_positions: list[int]
+        multimodal_lengths: list[int]
+        multimodal_uuids: list[str | None] | None = None
+        multimodal_item_run_cu_offsets: list[int] | None = None
+        multimodal_run_positions: list[int] | None = None
+        multimodal_run_lengths: list[int] | None = None
+
+    mm_obj = _FakeMMInput(
+        multimodal_hashes=[[1, -2, 3, 4, 5, 6, 7, 8]],
+        multimodal_positions=[2],
+        multimodal_lengths=[4],
+        multimodal_uuids=["img-uuid-0"],
+        multimodal_item_run_cu_offsets=[0, 2],
+        multimodal_run_positions=[2, 4],
+        multimodal_run_lengths=[2, 2],
+    )
+    px = TensorData(pb.common_pb2.DTYPE_F32, (2, 2), struct.pack("<4f", 1.0, 2.0, 3.0, 4.0))
+    mapper_full = RequestMapper(cache, tokenizer=tok)
+    mapped_mm, _ = mapper_full.prepare_request(
+        handle=66,
+        prompt_token_ids=[1, 10, 11, 12, 13, 14, 15],
+        sampling_params=FakeSamplingParams(),
+        multimodal_input={
+            "multimodal_data": {
+                "image": {"pixel_values": px, "grid_thw": [1, 2, 2]},
+                "multimodal_encoder_item_metadata": _FakeItemMeta(),
+            },
+            "multimodal_input": mm_obj,
+        },
+    )
+    assert mapped_mm.request.mm.mode == pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED
+    assert len(mapped_mm.request.mm.items) == 1
+    item0 = mapped_mm.request.mm.items[0]
+    assert len(item0.hash) == 32
+    assert struct.unpack("<8i", item0.hash) == (1, -2, 3, 4, 5, 6, 7, 8)
+    assert item0.position == 2 and item0.length == 4
+    assert item0.uuid == "img-uuid-0"
+    assert list(item0.run_positions) == [2, 4]
+    assert list(item0.run_lengths) == [2, 2]
+    mi_paths = {mi.path: mi for mi in mapped_mm.request.mm.model_inputs}
+    assert "image.pixel_values" in mi_paths
+    assert "image.grid_thw" in mi_paths
+    assert mapped_mm.request.mm.HasField("item_metadata")
+    assert mapped_mm.request.mm.item_metadata.partitions[0].field == "pixel_values"
+
+    # 5) P13-part: kv_retention.transfer_mode integer values (0/1/2) & unknown rejection.
+    for raw_mode, expected in [
+        (0, pb.request_pb2.KV_TRANSFER_MODE_DRAM),
+        (1, pb.request_pb2.KV_TRANSFER_MODE_GDS),
+        (2, pb.request_pb2.KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK),
+        ("gds", pb.request_pb2.KV_TRANSFER_MODE_GDS),
+        ("POSIX_DEBUG_FALLBACK", pb.request_pb2.KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK),
+    ]:
+        ret_obj = types.SimpleNamespace(decode_retention_priority=50, transfer_mode=raw_mode)
+        m_ret, _ = mapper_full.prepare_request(
+            handle=67,
+            prompt_token_ids=[1, 10],
+            sampling_params=FakeSamplingParams(),
+            kv_cache_retention_config=ret_obj,
+        )
+        assert m_ret.request.kv.retention.transfer_mode == expected
+
+    for bad_mode in (3, -1, True, "unknown_mode"):
+        ret_bad = types.SimpleNamespace(decode_retention_priority=50, transfer_mode=bad_mode)
+        with pytest.raises(ValueError, match="transfer_mode"):
+            mapper_full.prepare_request(
+                handle=68,
+                prompt_token_ids=[1, 10],
+                sampling_params=FakeSamplingParams(),
+                kv_cache_retention_config=ret_bad,
+            )
+
+
+def test_p15_sampling_params_records_logprobs_mode() -> None:
+    try:
+        from tensorrt_llm.sampling_params import _RECORDED_REQUEST_FIELDS
+
+        recorded = set(_RECORDED_REQUEST_FIELDS)
+    except ImportError:
+        import ast
+
+        src_path = Path(__file__).resolve().parents[5] / "tensorrt_llm" / "sampling_params.py"
+        tree = ast.parse(src_path.read_text(encoding="utf-8"))
+        recorded = set()
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == "_RECORDED_REQUEST_FIELDS":
+                        for sub in ast.walk(node.value):
+                            if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                                recorded.add(sub.value)
+    assert "logprobs_mode" in recorded

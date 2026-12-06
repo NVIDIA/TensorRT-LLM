@@ -41,7 +41,8 @@ from tensorrt_llm.logger import logger
 
 from ..._torch.pyexecutor.llm_request import release_undelivered_response
 from ..._utils import customized_gc_thresholds, mpi_rank, nvtx_range_debug
-from ...executor.executor import GenerationExecutor
+from ...executor.executor import (GenerationExecutor,
+                                  _validate_offline_engine_transport)
 from ...executor.ipc import FusedIpcQueue, IpcQueue, RawServeEngineFrame
 from ...executor.postproc_worker import PostprocWorker
 from ...executor.prompt_tail import PromptTailPolicy
@@ -63,8 +64,6 @@ from ...executor.utils import (EngineDeadError, ErrorResponse, PackedResponses,
 from ...executor.worker import GenerationExecutorWorker, worker_main
 from ...executor.worker_process_monitor import (WorkerProcessIdentity,
                                                 WorkerProcessMonitor)
-from ...executor.zmq_wire.transport import \
-    validate_engine_transport_and_proto_mode
 from ..llm_args import TorchLlmArgs
 from ..mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
                            RemoteMpiCommSessionClient,
@@ -401,12 +400,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         logger.info(f"[startup][pid={os.getpid()}] executor_proxy: start")
         postproc_worker_config = postproc_worker_config or PostprocWorkerConfig(
         )
-        transport, proto_mode = validate_engine_transport_and_proto_mode()
-        if transport == "grpc":
-            raise ValueError(
-                "TLLM_ENGINE_TRANSPORT=grpc is currently supported only via "
-                "`trtllm-serve` (offline LLM() support is planned in a "
-                "follow-up); use TLLM_ENGINE_TRANSPORT=zmq for offline LLM().")
+        _transport, proto_mode = _validate_offline_engine_transport()
         self._serve_engine_wire_mode = proto_mode
         self._wire_session_key = object()
         if self._serve_engine_wire_mode != "off":
@@ -2141,12 +2135,7 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                 f"use ids 1..{num_lanes - 1} (id 0 is the launcher)")
         postproc_worker_config = postproc_worker_config or PostprocWorkerConfig(
         )
-        transport, proto_mode = validate_engine_transport_and_proto_mode()
-        if transport == "grpc":
-            raise ValueError(
-                "TLLM_ENGINE_TRANSPORT=grpc is currently supported only via "
-                "`trtllm-serve` (offline LLM() support is planned in a "
-                "follow-up); use TLLM_ENGINE_TRANSPORT=zmq for offline LLM().")
+        _transport, proto_mode = _validate_offline_engine_transport()
         self._serve_engine_wire_mode = proto_mode
         self._wire_session_key = object()
         if self._serve_engine_wire_mode != "off":

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import dataclasses
 import datetime
 import errno
@@ -14,7 +15,8 @@ import math
 import mimetypes
 import os
 import stat
-from collections.abc import Callable, Mapping, Sequence
+import struct
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from urllib.parse import unquote, urlparse
 
 from google.protobuf.message import Message as ProtoMessage
@@ -61,6 +63,12 @@ _KV_TRANSFER_MODE_TO_PROTO: dict[str, int] = {
     "dram": pb.request_pb2.KV_TRANSFER_MODE_DRAM,
     "gds": pb.request_pb2.KV_TRANSFER_MODE_GDS,
     "posix_debug_fallback": pb.request_pb2.KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK,
+}
+
+_KV_TRANSFER_MODE_INT_TO_PROTO: dict[int, int] = {
+    0: pb.request_pb2.KV_TRANSFER_MODE_DRAM,
+    1: pb.request_pb2.KV_TRANSFER_MODE_GDS,
+    2: pb.request_pb2.KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK,
 }
 
 
@@ -212,6 +220,10 @@ def _materialize_logit_bias(
         if isinstance(embedding_bias, Mapping):
             for raw_key, raw_val in embedding_bias.items():
                 tid, fval = _parse_logit_bias_pair(raw_key, raw_val, source="embedding_bias")
+                if not (-100.0 <= fval <= 100.0):
+                    raise ValueError(
+                        f"embedding_bias[{tid}] must be finite in [-100, 100], got {fval!r}"
+                    )
                 merged[tid] = fval
         elif hasattr(embedding_bias, "detach") or hasattr(embedding_bias, "tolist"):
             vals = (
@@ -228,8 +240,10 @@ def _materialize_logit_bias(
                     raise ValueError(f"embedding_bias[{idx}] must be a finite number, got {val!r}")
                 fval = float(val)
                 if fval != 0.0:
-                    if not math.isfinite(fval):
-                        raise ValueError(f"embedding_bias[{idx}] must be finite, got {fval!r}")
+                    if not math.isfinite(fval) or not (-100.0 <= fval <= 100.0):
+                        raise ValueError(
+                            f"embedding_bias[{idx}] must be finite in [-100, 100], got {fval!r}"
+                        )
                     merged[idx] = fval
         elif isinstance(embedding_bias, Sequence) and not isinstance(
             embedding_bias, (str, bytes, bytearray)
@@ -246,6 +260,10 @@ def _materialize_logit_bias(
                         entry[1],  # type: ignore[index]
                         source="embedding_bias",
                     )
+                    if not (-100.0 <= fval <= 100.0):
+                        raise ValueError(
+                            f"embedding_bias[{tid}] must be finite in [-100, 100], got {fval!r}"
+                        )
                     merged[tid] = fval
             else:
                 for idx, val in enumerate(items):
@@ -255,8 +273,10 @@ def _materialize_logit_bias(
                         )
                     fval = float(val)
                     if fval != 0.0:
-                        if not math.isfinite(fval):
-                            raise ValueError(f"embedding_bias[{idx}] must be finite, got {fval!r}")
+                        if not math.isfinite(fval) or not (-100.0 <= fval <= 100.0):
+                            raise ValueError(
+                                f"embedding_bias[{idx}] must be finite in [-100, 100], got {fval!r}"
+                            )
                         merged[idx] = fval
         else:
             raise ValueError(f"Unsupported embedding_bias type: {type(embedding_bias).__name__}")
@@ -290,6 +310,8 @@ class RequestMapper:
         prefer_shm: bool = False,
         allow_cuda_ipc: bool = False,
         return_perf_metrics_default: bool = False,
+        max_inline_tensor_bytes: int | None = None,
+        allowed_deliveries: Iterable[int] | None = None,
     ) -> None:
         self._caps = capabilities
         self._tokenizer = tokenizer
@@ -302,6 +324,71 @@ class RequestMapper:
         self._prefer_shm = bool(prefer_shm)
         self._allow_cuda_ipc = bool(allow_cuda_ipc)
         self._return_perf_metrics_default = bool(return_perf_metrics_default)
+        self._max_inline_tensor_bytes: int | None = (
+            int(max_inline_tensor_bytes)
+            if (max_inline_tensor_bytes is not None and int(max_inline_tensor_bytes) > 0)
+            else None
+        )
+        self._allowed_deliveries: tuple[int, ...] | None = (
+            tuple(int(d) for d in allowed_deliveries) if allowed_deliveries is not None else None
+        )
+
+    def set_session_limits(
+        self,
+        limits: ProtoMessage | None = None,
+        *,
+        max_inline_tensor_bytes: int | None = None,
+        allowed_deliveries: Iterable[int] | None = None,
+    ) -> None:
+        """Update session-negotiated inline tensor byte limit and tensor deliveries."""
+        if limits is not None:
+            lim_inline = int(getattr(limits, "max_inline_tensor_bytes", 0) or 0)
+            if lim_inline > 0:
+                self._max_inline_tensor_bytes = lim_inline
+        if max_inline_tensor_bytes is not None:
+            self._max_inline_tensor_bytes = (
+                int(max_inline_tensor_bytes) if int(max_inline_tensor_bytes) > 0 else None
+            )
+        if allowed_deliveries is not None:
+            self._allowed_deliveries = tuple(int(d) for d in allowed_deliveries)
+
+    def _effective_tensor_transport(self) -> tuple[list[int], int]:
+        """Return (effective_deliveries, effective_max_inline_bytes) honoring SessionLimits."""
+        caps_deliv: list[int] = []
+        caps_max_inline = 0
+        if self._caps.capabilities.HasField("tensor"):
+            caps_deliv = [int(d) for d in self._caps.capabilities.tensor.deliveries]
+            caps_max_inline = int(self._caps.capabilities.tensor.max_inline_bytes)
+
+        if self._allowed_deliveries is not None:
+            if caps_deliv:
+                caps_set = set(caps_deliv)
+                supported_deliv = [d for d in self._allowed_deliveries if d in caps_set]
+            else:
+                supported_deliv = list(self._allowed_deliveries)
+        elif self._blob_client is not None:
+            blob_allowed = getattr(self._blob_client, "_allowed_deliveries", None)
+            if blob_allowed is not None:
+                supported_deliv = (
+                    [d for d in caps_deliv if d in blob_allowed]
+                    if caps_deliv
+                    else [int(d) for d in blob_allowed]
+                )
+            else:
+                supported_deliv = caps_deliv
+        else:
+            supported_deliv = caps_deliv
+
+        if self._max_inline_tensor_bytes is not None and self._max_inline_tensor_bytes > 0:
+            max_inline = (
+                min(caps_max_inline, self._max_inline_tensor_bytes)
+                if caps_max_inline > 0
+                else self._max_inline_tensor_bytes
+            )
+        else:
+            max_inline = caps_max_inline
+
+        return supported_deliv, max_inline
 
     def _resolve_end_and_pad_id(self, sampling_params: object | None) -> tuple[int, int]:
         end_id = getattr(sampling_params, "end_id", None)
@@ -399,10 +486,12 @@ class RequestMapper:
 
         prompt_ids = apply_prompt_truncation(prompt_token_ids, sp)
 
-        # Disagg phase & DisaggParams (REQ-05, REQ-70..73)
-        transfer_backend = ""
+        # Disagg phase & DisaggParams (REQ-05, REQ-70..73).
+        # Pass the gen engine's transfer_backend strictly as a fallback when ctx kv.transfer_backend
+        # is empty so existing ctx transfer_backend / SignedHandoff is never overwritten.
+        fallback_transfer_backend = ""
         if self._caps.capabilities.HasField("disagg"):
-            transfer_backend = self._caps.capabilities.disagg.transfer_backend
+            fallback_transfer_backend = self._caps.capabilities.disagg.transfer_backend
         ctx_instance_id = (
             str(getattr(disaggregated_params, "ctx_instance_id", "") or "")
             if disaggregated_params is not None
@@ -411,7 +500,7 @@ class RequestMapper:
         phase, disagg_proto = disaggregated_params_to_proto(
             disaggregated_params,
             server_role=self._server_role,
-            transfer_backend=transfer_backend,
+            transfer_backend=fallback_transfer_backend,
             ctx_instance_id=ctx_instance_id,
             extra_handoff_attributes=extra_handoff_attributes,
         )
@@ -453,10 +542,14 @@ class RequestMapper:
             req.encoder_input_tokens.extend(int(t) for t in encoder_input_tokens)
         if eff_queue_age_us is not None:
             if (
-                not self._caps.capabilities.HasField("sched")
-                or self._caps.capabilities.sched.queue_age
+                isinstance(eff_queue_age_us, bool)
+                or not isinstance(eff_queue_age_us, int)
+                or eff_queue_age_us < 0
             ):
-                req.queue_age_us = int(eff_queue_age_us)
+                raise ValueError(
+                    f"queue_age_us must be a non-negative int, got {eff_queue_age_us!r}"
+                )
+            req.queue_age_us = int(eff_queue_age_us)
         if arrival_time_ns is not None:
             req.arrival_time_ns = int(arrival_time_ns)
 
@@ -808,8 +901,12 @@ class RequestMapper:
                     if self._caps.capabilities.HasField("logprobs")
                     else []
                 )
-                explicit_lp_mode = provided is not None and "logprobs_mode" in provided
-                if not cap_modes or proto_mode in cap_modes or explicit_lp_mode:
+                explicit_lp_mode = (
+                    ("logprobs_mode" in provided)
+                    if provided is not None
+                    else (proto_mode != pb.request_pb2.LOGPROBS_MODE_RAW)
+                )
+                if proto_mode in cap_modes or explicit_lp_mode:
                     proto.logprobs_mode = proto_mode
 
     def _fill_stop(
@@ -820,6 +917,7 @@ class RequestMapper:
         *,
         phase: int,
     ) -> list[tuple[int | str, tuple[int, ...]]]:
+        del phase
         end_id, pad_id = self._resolve_end_and_pad_id(sp)
         stop_proto = req.stop
         stop_proto.end_id = end_id
@@ -829,10 +927,8 @@ class RequestMapper:
             return []
 
         max_tokens = getattr(sp, "max_tokens", None)
-        if phase == pb.common_pb2.PHASE_CONTEXT_ONLY:
-            stop_proto.max_tokens = 1
-        elif max_tokens is not None:
-            if int(max_tokens) < 1:
+        if max_tokens is not None:
+            if isinstance(max_tokens, bool) or int(max_tokens) < 1:
                 raise ValueError(f"max_tokens must be >= 1, got {max_tokens}")
             stop_proto.max_tokens = int(max_tokens)
 
@@ -907,7 +1003,7 @@ class RequestMapper:
         caps_metrics = (
             self._caps.capabilities.metrics if self._caps.capabilities.HasField("metrics") else None
         )
-        perf_supported = bool(caps_metrics is None or caps_metrics.perf or caps_metrics.forced_perf)
+        perf_supported = bool(caps_metrics is not None and caps_metrics.perf)
         explicit_perf = bool(getattr(sp, "return_perf_metrics", False)) if sp is not None else False
         want_perf = explicit_perf or (self._return_perf_metrics_default and perf_supported)
         want_tb = bool(return_time_breakdown) or (
@@ -927,7 +1023,7 @@ class RequestMapper:
                 if self._caps.capabilities.HasField("logprobs")
                 else None
             )
-            rank_supported = True if caps_lp is None else bool(caps_lp.rank)
+            rank_supported = bool(caps_lp is not None and caps_lp.rank)
             lp = getattr(sp, "logprobs", None)
             plp = getattr(sp, "prompt_logprobs", None)
             lp_simple = bool(getattr(sp, "logprobs_simple_format", False))
@@ -1123,12 +1219,8 @@ class RequestMapper:
             if isinstance(conversation_params, str):
                 cid = conversation_params
             if cid:
-                if (
-                    not self._caps.capabilities.HasField("sched")
-                    or self._caps.capabilities.sched.conversation_id
-                ):
-                    sched.conversation_id = str(cid)
-                    any_set = True
+                sched.conversation_id = str(cid)
+                any_set = True
 
         if any_set:
             req.sched.CopyFrom(sched)
@@ -1170,9 +1262,7 @@ class RequestMapper:
         if decode_prio is None:
             decode_prio = getattr(retention, "decode_priority", 35)
         decode_dur = getattr(retention, "decode_duration_ms", None)
-        mode_raw = getattr(retention, "transfer_mode", None)
-        mode_str = str(getattr(mode_raw, "name", mode_raw or "dram")).lower()
-        tmode = _KV_TRANSFER_MODE_TO_PROTO.get(mode_str, pb.request_pb2.KV_TRANSFER_MODE_DRAM)
+        tmode = _resolve_kv_transfer_mode(getattr(retention, "transfer_mode", None))
         ret = pb.request_pb2.KvRetention(
             decode_priority=int(decode_prio),
             transfer_mode=tmode,
@@ -1290,8 +1380,14 @@ class RequestMapper:
             if (
                 mm_in.get("items")
                 or mm_in.get("model_inputs")
+                or mm_in.get("multimodal_data")
+                or mm_in.get("multimodal_input") is not None
+                or mm_in.get("multimodal_hashes")
+                or mm_in.get("hash_ids")
                 or mm_in.get("embeddings")
                 or mm_in.get("multi_modal_embeddings")
+                or mm_in.get("item_metadata") is not None
+                or mm_in.get("multimodal_encoder_item_metadata") is not None
             ):
                 mode = pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED
             elif mm_in.get("media") or mm_in.get("multi_modal_data"):
@@ -1314,11 +1410,7 @@ class RequestMapper:
 
         mm_proto = pb.request_pb2.MultimodalInput(mode=mode)
 
-        supported_deliv: list[int] = []
-        max_inline = 0
-        if self._caps.capabilities.HasField("tensor"):
-            supported_deliv = list(self._caps.capabilities.tensor.deliveries)
-            max_inline = int(self._caps.capabilities.tensor.max_inline_bytes)
+        supported_deliv, max_inline = self._effective_tensor_transport()
 
         # CAP-20 controlled extensions: io_options ("mm.io") & processor_options ("mm.processor")
         io_opts = mm_in.get("io_options") or mm_in.get("media_io_kwargs")
@@ -1373,57 +1465,62 @@ class RequestMapper:
                     media_upload_indices.append((len(mm_proto.media) - 1, pending_raw))
 
         elif mode == pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED:
-            for item in mm_in.get("items") or ():  # type: ignore[union-attr]
-                m_item = pb.request_pb2.MultimodalItem(
-                    hash=bytes(item["hash"]) if item.get("hash") else b"",
-                    position=int(item.get("position", 0)),
-                    length=int(item.get("length", 0)),
-                    run_positions=[int(x) for x in item.get("run_positions") or ()],
-                    run_lengths=[int(x) for x in item.get("run_lengths") or ()],
-                )
-                if item.get("uuid") is not None:
-                    m_item.uuid = str(item["uuid"])
+            for m_item in _extract_preprocessed_items(mm_in):
                 mm_proto.items.append(m_item)
 
+            extracted_meta: object | None = None
+            extracted_embeddings: object | None = None
+            merged_model_inputs: dict[str, object] = {}
+            mm_data_map = mm_in.get("multimodal_data")
+            if isinstance(mm_data_map, Mapping):
+                flattened, extracted_meta, extracted_embeddings = _flatten_multimodal_data(
+                    mm_data_map
+                )
+                merged_model_inputs.update(flattened)
             model_inputs_map = mm_in.get("model_inputs")
             if isinstance(model_inputs_map, Mapping):
                 for path_key, val in model_inputs_map.items():
-                    path_str = str(path_key)
-                    mi_proto, ka, pending_raw = self._encode_model_input(
-                        path_str,
-                        val,
-                        supported_deliv=supported_deliv,
-                        max_inline=max_inline,
-                        handle=handle,
-                    )
-                    if ka is not None:
-                        keepalives.append(ka)
-                    if pending_raw is not None:
-                        model_input_upload_indices.append(
-                            (
-                                len(mm_proto.model_inputs),
-                                int(mi_proto.tensor.dtype),
-                                list(mi_proto.tensor.shape),
-                                pending_raw,
-                            )
+                    merged_model_inputs[str(path_key)] = val
+
+            for path_str, val in merged_model_inputs.items():
+                mi_proto, ka, pending_raw = self._encode_model_input(
+                    path_str,
+                    val,
+                    supported_deliv=supported_deliv,
+                    max_inline=max_inline,
+                    handle=handle,
+                )
+                if ka is not None:
+                    keepalives.append(ka)
+                if pending_raw is not None:
+                    model_input_upload_indices.append(
+                        (
+                            len(mm_proto.model_inputs),
+                            int(mi_proto.tensor.dtype),
+                            list(mi_proto.tensor.shape),
+                            pending_raw,
                         )
-                    mm_proto.model_inputs.append(mi_proto)
+                    )
+                mm_proto.model_inputs.append(mi_proto)
 
             raw_embeddings = mm_in.get("embeddings")
-            if raw_embeddings is None and mm_in.get("multi_modal_embeddings") is not None:
-                mme = mm_in["multi_modal_embeddings"]
-                if isinstance(mme, Mapping):
-                    flat_embs: list[object] = []
-                    for _mod, items in mme.items():
-                        if isinstance(items, Sequence) and not isinstance(items, (str, bytes)):
-                            flat_embs.extend(items)
-                        else:
-                            flat_embs.append(items)
-                    raw_embeddings = flat_embs
-                elif isinstance(mme, Sequence) and not isinstance(mme, (str, bytes)):
-                    raw_embeddings = list(mme)
-                else:
-                    raw_embeddings = [mme]
+            if raw_embeddings is None:
+                mme = mm_in.get("multi_modal_embeddings")
+                if mme is None:
+                    mme = extracted_embeddings
+                if mme is not None:
+                    if isinstance(mme, Mapping):
+                        flat_embs: list[object] = []
+                        for _mod, items in mme.items():
+                            if isinstance(items, Sequence) and not isinstance(items, (str, bytes)):
+                                flat_embs.extend(items)
+                            else:
+                                flat_embs.append(items)
+                        raw_embeddings = flat_embs
+                    elif isinstance(mme, Sequence) and not isinstance(mme, (str, bytes)):
+                        raw_embeddings = list(mme)
+                    else:
+                        raw_embeddings = [mme]
 
             for idx, emb in enumerate(raw_embeddings or ()):  # type: ignore[arg-type]
                 if isinstance(emb, Mapping):
@@ -1449,42 +1546,12 @@ class RequestMapper:
                 )
 
             meta = mm_in.get("item_metadata")
-            if isinstance(meta, Mapping):
-                im_proto = pb.request_pb2.MultimodalItemMetadata()
-                for ref_item in meta.get("item_refs") or ():  # type: ignore[union-attr]
-                    if isinstance(ref_item, Mapping):
-                        im_proto.item_refs.append(
-                            pb.request_pb2.MultimodalItemRef(
-                                modality=str(ref_item["modality"]),
-                                index=int(ref_item["index"]),
-                            )
-                        )
-                    else:
-                        im_proto.item_refs.append(
-                            pb.request_pb2.MultimodalItemRef(
-                                modality=str(ref_item[0]), index=int(ref_item[1])
-                            )
-                        )
-                if meta.get("encoder_token_lengths") is not None:
-                    im_proto.encoder_token_lengths.values.extend(
-                        int(x)
-                        for x in meta["encoder_token_lengths"]  # type: ignore[union-attr]
-                    )
-                if meta.get("output_embedding_lengths") is not None:
-                    im_proto.output_embedding_lengths.values.extend(
-                        int(x)
-                        for x in meta["output_embedding_lengths"]  # type: ignore[union-attr]
-                    )
-                for part in meta.get("partitions") or ():  # type: ignore[union-attr]
-                    p_proto = pb.request_pb2.MultimodalPartition(
-                        modality=str(part["modality"]),
-                        field=str(part["field"]),
-                        item_lengths=[int(x) for x in part.get("item_lengths") or ()],
-                    )
-                    if part.get("item_axis") is not None:
-                        p_proto.item_axis = int(part["item_axis"])
-                    im_proto.partitions.append(p_proto)
-                mm_proto.item_metadata.CopyFrom(im_proto)
+            if meta is None:
+                meta = mm_in.get("multimodal_encoder_item_metadata")
+            if meta is None:
+                meta = extracted_meta
+            if meta is not None:
+                mm_proto.item_metadata.CopyFrom(_encode_item_metadata_proto(meta))
 
         req.mm.CopyFrom(mm_proto)
         for media_idx, raw in media_upload_indices:
@@ -1554,9 +1621,12 @@ class RequestMapper:
             return mi_proto, None, None
         if spec_kind == pb.capabilities_pb2.MODEL_INPUT_VALUE_KIND_F64_LIST:
             if not isinstance(val, (list, tuple)) or not all(
-                isinstance(x, (int, float)) and not isinstance(x, bool) for x in val
+                isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x))
+                for x in val
             ):
-                raise ValueError(f"mm.model_inputs[{path!r}] expects float list, got {val!r}")
+                raise ValueError(
+                    f"mm.model_inputs[{path!r}] expects finite float list, got {val!r}"
+                )
             mi_proto.f64_list.values.extend(float(x) for x in val)
             return mi_proto, None, None
 
@@ -1587,7 +1657,10 @@ class RequestMapper:
             and val
             and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in val)
         ):
-            mi_proto.f64_list.values.extend(float(x) for x in val)
+            fvals = [float(x) for x in val]
+            if not all(math.isfinite(x) for x in fvals):
+                raise ValueError(f"mm.model_inputs[{path!r}] must contain finite floats")
+            mi_proto.f64_list.values.extend(fvals)
             return mi_proto, None, None
 
         ref, ka, pending_raw = self._prepare_input_tensor_ref(
@@ -1688,6 +1761,37 @@ class RequestMapper:
             out.append(entry)
         return out
 
+    def _attach_media_bytes(
+        self,
+        mi: ProtoMessage,
+        raw: bytes,
+        *,
+        max_inline: int,
+    ) -> tuple[ProtoMessage, bytes | None]:
+        """Attach raw media bytes as inline data or deferred blob upload per CAP-12 media_sources."""
+        allowed_sources = (
+            set(self._caps.capabilities.mm.media_sources)
+            if self._caps.capabilities.HasField("mm")
+            else set()
+        )
+        blob_allowed = pb.capabilities_pb2.MEDIA_SOURCE_KIND_BLOB in allowed_sources
+        data_allowed = pb.capabilities_pb2.MEDIA_SOURCE_KIND_DATA in allowed_sources
+
+        if max_inline > 0 and len(raw) > max_inline:
+            if not blob_allowed:
+                raise ValueError(
+                    f"Media payload size {len(raw)} exceeds max_inline_bytes={max_inline} "
+                    "and MEDIA_SOURCE_KIND_BLOB is not supported by this engine"
+                )
+            if self._blob_client is not None:
+                mi.blob.CopyFrom(pb.common_pb2.BlobLocation(size=len(raw)))
+                return mi, raw
+        if not data_allowed and blob_allowed and self._blob_client is not None:
+            mi.blob.CopyFrom(pb.common_pb2.BlobLocation(size=len(raw)))
+            return mi, raw
+        mi.data = raw
+        return mi, None
+
     def _prepare_media_item(
         self,
         item: Mapping[str, object],
@@ -1718,11 +1822,7 @@ class RequestMapper:
 
         if item.get("data") is not None:
             raw = bytes(item["data"])  # type: ignore[arg-type]
-            if max_inline > 0 and len(raw) > max_inline and self._blob_client is not None:
-                mi.blob.CopyFrom(pb.common_pb2.BlobLocation(size=len(raw)))
-                return mi, raw
-            mi.data = raw
-            return mi, None
+            return self._attach_media_bytes(mi, raw, max_inline=max_inline)
 
         url = item.get("url")
         if not isinstance(url, str) or not url:
@@ -1730,18 +1830,27 @@ class RequestMapper:
         parsed = urlparse(url)
         scheme = parsed.scheme.lower()
         if scheme == "data":
-            if ";base64," in url:
-                header, b64_part = url.split(";base64,", 1)
-                if not mi.mime_type and header.startswith("data:"):
-                    mi.mime_type = header[5:]
-                raw = base64.b64decode(b64_part)
-                if max_inline > 0 and len(raw) > max_inline and self._blob_client is not None:
-                    mi.blob.CopyFrom(pb.common_pb2.BlobLocation(size=len(raw)))
-                    return mi, raw
-                mi.data = raw
-                return mi, None
-            mi.url = url
-            return mi, None
+            if ";base64," not in url:
+                raise ValueError("Only base64-encoded data: media URLs are supported")
+            header, b64_part = url.split(";base64,", 1)
+            if not mi.mime_type and header[:5].lower() == "data:":
+                mi.mime_type = header[5:]
+            max_b64_len = ((_MAX_LOCAL_MEDIA_BYTES + 2) // 3) * 4
+            if len(b64_part) > max_b64_len:
+                raise ValueError(
+                    f"Base64 data URL payload exceeds maximum allowed size of "
+                    f"{_MAX_LOCAL_MEDIA_BYTES} bytes"
+                )
+            try:
+                raw = base64.b64decode(b64_part, validate=True)
+            except binascii.Error as exc:
+                raise ValueError(f"Invalid base64 payload in data: media URL: {exc}") from exc
+            if len(raw) > _MAX_LOCAL_MEDIA_BYTES:
+                raise ValueError(
+                    f"Decoded data URL payload size {len(raw)} exceeds maximum allowed size of "
+                    f"{_MAX_LOCAL_MEDIA_BYTES} bytes"
+                )
+            return self._attach_media_bytes(mi, raw, max_inline=max_inline)
         if scheme in ("http", "https"):
             mi.url = url
             return mi, None
@@ -1751,17 +1860,267 @@ class RequestMapper:
                 if guessed:
                     mi.mime_type = guessed
             raw = _read_allowed_local_media_bytes(url)
-            if max_inline > 0 and len(raw) > max_inline and self._blob_client is not None:
-                mi.blob.CopyFrom(pb.common_pb2.BlobLocation(size=len(raw)))
-                return mi, raw
-            mi.data = raw
-            return mi, None
+            return self._attach_media_bytes(mi, raw, max_inline=max_inline)
         raise ValueError(f"Unsupported media URL scheme: {scheme!r}")
 
 
 _MEDIA_ALLOWED_INPUT_DIR_ENV = "TRTLLM_MEDIA_ALLOWED_INPUT_DIR"
 _FD_LINK_DIR = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else None
 _MAX_LOCAL_MEDIA_BYTES = 200 << 20
+
+
+def _resolve_kv_transfer_mode(mode_raw: object) -> int:
+    """Resolve KV retention transfer_mode from None, int, enum, or string; raise on unknown."""
+    if mode_raw is None:
+        return pb.request_pb2.KV_TRANSFER_MODE_DRAM
+    if isinstance(mode_raw, bool):
+        raise ValueError(f"Unknown kv_retention.transfer_mode: {mode_raw!r}")
+    mode_name = getattr(mode_raw, "name", None)
+    if isinstance(mode_name, str) and mode_name:
+        norm = mode_name.strip().lower()
+        if norm.startswith("kv_transfer_mode_"):
+            norm = norm[len("kv_transfer_mode_") :]
+        if norm in _KV_TRANSFER_MODE_TO_PROTO:
+            return _KV_TRANSFER_MODE_TO_PROTO[norm]
+        raise ValueError(f"Unknown kv_retention.transfer_mode: {mode_raw!r}")
+    if isinstance(mode_raw, int):
+        val = int(mode_raw)
+        if val in _KV_TRANSFER_MODE_INT_TO_PROTO:
+            return _KV_TRANSFER_MODE_INT_TO_PROTO[val]
+        raise ValueError(f"Unknown kv_retention.transfer_mode: {mode_raw!r}")
+    if isinstance(mode_raw, str):
+        norm = mode_raw.strip().lower()
+        if norm.startswith("kv_transfer_mode_"):
+            norm = norm[len("kv_transfer_mode_") :]
+        if norm in _KV_TRANSFER_MODE_TO_PROTO:
+            return _KV_TRANSFER_MODE_TO_PROTO[norm]
+        if norm.isdigit():
+            val = int(norm)
+            if val in _KV_TRANSFER_MODE_INT_TO_PROTO:
+                return _KV_TRANSFER_MODE_INT_TO_PROTO[val]
+        raise ValueError(f"Unknown kv_retention.transfer_mode: {mode_raw!r}")
+    raise ValueError(f"Unknown kv_retention.transfer_mode: {mode_raw!r}")
+
+
+def _pack_mm_hash(raw_hash: object) -> bytes:
+    """Pack a multimodal item hash (bytes or 8 x int32 sequence) into bytes."""
+    if raw_hash is None:
+        return b""
+    if isinstance(raw_hash, (bytes, bytearray, memoryview)):
+        return bytes(raw_hash)
+    if isinstance(raw_hash, Sequence) and not isinstance(raw_hash, str):
+        parts: list[bytes] = []
+        for elem in raw_hash:
+            if isinstance(elem, bool) or not isinstance(elem, int):
+                raise ValueError(f"Multimodal hash element must be an int, got {elem!r}")
+            iv = int(elem)
+            if -0x80000000 <= iv <= 0x7FFFFFFF:
+                parts.append(struct.pack("<i", iv))
+            elif 0 <= iv <= 0xFFFFFFFF:
+                parts.append(struct.pack("<I", iv))
+            else:
+                raise ValueError(f"Multimodal hash element out of 32-bit range: {iv}")
+        return b"".join(parts)
+    raise ValueError(f"Unsupported multimodal hash type: {type(raw_hash).__name__}")
+
+
+def _get_attr_or_key(obj: object, *names: str) -> object:
+    if obj is None:
+        return None
+    if isinstance(obj, Mapping):
+        for name in names:
+            if name in obj and obj[name] is not None:
+                return obj[name]
+        return None
+    for name in names:
+        val = getattr(obj, name, None)
+        if val is not None:
+            return val
+    return None
+
+
+def _extract_preprocessed_items(mm_in: Mapping[str, object]) -> list[ProtoMessage]:
+    """Extract repeated request_pb2.MultimodalItem from dicts or TRT-LLM MultimodalInput."""
+    out: list[ProtoMessage] = []
+    explicit_items = mm_in.get("items")
+    if isinstance(explicit_items, Sequence) and not isinstance(explicit_items, (str, bytes)):
+        for item in explicit_items:
+            if not isinstance(item, Mapping):
+                raise ValueError(f"mm.items entry must be a mapping, got {type(item).__name__}")
+            m_item = pb.request_pb2.MultimodalItem(
+                hash=_pack_mm_hash(item.get("hash")),
+                position=int(item.get("position", 0)),  # type: ignore[arg-type]
+                length=int(item.get("length", 0)),  # type: ignore[arg-type]
+                run_positions=[int(x) for x in (item.get("run_positions") or ())],  # type: ignore[union-attr]
+                run_lengths=[int(x) for x in (item.get("run_lengths") or ())],  # type: ignore[union-attr]
+            )
+            if item.get("uuid") is not None:
+                m_item.uuid = str(item["uuid"])
+            out.append(m_item)
+        return out
+
+    src = mm_in.get("multimodal_input")
+    if src is None:
+        src = mm_in
+    hashes_raw = _get_attr_or_key(src, "multimodal_hashes", "hash_ids")
+    positions_raw = _get_attr_or_key(src, "multimodal_positions", "positions")
+    lengths_raw = _get_attr_or_key(src, "multimodal_lengths", "lengths")
+    if hashes_raw is None and positions_raw is None and lengths_raw is None:
+        return out
+
+    positions = list(positions_raw) if isinstance(positions_raw, Sequence) else []
+    lengths = list(lengths_raw) if isinstance(lengths_raw, Sequence) else []
+    if hashes_raw is not None:
+        if not isinstance(hashes_raw, Sequence) or isinstance(hashes_raw, (str, bytes)):
+            raise ValueError("multimodal_hashes must be a sequence")
+        hashes: list[object] = list(hashes_raw)
+        if not (len(hashes) == len(positions) == len(lengths)):
+            raise ValueError(
+                "Mismatched multimodal item lengths: "
+                f"hashes={len(hashes)}, positions={len(positions)}, lengths={len(lengths)}"
+            )
+    else:
+        if len(positions) != len(lengths):
+            raise ValueError(
+                f"Mismatched multimodal positions ({len(positions)}) and lengths ({len(lengths)})"
+            )
+        hashes = [b""] * len(positions)
+
+    uuids_raw = _get_attr_or_key(src, "multimodal_uuids", "uuids")
+    uuids = (
+        list(uuids_raw)
+        if isinstance(uuids_raw, Sequence) and not isinstance(uuids_raw, str)
+        else None
+    )
+    offsets_raw = _get_attr_or_key(src, "multimodal_item_run_cu_offsets")
+    offsets = list(offsets_raw) if isinstance(offsets_raw, Sequence) else None
+    run_pos_raw = _get_attr_or_key(src, "multimodal_run_positions")
+    run_pos = list(run_pos_raw) if isinstance(run_pos_raw, Sequence) else []
+    run_len_raw = _get_attr_or_key(src, "multimodal_run_lengths")
+    run_len = list(run_len_raw) if isinstance(run_len_raw, Sequence) else []
+
+    for i, raw_h in enumerate(hashes):
+        m_item = pb.request_pb2.MultimodalItem(
+            hash=_pack_mm_hash(raw_h),
+            position=int(positions[i]),
+            length=int(lengths[i]),
+        )
+        if uuids is not None and i < len(uuids) and uuids[i] is not None:
+            m_item.uuid = str(uuids[i])
+        if offsets is not None and i + 1 < len(offsets):
+            r0, r1 = int(offsets[i]), int(offsets[i + 1])
+            m_item.run_positions.extend(int(p) for p in run_pos[r0:r1])
+            m_item.run_lengths.extend(int(x) for x in run_len[r0:r1])
+        out.append(m_item)
+    return out
+
+
+def _flatten_multimodal_data(
+    mm_data: Mapping[str, object],
+) -> tuple[dict[str, object], object | None, object | None]:
+    """Flatten nested TRT-LLM multimodal_data dict into dotted ModelInput paths + metadata/embeddings."""
+    flat: dict[str, object] = {}
+    extracted_meta: object | None = None
+    extracted_embeddings: object | None = None
+
+    def _walk(prefix: str, obj: Mapping[str, object]) -> None:
+        nonlocal extracted_meta, extracted_embeddings
+        for raw_k, val in obj.items():
+            key = str(raw_k)
+            if key == "multimodal_encoder_item_metadata":
+                if val is not None:
+                    extracted_meta = val
+                continue
+            if not prefix and key == "multimodal_embedding":
+                if val is not None:
+                    extracted_embeddings = val
+                continue
+            if val is None:
+                continue
+            path = f"{prefix}.{key}" if prefix else key
+            if isinstance(val, Mapping):
+                if {"dtype", "shape", "data"}.issubset(val):
+                    flat[path] = val
+                elif val:
+                    _walk(path, val)
+            elif (
+                isinstance(val, (list, tuple))
+                and val
+                and not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in val)
+                and all(
+                    isinstance(x, (pb.common_pb2.TensorRef, bool, int, float, str))
+                    or hasattr(x, "shape")
+                    or (isinstance(x, Mapping) and {"dtype", "shape", "data"}.issubset(x))
+                    for x in val
+                )
+            ):
+                for idx_i, elem in enumerate(val):
+                    flat[f"{path}.__list__.{idx_i}"] = elem
+            else:
+                flat[path] = val
+
+    _walk("", mm_data)
+    return flat, extracted_meta, extracted_embeddings
+
+
+def _encode_item_metadata_proto(meta: object) -> ProtoMessage:
+    """Encode a Mapping or TRT-LLM MultimodalItemMetadata dataclass into proto."""
+    im_proto = pb.request_pb2.MultimodalItemMetadata()
+    item_refs = _get_attr_or_key(meta, "item_refs")
+    if isinstance(item_refs, Sequence) and not isinstance(item_refs, (str, bytes)):
+        for ref_item in item_refs:
+            if isinstance(ref_item, Mapping):
+                im_proto.item_refs.append(
+                    pb.request_pb2.MultimodalItemRef(
+                        modality=str(ref_item["modality"]),
+                        index=int(ref_item["index"]),  # type: ignore[arg-type]
+                    )
+                )
+            else:
+                im_proto.item_refs.append(
+                    pb.request_pb2.MultimodalItemRef(
+                        modality=str(ref_item[0]), index=int(ref_item[1])
+                    )
+                )
+    enc_lens = _get_attr_or_key(meta, "encoder_token_lengths")
+    if isinstance(enc_lens, Sequence) and not isinstance(enc_lens, (str, bytes)):
+        im_proto.encoder_token_lengths.values.extend(int(x) for x in enc_lens)
+    out_lens = _get_attr_or_key(meta, "output_embedding_lengths")
+    if isinstance(out_lens, Sequence) and not isinstance(out_lens, (str, bytes)):
+        im_proto.output_embedding_lengths.values.extend(int(x) for x in out_lens)
+
+    input_partitions = _get_attr_or_key(meta, "input_partitions")
+    if isinstance(input_partitions, Mapping):
+        for mod, fields_map in input_partitions.items():
+            if not isinstance(fields_map, Mapping):
+                continue
+            for fname, part in fields_map.items():
+                p_proto = pb.request_pb2.MultimodalPartition(
+                    modality=str(mod),
+                    field=str(fname),
+                )
+                iax = _get_attr_or_key(part, "item_axis")
+                if iax is not None:
+                    p_proto.item_axis = int(iax)  # type: ignore[arg-type]
+                ilens = _get_attr_or_key(part, "item_lengths")
+                if isinstance(ilens, Sequence) and not isinstance(ilens, (str, bytes)):
+                    p_proto.item_lengths.extend(int(x) for x in ilens)
+                im_proto.partitions.append(p_proto)
+
+    partitions = _get_attr_or_key(meta, "partitions")
+    if isinstance(partitions, Sequence) and not isinstance(partitions, (str, bytes)):
+        for part in partitions:
+            if not isinstance(part, Mapping):
+                continue
+            p_proto = pb.request_pb2.MultimodalPartition(
+                modality=str(part["modality"]),
+                field=str(part["field"]),
+                item_lengths=[int(x) for x in (part.get("item_lengths") or ())],  # type: ignore[union-attr]
+            )
+            if part.get("item_axis") is not None:
+                p_proto.item_axis = int(part["item_axis"])  # type: ignore[arg-type]
+            im_proto.partitions.append(p_proto)
+    return im_proto
 
 
 def _duration_to_ms(value: object) -> int:
