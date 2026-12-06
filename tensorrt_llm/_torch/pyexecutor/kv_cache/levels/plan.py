@@ -537,18 +537,39 @@ def _cells(
     """The cells the feature defines (the native base default gives the rest): the cold page's own
     (``level_transition_cells``), or the mixed dtype's one move gpu.hi -> gpu.lo, by the window move and, when no
     high-precision level is built below the GPU but a low one is, by memory pressure too."""
+    high_below = [name for name in names[1:] if name.endswith(".hi")]
     if choice.feature == MIXED_DTYPE:
-        high_below = any(name.endswith(".hi") for name in names[1:])
         low_below_gpu = any(name.endswith(".lo") and not name.startswith("gpu.") for name in names)
         kind = "both" if low_below_gpu and not high_below else "algorithm"
         defined = {(GPU_HI, GPU_LO): kind}
     else:
         defined = dict(getattr(method, "level_transition_cells", None) or {})
-    return tuple(
+    cells = tuple(
         (str(src), str(dst), str(getattr(kind, "value", kind)))
         for (src, dst), kind in defined.items()
         if src in names and dst in names
     )
+    if (
+        choice.feature == COLD_PAGE
+        and high_below
+        and not any(kind == "page_pressure" for _, _, kind in cells)
+    ):
+        raise ValueError(
+            f"{choice.configuration} builds the high-precision level(s) {high_below} below the GPU "
+            f"({SHARE_FIELD.format('host')} / {SHARE_FIELD.format('disk')} below 1), which only the blocks kept by "
+            "its first N / last N window "
+            "go to; set the window or leave the two fractions unset."
+        )
+    return cells
+
+
+def _split_quota(hardware: Hardware, total: int, share: float) -> List[LevelSpec]:
+    low = min(total, max(0, round(total * share)))
+    return [
+        LevelSpec(level_name(hardware, precision), hardware, precision, size)
+        for precision, size in ((Precision.HI, total - low), (Precision.LO, low))
+        if size > 0
+    ]
 
 
 def plan_levels(
@@ -575,15 +596,12 @@ def plan_levels(
             )
         quota[hardware] = quota.get(hardware, 0) + int(tier.quota)
     shares = dict(shares) if shares is not None else _shares(manager, choice, method)
-    levels: List[LevelSpec] = []
-    for hardware in HARDWARE_ORDER:
-        total = quota.get(hardware, 0)
-        if total <= 0:
-            continue
-        low = min(total, max(0, round(total * shares[hardware][0])))
-        for precision, size in ((Precision.HI, total - low), (Precision.LO, low)):
-            if size > 0:
-                levels.append(LevelSpec(level_name(hardware, precision), hardware, precision, size))
+    levels = [
+        spec
+        for hardware in HARDWARE_ORDER
+        if quota.get(hardware, 0) > 0
+        for spec in _split_quota(hardware, quota[hardware], shares[hardware][0])
+    ]
     if not levels or levels[0].name != GPU_HI:
         raise ValueError("the cache levels need a non-empty gpu.hi: new tokens are written there")
     names = [spec.name for spec in levels]
@@ -591,18 +609,6 @@ def plan_levels(
         raise ValueError(
             f"{choice.configuration}: the gpu.lo share rounds to 0 bytes; raise "
             f"kv_cache_config.cache_levels.{SHARE_FIELD.format('gpu')}"
-        )
-    high_below = [spec.name for spec in levels[1:] if spec.precision is Precision.HI]
-    if (
-        choice.feature == COLD_PAGE
-        and high_below
-        and not any(kind == "page_pressure" for _, _, kind in _cells(choice, names, method))
-    ):
-        raise ValueError(
-            f"{choice.configuration} builds the high-precision level(s) {high_below} below the GPU "
-            f"({SHARE_FIELD.format('host')} / {SHARE_FIELD.format('disk')} below 1), which only the blocks kept by "
-            "its first N / last N window "
-            "go to; set the window or leave the two fractions unset."
         )
     return LevelPlan(
         choice=choice,
@@ -645,7 +651,6 @@ def level_plan_tiers(cache_tiers: Sequence[object], plan: LevelPlan) -> Tuple[li
         CacheTier,
         GpuCacheTierConfig,
     )
-    from tensorrt_llm.runtime.kv_cache_manager_v2 import TransitionKind as NativeKind
 
     hardware_of = {
         CacheTier.GPU_MEM: Hardware.GPU,
@@ -662,11 +667,17 @@ def level_plan_tiers(cache_tiers: Sequence[object], plan: LevelPlan) -> Tuple[li
         precisions.append(
             CachePrecision.HIGH if spec.precision is Precision.HI else CachePrecision.LOW
         )
+    return tiers, precisions, _native_cells(plan)
+
+
+def _native_cells(plan: LevelPlan) -> list:
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import TransitionKind
+
     index = {name: level for level, name in enumerate(plan.names)}
-    cells = [
-        (index[src], index[dst], getattr(NativeKind, kind.upper())) for src, dst, kind in plan.cells
+    return [
+        (index[src], index[dst], getattr(TransitionKind, kind.upper()))
+        for src, dst, kind in plan.cells
     ]
-    return tiers, precisions, cells
 
 
 # ---- the layer groups that skip a level, from the configuration before the one build ------------------------------
@@ -771,7 +782,7 @@ def _unread_returns(layout: object, plan: LevelPlan) -> Tuple[Tuple[str, str, st
     )
 
 
-def plan_layer_group_skips(manager: object, config: object) -> None:
+def plan_layer_group_skips(manager: object, config: object, main_tiers: Sequence[object]) -> None:
     """Before the one build: the layer groups that skip a level, the returns of the layer groups that fall past
     gpu.lo, and with cold_page_v2 the host.hi share of the layer groups that leave the GPU unquantized, from what the
     configuration gives the native manager (``plan_virtual_levels``, nothing allocated). Updates
@@ -792,22 +803,26 @@ def plan_layer_group_skips(manager: object, config: object) -> None:
     declared = dict(getattr(method, "level_transition_cells", None) or {})
     unquantized = bool(unread) and str(declared.get((GPU_HI, HOST_HI), "")) == "page_pressure"
     returns = _unread_returns(layout, plan) if unread else ()
-    pinned = any(
-        hardware == Hardware.HOST.value and source == "given" for hardware, _, source in plan.shares
-    )
+    written = getattr(manager._cache_levels_kv_cache_config, "cache_levels", None)
+    pinned = getattr(written, SHARE_FIELD.format("host"), None) is not None
     share = _unread_host_share(manager, layout, unread) if unquantized and not pinned else None
-    take = getattr(method, "take_unread_layer_groups", None)
-    if share and take is not None and take(share):
-        # Planned again with host.hi's share of the unread layer groups (cold_page_v2), from the tiers as main's
-        # configuration built them (its own adjustments kept; plan_levels sums them per hardware).
-        tiers = list(config.cache_tiers)
-        plan = plan_levels(manager, plan.choice, tiers, method)
-        manager._level_plan = plan
-        config.cache_tiers, config.level_precisions, _ = level_plan_tiers(tiers, plan)
-        refit = getattr(manager, "_cache_levels_refit_gpu_levels", None)
-        if refit is not None:
-            refit(config)
-            plan = manager._level_plan
+    if share and getattr(method, "cold_page_v2", False):
+        # Only unpinned host and disk shares change. Keep the fitted GPU quotas and the hybrid typical step.
+        levels = [spec for spec in plan.levels if spec.hardware is Hardware.GPU]
+        shares = []
+        for name, low, source in plan.shares:
+            hardware = Hardware(name)
+            if hardware is not Hardware.GPU:
+                if source != "given":
+                    low *= 1.0 - share
+                total = sum(spec.quota for spec in plan.levels if spec.hardware is hardware)
+                levels.extend(_split_quota(hardware, total, low))
+            shares.append((name, low, source))
+        plan = replace(plan, levels=tuple(levels), shares=tuple(shares))
+        plan = replace(plan, cells=_cells(plan.choice, plan.names, method))
+        config.cache_tiers, config.level_precisions, config.transition_cells = level_plan_tiers(
+            main_tiers, plan
+        )
         if plan.has(HOST_HI):
             returns = ()
     if unquantized and plan.has(HOST_HI):
@@ -823,9 +838,9 @@ def plan_layer_group_skips(manager: object, config: object) -> None:
         ]
     if returns:
         plan = replace(plan, cells=plan.cells + returns)
+        config.transition_cells = _native_cells(plan)
     manager._level_plan = plan
-    config.level_skipped_layer_groups = skipped
-    config.transition_cells = level_plan_tiers(list(config.cache_tiers), plan)[2]
+    config.level_skipped_layer_groups = skipped or []
 
 
 # ---- the formats every manager class has, and their codec providers ---------------------------------------------

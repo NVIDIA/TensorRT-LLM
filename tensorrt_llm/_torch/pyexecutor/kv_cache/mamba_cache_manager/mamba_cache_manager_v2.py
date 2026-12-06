@@ -48,7 +48,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     PagePriorityCallback,
     Role,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import Precision
+from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import GPU_LO
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import ByHead, PageTableSpec, Sectioned
 from tensorrt_llm._torch.pyexecutor.kv_cache_stats import KVCacheV2IterationStatsReport
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
@@ -67,7 +67,6 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     BatchDesc,
     BufferConfig,
-    CachePrecision,
     DataRole,
     GpuCacheTierConfig,
     KVCacheDesc,
@@ -188,9 +187,6 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     # The share of the attention pages' bytes that GPU level 0 keeps when a low-precision GPU level is built
     # (set per instance by _cache_levels_split_gpu_levels); 1.0 without one.
     _cache_levels_level0_attention_share = 1.0
-    # (tokens, recurrent states) of the typical request level 0's pools are split for, with a low-precision GPU
-    # level (_build_cache_config); None without one.
-    _cache_levels_typical_request: Optional[Tuple[int, int]] = None
 
     @classmethod
     def _cache_levels_staging_declared(cls) -> bool:
@@ -243,26 +239,14 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     ) -> KVCacheManagerConfigPy:
         """Cache levels: keep the bytes only GPU cache level 0 can hold out of the low-precision GPU level."""
         plan = self._level_plan
-        precisions = list(config.level_precisions)
-        if not precisions and plan is not None and len(plan.levels) == len(config.cache_tiers):
-            # KVCacheManagerV2.__init__ builds the config before it attaches the precision list of the level
-            # plan (``levels.plan.level_plan_tiers``): the plan says which level is the low GPU level.
-            precisions = [
-                CachePrecision.LOW if spec.precision is Precision.LO else CachePrecision.HIGH
-                for spec in plan.levels
-            ]
-        low_level = next(
-            (
-                level
-                for level, tier in enumerate(config.cache_tiers)
-                if level > 0
-                and isinstance(tier, GpuCacheTierConfig)
-                and level < len(precisions)
-                and precisions[level] == CachePrecision.LOW
-            ),
-            None,
-        )
-        if plan is None or low_level is None or self.local_num_mamba_layers == 0:
+        if (
+            plan is None
+            or not self.local_num_mamba_layers
+            or len(plan.levels) != len(config.cache_tiers)
+        ):
+            return config
+        low_level = plan.index(GPU_LO)
+        if low_level is None or not isinstance(config.cache_tiers[low_level], GpuCacheTierConfig):
             return config
         low_fraction = next(share for hardware, share, _ in plan.shares if hardware == "gpu")
         tiers = list(config.cache_tiers)
@@ -297,14 +281,12 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             quota=new_level0, enable_locality_domains=tiers[0].enable_locality_domains
         )
         tiers[low_level] = GpuCacheTierConfig(quota=new_low)
-        plan = self._level_plan
-        if plan is not None and len(plan.levels) == len(tiers):
-            self._level_plan = replace(
-                plan,
-                levels=tuple(
-                    replace(spec, quota=int(tier.quota)) for spec, tier in zip(plan.levels, tiers)
-                ),
-            )
+        self._level_plan = replace(
+            plan,
+            levels=tuple(
+                replace(spec, quota=int(tier.quota)) for spec, tier in zip(plan.levels, tiers)
+            ),
+        )
         logger.info(
             "[MambaHybridCacheManagerV2] cache-levels: recurrent states, their snapshots and the regions live "
             f"in GPU cache level 0 only, so {gpu_quota - attention_quota} of the {gpu_quota} bytes of the "
@@ -314,30 +296,6 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             f"level {low_quota} -> {new_low} bytes"
         )
         return replace(config, cache_tiers=tiers)
-
-    def _cache_levels_refit_gpu_levels(self, config: KVCacheManagerConfigPy) -> None:
-        """Cache levels: divide the GPU levels of ``config`` as the level plan divided them, after
-        ``levels.plan.plan_layer_group_skips`` planned the levels again with another share of the low-precision
-        GPU level: what only GPU level 0 can hold stays there (``_cache_levels_split_gpu_levels``), and the
-        typical step that splits level 0 between its pool groups follows level 0's share of the attention pages."""
-        config.cache_tiers = self._cache_levels_split_gpu_levels(config).cache_tiers
-        if (
-            self._cache_levels_typical_request is not None
-            and self._cache_levels_level0_attention_share < 1.0
-        ):
-            config.typical_step = self._cache_levels_level0_typical_step()
-
-    def _cache_levels_level0_typical_step(self) -> BatchDesc:
-        """Cache levels with a low-precision GPU level: the typical step GPU level 0's pools are split for."""
-        capacity, num_states = self._cache_levels_typical_request
-        level0_capacity = max(num_states, int(capacity * self._cache_levels_level0_attention_share))
-        dummy_requests = [
-            KVCacheDesc(capacity=0, history_length=0) for _ in range(self._num_reserved_dummy_slots)
-        ]
-        return BatchDesc(
-            _equal_state_slices(level0_capacity, num_states) * self._max_resident_sequences()
-            + dummy_requests
-        )
 
     # Construction and cache configuration
 
@@ -1200,8 +1158,14 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 request_descs * self._max_resident_sequences() + dummy_requests
             )
             if self._cache_levels_level0_attention_share < 1.0:
-                self._cache_levels_typical_request = (typical_capacity, len(request_descs))
-                level0_typical_step = self._cache_levels_level0_typical_step()
+                count = len(request_descs)
+                capacity = max(
+                    count, int(typical_capacity * self._cache_levels_level0_attention_share)
+                )
+                level0_typical_step = BatchDesc(
+                    _equal_state_slices(capacity, count) * self._max_resident_sequences()
+                    + dummy_requests
+                )
         # The recurrent (SSM) state pool must hold one slot per resident
         # sequence plus every reserved dummy slot. Unlike attention pages, a
         # Mamba state is fixed-size per sequence, so this floor is independent

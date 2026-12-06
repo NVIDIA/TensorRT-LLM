@@ -2530,7 +2530,6 @@ class KVCacheManagerV2(BaseResourceManager):
     _level_method: Optional[object] = None
     _cache_levels_capacity: Optional[object] = None
     _cache_levels_handover: Optional[set] = None
-    _cache_levels_main_tiers: Optional[list] = None
     _cache_levels_gpu_quota: Optional[int] = None
     _cache_levels_kv_cache_config: Optional[object] = None
     _first_level_below_gpu: int = 1
@@ -3540,6 +3539,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
         self.vocab_size = vocab_size
 
+        build_tiers = cache_tiers
         level_precisions, level_cells = [], []
         if self._cache_levels_gpu_quota is not None:
             # Cache levels: main's tiers split into the planned levels (gpu.hi, gpu.lo, host.hi, host.lo, ...).
@@ -3548,17 +3548,16 @@ class KVCacheManagerV2(BaseResourceManager):
                 plan_levels,
             )
 
-            self._cache_levels_main_tiers = list(cache_tiers)
             self._level_plan = plan_levels(
                 self, self._cache_levels_choice, cache_tiers, self._level_method
             )
-            cache_tiers, level_precisions, level_cells = level_plan_tiers(
+            build_tiers, level_precisions, level_cells = level_plan_tiers(
                 cache_tiers, self._level_plan
             )
         config = self._build_manager_config(
             kv_cache_config,
             tokens_per_block=tokens_per_block,
-            cache_tiers=cache_tiers,
+            cache_tiers=build_tiers,
         )
         if level_precisions:
             config = replace(
@@ -3635,7 +3634,7 @@ class KVCacheManagerV2(BaseResourceManager):
             # Cache levels: the layer groups that skip a level, from the configuration (nothing is built for it).
             from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import plan_layer_group_skips
 
-            plan_layer_group_skips(self, config)
+            plan_layer_group_skips(self, config, cache_tiers)
 
         # Aggregated helix CP ranks need a common verdict even without a host
         # tier: a rank that fails to allocate would otherwise leave its peers

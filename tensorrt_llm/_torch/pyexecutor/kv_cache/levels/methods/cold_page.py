@@ -65,8 +65,6 @@ class ColdPage(KVCacheCompressionManager):
         self.cold_page_v2 = bool(getattr(config, "cold_page_v2", False))
         #: Tokens of a typical request (``kv_cache_config.avg_seq_len``); None: half the longest admitted one.
         self.typical_request_tokens = typical_request_tokens
-        #: cold_page_v2: the share of the host the layer groups that skip gpu.lo take in host.hi.
-        self.unread_share: Optional[float] = None
         self.levels = None  # the manager's CacheLevelsRuntime, once bound
         self.first_blocks = 0
         self.keep_last = self.last_n
@@ -132,17 +130,16 @@ class ColdPage(KVCacheCompressionManager):
 
     def level_shares(self, manager: "KVCacheManagerV2") -> Optional[Dict[str, float]]:
         """host.lo ``1 -`` the high part of a typical request (the window's kept blocks; with cold_page_v2 on a manager
-        with recurrent state its partly filled last block, and the share of the layer groups that skip gpu.lo)."""
+        with recurrent state its partly filled last block, before accounting for groups that skip gpu.lo)."""
         recurrent = bool(getattr(manager, "_has_recurrent_state", False))
-        if self.cold_page_v2 and not (recurrent or self.unread_share):
+        if self.cold_page_v2 and not recurrent:
             return None
         if not self.cold_page_v2 and not self.has_window:
             return None
         per_block = int(manager.tokens_per_block)
         typical, source = self._typical_request(manager)
         if self.cold_page_v2:
-            tail = self._high_share(per_block, typical) if recurrent else 0.0
-            host = (1.0 - tail) * (1.0 - (self.unread_share or 0.0))
+            host = 1.0 - self._high_share(per_block, typical)
         else:
             rewind = int(getattr(manager, "max_draft_len", 0) or 0) + int(
                 getattr(manager, "num_extra_kv_tokens", 0) or 0
@@ -157,17 +154,10 @@ class ColdPage(KVCacheCompressionManager):
                     "kv_cache_config.cache_levels.host_low_precision_fraction."
                 )
         logger.info(
-            f"Cold page levels: host.hi takes {1 - host:.4f} of the host cache (a typical request of {typical} tokens, "
-            f"{source}, in blocks of {per_block})"
+            f"Cold page levels: host.hi share before layer-group sizing {1 - host:.4f} "
+            f"(a typical request of {typical} tokens, {source}, in blocks of {per_block})"
         )
         return {"host": host, "disk": host}
-
-    def take_unread_layer_groups(self, share: float) -> bool:
-        """cold_page_v2: host.hi takes ``share`` of the host for the layer groups that skip gpu.lo; True on a change."""
-        if not self.cold_page_v2 or not share > 0 or self.unread_share == share:
-            return False
-        self.unread_share = float(share)
-        return True
 
     # ---- binding and main's lifecycle ----
 
