@@ -4238,9 +4238,14 @@ class MLADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
                 if site is not None:
                     hidden_out, res_flat = site
                 else:
-                    hidden_out = attn.o_proj(
-                        attn_out.reshape(batch * block_size, -1), all_reduce_params=no_reduce
+                    attn_flat = attn_out.reshape(batch * block_size, -1)
+                    hidden_out = (
+                        draft_gemm(attn_flat, attn.o_proj.weight, "o_proj")
+                        if _plain(attn.o_proj)
+                        else None
                     )
+                    if hidden_out is None:
+                        hidden_out = attn.o_proj(attn_flat, all_reduce_params=no_reduce)
                     hidden_out, res_flat = _all_reduce_add_norm(
                         attn.o_proj.all_reduce, hidden_out, res_flat, layer.post_attention_layernorm
                     )
