@@ -385,6 +385,134 @@ class PrometheusExposure:
                 "to host by the prefetch mechanism. "
                 "Resets only when the serving process restarts."),
             labelnames=iteration_labelnames)
+        # V2 disk tier metrics, from the iteration stats' iterDiskIo. Under attention DP,
+        # KV iteration stats (and therefore these series) report dp_rank 0 only.
+        self.kv_cache_disk_read_bytes_total = Counter(
+            name=self.metric_prefix + "kv_cache_disk_read_bytes_total",
+            documentation="Total bytes the KV cache read from its disk tier",
+            labelnames=iteration_labelnames)
+        self.kv_cache_disk_write_bytes_total = Counter(
+            name=self.metric_prefix + "kv_cache_disk_write_bytes_total",
+            documentation="Total bytes the KV cache wrote to its disk tier",
+            labelnames=iteration_labelnames)
+        self.kv_cache_disk_required_write_bytes_total = Counter(
+            name=self.metric_prefix +
+            "kv_cache_disk_required_write_bytes_total",
+            documentation=(
+                "Total bytes written to the disk tier by required evictions"),
+            labelnames=iteration_labelnames)
+        self.kv_cache_disk_background_write_bytes_total = Counter(
+            name=self.metric_prefix +
+            "kv_cache_disk_background_write_bytes_total",
+            documentation=("Total bytes written to the disk tier by background "
+                           "write-through and host-reserve transfers"),
+            labelnames=iteration_labelnames)
+        self.kv_cache_disk_read_ops_total = Counter(
+            name=self.metric_prefix + "kv_cache_disk_read_ops_total",
+            documentation="Total disk tier read operations completed",
+            labelnames=iteration_labelnames)
+        self.kv_cache_disk_write_ops_total = Counter(
+            name=self.metric_prefix + "kv_cache_disk_write_ops_total",
+            documentation="Total disk tier write operations completed",
+            labelnames=iteration_labelnames)
+        self.kv_cache_disk_read_errors_total = Counter(
+            name=self.metric_prefix + "kv_cache_disk_read_errors_total",
+            documentation="Total disk tier read operations that failed",
+            labelnames=iteration_labelnames)
+        self.kv_cache_disk_write_errors_total = Counter(
+            name=self.metric_prefix + "kv_cache_disk_write_errors_total",
+            documentation="Total disk tier write operations that failed",
+            labelnames=iteration_labelnames)
+        self.kv_cache_disk_busy_seconds_total = Counter(
+            name=self.metric_prefix + "kv_cache_disk_busy_seconds_total",
+            documentation=(
+                "Total worker time spent executing disk tier I/O in seconds"),
+            labelnames=iteration_labelnames)
+        self.kv_cache_disk_failed_pages_total = Counter(
+            name=self.metric_prefix + "kv_cache_disk_failed_pages_total",
+            documentation=(
+                "Total KV cache pages whose disk read or write failed and "
+                "that left prefix reuse"),
+            labelnames=iteration_labelnames)
+        self.kv_cache_host_reserve_moved_pages_total = Counter(
+            name=self.metric_prefix + "kv_cache_host_reserve_moved_pages_total",
+            documentation=(
+                "Total host pages moved to disk ahead of demand to keep "
+                "the host tier's reserve of free slots (including zero-write "
+                "takebacks of retained disk copies)"),
+            labelnames=iteration_labelnames)
+        self.kv_cache_host_reserve_deferred_pages = Gauge(
+            name=self.metric_prefix + "kv_cache_host_reserve_deferred_pages",
+            documentation=(
+                "Host pages short of the reserve left for a later step because "
+                "queued disk writes were at their cap; refreshes on records "
+                "that fetch KV iteration stats "
+                "(kv_cache_config.iteration_stats_interval)"),
+            labelnames=iteration_labelnames)
+        self.kv_cache_disk_onboarded_requests_total = Counter(
+            name=self.metric_prefix + "kv_cache_disk_onboarded_requests_total",
+            documentation=(
+                "Total context requests that successfully completed async disk "
+                "onboarding"),
+            labelnames=iteration_labelnames)
+        self.kv_cache_disk_onboard_failures_total = Counter(
+            name=self.metric_prefix + "kv_cache_disk_onboard_failures_total",
+            documentation=(
+                "Total context requests whose async disk onboarding failed"),
+            labelnames=iteration_labelnames)
+        self.kv_cache_disk_pending_write_bytes = Gauge(
+            name=self.metric_prefix + "kv_cache_disk_pending_write_bytes",
+            documentation=(
+                "Disk tier write bytes queued but not yet complete; refreshes "
+                "on records that fetch KV iteration stats "
+                "(kv_cache_config.iteration_stats_interval)"),
+            labelnames=iteration_labelnames)
+        self.kv_cache_disk_queue_depth = Gauge(
+            name=self.metric_prefix + "kv_cache_disk_queue_depth",
+            documentation=(
+                "Disk tier I/O pool queue depth; refreshes on records that "
+                "fetch KV iteration stats "
+                "(kv_cache_config.iteration_stats_interval)"),
+            labelnames=iteration_labelnames)
+        self.kv_cache_disk_retained_copies = Gauge(
+            name=self.metric_prefix + "kv_cache_disk_retained_copies",
+            documentation=(
+                "Disk copies retained for pages also living in a hotter tier "
+                "(kept after restore or written through); refreshes on records "
+                "that fetch KV iteration stats "
+                "(kv_cache_config.iteration_stats_interval)"),
+            labelnames=iteration_labelnames)
+        self.kv_cache_disk_onboards_in_flight = Gauge(
+            name=self.metric_prefix + "kv_cache_disk_onboards_in_flight",
+            documentation=(
+                "Context requests actively onboarding KV from disk; refreshes "
+                "on records that fetch KV iteration stats "
+                "(kv_cache_config.iteration_stats_interval)"),
+            labelnames=iteration_labelnames)
+        self._disk_io_counters = (
+            ("readBytes", self.kv_cache_disk_read_bytes_total),
+            ("writeBytes", self.kv_cache_disk_write_bytes_total),
+            ("requiredWriteBytes",
+             self.kv_cache_disk_required_write_bytes_total),
+            ("backgroundWriteBytes",
+             self.kv_cache_disk_background_write_bytes_total),
+            ("readOps", self.kv_cache_disk_read_ops_total),
+            ("writeOps", self.kv_cache_disk_write_ops_total),
+            ("readErrors", self.kv_cache_disk_read_errors_total),
+            ("writeErrors", self.kv_cache_disk_write_errors_total),
+            ("failedPages", self.kv_cache_disk_failed_pages_total),
+            ("reserveEvictedPages",
+             self.kv_cache_host_reserve_moved_pages_total),
+            ("onboardedRequests", self.kv_cache_disk_onboarded_requests_total),
+            ("onboardFailures", self.kv_cache_disk_onboard_failures_total),
+        )
+        self._disk_io_gauges = (
+            ("pendingWriteBytes", self.kv_cache_disk_pending_write_bytes),
+            ("queueDepth", self.kv_cache_disk_queue_depth),
+            ("reserveDeferredPages", self.kv_cache_host_reserve_deferred_pages),
+            ("retainedCopies", self.kv_cache_disk_retained_copies),
+            ("onboardsInFlight", self.kv_cache_disk_onboards_in_flight),
+        )
         self.kv_cache_alignment_forfeited_connector_tokens_total = Counter(
             name=self.metric_prefix +
             "kv_cache_alignment_forfeited_connector_tokens_total",
@@ -1585,6 +1713,21 @@ class PrometheusExposure:
                             ifb_stats["numDeferredGenReceives"],
                             labels=rank_labels)
 
+    def _log_disk_io_stats(self, disk_io: Mapping,
+                           rank_labels: Dict[str, str]) -> None:
+        """Log one rank's KV cache disk tier counters and gauges."""
+        for key, counter in self._disk_io_counters:
+            value = disk_io.get(key, 0)
+            if value > 0:
+                self._log_counter(counter, rank_labels, value)
+        busy_ms = disk_io.get("busyTimeMs", 0)
+        if busy_ms > 0:
+            self._log_counter(self.kv_cache_disk_busy_seconds_total,
+                              rank_labels, busy_ms / 1e3)
+        for key, gauge in self._disk_io_gauges:
+            if key in disk_io:
+                self._log_gauge(gauge, disk_io[key], labels=rank_labels)
+
     def _log_kv_movement_window(self, iteration_stats: Mapping,
                                 rank_labels: dict) -> None:
         if not isinstance(
@@ -1803,6 +1946,8 @@ class PrometheusExposure:
         if disk_prefetch_blocks > 0:
             self._log_counter(self.kv_cache_disk_prefetch_blocks_total,
                               rank_labels, disk_prefetch_blocks)
+        if disk_io := iteration_stats.get("iterDiskIo"):
+            self._log_disk_io_stats(disk_io, rank_labels)
 
         self._log_cached_tokens_by_level(
             iteration_stats.get("iterCachedTokensByLevel"),

@@ -52,6 +52,8 @@ if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
         CudaStream,
         DataRole,
         DiskCacheTierConfig,
+        DiskIoStats,
+        DiskReadStatus,
         GpuCacheTierConfig,
         HostCacheTierConfig,
         IndexTableSpec,
@@ -117,6 +119,8 @@ else:
         CudaStream,
         DataRole,
         DiskCacheTierConfig,
+        DiskIoStats,
+        DiskReadStatus,
         GpuCacheTierConfig,
         HostCacheTierConfig,
         IndexTableSpec,
@@ -13287,6 +13291,242 @@ class TestNoBatchingDiskOptions(TestNoBatching):
 
 class TestResizeQuotaDiskOptions(TestResizeQuota):
     disk_tier_options = _ALL_DISK_OPTIONS
+
+
+class TestDiskTierUnfencedAndErrors(TestKVCacheManagerV2):
+    """Disk tier unfenced async reads, prefix probes, host reserve, stats, and fault injection."""
+
+    HOST_LEVEL = CacheLevel(1)
+    DISK_LEVEL = CacheLevel(2)
+    TOKENS_PER_BLOCK = 4
+
+    def _prepare_disk(self, **disk_options: object) -> None:
+        self.disk_tier_options = {
+            "num_io_threads": 4,
+            "keep_copy_after_restore": True,
+            "direct_io": True,
+            **disk_options,
+        }
+        self.prepare(
+            8 << 20,
+            8 << 20,
+            64 << 20,
+            2,
+            None,
+            0,
+            tokens_per_block=self.TOKENS_PER_BLOCK,
+            kv_buf_size=4096,
+        )
+        # Drain process-wide DiskIoPool counters accumulated by earlier tests.
+        self.manager.get_and_reset_disk_io_stats()
+
+    def _commit(self, stream: CudaStream, tokens: list[TokenIdExt]) -> None:
+        kv_cache = self.manager.create_kv_cache()
+        try:
+            self.assertTrue(kv_cache.resume(stream))
+            self.assertTrue(kv_cache.resize(len(tokens), len(tokens)))
+            kv_cache.commit(tokens)
+            kv_cache.stop_committing()
+        finally:
+            kv_cache.close()
+
+    def _push_prefix_to_disk(self, stream: CudaStream, prompt: list[TokenIdExt]) -> None:
+        """Commit ``prompt``, then commit unrelated sequences until its blocks live only on disk."""
+        self._commit(stream, prompt)
+        for _ in range(64):
+            probe = self.manager.create_kv_cache(input_tokens=prompt)
+            try:
+                counts, _ = _introspection.active_page_stats(probe)
+                if (
+                    counts[GPU_LEVEL] == 0
+                    and counts[self.HOST_LEVEL] == 0
+                    and counts[self.DISK_LEVEL] > 0
+                ):
+                    # Wait for fenced host->disk eviction writes to settle before returning so
+                    # subsequent tests that pause DiskIoPool cannot deadlock on an in-flight write.
+                    import torch
+
+                    self.assertEqual(probe.poll_disk_reads(wait=True), DiskReadStatus.OK)
+                    torch.cuda.synchronize()
+                    return
+            finally:
+                probe.close()
+            filler = [self.next_token() for _ in range(512 * self.TOKENS_PER_BLOCK)]
+            self._commit(stream, filler)
+        self.fail("the prefix never reached the disk tier")
+
+    def test_config_defaults_and_validation(self) -> None:
+        config = DiskCacheTierConfig(quota=1 << 20, path="/tmp")
+        self.assertEqual(config.num_io_threads, 0)
+        self.assertFalse(config.keep_copy_after_restore)
+        self.assertFalse(config.write_through)
+        self.assertAlmostEqual(config.protected_copy_fraction, 1.0)
+        self.assertFalse(config.direct_io)
+        self.assertAlmostEqual(config.host_reserve_fraction, 0.0)
+        self.assertEqual(config.max_pending_write_bytes, 8 << 30)
+        self.assertFalse(config.lock_step_disk_io)
+        config.validate()
+
+        config.host_reserve_fraction = 0.1
+        with self.assertRaises(ValueError):
+            config.validate()
+        config.num_io_threads = 4
+        config.validate()
+        config.lock_step_disk_io = True
+        with self.assertRaises(ValueError):
+            config.validate()
+        config.lock_step_disk_io = False
+        for bad in (-0.1, 1.0, 1.5, float("nan")):
+            config.host_reserve_fraction = bad
+            with self.assertRaises(ValueError):
+                config.validate()
+        config.host_reserve_fraction = 0.0
+        for bad in (-0.1, 1.5, float("nan")):
+            config.protected_copy_fraction = bad
+            with self.assertRaises(ValueError):
+                config.validate()
+
+    def test_async_prefetch_poll_disk_reads_and_has_disk_resident_prefix(self) -> None:
+        self._prepare_disk()
+        self.assertTrue(_introspection.async_disk_io_enabled())
+        prompt = [self.next_token() for _ in range(64)]
+        with TemporaryCudaStream([]) as s:
+            stream = cast(CudaStream, s.handle)
+            self._push_prefix_to_disk(stream, prompt)
+            self.assertTrue(self.manager.has_disk_resident_prefix(input_tokens=prompt))
+            reader = self.manager.create_kv_cache(input_tokens=prompt)
+            try:
+                num_reused = reader.num_committed_tokens
+                self.assertGreater(num_reused, 0)
+                _introspection.set_disk_io_paused_for_testing(True)
+                try:
+                    self.assertTrue(reader.prefetch(self.HOST_LEVEL))
+                    self.assertEqual(reader.poll_disk_reads(), DiskReadStatus.PENDING)
+                    self.assertTrue(self.manager.has_disk_resident_prefix(input_tokens=prompt))
+                finally:
+                    _introspection.set_disk_io_paused_for_testing(False)
+                self.assertEqual(reader.poll_disk_reads(wait=True), DiskReadStatus.OK)
+                self.assertFalse(self.manager.has_disk_resident_prefix(input_tokens=prompt))
+                counts, _ = _introspection.active_page_stats(reader)
+                self.assertEqual(counts[self.DISK_LEVEL], 0)
+                self.assertTrue(reader.resume(stream))
+                self.assertEqual(reader.num_committed_tokens, num_reused)
+            finally:
+                reader.close()
+        s.take_finish_event().synchronize()
+        stats = self.manager.get_and_reset_disk_io_stats()
+        self.assertIsInstance(stats, DiskIoStats)
+        total_write_bytes = stats.write_bytes
+        total_read_bytes = stats.read_bytes
+        total_read_ops = stats.read_ops
+        total_write_ops = stats.write_ops
+        total_errors = stats.read_errors + stats.write_errors
+        total_failed_pages = stats.failed_pages
+        deadline = time.monotonic() + 10.0
+        while (stats.pending_write_bytes > 0 or stats.queue_depth > 0) and (
+            time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+            stats = self.manager.get_and_reset_disk_io_stats()
+            total_write_bytes += stats.write_bytes
+            total_read_bytes += stats.read_bytes
+            total_read_ops += stats.read_ops
+            total_write_ops += stats.write_ops
+            total_errors += stats.read_errors + stats.write_errors
+            total_failed_pages += stats.failed_pages
+        self.assertEqual(stats.pending_write_bytes, 0)
+        self.assertEqual(stats.queue_depth, 0)
+        self.assertGreater(total_write_bytes, 0)
+        self.assertGreater(total_read_bytes, 0)
+        self.assertGreater(total_read_ops, 0)
+        self.assertGreater(total_write_ops, 0)
+        self.assertEqual(total_errors, 0)
+        self.assertEqual(total_failed_pages, 0)
+        drained = self.manager.get_and_reset_disk_io_stats()
+        self.assertEqual(drained.read_bytes, 0)
+        self.assertEqual(drained.write_bytes, 0)
+
+    def test_failed_read_drops_blocks_from_reuse_and_records_errors(self) -> None:
+        self._prepare_disk()
+        prompt = [self.next_token() for _ in range(64)]
+        with TemporaryCudaStream([]) as s:
+            stream = cast(CudaStream, s.handle)
+            self._push_prefix_to_disk(stream, prompt)
+            _introspection.inject_disk_io_faults_for_testing(1 << 20, 0)
+            try:
+                reader = self.manager.create_kv_cache(input_tokens=prompt)
+                try:
+                    self.assertGreater(reader.num_committed_tokens, 0)
+                    self.assertTrue(reader.prefetch(self.HOST_LEVEL))
+                    self.assertEqual(reader.poll_disk_reads(wait=True), DiskReadStatus.FAILED)
+                finally:
+                    reader.close()
+            finally:
+                _introspection.inject_disk_io_faults_for_testing(0, 0)
+            # Every matched block lived on disk and every read failed, leaving nothing reusable.
+            fresh = self.manager.create_kv_cache(input_tokens=prompt)
+            try:
+                self.assertEqual(fresh.num_committed_tokens, 0)
+            finally:
+                fresh.close()
+        s.take_finish_event()
+        stats = self.manager.get_and_reset_disk_io_stats()
+        self.assertGreater(stats.failed_pages, 0)
+        self.assertGreater(stats.read_errors, 0)
+
+    def test_maintain_host_reserve_evicts_to_disk_and_keeps_reuse_intact(self) -> None:
+        reserve_fraction = 0.25
+        self._prepare_disk(host_reserve_fraction=reserve_fraction)
+        prompt = [self.next_token() for _ in range(64)]
+        with TemporaryCudaStream([]) as s:
+            stream = cast(CudaStream, s.handle)
+            self._commit(stream, prompt)
+            for _ in range(32):
+                host_stats = self.manager.get_storage_statistics(self.HOST_LEVEL)
+                if any(
+                    stat.free < math.ceil(stat.total * reserve_fraction) and stat.evictable > 0
+                    for stat in host_stats
+                ):
+                    break
+                filler = [self.next_token() for _ in range(256 * self.TOKENS_PER_BLOCK)]
+                self._commit(stream, filler)
+            moved = self.manager.maintain_host_reserve()
+            self.assertGreater(moved, 0)
+            # Drain reserve writes and reap deferred host slots so each host pool meets its reserve.
+            deadline = time.monotonic() + 10.0
+            total_reserve_evicted = 0
+            while time.monotonic() < deadline:
+                stats_step = self.manager.get_and_reset_disk_io_stats()
+                total_reserve_evicted += stats_step.reserve_evicted_pages
+                if stats_step.pending_write_bytes == 0 and stats_step.queue_depth == 0:
+                    extra_moved = self.manager.maintain_host_reserve()
+                    moved += extra_moved
+                    stats_after = self.manager.get_and_reset_disk_io_stats()
+                    total_reserve_evicted += stats_after.reserve_evicted_pages
+                    host_ready = all(
+                        stat.free >= math.ceil(stat.total * reserve_fraction)
+                        for stat in self.manager.get_storage_statistics(self.HOST_LEVEL)
+                    )
+                    if (
+                        extra_moved == 0
+                        and stats_after.pending_write_bytes == 0
+                        and stats_after.queue_depth == 0
+                        and host_ready
+                    ):
+                        break
+                time.sleep(0.01)
+            for stat in self.manager.get_storage_statistics(self.HOST_LEVEL):
+                self.assertGreaterEqual(stat.free, math.ceil(stat.total * reserve_fraction))
+            probe = self.manager.create_kv_cache(input_tokens=prompt)
+            try:
+                self.assertGreater(probe.num_committed_tokens, 0)
+                self.assertEqual(probe.poll_disk_reads(wait=True), DiskReadStatus.OK)
+            finally:
+                probe.close()
+        s.take_finish_event()
+        stats = self.manager.get_and_reset_disk_io_stats()
+        total_reserve_evicted += stats.reserve_evicted_pages
+        self.assertGreaterEqual(total_reserve_evicted, moved)
 
 
 @pytest.mark.no_xdist

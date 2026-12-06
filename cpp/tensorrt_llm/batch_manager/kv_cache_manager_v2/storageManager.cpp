@@ -33,9 +33,11 @@
 
 #include "tensorrt_llm/common/assert.h"
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -141,6 +143,26 @@ bool isRemoteTier(CacheTierConfig const& tier) noexcept
     return std::holds_alternative<RemoteCacheTierConfig>(tier);
 }
 
+bool hasDirectIoDiskTier(StorageConfig const& config) noexcept
+{
+    for (auto const& tierConfig : config.cacheTiers)
+    {
+        if (auto const* disk = std::get_if<DiskCacheTierConfig>(&tierConfig); disk != nullptr && disk->directIo)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// With an O_DIRECT disk tier, cold pages are aligned to kDirectIoAlignment so host slots and the page staging ring can
+// be transferred with O_DIRECT without a bounce copy.
+std::unique_ptr<IKvCacheColdPageCodec> createStorageColdPageCodec(StorageConfig const& config)
+{
+    return hasDirectIoDiskTier(config) ? createAlignedDefaultKvCacheColdPageCodec(kDirectIoAlignment)
+                                       : createDefaultKvCacheColdPageCodec();
+}
+
 //! A remote level's own split of its quota across layer groups (RemoteCacheTierConfig::poolRatio), normalized;
 //! nullopt where the level follows the hot level's ratio. Throws when the entry count is not one per layer group.
 std::optional<TypedVec<LifeCycleId, float>> remotePoolRatioOf(CacheTierConfig const& tier, LifeCycleId numLifeCycles)
@@ -237,11 +259,11 @@ void sortFallenPagesByPriority(
     }
 }
 
-//! Whether a page's bytes can no longer change, so a disk copy of it stays valid. A committed page is final only
-//! once its block is full: a request that commits a partial tail keeps decoding into the same slot.
+//! Whether a page's bytes can no longer change and are valid, so a disk copy of it stays reusable. A committed page
+//! is final only once its block is full: a request that commits a partial tail keeps decoding into the same slot.
 bool hasFinalContent(Page const& page) noexcept
 {
-    if (!page.isCommitted())
+    if (!page.isCommitted() || page.ioFailed)
     {
         return false;
     }
@@ -303,7 +325,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     , mColdTierOffloadMinPriority(coldTierOffloadMinPriority)
     , mHotPoolGroupMapping(config.lifeCycleGrouping())
     , mSwaScratchReuse(std::move(swaScratchReuse))
-    , mColdPageCodec(coldPageCodec ? std::move(coldPageCodec) : createDefaultKvCacheColdPageCodec())
+    , mColdPageCodec(coldPageCodec ? std::move(coldPageCodec) : createStorageColdPageCodec(config))
 {
     IKvCacheColdPageCodec& codec = *mColdPageCodec;
     mLayerToLifeCycleIds = config.layerToLifeCycleIds();
@@ -549,7 +571,10 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     {
         TLLM_CHECK_WITH_INFO(maxColdPageBytes <= std::numeric_limits<size_t>::max() / kPageStagingDepth,
             "Cold-page staging size overflow");
-        pageStagingBytes = std::max(kDefaultPageStagingBytes, kPageStagingDepth * maxColdPageBytes);
+        size_t const rawStagingBytes = std::max(kDefaultPageStagingBytes, kPageStagingDepth * maxColdPageBytes);
+        TLLM_CHECK_WITH_INFO(rawStagingBytes <= std::numeric_limits<size_t>::max() - (kDirectIoAlignment - 1),
+            "Cold-page staging size overflow");
+        pageStagingBytes = roundUp(rawStagingBytes, kDirectIoAlignment);
     }
 
     for (LifeCycleId lifeCycle{0}; lifeCycle < numLifeCycles(); ++lifeCycle)
@@ -698,12 +723,18 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     mKeepCopyAfterRestoreAt = TypedVec<CacheLevel, bool>(numCacheLevels(), false);
     mProtectedCopyFractionAt = TypedVec<CacheLevel, float>(numCacheLevels(), 1.0F);
     mWriteThroughAt = TypedVec<CacheLevel, bool>(numCacheLevels(), false);
+    mHostReserveFractionAt = TypedVec<CacheLevel, float>(numCacheLevels(), 0.0F);
+    mMaxPendingWriteBytesAt = TypedVec<CacheLevel, size_t>(numCacheLevels(), size_t{8} << 30);
     for (CacheLevel level{0}; level < config.cacheTiers.size(); ++level)
     {
         if (auto const* disk = std::get_if<DiskCacheTierConfig>(&config.cacheTiers[level]))
         {
+            mHasDiskLevel = true;
+            mLockStepDiskIo = mLockStepDiskIo || disk->lockStepDiskIo;
             mKeepCopyAfterRestoreAt[level] = disk->keepCopyAfterRestore;
             mProtectedCopyFractionAt[level] = disk->protectedCopyFraction;
+            mHostReserveFractionAt[level] = disk->hostReserveFraction;
+            mMaxPendingWriteBytesAt[level] = disk->maxPendingWriteBytes;
             // Write-through copies pages as they are evicted into the host tier right above this disk tier. Without
             // one (no host cache, or a KV connector that takes the host tier's place) it would never run.
             bool const hostAbove
@@ -718,6 +749,13 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             mDiskWriteThrough = mDiskWriteThrough || mWriteThroughAt[level];
             configureAsyncDiskIo(static_cast<size_t>(disk->numIoThreads)); // validate() rejects negative values
         }
+    }
+    if (mLockStepDiskIo)
+    {
+        // Lock-step ranks must not depend on asynchronous disk I/O timing.
+        mDiskWriteThrough = false;
+        mWriteThroughAt = TypedVec<CacheLevel, bool>(numCacheLevels(), false);
+        mHostReserveFractionAt = TypedVec<CacheLevel, float>(numCacheLevels(), 0.0F);
     }
     if (mDiskWriteThrough && !asyncDiskIoEnabled())
     {
@@ -888,7 +926,34 @@ void StorageManager::destroy()
         client->deregisterLocal(mPageStagingManager->baseAddress(), mPageStagingManager->totalSize());
     }
     mRemoteClients.clear();
-    releaseAllRetainedCopies(/*level=*/std::nullopt);
+    if (!flushDiskIo())
+    {
+        // Sticky CUDA context error: abandon remaining unbounded disk ticket waits and leak staging so callbacks
+        // that already started cannot touch freed memory, then tear down pools (DiskSlotPool leaks its fd too).
+        mRetainedByPage.clear();
+        mRetainedCopies.clear();
+        mDeferredReleases.clear();
+        mInflightDiskBatches.clear();
+        leakStaging = true;
+    }
+    else
+    {
+        releaseAllRetainedCopies(/*level=*/std::nullopt);
+        for (auto& release : mDeferredReleases)
+        {
+            if (release.backgroundWrite)
+            {
+                promoteBackgroundDiskWrites(*release.backgroundWrite);
+            }
+            if (release.ticket)
+            {
+                static_cast<void>(release.ticket->wait());
+            }
+            poolGroup(release.level, release.poolGroup).release(std::move(release.slot));
+        }
+        mDeferredReleases.clear();
+        mInflightDiskBatches.clear();
+    }
     for (auto& lvl : mLevels)
     {
         TLLM_CHECK_DEBUG(lvl.storage);
@@ -1136,7 +1201,8 @@ bool StorageManager::decodeColdPages(
 }
 
 void StorageManager::submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLevel, LayerGroupId batchingLayerGroupId,
-    PageIndexPair const* pageIndices, size_t numPages, CUstream stream)
+    PageIndexPair const* pageIndices, size_t numPages, CUstream stream,
+    std::vector<std::shared_ptr<DiskIoTicket>>* pageTickets, bool fenceDisk, bool backgroundDiskWrite)
 {
     TLLM_CHECK_DEBUG(pageIndices != nullptr && numPages > 0);
     PoolGroupIndex const srcPgIdx = getPoolGroupIndex(srcLevel, batchingLayerGroupId);
@@ -1170,7 +1236,7 @@ void StorageManager::submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLev
             // host pointers -- legal, since the host memory is registered, but tuned for a
             // bandwidth it does not have.
             mCopyEngine->transfer(poolMedium(dstLevel, dstPgIdx, poolIdx), poolMedium(srcLevel, srcPgIdx, poolIdx),
-                srcSizes.at(poolIdx), tasks, stream);
+                srcSizes.at(poolIdx), tasks, stream, pageTickets, fenceDisk, backgroundDiskWrite);
         }
         return;
     }
@@ -1213,10 +1279,13 @@ void StorageManager::submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLev
         size_t const maxStagingBytes = remaining > std::numeric_limits<size_t>::max() / coldPageBytes
             ? std::numeric_limits<size_t>::max()
             : coldPageBytes * remaining;
-        // 16-byte alignment: the cold-page codec's copy path uses 16-byte vector accesses and
-        // requires its base pointer to be 16-aligned. Nothing here needs finer granularity, so
-        // this is a floor rather than a computed requirement.
-        auto const staging = mPageStagingManager->acquire(coldPageBytes, maxStagingBytes, coldPageBytes, 16, stream);
+        // The cold-page codec's copy path needs a 16-byte-aligned base. A disk file opened with O_DIRECT also needs
+        // kDirectIoAlignment, which it is only when coldPageBytes is a multiple of it; the size granularity must be a
+        // multiple of the alignment, so unaligned custom-codec pages stay at the 16-byte floor.
+        static_assert(kDirectIoAlignment % 16 == 0);
+        size_t const stagingAlignment = coldPageBytes % kDirectIoAlignment == 0 ? kDirectIoAlignment : 16;
+        auto const staging
+            = mPageStagingManager->acquire(coldPageBytes, maxStagingBytes, coldPageBytes, stagingAlignment, stream);
         size_t const batchSize = std::min(remaining, staging.size() / coldPageBytes);
         stagingPageIndices.resize(batchSize);
 
@@ -1237,7 +1306,7 @@ void StorageManager::submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLev
                 tasks.push_back({dstPoolGroup.slotAddress(toSlotId(pageIndices[offset + index].dst)).at(PoolIndex{0}),
                     Address{std::in_place_type<MemAddress>, staging.address() + index * coldPageBytes}});
             }
-            mCopyEngine->transfer(CacheTier::DISK, CacheTier::HOST_MEM, coldPageBytes, tasks, stream);
+            mCopyEngine->transfer(CacheTier::DISK, CacheTier::HOST_MEM, coldPageBytes, tasks, stream, pageTickets);
         }
         else
         {
@@ -1248,7 +1317,7 @@ void StorageManager::submitMigrationBatch(CacheLevel dstLevel, CacheLevel srcLev
                 tasks.push_back({Address{std::in_place_type<MemAddress>, staging.address() + index * coldPageBytes},
                     srcPoolGroup.slotAddress(toSlotId(pageIndices[offset + index].src)).at(PoolIndex{0})});
             }
-            mCopyEngine->transfer(CacheTier::HOST_MEM, CacheTier::DISK, coldPageBytes, tasks, stream);
+            mCopyEngine->transfer(CacheTier::HOST_MEM, CacheTier::DISK, coldPageBytes, tasks, stream, pageTickets);
             for (size_t index = 0; index < batchSize; ++index)
             {
                 stagingPageIndices[index] = PageIndexPair{pageIndices[offset + index].dst, static_cast<int32_t>(index)};
@@ -1517,11 +1586,23 @@ void StorageManager::recordDroppedPage(Page const& page, bool belowPriorityThres
 }
 
 void StorageManager::copySlotData(LifeCycleId lifeCycle, CacheLevel dstLevel, CacheLevel srcLevel, SlotId dstSlotId,
-    SlotId srcSlotId, CUstream stream)
+    SlotId srcSlotId, CUstream stream, std::shared_ptr<DiskIoTicket>* outTicket)
 {
+    if (outTicket != nullptr)
+    {
+        outTicket->reset();
+    }
     LayerGroupId const batchingLayerGroupId = getMigrationBatchingLayerGroupId(dstLevel, srcLevel, lifeCycle);
     PageIndexPair const pageIndex{slotIdToPageIndexValue(dstSlotId), slotIdToPageIndexValue(srcSlotId)};
-    submitMigrationBatch(dstLevel, srcLevel, batchingLayerGroupId, &pageIndex, 1, stream);
+    std::vector<std::shared_ptr<DiskIoTicket>> pageTickets;
+    bool const collectTicket
+        = outTicket != nullptr && (cacheTier(dstLevel) == CacheTier::DISK || cacheTier(srcLevel) == CacheTier::DISK);
+    submitMigrationBatch(
+        dstLevel, srcLevel, batchingLayerGroupId, &pageIndex, 1, stream, collectTicket ? &pageTickets : nullptr);
+    if (collectTicket && !pageTickets.empty())
+    {
+        *outTicket = std::move(pageTickets.front());
+    }
     if (dstLevel < srcLevel)
     {
         recordMigration(dstLevel, srcLevel, batchingLayerGroupId, 1);
@@ -1554,6 +1635,20 @@ void StorageManager::releaseSlot(LifeCycleId lc, CacheLevel level, Slot slot)
     mLevels.at(level).storage->release(pg, std::move(slot));
 }
 
+void StorageManager::releaseSlot(LifeCycleId lc, CacheLevel level, Slot slot, std::shared_ptr<DiskIoTicket> ticket,
+    std::shared_ptr<BackgroundDiskWrites const> backgroundWrite)
+{
+    PoolGroupIndex const pg = getPoolGroupIndex(level, lc);
+    if (!mLockStepDiskIo && mLevels.at(level).cacheTier != CacheTier::GPU_MEM && ticket
+        && ticket->query() == DiskReadStatus::kPending)
+    {
+        mDeferredReleases.push_back(
+            DeferredRelease{level, pg, std::move(slot), std::move(ticket), std::move(backgroundWrite)});
+        return;
+    }
+    mLevels.at(level).storage->release(pg, std::move(slot));
+}
+
 StorageManager::DiskCopyCounters StorageManager::diskCopyCounters() const noexcept
 {
     DiskCopyCounters counters = mDiskCopyCounters;
@@ -1579,29 +1674,46 @@ SlotCount StorageManager::protectedCopyShare(CacheLevel level, PoolGroupIndex pg
                             : static_cast<SlotCount>(static_cast<double>(fraction) * static_cast<double>(slots));
 }
 
-void StorageManager::addRetainedCopy(
-    Page& page, CacheLevel level, PoolGroupIndex pgIdx, Slot slot, std::shared_ptr<BackgroundDiskWrites const> write)
+void StorageManager::addRetainedCopy(Page& page, CacheLevel level, PoolGroupIndex pgIdx, Slot slot,
+    std::shared_ptr<BackgroundDiskWrites const> write, std::shared_ptr<DiskIoTicket> ioTicket, bool isWriteThrough)
 {
     // With several disk levels a page may still retain a copy at another level; keep only the newest.
     if (auto it = mRetainedByPage.find(&page); it != mRetainedByPage.end())
     {
-        eraseRetainedCopy(it->second);
+        eraseRetainedCopy(it->second, /*waitInFlight=*/false);
         ++mDiskCopyCounters.reclaimed;
     }
-    mRetainedCopies.push_back(RetainedCopy{&page, level, pgIdx, std::move(slot), false, std::move(write)});
+    mRetainedCopies.push_back(RetainedCopy{
+        &page, level, pgIdx, std::move(slot), false, std::move(write), std::move(ioTicket), isWriteThrough});
     try
     {
         mRetainedByPage.emplace(&page, std::prev(mRetainedCopies.end()));
     }
     catch (...)
     {
-        // Without its map entry the node would outlive the page; give the slot back instead.
-        mLevels.at(level).storage->release(pgIdx, std::move(mRetainedCopies.back().slot));
+        // Without its map entry the node would outlive the page; wait for any in-flight write first so neither the
+        // host source slot nor the disk destination slot can be reused while a worker is still accessing them.
+        auto& failedCopy = mRetainedCopies.back();
+        if (failedCopy.ioTicket)
+        {
+            static_cast<void>(failedCopy.ioTicket->wait());
+        }
+        mLevels.at(level).storage->release(pgIdx, std::move(failedCopy.slot));
         mRetainedCopies.pop_back();
         throw;
     }
     ++mNumRetainedCopies.at(level).at(pgIdx);
     ++mDiskCopyCounters.created;
+}
+
+bool StorageManager::hasRetainedCopy(Page const& page, CacheLevel level) const noexcept
+{
+    if (page.ioFailed)
+    {
+        return false;
+    }
+    auto const it = mRetainedByPage.find(&page);
+    return it != mRetainedByPage.end() && it->second->level == level;
 }
 
 bool StorageManager::validateRetainedCopy(Page const& page, CacheLevel level)
@@ -1612,31 +1724,63 @@ bool StorageManager::validateRetainedCopy(Page const& page, CacheLevel level)
         return false;
     }
     auto& copy = *it->second;
-    // A copy whose write is still running can stand in for the page: whoever takes the slot back waits on its ready
-    // event, as for any slot. Once the write has finished, the copy is usable only if it did not fail. A failure is
-    // recorded before the transfer publishes completion, so a finished event means the record is in place.
-    bool const finished = copy.slot.readyEvent.isClosed() || copy.slot.readyEvent.queryComplete();
-    bool usable = true;
-    if (finished)
+    bool usable = !page.ioFailed;
+    if (usable)
     {
-        copy.write.reset();
-        Address const address = slotAddress(copy.level, copy.pgIdx, copy.slot.slotId(), PoolIndex{0});
-        if (auto const* disk = std::get_if<DiskAddress>(&address); disk && consumeFailedDiskWrite(disk->fd, disk->pos))
+        bool finished = false;
+        if (copy.ioTicket)
+        {
+            DiskReadStatus const status = copy.ioTicket->query();
+            if (status == DiskReadStatus::kOk)
+            {
+                copy.ioTicket.reset();
+                copy.write.reset();
+                finished = true;
+            }
+            else if (status == DiskReadStatus::kFailed)
+            {
+                usable = false;
+            }
+        }
+        else
+        {
+            finished = copy.slot.readyEvent.isClosed() || copy.slot.readyEvent.queryComplete();
+            if (finished)
+            {
+                copy.write.reset();
+            }
+        }
+        if (usable && finished)
+        {
+            Address const address = slotAddress(copy.level, copy.pgIdx, copy.slot.slotId(), PoolIndex{0});
+            if (auto const* disk = std::get_if<DiskAddress>(&address);
+                disk && consumeFailedDiskWrite(disk->fd, disk->pos))
+            {
+                TLLM_LOG_WARNING(
+                    "[kvCacheManagerV2] discarding a disk copy whose write failed; the page is written again");
+                usable = false;
+            }
+        }
+        else if (!usable && copy.isWriteThrough)
         {
             TLLM_LOG_WARNING("[kvCacheManagerV2] discarding a disk copy whose write failed; the page is written again");
-            usable = false;
         }
     }
     if (!usable)
     {
-        eraseRetainedCopy(it->second);
+        eraseRetainedCopy(it->second, /*waitInFlight=*/false);
         ++mDiskCopyCounters.reclaimed;
     }
     return usable;
 }
 
-std::optional<Slot> StorageManager::takeRetainedCopy(Page const& page, CacheLevel level)
+std::optional<Slot> StorageManager::takeRetainedCopy(
+    Page const& page, CacheLevel level, bool waitInFlight, std::shared_ptr<DiskIoTicket>* outPendingTicket)
 {
+    if (outPendingTicket != nullptr)
+    {
+        outPendingTicket->reset();
+    }
     auto it = mRetainedByPage.find(&page);
     if (it == mRetainedByPage.end() || it->second->level != level)
     {
@@ -1651,9 +1795,35 @@ std::optional<Slot> StorageManager::takeRetainedCopy(Page const& page, CacheLeve
     it = mRetainedByPage.find(&page);
     auto entry = it->second;
     // The eviction now depends on this write, so it must not wait behind other background writes.
-    if (promoteIfPending(*entry))
+    bool const wasPending = promoteIfPending(*entry);
+    if (wasPending && entry->isWriteThrough)
     {
         ++mDiskCopyCounters.reusedPending;
+    }
+    if (entry->ioTicket)
+    {
+        DiskReadStatus status = entry->ioTicket->query();
+        if (status == DiskReadStatus::kPending)
+        {
+            if (waitInFlight || !entry->isWriteThrough)
+            {
+                status = entry->ioTicket->wait();
+            }
+            else if (outPendingTicket != nullptr)
+            {
+                *outPendingTicket = entry->ioTicket;
+            }
+        }
+        if (status == DiskReadStatus::kFailed)
+        {
+            eraseRetainedCopy(entry, /*waitInFlight=*/false);
+            ++mDiskCopyCounters.reclaimed;
+            return std::nullopt;
+        }
+        if (status == DiskReadStatus::kOk)
+        {
+            entry->ioTicket.reset();
+        }
     }
     Slot slot = std::move(entry->slot);
     --mNumRetainedCopies.at(level).at(entry->pgIdx);
@@ -1675,7 +1845,9 @@ bool StorageManager::reserveRetainedCopy(Page const& page, CacheLevel level, boo
 
 bool StorageManager::promoteIfPending(RetainedCopy const& copy) const
 {
-    if (copy.slot.readyEvent.isClosed() || copy.slot.readyEvent.queryComplete())
+    bool const pending = copy.ioTicket ? (copy.ioTicket->query() == DiskReadStatus::kPending)
+                                       : !(copy.slot.readyEvent.isClosed() || copy.slot.readyEvent.queryComplete());
+    if (!pending)
     {
         return false;
     }
@@ -1686,26 +1858,42 @@ bool StorageManager::promoteIfPending(RetainedCopy const& copy) const
     return true;
 }
 
-void StorageManager::eraseRetainedCopy(RetainedCopyList::iterator iter)
+void StorageManager::eraseRetainedCopy(RetainedCopyList::iterator iter, bool waitInFlight)
 {
     // Whoever reuses the released disk slot (or the page's host slot, below) waits for a write still in flight, so it
     // must not wait behind other background writes.
     promoteIfPending(*iter);
-    // A write-through may still be reading the page's host slot, and its completion is tracked only here. Move it
-    // onto the page so whoever later releases the host slot waits for it.
-    if (mDiskWriteThrough)
+    if (iter->ioTicket && iter->ioTicket->query() == DiskReadStatus::kPending)
     {
-        Page& page = *iter->page;
-        if (page.cacheLevel != kHotLevel && cacheTier(page.cacheLevel) == CacheTier::HOST_MEM)
+        if (waitInFlight)
         {
-            if (auto pending = pendingDiskWrite(page); !pending.isClosed())
+            promoteIfPending(*iter);
+            static_cast<void>(iter->ioTicket->wait());
+            mLevels.at(iter->level).storage->release(iter->pgIdx, std::move(iter->slot));
+        }
+        else
+        {
+            if (iter->isWriteThrough && iter->page != nullptr)
             {
-                std::vector<CachedCudaEvent> events{page.readyEvent, std::move(pending)};
-                page.readyEvent = mergeEvents(events);
+                Page& page = *iter->page;
+                if (page.cacheLevel != kHotLevel && cacheTier(page.cacheLevel) == CacheTier::HOST_MEM)
+                {
+                    if (page.pendingWriteOutTicket && page.pendingWriteOutTicket->query() == DiskReadStatus::kPending
+                        && page.pendingWriteOutTicket != iter->ioTicket)
+                    {
+                        static_cast<void>(page.pendingWriteOutTicket->wait());
+                    }
+                    page.pendingWriteOutTicket = iter->ioTicket;
+                }
             }
+            mDeferredReleases.push_back(DeferredRelease{
+                iter->level, iter->pgIdx, std::move(iter->slot), std::move(iter->ioTicket), iter->write});
         }
     }
-    mLevels.at(iter->level).storage->release(iter->pgIdx, std::move(iter->slot));
+    else
+    {
+        mLevels.at(iter->level).storage->release(iter->pgIdx, std::move(iter->slot));
+    }
     --mNumRetainedCopies.at(iter->level).at(iter->pgIdx);
     mRetainedByPage.erase(iter->page);
     mRetainedCopies.erase(iter);
@@ -1713,12 +1901,27 @@ void StorageManager::eraseRetainedCopy(RetainedCopyList::iterator iter)
 
 void StorageManager::releaseRetainedCopies(CacheLevel level, PoolGroupIndex pgIdx, SlotCount count)
 {
+    // First reclaim copies whose transfers already landed so their disk slots return immediately without waiting.
+    for (auto it = mRetainedCopies.begin(); it != mRetainedCopies.end() && count > 0;)
+    {
+        auto next = std::next(it);
+        bool const pending = it->ioTicket && it->ioTicket->query() == DiskReadStatus::kPending;
+        if (it->level == level && it->pgIdx == pgIdx && !it->reserved && !pending)
+        {
+            eraseRetainedCopy(it, /*waitInFlight=*/false);
+            ++mDiskCopyCounters.reclaimed;
+            --count;
+        }
+        it = next;
+    }
+    // Only if still short, wait on in-flight transfers for remaining non-reserved copies so every reclaimed copy
+    // yields an immediately usable free slot.
     for (auto it = mRetainedCopies.begin(); it != mRetainedCopies.end() && count > 0;)
     {
         auto next = std::next(it);
         if (it->level == level && it->pgIdx == pgIdx && !it->reserved)
         {
-            eraseRetainedCopy(it);
+            eraseRetainedCopy(it, /*waitInFlight=*/true);
             ++mDiskCopyCounters.reclaimed;
             --count;
         }
@@ -1733,7 +1936,7 @@ void StorageManager::releaseAllRetainedCopies(std::optional<CacheLevel> level)
         auto next = std::next(it);
         if (!level.has_value() || it->level == *level)
         {
-            eraseRetainedCopy(it);
+            eraseRetainedCopy(it, /*waitInFlight=*/false);
             ++mDiskCopyCounters.reclaimed;
         }
         it = next;
@@ -1752,20 +1955,24 @@ void StorageManager::onPageDestroyed(Page& page) noexcept
             auto it = mRetainedByPage.find(&page);
             if (it != mRetainedByPage.end())
             {
-                eraseRetainedCopy(it->second);
+                eraseRetainedCopy(it->second, /*waitInFlight=*/false);
                 ++mDiskCopyCounters.dropped;
             }
         });
 }
 
-CachedCudaEvent StorageManager::pendingDiskWrite(Page const& page) const
+std::shared_ptr<DiskIoTicket> StorageManager::pendingDiskWriteTicket(Page const& page) const
 {
     auto it = mRetainedByPage.find(&page);
-    if (it != mRetainedByPage.end() && promoteIfPending(*it->second))
+    if (it != mRetainedByPage.end() && it->second->isWriteThrough && promoteIfPending(*it->second))
     {
-        return it->second->slot.readyEvent;
+        return it->second->ioTicket;
     }
-    return CachedCudaEvent::makeNull();
+    if (page.pendingWriteOutTicket && page.pendingWriteOutTicket->query() == DiskReadStatus::kPending)
+    {
+        return page.pendingWriteOutTicket;
+    }
+    return nullptr;
 }
 
 void StorageManager::writeThroughToDisk(CacheLevel hostLevel, std::vector<SharedPtr<Page>> const& pages)
@@ -1804,36 +2011,56 @@ void StorageManager::writeThroughToDisk(CacheLevel hostLevel, std::vector<Shared
             continue;
         }
         batch.resize(take);
-        // Copy without moving. The page's ready event is left alone, so host -> GPU restores don't wait for this
-        // write; its completion lives on the retained slot, and releases of the host slot merge it in
-        // (pendingDiskWrite).
-        // The required GPU -> host eviction has already succeeded, so a failure here only costs the early copy:
-        // give back the disk slots not yet retained and let these pages be written on their host -> disk eviction.
+        // Copy without moving, using the unfenced DiskIoPool path so GPU streams never wait on write-through I/O.
+        // The page's ready event is left alone, so host -> GPU restores don't wait for this write; completion is
+        // tracked via the DiskIoTicket stored on the retained copy and checked when releasing the host slot.
         std::optional<std::vector<Slot>> slots;
+        std::vector<std::shared_ptr<DiskIoTicket>> pageTickets;
         size_t added = 0;
         try
         {
             std::shared_ptr<BackgroundDiskWrites const> writes;
             {
+                auto restoreFlags = FuncGuard(
+                    [this, prevUnfenced = mUnfencedDiskWrites, prevBg = mBackgroundDiskWrites]()
+                    {
+                        mUnfencedDiskWrites = prevUnfenced;
+                        mBackgroundDiskWrites = prevBg;
+                    });
+                mUnfencedDiskWrites = true;
+                mBackgroundDiskWrites = true;
                 BackgroundDiskWriteScope background;
-                slots = _batchedMigrate(diskLevel, hostLevel, batch, /*updateSrc=*/false, MigrationRecorder{});
+                slots = _batchedMigrate(diskLevel, hostLevel, batch, /*updateSrc=*/false, MigrationRecorder{},
+                    /*defrag=*/false, std::nullopt, &pageTickets);
                 writes = background.takeWrites();
             }
             TLLM_CHECK(slots.has_value() && slots->size() == take);
             for (; added < take; ++added)
             {
-                addRetainedCopy(*batch[added], diskLevel, pgIdx, std::move(slots->at(added)), writes);
+                auto ticket = added < pageTickets.size() ? pageTickets[added] : nullptr;
+                addRetainedCopy(*batch[added], diskLevel, pgIdx, std::move(slots->at(added)), writes, std::move(ticket),
+                    /*isWriteThrough=*/true);
             }
         }
         catch (std::exception const& e)
         {
             if (slots.has_value())
             {
-                for (auto& slot : *slots)
+                for (size_t i = 0; i < slots->size(); ++i)
                 {
+                    auto& slot = slots->at(i);
                     if (slot.hasValidSlot())
                     {
-                        poolGroup(diskLevel, pgIdx).release(std::move(slot));
+                        auto ticket = i < pageTickets.size() ? pageTickets[i] : nullptr;
+                        if (ticket && ticket->query() == DiskReadStatus::kPending)
+                        {
+                            mDeferredReleases.push_back(
+                                DeferredRelease{diskLevel, pgIdx, std::move(slot), std::move(ticket)});
+                        }
+                        else
+                        {
+                            poolGroup(diskLevel, pgIdx).release(std::move(slot));
+                        }
                     }
                 }
             }
@@ -1892,6 +2119,10 @@ void StorageManager::initializeColdSlot(LifeCycleId lc, CacheLevel level, Slot& 
 
 bool StorageManager::isEvictable(Page const& page, std::optional<CacheLevel> level) const noexcept
 {
+    if (page.ioFailed)
+    {
+        return false;
+    }
     PageStatus s = page.status();
     CacheLevel lvl = level.value_or(page.cacheLevel);
     if (s == PageStatus::DROPPABLE && page.isCommitted())
@@ -2023,6 +2254,7 @@ void StorageManager::prepareFreeSlots(CacheLevel level, TypedVec<PoolGroupIndex,
     MigrationRecorder const& migrationRecorder, DropRecorder const& dropRecorder,
     std::optional<LocalityDomainId> localityDomainId)
 {
+    reapDiskIo();
     refreshRetention();
     dropPagesOfFailedRemoteLevels();
     for (auto failedBefore = numFailedRemoteClients();; failedBefore = numFailedRemoteClients())
@@ -2365,7 +2597,7 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
                         }
                         if (auto found = mRetainedByPage.find(it->get()); found != mRetainedByPage.end())
                         {
-                            eraseRetainedCopy(found->second);
+                            eraseRetainedCopy(found->second, /*waitInFlight=*/true);
                             ++mDiskCopyCounters.reclaimed;
                             ++room;
                         }
@@ -2389,9 +2621,15 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
     {
         SlotCount const goal = goals.at(lvlId).at(pgIdx);
         SlotCount const fallen = countPages(pgIdx, fallenPages);
-        SlotCount const oldFree = isFailed ? 0 : freeSlots(pgIdx);
-        SlotCount const evictableCount = isFailed ? 0 : ctrl.numEvictablePages(pgIdx, domainFilter);
         SlotCount const required = goal + fallen;
+        SlotCount oldFree = isFailed ? 0 : freeSlots(pgIdx);
+        SlotCount evictableCount = isFailed ? 0 : ctrl.numEvictablePages(pgIdx, domainFilter);
+        if (!isFailed && !mDeferredReleases.empty() && oldFree + evictableCount < required)
+        {
+            flushDeferredReleases(lvlId, pgIdx);
+            oldFree = freeSlots(pgIdx);
+            evictableCount = ctrl.numEvictablePages(pgIdx, domainFilter);
+        }
         SlotCount const shortage = required > oldFree ? required - oldFree : 0;
         numToEvict.at(pgIdx) = std::min(shortage, evictableCount);
 
@@ -2486,6 +2724,11 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
             ev.clear();
 
             freeAfterEviction = isFailed ? 0 : freeSlots(pgIdx);
+            if (!isFailed && !mDeferredReleases.empty() && freeAfterEviction < numEvicted + oldFree)
+            {
+                flushDeferredReleases(lvlId, pgIdx);
+                freeAfterEviction = freeSlots(pgIdx);
+            }
             TLLM_CHECK_DEBUG(freeAfterEviction >= numEvicted + oldFree);
             TLLM_CHECK_DEBUG_WITH_INFO(
                 countPages(pgIdx, heldPages) <= freeAfterEviction, "held_pages count exceeds new free slot count");
@@ -2640,9 +2883,14 @@ LayerGroupId StorageManager::getMigrationBatchingLayerGroupId(
 
 std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstLevel, CacheLevel srcLevel,
     std::vector<SharedPtr<Page>> const& srcPages, bool updateSrc, MigrationRecorder const& migrationRecorder,
-    bool defrag, std::optional<LocalityDomainId> dstLocalityDomainId)
+    bool defrag, std::optional<LocalityDomainId> dstLocalityDomainId,
+    std::vector<std::shared_ptr<DiskIoTicket>>* outPageTickets)
 {
     TLLM_CHECK_DEBUG(defrag || dstLevel != srcLevel);
+    if (outPageTickets != nullptr)
+    {
+        outPageTickets->clear();
+    }
     if (srcPages.empty())
     {
         if (migrationRecorder && !defrag)
@@ -2656,6 +2904,12 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
         && std::any_of(
             srcPages.begin(), srcPages.end(), [](auto const& page) { return page->status() == PageStatus::LOCKED; }))
         throw LogicError("Cannot migrate a locked page between storage levels");
+
+    // Ensure any earlier unfenced disk transfer producing these pages' bytes has landed before reading them.
+    if (mHasDiskLevel && !defrag)
+    {
+        waitForPageIo(srcPages);
+    }
 
     SlotCount const numSlots = slotCountValueFromSize(srcPages.size());
     LifeCycleId const firstLifeCycle = srcPages.front()->lifeCycle;
@@ -2673,10 +2927,23 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
     auto& dstPoolGroup = poolGroup(dstLevel, dstPgIdx);
     LocalityDomainId const dstDomain = resolveLocalityDomain(dstLevel, dstLocalityDomainId);
 
+    bool const srcIsDisk = cacheTier(srcLevel) == CacheTier::DISK;
+    bool const dstIsDisk = cacheTier(dstLevel) == CacheTier::DISK;
+    bool const touchesDisk = srcIsDisk || dstIsDisk;
+    bool const unfenced = !defrag && !mLockStepDiskIo
+        && ((srcIsDisk && cacheTier(dstLevel) == CacheTier::HOST_MEM && mUnfencedDiskReads)
+            || (dstIsDisk && cacheTier(srcLevel) == CacheTier::HOST_MEM && mUnfencedDiskWrites));
+    bool const backgroundDiskWrite
+        = !defrag && dstIsDisk && cacheTier(srcLevel) == CacheTier::HOST_MEM && (!updateSrc || mBackgroundDiskWrites);
+
     // Keep-disk-copy: pages with a retained copy at dstLevel take that slot back and are not copied.
     std::vector<Slot> dstSlots(srcPages.size());
     std::vector<char> reusedCopy(srcPages.size(), 0);
+    std::vector<std::shared_ptr<DiskIoTicket>> reusedTickets(srcPages.size());
+    std::vector<std::shared_ptr<DiskIoTicket>> pageTickets;
+    std::shared_ptr<BackgroundDiskWrites const> batchBackgroundWrite;
     SlotCount numNewSlots = numSlots;
+    uint64_t unusedTakenCopies = 0;
     try
     {
         if (updateSrc && !defrag && !mRetainedByPage.empty())
@@ -2698,11 +2965,14 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
             }
             for (std::size_t i = 0; i < srcPages.size(); ++i)
             {
-                if (auto kept = takeRetainedCopy(*srcPages.at(i), dstLevel))
+                std::shared_ptr<DiskIoTicket> pendingTicket;
+                if (auto kept = takeRetainedCopy(*srcPages.at(i), dstLevel, /*waitInFlight=*/!unfenced, &pendingTicket))
                 {
                     dstSlots.at(i) = std::move(*kept);
                     reusedCopy.at(i) = 1;
+                    reusedTickets.at(i) = std::move(pendingTicket);
                     --numNewSlots;
+                    ++unusedTakenCopies;
                 }
             }
         }
@@ -2710,22 +2980,28 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
         {
             throw OutOfPagesError("Not enough free slots for migration");
         }
-        auto freshSlots = allocatePreferring(dstLevel, dstPoolGroup, numNewSlots, dstDomain);
-        // A15: allocated slot count must match the request.
-        TLLM_CHECK_DEBUG_WITH_INFO(slotCountValueFromSize(freshSlots.size()) == numNewSlots, "dst_slots size mismatch");
-        std::size_t nextFresh = 0;
-        for (std::size_t i = 0; i < srcPages.size(); ++i)
+        if (numNewSlots > 0)
         {
-            if (!reusedCopy.at(i))
+            auto freshSlots = allocatePreferring(dstLevel, dstPoolGroup, numNewSlots, dstDomain);
+            // A15: allocated slot count must match the request.
+            TLLM_CHECK_DEBUG_WITH_INFO(
+                slotCountValueFromSize(freshSlots.size()) == numNewSlots, "dst_slots size mismatch");
+            std::size_t nextFresh = 0;
+            for (std::size_t i = 0; i < srcPages.size(); ++i)
             {
-                dstSlots.at(i) = std::move(freshSlots.at(nextFresh++));
+                if (!reusedCopy.at(i))
+                {
+                    dstSlots.at(i) = std::move(freshSlots.at(nextFresh++));
+                }
             }
         }
-        bool const retainSrcCopy = updateSrc && !defrag && dstLevel < srcLevel && cacheTier(srcLevel) == CacheTier::DISK
-            && mKeepCopyAfterRestoreAt.at(srcLevel);
+        bool const retainSrcCopy
+            = updateSrc && !defrag && dstLevel < srcLevel && srcIsDisk && mKeepCopyAfterRestoreAt.at(srcLevel);
         thread_local std::vector<PageIndexPair> pageIndices;
         pageIndices.clear();
-        pageIndices.reserve(srcPages.size());
+        pageIndices.reserve(static_cast<size_t>(numNewSlots));
+        std::vector<CUevent> priorEvents;
+        priorEvents.reserve(2 * static_cast<size_t>(numNewSlots));
         for (std::size_t i = 0; i < srcPages.size(); ++i)
         {
             TLLM_CHECK_DEBUG(defrag || !srcPages.at(i)->scheduledForEviction());
@@ -2735,42 +3011,57 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
             }
             pageIndices.push_back(PageIndexPair{
                 slotIdToPageIndexValue(dstSlots.at(i).slotId()), slotIdToPageIndexValue(srcPages.at(i)->slotId())});
-        }
-
-        std::vector<CUevent> priorEvents;
-        priorEvents.reserve(2 * srcPages.size());
-        for (std::size_t i = 0; i < srcPages.size(); ++i)
-        {
             priorEvents.push_back(srcPages.at(i)->readyEvent.handle());
             priorEvents.push_back(dstSlots.at(i).readyEvent.handle());
         }
 
-        TemporaryCudaStream tempStream(std::move(priorEvents));
-        auto updateReadyEvents = FuncGuard(
-            [&]()
-            {
-                auto const finishEvent = tempStream.takeFinishEvent();
-                for (std::size_t i = 0; i < srcPages.size(); ++i)
-                {
-                    dstSlots.at(i).readyEvent = finishEvent;
-                    // A copy that leaves the page in place (write-through) must not hold up the page; its completion
-                    // lives on the destination slot.
-                    if (updateSrc)
-                    {
-                        srcPages.at(i)->readyEvent = finishEvent;
-                    }
-                }
-            });
+        if (!pageIndices.empty())
         {
-            auto scope = tempStream.enter();
-            CUstream const stream = tempStream.get();
-            if (!pageIndices.empty())
+            if (touchesDisk)
             {
-                submitMigrationBatch(
-                    dstLevel, srcLevel, batchingLayerGroupId, pageIndices.data(), pageIndices.size(), stream);
+                pageTickets.reserve(pageIndices.size());
+                mDeferredReleases.reserve(mDeferredReleases.size() + srcPages.size());
             }
+            TemporaryCudaStream tempStream(std::move(priorEvents));
+            auto updateReadyEvents = FuncGuard(
+                [&]()
+                {
+                    auto const finishEvent = tempStream.takeFinishEvent();
+                    for (std::size_t i = 0; i < srcPages.size(); ++i)
+                    {
+                        if (reusedCopy.at(i))
+                        {
+                            continue;
+                        }
+                        dstSlots.at(i).readyEvent = finishEvent;
+                        // A copy that leaves the page in place (write-through) must not hold up the page; its
+                        // completion lives on the destination slot and ticket.
+                        if (updateSrc)
+                        {
+                            srcPages.at(i)->readyEvent = finishEvent;
+                        }
+                    }
+                });
+            {
+                auto scope = tempStream.enter();
+                CUstream const stream = tempStream.get();
+                // Wrap host-reserve background writes in a BackgroundDiskWriteScope so any later waiter (resume,
+                // onboarding, deferred release, or flush) can promote them ahead of queued background writes.
+                std::optional<BackgroundDiskWriteScope> reserveBgScope;
+                if (backgroundDiskWrite && updateSrc && asyncDiskIoEnabled())
+                {
+                    reserveBgScope.emplace();
+                }
+                submitMigrationBatch(dstLevel, srcLevel, batchingLayerGroupId, pageIndices.data(), pageIndices.size(),
+                    stream, touchesDisk ? &pageTickets : nullptr, !unfenced, backgroundDiskWrite);
+                if (reserveBgScope.has_value())
+                {
+                    batchBackgroundWrite = reserveBgScope->takeWrites();
+                }
+            }
+            updateReadyEvents.run();
+            TLLM_CHECK_DEBUG(pageTickets.empty() || pageTickets.size() == pageIndices.size());
         }
-        updateReadyEvents.run();
 
         trimRetainedPageIndices(pageIndices);
         if (migrationRecorder && !defrag)
@@ -2780,8 +3071,17 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
         std::set<std::pair<std::string, int>> emittedCacheLevelUpdates;
         bool const emitCacheLevelUpdates
             = updateSrc && !defrag && srcLevel != dstLevel && static_cast<bool>(mEventSink);
-        // Source slot event merged with a pending write-through, per (source event, pending write).
-        std::vector<std::pair<std::pair<CUevent, CUevent>, CachedCudaEvent>> mergedPendingWrites;
+        std::vector<SharedPtr<Page>> ioPages;
+        std::vector<std::shared_ptr<DiskIoTicket>> ioTickets;
+        bool const hasReusedTicket = std::any_of(reusedTickets.begin(), reusedTickets.end(),
+            [](std::shared_ptr<DiskIoTicket> const& ticket) { return ticket != nullptr; });
+        if (updateSrc && (!pageTickets.empty() || hasReusedTicket))
+        {
+            ioPages.reserve(srcPages.size());
+            ioTickets.reserve(srcPages.size());
+            mInflightDiskBatches.reserve(mInflightDiskBatches.size() + 1);
+        }
+        std::size_t submittedIdx = 0;
         for (std::size_t i = 0; i < srcPages.size(); ++i)
         {
             if (updateSrc)
@@ -2789,41 +3089,92 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                 bool wasScheduled = srcPages.at(i)->scheduledForEviction();
                 if (wasScheduled)
                     excludeFromEviction(*srcPages.at(i));
-                // A write-through may still be reading the source host slot, so whoever reuses that slot must wait
-                // for it too. Merge before exchangeSlot, so nothing that can throw runs between the exchange and the
-                // level update. The pages of a batch share one finish event, so this merges once per pending write.
-                std::optional<CachedCudaEvent> srcSlotReady;
-                if (mDiskWriteThrough && cacheTier(srcLevel) == CacheTier::HOST_MEM)
+                std::shared_ptr<DiskIoTicket> pendingHostReadTicket;
+                if (!reusedCopy.at(i) && cacheTier(srcLevel) == CacheTier::HOST_MEM)
                 {
-                    if (auto pending = pendingDiskWrite(*srcPages.at(i)); !pending.isClosed())
-                    {
-                        auto const key = std::make_pair(srcPages.at(i)->readyEvent.handle(), pending.handle());
-                        auto merged = std::find_if(mergedPendingWrites.begin(), mergedPendingWrites.end(),
-                            [&key](auto const& entry) { return entry.first == key; });
-                        if (merged == mergedPendingWrites.end())
-                        {
-                            std::vector<CachedCudaEvent> events{srcPages.at(i)->readyEvent, std::move(pending)};
-                            merged = mergedPendingWrites.emplace(mergedPendingWrites.end(), key, mergeEvents(events));
-                        }
-                        srcSlotReady = merged->second;
-                    }
+                    pendingHostReadTicket = pendingDiskWriteTicket(*srcPages.at(i));
+                    srcPages.at(i)->pendingWriteOutTicket.reset();
                 }
-                // Replace the page's source slot with its destination. The source slot is released, or kept as a
-                // retained disk copy.
+                // Replace the page's source slot with its destination. The source slot is released, deferred for an
+                // unfenced transfer, or kept as a retained disk copy.
                 Slot srcSlot = srcPages.at(i)->exchangeSlot(std::move(dstSlots.at(i)));
                 srcPages.at(i)->cacheLevel = dstLevel;
-                if (srcSlotReady.has_value())
+                if (reusedCopy.at(i))
                 {
-                    srcSlot.readyEvent = std::move(*srcSlotReady);
-                }
-                if (retainSrcCopy && hasFinalContent(*srcPages.at(i)))
-                {
-                    // The page's bytes are final, so the disk data stays valid while the page lives above.
-                    addRetainedCopy(*srcPages.at(i), srcLevel, srcPgIdx, std::move(srcSlot));
+                    --unusedTakenCopies;
+                    ++mDiskCopyCounters.reused;
+                    auto pendingTicket = std::move(reusedTickets.at(i));
+                    DiskReadStatus const pendingStatus = pendingTicket ? pendingTicket->query() : DiskReadStatus::kOk;
+                    if (pendingTicket && pendingStatus == DiskReadStatus::kPending)
+                    {
+                        mDeferredReleases.push_back(
+                            DeferredRelease{srcLevel, srcPgIdx, std::move(srcSlot), pendingTicket, nullptr});
+                        srcPages.at(i)->diskIoTicket = pendingTicket;
+                        srcPages.at(i)->diskBackgroundWrite.reset();
+                        ioPages.push_back(srcPages.at(i));
+                        ioTickets.push_back(std::move(pendingTicket));
+                    }
+                    else if (pendingTicket && pendingStatus == DiskReadStatus::kFailed)
+                    {
+                        srcPoolGroup.release(std::move(srcSlot));
+                        srcPages.at(i)->diskIoTicket = pendingTicket;
+                        srcPages.at(i)->diskBackgroundWrite.reset();
+                        ioPages.push_back(srcPages.at(i));
+                        ioTickets.push_back(std::move(pendingTicket));
+                    }
+                    else
+                    {
+                        srcPoolGroup.release(std::move(srcSlot));
+                        srcPages.at(i)->diskIoTicket.reset();
+                        srcPages.at(i)->diskBackgroundWrite.reset();
+                    }
                 }
                 else
                 {
-                    srcPoolGroup.release(std::move(srcSlot));
+                    std::shared_ptr<DiskIoTicket> ticket
+                        = pageTickets.empty() ? nullptr : pageTickets.at(submittedIdx++);
+                    if (ticket)
+                    {
+                        ioPages.push_back(srcPages.at(i));
+                        ioTickets.push_back(ticket);
+                    }
+                    if (retainSrcCopy && hasFinalContent(*srcPages.at(i)))
+                    {
+                        // The page's bytes are final, so the disk data stays valid while the page lives above.
+                        addRetainedCopy(*srcPages.at(i), srcLevel, srcPgIdx, std::move(srcSlot), /*write=*/nullptr,
+                            unfenced ? ticket : nullptr, /*isWriteThrough=*/false);
+                    }
+                    else if (unfenced && ticket)
+                    {
+                        if (pendingHostReadTicket && pendingHostReadTicket->query() == DiskReadStatus::kPending
+                            && pendingHostReadTicket != ticket)
+                        {
+                            static_cast<void>(pendingHostReadTicket->wait());
+                        }
+                        mDeferredReleases.push_back(
+                            DeferredRelease{srcLevel, srcPgIdx, std::move(srcSlot), ticket, batchBackgroundWrite});
+                    }
+                    else if (pendingHostReadTicket && pendingHostReadTicket->query() == DiskReadStatus::kPending)
+                    {
+                        mDeferredReleases.push_back(DeferredRelease{
+                            srcLevel, srcPgIdx, std::move(srcSlot), std::move(pendingHostReadTicket), nullptr});
+                    }
+                    else
+                    {
+                        srcPoolGroup.release(std::move(srcSlot));
+                    }
+                    if (ticket)
+                    {
+                        // Retain the ticket for reads and both fenced/unfenced writes so waitForPageIo() validates
+                        // transfer completion and error status before any later restore reads the slot.
+                        srcPages.at(i)->diskIoTicket = std::move(ticket);
+                        srcPages.at(i)->diskBackgroundWrite = batchBackgroundWrite;
+                    }
+                    else
+                    {
+                        srcPages.at(i)->diskIoTicket.reset();
+                        srcPages.at(i)->diskBackgroundWrite.reset();
+                    }
                 }
                 if (emitCacheLevelUpdates && srcPages.at(i)->isCommitted())
                 {
@@ -2842,15 +3193,43 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                     scheduleForEviction(*srcPages.at(i));
             }
         }
+        if (updateSrc && !ioTickets.empty())
+        {
+            recordDiskBatch(ioPages, ioTickets, srcIsDisk, std::move(batchBackgroundWrite));
+        }
+        if (!updateSrc && outPageTickets != nullptr)
+        {
+            *outPageTickets = std::move(pageTickets);
+        }
         if (updateSrc && !defrag)
         {
             recordMigration(dstLevel, srcLevel, batchingLayerGroupId, srcPages.size());
         }
-        mDiskCopyCounters.reused += static_cast<uint64_t>(numSlots - numNewSlots);
         return updateSrc ? std::nullopt : std::optional<std::vector<Slot>>{std::move(dstSlots)};
     }
     catch (...)
     {
+        if (batchBackgroundWrite)
+        {
+            promoteBackgroundDiskWrites(*batchBackgroundWrite);
+        }
+        if (unfenced)
+        {
+            for (auto const& ticket : pageTickets)
+            {
+                if (ticket)
+                {
+                    static_cast<void>(ticket->wait());
+                }
+            }
+            for (auto const& ticket : reusedTickets)
+            {
+                if (ticket)
+                {
+                    static_cast<void>(ticket->wait());
+                }
+            }
+        }
         for (auto& s : dstSlots)
         {
             // exchangeSlot transfers successful destinations into pages. An
@@ -2860,6 +3239,7 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
                 dstPoolGroup.release(std::move(s));
             }
         }
+        mDiskCopyCounters.reclaimed += unusedTakenCopies;
         throw;
     }
 }
@@ -2871,6 +3251,7 @@ std::optional<std::vector<Slot>> StorageManager::_batchedMigrate(CacheLevel dstL
 void StorageManager::batchedMigrate(CacheLevel dstLevel, std::vector<SharedPtr<Page>> const& pages,
     MigrationRecorder const& migrationRecorder, std::optional<LocalityDomainId> dstLocalityDomainId)
 {
+    reapDiskIo();
     std::map<MigrationBatchKey, std::vector<SharedPtr<Page>>> groups;
     uint64_t const visit = nextVisitStamp();
     for (auto const& page : pages)
@@ -2894,6 +3275,7 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
     TypedVec<LifeCycleId, TypedVec<CacheLevel, std::vector<SharedPtr<Page>>>> const& pages,
     std::optional<LocalityDomainId> dstLocalityDomainId)
 {
+    reapDiskIo();
     TypedVec<PoolGroupIndex, SlotCount> numSlotsToMigrate(numPoolGroups(dstLevel), 0);
     int64_t diskBlocksMigrated = 0;
     std::vector<SharedPtr<Page>> scheduled;
@@ -2938,6 +3320,10 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
     }
 
     prepareFreeSlots(dstLevel, numSlotsToMigrate, {}, {}, dstLocalityDomainId);
+    // Reads into host memory run unfenced so no GPU stream waits on disk I/O (except in lock-step mode, where all
+    // transfers stay fenced so ranks cannot diverge); making room above stays fenced so its host slots are usable.
+    auto restoreUnfencedReads = FuncGuard([this, previous = mUnfencedDiskReads]() { mUnfencedDiskReads = previous; });
+    mUnfencedDiskReads = !mLockStepDiskIo && cacheTier(dstLevel) == CacheTier::HOST_MEM;
     std::map<MigrationBatchKey, std::vector<SharedPtr<Page>>> migrationGroups;
     for (LifeCycleId lifeCycle{0}; lifeCycle < pages.size(); ++lifeCycle)
     {
@@ -2967,6 +3353,572 @@ int64_t StorageManager::prefetch(CacheLevel dstLevel,
     }
     reschedulePagesGuard.run();
     return diskBlocksMigrated;
+}
+
+// ---------------------------------------------------------------------------
+// Disk tier upkeep, error propagation, and host reserve
+// ---------------------------------------------------------------------------
+
+void StorageManager::recordDiskBatch(std::vector<SharedPtr<Page>> const& pages,
+    std::vector<std::shared_ptr<DiskIoTicket>> const& pageTickets, bool isRead,
+    std::shared_ptr<BackgroundDiskWrites const> backgroundWrite)
+{
+    DiskBatchRecord record;
+    record.isRead = isRead;
+    record.pageTickets = pageTickets;
+    record.uniqueTickets = pageTickets;
+    std::sort(record.uniqueTickets.begin(), record.uniqueTickets.end());
+    record.uniqueTickets.erase(
+        std::unique(record.uniqueTickets.begin(), record.uniqueTickets.end()), record.uniqueTickets.end());
+    record.pages.reserve(pages.size());
+    for (auto const& page : pages)
+    {
+        record.pages.emplace_back(page);
+    }
+    record.backgroundWrite = std::move(backgroundWrite);
+    mInflightDiskBatches.push_back(std::move(record));
+}
+
+void StorageManager::rebindPageInDiskBatches(Page const* oldPage, SharedPtr<Page> const& newPage) noexcept
+{
+    if (!mHasDiskLevel || oldPage == nullptr || !newPage)
+    {
+        return;
+    }
+    for (auto& record : mInflightDiskBatches)
+    {
+        for (auto& wp : record.pages)
+        {
+            if (auto locked = wp.lock(); locked.get() == oldPage)
+            {
+                wp = WeakPtr<Page>(newPage);
+            }
+        }
+    }
+}
+
+bool StorageManager::hasHeldFailedDiskPage() const noexcept
+{
+    if (!mHasDiskLevel || mFailedHeldPages.empty())
+    {
+        return false;
+    }
+    mFailedHeldPages.erase(std::remove_if(mFailedHeldPages.begin(), mFailedHeldPages.end(),
+                               [](WeakPtr<Page> const& wp)
+                               {
+                                   auto page = wp.lock();
+                                   return !page || !page->ioFailed || page->status() == PageStatus::DROPPABLE;
+                               }),
+        mFailedHeldPages.end());
+    return !mFailedHeldPages.empty();
+}
+
+void StorageManager::flushDeferredReleases(CacheLevel lvlId, PoolGroupIndex pgIdx)
+{
+    std::vector<std::shared_ptr<DiskIoTicket>> pendingTickets;
+    for (auto const& release : mDeferredReleases)
+    {
+        if (release.level == lvlId && release.poolGroup == pgIdx && release.ticket)
+        {
+            if (release.backgroundWrite)
+            {
+                promoteBackgroundDiskWrites(*release.backgroundWrite);
+            }
+            pendingTickets.push_back(release.ticket);
+        }
+    }
+    if (!pendingTickets.empty())
+    {
+        for (auto const& ticket : pendingTickets)
+        {
+            static_cast<void>(ticket->wait());
+            if (isDiskIoContextDead())
+            {
+                break;
+            }
+        }
+        reapDiskIo();
+    }
+}
+
+void StorageManager::detachFailedPage(SharedPtr<Page> const& page)
+{
+    if (page->ioFailed)
+    {
+        return;
+    }
+    page->ioFailed = true;
+    ++mFailedPages;
+    if (page->status() != PageStatus::DROPPABLE)
+    {
+        if (mFailedHeldPages.size() >= mFailedHeldPagesPruneThreshold)
+        {
+            mFailedHeldPages.erase(std::remove_if(mFailedHeldPages.begin(), mFailedHeldPages.end(),
+                                       [](WeakPtr<Page> const& wp)
+                                       {
+                                           auto p = wp.lock();
+                                           return !p || !p->ioFailed || p->status() == PageStatus::DROPPABLE;
+                                       }),
+                mFailedHeldPages.end());
+            mFailedHeldPagesPruneThreshold = std::max<size_t>(16U, mFailedHeldPages.size() * 2U);
+        }
+        mFailedHeldPages.emplace_back(page);
+    }
+    if (auto const it = mRetainedByPage.find(page.get()); it != mRetainedByPage.end())
+    {
+        eraseRetainedCopy(it->second, /*waitInFlight=*/false);
+        ++mDiskCopyCounters.reclaimed;
+    }
+    if (page->scheduledForEviction())
+    {
+        excludeFromEviction(*page);
+    }
+    if (!page->isCommitted())
+    {
+        // Private to one request, which learns about it from pollDiskReads() / resume().
+        return;
+    }
+    auto& committed = static_cast<CommittedPage&>(*page);
+    if (Block* const block = committed.block; block != nullptr)
+    {
+        // Unlink early so no later prefix match can reach the failed page.
+        if (block->unlinkPage(page->lifeCycle, &committed) != nullptr)
+        {
+            Block::clearStaleBlocksAfterPageUnlink(*block, page->lifeCycle, getLifeCycle(page->lifeCycle));
+        }
+    }
+}
+
+void StorageManager::waitForPageIo(Page& page)
+{
+    if (!mHasDiskLevel || !page.diskIoTicket)
+    {
+        return;
+    }
+    if (auto bgWrite = page.diskBackgroundWrite.lock())
+    {
+        promoteBackgroundDiskWrites(*bgWrite);
+    }
+    if (page.diskIoTicket->wait() == DiskReadStatus::kOk)
+    {
+        page.diskIoTicket.reset();
+        page.diskBackgroundWrite.reset();
+    }
+    else
+    {
+        // Mark and detach this page immediately so callers observe ioFailed even if another ticket in the same
+        // DiskBatchRecord is still pending.
+        page.diskBackgroundWrite.reset();
+        recordDiskFailure();
+        detachFailedPage(page.sharedFromThis());
+        reapDiskIo();
+    }
+}
+
+void StorageManager::waitForPageIo(std::vector<SharedPtr<Page>> const& pages)
+{
+    if (!mHasDiskLevel)
+    {
+        return;
+    }
+    for (auto const& page : pages)
+    {
+        waitForPageIo(*page);
+    }
+}
+
+bool StorageManager::flushDiskIo()
+{
+    if (!mHasDiskLevel)
+    {
+        return true;
+    }
+    if (isDiskIoContextDead())
+    {
+        return false;
+    }
+    std::vector<std::shared_ptr<DiskIoTicket>> tickets;
+    for (auto const& release : mDeferredReleases)
+    {
+        if (release.backgroundWrite)
+        {
+            promoteBackgroundDiskWrites(*release.backgroundWrite);
+        }
+        if (release.ticket)
+        {
+            tickets.push_back(release.ticket);
+        }
+    }
+    for (auto const& record : mInflightDiskBatches)
+    {
+        if (record.backgroundWrite)
+        {
+            promoteBackgroundDiskWrites(*record.backgroundWrite);
+        }
+        tickets.insert(tickets.end(), record.uniqueTickets.begin(), record.uniqueTickets.end());
+    }
+    for (auto const& copy : mRetainedCopies)
+    {
+        promoteIfPending(copy);
+        if (copy.ioTicket)
+        {
+            tickets.push_back(copy.ioTicket);
+        }
+    }
+    for (auto const& ticket : tickets)
+    {
+        static_cast<void>(ticket->wait());
+        if (isDiskIoContextDead())
+        {
+            return false;
+        }
+    }
+    reapDiskIo();
+    TLLM_CHECK_DEBUG(mDeferredReleases.empty() && mInflightDiskBatches.empty());
+    return true;
+}
+
+void StorageManager::reapDiskIo()
+{
+    if (!mHasDiskLevel)
+    {
+        return;
+    }
+    // Return slots whose unfenced transfers have completed back to their pools.
+    auto const stillInUse = std::stable_partition(mDeferredReleases.begin(), mDeferredReleases.end(),
+        [](DeferredRelease const& release)
+        { return release.ticket && release.ticket->query() == DiskReadStatus::kPending; });
+    for (auto it = stillInUse; it != mDeferredReleases.end(); ++it)
+    {
+        poolGroup(it->level, it->poolGroup).release(std::move(it->slot));
+    }
+    mDeferredReleases.erase(stillInUse, mDeferredReleases.end());
+    if (mInflightDiskBatches.empty())
+    {
+        return;
+    }
+    auto const settled = std::stable_partition(mInflightDiskBatches.begin(), mInflightDiskBatches.end(),
+        [](DiskBatchRecord const& record)
+        {
+            return std::any_of(record.uniqueTickets.begin(), record.uniqueTickets.end(),
+                [](std::shared_ptr<DiskIoTicket> const& ticket)
+                { return ticket && ticket->query() == DiskReadStatus::kPending; });
+        });
+    // Settle outside the partition: detaching a page can destroy it and mutate storage state.
+    std::vector<DiskBatchRecord> done(
+        std::make_move_iterator(settled), std::make_move_iterator(mInflightDiskBatches.end()));
+    mInflightDiskBatches.erase(settled, mInflightDiskBatches.end());
+    for (auto const& record : done)
+    {
+        std::vector<std::shared_ptr<DiskIoTicket>> failed;
+        for (auto const& ticket : record.uniqueTickets)
+        {
+            if (ticket && ticket->query() == DiskReadStatus::kFailed)
+            {
+                failed.push_back(ticket);
+            }
+        }
+        if (failed.empty())
+        {
+            if (record.isRead && !mRetainedByPage.empty())
+            {
+                for (size_t i = 0; i < record.pages.size(); ++i)
+                {
+                    if (auto page = record.pages[i].lock())
+                    {
+                        if (auto const it = mRetainedByPage.find(page.get());
+                            it != mRetainedByPage.end() && it->second->ioTicket == record.pageTickets[i])
+                        {
+                            it->second->ioTicket.reset();
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        // Always bump the monotonic failure counter even if weak page pointers have already expired.
+        recordDiskFailure();
+        size_t numFailedPages = 0;
+        for (size_t i = 0; i < record.pages.size(); ++i)
+        {
+            if (std::find(failed.begin(), failed.end(), record.pageTickets[i]) == failed.end())
+            {
+                continue;
+            }
+            ++numFailedPages;
+            if (auto page = record.pages[i].lock())
+            {
+                detachFailedPage(page);
+            }
+        }
+        int const err = failed.front()->error();
+        TLLM_LOG_ERROR(
+            "KVCacheManagerV2: a disk %s failed (%s) for %zu pages; they are dropped from prefix reuse, and a request "
+            "that already holds one fails rather than use it.",
+            record.isRead ? "read" : "write", std::strerror(err != 0 ? err : EIO), numFailedPages);
+    }
+}
+
+size_t StorageManager::evictForHostReserve(CacheLevel level, TypedVec<PoolGroupIndex, SlotCount> const& numPages)
+{
+    TLLM_CHECK_DEBUG(!isLastLiveLevel(level));
+    // Declared before the rollback guard so fallen pages outlive it on failure.
+    PagesByLifeCycle fallen(numLifeCycles());
+    std::vector<SharedPtr<Page>> keepAlive;
+    auto evicted = mLevels.at(level).controller.evict(numPages);
+    auto rescheduleEvictedPagesOnFailure = makeEvictionRollbackGuard(evicted);
+    for (auto const& pages : evicted)
+    {
+        for (auto const& page : pages)
+        {
+            fallen.at(page->lifeCycle).push_back(page);
+        }
+    }
+    sortFallenPagesByPriority(fallen);
+    TypedVec<CacheLevel, TypedVec<PoolGroupIndex, SlotCount>> goals(numCacheLevels());
+    for (CacheLevel lvl{0}; lvl < goals.size(); ++lvl)
+    {
+        goals[lvl].resize(numPoolGroups(lvl), 0);
+    }
+    {
+        // Freed host slots return to their pool once each unfenced write lands (reapDiskIo), so no GPU stream waits.
+        auto restoreFlags = FuncGuard(
+            [this, prevUnfenced = mUnfencedDiskWrites, prevBg = mBackgroundDiskWrites]()
+            {
+                mUnfencedDiskWrites = prevUnfenced;
+                mBackgroundDiskWrites = prevBg;
+            });
+        mUnfencedDiskWrites = true;
+        mBackgroundDiskWrites = true;
+        _prepareFreeSlots(goals, level + 1, fallen, keepAlive);
+    }
+    rescheduleEvictedPagesOnFailure.cancel();
+    // Count only pages actually moved to the tier below (not pages dropped at a full last level).
+    size_t numMoved = 0;
+    for (auto const& pages : evicted)
+    {
+        for (auto const& page : pages)
+        {
+            if (page->cacheLevel > level)
+            {
+                ++numMoved;
+            }
+        }
+    }
+    mReserveEvictedPages += static_cast<uint64_t>(numMoved);
+    return numMoved;
+}
+
+size_t StorageManager::maintainHostReserve()
+{
+    if (!mHasDiskLevel || mLockStepDiskIo)
+    {
+        return 0;
+    }
+    reapDiskIo();
+    mReserveDeferredShortfall = 0;
+    size_t totalMoved = 0;
+    for (CacheLevel level{1}; level + 1 < numCacheLevels(); ++level)
+    {
+        CacheLevel const diskLevel = level + 1;
+        if (cacheTier(level) != CacheTier::HOST_MEM || cacheTier(diskLevel) != CacheTier::DISK)
+        {
+            continue;
+        }
+        float const reserveFraction = mHostReserveFractionAt.at(diskLevel);
+        if (reserveFraction <= 0.0F)
+        {
+            continue;
+        }
+        size_t const maxPendingWriteBytes = mMaxPendingWriteBytesAt.at(diskLevel);
+        auto& levelManager = mLevels.at(level);
+        TypedVec<PoolGroupIndex, SlotCount> shortfall(numPoolGroups(level), 0);
+        bool anyShortfall = false;
+        for (PoolGroupIndex pgIdx{0}; pgIdx < shortfall.size(); ++pgIdx)
+        {
+            auto const total = static_cast<double>(levelManager.storage->numSlots(pgIdx));
+            auto const reserve = static_cast<SlotCount>(std::ceil(total * static_cast<double>(reserveFraction)));
+            // Slots whose reserve writes are still running count as free: they are on their way back.
+            SlotCount const deferred
+                = slotCountValueFromSize(std::count_if(mDeferredReleases.begin(), mDeferredReleases.end(),
+                    [level, pgIdx](DeferredRelease const& release)
+                    { return release.level == level && release.poolGroup == pgIdx; }));
+            SlotCount const free = levelManager.storage->numFreeSlots(pgIdx) + deferred;
+            if (free < reserve)
+            {
+                shortfall[pgIdx] = std::min(reserve - free, levelManager.controller.numEvictablePages(pgIdx));
+                anyShortfall = anyShortfall || shortfall[pgIdx] > 0;
+            }
+        }
+        if (!anyShortfall)
+        {
+            continue;
+        }
+        // Cap the reserve batch at what the disk tier can accept without dropping reusable host pages (e.g. when a
+        // last-level disk tier is filled with HELD pages of suspended requests).
+        if (isLastLiveLevel(diskLevel))
+        {
+            auto const& diskLevelMgr = mLevels.at(diskLevel);
+            TypedVec<PoolGroupIndex, SlotCount> diskRoom(numPoolGroups(diskLevel), 0);
+            for (PoolGroupIndex dpg{0}; dpg < diskRoom.size(); ++dpg)
+            {
+                diskRoom[dpg] = diskLevelMgr.storage->numFreeSlots(dpg) + diskLevelMgr.controller.numEvictablePages(dpg)
+                    + numRetainedCopies(diskLevel, dpg);
+            }
+            anyShortfall = false;
+            for (PoolGroupIndex pgIdx{0}; pgIdx < shortfall.size(); ++pgIdx)
+            {
+                if (shortfall[pgIdx] == 0)
+                {
+                    continue;
+                }
+                auto const lifeCycles = poolGroupMapping(level).lifeCycles(pgIdx);
+                SlotCount room = shortfall[pgIdx];
+                for (LifeCycleId lc : lifeCycles)
+                {
+                    room = std::min(room, diskRoom.at(getPoolGroupIndex(diskLevel, lc)));
+                }
+                shortfall[pgIdx] = room;
+                if (room > 0)
+                {
+                    std::set<PoolGroupIndex> seenDpg;
+                    for (LifeCycleId lc : lifeCycles)
+                    {
+                        PoolGroupIndex const dpg = getPoolGroupIndex(diskLevel, lc);
+                        if (seenDpg.insert(dpg).second)
+                        {
+                            diskRoom.at(dpg) = diskRoom.at(dpg) > room ? diskRoom.at(dpg) - room : SlotCount{0};
+                        }
+                    }
+                    anyShortfall = true;
+                }
+            }
+            if (!anyShortfall)
+            {
+                continue;
+            }
+        }
+        // Queued writes stay within maxPendingWriteBytes. Pages that already retain a disk copy at level + 1 cost
+        // zero additional write bytes and free their host slots immediately even when queued writes are at the cap.
+        bool const checkRetained = numRetainedCopies(diskLevel) > 0;
+        uint64_t const pendingBytes = pendingDiskWriteBytes();
+        uint64_t const budget = maxPendingWriteBytes > pendingBytes ? maxPendingWriteBytes - pendingBytes : 0;
+        TypedVec<PoolGroupIndex, uint64_t> pageBytesByGroup(shortfall.size(), 0);
+        TypedVec<PoolGroupIndex, uint64_t> writeBytesByGroup(shortfall.size(), 0);
+        uint64_t shortfallWriteBytes = 0;
+        for (PoolGroupIndex pgIdx{0}; pgIdx < shortfall.size(); ++pgIdx)
+        {
+            auto const& sizes = slotSize(level, pgIdx);
+            uint64_t const pageBytes = std::accumulate(sizes.begin(), sizes.end(), uint64_t{0});
+            pageBytesByGroup[pgIdx] = pageBytes;
+            if (!checkRetained)
+            {
+                writeBytesByGroup[pgIdx] = static_cast<uint64_t>(shortfall[pgIdx]) * pageBytes;
+            }
+            else if (shortfall[pgIdx] > 0)
+            {
+                auto gen = levelManager.controller.pageGenerator(pgIdx);
+                for (SlotCount seen = 0; seen < shortfall[pgIdx]; ++seen)
+                {
+                    auto const* page = gen();
+                    if (page == nullptr)
+                    {
+                        break;
+                    }
+                    if (!hasRetainedCopy(**page, diskLevel))
+                    {
+                        writeBytesByGroup[pgIdx] += pageBytes;
+                    }
+                }
+            }
+            shortfallWriteBytes += writeBytesByGroup[pgIdx];
+        }
+        if (shortfallWriteBytes > budget)
+        {
+            anyShortfall = false;
+            uint64_t remainingBudget = budget;
+            bool grantedOversizedPage = false;
+            for (PoolGroupIndex pgIdx{0}; pgIdx < shortfall.size(); ++pgIdx)
+            {
+                if (shortfall[pgIdx] == 0)
+                {
+                    continue;
+                }
+                uint64_t const pageBytes = pageBytesByGroup[pgIdx];
+                uint64_t const proportionalBudget = writeBytesByGroup[pgIdx] == 0
+                    ? 0
+                    : static_cast<uint64_t>(std::floor(static_cast<double>(budget)
+                        * static_cast<double>(writeBytesByGroup[pgIdx]) / static_cast<double>(shortfallWriteBytes)));
+                uint64_t const groupBudget = std::min(proportionalBudget, remainingBudget);
+                SlotCount allowed = 0;
+                uint64_t usedBytes = 0;
+                if (!checkRetained)
+                {
+                    allowed = pageBytes == 0 ? shortfall[pgIdx]
+                                             : std::min(shortfall[pgIdx],
+                                                 slotCountValueFromSize(static_cast<size_t>(groupBudget / pageBytes)));
+                    usedBytes = static_cast<uint64_t>(allowed) * pageBytes;
+                }
+                else
+                {
+                    auto gen = levelManager.controller.pageGenerator(pgIdx);
+                    for (SlotCount seen = 0; seen < shortfall[pgIdx]; ++seen)
+                    {
+                        auto const* page = gen();
+                        if (page == nullptr)
+                        {
+                            break;
+                        }
+                        uint64_t const cost = hasRetainedCopy(**page, diskLevel) ? 0 : pageBytes;
+                        if (usedBytes + cost > groupBudget)
+                        {
+                            break;
+                        }
+                        usedBytes += cost;
+                        ++allowed;
+                    }
+                }
+                remainingBudget = remainingBudget > usedBytes ? remainingBudget - usedBytes : 0;
+                if (allowed == 0 && pendingBytes == 0 && remainingBudget == budget && !grantedOversizedPage
+                    && shortfall[pgIdx] > 0)
+                {
+                    // With nothing queued and no bytes selected yet in this call, allow at most one oversized page
+                    // across all groups so progress cannot stall when maxPendingWriteBytes is smaller than a page.
+                    allowed = SlotCount{1};
+                    grantedOversizedPage = true;
+                    remainingBudget = 0;
+                }
+                mReserveDeferredShortfall += static_cast<uint64_t>(shortfall[pgIdx] - allowed);
+                shortfall[pgIdx] = allowed;
+                anyShortfall = anyShortfall || allowed > 0;
+            }
+        }
+        if (anyShortfall)
+        {
+            try
+            {
+                totalMoved += evictForHostReserve(level, shortfall);
+            }
+            catch (OutOfPagesError const&)
+            {
+                // The level below cannot take the pages (e.g., held pages on a full disk tier); best effort.
+            }
+        }
+    }
+    return totalMoved;
+}
+
+DiskIoStats StorageManager::getAndResetDiskIoStats(bool includePoolStats)
+{
+    if (!mHasDiskLevel)
+    {
+        return {};
+    }
+    DiskIoStats stats = includePoolStats ? getAndResetDiskIoPoolStats() : DiskIoStats{};
+    stats.reserveEvictedPages = std::exchange(mReserveEvictedPages, 0);
+    stats.reserveDeferredPages = mReserveDeferredShortfall;
+    stats.failedPages = std::exchange(mFailedPages, 0);
+    return stats;
 }
 
 // ---------------------------------------------------------------------------
@@ -3184,6 +4136,14 @@ StorageManager::SleepOffloadPlan StorageManager::_planSleepOffload(
             ++reclaimable[{copy.level, copy.pgIdx}];
         }
     }
+    // Deferred slot releases on non-GPU levels return to their pools when releaseMemory() flushes disk I/O.
+    for (auto const& release : mDeferredReleases)
+    {
+        if (cacheTier(release.level) != CacheTier::GPU_MEM)
+        {
+            ++reclaimable[{release.level, release.poolGroup}];
+        }
+    }
     for (auto const* page : retiringPages)
     {
         pages.erase(page);
@@ -3345,9 +4305,12 @@ void StorageManager::releaseMemory(bool discard)
 {
     TLLM_CHECK_WITH_INFO(!mSleepingPoolSlots.has_value(), "Cache memory is already released");
     TypedVec<CacheLevel, TypedVec<PoolGroupIndex, SlotCount>> slotCounts(numCacheLevels());
+    // Drain unfenced disk transfers and deferred slot releases before planning offload or unmapping host backing.
+    flushDiskIo();
     if (!discard)
     {
         _offloadForSleep();
+        flushDiskIo();
     }
     for (CacheLevel level{0}; level < numCacheLevels(); ++level)
     {
@@ -3440,6 +4403,8 @@ void StorageManager::materializeMemory(bool zero)
 void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, SlotCount newNumSlots,
     std::vector<SharedPtr<Page>> const& persistentPages, LocalityDomainId localityDomainId)
 {
+    // A slot still in use by disk I/O is neither free nor owned by a page that defrag would move.
+    flushDiskIo();
     refreshRetention();
     auto& pg = poolGroup(level, pgIdx);
     auto& allocator = pg.slotAllocator(localityDomainId);
@@ -3570,6 +4535,7 @@ void StorageManager::adjustCacheLevel(CacheLevel level, std::optional<size_t> ne
     TypedVec<PoolGroupIndex, float> const& ratioList,
     TypedVec<PoolGroupIndex, std::vector<SharedPtr<Page>>> const* persistentPages)
 {
+    flushDiskIo();
     auto& lvlStorage = *mLevels.at(level).storage;
     size_t const granularity = lvlStorage.poolSizeGranularity(lvlStorage.cacheTier());
     int const numDomains = lvlStorage.numLocalityDomains();
