@@ -7,9 +7,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import threading
 import time as _time
+import tracemalloc
 import types
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from unittest import mock
 
@@ -906,3 +908,868 @@ def test_streaming_tensor_slice_replace_from_truncates_stale_tail_and_preserves_
         )
     assert list(out_1d_obj.ref.shape) == [1, 6]
     assert store.get_bytes(int(out_1d_obj.ref.blob.blob_id), session_id=7) == b"ABCDEF"
+
+
+def _measure_peak_alloc_bytes(fn: Callable[[], object]) -> int:
+    """Run ``fn`` and return its incremental peak heap allocation in bytes via tracemalloc."""
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    try:
+        before_cur, _ = tracemalloc.get_traced_memory()
+        tracemalloc.reset_peak()
+        fn()
+        _, peak = tracemalloc.get_traced_memory()
+        return max(0, peak - before_cur)
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+
+def test_blob_store_get_blob_meta_no_copy_ownership_and_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """get_blob_meta returns (size, digest_hex) without copying bytes or reading SHM."""
+    from tensorrt_llm.grpc.engine import blob_store as blob_store_mod
+    from tensorrt_llm.grpc.engine.blob_store import BlobNotFoundError, BlobStore
+
+    monkeypatch.setattr(wire_codec, "_shm_root_dir", lambda: tmp_path)
+
+    store = BlobStore(session_quota_bytes=8 * 1024 * 1024, host_quota_bytes=16 * 1024 * 1024)
+    big_payload = bytearray(b"A" * (1024 * 1024))  # 1 MiB
+    expected_digest = hashlib.sha256(big_payload).digest()
+    expected_hex = expected_digest.hex()
+    loc = store.put_blob(10, big_payload, compute_digest=True)
+    bid = int(loc.blob_id)
+
+    # Accepts both int and numeric str blob_id, validates ownership, and does not copy payload.
+    meta_int: list[tuple[int, str]] = []
+    with mock.patch.object(
+        store,
+        "get_bytes",
+        side_effect=AssertionError("get_blob_meta must not delegate to get_bytes"),
+    ):
+        peak_alloc = _measure_peak_alloc_bytes(
+            lambda: meta_int.append(store.get_blob_meta(bid, session_id=10))
+        )
+        assert meta_int == [(len(big_payload), expected_hex)]
+        assert peak_alloc < 64 * 1024
+        assert store.get_blob_meta(str(bid), session_id=10) == (len(big_payload), expected_hex)
+        assert store.get_blob_meta(bid, session_id=None) == (len(big_payload), expected_hex)
+
+    # Precomputed digest avoids re-hashing in put_blob and is returned by get_blob_meta.
+    pre_payload = b"pre-hashed-payload"
+    pre_digest = hashlib.sha256(pre_payload).digest()
+    with mock.patch.object(
+        blob_store_mod.hashlib,
+        "sha256",
+        side_effect=AssertionError("put_blob must not re-hash when digest is supplied"),
+    ):
+        pre_loc = store.put_blob(10, pre_payload, compute_digest=False, digest=pre_digest)
+    assert store.get_blob_meta(int(pre_loc.blob_id), session_id=10) == (
+        len(pre_payload),
+        pre_digest.hex(),
+    )
+
+    # Blob without cached digest returns empty hex string.
+    no_digest_loc = store.put_blob(10, b"no-digest", compute_digest=False)
+    assert store.get_blob_meta(int(no_digest_loc.blob_id), session_id=10) == (9, "")
+
+    # SHM record metadata lookup must not open or read the SHM file.
+    shm_loc = wire_codec.write_shm_bytes(b"shm-meta-bytes-12345")
+    shm_bid = store.register_shm(10, shm_loc, handle=5)
+    try:
+        with (
+            mock.patch.object(
+                blob_store_mod,
+                "_open_shm_readonly_fd",
+                side_effect=AssertionError("get_blob_meta must not open SHM"),
+            ),
+            mock.patch.object(
+                wire_codec,
+                "read_shm_bytes",
+                side_effect=AssertionError("get_blob_meta must not read SHM"),
+            ),
+        ):
+            assert store.get_blob_meta(shm_bid, session_id=10) == (20, "")
+    finally:
+        store.release_all()
+
+    # Ownership, missing, and malformed blob_id checks raise BlobNotFoundError.
+    live_loc = store.put_blob(10, b"owned-by-10")
+    with pytest.raises(BlobNotFoundError):
+        store.get_blob_meta(int(live_loc.blob_id), session_id=20)
+    with pytest.raises(BlobNotFoundError):
+        store.get_blob_meta(999_999_999, session_id=10)
+    with pytest.raises(BlobNotFoundError):
+        store.get_blob_meta("not-a-blob-id", session_id=10)
+
+    # Expired unpinned blobs are evicted and rejected with BlobNotFoundError.
+    ttl_store = BlobStore(blob_ttl_ms=20)
+    exp_loc = ttl_store.put_blob(7, b"expires-soon")
+    _time.sleep(0.05)
+    with pytest.raises(BlobNotFoundError):
+        ttl_store.get_blob_meta(int(exp_loc.blob_id), session_id=7)
+    assert ttl_store.session_used_bytes(7) == 0
+
+
+def test_blob_store_read_range_o_range_slicing_cached_digest_and_shm_outside_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """read_range slices O(range) without full copy, reuses digest, and reads SHM outside _lock."""
+    from tensorrt_llm.grpc.engine import blob_store as blob_store_mod
+    from tensorrt_llm.grpc.engine.blob_store import BlobStore
+
+    monkeypatch.setattr(wire_codec, "_shm_root_dir", lambda: tmp_path)
+
+    store = BlobStore(session_quota_bytes=8 * 1024 * 1024, host_quota_bytes=16 * 1024 * 1024)
+    # 2 MiB patterned payload so slicing offsets are verified against distinct bytes.
+    unit = bytes(range(256))
+    payload = bytearray(unit * (8 * 1024))  # 2 MiB
+    expected_full_digest = hashlib.sha256(payload).digest()
+    loc = store.put_blob(1, payload, compute_digest=True)
+    bid = int(loc.blob_id)
+
+    # 1) O(range) sub-range read must not copy the full 2 MiB bytearray.
+    sliced_res: list[tuple[bytes, bytes]] = []
+    peak_alloc = _measure_peak_alloc_bytes(
+        lambda: sliced_res.append(
+            store.read_range(bid, session_id=1, offset=1_000_000, length=4096)
+        )
+    )
+    chunk, digest = sliced_res[0]
+    expected_slice = bytes(payload[1_000_000:1_004_096])
+    assert chunk == expected_slice
+    assert digest == hashlib.sha256(expected_slice).digest()
+    assert peak_alloc < 128 * 1024
+
+    # 2) Full-range read reuses cached rec.digest without re-hashing.
+    with mock.patch.object(
+        blob_store_mod.hashlib,
+        "sha256",
+        side_effect=AssertionError("full-range read_range must reuse cached digest"),
+    ):
+        full_chunk, full_digest = store.read_range(bid, session_id=1, offset=0, length=0)
+        assert len(full_chunk) == len(payload)
+        assert full_digest == expected_full_digest
+        full_chunk2, full_digest2 = store.read_range(
+            bid, session_id=1, offset=0, length=len(payload)
+        )
+        assert full_chunk2 == full_chunk
+        assert full_digest2 == expected_full_digest
+
+    # 3) Boundary reads: EOF returns empty bytes; length clamped at EOF; offset > total fails.
+    eof_chunk, eof_digest = store.read_range(bid, session_id=1, offset=len(payload), length=0)
+    assert eof_chunk == b""
+    assert eof_digest == hashlib.sha256(b"").digest()
+    tail_chunk, _ = store.read_range(bid, session_id=1, offset=len(payload) - 10, length=100)
+    assert tail_chunk == bytes(payload[-10:])
+    with pytest.raises(ValueError, match="exceeds blob size"):
+        store.read_range(bid, session_id=1, offset=len(payload) + 1, length=1)
+
+    # 4) SHM sub-slice and get_bytes read through pinned fd outside BlobStore._lock,
+    #    surviving concurrent unlink while the read is in flight.
+    shm_raw = bytes(range(128))
+    raw_loc = wire_codec.write_shm_bytes(shm_raw)
+    shm_path = wire_codec._shm_path_for_name(raw_loc.name)
+    window_loc = pb.common_pb2.ShmLocation(name=raw_loc.name, offset=16, size=64)
+    shm_bid = store.register_shm(1, window_loc, handle=11)
+
+    lock_free_checks: list[bool] = []
+    unlink_on_next_read = False
+    real_read_shm_fd_slice = blob_store_mod._read_shm_fd_slice
+
+    def _spy_read_shm_fd_slice(
+        fd: int,
+        file_size: int,
+        *,
+        offset: int,
+        size: int,
+        max_bytes: int | None = None,
+    ) -> bytes:
+        nonlocal unlink_on_next_read
+        acquired_other_thread = False
+
+        def _probe_lock() -> None:
+            nonlocal acquired_other_thread
+            if store._lock.acquire(blocking=False):
+                acquired_other_thread = True
+                store._lock.release()
+
+        probe = threading.Thread(target=_probe_lock)
+        probe.start()
+        probe.join(timeout=2.0)
+        lock_free_checks.append(acquired_other_thread)
+        if unlink_on_next_read:
+            unlink_on_next_read = False
+            assert store.release_blob_ids(1, [shm_bid]) == 1
+            assert not shm_path.exists()
+        return real_read_shm_fd_slice(
+            fd,
+            file_size,
+            offset=offset,
+            size=size,
+            max_bytes=max_bytes,
+        )
+
+    try:
+        with (
+            mock.patch.object(
+                wire_codec,
+                "read_shm_bytes",
+                side_effect=AssertionError("SHM read must use pinned fd slice, not full read"),
+            ),
+            mock.patch.object(
+                blob_store_mod,
+                "_read_shm_fd_slice",
+                side_effect=_spy_read_shm_fd_slice,
+            ),
+        ):
+            # Sub-slice inside window [16, 80) -> [26, 46).
+            sub_chunk, sub_digest = store.read_range(shm_bid, session_id=1, offset=10, length=20)
+            assert sub_chunk == shm_raw[26:46]
+            assert sub_digest == hashlib.sha256(shm_raw[26:46]).digest()
+            assert lock_free_checks[-1] is True
+
+            # Zero-length EOF slice closes fd cleanly.
+            zero_chunk, zero_digest = store.read_range(shm_bid, session_id=1, offset=64, length=0)
+            assert zero_chunk == b""
+            assert zero_digest == hashlib.sha256(b"").digest()
+            assert lock_free_checks[-1] is True
+
+            # Out-of-bounds SHM offset rejected.
+            with pytest.raises(ValueError, match="exceeds blob size"):
+                store.read_range(shm_bid, session_id=1, offset=65, length=1)
+
+            # get_bytes also reads outside _lock.
+            full_shm = store.get_bytes(shm_bid, session_id=1)
+            assert full_shm == shm_raw[16:80]
+            assert lock_free_checks[-1] is True
+
+            # Concurrent release/unlink while fd is pinned must not break in-flight read.
+            unlink_on_next_read = True
+            race_chunk, race_digest = store.read_range(shm_bid, session_id=1, offset=4, length=12)
+            assert race_chunk == shm_raw[20:32]
+            assert race_digest == hashlib.sha256(shm_raw[20:32]).digest()
+            assert lock_free_checks[-1] is True
+            assert not shm_path.exists()
+    finally:
+        store.release_all()
+        if shm_path.exists():
+            wire_codec.unlink_shm(raw_loc)
+
+
+def test_blob_service_offloads_large_and_shm_fetch_and_single_hashes_large_upload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """UploadBlob/FetchBlob offload >64 KiB and SHM work via to_thread without double-hashing."""
+    from tensorrt_llm.grpc.engine import blob_store as blob_store_mod
+
+    monkeypatch.setattr(wire_codec, "_shm_root_dir", lambda: tmp_path)
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        server = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "fake-model",
+            session_blob_quota_bytes=512 * 1024,
+            host_blob_quota_bytes=1024 * 1024,
+            blob_chunk_bytes=32 * 1024,
+            enable_shm=True,
+            health_check_interval_s=0,
+        )
+        await server.start()
+        try:
+            payload = bytes((i * 17 + 3) & 0xFF for i in range(70 * 1024))  # 70 KiB > 64 KiB
+            expected_digest = hashlib.sha256(payload).digest()
+            shm_payload = bytes((i * 7 + 1) & 0xFF for i in range(64))
+            expected_shm_sub_digest = hashlib.sha256(shm_payload[12:36]).digest()
+
+            real_to_thread = asyncio.to_thread
+            real_sha256 = hashlib.sha256
+            to_thread_funcs: list[object] = []
+            sha256_calls = 0
+
+            async def _spy_to_thread(
+                func: Callable[..., object], /, *args: object, **kwargs: object
+            ) -> object:
+                to_thread_funcs.append(func)
+                return await real_to_thread(func, *args, **kwargs)
+
+            def _spy_sha256(data: bytes | bytearray | memoryview = b"") -> object:
+                nonlocal sha256_calls
+                sha256_calls += 1
+                return real_sha256(data)
+
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                stub = grpc_stubs.BlobServiceStub(ch)
+
+                with (
+                    mock.patch.object(
+                        blob_store_mod.asyncio, "to_thread", side_effect=_spy_to_thread
+                    ),
+                    mock.patch.object(blob_store_mod.hashlib, "sha256", side_effect=_spy_sha256),
+                ):
+                    # 1) Large (>64 KiB) UploadBlob offloads SHA-256 and hashes only once.
+                    async def _upload_large() -> AsyncIterator[ProtoMessage]:
+                        yield pb.control_pb2.UploadBlobRequest(
+                            header=pb.control_pb2.UploadBlobHeader(
+                                session_id=42,
+                                total_size=len(payload),
+                                digest=expected_digest,
+                            )
+                        )
+                        yield pb.control_pb2.UploadBlobRequest(chunk=payload[: 35 * 1024])
+                        yield pb.control_pb2.UploadBlobRequest(chunk=payload[35 * 1024 :])
+
+                    up_resp = await stub.UploadBlob(_upload_large())
+                    assert up_resp.blob.size == len(payload)
+                    assert up_resp.blob.digest == expected_digest
+                    assert len(to_thread_funcs) == 1
+                    assert sha256_calls == 1
+
+                    # 2) Small (<=64 KiB) in-memory FetchBlob sub-range stays inline (no to_thread).
+                    to_thread_funcs.clear()
+                    sha256_calls = 0
+                    small_chunks: list[bytes] = []
+                    small_digest = b""
+                    async for ch_msg in stub.FetchBlob(
+                        pb.control_pb2.FetchBlobRequest(
+                            session_id=42,
+                            blob_id=up_resp.blob.blob_id,
+                            offset=100,
+                            length=32,
+                        )
+                    ):
+                        small_chunks.append(ch_msg.data)
+                        if ch_msg.eof:
+                            small_digest = ch_msg.digest
+                    assert b"".join(small_chunks) == payload[100:132]
+                    assert small_digest == real_sha256(payload[100:132]).digest()
+                    assert to_thread_funcs == []
+                    assert sha256_calls == 1
+
+                    # 3) Large (>64 KiB) full FetchBlob offloads via to_thread & reuses digest.
+                    to_thread_funcs.clear()
+                    sha256_calls = 0
+                    big_chunks: list[bytes] = []
+                    big_digest = b""
+                    async for ch_msg in stub.FetchBlob(
+                        pb.control_pb2.FetchBlobRequest(
+                            session_id=42,
+                            blob_id=up_resp.blob.blob_id,
+                            offset=0,
+                            length=0,
+                        )
+                    ):
+                        big_chunks.append(ch_msg.data)
+                        if ch_msg.eof:
+                            big_digest = ch_msg.digest
+                    assert b"".join(big_chunks) == payload
+                    assert big_digest == expected_digest
+                    assert len(to_thread_funcs) == 1
+                    assert to_thread_funcs[0] == server.blob_store.read_range
+                    assert sha256_calls == 0
+
+                    # 4) Small SHM FetchBlob sub-slice still offloads via to_thread.
+                    shm_loc = wire_codec.write_shm_bytes(shm_payload)
+                    shm_bid = server.blob_store.register_shm(42, shm_loc, handle=9)
+                    to_thread_funcs.clear()
+                    shm_chunks: list[bytes] = []
+                    shm_offsets: list[int] = []
+                    shm_digest = b""
+                    async for ch_msg in stub.FetchBlob(
+                        pb.control_pb2.FetchBlobRequest(
+                            session_id=42,
+                            blob_id=shm_bid,
+                            offset=12,
+                            length=24,
+                        )
+                    ):
+                        shm_chunks.append(ch_msg.data)
+                        shm_offsets.append(ch_msg.offset)
+                        if ch_msg.eof:
+                            shm_digest = ch_msg.digest
+                    assert b"".join(shm_chunks) == shm_payload[12:36]
+                    assert shm_offsets == [12]
+                    assert shm_digest == expected_shm_sub_digest
+                    assert len(to_thread_funcs) == 1
+                    assert to_thread_funcs[0] == server.blob_store.read_range
+
+                    # 5) SHM UID mismatch in FetchBlob maps PermissionError -> PERMISSION_DENIED.
+                    real_fstat = os.fstat
+                    foreign_uid = os.getuid() + 54321
+                    shm_stat = os.stat(wire_codec._shm_path_for_name(shm_loc.name))
+
+                    def _fake_fstat(fd: int) -> object:
+                        st = real_fstat(fd)
+                        if st.st_ino == shm_stat.st_ino and st.st_dev == shm_stat.st_dev:
+                            return types.SimpleNamespace(
+                                st_mode=st.st_mode, st_uid=foreign_uid, st_size=st.st_size
+                            )
+                        return st
+
+                    with mock.patch.object(blob_store_mod.os, "fstat", side_effect=_fake_fstat):
+                        with pytest.raises(grpc.aio.AioRpcError) as exc_perm:
+                            async for _ in stub.FetchBlob(
+                                pb.control_pb2.FetchBlobRequest(
+                                    session_id=42,
+                                    blob_id=shm_bid,
+                                    offset=0,
+                                    length=16,
+                                )
+                            ):
+                                pass
+                    assert exc_perm.value.code() == grpc.StatusCode.PERMISSION_DENIED
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_blob_store_append_write_at_truncate_evict_expired_and_reject_external_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """append_blob/write_at_blob/truncate_blob evict expired blobs and reject external storage."""
+    from tensorrt_llm.grpc.engine.blob_store import BlobNotFoundError, BlobStore
+
+    monkeypatch.setattr(wire_codec, "_shm_root_dir", lambda: tmp_path)
+
+    # 1) append_blob evicts expired unpinned blobs in the same session before charging quota.
+    store1 = BlobStore(session_quota_bytes=16, host_quota_bytes=16, blob_ttl_ms=20)
+    expired_loc = store1.put_blob(1, b"0123456789")  # 10 B unpinned
+    stream_loc = store1.create_append_blob(1, handle=1, initial_data=b"abcd")  # 4 B pinned
+    assert store1.session_used_bytes(1) == 14
+    _time.sleep(0.05)
+    # Without _evict_expired_locked(), 14 + 6 = 20 > 16 would raise BlobQuotaExceededError.
+    assert store1.append_blob(1, int(stream_loc.blob_id), b"efghij") == 10
+    assert store1.session_used_bytes(1) == 10
+    assert store1.host_used_bytes == 10
+    assert store1.get_bytes(int(stream_loc.blob_id), session_id=1) == b"abcdefghij"
+    with pytest.raises(BlobNotFoundError):
+        store1.get_bytes(int(expired_loc.blob_id), session_id=1)
+
+    # 2) write_at_blob evicts expired unpinned blobs across sessions before charging host quota.
+    store2 = BlobStore(session_quota_bytes=16, host_quota_bytes=16, blob_ttl_ms=20)
+    other_expired = store2.put_blob(2, b"x" * 10)  # 10 B unpinned in session 2
+    s1_stream = store2.create_append_blob(1, handle=2, initial_data=b"abcd")  # 4 B pinned
+    assert store2.host_used_bytes == 14
+    _time.sleep(0.05)
+    assert store2.write_at_blob(1, int(s1_stream.blob_id), 4, b"123456") == 10
+    assert store2.session_used_bytes(2) == 0
+    assert store2.session_used_bytes(1) == 10
+    assert store2.host_used_bytes == 10
+    assert store2.get_bytes(int(s1_stream.blob_id), session_id=1) == b"abcd123456"
+    with pytest.raises(BlobNotFoundError):
+        store2.get_bytes(int(other_expired.blob_id), session_id=2)
+
+    # 3) append_blob / write_at_blob / truncate_blob evict an expired target instead of mutating.
+    store3 = BlobStore(session_quota_bytes=64, host_quota_bytes=64, blob_ttl_ms=20)
+    b1 = int(store3.put_blob(3, b"aaaa").blob_id)
+    b2 = int(store3.put_blob(3, b"bbbb").blob_id)
+    b3 = int(store3.put_blob(3, b"cccc").blob_id)
+    _time.sleep(0.05)
+    with pytest.raises(BlobNotFoundError):
+        store3.append_blob(3, b1, b"x")
+    with pytest.raises(BlobNotFoundError):
+        store3.write_at_blob(3, b2, 0, b"x")
+    with pytest.raises(BlobNotFoundError):
+        store3.truncate_blob(3, b3, 1)
+    assert store3.host_used_bytes == 0
+
+    # 4) append_blob / write_at_blob / truncate_blob reject SHM and CUDA_IPC records.
+    store4 = BlobStore(
+        session_quota_bytes=1024,
+        host_quota_bytes=1024,
+        enable_shm=True,
+        enable_cuda_ipc=True,
+    )
+    shm_loc = wire_codec.write_shm_bytes(b"external-shm-bytes")
+    shm_path = wire_codec._shm_path_for_name(shm_loc.name)
+    shm_bid = store4.register_shm(5, shm_loc, handle=1)
+    destroyed: list[object] = []
+    ev = wire_codec._CudaIpcEventKeepalive(destroyed.append, "ev-ext", device_index=None)
+    ipc_bid = store4.register_cuda_ipc(5, (object(), ev), size_bytes=32, handle=2)
+    expected_used = len(b"external-shm-bytes") + 32
+    try:
+        for ext_bid in (shm_bid, ipc_bid):
+            with pytest.raises(ValueError, match="external storage"):
+                store4.append_blob(5, ext_bid, b"z")
+            with pytest.raises(ValueError, match="external storage"):
+                store4.write_at_blob(5, ext_bid, 0, b"z")
+            with pytest.raises(ValueError, match="external storage"):
+                store4.truncate_blob(5, ext_bid, 0)
+        assert store4.session_used_bytes(5) == expected_used
+    finally:
+        assert store4.release_all() == 2
+        assert not shm_path.exists()
+        assert destroyed == ["ev-ext"]
+
+
+def test_append_streaming_tensor_slice_validation_and_non_contiguous_offsets() -> None:
+    """append_streaming_tensor_slice validates shapes/ranges/metadata and preserves byte offsets."""
+    from tensorrt_llm.grpc.engine._output_builder import (
+        StreamingTensorSegment,
+        append_streaming_tensor_slice,
+    )
+    from tensorrt_llm.grpc.engine.blob_store import BlobStore
+
+    store = BlobStore(session_quota_bytes=4096, host_quota_bytes=4096)
+    segments: dict[tuple[int, int, int, str], StreamingTensorSegment] = {}
+    kind = pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS
+
+    # 1) Invalid token_range rejected.
+    valid_step = {"dtype": pb.common_pb2.DTYPE_U8, "shape": [1, 4], "raw_bytes": b"AAAA"}
+    for bad_begin, bad_end in ((-1, 1), (2, 2), (3, 2)):
+        with pytest.raises(ValueError, match="Invalid streaming tensor token_range"):
+            append_streaming_tensor_slice(
+                valid_step,
+                segments=segments,
+                handle=1,
+                seq=0,
+                kind=kind,
+                name=None,
+                token_begin=bad_begin,
+                token_end=bad_end,
+                blob_store=store,
+                session_id=1,
+            )
+
+    # 2) Axis-0 shape and divisibility validation on dict(raw_bytes) inputs.
+    # Lagging cumulative tensor: axis-0 has 2 rows but token_range is [2, 3) (n_tok=1, token_end=3).
+    with pytest.raises(ValueError, match="axis-0 length 2 does not match token_range"):
+        append_streaming_tensor_slice(
+            {"dtype": pb.common_pb2.DTYPE_U8, "shape": [2, 4], "raw_bytes": b"12345678"},
+            segments=segments,
+            handle=1,
+            seq=0,
+            kind=kind,
+            name=None,
+            token_begin=2,
+            token_end=3,
+            blob_store=store,
+            session_id=1,
+        )
+    # Undersized step tensor: axis-0 has 1 row for n_tok=2.
+    with pytest.raises(ValueError, match="axis-0 length 1 does not match token_range"):
+        append_streaming_tensor_slice(
+            {"dtype": pb.common_pb2.DTYPE_U8, "shape": [1, 4], "raw_bytes": b"1234"},
+            segments=segments,
+            handle=1,
+            seq=0,
+            kind=kind,
+            name=None,
+            token_begin=0,
+            token_end=2,
+            blob_store=store,
+            session_id=1,
+        )
+    # 1D feature vector with n_tok > 1 and 0D scalar tensor rejected.
+    with pytest.raises(ValueError, match="incompatible with token_range"):
+        append_streaming_tensor_slice(
+            {"dtype": pb.common_pb2.DTYPE_U8, "shape": [4], "raw_bytes": b"1234"},
+            segments=segments,
+            handle=1,
+            seq=0,
+            kind=kind,
+            name=None,
+            token_begin=0,
+            token_end=2,
+            blob_store=store,
+            session_id=1,
+        )
+    with pytest.raises(ValueError, match="incompatible with token_range"):
+        append_streaming_tensor_slice(
+            {"dtype": pb.common_pb2.DTYPE_U8, "shape": [], "raw_bytes": b"x"},
+            segments=segments,
+            handle=1,
+            seq=0,
+            kind=kind,
+            name=None,
+            token_begin=0,
+            token_end=1,
+            blob_store=store,
+            session_id=1,
+        )
+    # Cumulative raw byte length not divisible by axis-0 length.
+    with pytest.raises(ValueError, match="not divisible by axis-0 length"):
+        append_streaming_tensor_slice(
+            {"dtype": pb.common_pb2.DTYPE_U8, "shape": [3, 4], "raw_bytes": b"12345"},
+            segments=segments,
+            handle=1,
+            seq=0,
+            kind=kind,
+            name=None,
+            token_begin=0,
+            token_end=1,
+            blob_store=store,
+            session_id=1,
+        )
+    # Step raw byte length not divisible by n_tok.
+    with pytest.raises(ValueError, match="not divisible by n_tok"):
+        append_streaming_tensor_slice(
+            {"dtype": pb.common_pb2.DTYPE_U8, "shape": [2, 4], "raw_bytes": b"12345"},
+            segments=segments,
+            handle=1,
+            seq=0,
+            kind=kind,
+            name=None,
+            token_begin=0,
+            token_end=2,
+            blob_store=store,
+            session_id=1,
+        )
+
+    # Valid cumulative dict slice starting at token_begin=1 zero-pads leading token 0.
+    out_cum = append_streaming_tensor_slice(
+        {"dtype": pb.common_pb2.DTYPE_U8, "shape": [3, 4], "raw_bytes": b"AAAABBBBCCCC"},
+        segments=segments,
+        handle=2,
+        seq=0,
+        kind=kind,
+        name=None,
+        token_begin=1,
+        token_end=3,
+        blob_store=store,
+        session_id=1,
+    )
+    assert out_cum.HasField("ref")
+    assert list(out_cum.ref.shape) == [3, 4]
+    assert store.get_bytes(int(out_cum.ref.blob.blob_id), session_id=1) == (
+        b"\x00\x00\x00\x00BBBBCCCC"
+    )
+
+    # 3) Array-like path: lagging .shape fails before tensor_to_raw_bytes; valid cumulative slices.
+    class _Fake2DArray:
+        def __init__(self, rows: bytes, width: int) -> None:
+            self._rows = rows
+            self._width = width
+            self.shape = (len(rows) // width, width)
+            self.sliced_key: slice | None = None
+
+        def __getitem__(self, idx: slice) -> _Fake2DArray:
+            self.sliced_key = idx
+            start = (idx.start or 0) * self._width
+            stop = (idx.stop or self.shape[0]) * self._width
+            return _Fake2DArray(self._rows[start:stop], self._width)
+
+    lagging_arr = _Fake2DArray(b"12345678", 4)
+    with mock.patch.object(
+        wire_codec,
+        "tensor_to_raw_bytes",
+        side_effect=AssertionError("lagging array should fail before tensor_to_raw_bytes"),
+    ):
+        with pytest.raises(ValueError, match="axis-0 length 2 does not match token_range"):
+            append_streaming_tensor_slice(
+                lagging_arr,
+                segments=segments,
+                handle=3,
+                seq=0,
+                kind=kind,
+                name=None,
+                token_begin=2,
+                token_end=3,
+                blob_store=store,
+                session_id=1,
+            )
+
+    cum_arr = _Fake2DArray(b"000011112222", 4)
+
+    def _fake_2d_to_raw(obj: _Fake2DArray) -> tuple[int, list[int], bytes]:
+        return pb.common_pb2.DTYPE_U8, list(obj.shape), obj._rows
+
+    with mock.patch.object(wire_codec, "tensor_to_raw_bytes", side_effect=_fake_2d_to_raw):
+        out_arr = append_streaming_tensor_slice(
+            cum_arr,
+            segments=segments,
+            handle=3,
+            seq=0,
+            kind=kind,
+            name=None,
+            token_begin=1,
+            token_end=3,
+            blob_store=store,
+            session_id=1,
+        )
+    assert cum_arr.sliced_key == slice(1, 3)
+    assert store.get_bytes(int(out_arr.ref.blob.blob_id), session_id=1) == (
+        b"\x00\x00\x00\x0011112222"
+    )
+
+    # Opaque object (no .shape attribute): post-conversion shape mismatch still raises ValueError.
+    with mock.patch.object(
+        wire_codec,
+        "tensor_to_raw_bytes",
+        return_value=(pb.common_pb2.DTYPE_U8, [2, 4], b"12345678"),
+    ):
+        with pytest.raises(ValueError, match="axis-0 length 2 does not match token_range"):
+            append_streaming_tensor_slice(
+                object(),
+                segments=segments,
+                handle=4,
+                seq=0,
+                kind=kind,
+                name=None,
+                token_begin=2,
+                token_end=3,
+                blob_store=store,
+                session_id=1,
+            )
+    with mock.patch.object(
+        wire_codec,
+        "tensor_to_raw_bytes",
+        return_value=(pb.common_pb2.DTYPE_U8, [], b"x"),
+    ):
+        with pytest.raises(ValueError, match="incompatible with token_range"):
+            append_streaming_tensor_slice(
+                object(),
+                segments=segments,
+                handle=4,
+                seq=0,
+                kind=kind,
+                name=None,
+                token_begin=0,
+                token_end=1,
+                blob_store=store,
+                session_id=1,
+            )
+
+    # 4) Existing segment consistency checks (dtype, trailing_shape, byte length, replace_from).
+    out_init = append_streaming_tensor_slice(
+        {"dtype": pb.common_pb2.DTYPE_U8, "shape": [1, 4], "raw_bytes": b"AAAA"},
+        segments=segments,
+        handle=10,
+        seq=0,
+        kind=kind,
+        name="hidden",
+        token_begin=0,
+        token_end=1,
+        blob_store=store,
+        session_id=1,
+    )
+    bid = int(out_init.ref.blob.blob_id)
+    seg = segments[(10, 0, kind, "hidden")]
+
+    with pytest.raises(ValueError, match="dtype mismatch"):
+        append_streaming_tensor_slice(
+            {"dtype": pb.common_pb2.DTYPE_I32, "shape": [1, 4], "raw_bytes": b"BBBB"},
+            segments=segments,
+            handle=10,
+            seq=0,
+            kind=kind,
+            name="hidden",
+            token_begin=1,
+            token_end=2,
+            blob_store=store,
+            session_id=1,
+        )
+    with pytest.raises(ValueError, match="trailing shape mismatch"):
+        append_streaming_tensor_slice(
+            {"dtype": pb.common_pb2.DTYPE_U8, "shape": [1, 8], "raw_bytes": b"BBBBBBBB"},
+            segments=segments,
+            handle=10,
+            seq=0,
+            kind=kind,
+            name="hidden",
+            token_begin=1,
+            token_end=2,
+            blob_store=store,
+            session_id=1,
+        )
+    with pytest.raises(ValueError, match="byte length mismatch"):
+        append_streaming_tensor_slice(
+            {"dtype": pb.common_pb2.DTYPE_U8, "shape": [1, 4], "raw_bytes": b"BB"},
+            segments=segments,
+            handle=10,
+            seq=0,
+            kind=kind,
+            name="hidden",
+            token_begin=1,
+            token_end=2,
+            blob_store=store,
+            session_id=1,
+        )
+    with pytest.raises(ValueError, match="Invalid replace_from"):
+        append_streaming_tensor_slice(
+            {"dtype": pb.common_pb2.DTYPE_U8, "shape": [1, 4], "raw_bytes": b"BBBB"},
+            segments=segments,
+            handle=10,
+            seq=0,
+            kind=kind,
+            name="hidden",
+            token_begin=0,
+            token_end=1,
+            blob_store=store,
+            session_id=1,
+            replace_from=-1,
+        )
+    with pytest.raises(ValueError, match="replace_from=0 does not match token_begin=1"):
+        append_streaming_tensor_slice(
+            {"dtype": pb.common_pb2.DTYPE_U8, "shape": [1, 4], "raw_bytes": b"BBBB"},
+            segments=segments,
+            handle=10,
+            seq=0,
+            kind=kind,
+            name="hidden",
+            token_begin=1,
+            token_end=2,
+            blob_store=store,
+            session_id=1,
+            replace_from=0,
+        )
+    # Rejected writes must leave the existing blob and token counter untouched.
+    assert store.get_bytes(bid, session_id=1) == b"AAAA"
+    assert seg.tokens_written == 1
+
+    # 5) Non-contiguous non-beam writes route via write_at_blob(truncate=False) & keep offsets.
+    out_gap = append_streaming_tensor_slice(
+        {"dtype": pb.common_pb2.DTYPE_U8, "shape": [1, 4], "raw_bytes": b"CCCC"},
+        segments=segments,
+        handle=10,
+        seq=0,
+        kind=kind,
+        name="hidden",
+        token_begin=2,
+        token_end=3,
+        blob_store=store,
+        session_id=1,
+    )
+    assert not out_gap.HasField("ref")
+    assert out_gap.token_range.begin == 2
+    assert out_gap.token_range.end == 3
+    assert store.get_bytes(bid, session_id=1) == b"AAAA\x00\x00\x00\x00CCCC"
+    assert seg.tokens_written == 3
+
+    # Backfilling token [1, 2) without replace_from preserves token 2 ("CCCC") (no truncate).
+    append_streaming_tensor_slice(
+        {"dtype": pb.common_pb2.DTYPE_U8, "shape": [1, 4], "raw_bytes": b"BBBB"},
+        segments=segments,
+        handle=10,
+        seq=0,
+        kind=kind,
+        name="hidden",
+        token_begin=1,
+        token_end=2,
+        blob_store=store,
+        session_id=1,
+    )
+    assert store.get_bytes(bid, session_id=1) == b"AAAABBBBCCCC"
+    assert seg.tokens_written == 3
+
+    # Contiguous append at [3, 4) continues cleanly.
+    append_streaming_tensor_slice(
+        {"dtype": pb.common_pb2.DTYPE_U8, "shape": [1, 4], "raw_bytes": b"DDDD"},
+        segments=segments,
+        handle=10,
+        seq=0,
+        kind=kind,
+        name="hidden",
+        token_begin=3,
+        token_end=4,
+        blob_store=store,
+        session_id=1,
+    )
+    assert store.get_bytes(bid, session_id=1) == b"AAAABBBBCCCCDDDD"
+    assert seg.tokens_written == 4

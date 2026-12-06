@@ -2324,21 +2324,58 @@ public:
     }
 
     // Safely invoke TryCancel() on the gRPC ServerContext to unwind a flow-control-stalled
-    // StartWrite() (must only be called while holding a ReactorHoldGuard / mHolds, and before
-    // OnDone() clears mCtxAlive).
+    // StartWrite() (must only be called while holding a ReactorHoldGuard / mHolds).
+    // Holds mCancellingCount > 0 across ctx->TryCancel() so tryClaimDeferredFinishLocked()
+    // cannot invoke Finish() (and therefore gRPC cannot invoke OnDone() and destroy the
+    // CallbackServerContext) while TryCancel() is still in flight.
     void tryCancelContext()
     {
         grpc::CallbackServerContext* ctx = nullptr;
         {
             std::lock_guard slotLock(mSlot->mu);
-            if (mCtxAlive && mCtx != nullptr)
+            if (!mFinished && mCtxAlive && mCtx != nullptr)
             {
                 ctx = mCtx;
+                ++mCancellingCount;
             }
         }
-        if (ctx != nullptr)
+        if (ctx == nullptr)
+        {
+            return;
+        }
+        bool doFinish = false;
+        Status finishSt = Status::OK;
+        try
         {
             ctx->TryCancel();
+        }
+        catch (...)
+        {
+            {
+                std::lock_guard slotLock(mSlot->mu);
+                if (mCancellingCount > 0)
+                {
+                    --mCancellingCount;
+                }
+                tryClaimDeferredFinishLocked(&doFinish, &finishSt);
+            }
+            if (doFinish)
+            {
+                Finish(finishSt);
+            }
+            throw;
+        }
+        {
+            std::lock_guard slotLock(mSlot->mu);
+            if (mCancellingCount > 0)
+            {
+                --mCancellingCount;
+            }
+            tryClaimDeferredFinishLocked(&doFinish, &finishSt);
+        }
+        if (doFinish)
+        {
+            Finish(finishSt);
         }
     }
 
@@ -3120,7 +3157,7 @@ private:
 
     void tryClaimDeferredFinishLocked(bool* doFinish, Status* finishSt)
     {
-        if (!mFinished && mPendingFinish && !mWriting && mReadLaunchDepth == 0)
+        if (!mFinished && mPendingFinish && !mWriting && mReadLaunchDepth == 0 && mCancellingCount == 0)
         {
             mFinished = true;
             mPendingFinish = false;
@@ -3359,6 +3396,7 @@ private:
     bool mInflightWriteIsFrame = false;
     std::atomic<uint32_t> mHolds{1};
     uint32_t mReadLaunchDepth = 0;
+    uint32_t mCancellingCount = 0;
     bool mReading = true;
     bool mReadPaused = false;
     bool mWriting = false;

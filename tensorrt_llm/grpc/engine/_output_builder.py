@@ -17,6 +17,7 @@ from .blob_store import BlobQuotaExceededError, BlobStore, TensorDeliveryError
 from .request_mapper import MappedRequest
 
 _FINISH_STR_TO_ENUM: dict[str, int] = {
+    "not_finished": pb.common_pb2.FINISH_REASON_NOT_FINISHED,
     "stop": pb.common_pb2.FINISH_REASON_END_ID,
     "end_id": pb.common_pb2.FINISH_REASON_END_ID,
     "stop_words": pb.common_pb2.FINISH_REASON_STOP_SEQUENCE,
@@ -124,6 +125,7 @@ def extract_token_logprobs(
         elif isinstance(entry, dict):
             sampled_val = float("nan")
             sampled_rank = 0
+            sampled_found = False
             cands: list[tuple[int, float]] = []
             for cid, lp_obj in entry.items():
                 cid_i = int(cid)
@@ -139,10 +141,14 @@ def extract_token_logprobs(
                 if cid_i == tid:
                     sampled_val = val
                     sampled_rank = rk
+                    sampled_found = True
                 cands.append((cid_i, val))
-            if math.isnan(sampled_val) and cands:
+            cands.sort(
+                key=lambda kv: (-math.inf if math.isnan(kv[1]) else kv[1]),
+                reverse=True,
+            )
+            if not sampled_found and cands:
                 sampled_val = cands[0][1]
-            cands.sort(key=lambda kv: kv[1], reverse=True)
             lp_sampled.append(sampled_val)
             lp_rank.append(sampled_rank if want_rank else 0)
             lp_topk.append(cands[:want_top_k] if want_top_k > 0 else [])
@@ -366,7 +372,8 @@ def build_request_timing(
     tm = getattr(rpm, "timing_metrics", None) if rpm is not None else None
     kv_m = getattr(rpm, "kv_cache_metrics", None) if rpm is not None else None
 
-    arrival_us = _timedelta_to_us(getattr(tm, "arrival_time", None)) if tm is not None else None
+    raw_arrival_us = _timedelta_to_us(getattr(tm, "arrival_time", None)) if tm is not None else None
+    arrival_us = raw_arrival_us if raw_arrival_us is not None and raw_arrival_us > 0 else None
     sched_us = (
         _timedelta_to_us(getattr(tm, "first_scheduled_time", None)) if tm is not None else None
     )
@@ -378,14 +385,16 @@ def build_request_timing(
         first_scheduled_rel_us = max(0, sched_us - arrival_us)
 
     first_token_rel_us: int | None = None
-    if arrival_us is not None and ft_us is not None and ft_us > 0:
-        first_token_rel_us = max(0, ft_us - arrival_us)
+    if arrival_us is not None:
+        if ft_us is not None and ft_us > 0:
+            first_token_rel_us = max(0, ft_us - arrival_us)
     elif first_token_ns is not None:
         first_token_rel_us = max(0, (first_token_ns - host_accept_ns) // 1000)
 
     last_token_rel_us: int | None = None
-    if arrival_us is not None and lt_us is not None and lt_us > 0:
-        last_token_rel_us = max(0, lt_us - arrival_us)
+    if arrival_us is not None:
+        if lt_us is not None and lt_us > 0:
+            last_token_rel_us = max(0, lt_us - arrival_us)
     elif last_token_ns is not None:
         last_token_rel_us = max(0, (last_token_ns - host_accept_ns) // 1000)
 
@@ -400,6 +409,28 @@ def build_request_timing(
     # and TimeBreakdown (arrival_time when present, falling back to Python host_accept_ns).
     anchor_ns = arrival_us * 1000 if arrival_us is not None else host_accept_ns
 
+    eff_first_iter = first_iter
+    eff_last_iter = last_iter
+    if rpm is not None:
+        raw_first_iter = getattr(rpm, "first_iter", None)
+        if (
+            isinstance(raw_first_iter, int)
+            and not isinstance(raw_first_iter, bool)
+            and raw_first_iter > 0
+        ):
+            eff_first_iter = raw_first_iter
+        raw_last_iter = getattr(rpm, "last_iter", None)
+        raw_iter = getattr(rpm, "iter", None)
+        rpm_last_i = (
+            raw_last_iter
+            if isinstance(raw_last_iter, int) and not isinstance(raw_last_iter, bool)
+            else 0
+        )
+        rpm_iter_i = raw_iter if isinstance(raw_iter, int) and not isinstance(raw_iter, bool) else 0
+        rpm_max_iter = max(rpm_last_i, rpm_iter_i)
+        if rpm_max_iter > 0:
+            eff_last_iter = rpm_max_iter
+
     timing = pb.output_pb2.RequestTiming(
         host_accept_ns=anchor_ns,
         kv_blocks=pb.output_pb2.KvBlockStats(
@@ -409,8 +440,8 @@ def build_request_timing(
             missed=missed,
         ),
         kv_cache_hit_rate=hit_rate,
-        first_iter=first_iter,
-        last_iter=last_iter,
+        first_iter=eff_first_iter,
+        last_iter=eff_last_iter,
     )
     if first_scheduled_rel_us is not None:
         timing.first_scheduled_us = first_scheduled_rel_us
@@ -465,7 +496,7 @@ def _infer_time_breakdown_t0_seconds(
     tm = getattr(rpm, "timing_metrics", None) if rpm is not None else None
     if tm is not None:
         arrival_us = _timedelta_to_us(getattr(tm, "arrival_time", None))
-        if arrival_us is not None:
+        if arrival_us is not None and arrival_us > 0:
             return arrival_us / 1_000_000.0
 
     def _get(obj: object, k: str, default: object = None) -> object:
@@ -634,43 +665,84 @@ def build_time_breakdown(
     return tb
 
 
+def _extract_spec_dec_fields(
+    source: object,
+) -> tuple[object, object, object]:
+    """Extract ``(drafted, accepted, totals)`` from a counter mapping or object."""
+    if source is None:
+        return None, None, None
+    if isinstance(source, Mapping):
+        drafted = source.get("drafted_per_pos")
+        if drafted is None:
+            drafted = source.get("per_pos_drafted")
+        accepted = source.get("accepted_per_pos")
+        if accepted is None:
+            accepted = source.get("per_pos_accepted")
+        totals = source.get("spec_dec_totals")
+        tot_d = source.get("total_drafted")
+        tot_a = source.get("total_accepted")
+        if totals is None and (tot_d is not None or tot_a is not None):
+            totals = (int(tot_a or 0), int(tot_d or 0))
+        return drafted, accepted, totals
+
+    drafted = getattr(source, "per_pos_drafted", None)
+    if drafted is None:
+        drafted = getattr(source, "drafted_per_pos", None)
+    accepted = getattr(source, "per_pos_accepted", None)
+    if accepted is None:
+        accepted = getattr(source, "accepted_per_pos", None)
+    totals = getattr(source, "spec_dec_totals", None)
+    if totals is None:
+        tot_d = getattr(source, "total_drafted", None)
+        tot_a = getattr(source, "total_accepted", None)
+        if tot_d is not None or tot_a is not None:
+            totals = (int(tot_a or 0), int(tot_d or 0))
+    return drafted, accepted, totals
+
+
 def build_spec_stats(result: object, output: object) -> ProtoMessage | None:
     """Build ``output_pb2.SpecDecodingStats`` (FI-04) from output or result counters."""
-    counters = getattr(output, "_spec_dec_counters", None) or getattr(
-        output, "spec_dec_stats", None
-    )
-    if counters is None:
-        drafted = getattr(result, "per_pos_drafted", None)
-        accepted = getattr(result, "per_pos_accepted", None)
-        totals = getattr(result, "spec_dec_totals", None)
-    else:
-        if isinstance(counters, dict):
-            drafted = counters.get("drafted_per_pos") or counters.get("per_pos_drafted")
-            accepted = counters.get("accepted_per_pos") or counters.get("per_pos_accepted")
-            totals = counters.get("spec_dec_totals")
-            tot_d = counters.get("total_drafted")
-            tot_a = counters.get("total_accepted")
-            if totals is None and (tot_d is not None or tot_a is not None):
-                totals = (int(tot_a or 0), int(tot_d or 0))
-        else:
-            drafted = getattr(counters, "per_pos_drafted", None) or getattr(
-                counters, "drafted_per_pos", None
-            )
-            accepted = getattr(counters, "per_pos_accepted", None) or getattr(
-                counters, "accepted_per_pos", None
-            )
-            totals = getattr(counters, "spec_dec_totals", None)
+    drafted: object = None
+    accepted: object = None
+    totals: object = None
+    for source in (
+        getattr(output, "_spec_dec_counters", None),
+        getattr(output, "spec_dec_stats", None),
+        result,
+    ):
+        cand_d, cand_a, cand_t = _extract_spec_dec_fields(source)
+        if cand_d is not None or cand_a is not None or cand_t is not None:
+            drafted, accepted, totals = cand_d, cand_a, cand_t
+            break
 
     if drafted is None and accepted is None and totals is None:
         return None
-    drafted_list = [int(x) for x in (drafted or ())]
-    accepted_list = [int(x) for x in (accepted or ())]
-    if totals is not None:
+    drafted_list = (
+        [int(x) for x in drafted]
+        if isinstance(drafted, Sequence) and not isinstance(drafted, (str, bytes))
+        else []
+    )
+    accepted_list = (
+        [int(x) for x in accepted]
+        if isinstance(accepted, Sequence) and not isinstance(accepted, (str, bytes))
+        else []
+    )
+    if (
+        totals is not None
+        and isinstance(totals, Sequence)
+        and not isinstance(totals, (str, bytes))
+        and len(totals) >= 2
+    ):
         total_accepted, total_drafted = int(totals[0]), int(totals[1])
     else:
         total_drafted = sum(drafted_list)
         total_accepted = sum(accepted_list)
-    if total_drafted == 0 and not drafted_list:
+    if (
+        total_drafted == 0
+        and total_accepted == 0
+        and not any(drafted_list)
+        and not any(accepted_list)
+    ):
         return None
     return pb.output_pb2.SpecDecodingStats(
         drafted_per_pos=drafted_list,
@@ -680,6 +752,41 @@ def build_spec_stats(result: object, output: object) -> ProtoMessage | None:
     )
 
 
+def _encode_inline_tensor_or_handle(value: object) -> ProtoMessage | None:
+    """Encode an InlineTensor, raw_bytes dict, tensor, or SharedTensorContainer dict handle."""
+    if value is None:
+        return None
+    if isinstance(value, pb.common_pb2.InlineTensor):
+        return value
+    if isinstance(value, Mapping):
+        if "raw_bytes" in value:
+            raw_dtype = value["dtype"]
+            raw_shape = value["shape"]
+            raw_data = value["raw_bytes"]
+            if not isinstance(raw_dtype, int) or isinstance(raw_dtype, bool):
+                raise ValueError(f"Invalid handoff InlineTensor dtype: {raw_dtype!r}")
+            if not isinstance(raw_shape, Sequence) or isinstance(raw_shape, (str, bytes)):
+                raise ValueError(f"Invalid handoff InlineTensor shape: {raw_shape!r}")
+            if not isinstance(raw_data, (bytes, bytearray, memoryview)):
+                raise ValueError(
+                    f"Invalid handoff InlineTensor raw_bytes type: {type(raw_data).__name__}"
+                )
+            return pb.common_pb2.InlineTensor(
+                dtype=raw_dtype,
+                shape=[int(d) for d in raw_shape],
+                data=bytes(raw_data),
+            )
+        if "method_key" in value:
+            from tensorrt_llm._torch.shared_tensor.shared_tensor import SharedTensorContainer
+
+            tensor = SharedTensorContainer.from_dict(dict(value)).get_local_view()
+            return wire_codec.tensor_to_inline_tensor(tensor)
+        raise ValueError(
+            "Unsupported mapping for handoff InlineTensor (expected 'raw_bytes' or 'method_key')"
+        )
+    return wire_codec.tensor_to_inline_tensor(value)
+
+
 def build_signed_handoff(
     out_disagg: object,
     *,
@@ -687,6 +794,8 @@ def build_signed_handoff(
     transfer_backend: str,
     expanded_prompt_tokens: list[int] | None = None,
     handoff_ttl_ms: int = 0,
+    effective_max_tokens: int | None = None,
+    max_tokens_clamped: bool = False,
 ) -> ProtoMessage:
     """Build unsigned ``disagg_pb2.SignedHandoff`` wrapping ``disagg_pb2.KvHandoff`` (11-26 scope)."""
     ho = pb.disagg_pb2.KvHandoff(
@@ -731,7 +840,8 @@ def build_signed_handoff(
             elif isinstance(pos, dict):
                 sampled_lp = float("nan")
                 sampled_rk = 0
-                topks = []
+                sampled_found = False
+                topks: list[ProtoMessage] = []
                 for cid, lp_obj in pos.items():
                     cid_i = int(cid)
                     if isinstance(lp_obj, (int, float)):
@@ -746,8 +856,13 @@ def build_signed_handoff(
                     if cid_i == tid:
                         sampled_lp = v
                         sampled_rk = rk
+                        sampled_found = True
                     topks.append(pb.disagg_pb2.TopLogprob(token_id=cid_i, logprob=v))
-                if math.isnan(sampled_lp) and topks:
+                topks.sort(
+                    key=lambda item: (-math.inf if math.isnan(item.logprob) else item.logprob),
+                    reverse=True,
+                )
+                if not sampled_found and topks:
                     sampled_lp = topks[0].logprob
                 ho.first_gen_logprobs.add(
                     token_id=tid,
@@ -784,8 +899,33 @@ def build_signed_handoff(
         ho.multimodal.positions.extend(int(x) for x in mm_pos)
         ho.multimodal.lengths.extend(int(x) for x in mm_len)
 
+    mrope_ids = getattr(out_disagg, "mrope_position_ids_handle", None)
+    if mrope_ids is None:
+        mrope_ids = getattr(out_disagg, "mrope_position_ids", None)
+    mrope_ids_inline = _encode_inline_tensor_or_handle(mrope_ids)
+    if mrope_ids_inline is not None:
+        ho.multimodal.mrope_position_ids.CopyFrom(mrope_ids_inline)
+
+    mrope_deltas = getattr(out_disagg, "mrope_position_deltas_handle", None)
+    if mrope_deltas is None:
+        mrope_deltas = getattr(out_disagg, "mrope_position_deltas", None)
+    mrope_deltas_inline = _encode_inline_tensor_or_handle(mrope_deltas)
+    if mrope_deltas_inline is not None:
+        ho.multimodal.mrope_position_deltas.CopyFrom(mrope_deltas_inline)
+
     if expanded_prompt_tokens:
         ho.expanded_prompt_tokens.tokens.extend(int(t) for t in expanded_prompt_tokens)
+
+    if (
+        effective_max_tokens is not None
+        and ho.schedule_style != pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST
+    ):
+        ho.effective_max_tokens.CopyFrom(
+            pb.disagg_pb2.EffectiveMaxTokens(
+                value=int(effective_max_tokens),
+                clamped=bool(max_tokens_clamped),
+            )
+        )
 
     # 11-26 scope: trtllm-engine emits unsigned SignedHandoff (integrity.scheme = NONE).
     return wire_codec.sign_handoff(ho, key=None)
@@ -904,32 +1044,91 @@ def append_streaming_tensor_slice(
             f"Streaming tensor delivery requires TENSOR_DELIVERY_BLOB_FETCH, "
             f"got negotiated deliveries {list(preferred_deliveries)}"
         )
-    n_tok = max(1, token_end - token_begin)
+    if token_begin < 0 or token_end <= token_begin:
+        raise ValueError(
+            f"Invalid streaming tensor token_range [{token_begin}, {token_end}) "
+            f"(expected 0 <= token_begin < token_end)"
+        )
+    n_tok = token_end - token_begin
     if isinstance(tensor_slice, dict) and "raw_bytes" in tensor_slice:
         dt = int(tensor_slice["dtype"])
         shape = [int(d) for d in tensor_slice["shape"]]
         raw = bytes(tensor_slice["raw_bytes"])
-        if len(shape) >= 2 and shape[0] > n_tok and token_end <= shape[0]:
-            bpt = len(raw) // shape[0]
-            raw = raw[token_begin * bpt : token_end * bpt]
-            shape = [n_tok, *shape[1:]]
-        elif len(shape) == 1 and n_tok == 1:
+        if len(shape) == 1 and n_tok == 1:
             # 1D per-step feature vector [D] represents a single token step -> shape [1, D].
             shape = [1, shape[0]]
+        elif len(shape) >= 2:
+            rows = shape[0]
+            if rows != n_tok:
+                if rows > n_tok and token_end <= rows:
+                    if len(raw) % rows != 0:
+                        raise ValueError(
+                            f"Streaming tensor raw byte length {len(raw)} is not divisible by "
+                            f"axis-0 length {rows} (shape={shape})"
+                        )
+                    bpt = len(raw) // rows
+                    raw = raw[token_begin * bpt : token_end * bpt]
+                    shape = [n_tok, *shape[1:]]
+                else:
+                    raise ValueError(
+                        f"Streaming tensor axis-0 length {rows} does not match token_range "
+                        f"[{token_begin}, {token_end}) (n_tok={n_tok}, shape={shape})"
+                    )
+        else:
+            raise ValueError(
+                f"Streaming tensor shape {shape} is incompatible with token_range "
+                f"[{token_begin}, {token_end}) (n_tok={n_tok})"
+            )
     else:
         # Native CompletionOutput exposes cumulative generation_logits / additional_generation_outputs
         # rather than per-step diffs; slice [token_begin:token_end] along axis 0 only when the
         # tensor is >= 2D (axis 0 is token dimension) so 1D per-step feature vectors [D] are not
         # sliced along their feature axis.
         t_shape = getattr(tensor_slice, "shape", None)
-        if t_shape is not None and len(t_shape) >= 2 and int(t_shape[0]) > n_tok:
-            if token_end <= int(t_shape[0]):
-                tensor_slice = tensor_slice[token_begin:token_end]  # type: ignore[index]
+        if t_shape is not None:
+            t_dims = [int(d) for d in t_shape]
+            if len(t_dims) >= 2:
+                rows = t_dims[0]
+                if rows != n_tok:
+                    if rows > n_tok and token_end <= rows:
+                        tensor_slice = tensor_slice[token_begin:token_end]  # type: ignore[index]
+                    else:
+                        raise ValueError(
+                            f"Streaming tensor axis-0 length {rows} does not match token_range "
+                            f"[{token_begin}, {token_end}) (n_tok={n_tok}, shape={t_dims})"
+                        )
         dt, shape, raw = wire_codec.tensor_to_raw_bytes(tensor_slice)
         if len(shape) == 1 and n_tok == 1:
             shape = [1, shape[0]]
+        elif len(shape) >= 2:
+            rows = shape[0]
+            if rows != n_tok:
+                if rows > n_tok and token_end <= rows:
+                    if len(raw) % rows != 0:
+                        raise ValueError(
+                            f"Streaming tensor raw byte length {len(raw)} is not divisible by "
+                            f"axis-0 length {rows} (shape={shape})"
+                        )
+                    bpt = len(raw) // rows
+                    raw = raw[token_begin * bpt : token_end * bpt]
+                    shape = [n_tok, *shape[1:]]
+                else:
+                    raise ValueError(
+                        f"Streaming tensor axis-0 length {rows} does not match token_range "
+                        f"[{token_begin}, {token_end}) (n_tok={n_tok}, shape={shape})"
+                    )
+        else:
+            raise ValueError(
+                f"Streaming tensor shape {shape} is incompatible with token_range "
+                f"[{token_begin}, {token_end}) (n_tok={n_tok})"
+            )
 
-    bytes_per_token = len(raw) // n_tok if n_tok > 0 else len(raw)
+    if len(raw) % n_tok != 0:
+        raise ValueError(
+            f"Streaming tensor slice byte length {len(raw)} is not divisible by n_tok={n_tok} "
+            f"(shape={shape})"
+        )
+    bytes_per_token = len(raw) // n_tok
     trailing = tuple(shape[1:]) if len(shape) > 1 else ()
     seg_key = (handle, seq, kind, name or "")
     seg = segments.get(seg_key)
@@ -961,12 +1160,40 @@ def append_streaming_tensor_slice(
             out_tensor.name = name
         return out_tensor
 
+    if dt != seg.dtype:
+        raise ValueError(
+            f"Streaming tensor dtype mismatch for {seg_key}: got {dt}, expected {seg.dtype}"
+        )
+    if trailing != seg.trailing_shape:
+        raise ValueError(
+            f"Streaming tensor trailing shape mismatch for {seg_key}: "
+            f"got {trailing}, expected {seg.trailing_shape}"
+        )
+    expected_bytes = n_tok * seg.bytes_per_token
+    if len(raw) != expected_bytes:
+        raise ValueError(
+            f"Streaming tensor byte length mismatch for {seg_key}: "
+            f"got {len(raw)}, expected {expected_bytes} "
+            f"(n_tok={n_tok}, bytes_per_token={seg.bytes_per_token})"
+        )
+
     if replace_from != wire_codec.NO_REPLACE_FROM:
+        if replace_from < 0:
+            raise ValueError(f"Invalid replace_from={replace_from} for {seg_key}")
+        if replace_from != token_begin:
+            raise ValueError(
+                f"Streaming tensor replace_from={replace_from} does not match "
+                f"token_begin={token_begin} for {seg_key}"
+            )
         offset_bytes = replace_from * seg.bytes_per_token
         blob_store.write_at_blob(session_id, seg.blob_id, offset_bytes, raw, truncate=True)
         seg.tokens_written = token_end
-    else:
+    elif token_begin == seg.tokens_written:
         blob_store.append_blob(session_id, seg.blob_id, raw)
+        seg.tokens_written = token_end
+    else:
+        offset_bytes = token_begin * seg.bytes_per_token
+        blob_store.write_at_blob(session_id, seg.blob_id, offset_bytes, raw, truncate=False)
         seg.tokens_written = max(seg.tokens_written, token_end)
 
     out_tensor = pb.output_pb2.OutputTensor(

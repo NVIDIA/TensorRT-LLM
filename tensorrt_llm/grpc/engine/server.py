@@ -10,9 +10,11 @@ import ipaddress
 import logging
 import os
 import signal
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from types import FrameType
 
 import grpc
 from google.protobuf.message import Message as ProtoMessage
@@ -40,6 +42,7 @@ logger = logging.getLogger(__name__)
 
 _MAX_MESSAGE_BYTES = 64 * 1024 * 1024  # 64 MiB
 _HEALTH_CHECK_INTERVAL_SECONDS = 1.0
+_HEALTH_CHECK_TIMEOUT_SECONDS = 5.0
 
 _SERVER_OPTIONS: list[tuple[str, int]] = [
     ("grpc.max_receive_message_length", _MAX_MESSAGE_BYTES),
@@ -186,6 +189,8 @@ class EngineGrpcServer:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._bg_tasks: set[asyncio.Task[object]] = set()
         self._health_task: asyncio.Task[object] | None = None
+        self._engine_health_task: asyncio.Task[bool] | None = None
+        self._last_engine_ok: bool = True
         self._server_role = server_role
         self._allowed_kv_offload_dir = (
             allowed_kv_offload_dir.strip()
@@ -312,7 +317,7 @@ class EngineGrpcServer:
             logits_processor_registry=logits_processor_registry,
             on_engine_dead=self._on_engine_dead_cb,
             on_counters_changed=self._sync_native_load_counters,
-            allowed_kv_offload_dir=allowed_kv_offload_dir,
+            allowed_kv_offload_dir=self._allowed_kv_offload_dir,
             allowed_lora_dir=self._allowed_lora_dir,
         )
         self._control = ControlServiceServicer(
@@ -413,10 +418,56 @@ class EngineGrpcServer:
     def native_transport(self) -> NativeEngineTransport | None:
         return self._native_transport
 
+    @staticmethod
+    def _consume_engine_health_result(task: asyncio.Task[bool]) -> None:
+        if not task.cancelled():
+            task.exception()
+
+    async def _check_engine_health(self) -> bool:
+        """Run a bounded single-flight executor health probe off the event loop."""
+        if self._session.is_engine_dead:
+            self._last_engine_ok = False
+            return False
+        task = self._engine_health_task
+        if task is not None:
+            if not task.done():
+                self._last_engine_ok = False
+                return False
+            self._engine_health_task = None
+            if not task.cancelled():
+                task.exception()
+
+        task = asyncio.create_task(asyncio.to_thread(self._control._engine_is_healthy))
+        self._engine_health_task = task
+        task.add_done_callback(self._consume_engine_health_result)
+        done, _ = await asyncio.wait((task,), timeout=_HEALTH_CHECK_TIMEOUT_SECONDS)
+        if not done:
+            logger.warning(
+                "EngineGrpcServer executor health check timed out after %.1fs",
+                _HEALTH_CHECK_TIMEOUT_SECONDS,
+            )
+            self._last_engine_ok = False
+            return False
+        self._engine_health_task = None
+        if task.cancelled():
+            self._last_engine_ok = False
+            return False
+        try:
+            ok = bool(task.result())
+        except Exception as exc:
+            logger.warning("EngineGrpcServer executor health check failed: %s", exc)
+            ok = False
+        self._last_engine_ok = ok
+        return ok
+
     def _sync_native_health_state(self, state: int) -> None:
         if self._native_transport is None:
             return
-        engine_ok = self._control._engine_is_healthy()
+        engine_ok = (
+            False
+            if (state == pb.control_pb2.HEALTH_STATE_DEAD or self._session.is_engine_dead)
+            else self._last_engine_ok
+        )
         if state == pb.control_pb2.HEALTH_STATE_DEAD:
             msg = "engine dead"
         elif state == pb.control_pb2.HEALTH_STATE_NOT_SERVING and not engine_ok:
@@ -458,6 +509,7 @@ class EngineGrpcServer:
         task.add_done_callback(_on_done)
 
     def _on_engine_dead_cb(self, _reason: str) -> None:
+        self._last_engine_ok = False
         if self._native_transport is not None:
             self._sync_native_health_state(pb.control_pb2.HEALTH_STATE_DEAD)
         try:
@@ -480,6 +532,7 @@ class EngineGrpcServer:
 
     def mark_engine_dead(self, reason: str = "engine fatal error") -> None:
         """Transition server and all active sessions into sticky ENGINE_DEAD state."""
+        self._last_engine_ok = False
         self._session.mark_engine_dead(reason)
 
     async def start(self) -> None:
@@ -490,8 +543,9 @@ class EngineGrpcServer:
         elif self._server is not None:
             await self._server.start()
         if self._session.is_engine_dead:
+            self._last_engine_ok = False
             await self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD)
-        elif self._control._engine_is_healthy():
+        elif await self._check_engine_health():
             await self._health.set_state(pb.control_pb2.HEALTH_STATE_SERVING)
         else:
             await self._health.set_state(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
@@ -513,21 +567,27 @@ class EngineGrpcServer:
                     or getattr(executor, "_engine_dead", False)
                 )
                 if fatal:
+                    self._last_engine_ok = False
                     self._session.mark_engine_dead("executor fatal failure")
                     await self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD)
                     return
                 if self._session.is_engine_dead:
+                    self._last_engine_ok = False
                     await self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD)
                     return
                 if self._session.is_draining:
                     await self._health.set_state(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
                     continue
-                ok = await asyncio.to_thread(self._control._engine_is_healthy)
-                await self._health.set_state(
+                prev_ok = self._last_engine_ok
+                ok = await self._check_engine_health()
+                target_state = (
                     pb.control_pb2.HEALTH_STATE_SERVING
                     if ok
                     else pb.control_pb2.HEALTH_STATE_NOT_SERVING
                 )
+                await self._health.set_state(target_state)
+                if ok != prev_ok:
+                    self._sync_native_health_state(self._health.state)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -545,6 +605,10 @@ class EngineGrpcServer:
                 self._health_task.cancel()
                 await asyncio.gather(self._health_task, return_exceptions=True)
                 self._health_task = None
+            if self._engine_health_task is not None and not self._engine_health_task.done():
+                self._engine_health_task.cancel()
+                await asyncio.gather(self._engine_health_task, return_exceptions=True)
+                self._engine_health_task = None
             if self._bg_tasks:
                 await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
                 self._bg_tasks.clear()
@@ -605,21 +669,37 @@ def launch_engine_grpc_server(
         model = served_model_name or str(args_copy.get("model", ""))
 
         stop_event = asyncio.Event()
+        startup_cancelled = threading.Event()
         loop = asyncio.get_running_loop()
 
-        def _on_signal() -> None:
-            stop_event.set()
+        def _on_signal(_signum: int, _frame: FrameType | None) -> None:
+            # A Python signal handler observes SIGTERM/SIGINT even while synchronous
+            # model initialization is running on the main thread; loop.call_soon_threadsafe
+            # ensures an idle stop_event.wait() wakes immediately.
+            startup_cancelled.set()
+            try:
+                loop.call_soon_threadsafe(stop_event.set)
+            except RuntimeError:
+                pass
 
+        previous_handlers: dict[
+            signal.Signals, Callable[[int, FrameType | None], object] | int | None
+        ] = {}
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:
-                loop.add_signal_handler(sig, _on_signal)
-            except NotImplementedError:
+                previous_handlers[sig] = signal.signal(sig, _on_signal)
+            except ValueError:
                 pass
 
         llm = None
         server = None
+        gc_disabled = False
         try:
+            if startup_cancelled.is_set() or stop_event.is_set():
+                return
             llm = PyTorchLLM(**args_copy)  # type: ignore[arg-type]
+            if startup_cancelled.is_set() or stop_event.is_set():
+                return
             server = EngineGrpcServer(
                 host=host,
                 port=port,
@@ -634,17 +714,32 @@ def launch_engine_grpc_server(
                 allowed_profile_dir=allowed_profile_dir,
                 allowed_lora_dir=allowed_lora_dir,
             )
-            if os.getenv("TRTLLM_SERVER_DISABLE_GC", "0") == "1":
+            if startup_cancelled.is_set() or stop_event.is_set():
+                return
+            if os.getenv("TRTLLM_SERVER_DISABLE_GC", "0") == "1" and gc.isenabled():
                 gc.disable()
+                gc_disabled = True
             await server.start()
             await stop_event.wait()
         finally:
-            if server is not None:
-                await server.stop()
-            if llm is not None:
-                shutdown = getattr(llm, "shutdown", None)
-                if callable(shutdown):
-                    await asyncio.to_thread(shutdown)
+            startup_cancelled.set()
+            try:
+                if server is not None:
+                    await server.stop()
+            finally:
+                try:
+                    if llm is not None:
+                        shutdown = getattr(llm, "shutdown", None)
+                        if callable(shutdown):
+                            await asyncio.to_thread(shutdown)
+                finally:
+                    if gc_disabled:
+                        gc.enable()
+                    for sig, previous in previous_handlers.items():
+                        try:
+                            signal.signal(sig, previous)
+                        except (TypeError, ValueError):
+                            pass
 
     try:
         import uvloop

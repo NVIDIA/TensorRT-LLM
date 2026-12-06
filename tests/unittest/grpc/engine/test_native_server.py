@@ -5,7 +5,10 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import math
+import signal
+import sys
 import threading
 import time
 from collections.abc import AsyncIterator
@@ -18,7 +21,12 @@ from grpc_health.v1 import health_pb2, health_pb2_grpc
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
-from tensorrt_llm.grpc.engine import EngineGrpcServer, NativeEngineTransport, is_native_available
+from tensorrt_llm.grpc.engine import (
+    EngineGrpcServer,
+    NativeEngineTransport,
+    is_native_available,
+    launch_engine_grpc_server,
+)
 from tensorrt_llm.grpc.engine.blob_store import BlobServiceServicer, BlobStore
 from tensorrt_llm.grpc.engine.session_servicer import _SessionState
 
@@ -311,6 +319,7 @@ class _FakeNativeMod:
 
     def __init__(self) -> None:
         self.configured_sessions: list[tuple[int, int, int, int, int, int, int]] = []
+        self.sent_session_messages: list[tuple[int, bytes, bool, bool, bool]] = []
         self.finished_sessions: list[tuple[int, int, str]] = []
         self.failed_calls: list[tuple[int, int, str]] = []
         self.replied_unaries: list[tuple[int, bytes]] = []
@@ -320,6 +329,8 @@ class _FakeNativeMod:
         self.health_states: list[tuple[int, str, str, int]] = []
         self.health_executor_ok: list[bool | None] = []
         self.load_snapshots: list[bytes] = []
+        self.stop_calls: list[float] = []
+        self.lifecycle_log: list[str] = []
 
     def NativeEngineGrpcServer(self, _bind: str, _max_bytes: int, _affinity: str) -> _FakeNativeMod:
         return self
@@ -384,11 +395,24 @@ class _FakeNativeMod:
             raise nxt
         return nxt
 
-    def send_session_message(self, *_args: object) -> bool:
+    def send_session_message(
+        self,
+        stream_id: int,
+        raw: bytes,
+        is_frame: bool = False,
+        is_notice: bool = False,
+        is_dead: bool = False,
+    ) -> bool:
+        self.sent_session_messages.append((stream_id, bytes(raw), is_frame, is_notice, is_dead))
+        if is_notice:
+            self.lifecycle_log.append(f"send_notice:{stream_id}")
+        else:
+            self.lifecycle_log.append(f"send_msg:{stream_id}")
         return True
 
     def finish_session(self, stream_id: int, code: int, message: str) -> None:
         self.finished_sessions.append((stream_id, code, message))
+        self.lifecycle_log.append(f"finish_session:{stream_id}:{code}")
 
     def fail_call(self, call_id: int, code: int, message: str) -> None:
         self.failed_calls.append((call_id, code, message))
@@ -402,7 +426,9 @@ class _FakeNativeMod:
     def finish_server_stream(self, call_id: int, code: int, message: str) -> None:
         self.finished_server_streams.append((call_id, code, message))
 
-    def stop(self, _grace: float = 1.0) -> None:
+    def stop(self, grace: float = 1.0) -> None:
+        self.stop_calls.append(float(grace))
+        self.lifecycle_log.append("cpp_stop")
         return None
 
 
@@ -1618,6 +1644,528 @@ def test_native_cpp_concurrent_stop_safe() -> None:
         t.join(timeout=5.0)
         assert not t.is_alive()
     assert errors == []
+
+
+@_requires_native
+def test_native_cpp_session_reactor_concurrent_try_cancel_and_finish_safe() -> None:
+    """Concurrent slow-consumer TryCancel() and finishSession()/client cancel must not UAF or crash."""
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        srv = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            model="try-cancel-race-test",
+            server_impl="cpp",
+            limits_overrides={
+                "session_hard_unconsumed_bytes": 16 * 1024,
+                "session_stall_timeout_ms": 50,
+                "merge_unconsumed_frames": 0,
+                "merge_unconsumed_bytes": 0,
+                "max_frame_bytes": 2 * 1024 * 1024,
+            },
+        )
+        await srv.start()
+        try:
+            assert srv.native_transport is not None
+            cpp = srv.native_transport._cpp
+            assert cpp is not None
+
+            # Use a constrained HTTP/2 receive window and unread frames to stall StartWrite()
+            # while concurrently triggering slow-consumer TryCancel() and explicit finish_session()
+            # / client stream cancellation across multiple iterations.
+            ch_options = [
+                ("grpc.http2.bdp_probe", 0),
+                ("grpc.http2.lookahead_bytes", 1024),
+            ]
+            for round_idx in range(4):
+                async with grpc.aio.insecure_channel(srv.address, options=ch_options) as ch:
+                    stub = grpc_stubs.SessionServiceStub(ch)
+                    out_q: asyncio.Queue[ProtoMessage | None] = asyncio.Queue()
+
+                    async def _req_iter() -> AsyncIterator[ProtoMessage]:
+                        while True:
+                            item = await out_q.get()
+                            if item is None:
+                                return
+                            yield item
+
+                    stream = stub.Stream(_req_iter())
+                    await out_q.put(
+                        pb.session_pb2.ClientMessage(
+                            open=pb.session_pb2.SessionOpen(
+                                version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
+                                frontend_label=f"try-cancel-race-{round_idx}",
+                            )
+                        )
+                    )
+                    accepted = await asyncio.wait_for(stream.read(), timeout=3.0)
+                    assert accepted.WhichOneof("payload") == "accepted"
+
+                    assert srv.native_transport._session_streams
+                    stream_id = max(srv.native_transport._session_streams)
+
+                    # Build an oversized frame payload to saturate HTTP/2 flow control and trigger
+                    # C++ slow-consumer enforcement + SessionReactor::tryCancelContext() while
+                    # racing with explicit finish_session() and client-side cancellation.
+                    big_tokens = [42] * 8192
+                    raw_frames: list[bytes] = []
+                    for seq_no in range(1, 7):
+                        frame = wire_codec.encode_frame(
+                            [
+                                wire_codec.FrameRow(
+                                    handle=500 + round_idx,
+                                    seq=0,
+                                    tokens=big_tokens,
+                                    finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+                                )
+                            ],
+                            frame_seq=seq_no,
+                            iter_first=seq_no,
+                            iter_last=seq_no,
+                        )
+                        raw_frames.append(
+                            pb.session_pb2.ServerMessage(frame=frame).SerializeToString()
+                        )
+
+                    barrier = threading.Barrier(3)
+                    worker_errors: list[BaseException] = []
+
+                    def _flood_sender() -> None:
+                        try:
+                            barrier.wait(timeout=2.0)
+                            for raw in raw_frames:
+                                if not cpp.send_session_message(  # type: ignore[attr-defined]
+                                    stream_id, raw, True, False, False
+                                ):
+                                    break
+                        except BaseException as exc:
+                            worker_errors.append(exc)
+
+                    def _concurrent_finisher() -> None:
+                        try:
+                            barrier.wait(timeout=2.0)
+                            cpp.finish_session(  # type: ignore[attr-defined]
+                                stream_id,
+                                grpc.StatusCode.UNAVAILABLE.value[0],
+                                "concurrent finish during tryCancelContext",
+                            )
+                        except BaseException as exc:
+                            worker_errors.append(exc)
+
+                    t_send = threading.Thread(target=_flood_sender)
+                    t_fin = threading.Thread(target=_concurrent_finisher)
+                    t_send.start()
+                    t_fin.start()
+                    try:
+                        barrier.wait(timeout=2.0)
+                    except threading.BrokenBarrierError:
+                        pass
+                    if round_idx % 2 == 1:
+                        stream.cancel()
+                    await out_q.put(None)
+
+                    await asyncio.to_thread(t_send.join, 5.0)
+                    await asyncio.to_thread(t_fin.join, 5.0)
+                    assert not t_send.is_alive()
+                    assert not t_fin.is_alive()
+                    assert worker_errors == []
+
+                    try:
+                        while True:
+                            msg = await asyncio.wait_for(stream.read(), timeout=2.0)
+                            if msg == grpc.aio.EOF:
+                                break
+                    except (grpc.aio.AioRpcError, asyncio.CancelledError):
+                        pass
+
+            # Server remains healthy and responsive after concurrent tryCancelContext/finish races.
+            async with grpc.aio.insecure_channel(srv.address) as ch:
+                hlth = health_pb2_grpc.HealthStub(ch)
+                res = await asyncio.wait_for(
+                    hlth.Check(health_pb2.HealthCheckRequest(service="liveness")),
+                    timeout=2.0,
+                )
+                assert res.status == health_pb2.HealthCheckResponse.SERVING
+        finally:
+            await srv.stop(grace=1.0)
+
+    asyncio.run(_run())
+
+
+def test_native_bridge_stop_flushes_draining_notice_and_rejects_new_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NativeEngineTransport.stop() flushes queued DRAINING notices before cpp.stop() and cancels contexts last."""
+
+    async def _run() -> None:
+        stream_ready = asyncio.Event()
+        draining_queued = asyncio.Event()
+        ctx_cancelled_at_cpp_stop: list[bool] = []
+        session_ref: dict[str, object] = {}
+
+        class _DrainingSessionServicer:
+            def __init__(self) -> None:
+                self._sessions: dict[int, object] = {}
+                self.notice_enqueued = False
+
+            def begin_draining(self, message: str = "server shutting down") -> None:
+                self.notice_enqueued = True
+                for sess in self._sessions.values():
+                    sess.outbox.append(  # type: ignore[attr-defined]
+                        pb.session_pb2.ServerMessage(
+                            notice=pb.session_pb2.SessionNotice(
+                                kind=pb.session_pb2.SESSION_NOTICE_KIND_DRAINING,
+                                message=message,
+                            )
+                        )
+                    )
+                draining_queued.set()
+
+            async def Stream(
+                self, req_iter: AsyncIterator[ProtoMessage], ctx: object
+            ) -> AsyncIterator[ProtoMessage]:
+                class _FakeSess:
+                    def __init__(self) -> None:
+                        self.closed = False
+                        self.outbox: list[ProtoMessage] = []
+                        self.inflight: dict[int, object] = {}
+
+                sess = _FakeSess()
+                self._sessions[1] = sess
+                session_ref["ctx"] = ctx
+                yield pb.session_pb2.ServerMessage(
+                    accepted=pb.session_pb2.SessionAccepted(session_id=1)
+                )
+                stream_ready.set()
+                await draining_queued.wait()
+                # Yield every queued notice before observing ctx.cancelled().
+                while sess.outbox:
+                    yield sess.outbox.pop(0)
+                # Keep stream open until Phase 3 closes req_iter / cancels ctx.
+                async for _ in req_iter:
+                    pass
+                sess.closed = True
+
+        servicer = _DrainingSessionServicer()
+        transport, fake_mod = _make_stub_transport(monkeypatch, session_servicer=servicer)
+        transport._loop = asyncio.get_running_loop()
+
+        orig_stop = fake_mod.stop
+
+        def _recording_stop(grace: float = 1.0) -> None:
+            ctx = session_ref.get("ctx")
+            if ctx is not None:
+                ctx_cancelled_at_cpp_stop.append(bool(ctx.cancelled()))  # type: ignore[attr-defined]
+            orig_stop(grace)
+
+        fake_mod.stop = _recording_stop  # type: ignore[method-assign]
+
+        # Open session stream 50 and wait until accepted has been emitted.
+        transport._dispatch_session_events([(fake_mod.EVT_SESSION_OPENED, 50, "", b"", [])])
+        await asyncio.wait_for(stream_ready.wait(), timeout=2.0)
+
+        # Simulate EngineGrpcServer.stop(): enqueue DRAINING notice, then invoke transport.stop().
+        servicer.begin_draining("server shutting down")
+        stop_task = asyncio.create_task(transport.stop(grace=1.0))
+
+        # Let stop() enter Phase 1 (setting _stopping=True) before dispatching a late session open.
+        # Because _drain_sessions_before_stop yields 3 turns before Phase 2 sets _stopped=True,
+        # dispatching after one yield exercises the exact _stopping rejection branch.
+        await asyncio.sleep(0)
+        assert transport._stopping is True
+        assert transport._stopped is False
+        transport._dispatch_session_events([(fake_mod.EVT_SESSION_OPENED, 51, "", b"", [])])
+        await asyncio.wait_for(stop_task, timeout=2.0)
+
+        # DRAINING notice was delivered via send_session_message BEFORE cpp.stop() ran.
+        assert "send_notice:50" in fake_mod.lifecycle_log
+        assert "cpp_stop" in fake_mod.lifecycle_log
+        assert fake_mod.lifecycle_log.index("send_notice:50") < fake_mod.lifecycle_log.index(
+            "cpp_stop"
+        )
+        # Context was NOT cancelled before cpp.stop() (Phase 3 runs after Phase 2).
+        assert ctx_cancelled_at_cpp_stop == [False]
+        # Python must not overwrite stream 50's status with finish_session(CANCELLED) after _stopped.
+        assert not any(sid == 50 for sid, _code, _msg in fake_mod.finished_sessions)
+        # New session 51 arriving while _stopping was rejected with UNAVAILABLE.
+        assert (
+            51,
+            grpc.StatusCode.UNAVAILABLE.value[0],
+            "server shutting down",
+        ) in fake_mod.finished_sessions
+        # Verify the sent notice payload is SESSION_NOTICE_KIND_DRAINING.
+        notice_msgs = [
+            raw
+            for sid, raw, _is_frame, is_notice, _is_dead in fake_mod.sent_session_messages
+            if sid == 50 and is_notice
+        ]
+        assert len(notice_msgs) == 1
+        parsed = pb.session_pb2.ServerMessage()
+        parsed.ParseFromString(notice_msgs[0])
+        assert parsed.WhichOneof("payload") == "notice"
+        assert parsed.notice.kind == pb.session_pb2.SESSION_NOTICE_KIND_DRAINING
+
+    asyncio.run(_run())
+
+
+@_requires_native
+def test_native_cpp_stop_delivers_draining_notice_to_client() -> None:
+    """End-to-end C++ server delivers SESSION_NOTICE_KIND_DRAINING during EngineGrpcServer.stop()."""
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        srv = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            model="drain-notice-native-test",
+            server_impl="cpp",
+            health_check_interval_s=0,
+        )
+        await srv.start()
+        try:
+            async with grpc.aio.insecure_channel(srv.address) as ch:
+                stub = grpc_stubs.SessionServiceStub(ch)
+                out_q: asyncio.Queue[ProtoMessage | None] = asyncio.Queue()
+
+                async def _req_iter() -> AsyncIterator[ProtoMessage]:
+                    while True:
+                        item = await out_q.get()
+                        if item is None:
+                            return
+                        yield item
+
+                stream = stub.Stream(_req_iter())
+                await out_q.put(
+                    pb.session_pb2.ClientMessage(
+                        open=pb.session_pb2.SessionOpen(
+                            version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
+                            frontend_label="drain-client",
+                        )
+                    )
+                )
+                accepted = await asyncio.wait_for(stream.read(), timeout=3.0)
+                assert accepted.WhichOneof("payload") == "accepted"
+
+                stop_task = asyncio.create_task(srv.stop(grace=2.0))
+                saw_draining = False
+                try:
+                    while True:
+                        msg = await asyncio.wait_for(stream.read(), timeout=3.0)
+                        if msg == grpc.aio.EOF:
+                            break
+                        if (
+                            msg.WhichOneof("payload") == "notice"
+                            and msg.notice.kind == pb.session_pb2.SESSION_NOTICE_KIND_DRAINING
+                        ):
+                            saw_draining = True
+                            await out_q.put(None)
+                            break
+                except grpc.aio.AioRpcError:
+                    pass
+                await asyncio.wait_for(stop_task, timeout=5.0)
+                assert saw_draining is True
+        finally:
+            await srv.stop(grace=1.0)
+
+    asyncio.run(_run())
+
+
+def test_health_check_bounded_timeout_and_non_blocking_sync_native_health_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_check_engine_health() times out single-flight and _sync_native_health_state() never blocks the loop."""
+
+    async def _run() -> None:
+        fake_mod = _FakeNativeMod()
+        monkeypatch.setattr(
+            "tensorrt_llm.grpc.engine.native_server.load_native_module",
+            lambda: fake_mod,
+        )
+        monkeypatch.setattr("tensorrt_llm.grpc.engine.server.is_native_available", lambda: True)
+        monkeypatch.setattr("tensorrt_llm.grpc.engine.server._HEALTH_CHECK_TIMEOUT_SECONDS", 0.08)
+
+        probe_release = threading.Event()
+        probe_entered = threading.Event()
+        probe_calls = 0
+        block_probe = False
+
+        llm = FakeLLM()
+
+        def _custom_check_health() -> bool:
+            nonlocal probe_calls
+            probe_calls += 1
+            if block_probe:
+                probe_entered.set()
+                probe_release.wait(timeout=5.0)
+            return llm.healthy
+
+        llm._check_health = _custom_check_health  # type: ignore[method-assign]
+
+        srv = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            model="health-timeout-test",
+            server_impl="cpp",
+            health_check_interval_s=0.05,
+        )
+        # Constructor must NOT have invoked synchronous _check_health() on the event loop.
+        assert probe_calls == 0
+
+        await srv.start()
+        try:
+            assert srv.health_servicer.state == pb.control_pb2.HEALTH_STATE_SERVING
+            calls_after_start = probe_calls
+            assert calls_after_start >= 1
+
+            # _sync_native_health_state() and _sync_native_load_counters() must use cached
+            # _last_engine_ok and never invoke _engine_is_healthy() synchronously on the loop.
+            # Test immediately before the first 0.05s health_check_interval tick fires.
+            assert srv._last_engine_ok is True
+            srv._sync_native_health_state(pb.control_pb2.HEALTH_STATE_SERVING)
+            srv._sync_native_load_counters()
+            assert probe_calls == calls_after_start
+
+            # Wedge the executor health probe: monitor must time out quickly, flip to NOT_SERVING
+            # with executor_ok=False, and keep only a single probe thread in flight.
+            block_probe = True
+            await asyncio.to_thread(probe_entered.wait, 2.0)
+            assert probe_entered.is_set()
+            calls_when_wedged = probe_calls
+
+            for _ in range(40):
+                if srv.health_servicer.state == pb.control_pb2.HEALTH_STATE_NOT_SERVING:
+                    break
+                await asyncio.sleep(0.02)
+            assert srv.health_servicer.state == pb.control_pb2.HEALTH_STATE_NOT_SERVING
+            assert srv._last_engine_ok is False
+            assert fake_mod.health_states[-1][0] == pb.control_pb2.HEALTH_STATE_NOT_SERVING
+            assert fake_mod.health_states[-1][1] == "executor unhealthy"
+            assert fake_mod.health_executor_ok[-1] is False
+
+            # Subsequent ticks while the same probe is still wedged must stay single-flight
+            # (no piling up additional worker threads) and direct _sync_native_health_state /
+            # _sync_native_load_counters stay non-blocking.
+            await asyncio.sleep(0.12)
+            assert probe_calls == calls_when_wedged
+            t0 = time.monotonic()
+            srv._sync_native_health_state(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
+            srv._sync_native_load_counters()
+            assert (time.monotonic() - t0) < 0.05
+            assert probe_calls == calls_when_wedged
+
+            # Unblock probe and verify recovery back to SERVING with executor_ok=True.
+            block_probe = False
+            probe_release.set()
+            for _ in range(40):
+                if srv.health_servicer.state == pb.control_pb2.HEALTH_STATE_SERVING:
+                    break
+                await asyncio.sleep(0.02)
+            assert srv.health_servicer.state == pb.control_pb2.HEALTH_STATE_SERVING
+            assert srv._last_engine_ok is True
+            assert fake_mod.health_states[-1][0] == pb.control_pb2.HEALTH_STATE_SERVING
+            assert fake_mod.health_executor_ok[-1] is True
+        finally:
+            probe_release.set()
+            await srv.stop(grace=0.5)
+
+    asyncio.run(_run())
+
+
+def test_launch_engine_grpc_server_signal_during_sync_init_and_running_restores_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """launch_engine_grpc_server handles SIGTERM during sync LLM init and running, restoring handlers & GC."""
+    orig_sigterm = signal.getsignal(signal.SIGTERM)
+    orig_sigint = signal.getsignal(signal.SIGINT)
+    orig_gc_enabled = gc.isenabled()
+
+    # Phase A: SIGTERM delivered synchronously while PyTorchLLM(...) is constructing on the main thread.
+    events_a: list[str] = []
+
+    class _InterruptingInitLLM:
+        def __init__(self, **_kwargs: object) -> None:
+            events_a.append("llm_init_start")
+            signal.raise_signal(signal.SIGTERM)
+            events_a.append("llm_init_end")
+
+        def shutdown(self) -> None:
+            events_a.append("llm_shutdown")
+
+    class _NeverStartedServer:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            events_a.append("server_init")
+
+        async def start(self) -> None:
+            events_a.append("server_start")
+
+        async def stop(self) -> None:
+            events_a.append("server_stop")
+
+    monkeypatch.setattr(sys.modules["tensorrt_llm"], "LLM", _InterruptingInitLLM, raising=False)
+    monkeypatch.setattr("tensorrt_llm.grpc.engine.server.EngineGrpcServer", _NeverStartedServer)
+    monkeypatch.setenv("TRTLLM_SERVER_DISABLE_GC", "1")
+    gc.enable()
+
+    launch_engine_grpc_server(
+        host="127.0.0.1",
+        port=0,
+        llm_args={"model": "sig-init-model", "build_config": {"ignored": True}},
+        served_model_name="sig-init-served",
+    )
+
+    assert events_a == ["llm_init_start", "llm_init_end", "llm_shutdown"]
+    assert signal.getsignal(signal.SIGTERM) is orig_sigterm
+    assert signal.getsignal(signal.SIGINT) is orig_sigint
+    assert gc.isenabled() is True
+
+    # Phase B: SIGTERM delivered while running (awaiting stop_event.wait()), with GC disabled during run.
+    events_b: list[str] = []
+    gc_state_during_start: list[bool] = []
+
+    class _NormalInitLLM:
+        def __init__(self, **kwargs: object) -> None:
+            assert "build_config" not in kwargs
+            events_b.append("llm_init")
+
+        def shutdown(self) -> None:
+            events_b.append("llm_shutdown")
+
+    class _SignalOnStartServer:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            events_b.append("server_init")
+
+        async def start(self) -> None:
+            events_b.append("server_start")
+            gc_state_during_start.append(gc.isenabled())
+            loop = asyncio.get_running_loop()
+            loop.call_later(0.02, signal.raise_signal, signal.SIGTERM)
+
+        async def stop(self) -> None:
+            events_b.append("server_stop")
+
+    monkeypatch.setattr(sys.modules["tensorrt_llm"], "LLM", _NormalInitLLM, raising=False)
+    monkeypatch.setattr("tensorrt_llm.grpc.engine.server.EngineGrpcServer", _SignalOnStartServer)
+    monkeypatch.setenv("TRTLLM_SERVER_DISABLE_GC", "1")
+    gc.enable()
+
+    launch_engine_grpc_server(
+        host="127.0.0.1",
+        port=0,
+        llm_args={"model": "sig-run-model", "build_config": {"ignored": True}},
+    )
+
+    assert events_b == ["llm_init", "server_init", "server_start", "server_stop", "llm_shutdown"]
+    assert gc_state_during_start == [False]
+    assert signal.getsignal(signal.SIGTERM) is orig_sigterm
+    assert signal.getsignal(signal.SIGINT) is orig_sigint
+    assert gc.isenabled() is True
+
+    if not orig_gc_enabled:
+        gc.disable()
 
 
 def _encode_varint(val: int) -> bytes:

@@ -126,19 +126,24 @@ def test_capabilities_all_21_groups_populated(tmp_path: Path) -> None:
     assert caps.sampling.logit_bias.supported is True
     assert caps.sampling.min_p.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_RANGE
 
-    # CAP-04
+    # CAP-04 (PyExecutor admission requires beam_width == max_beam_width; top_p_decay disabled under beam)
     assert caps.beam.max_beam_width == 4
-    assert caps.beam.beam_width.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_RANGE
-    assert caps.beam.beam_width.min_value == 1
-    assert caps.beam.beam_width.max_value == 4
+    assert caps.beam.beam_width.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_VALUES
+    assert list(caps.beam.beam_width.values) == [4]
+    assert caps.beam.beam_width.default_value == 4
     assert caps.beam.width_array is True
+    assert caps.sampling.top_p_decay.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_UNSUPPORTED
+    assert caps.sampling.top_p_min.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_UNSUPPORTED
+    assert caps.sampling.top_p_reset_ids.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_UNSUPPORTED
 
     # CAP-05
     assert caps.stop.max_sequences == 64
     assert caps.stop.bad_sequences is True
+    assert caps.stop.max_bad_sequence_len == 128
 
-    # CAP-06
-    assert caps.logprobs.max_top_k == 100
+    # CAP-06 (beam search restricts generation logprobs.max_top_k to 0)
+    assert caps.logprobs.HasField("max_top_k")
+    assert caps.logprobs.max_top_k == 0
     assert caps.logprobs.rank is True
     assert caps.logprobs.prompt.supported is True
     assert len(caps.logprobs.modes) == 2
@@ -540,10 +545,22 @@ def test_request_mapper_all_19_fields() -> None:
         trace=pb.request_pb2.TraceContext(traceparent="00-abc-def-01", tracestate="nv=1"),
     )
 
+    def _custom_bias_proc(
+        req_id: int, logits: object, token_ids: object, stream: object, client_id: object
+    ) -> None:
+        del req_id, logits, token_ids, stream, client_id
+
     assert (
         validate_request(req, caps, blob_store=store, session_id=7, lora_registry=lora_reg) is None
     )
-    mapped = map_request(req, caps, blob_store=store, lora_registry=lora_reg, session_id=7)
+    mapped = map_request(
+        req,
+        caps,
+        blob_store=store,
+        lora_registry=lora_reg,
+        logits_processor_registry={"custom_bias": _custom_bias_proc},
+        session_id=7,
+    )
 
     assert mapped.effective_max_tokens == 96
     assert mapped.max_tokens_clamped is True
@@ -786,7 +803,10 @@ def test_multimodal_mode_isolation_and_engine_url_scheme_rejection() -> None:
                 }
             ],
         )
-        with pytest.raises(ValueError, match="only http/https media URLs are permitted"):
+        with pytest.raises(
+            ValueError,
+            match="only permits http/https schemes|must be a non-empty NUL-free http/https URL",
+        ):
             run_async(_decode_media_items_for_llm(mm_bad, llm))
 
     # Malformed SHM traversal name in validate_request returns INVALID_ARGUMENT.
@@ -1265,3 +1285,805 @@ def test_malformed_media_urls_and_whitespace_lora_dir_normalization() -> None:
     # Blank/whitespace allowed_lora_dir normalizes to None consistently with env-var parsing.
     req_lora = make_basic_request(lora=pb.request_pb2.LoraRef(adapter_id=1, path="/loras/v1"))
     assert validate_request(req_lora, caps, allowed_lora_dir="   ") is None
+
+
+def test_cap04_beam_domain_and_cap06_beam_logprobs_and_beam_width_array() -> None:
+    """CAP-04 advertises VALUES{max_beam_width}; CAP-06 caps logprobs at 0 under beam; beam_width_array folds."""
+    llm = FakeLLM(max_beam_width=4)
+    caps = build_capabilities(llm)
+
+    # CAP-04 VALUES{4} & top_p_decay/top_p_min/top_p_reset_ids disabled under beam.
+    assert caps.beam.beam_width.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_VALUES
+    assert list(caps.beam.beam_width.values) == [4]
+    assert caps.beam.beam_width.default_value == 4
+    assert caps.sampling.top_p_decay.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_UNSUPPORTED
+    assert caps.sampling.top_p_min.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_UNSUPPORTED
+    assert caps.sampling.top_p_reset_ids.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_UNSUPPORTED
+
+    # CAP-06 logprobs.max_top_k == 0 under beam search.
+    assert caps.logprobs.HasField("max_top_k")
+    assert caps.logprobs.max_top_k == 0
+
+    # Omitting sampling or passing beam_width=2 (< max_beam_width=4) is rejected.
+    err_omitted = validate_request(make_basic_request(), caps)
+    assert err_omitted is not None
+    assert err_omitted.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert err_omitted.field == "sampling.beam_width"
+
+    err_partial = validate_request(
+        make_basic_request(sampling=pb.request_pb2.SamplingParams(beam_width=2)),
+        caps,
+    )
+    assert err_partial is not None
+    assert err_partial.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert err_partial.field == "sampling.beam_width"
+
+    # beam_width_array=[2, 4] folds effective beam_width to 4 (matching VALUES{4}) and maps cleanly.
+    req_bwa = make_basic_request(
+        sampling=pb.request_pb2.SamplingParams(beam_width_array=[2, 4]),
+    )
+    assert validate_request(req_bwa, caps) is None
+    mapped_bwa = map_request(req_bwa, caps)
+    assert mapped_bwa.beam_width == 4
+    assert mapped_bwa.num_return_beams == 4
+    assert mapped_bwa.sampling_params.use_beam_search is True
+    assert mapped_bwa.sampling_params.best_of == 4
+    assert mapped_bwa.sampling_params.n == 4
+    assert mapped_bwa.sampling_params.beam_width_array == [2, 4]
+
+    # beam_width_array=[2, 4] + num_sequences=2 rejected as beam + n>1 conflict.
+    req_bwa_n2 = make_basic_request(
+        sampling=pb.request_pb2.SamplingParams(beam_width_array=[2, 4], num_sequences=2),
+    )
+    err_conflict = validate_request(req_bwa_n2, caps)
+    assert err_conflict is not None
+    assert err_conflict.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    assert err_conflict.field == "sampling.num_sequences"
+
+    # beam_width_array whose max is 2 (< VALUES{4}) is rejected on sampling.beam_width.
+    req_bwa_low = make_basic_request(
+        sampling=pb.request_pb2.SamplingParams(beam_width_array=[1, 2]),
+    )
+    err_low = validate_request(req_bwa_low, caps)
+    assert err_low is not None
+    assert err_low.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert err_low.field == "sampling.beam_width"
+
+    # Under beam search, output.logprobs=0 passes while output.logprobs=1 is rejected.
+    req_lp0 = make_basic_request(
+        sampling=pb.request_pb2.SamplingParams(beam_width=4),
+        output=pb.request_pb2.OutputOptions(logprobs=0),
+    )
+    assert validate_request(req_lp0, caps) is None
+    req_lp1 = make_basic_request(
+        sampling=pb.request_pb2.SamplingParams(beam_width=4),
+        output=pb.request_pb2.OutputOptions(logprobs=1),
+    )
+    err_lp1 = validate_request(req_lp1, caps)
+    assert err_lp1 is not None
+    assert err_lp1.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert err_lp1.field == "output.logprobs"
+
+    # Non-beam engine retains logprobs.max_top_k == 100 and supports top_p_decay.
+    caps_no_beam = build_capabilities(FakeLLM(max_beam_width=1))
+    assert caps_no_beam.logprobs.max_top_k == 100
+    assert caps_no_beam.sampling.top_p_decay.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_RANGE
+
+
+def test_cap07_cap09_and_speculative_decoding_capabilities() -> None:
+    """CAP-07 defaults context_logits=True on TorchLlmArgs; one-model spec gates logits/procs/bad_words."""
+    # Default FakeLLM has no gather_context_logits attr on args -> CAP-07 context_logits=True.
+    llm_default = FakeLLM()
+    assert not hasattr(llm_default.args, "gather_context_logits")
+    caps_default = build_capabilities(llm_default)
+    assert caps_default.outputs.context_logits is True
+    assert caps_default.outputs.generation_logits is True
+    assert caps_default.disagg.first_gen_logits is True
+    assert list(caps_default.proc.registered_names) == ["custom_bias", "boost_json"]
+
+    # One-model speculation disables context_logits, generation_logits, first_gen_logits, and proc names.
+    llm_one = FakeLLM(enable_one_model_spec=True)
+    caps_one = build_capabilities(llm_one)
+    assert caps_one.outputs.context_logits is False
+    assert caps_one.outputs.generation_logits is False
+    assert caps_one.disagg.first_gen_logits is False
+    assert list(caps_one.proc.registered_names) == []
+    assert caps_one.stop.bad_sequences is False
+    assert caps_one.stop.max_bad_sequence_len == 0
+
+    # One-model spec with fused advanced sampling + enable_penalty=True unlocks min_p, penalties, and
+    # bad_sequences capped at 16 tokens (and max_draft_len=None falls back to num_nextn_predict_layers).
+    llm_one_pen = FakeLLM(enable_one_model_spec=True)
+    llm_one_pen.args.speculative_config.max_draft_len = None
+    llm_one_pen.args.speculative_config.num_nextn_predict_layers = 4
+    llm_one_pen.args.speculative_config.advanced_sampling_mode.is_fused = True
+    llm_one_pen.args.speculative_config.enable_penalty = True
+    caps_one_pen = build_capabilities(llm_one_pen)
+    assert caps_one_pen.spec.max_draft_len == 4
+    assert caps_one_pen.sampling.min_p.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_RANGE
+    assert (
+        caps_one_pen.sampling.repetition_penalty.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_RANGE
+    )
+    assert caps_one_pen.sampling.logit_bias.supported is True
+    assert caps_one_pen.stop.bad_sequences is True
+    assert caps_one_pen.stop.max_bad_sequence_len == 16
+
+    # Bad word length <= 16 passes, length 17 rejected by max_bad_sequence_len.
+    req_bw_ok = make_basic_request(
+        stop=pb.request_pb2.StopParams(
+            end_id=2,
+            max_tokens=8,
+            bad_sequences=[pb.common_pb2.TokenSeq(tokens=[5] * 16)],
+        )
+    )
+    assert validate_request(req_bw_ok, caps_one_pen) is None
+    req_bw_long = make_basic_request(
+        stop=pb.request_pb2.StopParams(
+            end_id=2,
+            max_tokens=8,
+            bad_sequences=[pb.common_pb2.TokenSeq(tokens=[5] * 17)],
+        )
+    )
+    err_bw = validate_request(req_bw_long, caps_one_pen)
+    assert err_bw is not None
+    assert err_bw.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    assert err_bw.field == "stop.bad_sequences"
+
+    # NGRAM drafter maps to TWO_MODEL and disables top_p_decay/top_p_min/top_p_reset_ids.
+    llm_ngram = FakeLLM()
+    llm_ngram.args.speculative_config = types.SimpleNamespace(
+        mode="ngram",
+        max_draft_len=5,
+    )
+    caps_ngram = build_capabilities(llm_ngram)
+    assert caps_ngram.spec.mode == pb.capabilities_pb2.SPECULATIVE_MODE_TWO_MODEL
+    assert caps_ngram.spec.max_draft_len == 5
+    assert caps_ngram.sampling.top_p_decay.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_UNSUPPORTED
+    assert caps_ngram.sampling.top_p_min.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_UNSUPPORTED
+    assert (
+        caps_ngram.sampling.top_p_reset_ids.kind
+        == pb.capabilities_pb2.PARAM_DOMAIN_KIND_UNSUPPORTED
+    )
+
+    # SAVE_HIDDEN_STATES maps to SPECULATIVE_MODE_NONE with max_draft_len=0.
+    llm_shs = FakeLLM()
+    llm_shs.args.speculative_config = types.SimpleNamespace(
+        mode="save_hidden_states",
+        max_draft_len=4,
+    )
+    caps_shs = build_capabilities(llm_shs)
+    assert caps_shs.spec.mode == pb.capabilities_pb2.SPECULATIVE_MODE_NONE
+    assert caps_shs.spec.max_draft_len == 0
+
+
+def test_cap14_kv_events_discovery_hash_algo_and_image_routing() -> None:
+    """CAP-14 resolves endpoint_addr (IPv4/IPv6), streaming vs buffered mode/hash_algo, and VLM routing."""
+    # 1) Buffered mode (kv_events_streaming=False): KV_EVENTS_MODE_BOTH, buffer_max=1024, auto -> v1_block_key.
+    llm_buf = FakeLLM(kv_events_enabled=True, kv_events_streaming=False)
+    caps_buf = build_capabilities(llm_buf)
+    assert caps_buf.kv.events.mode == pb.capabilities_pb2.KV_EVENTS_MODE_BOTH
+    assert caps_buf.kv.events.buffer_max == 1024
+    assert caps_buf.kv.hash_algo == "v1_block_key"
+
+    # Explicit kv_cache_event_hash_algo in buffered V2 mode is preserved.
+    llm_buf.args.kv_cache_config.kv_cache_event_hash_algo = "v2_sha256_64"
+    assert build_capabilities(llm_buf).kv.hash_algo == "v2_sha256_64"
+
+    # 2) Streaming mode (kv_events_streaming=True): KV_EVENTS_MODE_NONE, buffer_max=0, hash_algo=v2_sha256_64,
+    #    and discovery endpoint_addr (both IPv4 and IPv6) resolves into KvEventSourceInfo.endpoint.
+    llm_stream = FakeLLM(kv_events_enabled=True, kv_events_streaming=True, disagg_backend=None)
+    llm_stream._executor.get_openengine_discovery = lambda: {
+        "sources": [
+            {
+                "transport": "zmq",
+                "encoding": "msgpack",
+                "schema_version": 1,
+                "endpoint_addr": {"protocol": "tcp", "host": "10.0.0.5", "port": 5557},
+                "topic": "kv",
+                "data_parallel_rank": 0,
+            },
+            {
+                "transport": "zmq",
+                "encoding": "msgpack",
+                "schema_version": 1,
+                "endpoint_addr": {"protocol": "tcp", "host": "2001:db8::1", "port": 5558},
+                "topic": "kv",
+                "dp_rank": 1,
+            },
+        ]
+    }
+    caps_stream = build_capabilities(llm_stream)
+    assert caps_stream.kv.events.mode == pb.capabilities_pb2.KV_EVENTS_MODE_NONE
+    assert caps_stream.kv.events.buffer_max == 0
+    assert caps_stream.kv.hash_algo == "v2_sha256_64"
+    assert len(caps_stream.kv.events.sources) == 2
+    assert caps_stream.kv.events.sources[0].endpoint == "tcp://10.0.0.5:5557"
+    assert caps_stream.kv.events.sources[0].dp_rank == 0
+    assert caps_stream.kv.events.sources[1].endpoint == "tcp://[2001:db8::1]:5558"
+    assert caps_stream.kv.events.sources[1].dp_rank == 1
+
+    # 3) Empty cache_transceiver_config(backend=None) means disagg disabled; _image_routing_version uses
+    #    top-level class model_type for composite VLM configs and requires publisher=="zmq".
+    class _CompositeQwen3VlConfig:
+        model_type = "qwen3_vl"
+
+        def __init__(self) -> None:
+            # Simulates an HF composite config whose __getattr__ delegates to text_config.
+            self.text_config = types.SimpleNamespace(model_type="qwen3")
+
+    llm_vlm = FakeLLM(
+        disagg_backend=None,
+        modalities=("image", "video"),
+        kv_events_enabled=True,
+        kv_events_streaming=True,
+    )
+    llm_vlm.image_routing_version = None  # Let CapabilitiesBuilder compute from config.
+    llm_vlm.args.cache_transceiver_config = types.SimpleNamespace(backend=None)
+    llm_vlm._hf_model_config = _CompositeQwen3VlConfig()
+    caps_vlm = build_capabilities(llm_vlm)
+    assert caps_vlm.disagg.transfer_backend == ""
+    assert list(caps_vlm.disagg.phases) == [pb.common_pb2.PHASE_AGGREGATED]
+    assert caps_vlm.mm.image_routing_version == 1
+
+    # Switching publisher away from "zmq" disables image_routing_version.
+    llm_vlm.args.kv_cache_config.kv_events_config.publisher = "null"
+    assert build_capabilities(llm_vlm).mm.image_routing_version == 0
+
+
+def test_cap18_trace_otlp_endpoint_and_cap19_admin_pairing() -> None:
+    """CAP-18 tracks otlp_traces_endpoint; CAP-19 requires paired methods and supports real LLM paths."""
+    llm_no_trace = FakeLLM(otlp_traces_endpoint=None)
+    assert build_capabilities(llm_no_trace).trace.engine_spans is False
+
+    llm_trace = FakeLLM(otlp_traces_endpoint="http://127.0.0.1:4318")
+    assert build_capabilities(llm_trace).trace.engine_spans is True
+
+    # CAP-19: missing stop_profile disables profile (all() pairing).
+    llm_half_prof = FakeLLM(enable_admin=True)
+    delattr(llm_half_prof, "stop_profile")
+    caps_half = CapabilitiesBuilder(
+        llm_half_prof,
+        admin_capabilities={"profile": True, "sleep_wakeup": True},
+    ).build()
+    assert caps_half.admin.profile is False
+    assert caps_half.admin.sleep_wakeup is True
+
+    # CAP-19: release+resume without sleep_config disables sleep_wakeup.
+    llm_no_sleep_cfg = FakeLLM(enable_admin=True)
+    llm_no_sleep_cfg.args.sleep_config = None
+    caps_no_sleep = CapabilitiesBuilder(
+        llm_no_sleep_cfg,
+        admin_capabilities={"sleep_wakeup": True},
+    ).build()
+    assert caps_no_sleep.admin.sleep_wakeup is False
+
+    # CAP-19: update_weights/reset_prefix_cache via collective_rpc+ray_worker_extension_cls,
+    # and truncate_kv via executor.resource_governor_queue even without direct methods.
+    llm_indirect = FakeLLM(enable_admin=True)
+    for attr in ("update_weights", "reset_prefix_cache", "truncate_kv_cache"):
+        delattr(llm_indirect, attr)
+    caps_indirect = CapabilitiesBuilder(
+        llm_indirect,
+        admin_capabilities={
+            "update_weights": True,
+            "reset_prefix_cache": True,
+            "truncate_kv": True,
+        },
+    ).build()
+    assert caps_indirect.admin.update_weights is True
+    assert caps_indirect.admin.reset_prefix_cache is True
+    assert caps_indirect.admin.truncate_kv is True
+
+    # Clearing ray_worker_extension_cls and resource_governor_queue turns those off.
+    llm_indirect.args.ray_worker_extension_cls = None
+    llm_indirect._executor.resource_governor_queue = None
+    caps_disabled = CapabilitiesBuilder(
+        llm_indirect,
+        admin_capabilities={
+            "update_weights": True,
+            "reset_prefix_cache": True,
+            "truncate_kv": True,
+        },
+    ).build()
+    assert caps_disabled.admin.update_weights is False
+    assert caps_disabled.admin.reset_prefix_cache is False
+    assert caps_disabled.admin.truncate_kv is False
+
+
+def test_vocab_bounds_and_multimodal_none_preprocessed_and_tensor_ref_checks() -> None:
+    """Validate token ID vocab bounds, MM NONE stray fields, PREPROCESSED invariants, and TensorRef meta."""
+    llm = FakeLLM(vocab_size=100, is_encoder_decoder=True, modalities=("image",))
+    caps = build_capabilities(llm)
+    limits = build_session_limits(capabilities=caps)
+
+    # Out-of-vocab token IDs rejected across encoder_input_tokens, end_id, pad_id, sequences, bad_sequences.
+    for kw, expected_field in (
+        ({"encoder_input_tokens": [100]}, "encoder_input_tokens"),
+        ({"end_id": 100}, "stop.end_id"),
+        ({"stop": pb.request_pb2.StopParams(end_id=2, pad_id=100)}, "stop.pad_id"),
+        (
+            {
+                "stop": pb.request_pb2.StopParams(
+                    end_id=2, sequences=[pb.common_pb2.TokenSeq(tokens=[1, 100])]
+                )
+            },
+            "stop.sequences",
+        ),
+        (
+            {
+                "stop": pb.request_pb2.StopParams(
+                    end_id=2, bad_sequences=[pb.common_pb2.TokenSeq(tokens=[1, 100])]
+                )
+            },
+            "stop.bad_sequences",
+        ),
+    ):
+        err = validate_request(make_basic_request(**kw), caps, limits)
+        assert err is not None, f"expected vocab rejection on {expected_field}"
+        assert err.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+        assert err.field == expected_field
+
+    # Stray MM fields under MULTIMODAL_MODE_NONE rejected.
+    req_none_stray = make_basic_request(
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_NONE,
+            media=[
+                pb.request_pb2.MediaItem(
+                    modality=pb.common_pb2.MODALITY_IMAGE,
+                    url="https://example.com/a.png",
+                )
+            ],
+        )
+    )
+    err_none = validate_request(req_none_stray, caps, limits)
+    assert err_none is not None
+    assert err_none.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    assert err_none.field == "mm"
+
+    # PREPROCESSED: mismatched run_positions / run_lengths rejected.
+    req_runs = make_basic_request(
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            items=[
+                pb.request_pb2.MultimodalItem(
+                    hash=b"\x01" * 32,
+                    run_positions=[0, 5],
+                    run_lengths=[4],
+                )
+            ],
+        )
+    )
+    err_runs = validate_request(req_runs, caps, limits)
+    assert err_runs is not None
+    assert err_runs.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    assert err_runs.field == "mm.items"
+
+    # PREPROCESSED: ModelInputSpec dtype & rank enforcement, plus TensorRef byte-length & BlobStore meta checks.
+    caps_strict = pb.capabilities_pb2.Capabilities()
+    caps_strict.CopyFrom(caps)
+    caps_strict.mm.max_items = 2
+    caps_strict.mm.model_input_names.append(
+        pb.capabilities_pb2.ModelInputSpec(
+            path="image.pv",
+            kind=pb.capabilities_pb2.MODEL_INPUT_VALUE_KIND_TENSOR,
+            dtype=pb.common_pb2.DTYPE_F32,
+            rank=2,
+        )
+    )
+
+    # Exceeding cap_mm.max_items rejected.
+    req_too_many = make_basic_request(
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            items=[
+                pb.request_pb2.MultimodalItem(hash=bytes([i]) * 32, position=i, length=1)
+                for i in range(3)
+            ],
+        )
+    )
+    err_many = validate_request(req_too_many, caps_strict, limits)
+    assert err_many is not None
+    assert err_many.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    assert err_many.field == "mm.items"
+
+    # Wrong dtype or rank against ModelInputSpec rejected with UNSUPPORTED.
+    req_bad_dtype = make_basic_request(
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            model_inputs=[
+                pb.request_pb2.ModelInput(
+                    path="image.pv",
+                    tensor=pb.common_pb2.TensorRef(
+                        dtype=pb.common_pb2.DTYPE_I32,
+                        shape=[1, 2],
+                        inline_bytes=b"\x00" * 8,
+                    ),
+                )
+            ],
+        )
+    )
+    err_dt = validate_request(req_bad_dtype, caps_strict, limits)
+    assert err_dt is not None and err_dt.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+
+    req_bad_rank = make_basic_request(
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            model_inputs=[
+                pb.request_pb2.ModelInput(
+                    path="image.pv",
+                    tensor=pb.common_pb2.TensorRef(
+                        dtype=pb.common_pb2.DTYPE_F32,
+                        shape=[2],
+                        inline_bytes=b"\x00" * 8,
+                    ),
+                )
+            ],
+        )
+    )
+    err_rk = validate_request(req_bad_rank, caps_strict, limits)
+    assert err_rk is not None and err_rk.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+
+    # Inline bytes size mismatch against shape*itemsize rejected.
+    req_bad_len = make_basic_request(
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            model_inputs=[
+                pb.request_pb2.ModelInput(
+                    path="image.pv",
+                    tensor=pb.common_pb2.TensorRef(
+                        dtype=pb.common_pb2.DTYPE_F32,
+                        shape=[1, 2],
+                        inline_bytes=b"\x00" * 4,
+                    ),
+                )
+            ],
+        )
+    )
+    err_len = validate_request(req_bad_len, caps_strict, limits)
+    assert err_len is not None and err_len.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+
+    # BlobStore metadata-only lookup (get_blob_meta) validates size & digest without calling get_bytes.
+    store = BlobStore()
+    good_blob = store.put_blob(11, b"\x00" * 8)
+
+    class _MetaOnlyStore:
+        def __init__(self, inner: BlobStore) -> None:
+            self._inner = inner
+            self.meta_calls = 0
+
+        def get_blob_meta(self, blob_id: int, *, session_id: int | None = None) -> tuple[int, str]:
+            self.meta_calls += 1
+            return self._inner.get_blob_meta(blob_id, session_id=session_id)
+
+        def get_bytes(self, blob_id: int, *, session_id: int | None = None) -> bytes:
+            raise AssertionError("validate_request must use get_blob_meta, not get_bytes")
+
+    meta_store = _MetaOnlyStore(store)
+    req_blob_ok = make_basic_request(
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            model_inputs=[
+                pb.request_pb2.ModelInput(
+                    path="image.pv",
+                    tensor=pb.common_pb2.TensorRef(
+                        dtype=pb.common_pb2.DTYPE_F32,
+                        shape=[1, 2],
+                        blob=good_blob,
+                    ),
+                )
+            ],
+        )
+    )
+    assert (
+        validate_request(req_blob_ok, caps_strict, limits, blob_store=meta_store, session_id=11)
+        is None
+    )
+    assert meta_store.meta_calls == 1
+
+    # Tampered blob digest rejected.
+    bad_digest_blob = pb.common_pb2.BlobLocation()
+    bad_digest_blob.CopyFrom(good_blob)
+    bad_digest_blob.digest = b"\xff" * 32
+    req_bad_digest = make_basic_request(
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            model_inputs=[
+                pb.request_pb2.ModelInput(
+                    path="image.pv",
+                    tensor=pb.common_pb2.TensorRef(
+                        dtype=pb.common_pb2.DTYPE_F32,
+                        shape=[1, 2],
+                        blob=bad_digest_blob,
+                    ),
+                )
+            ],
+        )
+    )
+    err_dig = validate_request(
+        req_bad_digest, caps_strict, limits, blob_store=meta_store, session_id=11
+    )
+    assert err_dig is not None and err_dig.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+
+
+def test_request_mapper_r1_fixes_disagg_kv_hints_logits_proc_cuda_ipc_and_outputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression coverage for C5 R1 fixes: UsageInfo ctx_usage, handoff max_tokens/mRoPE, kv_hints, etc."""
+    llm = FakeLLM(disagg_backend="nixl", max_seq_len=64, modalities=("image",))
+    caps = CapabilitiesBuilder(
+        llm,
+        enable_cuda_ipc=True,
+        additional_outputs=[
+            pb.capabilities_pb2.AdditionalOutputSpec(
+                name="h1",
+                axis=pb.capabilities_pb2.ADDITIONAL_OUTPUT_AXIS_CONTEXT,
+                dtype=pb.common_pb2.DTYPE_F32,
+            ),
+            pb.capabilities_pb2.AdditionalOutputSpec(
+                name="h2",
+                axis=pb.capabilities_pb2.ADDITIONAL_OUTPUT_AXIS_GENERATION,
+                dtype=pb.common_pb2.DTYPE_F32,
+            ),
+        ],
+    ).build()
+
+    # 1) Unknown KvTransferMode rejected by both validate_request and map_request.
+    req_bad_tmode = make_basic_request(
+        kv=pb.request_pb2.KvParams(
+            retention=pb.request_pb2.KvRetention(decode_priority=50, transfer_mode=99)
+        )
+    )
+    err_tm = validate_request(req_bad_tmode, caps)
+    assert err_tm is not None
+    assert err_tm.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert err_tm.field == "kv.retention.transfer_mode"
+    with pytest.raises(ValueError, match="transfer_mode"):
+        map_request(req_bad_tmode, caps)
+
+    # 2) Disagg ctx_usage emits canonical UsageInfo schema; handoff.effective_max_tokens honored & validated;
+    #    handoff.multimodal mRoPE fields map to mrope_position_ids_handle / mrope_position_deltas_handle.
+    mrope_ids = pb.common_pb2.InlineTensor(
+        dtype=pb.common_pb2.DTYPE_I32,
+        shape=[3, 4],
+        data=b"\x01\x00\x00\x00" * 12,
+    )
+    mrope_deltas = pb.common_pb2.InlineTensor(
+        dtype=pb.common_pb2.DTYPE_I32,
+        shape=[1, 1],
+        data=b"\x02\x00\x00\x00",
+    )
+    kv_ho = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=777,
+        ctx_endpoint="127.0.0.1:9000",
+        effective_max_tokens=pb.disagg_pb2.EffectiveMaxTokens(value=12, clamped=True),
+        multimodal=pb.disagg_pb2.MultimodalHandoff(
+            positions=[1],
+            lengths=[2],
+            mrope_position_ids=mrope_ids,
+            mrope_position_deltas=mrope_deltas,
+        ),
+        engine_state=b"opaque-eng-state",
+    )
+    req_gen = make_basic_request(
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        prompt_tokens=[10, 20, 30, 40],
+        max_tokens=30,
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=777,
+            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=kv_ho.SerializeToString()),
+            prefill_usage=pb.common_pb2.PrefillUsage(prompt_tokens=4, cached_tokens=2),
+        ),
+    )
+    assert validate_request(req_gen, caps) is None
+    mapped_gen = map_request(req_gen, caps)
+    assert mapped_gen.effective_max_tokens == 12
+    assert mapped_gen.max_tokens_clamped is True
+    assert mapped_gen.sampling_params.max_tokens == 12
+    dp_mapped = mapped_gen.disaggregated_params
+    assert dp_mapped is not None
+    assert dp_mapped.ctx_usage == {
+        "prompt_tokens": 4,
+        "completion_tokens": 0,
+        "total_tokens": 4,
+        "prompt_tokens_details": {"cached_tokens": 2},
+    }
+    assert dp_mapped.multimodal_positions == [1]
+    assert dp_mapped.multimodal_lengths == [2]
+    assert dp_mapped.mrope_position_ids_handle is not None
+    assert dp_mapped.mrope_position_deltas_handle is not None
+    if hasattr(dp_mapped, "engine_state"):
+        assert dp_mapped.engine_state == b"opaque-eng-state"
+
+    # Handoff effective_max_tokens exceeding local derived limit (64 - 4 = 60) -> PEER_INCOMPATIBLE / ValueError.
+    kv_ho_big = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=778,
+        ctx_endpoint="127.0.0.1:9000",
+        effective_max_tokens=pb.disagg_pb2.EffectiveMaxTokens(value=61, clamped=False),
+    )
+    req_gen_big = make_basic_request(
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        prompt_tokens=[10, 20, 30, 40],
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=778,
+            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=kv_ho_big.SerializeToString()),
+        ),
+    )
+    err_peer = validate_request(req_gen_big, caps)
+    assert err_peer is not None
+    assert err_peer.code == pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE
+    assert err_peer.field == "stop.max_tokens"
+    with pytest.raises(ValueError, match="effective_max_tokens"):
+        map_request(req_gen_big, caps)
+
+    # Partial mRoPE (ids without deltas) rejected by map_request.
+    kv_ho_partial_mrope = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=779,
+        ctx_endpoint="127.0.0.1:9000",
+        multimodal=pb.disagg_pb2.MultimodalHandoff(mrope_position_ids=mrope_ids),
+    )
+    req_partial_mrope = make_basic_request(
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=779,
+            handoff=pb.disagg_pb2.SignedHandoff(
+                handoff_bytes=kv_ho_partial_mrope.SerializeToString()
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match="mrope_position_ids"):
+        map_request(req_partial_mrope, caps)
+
+    # 3) kv.hints extra_fields cannot clobber typed protobuf fields; malformed JSON raises ValueError.
+    req_hints = make_basic_request(
+        kv=pb.request_pb2.KvParams(
+            hints=pb.request_pb2.KvHints(
+                protocol_version="0.1",
+                message_id="real-msg-id",
+                extra_fields=json.dumps(
+                    {
+                        "protocol_version": "spoofed",
+                        "message_id": "spoofed-id",
+                        "actions": [],
+                        "custom_top": 123,
+                    }
+                ).encode("utf-8"),
+                actions=[
+                    pb.request_pb2.KvHintAction(
+                        action_id="a1",
+                        action_type="pin",
+                        action_version="1",
+                        payload=json.dumps({"ttl": 5}).encode("utf-8"),
+                        extra_fields=json.dumps(
+                            {
+                                "action_id": "spoofed-a",
+                                "action_type": "evict",
+                                "payload": {"ttl": 999},
+                                "custom_act": True,
+                            }
+                        ).encode("utf-8"),
+                    )
+                ],
+            )
+        )
+    )
+    mapped_hints = map_request(req_hints, caps)
+    assert mapped_hints.kv_hints is not None
+    hints_dict: dict[str, object] = (
+        mapped_hints.kv_hints
+        if isinstance(mapped_hints.kv_hints, dict)
+        else mapped_hints.kv_hints.model_dump()  # type: ignore[union-attr]
+    )
+    assert hints_dict["protocol_version"] == "0.1"
+    assert hints_dict["message_id"] == "real-msg-id"
+    assert hints_dict["custom_top"] == 123
+    actions_list = hints_dict["actions"]
+    assert isinstance(actions_list, list) and len(actions_list) == 1
+    assert actions_list[0]["action_id"] == "a1"
+    assert actions_list[0]["action_type"] == "pin"
+    assert actions_list[0]["payload"] == {"ttl": 5}
+    assert actions_list[0]["custom_act"] is True
+
+    # When admit_kv_hints rejects an envelope by returning None, map_request honors None.
+    kv_hints_pkg = types.ModuleType("tensorrt_llm.kv_hints")
+    kv_hints_proto = types.ModuleType("tensorrt_llm.kv_hints.protocol")
+    kv_hints_proto.admit_kv_hints = lambda _env: None  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.kv_hints", kv_hints_pkg)
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.kv_hints.protocol", kv_hints_proto)
+    assert map_request(req_hints, caps).kv_hints is None
+    monkeypatch.delitem(sys.modules, "tensorrt_llm.kv_hints.protocol")
+    monkeypatch.delitem(sys.modules, "tensorrt_llm.kv_hints")
+
+    req_bad_hints_json = make_basic_request(
+        kv=pb.request_pb2.KvParams(
+            hints=pb.request_pb2.KvHints(
+                protocol_version="0.1",
+                message_id="m-bad",
+                extra_fields=b"{not-json",
+            )
+        )
+    )
+    with pytest.raises(ValueError, match="kv.hints.extra_fields"):
+        map_request(req_bad_hints_json, caps)
+
+    # 4) logits_processors: unregistered name raises ValueError; callable does NOT set batched flag;
+    #    "default" sets apply_batched_logits_processor=True.
+    req_lp_missing = make_basic_request(logits_processors=["custom_bias"])
+    with pytest.raises(ValueError, match="logits_processor_registry"):
+        map_request(req_lp_missing, caps)
+
+    def _per_req_proc(
+        req_id: int, logits: object, token_ids: object, stream: object, client_id: object
+    ) -> None:
+        del req_id, logits, token_ids, stream, client_id
+
+    mapped_per_req = map_request(
+        req_lp_missing, caps, logits_processor_registry={"custom_bias": _per_req_proc}
+    )
+    assert mapped_per_req.sampling_params.logits_processor is _per_req_proc
+    assert mapped_per_req.sampling_params.apply_batched_logits_processor is False
+
+    req_lp_default = make_basic_request(logits_processors=["default"])
+    mapped_batched = map_request(req_lp_default, caps)
+    assert mapped_batched.sampling_params.apply_batched_logits_processor is True
+
+    # 5) CUDA IPC zero-copy short-circuits before BlobStore.resolve_tensor_ref_bytes.
+    import tensorrt_llm.grpc.engine.request_mapper as rm_mod
+
+    sentinel_gpu_tensor = object()
+    ipc_calls: list[int] = []
+
+    def _fake_open_cuda_ipc(ref: object, *, max_bytes: int) -> object:
+        del ref
+        ipc_calls.append(max_bytes)
+        return sentinel_gpu_tensor
+
+    class _NoResolveBlobStore(BlobStore):
+        def resolve_tensor_ref_bytes(
+            self, *args: object, **kwargs: object
+        ) -> tuple[int, list[int], bytes]:
+            raise AssertionError("CUDA IPC must short-circuit before resolve_tensor_ref_bytes")
+
+    monkeypatch.setattr(rm_mod, "_open_cuda_ipc_ref", _fake_open_cuda_ipc)
+    ipc_store = _NoResolveBlobStore(enable_cuda_ipc=True)
+    req_ipc = make_basic_request(
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            model_inputs=[
+                pb.request_pb2.ModelInput(
+                    path="image.pixel_values",
+                    tensor=pb.common_pb2.TensorRef(
+                        dtype=pb.common_pb2.DTYPE_F32,
+                        shape=[2],
+                        cuda_ipc=pb.common_pb2.CudaIpcLocation(
+                            mem_handle=b"\x01" * 64, offset=0, size=8
+                        ),
+                    ),
+                )
+            ],
+        )
+    )
+    assert validate_request(req_ipc, caps) is None
+    mapped_ipc = map_request(req_ipc, caps, blob_store=ipc_store)
+    assert mapped_ipc.multimodal_input is not None
+    assert mapped_ipc.multimodal_input.model_inputs["image.pixel_values"] is sentinel_gpu_tensor
+    assert len(ipc_calls) == 1
+
+    # 6) additional_outputs deduplicated preserving order; logprobs==0 sets simple_format flags.
+    req_dedup = make_basic_request(
+        output=pb.request_pb2.OutputOptions(
+            logprobs=0,
+            logprob_rank=False,
+            prompt_logprobs=0,
+            prompt_logprob_rank=False,
+            tensors=pb.request_pb2.TensorOutputRequest(
+                additional_context=["h1", "h1", "h2"],
+                additional_generation=["h2", "h1", "h2"],
+            ),
+        )
+    )
+    mapped_dedup = map_request(req_dedup, caps)
+    assert mapped_dedup.want_additional_context == ["h1", "h2"]
+    assert mapped_dedup.want_additional_generation == ["h2", "h1"]
+    assert mapped_dedup.sampling_params.additional_model_outputs == ["h1", "h2"]
+    assert getattr(mapped_dedup.sampling_params, "logprobs_simple_format", None) is True
+    assert getattr(mapped_dedup.sampling_params, "prompt_logprobs_simple_format", None) is True

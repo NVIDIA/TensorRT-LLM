@@ -5,14 +5,16 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import inspect
 import json
 import logging
+import math
 import os
 import threading
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 
 import grpc
 from google.protobuf.message import Message as ProtoMessage
@@ -31,6 +33,39 @@ _DEFAULT_ITER_STATS_BUFFER = 1000
 _DEFAULT_KV_EVENTS_BUFFER = 4096
 # Inline threshold for Admin.GetMemoryReport before falling back to BlobStore (4 MiB).
 _MAX_INLINE_MEMORY_REPORT_BYTES = 4 * 1024 * 1024
+
+_KV_ITER_STATS_KEYS: tuple[str, ...] = (
+    "kvCacheIterationStats",
+    "kvCacheIterationStatsByPoolGroup",
+    "kvCacheIterationStatsByColdPoolGroup",
+    "kvCacheIterationStatsByLifecycle",
+    "kvCacheStorageStats",
+    "kvCacheLevelTiers",
+    "kvCacheNumConversations",
+    "iterSuspendedRequests",
+    "iterResumedRequests",
+    "iterDiskPrefetchBlocks",
+    "iterCachedTokensByLevel",
+    "iterConnectorCachedTokens",
+    "iterAlignmentForfeitedConnectorTokens",
+    "iterAlignmentForfeitedRecomputedTokens",
+)
+
+_DEFAULT_RUNTIME_SLEEP_TAGS: tuple[str, ...] = (
+    "sampler",
+    "drafter",
+    "guided_decoder",
+    "spec_resource_manager",
+    "model_extra",
+    "executor_extra",
+    "kv_cache",
+    "model",
+    "draft_model",
+    "model_weights",
+    "draft_model_weights",
+)
+
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 
 _ADMIN_COMMAND_TO_CAP_FIELD: dict[str, str] = {
     "start_profile": "profile",
@@ -197,185 +232,252 @@ async def _maybe_call(fn: Callable[..., object], *args: object, **kwargs: object
     return res
 
 
+def _first_present(mapping: Mapping[str, object], *keys: str) -> object | None:
+    """Return the first non-None value for ``keys`` in ``mapping``."""
+    for key in keys:
+        val = mapping.get(key)
+        if val is not None:
+            return val
+    return None
+
+
+def _get_int(mapping: Mapping[str, object], *keys: str, default: int = 0) -> int:
+    val = _first_present(mapping, *keys)
+    if val is None or isinstance(val, bool):
+        return int(val) if isinstance(val, bool) else default
+    if isinstance(val, (int, float, str)):
+        return int(val)
+    return default
+
+
+def _get_float(mapping: Mapping[str, object], *keys: str, default: float = 0.0) -> float:
+    val = _first_present(mapping, *keys)
+    if val is None:
+        return default
+    if isinstance(val, (int, float, str)):
+        return float(val)
+    return default
+
+
+def _parse_timestamp_to_unix_ms(raw_ts: object) -> int:
+    """Parse a native IterationStats timestamp string into unix milliseconds (0 if unparsable)."""
+    if not isinstance(raw_ts, str):
+        return 0
+    ts_str = raw_ts.strip()
+    if not ts_str:
+        return 0
+    for fmt in ("%m-%d-%Y %H:%M:%S.%f", "%m-%d-%Y %H:%M:%S"):
+        try:
+            return int(datetime.datetime.strptime(ts_str, fmt).timestamp() * 1000)
+        except ValueError:
+            continue
+    try:
+        iso_str = ts_str[:-1] + "+00:00" if ts_str.endswith("Z") else ts_str
+        return int(datetime.datetime.fromisoformat(iso_str).timestamp() * 1000)
+    except ValueError:
+        return 0
+
+
+def _flatten_startup_metrics(
+    raw_metrics: Mapping[object, object],
+    out: dict[str, float],
+    *,
+    prefix: str = "",
+) -> None:
+    """Recursively flatten nested startup_metrics dicts into millisecond float entries."""
+    for raw_key, raw_val in raw_metrics.items():
+        key = str(raw_key)
+        full_key = f"{prefix}.{key}" if prefix else key
+        if isinstance(raw_val, Mapping):
+            _flatten_startup_metrics(raw_val, out, prefix=full_key)
+            continue
+        if isinstance(raw_val, bool):
+            continue
+        if not isinstance(raw_val, (int, float)):
+            continue
+        val = float(raw_val)
+        if not math.isfinite(val):
+            continue
+        if full_key.endswith("_seconds"):
+            out[full_key[:-8] + "_ms"] = val * 1000.0
+        else:
+            out[full_key] = val
+
+
+def _build_kv_cache_stats(kv_raw: Mapping[str, object]) -> ProtoMessage:
+    return pb.stats_pb2.KvCacheStats(
+        max_num_blocks=_get_int(kv_raw, "maxNumBlocks", "max_num_blocks"),
+        free_num_blocks=_get_int(kv_raw, "freeNumBlocks", "free_num_blocks"),
+        used_num_blocks=_get_int(kv_raw, "usedNumBlocks", "used_num_blocks"),
+        tokens_per_block=_get_int(kv_raw, "tokensPerBlock", "tokens_per_block"),
+        alloc_total_blocks=_get_int(kv_raw, "allocTotalBlocks", "alloc_total_blocks"),
+        alloc_new_blocks=_get_int(kv_raw, "allocNewBlocks", "alloc_new_blocks"),
+        reused_blocks=_get_int(kv_raw, "reusedBlocks", "reused_blocks"),
+        missed_blocks=_get_int(kv_raw, "missedBlocks", "missed_blocks"),
+        cache_hit_rate=_get_float(kv_raw, "cacheHitRate", "cache_hit_rate"),
+    )
+
+
 def _convert_iteration_stat(raw: object) -> ProtoMessage:
     """Convert either a native dict/object or an already-built ``stats_pb2.IterationStats``."""
     if isinstance(raw, pb.stats_pb2.IterationStats):
         return raw
     if isinstance(raw, str):
         raw = json.loads(raw)
+    elif not isinstance(raw, dict):
+        to_dict = getattr(raw, "to_dict", None)
+        to_json_str = getattr(raw, "to_json_str", None)
+        if callable(to_dict):
+            raw = to_dict()
+        elif callable(to_json_str):
+            raw = json.loads(str(to_json_str()))
     if not isinstance(raw, dict):
         return pb.stats_pb2.IterationStats(iter=int(getattr(raw, "iter", 0) or 0))
 
+    raw_ts_ns = raw.get("timestamp_ns")
+    timestamp_ns = int(raw_ts_ns) if raw_ts_ns is not None else time.monotonic_ns()
+
+    raw_wall_ms = raw.get("wall_time_unix_ms")
+    if raw_wall_ms is not None:
+        wall_time_unix_ms = int(raw_wall_ms)
+    else:
+        wall_time_unix_ms = _parse_timestamp_to_unix_ms(raw.get("timestamp"))
+
     msg = pb.stats_pb2.IterationStats(
-        iter=int(raw.get("iter", 0) or 0),
-        timestamp_ns=int(raw.get("timestamp_ns", time.monotonic_ns()) or 0),
-        wall_time_unix_ms=int(raw.get("wall_time_unix_ms", 0) or 0),
-        iter_latency_ms=float(raw.get("iterLatencyMS", raw.get("iter_latency_ms", 0.0)) or 0.0),
-        new_active_requests_queue_latency_ms=float(
-            raw.get(
-                "newActiveRequestsQueueLatencyMS",
-                raw.get("new_active_requests_queue_latency_ms", 0.0),
-            )
-            or 0.0
+        iter=_get_int(raw, "iter"),
+        timestamp_ns=timestamp_ns,
+        wall_time_unix_ms=wall_time_unix_ms,
+        iter_latency_ms=_get_float(raw, "iterLatencyMS", "iter_latency_ms"),
+        new_active_requests_queue_latency_ms=_get_float(
+            raw,
+            "newActiveRequestsQueueLatencyMS",
+            "new_active_requests_queue_latency_ms",
         ),
-        num_new_active_requests=int(
-            raw.get("numNewActiveRequests", raw.get("num_new_active_requests", 0)) or 0
+        num_new_active_requests=_get_int(raw, "numNewActiveRequests", "num_new_active_requests"),
+        num_active_requests=_get_int(raw, "numActiveRequests", "num_active_requests"),
+        num_queued_requests=_get_int(raw, "numQueuedRequests", "num_queued_requests"),
+        num_completed_requests=_get_int(raw, "numCompletedRequests", "num_completed_requests"),
+        max_num_active_requests=_get_int(raw, "maxNumActiveRequests", "max_num_active_requests"),
+        max_batch_size_static=_get_int(raw, "maxBatchSizeStatic", "max_batch_size_static"),
+        max_batch_size_tuner_recommended=_get_int(
+            raw,
+            "maxBatchSizeTunerRecommended",
+            "max_batch_size_tuner_recommended",
         ),
-        num_active_requests=int(
-            raw.get("numActiveRequests", raw.get("num_active_requests", 0)) or 0
+        max_batch_size_runtime=_get_int(raw, "maxBatchSizeRuntime", "max_batch_size_runtime"),
+        max_num_tokens_static=_get_int(raw, "maxNumTokensStatic", "max_num_tokens_static"),
+        max_num_tokens_tuner_recommended=_get_int(
+            raw,
+            "maxNumTokensTunerRecommended",
+            "max_num_tokens_tuner_recommended",
         ),
-        num_queued_requests=int(
-            raw.get("numQueuedRequests", raw.get("num_queued_requests", 0)) or 0
-        ),
-        num_completed_requests=int(
-            raw.get("numCompletedRequests", raw.get("num_completed_requests", 0)) or 0
-        ),
-        max_num_active_requests=int(
-            raw.get("maxNumActiveRequests", raw.get("max_num_active_requests", 0)) or 0
-        ),
-        max_batch_size_static=int(
-            raw.get("maxBatchSizeStatic", raw.get("max_batch_size_static", 0)) or 0
-        ),
-        max_batch_size_tuner_recommended=int(
-            raw.get(
-                "maxBatchSizeTunerRecommended",
-                raw.get("max_batch_size_tuner_recommended", 0),
-            )
-            or 0
-        ),
-        max_batch_size_runtime=int(
-            raw.get("maxBatchSizeRuntime", raw.get("max_batch_size_runtime", 0)) or 0
-        ),
-        max_num_tokens_static=int(
-            raw.get("maxNumTokensStatic", raw.get("max_num_tokens_static", 0)) or 0
-        ),
-        max_num_tokens_tuner_recommended=int(
-            raw.get(
-                "maxNumTokensTunerRecommended",
-                raw.get("max_num_tokens_tuner_recommended", 0),
-            )
-            or 0
-        ),
-        max_num_tokens_runtime=int(
-            raw.get("maxNumTokensRuntime", raw.get("max_num_tokens_runtime", 0)) or 0
-        ),
-        gpu_mem_usage_bytes=int(raw.get("gpuMemUsage", raw.get("gpu_mem_usage_bytes", 0)) or 0),
-        cpu_mem_usage_bytes=int(raw.get("cpuMemUsage", raw.get("cpu_mem_usage_bytes", 0)) or 0),
-        pinned_mem_usage_bytes=int(
-            raw.get("pinnedMemUsage", raw.get("pinned_mem_usage_bytes", 0)) or 0
-        ),
+        max_num_tokens_runtime=_get_int(raw, "maxNumTokensRuntime", "max_num_tokens_runtime"),
+        gpu_mem_usage_bytes=_get_int(raw, "gpuMemUsage", "gpu_mem_usage_bytes"),
+        cpu_mem_usage_bytes=_get_int(raw, "cpuMemUsage", "cpu_mem_usage_bytes"),
+        pinned_mem_usage_bytes=_get_int(raw, "pinnedMemUsage", "pinned_mem_usage_bytes"),
     )
 
-    kv_raw = raw.get("kvCacheStats") or raw.get("kv")
+    kv_raw = _first_present(raw, "kvCacheStats", "kv")
     if isinstance(kv_raw, dict):
-        msg.kv.CopyFrom(
-            pb.stats_pb2.KvCacheStats(
-                max_num_blocks=int(
-                    kv_raw.get("maxNumBlocks", kv_raw.get("max_num_blocks", 0)) or 0
+        msg.kv.CopyFrom(_build_kv_cache_stats(kv_raw))
+
+    cross_kv_raw = _first_present(raw, "crossKvCacheStats", "cross_kv")
+    if isinstance(cross_kv_raw, dict):
+        msg.cross_kv.CopyFrom(_build_kv_cache_stats(cross_kv_raw))
+
+    static_raw = _first_present(raw, "staticBatchingStats", "static_batching")
+    if isinstance(static_raw, dict):
+        msg.static_batching.CopyFrom(
+            pb.stats_pb2.StaticBatchingStats(
+                num_scheduled_requests=_get_int(
+                    static_raw, "numScheduledRequests", "num_scheduled_requests"
                 ),
-                free_num_blocks=int(
-                    kv_raw.get("freeNumBlocks", kv_raw.get("free_num_blocks", 0)) or 0
+                num_context_requests=_get_int(
+                    static_raw, "numContextRequests", "num_context_requests"
                 ),
-                used_num_blocks=int(
-                    kv_raw.get("usedNumBlocks", kv_raw.get("used_num_blocks", 0)) or 0
-                ),
-                tokens_per_block=int(
-                    kv_raw.get("tokensPerBlock", kv_raw.get("tokens_per_block", 0)) or 0
-                ),
-                alloc_total_blocks=int(
-                    kv_raw.get("allocTotalBlocks", kv_raw.get("alloc_total_blocks", 0)) or 0
-                ),
-                alloc_new_blocks=int(
-                    kv_raw.get("allocNewBlocks", kv_raw.get("alloc_new_blocks", 0)) or 0
-                ),
-                reused_blocks=int(kv_raw.get("reusedBlocks", kv_raw.get("reused_blocks", 0)) or 0),
-                missed_blocks=int(kv_raw.get("missedBlocks", kv_raw.get("missed_blocks", 0)) or 0),
-                cache_hit_rate=float(
-                    kv_raw.get("cacheHitRate", kv_raw.get("cache_hit_rate", 0.0)) or 0.0
-                ),
+                num_ctx_tokens=_get_int(static_raw, "numCtxTokens", "num_ctx_tokens"),
+                num_gen_tokens=_get_int(static_raw, "numGenTokens", "num_gen_tokens"),
+                empty_gen_slots=_get_int(static_raw, "emptyGenSlots", "empty_gen_slots"),
             )
         )
 
-    ifb_raw = raw.get("inflightBatchingStats") or raw.get("inflight_batching")
+    ifb_raw = _first_present(raw, "inflightBatchingStats", "inflight_batching")
     if isinstance(ifb_raw, dict):
         msg.inflight_batching.CopyFrom(
             pb.stats_pb2.InflightBatchingStats(
-                num_scheduled_requests=int(
-                    ifb_raw.get("numScheduledRequests", ifb_raw.get("num_scheduled_requests", 0))
-                    or 0
+                num_scheduled_requests=_get_int(
+                    ifb_raw, "numScheduledRequests", "num_scheduled_requests"
                 ),
-                num_context_requests=int(
-                    ifb_raw.get("numContextRequests", ifb_raw.get("num_context_requests", 0)) or 0
+                num_context_requests=_get_int(
+                    ifb_raw, "numContextRequests", "num_context_requests"
                 ),
-                num_gen_requests=int(
-                    ifb_raw.get("numGenRequests", ifb_raw.get("num_gen_requests", 0)) or 0
+                num_gen_requests=_get_int(ifb_raw, "numGenRequests", "num_gen_requests"),
+                num_paused_requests=_get_int(ifb_raw, "numPausedRequests", "num_paused_requests"),
+                num_ctx_tokens=_get_int(ifb_raw, "numCtxTokens", "num_ctx_tokens"),
+                micro_batch_id=_get_int(ifb_raw, "microBatchId", "micro_batch_id"),
+                avg_num_decoded_tokens_per_iter=_get_float(
+                    ifb_raw,
+                    "avgNumDecodedTokensPerIter",
+                    "avg_num_decoded_tokens_per_iter",
                 ),
-                num_paused_requests=int(
-                    ifb_raw.get("numPausedRequests", ifb_raw.get("num_paused_requests", 0)) or 0
+                num_ctx_kv_tokens=_get_int(ifb_raw, "numCtxKvTokens", "num_ctx_kv_tokens"),
+                num_gen_kv_tokens=_get_int(ifb_raw, "numGenKvTokens", "num_gen_kv_tokens"),
+                num_queued_context_requests=_get_int(
+                    ifb_raw, "numQueuedContextRequests", "num_queued_context_requests"
                 ),
-                num_ctx_tokens=int(
-                    ifb_raw.get("numCtxTokens", ifb_raw.get("num_ctx_tokens", 0)) or 0
+                num_queued_ctx_tokens=_get_int(
+                    ifb_raw, "numQueuedCtxTokens", "num_queued_ctx_tokens"
                 ),
-                micro_batch_id=int(
-                    ifb_raw.get("microBatchId", ifb_raw.get("micro_batch_id", 0)) or 0
+                num_queued_gen_requests=_get_int(
+                    ifb_raw, "numQueuedGenRequests", "num_queued_gen_requests"
                 ),
-                avg_num_decoded_tokens_per_iter=float(
-                    ifb_raw.get(
-                        "avgNumDecodedTokensPerIter",
-                        ifb_raw.get("avg_num_decoded_tokens_per_iter", 0.0),
-                    )
-                    or 0.0
+                num_queued_gen_kv_tokens=_get_int(
+                    ifb_raw, "numQueuedGenKvTokens", "num_queued_gen_kv_tokens"
                 ),
+                num_paused_kv_tokens=_get_int(ifb_raw, "numPausedKvTokens", "num_paused_kv_tokens"),
             )
         )
 
-    spec_raw = raw.get("specDecodingStats") or raw.get("spec_decoding")
+    spec_raw = _first_present(raw, "specDecodingStats", "spec_decoding")
     if isinstance(spec_raw, dict):
         msg.spec_decoding.CopyFrom(
             pb.stats_pb2.IterSpecDecodingStats(
-                num_draft_tokens=int(
-                    spec_raw.get("numDraftTokens", spec_raw.get("num_draft_tokens", 0)) or 0
+                num_draft_tokens=_get_int(spec_raw, "numDraftTokens", "num_draft_tokens"),
+                num_accepted_tokens=_get_int(spec_raw, "numAcceptedTokens", "num_accepted_tokens"),
+                num_requests_with_draft_tokens=_get_int(
+                    spec_raw,
+                    "numRequestsWithDraftTokens",
+                    "num_requests_with_draft_tokens",
                 ),
-                num_accepted_tokens=int(
-                    spec_raw.get("numAcceptedTokens", spec_raw.get("num_accepted_tokens", 0)) or 0
-                ),
-                num_requests_with_draft_tokens=int(
-                    spec_raw.get(
-                        "numRequestsWithDraftTokens",
-                        spec_raw.get("num_requests_with_draft_tokens", 0),
-                    )
-                    or 0
-                ),
-                acceptance_length=float(
-                    spec_raw.get("acceptanceLength", spec_raw.get("acceptance_length", 0.0)) or 0.0
-                ),
-                iter_latency_ms=float(
-                    spec_raw.get("iterLatencyMS", spec_raw.get("iter_latency_ms", 0.0)) or 0.0
-                ),
-                draft_overhead=float(
-                    spec_raw.get("draftOverhead", spec_raw.get("draft_overhead", 0.0)) or 0.0
-                ),
+                acceptance_length=_get_float(spec_raw, "acceptanceLength", "acceptance_length"),
+                iter_latency_ms=_get_float(spec_raw, "iterLatencyMS", "iter_latency_ms"),
+                draft_overhead=_get_float(spec_raw, "draftOverhead", "draft_overhead"),
             )
         )
 
-    if raw.get("hostStepTimeMS") is not None or raw.get("host_step_ms") is not None:
-        msg.host_step_ms = float(raw.get("hostStepTimeMS", raw.get("host_step_ms")))
-    if raw.get("prevDeviceStepTimeMS") is not None or raw.get("prev_device_step_ms") is not None:
-        msg.prev_device_step_ms = float(
-            raw.get("prevDeviceStepTimeMS", raw.get("prev_device_step_ms"))
-        )
-    if raw.get("gpuForwardTimeMS") is not None or raw.get("gpu_forward_ms") is not None:
-        msg.gpu_forward_ms = float(raw.get("gpuForwardTimeMS", raw.get("gpu_forward_ms")))
-    if raw.get("rank") is not None:
-        msg.rank = int(raw["rank"])
+    host_step = _first_present(raw, "hostStepTimeMS", "host_step_ms")
+    if host_step is not None:
+        msg.host_step_ms = float(host_step)
+    prev_dev_step = _first_present(raw, "prevDeviceStepTimeMS", "prev_device_step_ms")
+    if prev_dev_step is not None:
+        msg.prev_device_step_ms = float(prev_dev_step)
+    gpu_fwd = _first_present(raw, "gpuForwardTimeMS", "gpu_forward_ms")
+    if gpu_fwd is not None:
+        msg.gpu_forward_ms = float(gpu_fwd)
 
-    sched_mode = str(raw.get("schedulerMode", raw.get("scheduler_mode", "")) or "").lower()
+    rank_val = _first_present(raw, "attentionDpRank", "rank")
+    if rank_val is not None:
+        msg.rank = int(rank_val)
+
+    sched_raw = _first_present(raw, "schedulerMode", "scheduler_mode")
+    sched_mode = str(sched_raw or "").lower()
     if "non" in sched_mode:
         msg.scheduler_mode = pb.stats_pb2.SCHEDULER_MODE_NON_OVERLAP
     elif "overlap" in sched_mode:
         msg.scheduler_mode = pb.stats_pb2.SCHEDULER_MODE_OVERLAP
 
-    for rs in raw.get("requestStats", raw.get("request_stats", ())) or ():
+    req_stats_raw = _first_present(raw, "requestStats", "request_stats")
+    for rs in req_stats_raw if isinstance(req_stats_raw, (list, tuple)) else ():
         if isinstance(rs, pb.stats_pb2.RequestIterationStats):
             msg.request_stats.append(rs)
         elif isinstance(rs, dict):
@@ -385,37 +487,79 @@ def _convert_iteration_stat(raw: object) -> ProtoMessage:
                 if isinstance(stage_raw, int)
                 else _REQUEST_STAGE_STR_TO_ENUM.get(str(stage_raw).lower(), 0)
             )
-            msg.request_stats.add(
-                engine_request_id=int(rs.get("id", rs.get("engine_request_id", 0)) or 0),
+            req_msg = msg.request_stats.add(
+                engine_request_id=_get_int(rs, "id", "engine_request_id"),
                 stage=stage,
-                context_prefill_position=int(
-                    rs.get("contextPrefillPosition", rs.get("context_prefill_position", 0)) or 0
+                context_prefill_position=_get_int(
+                    rs, "contextPrefillPosition", "context_prefill_position"
                 ),
-                num_generated_tokens=int(
-                    rs.get("numGeneratedTokens", rs.get("num_generated_tokens", 0)) or 0
-                ),
-                avg_decoded_tokens_per_iter=float(
-                    rs.get("avgDecodedTokensPerIter", rs.get("avg_decoded_tokens_per_iter", 0.0))
-                    or 0.0
+                num_generated_tokens=_get_int(rs, "numGeneratedTokens", "num_generated_tokens"),
+                avg_decoded_tokens_per_iter=_get_float(
+                    rs, "avgDecodedTokensPerIter", "avg_decoded_tokens_per_iter"
                 ),
                 scheduled=bool(rs.get("scheduled", False)),
                 paused=bool(rs.get("paused", False)),
+                alloc_total_blocks=_get_int(rs, "allocTotalBlocksPerRequest", "alloc_total_blocks"),
+                alloc_new_blocks=_get_int(rs, "allocNewBlocksPerRequest", "alloc_new_blocks"),
+                reused_blocks=_get_int(rs, "reusedBlocksPerRequest", "reused_blocks"),
+                missed_blocks=_get_int(rs, "missedBlocksPerRequest", "missed_blocks"),
+                kv_cache_hit_rate=_get_float(rs, "kvCacheHitRatePerRequest", "kv_cache_hit_rate"),
             )
+            dis_raw = _first_present(rs, "disServingStats", "dis_serving")
+            if isinstance(dis_raw, dict):
+                req_msg.dis_serving.CopyFrom(
+                    pb.stats_pb2.DisServingRequestStats(
+                        kv_transfer_ms=_get_float(dis_raw, "kvCacheTransferMS", "kv_transfer_ms"),
+                        kv_size_bytes=_get_int(dis_raw, "kvCacheSize", "kv_size_bytes"),
+                    )
+                )
+
+    kv_iter_raw = raw.get("kv_iter_stats_json")
+    if isinstance(kv_iter_raw, (bytes, bytearray)):
+        if kv_iter_raw:
+            msg.kv_iter_stats_json = bytes(kv_iter_raw)
+    elif isinstance(kv_iter_raw, str):
+        if kv_iter_raw:
+            msg.kv_iter_stats_json = kv_iter_raw.encode("utf-8")
+    elif isinstance(kv_iter_raw, dict):
+        if kv_iter_raw:
+            msg.kv_iter_stats_json = json.dumps(
+                kv_iter_raw, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+    else:
+        kv_iter_payload = {k: raw[k] for k in _KV_ITER_STATS_KEYS if raw.get(k) is not None}
+        if kv_iter_payload:
+            msg.kv_iter_stats_json = json.dumps(
+                kv_iter_payload, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
 
     return msg
 
 
 def _convert_kv_event(raw: object, fallback_id: int) -> ProtoMessage:
-    """Convert native KVCacheEvent dict/object or pass through ``stats_pb2.KvEvent``."""
+    """Convert native KVCacheEvent dict/JSON/object or pass through ``stats_pb2.KvEvent``."""
     if isinstance(raw, pb.stats_pb2.KvEvent):
         return raw
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            return pb.stats_pb2.KvEvent(event_id=fallback_id)
+    elif not isinstance(raw, dict) and hasattr(raw, "event_id") and hasattr(raw, "data"):
+        try:
+            from tensorrt_llm._utils import KVCacheEventSerializer
+
+            raw = json.loads(KVCacheEventSerializer.to_json_str(raw))
+        except Exception:
+            return pb.stats_pb2.KvEvent(event_id=fallback_id)
     if not isinstance(raw, dict):
         return pb.stats_pb2.KvEvent(event_id=fallback_id)
 
-    event_id = int(raw.get("event_id", fallback_id) or fallback_id)
+    raw_event_id = raw.get("event_id")
+    event_id = int(raw_event_id) if raw_event_id is not None else fallback_id
     ev = pb.stats_pb2.KvEvent(
         event_id=event_id,
-        window_size=int(raw.get("window_size", 0) or 0),
+        window_size=_get_int(raw, "window_size"),
     )
     if raw.get("layer_group_id") is not None:
         ev.layer_group = int(raw["layer_group_id"])
@@ -429,6 +573,8 @@ def _convert_kv_event(raw: object, fallback_id: int) -> ProtoMessage:
         ev.hash_algo = str(raw["hash_algo"])
 
     data = raw.get("data") or {}
+    if not isinstance(data, dict):
+        data = {}
     etype = str(data.get("type", raw.get("type", "")) or "").lower()
     if etype == "created":
         ev.kind = pb.stats_pb2.KV_EVENT_KIND_CREATED
@@ -447,8 +593,8 @@ def _convert_kv_event(raw: object, fallback_id: int) -> ProtoMessage:
         for blk in data.get("blocks") or ():
             sb = stored.blocks.add(
                 block_hash=int(blk.get("block_hash", 0)) & 0xFFFFFFFFFFFFFFFF,
-                cache_level=int(blk.get("cache_level", 0) or 0),
-                priority=int(blk.get("priority", 0) or 0),
+                cache_level=_get_int(blk, "cache_level"),
+                priority=_get_int(blk, "priority"),
             )
             if blk.get("lora_id") is not None:
                 sb.lora_id = int(blk["lora_id"])
@@ -458,25 +604,39 @@ def _convert_kv_event(raw: object, fallback_id: int) -> ProtoMessage:
                 if isinstance(tok, dict):
                     sb.tokens.add(
                         token_id=int(tok.get("token_id", 0)),
-                        token_extra_id=int(tok.get("token_extra_id", 0) or 0),
+                        token_extra_id=_get_int(tok, "token_extra_id"),
                     )
                 else:
                     sb.tokens.add(token_id=int(tok))
             for mk in blk.get("mm_keys") or ():
                 h_raw = mk.get("hash", b"")
+                uuid_raw = mk.get("uuid")
+                h_bytes = b""
+                uuid_str: str | None = str(uuid_raw) if uuid_raw is not None else None
                 if isinstance(h_raw, str):
-                    try:
+                    # V1 KVCacheEventSerializer._mm_key_to_json puts a UUID string into "hash"
+                    # with no "uuid" key when preserve_digest_hash is False. Real digests are
+                    # 32-byte (64-char) hex strings; treat non-hex strings (or non-64-char
+                    # strings when uuid is absent) as uuid-only keys per stats.proto KvMmKey.
+                    is_valid_hex = (
+                        len(h_raw) > 0
+                        and len(h_raw) % 2 == 0
+                        and all(ch in _HEX_CHARS for ch in h_raw)
+                    )
+                    if is_valid_hex and (uuid_str is not None or len(h_raw) == 64):
                         h_bytes = bytes.fromhex(h_raw)
-                    except ValueError:
+                    elif uuid_str is None and h_raw:
+                        uuid_str = h_raw
+                    elif h_raw:
                         h_bytes = h_raw.encode("utf-8")
-                else:
-                    h_bytes = bytes(h_raw or b"")
+                elif isinstance(h_raw, (bytes, bytearray)):
+                    h_bytes = bytes(h_raw)
                 mm_k = sb.mm_keys.add(
                     hash=h_bytes,
-                    start_offset=int(mk.get("start_offset", 0) or 0),
+                    start_offset=_get_int(mk, "start_offset"),
                 )
-                if mk.get("uuid") is not None:
-                    mm_k.uuid = str(mk["uuid"])
+                if uuid_str is not None:
+                    mm_k.uuid = uuid_str
         ev.stored.CopyFrom(stored)
     elif etype == "removed":
         ev.kind = pb.stats_pb2.KV_EVENT_KIND_REMOVED
@@ -551,15 +711,27 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             if caps.HasField("metrics") and caps.metrics.iteration_stats_max > 0
             else _DEFAULT_ITER_STATS_BUFFER
         )
+        kv_ev_max = (
+            int(caps.kv.events.buffer_max)
+            if caps.HasField("kv") and caps.kv.HasField("events") and caps.kv.events.buffer_max > 0
+            else _DEFAULT_KV_EVENTS_BUFFER
+        )
         self._iter_stats_ring: deque[object] = deque(maxlen=iter_max)
-        self._kv_events_ring: deque[ProtoMessage] = deque(maxlen=_DEFAULT_KV_EVENTS_BUFFER)
+        self._iter_stats_poll_lock = asyncio.Lock()
+        self._kv_events_ring: deque[ProtoMessage] = deque(maxlen=kv_ev_max)
+        # Fallback monotonic sequence used when an incoming event lacks an explicit event_id,
+        # and high-water mark synchronized with published pb_ev.event_id values.
         self._kv_event_seq = 0
-        # Monotonic truncation watermark: updated when backend reports truncated=True or
-        # when the ring evicts an event. Each consumer (SubscribeKvEvents / GetKvEvents)
-        # tracks its own cursor independently against this watermark and ring[0].event_id.
-        self._kv_events_truncated_at_seq = 0
-        self._kv_events_pull_cursor = 0
-        self._kv_events_pull_trunc_seen = 0
+        self._kv_event_last_id: int | None = None
+        # Monotonic truncation tracking:
+        # - `_kv_events_evicted_through_id`: highest event_id evicted from the ring.
+        # - `_kv_events_backend_trunc_epoch`: incremented on explicit `publish_kv_events(..., truncated=True)`.
+        # Each consumer tracks its own cursor independently against eviction gaps and backend epochs.
+        self._kv_events_evicted_through_id: int | None = None
+        self._kv_events_backend_trunc_epoch = 0
+        self._kv_events_backend_trunc_at_id: int | None = None
+        self._kv_events_pull_cursor: int | None = None
+        self._kv_events_pull_trunc_epoch_seen = 0
         self._kv_events_cond = asyncio.Condition()
         self._probe_future: asyncio.Future[ProtoMessage] | None = None
 
@@ -583,25 +755,37 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             for raw in events:
                 self._kv_event_seq += 1
                 pb_ev = _convert_kv_event(raw, self._kv_event_seq)
-                if len(self._kv_events_ring) == self._kv_events_ring.maxlen:
-                    self._kv_events_truncated_at_seq = max(
-                        self._kv_events_truncated_at_seq,
-                        int(self._kv_events_ring[0].event_id),
-                    )
+                ev_id = int(pb_ev.event_id)
+                if ev_id > self._kv_event_seq:
+                    self._kv_event_seq = ev_id
+                if self._kv_event_last_id is None or ev_id > self._kv_event_last_id:
+                    self._kv_event_last_id = ev_id
+                if (
+                    self._kv_events_ring.maxlen is not None
+                    and len(self._kv_events_ring) == self._kv_events_ring.maxlen
+                ):
+                    evicted_id = int(self._kv_events_ring[0].event_id)
+                    if (
+                        self._kv_events_evicted_through_id is None
+                        or evicted_id > self._kv_events_evicted_through_id
+                    ):
+                        self._kv_events_evicted_through_id = evicted_id
                 self._kv_events_ring.append(pb_ev)
             if truncated:
-                self._kv_events_truncated_at_seq = max(
-                    self._kv_events_truncated_at_seq,
-                    self._kv_event_seq,
-                )
+                self._kv_events_backend_trunc_epoch += 1
+                self._kv_events_backend_trunc_at_id = self._kv_event_last_id
             self._kv_events_cond.notify_all()
 
-    def _current_capabilities_with_loras(self) -> ProtoMessage:
-        caps = pb.capabilities_pb2.Capabilities()
-        caps.CopyFrom(self._session.capabilities)
-        if self._lora_registry is not None and caps.HasField("lora"):
-            del caps.lora.loaded[:]
-            caps.lora.loaded.extend(self._lora_registry.list_adapters())
+    async def _current_capabilities_with_loras(self) -> ProtoMessage:
+        cur_fn = getattr(self._session, "current_capabilities", None)
+        if callable(cur_fn):
+            caps = cur_fn()
+        else:
+            caps = pb.capabilities_pb2.Capabilities()
+            caps.CopyFrom(self._session.capabilities)
+            if self._lora_registry is not None and caps.HasField("lora"):
+                del caps.lora.loaded[:]
+                caps.lora.loaded.extend(self._lora_registry.list_adapters())
         # Refresh CAP-15 rendezvous dynamically if transceiver became ready after startup.
         if (
             caps.HasField("disagg")
@@ -611,14 +795,18 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             try:
                 executor = getattr(self._llm, "_executor", None)
                 getter = getattr(executor, "get_disaggregated_params", None)
-                dparams = getter() if callable(getter) else {}
+                dparams = await _maybe_call(getter) if callable(getter) else {}
                 raw_eps = dparams.get("ctx_info_endpoint") if isinstance(dparams, dict) else None
                 if isinstance(raw_eps, str):
                     raw_eps = [raw_eps]
                 ctx_dp_rank = dparams.get("ctx_dp_rank") if isinstance(dparams, dict) else None
                 for ep_str in raw_eps or ():
                     if ep_str:
-                        t_msg = caps.disagg.rendezvous.add(endpoint=str(ep_str))
+                        t_msg = caps.disagg.rendezvous.add(
+                            ctx_instance_id=caps.disagg.instance_id,
+                            transfer_backend=caps.disagg.transfer_backend,
+                            endpoint=str(ep_str),
+                        )
                         if ctx_dp_rank is not None:
                             t_msg.attention_dp_rank = int(ctx_dp_rank)
                 if caps.disagg.rendezvous:
@@ -656,16 +844,17 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
     ) -> ProtoMessage:
         del request, context
         startup = dict(self._startup_metrics_ms)
-        llm_startup = getattr(self._llm, "startup_metrics", None)
-        if isinstance(llm_startup, dict):
-            for k, v in llm_startup.items():
-                try:
-                    startup[str(k)] = float(v)
-                except (TypeError, ValueError):
-                    pass
+        try:
+            llm_startup = await asyncio.to_thread(getattr, self._llm, "startup_metrics", None)
+        except Exception as exc:
+            logger.warning("Reading LLM.startup_metrics failed: %s", exc)
+            llm_startup = None
+        if isinstance(llm_startup, Mapping):
+            _flatten_startup_metrics(llm_startup, startup)
 
+        caps = await self._current_capabilities_with_loras()
         resp = pb.control_pb2.GetInfoResponse(
-            capabilities=self._current_capabilities_with_loras(),
+            capabilities=caps,
             server=pb.control_pb2.ServerRuntimeInfo(
                 version=pb.common_pb2.ProtocolVersion(
                     major=pb.PROTOCOL_MAJOR,
@@ -688,7 +877,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
     ) -> ProtoMessage:
         del context
         checks: list[ProtoMessage] = []
-        engine_ok = self._engine_is_healthy()
+        engine_ok = await asyncio.to_thread(self._engine_is_healthy)
         checks.append(
             pb.control_pb2.HealthCheckItem(
                 name="executor_loop",
@@ -749,26 +938,61 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             self._probe_future = fut
         return await asyncio.shield(fut)
 
+    @staticmethod
+    def _abort_probe_handle(handle: object) -> None:
+        if handle is None:
+            return
+        abort_fn = getattr(handle, "abort", None)
+        if callable(abort_fn):
+            try:
+                abort_fn()
+            except Exception:
+                pass
+
     async def _execute_probe(self) -> ProtoMessage:
         handle = None
         try:
             from .request_mapper import MappedSamplingParams
 
+            caps = self._session.capabilities
+            max_beam_width = int(caps.beam.max_beam_width) if caps.HasField("beam") else 1
             try:
                 from tensorrt_llm.sampling_params import SamplingParams
 
-                sp: object = SamplingParams(max_tokens=1, temperature=0.0)
+                if max_beam_width > 1:
+                    sp: object = SamplingParams(
+                        max_tokens=1,
+                        use_beam_search=True,
+                        best_of=max_beam_width,
+                        n=1,
+                    )
+                else:
+                    sp = SamplingParams(max_tokens=1, temperature=0.0)
             except Exception:
-                sp = MappedSamplingParams(max_tokens=1, temperature=0.0)
+                if max_beam_width > 1:
+                    sp = MappedSamplingParams(
+                        max_tokens=1,
+                        use_beam_search=True,
+                        best_of=max_beam_width,
+                        n=1,
+                    )
+                else:
+                    sp = MappedSamplingParams(max_tokens=1, temperature=0.0)
 
-            handle = self._llm.generate_async(  # type: ignore[attr-defined]
+            gen_async = getattr(self._llm, "generate_async", None)
+            if not callable(gen_async):
+                raise RuntimeError("LLM does not expose generate_async")
+            handle = gen_async(
                 {"prompt_token_ids": [1]},
                 sampling_params=sp,
                 streaming=False,
             )
             aresult = getattr(handle, "aresult", None)
             if callable(aresult):
-                await asyncio.wait_for(aresult(), timeout=_PROBE_TIMEOUT_SECONDS)
+                res = await asyncio.wait_for(aresult(), timeout=_PROBE_TIMEOUT_SECONDS)
+                err = getattr(res, "error", None)
+                if err:
+                    raise RuntimeError(str(err))
             else:
 
                 async def _drain() -> None:
@@ -784,12 +1008,11 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 ok=True,
                 message="ok",
             )
+        except asyncio.CancelledError:
+            self._abort_probe_handle(handle)
+            raise
         except Exception as exc:
-            if handle is not None and callable(getattr(handle, "abort", None)):
-                try:
-                    handle.abort()
-                except Exception:
-                    pass
+            self._abort_probe_handle(handle)
             return pb.control_pb2.HealthCheckItem(
                 name="inference_probe",
                 ok=False,
@@ -802,7 +1025,6 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         self, request: ProtoMessage, context: grpc.aio.ServicerContext
     ) -> ProtoMessage:
         del request, context
-        now_unix_ns = time.time_ns()
         executor = getattr(self._llm, "_executor", None)
         snapshot: dict[str, object] = {}
         load_getter = getattr(executor, "get_kv_cache_load", None) or getattr(
@@ -816,33 +1038,60 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             except Exception as exc:
                 logger.warning("get_kv_cache_load failed: %s", exc)
 
-        sampled_at = int(
-            snapshot.get("timestampUnixNanos")
-            or snapshot.get("sampled_at_unix_nanos")
-            or now_unix_ns
+        raw_sampled_at = _first_present(snapshot, "timestampUnixNanos", "sampled_at_unix_nanos")
+        sampled_at = (
+            int(raw_sampled_at)
+            if isinstance(raw_sampled_at, (int, float, str))
+            and not isinstance(raw_sampled_at, bool)
+            else 0
         )
+
+        caps = self._session.capabilities
+        adp_enabled = bool(caps.HasField("parallel") and caps.parallel.attention_dp_enabled)
+        ranks_raw = _first_present(snapshot, "ranks", "per_dp_rank")
+        ranks_list = (
+            [rk for rk in ranks_raw if isinstance(rk, dict)]
+            if isinstance(ranks_raw, (list, tuple))
+            else []
+        )
+
         inflight = self._session.total_inflight_handles()
-        running = int(
-            snapshot.get("runningRequests", snapshot.get("running_requests", inflight)) or 0
+        top_running = _first_present(snapshot, "runningRequests", "running_requests")
+        if (
+            top_running is not None
+            and isinstance(top_running, (int, float, str))
+            and not isinstance(top_running, bool)
+        ):
+            running = int(top_running)
+        elif adp_enabled and ranks_list:
+            rank_running_vals = [
+                _first_present(rk, "runningRequests", "running_requests") for rk in ranks_list
+            ]
+            if any(v is not None for v in rank_running_vals):
+                running = sum(
+                    int(v)
+                    for v in rank_running_vals
+                    if isinstance(v, (int, float, str)) and not isinstance(v, bool)
+                )
+            else:
+                running = inflight
+        else:
+            running = inflight
+
+        queued = _get_int(snapshot, "queuedRequests", "queued_requests", default=0)
+        used_blocks = _get_int(snapshot, "usedKvBlocks", "kv_blocks_used", default=0)
+        total_blocks = _get_int(
+            snapshot,
+            "totalKvBlocks",
+            "kv_blocks_total",
+            default=int(caps.kv.total_blocks),
         )
-        queued = int(snapshot.get("queuedRequests", snapshot.get("queued_requests", 0)) or 0)
-        used_blocks = int(snapshot.get("usedKvBlocks", snapshot.get("kv_blocks_used", 0)) or 0)
-        total_blocks = int(
-            snapshot.get(
-                "totalKvBlocks",
-                snapshot.get("kv_blocks_total", self._session.capabilities.kv.total_blocks),
-            )
-            or 0
-        )
-        host_used = int(
-            snapshot.get("hostUsedKvBlocks", snapshot.get("kv_blocks_host_used", 0)) or 0
-        )
-        host_total = int(
-            snapshot.get(
-                "hostTotalKvBlocks",
-                snapshot.get("kv_blocks_host_total", self._session.capabilities.kv.host_blocks),
-            )
-            or 0
+        host_used = _get_int(snapshot, "hostUsedKvBlocks", "kv_blocks_host_used", default=0)
+        host_total = _get_int(
+            snapshot,
+            "hostTotalKvBlocks",
+            "kv_blocks_host_total",
+            default=int(caps.kv.host_blocks),
         )
 
         load = pb.control_pb2.LoadInfo(
@@ -853,45 +1102,37 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             kv_blocks_total=total_blocks,
             kv_blocks_host_used=host_used,
             kv_blocks_host_total=host_total,
-            running_tokens=int(
-                snapshot.get("runningTokens", snapshot.get("running_tokens", 0)) or 0
+            running_tokens=_get_int(snapshot, "runningTokens", "running_tokens", default=0),
+            waiting_tokens=_get_int(snapshot, "waitingTokens", "waiting_tokens", default=0),
+            prefill_batch_size=_get_int(
+                snapshot, "prefillBatchSize", "prefill_batch_size", default=0
             ),
-            waiting_tokens=int(
-                snapshot.get("waitingTokens", snapshot.get("waiting_tokens", 0)) or 0
-            ),
-            prefill_batch_size=int(
-                snapshot.get("prefillBatchSize", snapshot.get("prefill_batch_size", 0)) or 0
-            ),
-            decode_batch_size=int(
-                snapshot.get("decodeBatchSize", snapshot.get("decode_batch_size", 0)) or 0
-            ),
+            decode_batch_size=_get_int(snapshot, "decodeBatchSize", "decode_batch_size", default=0),
             dropped_rows=self._session.dropped_rows,
-            sampled_at_unix_nanos=sampled_at,
         )
+        if sampled_at > 0:
+            load.sampled_at_unix_nanos = sampled_at
 
-        # Populate per_dp_rank (with v1.1 P-2 per-rank sampled_at_unix_nanos).
-        ranks_raw = snapshot.get("ranks", snapshot.get("per_dp_rank", ())) or ()
-        if isinstance(ranks_raw, (list, tuple)):
-            for rk in ranks_raw:
-                if not isinstance(rk, dict):
-                    continue
-                rk_ts = int(
-                    rk.get("timestampUnixNanos") or rk.get("sampled_at_unix_nanos") or sampled_at
+        # Populate per_dp_rank only when attention DP is enabled (control.proto LoadInfo.per_dp_rank).
+        if adp_enabled and ranks_list:
+            for rk in ranks_list:
+                raw_rk_ts = _first_present(rk, "timestampUnixNanos", "sampled_at_unix_nanos")
+                rk_ts = (
+                    int(raw_rk_ts)
+                    if isinstance(raw_rk_ts, (int, float, str)) and not isinstance(raw_rk_ts, bool)
+                    else sampled_at
                 )
-                load.per_dp_rank.add(
-                    dp_rank=int(rk.get("rank", rk.get("dp_rank", 0)) or 0),
-                    running_requests=int(
-                        rk.get("runningRequests", rk.get("running_requests", 0)) or 0
-                    ),
-                    queued_requests=int(
-                        rk.get("queuedRequests", rk.get("queued_requests", 0)) or 0
-                    ),
-                    kv_blocks_used=int(rk.get("usedKvBlocks", rk.get("kv_blocks_used", 0)) or 0),
-                    kv_blocks_total=int(rk.get("totalKvBlocks", rk.get("kv_blocks_total", 0)) or 0),
-                    running_tokens=int(rk.get("runningTokens", rk.get("running_tokens", 0)) or 0),
-                    waiting_tokens=int(rk.get("waitingTokens", rk.get("waiting_tokens", 0)) or 0),
-                    sampled_at_unix_nanos=rk_ts,
+                rk_msg = load.per_dp_rank.add(
+                    dp_rank=_get_int(rk, "rank", "dp_rank", default=0),
+                    running_requests=_get_int(rk, "runningRequests", "running_requests", default=0),
+                    queued_requests=_get_int(rk, "queuedRequests", "queued_requests", default=0),
+                    kv_blocks_used=_get_int(rk, "usedKvBlocks", "kv_blocks_used", default=0),
+                    kv_blocks_total=_get_int(rk, "totalKvBlocks", "kv_blocks_total", default=0),
+                    running_tokens=_get_int(rk, "runningTokens", "running_tokens", default=0),
+                    waiting_tokens=_get_int(rk, "waitingTokens", "waiting_tokens", default=0),
                 )
+                if rk_ts > 0:
+                    rk_msg.sampled_at_unix_nanos = rk_ts
 
         dc = self._session.disagg_counters
         if self._session.capabilities.disagg.transfer_backend or (
@@ -938,10 +1179,12 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 logger.warning("get_kv_cache_capacity failed: %s", exc)
 
         cap_kv = self._session.capabilities.kv
-        max_blocks = int(cap_dict.get("maxNumBlocks", cap_kv.total_blocks) or 0)
-        tokens_per_block = int(cap_dict.get("tokensPerBlock", cap_kv.tokens_per_block) or 0)
-        max_tokens = int(cap_dict.get("maxNumTokens", max_blocks * tokens_per_block) or 0)
-        host_blocks = int(cap_dict.get("hostMaxNumBlocks", cap_kv.host_blocks) or 0)
+        max_blocks = _get_int(cap_dict, "maxNumBlocks", default=int(cap_kv.total_blocks))
+        tokens_per_block = _get_int(
+            cap_dict, "tokensPerBlock", default=int(cap_kv.tokens_per_block)
+        )
+        max_tokens = _get_int(cap_dict, "maxNumTokens", default=max_blocks * tokens_per_block)
+        host_blocks = _get_int(cap_dict, "hostMaxNumBlocks", default=int(cap_kv.host_blocks))
         return pb.control_pb2.KvCapacityResponse(
             max_blocks=max_blocks,
             tokens_per_block=tokens_per_block,
@@ -958,16 +1201,18 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         if not self._session.capabilities.metrics.iteration_stats:
             return pb.control_pb2.GetIterationStatsResponse()
 
-        # Drain fresh stats from llm.get_stats if available.
+        # Serialize destructive llm.get_stats(0) polling and forward drained records through
+        # record_iteration_stat so ring order stays monotonic and subscribed push sessions see them.
         getter = getattr(self._llm, "get_stats", None)
         if callable(getter):
-            try:
-                raw_list = await _maybe_call(getter, 0)
-                if raw_list and isinstance(raw_list, (list, tuple)):
-                    for item in raw_list:
-                        self._iter_stats_ring.append(item)
-            except Exception as exc:
-                logger.debug("llm.get_stats poll skipped: %s", exc)
+            async with self._iter_stats_poll_lock:
+                try:
+                    raw_list = await _maybe_call(getter, 0)
+                    if raw_list and isinstance(raw_list, (list, tuple)):
+                        for item in raw_list:
+                            self.record_iteration_stat(item)
+                except Exception as exc:
+                    logger.debug("llm.get_stats poll skipped: %s", exc)
 
         items: list[ProtoMessage] = []
         for idx, raw in enumerate(self._iter_stats_ring):
@@ -1003,46 +1248,61 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         # Pull any queued events from the backend first.
         await self._poll_backend_kv_events()
 
-        last_sent_id = int(request.from_event_id) if request.HasField("from_event_id") else None
-        trunc_seen_seq = 0
-        first_iter = True
+        async with self._kv_events_cond:
+            if request.HasField("from_event_id"):
+                last_sent_id: int | None = int(request.from_event_id)
+                trunc_epoch_seen = 0
+                evicted_seen: int | None = None
+            else:
+                # control.proto: unset from_event_id starts from the current live position.
+                last_sent_id = (
+                    int(self._kv_events_ring[-1].event_id)
+                    if self._kv_events_ring
+                    else self._kv_event_last_id
+                )
+                trunc_epoch_seen = self._kv_events_backend_trunc_epoch
+                evicted_seen = self._kv_events_evicted_through_id
+
         while not context.cancelled():
             async with self._kv_events_cond:
                 ring_oldest = (
                     int(self._kv_events_ring[0].event_id) if self._kv_events_ring else None
                 )
-                if last_sent_id is None and first_iter:
+                evicted_through = self._kv_events_evicted_through_id
+                if last_sent_id is None:
                     pending = list(self._kv_events_ring)
-                    gap_truncated = (
-                        ring_oldest is not None and ring_oldest > 1
-                    ) or self._kv_events_truncated_at_seq > trunc_seen_seq
-                elif last_sent_id is None:
-                    pending = []
-                    gap_truncated = self._kv_events_truncated_at_seq > trunc_seen_seq
+                    eviction_gap = evicted_through is not None and (
+                        evicted_seen is None or evicted_through > evicted_seen
+                    )
+                    explicit_trunc = self._kv_events_backend_trunc_epoch > trunc_epoch_seen
                 else:
-                    pending = [e for e in self._kv_events_ring if e.event_id > last_sent_id]
-                    gap_truncated = (
-                        ring_oldest is not None and last_sent_id + 1 < ring_oldest
-                    ) or self._kv_events_truncated_at_seq > max(trunc_seen_seq, last_sent_id)
-                trunc = bool(gap_truncated)
-                if pending:
-                    last_sent_id = pending[-1].event_id
-                    trunc_seen_seq = max(trunc_seen_seq, self._kv_events_truncated_at_seq)
-                    first_iter = False
+                    pending = [e for e in self._kv_events_ring if int(e.event_id) > last_sent_id]
+                    eviction_gap = (ring_oldest is not None and last_sent_id + 1 < ring_oldest) or (
+                        evicted_through is not None
+                        and evicted_through > last_sent_id
+                        and (evicted_seen is None or evicted_through > evicted_seen)
+                    )
+                    explicit_trunc = self._kv_events_backend_trunc_epoch > trunc_epoch_seen and (
+                        self._kv_events_backend_trunc_at_id is None
+                        or self._kv_events_backend_trunc_at_id >= last_sent_id
+                    )
+                trunc = bool(eviction_gap or explicit_trunc)
+                if pending or trunc:
+                    if pending:
+                        last_sent_id = int(pending[-1].event_id)
+                    elif self._kv_event_last_id is not None and (
+                        last_sent_id is None or self._kv_event_last_id > last_sent_id
+                    ):
+                        last_sent_id = self._kv_event_last_id
+                    trunc_epoch_seen = self._kv_events_backend_trunc_epoch
+                    evicted_seen = evicted_through
                 else:
-                    first_iter = False
-                    if last_sent_id is None:
-                        last_sent_id = self._kv_event_seq
-                    if trunc:
-                        trunc_seen_seq = max(trunc_seen_seq, self._kv_events_truncated_at_seq)
                     try:
                         async with asyncio.timeout(0.25):
                             await self._kv_events_cond.wait()
                     except TimeoutError:
                         pass
-                    # Check backend again outside lock next loop.
-                    pending = []
-            if pending:
+            if pending or trunc:
                 yield pb.stats_pb2.KvEventBatch(events=pending, truncated=trunc)
             else:
                 pulled = await self._poll_backend_kv_events()
@@ -1069,23 +1329,41 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         max_count = int(request.max_count)
         async with self._kv_events_cond:
             ring_oldest = int(self._kv_events_ring[0].event_id) if self._kv_events_ring else None
-            unseen = [e for e in self._kv_events_ring if e.event_id > self._kv_events_pull_cursor]
+            evicted_through = self._kv_events_evicted_through_id
+            cursor = self._kv_events_pull_cursor
+            if cursor is None:
+                unseen = list(self._kv_events_ring)
+                eviction_gap = evicted_through is not None
+                explicit_trunc = (
+                    self._kv_events_backend_trunc_epoch > self._kv_events_pull_trunc_epoch_seen
+                )
+            else:
+                unseen = [e for e in self._kv_events_ring if int(e.event_id) > cursor]
+                eviction_gap = (ring_oldest is not None and cursor + 1 < ring_oldest) or (
+                    evicted_through is not None and evicted_through > cursor
+                )
+                explicit_trunc = (
+                    self._kv_events_backend_trunc_epoch > self._kv_events_pull_trunc_epoch_seen
+                    and (
+                        self._kv_events_backend_trunc_at_id is None
+                        or self._kv_events_backend_trunc_at_id >= cursor
+                    )
+                )
             if max_count > 0:
                 events = unseen[:max_count]
             else:
                 events = unseen
-            trunc = (ring_oldest is not None and self._kv_events_pull_cursor + 1 < ring_oldest) or (
-                self._kv_events_truncated_at_seq
-                > max(self._kv_events_pull_trunc_seen, self._kv_events_pull_cursor)
-            )
+            trunc = bool(eviction_gap or explicit_trunc)
             if events:
                 self._kv_events_pull_cursor = int(events[-1].event_id)
-            else:
-                self._kv_events_pull_cursor = max(self._kv_events_pull_cursor, self._kv_event_seq)
-            self._kv_events_pull_trunc_seen = max(
-                self._kv_events_pull_trunc_seen, self._kv_events_truncated_at_seq
-            )
-        return pb.stats_pb2.KvEventBatch(events=events, truncated=bool(trunc))
+            elif self._kv_event_last_id is not None:
+                self._kv_events_pull_cursor = (
+                    max(cursor, self._kv_event_last_id)
+                    if cursor is not None
+                    else self._kv_event_last_id
+                )
+            self._kv_events_pull_trunc_epoch_seen = self._kv_events_backend_trunc_epoch
+        return pb.stats_pb2.KvEventBatch(events=events, truncated=trunc)
 
     async def _poll_backend_kv_events(self) -> int:
         getter = getattr(self._llm, "get_kv_cache_events", None)
@@ -1174,9 +1452,10 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
 
         executor = getattr(self._llm, "_executor", None)
         getter = (
-            getattr(self._llm, "get_transceiver_state", None)
+            getattr(self._llm, "get_data_transceiver_state", None)
+            or getattr(executor, "get_data_transceiver_state", None)
+            or getattr(self._llm, "get_transceiver_state", None)
             or getattr(executor, "get_transceiver_state", None)
-            or getattr(executor, "get_disaggregated_params", None)
         )
         if not callable(getter):
             await context.abort(
@@ -1186,12 +1465,16 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             return pb.control_pb2.GetTransceiverStateResponse()
 
         raw = await _maybe_call(getter)
-        if isinstance(raw, (bytes, bytearray)):
+        if raw is None:
+            state_bytes = b""
+        elif isinstance(raw, (bytes, bytearray, memoryview)):
             state_bytes = bytes(raw)
-        elif isinstance(raw, dict):
-            state_bytes = json.dumps(raw, sort_keys=True, separators=(",", ":")).encode("utf-8")
         else:
-            state_bytes = bytes(raw or b"")  # type: ignore[arg-type]
+            await context.abort(
+                grpc.StatusCode.INTERNAL,
+                f"transceiver state getter returned non-bytes type {type(raw).__name__}",
+            )
+            return pb.control_pb2.GetTransceiverStateResponse()
         return pb.control_pb2.GetTransceiverStateResponse(state=state_bytes)
 
     # ---- CTL-10 LoRA management ----
@@ -1314,6 +1597,51 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             fn = getattr(executor, name, None)
             return fn if callable(fn) else None
 
+        def _find_collective_rpc() -> Callable[..., object] | None:
+            fn = getattr(self._llm, "collective_rpc", None)
+            if callable(fn):
+                return fn
+            fn = getattr(self._llm, "_collective_rpc", None)
+            if callable(fn):
+                return fn
+            fn = getattr(executor, "collective_rpc_async", None)
+            if callable(fn):
+                return fn
+            fn = getattr(executor, "collective_rpc", None)
+            return fn if callable(fn) else None
+
+        def _default_sleep_tags() -> list[str]:
+            try:
+                from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
+
+                return [
+                    mem_type.value
+                    for mem_type in ExecutorMemoryType
+                    if mem_type
+                    not in (
+                        ExecutorMemoryType.INIT_KV_CACHE,
+                        ExecutorMemoryType.INIT_EXTRA_RESOURCES,
+                    )
+                ]
+            except Exception:
+                return list(_DEFAULT_RUNTIME_SLEEP_TAGS)
+
+        async def _default_wakeup_tags() -> list[str]:
+            status_fn = _find_method("get_memory_status")
+            if status_fn is not None:
+                try:
+                    raw_status = await _maybe_call(status_fn)
+                    raw_parked = (
+                        raw_status.get("parked_tags")
+                        if isinstance(raw_status, Mapping)
+                        else getattr(raw_status, "parked_tags", None)
+                    )
+                    if raw_parked:
+                        return [str(t) for t in raw_parked]
+                except Exception:
+                    pass
+            return _default_sleep_tags()
+
         try:
             if cmd_name == "start_profile":
                 fn = _find_method("start_profile")
@@ -1352,54 +1680,117 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 return pb.control_pb2.AdminResponse(message="ok")
 
             if cmd_name == "sleep":
-                fn = _find_method("sleep")
-                if fn is None:
-                    await context.abort(grpc.StatusCode.UNIMPLEMENTED, "sleep unavailable")
-                    return pb.control_pb2.AdminResponse()
-                await _maybe_call(fn, list(request.sleep.tags) or None)
-                return pb.control_pb2.AdminResponse(message="ok")
+                tags_list = list(request.sleep.tags)
+                llm_args = getattr(self._llm, "args", None)
+                release_enabled = getattr(llm_args, "sleep_config", None) is not None or (
+                    llm_args is None or not hasattr(llm_args, "sleep_config")
+                )
+                release_fn = getattr(self._llm, "release", None)
+                if callable(release_fn) and release_enabled:
+                    await _maybe_call(release_fn, tags_list or None)
+                    return pb.control_pb2.AdminResponse(message="ok")
+                llm_sleep = getattr(self._llm, "sleep", None)
+                if callable(llm_sleep):
+                    await _maybe_call(llm_sleep, tags_list or None)
+                    return pb.control_pb2.AdminResponse(message="ok")
+                exec_sleep = getattr(executor, "sleep_async", None) or getattr(
+                    executor, "sleep", None
+                )
+                if callable(exec_sleep):
+                    # Low-level BaseWorker/RayExecutor.sleep(list[str]) requires an iterable of
+                    # tag strings and crashes on None.
+                    await _maybe_call(exec_sleep, tags_list or _default_sleep_tags())
+                    return pb.control_pb2.AdminResponse(message="ok")
+                await context.abort(grpc.StatusCode.UNIMPLEMENTED, "sleep unavailable")
+                return pb.control_pb2.AdminResponse()
 
             if cmd_name == "wakeup":
-                fn = _find_method("wakeup")
-                if fn is None:
-                    await context.abort(grpc.StatusCode.UNIMPLEMENTED, "wakeup unavailable")
-                    return pb.control_pb2.AdminResponse()
-                await _maybe_call(fn, list(request.wakeup.tags) or None)
-                return pb.control_pb2.AdminResponse(message="ok")
+                tags_list = list(request.wakeup.tags)
+                llm_args = getattr(self._llm, "args", None)
+                resume_enabled = getattr(llm_args, "sleep_config", None) is not None or (
+                    llm_args is None or not hasattr(llm_args, "sleep_config")
+                )
+                resume_fn = getattr(self._llm, "resume", None)
+                if callable(resume_fn) and resume_enabled:
+                    await _maybe_call(resume_fn, tags_list or None)
+                    return pb.control_pb2.AdminResponse(message="ok")
+                llm_wakeup = getattr(self._llm, "wakeup", None)
+                if callable(llm_wakeup):
+                    await _maybe_call(llm_wakeup, tags_list or None)
+                    return pb.control_pb2.AdminResponse(message="ok")
+                exec_wakeup = getattr(executor, "wakeup_async", None) or getattr(
+                    executor, "wakeup", None
+                )
+                if callable(exec_wakeup):
+                    # Low-level BaseWorker.wakeup(list[str]) requires an iterable of tag strings.
+                    await _maybe_call(exec_wakeup, tags_list or await _default_wakeup_tags())
+                    return pb.control_pb2.AdminResponse(message="ok")
+                await context.abort(grpc.StatusCode.UNIMPLEMENTED, "wakeup unavailable")
+                return pb.control_pb2.AdminResponse()
 
             if cmd_name == "update_weights":
-                fn = _find_method("update_weights")
-                if fn is None:
-                    await context.abort(grpc.StatusCode.UNIMPLEMENTED, "update_weights unavailable")
-                    return pb.control_pb2.AdminResponse()
                 cmd = request.update_weights
                 weights_arg = None if cmd.finalize else dict(cmd.weights)
-                await _maybe_call(fn, weights_arg)
-                return pb.control_pb2.AdminResponse(message="ok")
+                fn = _find_method("update_weights")
+                if fn is not None:
+                    await _maybe_call(fn, weights_arg)
+                    return pb.control_pb2.AdminResponse(message="ok")
+                rpc_fn = _find_collective_rpc()
+                if rpc_fn is not None:
+                    await _maybe_call(rpc_fn, "update_weights", args=(weights_arg,))
+                    return pb.control_pb2.AdminResponse(message="ok")
+                await context.abort(grpc.StatusCode.UNIMPLEMENTED, "update_weights unavailable")
+                return pb.control_pb2.AdminResponse()
 
             if cmd_name == "reset_prefix_cache":
                 fn = _find_method("reset_prefix_cache")
-                if fn is None:
-                    await context.abort(
-                        grpc.StatusCode.UNIMPLEMENTED, "reset_prefix_cache unavailable"
-                    )
-                    return pb.control_pb2.AdminResponse()
-                await _maybe_call(fn)
-                return pb.control_pb2.AdminResponse(message="ok")
+                if fn is not None:
+                    await _maybe_call(fn)
+                    return pb.control_pb2.AdminResponse(message="ok")
+                rpc_fn = _find_collective_rpc()
+                if rpc_fn is not None:
+                    await _maybe_call(rpc_fn, "reset_prefix_cache")
+                    return pb.control_pb2.AdminResponse(message="ok")
+                await context.abort(grpc.StatusCode.UNIMPLEMENTED, "reset_prefix_cache unavailable")
+                return pb.control_pb2.AdminResponse()
 
             if cmd_name == "truncate_kv":
+                entries: list[tuple[list[int], int]] = []
+                for idx, entry in enumerate(request.truncate_kv.entries):
+                    prefix = [int(t) for t in entry.prefix_tokens]
+                    keep = int(entry.num_tokens_to_keep)
+                    if keep < 0 or keep > len(prefix):
+                        await context.abort(
+                            grpc.StatusCode.INVALID_ARGUMENT,
+                            f"truncate_kv.entries[{idx}]: num_tokens_to_keep={keep} "
+                            f"out of range [0, {len(prefix)}]",
+                        )
+                        return pb.control_pb2.AdminResponse()
+                    entries.append((prefix, keep))
+
                 fn = _find_method("truncate_kv_cache")
-                if fn is None:
-                    await context.abort(
-                        grpc.StatusCode.UNIMPLEMENTED, "truncate_kv_cache unavailable"
-                    )
-                    return pb.control_pb2.AdminResponse()
-                entries = [
-                    (list(e.prefix_tokens), int(e.num_tokens_to_keep))
-                    for e in request.truncate_kv.entries
-                ]
-                await _maybe_call(fn, entries)
-                return pb.control_pb2.AdminResponse(message="ok")
+                if fn is not None:
+                    await _maybe_call(fn, entries)
+                    return pb.control_pb2.AdminResponse(message="ok")
+
+                rg_queue = getattr(executor, "resource_governor_queue", None)
+                if rg_queue is not None and callable(getattr(rg_queue, "put", None)):
+                    from tensorrt_llm.executor.request import TruncateKVCacheRequest
+
+                    def _enqueue_truncations() -> None:
+                        for prefix, keep in entries:
+                            rg_queue.put(
+                                TruncateKVCacheRequest(
+                                    messages_to_retain=list(prefix[:keep]),
+                                    messages=list(prefix),
+                                )
+                            )
+
+                    await asyncio.to_thread(_enqueue_truncations)
+                    return pb.control_pb2.AdminResponse(message="ok")
+
+                await context.abort(grpc.StatusCode.UNIMPLEMENTED, "truncate_kv_cache unavailable")
+                return pb.control_pb2.AdminResponse()
 
             if cmd_name == "get_memory_status":
                 fn = _find_method("get_memory_status")

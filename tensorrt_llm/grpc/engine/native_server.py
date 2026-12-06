@@ -210,6 +210,7 @@ class NativeEngineTransport:
         self._cached_port = int(self._cpp.port)  # type: ignore[attr-defined]
         self._cached_coalesced_frame_count = 0
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._stopping = False
         self._stopped = False
         self._session_thread: threading.Thread | None = None
         self._control_thread: threading.Thread | None = None
@@ -546,6 +547,13 @@ class NativeEngineTransport:
             if cpp is None or self._stopped:
                 continue
             if kind == mod.EVT_SESSION_OPENED:  # type: ignore[attr-defined]
+                if self._stopping:
+                    cpp.finish_session(  # type: ignore[attr-defined]
+                        stream_id,
+                        _status_code_int(grpc.StatusCode.UNAVAILABLE),
+                        "server shutting down",
+                    )
+                    continue
                 q_iter = _QueueAsyncIterator(self._loop)
                 ctx = _NativeServicerContext(metadata)
                 task: asyncio.Task[object] = self._loop.create_task(
@@ -753,30 +761,30 @@ class NativeEngineTransport:
             cpp = self._cpp
             if ctx._code != grpc.StatusCode.OK:
                 non_ok_close = True
-                if cpp is not None:
+                if cpp is not None and not self._stopped:
                     cpp.finish_session(  # type: ignore[attr-defined]
                         stream_id, _status_code_int(ctx._code), ctx._details
                     )
             elif ctx.cancelled():
                 non_ok_close = True
-                if cpp is not None:
+                if cpp is not None and not self._stopped:
                     cpp.finish_session(  # type: ignore[attr-defined]
                         stream_id, _status_code_int(grpc.StatusCode.CANCELLED), "cancelled"
                     )
             else:
-                if cpp is not None:
+                if cpp is not None and not self._stopped:
                     cpp.finish_session(stream_id, 0, "")  # type: ignore[attr-defined]
         except _AbortRpc as exc:
             non_ok_close = True
             cpp = self._cpp
-            if cpp is not None:
+            if cpp is not None and not self._stopped:
                 cpp.finish_session(  # type: ignore[attr-defined]
                     stream_id, _status_code_int(exc.code), exc.details
                 )
         except asyncio.CancelledError:
             non_ok_close = True
             cpp = self._cpp
-            if cpp is not None:
+            if cpp is not None and not self._stopped:
                 cpp.finish_session(  # type: ignore[attr-defined]
                     stream_id, _status_code_int(grpc.StatusCode.CANCELLED), "cancelled"
                 )
@@ -784,7 +792,7 @@ class NativeEngineTransport:
             non_ok_close = True
             logger.exception("Native SessionService.Stream error on stream_id=%s", stream_id)
             cpp = self._cpp
-            if cpp is not None:
+            if cpp is not None and not self._stopped:
                 cpp.finish_session(  # type: ignore[attr-defined]
                     stream_id, _status_code_int(grpc.StatusCode.INTERNAL), str(exc)
                 )
@@ -1018,28 +1026,76 @@ class NativeEngineTransport:
             q_iter.close_threadsafe()
             self._client_streams.pop(call_id, None)
 
+    def _has_pending_session_drain_work(self) -> bool:
+        """Return True while any active session still has queued notices/outbox or in-flight work."""
+        sessions = getattr(self._session, "_sessions", None)
+        if not isinstance(sessions, dict):
+            return False
+        for sess in list(sessions.values()):
+            if getattr(sess, "closed", False):
+                continue
+            if getattr(sess, "outbox", None) or getattr(sess, "inflight", None):
+                return True
+        return False
+
+    async def _drain_sessions_before_stop(self, grace_s: float) -> float:
+        """Allow active sessions to flush queued DRAINING notices and drain in-flight requests.
+
+        Returns the remaining grace budget in seconds for ``cpp.stop(...)``.
+        """
+        grace_s = max(0.0, float(grace_s))
+        if not self._session_streams:
+            return grace_s
+
+        # Yield a couple of turns so SessionService.Stream() wakes on outbox_event and pushes
+        # queued SESSION_NOTICE_KIND_DRAINING notices into C++ before any cancellation runs.
+        for _ in range(3):
+            await asyncio.sleep(0)
+            if not self._session_streams:
+                return grace_s
+
+        if grace_s <= 0.0:
+            return 0.0
+
+        # Reserve a small slice of the grace window for cpp.stop() to flush C++ outbox/FIN frames.
+        cpp_reserve = min(0.25, grace_s * 0.25)
+        drain_budget = max(0.0, grace_s - cpp_reserve)
+        start_ts = time.monotonic()
+        deadline = start_ts + drain_budget
+        while self._session_streams:
+            if not self._has_pending_session_drain_work():
+                # Give Stream() one extra yield in case a notice was just popped/sent.
+                await asyncio.sleep(0)
+                if not self._has_pending_session_drain_work():
+                    break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            await asyncio.sleep(min(0.01, remaining))
+
+        elapsed = time.monotonic() - start_ts
+        return max(0.0, grace_s - elapsed)
+
     async def stop(self, grace: float = 5.0) -> None:
-        if self._stopped:
+        if self._stopping or self._stopped:
             return
-        self._stopped = True
+        self._stopping = True
         if self._load_refresh_task is not None:
             self._load_refresh_task.cancel()
             await asyncio.gather(self._load_refresh_task, return_exceptions=True)
             self._load_refresh_task = None
 
-        # Close client input iterators cleanly before stopping C++ gRPC server.
-        for q_iter, ctx, _task in list(self._session_streams.values()):
-            ctx.mark_cancelled()
-            q_iter.close_threadsafe()
-        for q_iter, ctx, _task in list(self._client_streams.values()):
-            ctx.mark_cancelled()
-            q_iter.close_threadsafe()
-        for ctx, _task in list(self._server_streams.values()):
-            ctx.mark_cancelled()
+        # Phase 1: Let active sessions flush queued DRAINING notices and drain in-flight requests
+        # within the grace window BEFORE marking contexts cancelled or closing C++ slots.
+        remaining_grace = await self._drain_sessions_before_stop(float(grace))
 
+        # Phase 2: Stop accepting new dispatches and invoke C++ server shutdown first so C++
+        # can flush any already-queued DRAINING/ENGINE_DEAD notices or tail frames (B-07)
+        # without Python overwriting slot->finishStatus with CANCELLED and stashing the outbox.
+        self._stopped = True
         cpp = self._cpp
         if cpp is not None:
-            await asyncio.to_thread(cpp.stop, float(grace))  # type: ignore[attr-defined]
+            await asyncio.to_thread(cpp.stop, float(remaining_grace))  # type: ignore[attr-defined]
             try:
                 self._cached_port = int(cpp.port)  # type: ignore[attr-defined]
             except Exception:
@@ -1050,6 +1106,17 @@ class NativeEngineTransport:
                 )
             except Exception:
                 pass
+
+        # Phase 3: Now cancel any remaining active Python stream contexts and close iterators
+        # after C++ shutdown has completed (or timed out its grace deadline).
+        for q_iter, ctx, _task in list(self._session_streams.values()):
+            ctx.mark_cancelled()
+            q_iter.close_threadsafe()
+        for q_iter, ctx, _task in list(self._client_streams.values()):
+            ctx.mark_cancelled()
+            q_iter.close_threadsafe()
+        for ctx, _task in list(self._server_streams.values()):
+            ctx.mark_cancelled()
 
         for t in (self._session_thread, self._control_thread):
             if t is not None and t.is_alive():

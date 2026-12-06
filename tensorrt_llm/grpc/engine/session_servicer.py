@@ -20,12 +20,14 @@ Implements:
 from __future__ import annotations
 
 import asyncio
+import bisect
 import dataclasses
 import inspect
 import logging
 import math
 import os
 import secrets
+import struct
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -58,9 +60,29 @@ from .capabilities import (
     filter_capabilities_for_minor,
     validate_request,
 )
-from .request_mapper import MappedRequest, RequestMapper
+from .request_mapper import MappedRequest, RequestMapper, _release_shared_handle_if_needed
+
+
+def _release_mapped_mrope_handles(mapped: MappedRequest) -> None:
+    """Release any exported SharedTensorContainer mRoPE handles on a MappedRequest."""
+    dp = mapped.disaggregated_params
+    if dp is None:
+        return
+    for attr in ("mrope_position_ids_handle", "mrope_position_deltas_handle"):
+        handle_obj = getattr(dp, attr, None)
+        if handle_obj is not None:
+            _release_shared_handle_if_needed(handle_obj)
+            try:
+                setattr(dp, attr, None)
+            except Exception:
+                pass
+
 
 logger = logging.getLogger(__name__)
+
+# Hard upper bound on disjoint handle intervals per session so pathological
+# non-monotonic/random handle generators cannot exhaust host memory.
+_MAX_DISJOINT_HANDLE_INTERVALS = 65536
 
 
 @dataclasses.dataclass
@@ -93,6 +115,11 @@ class _InflightRequest:
     terminal_emitted: bool = False
     disagg_request_id: int | None = None
     finished_seqs: set[int] = dataclasses.field(default_factory=set)
+    last_prompt_len: int = 0
+    last_completion_counts: dict[int, int] = dataclasses.field(default_factory=dict)
+    last_cached_tokens: int = 0
+    last_decoding_iter: int = 0
+    last_avg_decoded_tokens_per_iter: float = 0.0
 
 
 def _split_time_breakdown_pieces(
@@ -278,6 +305,359 @@ class _MediaDecodeClientError(ValueError):
     """Raised when media decoding fails due to a client-supplied invalid/blocked URL or payload."""
 
 
+class _HandleTrackerOverflowError(OverflowError):
+    """Raised when non-monotonic handle fragmentation exceeds the bounded interval cap."""
+
+
+def _is_engine_dead_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` is TRT-LLM's ``EngineDeadError``."""
+    try:
+        from tensorrt_llm.executor.utils import EngineDeadError
+
+        if isinstance(exc, EngineDeadError):
+            return True
+    except (ImportError, ModuleNotFoundError):
+        pass
+    return type(exc).__name__ == "EngineDeadError"
+
+
+def _is_lora_conflict_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` is ``LoraConflictError`` (not a generic ValueError)."""
+    try:
+        from .control_servicer import LoraConflictError
+
+        if isinstance(exc, LoraConflictError):
+            return True
+    except (ImportError, ModuleNotFoundError):
+        pass
+    return type(exc).__name__ == "LoraConflictError"
+
+
+def _is_real_base_llm(llm: object) -> bool:
+    """Return True when ``llm`` is a real ``BaseLLM`` (or exposes ``BaseLLM._preprocess``)."""
+    try:
+        from tensorrt_llm.llmapi.llm import BaseLLM
+
+        if isinstance(llm, BaseLLM):
+            return True
+    except (ImportError, ModuleNotFoundError):
+        pass
+    return callable(getattr(llm, "_preprocess", None))
+
+
+def _resolve_generate_async_accepted_params(llm: object) -> frozenset[str] | None:
+    """Inspect accepted keyword parameters of ``llm.generate_async`` across the MRO.
+
+    Unwraps thin ``(*args, **kwargs)`` forwarders (such as ``AsyncLLM.generate_async``)
+    so we inspect the underlying concrete ``BaseLLM.generate_async`` signature instead of
+    treating the wrapper as accepting arbitrary kwargs. Returns ``None`` only when the
+    concrete target genuinely accepts arbitrary ``**kwargs`` (e.g. ``FakeLLM``).
+    """
+    gen_fn = getattr(llm, "generate_async", None)
+    if gen_fn is None:
+        return None
+    # First check direct callable (handles instance-bound closures/lambdas/mocks).
+    try:
+        sig = inspect.signature(gen_fn)
+    except (TypeError, ValueError):
+        return None
+
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if not has_var_kw:
+        return frozenset(
+            name
+            for name, p in sig.parameters.items()
+            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+
+    # Check if generate_async is a method on a subclass whose MRO has a concrete
+    # non-VAR_KEYWORD implementation (e.g. AsyncLLM -> LLM -> _TorchLLM -> BaseLLM).
+    if "generate_async" in getattr(llm, "__dict__", {}):
+        return None
+    for cls in type(llm).__mro__:
+        raw = cls.__dict__.get("generate_async")
+        if raw is None:
+            continue
+        try:
+            cls_sig = inspect.signature(raw)
+        except (TypeError, ValueError):
+            continue
+        params = list(cls_sig.parameters.values())
+        if params and params[0].name in ("self", "cls"):
+            params = params[1:]
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+            return frozenset(
+                p.name
+                for p in params
+                if p.kind
+                in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            )
+    return None
+
+
+def _media_decode_client_exc_types() -> tuple[type[BaseException], ...]:
+    """Return decode/format exception classes treated as client-caused invalid media errors."""
+    types_list: list[type[BaseException]] = [ValueError, OSError, RuntimeError]
+    try:
+        from PIL import Image
+
+        decompression_err = getattr(Image, "DecompressionBombError", None)
+        if isinstance(decompression_err, type) and issubclass(decompression_err, BaseException):
+            types_list.append(decompression_err)
+    except (ImportError, ModuleNotFoundError):
+        pass
+    return tuple(types_list)
+
+
+def _media_url_client_exc_types() -> tuple[type[BaseException], ...]:
+    """Return URL decode + non-retryable HTTP client exception classes."""
+    types_list: list[type[BaseException]] = list(_media_decode_client_exc_types())
+    try:
+        import aiohttp
+
+        for attr in ("ClientResponseError", "InvalidURL", "ClientSSLError", "ClientError"):
+            cls = getattr(aiohttp, attr, None)
+            if isinstance(cls, type) and issubclass(cls, BaseException) and cls not in types_list:
+                types_list.append(cls)
+    except (ImportError, ModuleNotFoundError):
+        pass
+    return tuple(types_list)
+
+
+def _extract_ctx_usage_counts(
+    ctx_u: object,
+    *,
+    default_prompt_tokens: int,
+    default_cached_tokens: int,
+) -> tuple[int, int] | None:
+    """Extract ``(prompt_tokens, cached_tokens)`` from ``DisaggregatedParams.ctx_usage``.
+
+    Supports:
+      - Canonical OpenAI/TRT-LLM nested dict:
+        ``{"prompt_tokens": P, ..., "prompt_tokens_details": {"cached_tokens": C}}``
+      - Flat fallback dict: ``{"prompt_tokens": P, "cached_tokens": C}``
+      - Attribute-based ``UsageInfo`` objects (with ``prompt_tokens`` and
+        ``prompt_tokens_details.cached_tokens`` or ``cached_tokens``).
+    """
+    if ctx_u is None:
+        return None
+    if isinstance(ctx_u, Mapping):
+        raw_prompt = ctx_u.get("prompt_tokens")
+        raw_cached: object = None
+        details = ctx_u.get("prompt_tokens_details")
+        if isinstance(details, Mapping):
+            raw_cached = details.get("cached_tokens")
+        elif details is not None:
+            raw_cached = getattr(details, "cached_tokens", None)
+        if raw_cached is None:
+            raw_cached = ctx_u.get("cached_tokens")
+    else:
+        raw_prompt = getattr(ctx_u, "prompt_tokens", None)
+        details = getattr(ctx_u, "prompt_tokens_details", None)
+        if isinstance(details, Mapping):
+            raw_cached = details.get("cached_tokens")
+        elif details is not None:
+            raw_cached = getattr(details, "cached_tokens", None)
+        else:
+            raw_cached = None
+        if raw_cached is None:
+            raw_cached = getattr(ctx_u, "cached_tokens", None)
+        if raw_prompt is None and raw_cached is None:
+            return None
+
+    prompt_val = (
+        int(raw_prompt)
+        if raw_prompt is not None and not isinstance(raw_prompt, bool)
+        else default_prompt_tokens
+    )
+    cached_val = (
+        int(raw_cached)
+        if raw_cached is not None and not isinstance(raw_cached, bool)
+        else default_cached_tokens
+    )
+    return prompt_val, cached_val
+
+
+def _is_generation_first_effective(mapped: MappedRequest) -> bool:
+    """Return True when effective disagg schedule style is GENERATION_FIRST."""
+    disagg = mapped.disaggregated_params
+    if disagg is not None:
+        raw_style = getattr(disagg, "schedule_style", None)
+        if raw_style is not None:
+            try:
+                if int(raw_style) == 1:
+                    return True
+                if int(raw_style) == 0:
+                    return False
+            except (TypeError, ValueError):
+                pass
+    return (
+        mapped.parsed_handoff is not None
+        and mapped.parsed_handoff.schedule_style == pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST
+    )
+
+
+def _insert_dotted_path(target: dict[str, object], dotted_path: str, value: object) -> None:
+    """Insert ``value`` at a dot-separated key path inside nested dicts."""
+    parts = dotted_path.split(".")
+    cur = target
+    for seg in parts[:-1]:
+        nxt = cur.get(seg)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[seg] = nxt
+        cur = nxt
+    cur[parts[-1]] = value
+
+
+def _hash_bytes_to_int32_list(raw_hash: bytes) -> list[int]:
+    """Convert a 32-byte KV reuse digest into 8 signed int32 values matching ``hexdigest_to_int32``."""
+    if len(raw_hash) == 32:
+        return list(struct.unpack(">8i", raw_hash))
+    padded = raw_hash.ljust(32, b"\x00")[:32]
+    return list(struct.unpack(">8i", padded))
+
+
+def _build_preprocessed_multimodal_params(
+    mapped: MappedRequest,
+    llm: object,
+) -> object:
+    """Build native ``MultimodalParams`` for ``MULTIMODAL_MODE_PREPROCESSED`` on real ``BaseLLM``."""
+    from tensorrt_llm.inputs.multimodal import (
+        MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+        MultimodalInput,
+        MultimodalItemMetadata,
+        MultimodalItemPartition,
+        MultimodalParams,
+    )
+    from tensorrt_llm.inputs.registry import (
+        BaseMultimodalInputProcessor,
+        maybe_compute_mm_embed_cumsum,
+    )
+
+    mm = mapped.multimodal_input
+    assert mm is not None
+
+    mm_data: dict[str, object] = {}
+    for dotted_path, val in mm.model_inputs.items():
+        _insert_dotted_path(mm_data, dotted_path, val)
+
+    if mm.embeddings:
+        ordered_embs = [mm.embeddings[idx] for idx in sorted(mm.embeddings)]
+        mm_data["multimodal_embedding"] = ordered_embs
+
+    mm_input_obj: MultimodalInput | None = None
+    if mm.items:
+        hashes: list[list[int]] = []
+        positions: list[int] = []
+        lengths: list[int] = []
+        uuids: list[str | None] = []
+        has_any_uuid = False
+        has_any_runs = False
+        cu_offsets: list[int] = [0]
+        run_positions: list[int] = []
+        run_lengths: list[int] = []
+        for item in mm.items:
+            raw_h = item.get("hash", b"")
+            raw_bytes = bytes(raw_h) if isinstance(raw_h, (bytes, bytearray, memoryview)) else b""
+            hashes.append(_hash_bytes_to_int32_list(raw_bytes))
+            raw_pos = item.get("position", 0)
+            raw_len = item.get("length", 0)
+            pos_val = int(raw_pos) if isinstance(raw_pos, (int, float, str)) else 0
+            len_val = int(raw_len) if isinstance(raw_len, (int, float, str)) else 0
+            positions.append(pos_val)
+            lengths.append(len_val)
+            u_val = item.get("uuid")
+            if isinstance(u_val, str):
+                has_any_uuid = True
+                uuids.append(u_val)
+            else:
+                uuids.append(None)
+            r_pos = item.get("run_positions")
+            r_len = item.get("run_lengths")
+            if isinstance(r_pos, list) and isinstance(r_len, list) and r_pos and r_len:
+                has_any_runs = True
+                run_positions.extend(int(x) for x in r_pos)
+                run_lengths.extend(int(x) for x in r_len)
+                cu_offsets.append(len(run_positions))
+            else:
+                run_positions.append(pos_val)
+                run_lengths.append(len_val)
+                cu_offsets.append(len(run_positions))
+
+        mm_input_obj = MultimodalInput.from_components(
+            mm_hashes=hashes,
+            mm_positions=positions,
+            mm_lengths=lengths,
+            mm_uuids=uuids if has_any_uuid else None,
+            mm_item_run_cu_offsets=cu_offsets if has_any_runs else None,
+            mm_run_positions=run_positions if has_any_runs else None,
+            mm_run_lengths=run_lengths if has_any_runs else None,
+        )
+
+    if mm.item_metadata is not None:
+        md = mm.item_metadata
+        raw_refs = md.get("item_refs") or []
+        item_refs: list[tuple[str, int]] = []
+        if isinstance(raw_refs, list):
+            for r in raw_refs:
+                if isinstance(r, tuple) and len(r) == 2:
+                    item_refs.append((str(r[0]), int(r[1])))
+        enc_lens = md.get("encoder_token_lengths")
+        out_lens = md.get("output_embedding_lengths")
+        raw_parts = md.get("partitions") or []
+        partitions: dict[str, dict[str, MultimodalItemPartition]] = {}
+        if isinstance(raw_parts, list):
+            for p in raw_parts:
+                if not isinstance(p, Mapping):
+                    continue
+                mod_name = str(p.get("modality", ""))
+                field_name = str(p.get("field", ""))
+                if not mod_name or not field_name:
+                    continue
+                axis_raw = p.get("item_axis")
+                lens_raw = p.get("item_lengths")
+                lens_list = [int(x) for x in lens_raw] if isinstance(lens_raw, list) else []
+                if axis_raw is None and not lens_list:
+                    part = MultimodalItemPartition.shared()
+                elif lens_list:
+                    part = MultimodalItemPartition.packed(
+                        lens_list, axis=0 if axis_raw is None else int(axis_raw)
+                    )
+                else:
+                    part = MultimodalItemPartition.batched(0 if axis_raw is None else int(axis_raw))
+                partitions.setdefault(mod_name, {})[field_name] = part
+        item_meta_obj = MultimodalItemMetadata(
+            item_refs=item_refs,
+            encoder_token_lengths=(
+                [int(x) for x in enc_lens] if isinstance(enc_lens, list) else None
+            ),
+            output_embedding_lengths=(
+                [int(x) for x in out_lens] if isinstance(out_lens, list) else None
+            ),
+            input_partitions=partitions,
+        )
+        item_meta_obj.validate()
+        mm_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = item_meta_obj
+
+    input_processor = getattr(llm, "input_processor", None)
+    if isinstance(input_processor, BaseMultimodalInputProcessor) and mm_data:
+        maybe_compute_mm_embed_cumsum(
+            list(mapped.prompt_tokens),
+            {"multimodal_data": mm_data},
+            input_processor,
+        )
+
+    mm_params = MultimodalParams(
+        multimodal_input=mm_input_obj,
+        multimodal_data=mm_data,
+    )
+    if mm_params.has_content():
+        mm_params.to_handle("multimodal_data")
+        return mm_params
+    return None
+
+
 async def _decode_media_items_for_llm(
     mm: object,
     llm: object,
@@ -321,6 +701,9 @@ async def _decode_media_items_for_llm(
             media_ios[mod] = io_cls.create(prefs.get(mod), mod_ovr or None)
         return media_ios[mod]
 
+    decode_client_excs = _media_decode_client_exc_types()
+    url_client_excs = _media_url_client_exc_types()
+
     mm_data: dict[str, list[object]] = {}
     mm_uuids: dict[str, list[object]] = {}
     item_order: list[dict[str, object]] = []
@@ -331,7 +714,7 @@ async def _decode_media_items_for_llm(
         if src_kind in ("data", "blob") and isinstance(src, (bytes, bytearray, memoryview)):
             try:
                 decoded = await _get_io(mod).async_load_bytes(bytes(src))  # type: ignore[attr-defined]
-            except ValueError as exc:
+            except decode_client_excs as exc:
                 raise _MediaDecodeClientError(f"Invalid {mod} media payload: {exc}") from exc
         elif src_kind == "url" and isinstance(src, str):
             url_err = _validate_http_media_url(src, field_label="mm.media.url")
@@ -341,9 +724,11 @@ async def _decode_media_items_for_llm(
                 decoded = await _get_io(mod).async_load(src)  # type: ignore[attr-defined]
             except MediaFetchError as exc:
                 raise _MediaDecodeClientError(f"Failed to fetch {mod} media URL") from exc
-            except (ValueError, RuntimeError) as exc:
-                # media_io raises RuntimeError on SSRF / non-public IP / redirect / size-limit violations;
-                # map to a generic client error without echoing resolved internal IP details.
+            except url_client_excs as exc:
+                # media_io raises RuntimeError on SSRF / non-public IP / redirect / size-limit
+                # violations, OSError/UnidentifiedImageError/DecompressionBombError/LibsndfileError
+                # on corrupt payloads, and aiohttp 4xx/InvalidURL/SSLError on client URL errors;
+                # map all of them to a generic client error without echoing resolved internal IPs.
                 logger.warning("Rejected %s media URL during decode: %s", mod, exc)
                 raise _MediaDecodeClientError(f"Rejected or invalid {mod} media URL") from exc
         else:
@@ -361,12 +746,50 @@ def _build_engine_inputs(
     *,
     decoded_media: tuple[dict[str, list[object]], dict[str, list[object]], list[dict[str, object]]]
     | None = None,
-) -> dict[str, object]:
-    """Build the ``TokensPrompt`` dict for ``llm.generate_async``."""
+    llm: object | None = None,
+) -> object:
+    """Build ``PreprocessedInputs`` (for real ``BaseLLM`` enc-dec/preprocessed MM) or ``TokensPrompt`` dict."""
+    mm = mapped.multimodal_input
+    is_preprocessed_mm = mm is not None and mm.mode == pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED
+    use_real_base_llm = llm is not None and _is_real_base_llm(llm)
+
+    if use_real_base_llm and (mapped.encoder_input_tokens is not None or is_preprocessed_mm):
+        from tensorrt_llm.llmapi.llm import PreprocessedInputs
+
+        mm_params = None
+        if is_preprocessed_mm:
+            mm_params = _build_preprocessed_multimodal_params(mapped, llm)
+        elif decoded_media is not None and mapped.encoder_input_tokens is not None:
+            # Encoder-decoder with decoded raw media: let BaseLLM.preprocess produce
+            # MultimodalParams and attach the explicit encoder_input_token_ids.
+            preprocess_fn = getattr(llm, "preprocess", None)
+            if callable(preprocess_fn):
+                raw_dict = _build_engine_inputs(mapped, decoded_media=decoded_media, llm=None)
+                assert isinstance(raw_dict, dict)
+                raw_dict.pop("encoder_input_token_ids", None)
+                prep = preprocess_fn(
+                    raw_dict,
+                    sampling_params=mapped.sampling_params,
+                    disaggregated_params=mapped.disaggregated_params,
+                )
+                return PreprocessedInputs(
+                    prompt_token_ids=list(prep.prompt_token_ids),
+                    multimodal_params=prep.multimodal_params,
+                    encoder_input_token_ids=list(mapped.encoder_input_tokens),
+                )
+        return PreprocessedInputs(
+            prompt_token_ids=list(mapped.prompt_tokens),
+            multimodal_params=mm_params,
+            encoder_input_token_ids=(
+                list(mapped.encoder_input_tokens)
+                if mapped.encoder_input_tokens is not None
+                else None
+            ),
+        )
+
     d: dict[str, object] = {"prompt_token_ids": list(mapped.prompt_tokens)}
     if mapped.encoder_input_tokens is not None:
         d["encoder_input_token_ids"] = list(mapped.encoder_input_tokens)
-    mm = mapped.multimodal_input
     if mm is not None:
         # Expose structured multi_modal_data / mm_processor_kwargs matching TokensPrompt,
         # while also carrying multimodal_input for custom engines.
@@ -443,40 +866,90 @@ class _SessionState:
 
         self.inflight: dict[int, _InflightRequest] = {}
         # Tracks every explicitly set handle ever seen in this session (never reused after
-        # REQUEST_DONE or rejection, per request.proto:28-31). Uses O(1) memory for normal
-        # monotonically increasing handles via a contiguous watermark plus a sparse set for
-        # out-of-order handles above the watermark.
-        self._has_zero_handle = False
-        self._contiguous_used_max = 0
-        self._used_handles_above: set[int] = set()
+        # REQUEST_DONE or rejection, per request.proto:28-31). Uses sorted disjoint closed
+        # intervals [start, end] so monotonic runs (regardless of starting offset or permanent
+        # gaps) coalesce into O(gaps) memory rather than leaking per handle.
+        self._handle_starts: list[int] = []
+        self._handle_ends: list[int] = []
+        self._max_handle_intervals = _MAX_DISJOINT_HANDLE_INTERVALS
         self.streaming_segments: dict[tuple[int, int, int, str], StreamingTensorSegment] = {}
         self.closed = False
         self.slow_consumer_tripped = False
         self.slow_consumer_reason = ""
         self._stall_since: float | None = None
 
+    @property
+    def _contiguous_used_max(self) -> int:
+        """Largest handle ``H`` such that every handle in ``[1, H]`` has been claimed."""
+        for start, end in zip(self._handle_starts, self._handle_ends):
+            if start <= 1 <= end:
+                return end
+            if start > 1:
+                break
+        return 0
+
+    @property
+    def _used_handles_above(self) -> set[int]:
+        """Compatibility view of claimed handles strictly above ``_contiguous_used_max``."""
+        wm = self._contiguous_used_max
+        out: set[int] = set()
+        for start, end in zip(self._handle_starts, self._handle_ends):
+            if end <= wm:
+                continue
+            lo = max(start, wm + 1)
+            # Cap expansion defensively if inspected on a huge disjoint range.
+            if end - lo > 4096:
+                out.add(lo)
+                out.add(end)
+            else:
+                out.update(range(lo, end + 1))
+        return out
+
+    @property
+    def handle_interval_count(self) -> int:
+        """Number of disjoint claimed handle intervals currently tracked."""
+        return len(self._handle_starts)
+
     def is_handle_used(self, handle: int) -> bool:
         """Return True if ``handle`` has already been claimed in this session."""
-        if handle == 0:
-            return self._has_zero_handle
-        if 1 <= handle <= self._contiguous_used_max:
-            return True
-        return handle in self._used_handles_above
+        idx = bisect.bisect_right(self._handle_starts, handle) - 1
+        return idx >= 0 and handle <= self._handle_ends[idx]
 
     def claim_handle(self, handle: int) -> bool:
-        """Atomically record ``handle`` if unused. Returns False if already claimed."""
-        if self.is_handle_used(handle):
+        """Atomically record ``handle`` if unused. Returns False if already claimed.
+
+        Raises ``_HandleTrackerOverflowError`` if adding a new disjoint interval would
+        exceed ``self._max_handle_intervals``.
+        """
+        starts = self._handle_starts
+        ends = self._handle_ends
+        idx = bisect.bisect_right(starts, handle)
+
+        # Already covered by previous interval [starts[idx-1], ends[idx-1]].
+        if idx > 0 and handle <= ends[idx - 1]:
             return False
-        if handle == 0:
-            self._has_zero_handle = True
+
+        merge_prev = idx > 0 and ends[idx - 1] + 1 == handle
+        merge_next = idx < len(starts) and handle + 1 == starts[idx]
+
+        if merge_prev and merge_next:
+            ends[idx - 1] = ends[idx]
+            del starts[idx]
+            del ends[idx]
             return True
-        if handle == self._contiguous_used_max + 1:
-            self._contiguous_used_max = handle
-            while (self._contiguous_used_max + 1) in self._used_handles_above:
-                self._contiguous_used_max += 1
-                self._used_handles_above.remove(self._contiguous_used_max)
+        if merge_prev:
+            ends[idx - 1] = handle
             return True
-        self._used_handles_above.add(handle)
+        if merge_next:
+            starts[idx] = handle
+            return True
+
+        if self._max_handle_intervals > 0 and len(starts) >= self._max_handle_intervals:
+            raise _HandleTrackerOverflowError(
+                f"session handle tracker disjoint interval limit ({self._max_handle_intervals}) exceeded"
+            )
+        starts.insert(idx, handle)
+        ends.insert(idx, handle)
         return True
 
     @property
@@ -552,7 +1025,7 @@ class _SessionState:
             self._outbox_notice_count = max(0, self._outbox_notice_count - 1)
         return item
 
-    def enqueue(self, item: _OutboxItem) -> None:
+    def enqueue(self, item: _OutboxItem, *, bypass_backpressure: bool = False) -> None:
         if self.closed:
             return
         self.outbox.append(item)
@@ -561,20 +1034,38 @@ class _SessionState:
             self._outbox_rows_count += 1
         elif item.kind == "notice":
             self._outbox_notice_count += 1
-        self.check_hard_backpressure()
+        if not bypass_backpressure:
+            self.check_hard_backpressure()
         self.outbox_event.set()
 
-    def enqueue_rows(self, rows: list[wire_codec.FrameRow], iter_no: int) -> None:
+    def enqueue_rows(
+        self,
+        rows: list[wire_codec.FrameRow],
+        iter_no: int,
+        *,
+        bypass_backpressure: bool = False,
+    ) -> None:
         if not rows or self.closed:
             return
         approx = sum(_estimate_row_bytes(r) for r in rows)
-        self.enqueue(_OutboxItem(kind="rows", payload=rows, iter_no=iter_no, approx_bytes=approx))
+        self.enqueue(
+            _OutboxItem(kind="rows", payload=rows, iter_no=iter_no, approx_bytes=approx),
+            bypass_backpressure=bypass_backpressure,
+        )
 
     def enqueue_ack(self, ack: ProtoMessage) -> None:
         self.enqueue(_OutboxItem(kind="ack", payload=ack, approx_bytes=ack.ByteSize()))
 
-    def enqueue_notice(self, notice: ProtoMessage) -> None:
-        self.enqueue(_OutboxItem(kind="notice", payload=notice, approx_bytes=notice.ByteSize()))
+    def enqueue_notice(
+        self,
+        notice: ProtoMessage,
+        *,
+        bypass_backpressure: bool = False,
+    ) -> None:
+        self.enqueue(
+            _OutboxItem(kind="notice", payload=notice, approx_bytes=notice.ByteSize()),
+            bypass_backpressure=bypass_backpressure,
+        )
 
     def enqueue_iteration_stats(self, stats: ProtoMessage) -> None:
         self.enqueue(_OutboxItem(kind="iter_stats", payload=stats, approx_bytes=stats.ByteSize()))
@@ -823,7 +1314,8 @@ class _SessionState:
         wire_bytes = frame.ByteSize()
         self.unacked_frames.append((self.emitted_frame_seq, wire_bytes))
         self.unacked_bytes += wire_bytes
-        self.check_hard_backpressure()
+        if not getattr(self.servicer, "is_engine_dead", False):
+            self.check_hard_backpressure()
         return pb.session_pb2.ServerMessage(frame=frame)
 
     def pop_next_server_message_bytes(
@@ -908,6 +1400,9 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         self._draining = False
         self._engine_dead = False
         self._engine_dead_reason = ""
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._gen_async_cache_fn: object | None = None
+        self._gen_async_accepted_params: frozenset[str] | None = None
 
     def _alloc_session_id(self) -> int:
         """Allocate an unpredictable non-zero 63-bit session ID."""
@@ -919,6 +1414,54 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
     @property
     def capabilities(self) -> ProtoMessage:
         return self._capabilities
+
+    def current_capabilities(self, *, effective_minor: int | None = None) -> ProtoMessage:
+        """Return a cloned Capabilities snapshot with live LoRAs and rendezvous overlaid.
+
+        Shared source of truth for ``SessionAccepted.capabilities``, ``CAPABILITIES_CHANGED``
+        notices, and ``ControlService.GetInfo`` (``capabilities.proto:337-339``, ``control.proto:48``).
+        """
+        caps = pb.capabilities_pb2.Capabilities()
+        caps.CopyFrom(self._capabilities)
+        if self._lora_registry is not None and caps.HasField("lora"):
+            list_adapters = getattr(self._lora_registry, "list_adapters", None)
+            if callable(list_adapters):
+                del caps.lora.loaded[:]
+                caps.lora.loaded.extend(list_adapters())
+        # Refresh CAP-15 rendezvous dynamically if transceiver became ready after startup.
+        if (
+            caps.HasField("disagg")
+            and bool(caps.disagg.transfer_backend)
+            and not caps.disagg.rendezvous
+        ):
+            try:
+                executor = getattr(self._llm, "_executor", None)
+                getter = getattr(executor, "get_disaggregated_params", None)
+                dparams = getter() if callable(getter) else {}
+                if inspect.iscoroutine(dparams):
+                    dparams.close()
+                    dparams = {}
+                raw_eps = dparams.get("ctx_info_endpoint") if isinstance(dparams, dict) else None
+                if isinstance(raw_eps, str):
+                    raw_eps = [raw_eps]
+                ctx_dp_rank = dparams.get("ctx_dp_rank") if isinstance(dparams, dict) else None
+                for ep_str in raw_eps or ():
+                    if ep_str:
+                        t_msg = caps.disagg.rendezvous.add(
+                            ctx_instance_id=caps.disagg.instance_id,
+                            transfer_backend=caps.disagg.transfer_backend,
+                            endpoint=str(ep_str),
+                        )
+                        if ctx_dp_rank is not None:
+                            t_msg.attention_dp_rank = int(ctx_dp_rank)
+                if caps.disagg.rendezvous:
+                    del self._capabilities.disagg.rendezvous[:]
+                    self._capabilities.disagg.rendezvous.extend(caps.disagg.rendezvous)
+            except Exception:
+                pass
+        if effective_minor is not None:
+            return filter_capabilities_for_minor(caps, effective_minor)
+        return caps
 
     @property
     def blob_store(self) -> BlobStore:
@@ -988,7 +1531,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         """Update snapshot and broadcast barrier SessionNotice(CAPABILITIES_CHANGED)."""
         self._capabilities = new_capabilities
         for sess in list(self._sessions.values()):
-            filtered = filter_capabilities_for_minor(new_capabilities, sess.effective_minor)
+            filtered = self.current_capabilities(effective_minor=sess.effective_minor)
             sess.capabilities = filtered
             notice = pb.session_pb2.SessionNotice(
                 kind=pb.session_pb2.SESSION_NOTICE_KIND_CAPABILITIES_CHANGED,
@@ -1009,24 +1552,23 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         for sess in list(self._sessions.values()):
             sess.enqueue_notice(notice)
 
-    def mark_engine_dead(self, reason: str = "engine fatal error") -> None:
-        """Synthesize ERROR(ENGINE_DEAD) terminal rows for all in-flight requests then emit notice."""
-        if self._engine_dead:
-            return
-        self._engine_dead = True
-        self._engine_dead_reason = reason
-        if self._on_engine_dead is not None:
-            try:
-                self._on_engine_dead(reason)
-            except Exception:
-                pass
+    def _apply_mark_engine_dead_on_loop(self, reason: str) -> None:
+        """Execute ENGINE_DEAD session fanout on the owning asyncio event loop."""
+        try:
+            current_task = asyncio.current_task()
+        except RuntimeError:
+            current_task = None
         for sess in list(self._sessions.values()):
             rows: list[wire_codec.FrameRow] = []
             for req_state in list(sess.inflight.values()):
                 if req_state.terminal_emitted:
                     continue
                 req_state.terminal_emitted = True
-                if req_state.task is not None and not req_state.task.done():
+                if (
+                    req_state.task is not None
+                    and not req_state.task.done()
+                    and req_state.task is not current_task
+                ):
                     req_state.task.cancel()
                 err = pb.common_pb2.ErrorInfo(
                     code=pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
@@ -1038,22 +1580,24 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 is_beam_req = req_mapped.use_beam_search or req_mapped.beam_width > 1
                 exp_seqs = req_mapped.num_return_beams if is_beam_req else req_mapped.num_sequences
                 remaining_seqs = _unfinished_seq_indices(exp_seqs, req_state.finished_seqs)
+                prompt_toks = req_state.last_prompt_len or len(req_mapped.prompt_tokens)
                 for idx_s, s_idx in enumerate(remaining_seqs):
                     req_state.finished_seqs.add(s_idx)
                     is_last = idx_s == len(remaining_seqs) - 1
                     row_flags = wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_HAS_EXTRA
                     if is_last:
                         row_flags |= wire_codec.ROW_FLAG_REQUEST_DONE
+                    comp_toks = req_state.last_completion_counts.get(s_idx, 0)
                     extra = pb.output_pb2.RowExtra(
                         final_info=pb.output_pb2.FinalInfo(
                             usage=pb.output_pb2.Usage(
-                                prompt_tokens=len(req_mapped.prompt_tokens),
-                                completion_tokens=0,
-                                cached_tokens=0,
+                                prompt_tokens=prompt_toks,
+                                completion_tokens=comp_toks,
+                                cached_tokens=req_state.last_cached_tokens,
                             ),
                             decoding=pb.output_pb2.DecodingStats(
-                                decoding_iter=0,
-                                avg_decoded_tokens_per_iter=0.0,
+                                decoding_iter=req_state.last_decoding_iter,
+                                avg_decoded_tokens_per_iter=req_state.last_avg_decoded_tokens_per_iter,
                             ),
                         ),
                         error=err,
@@ -1069,13 +1613,43 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                         )
                     )
             if rows:
-                sess.enqueue_rows(rows, self._next_iter())
+                sess.enqueue_rows(rows, self._next_iter(), bypass_backpressure=True)
             sess.enqueue_notice(
                 pb.session_pb2.SessionNotice(
                     kind=pb.session_pb2.SESSION_NOTICE_KIND_ENGINE_DEAD,
                     message=reason,
-                )
+                ),
+                bypass_backpressure=True,
             )
+
+    def mark_engine_dead(self, reason: str = "engine fatal error") -> None:
+        """Synthesize ERROR(ENGINE_DEAD) terminal rows for all in-flight requests then emit notice.
+
+        Safe to invoke either on the serving asyncio event loop or from a background watchdog thread.
+        """
+        if self._engine_dead:
+            return
+        self._engine_dead = True
+        self._engine_dead_reason = reason
+        if self._on_engine_dead is not None:
+            try:
+                self._on_engine_dead(reason)
+            except Exception:
+                pass
+
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        saved_loop = self._loop
+        if saved_loop is not None and not saved_loop.is_closed() and running_loop is not saved_loop:
+            try:
+                saved_loop.call_soon_threadsafe(self._apply_mark_engine_dead_on_loop, reason)
+                return
+            except RuntimeError:
+                pass
+        self._apply_mark_engine_dead_on_loop(reason)
 
     def _cancel_request_state(self, req_state: _InflightRequest, reason: int) -> None:
         if req_state.terminal_emitted:
@@ -1110,6 +1684,13 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 decoded_media = await _decode_media_items_for_llm(mm, self._llm)
         return self._submit_to_engine(mapped, decoded_media=decoded_media)
 
+    def _get_generate_async_accepted_params(self, gen_fn: object) -> frozenset[str] | None:
+        """Return cached accepted kwarg names for ``gen_fn`` (or None if unbounded ``**kwargs``)."""
+        if self._gen_async_cache_fn is not gen_fn:
+            self._gen_async_accepted_params = _resolve_generate_async_accepted_params(self._llm)
+            self._gen_async_cache_fn = gen_fn
+        return self._gen_async_accepted_params
+
     def _submit_to_engine(
         self,
         mapped: MappedRequest,
@@ -1120,7 +1701,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         | None = None,
     ) -> object:
         """Invoke ``llm.generate_async`` adapting to real TRT-LLM or FakeLLM signatures."""
-        inputs = _build_engine_inputs(mapped, decoded_media=decoded_media)
+        inputs = _build_engine_inputs(mapped, decoded_media=decoded_media, llm=self._llm)
         kwargs: dict[str, object] = {
             "sampling_params": mapped.sampling_params,
             "streaming": True,  # Server drives streaming vs non-streaming row emission.
@@ -1136,17 +1717,14 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         }
         if mapped.arrival_time_ns is not None:
             kwargs["arrival_time"] = float(mapped.arrival_time_ns) / 1_000_000_000.0
-        # Only pass extra optional kwargs that the target generate_async accepts (keeps compatibility
-        # with both real AsyncLLM/LLM and minimal fake engines).
+        # Filter optional kwargs proactively against the concrete generate_async signature
+        # (unwrapping AsyncLLM's *args/**kwargs wrapper to BaseLLM.generate_async) so we never
+        # silently catch and retry internal TypeErrors.
         gen_fn = self._llm.generate_async  # type: ignore[attr-defined]
-        try:
-            return gen_fn(inputs, **kwargs)
-        except TypeError:
-            sig = inspect.signature(gen_fn)
-            if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-                raise
-            filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
-            return gen_fn(inputs, **filtered)
+        accepted_params = self._get_generate_async_accepted_params(gen_fn)
+        if accepted_params is not None:
+            kwargs = {k: v for k, v in kwargs.items() if k in accepted_params}
+        return gen_fn(inputs, **kwargs)
 
     async def _run_request(self, sess: _SessionState, req_state: _InflightRequest) -> None:
         """Drive one accepted request from engine async stream into ``sess`` columnar rows."""
@@ -1225,6 +1803,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             prompt_toks = list(getattr(result, "prompt_token_ids", None) or mapped.prompt_tokens)
             nonlocal last_prompt_len
             last_prompt_len = len(prompt_toks)
+            req_state.last_prompt_len = last_prompt_len
             pi = pb.output_pb2.PromptInfo(
                 engine_request_id=req_state.engine_request_id,
                 prompt_len=len(prompt_toks),
@@ -1239,16 +1818,19 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             # PI-06: gen-first prefill_usage on GENERATION_ONLY.
             if (
                 mapped.phase == pb.common_pb2.PHASE_GENERATION_ONLY
-                and mapped.parsed_handoff is not None
-                and mapped.parsed_handoff.schedule_style
-                == pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST
+                and _is_generation_first_effective(mapped)
             ):
                 ctx_u = getattr(getattr(output, "disaggregated_params", None), "ctx_usage", None)
-                if isinstance(ctx_u, dict):
+                usage_counts = _extract_ctx_usage_counts(
+                    ctx_u,
+                    default_prompt_tokens=len(prompt_toks),
+                    default_cached_tokens=0,
+                )
+                if usage_counts is not None:
                     pi.prefill_usage.CopyFrom(
                         pb.common_pb2.PrefillUsage(
-                            prompt_tokens=int(ctx_u.get("prompt_tokens", len(prompt_toks))),
-                            cached_tokens=int(ctx_u.get("cached_tokens", 0)),
+                            prompt_tokens=usage_counts[0],
+                            cached_tokens=usage_counts[1],
                         )
                     )
 
@@ -1368,16 +1950,19 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 )
             elif (
                 mapped.phase == pb.common_pb2.PHASE_GENERATION_ONLY
-                and mapped.parsed_handoff is not None
-                and mapped.parsed_handoff.schedule_style
-                == pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST
+                and _is_generation_first_effective(mapped)
             ):
                 ctx_u = getattr(getattr(output, "disaggregated_params", None), "ctx_usage", None)
-                if isinstance(ctx_u, dict):
+                usage_counts = _extract_ctx_usage_counts(
+                    ctx_u,
+                    default_prompt_tokens=last_prompt_len,
+                    default_cached_tokens=cached_toks,
+                )
+                if usage_counts is not None:
                     fi.prefill_usage.CopyFrom(
                         pb.common_pb2.PrefillUsage(
-                            prompt_tokens=int(ctx_u.get("prompt_tokens", last_prompt_len)),
-                            cached_tokens=int(ctx_u.get("cached_tokens", cached_toks)),
+                            prompt_tokens=usage_counts[0],
+                            cached_tokens=usage_counts[1],
                         )
                     )
 
@@ -1559,13 +2144,17 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 res_dec_iter = int(getattr(result, "decoding_iter", 0) or 0)
                 if res_dec_iter > 0:
                     last_decoding_iter = res_dec_iter
+                    req_state.last_decoding_iter = last_decoding_iter
                 res_cached = int(getattr(result, "cached_tokens", 0) or 0)
                 if res_cached > 0:
                     last_cached_tokens = res_cached
+                    req_state.last_cached_tokens = last_cached_tokens
                 res_avg_d_raw = getattr(result, "avg_decoded_tokens_per_iter", None)
                 res_avg_d: float | None = (
                     float(res_avg_d_raw) if res_avg_d_raw is not None else None
                 )
+                if res_avg_d is not None:
+                    req_state.last_avg_decoded_tokens_per_iter = res_avg_d
 
                 # Non-streaming mode waits until the engine reports finished (or all seqs finish).
                 if not mapped.streaming and not getattr(result, "finished", False):
@@ -1597,36 +2186,61 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                         raw_tokens = tuple(raw_tokens_obj)
                     total_len = len(raw_tokens)
                     last_completion_counts[seq_idx] = total_len
+                    req_state.last_completion_counts[seq_idx] = total_len
                     out_cached = int(getattr(output, "cached_tokens", res_cached) or 0)
                     out_dec_iter = int(getattr(output, "decoding_iter", res_dec_iter) or 0)
                     if out_dec_iter == 0 and total_len > 0:
                         out_dec_iter = total_len
                     last_decoding_iter = max(last_decoding_iter, out_dec_iter)
                     last_cached_tokens = max(last_cached_tokens, out_cached)
+                    req_state.last_decoding_iter = max(
+                        req_state.last_decoding_iter, last_decoding_iter
+                    )
+                    req_state.last_cached_tokens = max(
+                        req_state.last_cached_tokens, last_cached_tokens
+                    )
                     out_avg_d_raw = getattr(output, "avg_decoded_tokens_per_iter", res_avg_d)
                     out_avg_d: float | None = (
                         float(out_avg_d_raw) if out_avg_d_raw is not None else None
                     )
+                    if out_avg_d is not None:
+                        req_state.last_avg_decoded_tokens_per_iter = out_avg_d
 
                     # Context-only disagg leg -> CONTEXT_DONE row with unsigned SignedHandoff,
-                    # unless a single-beam request stopped on its first token without a handoff.
+                    # unless the request was cancelled/timed out/errored, or a single-beam
+                    # request stopped on its first token without producing a KV handoff.
                     if is_ctx_only:
                         out_disagg = getattr(output, "disaggregated_params", None)
+                        # Only context-phase-produced handoff fields indicate a real KV handoff.
+                        # Never check disagg_request_id here because TRT-LLM unconditionally
+                        # copies the request's disagg_request_id onto every output step.
                         has_handoff = out_disagg is not None and (
                             getattr(out_disagg, "ctx_request_id", None) is not None
-                            or getattr(out_disagg, "disagg_request_id", None) is not None
-                            or getattr(out_disagg, "ctx_info_endpoint", None)
-                            or getattr(out_disagg, "opaque_state", None)
+                            or bool(getattr(out_disagg, "ctx_info_endpoint", None))
+                            or bool(getattr(out_disagg, "opaque_state", None))
                         )
-                        if not has_handoff and not getattr(result, "finished", False):
-                            continue
                         ctx_fr, _ = resolve_finish_reason(
                             output,
                             mapped,
                             raw_tokens,
                             cancel_reason=req_state.cancelled_reason,
                         )
+                        ctx_is_aborted = (
+                            req_state.cancelled_reason != pb.common_pb2.CANCEL_REASON_UNSPECIFIED
+                            or ctx_fr
+                            in (
+                                pb.common_pb2.FINISH_REASON_CANCELLED,
+                                pb.common_pb2.FINISH_REASON_TIMED_OUT,
+                                pb.common_pb2.FINISH_REASON_ERROR,
+                            )
+                        )
                         if (
+                            not has_handoff
+                            and not ctx_is_aborted
+                            and not getattr(result, "finished", False)
+                        ):
+                            continue
+                        if ctx_is_aborted or (
                             not has_handoff
                             and not is_beam
                             and ctx_fr
@@ -1635,8 +2249,24 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                                 pb.common_pb2.FINISH_REASON_STOP_SEQUENCE,
                             )
                         ):
-                            # Fall through to normal terminal row emission with first token.
+                            # Fall through to normal terminal row emission.
                             pass
+                        elif not has_handoff:
+                            # Context-only result finished without producing a handoff or
+                            # normal early-stop/cancel/timeout finish reason -> emit ERROR.
+                            req_state.terminal_emitted = True
+                            err_rows = _make_synthesized_terminal_rows(
+                                finish=pb.common_pb2.FINISH_REASON_ERROR,
+                                error_info=pb.common_pb2.ErrorInfo(
+                                    code=pb.common_pb2.ERROR_CODE_INTERNAL,
+                                    retry_scope=_submit_retry_scope_for_phase(mapped.phase),
+                                    message=(
+                                        "context-only request finished without producing KV handoff"
+                                    ),
+                                ),
+                            )
+                            batch_rows.extend(err_rows)
+                            break
                         else:
                             if first_token_ns is None:
                                 first_token_ns = now_ns
@@ -1693,6 +2323,8 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                                 transfer_backend=cap_d.transfer_backend,
                                 expanded_prompt_tokens=expanded,
                                 handoff_ttl_ms=int(cap_d.handoff_ttl_ms),
+                                effective_max_tokens=mapped.effective_max_tokens,
+                                max_tokens_clamped=mapped.max_tokens_clamped,
                             )
                             extra.handoff.CopyFrom(signed_ho)
                             self.disagg_counters.context_done_emitted += 1
@@ -1753,7 +2385,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                         )
 
                     is_seq_final = fr != pb.common_pb2.FINISH_REASON_NOT_FINISHED
-                    if not row_tokens and not is_seq_final and seq_idx in first_row_sent:
+                    if not row_tokens and not is_seq_final:
                         continue
 
                     sent_token_counts[seq_idx] = total_len
@@ -2085,20 +2717,39 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 if err_rows:
                     sess.enqueue_rows(err_rows, self._next_iter())
         except Exception as exc:
-            logger.exception("Unhandled error streaming request handle=%s", handle)
-            if not req_state.terminal_emitted and not sess.closed:
-                req_state.terminal_emitted = True
-                err_rows = _make_synthesized_terminal_rows(
-                    finish=pb.common_pb2.FINISH_REASON_ERROR,
-                    error_info=pb.common_pb2.ErrorInfo(
-                        code=pb.common_pb2.ERROR_CODE_INTERNAL,
-                        retry_scope=_submit_retry_scope_for_phase(mapped.phase),
-                        message=str(exc),
-                    ),
-                )
-                if err_rows:
-                    sess.enqueue_rows(err_rows, self._next_iter())
+            if _is_engine_dead_error(exc):
+                logger.error("EngineDeadError streaming request handle=%s: %s", handle, exc)
+                self.mark_engine_dead(str(exc))
+                if not req_state.terminal_emitted and not sess.closed:
+                    req_state.terminal_emitted = True
+                    err_rows = _make_synthesized_terminal_rows(
+                        finish=pb.common_pb2.FINISH_REASON_ERROR,
+                        error_info=pb.common_pb2.ErrorInfo(
+                            code=pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
+                            retry_scope=_submit_retry_scope_for_phase(mapped.phase),
+                            message=str(exc),
+                            engine_fatal=True,
+                        ),
+                    )
+                    if err_rows:
+                        sess.enqueue_rows(err_rows, self._next_iter(), bypass_backpressure=True)
+            else:
+                logger.exception("Unhandled error streaming request handle=%s", handle)
+                if not req_state.terminal_emitted and not sess.closed:
+                    req_state.terminal_emitted = True
+                    err_rows = _make_synthesized_terminal_rows(
+                        finish=pb.common_pb2.FINISH_REASON_ERROR,
+                        error_info=pb.common_pb2.ErrorInfo(
+                            code=pb.common_pb2.ERROR_CODE_INTERNAL,
+                            retry_scope=_submit_retry_scope_for_phase(mapped.phase),
+                            message=str(exc),
+                        ),
+                    )
+                    if err_rows:
+                        sess.enqueue_rows(err_rows, self._next_iter())
         finally:
+            if req_state.engine_handle is None:
+                _release_mapped_mrope_handles(mapped)
             if req_state.engine_handle is not None and not engine_finished:
                 abort_fn = getattr(req_state.engine_handle, "abort", None)
                 if callable(abort_fn):
@@ -2326,7 +2977,23 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
 
             # Handles remain unique for the lifetime of the session and are never reused after
             # REQUEST_DONE or rejection (request.proto:28-31).
-            if handle in sess.inflight or not sess.claim_handle(handle):
+            try:
+                claimed = handle not in sess.inflight and sess.claim_handle(handle)
+            except _HandleTrackerOverflowError as exc:
+                rejected.append(
+                    pb.common_pb2.RejectedRequest(
+                        index=idx,
+                        handle=handle,
+                        error=pb.common_pb2.ErrorInfo(
+                            code=pb.common_pb2.ERROR_CODE_OVERLOADED,
+                            retry_scope=_submit_retry_scope_for_phase(phase),
+                            field="handle",
+                            message=str(exc),
+                        ),
+                    )
+                )
+                continue
+            if not claimed:
                 rejected.append(
                     pb.common_pb2.RejectedRequest(
                         index=idx,
@@ -2483,8 +3150,27 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
 
             req_for_map = req_for_validate
 
-            # Register on-demand LoRA path BEFORE mapping so RequestMapper uses the exact
-            # bound/canonical path; defer LoraSetChanged broadcast until AFTER SubmitAck (O1).
+            # Map the request BEFORE mutating LoraRegistry so any mapper failure (SamplingParams,
+            # TensorRef/blob/SHM decode, etc.) never leaks a LoRA slot or broadcasts LoraSetChanged.
+            try:
+                mapped = mapper.map(req_for_map, session_id=sess.session_id)
+            except Exception as exc:
+                rejected.append(
+                    pb.common_pb2.RejectedRequest(
+                        index=idx,
+                        handle=handle,
+                        error=pb.common_pb2.ErrorInfo(
+                            code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                            retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
+                            message=str(exc),
+                        ),
+                    )
+                )
+                continue
+
+            # Register on-demand LoRA path AFTER mapping succeeds; defer LoraSetChanged broadcast
+            # until AFTER SubmitAck (O1). Update mapped.lora_request if the registry returns a
+            # canonicalized/bound path distinct from req_for_map.lora.path.
             if (
                 req_for_map.HasField("lora")
                 and req_for_map.lora.HasField("path")
@@ -2512,13 +3198,23 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                                 req_copy.CopyFrom(req)
                                 req_for_map = req_copy
                             req_for_map.lora.path = info_path
+                            if mapped.lora_request is not None and hasattr(
+                                mapped.lora_request, "lora_path"
+                            ):
+                                setattr(mapped.lora_request, "lora_path", info_path)
                     except ValueError as exc:
+                        _release_mapped_mrope_handles(mapped)
+                        err_code = (
+                            pb.common_pb2.ERROR_CODE_LORA_CONFLICT
+                            if _is_lora_conflict_error(exc)
+                            else pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+                        )
                         rejected.append(
                             pb.common_pb2.RejectedRequest(
                                 index=idx,
                                 handle=handle,
                                 error=pb.common_pb2.ErrorInfo(
-                                    code=pb.common_pb2.ERROR_CODE_LORA_CONFLICT,
+                                    code=err_code,
                                     retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
                                     field="lora",
                                     message=str(exc),
@@ -2527,6 +3223,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                         )
                         continue
                     except OverflowError as exc:
+                        _release_mapped_mrope_handles(mapped)
                         rejected.append(
                             pb.common_pb2.RejectedRequest(
                                 index=idx,
@@ -2541,35 +3238,20 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                         )
                         continue
                     except (FileNotFoundError, OSError) as exc:
+                        _release_mapped_mrope_handles(mapped)
                         rejected.append(
                             pb.common_pb2.RejectedRequest(
                                 index=idx,
                                 handle=handle,
                                 error=pb.common_pb2.ErrorInfo(
-                                    code=pb.common_pb2.ERROR_CODE_LORA_NOT_LOADED,
+                                    code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
                                     retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
-                                    field="lora",
+                                    field="lora.path",
                                     message=str(exc),
                                 ),
                             )
                         )
                         continue
-
-            try:
-                mapped = mapper.map(req_for_map, session_id=sess.session_id)
-            except Exception as exc:
-                rejected.append(
-                    pb.common_pb2.RejectedRequest(
-                        index=idx,
-                        handle=handle,
-                        error=pb.common_pb2.ErrorInfo(
-                            code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-                            retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
-                            message=str(exc),
-                        ),
-                    )
-                )
-                continue
 
             if (
                 phase == pb.common_pb2.PHASE_CONTEXT_ONLY
@@ -2684,6 +3366,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         output_mode: str = "proto",
     ) -> AsyncIterator[ProtoMessage | bytes | _RawStreamEnvelope]:
         # Step 1: Handshake — first ClientMessage MUST be SessionOpen.
+        self._loop = asyncio.get_running_loop()
         try:
             first_msg = await request_iterator.__anext__()
         except StopAsyncIteration:
@@ -2713,7 +3396,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         effective_minor = min(client_minor, pb.PROTOCOL_MINOR)
         session_id = self._alloc_session_id()
 
-        filtered_caps = filter_capabilities_for_minor(self._capabilities, effective_minor)
+        filtered_caps = self.current_capabilities(effective_minor=effective_minor)
         want = open_msg.want if open_msg.HasField("want") else None
         limits = build_session_limits(
             overrides=self._limits_overrides,
@@ -2756,6 +3439,10 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             self._sessions[session_id] = sess
             if want_iter_stats and self._iter_stats_session_id is None:
                 self._iter_stats_session_id = session_id
+            # Refresh snapshot after registration so no LoraSetChanged delta can be missed
+            # between building SessionAccepted and joining self._sessions.
+            filtered_caps = self.current_capabilities(effective_minor=effective_minor)
+            sess.capabilities = filtered_caps
 
             # Send SessionAccepted as first ServerMessage inside the cleanup try/finally
             # so immediate disconnect on/before this yield never leaks session state.
@@ -2880,7 +3567,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     await context.abort(code, detail)
                     return
 
-                if sess.check_hard_backpressure():
+                if not self._engine_dead and sess.check_hard_backpressure():
                     # Hard threshold / stall timeout -> abort UNAVAILABLE without terminal rows.
                     await context.abort(
                         grpc.StatusCode.UNAVAILABLE,
@@ -2949,7 +3636,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 if (
                     sess.outbox
                     or reader_error
-                    or sess.slow_consumer_tripped
+                    or (not self._engine_dead and sess.slow_consumer_tripped)
                     or client_disconnected.is_set()
                     or context.cancelled()
                 ):

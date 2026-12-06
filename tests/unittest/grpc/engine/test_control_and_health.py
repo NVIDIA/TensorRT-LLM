@@ -6,17 +6,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+import signal
+import sys
+import threading
 import time
+import types
 from pathlib import Path
 
 import grpc
 import pytest
-from conftest import FakeLLM, run_async
+from conftest import FakeAsyncLLM, FakeLLM, FakeRequestHandle, FakeResult, run_async
 from grpc_health.v1 import health_pb2, health_pb2_grpc
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs
 from tensorrt_llm.grpc.engine import EngineGrpcServer
+from tensorrt_llm.grpc.engine.control_servicer import _convert_iteration_stat, _convert_kv_event
 
 # grpc.aio's CyGRPC poller thread (_poll_wrapper) outlives individual asyncio.run() loops.
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
@@ -84,7 +89,11 @@ def test_control_service_info_health_load_kv_stats_transceiver() -> None:
                 assert info.capabilities.disagg.instance_id == "ctx-01"
                 assert info.capabilities.mm.image_routing_version == 1  # P-3
                 assert len(info.capabilities.kv.events.sources) == 1  # P-4
-                assert info.server.startup_metrics_ms["model_load_ms"] == pytest.approx(123.4)
+                assert info.server.startup_metrics_ms["py_executor.init_ms"] == pytest.approx(120.0)
+                assert info.server.startup_metrics_ms["model_loader.load_ms"] == pytest.approx(
+                    340.0
+                )
+                assert "py_executor.backend" not in info.server.startup_metrics_ms
                 assert info.diag.ext_namespace == "diag"
 
                 # CTL-02 Health (without and with 1-token internal probe)
@@ -527,10 +536,10 @@ def test_control_admin_all_9_subcommands_and_cap19_gating(tmp_path: Path) -> Non
                 assert [name for name, _ in llm_all.admin_log] == [
                     "start_profile",
                     "stop_profile",
-                    "sleep",
+                    "release",
                     "get_memory_status",
                     "get_memory_report",
-                    "wakeup",
+                    "resume",
                     "update_weights",
                     "reset_prefix_cache",
                     "truncate_kv",
@@ -940,6 +949,965 @@ def test_admin_get_memory_report_overflow_to_blob() -> None:
             await server.stop()
 
     run_async(_run())
+
+
+def test_get_transceiver_state_strict_no_disaggregated_params_json_fallback() -> None:
+    """GetTransceiverState uses get_data_transceiver_state, never JSON disaggregated_params, and rejects non-bytes."""
+
+    async def _run() -> None:
+        # 1) When only get_disaggregated_params exists (no get_data_transceiver_state / get_transceiver_state),
+        #    GetTransceiverState must return UNIMPLEMENTED instead of JSON-encoding disaggregated params.
+        llm_missing = FakeLLM(disagg_backend="nixl")
+        llm_missing.get_data_transceiver_state = None  # type: ignore[assignment]
+        llm_missing._executor.get_data_transceiver_state = None  # type: ignore[assignment]
+        llm_missing._executor.get_disaggregated_params = lambda: {  # type: ignore[attr-defined]
+            "ctx_info_endpoint": "tcp://127.0.0.1:9900",
+            "ctx_dp_rank": 0,
+        }
+        s1 = EngineGrpcServer("127.0.0.1", 0, llm_missing, "m-tr-none", health_check_interval_s=0)
+        await s1.start()
+        try:
+            async with grpc.aio.insecure_channel(s1.address) as ch:
+                ctl = grpc_stubs.ControlServiceStub(ch)
+                with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                    await ctl.GetTransceiverState(pb.control_pb2.GetTransceiverStateRequest())
+                assert exc_info.value.code() == grpc.StatusCode.UNIMPLEMENTED
+        finally:
+            await s1.stop()
+
+        # 2) Executor-level get_data_transceiver_state takes precedence over legacy get_transceiver_state.
+        llm_exec = FakeLLM(disagg_backend="nixl")
+        llm_exec.get_data_transceiver_state = None  # type: ignore[assignment]
+        llm_exec._executor._transceiver_state = b"\x01\x02\x03\x04"
+        llm_exec._executor.get_transceiver_state = lambda: b"\xff\xff"  # type: ignore[attr-defined]
+        s2 = EngineGrpcServer("127.0.0.1", 0, llm_exec, "m-tr-exec", health_check_interval_s=0)
+        await s2.start()
+        try:
+            async with grpc.aio.insecure_channel(s2.address) as ch:
+                ctl = grpc_stubs.ControlServiceStub(ch)
+                tr = await ctl.GetTransceiverState(pb.control_pb2.GetTransceiverStateRequest())
+                assert tr.state == b"\x01\x02\x03\x04"
+        finally:
+            await s2.stop()
+
+        # 3) Non-bytes return from get_data_transceiver_state aborts INTERNAL instead of silently stringifying.
+        llm_bad = FakeLLM(disagg_backend="nixl")
+        llm_bad.get_data_transceiver_state = lambda: {"not": "bytes"}  # type: ignore[assignment]
+        s3 = EngineGrpcServer("127.0.0.1", 0, llm_bad, "m-tr-bad", health_check_interval_s=0)
+        await s3.start()
+        try:
+            async with grpc.aio.insecure_channel(s3.address) as ch:
+                ctl = grpc_stubs.ControlServiceStub(ch)
+                with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                    await ctl.GetTransceiverState(pb.control_pb2.GetTransceiverStateRequest())
+                assert exc_info.value.code() == grpc.StatusCode.INTERNAL
+        finally:
+            await s3.stop()
+
+    run_async(_run())
+
+
+def test_admin_release_resume_collective_rpc_resource_governor_and_executor_sleep_tags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Admin routes sleep/wakeup, collective_rpc, resource_governor_queue, and non-None executor sleep tags."""
+
+    async def _run() -> None:
+        # 1) AsyncLLM-style async release/resume + collective_rpc fallback for update_weights/reset_prefix_cache
+        #    + resource_governor_queue fallback for truncate_kv (with bounds validation).
+        llm_async = FakeAsyncLLM(enable_admin=True)
+        # Drop direct helpers so Admin exercises collective_rpc & resource_governor_queue paths.
+        del llm_async.update_weights
+        del llm_async.reset_prefix_cache
+        del llm_async.truncate_kv_cache
+
+        class _FakeTruncateReq:
+            def __init__(self, messages_to_retain: list[int], messages: list[int]) -> None:
+                self.messages_to_retain = messages_to_retain
+                self.messages = messages
+
+        fake_exec_pkg = types.ModuleType("tensorrt_llm.executor")
+        fake_exec_req = types.ModuleType("tensorrt_llm.executor.request")
+        fake_exec_req.TruncateKVCacheRequest = _FakeTruncateReq  # type: ignore[attr-defined]
+        fake_exec_pkg.request = fake_exec_req  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "tensorrt_llm.executor", fake_exec_pkg)
+        monkeypatch.setitem(sys.modules, "tensorrt_llm.executor.request", fake_exec_req)
+
+        s1 = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm_async,
+            "m-admin-async",
+            admin_capabilities={
+                "sleep_wakeup": True,
+                "update_weights": True,
+                "reset_prefix_cache": True,
+                "truncate_kv": True,
+                "memory_status": True,
+            },
+            health_check_interval_s=0,
+        )
+        await s1.start()
+        try:
+            assert s1.capabilities.admin.sleep_wakeup is True
+            assert s1.capabilities.admin.update_weights is True
+            assert s1.capabilities.admin.reset_prefix_cache is True
+            assert s1.capabilities.admin.truncate_kv is True
+            async with grpc.aio.insecure_channel(s1.address) as ch:
+                ctl = grpc_stubs.ControlServiceStub(ch)
+
+                # Omitted tags on sleep/wakeup pass None to LLM.release/resume.
+                r = await ctl.Admin(
+                    pb.control_pb2.AdminRequest(sleep=pb.control_pb2.SleepCommand())
+                )
+                assert r.message == "ok"
+                ms = await ctl.Admin(
+                    pb.control_pb2.AdminRequest(
+                        get_memory_status=pb.control_pb2.GetMemoryStatusCommand()
+                    )
+                )
+                assert ms.memory_status.state == pb.control_pb2.RUNTIME_MEMORY_STATE_PARKED
+                assert set(ms.memory_status.parked_tags) == {"kv_cache", "model"}
+
+                r = await ctl.Admin(
+                    pb.control_pb2.AdminRequest(wakeup=pb.control_pb2.WakeupCommand())
+                )
+                assert r.message == "ok"
+                ms2 = await ctl.Admin(
+                    pb.control_pb2.AdminRequest(
+                        get_memory_status=pb.control_pb2.GetMemoryStatusCommand()
+                    )
+                )
+                assert ms2.memory_status.state == pb.control_pb2.RUNTIME_MEMORY_STATE_RUNNING
+
+                # collective_rpc dispatch for update_weights (finalize=True passes None) & reset_prefix_cache.
+                await ctl.Admin(
+                    pb.control_pb2.AdminRequest(
+                        update_weights=pb.control_pb2.UpdateWeightsCommand(finalize=True)
+                    )
+                )
+                await ctl.Admin(
+                    pb.control_pb2.AdminRequest(
+                        reset_prefix_cache=pb.control_pb2.ResetPrefixCacheCommand()
+                    )
+                )
+                assert [m for m, _, _ in llm_async._executor.collective_rpc_calls] == [
+                    "update_weights",
+                    "reset_prefix_cache",
+                ]
+                assert llm_async._executor.collective_rpc_calls[0][1] == (None,)
+
+                # resource_governor_queue dispatch for truncate_kv + out-of-range keep rejection.
+                with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                    await ctl.Admin(
+                        pb.control_pb2.AdminRequest(
+                            truncate_kv=pb.control_pb2.TruncateKvCommand(
+                                entries=[
+                                    pb.control_pb2.TruncateKvEntry(
+                                        prefix_tokens=[10, 20], num_tokens_to_keep=3
+                                    )
+                                ]
+                            )
+                        )
+                    )
+                assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+
+                await ctl.Admin(
+                    pb.control_pb2.AdminRequest(
+                        truncate_kv=pb.control_pb2.TruncateKvCommand(
+                            entries=[
+                                pb.control_pb2.TruncateKvEntry(
+                                    prefix_tokens=[10, 20, 30, 40], num_tokens_to_keep=2
+                                )
+                            ]
+                        )
+                    )
+                )
+                rg_q = llm_async._executor.resource_governor_queue
+                assert rg_q is not None
+                assert len(rg_q.received) == 1
+                enqueued = rg_q.received[0]
+                assert isinstance(enqueued, _FakeTruncateReq)
+                assert enqueued.messages_to_retain == [10, 20]
+                assert enqueued.messages == [10, 20, 30, 40]
+        finally:
+            await s1.stop()
+
+        # 2) Low-level executor.sleep(tags)/wakeup(tags) must receive a non-None tag list when tags are empty.
+        llm_exec_sleep = FakeLLM(enable_admin=True)
+        del llm_exec_sleep.release
+        del llm_exec_sleep.resume
+        seen_sleep_tags: list[object] = []
+        seen_wakeup_tags: list[object] = []
+
+        def _strict_sleep(tags: list[str]) -> None:
+            if tags is None or not isinstance(tags, list) or not tags:
+                raise TypeError("executor.sleep requires non-empty list[str] tags")
+            seen_sleep_tags.append(list(tags))
+            llm_exec_sleep._memory_state = "parked"
+            llm_exec_sleep._parked_tags = ["kv_cache"]
+
+        def _strict_wakeup(tags: list[str]) -> None:
+            if tags is None or not isinstance(tags, list) or not tags:
+                raise TypeError("executor.wakeup requires non-empty list[str] tags")
+            seen_wakeup_tags.append(list(tags))
+            llm_exec_sleep._memory_state = "running"
+            llm_exec_sleep._parked_tags = []
+
+        llm_exec_sleep._executor.sleep = _strict_sleep  # type: ignore[attr-defined]
+        llm_exec_sleep._executor.wakeup = _strict_wakeup  # type: ignore[attr-defined]
+
+        s2 = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm_exec_sleep,
+            "m-admin-exec-sleep",
+            admin_capabilities={"sleep_wakeup": True, "memory_status": True},
+            health_check_interval_s=0,
+        )
+        await s2.start()
+        try:
+            async with grpc.aio.insecure_channel(s2.address) as ch:
+                ctl = grpc_stubs.ControlServiceStub(ch)
+                r1 = await ctl.Admin(
+                    pb.control_pb2.AdminRequest(sleep=pb.control_pb2.SleepCommand())
+                )
+                assert r1.message == "ok"
+                assert len(seen_sleep_tags) == 1
+                assert isinstance(seen_sleep_tags[0], list) and len(seen_sleep_tags[0]) > 0
+
+                # Wakeup with empty tags queries parked_tags from get_memory_status (["kv_cache"]).
+                r2 = await ctl.Admin(
+                    pb.control_pb2.AdminRequest(wakeup=pb.control_pb2.WakeupCommand())
+                )
+                assert r2.message == "ok"
+                assert seen_wakeup_tags == [["kv_cache"]]
+        finally:
+            await s2.stop()
+
+    run_async(_run())
+
+
+def test_dynamic_rendezvous_ticket_populates_ctx_instance_id_and_transfer_backend() -> None:
+    """GetInfo dynamically refreshes CAP-15 RendezvousTicket with ctx_instance_id and transfer_backend."""
+
+    async def _run() -> None:
+        llm = FakeLLM(disagg_backend="nixl")
+        ready = False
+
+        def _get_disagg_params() -> dict[str, object]:
+            if not ready:
+                return {}
+            return {
+                "ctx_info_endpoint": ["tcp://10.0.0.1:9500", "tcp://10.0.0.1:9501"],
+                "ctx_dp_rank": 3,
+            }
+
+        llm._executor.get_disaggregated_params = _get_disagg_params  # type: ignore[attr-defined]
+        server = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-rdv",
+            instance_id="ctx-late-01",
+            health_check_interval_s=0,
+        )
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                ctl = grpc_stubs.ControlServiceStub(ch)
+
+                info_before = await ctl.GetInfo(pb.control_pb2.GetInfoRequest())
+                assert len(info_before.capabilities.disagg.rendezvous) == 0
+
+                ready = True
+                info_after = await ctl.GetInfo(pb.control_pb2.GetInfoRequest())
+                rdv = list(info_after.capabilities.disagg.rendezvous)
+                assert len(rdv) == 2
+                for idx, ep in enumerate(("tcp://10.0.0.1:9500", "tcp://10.0.0.1:9501")):
+                    assert rdv[idx].ctx_instance_id == "ctx-late-01"
+                    assert rdv[idx].transfer_backend == "nixl"
+                    assert rdv[idx].endpoint == ep
+                    assert rdv[idx].attention_dp_rank == 3
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_subscribe_kv_events_live_tail_empty_truncated_batch_and_zero_event_id() -> None:
+    """SubscribeKvEvents: live tail on unset cursor, empty truncated batch, event_id=0 preserved."""
+
+    async def _run() -> None:
+        llm = FakeLLM(kv_events_enabled=True)
+        server = EngineGrpcServer("127.0.0.1", 0, llm, "m-kv-live", health_check_interval_s=0)
+        await server.start()
+        try:
+            # Publish native 0-based event_id=0 and event_id=1 before subscribing.
+            await server.control_servicer.publish_kv_events(
+                [
+                    {
+                        "event_id": 0,
+                        "data": {"type": "created", "num_blocks_per_cache_level": [64]},
+                    },
+                    {"event_id": 1, "data": {"type": "removed", "block_hashes": [7]}},
+                ]
+            )
+
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                ctl = grpc_stubs.ControlServiceStub(ch)
+
+                # 1) GetKvEvents preserves native event_id=0.
+                pulled = await ctl.GetKvEvents(pb.control_pb2.GetKvEventsRequest(max_count=10))
+                assert [e.event_id for e in pulled.events] == [0, 1]
+                assert pulled.truncated is False
+
+                # 2) SubscribeKvEvents with unset from_event_id must NOT replay historical events 0/1
+                #    and must NOT emit spurious truncated=True even after a prior truncation epoch.
+                await server.control_servicer.publish_kv_events([], truncated=True)
+                live_stream = ctl.SubscribeKvEvents(pb.control_pb2.SubscribeKvEventsRequest())
+                first_read_task = asyncio.create_task(live_stream.read())
+
+                # Verify nothing is immediately replayed before a new live event arrives.
+                await asyncio.sleep(0.15)
+                assert not first_read_task.done()
+
+                # Push a live event -> delivered with truncated=False.
+                await server.control_servicer.publish_kv_events(
+                    [{"event_id": 2, "data": {"type": "removed", "block_hashes": [8]}}]
+                )
+                live_batch = await asyncio.wait_for(first_read_task, timeout=2.0)
+                assert [e.event_id for e in live_batch.events] == [2]
+                assert live_batch.truncated is False
+
+                # 3) Explicit backend truncation with empty events list yields immediately with truncated=True.
+                await server.control_servicer.publish_kv_events([], truncated=True)
+                trunc_batch = await asyncio.wait_for(live_stream.read(), timeout=2.0)
+                assert len(trunc_batch.events) == 0
+                assert trunc_batch.truncated is True
+
+                # Subsequent normal event after truncation delivers with truncated=False.
+                await server.control_servicer.publish_kv_events(
+                    [{"event_id": 3, "data": {"type": "removed", "block_hashes": [9]}}]
+                )
+                post_batch = await asyncio.wait_for(live_stream.read(), timeout=2.0)
+                assert [e.event_id for e in post_batch.events] == [3]
+                assert post_batch.truncated is False
+                live_stream.cancel()
+
+                # 4) Explicit from_event_id=0 resumes strictly after 0 (receives 1, 2, 3)
+                # without losing event_id=0 semantics.
+                resumed = ctl.SubscribeKvEvents(
+                    pb.control_pb2.SubscribeKvEventsRequest(from_event_id=0)
+                )
+                r_batch = await asyncio.wait_for(resumed.read(), timeout=2.0)
+                assert [e.event_id for e in r_batch.events] == [1, 2, 3]
+                resumed.cancel()
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_convert_kv_event_json_str_native_object_and_mm_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_convert_kv_event handles JSON strings, native serializer objects, event_id=0, and mm_keys uuid vs hex digest."""
+    # 1) JSON string input with event_id=0 and uuid-only vs 64-char hex digest mm_keys.
+    digest_hex = "ab" * 32
+    raw_json = json.dumps(
+        {
+            "event_id": 0,
+            "window_size": 128,
+            "layer_group_id": 2,
+            "attention_dp_rank": 1,
+            "hash_algo": "v2_sha256_64",
+            "data": {
+                "type": "stored",
+                "parent_hash": 42,
+                "blocks": [
+                    {
+                        "block_hash": 1001,
+                        "cache_level": 0,
+                        "priority": 50,
+                        "lora_id": 9,
+                        "cache_salt": "salt-a",
+                        "tokens": [{"token_id": 5, "token_extra_id": 3}, 6],
+                        "mm_keys": [
+                            {"hash": "img-uuid-only", "start_offset": 0},
+                            {"hash": digest_hex, "start_offset": 4},
+                            {"hash": digest_hex, "uuid": "img-both", "start_offset": 8},
+                        ],
+                    }
+                ],
+            },
+        }
+    )
+    ev = _convert_kv_event(raw_json, fallback_id=99)
+    assert ev.event_id == 0
+    assert ev.window_size == 128
+    assert ev.layer_group == 2
+    assert ev.dp_rank == 1
+    assert ev.hash_algo == "v2_sha256_64"
+    assert ev.kind == pb.stats_pb2.KV_EVENT_KIND_STORED
+    assert ev.stored.parent_hash == 42
+    blk = ev.stored.blocks[0]
+    assert blk.block_hash == 1001
+    assert blk.lora_id == 9
+    assert blk.cache_salt == "salt-a"
+    assert [(t.token_id, t.token_extra_id) for t in blk.tokens] == [(5, 3), (6, 0)]
+    # uuid-only mm_key moved non-hex hash into uuid and left hash empty.
+    assert blk.mm_keys[0].hash == b""
+    assert blk.mm_keys[0].HasField("uuid")
+    assert blk.mm_keys[0].uuid == "img-uuid-only"
+    # 64-char hex digest decoded into 32 bytes without uuid.
+    assert blk.mm_keys[1].hash == bytes.fromhex(digest_hex)
+    assert not blk.mm_keys[1].HasField("uuid")
+    # Both digest and uuid preserved.
+    assert blk.mm_keys[2].hash == bytes.fromhex(digest_hex)
+    assert blk.mm_keys[2].uuid == "img-both"
+
+    # 2) Invalid JSON string gracefully falls back to fallback_id.
+    ev_bad = _convert_kv_event("{not-valid-json", fallback_id=77)
+    assert ev_bad.event_id == 77
+    assert ev_bad.kind == pb.stats_pb2.KV_EVENT_KIND_UNSPECIFIED
+
+    # 3) Native KVCacheEvent-like object serialized via tensorrt_llm._utils.KVCacheEventSerializer.
+    class _FakeNativeKvEvent:
+        def __init__(self) -> None:
+            self.event_id = 0
+            self.data = "native-payload"
+
+    class _FakeSerializer:
+        @staticmethod
+        def to_json_str(obj: object) -> str:
+            return json.dumps(
+                {
+                    "event_id": getattr(obj, "event_id"),
+                    "window_size": 0,
+                    "data": {
+                        "type": "updated",
+                        "block_hash": 555,
+                        "cache_level": {"old_value": 0, "new_value": 1},
+                        "priority": {"old_value": 35, "new_value": 80},
+                    },
+                }
+            )
+
+    fake_utils = types.ModuleType("tensorrt_llm._utils")
+    fake_utils.KVCacheEventSerializer = _FakeSerializer  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "tensorrt_llm._utils", fake_utils)
+
+    ev_native = _convert_kv_event(_FakeNativeKvEvent(), fallback_id=88)
+    assert ev_native.event_id == 0
+    assert ev_native.kind == pb.stats_pb2.KV_EVENT_KIND_UPDATED
+    assert ev_native.updated.block_hash == 555
+    assert ev_native.updated.cache_level.old_value == 0
+    assert ev_native.updated.cache_level.new_value == 1
+    assert ev_native.updated.priority.old_value == 35
+    assert ev_native.updated.priority.new_value == 80
+
+
+def test_convert_iteration_stat_full_fields_and_none_optional_timing_keys() -> None:
+    """_convert_iteration_stat maps all native fields and ignores None timing/rank keys without crashing."""
+    raw_full = {
+        "iter": 42,
+        "timestamp": "12-07-2026 10:11:12.345678",
+        "iterLatencyMS": 5.25,
+        "newActiveRequestsQueueLatencyMS": 1.75,
+        "numNewActiveRequests": 2,
+        "numActiveRequests": 4,
+        "numQueuedRequests": 3,
+        "numCompletedRequests": 1,
+        "maxNumActiveRequests": 16,
+        "maxBatchSizeStatic": 32,
+        "maxBatchSizeTunerRecommended": 24,
+        "maxBatchSizeRuntime": 16,
+        "maxNumTokensStatic": 8192,
+        "maxNumTokensTunerRecommended": 4096,
+        "maxNumTokensRuntime": 2048,
+        "gpuMemUsage": 1000000,
+        "cpuMemUsage": 200000,
+        "pinnedMemUsage": 50000,
+        "kvCacheStats": {
+            "maxNumBlocks": 512,
+            "freeNumBlocks": 400,
+            "usedNumBlocks": 112,
+            "tokensPerBlock": 32,
+            "allocTotalBlocks": 120,
+            "allocNewBlocks": 80,
+            "reusedBlocks": 40,
+            "missedBlocks": 10,
+            "cacheHitRate": 0.8,
+        },
+        "crossKvCacheStats": {"maxNumBlocks": 64, "usedNumBlocks": 12},
+        "staticBatchingStats": {
+            "numScheduledRequests": 4,
+            "numContextRequests": 1,
+            "numCtxTokens": 128,
+            "numGenTokens": 3,
+            "emptyGenSlots": 2,
+        },
+        "inflightBatchingStats": {
+            "numScheduledRequests": 4,
+            "numContextRequests": 1,
+            "numGenRequests": 3,
+            "numPausedRequests": 1,
+            "numCtxTokens": 128,
+            "microBatchId": 2,
+            "avgNumDecodedTokensPerIter": 1.5,
+            "numCtxKvTokens": 64,
+            "numGenKvTokens": 256,
+            "numQueuedContextRequests": 2,
+            "numQueuedCtxTokens": 300,
+            "numQueuedGenRequests": 1,
+            "numQueuedGenKvTokens": 100,
+            "numPausedKvTokens": 50,
+        },
+        "specDecodingStats": {
+            "numDraftTokens": 12,
+            "numAcceptedTokens": 9,
+            "numRequestsWithDraftTokens": 3,
+            "acceptanceLength": 3.0,
+            "iterLatencyMS": 1.1,
+            "draftOverhead": 0.2,
+        },
+        "hostStepTimeMS": 0.75,
+        "prevDeviceStepTimeMS": 2.5,
+        "gpuForwardTimeMS": 3.25,
+        "attentionDpRank": 1,
+        "schedulerMode": "non_overlap",
+        "kvCacheStorageStats": {"tier0": 112},
+        "iterDiskPrefetchBlocks": 4,
+        "requestStats": [
+            {
+                "id": 99,
+                "stage": "context_in_progress",
+                "contextPrefillPosition": 64,
+                "numGeneratedTokens": 7,
+                "avgDecodedTokensPerIter": 1.25,
+                "scheduled": True,
+                "paused": False,
+                "allocTotalBlocksPerRequest": 10,
+                "allocNewBlocksPerRequest": 6,
+                "reusedBlocksPerRequest": 4,
+                "missedBlocksPerRequest": 1,
+                "kvCacheHitRatePerRequest": 0.8,
+                "disServingStats": {"kvCacheTransferMS": 2.2, "kvCacheSize": 65536},
+            }
+        ],
+    }
+    msg = _convert_iteration_stat(raw_full)
+    assert msg.iter == 42
+    assert msg.wall_time_unix_ms > 0
+    assert msg.iter_latency_ms == pytest.approx(5.25)
+    assert msg.new_active_requests_queue_latency_ms == pytest.approx(1.75)
+    assert msg.num_new_active_requests == 2
+    assert msg.num_active_requests == 4
+    assert msg.num_queued_requests == 3
+    assert msg.num_completed_requests == 1
+    assert msg.max_num_active_requests == 16
+    assert msg.max_batch_size_static == 32
+    assert msg.max_batch_size_tuner_recommended == 24
+    assert msg.max_batch_size_runtime == 16
+    assert msg.max_num_tokens_static == 8192
+    assert msg.max_num_tokens_tuner_recommended == 4096
+    assert msg.max_num_tokens_runtime == 2048
+    assert msg.gpu_mem_usage_bytes == 1000000
+    assert msg.cpu_mem_usage_bytes == 200000
+    assert msg.pinned_mem_usage_bytes == 50000
+    assert msg.kv.used_num_blocks == 112
+    assert msg.kv.cache_hit_rate == pytest.approx(0.8)
+    assert msg.cross_kv.max_num_blocks == 64
+    assert msg.static_batching.empty_gen_slots == 2
+    assert msg.inflight_batching.num_paused_kv_tokens == 50
+    assert msg.inflight_batching.avg_num_decoded_tokens_per_iter == pytest.approx(1.5)
+    assert msg.spec_decoding.num_draft_tokens == 12
+    assert msg.spec_decoding.draft_overhead == pytest.approx(0.2)
+    assert msg.HasField("host_step_ms") and msg.host_step_ms == pytest.approx(0.75)
+    assert msg.HasField("prev_device_step_ms") and msg.prev_device_step_ms == pytest.approx(2.5)
+    assert msg.HasField("gpu_forward_ms") and msg.gpu_forward_ms == pytest.approx(3.25)
+    assert msg.HasField("rank") and msg.rank == 1
+    assert msg.scheduler_mode == pb.stats_pb2.SCHEDULER_MODE_NON_OVERLAP
+    assert len(msg.request_stats) == 1
+    rs = msg.request_stats[0]
+    assert rs.engine_request_id == 99
+    assert rs.stage == pb.stats_pb2.REQUEST_STAGE_CONTEXT_IN_PROGRESS
+    assert rs.context_prefill_position == 64
+    assert rs.scheduled is True
+    assert rs.alloc_total_blocks == 10
+    assert rs.dis_serving.kv_transfer_ms == pytest.approx(2.2)
+    assert rs.dis_serving.kv_size_bytes == 65536
+    assert msg.HasField("kv_iter_stats_json")
+    kv_extra = json.loads(msg.kv_iter_stats_json.decode("utf-8"))
+    assert kv_extra == {"iterDiskPrefetchBlocks": 4, "kvCacheStorageStats": {"tier0": 112}}
+
+    # Explicit None values for optional timing/rank fields must leave proto optional fields unset.
+    msg_nones = _convert_iteration_stat(
+        {
+            "iter": 43,
+            "hostStepTimeMS": None,
+            "prevDeviceStepTimeMS": None,
+            "gpuForwardTimeMS": None,
+            "attentionDpRank": None,
+            "iterLatencyMS": None,
+        }
+    )
+    assert msg_nones.iter == 43
+    assert not msg_nones.HasField("host_step_ms")
+    assert not msg_nones.HasField("prev_device_step_ms")
+    assert not msg_nones.HasField("gpu_forward_ms")
+    assert not msg_nones.HasField("rank")
+    assert msg_nones.iter_latency_ms == 0.0
+
+
+def test_get_load_unset_timestamp_per_dp_rank_adp_gating_and_rank_running_sum() -> None:
+    """GetLoad omits missing timestamps, gates per_dp_rank on ADP, and sums rank runningRequests."""
+
+    async def _run() -> None:
+        # 1) Attention DP disabled: per_dp_rank must stay empty even if snapshot contains ranks;
+        #    missing timestampUnixNanos leaves sampled_at_unix_nanos unset.
+        llm_no_adp = FakeLLM(enable_attention_dp=False)
+        llm_no_adp._executor.get_kv_cache_load = lambda: {  # type: ignore[method-assign]
+            "runningRequests": 5,
+            "queuedRequests": 1,
+            "usedKvBlocks": 20,
+            "totalKvBlocks": 100,
+            "ranks": [
+                {"rank": 0, "runningRequests": 2},
+                {"rank": 1, "runningRequests": 3},
+            ],
+        }
+        s1 = EngineGrpcServer("127.0.0.1", 0, llm_no_adp, "m-load-noadp", health_check_interval_s=0)
+        await s1.start()
+        try:
+            async with grpc.aio.insecure_channel(s1.address) as ch:
+                ctl = grpc_stubs.ControlServiceStub(ch)
+                load = await ctl.GetLoad(pb.control_pb2.GetLoadRequest())
+                assert not load.HasField("sampled_at_unix_nanos")
+                assert len(load.per_dp_rank) == 0
+                assert load.running_requests == 5
+        finally:
+            await s1.stop()
+
+        # 2) Attention DP enabled without top-level runningRequests or timestamps:
+        #    running_requests sums ranks[].runningRequests and per_dp_rank timestamps stay unset.
+        llm_adp = FakeLLM(enable_attention_dp=True, tp=2)
+        llm_adp._executor.get_kv_cache_load = lambda: {  # type: ignore[method-assign]
+            "usedKvBlocks": 50,
+            "totalKvBlocks": 512,
+            "ranks": [
+                {"rank": 0, "runningRequests": 3, "queuedRequests": 1},
+                {"rank": 1, "runningRequests": 4, "queuedRequests": 0},
+            ],
+        }
+        s2 = EngineGrpcServer("127.0.0.1", 0, llm_adp, "m-load-adp", health_check_interval_s=0)
+        await s2.start()
+        try:
+            async with grpc.aio.insecure_channel(s2.address) as ch:
+                ctl = grpc_stubs.ControlServiceStub(ch)
+                load = await ctl.GetLoad(pb.control_pb2.GetLoadRequest())
+                assert not load.HasField("sampled_at_unix_nanos")
+                assert load.running_requests == 7
+                assert len(load.per_dp_rank) == 2
+                assert not load.per_dp_rank[0].HasField("sampled_at_unix_nanos")
+                assert not load.per_dp_rank[1].HasField("sampled_at_unix_nanos")
+        finally:
+            await s2.stop()
+
+    run_async(_run())
+
+
+def test_get_info_nested_startup_metrics_and_non_numeric_filtering() -> None:
+    """GetInfo flattens nested startup_metrics, converts _seconds -> _ms, and skips non-numeric."""
+
+    async def _run() -> None:
+        llm = FakeLLM(
+            startup_metrics={
+                "stage_a": {
+                    "load_seconds": 1.25,
+                    "sub": {"compile_seconds": 0.5, "label": "ok", "flag": True},
+                    "nan_val": float("nan"),
+                    "inf_val": float("inf"),
+                },
+                "flat_ms": 12.5,
+            }
+        )
+        server = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-startup",
+            startup_metrics_ms={"host_init_ms": 9.0},
+            health_check_interval_s=0,
+        )
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                ctl = grpc_stubs.ControlServiceStub(ch)
+                info = await ctl.GetInfo(pb.control_pb2.GetInfoRequest())
+                sm = dict(info.server.startup_metrics_ms)
+                assert sm["host_init_ms"] == pytest.approx(9.0)
+                assert sm["stage_a.load_ms"] == pytest.approx(1250.0)
+                assert sm["stage_a.sub.compile_ms"] == pytest.approx(500.0)
+                assert sm["flat_ms"] == pytest.approx(12.5)
+                assert "stage_a.sub.label" not in sm
+                assert "stage_a.sub.flag" not in sm
+                assert "stage_a.nan_val" not in sm
+                assert "stage_a.inf_val" not in sm
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_execute_probe_beam_search_result_error_and_cancellation() -> None:
+    """_execute_probe sets beam params when max_beam_width>1, detects FakeResult.error, and aborts handle on cancel."""
+
+    async def _run() -> None:
+        # 1) Beam-search engine: probe passes use_beam_search=True, best_of=max_beam_width, n=1.
+        llm_beam = FakeLLM(max_beam_width=4)
+        s_beam = EngineGrpcServer(
+            "127.0.0.1", 0, llm_beam, "m-probe-beam", health_check_interval_s=0
+        )
+        await s_beam.start()
+        try:
+            async with grpc.aio.insecure_channel(s_beam.address) as ch:
+                ctl = grpc_stubs.ControlServiceStub(ch)
+                h = await ctl.Health(pb.control_pb2.HealthRequest(probe=True))
+                assert h.state == pb.control_pb2.HEALTH_STATE_SERVING
+                assert any(c.name == "inference_probe" and c.ok for c in h.checks)
+                assert len(llm_beam.submitted_calls) == 1
+                sp = llm_beam.submitted_calls[0]["sampling_params"]
+                assert getattr(sp, "use_beam_search", False) is True
+                assert getattr(sp, "best_of", None) == 4
+                assert getattr(sp, "n", None) == 1
+                assert getattr(sp, "max_tokens", None) == 1
+        finally:
+            await s_beam.stop()
+
+        # 2) Result with non-empty error marks inference_probe ok=False (DEGRADED) and aborts handle.
+        llm_err = FakeLLM()
+        created_handles: list[FakeRequestHandle] = []
+
+        def _err_handler(_inputs: object, **_kwargs: object) -> FakeRequestHandle:
+            hdl = FakeRequestHandle([FakeResult(finished=True, error="cuda oom")])
+            created_handles.append(hdl)
+            return hdl
+
+        llm_err.custom_handler = _err_handler
+        s_err = EngineGrpcServer("127.0.0.1", 0, llm_err, "m-probe-err", health_check_interval_s=0)
+        await s_err.start()
+        try:
+            async with grpc.aio.insecure_channel(s_err.address) as ch:
+                ctl = grpc_stubs.ControlServiceStub(ch)
+                h = await ctl.Health(pb.control_pb2.HealthRequest(probe=True))
+                assert h.state == pb.control_pb2.HEALTH_STATE_DEGRADED
+                probe_items = [c for c in h.checks if c.name == "inference_probe"]
+                assert len(probe_items) == 1
+                assert probe_items[0].ok is False
+                assert "cuda oom" in probe_items[0].message
+                assert len(created_handles) == 1
+                assert created_handles[0].aborted is True
+        finally:
+            await s_err.stop()
+
+        # 3) Cancelling _execute_probe aborts the in-flight probe handle and re-raises CancelledError.
+        llm_cancel = FakeLLM()
+        gate = asyncio.Event()
+        entered = asyncio.Event()
+        cancel_handles: list[FakeRequestHandle] = []
+
+        def _slow_handler(_inputs: object, **_kwargs: object) -> FakeRequestHandle:
+            hdl = FakeRequestHandle([FakeResult(finished=True)], gate=gate)
+            cancel_handles.append(hdl)
+            entered.set()
+            return hdl
+
+        llm_cancel.custom_handler = _slow_handler
+        s_cancel = EngineGrpcServer(
+            "127.0.0.1", 0, llm_cancel, "m-probe-cancel", health_check_interval_s=0
+        )
+        await s_cancel.start()
+        try:
+            probe_task = asyncio.create_task(s_cancel.control_servicer._execute_probe())
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+            await asyncio.sleep(0.02)
+            probe_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await probe_task
+            assert len(cancel_handles) == 1
+            assert cancel_handles[0].aborted is True
+        finally:
+            gate.set()
+            await s_cancel.stop()
+
+    run_async(_run())
+
+
+def test_get_iteration_stats_poll_serialization_and_session_push_forwarding() -> None:
+    """GetIterationStats serializes concurrent polls and forwards items to subscribed session."""
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        active_polls = 0
+        max_concurrent_polls = 0
+        batches = [
+            [{"iter": 1, "iterLatencyMS": 1.0}, {"iter": 2, "iterLatencyMS": 2.0}],
+            [{"iter": 3, "iterLatencyMS": 3.0}],
+        ]
+
+        async def _slow_get_stats(_timeout: float = 0) -> list[dict[str, object]]:
+            nonlocal active_polls, max_concurrent_polls
+            active_polls += 1
+            max_concurrent_polls = max(max_concurrent_polls, active_polls)
+            try:
+                await asyncio.sleep(0.05)
+                return batches.pop(0) if batches else []
+            finally:
+                active_polls -= 1
+
+        llm.get_stats = _slow_get_stats  # type: ignore[method-assign]
+        server = EngineGrpcServer("127.0.0.1", 0, llm, "m-iter-lock", health_check_interval_s=0)
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                sess_stub = grpc_stubs.SessionServiceStub(ch)
+                ctl = grpc_stubs.ControlServiceStub(ch)
+
+                # Open a session subscribed to iteration stats pushes.
+                stream = sess_stub.Stream()
+                await stream.write(
+                    pb.session_pb2.ClientMessage(
+                        open=pb.session_pb2.SessionOpen(
+                            version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
+                            frontend_label="iter-sub",
+                            want=pb.session_pb2.SessionPreferences(want_iteration_stats=True),
+                        )
+                    )
+                )
+                first_msg = await asyncio.wait_for(stream.read(), timeout=2.0)
+                assert first_msg.WhichOneof("body") == "accepted"
+
+                # Fire two concurrent GetIterationStats RPCs -> polls must serialize (max_concurrent == 1).
+                r1, r2 = await asyncio.gather(
+                    ctl.GetIterationStats(pb.control_pb2.GetIterationStatsRequest()),
+                    ctl.GetIterationStats(pb.control_pb2.GetIterationStatsRequest()),
+                )
+                assert max_concurrent_polls == 1
+                all_seen_lens = sorted([len(r1.stats), len(r2.stats)])
+                assert all_seen_lens[0] >= 2
+                assert all_seen_lens[1] == 3
+                full_resp = r2 if len(r2.stats) == 3 else r1
+                assert [s.iter for s in full_resp.stats] == [1, 2, 3]
+
+                # Subscribed session must receive the forwarded IterationStats pushes in order.
+                pushed_iters: list[int] = []
+                while len(pushed_iters) < 3:
+                    msg = await asyncio.wait_for(stream.read(), timeout=2.0)
+                    if msg.WhichOneof("body") == "iteration_stats":
+                        pushed_iters.append(int(msg.iteration_stats.iter))
+                assert pushed_iters == [1, 2, 3]
+                stream.cancel()
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_engine_health_monitor_timeout_single_flight_and_cached_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """EngineGrpcServer._check_engine_health times out wedged checks, avoids overlap, and caches _last_engine_ok."""
+    import tensorrt_llm.grpc.engine.server as server_mod
+
+    async def _run() -> None:
+        release_evt = threading.Event()
+        calls = 0
+
+        def _wedged_health() -> bool:
+            nonlocal calls
+            calls += 1
+            release_evt.wait(timeout=5.0)
+            return True
+
+        llm = FakeLLM()
+        llm._check_health = _wedged_health  # type: ignore[method-assign]
+        monkeypatch.setattr(server_mod, "_HEALTH_CHECK_TIMEOUT_SECONDS", 0.05)
+
+        server = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-wedged-health",
+            health_check_interval_s=0,
+            server_impl="python",
+        )
+        try:
+            await server.start()
+            # Wedged _check_health timed out -> transitioned to NOT_SERVING instead of hanging.
+            assert server._last_engine_ok is False
+            assert server.health_servicer.state == pb.control_pb2.HEALTH_STATE_NOT_SERVING
+            assert calls == 1
+
+            # Second _check_engine_health while first worker thread is still wedged returns False
+            # immediately without spawning a duplicate thread (single-flight).
+            assert await server._check_engine_health() is False
+            assert calls == 1
+
+            # Unblock the worker thread, allow it to finish, then a subsequent probe succeeds.
+            release_evt.set()
+            if server._engine_health_task is not None:
+                await asyncio.wait_for(asyncio.shield(server._engine_health_task), timeout=2.0)
+            assert await server._check_engine_health() is True
+            assert server._last_engine_ok is True
+            assert calls == 2
+        finally:
+            release_evt.set()
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_launch_engine_grpc_server_sigterm_during_model_init_cancels_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """launch_engine_grpc_server observes SIGTERM during synchronous PyTorchLLM init and shuts down cleanly."""
+    import tensorrt_llm
+    from tensorrt_llm.grpc.engine.server import launch_engine_grpc_server
+
+    shutdown_called = False
+    start_called = False
+
+    class _InterruptibleLLM(FakeLLM):
+        def __init__(self, **_kwargs: object) -> None:
+            super().__init__()
+            signal.raise_signal(signal.SIGTERM)
+
+        def shutdown(self) -> None:
+            nonlocal shutdown_called
+            shutdown_called = True
+
+    orig_start = EngineGrpcServer.start
+
+    async def _track_start(self: EngineGrpcServer) -> None:
+        nonlocal start_called
+        start_called = True
+        await orig_start(self)
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(tensorrt_llm, "LLM", _InterruptibleLLM, raising=False)
+    monkeypatch.setattr(EngineGrpcServer, "start", _track_start)
+
+    launch_engine_grpc_server(
+        {"model": "fake-model"},
+        host="127.0.0.1",
+        port=0,
+    )
+
+    assert start_called is False
+    assert shutdown_called is True
+    assert signal.getsignal(signal.SIGTERM) == prev_sigterm
 
 
 def test_lazy_iteration_stats_conversion_and_http2_server_options(

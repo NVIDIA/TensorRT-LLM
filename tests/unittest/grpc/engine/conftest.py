@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import queue
 import struct
 import sys
+import time
 import types
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from pathlib import Path
 from typing import TypeVar
 
@@ -147,6 +149,38 @@ def make_raw_tensor_dict(
     return {"dtype": dtype, "shape": shape, "raw_bytes": raw}
 
 
+@dataclasses.dataclass
+class FakeRuntimeMemoryStatus:
+    """Minimal duck-typed RuntimeMemoryStatus matching ``llm_args.RuntimeMemoryStatus``."""
+
+    state: str = "running"
+    parked_tags: list[str] = dataclasses.field(default_factory=list)
+    failure_reason: str | None = None
+
+
+class FakeResourceGovernorQueue:
+    """Minimal in-memory queue matching ``executor.resource_governor_queue.put/drain``."""
+
+    def __init__(self, on_put: Callable[[object], None] | None = None) -> None:
+        self._items: queue.SimpleQueue[object] = queue.SimpleQueue()
+        self._on_put = on_put
+        self.received: list[object] = []
+
+    def put(self, item: object) -> None:
+        self._items.put(item)
+        self.received.append(item)
+        if self._on_put is not None:
+            self._on_put(item)
+
+    def drain(self) -> list[object]:
+        out: list[object] = []
+        while True:
+            try:
+                out.append(self._items.get_nowait())
+            except queue.Empty:
+                return out
+
+
 class FakeExecutor:
     def __init__(
         self,
@@ -157,6 +191,9 @@ class FakeExecutor:
         per_dp_ranks: list[dict[str, object]] | None = None,
         transceiver_state: bytes = b"\xde\xad\xbe\xef",
         release_handler: Callable[[list[tuple[str, int]]], list[str]] | None = None,
+        kv_events_streaming: bool = False,
+        resource_governor_queue: FakeResourceGovernorQueue | None = None,
+        collective_rpc_handler: Callable[..., list[object]] | None = None,
     ) -> None:
         self._shutdown = False
         self._engine_dead = False
@@ -166,6 +203,12 @@ class FakeExecutor:
         self._host_blocks = host_blocks
         self._per_dp_ranks = per_dp_ranks or []
         self._transceiver_state = transceiver_state
+        self._kv_events_streaming = kv_events_streaming
+        self.resource_governor_queue: FakeResourceGovernorQueue | None = resource_governor_queue
+        self._collective_rpc_handler = collective_rpc_handler
+        self.collective_rpc_calls: list[
+            tuple[str, tuple[object, ...], dict[str, object] | None]
+        ] = []
         if release_handler is not None:
             self.release_handoffs = release_handler
 
@@ -178,11 +221,12 @@ class FakeExecutor:
             "tokensPerBlock": self._tokens_per_block,
             "maxNumTokens": self._max_blocks * self._tokens_per_block,
             "hostMaxNumBlocks": self._host_blocks,
-            "kvEventsEnabled": True,
+            "kvEventsEnabled": self._kv_events_streaming,
         }
 
     def get_kv_cache_load(self) -> dict[str, object]:
         return {
+            "timestampUnixNanos": time.time_ns(),
             "runningRequests": 2,
             "queuedRequests": 1,
             "usedKvBlocks": 128,
@@ -196,12 +240,27 @@ class FakeExecutor:
             "ranks": self._per_dp_ranks,
         }
 
-    def get_transceiver_state(self) -> bytes:
+    def get_data_transceiver_state(self) -> bytes:
         return self._transceiver_state
+
+    def collective_rpc(
+        self,
+        method: str,
+        args: tuple[object, ...] = (),
+        kwargs: dict[str, object] | None = None,
+        non_block: bool = False,
+        unique_reply_rank: int | None = None,
+        target_ranks: int | list[int] | None = None,
+    ) -> list[object]:
+        del non_block, unique_reply_rank, target_ranks
+        self.collective_rpc_calls.append((method, args, kwargs))
+        if self._collective_rpc_handler is not None:
+            return self._collective_rpc_handler(method, args, kwargs)
+        return [None]
 
 
 class FakeLLM:
-    """Configurable FakeLLM supporting all 14 feature families of trtllm.engine.v1."""
+    """Configurable FakeLLM aligned with real TRT-LLM ``LLM`` / ``TorchLlmArgs`` interfaces."""
 
     def __init__(
         self,
@@ -222,12 +281,17 @@ class FakeLLM:
         modalities: tuple[str, ...] = ("image", "video"),
         image_routing_version: int = 1,
         kv_events_enabled: bool = True,
+        kv_events_streaming: bool = False,
         enable_admin: bool = True,
+        enable_resource_governor: bool | None = None,
+        otlp_traces_endpoint: str | None = "http://127.0.0.1:4318",
+        ray_worker_extension_cls: str | None = None,
         release_handoffs_fn: Callable[[list[tuple[str, int]]], list[str]] | None = None,
         registered_logits_processors: tuple[str, ...] = ("custom_bias", "boost_json"),
         per_dp_ranks: list[dict[str, object]] | None = None,
         model_dir: str | None = None,
         memory_reports: list[dict[str, object]] | None = None,
+        startup_metrics: dict[str, object] | None = None,
     ) -> None:
         self.llm_id = "fake-engine-01"
         self.model = "fake-model"
@@ -246,7 +310,14 @@ class FakeLLM:
         self.supported_modalities = list(modalities)
         self.image_routing_version = image_routing_version
         self.registered_logits_processors = list(registered_logits_processors)
-        self.startup_metrics = {"model_load_ms": 123.4, "kv_init_ms": 45.6}
+        self.startup_metrics: dict[str, object] = (
+            dict(startup_metrics)
+            if startup_metrics is not None
+            else {
+                "py_executor": {"init_seconds": 0.12, "backend": "pytorch"},
+                "model_loader": {"load_seconds": 0.34, "format": "hf"},
+            }
+        )
         self._memory_reports: list[dict[str, object]] = (
             list(memory_reports)
             if memory_reports is not None
@@ -259,20 +330,28 @@ class FakeLLM:
                 is_one_model=True,
                 mode="one_model",
                 max_draft_len=3,
-                advanced_sampling_mode=types.SimpleNamespace(skips_top_k=False, skips_top_p=False),
+                advanced_sampling_mode=types.SimpleNamespace(
+                    skips_top_k=False,
+                    skips_top_p=False,
+                    is_fused=False,
+                ),
             )
 
+        # Match real KvCacheConfig mutual exclusion: streaming kv_events_config (ZMQ) vs
+        # buffered event_buffer_max_size polling (GetKvEvents / SubscribeKvEvents).
+        streaming_kv = bool(kv_events_enabled and kv_events_streaming)
         kv_events_cfg = (
             types.SimpleNamespace(enable_kv_cache_events=True, publisher="zmq")
-            if kv_events_enabled
+            if streaming_kv
             else None
         )
         kv_cache_cfg = types.SimpleNamespace(
             tokens_per_block=32,
             enable_block_reuse=True,
             use_kv_cache_manager_v2=True,
-            event_buffer_max_size=1024 if kv_events_enabled else 0,
+            event_buffer_max_size=1024 if (kv_events_enabled and not streaming_kv) else 0,
             kv_events_config=kv_events_cfg,
+            kv_cache_event_hash_algo="auto",
         )
         lora_cfg = (
             types.SimpleNamespace(max_loras=lora_max, lora_ckpt_source="hf")
@@ -289,7 +368,15 @@ class FakeLLM:
             policy_args=types.SimpleNamespace(agent_types=["root", "sub"])
         )
         adp_cfg = types.SimpleNamespace(kv_cache_routing_conversation_affinity=enable_attention_dp)
+        rg_enabled = enable_admin if enable_resource_governor is None else enable_resource_governor
+        effective_ray_ext = (
+            ray_worker_extension_cls
+            if ray_worker_extension_cls is not None
+            else ("tensorrt_llm.llmapi.rlhf_utils.WorkerExtension" if enable_admin else None)
+        )
+        sleep_cfg = types.SimpleNamespace(restore_modes={}) if enable_admin else None
 
+        # Align with real TorchLlmArgs fields (no nonexistent gather_context_logits / enable_telemetry).
         self.args = types.SimpleNamespace(
             model="fake-model",
             max_seq_len=max_seq_len,
@@ -313,19 +400,16 @@ class FakeLLM:
             pipeline_parallel_size=1,
             context_parallel_size=1,
             moe_expert_parallel_size=1,
-            gather_context_logits=True,
             gather_generation_logits=True,
             enable_return_routed_experts=enable_routed_experts,
             enable_iter_perf_stats=True,
             iter_stats_max_iterations=500,
             enable_iter_req_stats=True,
             return_perf_metrics=False,
-            enable_telemetry=True,
-        )
-
-        self._executor = FakeExecutor(
-            per_dp_ranks=per_dp_ranks,
-            release_handler=release_handoffs_fn,
+            otlp_traces_endpoint=otlp_traces_endpoint,
+            sleep_config=sleep_cfg,
+            ray_worker_extension_cls=effective_ray_ext,
+            enable_resource_governor=rg_enabled,
         )
 
         self.submitted_calls: list[dict[str, object]] = []
@@ -337,29 +421,76 @@ class FakeLLM:
         self._kv_events_queue: list[dict[str, object]] = []
         self._iter_stats_queue: list[dict[str, object]] = []
 
+        rg_queue = (
+            FakeResourceGovernorQueue(
+                on_put=lambda item: self.admin_log.append(("truncate_kv", item))
+            )
+            if rg_enabled
+            else None
+        )
+        self._executor = FakeExecutor(
+            per_dp_ranks=per_dp_ranks,
+            release_handler=release_handoffs_fn,
+            kv_events_streaming=streaming_kv,
+            resource_governor_queue=rg_queue,
+            collective_rpc_handler=self._handle_collective_rpc if enable_admin else None,
+        )
+
         if enable_admin:
             self.start_profile = self._admin_start_profile
             self.stop_profile = self._admin_stop_profile
-            self.sleep = self._admin_sleep
-            self.wakeup = self._admin_wakeup
+            self.release = self._admin_release
+            self.resume = self._admin_resume
             self.update_weights = self._admin_update_weights
             self.reset_prefix_cache = self._admin_reset_prefix_cache
             self.truncate_kv_cache = self._admin_truncate_kv_cache
             self.get_memory_status = self._admin_get_memory_status
             self.get_memory_report = self._admin_get_memory_report
+            self._collective_rpc = self._executor.collective_rpc
 
     def _check_health(self) -> bool:
         return self.healthy and not self._executor._engine_dead
 
+    def get_data_transceiver_state(self) -> bytes:
+        return self._executor.get_data_transceiver_state()
+
     def get_stats(self, timeout: float = 0) -> list[dict[str, object]]:
+        del timeout
         out = list(self._iter_stats_queue)
         self._iter_stats_queue.clear()
         return out
 
     def get_kv_cache_events(self, timeout: float = 0) -> list[dict[str, object]]:
+        del timeout
         out = list(self._kv_events_queue)
         self._kv_events_queue.clear()
         return out
+
+    def _handle_collective_rpc(
+        self,
+        method: str,
+        args: tuple[object, ...] = (),
+        kwargs: dict[str, object] | None = None,
+    ) -> list[object]:
+        del kwargs
+        if method == "update_weights":
+            weights = args[0] if args else None
+            self.admin_log.append(("update_weights", weights))
+        elif method == "reset_prefix_cache":
+            self.admin_log.append(("reset_prefix_cache", None))
+        elif method == "sleep":
+            tags = list(args[0]) if args and isinstance(args[0], (list, tuple)) else None
+            self._admin_release(tags)
+        elif method == "wakeup":
+            tags = list(args[0]) if args and isinstance(args[0], (list, tuple)) else None
+            self._admin_resume(tags)
+        elif method == "get_memory_status":
+            return [self._admin_get_memory_status()]
+        elif method == "get_memory_report":
+            return [self._admin_get_memory_report()]
+        else:
+            self.admin_log.append((method, args))
+        return [None]
 
     def _admin_start_profile(self, **kwargs: object) -> None:
         self.admin_log.append(("start_profile", kwargs))
@@ -367,15 +498,30 @@ class FakeLLM:
     def _admin_stop_profile(self) -> None:
         self.admin_log.append(("stop_profile", None))
 
-    def _admin_sleep(self, tags: list[str] | None = None) -> None:
+    def _admin_release(self, tags: Sequence[str] | None = None) -> None:
+        if self.args.sleep_config is None:
+            raise ValueError(
+                "Runtime memory checkpointing is not enabled. Set sleep_config "
+                "when constructing the LLM."
+            )
+        released = list(tags) if tags else ["model", "kv_cache"]
         self._memory_state = "parked"
-        self._parked_tags = list(tags or ["model", "kv_cache"])
-        self.admin_log.append(("sleep", tags))
+        self._parked_tags = sorted(set(self._parked_tags) | set(released))
+        self.admin_log.append(("release", list(tags) if tags is not None else None))
 
-    def _admin_wakeup(self, tags: list[str] | None = None) -> None:
-        self._memory_state = "running"
-        self._parked_tags = []
-        self.admin_log.append(("wakeup", tags))
+    def _admin_resume(self, tags: Sequence[str] | None = None) -> None:
+        if self.args.sleep_config is None:
+            raise ValueError(
+                "Runtime memory checkpointing is not enabled. Set sleep_config "
+                "when constructing the LLM."
+            )
+        if tags:
+            restored = set(tags)
+            self._parked_tags = sorted(t for t in self._parked_tags if t not in restored)
+        else:
+            self._parked_tags = []
+        self._memory_state = "parked" if self._parked_tags else "running"
+        self.admin_log.append(("resume", list(tags) if tags is not None else None))
 
     def _admin_update_weights(self, weights: dict[str, str] | None = None) -> None:
         self.admin_log.append(("update_weights", weights))
@@ -386,15 +532,49 @@ class FakeLLM:
     def _admin_truncate_kv_cache(self, entries: list[object]) -> None:
         self.admin_log.append(("truncate_kv", entries))
 
-    def _admin_get_memory_status(self) -> dict[str, object]:
+    def _admin_get_memory_status(self) -> FakeRuntimeMemoryStatus:
         self.admin_log.append(("get_memory_status", None))
-        return {"state": self._memory_state, "parked_tags": list(self._parked_tags)}
+        return FakeRuntimeMemoryStatus(
+            state=self._memory_state,
+            parked_tags=sorted(self._parked_tags),
+        )
 
     def _admin_get_memory_report(self) -> list[dict[str, object]]:
         self.admin_log.append(("get_memory_report", None))
         return list(self._memory_reports)
 
-    def generate_async(self, inputs: object, **kwargs: object) -> FakeRequestHandle:
+    def generate_async(
+        self,
+        inputs: object,
+        sampling_params: object = None,
+        lora_request: object = None,
+        prompt_adapter_request: object = None,
+        streaming: bool = False,
+        kv_cache_retention_config: object = None,
+        disaggregated_params: object = None,
+        trace_headers: Mapping[str, str] | None = None,
+        _postproc_params: object = None,
+        scheduling_params: object = None,
+        conversation_params: object = None,
+        cache_salt: str | None = None,
+        priority: float = 0.5,
+        kv_hints: object = None,
+    ) -> FakeRequestHandle:
+        kwargs: dict[str, object] = {
+            "sampling_params": sampling_params,
+            "lora_request": lora_request,
+            "prompt_adapter_request": prompt_adapter_request,
+            "streaming": streaming,
+            "kv_cache_retention_config": kv_cache_retention_config,
+            "disaggregated_params": disaggregated_params,
+            "trace_headers": trace_headers,
+            "_postproc_params": _postproc_params,
+            "scheduling_params": scheduling_params,
+            "conversation_params": conversation_params,
+            "cache_salt": cache_salt,
+            "priority": priority,
+            "kv_hints": kv_hints,
+        }
         call = {"inputs": inputs, **kwargs}
         self.submitted_calls.append(call)
         if self.custom_handler is not None:
@@ -403,8 +583,8 @@ class FakeLLM:
         prompt_ids = (
             list(inputs["prompt_token_ids"]) if isinstance(inputs, dict) else list(inputs)  # type: ignore[arg-type]
         )
-        sp = kwargs["sampling_params"]
-        disagg = kwargs.get("disaggregated_params")
+        sp = sampling_params
+        disagg = disaggregated_params
 
         if disagg is not None and getattr(disagg, "request_type", None) == "context_only":
             out_disagg = types.SimpleNamespace(
@@ -418,7 +598,12 @@ class FakeLLM:
                 first_gen_log_probs=[{42: {"logprob": -0.25, "rank": 1}}],
                 draft_tokens=[43],
                 schedule_style=getattr(disagg, "schedule_style", 0),
-                ctx_usage={"prompt_tokens": len(prompt_ids), "cached_tokens": 1},
+                ctx_usage={
+                    "prompt_tokens": len(prompt_ids),
+                    "completion_tokens": 0,
+                    "total_tokens": len(prompt_ids),
+                    "prompt_tokens_details": {"cached_tokens": 1},
+                },
             )
             return FakeRequestHandle(
                 [
@@ -482,6 +667,59 @@ class FakeLLM:
                 )
             )
         return FakeRequestHandle(steps)
+
+
+class FakeAsyncLLM(FakeLLM):
+    """Subclass mirroring ``AsyncLLM`` (thin ``(*args, **kwargs)`` forwarder + async admin RPCs)."""
+
+    def __init__(self, **kwargs: object) -> None:
+        super().__init__(**kwargs)  # type: ignore[arg-type]
+        self._paused = False
+        if hasattr(self, "release"):
+            self.release = self._async_admin_release  # type: ignore[assignment]
+            self.resume = self._async_admin_resume  # type: ignore[assignment]
+            self.update_weights = self._async_admin_update_weights  # type: ignore[assignment]
+            self.get_memory_status = self._async_admin_get_memory_status  # type: ignore[assignment]
+            self.get_memory_report = self._async_admin_get_memory_report  # type: ignore[assignment]
+            self.collective_rpc = self._async_collective_rpc
+
+    def generate_async(self, *args: object, **kwargs: object) -> FakeRequestHandle:
+        if self._paused:
+            raise RuntimeError(
+                "AsyncLLM is paused. Call resume_generation() before submitting new requests."
+            )
+        return super().generate_async(*args, **kwargs)  # type: ignore[arg-type]
+
+    async def _async_admin_release(self, tags: Sequence[str] | None = None) -> None:
+        self._admin_release(tags)
+
+    async def _async_admin_resume(self, tags: Sequence[str] | None = None) -> None:
+        self._admin_resume(tags)
+
+    async def _async_admin_update_weights(self, weights: dict[str, str] | None = None) -> None:
+        await self._async_collective_rpc("update_weights", args=(weights,))
+
+    async def _async_admin_get_memory_status(self) -> FakeRuntimeMemoryStatus:
+        return self._admin_get_memory_status()
+
+    async def _async_admin_get_memory_report(self) -> list[dict[str, object]]:
+        return self._admin_get_memory_report()
+
+    async def _async_collective_rpc(
+        self,
+        method: str,
+        args: tuple[object, ...] = (),
+        kwargs: dict[str, object] | None = None,
+        unique_reply_rank: int | None = None,
+        target_ranks: int | list[int] | None = None,
+    ) -> list[object]:
+        return self._executor.collective_rpc(
+            method,
+            args=args,
+            kwargs=kwargs,
+            unique_reply_rank=unique_reply_rank,
+            target_ranks=target_ranks,
+        )
 
 
 def make_basic_request(

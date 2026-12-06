@@ -40,6 +40,55 @@ _MODALITY_ENUM_TO_NAME: dict[int, str] = {
     pb.common_pb2.MODALITY_AUDIO: "audio",
 }
 
+_VALID_KV_TRANSFER_MODES: frozenset[int] = frozenset(
+    {
+        pb.request_pb2.KV_TRANSFER_MODE_DRAM,
+        pb.request_pb2.KV_TRANSFER_MODE_GDS,
+        pb.request_pb2.KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK,
+    }
+)
+
+_BATCHED_LOGITS_PROCESSOR_NAMES: frozenset[str] = frozenset({"default", "default_batched"})
+
+
+def _normalize_optional_dir(path: str | None) -> str | None:
+    if isinstance(path, str):
+        stripped = path.strip()
+        return stripped or None
+    return None
+
+
+def _is_batched_logits_processor(proc: object) -> bool:
+    try:
+        from tensorrt_llm.sampling_params import BatchedLogitsProcessor
+    except (ImportError, ModuleNotFoundError):
+        return False
+    return isinstance(proc, BatchedLogitsProcessor)
+
+
+def _tensor_to_shared_handle(tensor: object) -> object:
+    """Wrap a torch.Tensor as a SharedTensorContainer handle dict when available."""
+    try:
+        import torch
+
+        from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+    except (ImportError, ModuleNotFoundError):
+        return tensor
+    if not isinstance(tensor, torch.Tensor):
+        return tensor
+    return SharedTensorContainer.from_tensor(tensor).dump_to_dict()
+
+
+def _release_shared_handle_if_needed(handle: object) -> None:
+    if not isinstance(handle, dict) or "method_key" not in handle:
+        return
+    try:
+        from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+
+        SharedTensorContainer.release_dict(handle)
+    except Exception:
+        logger.debug("Failed to release temporary SharedTensorContainer handle", exc_info=True)
+
 
 def _open_cuda_ipc_ref(ref: ProtoMessage, *, max_bytes: int) -> object:
     try:
@@ -82,6 +131,8 @@ class MappedSamplingParams:
     logprobs_mode: str = "raw"
     logprobs: int | None = None
     prompt_logprobs: int | None = None
+    logprobs_simple_format: bool = False
+    prompt_logprobs_simple_format: bool = False
     return_context_logits: bool = False
     return_generation_logits: bool = False
     return_encoder_output: bool = False
@@ -134,12 +185,12 @@ class MappedDisaggregatedParams:
     ctx_dp_rank: int | None = None
     ctx_info_endpoint: str | None = None
     schedule_style: int | None = None
-    ctx_usage: dict[str, int] | None = None
+    ctx_usage: dict[str, object] | None = None
     remote_tail_start: int | None = None
     multimodal_positions: list[int] | None = None
     multimodal_lengths: list[int] | None = None
-    mrope_position_ids: object = None
-    mrope_position_deltas: object = None
+    mrope_position_ids_handle: object = None
+    mrope_position_deltas_handle: object = None
     orig_elapsed_s: float | None = None
     engine_state: bytes | None = None
 
@@ -418,22 +469,34 @@ def _try_make_kv_retention(
         int(ret_pb.decode_duration_ms) if ret_pb.HasField("decode_duration_ms") else None
     )
     transfer_mode = int(ret_pb.transfer_mode)
-    directory = str(ret_pb.directory) if ret_pb.HasField("directory") else None
+    if transfer_mode not in _VALID_KV_TRANSFER_MODES:
+        raise ValueError(f"Unsupported kv.retention.transfer_mode enum value: {transfer_mode}")
+    effective_allowed_dir = _normalize_optional_dir(allowed_kv_offload_dir)
+    raw_directory = str(ret_pb.directory) if ret_pb.HasField("directory") else None
+    directory: str | None = raw_directory if raw_directory else None
     if transfer_mode in (
         pb.request_pb2.KV_TRANSFER_MODE_GDS,
         pb.request_pb2.KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK,
     ):
-        if not allowed_kv_offload_dir:
+        if not effective_allowed_dir:
             raise ValueError(
                 f"kv.retention.transfer_mode={transfer_mode} is not allowed unless "
                 "allowed_kv_offload_dir is configured"
             )
-    if directory:
-        from .capabilities import _validate_kv_offload_directory
+        if not directory or not directory.strip():
+            raise ValueError("kv.retention.directory is required for disk/GDS transfer_mode")
+    if directory is not None:
+        from .capabilities import _validate_contained_directory
 
-        dir_err = _validate_kv_offload_directory(directory, allowed_kv_offload_dir)
-        if dir_err is not None:
-            raise ValueError(dir_err)
+        resolved_dir, dir_err = _validate_contained_directory(
+            directory,
+            effective_allowed_dir,
+            field_label="kv.retention.directory",
+            config_label="allowed_kv_offload_dir",
+        )
+        if dir_err is not None or resolved_dir is None:
+            raise ValueError(dir_err or "kv.retention.directory is invalid")
+        directory = resolved_dir
     try:
         from datetime import timedelta
 
@@ -471,57 +534,57 @@ def _try_make_kv_retention(
         decode_duration_ms=timedelta(milliseconds=decode_duration_ms)
         if decode_duration_ms is not None
         else None,
-        transfer_mode=mode_map.get(transfer_mode, tllme.KvCacheTransferMode.DRAM),
+        transfer_mode=mode_map[transfer_mode],
         directory=directory or "",
     )
 
 
-def _decode_kv_hints(hints_pb: ProtoMessage) -> object:
-    actions_list: list[dict[str, object]] = []
-    envelope: dict[str, object] = {
-        "protocol_version": hints_pb.protocol_version,
-        "message_id": hints_pb.message_id,
-        "actions": actions_list,
-    }
+def _decode_json_object_strict(raw: bytes, field_name: str) -> dict[str, object]:
+    """Decode UTF-8 JSON object bytes strictly, rejecting invalid UTF-8, JSON, or non-dict values."""
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{field_name} must be valid UTF-8 JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{field_name} must decode to a JSON object, got {type(parsed).__name__}")
+    return parsed
+
+
+def _decode_kv_hints(hints_pb: ProtoMessage) -> object | None:
+    # Apply extra_fields first so validated typed protobuf fields always take precedence.
+    envelope: dict[str, object] = {}
     if hints_pb.HasField("extra_fields") and hints_pb.extra_fields:
-        try:
-            extra = json.loads(hints_pb.extra_fields.decode("utf-8"))
-            if isinstance(extra, dict):
-                envelope.update(extra)
-        except Exception:
-            pass
-    for act in hints_pb.actions:
+        envelope.update(_decode_json_object_strict(hints_pb.extra_fields, "kv.hints.extra_fields"))
+
+    actions_list: list[dict[str, object]] = []
+    for idx, act in enumerate(hints_pb.actions):
+        entry: dict[str, object] = {}
+        if act.HasField("extra_fields") and act.extra_fields:
+            entry.update(
+                _decode_json_object_strict(
+                    act.extra_fields, f"kv.hints.actions[{idx}].extra_fields"
+                )
+            )
         payload_obj: dict[str, object] = {}
         if act.payload:
-            try:
-                loaded = json.loads(act.payload.decode("utf-8"))
-                if isinstance(loaded, dict):
-                    payload_obj = loaded
-            except Exception:
-                payload_obj = {}
-        entry: dict[str, object] = {
-            "action_id": act.action_id,
-            "action_type": act.action_type,
-            "action_version": act.action_version,
-            "payload": payload_obj,
-        }
-        if act.HasField("extra_fields") and act.extra_fields:
-            try:
-                extra_a = json.loads(act.extra_fields.decode("utf-8"))
-                if isinstance(extra_a, dict):
-                    entry.update(extra_a)
-            except Exception:
-                pass
+            payload_obj = _decode_json_object_strict(
+                act.payload, f"kv.hints.actions[{idx}].payload"
+            )
+        entry["action_id"] = act.action_id
+        entry["action_type"] = act.action_type
+        entry["action_version"] = act.action_version
+        entry["payload"] = payload_obj
         actions_list.append(entry)
+
+    envelope["protocol_version"] = hints_pb.protocol_version
+    envelope["message_id"] = hints_pb.message_id
+    envelope["actions"] = actions_list
+
     try:
         from tensorrt_llm.kv_hints.protocol import admit_kv_hints
-
-        admitted = admit_kv_hints(envelope)
-        if admitted is not None:
-            return admitted
-    except Exception:
-        pass
-    return envelope
+    except (ImportError, ModuleNotFoundError):
+        return envelope
+    return admit_kv_hints(envelope)
 
 
 def _decode_tensor_payload(
@@ -533,6 +596,21 @@ def _decode_tensor_payload(
     allow_cuda_ipc: bool | None = None,
 ) -> object:
     """Resolve TensorRef into torch.Tensor / numpy.ndarray / raw dict."""
+    loc = ref.WhichOneof("location")
+    if loc == "cuda_ipc":
+        eff_ipc = (
+            bool(getattr(blob_store, "enable_cuda_ipc", False))
+            if allow_cuda_ipc is None
+            else bool(allow_cuda_ipc)
+        )
+        if not eff_ipc:
+            raise PermissionError("TensorRef.cuda_ipc is not enabled/negotiated")
+        quota = (
+            int(getattr(blob_store, "session_quota_bytes", 0) or 0) if blob_store is not None else 0
+        )
+        max_ipc = quota if quota > 0 else DEFAULT_SESSION_BLOB_QUOTA_BYTES
+        return _open_cuda_ipc_ref(ref, max_bytes=max_ipc)
+
     if blob_store is not None:
         dt, shape, raw = blob_store.resolve_tensor_ref_bytes(
             ref,
@@ -541,21 +619,16 @@ def _decode_tensor_payload(
             allow_cuda_ipc=allow_cuda_ipc,
         )
     else:
-        loc = ref.WhichOneof("location")
         dt = int(ref.dtype)
         shape = [int(d) for d in ref.shape]
         if loc == "inline_bytes":
             raw = bytes(ref.inline_bytes)
         elif loc == "shm":
-            if allow_shm is False:
+            if not allow_shm:
                 raise PermissionError("TensorRef.shm is not enabled/negotiated")
             raw = wire_codec.read_shm_bytes(
                 ref.shm, unlink=False, max_bytes=DEFAULT_SESSION_BLOB_QUOTA_BYTES
             )
-        elif loc == "cuda_ipc":
-            if not allow_cuda_ipc:
-                raise PermissionError("TensorRef.cuda_ipc is not enabled/negotiated")
-            return _open_cuda_ipc_ref(ref, max_bytes=DEFAULT_SESSION_BLOB_QUOTA_BYTES)
         else:
             raise ValueError(f"cannot resolve TensorRef location {loc!r} without BlobStore")
     try:
@@ -771,13 +844,35 @@ def _map_disagg_params(
             kw["first_gen_logits"] = [_decode_inline_tensor(t) for t in handoff.first_gen_logits]
         if handoff.HasField("multimodal"):
             mm_ho = handoff.multimodal
-            if mm_ho.positions:
+            if mm_ho.positions or mm_ho.lengths:
+                if len(mm_ho.positions) != len(mm_ho.lengths):
+                    raise ValueError(
+                        "handoff.multimodal.positions and lengths must have the same length"
+                    )
+                if any(int(x) <= 0 for x in mm_ho.lengths):
+                    raise ValueError("handoff.multimodal.lengths entries must be positive")
                 kw["multimodal_positions"] = [int(x) for x in mm_ho.positions]
                 kw["multimodal_lengths"] = [int(x) for x in mm_ho.lengths]
-            if mm_ho.HasField("mrope_position_ids"):
-                kw["mrope_position_ids"] = _decode_inline_tensor(mm_ho.mrope_position_ids)
-            if mm_ho.HasField("mrope_position_deltas"):
-                kw["mrope_position_deltas"] = _decode_inline_tensor(mm_ho.mrope_position_deltas)
+            has_mrope_ids = mm_ho.HasField("mrope_position_ids")
+            has_mrope_deltas = mm_ho.HasField("mrope_position_deltas")
+            if has_mrope_ids != has_mrope_deltas:
+                raise ValueError(
+                    "handoff.multimodal.mrope_position_ids and mrope_position_deltas must both be "
+                    "provided or both omitted"
+                )
+            if has_mrope_ids and has_mrope_deltas:
+                mrope_ids_tensor = _decode_inline_tensor(mm_ho.mrope_position_ids)
+                mrope_deltas_tensor = _decode_inline_tensor(mm_ho.mrope_position_deltas)
+                ids_handle = _tensor_to_shared_handle(mrope_ids_tensor)
+                try:
+                    deltas_handle = _tensor_to_shared_handle(mrope_deltas_tensor)
+                except BaseException:
+                    _release_shared_handle_if_needed(ids_handle)
+                    raise
+                kw["mrope_position_ids_handle"] = ids_handle
+                kw["mrope_position_deltas_handle"] = deltas_handle
+        if handoff.engine_state:
+            kw["engine_state"] = bytes(handoff.engine_state)
         eff_style = (
             handoff.schedule_style
             if handoff.schedule_style != EC.SCHEDULE_STYLE_UNSPECIFIED
@@ -786,36 +881,47 @@ def _map_disagg_params(
         if eff_style != EC.SCHEDULE_STYLE_UNSPECIFIED:
             kw["schedule_style"] = 1 if eff_style == EC.SCHEDULE_STYLE_GENERATION_FIRST else 0
         if dp.HasField("prefill_usage"):
+            prompt_tokens_u = int(dp.prefill_usage.prompt_tokens)
             kw["ctx_usage"] = {
-                "prompt_tokens": int(dp.prefill_usage.prompt_tokens),
-                "cached_tokens": int(dp.prefill_usage.cached_tokens),
+                "prompt_tokens": prompt_tokens_u,
+                "completion_tokens": 0,
+                "total_tokens": prompt_tokens_u,
+                "prompt_tokens_details": {"cached_tokens": int(dp.prefill_usage.cached_tokens)},
             }
         if req.HasField("queue_age_us"):
             kw["orig_elapsed_s"] = float(req.queue_age_us) / 1_000_000.0
+
+    def _cleanup_mrope_handles() -> None:
+        _release_shared_handle_if_needed(kw.get("mrope_position_ids_handle"))
+        _release_shared_handle_if_needed(kw.get("mrope_position_deltas_handle"))
 
     try:
         from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
     except (ImportError, ModuleNotFoundError):
         return MappedDisaggregatedParams(**kw), parsed_handoff  # type: ignore[arg-type]
 
-    valid_native = {f.name for f in dataclasses.fields(DisaggregatedParams)}
-    native_kw = {k: v for k, v in kw.items() if k in valid_native}
-    if "schedule_style" in native_kw and native_kw["schedule_style"] is not None:
-        native_kw["schedule_style"] = DisaggScheduleStyle(native_kw["schedule_style"])
-    # Convert first_gen_log_probs dicts to native Logprob when available.
-    if "first_gen_log_probs" in native_kw:
-        try:
-            from tensorrt_llm.executor.logprobs import Logprob
-        except (ImportError, ModuleNotFoundError):
-            return MappedDisaggregatedParams(**kw), parsed_handoff  # type: ignore[arg-type]
+    try:
+        valid_native = {f.name for f in dataclasses.fields(DisaggregatedParams)}
+        native_kw = {k: v for k, v in kw.items() if k in valid_native}
+        if "schedule_style" in native_kw and native_kw["schedule_style"] is not None:
+            native_kw["schedule_style"] = DisaggScheduleStyle(native_kw["schedule_style"])
+        # Convert first_gen_log_probs dicts to native Logprob when available.
+        if "first_gen_log_probs" in native_kw:
+            try:
+                from tensorrt_llm.executor.logprobs import Logprob
+            except (ImportError, ModuleNotFoundError):
+                return MappedDisaggregatedParams(**kw), parsed_handoff  # type: ignore[arg-type]
 
-        raw_beams = native_kw["first_gen_log_probs"]
-        assert isinstance(raw_beams, list)
-        native_kw["first_gen_log_probs"] = [
-            {tid: Logprob(logprob=v["logprob"], rank=v["rank"]) for tid, v in beam_dict.items()}
-            for beam_dict in raw_beams
-        ]
-    return DisaggregatedParams(**native_kw), parsed_handoff  # type: ignore[arg-type]
+            raw_beams = native_kw["first_gen_log_probs"]
+            assert isinstance(raw_beams, list)
+            native_kw["first_gen_log_probs"] = [
+                {tid: Logprob(logprob=v["logprob"], rank=v["rank"]) for tid, v in beam_dict.items()}
+                for beam_dict in raw_beams
+            ]
+        return DisaggregatedParams(**native_kw), parsed_handoff  # type: ignore[arg-type]
+    except BaseException:
+        _cleanup_mrope_handles()
+        raise
 
 
 class RequestMapper:
@@ -838,7 +944,7 @@ class RequestMapper:
         self._negotiated_deliveries = (
             {int(d) for d in negotiated_deliveries} if negotiated_deliveries is not None else None
         )
-        self._allowed_kv_offload_dir = allowed_kv_offload_dir
+        self._allowed_kv_offload_dir = _normalize_optional_dir(allowed_kv_offload_dir)
 
     def map(self, req: ProtoMessage, *, session_id: int = 0) -> MappedRequest:
         caps = self._capabilities
@@ -850,6 +956,7 @@ class RequestMapper:
         encoder_tokens = (
             [int(t) for t in req.encoder_input_tokens] if req.encoder_input_tokens else None
         )
+        phase = int(req.phase)
 
         # Effective max_tokens derivation & clamping (REQ-40 / PI-04).
         # When max_seq_len == 0 (unbounded/unspecified in capabilities), do not artificially clamp.
@@ -868,6 +975,78 @@ class RequestMapper:
         else:
             effective_max_tokens = derived_max if derived_max > 0 else 2048
             max_tokens_clamped = False
+
+        # On PHASE_GENERATION_ONLY, KvHandoff.effective_max_tokens takes precedence over
+        # stop.max_tokens (request.proto / disagg.proto HO-20).
+        disagg_params, parsed_handoff = _map_disagg_params(req, phase=phase)
+        try:
+            return self._map_rest(
+                req=req,
+                session_id=session_id,
+                caps=caps,
+                vocab_size=vocab_size,
+                max_seq_len=max_seq_len,
+                cp_size=cp_size,
+                prompt_tokens=prompt_tokens,
+                encoder_tokens=encoder_tokens,
+                phase=phase,
+                effective_max_tokens=effective_max_tokens,
+                max_tokens_clamped=max_tokens_clamped,
+                disagg_params=disagg_params,
+                parsed_handoff=parsed_handoff,
+            )
+        except BaseException:
+            if disagg_params is not None:
+                _release_shared_handle_if_needed(
+                    getattr(disagg_params, "mrope_position_ids_handle", None)
+                )
+                _release_shared_handle_if_needed(
+                    getattr(disagg_params, "mrope_position_deltas_handle", None)
+                )
+            raise
+
+    def _map_rest(
+        self,
+        *,
+        req: ProtoMessage,
+        session_id: int,
+        caps: ProtoMessage,
+        vocab_size: int,
+        max_seq_len: int,
+        cp_size: int,
+        prompt_tokens: list[int],
+        encoder_tokens: list[int] | None,
+        phase: int,
+        effective_max_tokens: int,
+        max_tokens_clamped: bool,
+        disagg_params: object | None,
+        parsed_handoff: ProtoMessage | None,
+    ) -> MappedRequest:
+        stop = req.stop
+        if (
+            phase == pb.common_pb2.PHASE_GENERATION_ONLY
+            and parsed_handoff is not None
+            and parsed_handoff.HasField("effective_max_tokens")
+        ):
+            ho_max = int(parsed_handoff.effective_max_tokens.value)
+            if ho_max <= 0:
+                raise ValueError("handoff.effective_max_tokens.value must be >= 1")
+            ho_prompt_len = (
+                len(parsed_handoff.expanded_prompt_tokens.tokens)
+                if parsed_handoff.HasField("expanded_prompt_tokens")
+                and parsed_handoff.expanded_prompt_tokens.tokens
+                else len(prompt_tokens)
+            )
+            ho_derived_max = (
+                max(1, max_seq_len - (ho_prompt_len // cp_size)) if max_seq_len > 0 else 0
+            )
+            if ho_derived_max > 0 and ho_max > ho_derived_max:
+                raise ValueError(
+                    f"handoff.effective_max_tokens.value ({ho_max}) exceeds local max_tokens "
+                    f"limit ({ho_derived_max})"
+                )
+            effective_max_tokens = ho_max
+            max_tokens_clamped = bool(parsed_handoff.effective_max_tokens.clamped)
 
         end_id = int(stop.end_id)
         pad_id = int(stop.pad_id) if stop.HasField("pad_id") else end_id
@@ -917,10 +1096,17 @@ class RequestMapper:
         if req.HasField("sampling"):
             s = req.sampling
             num_sequences = int(s.num_sequences) if s.num_sequences > 0 else 1
-            beam_width = int(s.beam_width) if s.beam_width > 0 else 1
+            bwa = [int(x) for x in s.beam_width_array] if s.beam_width_array else []
+            raw_bw = int(s.beam_width) if s.beam_width > 0 else 0
             explicit_beam = bool(s.use_beam_search) if s.HasField("use_beam_search") else False
-            use_beam_search = explicit_beam or beam_width > 1 or bool(s.beam_width_array)
+            use_beam_search = explicit_beam or raw_bw > 1 or bool(bwa)
             if use_beam_search:
+                if raw_bw > 0:
+                    beam_width = max(raw_bw, max(bwa)) if bwa else raw_bw
+                elif bwa:
+                    beam_width = max(bwa)
+                else:
+                    beam_width = 1
                 num_return_beams = (
                     int(s.num_return_beams) if s.HasField("num_return_beams") else beam_width
                 )
@@ -928,13 +1114,14 @@ class RequestMapper:
                 sp_kwargs["best_of"] = beam_width
                 sp_kwargs["n"] = num_return_beams
             else:
+                beam_width = 1
                 num_return_beams = num_sequences
                 sp_kwargs["use_beam_search"] = False
                 sp_kwargs["n"] = num_sequences
                 sp_kwargs["best_of"] = num_sequences
 
-            if s.beam_width_array:
-                sp_kwargs["beam_width_array"] = [int(x) for x in s.beam_width_array]
+            if bwa:
+                sp_kwargs["beam_width_array"] = bwa
 
             for fname in (
                 "temperature",
@@ -1019,13 +1206,15 @@ class RequestMapper:
                 want_generation_logits = bool(t.generation_logits)
                 want_encoder_output = bool(t.encoder_output)
                 want_routed_experts = bool(t.routed_experts)
-                want_additional_context = list(t.additional_context)
-                want_additional_generation = list(t.additional_generation)
+                want_additional_context = list(dict.fromkeys(str(n) for n in t.additional_context))
+                want_additional_generation = list(
+                    dict.fromkeys(str(n) for n in t.additional_generation)
+                )
                 sp_kwargs["return_context_logits"] = want_context_logits
                 sp_kwargs["return_generation_logits"] = want_generation_logits
                 sp_kwargs["return_encoder_output"] = want_encoder_output
                 sp_kwargs["return_routed_experts"] = want_routed_experts
-                add_all = want_additional_context + want_additional_generation
+                add_all = list(dict.fromkeys(want_additional_context + want_additional_generation))
                 if add_all:
                     sp_kwargs["additional_model_outputs"] = add_all
             if out.HasField("metrics"):
@@ -1038,6 +1227,10 @@ class RequestMapper:
         effective_prompt_logprob_rank = (
             want_logprob_rank if want_prompt_logprob_rank is None else want_prompt_logprob_rank
         )
+        if want_logprobs == 0 and not want_logprob_rank and not use_beam_search:
+            sp_kwargs["logprobs_simple_format"] = True
+        if want_prompt_logprobs == 0 and not effective_prompt_logprob_rank:
+            sp_kwargs["prompt_logprobs_simple_format"] = True
 
         if want_perf or want_time_breakdown:
             sp_kwargs["return_perf_metrics"] = True
@@ -1050,12 +1243,23 @@ class RequestMapper:
         processors: list[object] = []
         reg_names = list(req.logits_processors)
         if reg_names:
-            sp_kwargs["apply_batched_logits_processor"] = True
             sp_kwargs["registered_logits_processors"] = reg_names
+            apply_batched = False
             for pname in reg_names:
                 proc_fn = self._logits_processor_registry.get(pname)
                 if proc_fn is not None:
-                    processors.append(proc_fn)
+                    if _is_batched_logits_processor(proc_fn):
+                        apply_batched = True
+                    else:
+                        processors.append(proc_fn)
+                elif pname in _BATCHED_LOGITS_PROCESSOR_NAMES:
+                    apply_batched = True
+                else:
+                    raise ValueError(
+                        f"logits_processor {pname!r} is not registered in logits_processor_registry"
+                    )
+            if apply_batched:
+                sp_kwargs["apply_batched_logits_processor"] = True
         if processors:
             sp_kwargs["logits_processor"] = processors if len(processors) > 1 else processors[0]
 
@@ -1130,10 +1334,6 @@ class RequestMapper:
             if req.HasField("mm")
             else None
         )
-
-        # Disagg (REQ-70..REQ-73).
-        phase = int(req.phase)
-        disagg_params, parsed_handoff = _map_disagg_params(req, phase=phase)
 
         # For CONTEXT_ONLY, native trtllm-engine forces 1 token (CAP-15 ctx_forces_single_token=true).
         if phase == pb.common_pb2.PHASE_CONTEXT_ONLY:

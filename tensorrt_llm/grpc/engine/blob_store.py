@@ -4,10 +4,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import hashlib
 import logging
+import os
 import secrets
+import stat
 import threading
 import time
 from collections.abc import AsyncIterator, Sequence
@@ -24,6 +27,68 @@ DEFAULT_SESSION_BLOB_QUOTA_BYTES = 256 * 1024 * 1024  # 256 MiB
 DEFAULT_HOST_BLOB_QUOTA_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 DEFAULT_BLOB_TTL_MS = 300_000  # 5 minutes
 DEFAULT_CHUNK_BYTES = 1 * 1024 * 1024  # 1 MiB
+_FETCH_OFFLOAD_THRESHOLD_BYTES = 64 * 1024  # 64 KiB
+
+
+def _open_shm_readonly_fd(loc: ProtoMessage) -> tuple[int, int]:
+    """Open and validate an SHM segment file descriptor, returning ``(fd, file_size)``.
+
+    Keeping the opened ``fd`` pinned lets callers release ``BlobStore._lock`` before performing
+    blocking file reads without racing against concurrent ``unlink_shm`` calls.
+    """
+    path = wire_codec._shm_path_for_name(loc.name)
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(str(path), open_flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"SHM target is not a regular file: {loc.name!r}")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise PermissionError(
+                f"SHM segment {loc.name!r} uid={st.st_uid} does not match current uid={os.getuid()}"
+            )
+        return fd, int(st.st_size)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _read_shm_fd_slice(
+    fd: int,
+    file_size: int,
+    *,
+    offset: int,
+    size: int,
+    max_bytes: int | None = None,
+) -> bytes:
+    """Read ``[offset, offset + size)`` from an already-opened SHM fd and always close ``fd``."""
+    try:
+        if offset < 0 or size < 0:
+            raise ValueError(f"Invalid SHM bounds: offset={offset}, size={size}")
+        if max_bytes is not None and size > max_bytes:
+            raise ValueError(f"SHM slice size {size} exceeds max_bytes={max_bytes}")
+        if offset + size > file_size:
+            raise ValueError(
+                f"SHM slice [{offset}:{offset + size}] exceeds segment size {file_size}"
+            )
+        if size == 0:
+            return b""
+        buf = bytearray(size)
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            f.seek(offset)
+            nread = f.readinto(buf)
+            if nread != size:
+                raise ValueError(f"SHM short read: got {nread} bytes, expected {size}")
+        return bytes(buf)
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def _close_cuda_ipc_keepalive(keepalive: object) -> None:
@@ -267,6 +332,7 @@ class BlobStore:
         *,
         handle: int | None = None,
         compute_digest: bool = True,
+        digest: bytes | None = None,
         is_input: bool = False,
         pre_reserved: int = 0,
     ) -> ProtoMessage:
@@ -276,7 +342,10 @@ class BlobStore:
             raise ValueError(f"pre_reserved must be >= 0, got {pre_reserved}")
         buf = data if isinstance(data, bytearray) else bytearray(data)
         nbytes = len(buf)
-        digest = hashlib.sha256(memoryview(buf)).digest() if compute_digest else b""
+        if digest is not None:
+            resolved_digest = bytes(digest)
+        else:
+            resolved_digest = hashlib.sha256(memoryview(buf)).digest() if compute_digest else b""
         with self._lock:
             self._evict_expired_locked()
             delta = nbytes - pre_reserved
@@ -290,11 +359,11 @@ class BlobStore:
                 session_id=session_id,
                 handle=handle,
                 data=buf,
-                digest=digest,
+                digest=resolved_digest,
                 is_input=is_input,
             )
             self._index_locked(rec)
-        return pb.common_pb2.BlobLocation(blob_id=bid, size=nbytes, digest=digest)
+        return pb.common_pb2.BlobLocation(blob_id=bid, size=nbytes, digest=resolved_digest)
 
     def create_append_blob(
         self,
@@ -334,9 +403,14 @@ class BlobStore:
     def append_blob(self, session_id: int, blob_id: int, chunk: bytes) -> int:
         """Append bytes to an existing append-only blob and return new total size."""
         with self._lock:
+            self._evict_expired_locked()
             rec = self._records.get(blob_id)
             if rec is None or rec.session_id != session_id:
                 raise BlobNotFoundError(f"blob_id={blob_id} not found for session {session_id}")
+            if rec.size_override is not None:
+                raise ValueError(
+                    f"blob_id={blob_id} is backed by external storage and cannot be appended"
+                )
             self._charge_locked(rec.session_id, len(chunk))
             rec.data.extend(chunk)
             rec.digest = b""  # invalidated until read/finalized
@@ -361,9 +435,14 @@ class BlobStore:
         if offset < 0:
             raise ValueError(f"write_at_blob offset must be >= 0, got {offset}")
         with self._lock:
+            self._evict_expired_locked()
             rec = self._records.get(blob_id)
             if rec is None or rec.session_id != session_id:
                 raise BlobNotFoundError(f"blob_id={blob_id} not found for session {session_id}")
+            if rec.size_override is not None:
+                raise ValueError(
+                    f"blob_id={blob_id} is backed by external storage and cannot be modified"
+                )
             end = offset + len(chunk)
             cur_len = len(rec.data)
             if end > cur_len:
@@ -385,9 +464,14 @@ class BlobStore:
         if new_size < 0:
             raise ValueError(f"truncate_blob new_size must be >= 0, got {new_size}")
         with self._lock:
+            self._evict_expired_locked()
             rec = self._records.get(blob_id)
             if rec is None or rec.session_id != session_id:
                 raise BlobNotFoundError(f"blob_id={blob_id} not found for session {session_id}")
+            if rec.size_override is not None:
+                raise ValueError(
+                    f"blob_id={blob_id} is backed by external storage and cannot be truncated"
+                )
             cur_len = len(rec.data)
             if new_size < cur_len:
                 shrink = cur_len - new_size
@@ -444,8 +528,58 @@ class BlobStore:
             self._index_locked(rec)
             return bid
 
+    def _max_shm_bytes(self) -> int:
+        return (
+            self.session_quota_bytes
+            if self.session_quota_bytes > 0
+            else DEFAULT_SESSION_BLOB_QUOTA_BYTES
+        )
+
+    def get_blob_meta(
+        self, blob_id: int | str, *, session_id: int | None = None
+    ) -> tuple[int, str]:
+        """Return ``(size_bytes, digest_hex)`` after ownership & TTL checks without copying data."""
+        try:
+            bid = int(blob_id)
+        except (TypeError, ValueError) as exc:
+            raise BlobNotFoundError(f"blob_id={blob_id!r} not found") from exc
+        with self._lock:
+            self._evict_expired_locked()
+            rec = self._records.get(bid)
+            if rec is None:
+                raise BlobNotFoundError(f"blob_id={bid} not found")
+            if session_id is not None and rec.session_id != session_id:
+                raise BlobNotFoundError(f"blob_id={bid} not found for session {session_id}")
+            digest_hex = rec.digest.hex() if rec.digest else ""
+            return rec.size, digest_hex
+
+    def _should_offload_fetch(
+        self,
+        blob_id: int,
+        *,
+        session_id: int,
+        offset: int,
+        length: int,
+    ) -> bool:
+        """Return True if a FetchBlob read should be offloaded from the asyncio event loop."""
+        with self._lock:
+            rec = self._records.get(blob_id)
+            if rec is None or rec.session_id != session_id:
+                return False
+            if rec.shm_location is not None:
+                return True
+            total = len(rec.data)
+            if offset < 0 or length < 0 or offset > total:
+                return False
+            read_len = (total - offset) if length == 0 else min(total - offset, length)
+            return read_len > _FETCH_OFFLOAD_THRESHOLD_BYTES
+
     def get_bytes(self, blob_id: int, *, session_id: int | None = None) -> bytes:
         """Read full bytes of a blob (validating session ownership when session_id is given)."""
+        shm_fd = -1
+        shm_file_size = 0
+        shm_offset = 0
+        shm_size = 0
         with self._lock:
             self._evict_expired_locked()
             rec = self._records.get(blob_id)
@@ -453,14 +587,18 @@ class BlobStore:
                 raise BlobNotFoundError(f"blob_id={blob_id} not found")
             if session_id is not None and rec.session_id != session_id:
                 raise BlobNotFoundError(f"blob_id={blob_id} not found for session {session_id}")
-            if rec.shm_location is not None:
-                max_shm = (
-                    self.session_quota_bytes
-                    if self.session_quota_bytes > 0
-                    else DEFAULT_SESSION_BLOB_QUOTA_BYTES
-                )
-                return wire_codec.read_shm_bytes(rec.shm_location, unlink=False, max_bytes=max_shm)
-            return bytes(rec.data)
+            if rec.shm_location is None:
+                return bytes(rec.data)
+            shm_offset = int(rec.shm_location.offset)
+            shm_size = int(rec.shm_location.size)
+            shm_fd, shm_file_size = _open_shm_readonly_fd(rec.shm_location)
+        return _read_shm_fd_slice(
+            shm_fd,
+            shm_file_size,
+            offset=shm_offset,
+            size=shm_size,
+            max_bytes=self._max_shm_bytes(),
+        )
 
     def read_range(
         self,
@@ -480,6 +618,12 @@ class BlobStore:
             raise ValueError(
                 f"read_range offset/length must be >= 0, got offset={offset}, length={length}"
             )
+        shm_fd = -1
+        shm_file_size = 0
+        shm_read_offset = 0
+        shm_read_size = 0
+        chunk: bytes | None = None
+        cached_digest: bytes = b""
         with self._lock:
             self._evict_expired_locked()
             rec = self._records.get(blob_id)
@@ -489,20 +633,33 @@ class BlobStore:
                 raise BlobNotFoundError(f"blob_id={blob_id} not found for session {session_id}")
             rec.last_activity_monotonic = time.monotonic()
             if rec.shm_location is not None:
-                max_shm = (
-                    self.session_quota_bytes
-                    if self.session_quota_bytes > 0
-                    else DEFAULT_SESSION_BLOB_QUOTA_BYTES
-                )
-                full = wire_codec.read_shm_bytes(rec.shm_location, unlink=False, max_bytes=max_shm)
+                base_offset = int(rec.shm_location.offset)
+                total = int(rec.shm_location.size)
+                if base_offset < 0 or total < 0:
+                    raise ValueError(f"Invalid SHM bounds: offset={base_offset}, size={total}")
+                if offset > total:
+                    raise ValueError(f"offset {offset} exceeds blob size {total}")
+                end = total if length == 0 else min(total, offset + length)
+                shm_read_offset = base_offset + offset
+                shm_read_size = end - offset
+                shm_fd, shm_file_size = _open_shm_readonly_fd(rec.shm_location)
             else:
-                full = bytes(rec.data)
-        total = len(full)
-        if offset > total:
-            raise ValueError(f"offset {offset} exceeds blob size {total}")
-        end = total if length == 0 else min(total, offset + length)
-        chunk = full[offset:end]
-        digest = hashlib.sha256(chunk).digest()
+                total = len(rec.data)
+                if offset > total:
+                    raise ValueError(f"offset {offset} exceeds blob size {total}")
+                end = total if length == 0 else min(total, offset + length)
+                chunk = bytes(memoryview(rec.data)[offset:end])
+                if offset == 0 and end == total and rec.digest:
+                    cached_digest = rec.digest
+        if chunk is None:
+            chunk = _read_shm_fd_slice(
+                shm_fd,
+                shm_file_size,
+                offset=shm_read_offset,
+                size=shm_read_size,
+                max_bytes=self._max_shm_bytes(),
+            )
+        digest = cached_digest if cached_digest else hashlib.sha256(chunk).digest()
         return chunk, digest
 
     def release_blob_ids(self, session_id: int, blob_ids: Sequence[int]) -> int:
@@ -706,21 +863,41 @@ class BlobServiceServicer(grpc_stubs.BlobServiceServicer):
                 "FetchBlob requires a non-zero session_id",
             )
             return
+        blob_id = int(request.blob_id)
+        offset = int(request.offset)
+        length = int(request.length)
         try:
-            data, digest = self._store.read_range(
-                int(request.blob_id),
+            if self._store._should_offload_fetch(
+                blob_id,
                 session_id=session_id,
-                offset=int(request.offset),
-                length=int(request.length),
-            )
+                offset=offset,
+                length=length,
+            ):
+                data, digest = await asyncio.to_thread(
+                    self._store.read_range,
+                    blob_id,
+                    session_id=session_id,
+                    offset=offset,
+                    length=length,
+                )
+            else:
+                data, digest = self._store.read_range(
+                    blob_id,
+                    session_id=session_id,
+                    offset=offset,
+                    length=length,
+                )
         except BlobNotFoundError as exc:
             await context.abort(grpc.StatusCode.NOT_FOUND, str(exc))
             return
         except ValueError as exc:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
             return
+        except PermissionError as exc:
+            await context.abort(grpc.StatusCode.PERMISSION_DENIED, str(exc))
+            return
 
-        base_offset = int(request.offset)
+        base_offset = offset
         chunk_size = self._store.chunk_bytes
         total = len(data)
         if total == 0:
@@ -861,7 +1038,12 @@ class BlobServiceServicer(grpc_stubs.BlobServiceServicer):
                 )
                 return pb.control_pb2.UploadBlobResponse()
 
-            actual_digest = hashlib.sha256(memoryview(buf)).digest()
+            if len(buf) > _FETCH_OFFLOAD_THRESHOLD_BYTES:
+                actual_digest = await asyncio.to_thread(
+                    lambda b=buf: hashlib.sha256(memoryview(b)).digest()
+                )
+            else:
+                actual_digest = hashlib.sha256(memoryview(buf)).digest()
             if expected_digest and actual_digest != expected_digest:
                 await context.abort(
                     grpc.StatusCode.INVALID_ARGUMENT,
@@ -874,7 +1056,8 @@ class BlobServiceServicer(grpc_stubs.BlobServiceServicer):
                     session_id,
                     buf,
                     handle=None,
-                    compute_digest=True,
+                    compute_digest=False,
+                    digest=actual_digest,
                     is_input=True,
                     pre_reserved=reserved,
                 )

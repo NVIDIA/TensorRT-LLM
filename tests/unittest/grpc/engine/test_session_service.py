@@ -14,6 +14,7 @@ from datetime import timedelta
 import grpc
 import pytest
 from conftest import (
+    FakeAsyncLLM,
     FakeLLM,
     FakeOutput,
     FakeRequestHandle,
@@ -2147,6 +2148,1208 @@ def test_opened_sessions_receive_unpredictable_non_sequential_session_ids() -> N
             await server.stop()
 
     run_async(_run())
+
+
+def test_build_engine_inputs_enc_dec_and_preprocessed_mm_for_real_base_llm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real BaseLLM receives PreprocessedInputs for encoder-decoder and PREPROCESSED MM requests."""
+    import dataclasses as _dc
+    import sys
+
+    from tensorrt_llm.grpc.engine.request_mapper import MappedMultimodalInput, MappedRequest
+    from tensorrt_llm.grpc.engine.session_servicer import _build_engine_inputs
+
+    @_dc.dataclass
+    class _StubPreprocessedInputs:
+        prompt_token_ids: list[int]
+        multimodal_params: object = None
+        encoder_input_token_ids: list[int] | None = None
+
+    class _StubBaseLLM:
+        def _preprocess(self, *_a: object, **_kw: object) -> object:
+            return None
+
+    class _StubMultimodalInput:
+        def __init__(self, **kwargs: object) -> None:
+            self.__dict__.update(kwargs)
+
+        @classmethod
+        def from_components(cls, **kwargs: object) -> _StubMultimodalInput:
+            return cls(**kwargs)
+
+    class _StubMultimodalItemPartition:
+        def __init__(self, kind: str, **kwargs: object) -> None:
+            self.kind = kind
+            self.kwargs = kwargs
+
+        @classmethod
+        def shared(cls) -> _StubMultimodalItemPartition:
+            return cls("shared")
+
+        @classmethod
+        def packed(cls, item_lengths: list[int], axis: int = 0) -> _StubMultimodalItemPartition:
+            return cls("packed", item_lengths=list(item_lengths), axis=axis)
+
+        @classmethod
+        def batched(cls, axis: int = 0) -> _StubMultimodalItemPartition:
+            return cls("batched", axis=axis)
+
+    class _StubMultimodalItemMetadata:
+        def __init__(self, **kwargs: object) -> None:
+            self.__dict__.update(kwargs)
+            self.validated = False
+
+        def validate(self) -> None:
+            self.validated = True
+
+    class _StubMultimodalParams:
+        def __init__(
+            self,
+            multimodal_input: object = None,
+            multimodal_data: dict[str, object] | None = None,
+        ) -> None:
+            self.multimodal_input = multimodal_input
+            self.multimodal_data = multimodal_data
+            self.to_handle_keys: list[str] = []
+
+        def has_content(self) -> bool:
+            return bool(self.multimodal_input is not None or self.multimodal_data)
+
+        def to_handle(self, key: str) -> None:
+            self.to_handle_keys.append(key)
+
+    class _StubBaseMMProc:
+        pass
+
+    cumsum_calls: list[tuple[list[int], dict[str, object]]] = []
+
+    def _stub_cumsum(
+        prompt_ids: list[int],
+        payload: dict[str, object],
+        _proc: object,
+    ) -> None:
+        cumsum_calls.append((list(prompt_ids), dict(payload)))
+
+    stub_llm_mod = types.ModuleType("tensorrt_llm.llmapi.llm")
+    stub_llm_mod.BaseLLM = _StubBaseLLM  # type: ignore[attr-defined]
+    stub_llm_mod.PreprocessedInputs = _StubPreprocessedInputs  # type: ignore[attr-defined]
+    stub_mm_mod = types.ModuleType("tensorrt_llm.inputs.multimodal")
+    stub_mm_mod.MULTIMODAL_ENCODER_ITEM_METADATA_KEY = "multimodal_encoder_item_metadata"  # type: ignore[attr-defined]
+    stub_mm_mod.MultimodalInput = _StubMultimodalInput  # type: ignore[attr-defined]
+    stub_mm_mod.MultimodalItemMetadata = _StubMultimodalItemMetadata  # type: ignore[attr-defined]
+    stub_mm_mod.MultimodalItemPartition = _StubMultimodalItemPartition  # type: ignore[attr-defined]
+    stub_mm_mod.MultimodalParams = _StubMultimodalParams  # type: ignore[attr-defined]
+    stub_reg_mod = types.ModuleType("tensorrt_llm.inputs.registry")
+    stub_reg_mod.BaseMultimodalInputProcessor = _StubBaseMMProc  # type: ignore[attr-defined]
+    stub_reg_mod.maybe_compute_mm_embed_cumsum = _stub_cumsum  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.llmapi.llm", stub_llm_mod)
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.inputs.multimodal", stub_mm_mod)
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.inputs.registry", stub_reg_mod)
+
+    real_llm = _StubBaseLLM()
+    real_llm.input_processor = _StubBaseMMProc()  # type: ignore[attr-defined]
+
+    # 1) Encoder-decoder request on real BaseLLM -> PreprocessedInputs with encoder_input_token_ids.
+    mapped_enc = MappedRequest(
+        handle=1,
+        request_id="enc-1",
+        prompt_tokens=[1, 2],
+        encoder_input_tokens=[10, 20, 30],
+        phase=pb.common_pb2.PHASE_AGGREGATED,
+        streaming=True,
+        queue_age_us=None,
+        sampling_params=None,
+        effective_max_tokens=4,
+        max_tokens_clamped=False,
+        stop_sequences=[],
+        bad_sequences=[],
+        end_id=2,
+        pad_id=0,
+        ignore_eos=False,
+    )
+    out_enc = _build_engine_inputs(mapped_enc, llm=real_llm)
+    assert isinstance(out_enc, _StubPreprocessedInputs)
+    assert out_enc.prompt_token_ids == [1, 2]
+    assert out_enc.encoder_input_token_ids == [10, 20, 30]
+    assert out_enc.multimodal_params is None
+
+    # FakeLLM (not BaseLLM, no _preprocess) keeps TokensPrompt dict compatibility.
+    out_fake = _build_engine_inputs(mapped_enc, llm=FakeLLM())
+    assert isinstance(out_fake, dict)
+    assert out_fake["encoder_input_token_ids"] == [10, 20, 30]
+
+    # 2) PREPROCESSED multimodal request on real BaseLLM -> PreprocessedInputs + MultimodalParams.
+    raw_hash = bytes(range(32))
+    mapped_mm = MappedRequest(
+        handle=2,
+        request_id="mm-pre-1",
+        prompt_tokens=[1, 5, 6, 2],
+        encoder_input_tokens=None,
+        phase=pb.common_pb2.PHASE_AGGREGATED,
+        streaming=True,
+        queue_age_us=None,
+        sampling_params=None,
+        effective_max_tokens=4,
+        max_tokens_clamped=False,
+        stop_sequences=[],
+        bad_sequences=[],
+        end_id=2,
+        pad_id=0,
+        ignore_eos=False,
+        multimodal_input=MappedMultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            items=[
+                {
+                    "hash": raw_hash,
+                    "uuid": "img-0",
+                    "position": 1,
+                    "length": 2,
+                    "run_positions": [1, 2],
+                    "run_lengths": [1, 1],
+                }
+            ],
+            model_inputs={
+                "image.pixel_values": make_raw_tensor_dict(
+                    pb.common_pb2.DTYPE_F32, [1, 2], [1.0, 2.0]
+                ),
+                "image.grid_thw": [1, 1, 2],
+            },
+            embeddings={
+                1: "emb-1",
+                0: "emb-0",
+            },
+            item_metadata={
+                "item_refs": [("image", 0)],
+                "encoder_token_lengths": [2],
+                "output_embedding_lengths": [2],
+                "partitions": [
+                    {
+                        "modality": "image",
+                        "field": "pixel_values",
+                        "item_axis": 0,
+                        "item_lengths": [2],
+                    },
+                    {
+                        "modality": "image",
+                        "field": "shared_flag",
+                        "item_axis": None,
+                        "item_lengths": [],
+                    },
+                ],
+            },
+        ),
+    )
+    out_mm = _build_engine_inputs(mapped_mm, llm=real_llm)
+    assert isinstance(out_mm, _StubPreprocessedInputs)
+    assert out_mm.prompt_token_ids == [1, 5, 6, 2]
+    assert out_mm.encoder_input_token_ids is None
+    mm_params = out_mm.multimodal_params
+    assert isinstance(mm_params, _StubMultimodalParams)
+    assert mm_params.to_handle_keys == ["multimodal_data"]
+    assert isinstance(mm_params.multimodal_data, dict)
+    assert "image" in mm_params.multimodal_data
+    img_nested = mm_params.multimodal_data["image"]
+    assert isinstance(img_nested, dict)
+    assert img_nested["grid_thw"] == [1, 1, 2]
+    assert mm_params.multimodal_data["multimodal_embedding"] == ["emb-0", "emb-1"]
+    meta_obj = mm_params.multimodal_data["multimodal_encoder_item_metadata"]
+    assert isinstance(meta_obj, _StubMultimodalItemMetadata)
+    assert meta_obj.validated is True
+    assert isinstance(mm_params.multimodal_input, _StubMultimodalInput)
+    assert mm_params.multimodal_input.mm_hashes == [list(struct.unpack(">8i", raw_hash))]
+    assert mm_params.multimodal_input.mm_uuids == ["img-0"]
+    assert mm_params.multimodal_input.mm_run_positions == [1, 2]
+    assert mm_params.multimodal_input.mm_run_lengths == [1, 1]
+    assert len(cumsum_calls) == 1
+    assert cumsum_calls[0][0] == [1, 5, 6, 2]
+
+
+def test_context_only_no_bogus_context_done_on_early_stop_cancel_or_missing_handoff() -> None:
+    """CONTEXT_ONLY ignores input-copied disagg_request_id when checking has_handoff."""
+
+    async def _run() -> None:
+        llm = FakeLLM(disagg_backend="nixl")
+        cancel_gate = asyncio.Event()
+
+        def _handler(inputs: dict[str, list[int]], **kwargs: object) -> FakeRequestHandle:
+            dp = kwargs["disaggregated_params"]
+            ptoks = inputs["prompt_token_ids"]
+            did = int(getattr(dp, "disagg_request_id", 0))
+            # Simulate TRT-LLM unconditionally copying disagg_request_id onto output.disaggregated_params
+            # WITHOUT populating ctx_request_id / ctx_info_endpoint / opaque_state.
+            copied_dp = types.SimpleNamespace(
+                request_type="context_only",
+                disagg_request_id=did,
+                ctx_request_id=None,
+                ctx_info_endpoint="",
+                opaque_state=b"",
+            )
+            if did == 880001:
+                # Single-beam early stop on first token (no KV handoff) -> normal END_ID row, NOT CONTEXT_DONE.
+                return FakeRequestHandle(
+                    [
+                        FakeResult(
+                            prompt_token_ids=ptoks,
+                            iter=1,
+                            decoding_iter=1,
+                            finished=True,
+                            outputs=[
+                                FakeOutput(
+                                    index=0,
+                                    token_ids=[2],
+                                    finish_reason="stop",
+                                    disaggregated_params=copied_dp,
+                                )
+                            ],
+                        )
+                    ]
+                )
+            if did == 880002:
+                # Finished without handoff and without early-stop/cancel -> ERROR(INTERNAL), NOT CONTEXT_DONE.
+                return FakeRequestHandle(
+                    [
+                        FakeResult(
+                            prompt_token_ids=ptoks,
+                            iter=1,
+                            decoding_iter=1,
+                            finished=True,
+                            outputs=[
+                                FakeOutput(
+                                    index=0,
+                                    token_ids=[],
+                                    finish_reason="not_finished",
+                                    disaggregated_params=copied_dp,
+                                )
+                            ],
+                        )
+                    ]
+                )
+            # did == 880003: Cancelled while gated -> FINISH_REASON_CANCELLED, NOT CONTEXT_DONE.
+            return FakeRequestHandle(
+                [
+                    FakeResult(
+                        prompt_token_ids=ptoks,
+                        iter=1,
+                        decoding_iter=1,
+                        finished=True,
+                        outputs=[
+                            FakeOutput(
+                                index=0,
+                                token_ids=[42],
+                                finish_reason="stop",
+                                disaggregated_params=copied_dp,
+                            )
+                        ],
+                    )
+                ],
+                gate=cancel_gate,
+            )
+
+        llm.custom_handler = _handler
+        server = EngineGrpcServer(
+            "127.0.0.1", 0, llm, "m-ctx-no-handoff", health_check_interval_s=0
+        )
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                stub = grpc_stubs.SessionServiceStub(ch)
+                call, _acc = await _open_session(stub)
+
+                reqs = [
+                    make_basic_request(
+                        handle=1,
+                        phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+                        disagg=pb.request_pb2.DisaggParams(
+                            request_id=880001,
+                            schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+                        ),
+                    ),
+                    make_basic_request(
+                        handle=2,
+                        phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+                        disagg=pb.request_pb2.DisaggParams(
+                            request_id=880002,
+                            schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+                        ),
+                    ),
+                    make_basic_request(
+                        handle=3,
+                        phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+                        disagg=pb.request_pb2.DisaggParams(
+                            request_id=880003,
+                            schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+                        ),
+                    ),
+                ]
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(requests=reqs)
+                    )
+                )
+                await asyncio.sleep(0.05)
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        cancel_batch=pb.session_pb2.CancelBatch(
+                            cancels=[
+                                pb.session_pb2.CancelItem(
+                                    handle=3,
+                                    reason=pb.common_pb2.CANCEL_REASON_DEADLINE,
+                                )
+                            ]
+                        )
+                    )
+                )
+
+                terminal_by_handle: dict[int, wire_codec.FrameRow] = {}
+                while len(terminal_by_handle) < 3:
+                    msg = await asyncio.wait_for(call.read(), timeout=3.0)
+                    if msg.WhichOneof("payload") == "frame":
+                        for row in wire_codec.decode_frame(msg.frame):
+                            if row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE:
+                                terminal_by_handle[row.handle] = row
+
+                assert terminal_by_handle[1].finish == pb.common_pb2.FINISH_REASON_END_ID
+                assert terminal_by_handle[1].tokens == [2]
+                assert terminal_by_handle[1].extra is not None
+                assert not terminal_by_handle[1].extra.HasField("handoff")
+
+                assert terminal_by_handle[2].finish == pb.common_pb2.FINISH_REASON_ERROR
+                assert terminal_by_handle[2].extra is not None
+                assert terminal_by_handle[2].extra.error.code == pb.common_pb2.ERROR_CODE_INTERNAL
+                assert not terminal_by_handle[2].extra.HasField("handoff")
+
+                assert terminal_by_handle[3].finish == pb.common_pb2.FINISH_REASON_CANCELLED
+                assert terminal_by_handle[3].extra is not None
+                assert (
+                    terminal_by_handle[3].extra.final_info.cancel_reason
+                    == pb.common_pb2.CANCEL_REASON_DEADLINE
+                )
+                assert not terminal_by_handle[3].extra.HasField("handoff")
+                assert server.session_servicer.disagg_counters.context_done_emitted == 0
+
+                await call.done_writing()
+                assert await call.read() == grpc.aio.EOF
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_submit_to_engine_unwraps_async_llm_mro_filters_arrival_time_and_does_not_retry_typeerror() -> (
+    None
+):
+    """_submit_to_engine unwraps AsyncLLM (*args, **kwargs) to BaseLLM params and filters arrival_time."""
+
+    async def _run() -> None:
+        llm = FakeAsyncLLM()
+        server = EngineGrpcServer("127.0.0.1", 0, llm, "m-async-mro", health_check_interval_s=0)
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                stub = grpc_stubs.SessionServiceStub(ch)
+                call, _acc = await _open_session(stub)
+
+                # arrival_time_ns populates mapped.arrival_time_ns, which _submit_to_engine puts into
+                # kwargs['arrival_time'] unless MRO unwrapping sees FakeLLM.generate_async has no
+                # arrival_time parameter and filters it out proactively.
+                req = make_basic_request(
+                    handle=1,
+                    max_tokens=1,
+                    streaming=False,
+                    arrival_time_ns=1_700_000_000_000_000_000,
+                )
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(requests=[req])
+                    )
+                )
+                rows: list[wire_codec.FrameRow] = []
+                while True:
+                    msg = await asyncio.wait_for(call.read(), timeout=3.0)
+                    if msg.WhichOneof("payload") == "frame":
+                        rows.extend(wire_codec.decode_frame(msg.frame))
+                        if any(r.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE for r in rows):
+                            break
+                assert len(rows) == 1
+                assert rows[0].finish == pb.common_pb2.FINISH_REASON_LENGTH
+                assert len(llm.submitted_calls) == 1
+                assert "arrival_time" not in llm.submitted_calls[0]
+
+                # Internal TypeError inside generate_async must NOT be silently caught and retried.
+                call_count = 0
+
+                def _raising_handler(
+                    _inputs: dict[str, list[int]], **_kwargs: object
+                ) -> FakeRequestHandle:
+                    nonlocal call_count
+                    call_count += 1
+                    raise TypeError("internal engine TypeError bug")
+
+                llm.custom_handler = _raising_handler
+                req2 = make_basic_request(handle=2, max_tokens=1, streaming=False)
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(requests=[req2])
+                    )
+                )
+                err_row: wire_codec.FrameRow | None = None
+                while err_row is None:
+                    msg = await asyncio.wait_for(call.read(), timeout=3.0)
+                    if msg.WhichOneof("payload") == "frame":
+                        for row in wire_codec.decode_frame(msg.frame):
+                            if row.handle == 2 and (
+                                row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE
+                            ):
+                                err_row = row
+                assert call_count == 1
+                assert err_row.finish == pb.common_pb2.FINISH_REASON_ERROR
+                assert err_row.extra is not None
+                assert err_row.extra.error.code == pb.common_pb2.ERROR_CODE_INTERNAL
+
+                await call.done_writing()
+                assert await call.read() == grpc.aio.EOF
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_n_gt_1_streaming_skips_untouched_seq0_until_first_token() -> None:
+    """When seq 1 emits before seq 0 in n>1 streaming, untouched seq 0 emits no empty FIRST_ROW."""
+
+    async def _run() -> None:
+        llm = FakeLLM()
+
+        def _handler(inputs: dict[str, list[int]], **_kwargs: object) -> FakeRequestHandle:
+            ptoks = inputs["prompt_token_ids"]
+            plp = [{t: {"logprob": -0.25, "rank": 1}} for t in ptoks]
+            return FakeRequestHandle(
+                [
+                    # Step 1: seq 1 has a token, seq 0 is still empty and not finished.
+                    FakeResult(
+                        prompt_token_ids=ptoks,
+                        iter=1,
+                        decoding_iter=1,
+                        outputs=[
+                            FakeOutput(index=0, token_ids=[], finish_reason=None),
+                            FakeOutput(index=1, token_ids=[21], finish_reason=None),
+                        ],
+                    ),
+                    # Step 2: seq 0 produces its first token (with prompt_logprobs); both finish.
+                    FakeResult(
+                        prompt_token_ids=ptoks,
+                        iter=2,
+                        decoding_iter=2,
+                        finished=True,
+                        outputs=[
+                            FakeOutput(
+                                index=0,
+                                token_ids=[11],
+                                finish_reason="length",
+                                prompt_logprobs=plp,
+                            ),
+                            FakeOutput(index=1, token_ids=[21, 22], finish_reason="length"),
+                        ],
+                    ),
+                ]
+            )
+
+        llm.custom_handler = _handler
+        server = EngineGrpcServer("127.0.0.1", 0, llm, "m-n2-order", health_check_interval_s=0)
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                stub = grpc_stubs.SessionServiceStub(ch)
+                call, _acc = await _open_session(stub)
+
+                req = make_basic_request(
+                    handle=1,
+                    prompt_tokens=[10, 20, 30],
+                    streaming=True,
+                    max_tokens=2,
+                    sampling=pb.request_pb2.SamplingParams(num_sequences=2, temperature=0.8),
+                    output=pb.request_pb2.OutputOptions(prompt_logprobs=1),
+                )
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(requests=[req])
+                    )
+                )
+                rows: list[wire_codec.FrameRow] = []
+                while True:
+                    msg = await asyncio.wait_for(call.read(), timeout=3.0)
+                    if msg.WhichOneof("payload") == "frame":
+                        rows.extend(wire_codec.decode_frame(msg.frame))
+                        if any(r.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE for r in rows):
+                            break
+
+                seq0_rows = [r for r in rows if r.seq == 0]
+                seq1_rows = [r for r in rows if r.seq == 1]
+                # seq 0 was never emitted prematurely with empty tokens on step 1.
+                assert len(seq0_rows) == 1
+                assert seq0_rows[0].tokens == [11]
+                assert seq0_rows[0].row_flags & wire_codec.ROW_FLAG_FIRST_ROW
+                assert seq0_rows[0].extra is not None
+                assert seq0_rows[0].extra.HasField("prompt_info")
+                assert seq0_rows[0].extra.prompt_info.HasField("prompt_logprobs")
+                assert seq0_rows[0].extra.prompt_info.prompt_logprobs.count == 3
+
+                # seq 1 emitted step 1 token [21] first, then step 2 token [22].
+                assert [r.tokens for r in seq1_rows] == [[21], [22]]
+                assert rows[0].seq == 1 and rows[0].tokens == [21]
+
+                await call.done_writing()
+                assert await call.read() == grpc.aio.EOF
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_disagg_gen_first_nested_prompt_tokens_details_cached_tokens() -> None:
+    """GENERATION_ONLY gen-first parses nested ctx_usage.prompt_tokens_details.cached_tokens."""
+
+    async def _run() -> None:
+        llm = FakeLLM(disagg_backend="nixl")
+
+        def _handler(inputs: dict[str, list[int]], **_kwargs: object) -> FakeRequestHandle:
+            ptoks = inputs["prompt_token_ids"]
+            out_dp = types.SimpleNamespace(
+                ctx_usage={
+                    "prompt_tokens": len(ptoks),
+                    "completion_tokens": 0,
+                    "total_tokens": len(ptoks),
+                    "prompt_tokens_details": {"cached_tokens": 3},
+                }
+            )
+            return FakeRequestHandle(
+                [
+                    FakeResult(
+                        prompt_token_ids=ptoks,
+                        iter=1,
+                        decoding_iter=1,
+                        finished=True,
+                        outputs=[
+                            FakeOutput(
+                                index=0,
+                                token_ids=[77],
+                                finish_reason="length",
+                                disaggregated_params=out_dp,
+                            )
+                        ],
+                    )
+                ]
+            )
+
+        llm.custom_handler = _handler
+        server = EngineGrpcServer("127.0.0.1", 0, llm, "m-ctx-usage", health_check_interval_s=0)
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                stub = grpc_stubs.SessionServiceStub(ch)
+                call, _acc = await _open_session(stub)
+
+                # Handoff leaves schedule_style UNSPECIFIED while Request.disagg sets GENERATION_FIRST.
+                ho = pb.disagg_pb2.KvHandoff(
+                    disagg_request_id=99001,
+                    ctx_instance_id="ctx-1",
+                    ctx_endpoint="tcp://127.0.0.1:9501",
+                    transfer_backend="nixl",
+                    schedule_style=pb.common_pb2.SCHEDULE_STYLE_UNSPECIFIED,
+                )
+                signed = wire_codec.sign_handoff(ho, key=None)
+                req = make_basic_request(
+                    handle=1,
+                    prompt_tokens=[10, 20, 30, 40],
+                    max_tokens=1,
+                    streaming=False,
+                    phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+                    disagg=pb.request_pb2.DisaggParams(
+                        schedule_style=pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST,
+                        handoff=signed,
+                    ),
+                )
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(requests=[req])
+                    )
+                )
+                rows: list[wire_codec.FrameRow] = []
+                while True:
+                    msg = await asyncio.wait_for(call.read(), timeout=3.0)
+                    if msg.WhichOneof("payload") == "frame":
+                        rows.extend(wire_codec.decode_frame(msg.frame))
+                        if any(r.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE for r in rows):
+                            break
+                assert len(rows) == 1
+                assert rows[0].extra is not None
+                assert rows[0].extra.prompt_info.HasField("prefill_usage")
+                assert rows[0].extra.prompt_info.prefill_usage.prompt_tokens == 4
+                assert rows[0].extra.prompt_info.prefill_usage.cached_tokens == 3
+                assert rows[0].extra.final_info.HasField("prefill_usage")
+                assert rows[0].extra.final_info.prefill_usage.prompt_tokens == 4
+                assert rows[0].extra.final_info.prefill_usage.cached_tokens == 3
+
+                await call.done_writing()
+                assert await call.read() == grpc.aio.EOF
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_engine_dead_error_in_run_request_marks_engine_dead_and_bypasses_hard_backpressure() -> (
+    None
+):
+    """EngineDeadError triggers mark_engine_dead, preserves progress, and flushes even past hard limit."""
+
+    class EngineDeadError(RuntimeError):
+        pass
+
+    class _DyingHandle:
+        def __init__(self, prompt_ids: list[int], gate: asyncio.Event) -> None:
+            self._prompt_ids = prompt_ids
+            self._gate = gate
+            self.aborted = False
+
+        def abort(self) -> None:
+            self.aborted = True
+
+        async def __aiter__(self) -> AsyncIterator[FakeResult]:
+            yield FakeResult(
+                prompt_token_ids=self._prompt_ids,
+                iter=1,
+                decoding_iter=1,
+                cached_tokens=2,
+                avg_decoded_tokens_per_iter=1.0,
+                outputs=[FakeOutput(index=0, token_ids=[10], cached_tokens=2, decoding_iter=1)],
+            )
+            await self._gate.wait()
+            raise EngineDeadError("worker rank 0 exited")
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        die_gate = asyncio.Event()
+        llm.custom_handler = lambda inputs, **_kw: _DyingHandle(
+            list(inputs["prompt_token_ids"]), die_gate
+        )
+        server = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-dead-err",
+            limits_overrides={
+                "session_soft_unconsumed_bytes": 200,
+                "session_hard_unconsumed_bytes": 400,
+            },
+            health_check_interval_s=0,
+        )
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                stub = grpc_stubs.SessionServiceStub(ch)
+                ctrl = grpc_stubs.ControlServiceStub(ch)
+                call, acc = await _open_session(stub)
+                sid = acc.accepted.session_id
+                sess = server.session_servicer._sessions[sid]
+
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(
+                            requests=[make_basic_request(handle=7, streaming=True, max_tokens=4)]
+                        )
+                    )
+                )
+                # Read step 1 token before simulating near-hard backpressure and fatal crash.
+                saw_step1 = False
+                while not saw_step1:
+                    m = await asyncio.wait_for(call.read(), timeout=3.0)
+                    if m.WhichOneof("payload") == "frame":
+                        for r in wire_codec.decode_frame(m.frame):
+                            if r.handle == 7 and r.tokens == [10]:
+                                saw_step1 = True
+
+                # Push unacked_bytes right below hard limit so non-bypassed terminal rows would abort.
+                sess.unacked_bytes = 390
+                die_gate.set()
+
+                term_row: wire_codec.FrameRow | None = None
+                saw_dead_notice = False
+                while not saw_dead_notice:
+                    m = await asyncio.wait_for(call.read(), timeout=3.0)
+                    kind = m.WhichOneof("payload")
+                    if kind == "frame":
+                        for r in wire_codec.decode_frame(m.frame):
+                            if r.handle == 7 and (r.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE):
+                                term_row = r
+                    elif kind == "notice":
+                        assert m.notice.kind == pb.session_pb2.SESSION_NOTICE_KIND_ENGINE_DEAD
+                        saw_dead_notice = True
+
+                assert term_row is not None
+                assert term_row.finish == pb.common_pb2.FINISH_REASON_ERROR
+                assert term_row.extra is not None
+                assert term_row.extra.error.code == pb.common_pb2.ERROR_CODE_ENGINE_DEAD
+                assert term_row.extra.error.engine_fatal is True
+                assert term_row.extra.final_info.usage.completion_tokens == 1
+                assert term_row.extra.final_info.usage.cached_tokens == 2
+                assert term_row.extra.final_info.decoding.decoding_iter == 1
+
+                h = await ctrl.Health(pb.control_pb2.HealthRequest())
+                assert h.state == pb.control_pb2.HEALTH_STATE_DEAD
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_corrupt_media_decode_errors_map_to_client_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Corrupt image/audio payloads and URL client errors map to _MediaDecodeClientError."""
+
+    async def _run() -> None:
+        from tensorrt_llm.grpc.engine.session_servicer import (
+            _decode_media_items_for_llm,
+            _MediaDecodeClientError,
+        )
+        from tensorrt_llm.inputs import media_io
+
+        # 1) Corrupt image bytes raising OSError (e.g. PIL.UnidentifiedImageError).
+        async def _bad_img_bytes(self: object, _data: bytes) -> object:
+            raise OSError("cannot identify image file")
+
+        monkeypatch.setattr(media_io.ImageMediaIO, "async_load_bytes", _bad_img_bytes)
+        mm_img = types.SimpleNamespace(
+            media_items=[
+                {
+                    "modality": "image",
+                    "source_kind": "data",
+                    "source": b"not-a-valid-png",
+                    "uuid": None,
+                }
+            ],
+            io_options={},
+        )
+        with pytest.raises(_MediaDecodeClientError):
+            await _decode_media_items_for_llm(mm_img, FakeLLM())
+
+        # 2) Corrupt audio bytes raising RuntimeError (e.g. soundfile.LibsndfileError).
+        async def _bad_audio_bytes(self: object, _data: bytes) -> object:
+            raise RuntimeError("Error opening audio: format not recognised")
+
+        monkeypatch.setattr(media_io.AudioMediaIO, "async_load_bytes", _bad_audio_bytes)
+        mm_audio = types.SimpleNamespace(
+            media_items=[
+                {
+                    "modality": "audio",
+                    "source_kind": "data",
+                    "source": b"not-a-valid-wav",
+                    "uuid": None,
+                }
+            ],
+            io_options={},
+        )
+        with pytest.raises(_MediaDecodeClientError):
+            await _decode_media_items_for_llm(mm_audio, FakeLLM())
+
+        # 3) Corrupt remote URL raising OSError maps cleanly without leaking internal URL detail.
+        async def _bad_img_url(self: object, _url: str) -> object:
+            raise OSError("truncated stream from 10.20.30.40")
+
+        monkeypatch.setattr(media_io.ImageMediaIO, "async_load", _bad_img_url)
+        mm_url = types.SimpleNamespace(
+            media_items=[
+                {
+                    "modality": "image",
+                    "source_kind": "url",
+                    "source": "https://example.com/corrupt.png",
+                    "uuid": None,
+                }
+            ],
+            io_options={},
+        )
+        with pytest.raises(_MediaDecodeClientError) as exc_info:
+            await _decode_media_items_for_llm(mm_url, FakeLLM())
+        assert "10.20.30.40" not in str(exc_info.value)
+
+    run_async(_run())
+
+
+def test_session_handle_tracker_coalescing_intervals_and_overflow_rejection() -> None:
+    """Coalescing interval tracker bounds non-1/gapped handles and rejects overflow as OVERLOADED."""
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        server = EngineGrpcServer(
+            "127.0.0.1", 0, llm, "m-handle-intervals", health_check_interval_s=0
+        )
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                stub = grpc_stubs.SessionServiceStub(ch)
+                call, acc = await _open_session(stub)
+                sid = acc.accepted.session_id
+                sess = server.session_servicer._sessions[sid]
+
+                # Monotonic run starting at a high non-1 offset coalesces into a single interval.
+                for h in range(10_000, 10_500):
+                    assert sess.claim_handle(h) is True
+                assert sess.handle_interval_count == 1
+                assert sess.is_handle_used(10_250) is True
+                assert sess.claim_handle(10_250) is False
+
+                # Permanent gap followed by another contiguous run creates only 2 intervals,
+                # then bridging merges them back to 1.
+                for h in range(10_501, 10_600):
+                    assert sess.claim_handle(h) is True
+                assert sess.handle_interval_count == 2
+                assert sess.claim_handle(10_500) is True
+                assert sess.handle_interval_count == 1
+
+                # Disjoint fragmentation exceeding _max_handle_intervals rejects with OVERLOADED.
+                sess._max_handle_intervals = 2
+                assert sess.claim_handle(20_000) is True
+                assert sess.handle_interval_count == 2
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(
+                            requests=[
+                                make_basic_request(handle=30_000, max_tokens=1, streaming=False)
+                            ]
+                        )
+                    )
+                )
+                ack_msg = await asyncio.wait_for(call.read(), timeout=3.0)
+                assert ack_msg.WhichOneof("payload") == "submit_ack"
+                assert len(ack_msg.submit_ack.rejected) == 1
+                assert ack_msg.submit_ack.rejected[0].handle == 30_000
+                assert (
+                    ack_msg.submit_ack.rejected[0].error.code == pb.common_pb2.ERROR_CODE_OVERLOADED
+                )
+                assert ack_msg.submit_ack.rejected[0].error.field == "handle"
+
+                await call.done_writing()
+                assert await call.read() == grpc.aio.EOF
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_session_accepted_overlays_live_loras_and_mapper_failure_does_not_mutate_lora_registry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """New sessions receive live LoraRegistry adapters in SessionAccepted; mapper errors don't leak LoRAs."""
+
+    async def _run() -> None:
+        llm = FakeLLM(lora_max=4)
+        server = EngineGrpcServer("127.0.0.1", 0, llm, "m-lora-live", health_check_interval_s=0)
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                stub = grpc_stubs.SessionServiceStub(ch)
+                ctl = grpc_stubs.ControlServiceStub(ch)
+
+                # Preload LoRA via ControlService.LoraLoad AFTER server startup.
+                await ctl.LoraLoad(
+                    pb.control_pb2.LoraLoadRequest(
+                        adapter=pb.common_pb2.LoraAdapterInfo(
+                            adapter_id=701,
+                            name="live-lora-701",
+                            path="/models/lora701",
+                            format=pb.common_pb2.LORA_FORMAT_HF,
+                        )
+                    )
+                )
+
+                # New session's SessionAccepted must include live adapter 701.
+                call, acc = await _open_session(stub)
+                loaded_ids = [int(a.adapter_id) for a in acc.accepted.capabilities.lora.loaded]
+                assert 701 in loaded_ids
+
+                # Force RequestMapper.map() to fail for a request carrying an on-demand LoRA path:
+                # LoraRegistry must NOT be mutated and no LoraSetChanged may be emitted.
+                from tensorrt_llm.grpc.engine.request_mapper import RequestMapper
+
+                orig_map = RequestMapper.map
+
+                def _fail_on_702(
+                    self: RequestMapper, req: ProtoMessage, *, session_id: int = 0
+                ) -> object:
+                    if req.HasField("lora") and int(req.lora.adapter_id) == 702:
+                        raise ValueError("simulated mapper failure before LoRA registration")
+                    return orig_map(self, req, session_id=session_id)
+
+                monkeypatch.setattr(RequestMapper, "map", _fail_on_702)
+
+                req_fail = make_basic_request(
+                    handle=1,
+                    max_tokens=1,
+                    streaming=False,
+                    lora=pb.request_pb2.LoraRef(
+                        adapter_id=702,
+                        name="should-not-register",
+                        path="/models/lora702",
+                        format=pb.common_pb2.LORA_FORMAT_HF,
+                    ),
+                )
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(requests=[req_fail])
+                    )
+                )
+                ack_msg = await asyncio.wait_for(call.read(), timeout=3.0)
+                assert ack_msg.WhichOneof("payload") == "submit_ack"
+                assert len(ack_msg.submit_ack.rejected) == 1
+                assert (
+                    ack_msg.submit_ack.rejected[0].error.code
+                    == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+                )
+                assert server._lora_registry is not None
+                assert server._lora_registry.has_adapter(702) is False
+                assert [int(a.adapter_id) for a in server._lora_registry.list_adapters()] == [701]
+
+                await call.done_writing()
+                assert await call.read() == grpc.aio.EOF
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_output_builder_spec_stats_timing_and_signed_handoff_regressions() -> None:
+    """Cover R1-C071 (all-zero spec stats), R1-C073 (arrival_us==0 timing), R1-C074 (handoff max_tokens & topk)."""
+    from tensorrt_llm.grpc.engine._output_builder import (
+        build_request_timing,
+        build_signed_handoff,
+        build_spec_stats,
+    )
+
+    # 1) R1-C071: PyExecutor all-zero [0]*16 placeholders return None; empty _SpecDecCounters falls back.
+    zero_counters = types.SimpleNamespace(
+        per_pos_drafted=[0] * 16,
+        per_pos_accepted=[0] * 16,
+        spec_dec_totals=(0, 0),
+    )
+    assert build_spec_stats(FakeResult(), FakeOutput(_spec_dec_counters=zero_counters)) is None
+
+    empty_counters = types.SimpleNamespace(
+        per_pos_drafted=None,
+        per_pos_accepted=None,
+        spec_dec_totals=None,
+    )
+    res_fallback = FakeResult(
+        per_pos_drafted=[4, 2],
+        per_pos_accepted=[3, 1],
+        spec_dec_totals=(4, 6),
+    )
+    spec_pb = build_spec_stats(res_fallback, FakeOutput(_spec_dec_counters=empty_counters))
+    assert spec_pb is not None
+    assert list(spec_pb.drafted_per_pos) == [4, 2]
+    assert list(spec_pb.accepted_per_pos) == [3, 1]
+    assert spec_pb.total_drafted == 6
+    assert spec_pb.total_accepted == 4
+
+    # 2) R1-C073: arrival_time == timedelta(0) falls back to Python host_accept_ns; positive arrival_us
+    # does NOT fall back to Python first_token_ns when engine ft_us == 0; prefers rpm first_iter/last_iter.
+    rpm_zero_arrival = types.SimpleNamespace(
+        timing_metrics=types.SimpleNamespace(
+            arrival_time=timedelta(0),
+            first_scheduled_time=timedelta(0),
+            first_token_time=timedelta(0),
+            last_token_time=timedelta(0),
+        ),
+        first_iter=12,
+        last_iter=19,
+        iter=15,
+    )
+    t_zero = build_request_timing(
+        FakeOutput(request_perf_metrics=rpm_zero_arrival),
+        host_accept_ns=5_000_000_000,
+        first_token_ns=5_010_000_000,
+        last_token_ns=5_025_000_000,
+        first_iter=1,
+        last_iter=2,
+    )
+    assert t_zero.host_accept_ns == 5_000_000_000
+    assert t_zero.first_token_us == 10_000
+    assert t_zero.last_token_us == 25_000
+    assert t_zero.first_iter == 12
+    assert t_zero.last_iter == 19
+
+    rpm_active_arrival = types.SimpleNamespace(
+        timing_metrics=types.SimpleNamespace(
+            arrival_time=timedelta(seconds=200.0),
+            first_scheduled_time=timedelta(seconds=200.003),
+            first_token_time=timedelta(0),
+            last_token_time=timedelta(0),
+        )
+    )
+    t_active = build_request_timing(
+        FakeOutput(request_perf_metrics=rpm_active_arrival),
+        host_accept_ns=1_000_000,
+        first_token_ns=9_000_000,
+        last_token_ns=12_000_000,
+        first_iter=1,
+        last_iter=2,
+    )
+    assert t_active.host_accept_ns == 200_000_000_000
+    assert t_active.first_scheduled_us == 3_000
+    assert not t_active.HasField("first_token_us")
+    assert not t_active.HasField("last_token_us")
+
+    # 3) R1-C074: build_signed_handoff populates effective_max_tokens (context-first only),
+    # sorts first_gen_logprobs[].topk descending (NaN last), and encodes mRoPE handles.
+    mrope_ids = make_raw_tensor_dict(pb.common_pb2.DTYPE_I64, [3, 1, 2], [0, 1, 0, 1, 0, 1])
+    mrope_deltas = make_raw_tensor_dict(pb.common_pb2.DTYPE_I64, [1, 1], [2])
+    out_dp = types.SimpleNamespace(
+        disagg_request_id=55501,
+        ctx_request_id=77,
+        ctx_info_endpoint="tcp://127.0.0.1:9600",
+        schedule_style=0,
+        first_gen_tokens=[42],
+        first_gen_log_probs=[
+            {
+                10: {"logprob": float("nan"), "rank": 3},
+                42: {"logprob": -0.8, "rank": 2},
+                99: {"logprob": -0.2, "rank": 1},
+            }
+        ],
+        mrope_position_ids_handle=mrope_ids,
+        mrope_position_deltas_handle=mrope_deltas,
+    )
+    signed = build_signed_handoff(
+        out_dp,
+        ctx_instance_id="ctx-0",
+        transfer_backend="nixl",
+        effective_max_tokens=128,
+        max_tokens_clamped=True,
+    )
+    ho = wire_codec.verify_and_unpack_handoff(signed)
+    assert ho.HasField("effective_max_tokens")
+    assert ho.effective_max_tokens.value == 128
+    assert ho.effective_max_tokens.clamped is True
+    assert len(ho.first_gen_logprobs) == 1
+    flp0 = ho.first_gen_logprobs[0]
+    assert flp0.token_id == 42
+    assert flp0.logprob == pytest.approx(-0.8)
+    assert [c.token_id for c in flp0.topk] == [99, 42, 10]
+    assert math.isnan(flp0.topk[2].logprob)
+    assert ho.HasField("multimodal")
+    assert ho.multimodal.HasField("mrope_position_ids")
+    assert list(ho.multimodal.mrope_position_ids.shape) == [3, 1, 2]
+    assert ho.multimodal.HasField("mrope_position_deltas")
+    assert list(ho.multimodal.mrope_position_deltas.shape) == [1, 1]
+
+    # Generation-first handoff must NOT populate effective_max_tokens.
+    out_dp_gf = types.SimpleNamespace(
+        disagg_request_id=55502,
+        ctx_request_id=78,
+        ctx_info_endpoint="tcp://127.0.0.1:9600",
+        schedule_style=1,
+    )
+    signed_gf = build_signed_handoff(
+        out_dp_gf,
+        ctx_instance_id="ctx-0",
+        transfer_backend="nixl",
+        effective_max_tokens=64,
+        max_tokens_clamped=False,
+    )
+    ho_gf = wire_codec.verify_and_unpack_handoff(signed_gf)
+    assert not ho_gf.HasField("effective_max_tokens")
+
+    # 4) R1-C078: append_streaming_tensor_slice validates shapes/token_range and writes non-contiguous
+    # slices at token_begin * bytes_per_token instead of corrupting offsets.
+    from tensorrt_llm.grpc.engine._output_builder import (
+        StreamingTensorSegment,
+        append_streaming_tensor_slice,
+    )
+    from tensorrt_llm.grpc.engine.blob_store import BlobStore
+
+    bs = BlobStore()
+    segs: dict[tuple[int, int, int, str], StreamingTensorSegment] = {}
+    deliv = (pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,)
+
+    # Invalid token_range raises ValueError.
+    with pytest.raises(ValueError):
+        append_streaming_tensor_slice(
+            make_raw_tensor_dict(pb.common_pb2.DTYPE_F32, [1, 2], [1.0, 2.0]),
+            segments=segs,
+            handle=1,
+            seq=0,
+            kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+            name=None,
+            token_begin=1,
+            token_end=1,
+            blob_store=bs,
+            session_id=11,
+            preferred_deliveries=deliv,
+        )
+
+    # Lagging cumulative tensor (axis-0 length 1 < token_end=2) raises ValueError instead of appending raw.
+    with pytest.raises(ValueError):
+        append_streaming_tensor_slice(
+            make_raw_tensor_dict(pb.common_pb2.DTYPE_F32, [1, 2], [1.0, 2.0]),
+            segments=segs,
+            handle=1,
+            seq=0,
+            kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+            name=None,
+            token_begin=0,
+            token_end=2,
+            blob_store=bs,
+            session_id=11,
+            preferred_deliveries=deliv,
+        )
+
+    # Non-contiguous write (token 0, then token 2) places token 2 at byte offset 2 * bytes_per_token.
+    out0 = append_streaming_tensor_slice(
+        make_raw_tensor_dict(pb.common_pb2.DTYPE_F32, [1, 2], [1.0, 2.0]),
+        segments=segs,
+        handle=1,
+        seq=0,
+        kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+        name=None,
+        token_begin=0,
+        token_end=1,
+        blob_store=bs,
+        session_id=11,
+        preferred_deliveries=deliv,
+    )
+    append_streaming_tensor_slice(
+        make_raw_tensor_dict(pb.common_pb2.DTYPE_F32, [1, 2], [5.0, 6.0]),
+        segments=segs,
+        handle=1,
+        seq=0,
+        kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+        name=None,
+        token_begin=2,
+        token_end=3,
+        blob_store=bs,
+        session_id=11,
+        preferred_deliveries=deliv,
+    )
+    raw_seg = bs.get_bytes(int(out0.ref.blob.blob_id), session_id=11)
+    assert list(struct.unpack("<6f", raw_seg)) == [1.0, 2.0, 0.0, 0.0, 5.0, 6.0]
+
+    # Trailing shape mismatch on existing segment raises ValueError.
+    with pytest.raises(ValueError):
+        append_streaming_tensor_slice(
+            make_raw_tensor_dict(pb.common_pb2.DTYPE_F32, [1, 3], [7.0, 8.0, 9.0]),
+            segments=segs,
+            handle=1,
+            seq=0,
+            kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+            name=None,
+            token_begin=3,
+            token_end=4,
+            blob_store=bs,
+            session_id=11,
+            preferred_deliveries=deliv,
+        )
 
 
 def test_streaming_delta_avoids_full_token_copy_and_stop_prefilter() -> None:

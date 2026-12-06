@@ -1,0 +1,51 @@
+dependencies:
+- name: grpc
+  description: gRPC C++ RPC framework (insecure transport build) and core libraries
+  source: fetched
+  basename_matches:
+  - libgrpc++_unsecure.a
+  - libgrpc_unsecure.a
+  - libgpr.a
+  directory_matches:
+  - grpc-src
+  - grpc-build
+- name: address-sorting
+  description: RFC 6724 destination address sorting library bundled with gRPC
+  source: fetched
+  basename_matches:
+  - libaddress_sorting.a
+  directory_matches:
+  - third_party/address_sorting
+  - address_sorting
+- name: upb
+  description: upb micro protobuf library bundled with gRPC
+  source: fetched
+  basename_matches:
+  - libupb_base_lib.a
+  - libupb_hash_lib.a
+  - libupb_json_lib.a
+  - libupb_lex_lib.a
+  - libupb_mem_lib.a
+  - libupb_message_lib.a
+  - libupb_mini_descriptor_lib.a
+  - libupb_mini_table_lib.a
+  - libupb_reflection_lib.a
+  - libupb_textformat_lib.a
+  - libupb_wire_lib.a
+  directory_matches:
+  - third_party/upb
+  - upb
+- name: utf8-range
+  description: utf8_range fast UTF-8 validation library bundled with gRPC
+  source: fetched
+  basename_matches:
+  - libutf8_range_lib.a
+  directory_matches:
+  - third_party/utf8_range
+  - utf8_range
+- name: xxhash
+  description: xxHash fast non-cryptographic hash algorithm bundled with gRPC
+  source: fetched
+  directory_matches:
+  - third_party/xxhash
+  - xxhash
