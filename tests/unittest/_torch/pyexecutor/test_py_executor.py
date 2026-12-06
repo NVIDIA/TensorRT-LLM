@@ -39,7 +39,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.admission import (
 )
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
 from tensorrt_llm._torch.disaggregation.orchestration.interfaces import ExecutorEffects
-from tensorrt_llm._torch.distributed.communicator import ReduceOp
+from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor.engine.runners.encoder_decoder import EncoderDecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.interface import ScheduledModelRunner
@@ -62,6 +62,7 @@ from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.py_executor import (
     ATTENTION_DP_DUMMY_REQUEST_ID,
     BatchState,
+    BatchStatePP,
     EncoderStepResult,
     PyExecutor,
     _ADPForwardIntent,
@@ -5891,11 +5892,45 @@ def _make_pp_relay_executor(*, pp_size: int, is_last_pp_rank: bool) -> PyExecuto
     executor = PyExecutor.__new__(PyExecutor)
     executor.kv_connector_manager = None
     executor.dense_dwdp_manager = None
-    executor.dist = Mock(pp_size=pp_size, is_last_pp_rank=is_last_pp_rank)
+    executor.dist = Mock(spec=Distributed, pp_size=pp_size, is_last_pp_rank=is_last_pp_rank)
     executor.num_micro_batches = pp_size
     executor.send_handles = [object() for _ in range(pp_size)]
     executor.wait_on_pp_send_handles = Mock()
     return executor
+
+
+def test_sampler_error_reaches_each_pp_rank_without_partial_results():
+    payload = None
+    for rank in (2, 0, 1):
+        executor = _make_pp_relay_executor(pp_size=3, is_last_pp_rank=rank == 2)
+        executor.dist.is_second_last_pp_rank = rank == 1
+        executor._beam_relay_stream = None
+        executor.executed_batch_response_queue = Mock()
+        executor.sampler = Mock()
+        executor.sampler.prepare_pp_relay.side_effect = RuntimeError("relay probe")
+        request = Mock()
+        state = types.SimpleNamespace(requests=[request], host=object())
+        batch = BatchStatePP(
+            scheduled_requests=ScheduledRequests(), sample_state=state, microbatch_id=0
+        )
+
+        with (
+            patch.object(executor.dist, "recv_object", return_value=payload),
+            patch.object(executor.dist, "isend_object") as send,
+        ):
+            executor._ring_broadcast_sample_state(batch)
+
+        assert batch.relay_error == (
+            "Preparing the sample-state relay on the last pipeline rank failed: RuntimeError: relay probe"
+        )
+        executor.executed_batch_response_queue.put.assert_called_once_with(batch)
+        request.py_result.get_diff.assert_not_called()
+        request.py_result.apply_diff.assert_not_called()
+        if rank != 1:
+            payload = send.call_args.args[0]
+            assert payload == (None, [], batch.relay_error)
+        else:
+            send.assert_not_called()
 
 
 @pytest.mark.parametrize("pp_size", [3, 4, 5])
@@ -5984,6 +6019,7 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
                     guided_batch_id=None,
                     guided_failures=None,
                     microbatch_id=-1,
+                    relay_error=None,
                 ),
                 "tensorrt_llm._torch.pyexecutor.py_executor:BatchStatePP",
                 members_only=True,
