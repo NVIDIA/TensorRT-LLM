@@ -531,6 +531,19 @@ class DSparkConfidenceMixin:
         if self._confidence_logits is not None:
             self._confidence_logits[slot].fill_(_NEUTRAL_CONFIDENCE_LOGIT)
 
+    def _reset_confidence_for_forward_hot_reload(self) -> None:
+        """Make every confidence row neutral and forget staged snapshots, in place.
+
+        Captured graphs hold the confidence and stamp addresses. The draft
+        sequence counter stays monotonic, so zeroed stamps read as stale and
+        fall back to neutral.
+        """
+        if self._confidence_logits is not None:
+            self._confidence_logits.fill_(_NEUTRAL_CONFIDENCE_LOGIT)
+            self._confidence_stamp.zero_()
+        if self.verify_planner is not None:
+            self.verify_planner.reset_forward_hot_reload_state()
+
     def _snapshot_confidence(self) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
         """Copy of the confidence state, so a warmup forward's scores never reach the planner."""
         if self._confidence_logits is None:
@@ -772,6 +785,27 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
 
     def _batch_slot_buffer(self) -> Optional[torch.Tensor]:
         return self._batch_to_slot
+
+    def reset_forward_hot_reload_state(self) -> None:
+        """Drop every request's rolling window for a drained forward hot reload.
+
+        Clears in place: captured graphs hold the window, slot-map and
+        confidence tensor addresses. Called by the forward hot reload adapter
+        (``pyexecutor/forward_hot_reload.py``) at a drained, synchronized boundary.
+        """
+        self._prep_fork = None
+        if not self._win_inited:
+            return
+        self._req_to_slot.clear()
+        self._free_slots = deque(range(self._scratch_slot))
+        self._host_batch_to_slot = []
+        self._batch_to_slot.fill_(self._scratch_slot)
+        if self._kv_windows is not None:
+            self._kv_windows.zero_()
+        self._ctx_len.zero_()
+        self._valid_len.zero_()
+        self._position_initialized.zero_()
+        self._reset_confidence_for_forward_hot_reload()
 
     @property
     def max_draft_len(self) -> int:

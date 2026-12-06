@@ -443,6 +443,14 @@ l0_cpu:
   - unittest/grpc/openengine/test_openengine.py
   - unittest/grpc/openengine/test_metrics.py
   - unittest/grpc/openengine/test_servicer.py
+  # Forward hot reload: runtime, worker control, PD coordination, state owners and KV keep-cache (CPU only).
+  - unittest/_torch/test_forward_hot_reload.py
+  - unittest/_torch/test_forward_hot_reload_control.py
+  - unittest/_torch/test_forward_hot_reload_client.py
+  - unittest/_torch/test_forward_hot_reload_pd.py
+  - unittest/_torch/test_forward_hot_reload_state.py
+  - unittest/_torch/test_forward_hot_reload_kv_keep_cache.py
+  - unittest/grpc/openengine/test_reload_connection.py
   - unittest/grpc/smg/test_smg.py::test_streaming_deltas_preserve_sequences_logprobs_and_final_tokens
   - unittest/grpc/smg/test_smg.py::test_streaming_empty_token_history
   - unittest/grpc/test_grpc_optional.py::test_protobuf_warning_in_fresh_process

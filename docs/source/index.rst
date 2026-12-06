@@ -94,6 +94,7 @@ Welcome to TensorRT LLM's Documentation!
    features/checkpoint-lifecycle.md
    features/model-express.md
    features/sleep-wakeup.md
+   features/forward-hot-reload.md
    features/memory-monitor.md
    features/ray-orchestrator.md
    features/torch_compile_and_piecewise_cuda_graph.md
