@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import unittest
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -78,6 +79,42 @@ def test_llama_ngram(disable_overlap_scheduler: bool, use_cuda_graph: bool, attn
     for text_spec, text_ref in zip(generated_text_spec, generated_text_ref):
         # The spec decode algorithm currently guarantees identical results
         assert text_spec == text_ref
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("public_pool", [False, True])
+def test_ngram_reads_only_the_history_needed_to_update_and_match(public_pool):
+    config = NGramDecodingConfig(
+        max_draft_len=4, max_matching_ngram_size=3, is_public_pool=public_pool
+    )
+    full = NGramPoolManager(config, max_num_requests=2)
+    incremental = NGramPoolManager(config, max_num_requests=2)
+    prompt = [1, 2, 3, 4] * 32
+    request = Mock(request_id=7, py_orig_prompt_len=len(prompt), py_max_new_tokens=16)
+    limit = request.py_orig_prompt_len + request.py_max_new_tokens
+
+    for history, width, expected_begin in [
+        (prompt, 4, 0),
+        (prompt + [1, 2], 4, len(prompt) - 6),
+        (prompt + [1], 0, len(prompt) - 4),
+        (prompt + [1], 4, len(prompt) - 2),  # resume after a zero-draft step
+        (prompt[:4], 4, 1),  # rewind before the previous indexing cursor
+    ]:
+        full.max_total_draft_tokens = incremental.max_total_draft_tokens = width
+        request.get_num_tokens.return_value = len(history)
+        request.get_tokens_range.side_effect = lambda beam, begin, end, tokens=history: tokens[
+            begin:end
+        ]
+        expected = full.get_draft_tokens(history, 7, limit)
+        assert incremental.get_request_draft_tokens(request) == expected
+        request.get_tokens_range.assert_called_with(0, expected_begin, len(history))
+        assert incremental.pool == full.pool
+        assert incremental.start_index == full.start_index
+
+    request.get_tokens_range.reset_mock()
+    request.get_num_tokens.return_value = limit - 1
+    assert incremental.get_request_draft_tokens(request) == []
+    request.get_tokens_range.assert_not_called()
 
 
 @pytest.mark.cpu_only
