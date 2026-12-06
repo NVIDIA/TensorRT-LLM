@@ -736,6 +736,7 @@ def test_overlap_offsets_follow_the_packed_prefix(
     decoder._config = SimpleNamespace(
         use_mrope=False,
         max_num_tokens=32,
+        num_seq_slots=4,
         max_beam_width=1,
         is_spec_decode=True,
         disable_overlap_scheduler=False,
