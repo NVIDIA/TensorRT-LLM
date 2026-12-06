@@ -822,6 +822,24 @@ def _llguidance_tokenizer(guided_decoding_config: GuidedDecodingConfig,
     return tokenizer.llguidance_tokenizer(vocab_size_padded)
 
 
+def _llguidance_json_schema_lark(guided_decoding_config: GuidedDecodingConfig,
+                                 tokenizer: Optional[TokenizerBase],
+                                 reasoning_parser: Optional[str] = None):
+    """Renders the llguidance grammar of a JSON response for a tokenizer whose
+    structured responses may open with a reasoning section (Mistral's [THINK]),
+    or None to constrain a JSON response from its first token.
+
+    Only enabled when ``reasoning_parser`` is configured so the serving layer
+    separates the reasoning section from ``message.content``.
+    """
+    if (guided_decoding_config.backend
+            != GuidedDecodingConfig.GuidedDecodingBackend.LLGUIDANCE
+            or not reasoning_parser
+            or getattr(tokenizer, "renders_grammars", False) is not True):
+        return None
+    return tokenizer.llguidance_json_schema_lark
+
+
 def _load_guided_decoding_tokenizer(llm_args: TorchLlmArgs,
                                     checkpoint_dir: str) -> TokenizerBase:
     """Load the tokenizer whose vocabulary guided decoding masks, from the checkpoint.
@@ -1288,6 +1306,7 @@ def _create_py_executor(
             checkpoint_loader=checkpoint_loader,
             model_weights_memory_tag=model_weights_memory_tag,
             model_weights_restore_mode=model_weights_restore_mode,
+            startup_timer=_startup_timer,
         )
         model_engine_slot[0] = model_engine
 
@@ -1477,6 +1496,10 @@ def _create_py_executor(
                 kwargs["llguidance_tokenizer"] = _llguidance_tokenizer(
                     guided_decoding_config, tokenizer,
                     model_engine.model.vocab_size_padded)
+                kwargs[
+                    "llguidance_json_schema_lark"] = _llguidance_json_schema_lark(
+                        guided_decoding_config, tokenizer,
+                        llm_args.reasoning_parser)
                 if spec_config is not None:
                     kwargs[
                         "max_num_draft_tokens"] = spec_config.tokens_per_gen_step - 1
@@ -1872,6 +1895,11 @@ def _create_py_executor(
         from tensorrt_llm.grpc.openengine.node import initialize_node_discovery
         initialize_node_discovery(py_executor)
     try:
+        from tensorrt_llm.executor.checkpoint import checkpoint_enabled
+
+        from .checkpoint import NativeCheckpoint
+        if checkpoint_enabled(llm_args.env_overrides):
+            py_executor.checkpoint = NativeCheckpoint(py_executor)
         with _startup_timer.phase("executor_start_worker",
                                   metrics=creation_metrics,
                                   metric_name="worker_start_seconds"):
@@ -2004,14 +2032,18 @@ def _begin_monitor(llm_args: TorchLlmArgs) -> "monitor_providers.ExecutorToken":
 def _monitor_startup_scope(monitored: bool):
     """The memory monitor's view of an executor being built.
 
-    For the monitored executor: creation runs allocations out of memory on
-    purpose and catches the error, so no OOM is reported meanwhile, and its
-    startup is recorded. Any other executor leaves the monitor alone: it
-    records nothing (the monitor drops what it registers), and the
-    monitored executor's OOMs are still reported while it is built.
+    For the monitored executor: serving OOM reporting is suspended while
+    creation runs intentional sizing/warmup probes, ``startup_snapshot_window``
+    retains fault-time allocator snapshots on the construction thread and
+    publishes only if the escaping error matches, and ``startup_window``
+    records startup tags and live-block Python stacks in full mode. Any other
+    executor leaves the monitor alone: it records nothing (the monitor drops
+    what it registers), and the monitored executor's OOMs are still reported
+    while it is built.
     """
     if monitored:
         with monitor_triggers.suspend_reporting(
+        ), monitor_triggers.startup_snapshot_window(
         ), monitor_tagging.startup_window():
             yield
     else:

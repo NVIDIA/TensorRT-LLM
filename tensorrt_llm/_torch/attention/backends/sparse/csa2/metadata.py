@@ -835,9 +835,11 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             capturing = torch.cuda.is_current_stream_capturing()
         if context_lengths and (self.is_cuda_graph or capturing):
             context_lengths = []
+        # Short chunks after a long prefix use the per-query native path. Exercise it during
+        # warmup to compile the staging kernels and make the first context FMHA call at startup.
         shared_plan = (
             self._shared_context_plan(q, extra_width, layer_idx)
-            if context_lengths and query_start == 0
+            if context_lengths and query_start == 0 and not self.trtllm_gen_jit_warmup
             else None
         )
         shared_rows = (

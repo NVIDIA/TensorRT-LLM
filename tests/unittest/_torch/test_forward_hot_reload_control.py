@@ -1132,21 +1132,30 @@ class ExecutorHookTests(unittest.TestCase):
             handle(executor)
 
     def test_control_action_runs_only_while_hot_reload_is_ready(self):
+        from typing import Iterator
+
         action = production_method(
             PY_EXECUTOR,
             "PyExecutor",
             "control_action",
             contextmanager=contextmanager,
+            Iterator=Iterator,
             Optional=Optional,
+            time=time,
         )
         enqueued = []
         # No _sleep_wakeup_lock: sleep/wakeup already hold it around control_action.
         executor = SimpleNamespace(
             dist=SimpleNamespace(rank=0),
+            checkpoint=None,
+            _control_action_lock=threading.Lock(),
             executor_request_queue=SimpleNamespace(
-                enqueue_control_request=lambda **kw: enqueued.append(kw)
+                enqueue_control_request=lambda **kw: enqueued.append(kw),
+                checkpoint_admission_closed=lambda: False,
             ),
-            control_request_barrier=SimpleNamespace(wait=lambda: None, clear=lambda: None),
+            control_request_barrier=SimpleNamespace(
+                wait=lambda timeout=None: True, clear=lambda: None
+            ),
             control_action_done=threading.Event(),
         )
         for state in ("HELD", "DRAINING", "READY"):

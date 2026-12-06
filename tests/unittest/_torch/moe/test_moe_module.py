@@ -37,6 +37,7 @@ from collections.abc import Sequence
 from contextlib import nullcontext
 from itertools import product
 from typing import List, NamedTuple, Optional
+from unittest.mock import patch
 
 import cloudpickle
 import pytest
@@ -87,6 +88,7 @@ from tensorrt_llm._torch.moe.fused_moe import (
     create_moe,
 )
 from tensorrt_llm._torch.moe.fused_moe.communication.deep_ep_low_latency import DeepEPLowLatency
+from tensorrt_llm._torch.moe.fused_moe.impl_environment import collect_moe_environment
 from tensorrt_llm._torch.moe.fused_moe.interface import MoE, MoEWeightLoadingMode
 from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
     MoeLoadBalancer,
@@ -496,6 +498,11 @@ def _test_moe_worker(
     swiglu_beta: float = 0,
     swiglu_limit: float = float("inf"),
     bias_dtype: Optional[torch.dtype] = None,
+    graph_padding_replay: bool = False,
+    without_pre_quant_scale: bool = False,
+    required_pre_quant_scale: bool = False,
+    omitted_pre_quant_scale_flag: bool = False,
+    simulate_sm89_scale_loading: bool = False,
 ):
     """
     Test MoE module worker function.
@@ -516,6 +523,10 @@ def _test_moe_worker(
         bias_dtype: Data type for routing bias (default: same as dtype).
                     Use torch.float32 to test fp32 bias plumbing.
     """
+    env_key = "TRTLLM_NVLINK_ONE_SIDED_A2A_SYNC_PROTOCOL"
+    old_sync_protocol = os.environ.get(env_key)
+    if graph_padding_replay:
+        os.environ[env_key] = "fence"
     try:
         _test_moe_worker_impl(
             moe_backend=moe_backend,
@@ -534,10 +545,21 @@ def _test_moe_worker(
             swiglu_beta=swiglu_beta,
             swiglu_limit=swiglu_limit,
             bias_dtype=bias_dtype,
+            graph_padding_replay=graph_padding_replay,
+            without_pre_quant_scale=without_pre_quant_scale,
+            required_pre_quant_scale=required_pre_quant_scale,
+            omitted_pre_quant_scale_flag=omitted_pre_quant_scale_flag,
+            simulate_sm89_scale_loading=simulate_sm89_scale_loading,
         )
     except Exception:
         traceback.print_exc()
         raise
+    finally:
+        if graph_padding_replay:
+            if old_sync_protocol is None:
+                os.environ.pop(env_key, None)
+            else:
+                os.environ[env_key] = old_sync_protocol
 
 
 def _test_moe_worker_impl(
@@ -557,6 +579,11 @@ def _test_moe_worker_impl(
     swiglu_beta: float = 0,
     swiglu_limit: float = float("inf"),
     bias_dtype: Optional[torch.dtype] = None,
+    graph_padding_replay: bool = False,
+    without_pre_quant_scale: bool = False,
+    required_pre_quant_scale: bool = False,
+    omitted_pre_quant_scale_flag: bool = False,
+    simulate_sm89_scale_loading: bool = False,
 ):
     """Actual implementation of _test_moe_worker."""
     # Default routing logits dtype to model dtype if not specified
@@ -619,6 +646,12 @@ def _test_moe_worker_impl(
         quantize_util_cls, quant_config, quant_kwargs = get_test_quant_params(
             quant_algo, x, backend_type
         )
+        if without_pre_quant_scale or omitted_pre_quant_scale_flag:
+            if without_pre_quant_scale:
+                quant_config.pre_quant_scale = required_pre_quant_scale
+            else:
+                assert "pre_quant_scale" not in quant_config.model_fields_set
+            quant_kwargs["weight_loading_mode"] = MoEWeightLoadingMode.VANILLA
         quantize_util = quantize_util_cls(
             num_experts=num_experts,
             dtype=dtype,
@@ -635,6 +668,8 @@ def _test_moe_worker_impl(
                 ActivationType.SwigluBias if is_minimax_megamoe else ActivationType.Swiglu
             ),
         )
+        if without_pre_quant_scale or omitted_pre_quant_scale_flag:
+            quantize_util.weight_loading_mode = MoEWeightLoadingMode.VANILLA
         ref_cls = quant_kwargs.pop("ref_cls", None)
         ref_module_kwargs = {}
 
@@ -710,6 +745,23 @@ def _test_moe_worker_impl(
                 weights = quantize_util.create_weights(**quant_kwargs)
                 ref_weights = weights
 
+            if without_pre_quant_scale:
+                ref_weights = {
+                    key: torch.ones_like(value) if key.endswith(".pre_quant_scale") else value
+                    for key, value in weights.items()
+                }
+                weights = {
+                    key: value
+                    for key, value in ref_weights.items()
+                    if not key.endswith(".pre_quant_scale")
+                }
+            elif omitted_pre_quant_scale_flag:
+                weights = {
+                    key: torch.full_like(value, 1.5) if key.endswith(".pre_quant_scale") else value
+                    for key, value in weights.items()
+                }
+                ref_weights = weights
+
             # For EPLB, keep backend weights on CPU.
             if enable_eplb:
                 for key, value in weights.items():
@@ -718,7 +770,17 @@ def _test_moe_worker_impl(
                 if ref_weights is weights:
                     ref_weights = copy.deepcopy(weights)
 
+            if without_pre_quant_scale and required_pre_quant_scale:
+                with pytest.raises(KeyError, match=r"\.pre_quant_scale"):
+                    fused_moe.load_weights([weights])
+                return
             fused_moe.load_weights([weights])
+            if simulate_sm89_scale_loading:
+                assert fused_moe.backend.sm_version == 90
+                with patch.object(fused_moe.backend, "sm_version", 89):
+                    with pytest.raises(KeyError, match=r"\.pre_quant_scale"):
+                        fused_moe.quant_method.load_quant_scales(fused_moe.backend, weights)
+                return
             fused_moe.post_load_weights()
             fused_moe.cuda(f"cuda:{mapping.rank}")
 
@@ -774,6 +836,11 @@ def _test_moe_worker_impl(
             # Get reference output
             with torch.inference_mode():
                 ref_output = ref_fused_moe.forward(x, router_logits)
+
+            if graph_padding_replay:
+                _check_graph_padding_replay(
+                    fused_moe, backend_type, quant_algo, x, router_logits, all_rank_num_tokens
+                )
 
             # Run tests
             if enable_autotune:
@@ -1629,6 +1696,162 @@ def test_configurable_moe_single_gpu(
     )
 
 
+@pytest.mark.parametrize("required_pre_quant_scale", [False, True])
+def test_cutlass_w4a8_without_pre_quant_scale(required_pre_quant_scale: bool) -> None:
+    if not torch.cuda.is_available() or get_sm_version() != 90:
+        pytest.skip("CUTLASS W4A8 ModelOpt scales require SM90")
+    if not collect_moe_environment().oss_cutlass_moe:
+        pytest.skip("CUTLASS W4A8 requires an OSS CUTLASS build")
+    _test_moe_worker(
+        moe_backend=MoeBackendType.CUTLASS.value,
+        dtype=torch.bfloat16,
+        quant_algo=QuantAlgo.W4A8_AWQ,
+        without_pre_quant_scale=True,
+        required_pre_quant_scale=required_pre_quant_scale,
+    )
+
+
+def test_cutlass_w4a8_undeclared_pre_quant_scale() -> None:
+    if not torch.cuda.is_available() or get_sm_version() != 90:
+        pytest.skip("CUTLASS W4A8 ModelOpt scales require SM90")
+    if not collect_moe_environment().oss_cutlass_moe:
+        pytest.skip("CUTLASS W4A8 requires an OSS CUTLASS build")
+    _test_moe_worker(
+        moe_backend=MoeBackendType.CUTLASS.value,
+        dtype=torch.bfloat16,
+        quant_algo=QuantAlgo.W4A8_AWQ,
+        omitted_pre_quant_scale_flag=True,
+    )
+
+
+@pytest.mark.parametrize("has_pre_quant_scale", [False, True])
+def test_cutlass_w4a8_sharded_vanilla_scales(has_pre_quant_scale: bool) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUTLASS W4A8 ModelOpt scales require SM90")
+    with torch.cuda.device(0):
+        _check_cutlass_w4a8_sharded_vanilla_scales(has_pre_quant_scale)
+
+
+def _check_cutlass_w4a8_sharded_vanilla_scales(has_pre_quant_scale: bool) -> None:
+    if get_sm_version() != 90:
+        pytest.skip("CUTLASS W4A8 ModelOpt scales require SM90")
+    if not collect_moe_environment().oss_cutlass_moe:
+        pytest.skip("CUTLASS W4A8 requires an OSS CUTLASS build")
+
+    num_experts, hidden_size, intermediate_size = 4, 256, 256
+    dtype = torch.bfloat16
+    mapping = Mapping(
+        world_size=4,
+        rank=3,
+        tp_size=4,
+        moe_tp_size=2,
+        moe_ep_size=2,
+        enable_attention_dp=True,
+    )
+    quantize_util_cls, quant_config, quant_kwargs = get_test_quant_params(
+        QuantAlgo.W4A8_AWQ,
+        torch.empty(1, hidden_size, dtype=dtype, device="cuda"),
+        MoeBackendType.CUTLASS,
+    )
+    quant_config.pre_quant_scale = has_pre_quant_scale
+    quantize_util = quantize_util_cls(
+        num_experts=num_experts,
+        dtype=dtype,
+        intermediate_size=intermediate_size,
+        hidden_size=hidden_size,
+        quant_config=quant_config,
+        num_local_experts=num_experts // mapping.moe_ep_size,
+    )
+    weights = quantize_util.create_weights(
+        weight_loading_mode=MoEWeightLoadingMode.VANILLA, **quant_kwargs
+    )
+    fc31_channels = torch.arange(hidden_size, dtype=torch.float32, device="cuda")
+    fc2_channels = torch.arange(intermediate_size, dtype=torch.float32, device="cuda")
+    for expert_id in range(num_experts):
+        weights[f"{expert_id}.w3.input_scale"] = torch.tensor([2.0**expert_id], device="cuda")
+        weights[f"{expert_id}.w1.input_scale"] = torch.tensor(
+            [2.0 ** (expert_id - 1)], device="cuda"
+        )
+        weights[f"{expert_id}.w2.input_scale"] = torch.tensor(
+            [2.0 ** (expert_id + 1)], device="cuda"
+        )
+        weights[f"{expert_id}.w3.pre_quant_scale"] = (1.0 + expert_id / 4 + fc31_channels / 128).to(
+            dtype
+        )
+        weights[f"{expert_id}.w1.pre_quant_scale"] = (2.0 + expert_id / 4 - fc31_channels / 256).to(
+            dtype
+        )
+        weights[f"{expert_id}.w2.pre_quant_scale"] = (0.75 + expert_id / 4 + fc2_channels / 64).to(
+            dtype
+        )
+    if not has_pre_quant_scale:
+        weights = {
+            key: value for key, value in weights.items() if not key.endswith(".pre_quant_scale")
+        }
+
+    model_config = _create_model_config(
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        dtype=dtype,
+        mapping=mapping,
+        quant_config=quant_config,
+        moe_backend=MoeBackendType.CUTLASS.value,
+    )
+    with (
+        torch.device("cuda:0"),
+        create_moe(
+            routing_method=RenormalizeMoeRoutingMethod(top_k=2),
+            reduce_results=False,
+            model_config=model_config,
+            weight_loading_mode=MoEWeightLoadingMode.VANILLA,
+        ) as fused_moe,
+    ):
+        fused_moe.create_weights()
+        fused_moe.load_weights([weights])
+        assert fused_moe.backend.initial_local_expert_ids == [2, 3]
+
+        expected_fc31 = torch.stack(
+            [
+                torch.maximum(
+                    weights[f"{expert_id}.w3.pre_quant_scale"],
+                    weights[f"{expert_id}.w1.pre_quant_scale"],
+                )
+                if has_pre_quant_scale
+                else torch.ones(hidden_size, dtype=dtype, device="cuda")
+                for expert_id in (2, 3)
+            ]
+        ).float() / torch.tensor([4.0, 8.0], device="cuda").unsqueeze(1)
+        expected_fc2 = torch.stack(
+            [
+                weights[f"{expert_id}.w2.pre_quant_scale"][intermediate_size // 2 :]
+                if has_pre_quant_scale
+                else torch.ones(intermediate_size // 2, dtype=dtype, device="cuda")
+                for expert_id in (2, 3)
+            ]
+        ).float().unsqueeze(-1) / torch.tensor([8.0, 16.0], device="cuda").view(2, 1, 1)
+        torch.testing.assert_close(
+            fused_moe.backend.fc31_act_scale, expected_fc31.to(dtype), rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            fused_moe.backend.fc2_act_scale, expected_fc2.to(dtype), rtol=0, atol=0
+        )
+
+
+def test_cutlass_w4a8_sm89_without_pre_quant_scale() -> None:
+    if not torch.cuda.is_available() or get_sm_version() != 90:
+        pytest.skip("CUTLASS W4A8 ModelOpt scales require SM90 for test setup")
+    if not collect_moe_environment().oss_cutlass_moe:
+        pytest.skip("CUTLASS W4A8 requires an OSS CUTLASS build")
+    _test_moe_worker(
+        moe_backend=MoeBackendType.CUTLASS.value,
+        dtype=torch.bfloat16,
+        quant_algo=QuantAlgo.W4A8_AWQ,
+        without_pre_quant_scale=True,
+        simulate_sm89_scale_loading=True,
+    )
+
+
 @pytest.mark.parametrize(
     "moe_tactic", ["cutlass", "cutlass.none", "trtllm.cutlass.grouped_gemm.none"]
 )
@@ -1972,20 +2195,10 @@ MULTI_GPU_TEST_PARAMS += _generate_focused_multi_gpu_test_params(
 # ============================================================================
 # Pre-merge subset of the multi-GPU matrix
 # ============================================================================
-# MULTI_GPU_TEST_PARAMS runs post-merge. Pre-merge runs what only a multi-GPU
-# test can cover, each once across DGX H100 / B200 / B300; kernels, routing,
-# dtypes and shapes are covered by the single-GPU tests.
-#   comm:  DEP x each comm method, plus the backends with their own
-#          post-dispatch path (TRTLLM runs the kernel on precomputed top-k).
-#          DeepEP quantizes NVFP4 before dispatch. The DeepEP low-latency rows
-#          dispatch BF16: post-quant low-latency dispatch needs a hidden size
-#          that the CI-mode matrix does not run.
-#   shard: TTP x one case per quant-method family; the TP split lives in the
-#          quant method's weight and scale loaders, which backends share.
-#   fused: MegaMoE, whose kernels own the cross-rank exchange.
-# What Hopper can run is placed on DGX H100. DGX B300 keeps the backends with
-# SM103-specific kernels other than CUTLASS: CuteDSL NVFP4, TRTLLM
-# W4A8_NVFP4_FP8 (sm_103a cubins) and MegaMoE CuteDSL.
+# The full matrix runs post-merge. The pre-merge rows cover selected DEP
+# communication paths (comm), TTP weight sharding (shard), and MegaMoE kernels
+# with fused communication (fused).
+# See MOE_DEVELOPER_GUIDE.md ("Tests") for when to add a _PremergeCase row.
 _MULTI_GPU_ARGNAMES = (
     "parallel_mode",
     "comm_method_type",
@@ -2049,41 +2262,21 @@ _ROUTING_METHODS = {
 
 _MULTI_GPU_PREMERGE_CASES = {
     90: [
-        _PremergeCase("comm", "DEP", _ONE_SIDED, "CUTLASS", "W8A16", _E60),
-        _PremergeCase("comm", "DEP", _ONE_SIDED, "CUTLASS", "FP8", _E60),
-        _PremergeCase("comm", "DEP", _ONE_SIDED, "CUTLASS", "FP8_BLOCK_SCALES", _E60),
-        _PremergeCase("comm", "DEP", _ONE_SIDED, "CUTLASS", "W8A16", _E8),
-        _PremergeCase("comm", "DEP", _TWO_SIDED, "CUTLASS", "W8A16", _E60),
-        _PremergeCase("comm", "DEP", _DEEPEP, "CUTLASS", "W8A16", _E60),
         _PremergeCase("comm", "DEP", "ALLGATHER", "MARLIN", "NVFP4", _E60),
-        _PremergeCase("shard", "TTP", None, "CUTLASS", "FP8", _E8),
-        _PremergeCase("shard", "TTP", None, "CUTLASS", "FP8_BLOCK_SCALES", _E8),
-        _PremergeCase("shard", "TTP", None, "CUTLASS", "W8A16", _E8),
-        _PremergeCase("shard", "TTP", None, "CUTLASS", "W4A8_AWQ", _E8),
-        _PremergeCase("shard", "TTP", None, "CUTLASS", "W4A16_MXFP4", _E60),
     ],
     100: [
-        _PremergeCase("comm", "DEP", _ONE_SIDED, "DEEPGEMM", "FP8_BLOCK_SCALES", _E60),
-        _PremergeCase("comm", "DEP", _ONE_SIDED, "CUTLASS", "NVFP4", _E60),
+        # The TRTLLM kernel consumes the top-k routing results computed before dispatch.
         _PremergeCase("comm", "DEP", _ONE_SIDED, "TRTLLM", "NVFP4", _E8),
         _PremergeCase("comm", "DEP", _ONE_SIDED, "TRTLLM", "W4A8_MXFP4_MXFP8", _E8),
-        _PremergeCase("comm", "DEP", _ONE_SIDED, "TRTLLM", "W4A16_MXFP4", _E60, swiglu_alpha=1.702),
-        _PremergeCase("comm", "DEP", _TWO_SIDED, "CUTLASS", "NVFP4", _E60),
         _PremergeCase("comm", "DEP", _TWO_SIDED, "TRTLLM", "W4A8_MXFP4_MXFP8", _E8),
-        _PremergeCase("comm", "DEP", _DEEPEP, "CUTLASS", "NVFP4", _E60),
+        # DeepEP sends activations quantized to NVFP4 before dispatch.
         _PremergeCase("comm", "DEP", _DEEPEP, "TRTLLM", "NVFP4", _E8),
-        _PremergeCase("comm", "DEP", _DEEPEP_LL, "CUTLASS", "W8A16", _E60),
-        _PremergeCase("comm", "DEP", _DEEPEP_LL, "CUTLASS", "FP8", _E60),
-        _PremergeCase("comm", "DEP", _DEEPEP_LL, "CUTLASS", "NVFP4", _E60),
-        _PremergeCase("comm", "DEP", _DEEPEP_LL, "TRTLLM", "W4A16_MXFP4", _E60),
+        # DeepEP low-latency sends BF16 here: hidden size 2048 lacks NVFP4 dispatch support.
         _PremergeCase("comm", "DEP", _DEEPEP_LL, "CUTEDSL", "NVFP4", _E60),
         _PremergeCase("shard", "TTP", None, "CUTLASS", "NVFP4", _E8),
         _PremergeCase("shard", "TTP", None, "CUTEDSL", "NVFP4", _E8),
         _PremergeCase("shard", "TTP", None, "TRTLLM", "NVFP4", _E8),
         _PremergeCase("shard", "TTP", None, "TRTLLM", "W4A8_NVFP4_FP8", _E8),
-        _PremergeCase("shard", "TTP", None, "CUTLASS", "W4A8_MXFP4_MXFP8", _E60),
-        _PremergeCase("shard", "TTP", None, "TRTLLM", "W4A16_MXFP4", _E60),
-        _PremergeCase("shard", "TTP", None, "CUTLASS", "MXFP8", _E8),
         _PremergeCase(
             "fused",
             "DEP",
@@ -2112,6 +2305,7 @@ _MULTI_GPU_PREMERGE_CASES = {
             "DeepSeekV3",
         ),
     ],
+    # DGX B300 covers the SM103-specific kernels for these backend/format combinations.
     103: [
         _PremergeCase("comm", "DEP", _DEEPEP, "CUTEDSL", "NVFP4", _E60),
         _PremergeCase("comm", "DEP", _DEEPEP, "TRTLLM", "W4A8_NVFP4_FP8", _E60),
@@ -2825,3 +3019,93 @@ def test_configurable_moe_multi_gpu_eplb(
         model_config=model_config,
         routing_method_cls=routing_method_cls,
     )
+
+
+def _check_graph_padding_replay(
+    moe, backend_type, quant_algo, x, router_logits, all_rank_num_tokens
+):
+    from _torch.moe.moe_test_utils import get_backend_class
+
+    from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
+        BreakableCUDAGraph,
+        BreakableCUDAGraphCapture,
+        enable_breakable_cuda_graph,
+    )
+    from tensorrt_llm._torch.utils import model_extra_attrs
+
+    assert isinstance(moe.backend, get_backend_class(backend_type, quant_algo))
+    assert isinstance(moe.comm, NVLinkOneSided)
+    assert moe.backend.capabilities.supports_graph_padding_trim
+    mask = torch.zeros(x.shape[0], device=x.device, dtype=torch.bool)
+    attrs = {"moe_graph_padding": mask}
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = BreakableCUDAGraph()
+    with torch.inference_mode(), torch.cuda.stream(stream):
+        reference = moe(x, router_logits, all_rank_num_tokens=all_rank_num_tokens).clone()
+        with model_extra_attrs(attrs):
+            moe(x, router_logits, all_rank_num_tokens=all_rank_num_tokens)
+            with enable_breakable_cuda_graph(), BreakableCUDAGraphCapture(graph, stream=stream):
+                output = moe(x, router_logits, all_rank_num_tokens=all_rank_num_tokens)
+            assert graph.num_segments > 0
+            try:
+                # Rank-skewed counts and globally empty dispatch must still run
+                # the real expert kernels and participate in all collectives.
+                for count in (x.shape[0], MPI.COMM_WORLD.rank * 3, 0, x.shape[0]):
+                    mask[:count].fill_(False)
+                    mask[count:].fill_(True)
+                    graph.replay()
+                    live_ok = torch.allclose(
+                        output[:count], reference[:count], rtol=0.05, atol=0.01
+                    )
+                    padding_ok = torch.count_nonzero(output[count:]).item() == 0
+                    results = MPI.COMM_WORLD.allgather((live_ok, padding_ok))
+                    assert all(a and b for a, b in results), (backend_type, count, results)
+            finally:
+                stream.synchronize()
+                graph.reset()
+    torch.cuda.current_stream().wait_stream(stream)
+
+
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.parametrize(
+    "backend,quant_algo",
+    [
+        (MoeBackendType.TRTLLM, QuantAlgo.NVFP4),
+        (MoeBackendType.CUTLASS, QuantAlgo.NVFP4),
+        (MoeBackendType.CUTEDSL, QuantAlgo.NVFP4),
+        (MoeBackendType.DEEPGEMM, QuantAlgo.FP8_BLOCK_SCALES),
+    ],
+)
+def test_configurable_moe_graph_padding_replay(moe_multi_gpu_executor, backend, quant_algo):
+    if torch.cuda.device_count() < 4:
+        pytest.skip("requires four NVLink GPUs")
+    if get_sm_version() not in (100, 103, 107) or not _is_mnnvl_supported():
+        pytest.skip("requires Blackwell/Rubin NVLink communication")
+    mapping = _create_mapping_for_parallel_mode(4, "DEP")
+    args = (
+        backend.value,
+        torch.bfloat16,
+        quant_algo,
+        mapping,
+        False,
+        -1,
+        -1,
+        MoeModelConfig(8, 2, 512, 512),
+        32,
+        False,
+        RenormalizeMoeRoutingMethod,
+        None,
+        1,
+        0,
+        float("inf"),
+        None,
+        True,
+    )
+    futures = [
+        moe_multi_gpu_executor.submit(_moe_worker_entry, "NVLINK_ONE_SIDED", *args)
+        for _ in range(4)
+    ]
+    for future in futures:
+        future.result()

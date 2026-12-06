@@ -332,7 +332,8 @@ _MULTI_RANK_ALLOWED_METHODS: frozenset[str] = frozenset({
     "get_memory_report", "get_memory_status", "sleep", "wakeup",
     "forward_hot_reload_install", "forward_hot_reload_restore",
     "forward_hot_reload_status", "forward_hot_reload_hold",
-    "forward_hot_reload_release", "forward_hot_reload_fence"
+    "forward_hot_reload_release", "forward_hot_reload_fence",
+    "checkpoint_profile", "checkpoint_step", "checkpoint_fail_closed"
 })
 
 
