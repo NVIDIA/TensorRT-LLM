@@ -31,6 +31,7 @@ import logging
 import os
 import pickle
 import sys
+import tempfile
 import traceback
 from collections.abc import Sequence
 from contextlib import nullcontext
@@ -282,7 +283,9 @@ def _setup_autotuner_for_test(mapping):
 
 @pytest.fixture
 def isolated_autotuner():
-    with patch.object(AutoTuner, "_instance", AutoTuner()):
+    with patch.object(
+        AutoTuner, "_instance", AutoTuner(warmup=0, repeat=1, stream_delay_micro_secs=10)
+    ):
         yield
 
 
@@ -344,6 +347,7 @@ def _run_autotune_test(
     backend_type,
     quant_algo,
     run_all_tactics=False,
+    use_cache=True,
 ):
     """Run autotune phase and tactic replay test.
 
@@ -354,9 +358,15 @@ def _run_autotune_test(
         backend_type: MoE backend type
         quant_algo: Quantization algorithm
         run_all_tactics: If False, skip full tactic replay and only run simple accuracy check
+        use_cache: Reuse the shared matrix-test cache unless the tuner is isolated
     """
     # Autotune phase
-    with torch.inference_mode(), autotune():
+    cache_path = (
+        os.path.join(tempfile.gettempdir(), "moe_module_autotuner_cache.json")
+        if use_cache
+        else None
+    )
+    with torch.inference_mode(), autotune(cache_path=cache_path):
         _ = run_forward_fn()
 
     # Check if we should run full tactic replay
@@ -886,13 +896,18 @@ def _test_moe_worker_impl(
 
             # Run tests
             if enable_autotune:
-                _setup_autotuner_for_test(mapping)
+                isolated_autotune = without_pre_quant_scale or omitted_pre_quant_scale_flag
+                if isolated_autotune:
+                    AutoTuner.get().setup_distributed_state(mapping)
+                else:
+                    _setup_autotuner_for_test(mapping)
                 _run_autotune_test(
                     run_forward,
                     ref_fused_moe,
                     ref_output,
                     backend_type,
                     quant_algo,
+                    use_cache=not isolated_autotune,
                 )
             else:
                 output = run_forward()

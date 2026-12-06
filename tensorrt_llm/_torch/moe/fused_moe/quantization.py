@@ -2266,9 +2266,9 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
             [torch.stack(all_w3_scales),
              torch.stack(all_w1_scales)], dim=-2)
         scale_dtype = torch.float16 if module.sm_version == 89 else torch.bfloat16
-        w3_w1_scales = all_w3_w1_scales.float()
+        w3_w1_scales = all_w3_w1_scales
         if module.weight_loading_mode == MoEWeightLoadingMode.VANILLA:
-            w3_w1_scales = w3_w1_scales.permute(1, 2, 0)
+            w3_w1_scales = w3_w1_scales.float().permute(1, 2, 0)
             w3_w1_scales /= all_w3_w1_weight_scale_2_greater.reshape(
                 module.expert_size_per_partition).float()
             w3_w1_scales = w3_w1_scales.permute(2, 0, 1)
@@ -2346,10 +2346,10 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
                               device=self.device)
             for expert_id in module.initial_local_expert_ids
         ]
-        w2_scales = torch.stack(all_w2_scales).float()
+        w2_scales = torch.stack(all_w2_scales)
 
         if module.weight_loading_mode == MoEWeightLoadingMode.VANILLA:
-            w2_scales = w2_scales.permute(1, 2, 0)
+            w2_scales = w2_scales.float().permute(1, 2, 0)
             all_w2_weight_scale_2 = all_w2_weight_scale_2.reshape(
                 module.expert_size_per_partition)
             w2_scales /= (all_w2_weight_scale_2.float())
