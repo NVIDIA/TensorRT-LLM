@@ -425,6 +425,10 @@ options to speed up weight loading via efficient streaming from storage.
   reclaim for the limit keeps it or takes it last.
 - `auto` (default): use `rank_striped_read_ahead` when the load supports it,
   and `native` I/O otherwise.
+- `model_streamer` (prototype): It streams the SafeTensors files that each
+  node needs to GPU using NVIDIA DSX AI Factory
+  [Model Streamer](https://github.com/dsx-ai-factory/model-streamer). See
+  [Model Streamer](#model-streamer) for more details.
 
 Apart from built-in HF checkpoint and built-in checkpoint loader, to enable
 non-native I/O policy, the following must all be true:
@@ -459,6 +463,24 @@ is a refresh.
   page cache.
 - Tensor copies to GPU continue while a refresh waits.
 
+### Model Streamer
+
+With `checkpoint_io_policy=model_streamer`, NVIDIA DSX AI Factory Model
+Streamer is used to stream weights directly from SafeTensors files to each node.
+This is usually faster than the above I/O policies. It requires Model Streamer
+0.17.2 or later, via `pip install "tensorrt-llm[model-streamer]"`.
+Support for this policy among the existing LLM models is limited. We are in the
+process of expanding it.
+
+Two modes of Model Streamer are supported:
+- Non-distributed mode: set the environment variable `RUNAI_STREAMER_DIST=0`,
+  and it streams the tensor weights to each GPU independently.
+- Intra-node distributed mode (the default): the GPUs of a node collaborate on
+  weight streaming via a `torch.distributed` group.
+
+`model_streamer` does not fall back to `native` or `rank_striped_read_ahead`
+if the policy fails due to an unsupported configuration or an I/O error.
+
 ### Logs
 
 Each rank logs one line per checkpoint read (draft checkpoint loading has
@@ -477,12 +499,24 @@ started.
 like communication error, it could fall back to `native`.
 - `fallback_reason`: why loading switched to native I/O.
 
-The `/server_info` response also reports these five fields in
-`startup_metrics.model_loader`: `checkpoint_io_policy` for the target
+Prototype use of Model Streamer has its own logs for debugging:
+
+```text
+Model Streamer metrics for rank <rank>: model_streamer_seconds=<seconds>, model_streamer_node_tensors=<count>, model_streamer_node_bytes=<bytes>, model_streamer_batches=<count>, model_streamer_rank_tensors=<count>
+```
+
+- `model_streamer_seconds`: the time to stream all batches.
+- `model_streamer_node_tensors` and `model_streamer_node_bytes`: what the node
+  streamed for all its ranks.
+- `model_streamer_batches`: the number of batches that the model's plan asked for.
+- `model_streamer_rank_tensors`: the tensors that this rank loads.
+
+The `/server_info` response also reports the five checkpoint I/O policy fields
+in `startup_metrics.model_loader`: `checkpoint_io_policy` for the target
 checkpoint read, and `draft_checkpoint_io_policy` for a separate draft
-checkpoint read. The value is `null` when the built-in HF weight loader did not
-read the checkpoint from storage, for example with preloaded weights, a custom
-weight loader, or a GMS reader.
+checkpoint read. The value can be `null` when the built-in HF weight loader did not
+read the checkpoint from storage, for example with `model_streamer`, preloaded
+weights, a custom weight loader, or a GMS reader.
 
 ## Releasing the Page Cache After Loading
 
