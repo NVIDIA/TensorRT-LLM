@@ -386,7 +386,7 @@ def test_repeat_runs_skip_wrapper_validation() -> None:
         page_size=PAGE_SIZE, max_seq_len_kv=CONTEXT, softmax_scale=HEAD_DIM**-0.5, is_decode=False
     )
     cases = [_make_case([36, 92], seed=60 + i) for i in range(2)]
-    # 192 rows need a larger workspace, which drops every plan.
+    # 192 rows need a larger workspace; the older plans plan again on it at their next eager run.
     larger = _make_case([40, 100], seed=70)
     # One K/V cache for every call, so the cases share a plan key.
     k_cache, v_cache, block_table = cases[0][1], cases[0][2], cases[0][3]
@@ -608,7 +608,9 @@ def test_decode_graph_capture_replay(kv_dtype) -> None:
     assert torch.equal(out, eager)
 
 
-def test_eager_workspace_growth_records_the_launch_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_eager_replan_after_workspace_growth_records_the_launch_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _requires_prims_ts()
     core = prims_ts_core._PrimsTSSparseCore()
     monkeypatch.setattr(prims_ts_core, "_CORE", core)
@@ -639,14 +641,68 @@ def test_eager_workspace_growth_records_the_launch_stream(monkeypatch: pytest.Mo
     consumer.wait_stream(torch.cuda.current_stream())
     done = torch.cuda.Event()
     with torch.cuda.stream(consumer):
-        actual = _sparse_gqa(*case[:7], **kwargs)
+        _sparse_gqa(*case[:7], **kwargs)
         core._workspace_for(workspace_size + 1, device)
+        assert recorded == {}, "the plan keeps its workspace when the core outgrows it"
+        # The next eager run plans again on the grown workspace and releases the old plan.
+        actual = _sparse_gqa(*case[:7], **kwargs)
         done.record()
     done.synchronize()
 
     assert recorded[workspace_ptr] == consumer
     assert recorded[offsets_ptr] == consumer
     assert torch.equal(actual, expected)
+    assert [plan.workspace for plan in core._plans.values()] == [core._workspace]
+
+
+def test_decode_capture_after_workspace_growth_keeps_its_eager_plan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A decode shape planned before a prefill grew the workspace is captured without another
+    eager run, and its graph keeps the old workspace after an eager run plans the shape again."""
+    _requires_prims_ts()
+    kwargs = dict(page_size=PAGE_SIZE, max_seq_len_kv=CONTEXT, softmax_scale=HEAD_DIM**-0.5)
+    large_prefill = _make_case([1024, 1021], seed=4)
+    q, k_cache, v_cache, block_table, block_ids, request_indices, positions, _, _ = _make_case(
+        [4] * 8, seed=5
+    )
+    core = prims_ts_core._PrimsTSSparseCore()
+    monkeypatch.setattr(prims_ts_core, "_CORE", core)
+    out = torch.empty_like(q)
+
+    def decode() -> torch.Tensor:
+        return _sparse_gqa(
+            q, k_cache, v_cache, block_table, block_ids, request_indices, positions,
+            out=out, is_decode=True, **kwargs,
+        )  # fmt: skip
+
+    decode()
+    torch.cuda.synchronize()
+    expected = out.clone()
+    decode_plan = next(iter(core._plans.values()))
+    _sparse_gqa(*large_prefill[:7], is_decode=False, **kwargs)
+    assert core._workspace is not decode_plan.workspace, "the prefill must grow the workspace"
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        decode()
+    workspace = weakref.ref(decode_plan.workspace)
+    del decode_plan
+    out.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, expected)
+
+    decode()
+    torch.cuda.synchronize()
+    assert torch.equal(out, expected)
+    assert all(plan.workspace is core._workspace for plan in core._plans.values())
+    gc.collect()
+    assert workspace() is not None, "the graph keeps the workspace it was captured with"
+    out.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, expected)
 
 
 @pytest.mark.parametrize("managed", [True, False], ids=["runner", "raw-graph"])
@@ -724,6 +780,9 @@ def test_decode_graph_replay_survives_prefill_workspace_growth(
     del wrapper
     _sparse_gqa(*large_prefill[:7], is_decode=False, **kwargs)
     assert core._workspace is not workspace(), "the large prefill must grow the workspace"
+    # The next eager runs plan again on the grown workspace and release the old plans.
+    _sparse_gqa(*small_prefill[:7], is_decode=False, **kwargs)
+    forward({})
     gc.collect()
     assert eager_plan() is None
     assert prepared() is not None
@@ -757,7 +816,7 @@ def test_decode_rows_get_exact_plans(monkeypatch: pytest.MonkeyPatch) -> None:
     q, k_cache, v_cache, block_table, block_ids, request_indices, positions, selected, metadata = (
         _make_case([1] * 5, seed=7)
     )
-    # Run the larger decode first: workspace growth clears the active plan cache.
+    # Run the larger decode first, so the smaller one fits in its workspace.
     out = _sparse_gqa(
         q, k_cache, v_cache, block_table, block_ids, request_indices, positions, **kwargs
     )

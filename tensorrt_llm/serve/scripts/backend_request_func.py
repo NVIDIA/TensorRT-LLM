@@ -12,8 +12,7 @@ from typing import Optional, Union
 
 import aiohttp
 from tqdm.asyncio import tqdm
-from transformers import (AutoTokenizer, PreTrainedTokenizer,
-                          PreTrainedTokenizerFast)
+from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
 AIOHTTP_TIMEOUT = aiohttp.ClientTimeout(total=6 * 60 * 60)
 
@@ -440,11 +439,15 @@ def get_tokenizer(
             trust_remote_code=trust_remote_code,
             **kwargs,
         )
-    return AutoTokenizer.from_pretrained(
+    from tensorrt_llm.tokenizer import TransformersTokenizer
+
+    # The server's loader, so prompts are tokenized as the server tokenizes
+    # them, including checkpoints AutoTokenizer alone cannot load.
+    return TransformersTokenizer.from_pretrained(
         pretrained_model_name_or_path,
         trust_remote_code=trust_remote_code,
         **kwargs,
-    )
+    ).tokenizer
 
 
 ASYNC_REQUEST_FUNCS = {

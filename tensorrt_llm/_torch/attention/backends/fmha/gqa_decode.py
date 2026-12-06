@@ -899,27 +899,34 @@ class _GqaKvReplicaFmha(GqaDecodeFmha):
     ) -> None:
         super().prepare_workspace(q, k, v, metadata, forward_args, workspace)
         self._ensure_counter_buffer(metadata, q.device)
-        if not self._exchange_created:
-            # Collective over the TP group: every member selects this library for the same call.
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "The KV-replica split exchange must be created before CUDA graph capture."
-                )
-            from tensorrt_llm._torch.distributed.ll_exchange import get_tp_group_exchange
+        self._ensure_exchange(metadata)
 
-            attn = self.attn
-            max_bytes, max_merge_rows = _kv_replica_exchange_sizes(
-                metadata.max_num_requests, self._tokens_per_gen_step, attn.num_heads, attn.head_dim
+    def _ensure_exchange(self, metadata: "TrtllmAttentionMetadata") -> None:
+        """Create the exchange of the KV-replica split on the first call this library takes.
+
+        Collective over the TP group: every member selects this library for the same call.
+        """
+        if self._exchange_created:
+            return
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "The KV-replica split exchange must be created before CUDA graph capture."
             )
-            self._exchange = get_tp_group_exchange(
-                self._mapping,
-                self._kv_replicas,
-                max_bytes,
-                max_merge_rows,
-                exchange_channels(self._enable_pdl),
-                attn.head_dim,
-            )
-            self._exchange_created = True
+        from tensorrt_llm._torch.distributed.ll_exchange import get_tp_group_exchange
+
+        attn = self.attn
+        max_bytes, max_merge_rows = _kv_replica_exchange_sizes(
+            metadata.max_num_requests, self._tokens_per_gen_step, attn.num_heads, attn.head_dim
+        )
+        self._exchange = get_tp_group_exchange(
+            self._mapping,
+            self._kv_replicas,
+            max_bytes,
+            max_merge_rows,
+            exchange_channels(self._enable_pdl),
+            attn.head_dim,
+        )
+        self._exchange_created = True
 
     def _run_dedicated(
         self,
@@ -1017,6 +1024,9 @@ class GqaKvReplicaFusedFmha(_GqaKvReplicaFmha):
             if plan.num_requests >= 2 and self._takes(
                 *generation_cell_bound(plan.num_requests, plan.q_len), metadata
             ):
+                # The prologue runs before the layer's prepare_workspace, so the call that creates the exchange
+                # gathers too, and every shape that gathers has done so before CUDA graph capture.
+                self._ensure_exchange(metadata)
                 plan.rope_gather = self._rope_gather(self.attn, num_tokens)
         return plan
 

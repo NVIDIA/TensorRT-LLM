@@ -1474,6 +1474,10 @@ def mhc_fused_hc(
         launch()
         if not torch.cuda.is_current_stream_capturing():
             _MEGA_MHC_CAPTURE_STREAMS.add(torch.cuda.current_stream().cuda_stream)
+            if torch.cuda.graph.default_capture_stream is None:
+                # PyTorch creates its capture stream at the first graph; create it here so
+                # the barriers are on it before any capture.
+                torch.cuda.graph.default_capture_stream = torch.cuda.Stream()
         capture_stream = torch.cuda.graph.default_capture_stream
         if (
             capture_stream is not None
