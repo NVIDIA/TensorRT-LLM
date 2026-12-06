@@ -388,7 +388,7 @@
     },
     "DeCoQuantAttentionConfig": {
       "additionalProperties": false,
-      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nNVFP4 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores. The compensation terms use shared or separate bases\nestimated from sampled Q/K rows. In tagged sequences, each Gram matrix uses up to its\nsample budget of valid visual rows and all valid text and audio rows. It averages row\nouter products within each group. The visual average receives ``visual_weight`` and the\ncombined text/audio average receives the remaining weight. If only one group has valid\nrows, it carries the full weight. V is smoothed over blocks of keys and defaults to FP8\non every supported GPU. SM120 also supports explicit NVFP4 V.",
+      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores, on bases estimated from sampled Q/K rows; V is smoothed\nover blocks of keys and quantized to fp8, or to nvfp4 on SM120. The recipe sets every\nscaling granularity itself, so the config names the element formats, the compensation\nchannels and how their bases are estimated.",
       "properties": {
         "algorithm": {
           "const": "deco_attention",
@@ -400,7 +400,7 @@
         },
         "basis": {
           "default": "shared",
-          "description": "The shared basis uses one eigensolve on the sum of the trace-normalized Q and K Gram matrices. With both terms active, separate uses the K Gram matrix for the Q-residual basis and the Q Gram matrix for the K-residual basis. This requires a second eigensolve and often improves video fidelity in our tests.",
+          "description": "Bases of the two compensation terms. shared: one basis for both terms, from one eigensolve on the sum of the trace-normalized Q and K Gram matrices. separate: with both terms active, the Q-residual basis from the K Gram matrix and the K-residual basis from the Q Gram matrix, which takes a second eigensolve.",
           "enum": [
             "shared",
             "separate"
@@ -440,7 +440,7 @@
             }
           ],
           "default": null,
-          "description": "Compensation channels of the K-residual term, a multiple of 16; 0 drops the term. None is half of the compensation channels the kernels of the GPU offer: 32 of 64, or 64 of 128.",
+          "description": "Compensation channels of the K-residual term, a multiple of 16; 0 drops the term. Unset, the default of the GPU.",
           "status": "prototype",
           "title": "K Channels"
         },
@@ -464,7 +464,7 @@
             }
           ],
           "default": 1024,
-          "description": "Minimum sample budget per Gram matrix. Tagged sequences use at most the available valid visual rows. Untagged draws may repeat rows from a short valid prefix. Set to null to use twice the channels of the larger compensation term, at least 64.",
+          "description": "Minimum sample budget per Gram matrix. Tagged sequences use at most the available valid visual rows. Untagged draws may repeat rows from a short valid prefix. Unset, twice the channels of the larger compensation term, at least 64.",
           "status": "prototype",
           "title": "Min Sample Rows"
         },
@@ -480,7 +480,7 @@
             }
           ],
           "default": null,
-          "description": "Compensation channels of the Q-residual term, a multiple of 16; 0 drops the term. None is half of the compensation channels the kernels of the GPU offer: 32 of 64, or 64 of 128.",
+          "description": "Compensation channels of the Q-residual term, a multiple of 16; 0 drops the term. Unset, the default of the GPU.",
           "status": "prototype",
           "title": "Q Channels"
         },
