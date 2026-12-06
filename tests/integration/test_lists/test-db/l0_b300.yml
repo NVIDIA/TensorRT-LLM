@@ -103,6 +103,8 @@ l0_b300:
   # Before merge these run on B300 and not on B200 (l0_b200), which runs them post-merge;
   # their kernels are the sm_100f ones SM100 and SM103 share. CUTLASS, and the SM-agnostic
   # checks that pre-merge runs on B200 or H100, run here post-merge.
+  - unittest/_torch/moe/test_trtllm_gen_nvfp4_pilot_pack.py
+  - unittest/_torch/moe/test_trtllm_gen_nvfp4_pilot_runtime.py
   - unittest/_torch/moe/test_kimi_k3_situ_moe.py -k "not cutlass or routed_config_preserves or degrading_to_cutlass"
   # Two of the 16 cases, covering every value of each parameter, in one entry like the
   # function entry they replace; the full set runs post-merge.

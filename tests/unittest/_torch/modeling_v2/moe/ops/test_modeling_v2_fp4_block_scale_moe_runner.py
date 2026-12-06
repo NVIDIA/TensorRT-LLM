@@ -10,9 +10,6 @@ import torch
 
 from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
-from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
-    Fp4BlockScaleMoeRunner,
-)
 from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (  # noqa: E501
     fp4_block_scale_moe_runner as moe,
 )
@@ -1911,71 +1908,6 @@ _QWEN4_EXP = dict(
 # The shapes each shipped target calls this entry with, by target directory
 # under `models/`. The entry's own `CELLS` are the op's whoever calls it.
 TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
-    "deepseek_v3/r1_0528_nvfp4__sm_10x__default": (
-        Cell(
-            why="deepseek default at tp2: all 256 experts, intermediate split 2 ways (1024)",
-            spec=dict(
-                tokens=64,
-                local_expert_offset=0,
-                local_num_experts=256,
-                **dict(Fp4BlockScaleMoeRunner.R1, intermediate=1024),
-            ),
-        ),
-        Cell(
-            why="deepseek default at tp4: all 256 experts, intermediate split 4 ways (512)",
-            spec=dict(
-                tokens=64,
-                local_expert_offset=0,
-                local_num_experts=256,
-                **dict(Fp4BlockScaleMoeRunner.R1, intermediate=512),
-            ),
-        ),
-        Cell(
-            why="deepseek default at tp8: all 256 experts, intermediate split 8 ways (256)",
-            spec=dict(
-                tokens=64,
-                local_expert_offset=0,
-                local_num_experts=256,
-                **dict(Fp4BlockScaleMoeRunner.R1, intermediate=256),
-            ),
-        ),
-        Cell(
-            why="deepseek default at ep8 (tp8 + ep8 and dep8): the last 32-wide window",
-            spec=dict(
-                tokens=64,
-                local_expert_offset=224,
-                local_num_experts=32,
-                **Fp4BlockScaleMoeRunner.R1,
-            ),
-        ),
-        Cell(
-            why="deepseek default at dep16: a 16-wide window",
-            spec=dict(
-                tokens=64,
-                local_expert_offset=112,
-                local_num_experts=16,
-                **Fp4BlockScaleMoeRunner.R1,
-            ),
-        ),
-        Cell(
-            why="deepseek default under static EPLB at dep4: the last 72 of 288 slots",
-            spec=dict(
-                tokens=64,
-                local_expert_offset=216,
-                local_num_experts=72,
-                **dict(Fp4BlockScaleMoeRunner.R1, num_experts=288),
-            ),
-        ),
-        Cell(
-            why="deepseek default under static EPLB at dep8: a 36-slot window of 288",
-            spec=dict(
-                tokens=64,
-                local_expert_offset=108,
-                local_num_experts=36,
-                **dict(Fp4BlockScaleMoeRunner.R1, num_experts=288),
-            ),
-        ),
-    ),
     "qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default": (
         Cell(
             why="qwen4_exp decode: one token over 512 experts, top-10 renormalized, H 2560 / I 640",
