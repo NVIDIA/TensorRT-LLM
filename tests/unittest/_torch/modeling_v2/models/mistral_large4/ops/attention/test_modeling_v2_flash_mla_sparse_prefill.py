@@ -400,3 +400,26 @@ def test_indices_past_kv_are_skipped_not_read() -> None:
     stale = torch.where(past == 2**31 - 1, -1, past)
     seen = op(q, full, stale, SCALE, torch.empty_like(out))
     assert bool(torch.isnan(seen).all(dim=-1).all()), "the stale rows were not read"
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        dict(rows=512, kv_len=[4096], new=[512], h_q=64, h_out=64, topk=2048),
+        dict(rows=512, kv_len=[300, 3076, 5186], new=[100, 411, 1], h_q=64, h_out=16, topk=2048),
+    ],
+    ids=["dep_64_heads", "three_requests_16_of_64"],
+)
+def test_kernel_output_without_out(spec) -> None:
+    """`out=None` returns the kernel's `[rows, h_q, 512]` output bitwise equal to the copy."""
+    q, kv, idx, out = _build(spec, 17)
+    want = op(q, kv, idx, SCALE, out)
+    with validating(op):
+        own = op(q, kv, idx, SCALE, None)
+    assert own.shape == (spec["rows"], spec["h_q"], 512) and own.dtype == torch.bfloat16
+    assert own.data_ptr() != out.data_ptr()
+    assert bool((_bits(own[:, : spec["h_out"]]) == _bits(want)).all())
+    rows = torch.arange(0, spec["rows"], 37, device="cuda")
+    ref = op.reference(q[rows], kv, idx[rows], SCALE, None)
+    assert ref.shape == (rows.numel(), spec["h_q"], 512)
+    _assert_close(own[rows, : spec["h_out"]], ref[:, : spec["h_out"]])
