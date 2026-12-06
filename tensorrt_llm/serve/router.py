@@ -52,6 +52,7 @@ COORDINATOR_FINISH_MAX_ATTEMPTS = 3
 COORDINATOR_FINISH_RETRY_DELAY_S = 0.1
 COORDINATOR_FINISH_TIMEOUT_S = 5.0
 COORDINATOR_FINISH_WORKERS = 16
+COORDINATOR_FINISH_BATCH_SIZE = 64
 COORDINATOR_FINISH_QUEUE_SIZE = 4096
 COORDINATOR_FINISH_DRAIN_TIMEOUT_S = 5.0
 # Backoff cap of a pooled /finish, which is retried until delivered (see _finish_async).
@@ -575,6 +576,11 @@ class Router(ABC):
         return None
 
     @property
+    def routing_key_is_cpu_bound(self) -> bool:
+        """Whether ``routing_key()`` does CPU-bound work and should run in a thread."""
+        return True
+
+    @property
     def session(self) -> aiohttp.ClientSession:
         if not self._session:
             self._session = aiohttp.ClientSession()
@@ -874,6 +880,10 @@ class LoadBalancingRouter(LoadBalancingMixin, Router):
             await self._unregister_request(request)
 
     # ---- coordinator delegation -------------------------------------------------
+
+    @property
+    def routing_key_is_cpu_bound(self) -> bool:
+        return self._use_tokens
 
     def routing_key(self, request: OpenAIRequest) -> dict[str, int]:
         """Return the request's load weight for coordinator-side placement."""
@@ -2445,6 +2455,10 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
     # and answers ROUTING_CONTENT_REQUIRED; the worker then repeats it with
     # content_routing_key(), so only those requests are hashed.
 
+    @property
+    def routing_key_is_cpu_bound(self) -> bool:
+        return self._follow_every_match
+
     def routing_key(self, request: OpenAIRequest):
         """The conversation_id (or None); no tokenization on the worker.
 
@@ -2617,6 +2631,9 @@ class CoordinatorDelegatingRouter(Router):
         from tensorrt_llm.serve.responses_utils import PeriodicLatencyLogger
         self._select_lat = PeriodicLatencyLogger(f"client.select[{role}]")
         self._finish_lat = PeriodicLatencyLogger(f"client.finish[{role}]")
+        self._finish_batch_lat = PeriodicLatencyLogger(
+            f"client.finish_batch[{role}]")
+        self._batch_finish_supported = True
 
     def __getattr__(self, name):
         # servers / prepare_servers / num_prepared_servers / start_server_monitoring
@@ -2706,10 +2723,12 @@ class CoordinatorDelegatingRouter(Router):
                               request: OpenAIRequest,
                               exclude_server: Optional[str] = None,
                               req_id: Optional[int] = None) -> tuple[str, dict]:
-        # routing_key() tokenizes + block-hashes the prompt (CPU-bound for
-        # kv_cache_aware); run it in a thread so it doesn't block the fleet worker
-        # event loop driving the concurrent streams.
-        key = await asyncio.to_thread(self._local.routing_key, request)
+        # Offload routing_key() to a worker thread only for routers that perform
+        # CPU-bound work (such as tokenization or block hashing).
+        if self._local.routing_key_is_cpu_bound:
+            key = await asyncio.to_thread(self._local.routing_key, request)
+        else:
+            key = self._local.routing_key(request)
         prediction_inputs = self._output_length_inputs(request)
         if prediction_inputs is not None and isinstance(key, dict):
             key[OUTPUT_LENGTH_KEY] = prediction_inputs
@@ -2893,11 +2912,89 @@ class CoordinatorDelegatingRouter(Router):
 
     async def _finish_worker(self) -> None:
         while True:
-            req_id, success = await self._finish_queue.get()
+            first = await self._finish_queue.get()
+            if not self.pooled and self._batch_finish_supported:
+                batch = [first]
+                while len(batch) < COORDINATOR_FINISH_BATCH_SIZE:
+                    try:
+                        batch.append(self._finish_queue.get_nowait())
+                    except asyncio.QueueEmpty:
+                        break
+                try:
+                    if len(batch) == 1:
+                        await self._finish_async(*batch[0])
+                    else:
+                        await self._finish_batch_async(batch)
+                finally:
+                    for _ in batch:
+                        self._finish_queue.task_done()
+            else:
+                req_id, success = first
+                try:
+                    await self._finish_async(req_id, success)
+                finally:
+                    self._finish_queue.task_done()
+
+    @staticmethod
+    async def _read_finish_error(resp: aiohttp.ClientResponse) -> Any:
+        raw_body = await resp.read()
+        try:
+            body = msgpack.unpackb(raw_body, raw=False)
+        except Exception:  # noqa: BLE001
+            body = raw_body.decode(errors="replace")
+        return body.get("error", body) if isinstance(body, dict) else body
+
+    async def _finish_batch_async(self, batch: list[tuple[int, bool]]) -> None:
+        """POST a batched ``/finish`` payload with retries and single-item fallback."""
+        _t0 = time.monotonic()
+        payload = msgpack.packb(
+            {
+                "role": self._role,
+                "items": [[rid, ok] for rid, ok in batch],
+            },
+            use_bin_type=True,
+        )
+        timeout_s = min(self._request_timeout_s, COORDINATOR_FINISH_TIMEOUT_S)
+        for attempt in range(1, COORDINATOR_FINISH_MAX_ATTEMPTS + 1):
             try:
-                await self._finish_async(req_id, success)
-            finally:
-                self._finish_queue.task_done()
+                async with self.session.post(f"{self._coordinator_url}/finish",
+                                             data=payload,
+                                             headers=_MSGPACK_HEADERS,
+                                             timeout=timeout_s) as resp:
+                    if resp.status == 400:
+                        error = await self._read_finish_error(resp)
+                        if self._batch_finish_supported:
+                            logger.warning(
+                                f"Disabling coordinator /finish batching after "
+                                f"HTTP 400 ({error}); falling back to per-item "
+                                f"/finish")
+                        self._batch_finish_supported = False
+                        for rid, ok in batch:
+                            await self._finish_async(rid, ok)
+                        return
+                    if resp.status != 200:
+                        error = await self._read_finish_error(resp)
+                        raise _CoordinatorFinishError(
+                            resp.status,
+                            f"coordinator /finish batch returned {resp.status}: {error}"
+                        )
+                self._finish_batch_lat.record(time.monotonic() - _t0)
+                return
+            except (aiohttp.ClientError, asyncio.TimeoutError,
+                    _CoordinatorFinishError) as e:
+                if attempt == COORDINATOR_FINISH_MAX_ATTEMPTS:
+                    logger.warning(
+                        f"CoordinatorDelegatingRouter finish batch "
+                        f"({len(batch)} items) failed after {attempt} "
+                        f"attempts: {e}")
+                    return
+                delay = COORDINATOR_FINISH_RETRY_DELAY_S * (2**min(
+                    attempt - 1, 16))
+                if attempt < COORDINATOR_FINISH_MAX_ATTEMPTS or attempt % 100 == 0:
+                    logger.warning(
+                        f"CoordinatorDelegatingRouter finish batch attempt "
+                        f"{attempt} failed: {e}; retrying")
+                await asyncio.sleep(delay)
 
     async def _finish_async(self, req_id: int, success: bool):
         """POST /finish with retries.
@@ -2927,13 +3024,7 @@ class CoordinatorDelegatingRouter(Router):
                         timeout=min(self._request_timeout_s,
                                     COORDINATOR_FINISH_TIMEOUT_S)) as resp:
                     if resp.status != 200:
-                        raw_body = await resp.read()
-                        try:
-                            body = msgpack.unpackb(raw_body, raw=False)
-                        except Exception:  # noqa: BLE001
-                            body = raw_body.decode(errors="replace")
-                        error = body.get("error", body) if isinstance(
-                            body, dict) else body
+                        error = await self._read_finish_error(resp)
                         raise _CoordinatorFinishError(
                             resp.status,
                             f"coordinator /finish returned {resp.status}: {error}"
