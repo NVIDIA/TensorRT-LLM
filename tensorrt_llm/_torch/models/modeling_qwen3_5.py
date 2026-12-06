@@ -310,6 +310,10 @@ class Qwen35ConfigCompat:
         Qwen3.5 nests these inside a rope_parameters dict and uses rope_type
         instead of type in rope_scaling.  Qwen3NextConfig expects them as
         top-level fields with rope_scaling.type.
+
+        With mRoPE keys the type is "mrope". A "yarn" rope_type is kept next
+        to it, because YaRN scales the mRoPE frequencies and
+        compute_yarn_parameters turns it on from rope_type.
         """
         rope_parameters = dict(text_config.pop("rope_parameters", {}) or {})
         rope_scaling = dict(text_config.get("rope_scaling") or {})
@@ -328,7 +332,10 @@ class Qwen35ConfigCompat:
             )
             if has_mrope:
                 rope_scaling["type"] = "mrope"
-                rope_scaling.pop("rope_type", None)
+                # Dropping "yarn" here would turn YaRN off without an error,
+                # and prompts past the native context would still be accepted.
+                if rope_scaling.get("rope_type") != "yarn":
+                    rope_scaling.pop("rope_type", None)
             elif "type" not in rope_scaling and "rope_type" in rope_scaling:
                 rope_type = rope_scaling.pop("rope_type")
                 # "default" means standard RoPE (no scaling) — don't set
