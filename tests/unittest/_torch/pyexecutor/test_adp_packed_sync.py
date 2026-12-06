@@ -48,6 +48,7 @@ from tensorrt_llm._torch.pyexecutor import py_executor as executor_module
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter, RankState
 
 pytestmark = pytest.mark.cpu_only
@@ -272,6 +273,26 @@ def test_loop_head_steady_state_is_one_gather_and_stashes_rank_states():
         assert [s.num_active_requests for s in states] == [2, 1]
         assert [s.num_active_tokens for s in states] == [8, 10]
         assert all(isinstance(s, RankState) for s in states)
+
+
+def test_loop_head_held_lane_shares_retirement_hint():
+    group = _FakeGroup(2)
+    executors = [_make_executor(group, rank, active_requests=[]) for rank in range(2)]
+    batch = ScheduledRequests()
+    batch.append_generation_request(_req(42))
+    executors[1]._hold_overlap_request_ids(batch)
+
+    _run_loop_head(group, executors)
+
+    for rank, engine in enumerate(executors):
+        assert group.ops[rank] == ["allgather_ints"]
+        pending_hints = [
+            state.num_pending_request_id_releases for state in engine._prefetched_rank_states
+        ]
+        assert pending_hints == [
+            0,
+            1,
+        ]
 
 
 def test_loop_head_error_vote_runs_legacy_handler_on_every_rank():

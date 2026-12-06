@@ -638,9 +638,9 @@ def _worker(args: argparse.Namespace) -> None:
     executor.canceled_req_ids = []
     if rank == 0:
         executor.executor_request_queue = Mock(
-            spec=["release_request_id", "has_reserved_request_ids"]
+            spec=["release_request_id", "has_dequeued_request_ids"]
         )
-        executor.executor_request_queue.has_reserved_request_ids.return_value = True
+        executor.executor_request_queue.has_dequeued_request_ids.return_value = True
     world.Barrier()
     if rank == 1 and not context_first:
         _record(directory, f"{role}.1.blocked", state="MPI_Barrier")

@@ -7870,7 +7870,9 @@ class PyExecutor:
             num_pending_request_id_releases=len(
                 self._pending_request_id_releases) +
             len(self._cp_ready_request_id_releases) +
-            len(getattr(self, "_overlap_deferred_request_id_releases", {})),
+            len(getattr(self, "_overlap_deferred_request_id_releases", {})) +
+            int(not self.active_requests
+                and bool(getattr(self, "_overlap_request_id_holds", {}))),
             local_request_id_releases=(tuple(self._pending_request_id_releases)
                                        if self.dist.cp_size > 1 else ()))
         any_error = any(vector[0] > 0 for vector in vectors)
@@ -11297,8 +11299,11 @@ class PyExecutor:
                     len(self._pending_request_id_releases) +
                     len(self._cp_ready_request_id_releases) + len(
                         getattr(self, "_overlap_deferred_request_id_releases",
-                                {})) + (len(self._cp_retired_request_ids)
-                                        if self.dist.cp_size > 1 else 0),
+                                {})) +
+                    int(not active_requests and bool(
+                        getattr(self, "_overlap_request_id_holds", {}))) +
+                    (len(self._cp_retired_request_ids)
+                     if self.dist.cp_size > 1 else 0),
                     local_request_id_releases=(tuple(
                         self._pending_request_id_releases) if self.dist.cp_size
                                                > 1 else ()))
@@ -11373,18 +11378,16 @@ class PyExecutor:
                 for state in all_rank_states)
             request_id_vote_needed = (self.dist.pp_size > 1
                                       and pending_request_id_releases)
-            if self.dist.pp_size > 1:
-                pending_request_id_releases |= bool(
-                    self._overlap_request_id_holds)
         else:
             root_has_unfinished_id = (
                 self.dist.world_size > 1 and self.dist.rank == 0
                 and not total_num_live_requests and not len(waiting_queue)
-                and self.executor_request_queue.has_reserved_request_ids())
+                and self.executor_request_queue.has_dequeued_request_ids())
             pending_request_id_releases = replica_retirement_pending or bool(
                 getattr(self, "_overlap_deferred_request_id_releases",
-                        {})) or root_has_unfinished_id or bool(
-                            self._overlap_request_id_holds)
+                        {})) or bool(
+                            getattr(self, "_overlap_request_id_holds",
+                                    {})) or root_has_unfinished_id
             request_id_vote_needed = (self.dist.world_size > 1
                                       and (replica_retirement_pending
                                            or root_has_unfinished_id))

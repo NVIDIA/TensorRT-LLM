@@ -148,6 +148,7 @@ class ExecutorRequestQueue:
         self.enable_iter_perf_stats = enable_iter_perf_stats
         self.start_times = {}
         self._inflight_request_ids: set[int] = set()
+        self._dequeued_request_ids: set[int] = set()
         self._remaining_request_ids: dict[int, set[int]] = {}
         self._parent_request_ids: dict[int, int] = {}
         self._next_admission_id = 0
@@ -479,6 +480,7 @@ class ExecutorRequestQueue:
             if not remaining:
                 self._remaining_request_ids.pop(parent_id)
                 self._inflight_request_ids.discard(parent_id)
+                self._dequeued_request_ids.discard(parent_id)
                 self._admission_ids.pop(parent_id, None)
 
     def release_remaining_request_ids_at_shutdown(self) -> set[int]:
@@ -492,6 +494,7 @@ class ExecutorRequestQueue:
                 raise RuntimeError("Cannot release request IDs before shutdown")
             remaining_ids = self._inflight_request_ids.copy()
             self._inflight_request_ids.clear()
+            self._dequeued_request_ids.clear()
             self._remaining_request_ids.clear()
             self._parent_request_ids.clear()
             self._admission_ids.clear()
@@ -672,24 +675,28 @@ class ExecutorRequestQueue:
         except queue.Empty:
             pass
 
-        if not wait_for_batch or self.batch_wait_timeout_ms == 0:
-            return items
+        if wait_for_batch and self.batch_wait_timeout_ms and len(
+                items) < self.max_batch_size:
+            deadline = time.monotonic() + self.batch_wait_timeout_ms / 1000.0
+            while len(items) < self.max_batch_size:
+                remaining_timeout = deadline - time.monotonic()
 
-        if len(items) >= self.max_batch_size:
-            return items
+                if remaining_timeout <= 0:
+                    break
 
-        deadline = time.monotonic() + self.batch_wait_timeout_ms / 1000.0
-        while len(items) < self.max_batch_size:
-            remaining_timeout = deadline - time.monotonic()
+                try:
+                    item = self.request_queue.get(timeout=remaining_timeout)
+                    items.append(item)
+                except queue.Empty:
+                    break
 
-            if remaining_timeout <= 0:
-                break
-
-            try:
-                item = self.request_queue.get(timeout=remaining_timeout)
-                items.append(item)
-            except queue.Empty:
-                break
+        if items:
+            with self.enqueue_lock:
+                for item in items:
+                    if (isinstance(item, RequestQueueItem)
+                            and item.is_normal_request
+                            and item.id in self._remaining_request_ids):
+                        self._dequeued_request_ids.add(item.id)
 
         return items
 
@@ -719,9 +726,10 @@ class ExecutorRequestQueue:
     def get_request_queue_size(self) -> int:
         return self.request_queue.qsize()
 
-    def has_reserved_request_ids(self) -> bool:
+    def has_dequeued_request_ids(self) -> bool:
+        """Whether a dequeued admission still owns an ID."""
         with self.enqueue_lock:
-            return bool(self._inflight_request_ids)
+            return bool(self._dequeued_request_ids)
 
     def get_request_queue(self) -> queue.Queue[RequestQueueItem]:
         return self.request_queue

@@ -155,16 +155,23 @@ def test_batch_reserves_supplied_ids_before_allocating_local_and_child_ids(
 def test_repeated_parent_retirement_keeps_child_reservation(
         integration_queue: ExecutorRequestQueue) -> None:
     parent_id = 1 << 40
+    assert not integration_queue.has_dequeued_request_ids()
     integration_queue.enqueue_request(
         _native_request(parent_id, num_return_sequences=2))
-    (child_id, ) = integration_queue.request_queue.get_nowait().child_req_ids
+    assert not integration_queue.has_dequeued_request_ids()
+    (item, ) = integration_queue.get_from_request_queue(datetime.timedelta(0),
+                                                        wait_for_batch=False)
+    (child_id, ) = item.child_req_ids
+    assert integration_queue.has_dequeued_request_ids()
 
     integration_queue.release_request_id(parent_id)
     integration_queue.release_request_id(parent_id)
+    assert integration_queue.has_dequeued_request_ids()
     with pytest.raises(ValueError, match="already in use"):
         integration_queue.enqueue_request(_native_request(parent_id))
 
     integration_queue.release_request_id(child_id)
+    assert not integration_queue.has_dequeued_request_ids()
     assert integration_queue._inflight_request_ids == set()
     assert integration_queue._remaining_request_ids == {}
     assert integration_queue._parent_request_ids == {}
@@ -421,11 +428,12 @@ def test_enqueue_request_after_shutdown(executor_queue):
 
 def test_shutdown_releases_parent_and_child_request_ids(integration_queue):
     request_id = 1 << 40
-    assert not integration_queue.has_reserved_request_ids()
     integration_queue.enqueue_request(
         _native_request(request_id, num_return_sequences=2))
-    assert integration_queue.has_reserved_request_ids()
-    (child_id, ) = integration_queue.request_queue.get_nowait().child_req_ids
+    (item, ) = integration_queue.get_from_request_queue(datetime.timedelta(0),
+                                                        wait_for_batch=False)
+    (child_id, ) = item.child_req_ids
+    assert integration_queue.has_dequeued_request_ids()
 
     with pytest.raises(RuntimeError, match="before shutdown"):
         integration_queue.release_remaining_request_ids_at_shutdown()
@@ -436,7 +444,7 @@ def test_shutdown_releases_parent_and_child_request_ids(integration_queue):
         request_id, child_id
     }
     assert integration_queue._inflight_request_ids == set()
-    assert not integration_queue.has_reserved_request_ids()
+    assert not integration_queue.has_dequeued_request_ids()
     assert integration_queue._remaining_request_ids == {}
     assert integration_queue._parent_request_ids == {}
     assert integration_queue._admission_ids == {}
