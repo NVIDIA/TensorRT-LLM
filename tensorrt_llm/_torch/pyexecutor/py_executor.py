@@ -4165,16 +4165,24 @@ class PyExecutor:
         return req_stats
 
     def _update_iter_stats(
-            self,
-            stats,
-            iter_latency_ms,
-            num_completed_requests,
-            scheduled_batch,
-            micro_batch_id,
-            scheduled_batch_stats: Optional[ScheduledBatchStats] = None,
-            consume_deltas: bool = True,
-            current_batch: Optional[ScheduledRequests] = None
+        self,
+        stats,
+        iter_latency_ms,
+        num_completed_requests,
+        scheduled_batch,
+        micro_batch_id,
+        scheduled_batch_stats: Optional[ScheduledBatchStats] = None,
+        consume_deltas: bool = True,
+        current_batch: Optional[ScheduledRequests] = None,
+        completed_before_update: Optional[List[LlmRequest]] = None
     ) -> IterationStats:
+        """Fill in ``stats`` for ``scheduled_batch``.
+
+        ``completed_before_update`` lists the batch's requests that were
+        already complete when the sampler updated the batch
+        (``SampleState.completed_before_update``); they do not enter its
+        speculative-decoding stats.
+        """
         stats.iter_latency_ms = iter_latency_ms
         scheduled_batch_stats = (scheduled_batch_stats or ScheduledBatchStats())
 
@@ -4305,11 +4313,23 @@ class PyExecutor:
             total_draft_tokens = 0
             total_accepted_tokens = 0
             num_requests_with_draft = 0
+            # Requests that were complete when the sampler updated this batch
+            # were not verified in it: the samplers skip them, so their
+            # acceptance counts are still those of an earlier step. With the
+            # overlap scheduler, the batch launched while a request's final
+            # step is processed still holds that request.
+            unverified_request_ids = {
+                req.py_request_id
+                for req in completed_before_update
+            } if completed_before_update else None
 
             # Aggregate stats from all generation requests
             for req in scheduled_batch.generation_requests:
                 # exclude attention dp dummy / CUDA Graph padding requests from AL calculation
                 if getattr(req, 'is_dummy', False):
+                    continue
+                if (unverified_request_ids
+                        and req.py_request_id in unverified_request_ids):
                     continue
                 draft_len = getattr(req, 'num_draft_tokens', 0)
                 py_draft_tokens = getattr(req, 'py_draft_tokens', None)
@@ -4834,13 +4854,17 @@ class PyExecutor:
                 and self.enable_iter_perf_stats) else None
         self._pending_close_out_requests = []
 
-        stats = self._update_iter_stats(batch_state.iter_stats,
-                                        iter_latency_ms,
-                                        num_completed_requests,
-                                        batch_state.scheduled_requests,
-                                        micro_batch_id,
-                                        batch_state.scheduled_batch_stats,
-                                        current_batch=current_batch)
+        sample_state = batch_state.sample_state
+        stats = self._update_iter_stats(
+            batch_state.iter_stats,
+            iter_latency_ms,
+            num_completed_requests,
+            batch_state.scheduled_requests,
+            micro_batch_id,
+            batch_state.scheduled_batch_stats,
+            current_batch=current_batch,
+            completed_before_update=(None if sample_state is None else
+                                     sample_state.completed_before_update))
         if self.enable_attention_dp:
             self._adp_iter_stats.queue(
                 stats,
@@ -13749,6 +13773,15 @@ class PyExecutor:
                          resource_manager: Optional[ResourceManager] = None):
         """Apply sampled results and route sampling errors to the executor."""
         try:
+            if (self.enable_iter_perf_stats
+                    and self.model_engine.spec_config is not None):
+                # The samplers skip the requests that are already complete;
+                # _update_iter_stats leaves them out of this batch's
+                # speculative-decoding stats.
+                sample_state.completed_before_update = [
+                    request for request in sample_state.requests
+                    if request.state == LlmRequestState.GENERATION_COMPLETE
+                ]
             self.sampler.update_requests(sample_state, resource_manager)
             self._accumulate_spec_dec_stats(sample_state)
         except Exception as e:

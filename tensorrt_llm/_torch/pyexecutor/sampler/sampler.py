@@ -116,6 +116,13 @@ class SampleState(Generic[GenericSampleStateTensorsHost, GenericSampleStateTenso
     host: Optional[GenericSampleStateTensorsHost] = None
     sampler_event: Optional[SamplerEvent] = None
     runtime_draft_len: Optional[int] = None
+    # The requests of `requests` that were already GENERATION_COMPLETE when
+    # update_requests ran on this state. The samplers skip such requests, so
+    # their per-step fields (py_num_accepted_draft_tokens, py_draft_tokens)
+    # still describe an earlier step. Recorded by PyExecutor._update_requests
+    # when iteration stats are enabled with speculative decoding; None
+    # otherwise.
+    completed_before_update: Optional[list[LlmRequest]] = None
 
 
 # Generic bounds not supported, https://github.com/python/typing/issues/548
