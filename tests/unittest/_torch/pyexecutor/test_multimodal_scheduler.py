@@ -1563,6 +1563,8 @@ def _make_v2_multimodal_scheduler(
 ) -> tuple[MultimodalScheduler, dict[int, int]]:
     kv_allocated = {}
     manager = Mock(spec=KVCacheManagerV2)
+    manager.mapping = Mapping()
+    manager.has_cache_tier_below_gpu = True
     manager.kv_connector_manager = None
     manager.context_replay_tokens.return_value = None
     manager.can_share_inflight_prefix = False
