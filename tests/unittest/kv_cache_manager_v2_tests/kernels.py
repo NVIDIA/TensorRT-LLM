@@ -386,6 +386,19 @@ class ValueBatch:
         token_offset: int,
         token_count: int,
     ) -> None:
+        """Append a fill/check task for one page slice, splitting if needed to fit the payload.
+
+        Args:
+            address: Base device address of the first token in head 0 for this task.
+            values_per_head: Number of 16-byte `Value` entries per token in one head.
+            num_heads: Number of attention heads stored in the page.
+            page_tokens: Token stride per head in the page (`maxNumTokens`).
+            layer: Layer index encoded into each `Value`.
+            buffer: Buffer index within the layer encoded into each `Value`.
+            beam: Beam index encoded into each `Value`.
+            token_offset: Start index in `source_tokens` for the task's tokens.
+            token_count: Number of consecutive tokens to fill or check.
+        """
         # A very wide page can span multiple launches. Each head still uses the
         # original page stride, and the next task starts at the next token.
         token_size = self._tokens.itemsize
