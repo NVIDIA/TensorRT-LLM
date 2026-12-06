@@ -44,6 +44,61 @@ def _gpu_lo_cut(
     return None
 
 
+def reuse_fit_cut(
+    manager: "KVCacheManagerV2", kv_cache: object, prompt_tokens: int
+) -> Optional[int]:
+    """When resume failed because active requests hold gpu.lo, trim incoming low-level reuse to the slots currently
+    available in gpu.lo if gpu.hi has room to recompute the rest; None otherwise."""
+    capacity = getattr(manager, "_cache_levels_capacity", None)
+    if capacity is None:
+        return None
+    reused = int(kv_cache.num_committed_tokens)
+    per_block = int(manager.tokens_per_block)
+    if reused <= 0 or per_block <= 0:
+        return None
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
+
+    native, hot, level1 = manager.impl, CacheLevel(0), CacheLevel(capacity.level1)
+    pools0 = native.get_life_cycle_pool_group_indices(hot)
+    pools1 = native.get_life_cycle_pool_group_indices(level1)
+    stats0 = native.get_storage_statistics(hot)
+    stats1 = native.get_storage_statistics(level1)
+    blocks = -(-reused // per_block)
+    prompt_blocks = -(-int(prompt_tokens) // per_block)
+    best_cut: Optional[int] = None
+    for layer_group in range(len(pools1)):
+        if not native.is_read_in_place_layer_group(layer_group):
+            continue
+        st1 = stats1[int(pools1[layer_group])]
+        avail1 = int(st1.free) + int(st1.evictable)
+        if int(st1.total) <= avail1:
+            continue
+        levels = kv_cache.get_page_info(layer_group)["level"][:blocks].tolist()
+        incoming_levels = {
+            level
+            for level in set(levels)
+            if level > 0
+            and level != capacity.level1
+            and int(native.return_level(CacheLevel(level), layer_group)) == capacity.level1
+        }
+        if not incoming_levels:
+            continue
+        in_level1 = sum(1 for level in levels if level == capacity.level1)
+        budget1 = max(0, avail1 - in_level1)
+        incoming = [block for block, level in enumerate(levels) if level in incoming_levels]
+        if len(incoming) <= budget1:
+            continue
+        cut_block = incoming[budget1]
+        st0 = stats0[int(pools0[layer_group])]
+        avail0 = int(st0.free) + int(st0.evictable)
+        if avail0 < (prompt_blocks - cut_block) + 1:
+            return None
+        cut_tokens = cut_block * per_block
+        if best_cut is None or cut_tokens < best_cut:
+            best_cut = cut_tokens
+    return best_cut if best_cut is not None and best_cut < reused else None
+
+
 def reuse_cut(manager: "KVCacheManagerV2", kv_cache: object) -> Optional[int]:
     """The number of tokens the reuse of ``kv_cache`` has to be cut to, or None when it may stay as it is."""
     native = manager.impl

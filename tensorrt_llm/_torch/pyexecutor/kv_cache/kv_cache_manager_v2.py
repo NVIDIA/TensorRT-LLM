@@ -7910,6 +7910,18 @@ class KVCacheManagerV2(BaseResourceManager):
                 # slots are reserved for local prefill.
                 kv_cache.enable_swa_scratch_reuse = False
             if not self._resume_context_cache(req, kv_cache):
+                if (
+                    pending is not None
+                    and req.py_request_id in pending
+                    and not req.is_disagg_generation_init_state
+                    and not self.is_estimating_kv_cache
+                ):
+                    from tensorrt_llm._torch.pyexecutor.kv_cache.levels.reuse import reuse_fit_cut
+
+                    fit_cut = reuse_fit_cut(self, kv_cache, len(req.get_tokens(0)))
+                    if fit_cut is not None:
+                        self._remove_kv_cache(req.py_request_id)
+                        return self.prepare_context_cache(req, fit_cut)
                 return None
             if pending:
                 pending.discard(req.py_request_id)
