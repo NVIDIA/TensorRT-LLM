@@ -9,6 +9,11 @@ dep16 shares: attention DP over the 16 ranks. A rank holds the whole attention a
 weights; only the routed experts are split, EP16 (56 whole experts per rank). The LM head is
 the shell's, whole.
 
+A static expert placement (``moe_config.load_balancer``) names the checkpoint expert of every
+global expert slot of a MoE layer; rank ``r`` holds slots ``[56 r, 56 r + 56)``. The router's
+weight rows and score-correction bias are read in slot order, so the routing names slots and
+the kernels run unchanged.
+
 ``load`` asserts coverage both ways: every core parameter (the ``core.w`` table) is written
 exactly once, the shell's only parameter is the LM head, and every checkpoint key is consumed or
 an expected leftover (the vision tower and projector on a server that builds no tower, the other
@@ -21,15 +26,16 @@ import glob
 import json
 import os
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Any, Callable, Iterator, NamedTuple
+from typing import Any, Callable, Iterator, Mapping, NamedTuple
 
 import torch
 from safetensors import safe_open
 from torch import nn
 
 from ..config import modelopt_nvfp4_mismatch
+from ..routing import static_placement_mismatch
 
 #: The LM head's checkpoint key (the shell's lm_head; load fills it).
 CKPT_LM_HEAD = "language_model.lm_head.weight"
@@ -112,6 +118,9 @@ class Dims(NamedTuple):
     # composite config has a vision config and the server is not text-only (``disable_mm_encoder``).
     # Both roles of this layout can run context steps.
     vision: bool = False
+    # The static expert placement (``moe_config.load_balancer``): MoE layer -> the checkpoint expert
+    # of each global slot, for the layers it places off the identity.
+    expert_placement: Mapping[int, tuple[int, ...]] = MappingProxyType({})
 
 
 @dataclass(frozen=True)
@@ -301,7 +310,7 @@ def dims(core: Any) -> Dims:
     assert m.enable_attention_dp and m.cp_size == 1, "dep16 runs attention DP without CP"
     cfg = _text_config(mc.pretrained_config)
     levers = getattr(core, "levers", None)  # modeling.py's _Levers: the stacked rows' layout
-    return _dims(
+    d = _dims(
         cfg,
         mc.torch_dtype,
         role=core.role,
@@ -312,11 +321,36 @@ def dims(core: Any) -> Dims:
         helix_cp=1,
         helix_cp_rank=0,
         moe=m,
-    )._replace(
+    )
+    return d._replace(
         draft_context_kv_only=_draft_context_kv_only(mc, core.role),
         draft_q_a_kv_a_fused=bool(getattr(levers, "draft_q_a_kv_a_fused", False)),
         vision=_vision(core),
+        expert_placement=expert_placement(getattr(mc, "moe_load_balancer", None), d),
     )
+
+
+def expert_placement(config: Any, d: Dims) -> Mapping[int, tuple[int, ...]]:
+    """Each MoE layer's slot -> expert table from ``config``, for layers placed off the identity.
+
+    Raises ``ValueError`` for a non-static placement or a non-permutation, ``KeyError`` for a
+    missing layer."""
+    if config is None or getattr(config, "initial_global_assignments", None) is None:
+        return MappingProxyType({})
+    if (why := static_placement_mismatch(config, d.num_experts)) is not None:
+        raise ValueError(why)
+    identity = tuple(range(d.num_experts))
+    placement = {}
+    for i in d.moe_layers:
+        slot_experts = tuple(int(e) for e in config.get_layer_initial_global_assignments(i))
+        if sorted(slot_experts) != list(identity):
+            raise ValueError(
+                f"moe_config.load_balancer: layer {i} is not a permutation of the "
+                f"{d.num_experts} experts"
+            )
+        if slot_experts != identity:
+            placement[i] = slot_experts
+    return MappingProxyType(placement)
 
 
 # --- the table and the passes over it ---
@@ -901,8 +935,43 @@ def _w1_mxfp8(
     )
 
 
+#: The rows whose outputs are per routed expert: they follow the expert placement's slot order.
+_W1_ROUTER_ROWS = ("moe_router", "moe_router_bias")
+
+
+def _w1_slot_rows(inner: Callable | None, slot_experts: tuple[int, ...]) -> Callable:
+    """``inner``, then the per-expert rows in slot order: row ``s`` is expert ``slot_experts[s]``'s."""
+
+    def transform(t: torch.Tensor, core: Any) -> torch.Tensor:
+        t = t if inner is None else inner(t, core)
+        return t[torch.as_tensor(slot_experts, device=t.device)]
+
+    return transform
+
+
 def w1_rows(d: Dims) -> tuple[W, ...]:
-    """Return the dense rows at this rank's share."""
+    """The dense rows at this rank's share, a placed layer's router and bias rows in slot order."""
+    rows = _w1_rows_by_expert(d)
+    if not d.expert_placement:
+        return rows
+    out = []
+    for row in rows:
+        if row.name not in _W1_ROUTER_ROWS:
+            out.append(row)
+            continue
+        layers = row.layer_indices(d)
+        unplaced = tuple(i for i in layers if i not in d.expert_placement)
+        if unplaced:
+            out.append(replace(row, layers=lambda _d, kept=unplaced: kept))
+        for i in layers:
+            if i in d.expert_placement:
+                slot_order = _w1_slot_rows(row.transform, d.expert_placement[i])
+                out.append(replace(row, layers=lambda _d, i=i: (i,), transform=slot_order))
+    return tuple(out)
+
+
+def _w1_rows_by_expert(d: Dims) -> tuple[W, ...]:
+    """The dense rows at this rank's share, the router's outputs in expert order."""
     kda, mla, moe = _w1_kda_layers, _w1_mla_layers, _w1_moe_layers
     fp32 = torch.float32
     kda_rows = _w1_rows(_w1_kda_channels)
@@ -1203,6 +1272,17 @@ def _expert_layers(d: Dims) -> tuple[int, ...]:
     return d.moe_layers
 
 
+def _slot_expert(d: Dims, i: int, slot: int) -> int:
+    """The checkpoint expert global slot ``slot`` of MoE layer ``i`` holds."""
+    slot_experts = d.expert_placement.get(i)
+    return slot if slot_experts is None else slot_experts[slot]
+
+
+def _window_experts(d: Dims, i: int) -> list[int]:
+    """The checkpoint experts of this rank's slots of MoE layer ``i``, in slot order."""
+    return [_slot_expert(d, i, d.expert_offset + s) for s in range(d.local_experts)]
+
+
 def _expert_check(d: Dims) -> None:
     """Fail unless ``d`` is the split this table is written for, at widths with no padding."""
     problems = []
@@ -1391,12 +1471,13 @@ def _shared_expert_cols(per_col: int) -> Callable[[Dims], Cut]:
 
 
 def _expert_window(*parts: tuple[str, str]) -> Callable[[Dims, int], list]:
-    """One source per expert of this rank's EP window; several ``parts`` go together."""
+    """One source per slot of this rank's EP window, the checkpoint expert it holds; several
+    ``parts`` go together."""
 
     def build(d: Dims, i: int) -> list:
         out = []
-        for local in range(d.local_experts):
-            keys = tuple(_expert_key(i, d.expert_offset + local, w, kind) for w, kind in parts)
+        for local, e in enumerate(_window_experts(d, i)):
+            keys = tuple(_expert_key(i, e, w, kind) for w, kind in parts)
             out.append((keys if len(keys) > 1 else keys[0], (local,)))
         return out
 
@@ -1406,14 +1487,11 @@ def _expert_window(*parts: tuple[str, str]) -> Callable[[Dims, int], list]:
 def _expert_scalars(*parts: tuple[str, str], every_expert: bool) -> Callable[[Dims, int], list]:
     """One source for the whole destination: the ``parts`` scalars, part by part.
 
-    Of every routed expert, or of this rank's window.
+    Of every routed expert, or of this rank's window in slot order.
     """
 
     def build(d: Dims, i: int) -> list:
-        if every_expert:
-            experts = range(d.num_experts)
-        else:
-            experts = range(d.expert_offset, d.expert_offset + d.local_experts)
+        experts = range(d.num_experts) if every_expert else _window_experts(d, i)
         return [(tuple(_expert_key(i, e, w, kind) for w, kind in parts for e in experts), None)]
 
     return build
@@ -1576,17 +1654,17 @@ def w2_rows(d: Dims) -> tuple[W, ...]:
 def w2_offwindow_keys(core: Any, weights: Any) -> set[str]:
     """Return the expert keys this rank leaves unread: the other ranks' experts.
 
-    For each routed expert outside this rank's EP window, every key but ``input_scale`` (read on
+    For each routed expert this rank's slots do not hold, every key but ``input_scale`` (read on
     every rank). Predicted from the layout; ``weights`` is not read.
     """
     del weights
     d = dims(core)
-    window = range(d.expert_offset, d.expert_offset + d.local_experts)
+    held = {i: set(_window_experts(d, i)) for i in d.moe_layers}
     return {
         _expert_key(i, e, w, kind)
         for i in d.moe_layers
         for e in range(d.num_experts)
-        if e not in window
+        if e not in held[i]
         for w in ("w1", "w2", "w3")
         for kind in _EXPERT_OFFWINDOW_KINDS
     }

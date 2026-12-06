@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import importlib
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -280,3 +281,122 @@ def test_dep16_keeps_target_and_draft_projections_bf16(monkeypatch, role):
     for i in range(weights.DRAFT_SHAPE["num_hidden_layers"]):
         for projection in ("o", "gate_up", "down"):
             assert params[f"d_l{i}_{projection}"].dtype == torch.bfloat16
+
+
+def _shifted_placement(layers=_LAYERS["moe"], shift: int = 7):
+    """A static expert placement of ``layers``: layer ``i``'s slot ``s`` holds expert
+    ``(s + shift * i) % 896``."""
+    from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
+
+    return MoeLoadBalancerConfig(
+        num_slots=_EXPERTS,
+        initial_global_assignments={
+            i: [(s + shift * i) % _EXPERTS for s in range(_EXPERTS)] for i in layers
+        },
+    )
+
+
+def _experts(source) -> list[int]:
+    return [int(re.search(r"\.experts\.(\d+)\.", key).group(1)) for key in _keys(source)]
+
+
+def _sources(W, core, rows) -> dict:
+    """Each destination's sources as data: (keys, index, cut)."""
+    return {
+        name: [(_keys(key), index, cut) for key, index, cut, _ in sources]
+        for name, sources in W.manifest(core, rows).items()
+    }
+
+
+@pytest.mark.parametrize("rank", [0, 15])
+def test_dep16_expert_placement_fills_each_slot(snapshot, rank):
+    """Under a static expert placement each slot of the rank's window reads the expert the
+    placement names, the per-slot scalars list the window in slot order, the router's and its
+    bias's outputs follow the slots, and every checkpoint key is read or a predicted leftover."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_107__dep16 import (
+        weights as W,
+    )
+
+    placement = _shifted_placement()
+    core = weights_core(W.dims, "dep16", "generation", rank, moe_load_balancer=placement)
+    d = core.dims
+    assert set(d.expert_placement) == set(_LAYERS["moe"])
+    manifest = W.manifest(core, (*W.w1_rows(d), *W.w2_rows(d)))
+    by_expert = {row.name: row for row in W._w1_rows_by_expert(d)}
+    for i in _LAYERS["moe"]:
+        slot_experts = placement.initial_global_assignments[i]
+        window = slot_experts[d.expert_offset : d.expert_offset + d.local_experts]
+        for name, sources in manifest.items():
+            if not name.startswith(f"w.l{i}_moe_fc"):
+                continue
+            for key, index, _, _ in sources:
+                experts = _experts(key)
+                if index is not None:
+                    assert set(experts) == {window[index[0]]}, (name, index)
+                elif len(experts) % _EXPERTS:
+                    assert experts == window * (len(experts) // d.local_experts), name
+        for row, shape in (("moe_router", (_EXPERTS, 8)), ("moe_router_bias", (_EXPERTS,))):
+            ((_, _, _, transform),) = manifest[f"w.l{i}_{row}"]
+            src = torch.randn(shape)
+            want = by_expert[row].transform(src, core) if by_expert[row].transform else src
+            assert torch.equal(transform(src, core), want[torch.tensor(slot_experts)]), (i, row)
+    consumed = {W.CKPT_LM_HEAD}
+    for sources in manifest.values():
+        for key, _, _, _ in sources:
+            consumed.update(_keys(key))
+    leftover = set(snapshot) - consumed
+    expected = W.expected_unconsumed(core, snapshot)
+    assert leftover == expected, (sorted(leftover - expected)[:5], sorted(expected - leftover)[:5])
+
+
+def test_dep16_identity_placement_loads_as_without_one():
+    """An identity placement places no layer, and the table reads exactly what it reads without a
+    load balancer configuration."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_107__dep16 import (
+        weights as W,
+    )
+
+    plain = weights_core(W.dims, "dep16", "generation", 3)
+    identity = weights_core(
+        W.dims, "dep16", "generation", 3, moe_load_balancer=_shifted_placement(shift=0)
+    )
+    assert not identity.dims.expert_placement
+    assert identity.dims == plain.dims
+    rows = (*W.w1_rows(plain.dims), *W.w2_rows(plain.dims))
+    assert _sources(W, identity, rows) == _sources(W, plain, rows)
+
+
+@pytest.mark.parametrize(
+    "fields, error, named",
+    [
+        (dict(layer_updates_per_iter=1), ValueError, "layer_updates_per_iter=1"),
+        (dict(num_slots=1024), ValueError, "num_slots=1024"),
+        (
+            dict(initial_global_assignments={i: [0] * _EXPERTS for i in _LAYERS["moe"]}),
+            ValueError,
+            "layer 1 is not a permutation",
+        ),
+        (
+            dict(initial_global_assignments={i: list(range(_EXPERTS)) for i in (2, 3)}),
+            KeyError,
+            "layer_idx 1 not found",
+        ),
+    ],
+    ids=["online", "redundant-slots", "not-a-permutation", "missing-layer"],
+)
+def test_dep16_expert_placement_refusals(fields, error, named):
+    """The loader refuses a configuration routing refuses (a direct construction bypasses it)."""
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_107__dep16 import (
+        weights as W,
+    )
+    from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
+
+    config = MoeLoadBalancerConfig(
+        **{
+            "num_slots": _EXPERTS,
+            "initial_global_assignments": _shifted_placement().initial_global_assignments,
+            **fields,
+        }
+    )
+    with pytest.raises(error, match=re.escape(named)):
+        weights_core(W.dims, "dep16", "generation", 0, moe_load_balancer=config)
