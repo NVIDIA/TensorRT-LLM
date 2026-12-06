@@ -890,7 +890,13 @@ class TestServingChatTemplateGather:
         item_order = [{"modality": "image", "index": 0, "placeholder": "<image>"}]
         ru, captured = self._stub_responses_rendering(
             monkeypatch,
-            conversation=[{"role": "user", "content": "<image>hi", "media": ["image"]}],
+            conversation=[
+                {
+                    "role": "user",
+                    "content": "<image>hi",
+                    "media": [{"modality": "image", "data": "data", "is_embedding": False}],
+                }
+            ],
             mm_result=({"image": ["data"]}, None),
             item_order=item_order,
         )
@@ -923,9 +929,10 @@ class TestServingChatTemplateGather:
                 assert skip_special_tokens is False
                 return "<|im_start|>assistant\n<think></think>"
 
+        raw_media = [{"modality": "image", "data": "data", "is_embedding": False}]
         ru, captured = self._stub_responses_rendering(
             monkeypatch,
-            conversation=[{"role": "user", "content": "hi", "media": ["image"]}],
+            conversation=[{"role": "user", "content": "hi", "media": raw_media}],
             mm_result=({"image": ["data"]}, None),
         )
         supported = SimpleNamespace(prefers_native_mm_token_ids=True)
@@ -973,7 +980,7 @@ class TestServingChatTemplateGather:
         ):
             ru, captured = self._stub_responses_rendering(
                 monkeypatch,
-                conversation=[{"role": "user", "content": "hi", "media": ["image"]}],
+                conversation=[{"role": "user", "content": "hi", "media": raw_media}],
                 mm_result=({"image": ["data"]}, None),
             )
             text_inputs = await self._create_responses_input(
