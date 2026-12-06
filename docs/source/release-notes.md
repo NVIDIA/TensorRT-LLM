@@ -37,9 +37,13 @@ All published functionality in the Release Notes has been fully tested and verif
   Remove `format` and `device` from the server's `--media_io_kwargs`, request `media_io_kwargs`, and custom input processors' `get_preferred_media_io_kwargs()`.
   Setting either key prevents server startup or rejects the request. Video sampling options such as `fps` and `num_frames` keep their existing precedence.
   Offline Python callers can still pass `format="pt"` to the image and video loaders or `image_data_format="pt"` to `default_multimodal_input_loader` to decode to tensors.
-  Across offline requests that share an encoder cache, decode the same clip in one format or supply distinct `multi_modal_uuids` for each format.
+  Offline requests can reuse a `multi_modal_uuids` value across formats. The cache key hashes the UUID together with the item content and its processing settings. A `cache_salt` also scopes multimodal encoder cache entries.
   For each modality in one request, pass either float inputs or decoded PIL/uint8 inputs. Mixing them raises a `ValueError`.
-  For Qwen, if every byte-scale floating NumPy input for a modality falls within `[0, 1]`, set `do_rescale=True` in that modality’s `images_kwargs` or `videos_kwargs` inside `mm_processor_kwargs`.
+  If any media item lacks a digest or exact prompt token runs, the request uses a private cache salt for that submission, even when the caller supplies `cache_salt`. Conflicting handoff values and malformed token layouts fail validation even when block reuse is disabled. See [multimodal cache identification](features/kvcache.md#multimodal-uuid-support-for-cache-identification).
+  In KV cache V2 events, `mm_keys[].hash` covers the item content, any supplied UUID, the checkpoint configuration and processor settings. Workers on different package versions can match when their hash scheme and settings agree. Routers should read the worker's event hash. The Python `apply_mm_hashes` helper hashes values without the worker's processing context.
+  Workers that receive a caller's UUID can report it in `mm_keys[].uuid`, including aggregated serving, OpenEngine, and Python prefill/decode requests that carry the identity. Encoder-to-prefill and HTTP prefill-to-decode handoffs that carry only hashes omit the UUID.
+  Each raw byte payload, file path, HTTP(S) URL, or base64 data URI supplied to the image, video, or audio loaders is limited to 200 MiB of encoded media. For larger inputs, trim the source or submit model-supported decoded data such as images, video frames, or audio samples.
+  Raw Python image locators use the server loader's orientation and transparency handling. For Qwen, a floating NumPy image with values entirely within `[0, 1]` is assumed scaled. Set `images_kwargs.do_rescale=True` to interpret it as byte-scale.
 - <span style="color: red">**[BREAKING CHANGE] Unified multimodal processor metadata.**</span>
   Multimodal processor extensions now use `get_mm_item_metadata()` and
   `MultimodalItemMetadata`, replacing `get_mm_encoder_item_metadata()` and
@@ -52,7 +56,8 @@ All published functionality in the Release Notes has been fully tested and verif
   `multimodal_embedding_lengths` and `layout_metadata` keys in `multimodal_data`,
   `registry.get_multimodal_encoder_item_metadata`, and `LlmRequest.py_mm_item_order`.
   Read item order and output lengths through `MultimodalParams.item_metadata`.
-  Grouped encoders must also include item metadata with exact output row counts
+  Extensions using `find_mm_token_lengths`, `get_num_multimodal_tokens`, `get_num_tokens_per_image`, `get_num_tokens_per_video`, or `multimodal_hashing_supported` should use `find_mm_item_positions` for expanded prompt runs and `get_mm_item_metadata` for per-item lengths and order.
+  Grouped encoders must also include item metadata with exact output embedding lengths
   in `get_dummy_mm_data()` results used for startup profiling. See the
   [multimodal developer guide](developer-guide/multimodal.md).
 - <span style="color: red">**[BREAKING CHANGE] One local media input policy for chat and VisualGen, and renamed variables.**</span>

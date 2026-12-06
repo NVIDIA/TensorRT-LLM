@@ -188,11 +188,10 @@ def test_augment_tokens_for_block_reuse_skips_out_of_slice_runs(monkeypatch):
     assert calls == []
 
 
-def test_augment_tokens_for_block_reuse_rejects_incomplete_run_metadata():
-    tokens = list(range(8))
-    manager = _make_manager(1000)
-    req = _make_request(
-        tokens,
+@pytest.mark.parametrize("manager_cls", [KVCacheManagerV2, MambaHybridCacheManagerV2])
+def test_unkeyed_context_advances_private_history(manager_cls):
+    request = _make_request(
+        list(range(8)),
         multimodal_hashes=[_HASH_INTS],
         multimodal_positions=[1],
         multimodal_lengths=[4],
@@ -200,9 +199,22 @@ def test_augment_tokens_for_block_reuse_rejects_incomplete_run_metadata():
         multimodal_run_positions=None,
         multimodal_run_lengths=None,
     )
-
-    with pytest.raises(ValueError, match="provided together"):
-        KVCacheManagerV2._augment_tokens_for_block_reuse(manager, tokens, req, start=1, end=3)
+    request.expect_snapshot_points = [request.prompt_len]
+    cache = Mock(is_active=True, num_committed_tokens=0)
+    manager = object.__new__(manager_cls)
+    manager.vocab_size = 1000
+    manager.enable_block_reuse = manager._can_publish_block_reuse = True
+    manager.block_reuse_policy = resource_manager.BlockReusePolicy.ALL_REUSABLE
+    manager.kv_cache_type = resource_manager.CacheTypeCpp.SELF
+    manager._can_commit_generation_blocks = Mock(return_value=False)
+    manager.is_draft = manager._commit_branch_snapshots = False
+    manager._attention_cache_layout_policy = manager.conversation_manager = None
+    manager.kv_cache_map = {request.py_request_id: cache}
+    for end in (4, 8):
+        request.context_current_position = end
+        manager.update_context_resources(SimpleNamespace(context_requests=[request]))
+        cache.commit.assert_not_called()
+        assert cache.resize.called and cache.resize.call_args.args == (None, end)
 
 
 def test_block_reuse_metadata_rejects_non_cpu_tensors():
@@ -230,9 +242,9 @@ def test_augment_tokens_for_block_reuse_preserves_supplied_item_digest_and_uuid(
             multimodal_positions=[2],
             multimodal_lengths=[3],
             multimodal_uuids=[uuid],
-            multimodal_item_run_cu_offsets=None,
-            multimodal_run_positions=None,
-            multimodal_run_lengths=None,
+            multimodal_item_run_cu_offsets=[0, 1],
+            multimodal_run_positions=[2],
+            multimodal_run_lengths=[3],
         )
         return KVCacheManagerV2._augment_tokens_for_block_reuse(manager, tokens, req)
 
@@ -262,9 +274,9 @@ def test_augment_tokens_for_block_reuse_handles_partial_uuid_list():
         multimodal_positions=[1, 6],
         multimodal_lengths=[2, 2],
         multimodal_uuids=["first-item"],
-        multimodal_item_run_cu_offsets=None,
-        multimodal_run_positions=None,
-        multimodal_run_lengths=None,
+        multimodal_item_run_cu_offsets=[0, 1, 2],
+        multimodal_run_positions=[1, 6],
+        multimodal_run_lengths=[2, 2],
     )
 
     augmented = KVCacheManagerV2._augment_tokens_for_block_reuse(manager, tokens, req)
@@ -302,9 +314,9 @@ def test_multimodal_events_keep_chunked_commit_incremental(hybrid):
         multimodal_uuids=["chunked-item"],
         multimodal_positions=[1],
         multimodal_lengths=[8],
-        multimodal_item_run_cu_offsets=None,
-        multimodal_run_positions=None,
-        multimodal_run_lengths=None,
+        multimodal_item_run_cu_offsets=[0, 1],
+        multimodal_run_positions=[1],
+        multimodal_run_lengths=[8],
     )
     manager = _make_manager(1000)
     calls = []
@@ -334,9 +346,9 @@ def test_multimodal_events_keep_chunked_commit_incremental(hybrid):
         multimodal_uuids=req.multimodal_uuids,
         multimodal_positions=req.multimodal_positions,
         multimodal_lengths=req.multimodal_lengths,
-        multimodal_item_run_cu_offsets=None,
-        multimodal_run_positions=None,
-        multimodal_run_lengths=None,
+        multimodal_item_run_cu_offsets=req.multimodal_item_run_cu_offsets,
+        multimodal_run_positions=req.multimodal_run_positions,
+        multimodal_run_lengths=req.multimodal_run_lengths,
         expect_snapshot_points=[4, 8, 12],
         prompt_len=12,
         get_tokens=lambda beam: tokens,
@@ -362,29 +374,7 @@ def test_multimodal_events_keep_chunked_commit_incremental(hybrid):
     kv_cache.stop_committing.assert_called_once_with()
 
 
-def test_augment_tokens_for_block_reuse_keeps_contiguous_metadata_path():
-    vocab_size = 1000
-    digest = b"".join(v.to_bytes(4, "big", signed=True) for v in _HASH_INTS)
-    mm_tokens = gen_multimodal_cache_key_tokens(vocab_size, digest, 3)
-
-    tokens = list(range(8))
-    manager = _make_manager(vocab_size)
-    req = _make_request(
-        tokens,
-        multimodal_hashes=[_HASH_INTS],
-        multimodal_positions=[2],
-        multimodal_lengths=[3],
-        multimodal_item_run_cu_offsets=None,
-        multimodal_run_positions=None,
-        multimodal_run_lengths=None,
-    )
-
-    sliced = KVCacheManagerV2._augment_tokens_for_block_reuse(manager, tokens, req, start=1, end=5)
-    assert sliced == [tokens[1], *mm_tokens]
-
-
-@pytest.mark.parametrize("exact_runs", [False, True])
-def test_native_uuid_context_survives_text_only_first_prefill_chunk(exact_runs):
+def test_native_uuid_context_survives_text_only_first_prefill_chunk():
     tokens = list(range(8))
     request = _make_request(
         tokens,
@@ -392,9 +382,9 @@ def test_native_uuid_context_survives_text_only_first_prefill_chunk(exact_runs):
         multimodal_uuids=["later-image"],
         multimodal_positions=[2],
         multimodal_lengths=[4],
-        multimodal_item_run_cu_offsets=[0, 1] if exact_runs else None,
-        multimodal_run_positions=[2] if exact_runs else None,
-        multimodal_run_lengths=[4] if exact_runs else None,
+        multimodal_item_run_cu_offsets=[0, 1],
+        multimodal_run_positions=[2],
+        multimodal_run_lengths=[4],
     )
     manager = _make_manager(1000)
     chunks = [

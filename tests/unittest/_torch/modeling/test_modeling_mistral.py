@@ -572,43 +572,6 @@ def test_batch_pixel_values(in_shapes, image_sizes, expected_out_shape):
         start_idx += batch_size
 
 
-@pytest.mark.parametrize("height, width", [(37, 91), (128, 256), (512, 512)])
-@torch.no_grad()
-def test_processor_get_num_tokens_per_image(
-    tmp_path,
-    mistral_small_3_1_24b_config,
-    height,
-    width,
-):
-    # NOTES:
-    # 1. Setting up a fake model checkpoint that `AutoTokenizer.from_pretrained` /
-    #    `AutoProcessor.from_pretrained` is too involved (need at least several config JSONs, as well
-    #    as tokenizer files like vocab files, etc.).
-    # 2. On the other hand, using an actual model checkpoint for what should be a simple unit test
-    #    feels overkill.
-    # We therefore settle for this intermediate approach where we check that the expected calls are
-    # are made by mocking the auto classes out.
-
-    mistral_3_config = transformers.Mistral3Config.from_dict(mistral_small_3_1_24b_config)
-
-    with mock.patch(
-        "tensorrt_llm._torch.models.modeling_mistral.AutoProcessor"
-    ) as mocked_auto_processor:
-        input_processor = modeling_mistral.MistralHFInputProcessor(
-            model_path=str(tmp_path),
-            config=mistral_3_config,
-            tokenizer=mock.MagicMock(),
-        )
-
-    input_processor.get_num_tokens_per_image(
-        image=Image.new("RGB", (width, height), color=(255, 128, 0))
-    )
-
-    mocked_auto_processor.from_pretrained.return_value._get_num_multimodal_tokens.assert_called_once_with(
-        [(height, width)]
-    )
-
-
 def test_mistral_attention_swa_wiring():
     """Verify MistralAttention.forward passes sliding_window to Attention.forward."""
     config = transformers.MistralConfig(

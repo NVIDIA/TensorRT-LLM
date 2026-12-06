@@ -108,13 +108,15 @@ Cancellation retains admission until outstanding worker threads finish. This
 does not bound encoded requests waiting for admission or engine KV-cache memory.
 
 Compatible token-ID processors reuse prompt-validation tokens. Other processors
-retain their text-prompt path. For Qwen vision models, context workers also attach
-versioned prepared prompt, position, and multimodal cache-identity metadata to
-`KvSessionRef.attributes_struct` as a bounded JSON string. A matching decode
-worker can reuse it without fetching or preparing the media again. Missing or
-unknown-version metadata uses the ordinary preparation path. The handoff contains
-bounded CPU metadata, not cross-process tensor handles; encoder disaggregation
-is a separate feature.
+retain their text-prompt path. For media requests, the context worker records
+the expanded prompt and available item identities in `KvSessionRef.attributes_struct`.
+Qwen vision processors also record their decode positions. A matching decode
+worker uses this state without loading the media, including when its KV cache
+has block reuse enabled. An absent item identity gives this request a fresh
+cache salt. The request can receive its transferred KV without sharing blocks
+with other requests. The record is limited to 2 MiB. If the entire record is
+absent or uses an unknown version, the legacy raw-prompt path must load the
+media to reconstruct the prompt and any model-specific positions.
 
 Both workers must use matching model/tokenizer revisions and processor settings.
 Input, model, and processor-setting fingerprints detect mismatches; they do not

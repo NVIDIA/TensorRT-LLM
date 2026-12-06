@@ -312,22 +312,6 @@ def test_external_embeddings_reuse_common_item_metadata(model):
     assert params.multimodal_input.multimodal_lengths == [4, 9]
 
 
-def test_qwen3vl_video_token_count_sums_single_video_grid_rows():
-    """One logical video may be represented by multiple processor grid rows."""
-    processor = object.__new__(Qwen3VLInputProcessorBase)
-    processor._config = SimpleNamespace(
-        vision_config=SimpleNamespace(spatial_merge_size=2),
-    )
-
-    assert (
-        processor.get_num_tokens_per_video(
-            video=[],
-            video_grid_thw=torch.tensor([[1, 8, 10], [1, 8, 10]]),
-        )
-        == 40
-    )
-
-
 @pytest.fixture(params=[False, True], ids=["no-special-ids", "special-ids"])
 def video_handoff(request):
     """Build the hashing path's layout with and without optional special-token IDs."""
@@ -342,8 +326,6 @@ def video_handoff(request):
     processor._processor = SimpleNamespace()
     if request.param:
         processor._processor.mm_special_token_ids = torch.tensor([_VISION_START_TOKEN_ID])
-    processor.multimodal_hashing_supported = True
-    processor.get_num_tokens_per_video = Mock(return_value=6 if request.param else 4)
     processor._tokenizer = _FakeTokenizer(
         [11, _VISION_START_TOKEN_ID, _VIDEO_TOKEN_ID, _VISION_END_TOKEN_ID, 12]
     )

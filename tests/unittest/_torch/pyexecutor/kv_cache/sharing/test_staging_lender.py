@@ -814,12 +814,10 @@ def test_a_publish_lends_the_committed_pages_under_their_reuse_keys(kit, real_ma
 
 
 def test_a_multimodal_publish_is_named_by_the_keys_the_manager_commits(kit, real_manager):
-    image = dict(multimodal_positions=[40], multimodal_lengths=[16])
     with real_manager() as mgr:
-        first = kit.published(mgr, SOURCE, PROMPT, multimodal_hashes=[list(range(1, 9))], **image)
-        second = kit.published(
-            mgr, OTHER, PROMPT, multimodal_hashes=[list(range(8, 0, -1))], **image
-        )
+        first = kit.published(mgr, SOURCE, PROMPT, **DIGESTS)
+        second_digest = dict(DIGESTS, multimodal_hashes=[list(range(8, 0, -1))])
+        second = kit.published(mgr, OTHER, PROMPT, **second_digest)
         lender = attach(mgr, tokens_per_fetch=END, planned_fetches=2)
         leases = [lender.lend_read(r, 0, END) for r in (first, second)]
         names = [ready_view(lease, mgr).groups[0].object_keys for lease in leases]
@@ -4624,7 +4622,12 @@ def test_block_names_follow_the_scope_and_region_labels_only_the_layout(kit, rea
 CONTROL_PROMPT = list(range(9100, 9197))
 IMAGE = {"image": {"pixel_values": torch.zeros(4)}}
 DIGESTS = dict(
-    multimodal_hashes=[list(range(1, 9))], multimodal_positions=[40], multimodal_lengths=[16]
+    multimodal_hashes=[list(range(1, 9))],
+    multimodal_positions=[40],
+    multimodal_lengths=[16],
+    multimodal_item_run_cu_offsets=[0, 1],
+    multimodal_run_positions=[40],
+    multimodal_run_lengths=[16],
 )
 # What a request carries beyond the tokens its names cover, how its lease fails, and what a control
 # request whose names cover what it carries holds instead.
@@ -4632,6 +4635,16 @@ UNNAMED = {
     "multimodal_without_digests": (
         dict(py_multimodal_data=IMAGE),
         "without digests",
+        dict(py_multimodal_data=IMAGE, **DIGESTS),
+    ),
+    "multimodal_without_runs": (
+        dict(
+            py_multimodal_data=IMAGE,
+            multimodal_hashes=DIGESTS["multimodal_hashes"],
+            multimodal_positions=[40],
+            multimodal_lengths=[16],
+        ),
+        "exact token runs",
         dict(py_multimodal_data=IMAGE, **DIGESTS),
     ),
     "encoder_input": (dict(encoder_input_tokens=list(range(300, 316))), "encoder input", {}),
@@ -4652,7 +4665,7 @@ def test_a_request_whose_kv_its_names_miss_is_not_lent(kit, real_manager, case, 
     inputs, why, covered = UNNAMED[case]
     with real_manager() as mgr:
         source = carrying(kit, SOURCE, PROMPT, inputs)
-        kit.prefill(mgr, source)
+        kit.prefill(mgr, source, expect_commit="py_multimodal_data" not in inputs)
         target = carrying(kit, TARGET, OTHER_PROMPT, inputs)
         assert mgr.prepare_context(target)
         control = kit.published(mgr, OTHER, CONTROL_PROMPT, **covered)

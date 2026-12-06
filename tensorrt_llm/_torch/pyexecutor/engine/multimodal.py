@@ -293,7 +293,8 @@ def setup_mm_encoder_attn_metadata(
     max_seq_len = encoder_max_num_tokens
     if isinstance(input_processor, BaseMultimodalDummyInputsBuilder):
         max_tokens_per_item = input_processor.get_mm_max_tokens_per_item()
-        max_seq_len = max(max_seq_len, max(max_tokens_per_item.values(), default=0))
+        if max_tokens_per_item:
+            max_seq_len = max(max_seq_len, max(max_tokens_per_item.values()))
 
     for module in encoders:
         setup_kwargs: dict[str, Any] = dict(max_num_tokens=encoder_max_num_tokens)
@@ -520,8 +521,7 @@ class MultimodalItemScheduler:
         max_tokens_per_item = input_processor.get_mm_max_tokens_per_item()
         if not max_tokens_per_item:
             raise ValueError(
-                "A model with MM encoder item scheduling must implement "
-                "get_mm_max_tokens_per_item()"
+                "MM encoder item scheduling requires maximum-size multimodal profiling inputs"
             )
         if any(value <= 0 for value in max_tokens_per_item.values()):
             raise ValueError("get_mm_max_tokens_per_item() must return positive token counts")
@@ -606,7 +606,7 @@ class MultimodalItemScheduler:
                     request.multimodal_hashes,
                     item_metadata.item_refs,
                     item_metadata.output_embedding_lengths,
-                    mm_data.get("mm_processor_kwargs_hash"),
+                    request.cache_salt,
                 )
             )
         )

@@ -337,7 +337,7 @@ def _fake_kimi_processor(processor_cls, *, include_sep: bool = True, add_bos: bo
         vision_config=SimpleNamespace(patch_size=_PATCH, merge_kernel_size=(2, 2)),
     )
     proc._tokenizer, proc._processor, proc._dtype = tok, hf_proc, torch.bfloat16
-    proc._media_placeholder_token_id, proc._multimodal_hashing_supported = 163605, None
+    proc._media_placeholder_token_id = 163605
     if processor_cls is K31InputProcessor:
         proc._encode_prompt = lambda text: encode(text, True)
     return proc, raw_tok
@@ -400,7 +400,7 @@ def test_tokenized_media_pad_and_legacy_placeholder_match_text_prompt(processor_
         },
         None,
     )
-    assert lit_ids.count(163605) == proc.get_num_tokens_per_image(image=imgs[0])
+    assert lit_ids.count(163605) == pil_ids.count(163605)
     assert any(
         lit_ids[i : i + len(_KIMI_NATIVE_IDS)] == _KIMI_NATIVE_IDS
         for i in range(len(lit_ids) - len(_KIMI_NATIVE_IDS) + 1)

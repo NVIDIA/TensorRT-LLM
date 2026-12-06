@@ -415,7 +415,7 @@ builds the language model alone and must load and route with the tower absent.
 
 **Tests to imitate.**
 - `tests/unittest/_torch/multimodal/` (`test_multimodal_runtime.py`,
-  `test_fuse_input_embeds.py`, `test_find_num_image_tokens.py`).
+  `test_fuse_input_embeds.py`).
 - `tests/unittest/_torch/pyexecutor/test_multimodal_scheduler.py`,
   `tests/unittest/_torch/pyexecutor/kv_cache/test_kv_cache_v2_multimodal_runs.py`.
 - Accuracy: `accuracy/test_llm_api_pytorch_multimodal.py`; encoder as its own

@@ -454,7 +454,7 @@ def fill_sentinel(mgr, request, first_block: int = 0) -> None:
                 dev.write(lg, slot, bytes([SENTINEL]) * dev.page_bytes(lg))
 
 
-def prefill(mgr, request) -> None:
+def prefill(mgr, request, *, expect_commit: bool = True) -> None:
     """Run a whole prompt the way the executor does: allocate, compute (fake KV), advance, then
     ``update_context_resources``, which commits the blocks."""
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
@@ -471,7 +471,7 @@ def prefill(mgr, request) -> None:
     batch.append_context_request(request)
     mgr.update_context_resources(batch)
     assert request.context_remaining_length == 0
-    assert kv_cache.num_committed_tokens == request.prompt_len
+    assert kv_cache.num_committed_tokens == (request.prompt_len if expect_commit else 0)
 
 
 def published(mgr, request_id: int, tokens: Sequence[int], **kwargs):

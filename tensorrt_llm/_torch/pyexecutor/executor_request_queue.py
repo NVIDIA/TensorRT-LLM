@@ -15,7 +15,7 @@ from tensorrt_llm.bindings.executor import Request
 from tensorrt_llm.llmapi.disagg_utils import get_local_request_id
 
 from ..distributed import Distributed
-from .llm_request import ExecutorRequest
+from .llm_request import ExecutorRequest, with_private_cache_salt
 from .request_utils import get_num_child_requests
 
 SHUTDOWN_REQUEST_ID = -1
@@ -401,6 +401,8 @@ class ExecutorRequestQueue:
                     request,
                     child_req_ids=child_req_ids,
                     num_input_tokens=request.num_input_tokens)
+                if isinstance(item.request, ExecutorRequest):
+                    item.request = with_private_cache_salt(item.request)
                 if self._stamp_admission_times is not None:
                     self._stamp_admission_times(item, time.monotonic())
                 self.request_queue.put(item)

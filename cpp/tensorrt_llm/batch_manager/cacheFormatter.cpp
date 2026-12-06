@@ -241,7 +241,8 @@ BlockRange getBlockRangeForSending(BaseKVCacheManager* cacheManager, std::option
     {
         auto multimodalHashes = (*llmRequest)->getMultimodalHashes();
         bool isMultimodal = multimodalHashes.has_value() && *multimodalHashes && !(*multimodalHashes)->empty();
-        if (isMultimodal)
+        // A directed transfer reads the context request's KV, including its private salt.
+        if (isMultimodal || (*llmRequest)->getCacheSalt() != lastBlockKey.cacheSalt)
         {
             auto tokensPerBlock = cacheManager->getBlockManager().getTokensPerBlock();
             auto const usableSize = static_cast<SizeType32>(lastBlockKey.uniqueTokens.size());

@@ -9,40 +9,50 @@ current forward. `MultimodalInput` carries the executor boundary representation.
 Processor registration and encoder execution live outside this module.
 """
 
+import struct
 from collections.abc import Mapping as _Mapping
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from functools import partial
 from itertools import accumulate
 from operator import itemgetter
-from typing import (Any, Container, Dict, Hashable, List, NamedTuple, Optional,
-                    Sequence, Tuple, Union, cast)
+from typing import (Any, Container, Dict, Hashable, Iterable, List, NamedTuple,
+                    Optional, Sequence, Tuple, Union, cast)
 
 import numpy as np
 import torch
-from blake3 import blake3
+from blake3 import blake3 as default_hasher  # noqa: F401
 
 from tensorrt_llm._utils import maybe_pin_memory
-from tensorrt_llm.inputs.multimodal_data import (MEDIA_MODALITIES,
-                                                 BaseModalityData, VideoData,
-                                                 _hash_serialized_item)
 from tensorrt_llm.logger import logger
 
-# Default hasher
-default_hasher = blake3
-# Attached embeddings are MiB-sized, so each one is hashed on its own pool of a
-# few threads. A fixed thread count builds the pool per hasher; BLAKE3's AUTO
-# mode would share one global pool, which hangs a child forked after it started.
-# The digest does not depend on the thread count.
-_ATTACHED_EMBEDDING_HASH_THREADS = 4
-attached_embedding_hasher = partial(
-    blake3, max_threads=_ATTACHED_EMBEDDING_HASH_THREADS)
+from .multimodal_data import MEDIA_MODALITIES
+from .multimodal_data import MMHashResult as MMHashResult  # noqa: F401
+from .multimodal_data import MultimodalHasher
+from .multimodal_data import VideoData as VideoData  # noqa: F401
+
 _INT32_MAX = 2**31 - 1
 MULTIMODAL_ENCODER_ITEM_METADATA_KEY = "multimodal_encoder_item_metadata"
 
-# Versioned tag prefixed to every content hash so the canonical, self-describing
-# serialization scheme can evolve without silently reusing stale cache keys.
-_HASH_SCHEME_TAG = b"trtllm.mm.hash.v1"
+_MM_SPAN_FIELDS = ("multimodal_positions", "multimodal_lengths")
+_MM_OCCURRENCE_FIELDS = (*_MM_SPAN_FIELDS, "multimodal_item_run_cu_offsets",
+                         "multimodal_run_positions", "multimodal_run_lengths")
+
+
+def _conflicting_mm_field(
+        bound,
+        supplied,
+        fields: Iterable[str] = _MM_OCCURRENCE_FIELDS) -> str | None:
+    for name in fields:
+        actual, expected = getattr(bound, name), getattr(supplied, name)
+        if actual is not None and expected is not None and actual != expected:
+            return name
+    return None
+
+
+def warn_unkeyed_multimodal_request(reason: str) -> None:
+    logger.warning_once(
+        f"This multimodal request runs without shared KV block reuse: {reason}",
+        key="unkeyed_multimodal_request")
 
 
 class MultimodalItemPartition(NamedTuple):
@@ -637,6 +647,31 @@ def _validate_multimodal_runs(
                     "within each item")
 
 
+def _validate_multimodal_run_order(positions: list[int] | None,
+                                   offsets: list[int] | None,
+                                   starts: list[int] | None,
+                                   sizes: list[int] | None,
+                                   prompt_len: int) -> None:
+    if starts is None:
+        return
+    if sizes is not None and len(starts) != len(sizes):
+        raise ValueError(
+            "Multimodal run positions and lengths must have the same size")
+    previous_end = 0
+    for i, start in enumerate(starts):
+        size = sizes[i] if sizes is not None else 1
+        if size <= 0 or start < previous_end or start + size > prompt_len:
+            raise ValueError(
+                "Multimodal token runs must follow prompt order within the prompt: "
+                f"run {i} starts at {start} with length {size}, "
+                f"previous end {previous_end}, prompt length {prompt_len}")
+        previous_end = start + size
+    if positions is not None and offsets is not None and sizes is not None:
+        if positions != [starts[i] for i in offsets[:-1]]:
+            raise ValueError(
+                "Multimodal token runs must start at their item positions")
+
+
 def strip_mm_data_for_generation(mm_data: Dict[str, Any]) -> None:
     """Clear `mm_data` in place, retaining only `mrope_config.mrope_position_deltas`.
 
@@ -701,19 +736,11 @@ class MultimodalInput:
     # ambiguous `multimodal_lengths` contract.
 
     multimodal_uuids: Optional[List[Optional[str]]] = None
-    """Optional user-provided UUIDs for multimodal data items.
+    """Optional caller UUIDs included in each item's content and settings digest.
 
-    When provided, these UUIDs are preserved in KV cache events. V1 reports the UUID
-    through the legacy ``hash`` field; V2 keeps the derived digest in ``hash`` and
-    reports the UUID through the optional ``uuid`` field.
-
-    Each element can be:
-    - A string UUID: Used as the cache identifier (returned in events)
-    - None: Falls back to content-based hashing for that item
-
-    If the UUID string is longer than 32 bytes, it will be hashed internally
-    for cache key computation, but the original UUID string is preserved and
-    returned in KV cache events.
+    A ``None`` entry uses the item's content and settings alone. V1 cache
+    events report a supplied UUID in ``hash``. V2 reports the digest in
+    ``hash`` and the original UUID in the optional ``uuid`` field.
     """
 
     multimodal_item_run_cu_offsets: Optional[List[int]] = None
@@ -733,36 +760,30 @@ class MultimodalInput:
 
     def __post_init__(self):
         """Validate input data structure and consistency."""
+        # The executor sets this on its local view after the wire handoff.
+        self.encoder_cache_salt: str | None = None
         # Validate multimodal_hashes
         if not isinstance(self.multimodal_hashes, list):
             raise TypeError("multimodal_hashes must be a list")
 
-        # Check that hashes are lists of consistent length containing integers
         if not all(isinstance(h, list) for h in self.multimodal_hashes):
             raise TypeError("Each element in multimodal_hashes must be a list")
 
-        # Check consistent length of hash arrays
-        hash_lengths = [len(h) for h in self.multimodal_hashes]
-        if min(hash_lengths) != max(hash_lengths):
-            raise ValueError(
-                f"All hash arrays must have the same length, got lengths: {hash_lengths}"
-            )
-
-        _validate_multimodal_positions_and_lengths(
-            self.multimodal_positions,
-            self.multimodal_lengths,
-            len(self.multimodal_hashes),
-            "multimodal_hashes",
-        )
+        # A producer can supply item geometry even when hashing failed.
+        num_items = len(self.multimodal_hashes or self.multimodal_positions)
+        _validate_multimodal_positions_and_lengths(self.multimodal_positions,
+                                                   self.multimodal_lengths,
+                                                   num_items,
+                                                   "multimodal items")
 
         # Validate multimodal_uuids if provided
         if self.multimodal_uuids is not None:
             if not isinstance(self.multimodal_uuids, list):
                 raise TypeError("multimodal_uuids must be a list")
-            if len(self.multimodal_uuids) != len(self.multimodal_hashes):
+            if len(self.multimodal_uuids) != num_items:
                 raise ValueError(
                     f"multimodal_uuids length ({len(self.multimodal_uuids)}) must match "
-                    f"multimodal_hashes length ({len(self.multimodal_hashes)})")
+                    f"the number of multimodal items ({num_items})")
             for i, uuid in enumerate(self.multimodal_uuids):
                 if uuid is not None and not isinstance(uuid, str):
                     raise TypeError(
@@ -770,7 +791,7 @@ class MultimodalInput:
                     )
 
         _validate_multimodal_runs(
-            len(self.multimodal_hashes),
+            num_items,
             self.multimodal_lengths,
             self.multimodal_item_run_cu_offsets,
             self.multimodal_run_positions,
@@ -1050,6 +1071,12 @@ class MultimodalParams:
             raise ValueError("Embeddings and item output lengths must align")
         if any(length <= 0 for length in embedding_lengths):
             raise ValueError("Attached embedding lengths must be positive")
+        if (multimodal_item_run_cu_offsets is None
+                and multimodal_run_positions is None
+                and multimodal_run_lengths is None):
+            multimodal_item_run_cu_offsets = list(range(len(embeddings) + 1))
+            multimodal_run_positions = multimodal_positions
+            multimodal_run_lengths = multimodal_lengths
         multimodal_input = None
         if multimodal_hashes is not None:
             if len(multimodal_hashes) != len(embedding_lengths):
@@ -1415,256 +1442,21 @@ class MultimodalServerConfig():
         _validate_media_io_kwargs(self.media_io_kwargs)
 
 
-def _update_hash(hasher, item: object) -> None:
-    """Hash the content of a multimodal item into the provided hasher."""
-    hasher.update(_HASH_SCHEME_TAG)
-    if isinstance(item, BaseModalityData):
-        item.update_hash(hasher)
-        return
-    _hash_serialized_item(hasher, item)
+def apply_mm_hashes(mm_data: dict[str, Any],
+                    mm_uuids: dict[str, list[str | None]] | None = None,
+                    hash_lib=default_hasher) -> MMHashResult:
+    """Hash content values without processor settings. Strings are literal text."""
+    return MultimodalHasher.apply_mm_hashes(mm_data, mm_uuids, hash_lib)
 
 
-class MMHashResult(NamedTuple):
-    """Parallel per-modality dicts of content hashes and their UUIDs.
-
-    Both dicts are indexed first by modality name (`"image"`, `"video"`,
-    ...) then by within-modality item position, so `hashes[m][i]` and
-    `uuids[m][i]` describe the same item.
-    """
-
-    hashes: Dict[str, List[str]]
-    """Modality -> list of BLAKE3 hex digests (64 chars each)."""
-
-    uuids: Optional[Dict[str, List[Optional[str]]]]
-    """Modality -> list of original UUID strings. `None` entries mark
-    items that fell back to content-only hashing. The whole dict is
-    `None` when the caller supplied no UUIDs at all."""
+hexdigest_to_int32 = MultimodalHasher.hexdigest_to_int32
 
 
-def apply_mm_hashes(mm_data: Dict[str, Any],
-                    mm_uuids: Optional[Dict[str, List[Optional[str]]]] = None,
-                    hash_lib=default_hasher) -> "MMHashResult":
-    """Apply hashing to multimodal data, one hash per multimodal item.
-
-    When a UUID is provided for an item, the hash is computed from both the UUID
-    and the content together: BLAKE3(UUID || Content). This ensures:
-    - Cache correctness: Different content always produces different hashes
-    - User isolation: Same content with different UUIDs produces different hashes
-    - The original UUID string is preserved and returned in KV cache events
-
-    Args:
-        mm_data: Dictionary of modality -> data items
-        mm_uuids: Optional dictionary of modality -> list of UUID strings.
-                  Use None for items that should use content-based hashing only.
-        hash_lib: Hash function to use (default: blake3)
-
-    Returns:
-        `MMHashResult` with per-modality `hashes` and `uuids` dicts. See
-        the type's own docstring for the field-level contract.
-    """
-
-    def _hash_item(item):
-        """Hash only the content of a multimodal item (no UUID)."""
-        hasher = hash_lib()
-        _update_hash(hasher, item)
-        return hasher.hexdigest()
-
-    def _hash_item_with_uuid(item, uuid: str):
-        """Hash UUID and content together: BLAKE3(UUID || Content).
-
-        This creates a unique hash that incorporates both the user-provided
-        identifier and the actual content, ensuring cache correctness while
-        supporting user-defined cache isolation.
-        """
-        hasher = hash_lib()
-        # Hash UUID first with delimiters to prevent length-extension ambiguity
-        hasher.update(b"<uuid>")
-        hasher.update(uuid.encode('utf-8'))
-        hasher.update(b"</uuid>")
-        # Then hash the content
-        hasher.update(b"<content>")
-        _update_hash(hasher, item)
-        hasher.update(b"</content>")
-        return hasher.hexdigest()
-
-    mm_items = {
-        modality: items if isinstance(items, list) else [items]
-        for modality, items in mm_data.items()
-    }
-
-    mm_hashes: Dict[str, List[str]] = {}
-    mm_uuids_by_key: Dict[str, List[Optional[str]]] = {}
-
-    for modality, items in mm_items.items():
-        modality_uuids = None
-        if mm_uuids is not None and modality in mm_uuids:
-            modality_uuids = mm_uuids[modality]
-            if not isinstance(modality_uuids, list):
-                modality_uuids = [modality_uuids]
-            if len(modality_uuids) != len(items):
-                raise ValueError(
-                    f"UUID list length ({len(modality_uuids)}) doesn't match "
-                    f"data items length ({len(items)}) for modality '{modality}'"
-                )
-
-        hashes: List[str] = []
-        uuids: List[Optional[str]] = []
-        for i, item in enumerate(items):
-            uuid = modality_uuids[i] if modality_uuids else None
-            if uuid is not None:
-                # Hash UUID + content together for cache correctness
-                hashes.append(_hash_item_with_uuid(item, uuid))
-            else:
-                # Fall back to content-only hashing
-                hashes.append(_hash_item(item))
-            uuids.append(uuid)  # `None` when the caller didn't supply one
-
-        mm_hashes[modality] = hashes
-        mm_uuids_by_key[modality] = uuids
-
-    return MMHashResult(
-        hashes=mm_hashes,
-        uuids=mm_uuids_by_key if mm_uuids is not None else None,
-    )
-
-
-def hexdigest_to_int32(hex_digest: str) -> List[int]:
-    """Convert a 256-bit hexadecimal digest to 8 int32 values."""
-    if len(hex_digest) != 64:
-        raise ValueError(
-            f"Expected 64 character hexadecimal string, got {len(hex_digest)}")
-
-    result = []
-    for i in range(0, 64, 8):
-        hex_chunk = hex_digest[i:i + 8]
-        value = int(hex_chunk, 16)
-        if value > 0x7FFFFFFF:  # Check if the highest bit is set (value > 2^31-1)
-            value = value - 0x100000000  # Convert to signed by subtracting 2^32
-        result.append(value)
-    return result
-
-
-def int32_to_hexdigest(int32_values: List[int]) -> str:
-    """Convert 8 int32 values back to a 64-character hexadecimal digest.
-
-    This is the inverse of hexdigest_to_int32.
-
-    Args:
-        int32_values: List of 8 signed int32 values
-
-    Returns:
-        64-character hexadecimal string representing the 32-byte hash
-    """
+def int32_to_hexdigest(int32_values: list[int]) -> str:
+    """Recover the 256-bit digest carried by eight signed KV event words."""
     if len(int32_values) != 8:
         raise ValueError(f"Expected 8 int32 values, got {len(int32_values)}")
-
-    result = []
-    for value in int32_values:
-        # Convert signed int32 back to unsigned
-        if value < 0:
-            value = value + 0x100000000
-        # Format as 8 hex characters (zero-padded)
-        result.append(f'{value:08x}')
-    return ''.join(result)
-
-
-def find_mm_token_lengths(
-    mm_data: Dict[str, Any],
-    input_processor: Any,
-    *,
-    multimodal_data: Optional[Dict[str, Any]] = None,
-) -> Dict[str, List[int]]:
-    """Get the token lengths of each multimodal item.
-
-    Returns the total token count for each multimodal item, including any special tokens
-    (e.g., image_begin, image_end, image_break) that may be mixed with the actual
-    multimodal content tokens. This mm_token_lengths represents the full chunk from beginning
-    to end, not just pure image/video/audio tokens.
-
-    """
-    mm_items = {
-        modality: items if isinstance(items, list) else [items]
-        for modality, items in mm_data.items()
-    }
-    num_mm_tokens = {}
-
-    mm_video_dict = (multimodal_data or {}).get("video") or {}
-    video_grid_thw = mm_video_dict.get("video_grid_thw")
-    if video_grid_thw is not None:
-        video_grid_thw = torch.as_tensor(video_grid_thw)
-        assert video_grid_thw.device.type == "cpu", (
-            "video_grid_thw must be CPU-resident when computing "
-            f"multimodal metadata, got {video_grid_thw.device}.")
-        if video_grid_thw.ndim != 2 or video_grid_thw.shape[-1] != 3:
-            raise ValueError("video_grid_thw must have shape [num_segments, 3]")
-
-    for modality, items in mm_items.items():
-        if not hasattr(input_processor, f"get_num_tokens_per_{modality}"):
-            raise AttributeError(
-                f"Input processor {type(input_processor).__name__} does not have 'get_num_tokens_per_{modality}' method required for multimodal hashing."
-            )
-
-        video_grid_thw_for_items = None
-        if modality == "video" and video_grid_thw is not None:
-            if len(items) == 1:
-                video_grid_thw_for_items = video_grid_thw
-            elif video_grid_thw.shape[0] == len(items):
-                video_grid_thw_for_items = video_grid_thw
-            else:
-                logger.warning(
-                    "find_mm_token_lengths: video_grid_thw row count "
-                    f"({video_grid_thw.shape[0]}) does not match number of "
-                    f"videos in mm_data ({len(items)}); falling back to "
-                    "per-item recompute without video_grid_thw.")
-
-        modality_token_lengths = []
-        for idx, item in enumerate(items):
-            if modality == "image":
-                num_tokens = input_processor.get_num_tokens_per_image(
-                    image=item, )
-                modality_token_lengths.append(num_tokens)
-            elif modality == "video":
-                video_metadata = None
-                video_audio = None
-                if isinstance(item, VideoData):
-                    video_metadata = item.metadata
-                    video_audio = item.audio
-                    item = item.frames
-                if isinstance(item, np.ndarray):
-                    item = list(item)
-                if not isinstance(item, list):
-                    raise ValueError(
-                        "Video must be decoded frames represented as a list "
-                        f"or stacked numpy array, got {type(item).__name__}")
-                call_kwargs = {"video": item}
-                if video_metadata is not None:
-                    # Used by per-model overrides that need to account for
-                    # per-video metadata such as sampled frame positions.
-                    call_kwargs["video_metadata"] = video_metadata
-                if video_audio is not None:
-                    call_kwargs["video_audio"] = video_audio
-                if video_grid_thw_for_items is not None:
-                    # TODO(TRTLLM-11951): Replace this Qwen-VL-specific
-                    # metadata wiring with a generic per-item processed
-                    # metadata route. Keep this for now: Qwen3-VL needs the
-                    # processor-produced video_grid_thw for correct video token
-                    # counts.
-                    call_kwargs["video_grid_thw"] = (
-                        video_grid_thw_for_items if len(items) == 1 else
-                        video_grid_thw_for_items[idx:idx + 1])
-                num_tokens = input_processor.get_num_tokens_per_video(
-                    **call_kwargs)
-                modality_token_lengths.append(num_tokens)
-            elif modality == "audio":
-                num_tokens = input_processor.get_num_tokens_per_audio(
-                    audio=item)
-                modality_token_lengths.append(num_tokens)
-            else:
-                raise ValueError(f"Unsupported modality: {modality}")
-
-        num_mm_tokens[modality] = modality_token_lengths
-
-    return num_mm_tokens  # flatten all mm instances to a single list
+    return struct.pack(">8i", *int32_values).hex()
 
 
 # Keys in py_multimodal_data that carry metadata (not vision/audio content).
@@ -1673,6 +1465,7 @@ def find_mm_token_lengths(
 # check_mm_embed_cumsum_if_needed gate short-circuits.
 _MM_METADATA_ONLY_KEYS = frozenset({
     "mrope_config",
+    "mm_bidirectional_blocks",
     "multimodal_embed_mask_cumsum",
     "multimodal_embedding_metadata",
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
@@ -1816,126 +1609,6 @@ def _compute_mm_masks(
 
     mm_mask = embed_mask if special_mask is None else embed_mask | special_mask
     return mm_mask, embed_mask, special_mask
-
-
-def _find_mm_token_start_pos_from_masks(
-    mm_mask: torch.Tensor,
-    special_mask: Optional[torch.Tensor],
-    num_mm_tokens: List[int],
-) -> Tuple[List[int], List[int]]:
-    """Compute indices where each logical multimodal unit starts from precomputed masks.
-
-    Args:
-        mm_mask: Boolean tensor; True for multimodal tokens.
-        special_mask: Optional boolean tensor for special MM tokens.
-        num_mm_tokens: List of multimodal tokens per logical unit.
-
-    Returns:
-        start_positions: Indices where each logical MM unit starts.
-        start_special_token_positions: Indices (within MM tokens) of special tokens.
-
-    Example: if MM prompt positions are `[1, 2, 3, 4, 5]` and prompt
-    positions `[3, 5]` are special, returns `start_positions=[1]` and
-    `start_special_token_positions=[2, 4]`.
-    """
-    if not torch.any(mm_mask):
-        return [], []
-
-    mm_positions = torch.where(mm_mask)[0]
-
-    if special_mask is not None:
-        start_special_token_positions = torch.where(
-            special_mask[mm_positions])[0].tolist()
-    else:
-        start_special_token_positions = []
-
-    lengths_t = torch.tensor(num_mm_tokens)
-    assert mm_positions.numel() == lengths_t.sum().item(), (
-        f"Number of multimodal tokens ({mm_positions.numel()}) does not match "
-        f"sum of per-unit lengths ({lengths_t.sum().item()}): "
-        f"num_mm_tokens={num_mm_tokens}")
-
-    offsets = torch.zeros(len(num_mm_tokens), dtype=torch.long)
-    if len(num_mm_tokens) > 1:
-        torch.cumsum(lengths_t[:-1], dim=0, out=offsets[1:])
-    start_positions = mm_positions[offsets].tolist()
-
-    return start_positions, start_special_token_positions
-
-
-def _find_mm_token_runs_from_mask(
-    mm_mask: torch.Tensor,
-    num_mm_tokens: List[int],
-) -> Tuple[List[int], List[int], List[int]]:
-    """Compute flat exact prompt token runs for each logical multimodal item."""
-    # CSR offsets: item i owns flat runs [offsets[i], offsets[i + 1]).
-    item_run_cu_offsets = [0]
-    if not torch.any(mm_mask):
-        return item_run_cu_offsets, [], []
-
-    mm_positions = torch.where(mm_mask)[0]
-    lengths_t = torch.tensor(num_mm_tokens)
-    assert mm_positions.numel() == lengths_t.sum().item(), (
-        f"Number of multimodal tokens ({mm_positions.numel()}) does not match "
-        f"sum of per-unit lengths ({lengths_t.sum().item()}): "
-        f"num_mm_tokens={num_mm_tokens}")
-
-    # Full-prompt start index for each emitted flat multimodal run.
-    run_positions: List[int] = []
-    # Token count for each emitted flat multimodal run.
-    run_lengths: List[int] = []
-    offset = 0
-    for item_length in num_mm_tokens:
-        item_positions = mm_positions[offset:offset + item_length].tolist()
-        offset += item_length
-        if len(item_positions) == 0:
-            item_run_cu_offsets.append(len(run_positions))
-            continue
-
-        run_start = item_positions[0]
-        previous_position = item_positions[0]
-        run_length = 1
-        for position in item_positions[1:]:
-            if position == previous_position + 1:
-                run_length += 1
-            else:
-                run_positions.append(run_start)
-                run_lengths.append(run_length)
-                run_start = position
-                run_length = 1
-            previous_position = position
-
-        run_positions.append(run_start)
-        run_lengths.append(run_length)
-        item_run_cu_offsets.append(len(run_positions))
-
-    return item_run_cu_offsets, run_positions, run_lengths
-
-
-def _find_mm_embedding_lengths_from_masks(
-    mm_mask: torch.Tensor,
-    embed_mask: torch.Tensor,
-    num_mm_tokens: List[int],
-) -> List[int]:
-    """Compute embedding-slot counts per logical multimodal item."""
-    if not torch.any(mm_mask):
-        return []
-
-    mm_positions = torch.where(mm_mask)[0]
-    lengths_t = torch.tensor(num_mm_tokens)
-    assert mm_positions.numel() == lengths_t.sum().item(), (
-        f"Number of multimodal tokens ({mm_positions.numel()}) does not match "
-        f"sum of per-unit lengths ({lengths_t.sum().item()}): "
-        f"num_mm_tokens={num_mm_tokens}")
-
-    embedding_lengths: List[int] = []
-    offset = 0
-    for item_length in num_mm_tokens:
-        item_positions = mm_positions[offset:offset + item_length]
-        offset += item_length
-        embedding_lengths.append(int(embed_mask[item_positions].sum().item()))
-
-    return embedding_lengths
 
 
 def validate_mm_inputs(prompt_token_ids: Union[torch.Tensor, List[int],

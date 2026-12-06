@@ -138,7 +138,7 @@ class Exaone4_5InputProcessor(Qwen2VLInputProcessorBase):
         )
 
     @torch.inference_mode()
-    def __call__(
+    def call_with_text_prompt(
         self,
         inputs: TextPrompt,
         sampling_params: SamplingParams,

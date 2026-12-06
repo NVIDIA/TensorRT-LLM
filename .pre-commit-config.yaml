@@ -603,7 +603,6 @@ common-files: &common_files |
         tests/unittest/_torch/multi_gpu/test_user_buffers.py |
         tests/unittest/_torch/multi_gpu_modeling/test_deepseek.py |
         tests/unittest/_torch/multimodal/test_external_embedding.py |
-        tests/unittest/_torch/multimodal/test_find_num_image_tokens.py |
         tests/unittest/_torch/multimodal/test_fuse_input_embeds.py |
         tests/unittest/_torch/multimodal/test_mm_encoder_standalone.py |
         tests/unittest/_torch/multimodal/test_multimodal_runtime.py |
@@ -1328,7 +1327,6 @@ legacy-files: &legacy_files |
         tests/unittest/_torch/multi_gpu/test_user_buffers.py |
         tests/unittest/_torch/multi_gpu_modeling/test_deepseek.py |
         tests/unittest/_torch/multimodal/test_external_embedding.py |
-        tests/unittest/_torch/multimodal/test_find_num_image_tokens.py |
         tests/unittest/_torch/multimodal/test_fuse_input_embeds.py |
         tests/unittest/_torch/multimodal/test_mm_encoder_standalone.py |
         tests/unittest/_torch/multimodal/test_multimodal_runtime.py |
