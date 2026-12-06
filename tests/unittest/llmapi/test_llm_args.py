@@ -7921,3 +7921,7 @@ def test_auto_v1_warns_when_completion_reservation_cannot_take_effect() -> None:
     assert any(
         "enable_disagg_completion_reservation will not take effect" in str(item)
         for item in warning.call_args_list)
+    # The resolved config stays valid when reloaded.
+    assert args.kv_cache_config.enable_disagg_completion_reservation is False
+    reloaded = KvCacheConfig.model_validate(args.kv_cache_config.model_dump())
+    assert reloaded.use_kv_cache_manager_v2 is False

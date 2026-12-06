@@ -765,6 +765,9 @@ def _resolve_kv_cache_manager_v2_auto(llm_args: 'TorchLlmArgs',
             "enable_disagg_completion_reservation will not take effect. "
             "Select a supported V2 configuration to reserve completion capacity."
         )
+        # V1 plus the opt-in is invalid, so a reloaded dump of the resolved
+        # config would fail validation.
+        llm_args.kv_cache_config.enable_disagg_completion_reservation = False
     llm_args.kv_cache_config.use_kv_cache_manager_v2 = use_v2
     return use_v2
 

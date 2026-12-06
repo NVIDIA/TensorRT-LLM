@@ -8073,13 +8073,21 @@ class KVCacheManagerV2(BaseResourceManager):
         return req.total_input_len_cp if self._has_cp_helix else req.prompt_len
 
     def _completion_blocks_required(self, req: LlmRequest) -> int:
-        """Ledger blocks `req` needs to complete, excluding headroom and tail-copy extras."""
+        """Ledger blocks `req` needs to complete, excluding headroom and tail-copy extras.
+
+        A generation request also needs its generation-init resize to fit: the
+        prompt plus draft and extra KV tokens, which a short output can exceed.
+        Checking less would admit a request whose resize can never succeed, so
+        it would retry instead of being rejected.
+        """
         prompt_len = self._completion_prompt_len(req)
-        end = (
-            self._context_only_completion_end(prompt_len)
-            if req.is_context_only_request
-            else self._generation_completion_end(req, prompt_len)
-        )
+        if req.is_context_only_request:
+            end = self._context_only_completion_end(prompt_len)
+        else:
+            end = max(
+                self._generation_completion_end(req, prompt_len),
+                prompt_len + self.max_total_draft_tokens + self._kv_alloc_extra_tokens,
+            )
         return ceil_div(end, self._ledger_tokens_per_block)
 
     def validate_completion_capacity(self, req: LlmRequest) -> None:

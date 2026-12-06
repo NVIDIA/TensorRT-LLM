@@ -95,6 +95,8 @@ def test_completion_reservation_counts_unallocated_pages_in_every_pool(
 ) -> None:
     manager = object.__new__(KVCacheManagerV2)
     manager._reserves_disagg_completion = True
+    manager.max_total_draft_tokens = 0
+    manager._shared_draft_block_width = 0
     manager._disagg_completion_limits = dict(limits)
     manager._completion_dummy_limits = {}
     manager._disagg_completion_pool_counts = {i: 1 for i in range(len(available))}
@@ -117,6 +119,8 @@ def test_completion_reservation_counts_unallocated_pages_in_every_pool(
 def test_completion_reservation_rejects_a_bound_whose_cache_is_gone() -> None:
     manager = object.__new__(KVCacheManagerV2)
     manager._reserves_disagg_completion = True
+    manager.max_total_draft_tokens = 0
+    manager._shared_draft_block_width = 0
     manager._disagg_completion_limits = {1: 100, 2: 3}
     manager._completion_dummy_limits = {}
     manager._disagg_completion_pool_counts = {0: 1}
@@ -135,6 +139,8 @@ def test_generation_limit_counts_pool_variants_and_speculative_padding(
 ) -> None:
     manager = object.__new__(KVCacheManagerV2)
     manager._reserves_disagg_completion = True
+    manager.max_total_draft_tokens = 0
+    manager._shared_draft_block_width = 0
     manager._ledger_tokens_per_block = ledger_tokens_per_block
     manager.max_seq_len = 32
     manager._generation_kv_capacity_headroom = 7  # 1 extra KV + 5 draft + 1 base token
@@ -162,6 +168,8 @@ def test_admission_leaves_a_padding_forwards_pending_step() -> None:
     """A generation dummy's next scheduled step is reserved like an admitted bound."""
     manager = object.__new__(KVCacheManagerV2)
     manager._reserves_disagg_completion = True
+    manager.max_total_draft_tokens = 0
+    manager._shared_draft_block_width = 0
     manager._disagg_completion_limits = {}
     # The dummy holds one block and its generation step reaches a second.
     manager._completion_dummy_limits = {99: 2}
@@ -176,6 +184,8 @@ def test_admission_leaves_a_padding_forwards_pending_step() -> None:
 def _context_reservation_manager(available: int) -> KVCacheManagerV2:
     manager = object.__new__(KVCacheManagerV2)
     manager._reserves_disagg_completion = True
+    manager.max_total_draft_tokens = 0
+    manager._shared_draft_block_width = 0
     manager._ledger_tokens_per_block = 4
     manager.num_extra_kv_tokens = 0
     manager._has_cp_helix = False
@@ -256,6 +266,21 @@ def test_completion_bound_covers_a_prompt_longer_than_max_seq_len() -> None:
     assert manager._completion_blocks_required(request) == 10
     # Arrival validation and the generation-init bound size off the same end.
     assert manager._disagg_generation_limit(request, 40) == manager._disagg_completion_limit(40)
+
+
+@pytest.mark.cpu_only
+def test_gen_init_completion_covers_its_initial_resize() -> None:
+    """Draft and extra KV tokens the first resize allocates count, so it is rejected, not retried."""
+    manager = _context_reservation_manager(available=100)
+    manager._disagg_completion_capacity = 4
+    manager._completion_dummy_ids = set()
+    manager.max_total_draft_tokens = 3
+    manager.num_extra_kv_tokens = 1
+    # 13 prompt + 1 output tokens fit 4 blocks, but the resize asks for 13 + 3 + 1 = 17.
+    request = _first_chunk(is_context_only_request=False, prompt_len=13, max_new_tokens=1)
+    assert manager._completion_blocks_required(request) == 5
+    with pytest.raises(ValueError, match="after retained padding allocations"):
+        manager.validate_completion_capacity(request)
 
 
 @pytest.mark.cpu_only
@@ -412,6 +437,8 @@ def test_unconsumed_context_reservation_is_returned(
 ) -> None:
     manager = object.__new__(KVCacheManagerV2)
     manager._reserves_disagg_completion = True
+    manager.max_total_draft_tokens = 0
+    manager._shared_draft_block_width = 0
     manager._disagg_completion_limits = {7: 5}
     manager._disagg_completion_pool_counts = {0: 1}
 
@@ -426,6 +453,8 @@ def test_failed_first_chunk_resize_releases_its_bound(first_chunk: bool) -> None
     """A first chunk that cannot grow is suspended and returns its bound with it."""
     manager = object.__new__(KVCacheManagerV2)
     manager._reserves_disagg_completion = True
+    manager.max_total_draft_tokens = 0
+    manager._shared_draft_block_width = 0
     manager._disagg_completion_limits = {7: 5}
     manager._disagg_completion_pool_counts = {0: 1}
     kv_cache = Mock(capacity=0, resize=Mock(return_value=False))
@@ -465,6 +494,8 @@ def test_revert_without_capacity_growth_returns_an_unconsumed_bound(reported: bo
     """
     manager = object.__new__(KVCacheManagerV2)
     manager._reserves_disagg_completion = True
+    manager.max_total_draft_tokens = 0
+    manager._shared_draft_block_width = 0
     manager._disagg_completion_limits = {7: 5}
     manager._disagg_completion_pool_counts = {0: 1}
     manager.is_draft = False
@@ -487,6 +518,8 @@ def _attention_layer(sliding_window_size: int | None) -> AttentionLayerConfig:
 def _gate_manager(**overrides: object) -> KVCacheManagerV2:
     manager = object.__new__(KVCacheManagerV2)
     manager._reserves_disagg_completion = True
+    manager.max_total_draft_tokens = 0
+    manager._shared_draft_block_width = 0
     fields = dict(
         is_disagg=True,
         _can_evict=False,
