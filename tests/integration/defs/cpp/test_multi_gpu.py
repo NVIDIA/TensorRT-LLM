@@ -160,6 +160,27 @@ def run_nccl_utils_tests(build_dir: _pl.Path, nprocs=2, timeout=300):
                      timeout=timeout)
 
 
+@pytest.mark.parametrize("build_google_tests", ["103"], indirect=True)
+@pytest.mark.parametrize("case_name", [
+    "DisabledByDefault", "DisabledExplicitly", "EnabledBelowUpperBound",
+    "DisabledAtUpperBound"
+])
+def test_prefill_reducescatter(build_google_tests: None, build_dir: _pl.Path,
+                               case_name: str) -> None:
+    """Exercise each cached operator guard in a fresh eight-rank MPI launch."""
+    tests_dir = build_dir / "tests" / "unit_tests" / "multi_gpu"
+    env = get_multi_gpu_env()
+    env.pop("TLLM_DISABLE_MPI", None)
+    env.pop("TRTLLM_ENABLE_PREFILL_REDUCESCATTER", None)
+    command = [
+        "mpirun", "--allow-run-as-root", "--bind-to", "none", "--timeout", "90",
+        "-n", "8",
+        str(tests_dir / "reduceScatterPrefillTest"),
+        f"--gtest_filter=ReduceScatterPrefillTest.{case_name}"
+    ]
+    _cpp.run_command(command, cwd=tests_dir, env=env, timeout=120)
+
+
 @pytest.mark.parametrize("build_google_tests", ["80", "86", "89", "90"],
                          indirect=True)
 def test_mpi_utils(build_google_tests, build_dir):

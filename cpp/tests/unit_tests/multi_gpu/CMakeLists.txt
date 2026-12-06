@@ -93,3 +93,25 @@ if(BUILD_PYT)
   target_link_libraries(ncclUtilsTest PRIVATE ${TORCH_LIBRARIES}
                                               Python3::Python)
 endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND ENABLE_MULTI_DEVICE
+   AND BUILD_PYT)
+  add_tllm_gtest(
+    reduceScatterPrefillTest
+    OWNER
+    common
+    SOURCES
+    reduceScatterPrefillTest.cpp
+    FULL_STACK
+    LINK_LIBRARIES
+    pg_utils
+    ${TORCH_LIBRARIES}
+    ${Python3_LIBRARIES}
+    ${CMAKE_DL_LIBS}
+    LABELS
+    "unit;multi-gpu;prefill-reducescatter;gpu")
+  target_compile_definitions(reduceScatterPrefillTest PRIVATE BUILD_PYT)
+  target_link_options(reduceScatterPrefillTest PRIVATE
+                      "-Wl,--export-dynamic-symbol=ncclGetVersion")
+endif()

@@ -132,6 +132,18 @@ TRTLLM_FORCE_COMM_METHOD=DEEPEPLOWLATENCY \
 
 The value must be one of the strategy names in the table above.
 
+##### Opt-in prefill ReduceScatter tuning
+
+The legacy group-based NCCL ReduceScatter operators can use a separate communicator with a minimum of 64 CTAs for equal-split BF16 outputs from 2 to 16 MiB on SM103 groups of at least eight ranks. This tuning is disabled by default. To enable it, set the same value on every rank before starting the workers:
+
+```bash
+export TRTLLM_ENABLE_PREFILL_REDUCESCATTER=1
+```
+
+Leaving the variable unset or setting it to `0` keeps the base communicator and avoids the additional communicator's allocation and eligibility synchronization. When enabled, perform eager warm-up before final KV-cache sizing: the extra communicator is initialized during eager warm-up and remains cached, including when later messages bypass it. Opting in can therefore reserve memory even for workloads whose messages do not use the tuned communicator. Benchmark the representative workload to decide whether the latency benefit justifies the memory cost.
+
+Runtime eligibility is limited to NCCL versions greater than or equal to 2.31.0 and less than 2.32.7. The upper bound excludes unverified newer versions; it does not identify a release containing an upstream fix. Ragged reductions, other dtypes, outputs outside the size window, and the explicit-process-group operators retain their existing communication paths.
+
 ##### `NVLINK_ONE_SIDED`: how arrival is detected
 
 `NVLINK_ONE_SIDED` has two ways for a rank to learn that a step's rows have arrived, selected per step:
