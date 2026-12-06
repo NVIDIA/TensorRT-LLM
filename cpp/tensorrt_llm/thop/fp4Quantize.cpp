@@ -16,7 +16,9 @@
 
 #include "tensorrt_llm/thop/fp4Quantize.h"
 #include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/kernels/arcquantFP4.h"
+#include "tensorrt_llm/kernels/mhcKernels/sm103MhcKernels.h"
 #include "tensorrt_llm/kernels/quantization.h"
 #include "tensorrt_llm/thop/thUtils.h"
 
@@ -52,6 +54,7 @@ std::tuple<at::Tensor, at::Tensor> fp4QuantizeImpl(at::Tensor const& self, std::
 {
     CHECK_TH_CUDA(self);
     CHECK_CONTIGUOUS(self);
+    c10::cuda::CUDAGuard const deviceGuard(self.device());
     if (sfUseUE8M0)
     {
         TORCH_CHECK(sfVecSize == 32, "sfVecSize can only be 32, when sfUseUE8M0 is true");
@@ -167,7 +170,20 @@ std::tuple<at::Tensor, at::Tensor> fp4QuantizeImpl(at::Tensor const& self, std::
         else if (self.scalar_type() == at::ScalarType::BFloat16)
         {
 #ifdef ENABLE_BF16
-            LAUNCH_FP4_QUANTIZE_KERNEL(__nv_bfloat16, 16)
+            if (isSfSwizzledLayout && reservedSms == 0 && m >= 128 && (k % 128 == 0)
+                && (reinterpret_cast<uintptr_t>(self.data_ptr()) % 32 == 0)
+                && tensorrt_llm::kernels::mhc::sm103::isSupported())
+            {
+                tensorrt_llm::kernels::mhc::sm103::launchNvfp4QuantizeV256Sm103(
+                    reinterpret_cast<__nv_bfloat16 const*>(self.data_ptr()),
+                    reinterpret_cast<uint8_t*>(valueE2M1.data_ptr()), reinterpret_cast<uint8_t*>(scaleFP8SF.data_ptr()),
+                    globalScalePtr, m, k, k, tensorrt_llm::common::getEnvEnablePDL(),
+                    at::cuda::getCurrentCUDAStream(self.get_device()));
+            }
+            else
+            {
+                LAUNCH_FP4_QUANTIZE_KERNEL(__nv_bfloat16, 16)
+            }
 #else
             C10_THROW_ERROR(NotImplementedError, "BFloat16 must be enabled to quantize an bf16 tensor to fp4.");
 #endif

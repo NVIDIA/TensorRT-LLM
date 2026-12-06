@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2023, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,10 +15,13 @@
  */
 
 #include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/common/envUtils.h"
+#include "tensorrt_llm/kernels/mhcKernels/sm103MhcKernels.h"
 #include "tensorrt_llm/kernels/quantization.h"
 #include "tensorrt_llm/thop/thUtils.h"
 
 #include <ATen/cuda/EmptyTensor.h>
+#include <c10/cuda/CUDAGuard.h>
 
 #include <cuda_fp16.h>
 
@@ -41,6 +44,7 @@ std::tuple<at::Tensor, at::Tensor> mxfp8_quantize(
 {
     CHECK_TH_CUDA(self);
     CHECK_CONTIGUOUS(self);
+    c10::cuda::CUDAGuard const deviceGuard(self.device());
 
     // Fixed SF_VEC_SIZE as 32
     static constexpr int SF_VEC_SIZE = 32;
@@ -88,7 +92,19 @@ std::tuple<at::Tensor, at::Tensor> mxfp8_quantize(
     else if (self.scalar_type() == at::ScalarType::BFloat16)
     {
 #ifdef ENABLE_BF16
-        LAUNCH_MXFP8_QUANTIZE_KERNEL(__nv_bfloat16)
+        if (isSfSwizzledLayout && padded_k == k && m >= 128 && (k % 128 == 0)
+            && (reinterpret_cast<uintptr_t>(self.data_ptr()) % 32 == 0)
+            && tensorrt_llm::kernels::mhc::sm103::isSupported())
+        {
+            tensorrt_llm::kernels::mhc::sm103::launchMxfp8QuantizeV256Sm103(
+                reinterpret_cast<__nv_bfloat16 const*>(self.data_ptr()),
+                reinterpret_cast<uint8_t*>(valMxFP8.data_ptr()), reinterpret_cast<uint8_t*>(scaleFP8SF.data_ptr()), m,
+                k, k, tensorrt_llm::common::getEnvEnablePDL(), at::cuda::getCurrentCUDAStream(self.get_device()));
+        }
+        else
+        {
+            LAUNCH_MXFP8_QUANTIZE_KERNEL(__nv_bfloat16)
+        }
 #else
         C10_THROW_ERROR(NotImplementedError, "BFloat16 must be enabled to quantize an bf16 tensor to mxfp8.");
 #endif

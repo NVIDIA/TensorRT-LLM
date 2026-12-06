@@ -265,6 +265,78 @@ def _rms_norm_mxfp8_kernel(
     tl.store(S + offset, tl.where(row < M, exponent, 0).to(tl.uint8), (blocks < N // 32) & quantize)
 
 
+@cache
+def _sm103_norm_quant_supported() -> bool:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
+        return False
+    try:
+        return bool(torch.ops.trtllm.mhc_sm103_supported())
+    except (AttributeError, RuntimeError):
+        return False
+
+
+def fused_qnorm_mxfp8_swa_scatter(
+    combined: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    q_eps: float,
+    kv_norm_w: torch.Tensor,
+    kv_eps: float,
+    positions: torch.Tensor,
+    cos_sin: torch.Tensor,
+    swa_pool: torch.Tensor,
+    swa_slots: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Single-pass SM103 QKV-A split [M, 1792] -> Q-Norm+MXFP8 + SWA K-Norm+RoPE+FP8 QuantizeScatter."""
+    if not _sm103_norm_quant_supported():
+        return None
+    rows, total_w = combined.shape
+    if (
+        rows <= 0
+        or total_w != 1792
+        or combined.dtype != torch.bfloat16
+        or combined.stride(1) != 1
+        or combined.data_ptr() % 16 != 0
+        or (rows > 1 and combined.stride(0) % 8 != 0)
+        or q_norm_w.dtype != torch.bfloat16
+        or not q_norm_w.is_contiguous()
+        or q_norm_w.data_ptr() % 16 != 0
+        or q_norm_w.numel() != 1280
+        or kv_norm_w.dtype != torch.bfloat16
+        or not kv_norm_w.is_contiguous()
+        or kv_norm_w.data_ptr() % 16 != 0
+        or kv_norm_w.numel() != 512
+        or positions.dtype != torch.int32
+        or positions.numel() != rows
+        or cos_sin.dtype != torch.float32
+        or cos_sin.shape[-1] != 64
+        or swa_pool.dtype != torch.uint8
+        or swa_pool.stride(1) != 1
+        or swa_pool.data_ptr() % 16 != 0
+        or swa_pool.stride(0) % 16 != 0
+        or swa_slots.dtype != torch.int64
+        or swa_slots.numel() != rows
+    ):
+        return None
+    padded_rows = triton.cdiv(rows, 128) * 128
+    quantized = torch.empty((rows, 1280), device=combined.device, dtype=torch.float8_e4m3fn)
+    scales = torch.empty(padded_rows * 40, device=combined.device, dtype=torch.uint8)
+    torch.ops.trtllm.mhc_fused_qnorm_mxfp8_swa_scatter_sm103(
+        combined,
+        q_norm_w,
+        quantized,
+        scales,
+        kv_norm_w,
+        positions.contiguous(),
+        cos_sin.contiguous(),
+        swa_pool,
+        swa_slots,
+        float(q_eps),
+        float(kv_eps),
+        bool(_pdl()),
+    )
+    return quantized, scales
+
+
 def rms_norm_mxfp8(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -308,6 +380,26 @@ def rms_norm_mxfp8(
         scales = torch.empty(programs * (width // 32), device=x.device, dtype=torch.uint8)
     if rows:
         pdl = _pdl()
+        if (
+            quantize
+            and width == 1280
+            and rows >= 1024
+            and not prefetch
+            and _sm103_norm_quant_supported()
+            and x.data_ptr() % 16 == 0
+            and weight.data_ptr() % 16 == 0
+            and (rows <= 1 or x.stride(0) % 8 == 0)
+        ):
+            torch.ops.trtllm.mhc_rms_norm_mxfp8_1280_sm103(
+                x,
+                weight,
+                output,
+                quantized,
+                scales,
+                float(eps),
+                bool(pdl),
+            )
+            return output, quantized, scales
         _rms_norm_mxfp8_kernel[(programs,)](
             x,
             weight,
@@ -358,6 +450,21 @@ def mxfp8_quantize_rows(
     scales = torch.empty(padded_rows * (width // 32), device=x.device, dtype=torch.uint8)
     if rows:
         pdl = _pdl()
+        if (
+            not prefetch
+            and rows >= 128
+            and width % 128 == 0
+            and _sm103_norm_quant_supported()
+            and x.data_ptr() % 32 == 0
+            and (rows <= 1 or (x.stride(0) * 2) % 32 == 0)
+        ):
+            torch.ops.trtllm.mhc_mxfp8_quantize_v256_sm103(
+                x,
+                quantized,
+                scales,
+                bool(pdl),
+            )
+            return quantized, scales
         _rms_norm_mxfp8_kernel[(padded_rows,)](
             x,
             x,
