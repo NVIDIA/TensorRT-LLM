@@ -141,14 +141,13 @@ def _quantized_outputs(
     (``torch.ops.trtllm.mxfp8_quantize(x, True)`` / ``fp4_quantize(x, scale, 16, False, False)``),
     and the global-scale address."""
     if mxfp8:
-        return (
-            "mxfp8",
-            (
-                torch.empty((m, hidden), dtype=torch.float8_e4m3fn, device=device),
-                torch.empty((pad_up(m, 128) * hidden // 32,), dtype=torch.uint8, device=device),
-            ),
-            0,
-        )
+        from ..mxfp8_swapab import alloc_tma_padded
+
+        q, _ = alloc_tma_padded(m, hidden, dtype=torch.float8_e4m3fn, device=device)
+        # Padding scale rows [m, pad_up(m, 128)) are zeroed in-kernel (no per-step memset or
+        # shared static buffer aliasing).
+        sf = torch.empty((pad_up(m, 128) * hidden // 32,), dtype=torch.uint8, device=device)
+        return ("mxfp8", (q, sf), 0)
     if nvfp4_scale is not None:
         assert nvfp4_scale.dtype == torch.float32 and nvfp4_scale.numel() == 1
         return (
@@ -568,7 +567,7 @@ def mhc_post_collapse_norm(
     Returns ``(residual, layer_input)``: the boundary's residual ``[M, 4, H]`` (``residual_prev``
     itself without a post update) and ``rmsnorm(sum_j pre[j] * residual[:, j], norm_weight)``.
     With ``mxfp8`` a third element holds ``torch.ops.trtllm.mxfp8_quantize(layer_input, True)``
-    (the scales of the swizzled layout's padding rows, which no product reads, are left unwritten);
+    (padding rows' scales in the 128x4 swizzled layout are zeroed in-kernel);
     with an FP32 ``nvfp4_scale [1]`` it holds ``fp4_quantize(layer_input, nvfp4_scale, 16, False,
     False)``. With a post update the kernel reads ``residual_prev`` before its
     programmatic-dependency wait unless ``residual_after_wait`` (see ``mHC.split_hc_lagged``).

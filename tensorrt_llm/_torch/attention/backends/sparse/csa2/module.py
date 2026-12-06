@@ -131,6 +131,7 @@ class _FP8Query:
     positions: torch.Tensor
     quant_q: torch.Tensor
     word: torch.Tensor | None
+    padded_rows: int = 0
     applied: bool = False
 
 
@@ -292,8 +293,20 @@ class DeepseekV41Attention(nn.Module):
         )
         self.index_heads = index_heads
         self.index_head_dim = index_head_dim
+        # Offer cutedsl_splitk on SM100/SM103; runtime FORCE_DETERMINISTIC gating is evaluated
+        # in one place (mxfp8_splitk_allowed / is_force_deterministic) so init and call time agree.
+        splitk_backends = (
+            [*MXFP8_DEFAULT_BACKENDS, "cutedsl_splitk"]
+            if projection_quantization == "mxfp8" and get_sm_version() in (100, 103)
+            else None
+        )
         self.wq_a = Linear(
-            hidden_size, q_lora_rank, bias=False, dtype=torch.bfloat16, quant_config=quant_config
+            hidden_size,
+            q_lora_rank,
+            bias=False,
+            dtype=torch.bfloat16,
+            quant_config=quant_config,
+            mxfp8_allowed_backends=splitk_backends,
         )
         self.wq_b = Linear(
             q_lora_rank,
@@ -305,7 +318,12 @@ class DeepseekV41Attention(nn.Module):
             quant_config=quant_config,
         )
         self.wkv = Linear(
-            hidden_size, head_dim, bias=False, dtype=torch.bfloat16, quant_config=quant_config
+            hidden_size,
+            head_dim,
+            bias=False,
+            dtype=torch.bfloat16,
+            quant_config=quant_config,
+            mxfp8_allowed_backends=splitk_backends,
         )
         self.q_norm = RMSNorm(hidden_size=q_lora_rank, eps=eps, dtype=torch.bfloat16)
         self.kv_norm = RMSNorm(hidden_size=head_dim, eps=eps, dtype=torch.bfloat16)
@@ -369,7 +387,7 @@ class DeepseekV41Attention(nn.Module):
                 and mapping.tp_size == 1
                 and hidden_size == 5120
                 and num_groups * o_lora_rank == 8192
-                else None
+                else splitk_backends
             ),
         )
         self.rotary_emb = RotaryEmbedding(
@@ -849,7 +867,7 @@ class DeepseekV41Attention(nn.Module):
             if fp8_query is not None:
                 fp8_query.quant_q.record_stream(late_stream)
         with torch.cuda.stream(late_stream):
-            if fused and fp8_query is not None and not tune:
+            if fused and fp8_query is not None:
                 from .query_projection import fp8_query_gemm
 
                 fp8_query.applied = fp8_query_gemm(
@@ -862,6 +880,8 @@ class DeepseekV41Attention(nn.Module):
                     self.rotary_emb.rotary_cos_sin,
                     fp8_query.quant_q,
                     fp8_query.word,
+                    output_padded_rows=fp8_query.padded_rows,
+                    tune=tune,
                 )
             if fp8_query is not None and fp8_query.applied:
                 q = None
@@ -926,12 +946,15 @@ class DeepseekV41Attention(nn.Module):
             word = self._q_amax_word(hidden_states.device)
             if word is None:
                 return None
-        quant_q = torch.empty(
-            (hidden_states.shape[0], self.num_heads_tp * self.qk_head_dim),
+        from tensorrt_llm._torch.modules.mxfp8_swapab import alloc_tma_padded
+
+        quant_q, padded_rows = alloc_tma_padded(
+            hidden_states.shape[0],
+            self.num_heads_tp * self.qk_head_dim,
             dtype=torch.float8_e4m3fn,
             device=hidden_states.device,
         )
-        return _FP8Query(positions.reshape(-1), quant_q, word)
+        return _FP8Query(positions.reshape(-1), quant_q, word, padded_rows=padded_rows)
 
     def _row_transform(self, positions, norm=None) -> RowTransform:
         """Norm and RoPE to apply while cache rows are quantized (interleaved RoPE only)."""

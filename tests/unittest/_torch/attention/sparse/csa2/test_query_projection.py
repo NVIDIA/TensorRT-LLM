@@ -274,3 +274,240 @@ def test_sm107_fp8_query_changed_input_graph_fp32_reference(m, with_amax):
                 assert torch.equal(word, high.reshape(1))
     finally:
         torch.backends.cuda.matmul.allow_tf32 = old_tf32
+
+
+@skip_pre_blackwell
+@pytest.mark.parametrize("with_amax", [False, True])
+@torch.inference_mode()
+def test_fp8_query_gemm_tma_pad_and_autotuner_bitwise(monkeypatch, with_amax):
+    """SM103 TMA row padding (M=48->64) and AutoTuner tactics match query_gemm_rope bit for bit,
+    including amax exclusion of NaN padding rows and safe unpadded-buffer guard."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.query_projection import (
+        FP8QueryGemmRunner,
+        fp8_query_gemm,
+        query_gemm_rope,
+    )
+    from tensorrt_llm._torch.autotuner import AutoTuner
+    from tensorrt_llm._torch.modules.mxfp8_swapab import alloc_tma_padded
+
+    m, heads, k = 48, 8, 256
+    inputs = _problem(m, heads, k=k, seed=48 + int(with_amax), nan_padding=True)
+    activation, activation_scale, weight, weight_scale, alpha, positions, cos_sin = inputs
+    q_ref, expected = query_gemm_rope(*inputs, quantize=True)
+    assert expected is not None
+    expected_amax = q_ref.float().abs().max().view(torch.int32).item()
+
+    # Over-allocate backing storage for activation and quant_q with NaN padding rows.
+    act_padded, act_backed = alloc_tma_padded(
+        m, k, dtype=torch.float8_e4m3fn, device=activation.device
+    )
+    act_padded.copy_(activation)
+    quant_q, q_backed = alloc_tma_padded(
+        m, heads * 512, dtype=torch.float8_e4m3fn, device=activation.device
+    )
+    if torch.cuda.get_device_capability() == (10, 3):
+        assert act_backed == 64 and q_backed == 64
+    else:
+        assert act_backed == m and q_backed == m
+    if act_backed > m:
+        torch.empty((0,), dtype=torch.uint8, device=activation.device).set_(
+            act_padded.untyped_storage(), 0, (act_backed, k)
+        )[m:].fill_(0x7F)
+    padded_inputs = (act_padded, activation_scale, weight, weight_scale, alpha, positions, cos_sin)
+
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    word = torch.zeros(1, dtype=torch.int32, device="cuda") if with_amax else None
+    assert fp8_query_gemm(*padded_inputs, quant_q, word, output_padded_rows=q_backed, tune=True)
+    assert torch.equal(quant_q.view(torch.uint8), expected.view(torch.uint8))
+    if word is not None:
+        assert word.item() == expected_amax
+
+    # Every valid runner tactic is bitwise exact.
+    runner = FP8QueryGemmRunner(with_amax, positions.dtype)
+    for tactic in runner.get_valid_tactics(list(padded_inputs), None):
+        quant_q.fill_(float("nan"))
+        if word is not None:
+            word.zero_()
+        assert runner(
+            list(padded_inputs),
+            tactic=tactic,
+            quant_q=quant_q,
+            amax=word,
+            output_padded_rows=q_backed,
+        )
+        assert torch.equal(quant_q.view(torch.uint8), expected.view(torch.uint8)), tactic
+        if word is not None:
+            assert word.item() == expected_amax, tactic
+
+    # Calling without output_padded_rows must never touch trailing storage past row m.
+    sentinel_buf = torch.full((64, heads * 512), 0x5A, dtype=torch.uint8, device="cuda")
+    sliced_out = sentinel_buf[:m].view(torch.float8_e4m3fn)
+    if word is not None:
+        word.zero_()
+    assert fp8_query_gemm(*padded_inputs, sliced_out, word, output_padded_rows=0, tune=False)
+    assert torch.equal(sliced_out.view(torch.uint8), expected.view(torch.uint8))
+    assert bool((sentinel_buf[m:] == 0x5A).all())
+
+
+@skip_pre_blackwell
+@torch.inference_mode()
+def test_rank_divergent_tuning_uses_no_group_collectives(monkeypatch):
+    """Under a multi-rank TP/CP tuning group (attention DP), rank-local FP8 query and grouped O-A
+    tuning must issue zero group collectives inside choose_one() so divergent peers never stall,
+    while agree_mxfp8_tactics() still merges both ops across ranks after warmup."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+        CSA2_GROUPED_OUTPUT_AUTOTUNED_OP,
+        grouped_output_mxfp8,
+        mxfp8_weight_scale,
+    )
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.query_projection import (
+        CSA2_FP8_QUERY_AUTOTUNED_OP,
+        fp8_query_gemm,
+    )
+    from tensorrt_llm._torch.autotuner import AutoTuner
+    from tensorrt_llm._torch.custom_ops.mxfp8_gemm import agree_mxfp8_tactics
+    from tensorrt_llm.mapping import Mapping
+
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("MXFP8 CuTe DSL GEMMs require SM100/SM103")
+
+    class _FailOnCollectiveDist:
+        def tp_cp_allgather(self, obj):
+            raise AssertionError("Rank-divergent choose_one() must not call tp_cp_allgather")
+
+        def tp_cp_broadcast(self, obj, root=0):
+            raise AssertionError("Rank-divergent choose_one() must not call tp_cp_broadcast")
+
+    tuner = AutoTuner()
+    tuner.mapping = Mapping(world_size=2, rank=0, tp_size=2)
+    tuner._dist = _FailOnCollectiveDist()  # type: ignore[assignment]
+    assert tuner._is_distributed()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+
+    # Rank 0 tunes FP8 Q-B alone (peer rank 1 took BF16 Q-B and never enters choose_one).
+    q_inputs = _problem(48, 8, k=256, seed=101, nan_padding=True)
+    quant_q = torch.empty((48, 8 * 512), dtype=torch.float8_e4m3fn, device="cuda")
+    assert fp8_query_gemm(*q_inputs, quant_q, None, tune=True)
+
+    # Rank 0 tunes grouped O-A alone (peer rank 1 took a different output path).
+    groups, rank, depth, rows = 2, 256, 2048, 24
+    gen = torch.Generator(device="cuda").manual_seed(102)
+    w = (torch.randn(groups, rank, depth, device="cuda", generator=gen) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    s = torch.exp2(
+        torch.randint(
+            -9, -4, (groups, rank // 128, depth // 128), device="cuda", generator=gen
+        ).float()
+    )
+    ws = mxfp8_weight_scale(s)
+    assert ws is not None
+    out = torch.randn(rows, groups * depth, device="cuda", dtype=torch.bfloat16, generator=gen)
+    pos = torch.randint(0, 64, (rows,), device="cuda", dtype=torch.int32, generator=gen)
+    cos_sin = (torch.rand(64, 2, 32, device="cuda", generator=gen) * 2 - 1).contiguous()
+    alpha = torch.ones(1, device="cuda")
+    res = grouped_output_mxfp8(out, pos, cos_sin, w, ws, alpha, quantize_output=True, tune=True)
+    assert res is not None
+
+    ops_tuned = {k[0] for k in tuner.profiling_cache.cache}
+    assert CSA2_FP8_QUERY_AUTOTUNED_OP in ops_tuned
+    assert CSA2_GROUPED_OUTPUT_AUTOTUNED_OP in ops_tuned
+
+    # Post-warmup collective merge cleanly agrees on both ops when peer rank 1 has an empty entry.
+    merged_scopes = []
+
+    class _MergeDist:
+        def tp_cp_allgather(self, obj):
+            merged_scopes.append({k[0] for k in obj})
+            return [obj, {}]
+
+    tuner._dist = _MergeDist()  # type: ignore[assignment]
+    agree_mxfp8_tactics("test::mxfp8_rank_divergent")
+    assert merged_scopes == [{CSA2_FP8_QUERY_AUTOTUNED_OP, CSA2_GROUPED_OUTPUT_AUTOTUNED_OP}]
+
+
+@skip_pre_blackwell
+@torch.inference_mode()
+def test_fp8_query_gemm_sm107_and_tactic_row_bounds(monkeypatch):
+    """Verify the refactored use_sm107_mma path disables reclaim_sc, wide_fp8_epi, and SM103
+    TMA row padding, and that FP8QueryGemmRunner row-range filtering uses explicit tactic bounds."""
+    import cutlass.cute as cute
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import query_projection
+    from tensorrt_llm._torch.modules.mxfp8_swapab import alloc_tma_padded
+
+    # Verify explicit min_rows / max_rows filtering across Low-M, Mid-M, and High-M boundaries.
+    runner = query_projection.FP8QueryGemmRunner(False, torch.int32)
+    dummy_w = torch.empty((4096, 256), dtype=torch.float8_e4m3fn, device="cuda")
+    dummy_ws = torch.empty(1, dtype=torch.uint8, device="cuda")
+    dummy_alpha = torch.ones(1, dtype=torch.float32, device="cuda")
+    dummy_cs = torch.empty(1, dtype=torch.float32, device="cuda")
+    for m, expect_idx4 in (
+        (24, False),
+        (128, False),
+        (256, False),
+        (320, True),
+        (384, True),
+        (512, False),
+    ):
+        inp = [
+            torch.empty((m, 256), dtype=torch.float8_e4m3fn, device="cuda"),
+            dummy_ws,
+            dummy_w,
+            dummy_ws,
+            dummy_alpha,
+            torch.empty((m,), dtype=torch.int32, device="cuda"),
+            dummy_cs,
+        ]
+        valid = runner.get_valid_tactics(inp, None)
+        assert (4 in valid) == expect_idx4, (m, valid)
+
+    # Exercise _run_fp8_query_gemm(..., use_sm107_mma=True) and confirm kernel kwargs & m_exec.
+    m, heads, k = 24, 8, 256
+    act, act_s, w, w_s, alpha, pos, cos_sin = _problem(m, heads, k=k, seed=77)
+    padded_act, _ = alloc_tma_padded(m, k, dtype=torch.float8_e4m3fn, device="cuda")
+    padded_act.copy_(act)
+    quant_q, q_backed = alloc_tma_padded(m, heads * 512, dtype=torch.float8_e4m3fn, device="cuda")
+
+    captured_kwargs: list[dict] = []
+    launched_shapes: list[tuple] = []
+
+    class _FakeKernel:
+        def __init__(self, *args, **kwargs):
+            captured_kwargs.append(kwargs)
+
+        def wrapper_query_fp8(self, *args, **kwargs):
+            return None
+
+    def _fake_compile(_fn, *args, **kwargs):
+        def _compiled(*call_args):
+            launched_shapes.append(call_args[:3])
+
+        return _compiled
+
+    monkeypatch.setattr(query_projection, "_kernel_type", lambda: _FakeKernel)
+    monkeypatch.setattr(cute, "compile", _fake_compile)
+    monkeypatch.setattr(query_projection, "_COMPILED", {})
+
+    assert query_projection._run_fp8_query_gemm(
+        padded_act,
+        act_s,
+        w,
+        w_s,
+        alpha,
+        pos,
+        cos_sin,
+        quant_q,
+        None,
+        tile=(128, 256),
+        cluster=(1, 1),
+        use_sm107_mma=True,
+        output_padded_rows=q_backed,
+    )
+    assert len(captured_kwargs) == 1
+    assert captured_kwargs[0]["use_sm107_mma"] is True
+    assert captured_kwargs[0]["reclaim_sc"] is False
+    assert captured_kwargs[0]["wide_fp8_epi"] is False
+    # SM107 must keep m_exec == m (no SM103 TMA row padding to 32): shape_args[:3] == (m, m, 1).
+    assert launched_shapes == [(m, m, 1)]

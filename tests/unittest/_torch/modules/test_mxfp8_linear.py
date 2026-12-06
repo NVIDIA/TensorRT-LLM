@@ -1617,3 +1617,184 @@ def test_sm107_mxfp8_o_b_loaded_tactic_graph(monkeypatch, tmp_path, rows):
     torch.testing.assert_close(captured.float(), expected, atol=2e-2, rtol=2e-2)
     assert selected and all(tactic == tactics[0] for tactic in selected)
     reloaded._profile_single_kernel.assert_not_called()
+
+
+@pytest.mark.skipif(
+    not _mxfp8_cutlass_op_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="Needs SM100/SM103 and native MXFP8 GEMM",
+)
+@pytest.mark.parametrize("rows,n,k", [(24, 1792, 5120), (48, 5120, 8192), (1024, 5120, 8192)])
+@torch.inference_mode()
+def test_mxfp8_dense_cutedsl_and_tma_pad_bitwise(rows, n, k):
+    """All cutedsl_dense tactics (a_evict_first, b_evict_first, PDL, High-M persistent tiles) and
+    SM103 zero-copy TMA row padding (24->32, 48->64) match native CUTLASS MXFP8 bit for bit."""
+    from tensorrt_llm._torch.modules.mxfp8_swapab import (
+        MXFP8DenseCuTeDSLRunner,
+        MXFP8SwapABGemmRunner,
+        alloc_tma_padded,
+        can_tma_pad_input,
+        tma_padded_row_target,
+    )
+
+    torch.manual_seed(rows + n)
+    inputs = _mxfp8_swapab_inputs(rows, n, k)
+    act, act_scale, weight, weight_scale = inputs
+    alpha = torch.ones(1, dtype=torch.float32, device="cuda")
+    native = MXFP8GemmRunner(torch.bfloat16).mxfp8_gemm_runner
+    expected = native.run_gemm(act, act_scale, weight, weight_scale, alpha, -1)
+
+    # Test with explicit TMA-padded backing storage whose trailing padding rows are filled with
+    # NaN bytes to verify padding rows never leak into output rows 0..rows-1.
+    target = tma_padded_row_target(rows)
+    padded_act, backed_rows = alloc_tma_padded(
+        rows, k, dtype=torch.float8_e4m3fn, device=act.device
+    )
+    padded_act.copy_(act)
+    expected_backed = (
+        {24: 32, 48: 64}.get(rows, rows) if torch.cuda.get_device_capability() == (10, 3) else rows
+    )
+    assert backed_rows == expected_backed
+    if backed_rows > rows:
+        full_view = torch.empty((0,), dtype=torch.uint8, device=act.device).set_(
+            padded_act.untyped_storage(), 0, (backed_rows, k)
+        )
+        full_view[rows:].fill_(0x7F)
+        assert can_tma_pad_input(padded_act, target)
+    assert not can_tma_pad_input(act.clone(), target)
+
+    padded_inputs = [padded_act, act_scale, weight, weight_scale]
+    dense_runner = MXFP8DenseCuTeDSLRunner(torch.bfloat16)
+    tactics = dense_runner.get_valid_tactics(padded_inputs, None)
+    assert tactics
+    for tactic in tactics:
+        out_padded = dense_runner(padded_inputs, tactic=tactic)
+        assert torch.equal(out_padded, expected), (rows, n, k, tactic)
+        out_unpadded = dense_runner(inputs, tactic=tactic)
+        assert torch.equal(out_unpadded, expected), (rows, n, k, tactic)
+
+    # Explicit tactics must still reject invalid operand dtypes before pointer casting.
+    bad_inputs = [act.to(torch.bfloat16), act_scale, weight, weight_scale]
+    with pytest.raises(ValueError):
+        dense_runner(bad_inputs, tactic=tactics[0])
+
+    # Swap-AB with a_evict_first and SM103 TMA pad matches bit for bit under CUDA graph replay.
+    swapab_runner = MXFP8SwapABGemmRunner(torch.bfloat16)
+    with pytest.raises(ValueError):
+        swapab_runner(bad_inputs, tactic=4)
+    warm = swapab_runner(padded_inputs, tactic=4)
+    assert torch.equal(warm, expected)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = swapab_runner(padded_inputs, tactic=4)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(captured, expected)
+
+
+@pytest.mark.skipif(
+    not _mxfp8_cutlass_op_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="Needs SM100/SM103 and native MXFP8 GEMM",
+)
+@torch.inference_mode()
+def test_mxfp8_splitk_cutedsl_accuracy_and_determinism_guard(monkeypatch, tmp_path):
+    """Low-M Split-K CuTe DSL tactics match native MXFP8 accurately, replay in CUDA graphs,
+    and fail closed / fall back deterministically (including loaded-cache CUDA graph replay)
+    when FORCE_DETERMINISTIC=1."""
+    import torch.nn.functional as F
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import projection_backends
+    from tensorrt_llm._torch.modules.mxfp8_swapab import MXFP8SplitKCuTeDSLRunner, alloc_tma_padded
+
+    torch.manual_seed(24)
+    rows, n, k = 24, 1792, 5120
+    act, act_scale, weight, weight_scale = _mxfp8_swapab_inputs(rows, n, k)
+    padded_act, _ = alloc_tma_padded(rows, k, dtype=torch.float8_e4m3fn, device=act.device)
+    padded_act.copy_(act)
+    inputs = [padded_act, act_scale, weight, weight_scale]
+    alpha = torch.ones(1, dtype=torch.float32, device="cuda")
+    expected = MXFP8GemmRunner(torch.bfloat16).mxfp8_gemm_runner.run_gemm(
+        act, act_scale, weight, weight_scale, alpha, -1
+    )
+
+    # projection_backends is a pure filter and never injects omitted backends.
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    assert projection_backends(rows, ("cutedsl_dense",)) == ("cutedsl_dense",)
+
+    runner = MXFP8SplitKCuTeDSLRunner(torch.bfloat16)
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    assert runner.get_valid_tactics(inputs, None) == []
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    tactics = runner.get_valid_tactics(inputs, None)
+    assert tactics
+    for tactic in tactics:
+        actual = runner(inputs, tactic=tactic)
+        cos = F.cosine_similarity(actual.float().flatten(), expected.float().flatten(), dim=0)
+        assert cos.item() > 0.9999, (tactic, cos.item())
+        rel_l2 = (actual.float() - expected.float()).norm() / expected.float().norm()
+        assert rel_l2.item() < 2e-2, (tactic, rel_l2.item())
+        torch.testing.assert_close(actual.float(), expected.float(), rtol=5e-2, atol=5e-2)
+
+    # CUDA graph capture and replay on a warmed tactic.
+    tactic = tactics[0]
+    runner(inputs, tactic=tactic)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = runner(inputs, tactic=tactic)
+    graph.replay()
+    torch.cuda.synchronize()
+    cos = F.cosine_similarity(captured.float().flatten(), expected.float().flatten(), dim=0)
+    assert cos.item() > 0.9999
+    rel_l2 = (captured.float() - expected.float()).norm() / expected.float().norm()
+    assert rel_l2.item() < 2e-2
+    torch.testing.assert_close(captured.float(), expected.float(), rtol=5e-2, atol=5e-2)
+
+    # Explicit Split-K tactics must be rejected under FORCE_DETERMINISTIC=1, while a profiling
+    # cache written with a Split-K winner falls back deterministically in both eager warmup and
+    # captured CUDA graph replay on fresh inputs.
+    allowed = ("cutedsl_dense", "cutedsl_splitk")
+    unified = MXFP8GemmUnifiedRunner(torch.bfloat16, allowed)
+    tuner = AutoTuner()
+    key = tuner.profiling_cache.get_cache_key(
+        custom_ops_module._MXFP8_GEMM_AUTOTUNED_OP,
+        unified,
+        tuple(t.shape for t in inputs),
+        unified.tuning_config,
+    )
+    tuner.profiling_cache[key] = (0, ("cutedsl_splitk", tactic), 0.1)
+    cache_path = tmp_path / "splitk-cache.json"
+    tuner.profiling_cache.save_cache(cache_path, rank=0)
+
+    reloaded = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", reloaded)
+    reloaded.profiling_cache.load_cache(cache_path, rank=0)
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    with pytest.raises(ValueError, match="FORCE_DETERMINISTIC"):
+        runner(inputs, tactic=tactic)
+    det_out = unified(inputs, tactic=("cutedsl_splitk", tactic))
+    assert torch.equal(det_out, expected)
+
+    # Prime the loaded Split-K cache entry under FORCE_DETERMINISTIC=1, capture a CUDA graph,
+    # and replay on fresh inputs to prove deterministic fallback executes inside the graph.
+    with flashinfer_mxfp8_autotune():
+        warm_det = custom_ops_module.mxfp8_gemm_autotuned(
+            *inputs, output_dtype=torch.bfloat16, allowed_backends=allowed
+        )
+    assert torch.equal(warm_det, expected)
+    det_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(det_graph):
+        cap_det = custom_ops_module.mxfp8_gemm_autotuned(
+            *inputs, output_dtype=torch.bfloat16, allowed_backends=allowed
+        )
+    fresh = _mxfp8_swapab_inputs(rows, n, k)
+    inputs[0].copy_(fresh[0])
+    inputs[1].copy_(fresh[1])
+    inputs[2].copy_(fresh[2])
+    inputs[3].copy_(fresh[3])
+    det_graph.replay()
+    torch.cuda.synchronize()
+    expected_fresh = MXFP8GemmRunner(torch.bfloat16).mxfp8_gemm_runner.run_gemm(
+        fresh[0], fresh[1], fresh[2], fresh[3], alpha, -1
+    )
+    assert torch.equal(cap_det, expected_fresh)

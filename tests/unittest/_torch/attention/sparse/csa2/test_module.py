@@ -3759,3 +3759,153 @@ def test_inverse_rope_mxfp8_rows_past_int32_offsets():
         full = unswizzle(scales.view(groups, sf_rows, depth // 32)[group])[rows - 2 : rows]
         alone = unswizzle(tail_scales.view(groups, 128, depth // 32)[group])[:2]
         assert torch.equal(full, alone)
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("rows", [24, 130])
+@torch.inference_mode()
+def test_grouped_output_mxfp8_fast_epilogue_and_autotuner_bitwise(monkeypatch, rows):
+    """AutoTuner-selected grouped O-A MXFP8 tactics with wide_fp8_epi + reclaim_sc match
+    bf16->mxfp8_quantize bit for bit and replay in CUDA graphs."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+        GroupedOutputMXFP8Runner,
+        grouped_output_mxfp8,
+        inverse_rope_mxfp8,
+        mxfp8_weight_scale,
+    )
+    from tensorrt_llm._torch.autotuner import AutoTuner
+
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("MXFP8 CuTe DSL GEMMs require SM100/SM103")
+    gen = torch.Generator(device="cuda").manual_seed(rows * 17)
+    groups, heads, rank = 2, 4, 256
+    depth = heads * 512
+    weight = (torch.randn(groups, rank, depth, device="cuda", generator=gen) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    scale = torch.exp2(
+        torch.randint(
+            -9, -4, (groups, rank // 128, depth // 128), device="cuda", generator=gen
+        ).float()
+    )
+    weight_scale = mxfp8_weight_scale(scale)
+    assert weight_scale is not None
+    cos_sin = (torch.rand(256, 2, 32, device="cuda", generator=gen) * 2 - 1).contiguous()
+    output = torch.randn(rows, groups * depth, device="cuda", dtype=torch.bfloat16, generator=gen)
+    positions = torch.randint(0, 256, (rows,), device="cuda", dtype=torch.int32, generator=gen)
+    alpha = torch.ones(1, device="cuda")
+
+    bf16_ref = grouped_output_mxfp8(output, positions, cos_sin, weight, weight_scale, alpha)
+    expected, expected_scale = torch.ops.trtllm.mxfp8_quantize(bf16_ref, True)
+    sf_rows = (rows + 127) // 128 * 128
+    unswizzle = torch.ops.trtllm.block_scale_interleave_reverse
+
+    quantized, scales = inverse_rope_mxfp8(output, positions, cos_sin, groups)
+    runner = GroupedOutputMXFP8Runner(quantize_output=True)
+    runner_inputs = [quantized, scales, weight, weight_scale, alpha]
+    tactics = runner.get_valid_tactics(runner_inputs, None)
+    assert tactics
+    for tactic in tactics:
+        latent, latent_scale = runner(runner_inputs, tactic=tactic)
+        assert torch.equal(latent.view(torch.uint8), expected.view(torch.uint8)), tactic
+        assert torch.equal(
+            unswizzle(latent_scale.view(sf_rows, -1))[:rows],
+            unswizzle(expected_scale.view(sf_rows, -1))[:rows],
+        ), tactic
+
+    # Full AutoTuner selection + CUDA graph replay (assert capture reuses the tuned tactic).
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    tuned_q, tuned_sf = grouped_output_mxfp8(
+        output,
+        positions,
+        cos_sin,
+        weight,
+        weight_scale,
+        alpha,
+        quantize_output=True,
+        prequantized=(quantized, scales),
+        tune=True,
+    )
+    assert torch.equal(tuned_q.view(torch.uint8), expected.view(torch.uint8))
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import (
+        CSA2_GROUPED_OUTPUT_AUTOTUNED_OP,
+        dense_mxfp8_gemm,
+    )
+
+    hit, _, tuned_tactic, _ = tuner.profiling_cache.search_cache(
+        CSA2_GROUPED_OUTPUT_AUTOTUNED_OP,
+        [runner],
+        tuple(t.shape for t in runner_inputs),
+        runner.tuning_config,
+        apply_map_to_tuning_buckets=False,
+    )
+    assert hit and tuned_tactic != -1
+    captured_tactics: list[int] = []
+    orig_forward = GroupedOutputMXFP8Runner.forward
+
+    def record_forward(self, inputs, *, tactic=-1):
+        captured_tactics.append(tactic)
+        return orig_forward(self, inputs, tactic=tactic)
+
+    monkeypatch.setattr(GroupedOutputMXFP8Runner, "forward", record_forward)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cap_q, cap_sf = grouped_output_mxfp8(
+            output,
+            positions,
+            cos_sin,
+            weight,
+            weight_scale,
+            alpha,
+            quantize_output=True,
+            prequantized=(quantized, scales),
+            tune=False,
+        )
+    assert captured_tactics == [tuned_tactic]
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(cap_q.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(
+        unswizzle(cap_sf.view(sf_rows, -1))[:rows],
+        unswizzle(expected_scale.view(sf_rows, -1))[:rows],
+    )
+
+    # Capture-time cache miss must skip inverse_rope_mxfp8 completely instead of recording a
+    # discarded inverse-RoPE kernel into the CUDA graph.
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection as proj_mod
+
+    monkeypatch.setattr(proj_mod, "_COMPILED", {})
+    monkeypatch.setattr(
+        proj_mod,
+        "inverse_rope_mxfp8",
+        lambda *args, **kwargs: pytest.fail(
+            "inverse_rope_mxfp8 must not run on capture cache miss"
+        ),
+    )
+    miss_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(miss_graph):
+        missed = grouped_output_mxfp8(
+            output,
+            positions,
+            cos_sin,
+            weight,
+            weight_scale,
+            alpha,
+            quantize_output=True,
+            tune=False,
+        )
+    assert missed is None
+
+    # dense_mxfp8_gemm preserves the 256-column alignment requirement of its (256, 256) tile.
+    w_bad = weight[0, :128].contiguous()
+    ws_bad = weight_scale.reshape(groups, -1)[0, : 128 * depth // 32].contiguous()
+    with pytest.raises(ValueError, match="unsupported input"):
+        dense_mxfp8_gemm(
+            quantized[0].contiguous(),
+            scales.reshape(groups, -1)[0].contiguous(),
+            w_bad,
+            ws_bad,
+            alpha,
+        )
