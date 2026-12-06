@@ -372,9 +372,10 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     {
         mReadInPlaceLevel = readInPlaceLevelOf(levelTiers, config.levelPrecisions.raw());
     }
-    mReadInPlaceKind = mReadInPlaceLevel.has_value()
-        ? readInPlaceKinds(mLifeCycles, config.slotDescList, config.lifeCycleGrouping())
-        : TypedVec<LifeCycleId, bool>(numLifeCycles(), false);
+    if (mReadInPlaceLevel.has_value())
+    {
+        mReadInPlaceKind = readInPlaceKinds(mLifeCycles, config.slotDescList, config.lifeCycleGrouping());
+    }
 
     // A scratch slot serves one layer at a time. Reserve the largest layer share
     // across the coalesced pools of each lifecycle, retaining exact fractions.
@@ -569,13 +570,15 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     std::optional<size_t> readInPlaceQuota;
     std::optional<CacheLevel> gpuReadLevel;
     TypedVec<LifeCycleId, bool> readThere = mReadInPlaceKind;
-    TypedVec<PoolGroupIndex, bool> readPoolGroup(slotSizeLists.size(), false);
+    TypedVec<PoolGroupIndex, bool> readPoolGroup;
     auto whole = std::get<GpuCacheTierConfig>(config.cacheTiers[kHotLevel]);
-    auto const hotFloors = mHotMinSlots;
+    TypedVec<PoolGroupIndex, SlotCount> hotFloors;
     if (mReadInPlaceLevel.has_value()
         && std::holds_alternative<GpuCacheTierConfig>(config.cacheTiers[*mReadInPlaceLevel]))
     {
         CacheLevel const readLevel = *mReadInPlaceLevel;
+        hotFloors = mHotMinSlots;
+        readPoolGroup.resize(slotSizeLists.size(), false);
         gpuReadLevel = readLevel;
         size_t const hotQuota = cacheTierQuota(config.cacheTiers[kHotLevel]);
         size_t const readQuota = cacheTierQuota(config.cacheTiers[readLevel]);
@@ -891,8 +894,6 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     mHasLiveSuccessor = computeHasLiveSuccessor(mEvictNext, TypedVec<CacheLevel, bool>(numCacheLevels(), false));
     // A layer group that has no slots at the successor of a level takes the first kPagePressure destination of that
     // level's row that holds it: its own pressure route, without a mark on any page (pressureTarget).
-    mLayerGroupPressureTargets = TypedVec<CacheLevel, TypedVec<LifeCycleId, std::optional<CacheLevel>>>(
-        numCacheLevels(), TypedVec<LifeCycleId, std::optional<CacheLevel>>(numLifeCycles(), std::nullopt));
     for (CacheLevel level{0}; level < numCacheLevels(); ++level)
     {
         auto const& targets = mTransitions.pressureTargets(level);
@@ -910,6 +911,11 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
                 [&](CacheLevel target) { return holdsLayerGroup(target, lifeCycle); });
             if (own != targets.end())
             {
+                if (mLayerGroupPressureTargets.empty())
+                {
+                    mLayerGroupPressureTargets.resize(
+                        numCacheLevels(), TypedVec<LifeCycleId, std::optional<CacheLevel>>(numLifeCycles()));
+                }
                 mLayerGroupPressureTargets[level][lifeCycle] = *own;
                 mPressureTargetsInUse = true;
             }
@@ -929,15 +935,15 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         }
         mTransitions.validateLifeCycles(holds);
     }
-    for (auto& pagesByLayerGroup : mConversionPages)
-    {
-        pagesByLayerGroup = TypedVec<LayerGroupId, uint64_t>(numLifeCycles(), 0);
-    }
-    mMoveCounters.assign(
-        toSizeT(numCacheLevels()) * toSizeT(numCacheLevels()) * toSizeT(numLifeCycles()) * kNumMoveCauses, 0);
-    mDropCounters.assign(toSizeT(numCacheLevels()) * toSizeT(numLifeCycles()), 0);
     if (mHasVirtualLevels)
     {
+        for (auto& pages : mConversionPages)
+        {
+            pages.resize(numLifeCycles(), 0);
+        }
+        mMoveCounters.assign(
+            toSizeT(numCacheLevels()) * toSizeT(numCacheLevels()) * toSizeT(numLifeCycles()) * kNumMoveCauses, 0);
+        mDropCounters.assign(toSizeT(numCacheLevels()) * toSizeT(numLifeCycles()), 0);
         std::string chains;
         for (CacheLevel level{0}; level < numCacheLevels(); ++level)
         {
@@ -1172,7 +1178,14 @@ void StorageManager::checkPrefetchAllowed(CacheLevel dstLevel, CacheLevel srcLev
 
 uint64_t StorageManager::conversionPages(LevelConversion op, LayerGroupId batchingLayerGroupId) const
 {
-    return mConversionPages.at(static_cast<size_t>(op)).at(batchingLayerGroupId);
+    auto const& pages = mConversionPages.at(static_cast<size_t>(op));
+    if (!mHasVirtualLevels)
+    {
+        // Keep the bound check for a caller querying a specific group with counters disabled.
+        (void) mLifeCycles.getAll().at(batchingLayerGroupId);
+        return 0;
+    }
+    return pages.at(batchingLayerGroupId);
 }
 
 uint64_t StorageManager::conversionPages(LevelConversion op) const
@@ -2427,7 +2440,7 @@ bool StorageManager::isReadInPlaceLifeCycle(LifeCycleId lifeCycle) const
 
 CacheLevel StorageManager::returnLevel(CacheLevel level, LifeCycleId lifeCycle) const
 {
-    if (level == kHotLevel)
+    if (!mHasVirtualLevels || level == kHotLevel)
     {
         return kHotLevel;
     }
@@ -2465,7 +2478,7 @@ CacheLevel StorageManager::_inPlaceLockLevel(Page const& page) const
 
 std::optional<CacheLevel> StorageManager::pressureTarget(CacheLevel level, LifeCycleId lifeCycle) const
 {
-    if (auto const own = mLayerGroupPressureTargets.at(level).at(lifeCycle); own.has_value())
+    if (auto const own = layerGroupPressureTarget(level, lifeCycle); own.has_value())
     {
         return own;
     }
@@ -2805,7 +2818,7 @@ std::optional<CacheLevel> StorageManager::_routeFallThrough(
         for (LifeCycleId lifeCycle{0}; lifeCycle < fallenPages.size(); ++lifeCycle)
         {
             auto& pages = fallenPages.at(lifeCycle);
-            auto const layerGroupTarget = mLayerGroupPressureTargets.at(level).at(lifeCycle);
+            auto const layerGroupTarget = layerGroupPressureTarget(level, lifeCycle);
             for (auto iter = pages.begin(); iter != pages.end();)
             {
                 auto const target

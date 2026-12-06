@@ -7492,6 +7492,10 @@ class TestNoBatching(TestKVCacheManagerV2):
                 self.assertTrue(reader.resume(handle))
                 self.assertEqual(reader.get_page_info(0)["level"].tolist()[:3], [0, 0, 0])
         self.assertEqual(self.manager.conversion_pages()["DECODE_HIGH"], 3 if explicit_high else 0)
+        self.assertEqual(self.manager.conversion_pages(0), self.manager.conversion_pages())
+        self.assertEqual(bool(self.manager.get_level_counters()["moved"]), explicit_high)
+        with self.assertRaises(IndexError):
+            self.manager.conversion_pages(1)
 
     def test_commit_recomputed_suffix_with_full_read_in_place_pool(self) -> None:
         page_bytes = 1 << 20

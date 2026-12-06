@@ -400,13 +400,13 @@ public:
     [[nodiscard]] uint64_t movedPages(
         CacheLevel srcLevel, CacheLevel dstLevel, LifeCycleId lifeCycle, MoveCause cause) const
     {
-        return mMoveCounters.at(moveCounterIndex(srcLevel, dstLevel, lifeCycle, cause));
+        return mHasVirtualLevels ? mMoveCounters.at(moveCounterIndex(srcLevel, dstLevel, lifeCycle, cause)) : 0;
     }
 
     //! Pages dropped at `level` (memory pressure with nowhere to go, or below the offload priority).
     [[nodiscard]] uint64_t droppedPages(CacheLevel level, LifeCycleId lifeCycle) const
     {
-        return mDropCounters.at(toSizeT(level) * toSizeT(numLifeCycles()) + toSizeT(lifeCycle));
+        return mHasVirtualLevels ? mDropCounters.at(toSizeT(level) * toSizeT(numLifeCycles()) + toSizeT(lifeCycle)) : 0;
     }
 
     // ---- A page's own pressure target (Page::pressureTarget) ------------------------------------
@@ -1058,6 +1058,12 @@ private:
     // Per level and life cycle: the kPagePressure destination its pages take from that level when the successor
     // holds no slots of it (pressureTarget); nullopt = the chain.
     TypedVec<CacheLevel, TypedVec<LifeCycleId, std::optional<CacheLevel>>> mLayerGroupPressureTargets;
+
+    [[nodiscard]] std::optional<CacheLevel> layerGroupPressureTarget(CacheLevel level, LifeCycleId lifeCycle) const
+    {
+        return mLayerGroupPressureTargets.empty() ? std::nullopt : mLayerGroupPressureTargets.at(level).at(lifeCycle);
+    }
+
     //! Slot floors and fixed slot counts of a level below the first: one slot at least per pool group, none at
     //! all (fixed at 0) for a skipped one. The fixed list is empty when the level skips nothing.
     [[nodiscard]] TypedVec<PoolGroupIndex, SlotCount> coldMinSlots(CacheLevel level) const;
