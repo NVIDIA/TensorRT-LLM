@@ -24,7 +24,11 @@ from tensorrt_llm._torch.disaggregation.base.region import RegionMapperBase
 from tensorrt_llm._torch.disaggregation.native.auxiliary import AuxTransferLayout
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import AttentionPolicy
 from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
-from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo, validate_protocol_version
+from tensorrt_llm._torch.disaggregation.native.rank_info import (
+    RankInfo,
+    validate_protocol_version,
+    validate_rank_info_layout,
+)
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
 from tensorrt_llm._torch.disaggregation.resource.page import CacheKind, MapperKind, PoolView
 from tensorrt_llm._torch.disaggregation.resource.utils import (
@@ -57,6 +61,15 @@ class PeerOverlap:
         )
 
 
+@dataclass(frozen=True)
+class _RegisteredPeer:
+    info: RankInfo
+    extractor: KVRegionExtractorV1
+    pool_mapping: dict[LGPoolKey, LGPoolKey]
+    # The overlap for the peer's own DP rank, which the sender looks up.
+    overlap: PeerOverlap
+
+
 class PeerRegistrar:
     # Registry: CacheKind -> PolicyClass. Add new layer types here. The
     # policy owns every mapper kind of its life cycle and picks the mapper
@@ -76,38 +89,35 @@ class PeerRegistrar:
         self._ri = self_rank_info
         self._requires_embedded_dspark_kv_match = requires_embedded_dspark_kv_match
         self._policies: Dict[CacheKind, Union[AttentionPolicy, MambaPolicy]] = {}
-        self._peer_ri_cache: Dict[str, RankInfo] = {}
-        self._kv_map_cache: Dict[
-            tuple, RegionMapperBase
-        ] = {}  # key: (peer_key, self_lg_pool_key, peer_lg_pool_key)
+        self._registered: dict[tuple[str, int], _RegisteredPeer] = {}
+        # The derived geometry is kept per peer (name, rank), so registering a
+        # peer drops only that peer's entries.
+        # Inner key: (self_lg_pool_key, peer_lg_pool_key).
+        self._kv_map_cache: dict[tuple[str, int], dict[tuple, RegionMapperBase]] = {}
         self._self_ext_cache = self_extractor
-        self._peer_ext_cache: Dict[str, KVRegionExtractorV1] = {}
-        self._overlap_cache: dict[tuple[str, int, int], PeerOverlap] = {}
-        self._aux_transfer_layout_cache: Dict[str, AuxTransferLayout] = {}
-        self._lg_pool_mapping_cache: Dict[
-            str, Dict[LGPoolKey, LGPoolKey]
-        ] = {}  # peer_key -> {(self_lg, self_pi) -> (peer_lg, peer_pi)}
+        # Overlaps of any other RankInfo copy, such as a context peer's reply on
+        # the generation side: the copy, then its overlap per peer DP rank.
+        self._overlap_cache: dict[tuple[str, int], tuple[RankInfo, dict[int, PeerOverlap]]] = {}
+        self._aux_transfer_layout_cache: dict[tuple[str, int], AuxTransferLayout] = {}
 
     def register(self, peer_name: str, peer_rank: int, peer_ri: RankInfo):
         assert self._self_ext_cache is not None
+        # The overlap, computed below and by readiness polls and sends on the
+        # executor thread, indexes and divides by these fields.
+        validate_rank_info_layout(peer_ri)
         if not self._check_peer_compatible(peer_ri):
             raise ValueError(
                 f"PeerRegistrar.register: peer {peer_name} (rank={peer_rank}) is incompatible with local rank."
             )
         key = self._unique_key(peer_name, peer_rank)
-        self._peer_ri_cache[key] = peer_ri
-        self._aux_transfer_layout_cache.pop(key, None)
-        peer_ri = self.get_peer_rank_info(peer_name, peer_rank)
         extractor = KVRegionExtractorV1(peer_ri.page_table)
-        self._peer_ext_cache[key] = extractor
+        mapping = self.validate_view_head_geometry(peer_ri)
 
         policy = self._get_policy(CacheKind.PAGED)
         self_page_table = self._self_ext_cache.page_table
         nhd_fragments_per_token = 0
         nhd_heads: set[tuple[int, int]] = set()
-        for (layer_group_id, pool_idx), (peer_lg, peer_pi) in self.get_pool_mapping(
-            peer_ri
-        ).items():
+        for (layer_group_id, pool_idx), (peer_lg, peer_pi) in mapping.items():
             self_pv = self_page_table.layer_groups[layer_group_id].pool_views[pool_idx]
             if self_pv.mapper_kind != MapperKind.NHD:
                 continue
@@ -131,8 +141,20 @@ class PeerRegistrar:
                 key=f"native-nhd-head-mismatch-{heads_key}-{nhd_fragments_per_token}",
             )
 
+        # Readiness polls and sends on the executor thread use this peer's
+        # overlap. Computing it here rejects a peer whose metadata breaks it,
+        # and it is published with the registration. KV maps are built at the
+        # first send instead (get_kv_map): an error there fails that send and
+        # answers the peer, while an error here is only logged by the listener.
+        overlap = self.compute_peer_overlap(peer_ri, peer_ri.dp_rank, mapping)
+
+        # Only a peer that passed every check above replaces the registration;
+        # a rejected one leaves it and its derived geometry in place.
+        self._invalidate_derived(peer_name, peer_rank)
+        self._registered[key] = _RegisteredPeer(peer_ri, extractor, mapping, overlap)
+
     def peer_extractor(self, peer_name: str, peer_rank: int) -> KVRegionExtractorV1:
-        return self._peer_ext_cache[self._unique_key(peer_name, peer_rank)]
+        return self._registered[self._unique_key(peer_name, peer_rank)].extractor
 
     @property
     def self_extractor(self) -> KVRegionExtractorV1:
@@ -140,21 +162,17 @@ class PeerRegistrar:
         return self._self_ext_cache
 
     def unregister(self, peer_name: str, peer_rank: int):
+        self._registered.pop(self._unique_key(peer_name, peer_rank), None)
+        self._invalidate_derived(peer_name, peer_rank)
+
+    def _invalidate_derived(self, peer_name: str, peer_rank: int) -> None:
         key = self._unique_key(peer_name, peer_rank)
-        if key in self._peer_ri_cache:
-            del self._peer_ri_cache[key]
-        if key in self._peer_ext_cache:
-            del self._peer_ext_cache[key]
         self._aux_transfer_layout_cache.pop(key, None)
-        # Clean up kv_map_cache entries for this peer
-        keys_to_remove = [k for k in self._kv_map_cache if k[0] == key]
-        for k in keys_to_remove:
-            del self._kv_map_cache[k]
-        if key in self._lg_pool_mapping_cache:
-            del self._lg_pool_mapping_cache[key]
+        self._kv_map_cache.pop(key, None)
+        self._overlap_cache.pop(key, None)
 
     def get_peer_rank_info(self, peer_name: str, peer_rank: int):
-        return self._peer_ri_cache[self._unique_key(peer_name, peer_rank)]
+        return self._registered[self._unique_key(peer_name, peer_rank)].info
 
     def get_aux_transfer_layout(
         self, peer_name: str, peer_rank: int
@@ -170,8 +188,8 @@ class PeerRegistrar:
     def self_rank_info(self) -> RankInfo:
         return self._ri
 
-    def _unique_key(self, name: str, rank: int) -> str:
-        return name + str(rank)
+    def _unique_key(self, name: str, rank: int) -> tuple[str, int]:
+        return name, rank
 
     def validate_bounded_replay_compatible(self, peer_ri: RankInfo) -> None:
         """Require the same generation replay mode on both peers."""
@@ -260,7 +278,6 @@ class PeerRegistrar:
         )
         AttentionPolicy.validate_peer_compatible(self_page_table, peer_ri.page_table)
         self.validate_draft_layers_compatible(peer_ri)
-        self.validate_view_head_geometry(peer_ri)
 
         self_layers = sum(self._ri.layer_num_per_pp)
         peer_layers = sum(peer_ri.layer_num_per_pp)
@@ -276,12 +293,13 @@ class PeerRegistrar:
 
         return True
 
-    def validate_view_head_geometry(self, peer_ri: RankInfo) -> None:
-        """Require matching per-view head geometry before registering the peer."""
+    def validate_view_head_geometry(self, peer_ri: RankInfo) -> dict[LGPoolKey, LGPoolKey]:
+        """Return the pool mapping after validating the matched views' head geometry."""
         self_page_table = self._self_ext_cache.page_table
         peer_page_table = peer_ri.page_table
         policy = self._get_policy(CacheKind.PAGED)
-        for (self_lg, self_pi), (peer_lg, peer_pi) in self.get_pool_mapping(peer_ri).items():
+        mapping = self.get_pool_mapping(peer_ri)
+        for (self_lg, self_pi), (peer_lg, peer_pi) in mapping.items():
             layer_group = self_page_table.layer_groups[self_lg]
             self_pv = layer_group.pool_views[self_pi]
             if layer_group.kind != CacheKind.PAGED or self_pv.mapper_kind == MapperKind.REPLICATED:
@@ -309,6 +327,8 @@ class PeerRegistrar:
                     f"peer={bytes_per_head[1]})"
                 )
 
+        return mapping
+
     def get_pool_mapping(self, peer_ri: RankInfo) -> Dict[LGPoolKey, LGPoolKey]:
         """Get mapping from (self_lg_idx, self_pool_idx) -> (peer_lg_idx, peer_pool_idx).
 
@@ -330,18 +350,17 @@ class PeerRegistrar:
         per peer rank). Step 1 raises if this invariant is ever violated.
         """
         key = self._unique_key(peer_ri.instance_name, peer_ri.instance_rank)
-        if key in self._lg_pool_mapping_cache:
-            return self._lg_pool_mapping_cache[key]
+        cached = self._registered.get(key)
+        if cached is not None and cached.info is peer_ri:
+            return cached.pool_mapping
 
         mapping: Dict[LGPoolKey, LGPoolKey] = {}
         self_pt = self._self_ext_cache.page_table
         peer_pt = peer_ri.page_table
 
         if self_pt is None or peer_pt is None:
-            self._lg_pool_mapping_cache[key] = mapping
             return mapping
         if not self_pt.layer_groups or not peer_pt.layer_groups:
-            self._lg_pool_mapping_cache[key] = mapping
             return mapping
 
         # Build kind-specific peer layer-to-group mappings lazily. In hybrid
@@ -471,7 +490,6 @@ class PeerRegistrar:
                     )
                 mapping[(self_lg_idx, self_pi)] = (peer_lg_idx, matched_peer_pi)
 
-        self._lg_pool_mapping_cache[key] = mapping
         return mapping
 
     def _get_policy(self, kind: CacheKind) -> Union[AttentionPolicy, MambaPolicy]:
@@ -494,9 +512,10 @@ class PeerRegistrar:
             peer_pool_key: (peer_lg_idx, peer_pool_idx).
         """
         peer_key = self._unique_key(peer_ri.instance_name, peer_ri.instance_rank)
-        cache_key = (peer_key, self_pool_key, peer_pool_key)
-        if cache_key in self._kv_map_cache:
-            return self._kv_map_cache[cache_key]
+        pool_pair = (self_pool_key, peer_pool_key)
+        cached = self._kv_map_cache.get(peer_key, {}).get(pool_pair)
+        if cached is not None:
+            return cached
 
         self_pt = self._self_ext_cache.page_table
         peer_pt = peer_ri.page_table
@@ -594,7 +613,7 @@ class PeerRegistrar:
             **extra_kwargs,
         )
 
-        self._kv_map_cache[cache_key] = mapper
+        self._kv_map_cache.setdefault(peer_key, {})[pool_pair] = mapper
         return mapper
 
     @staticmethod
@@ -616,7 +635,7 @@ class PeerRegistrar:
         entries = pool_view.buffer_entries
         if len(entries) == 0:
             return 1
-        counts = Counter(int(e["local_layer_id"]) for e in entries)
+        counts = Counter(entries["local_layer_id"].tolist())
         distinct = set(counts.values())
         if len(distinct) != 1:
             raise ValueError(
@@ -641,12 +660,60 @@ class PeerRegistrar:
         return overlap, start, end
 
     def get_peer_overlap(self, peer_rank_info: RankInfo, peer_dp_rank: int) -> PeerOverlap:
-        peer_ri = peer_rank_info
-        # Per-view duplication factors depend on the specific peer rank's page table.
-        key = (peer_ri.instance_name, peer_ri.instance_rank, peer_dp_rank)
-        if key in self._overlap_cache:
-            return self._overlap_cache[key]
+        """Return the peer ranks that overlap this rank, for this RankInfo copy.
 
+        The registered copy's overlap for its own DP rank was computed when it
+        registered. Any other copy gets overlaps computed from that copy, so a
+        copy that reuses another copy's peer name and rank never gets that
+        copy's ranks; it replaces the overlaps cached for the other one.
+
+        Args:
+            peer_rank_info: The peer RankInfo.
+            peer_dp_rank: The peer's DP group.
+
+        Returns:
+            The overlapping ranks with their head duplication factors.
+        """
+        peer_ri = peer_rank_info
+        peer_key = self._unique_key(peer_ri.instance_name, peer_ri.instance_rank)
+        registered = self._registered.get(peer_key)
+        if (
+            registered is not None
+            and registered.info is peer_ri
+            and peer_dp_rank == peer_ri.dp_rank
+        ):
+            return registered.overlap
+        # Per-view duplication factors depend on the specific peer rank's page table.
+        cached = self._overlap_cache.get(peer_key)
+        if cached is None or cached[0] is not peer_ri:
+            cached = (peer_ri, {})
+            self._overlap_cache[peer_key] = cached
+        by_dp_rank = cached[1]
+        targets = by_dp_rank.get(peer_dp_rank)
+        if targets is None:
+            targets = self.compute_peer_overlap(peer_ri, peer_dp_rank)
+            by_dp_rank[peer_dp_rank] = targets
+        return targets
+
+    def compute_peer_overlap(
+        self,
+        peer_ri: RankInfo,
+        peer_dp_rank: int,
+        pool_mapping: Optional[dict[LGPoolKey, LGPoolKey]] = None,
+    ) -> PeerOverlap:
+        """Compute the peer ranks that overlap this rank, without caching them.
+
+        Validation uses this, so a peer it rejects leaves nothing cached.
+
+        Args:
+            peer_ri: The peer RankInfo.
+            peer_dp_rank: The peer's DP group.
+            pool_mapping: The pool mapping of ``peer_ri``, if the caller already
+                computed it; otherwise it is looked up.
+
+        Returns:
+            The overlapping ranks with their head duplication factors.
+        """
         # compute pp overlap and target layers
         self_start_layer = sum(self._ri.layer_num_per_pp[: self._ri.pp_rank])
         self_end_layer = self_start_layer + self._ri.layer_num_per_pp[self._ri.pp_rank]
@@ -661,9 +728,7 @@ class PeerRegistrar:
             pre += peer_ri.layer_num_per_pp[p]
 
         if tgt_pp_ranks == []:
-            targets = PeerOverlap()
-            self._overlap_cache[key] = targets
-            return targets
+            return PeerOverlap()
 
         peer_start_pp = tgt_pp_ranks[0]
         overlap_pp_size = len(tgt_pp_ranks)
@@ -692,9 +757,11 @@ class PeerRegistrar:
                     ranks.append(pp * peer_ri.tp_size * peer_ri.cp_size + tp * peer_ri.cp_size + cp)
 
         dup_head, peer_dup_head = self._get_policy(CacheKind.PAGED).duplicate_head_factors(peer_ri)
-        view_dup_factors = self._view_duplicate_head_factors(peer_ri, (dup_head, peer_dup_head))
+        view_dup_factors = self._view_duplicate_head_factors(
+            peer_ri, (dup_head, peer_dup_head), pool_mapping
+        )
 
-        targets = PeerOverlap(
+        return PeerOverlap(
             overlap_pp_size=overlap_pp_size,
             overlap_tp_size=overlap_tp_size,
             overlap_cp_size=overlap_cp_size,
@@ -703,11 +770,12 @@ class PeerRegistrar:
             ranks=ranks,
             view_duplicate_head_factors=view_dup_factors,
         )
-        self._overlap_cache[key] = targets
-        return targets
 
     def _view_duplicate_head_factors(
-        self, peer_ri: RankInfo, rank_wide: Tuple[int, int]
+        self,
+        peer_ri: RankInfo,
+        rank_wide: Tuple[int, int],
+        pool_mapping: Optional[dict[LGPoolKey, LGPoolKey]] = None,
     ) -> Dict[LGPoolKey, Tuple[int, int]]:
         """Head duplication factors of the matched view pairs that differ from ``rank_wide``.
 
@@ -718,8 +786,10 @@ class PeerRegistrar:
         policy = self._get_policy(CacheKind.PAGED)
         self_page_table = self._self_ext_cache.page_table
         peer_page_table = peer_ri.page_table
+        if pool_mapping is None:
+            pool_mapping = self.get_pool_mapping(peer_ri)
         factors: Dict[LGPoolKey, Tuple[int, int]] = {}
-        for (self_lg, self_pi), (peer_lg, peer_pi) in self.get_pool_mapping(peer_ri).items():
+        for (self_lg, self_pi), (peer_lg, peer_pi) in pool_mapping.items():
             layer_group = self_page_table.layer_groups[self_lg]
             self_pv = layer_group.pool_views[self_pi]
             if layer_group.kind != CacheKind.PAGED or self_pv.mapper_kind == MapperKind.REPLICATED:

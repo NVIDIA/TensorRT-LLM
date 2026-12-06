@@ -562,6 +562,34 @@ def test_outstanding_encoder_work_defers_model_idle_cancellation(executor: PyExe
     assert executor._progress_context_cancellations([request]) == []
 
 
+@pytest.mark.parametrize("child_accepted", [False, True])
+def test_parked_parent_and_child_retire_under_one_cancellation(
+    executor: PyExecutor, child_accepted: bool
+) -> None:
+    """Both sequences carry the parent's id, which stays pending while one of them remains."""
+    parent = _request(child_ids=(12,))
+    parent.py_disaggregated_params.schedule_style = DisaggScheduleStyle.GENERATION_FIRST
+    child = parent.child_requests[0]
+    child.state = LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER
+    executor.active_requests.extend([parent, child])
+    executor.canceled_req_ids = [parent.py_request_id]
+    executor.disagg.supports_logical_context_cancellation.return_value = False
+    executor.disagg.request_cancellation.side_effect = (
+        lambda request: request is parent or child_accepted
+    )
+
+    executor._cancel_parked_context_requests()
+
+    assert parent.is_finished_due_to_cancellation
+    assert executor._pending_response_terminations[0] is parent
+    if child_accepted:
+        assert child.is_finished_due_to_cancellation
+        assert not executor.active_requests and not executor.canceled_req_ids
+    else:
+        assert executor.active_requests == [child]
+        assert executor.canceled_req_ids == [parent.py_request_id]
+
+
 @pytest.mark.parametrize("is_shutdown", [False, True])
 @pytest.mark.parametrize("cancel_queued", [False, True])
 @pytest.mark.parametrize("pending_kind", ["context", "generation"])
