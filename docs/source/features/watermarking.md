@@ -57,13 +57,19 @@ share their verification).
   the target itself sampled at that position, so the output is exactly what plain decoding with the
   same key produces, and the watermark strength does not depend on the acceptance rate.
 - **Rejection sampling (`use_rejection_sampling=True`).** Accepted draft tokens were not sampled from
-  the target, so they need care. Two modes are supported:
+  the target, so they need care. The supported modes are:
   - `algorithm="gumbel_dual_key"` draws the draft tokens under the key and the token that follows the
     accepted prefix under a second key derived from it. The two draws and the accept decisions are
     independent, so the output distribution stays exact. The detector tests the first key alone and
     both keys together (for ordinary decoding too, since `alpha` routes some tokens to the second key) and reports the smaller p-value, doubled for the two tests. Requires an autoregressive drafter (Eagle3, MTP, DraftTarget).
   - `allow_target_only_watermarking=True` leaves accepted draft tokens unmarked and watermarks only the
     token that follows them. The signal weakens as the acceptance rate rises.
+  - **Standalone DSpark with fixed-length block verification** uses `algorithm="gumbel"`,
+    `rejection_sample_method="block"`, and `allow_target_only_watermarking=False`. The block verifier
+    consumes target probabilities conditioned on the keyed draw for each eligible position. It uses
+    the original draft probabilities, and accepted draft, recovery, and bonus tokens follow the
+    conditioned target. This can lower the draft acceptance rate. Use a standalone drafter checkpoint
+    and a fixed positive draft length.
 
   Without one of these, a watermarked request fails at admission. `gumbel_dual_key` is also rejected at
   admission with parallel-draft speculation.
@@ -130,6 +136,7 @@ specific combinations:
   avoids this, at the price of no mark on very short outputs.
 - Not supported, and rejected by the engine:
   - NGram and user-provided drafts: at startup.
-  - DSpark speculation (its verification windows are ragged): when the LLM arguments are validated.
+  - DSpark outside the standalone, fixed-length block configuration above: when the LLM arguments
+    or resolved drafter configuration are validated.
   - Tree (dynamic tree) speculation, relaxed acceptance for thinking, and rejection sampling without a
-    dual-key or target-only setting: at request admission.
+    supported watermark mode: at request admission.
