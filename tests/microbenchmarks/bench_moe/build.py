@@ -104,6 +104,8 @@ def _epilogue_activation_name(moe) -> str:
         return "situ"
     if activation_type is not None and ActivationType(activation_type) == ActivationType.SwigluBias:
         return "swiglu_bias"
+    if activation_type is not None and ActivationType(activation_type) == ActivationType.Relu2:
+        return "relu2"
     return "swiglu"
 
 
@@ -493,9 +495,14 @@ def _build_moe_module(
     moe_kwargs.update(_situ_kwargs(model, moe_backend, quant_algo))
     post_norm = None
     if model.post_expert_norm_eps is not None:
-        post_norm = _MusePostNormMoE(
-            mapping, mc.hidden_size, mc.top_k, model.post_expert_norm_eps, dtype, device
-        )
+        if model.routing_method == "ERGO":
+            from .ergo import ErgoPostNormMoE
+
+            post_norm = ErgoPostNormMoE(mapping, model, device)
+        else:
+            post_norm = _MusePostNormMoE(
+                mapping, mc.hidden_size, mc.top_k, model.post_expert_norm_eps, dtype, device
+            )
         moe_kwargs.update(
             reduce_results=False, unfinalized_combine_fn=post_norm.finalize_callback()
         )
