@@ -6070,6 +6070,18 @@ class TestPydanticBestPractices:
 
 
 @pytest.mark.cpu_only
+def test_kv_cache_low_precision_shares():
+    from tensorrt_llm.llmapi import KvCacheLevelsConfig
+
+    assert KvCacheConfig().cache_levels is None
+    assert KvCacheConfig(use_kv_cache_manager_v2=True, cache_levels=[
+        0.25
+    ]).cache_levels == KvCacheLevelsConfig(gpu_low_precision_fraction=0.25)
+    with pytest.raises(ValidationError):
+        KvCacheConfig(use_kv_cache_manager_v2=True, cache_levels=[1.0])
+
+
+@pytest.mark.cpu_only
 def test_kv_cache_compression_config_dispatches_by_algorithm():
     from tensorrt_llm.llmapi.llm_args import (
         ColdPageQuantizationCompressionConfig,
