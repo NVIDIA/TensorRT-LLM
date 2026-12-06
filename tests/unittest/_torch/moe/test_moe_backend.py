@@ -10188,3 +10188,309 @@ def test_cutedsl_mxfp8_fused_fc12_accuracy_ab(
     )
     assert fused_vs_oracle["cos"] >= 0.999, fused_vs_oracle
     assert fused_vs_ref["cos"] >= 0.999 and fused_vs_ref["rms_rel"] <= 0.05, fused_vs_ref
+
+
+@pytest.mark.cpu_only
+def test_megamoe_nvlink_barrier_mode_guards_and_fallback(monkeypatch):
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    monkeypatch.delenv(op._NVLINK_BARRIER_MODE_ENV, raising=False)
+    assert op._megamoe_nvlink_barrier_mode(103, 4) == "lockfree_double_buffered"
+    assert op._megamoe_nvlink_barrier_mode(103, 32) == "lockfree_double_buffered"
+    assert op._megamoe_nvlink_barrier_mode(100, 16) == "lockfree_double_buffered"
+    # Fail-closed guards: world_size > 32 and Rubin SM107 must stay on standard barrier.
+    assert op._megamoe_nvlink_barrier_mode(103, 64) == "standard"
+    assert op._megamoe_nvlink_barrier_mode(107, 16) == "standard"
+
+    monkeypatch.setenv(op._NVLINK_BARRIER_MODE_ENV, "lockfree")
+    assert op._megamoe_nvlink_barrier_mode(103, 16) == "lockfree"
+    assert op._megamoe_nvlink_barrier_mode(103, 64) == "standard"
+    assert op._megamoe_nvlink_barrier_mode(107, 8) == "standard"
+
+    for off_value in ("standard", "0", "off", "false"):
+        monkeypatch.setenv(op._NVLINK_BARRIER_MODE_ENV, off_value)
+        assert op._megamoe_nvlink_barrier_mode(103, 16) == "standard"
+
+    monkeypatch.setenv(op._NVLINK_BARRIER_MODE_ENV, "bogus")
+    with pytest.raises(ValueError, match=op._NVLINK_BARRIER_MODE_ENV):
+        op._megamoe_nvlink_barrier_mode(103, 16)
+
+    # DEP32 and extra hot-expert slots are present in the SM103 Flash default table.
+    monkeypatch.delenv(op._NVLINK_BARRIER_MODE_ENV, raising=False)
+    for extra_slots in (0, 1, 2, 3):
+        key = (
+            103,
+            32,
+            6,
+            384 // 32 + extra_slots,
+            5120,
+            2304,
+            4608,
+            str(torch.bfloat16),
+            True,
+            10.0,
+            None,
+            None,
+            False,
+            "bf16",
+            None,
+            None,
+            0,
+        )
+        assert key in op._SM103_DSV41_FLASH_DEFAULT_TACTICS
+        assert key in op._SM103_DSV41_FLASH_SMALL_RUNG_TACTICS
+
+
+@pytest.mark.cpu_only
+def test_megamoe_device_workspace_local_tail_parity_and_nvlink_barrier_guards():
+    cutlass = pytest.importorskip("cutlass")
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.device_workspace import (
+        DeviceWorkspace,
+    )
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.software_sync import NvlinkBarrier
+
+    for separate_tmp in (False, True):
+        ws_single = DeviceWorkspace(separate_tmp=separate_tmp)
+        ws_double = DeviceWorkspace(separate_tmp=separate_tmp)
+        ws_single.enable_tail_parity(local_tail_parity=False)
+        ws_double.enable_tail_parity(local_tail_parity=True)
+        for ws in (ws_single, ws_double):
+            ws.register("local_ctr", cutlass.Int32, (8,), buffer_space="local", reset="tail_reset")
+            ws.register(
+                "local_persist",
+                cutlass.Int32,
+                (1,),
+                buffer_space="local",
+                byte_alignment=16,
+                reset="zero_on_first_allocate",
+            )
+            ws.register("local_data", cutlass.Int32, (64,), buffer_space="local", reset="data")
+            ws.register(
+                "shared_ctr", cutlass.Int32, (8,), buffer_space="shared", reset="tail_reset"
+            )
+            ws.finalize()
+
+        tail_bytes = ws_single.tail_reset_bytes("local")
+        assert tail_bytes == 32
+        assert ws_double.offset("local_persist") == ws_single.offset("local_persist") + tail_bytes
+        assert (
+            ws_double.zero_on_allocate_bytes("local")
+            == ws_single.zero_on_allocate_bytes("local") + tail_bytes
+        )
+        assert ws_double.total_bytes("local") == ws_single.total_bytes("local") + tail_bytes
+        assert ws_double.tmp_bytes == ws_single.tmp_bytes
+
+    # NvlinkBarrier registers signal_ranks_region iff lockfree and world_size <= 32.
+    ws_lf = DeviceWorkspace()
+    bar_lf = NvlinkBarrier(world_size=32, barrier_id=1, lockfree_barrier=True, grid_sync_spin_ns=64)
+    assert bar_lf.lockfree_barrier is True
+    assert bar_lf.grid_sync_spin_ns == 64
+    bar_lf.register_device_workspace(ws_lf)
+    ws_lf.finalize()
+    assert ws_lf.nbytes(NvlinkBarrier.signal_ranks_region) == 32 * 32
+    assert ws_lf.offset(NvlinkBarrier.signal_ranks_region) + ws_lf.nbytes(
+        NvlinkBarrier.signal_ranks_region
+    ) <= ws_lf.zero_on_allocate_bytes("shared")
+
+    ws_wide = DeviceWorkspace()
+    bar_wide = NvlinkBarrier(world_size=64, barrier_id=1, lockfree_barrier=True)
+    assert bar_wide.lockfree_barrier is False
+    bar_wide.register_device_workspace(ws_wide)
+    ws_wide.finalize()
+    assert NvlinkBarrier.signal_ranks_region not in ws_wide._region_by_name
+
+
+@pytest.mark.cpu_only
+def test_megamoe_cache_key_and_fence_protocol_split_by_barrier_mode(monkeypatch):
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    if not op.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip("MegaMoE op unavailable")
+
+    class _FakeKernel:
+        require_zero_workspace_leading_bytes = (64, 128)
+
+        def __init__(self, mode: str) -> None:
+            self.nvlink_barrier_mode = mode
+
+    _, _, _, _, proto_v6 = op._megamoe_barrier_reset_slices(_FakeKernel("lockfree_double_buffered"))
+    _, _, _, _, proto_v5 = op._megamoe_barrier_reset_slices(_FakeKernel("lockfree"))
+    _, _, _, _, proto_std = op._megamoe_barrier_reset_slices(_FakeKernel("standard"))
+    assert len({proto_v6, proto_v5, proto_std}) == 3
+
+    runner = op.Sm100MegaMoENvfp4Runner.__new__(op.Sm100MegaMoENvfp4Runner)
+    runner.sm_version = 103
+    runner.world_size = 16
+    runner.weight_evict_first = True
+    runner.ugpu_weight_layout = "none"
+    runner.unique_id = lambda: ("fake",)
+    tactic = op._SM103_DSV41_FLASH_DEFAULT_TACTICS[
+        next(iter(op._SM103_DSV41_FLASH_DEFAULT_TACTICS))
+    ]
+
+    monkeypatch.setattr(op, "_max_active_clusters", lambda size, *args: 184 // size)
+    monkeypatch.setenv(op._NVLINK_BARRIER_MODE_ENV, "auto")
+    key_v6 = runner._tactic_cache_key(tactic)
+    monkeypatch.setenv(op._NVLINK_BARRIER_MODE_ENV, "lockfree")
+    key_v5 = runner._tactic_cache_key(tactic)
+    monkeypatch.setenv(op._NVLINK_BARRIER_MODE_ENV, "standard")
+    key_std = runner._tactic_cache_key(tactic)
+    assert len({key_v6, key_v5, key_std}) == 3
+
+    class _FakeDist:
+        ReduceOp = SimpleNamespace(MAX="MAX")
+
+        def __init__(self, peer_protocols):
+            self.peer_codes = [op._megamoe_protocol_tag_code(p) for p in peer_protocols]
+            self.calls = 0
+            self.last_group = None
+
+        def get_backend(self, group=None):
+            del group
+            return "gloo"
+
+        def all_reduce(self, tensor, op, group=None):
+            assert op == self.ReduceOp.MAX
+            assert tensor.dtype == torch.int64 and tensor.shape == (2,)
+            self.calls += 1
+            self.last_group = group
+            local_code = int(tensor[0].item())
+            codes = [local_code, *self.peer_codes]
+            tensor[0] = max(codes)
+            tensor[1] = max(-c for c in codes)
+
+    single_dist = _FakeDist([])
+    op._verify_megamoe_barrier_protocol_consensus(single_dist, 1, proto_v6)
+    assert single_dist.calls == 0
+
+    ep_group = object()
+    matching_dist = _FakeDist([proto_v6, proto_v6, proto_v6])
+    op._verify_megamoe_barrier_protocol_consensus(matching_dist, 4, proto_v6, group=ep_group)
+    assert matching_dist.calls == 1
+    assert matching_dist.last_group is ep_group
+
+    mismatched_dist = _FakeDist([proto_std, proto_v6, proto_v6])
+    with pytest.raises(RuntimeError, match=op._NVLINK_BARRIER_MODE_ENV):
+        op._verify_megamoe_barrier_protocol_consensus(mismatched_dist, 4, proto_v6)
+
+
+@pytest.mark.gpu
+def test_megamoe_topk_reduce_fast_fp4_indexed_routes_beyond_31():
+    if not torch.cuda.is_available() or get_sm_version() < 100:
+        pytest.skip("requires SM100+ GPU")
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    if not op.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip("MegaMoE op unavailable")
+
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import from_dlpack
+
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.constants import Nvfp4E2M1RcpLimit
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.helpers.topk_reduce import TopkReduce
+    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.quant_def import CombineFormat
+
+    hidden_size = 512
+    num_tokens = 2
+    num_experts = 64
+    scale_blocks = hidden_size // 16
+    e2m1_lut = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        dtype=torch.float32,
+        device="cuda",
+    )
+    sm_arch = f"sm_{get_sm_version()}"
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+
+    for num_topk, active_slots_by_token in (
+        (33, ((32,), (0, 31, 32))),
+        (32, ((31,), (0, 31))),
+        (31, ((30,), (0, 30))),
+    ):
+        gen = torch.Generator(device="cuda").manual_seed(100 + num_topk)
+        q_bytes = torch.randint(
+            1,
+            256,
+            (num_tokens, num_topk, hidden_size // 2),
+            generator=gen,
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        topk_indices = torch.full((num_tokens, num_topk), -1, dtype=torch.int32, device="cuda")
+        # Poison invalid slots with out-of-range expert ids and NaN scales to verify masking.
+        topk_indices[:, 1::2] = num_experts
+        sf = torch.full(
+            (num_tokens, num_topk, scale_blocks),
+            float("nan"),
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        valid_sf = (
+            torch.rand(
+                (num_tokens, num_topk, scale_blocks),
+                generator=gen,
+                dtype=torch.float32,
+                device="cuda",
+            )
+            * 3.0
+            + 0.25
+        ).to(torch.bfloat16)
+        for tok, slots in enumerate(active_slots_by_token):
+            for slot in slots:
+                topk_indices[tok, slot] = (tok * 7 + slot) % num_experts
+                sf[tok, slot] = valid_sf[tok, slot]
+
+        out = torch.empty((num_tokens, hidden_size), dtype=torch.bfloat16, device="cuda")
+        reducer = TopkReduce(
+            hidden_size,
+            num_topk,
+            CombineFormat.parse("16e2m1xbf16"),
+            sm_arch=sm_arch,
+            num_experts=num_experts,
+        )
+
+        @cute.jit
+        def _launch_fp4_reduce(q_u8, sf_t, out_t, idx_t, st):
+            q_fp4 = cute.make_tensor(
+                cute.recast_ptr(q_u8.iterator, dtype=cutlass.Float4E2M1FN),
+                cute.make_layout(
+                    (q_u8.shape[0], num_topk, hidden_size),
+                    stride=(num_topk * hidden_size, hidden_size, 1),
+                ),
+            )
+            reducer(q_fp4, sf_t, out_t, None, st, topk_indices=idx_t)
+
+        q_cute = from_dlpack(q_bytes, assumed_align=16)
+        sf_cute = from_dlpack(sf, assumed_align=16)
+        out_cute = from_dlpack(out, assumed_align=32)
+        idx_cute = from_dlpack(topk_indices, assumed_align=4)
+        compiled = cute.compile(_launch_fp4_reduce, q_cute, sf_cute, out_cute, idx_cute, stream)
+        compiled(q_cute, sf_cute, out_cute, idx_cute, stream)
+        torch.cuda.synchronize()
+
+        # Dense reference: sequential FP32 accumulation in k order matching TopkReduce.
+        lo = (q_bytes & 0x0F).to(torch.long)
+        hi = ((q_bytes >> 4) & 0x0F).to(torch.long)
+        unpacked = torch.stack((e2m1_lut[lo], e2m1_lut[hi]), dim=-1).reshape(
+            num_tokens, num_topk, hidden_size
+        )
+        acc = torch.zeros((num_tokens, hidden_size), dtype=torch.float32, device="cuda")
+        rcp = torch.tensor(Nvfp4E2M1RcpLimit, dtype=torch.float32, device="cuda")
+        for k in range(num_topk):
+            valid = (topk_indices[:, k] >= 0) & (topk_indices[:, k] < num_experts)
+            scale_k = torch.where(
+                valid[:, None],
+                sf[:, k].float() * rcp,
+                torch.zeros((num_tokens, scale_blocks), dtype=torch.float32, device="cuda"),
+            ).repeat_interleave(16, dim=-1)
+            val_k = torch.where(valid[:, None], unpacked[:, k], torch.zeros_like(acc))
+            term_k = val_k * scale_k
+            acc = term_k + 0.0 if k == 0 else acc + term_k
+        expected = acc.to(torch.bfloat16)
+
+        assert torch.equal(out.view(torch.int16), expected.view(torch.int16)), (
+            f"Bitwise mismatch for num_topk={num_topk}: "
+            f"max_diff={(out.float() - expected.float()).abs().max().item()}"
+        )
