@@ -170,6 +170,7 @@ from tensorrt_llm._torch.speculative.interface import (
 from tensorrt_llm._torch.utils import ActType_TrtllmGen, get_model_extra_attrs, is_torch_compiling
 from tensorrt_llm._utils import mpi_rank
 from tensorrt_llm.functional import PositionEmbeddingType
+from tensorrt_llm.inputs.multimodal_data import has_multimodal_input
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -9405,6 +9406,8 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2(
         )
 
         arm_router_half_pin()
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     def load_weights(self, weights: Dict, *args, **kwargs) -> None:
         _weights.MODEL_WEIGHTS.load(self, weights)
@@ -9494,7 +9497,9 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2(
         """One engine step: the target forward, then the logits (or, with speculation, the worker's verify and
         draft). Text only."""
         multimodal_params = kwargs.pop("multimodal_params", None) or []
-        if any(p is not None and getattr(p, "multimodal_data", None) for p in multimodal_params):
+        if any(
+            p is not None and has_multimodal_input(p.multimodal_data) for p in multimodal_params
+        ):
             raise ValueError(
                 "this MiniMax-M3 target is text only; the request carries multimodal input"
             )

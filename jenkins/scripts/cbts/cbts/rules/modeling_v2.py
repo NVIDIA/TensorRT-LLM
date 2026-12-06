@@ -59,6 +59,8 @@ target to have accuracy tests, and every accuracy directory to name a target.
 - Anything else -- `catalog/_op.py`, the resolver, `models/__init__.py`,
   the shared native build -- can reach every target and selects every
   modeling_v2 entry.
+- A route change, a shared change or a selection that reaches a multimodal
+  composite also keeps the CPU entry covering its conformance suite.
 
 "Imports" is read from the tree on disk, which in CI is the PR head: every
 Python file of the subtree and of the unit test directory is parsed once,
@@ -142,6 +144,7 @@ _CPP_BUILD_FILES = frozenset({"cpp/cmake/modules/modeling_v2.cmake"})
 _IGNORE = re.compile(r"--ignore=(\S+)")
 
 _UNIT_ROOT = "unittest/_torch/modeling_v2"
+_MULTIMODAL_CONFORMANCE = "unittest/_torch/multimodal/conformance"
 _ACCURACY_ROOT = "accuracy/modeling_v2"
 _PKG_MODULE = PACKAGE
 _M3_UNIT_ROOT = f"{_UNIT_ROOT}/models/minimax_m3"
@@ -447,6 +450,7 @@ class ModelingV2Rule(Rule):
         # routing.py trees, which both the targets and the import graph read.
         self._routing_trees: dict[Path, Optional[ast.AST]] = {}
         self._routed: dict[str, Optional[set[str]]] = {}
+        self._multimodal_targets: dict[str, set[str]] = {}
 
     def _parse(self, path: Path) -> Optional[ast.AST]:
         if path.name != "routing.py" or path.parent.parent != self._src_root / "models":
@@ -465,19 +469,38 @@ class ModelingV2Rule(Rule):
         if family not in self._routed:
             tree = self._parse(self._src_root / "models" / family / "routing.py")
             self._routed[family] = None if tree is None else routed_targets(tree)
+            # Read the imported class name even when the route binds it to a local alias.
+            self._multimodal_targets[family] = (
+                {
+                    node.module.split(".")[0]
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.ImportFrom)
+                    and node.level == 1
+                    and node.module
+                    and any(
+                        alias.name.endswith("ForConditionalGenerationV2") for alias in node.names
+                    )
+                }
+                if tree is not None
+                else set()
+            )
         return self._routed[family]
 
     def _is_target(self, family: str, name: str) -> bool:
         targets = self._targets(family)
         return targets is not None and name in targets
 
-    @staticmethod
-    def _target_tests(family: str, target: str) -> set[str]:
-        return {f"{_UNIT_ROOT}/models/{family}/{target}", f"{_ACCURACY_ROOT}/{family}/{target}"}
+    def _target_tests(self, family: str, target: str) -> set[str]:
+        tests = {f"{_UNIT_ROOT}/models/{family}/{target}", f"{_ACCURACY_ROOT}/{family}/{target}"}
+        if target in self._multimodal_targets[family]:
+            tests.add(_MULTIMODAL_CONFORMANCE)
+        return tests
 
-    @staticmethod
-    def _family_tests(family: str) -> set[str]:
-        return {f"{_UNIT_ROOT}/models/{family}", f"{_ACCURACY_ROOT}/{family}"}
+    def _family_tests(self, family: str) -> set[str]:
+        tests = {f"{_UNIT_ROOT}/models/{family}", f"{_ACCURACY_ROOT}/{family}"}
+        if self._targets(family) is None or self._multimodal_targets[family]:
+            tests.add(_MULTIMODAL_CONFORMANCE)
+        return tests
 
     def _importers(self, rel: PurePosixPath) -> Optional[tuple[set[str], set[str]]]:
         """Test prefixes of every target that imports `rel`, and every unit test file that does.
@@ -573,11 +596,20 @@ class ModelingV2Rule(Rule):
                 break
             prefixes |= selected
 
+        multimodal = (
+            prefixes is None
+            or _MULTIMODAL_CONFORMANCE in prefixes
+            or any(path.endswith("/routing.py") for path in claimed)
+        )
         block_filters: dict[tuple[str, int], dict[str, set[str]]] = {}
+        found_v2_entries = False
         for block in self.yaml_index.blocks:
             entries = _mv2_entries(block)
             if prefixes is not None:
                 entries = _kept_entries(entries, prefixes)
+            found_v2_entries |= bool(entries)
+            if multimodal and block.yaml_stem == "l0_cpu":
+                entries.extend(_kept_entries(block.tests, {_MULTIMODAL_CONFORMANCE}))
             if not entries:
                 continue
             prefix_dict = block_filters.setdefault((block.yaml_stem, block.block_index), {})
@@ -586,7 +618,7 @@ class ModelingV2Rule(Rule):
                 if target:
                     prefix_dict.setdefault(target, set()).add(entry)
 
-        if not block_filters:
+        if not found_v2_entries:
             # Defensive: modeling_v2 source changed but no modeling_v2 block
             # exists in any yaml. Do not fabricate stages -- fall back to
             # baseline so the change still gets coverage. Reachable if the

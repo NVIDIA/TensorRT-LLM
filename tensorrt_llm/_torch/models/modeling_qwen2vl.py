@@ -83,8 +83,8 @@ from .modeling_multimodal_mixin import (EncoderGroup, MultimodalModelMixin,
                                         encode_multimodal_by_groups,
                                         make_multimodal_encoder_model_config)
 from .modeling_multimodal_utils import (
-    _install_processor_output_validation_filter, find_input_mm_embeds,
-    fuse_input_embeds, get_attached_multimodal_embeddings)
+    _install_processor_output_validation_filter, _qwen_vision_batch,
+    find_input_mm_embeds, fuse_input_embeds, get_attached_multimodal_embeddings)
 from .modeling_utils import (ModelConfig, QuantConfig, _load_weights_impl,
                              filter_weights, register_auto_model,
                              register_vision_encoder)
@@ -1112,6 +1112,18 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         dtype: Optional[torch.dtype] = None,
     ) -> Dict[str, Any]:
         """Build processed Qwen tensors for the profiler-selected items."""
+        return self._dummy_mm_data_for_grids(max_num_encoder_tokens, mm_counts,
+                                             dtype,
+                                             self._get_dummy_grid_for_modality)
+
+    def _dummy_mm_data_for_grids(
+        self,
+        max_num_encoder_tokens: int,
+        mm_counts: Mapping[str, int],
+        dtype: Optional[torch.dtype],
+        get_grid: Callable[[str, int], Optional[Tuple[int, int, int]]],
+    ) -> Dict[str, Any]:
+        """Build the processor payload and item metadata for a tower's legal grids."""
         if max_num_encoder_tokens <= 0:
             raise ValueError("max_num_encoder_tokens must be positive")
 
@@ -1129,8 +1141,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             if num_items == 0:
                 continue
 
-            grid = self._get_dummy_grid_for_modality(modality,
-                                                     max_num_encoder_tokens)
+            grid = get_grid(modality, max_num_encoder_tokens)
             if grid is None:
                 raise ValueError(
                     f"Qwen {modality} dummy does not fit within "
@@ -1825,29 +1836,6 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         return fused_input_ids.to(torch.int32).tolist(), {
             "multimodal_data": multimodal_data,
         }
-
-
-def _qwen_vision_batch(
-    multimodal_params: List[MultimodalParams],
-    prepare_pixels: Optional[Callable] = None,
-) -> Dict[str, torch.Tensor]:
-    pixels = []
-    grids = []
-    for modality, pixel_key in (("image", "pixel_values"),
-                                ("video", "pixel_values_videos")):
-        for param in multimodal_params:
-            bucket = param.multimodal_data.get(modality)
-            if bucket is None:
-                continue
-            value = bucket[pixel_key]
-            if prepare_pixels is not None:
-                value = prepare_pixels(value, bucket)
-            pixels.append(value)
-            grids.append(bucket[f"{modality}_grid_thw"])
-    return {
-        "pixel_values": pixels[0] if len(pixels) == 1 else torch.cat(pixels),
-        "grid_thw": grids[0] if len(grids) == 1 else torch.cat(grids),
-    }
 
 
 def _qwen_vision_groups(
