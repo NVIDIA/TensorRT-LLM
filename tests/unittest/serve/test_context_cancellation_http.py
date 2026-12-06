@@ -1911,7 +1911,10 @@ def test_executor_proxy_capability_queries_shared_owner(attached_frontend: bool)
     proxy_type = GenerationExecutorFrontendProxy if attached_frontend else GenerationExecutorProxy
     rpc = Mock()
     rpc.supports_logical_context_cancellation.return_value.remote.return_value = True
-    proxy = SimpleNamespace(rpc_client=rpc)
+    proxy = SimpleNamespace(rpc_client=rpc, _serve_engine_wire_mode="strict")
+    assert proxy_type.supports_logical_context_cancellation(proxy) is False
+    rpc.supports_logical_context_cancellation.assert_not_called()
+    proxy._serve_engine_wire_mode = "auto"
     assert proxy_type.supports_logical_context_cancellation(proxy) is True
     rpc.supports_logical_context_cancellation.return_value.remote.assert_called_once_with(
         timeout=5.0
