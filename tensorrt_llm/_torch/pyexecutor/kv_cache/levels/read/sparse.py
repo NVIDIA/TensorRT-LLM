@@ -492,17 +492,21 @@ class CacheLevelsBatch:
         rows_per_block = self._key_rows_per_block(metadata)
         table1 = self.block_table[metadata.num_contexts : metadata.num_seqs]
         kernel_rows = block_table.shape[0]
-        # Ragged verification: one kernel row per query token, a different number per request.
-        row_requests = self._ragged_row_requests(metadata, kernel_rows)
-        kernel_table1 = table1.clamp(min=0)
-        if row_requests is not None:
-            kernel_table1 = kernel_table1.index_select(0, row_requests)
-        else:
-            assert kernel_rows % num_generations == 0, (kernel_rows, num_generations)
-            if kernel_rows != num_generations:
-                kernel_table1 = kernel_table1.repeat_interleave(
-                    kernel_rows // num_generations, dim=0
-                )
+        row_requests = (
+            metadata.row_req_idx_cuda[:kernel_rows] if metadata.is_ragged_verify else None
+        )
+
+        def expand_requests(table: torch.Tensor, rows: int) -> torch.Tensor:
+            if row_requests is not None:
+                # One row per query token, with a different count for each request.
+                assert rows == kernel_rows, (rows, kernel_rows)
+                return table.index_select(0, row_requests)
+            if rows == num_generations:
+                return table
+            assert rows % num_generations == 0, (rows, num_generations)
+            return table.repeat_interleave(rows // num_generations, dim=0)
+
+        kernel_table1 = expand_requests(table1.clamp(min=0), kernel_rows)
         # The kernel may return the same buffer from both passes: keep a copy of the first.
         level1_logits = run_logits(self.indexer_key_view(indexer, metadata), kernel_table1).clone()
         logits = run_logits(k_cache, block_table)
@@ -514,22 +518,7 @@ class CacheLevelsBatch:
             block = torch.arange(columns, device=logits.device) // rows_per_block
             in_table = block < table1.shape[1]
             in_level1 = (table1[:, block.clamp(max=table1.shape[1] - 1)] >= 0) & in_table
-        if row_requests is not None:
-            assert rows == kernel_rows, (rows, kernel_rows)
-            in_level1 = in_level1.index_select(0, row_requests)
-        else:
-            assert rows % num_generations == 0, (rows, num_generations)
-            if rows != num_generations:
-                in_level1 = in_level1.repeat_interleave(rows // num_generations, dim=0)
-        return torch.where(in_level1, level1_logits, logits, out=logits)
-
-    def _ragged_row_requests(
-        self, metadata: "DSAtrtllmAttentionMetadata", kernel_rows: int
-    ) -> Optional[torch.Tensor]:
-        """The generation request of every kernel row of a ragged verification step; None for a uniform step."""
-        if not metadata.is_ragged_verify:
-            return None
-        return metadata.row_req_idx_cuda[:kernel_rows]
+        return torch.where(expand_requests(in_level1, rows), level1_logits, logits, out=logits)
 
     def split_context_key_mappings(
         self,
