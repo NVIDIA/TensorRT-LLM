@@ -154,6 +154,35 @@ for reuse because its forward keeps cached embeddings. A request
 that reuses the blocks of an identical attached image fails in
 `fuse_input_embeds` with a token-count mismatch.
 
+## Video frame selection
+
+A registered input processor can implement the static method
+`select_video_frames(video_processor, options, total_num_frames, source_fps, frame_budget)`.
+It returns one to `frame_budget` source indices in nondecreasing order.
+Repeated indices are allowed. The loader decodes this list and records the
+indices it actually retrieved, the source FPS, and the source frame count in
+`VideoData.metadata`. Processors use this record to assign times to the
+delivered frames.
+
+The generic `load_video()` helper selects uniform frames by default. A caller
+with model context, such as the Video-MME evaluator, binds the checkpoint's
+rule and the request's options with
+`INPUT_PROCESSOR_REGISTRY.video_frame_selector(llm.input_processor, mm_processor_kwargs)`
+and passes it as `select_video_frames` to `load_video()`.
+
+The sampling options in `mm_processor_kwargs` (`fps`, `num_frames`,
+`min_frames`, `max_frames` and `do_sample_frames`) choose frames within the
+loader's `num_frames` and `fps` budget at two points: when the loader decodes
+the video with a bound selector (trtllm-serve's chat route,
+`default_multimodal_input_loader(mm_processor_kwargs=...)`,
+`async_build_multimodal_prompt(input_processor=...)`, or `load_video()` as
+above), and in preprocessing for a complete clip: one that holds every source
+frame in order, or carries neither a source frame count nor source indices.
+They have no effect on a clip that is already sampled. A
+`video_metadata` record that sets only `fps`, `duration`, `width` or `height`
+updates the decoder's record. A record with `total_num_frames` or
+`frames_indices` replaces it.
+
 ## Onboarding a Model
 
 Follow [Adding a New Model](../models/adding-new-model.md) for model definition,

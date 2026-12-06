@@ -400,6 +400,9 @@ def test_patch_merger_intermediate_width_is_optional():
 # TestQwen3VL is a unittest.TestCase. Reference it through the module so pytest
 # does not collect it again from this file.
 class TestCosmos3Edge(_qwen3vl.TestQwen3VL):
+    # Eight frames at temporal patch size 1 take about 16.4k prompt tokens.
+    video_token_budget = 32768
+
     def setUp(self):
         checkpoint = cosmos3_edge_checkpoint()
         if not os.path.isdir(os.path.join(checkpoint, "transformer")):

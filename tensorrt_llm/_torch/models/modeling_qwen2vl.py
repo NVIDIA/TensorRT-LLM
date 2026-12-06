@@ -22,6 +22,8 @@ from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
     Qwen2_5_VisionPatchEmbed, Qwen2_5_VisionTransformerPretrainedModel)
 from transformers.models.qwen2_vl.modeling_qwen2_vl import \
     Qwen2VisionTransformerPretrainedModel
+from transformers.models.qwen2_vl.video_processing_qwen2_vl import \
+    Qwen2VLVideoProcessor
 
 from tensorrt_llm._torch.attention.attention import Attention
 from tensorrt_llm._torch.attention.backends.interface import \
@@ -37,6 +39,9 @@ from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
     MultimodalItemPartition, MultimodalParams, split_multimodal_embedding_items)
+from tensorrt_llm.inputs.video import (prepare_video_inputs,
+                                       uniform_video_frame_indices,
+                                       video_sampling_enabled)
 
 from ..._utils import async_tensor_h2d, nvtx_range
 from ...inputs import (BaseMultimodalDummyInputsBuilder,
@@ -346,6 +351,43 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                                 BaseMultimodalDummyInputsBuilder):
 
     supports_tokenization_cache = True
+
+    @staticmethod
+    def select_video_frames(video_processor: Qwen2VLVideoProcessor,
+                            options: dict, total_num_frames: int,
+                            source_fps: float | None,
+                            frame_budget: int) -> list[int]:
+        """Choose source frames on the temporal patch grid."""
+        if not video_sampling_enabled(video_processor, options):
+            return uniform_video_frame_indices(total_num_frames, frame_budget)
+        patch = video_processor.temporal_patch_size
+        count = options.get("num_frames")
+        target_fps = options.get("fps")
+        if count is None and target_fps is None:
+            count = video_processor.num_frames
+        if count is not None:
+            if target_fps is not None:
+                raise ValueError("num_frames and fps are mutually exclusive")
+            count = round(count / patch) * patch
+        else:
+            if source_fps is None:
+                raise ValueError(
+                    "Qwen2 video FPS sampling requires a source FPS or duration"
+                )
+            if target_fps is None:
+                target_fps = video_processor.fps or 2
+            count = total_num_frames / source_fps * target_fps
+            min_frames = options.get("min_frames")
+            max_frames = options.get("max_frames")
+            if min_frames is None:
+                min_frames = video_processor.min_frames
+            if max_frames is None:
+                max_frames = video_processor.max_frames
+            count = min(max(count, min_frames), max_frames)
+        count = max(1, math.floor(min(count, frame_budget) / patch) * patch)
+        # Floating point arange can emit an extra endpoint at total_num_frames.
+        return torch.arange(0, total_num_frames,
+                            total_num_frames / count).int()[:count].tolist()
 
     def export_decode_state(
             self, multimodal_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -748,9 +790,16 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                                                  num_frames=1)
         return encoder_tokens // self.spatial_merge_unit
 
-    def get_num_tokens_per_video(self, *, video, **kwargs) -> int:
-        """Prompt-side video token count: the encoder tokens for the frame stack
-        divided by ``spatial_merge_unit``."""
+    def get_num_tokens_per_video(self,
+                                 *,
+                                 video,
+                                 video_grid_thw=None,
+                                 **kwargs) -> int:
+        """Count video placeholders from the processed grid when available."""
+        if video_grid_thw is not None:
+            merge = self.config.vision_config.spatial_merge_size
+            t, h, w = video_grid_thw.unbind(-1)
+            return int((t * (h // merge) * (w // merge)).sum().item())
         num_frames = len(video)
         first_frame = video[0]
         if isinstance(first_frame, torch.Tensor):
@@ -1421,17 +1470,36 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                                              device=input_device).unsqueeze(1)
         return position_ids, mrope_position_deltas
 
-    def _preprocess(self, text: Dict[str, any], mm_data: Dict[str, any],
-                    mm_processor_kwargs: Dict[str, Any]):
+    def _prepare_video_inputs(
+            self, images: list | None, video_data: Any,
+            mm_processor_kwargs: dict) -> tuple[Any, list | None, dict]:
+        if video_data is not None and not isinstance(video_data, (list, tuple)):
+            video_data = [video_data]
+        videos = [getattr(item, "frames", item)
+                  for item in video_data] if video_data else None
+        frames = videos
+        kwargs = dict(mm_processor_kwargs)
+        processor = self.processor
+        if videos and getattr(processor, "video_processor", None) is not None:
+            frames, kwargs = prepare_video_inputs(video_data, kwargs,
+                                                  processor.video_processor,
+                                                  self.select_video_frames)
+            patch = processor.video_processor.temporal_patch_size
+            if kwargs.get("videos_kwargs",
+                          {}).get("temporal_patch_size",
+                                  kwargs.get("temporal_patch_size",
+                                             patch)) != patch:
+                raise ValueError(
+                    f"Video temporal_patch_size must match the checkpoint value ({patch})"
+                )
+        processor = _qwen_processor_for_media(processor, kwargs, images, videos)
+        return processor, frames, kwargs
+
+    def _preprocess(self, text: str, mm_data: Dict[str, Any],
+                    mm_processor_kwargs: Dict[str, Any]) -> Dict[str, Any]:
         images = mm_data.get("image")
-        video_datas = mm_data.get("video")
-        if video_datas is not None:
-            videos = [video_data.frames for video_data in video_datas]
-        else:
-            videos = None
-        proc_kwargs = dict(mm_processor_kwargs)
-        processor = _qwen_processor_for_media(self.processor, proc_kwargs,
-                                              images, videos)
+        processor, videos, proc_kwargs = self._prepare_video_inputs(
+            images, mm_data.get("video"), mm_processor_kwargs)
         # transformers 5.x's ``ProcessorMixin._merge_kwargs`` strictly
         # validates per-modality kwargs against the processor's TypedDict.
         # Processor *output* keys (``video_grid_thw``, ``pixel_values``, ...)
@@ -1441,12 +1509,33 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         # 'video_grid_thw'``. ``_install_processor_output_validation_filter``
         # (called from ``__init__``) installs a process-wide filter that drops
         # those keys before the validator sees them.
-        return processor(text=[text],
-                         images=images,
-                         videos=videos,
-                         padding=True,
-                         return_tensors='pt',
-                         **proc_kwargs)
+        processed = processor(text=[text],
+                              images=images,
+                              videos=videos,
+                              padding=True,
+                              return_tensors='pt',
+                              **proc_kwargs)
+        if videos and "second_per_grid_ts" in processed:
+            records = proc_kwargs.get("videos_kwargs",
+                                      proc_kwargs)["video_metadata"]
+            # HF averages over the full source duration. For an incomplete
+            # span, use the observed interval between delivered source frames.
+            for i, record in enumerate(records):
+                indices = record["frames_indices"]
+                # A repeated frame counts as delivered but adds no source time.
+                distinct = list(dict.fromkeys(indices))
+                if len(distinct) > 1 and all(
+                        b >= a for a, b in zip(indices, indices[1:])):
+                    span = distinct[-1] - distinct[0]
+                    step = span / (len(distinct) - 1)
+                    total = record["total_num_frames"]
+                    if record.get("fps") and span + 2 * step <= total:
+                        patch_size = processor.video_processor.temporal_patch_size
+                        # HF's frames / duration, over the span the frames cover.
+                        processed["second_per_grid_ts"][i] = (
+                            patch_size * (span + step) /
+                            (len(indices) * record["fps"]))
+        return processed
 
     def _postprocess(self, input_ids: torch.IntTensor) -> torch.IntTensor:
         # Keep image / vision / video placeholders in-vocab; the model engine

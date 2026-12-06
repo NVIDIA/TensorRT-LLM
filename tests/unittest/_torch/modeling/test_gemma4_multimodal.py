@@ -97,6 +97,7 @@ from tensorrt_llm.inputs.multimodal import (  # noqa: E402
     MultimodalItemMetadata,
     MultimodalParams,
     MultimodalRuntimeData,
+    find_mm_token_lengths,
 )
 from tensorrt_llm.llmapi.llm_args import MultimodalConfig  # noqa: E402
 from tensorrt_llm.mapping import Mapping  # noqa: E402
@@ -425,6 +426,90 @@ def _processed_video_data(video_processor):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("video_class", [Gemma4VideoProcessor, Gemma4UnifiedVideoProcessor])
+def test_gemma4_video_prompt_uses_source_times(
+    video_class: type[Gemma4VideoProcessor] | type[Gemma4UnifiedVideoProcessor],
+) -> None:
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+
+    processor = _make_normalization_processor(None)
+    processor._processor = SimpleNamespace(video_processor=video_class(do_resize=False))
+    processor._tokenizer = mock.Mock(wraps=processor._tokenizer)
+    # At a four-frame budget, the uniform half-open sample ends at 75% of the source.
+    indices = processor.select_video_frames(processor._video_processor, {}, 120, 10.0, 4)
+    assert indices == [0, 30, 60, 90]
+    fps_component = video_class(num_frames=None, fps=1)
+    assert processor.select_video_frames(fps_component, {}, 240, 30.0, 10) == list(
+        range(0, 240, 30)
+    )
+    with pytest.raises(ValueError, match="requires source fps or duration"):
+        processor.select_video_frames(fps_component, {}, 240, None, 10)
+    frames = [Image.new("RGB", (96, 48))] * len(indices)
+    video = VideoData(frames, {"fps": 10.0, "total_num_frames": 120, "frames_indices": indices})
+    processor.call_with_text_prompt(
+        {
+            "prompt": "<|video|>",
+            "multi_modal_data": {"video": [video]},
+            "mm_processor_kwargs": {"num_frames": 2},
+        },
+        None,
+    )
+    assert processor._tokenizer.call_args.args[0].split()[::2] == [
+        "00:00",
+        "00:03",
+        "00:06",
+        "00:09",
+    ]
+
+
+@pytest.mark.cpu_only
+def test_gemma4_full_predecoded_video_uses_selected_frame_count() -> None:
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+
+    processor = _make_normalization_processor(None)
+    processor._processor = SimpleNamespace(video_processor=Gemma4VideoProcessor(do_resize=False))
+    processor._tokenizer = mock.Mock(wraps=processor._tokenizer)
+    frames = [Image.new("RGB", (96, 48))] * 20
+    media = {"video": [VideoData(frames, {"fps": 2.0})]}
+    _, output = processor.call_with_text_prompt(
+        {
+            "prompt": "<|video|>",
+            "multi_modal_data": media,
+            "mm_processor_kwargs": {"num_frames": 4},
+        },
+        None,
+    )
+    data = output["multimodal_data"]
+    video = data["video"]
+    assert video["num_frames"] == [4]
+    assert len(video["pixel_values"]) == len(video["image_position_ids"]) == 4
+    prompt = processor._tokenizer.call_args.args[0]
+    assert prompt.split()[::2] == ["00:00", "00:02", "00:05", "00:07"]
+    assert find_mm_token_lengths(media, processor, multimodal_data=data) == {
+        "video": [prompt.count("<|video|>")]
+    }
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "metadata",
+    [{}, {"fps": 10.0, "total_num_frames": 40, "frames_indices": list(range(40))}],
+    ids=["no-metadata", "complete-loader-record"],
+)
+def test_gemma4_complete_video_uses_checkpoint_frame_count(metadata: dict) -> None:
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+
+    processor = _make_normalization_processor(None)
+    processor._processor = SimpleNamespace(video_processor=Gemma4VideoProcessor(do_resize=False))
+    video = VideoData([Image.new("RGB", (96, 48))] * 40, metadata)
+    _, output = processor.call_with_text_prompt(
+        {"prompt": "<|video|>", "multi_modal_data": {"video": [video]}}, None
+    )
+    # The checkpoint samples 32 frames from a complete clip unless the request disables sampling.
+    assert output["multimodal_data"]["video"]["num_frames"] == [32]
+
+
+@pytest.mark.cpu_only
 def test_gemma4_video_requires_frame_counts():
     data = _processed_video_data(Gemma4VideoProcessor(max_soft_tokens=70, do_resize=False))
     _with_item_metadata(data, _make_item_input_processor())
@@ -433,6 +518,20 @@ def test_gemma4_video_requires_frame_counts():
     assert data["video"].pop("num_frames") == [2]
     with pytest.raises(ValueError, match="num_frames"):
         model.validate_multimodal_request_data(data)
+
+
+@pytest.mark.cpu_only
+def test_gemma4_videos_keep_their_delivered_frame_counts() -> None:
+    processor = _make_normalization_processor(None)
+    processor._processor = SimpleNamespace(video_processor=Gemma4VideoProcessor(do_resize=False))
+    frame = Image.new("RGB", (96, 48))
+    videos = [[frame] * 4, [frame] * 2]
+    _, output = processor.call_with_text_prompt(
+        {"prompt": "<|video|> and <|video|>", "multi_modal_data": {"video": videos}}, None
+    )
+    video = output["multimodal_data"]["video"]
+    assert video["num_frames"] == [4, 2]
+    assert len(video["pixel_values"]) == len(video["image_position_ids"]) == 6
 
 
 @pytest.mark.cpu_only
@@ -2445,8 +2544,8 @@ class TestGemma4InputProcessor(unittest.TestCase):
             proc(inputs, sp)
 
     def test_video_processing_returns_pixel_values(self):
-        """Video input bypasses HF Gemma4Processor and yields per-frame
-        pixel_values + expanded video soft tokens in input_ids.
+        """With sampling disabled, all delivered frames produce pixel values
+        and expanded video soft tokens in input_ids.
         """
         from tensorrt_llm.sampling_params import SamplingParams
 
@@ -2474,6 +2573,7 @@ class TestGemma4InputProcessor(unittest.TestCase):
         inputs = {
             "prompt": prompt,
             "multi_modal_data": {"video": [vd]},
+            "mm_processor_kwargs": {"do_sample_frames": False},
         }
         sp = SamplingParams(max_tokens=10)
         predicted_video_tokens = proc.get_num_tokens_per_video(video=frames)

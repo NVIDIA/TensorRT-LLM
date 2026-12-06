@@ -578,10 +578,9 @@ class TestServingChatTemplateGather:
 
         import tensorrt_llm.serve.resource_governor as rg
 
-        governor = object.__new__(rg.ResourceGovernor)
-        governor.model_config = Mock()
-        governor.tokenizer = Mock()
-        governor.processor = None
+        governor = rg.ResourceGovernor(
+            resource_governor_queue=None, tokenizer=Mock(), model_config=Mock()
+        )
 
         async def fake_mm_coroutine():
             # parse_chat_messages_coroutines' coroutine yields
@@ -591,7 +590,12 @@ class TestServingChatTemplateGather:
         monkeypatch.setattr(
             rg,
             "parse_chat_messages_coroutines",
-            lambda messages, model_config, _: ([], fake_mm_coroutine(), [{}], None),
+            lambda messages, model_config, multimodal_server_config, *, processor: (
+                [],
+                fake_mm_coroutine(),
+                [{}],
+                None,
+            ),
         )
         # Must resolve the top-level model type, matching the serving call
         # sites (not the raw model_config.model_type).
@@ -638,7 +642,7 @@ class TestServingChatTemplateGather:
         monkeypatch.setattr(
             ru,
             "parse_chat_messages_coroutines",
-            lambda messages, model_config, multimodal_server_config=None: (
+            lambda messages, model_config, multimodal_server_config=None, *, processor: (
                 conversation,
                 fake_mm_coroutine(),
                 [{}],

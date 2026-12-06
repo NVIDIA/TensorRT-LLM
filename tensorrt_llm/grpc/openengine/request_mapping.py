@@ -24,7 +24,7 @@ from tensorrt_llm.inputs.media_io import (
 )
 from tensorrt_llm.inputs.multimodal import _validate_media_io_kwargs
 from tensorrt_llm.inputs.multimodal_data import AudioData
-from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
+from tensorrt_llm.inputs.registry import INPUT_PROCESSOR_REGISTRY, BaseMultimodalInputProcessor
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 
 from .bindings import encoding_pb2, generation_pb2
@@ -430,6 +430,11 @@ def _media_io_for_model(
         preferences = input_processor.get_preferred_media_io_kwargs() or {}
         _validate_media_io_kwargs(preferences)
         defaults = preferences.get(modality)
+        if modality == "video":
+            selector = INPUT_PROCESSOR_REGISTRY.video_frame_selector(input_processor)
+            if selector is not None:
+                runtime_kwargs = {**(runtime_kwargs or {}), "select_video_frames": selector}
+
     return media_io_type.create(defaults, runtime_kwargs)
 
 

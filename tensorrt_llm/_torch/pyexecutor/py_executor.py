@@ -106,7 +106,8 @@ from ..moe.fused_moe.moe_warmup_placement import \
 from ..speculative.drafter import Drafter
 from ..speculative.spec_sampler_base import SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
-from ..speculative.utils import get_static_draft_len, update_draft_len
+from ..speculative.utils import (get_num_extra_kv_tokens, get_static_draft_len,
+                                 update_draft_len)
 from .adp_iter_stats import ADPIterStatsBuffer
 from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
@@ -121,6 +122,7 @@ from .cuda_graph_runner import ADPShapeAgreement, CUDAGraphRunner
 from .disagg_adapter import PyExecutorEffects, PyExecutorRequestRegistry
 from .dwdp import DwdpManager
 from .engine.model_setup import DYNAMO_RECOMPILE_LIMIT
+from .engine.multimodal import validate_mrope_positions
 from .error_classification import ErrorBudget
 from .executor_request_queue import (PREFIX_LOAD_COMPLETION_REQUEST_ID,
                                      ExecutorRequestQueue,
@@ -2087,6 +2089,11 @@ class PyExecutor:
         """
         connector = getattr(self, "kv_connector_manager", None)
         return connector is not None and not connector.capacity_only
+
+    @property
+    def _can_finish_disagg_on_first_token(self) -> bool:
+        return (self.kv_cache_transceiver is not None
+                and not self._kv_connector_moves_kv)
 
     @staticmethod
     def _validate_dwdp_managers(dwdp_manager: Optional[DwdpManager],
@@ -10119,6 +10126,29 @@ class PyExecutor:
         # handled batch-wide.
         mm_data = getattr(request, 'py_multimodal_data', None)
         if mm_data:
+            mrope_config = mm_data.get('mrope_config')
+            if mrope_config and model is not None:
+                text_config = model.model_config.pretrained_config.get_text_config(
+                )
+                table_size = getattr(text_config, "max_position_embeddings",
+                                     None)
+                if table_size is not None:
+                    # As the KV cache is sized: the draft tokens of a step and
+                    # of the overlap scheduler's next step, plus extra tokens of
+                    # a one-engine drafter.
+                    draft_tokens = self.model_engine.original_max_total_draft_tokens
+                    decode_lookahead = (
+                        draft_tokens *
+                        (1 if self.disable_overlap_scheduler else 2) +
+                        get_num_extra_kv_tokens(self.model_engine.spec_config))
+                    validate_mrope_positions(
+                        request,
+                        mrope_config,
+                        table_size,
+                        decode_lookahead,
+                        can_finish_disagg_on_first_token=(
+                            self._can_finish_disagg_on_first_token),
+                    )
             validate_mm = getattr(model, 'validate_multimodal_request_data',
                                   None)
             if validate_mm is not None:
@@ -12940,7 +12970,7 @@ class PyExecutor:
         must decide the same way, or one would schedule a request another
         closed out.
         """
-        if self.kv_cache_transceiver is None or self._kv_connector_moves_kv:
+        if not self._can_finish_disagg_on_first_token:
             # Without a transceiver no request receives KV. A connector that
             # moves KV is handed a finished request's blocks only on the batch
             # path (_save_kv_to_connector_async).

@@ -22,6 +22,7 @@ that a tokenizer-native renderer builds goes as that renderer's own ids.
 
 import base64
 import io
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -328,15 +329,25 @@ def test_the_engine_tokenizes_the_text_unless_the_native_renderers_ids_are_the_p
     assert tokenizer.tokenize_requests == [False]
 
 
-def test_chat_rejects_media_device_even_without_media(tmp_path):
+@pytest.mark.parametrize(
+    ("modality", "key", "value"),
+    [
+        ("audio", "device", "cpu"),
+        ("video", "select_video_frames", None),
+        ("video", "decoded_memory_reserver", None),
+    ],
+)
+def test_chat_rejects_reserved_media_options_even_without_media(
+    tmp_path: Path, modality: str, key: str, value: str | None
+) -> None:
     server = make_stub_openai_server(tmp_path, "test-vlm", _StubModelConfig(), None)
     response = TestClient(server.app).post(
         "/v1/chat/completions",
         json={
             "model": "test-vlm",
             "messages": [{"role": "user", "content": "hello"}],
-            "media_io_kwargs": {"audio": {"device": "cpu"}},
+            "media_io_kwargs": {modality: {key: value}},
         },
     )
     assert response.status_code == 400
-    assert "media_io_kwargs.audio.device" in response.text
+    assert f"media_io_kwargs.{modality}.{key}" in response.text
