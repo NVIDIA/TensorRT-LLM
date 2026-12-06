@@ -210,6 +210,17 @@ class PeerSlotTransport:
         self._layouts[layer] = layout
         return block
 
+    def reserve_layer(self, layout: LayerBlockLayout) -> None:
+        """Reserve the address range ``layout``'s block maps into as ``open_mnnvl_memory`` would
+        (which then reserves none), before the layout exchange that votes its failure."""
+        memory = self._memory
+        if not hasattr(memory, "new_mnnvl_memory_address"):  # a memory without address ranges
+            return
+        memory.initialize()
+        size = pad_up(layout.nbytes, memory.get_allocation_granularity(torch.cuda.current_device()))
+        if not memory._address_window_fits(size, self.ep_size):
+            memory.new_mnnvl_memory_address(self._mapping, size)
+
     def allgather(self, value: object) -> list[object]:
         """Every rank's ``value``, by rank; collective over the EP group."""
         return self._comm.allgather(value)
@@ -304,6 +315,13 @@ class AdaptiveEplbBackend(Protocol):
         when any rank's host part fails every rank raises there and none enters the kernel."""
 
 
+class AdaptiveEplbModule(torch.nn.Module):
+    """Base of a module that is a layer's :class:`AdaptiveEplbBackend` without being a ``MoEImplBase``: a model
+    target that launches its MoE kernels itself and holds the slot planes in its own weight table (Kimi K3.1's
+    sm_107 dep16 target). It sets ``capabilities`` (``supports_adaptive_eplb``) and ``layer_load_balancer`` like a
+    backend, and :func:`find_backends` takes it where it takes a ``MoEImplBase``."""
+
+
 def _plan_layer(layer: int, backend: AdaptiveEplbBackend) -> LayerBlockLayout:
     backend.check_weights_movable()
     planes = []
@@ -361,6 +379,11 @@ def migrate_backend_weights(
     except Exception as exc:  # noqa: BLE001 - voted at the first layer's layout exchange
         failure = f"{type(exc).__name__}: {exc}"
     for layer, layout in plans.items():
+        if failure is None:  # the block's address range: the one step before its handle exchange
+            try:  # that can fail on one rank alone, so it is voted at this layout exchange
+                transport.reserve_layer(layout)
+            except Exception as exc:  # noqa: BLE001 - voted at the layout exchange
+                failure = f"layer {layer}: {type(exc).__name__}: {exc}"
         transport.agree_layout(layer, layout, failure)
         try:
             moved += _migrate_layer(layer, backends[layer], layout, transport)
@@ -409,7 +432,7 @@ def find_backends(
         layer = wanted.get(id(getattr(module, "layer_load_balancer", None)))
         if (
             layer is None
-            or not isinstance(module, MoEImplBase)
+            or not isinstance(module, (MoEImplBase, AdaptiveEplbModule))
             or not module.capabilities.supports_adaptive_eplb
         ):
             continue
@@ -428,7 +451,8 @@ def peer_copy_gap(mapping: ParallelMapping) -> str | None:
     """Why this rank cannot copy experts from every EP rank, or ``None``.
 
     The copies read the peers' memory over NVLink, so the EP ranks must share a node or one MNNVL
-    domain, and they run as batches of CUDA 12.8 bindings.
+    domain, and they run as ``cudaMemcpyBatchAsync`` batches, which need the CUDA 13 bindings
+    (``cuda-python>=13``, see :func:`_batch_attributes`).
     """
     nodes = {rank // mapping.gpus_per_node for rank in mapping.moe_ep_group}
     if len(nodes) > 1 and not MnnvlMemory.supports_mnnvl():

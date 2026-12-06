@@ -1279,6 +1279,24 @@ moe_model_arch_list = [
     'Qwen3_5MoeForConditionalGeneration',
 ]
 
+# Architectures the engine balances under adaptive EPLB only. Under the other
+# modes it creates no balancer for them, as for an architecture outside
+# moe_model_arch_list: the Kimi K3.1 targets read a static expert placement from
+# moe_config.load_balancer themselves (sm_107 dep16, sm_103 DEP16).
+adaptive_only_moe_model_arch_list = [
+    'KimiK31ForConditionalGeneration',
+]
+
+
+def _balances_architecture(architecture: Optional[str], mode: str) -> bool:
+    """Whether the engine balances ``architecture`` under the EPLB config's
+    ``mode``: an architecture of ``moe_model_arch_list`` under any mode, one of
+    ``adaptive_only_moe_model_arch_list`` under ``adaptive`` only."""
+    return architecture in moe_model_arch_list or (
+        mode == "adaptive"
+        and architecture in adaptive_only_moe_model_arch_list)
+
+
 #: The EPLB modes ``moe_load_balancer_mode`` reports.
 MOE_LOAD_BALANCER_MODES = frozenset(
     {"static", "online", "per_layer_dynamic", "adaptive"})
@@ -1302,8 +1320,10 @@ def moe_load_balancer_mode(model_config,
         (``layer_updates_per_iter == 0``), ``"online"`` for standard EPLB
         that updates layers, ``"per_layer_dynamic"`` for per-layer dynamic
         EPLB, ``"adaptive"`` for adaptive EPLB, and None when no balancer is
-        created: no ``moe_load_balancer`` config, an architecture outside
-        ``moe_model_arch_list``, a single EP rank, or smart routing
+        created: no ``moe_load_balancer`` config, an architecture the mode
+        does not balance (outside ``moe_model_arch_list``, or of
+        ``adaptive_only_moe_model_arch_list`` under another mode than
+        adaptive), a single EP rank, or smart routing
         (``moe_cluster_size > 1``).
     """
     config = model_config.moe_load_balancer
@@ -1311,11 +1331,11 @@ def moe_load_balancer_mode(model_config,
         return None
     architectures = getattr(model_config.pretrained_config, "architectures",
                             None) or [None]
-    if architectures[0] not in moe_model_arch_list:
+    mode = getattr(config, "mode", "standard")
+    if not _balances_architecture(architectures[0], mode):
         return None
     if mapping.moe_ep_size <= 1 or mapping.moe_cluster_size > 1:
         return None
-    mode = getattr(config, "mode", "standard")
     if mode == "standard":
         return "online" if config.layer_updates_per_iter > 0 else "static"
     return mode
@@ -1328,12 +1348,12 @@ def maybe_create_moe_load_balancer(
     ep_size = model_config.mapping.moe_ep_size
     model_arch = model_config.pretrained_config.architectures[0]
     using_ep = mapping and mapping.moe_ep_size > 1
-    in_supported_model_arch = model_arch in moe_model_arch_list
+    config = model_config.moe_load_balancer
+    mode = getattr(config, "mode", "standard")
+    in_supported_model_arch = _balances_architecture(model_arch, mode)
     using_smart_router = mapping and mapping.moe_cluster_size > 1
     moe_load_balancer: AbstractContextManager[BaseMoeLoadBalancer
                                               | None] = nullcontext()
-    config = model_config.moe_load_balancer
-    mode = getattr(config, "mode", "standard")
     if config is not None and mode in ("per_layer_dynamic", "adaptive"):
         name = "per-layer dynamic" if mode == "per_layer_dynamic" else "adaptive"
         if not in_supported_model_arch:

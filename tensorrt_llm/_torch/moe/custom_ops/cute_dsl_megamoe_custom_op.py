@@ -1106,12 +1106,16 @@ def _sm107_dsv41_flash_problem_key(
     )
 
 
-def _sm107_kimi_k3_problem_key(world_size: int, bucket: int) -> Tuple:
+def _sm107_kimi_k3_problem_key(
+    world_size: int, bucket: int, num_experts_per_rank: Optional[int] = None
+) -> Tuple:
+    """Kimi K3 / K3.1's runner key at EP ``world_size``; ``num_experts_per_rank`` (default: the home experts) is the
+    slot count of a layer with adaptive EPLB replica slots."""
     return (
         107,
         world_size,
         16,
-        896 // world_size,
+        896 // world_size if num_experts_per_rank is None else int(num_experts_per_rank),
         3584,
         3072,
         6144,
@@ -1178,7 +1182,20 @@ def _sm107_genphase_shape_tactic(problem_key: Tuple) -> Optional[Tuple]:
     bucket = _sm107_tactic_bucket(problem_key[7]) if problem_key[0] == 107 else None
     if bucket is None:
         return None
-    return _SM107_GENPHASE_SHAPE_TACTICS.get(problem_key[:7] + (bucket,) + problem_key[8:])
+    normalized = problem_key[:7] + (bucket,) + problem_key[8:]
+    hit = _SM107_GENPHASE_SHAPE_TACTICS.get(normalized)
+    world = normalized[1]
+    if (
+        hit is None
+        and world > 0
+        and 896 % world == 0
+        and normalized[3] > 896 // world
+        and normalized == _sm107_kimi_k3_problem_key(world, bucket, normalized[3])
+    ):
+        # A Kimi K3 / K3.1 layer with adaptive EPLB replica slots (e.g. 60 slots at EP16 over 56 home experts)
+        # takes its home geometry's tuned tactic, so the arms with and without a balancer run one tactic.
+        hit = _SM107_GENPHASE_SHAPE_TACTICS.get(_sm107_kimi_k3_problem_key(world, bucket))
+    return hit
 
 
 def _sm107_use_in_kernel_fc2_reduce(

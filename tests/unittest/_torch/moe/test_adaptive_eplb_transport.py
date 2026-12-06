@@ -306,6 +306,26 @@ def test_find_backends_takes_the_capable_backend_of_every_layer(monkeypatch):
         find_backends(model, handles[:2])
 
 
+def test_find_backends_takes_a_model_owned_module_that_is_not_a_moe_impl():
+    """A module of ``AdaptiveEplbModule`` is the backend of its layer wherever the model holds it; a plain
+    module with the same attributes is not."""
+    handles = [SimpleNamespace(layer_idx=index) for index in range(2)]
+
+    def owned(handle, cls):
+        module = cls()
+        module.layer_load_balancer = handle
+        module.capabilities = SimpleNamespace(supports_adaptive_eplb=True)
+        return module
+
+    model = torch.nn.Module()
+    backend = owned(handles[0], tr.AdaptiveEplbModule)
+    model.add_module("own", backend)
+    model.add_module("plain", owned(handles[1], torch.nn.Module))
+    with pytest.raises(ValueError, match=r"balanced layers \[1\] have no MoE backend"):
+        find_backends(model, handles)
+    assert find_backends(model, handles[:1]) == {0: backend}
+
+
 def test_the_copies_need_the_ep_ranks_in_one_nvlink_domain(monkeypatch):
     """EP ranks on one node always reach each other; across nodes only within an MNNVL domain."""
     asked = []
@@ -373,6 +393,11 @@ class _Pair:
             def get_comm(cls, mapping):
                 return comm
 
+            initialize = staticmethod(lambda: None)
+            get_allocation_granularity = staticmethod(lambda device: 1)
+            _address_window_fits = staticmethod(lambda size, ranks: False)
+            new_mnnvl_memory_address = staticmethod(lambda mapping, size: pair.check("reserve"))
+
             def __init__(self, mapping, nbytes):
                 pair.check("map")
                 self.block = torch.zeros(2, nbytes, dtype=torch.uint8)
@@ -424,6 +449,9 @@ CUDA_LIKE = SimpleNamespace(type="cuda")  # fences with torch.cuda.synchronize, 
         (("map", 3), "rank 1: layer 2: RuntimeError: map", 5, [3, 2]),
         # The copies of rank 1 fail at its fence after the last layer.
         (("fence", 2), "rank 1: RuntimeError: fence", 5, [3, 3]),
+        # Layer 1's address range cannot be reserved on rank 1 (before its handle exchange): both
+        # ranks raise at layer 1's own layout exchange; neither maps its block.
+        (("reserve", 2), "rank 1: layer 1: RuntimeError: reserve", 3, [1, 1]),
         # The fence before the first layer (the checkpoint load still writing) fails.
         (("fence", 1), "rank 1: RuntimeError: fence", 2, [0, 0]),
         (None, None, 5, [3, 3]),
@@ -437,6 +465,7 @@ def test_a_migration_failure_on_one_rank_raises_on_every_rank_before_the_next_co
     pair = _Pair(fault)
     monkeypatch.setattr(tr.torch.cuda, "synchronize", lambda device=None: pair.check("fence"))
     monkeypatch.setattr(tr.torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(tr.torch.cuda, "current_device", lambda: 0)
     backends = [pair.backends(3), pair.backends(3)]
     results = pair.run(
         lambda rank: migrate_backend_weights(backends[rank], pair.transport(rank), CUDA_LIKE)
@@ -481,6 +510,7 @@ def test_a_copy_stream_that_cannot_be_made_on_one_rank_stops_every_rank_before_a
     monkeypatch,
 ):
     pair = _Pair(("stream", 1))
+    monkeypatch.setattr(tr.torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(tr, "dedicated_copy_stream", lambda device: pair.check("stream") or "s")
     monkeypatch.setattr(tr.torch.cuda, "empty_cache", lambda: None)
     backends = [pair.backends(2), pair.backends(2)]
