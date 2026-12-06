@@ -340,6 +340,28 @@ class TestCachedKvTokenLogging(unittest.TestCase):
         self.inputs.iter_states["cached_kv_tokens_cuda_graph_padding"] = 7
         self.check_counts([], (([], 1),), [], 0)
 
+    def test_new_tokens_follow_cached_counts(self) -> None:
+        # Context chunk, extend row with graph padding, beam-2 generation rows.
+        self.inputs.record_cached_kv_tokens_per_req(
+            [100, 7, 50, 200, 201],
+            (([self.real], 1), ([self.padding, self.real], 1), ([self.real], 2)),
+            new_tokens_per_seq=[4096, 1, 3, 1, 1],
+        )
+        self.assertEqual(self.inputs.iter_states["cached_kv_tokens_per_req"], [100, 50, 200, 201])
+        self.assertEqual(self.inputs.iter_states["new_tokens_per_req"], [4096, 3, 1, 1])
+
+    def test_new_tokens_without_groups(self) -> None:
+        self.inputs.record_cached_kv_tokens_per_req([100, 200], new_tokens_per_seq=[2, 2])
+        self.assertEqual(self.inputs.iter_states["new_tokens_per_req"], [2, 2])
+
+    def test_new_tokens_dropped_when_not_aligned(self) -> None:
+        self.inputs.iter_states["new_tokens_per_req"] = [9]
+        self.inputs.record_cached_kv_tokens_per_req([100, 200], new_tokens_per_seq=[1])
+        self.assertNotIn("new_tokens_per_req", self.inputs.iter_states)
+        self.inputs.iter_states["new_tokens_per_req"] = [9]
+        self.inputs.record_cached_kv_tokens_per_req([100, 200])
+        self.assertNotIn("new_tokens_per_req", self.inputs.iter_states)
+
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("stages_inputs", [False, True])
