@@ -31,6 +31,7 @@ from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.policy import (
     statistics_buffers,
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, generation_progress
+from tensorrt_llm._torch.pyexecutor.scheduler.rank_state import RankMoeLoadBalancerStats
 from tensorrt_llm.bindings import SamplingConfig
 from tensorrt_llm.llmapi.llm_args import MoeAdaptiveLoadBalancerConfig
 
@@ -1855,3 +1856,55 @@ def test_drain_tail_window_closes_at_first_checkpoint(host_cuda, even_shares, mo
     early = [a for a in asked if len(a) == 2]
     assert early and deciders[0].most_rows == pytest.approx(per_forward(FULL))
     assert deciders[0].checkpoint is None and deciders[0].next_forwards == every
+
+
+# ------ Decision records (was test_adaptive_eplb_decision_records.py) -----------------------------
+
+
+def _bare_runtime(log_decisions: bool = False) -> rt.AdaptiveRuntime:
+    """The state ``_decided`` and ``counters`` read, without threads, GPU or decision process."""
+    r = object.__new__(rt.AdaptiveRuntime)
+    r.log_decisions, r.imbalance, r.failure, r._closed = log_decisions, 0.0, None, False
+    r.closed_windows = r.installs = r.installed_layers = r.copied_bytes = 0
+    r.decisions, r.decided = deque(maxlen=rt.DECISION_RECORDS), 0
+    return r
+
+
+def _layout_update(window: int, reason: str, gain: float = 0.0, moved=(), replicas=None, tables=()):
+    u = rt.LayoutUpdate(window, reason=reason, gain_ms=gain, moved=list(moved))
+    u.replicas = dict(replicas or {})
+    u.tables = {layer: np.zeros(4, np.int32) for layer in tables}
+    u.imbalance, u.state = 1.5, "enabled" if moved else "home"
+    return u
+
+
+def test_every_decision_is_recorded_and_counted_at_any_log_level():
+    r = _bare_runtime()
+    assert r.counters()["decisions"] == 0 and r.counters()["decisionReason"] == -1
+    # The attention-DP rank-state snapshot carries every counter (iteration stats of ADP ranks).
+    assert RankMoeLoadBalancerStats.of(r.counters()).as_dict() == r.counters()
+    r._decided(_layout_update(0, "sizing"))
+    r._decided(
+        _layout_update(1, "install", 0.25, moved=[0, 3], replicas={0: 2, 3: 1}, tables=[0, 3])
+    )
+    first, second = r.decision_records()
+    assert (first["seq"], first["window"], first["reason"]) == (0, 0, "sizing")
+    assert second["gain_ms"] == 0.25 and second["moved"] == [0, 3] and second["layers"] == [0, 3]
+    assert second["replicas"] == {0: 2, 3: 1} and second["imbalance"] == 1.5
+    assert second["state"] == "enabled" and "tables" not in second and "copy_items" not in second
+    counters = r.counters()  # what the executor reports in its iteration statistics
+    assert counters["decisions"] == 2 and counters["decisionWindow"] == 1
+    assert counters["decisionReason"] == rt.REASONS.index("install")
+    assert counters["predictedGainMs"] == 0.25 and counters["movedLayers"] == 2
+    assert counters["replicas"] == 3 and counters["imbalance"] == 1.5
+    assert RankMoeLoadBalancerStats.of(counters).as_dict() == counters
+    assert [x["seq"] for x in r.decision_records(since=1)] == [1]
+
+
+def test_the_records_kept_are_bounded_and_the_count_goes_on():
+    r = _bare_runtime()
+    for w in range(rt.DECISION_RECORDS + 5):
+        r._decided(_layout_update(w, "no_payback"))
+    records = r.decision_records()
+    assert len(records) == rt.DECISION_RECORDS and records[0]["seq"] == 5
+    assert r.counters()["decisions"] == rt.DECISION_RECORDS + 5

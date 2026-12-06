@@ -7,6 +7,8 @@ import json
 import math
 import multiprocessing
 import os
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, local
 from types import SimpleNamespace
@@ -1591,10 +1593,12 @@ def test_a_rank_that_cannot_find_or_prepare_its_backends_stops_every_rank(monkey
     module.migrate_model_weights.assert_not_called()
 
 
-@pytest.mark.parametrize("fault", [None, "decision", "runtime"])
+@pytest.mark.parametrize("fault", [None, "decision", "runtime", "group"])
 def test_a_runtime_that_cannot_start_on_one_rank_stops_every_rank(monkeypatch, fault):
-    """The decision process and the runtime are built before the one start-up vote: a failure of
-    either on rank 1 raises on both ranks, which close what they started and make no group."""
+    """The decision process and the runtime are built before the start-up vote: a failure of either
+    on rank 1 raises on both ranks, which close what they started and make no group. The statistics
+    group is voted on too: a group that rank 1 cannot create closes both ranks' runtimes, and no
+    rank keeps one."""
     rank_of = local()
     closed, groups = [], []
 
@@ -1621,9 +1625,14 @@ def test_a_runtime_that_cannot_start_on_one_rank_stops_every_rank(monkeypatch, f
     monkeypatch.setattr(module, "AdaptiveRuntime", Runtime)
     monkeypatch.setattr(module.dist, "is_initialized", lambda: True)
     monkeypatch.setattr(module.dist, "get_rank", lambda: rank_of.rank)
-    monkeypatch.setattr(
-        module.dist, "new_group", lambda ranks, **kwargs: groups.append(tuple(ranks)) or "group"
-    )
+
+    def new_group(ranks, **kwargs):
+        if fault == "group" and rank_of.rank == 1:
+            raise RuntimeError("no gloo group")
+        groups.append(tuple(ranks))
+        return "group"
+
+    monkeypatch.setattr(module.dist, "new_group", new_group)
     monkeypatch.setattr(module.torch.cuda, "current_device", lambda: 0)
     balancers = []
     for rank in range(2):
@@ -1640,10 +1649,21 @@ def test_a_runtime_that_cannot_start_on_one_rank_stops_every_rank(monkeypatch, f
         return "started"
 
     results, votes = _two_ranks(run)
-    assert [len(v) for v in votes] == [1, 1]
+    assert [len(v) for v in votes] == [1, 1] if fault in ("decision", "runtime") else [2, 2]
     if fault is None:
         assert results == ["started"] * 2 and groups == [(0, 1)] * 2 and not closed
         assert all(callable(b.runtime.gather) for b in balancers)
+        return
+    if fault == "group":
+        expected = (
+            "RuntimeError: adaptive EPLB could not create its statistics group: "
+            "RuntimeError: no gloo group (EP rank 1)"
+        )
+        assert results == [expected] * 2 and groups == [(0, 1)]
+        assert all(b.runtime is None for b in balancers)
+        assert sorted(closed) == sorted(
+            [("runtime", r) for r in (0, 1)] + [("decision", r) for r in (0, 1)]
+        )
         return
     error = {"decision": "OSError: no decision process", "runtime": "MemoryError: no pinned memory"}
     expected = (
@@ -1819,3 +1839,130 @@ def test_a_runtime_that_fails_to_build_leaves_no_worker_thread_behind(monkeypatc
         rt.AdaptiveRuntime([], None, None, None, None, "cpu", torch.zeros(1, 4), {})
     assert workers() == before
     assert hooks == [], "a construction that failed registered an exit hook"
+
+
+_IDLE_SCRIPT = """
+import os, sys, threading, time
+from datetime import timedelta
+import torch
+import torch.distributed as dist
+from torch.distributed import distributed_c10d
+from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb import balancer
+
+rank, store = int(sys.argv[1]), sys.argv[2]
+# 5 s stands for gloo's default timeout of 30 minutes and for the creation's of 5 minutes.
+distributed_c10d.default_pg_timeout = timedelta(seconds=5)
+balancer.STATS_GROUP_TIMEOUT = timedelta(seconds=5)
+dist.init_process_group("gloo", store=dist.FileStore(store, 2), rank=rank, world_size=2,
+                        timeout=timedelta(seconds=60))
+dist.barrier()
+group = balancer.statistics_group([0, 1])
+gather = balancer.ep_gather(group)
+rows = [torch.empty(4) for _ in range(2)]
+if rank == 1:
+    time.sleep(8)  # no request reaches the server for longer than the timeouts above
+try:
+    gather(torch.full((4,), float(rank)), rows, threading.Event())
+    print("gathered", [float(row[0]) for row in rows], flush=True)
+except Exception as exc:
+    print("failed", type(exc).__name__, exc, flush=True)
+os._exit(0)
+"""
+
+
+def test_the_statistics_group_waits_out_an_idle_server(tmp_path):
+    """Regression: the statistics group took gloo's default timeout (30 minutes), so an all-gather
+    one rank posted while its peer had no forward to post at (no request for that long) timed out
+    and stopped adaptive EPLB on every rank. The group is created within a short timeout and then
+    waits out any idle period: here rank 1 posts 8 s after rank 0, past both (scaled-down) timeouts."""
+    script = tmp_path / "idle.py"
+    script.write_text(_IDLE_SCRIPT)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PMIX", "PMI_", "OMPI_"))}
+    env["TLLM_DISABLE_MPI"] = "1"
+    ranks = []
+    try:
+        for rank in range(2):
+            ranks.append(
+                subprocess.Popen(
+                    [sys.executable, str(script), str(rank), str(tmp_path / "store")],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
+        outputs = [rank.communicate(timeout=180) for rank in ranks]
+    finally:  # a launch failure or a timeout kills and reaps the ranks started
+        for process in ranks:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+    for rank, (out, err) in enumerate(outputs):
+        assert "gathered [0.0, 1.0]" in out, f"rank {rank}: {out[-2000:]} {err[-4000:]}"
+        assert "keeps an all-gather timeout" not in out + err, f"rank {rank}: {err[-4000:]}"
+
+
+_LEFT_SCRIPT = """
+import gc, os, sys, threading, time
+from datetime import timedelta
+import torch
+import torch.distributed as dist
+from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb import balancer, runtime
+
+rank, store, done = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+dist.init_process_group("gloo", store=dist.FileStore(store, 2), rank=rank, world_size=2,
+                        timeout=timedelta(seconds=60))
+group = balancer.statistics_group([0, 1])
+dist.barrier(group=group)
+if rank == 1:  # a peer that never joins the all-gather and keeps its group until rank 0 is done
+    deadline = time.monotonic() + 60
+    while not os.path.exists(done) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    os._exit(0)
+gather = balancer.ep_gather(group)
+try:  # a close's zero all-gather, which the peer does not join
+    gather(torch.zeros(4), [torch.empty(4) for _ in range(2)], runtime._Deadline(threading.Event(), 2.0))
+except Exception as exc:
+    print("left", type(exc).__name__, flush=True)
+start = time.monotonic()
+dist.destroy_process_group(group)
+del group, gather
+gc.collect()
+print(f"teardown {time.monotonic() - start:.1f}", flush=True)
+open(done, "w").close()
+os._exit(0)
+"""
+
+
+def test_a_close_leaves_no_all_gather_its_peer_never_joins_to_the_groups_teardown(tmp_path):
+    """Regression: a close's zero all-gather that its deadline left stayed pending in gloo under the
+    group's 365-day timeout, and tearing the group down waited for it, that is for the peer to post
+    it, tear its own group down or exit (60 s here). Its deadline now bounds the all-gather in gloo
+    too, so the teardown does not wait for the peer."""
+    script = tmp_path / "left.py"
+    script.write_text(_LEFT_SCRIPT)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PMIX", "PMI_", "OMPI_"))}
+    env["TLLM_DISABLE_MPI"] = "1"
+    args = [str(tmp_path / "store"), str(tmp_path / "done")]
+    ranks = []
+    try:
+        for rank in range(2):
+            ranks.append(
+                subprocess.Popen(
+                    [sys.executable, str(script), str(rank), *args],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
+        outputs = [rank.communicate(timeout=180) for rank in ranks]
+    finally:  # a launch failure or a timeout kills and reaps the ranks started
+        for process in ranks:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+    out, err = outputs[0]
+    assert "left RuntimeError" in out, f"{out[-2000:]} {err[-4000:]}"
+    teardown = float(out.split("teardown", 1)[1].split()[0])
+    assert teardown < 20.0, f"the group's teardown waited {teardown} s for the peer"

@@ -74,6 +74,10 @@ def test_concurrent_reinstall_preserves_the_winning_library_and_cache_key(cache_
     assert key() != before
 
 
+def _entry_path(folder: Path, n: int) -> Path:
+    return folder / f"{calibrate.digest(n)}.json"
+
+
 def _entry(folder: Path, n: int) -> Path:
     """A calibration file of write time ``n`` s with its times, named like the cache's."""
     path = folder / f"{calibrate.digest(n)}.json"
@@ -106,15 +110,25 @@ def test_eviction_keeps_the_newest_and_never_touches_another_file(tmp_path):
         (tmp_path / f"{calibrate.digest(('bad', n))}.times.json").write_text(json.dumps(row))
     old.with_suffix(".times.json").write_text("{}")  # foreign even beside a recognizable model
     before = set(tmp_path.iterdir())
-    assert calibrate.evict(written, 1) == [] and set(tmp_path.iterdir()) == before - {old}
+    # The times beside the four files that are no calibration are entries of their own, and go.
+    replays = {_entry_path(tmp_path, 10 + n).with_suffix(".times.json") for n in range(4)}
+    assert calibrate.evict(written, 1) == [] and set(tmp_path.iterdir()) == before - {old} - replays
 
 
-def test_eviction_counts_times_without_their_calibration_by_their_own_write_time(tmp_path):
+@pytest.mark.parametrize("beside", ["nothing", "a_rejected_calibration"])
+def test_eviction_counts_times_without_their_calibration_by_their_own_write_time(tmp_path, beside):
+    """Times whose calibration is gone, or whose ``<key>.json`` is no calibration the loader takes (a
+    stale one, say, beside the replay of a new fit that held no bucket), count by their own write
+    time; such a ``<key>.json`` is never deleted."""
     written, old, orphan, kept, newest = [_entry(tmp_path, n) for n in range(5)]
     orphan.unlink()
     newest.unlink()
+    if beside == "a_rejected_calibration":
+        orphan.write_text(json.dumps(dict(json.loads(_calibration()), version="1")))
     before = set(tmp_path.iterdir())
     assert calibrate.evict(written, 0) == [] and set(tmp_path.iterdir()) == before
+    if beside == "a_rejected_calibration":
+        before.add(orphan)
     assert calibrate.evict(written, 3) == []
     assert set(tmp_path.iterdir()) == before - {
         old,

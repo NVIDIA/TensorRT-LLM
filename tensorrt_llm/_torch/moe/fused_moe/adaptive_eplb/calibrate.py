@@ -7,7 +7,12 @@ through a live MoE layer. ``per_active_slot_us`` is the read cost of a slot with
 designs show (:func:`read_cost`) and ``scale`` the slope of the times on the model's times at that
 cost; the bucket holds when the scale of every fourth design, held out, agrees with the others'
 within ``holdout_z`` standard errors (:func:`fit_bucket`). ``route_us`` is what the route op adds to
-a layer once its route table holds a replica (:func:`fixed_costs`). Ranks vote before timing and share rank 0's fit.
+a layer once its route table holds a replica (:func:`fixed_costs`). The random designs reach far
+from the load decode steps put on a layer (every rank's home slots active, a hot slot of a few
+tiles or none beyond one): pairs of designs of that load, on the home layout and on a planned
+layout with replicas (:func:`natural_designs`), are timed beside them, and ``replica_us`` is the
+time per replica they show that the fit of the random designs misses (:func:`replica_cost`). Ranks
+vote before timing and share rank 0's fit.
 """
 
 from __future__ import annotations
@@ -15,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 import re
 import tempfile
@@ -185,9 +191,10 @@ def _cache_entry(path: Path, times: bool) -> bool:
 def evict(written: Path, keep: int) -> list[str]:
     """Delete all but the ``keep`` newest calibrations beside ``written`` (by write time; never
     ``written``), each with its ``.times.json`` first; 0 keeps all. A ``.times.json`` without its
-    calibration (no bucket held) is an entry of its own. Only ``<sha256>.json`` files of this schema
-    and times of its layout count, so a shared directory keeps everything else; a file another
-    process deleted first is no failure. Why a file stayed, never an exception: it loses only space."""
+    calibration (no bucket held, or a file there that is not one) is an entry of its own. Only
+    ``<sha256>.json`` files of this schema and times of its layout count, so a shared directory keeps
+    everything else; a file another process deleted first is no failure. Why a file stayed, never an
+    exception: it loses only space."""
     if keep <= 0:
         return []
     entries, failed = [], []
@@ -195,7 +202,9 @@ def evict(written: Path, keep: int) -> list[str]:
         for path in written.parent.glob("*.json"):
             name = re.fullmatch(r"([0-9a-f]{64})(\.times)?\.json", path.name)
             times = bool(name and name[2])  # alone: one beside its calibration goes with it
-            if not name or path == written or times and path.with_name(f"{name[1]}.json").exists():
+            if not name or path == written:
+                continue
+            if times and _cache_entry(path.with_name(f"{name[1]}.json"), False):
                 continue
             try:
                 if _cache_entry(path, times):
@@ -232,6 +241,56 @@ def make_designs(g: SimpleNamespace, n: int, rng: np.random.Generator) -> np.nda
         if rest >= 0 and x.max() <= cap:
             out.append(x.astype(np.int64))
     return np.stack(out)
+
+
+def natural_designs(
+    g: SimpleNamespace, pairs: int, rng: np.random.Generator, experts: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """``2 * pairs`` designs ``[ep, slots]`` of the load decode steps put on a layer, and the
+    replicas of each: in pairs, every expert's rows (``ep * T * K`` routes over the experts at a
+    concentration drawn as :func:`make_designs` draws it) on the home layout, then the same rows on
+    the layout :func:`~.policy.plan_layout` plans with a random number of replicas, an expert's rows
+    split evenly over its copies. The hottest expert takes, in turn, the tiles of an expert at the
+    mean rows (one where the bucket's rows fit in a tile per expert: a step whose hot slot has no
+    tile to save) and up to 3 more, as many as a slot takes; rows beyond them go to the experts
+    with room. None without spare slots."""
+    geometry = policy.ExpertGeometry(experts, g.ep * g.M, g.ep)
+    home, most = geometry.home_layout(), policy.active_slots(geometry)
+    if most <= experts or pairs <= 0:
+        return np.zeros((0, g.ep, g.M), np.int64), np.zeros(0, np.int64)
+    total, cap = g.ep * g.T * g.K, g.ep * g.T  # an expert takes a token at most once
+    first = -(-total // (experts * g.tile))  # the tiles of an expert at the mean rows
+    spans = max(1, min(4, cap // g.tile - first + 1))
+    out, replicas = [], []
+    while len(out) < 2 * pairs:
+        tiles = first + len(replicas) // 2 % spans  # the hot expert's tiles in this pair
+        limit = min(cap, tiles * g.tile)  # no expert beyond them
+        w = rng.lognormal(0, rng.uniform(0, 1.5), experts)
+        load = rng.multinomial(total, w / w.sum())
+        if tiles > 1:  # the hottest expert's rows in its last tile, the others' in proportion
+            top, want = int(np.argmax(load)), int(rng.integers(limit - g.tile + 1, limit + 1))
+            others, gap = np.delete(load, top), want - int(load[top])
+            if gap > others.sum():
+                continue
+            if gap > 0:
+                others -= rng.multivariate_hypergeometric(others, gap)
+            elif gap < 0:
+                others += rng.multinomial(-gap, np.delete(w, top) / np.delete(w, top).sum())
+            load = np.insert(others, top, want)
+        while (load > limit).any():  # the rows beyond the limit, to the experts with room
+            excess, load = int(np.maximum(load - limit, 0).sum()), np.minimum(load, limit)
+            room = w * (load < limit)
+            load += rng.multinomial(excess, room / room.sum())
+        n = int(rng.integers(experts + 1, most + 1))
+        layout = policy.plan_layout(load, geometry, home, home, n).layout
+        pair = [np.zeros(g.ep * g.M, np.int64) for _ in range(2)]
+        pair[0][home >= 0] = load[home[home >= 0]]
+        for expert in range(experts):
+            slots = np.flatnonzero(layout == expert)
+            pair[1][slots] = rng.multinomial(load[expert], np.full(len(slots), 1.0 / len(slots)))
+        out += [x.reshape(g.ep, g.M) for x in pair]
+        replicas += [0, n - experts]
+    return np.stack(out), np.array(replicas, np.int64)
 
 
 def forced_routes(x: np.ndarray, rank: int, top_k: int) -> np.ndarray:
@@ -308,6 +367,31 @@ def fit_bucket(p: np.ndarray, y: np.ndarray, rng: np.random.Generator, draws: in
 
     boot = np.array([(draw(idx), draw(out) - draw(fit)) for _ in range(draws)])
     return slope(idx), boot[:, 0].std(ddof=1), (slope(out) - slope(fit)) / boot[:, 1].std(ddof=1)
+
+
+def replica_cost(
+    p: np.ndarray,
+    y: np.ndarray,
+    replicas: np.ndarray,
+    k: float,
+    rng: np.random.Generator,
+    draws: int = 1000,
+) -> tuple[float, float]:
+    """``(us, its SE)`` per replica that pairs of :func:`natural_designs` take beyond the model.
+
+    Per pair, the planned design's time over the home design's, less ``k`` times their difference
+    in the model ``p``, is the time the replicas add that the model misses; ``us`` is its slope on
+    the replicas through the origin and SE its bootstrap over the pairs.
+    """
+    extra = (y[1::2] - y[::2]) - k * (p[1::2] - p[::2])
+    n = (replicas[1::2] - replicas[::2]).astype(float)
+
+    def slope(i: np.ndarray) -> float:
+        return float(extra[i] @ n[i] / max(n[i] @ n[i], 1e-30))
+
+    idx = np.arange(len(n))
+    boot = [slope(rng.choice(idx, len(idx))) for _ in range(draws)]
+    return slope(idx), float(np.std(boot, ddof=1)) if len(idx) > 1 else float("inf")
 
 
 def route_tables(x: np.ndarray, homes: int) -> list[np.ndarray]:
@@ -507,8 +591,12 @@ def calibrate(
             xs = make_designs(g, settings.designs, rng)
             homes = SimpleNamespace(**dict(vars(g), M=num_experts // ep))
             own = make_designs(homes, settings.fixed_designs, rng)
-            plans[t] = xs, np.concatenate([own, np.zeros((*own.shape[:2], g.M - homes.M), int)], 2)
-        vote = why, digest(identity), digest({t: x.tolist() for t, (x, _) in plans.items()})
+            own = np.concatenate([own, np.zeros((*own.shape[:2], g.M - homes.M), int)], 2)
+            # A quarter more designs, in pairs, of the load decode steps put on the layer.
+            pairs = math.ceil(settings.designs / 8)
+            near = natural_designs(g, pairs, np.random.default_rng([ep, t, 2]), num_experts)
+            plans[t] = np.concatenate([xs, near[0]]), own, len(xs), near[1]
+        vote = why, digest(identity), digest({t: x.tolist() for t, (x, *_) in plans.items()})
     except Exception as error:  # noqa: BLE001 - every rank must reach the design vote
         vote = f"{type(error).__name__}: {error} (EP rank {rank})", None, None
     votes = gather(vote)
@@ -519,14 +607,22 @@ def calibrate(
         return None, why, {}
     buckets, times, failure = [], {}, None
 
-    def fit(t, xs, y, fixed):
+    def fit(t, designs, n, replicas, y_all, fixed):
         route = fixed_costs(fixed)["route_us"]
-        terms = model_terms(xs, tiles[t])
+        terms_all = model_terms(designs, tiles[t])
         unit = units[t]
+        # The random designs fit the model; the pairs of natural designs only price their replicas.
+        xs, y, terms, y_near = designs[:n], y_all[:, :n], terms_all[:n], np.median(y_all[:, n:], 0)
         theta, held_fit, held_own = read_cost(terms, unit, ym := np.median(y, 0))
         p = (terms @ np.r_[theta, unit[1:]]).max(1)
         k, se, z = fit_bucket(p, ym, np.random.default_rng([ep, t, 1]))
         rmse = np.std(ym - k * p)
+        p_near = (terms_all[n:] @ np.r_[theta, unit[1:]]).max(1)
+        replica, replica_se = 0.0, float("inf")
+        if len(replicas) > 1:
+            replica, replica_se = replica_cost(
+                p_near, y_near, replicas, k, np.random.default_rng([ep, t, 3])
+            )
         buckets.append(dict(tokens=t, scale=float(k), se=float(se), holdout_z=round(float(z), 2)))
         fine = abs(z) <= settings.holdout_z and k > 0 and np.isfinite([k, theta]).all()
         buckets[-1].update(held=bool(fine))  # else no trusted model there
@@ -534,17 +630,23 @@ def calibrate(
         buckets[-1].update(median_us=round(float(np.median(y)), 2))
         buckets[-1].update(per_active_slot_us=float(theta), route_us=max(route[0], 0.0))
         buckets[-1].update(read_holdout_rmse_us=[round(held_fit, 2), round(held_own, 2)])
-        times[str(t)] = dict(model_us=p.round(3).tolist(), us=y.round(3).tolist())
+        # Only a cost the pairs resolve beyond holdout_z SE prices the replicas of a held bucket.
+        if fine and replica > settings.holdout_z * replica_se and np.isfinite(replica):
+            buckets[-1].update(replica_us=float(replica))
+        fitted = [round(float(v), 4) if np.isfinite(v) else None for v in (replica, replica_se)]
+        buckets[-1].update(natural_designs=len(replicas), replica_fit_us=fitted)
+        model_us = np.r_[p, p_near]
+        times[str(t)] = dict(model_us=model_us.round(3).tolist(), us=y_all.round(3).tolist())
 
     # Every rank times every bucket, then fits on its own (only rank 0's fit is kept). A failure in
     # a fit or in the serialization (every rank fits the same times, yet memory can run out on one)
     # is voted at the next collective, so every rank ends the calibration there together.
     timed = {}
-    for t, (xs, own) in plans.items():
-        timed[t] = timer.designs(t, top_k, xs), timer.fixed(t, top_k, own)
+    for t, (designs, own, *_) in plans.items():
+        timed[t] = timer.designs(t, top_k, designs), timer.fixed(t, top_k, own)
     try:
-        for t, (xs, _) in plans.items():
-            fit(t, xs, *timed[t])
+        for t, (designs, _, n, replicas) in plans.items():
+            fit(t, designs, n, replicas, *timed[t])
     except Exception as error:  # noqa: BLE001 - voted with the clock
         failure = f"{type(error).__name__}: {error} (EP rank {rank})"
     clocks = gather((failure, time.time(), time.perf_counter() - start))

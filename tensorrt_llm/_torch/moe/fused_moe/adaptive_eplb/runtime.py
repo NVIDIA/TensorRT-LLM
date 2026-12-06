@@ -75,10 +75,12 @@ join): the statistics group's own timeout is longer than any idle period (``ep_g
 
 
 class _Deadline:
-    """Set once ``leave`` is set or ``seconds`` passed: what a close's zero all-gathers leave on."""
+    """Set once ``leave`` is set or ``seconds`` passed: what a close's zero all-gathers leave on.
+    ``seconds`` also bounds the all-gather itself (``balancer.ep_gather``), so none that a peer never
+    joins outlives the close under the group's timeout."""
 
     def __init__(self, leave: threading.Event, seconds: float) -> None:
-        self.leave, self.until = leave, time.monotonic() + seconds
+        self.leave, self.seconds, self.until = leave, seconds, time.monotonic() + seconds
 
     def is_set(self) -> bool:
         return self.leave.is_set() or time.monotonic() > self.until
@@ -982,6 +984,10 @@ class _WorkerThread(threading.Thread):
             self.jobs.task_done()
 
 
+DECISION_RECORDS = 4096
+"""int: Decision records a runtime keeps (:meth:`AdaptiveRuntime.decision_records`): about 1 MB."""
+
+
 class AdaptiveRuntime:
     """Statistics windows, decisions and installs of all balanced layers of one rank.
 
@@ -1065,6 +1071,10 @@ class AdaptiveRuntime:
         # for the installs, and the imbalance of the latest window with rows (0.0 before one).
         self.copied_bytes = 0
         self.imbalance = 0.0
+        # Written by the worker thread as well: every decision's record (decision_records), the
+        # latest DECISION_RECORDS of them, and the decisions made.
+        self.decisions: deque[dict] = deque(maxlen=DECISION_RECORDS)
+        self.decided = 0
         self.failure: BaseException | None = None
         # Timing event pairs of the publishes: one comes back here once the worker read its time
         # (creating two CUDA events costs the main thread more than the rest of a publish).
@@ -1166,7 +1176,12 @@ class AdaptiveRuntime:
         """The windows closed, the installs applied (updates with new route tables), the layers they
         installed and the bytes every rank together copied for them, since the runtime started; the
         imbalance of the latest window with rows (:class:`LayoutUpdate`, 0.0 before one); and
-        whether the runtime still runs (1) or stopped after a failure or its close (0)."""
+        whether the runtime still runs (1) or stopped after a failure or its close (0). Then the
+        decisions made, and of the latest (:meth:`decision_records`; -1 and 0 before one): its
+        window, its reason as an index of :data:`REASONS`, its predicted gain in ms per decode step,
+        the layers it moved and the replicas every rank together copied for them."""
+        last = self.decisions[-1] if self.decisions else None
+        known = last is not None and last["reason"] in REASONS
         return dict(
             windows=self.closed_windows,
             installs=self.installs,
@@ -1174,7 +1189,21 @@ class AdaptiveRuntime:
             copiedBytes=self.copied_bytes,
             imbalance=self.imbalance,
             enabled=int(self.failure is None and not self._closed),
+            decisions=self.decided,
+            decisionWindow=-1 if last is None else last["window"],
+            decisionReason=REASONS.index(last["reason"]) if known else -1,
+            predictedGainMs=0.0 if last is None else last["gain_ms"],
+            movedLayers=0 if last is None else len(last["moved"]),
+            replicas=0 if last is None else sum(last["replicas"].values()),
         )
+
+    def decision_records(self, since: int = 0) -> list[dict]:
+        """The records of the decisions numbered ``since`` (from 0) on that the runtime still keeps
+        (the latest :data:`DECISION_RECORDS`), at any log level: per decision its number ``seq``,
+        ``window``, ``reason``, ``gain_ms`` (predicted, ms per decode step), ``moved`` layers,
+        ``replicas`` copied per moved layer, ``imbalance``, ``state``, ``layers`` with new route
+        tables and the scalar fields the decision adds (:class:`LayoutUpdate`)."""
+        return [record for record in list(self.decisions) if record["seq"] >= since]
 
     def add_request_progress(self, num_requests: int, progress: GenerationProgress) -> None:
         """Give the progress of the next call's ``num_requests`` generation requests, asked for by
@@ -1478,6 +1507,15 @@ class AdaptiveRuntime:
 
         if update.imbalance is not None:
             self.imbalance = update.imbalance
+        record = {
+            f.name: getattr(update, f.name)
+            for f in dataclasses.fields(update)
+            if f.name not in ("copy_items", "tables", "digest")
+        }
+        record.update(seq=self.decided, layers=sorted(update.tables), moved=list(update.moved))
+        record["replicas"] = dict(update.replicas)
+        self.decisions.append(record)
+        self.decided += 1
         if not self.log_decisions:
             return
         copy_bytes = sum(

@@ -22,6 +22,7 @@ import numpy as np
 import pynvml
 import torch
 import torch.distributed as dist
+from torch.distributed.distributed_c10d import AllgatherOptions
 
 import tensorrt_llm
 from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
@@ -100,7 +101,7 @@ def time_layer_copy(
     return max(agreed(measure)) / max(1, replicas)
 
 
-TERMS = ("per_active_slot_us", "route_us")  # a calibration file's optional costs per bucket (us)
+TERMS = ("per_active_slot_us", "route_us", "replica_us")  # a calibration's optional costs (us)
 
 
 def nvlink_domain_error(comm: object) -> tuple[str | None, int]:
@@ -226,6 +227,7 @@ def load_time_model(
     by_rows = tuple(  # a bucket with its measured read cost solves the shares by time
         (t * identity["top_k"], float(b["scale"]), *(float(b.get(k, x)) for k, x in own.items()))
         + (TERMS[0] in b, tiles[t], b.get("held", True))
+        + ((float(b[TERMS[2]]),) if TERMS[2] in b else ())  # a measured cost of its replicas
         for t, b in sorted(bucket_of.items())
     )
     if doc["measurement"].get("trtllm_version") != tensorrt_llm.__version__:
@@ -233,7 +235,8 @@ def load_time_model(
             f"{path} was measured with TensorRT LLM {doc['measurement'].get('trtllm_version')}"
         )
     _, scale, read, route, timed, *_ = by_rows[-1]
-    fields.update(scale=scale, per_active_slot_us=read)
+    replica = float(bucket_of[max(bucket_of)].get(TERMS[2], 0.0))
+    fields.update(scale=scale, per_active_slot_us=read, replica_us=replica)
     return TimeModel(**fields, scales=by_rows, route_us=route, time_shares=timed), None
 
 
@@ -246,11 +249,50 @@ def note_decode_launches(backend: object, on: bool) -> None:
         note(bool(on))
 
 
+STATS_GROUP_TIMEOUT = timedelta(minutes=5)
+"""timedelta: How long the creation of the statistics group waits for every EP rank to join."""
+STATS_GATHER_TIMEOUT = timedelta(days=365)
+"""timedelta: The statistics group's all-gather timeout once it serves. A rank posts its worker's
+all-gathers at its own calls, so with no request (a night, a pause between runs) one can wait for a
+peer's post for as long as the server idles: gloo's default of 30 minutes would stop the runtime."""
+
+
+def statistics_group(ranks: list[int]) -> dist.ProcessGroup:
+    """The gloo group of ``ranks`` the runtime's statistics all-gathers run on: created within
+    :data:`STATS_GROUP_TIMEOUT`, then waiting up to :data:`STATS_GATHER_TIMEOUT` in an all-gather;
+    a close bounds its own (``runtime.PAD_WAIT_S``), in gloo as well (:func:`ep_gather`). A torch
+    whose group cannot take the longer timeout keeps gloo's, which is logged."""
+    group = dist.new_group(
+        ranks, backend="gloo", use_local_synchronization=True, timeout=STATS_GROUP_TIMEOUT
+    )
+    try:
+        dist.set_timeout(STATS_GATHER_TIMEOUT, group)
+        timeout = group._get_backend(torch.device("cpu")).options._timeout
+    except Exception as error:  # noqa: BLE001 - the same on every rank, which runs on alike
+        timeout = error
+    if timeout != STATS_GATHER_TIMEOUT:
+        logger.warning(
+            f"adaptive EPLB: its statistics group keeps an all-gather timeout of {timeout!r}; a "
+            "longer idle period during an install turns adaptive EPLB off"
+        )
+    return group
+
+
 def ep_gather(group: dist.ProcessGroup) -> Callable:
-    """``gather(send, rows, leave)`` on ``group``, waiting in slices until done or ``leave`` is set."""
+    """``gather(send, rows, leave)`` on ``group``, waiting in slices until done or ``leave`` is set.
+
+    Leaving ends the caller's wait only: gloo keeps the all-gather under the group's timeout, and
+    tearing the group down waits for it. A ``leave`` with ``seconds`` (a close's ``_Deadline``) gives
+    the all-gather that timeout too, so gloo ends one that a peer never joins by then."""
 
     def gather(send: torch.Tensor, rows: list[torch.Tensor], leave: threading.Event) -> None:
-        work = dist.all_gather(rows, send, group=group, async_op=True)
+        seconds = getattr(leave, "seconds", None)
+        if seconds is None:
+            work = dist.all_gather(rows, send, group=group, async_op=True)
+        else:
+            options = AllgatherOptions()
+            options.timeout = timedelta(seconds=seconds)
+            work = group.allgather([rows], [send], options)
         while not work.is_completed():
             try:
                 work.wait(timeout=timedelta(seconds=GATHER_SLICE_S))
@@ -1004,7 +1046,19 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
                 decision.close()
             raise RuntimeError(f"adaptive EPLB could not start its runtime: {'; '.join(failed)}")
         ranks = sorted(rank for rank, _ in votes)
-        group = dist.new_group(ranks, backend="gloo", use_local_synchronization=True)
+        group, failure = None, None
+        try:
+            group = statistics_group(ranks)
+        except Exception as error:  # noqa: BLE001 - voted below, as the construction is
+            failure = f"{type(error).__name__}: {error} (EP rank {self.ep_rank})"
+        # A second vote, on the group: a rank whose group failed would otherwise leave its peers
+        # serving with a runtime whose gathers it never joins. Every rank closes what it started.
+        failed = [error for error in self.transport.allgather(failure) if error]
+        if failed:
+            runtime.close()
+            raise RuntimeError(
+                f"adaptive EPLB could not create its statistics group: {'; '.join(failed)}"
+            )
         runtime.gather = ep_gather(group)
         self.runtime = runtime
 

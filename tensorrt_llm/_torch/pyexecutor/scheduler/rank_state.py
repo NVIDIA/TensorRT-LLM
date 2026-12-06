@@ -140,9 +140,28 @@ class RankSpecDecodingStats(NamedTuple):
         return cls(int(data[0]), int(data[1]), int(data[2]))
 
 
+# The keys of ``AdaptiveRuntime.counters`` in the order of RankMoeLoadBalancerStats' fields.
+_MOE_COUNTER_KEYS = (
+    "windows",
+    "installs",
+    "installedLayers",
+    "copiedBytes",
+    "imbalance",
+    "enabled",
+    "decisions",
+    "decisionWindow",
+    "decisionReason",
+    "predictedGainMs",
+    "movedLayers",
+    "replicas",
+)
+
+
 class RankMoeLoadBalancerStats(NamedTuple):
     """Adaptive-MoE counters captured by the owning rank: cumulative windows, installs, installed
-    layers and copied bytes, the latest window's imbalance and whether the balancer runs."""
+    layers and copied bytes, the latest window's imbalance and whether the balancer runs; then the
+    decisions made and, of the latest (-1 and 0 before one), its window, its reason index, its
+    predicted gain in ms per decode step, the layers it moved and the replicas it copied."""
 
     windows: int
     installs: int
@@ -150,6 +169,12 @@ class RankMoeLoadBalancerStats(NamedTuple):
     copied_bytes: int = 0
     imbalance: float = 0.0
     enabled: int = 0
+    decisions: int = 0
+    decision_window: int = -1
+    decision_reason: int = -1
+    predicted_gain_ms: float = 0.0
+    moved_layers: int = 0
+    replicas: int = 0
 
     @classmethod
     def wire_size(cls) -> int:
@@ -160,29 +185,16 @@ class RankMoeLoadBalancerStats(NamedTuple):
         """Restore an immutable counter snapshot, rejecting an incorrect field count."""
         if len(data) != cls.wire_size():
             raise ValueError(f"MoE snapshot requires {cls.wire_size()} fields")
-        return cls(*_typed_fields(cls, data, ("imbalance",)))
+        return cls(*_typed_fields(cls, data, ("imbalance", "predicted_gain_ms")))
 
     @classmethod
     def of(cls, counters: dict[str, int | float]) -> RankMoeLoadBalancerStats:
         """From the balancer's counters (``AdaptiveRuntime.counters``)."""
-        return cls(
-            counters["windows"],
-            counters["installs"],
-            counters["installedLayers"],
-            counters["copiedBytes"],
-            counters["imbalance"],
-            counters["enabled"],
-        )
+        return cls(*(counters[key] for key in _MOE_COUNTER_KEYS))
 
     def as_dict(self) -> dict[str, int | float]:
-        return dict(
-            windows=self.windows,
-            installs=self.installs,
-            installedLayers=self.installed_layers,
-            copiedBytes=self.copied_bytes,
-            imbalance=self.imbalance,
-            enabled=self.enabled,
-        )
+        """The counters by their ``AdaptiveRuntime.counters`` keys."""
+        return dict(zip(_MOE_COUNTER_KEYS, self))
 
 
 @dataclass

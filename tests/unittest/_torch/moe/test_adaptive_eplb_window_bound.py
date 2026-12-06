@@ -10,6 +10,7 @@ below the largest calibrated bucket keeps its windows uncut.
 These tests run the decider alone; test_adaptive_eplb_runtime.py runs the same windows on two
 ranks."""
 
+import copy
 import dataclasses
 from collections import deque
 
@@ -115,6 +116,176 @@ def test_drain_tail_window_checkpoints_at_full_batch_length():
     # A checkpoint that closed it decides at its own call: rows since the window opened.
     _, schedule = close(decider, 3, FULL, every)
     assert decider.awaiting_copy == {} and len(schedule) == 6 and schedule[5] == needed(FULL)
+
+
+def test_drain_ending_before_apply_changes_nothing():
+    """A window on the last requests of a batch, which end before an update would apply, must not
+    put layers back to the home layout: it is short of a decision's rows, so the replicas stay."""
+    model = dataclasses.replace(MODEL, replica_us=1.0)  # a replica costs: home wins on a tail
+
+    def drain(steps_left: float) -> tuple:
+        decider = make_decider(model)
+        lags, opened, forwards = [], 0, 1
+        for window in range(3):
+            _, schedule = close(decider, window, FULL, forwards)
+            lags.append(schedule[3] - (opened + forwards))  # its close to its apply
+            opened, forwards = schedule[2], schedule[5]
+        before = decider.layout.copy(), decider.shares.copy()
+        # The batch's last requests: a tenth of them, 3 tokens accepted per step.
+        stats = decider.stats
+        rows = np.full(E, float(TAIL))
+        rows[0] *= 4.0
+        stats[:, : L * E] = np.tile(rows * forwards, L)
+        stats[:, L * E : L * (E + 1)] = forwards
+        stats[:, L * (E + 1) : L * (E + 2)] = 2
+        totals = L * (E + 2) + rt.FIELDS.index("remaining")
+        stats[:, totals : totals + 3] = [steps_left * 3.0 * 24.0, 24.0, 72.0]
+        return decider.decide(3), before, decider, sorted(lags)[(len(lags) - 1) // 2]
+
+    lag = drain(1.0)[3]
+    assert lag > 1
+    # More steps left than an update takes to apply: the window is short of the rows of a decision, so
+    # it is no sample. It installs and refreshes nothing, and it retires the replicas only once holding
+    # them has cost more than getting them back (test_a_short_window_retires_by_the_rent_to_buy_price).
+    update, before, decider, _ = drain(4.0 * lag)
+    assert update.empty and update.reason == "no_payback"
+    assert (decider.layout == before[0]).all() and (decider.shares == before[1]).all()
+    assert (before[0] != decider.config.home_layouts).any()
+    # As many or fewer: the batch ends before the update would apply, so nothing changes.
+    for steps_left in (lag, lag / 2.0):
+        update, before, decider, _ = drain(steps_left)
+        assert update.empty and update.reason == "no_payback"
+        assert (decider.layout == before[0]).all() and (decider.shares == before[1]).all()
+
+
+def test_a_retirement_waits_out_a_drain_that_ends_before_it_applies():
+    """Windows of the full batch's rows, now even, retire the replicas (they cost and no longer gain)
+    however few steps the requests have left while the batch holds. A shrinking batch retires them
+    only with more steps left than an update takes to apply (its lag): at the lag or below, the
+    batch ends before the retirement would apply, and nothing changes."""
+    decider = make_decider(dataclasses.replace(MODEL, replica_us=1.0))
+    forwards = 1
+    for window in range(3):
+        _, schedule = close(decider, window, FULL, forwards)
+        forwards = schedule[5]
+    home = decider.config.home_layouts
+    assert (decider.layout != home).any()
+    lag = decider.apply_lags.lower_median()
+    assert lag is not None and lag > 1
+
+    def even(decider, window, requests, steps_left):
+        stats = decider.stats
+        stats[:, : L * E] = FULL * forwards
+        stats[:, L * E : L * (E + 1)] = forwards
+        stats[:, L * (E + 1) : L * (E + 2)] = window - 1
+        totals = L * (E + 2) + rt.FIELDS.index("remaining")
+        stats[:, totals : totals + 3] = [steps_left * 3.0 * requests, requests, 3.0 * requests]
+        return decider.decide(window)
+
+    # The first even window: the replicas still gain on the window before, so they stay.
+    assert even(decider, 3, 240.0, 1e3).empty
+    decider.schedule(3, np.array([[39, 0, 0.01, 0]] * R))
+    for requests, steps_left, retires in [
+        (240.0, lag / 2.0, True),  # the batch holds: it retires whatever steps are left
+        (120.0, 1.25 * lag, True),  # it shrinks, with more steps left than the lag
+        (120.0, lag, False),
+        (120.0, lag / 2.0, False),
+    ]:
+        trial = copy.deepcopy(decider)
+        layout = trial.layout.copy()
+        update = even(trial, 4, requests, steps_left)
+        case = (requests, steps_left)
+        assert update.moved == [] and not update.copy_items, case
+        if retires:
+            assert sorted(update.tables) == [0, 1] and (trial.layout == home).all(), case
+        else:
+            assert update.empty and update.reason == "no_payback", case
+            assert (trial.layout == layout).all(), case
+
+
+def sized_window(decider, index, per_expert, requests, forwards, steps_left=33.0) -> tuple:
+    """Close ``index`` of ``forwards`` forwards at ``per_expert`` rows per expert (expert 0 four times
+    as many) of ``requests`` requests, ``steps_left`` steps left each; return its update and the schedule
+    of the next window."""
+    stats = decider.stats
+    rows = np.full(E, float(per_expert))
+    rows[0] *= 4.0
+    stats[:, : L * E] = np.tile(rows * forwards, L)
+    stats[:, L * E : L * (E + 1)] = forwards
+    stats[:, L * (E + 1) : L * (E + 2)] = index - 1
+    totals = L * (E + 2) + rt.FIELDS.index("remaining")
+    stats[:, totals : totals + 3] = [steps_left * 3.0 * requests, requests, 3.0 * requests]
+    update = decider.decide(index)
+    moved = np.array([[10 * index + 9, len(update.moved), 0.01, 0]] * R)
+    return update, decider.schedule(index, moved)
+
+
+def installed_on_the_full_batch(model=None) -> tuple:
+    """A decider whose layers hold replicas after three windows of the full batch: it, and the forwards
+    of its next window."""
+    decider = make_decider(dataclasses.replace(MODEL, replica_us=1.0) if model is None else model)
+    forwards = 1
+    for index in range(3):
+        _, schedule = sized_window(decider, index, FULL, 240.0, forwards)
+        forwards = schedule[5]
+    assert (decider.layout != decider.config.home_layouts).any()
+    return decider, forwards
+
+
+def test_a_window_short_of_the_rows_of_a_decision_is_no_sample():
+    decider, forwards = installed_on_the_full_batch()
+    assert [window for window, *_ in decider.kept] == [1, 2]
+    layout, shares = decider.layout.copy(), decider.shares.copy()
+    # A window of the same forwards on a tenth of the rows: short of rows_per_expert rows of an expert.
+    update, schedule = sized_window(decider, 3, TAIL, 24.0, forwards)
+    assert update.empty and update.reason == "no_payback"
+    assert (decider.layout == layout).all() and (decider.shares == shares).all()
+    assert [window for window, *_ in decider.kept] == [1, 2], (
+        "not kept as the sample of a later window"
+    )
+    # The next window, of the rows it was sized for, is kept as ever.
+    _, schedule = sized_window(decider, 4, FULL, 240.0, schedule[5])
+    assert [window for window, *_ in decider.kept] == [2, 4]
+
+
+def test_a_short_window_retires_by_the_rent_to_buy_price():
+    decider, forwards = installed_on_the_full_batch()
+    home = decider.config.home_layouts
+    # Windows of a tenth of the rows keep the replicas at first: getting them back would cost more
+    # than holding them has so far; the window that has held them for long enough retires them.
+    reasons, retired = [], None
+    for index in range(3, 12):
+        update, schedule = sized_window(decider, index, TAIL, 24.0, forwards, 1e5)
+        forwards = schedule[5]
+        reasons.append(update.reason)
+        if update.tables:
+            retired = index
+            break
+    assert (
+        retired is not None and retired > 3 and reasons[:-1] == ["no_payback"] * (len(reasons) - 1)
+    )
+    assert (decider.layout == home).all()
+    # The same windows with a batch that grows keep them however long they last: its low load is over.
+    decider, forwards = installed_on_the_full_batch()
+    for index in range(3, retired):
+        _, schedule = sized_window(decider, index, TAIL, 24.0, forwards, 1e5)
+        forwards = schedule[5]
+    layout = decider.layout.copy()
+    update, _ = sized_window(decider, retired, TAIL, 48.0, forwards, 1e5)
+    assert update.empty and (decider.layout == layout).all() and (layout != home).any()
+
+
+def test_full_windows_are_not_short_when_requests_change():
+    """Windows that hold a decision's rows decide as usual however the batch's requests change."""
+    decider = make_decider()
+    forwards, seen = 1, []
+    batches = [(PART, 100.0), (PART, 100.0), (FULL, 240.0), (FULL, 200.0), (FULL, 240.0)]
+    batches += [(FULL, 120.0), (FULL, 240.0), (FULL, 180.0)]
+    for index, (per_expert, requests) in enumerate(batches):
+        update, schedule = sized_window(decider, index, per_expert, requests, forwards)
+        forwards = schedule[5]
+        seen.append(update.reason)
+    assert seen == ["sizing", "install"] + ["no_payback"] * 6
 
 
 def test_the_records_of_the_owed_all_gathers_stay_bounded():

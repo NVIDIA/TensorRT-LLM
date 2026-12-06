@@ -2693,14 +2693,29 @@ class TestDefaultADPRouterKVBalance:
 
 
 def test_moe_snapshot_rank_state_roundtrip_and_legacy_frame():
-    """Transport each rank's counters without changing messages that lack MoE stats."""
+    """Transport each rank's counters, all of ``AdaptiveRuntime.counters`` (the last decision's keys
+    with a fractional gain, and their -1 sentinels before a decision), without changing messages
+    that lack MoE stats."""
     for rank in range(4):
         payload = RankIterStatsPayload(has_iter_stats=1, iter_stats_iter=11)
         legacy = payload.serialize()
         assert legacy == [1, 11, 0, 0, 0, 0, 0, 0, 0]
-        payload.moe_load_balancer_stats = RankMoeLoadBalancerStats(
-            rank + 1, rank * 2, rank * 3, rank * 4096, 1.25 + rank, 1
+        decided = rank % 2 == 1
+        counters = dict(
+            windows=rank + 1,
+            installs=rank * 2,
+            installedLayers=rank * 3,
+            copiedBytes=rank * 4096,
+            imbalance=1.25 + rank,
+            enabled=1,
+            decisions=rank + 3 if decided else 0,
+            decisionWindow=rank + 5 if decided else -1,
+            decisionReason=rank if decided else -1,
+            predictedGainMs=0.375 + rank if decided else 0.0,
+            movedLayers=rank + 2 if decided else 0,
+            replicas=rank + 7 if decided else 0,
         )
+        payload.moe_load_balancer_stats = RankMoeLoadBalancerStats.of(counters)
         state = RankState(
             rank=rank, iter_stats=payload, num_context_requests=7, num_generation_requests=5
         )
@@ -2708,14 +2723,9 @@ def test_moe_snapshot_rank_state_roundtrip_and_legacy_frame():
             encoded = state.serialize(include_load)
             restored = RankState.deserialize(encoded)
             assert restored == state
-            assert restored.iter_stats.moe_load_balancer_stats.as_dict() == dict(
-                windows=rank + 1,
-                installs=rank * 2,
-                installedLayers=rank * 3,
-                copiedBytes=rank * 4096,
-                imbalance=1.25 + rank,
-                enabled=1,
-            )
+            moe = restored.iter_stats.moe_load_balancer_stats
+            assert moe.as_dict() == counters
+            assert type(moe.predicted_gain_ms) is float and type(moe.decision_window) is int
             with pytest.raises(ValueError):
                 RankState.deserialize(encoded[:-1])
         payload.moe_load_balancer_stats = None
@@ -2757,8 +2767,9 @@ def test_moe_snapshot_coexists_with_old_snapshots():
 
 
 def test_adp_moe_rows_use_owner_snapshot_and_preserve_missing():
-    """Each ADP row carries the MoE stats of the rank that owns it: rank zero's counts are not copied
-    to other owners or to idle ranks."""
+    """Each ADP row carries the MoE stats of the rank that owns it, every counter of the runtime
+    through the rank-state gather (the decision keys and a fractional gain too): rank zero's counts
+    are not copied to other owners or to idle ranks."""
     buffer = ADPIterStatsBuffer()
     stats = SimpleNamespace(
         to_json_str=lambda: json.dumps(
@@ -2766,11 +2777,28 @@ def test_adp_moe_rows_use_owner_snapshot_and_preserve_missing():
         )
     )
     buffer._make_rank_iter_stats = lambda original, state: stats
+    counters = [  # AdaptiveRuntime.counters of ranks 0-2; rank 1 has made no decision yet
+        dict(
+            windows=rank + 1,
+            installs=rank * 2,
+            installedLayers=rank * 3,
+            copiedBytes=rank * 4096,
+            imbalance=1.5 + rank,
+            enabled=1,
+            decisions=0 if rank == 1 else rank + 3,
+            decisionWindow=-1 if rank == 1 else rank + 5,
+            decisionReason=-1 if rank == 1 else rank,
+            predictedGainMs=0.0 if rank == 1 else 0.125 + rank,
+            movedLayers=0 if rank == 1 else rank + 2,
+            replicas=0 if rank == 1 else rank + 7,
+        )
+        for rank in range(3)
+    ]
     states = [RankState(rank=rank) for rank in range(4)]
     for state in states[:3]:
-        state.iter_stats.moe_load_balancer_stats = RankMoeLoadBalancerStats(
-            state.rank + 1, state.rank * 2, state.rank * 3, state.rank * 4096, 1.5, 1
-        )
+        snapshot = RankMoeLoadBalancerStats.of(counters[state.rank])
+        state.iter_stats.moe_load_balancer_stats = snapshot
+    states = [RankState.deserialize(state.serialize()) for state in states]
     rows = [
         json.loads(row)
         for row in buffer._rank_rows(
@@ -2778,12 +2806,5 @@ def test_adp_moe_rows_use_owner_snapshot_and_preserve_missing():
         )
     ]
     for rank in range(3):
-        assert rows[rank]["moeLoadBalancerStats"] == dict(
-            windows=rank + 1,
-            installs=rank * 2,
-            installedLayers=rank * 3,
-            copiedBytes=rank * 4096,
-            imbalance=1.5,
-            enabled=1,
-        )
+        assert rows[rank]["moeLoadBalancerStats"] == counters[rank]
     assert "moeLoadBalancerStats" not in rows[3]
