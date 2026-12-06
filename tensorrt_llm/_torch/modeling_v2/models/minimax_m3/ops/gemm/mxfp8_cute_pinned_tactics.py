@@ -171,20 +171,16 @@ def run(
         from flashinfer.gemm import gemm_base as _gb
 
         key = (out_dtype, act.device)
-        st = _STATE.get(key)
-        if st is None:
+        runner = _STATE.get(key)
+        if runner is None:
             major, minor = _gb.get_compute_capability(act.device)
-            st = _STATE[key] = (
-                _gb._cute_dsl_gemm_mxfp8_runner(major, minor, True, out_dtype),
-                _gb._get_cache_buf("mm_mxfp8_workspace", _gb.DEFAULT_WORKSPACE_SIZE, act.device),
-            )
+            runner = _STATE[key] = _gb._cute_dsl_gemm_mxfp8_runner(major, minor, True, out_dtype)
             logger.info(
                 "[MXFP8 GEMM] pinned CuTe DSL tactics engaged above 32 rows (TRTLLM_M31_DISABLE_MXFP8_CUTE_PIN unset)"
             )
-        runner, workspace = st
         out = torch.empty((m, n), dtype=out_dtype, device=act.device)
         runner(
-            inputs=[act, weight.t(), act_scale, weight_scale, out_dtype, out, workspace],
+            inputs=[act, weight.t(), act_scale, weight_scale, out_dtype, out, None],
             tactic=tactic,
         )
         caller = _CALLER.get()
