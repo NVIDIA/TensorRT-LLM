@@ -30,6 +30,7 @@ import types
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Protocol
 
 import pytest
 
@@ -109,6 +110,7 @@ def op(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
         functools=functools,
         inspect=inspect,
         weakref=weakref,
+        Protocol=Protocol,
         torch=SimpleNamespace(bfloat16="torch.bfloat16"),
         cutlass=SimpleNamespace(BFloat16="torch.bfloat16", Int32="int32", Int64="int64"),
         TunableRunner=object,

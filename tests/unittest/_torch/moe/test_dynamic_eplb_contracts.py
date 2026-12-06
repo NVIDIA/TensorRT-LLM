@@ -2696,11 +2696,20 @@ def test_fused_comm_chunk_routes_once_after_recording_the_planner_input(mode, ta
         "Fp4QuantizedTensor": type("Fp4QuantizedTensor", (), {}),
         "RouterLogitPartials": type("RouterLogitPartials", (), {}),
         "MoERunContext": lambda **kwargs: SimpleNamespace(**kwargs),
+        "functools": functools,
     }
     _extract_function(source, "_record_routes", namespace)
     _extract_function(source, "_leading_rows", namespace)
+    _extract_function(source, "_routes_recorded", namespace)
     _extract_function(source, "_num_rows", namespace)
-    _extract_class(source, "MoEScheduler", {"_try_fused_route_quant"}, namespace)
+    methods = {
+        "_try_fused_route_quant",
+        "_router_route",
+        "_route_quant_eligible",
+        "_partials_route",
+        "_route_only",
+    }
+    _extract_class(source, "MoEScheduler", methods, namespace)
     scheduler_cls = _extract_class(
         source, "FusedCommMoEScheduler", {"_forward_chunk"}, namespace, bases=("MoEScheduler",)
     )
@@ -2715,7 +2724,7 @@ def test_fused_comm_chunk_routes_once_after_recording_the_planner_input(mode, ta
         )
     )
 
-    def route(routes, use_dp):
+    def route(routes, use_dp, token_final_scales=None):
         trace.append(("route", routes.name))
         return _ChunkRoutes("physical" if mode == "per_layer_dynamic" else "slots")
 

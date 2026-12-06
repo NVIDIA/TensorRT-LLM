@@ -1047,6 +1047,14 @@ class TestMoeConfigAdaptiveEplb:
                            })
         assert config.backend == "MEGAMOE_CUTEDSL"
 
+    def test_a_tactic_keeps_auto(self) -> None:
+        config = MoeConfig(tactic="cutedsl.mega_moe",
+                           load_balancer={
+                               "mode": "adaptive",
+                               "num_slots": 512
+                           })
+        assert config.backend == "AUTO"
+
     @pytest.mark.parametrize("backend",
                              ["CUTLASS", "TRTLLM", "MEGAMOE_DEEPGEMM"])
     def test_refuses_a_backend_that_cannot_balance(self, backend: str) -> None:
@@ -1079,6 +1087,13 @@ class TestMoeConfigAdaptiveEplb:
         assert on.balance == "on"
         with pytest.raises(ValidationError):
             MoeAdaptiveLoadBalancerConfig(num_slots=512, time_model=True)
+
+    def test_tactic_must_match_an_implementation_that_balances(self) -> None:
+        adaptive = {"mode": "adaptive", "num_slots": 512}
+        MoeConfig(tactic="cutedsl.mega_moe", load_balancer=adaptive)
+        with pytest.raises(ValidationError,
+                           match="none of which supports adaptive EPLB"):
+            MoeConfig(tactic="cutlass", load_balancer=adaptive)
 
     @pytest.mark.parametrize(
         "num_slots, num_experts, message",
