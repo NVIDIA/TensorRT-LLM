@@ -81,6 +81,23 @@ _COLD_PAGE_FORMAT_CASES = [
     [
         (generator.SERVE_SCHEMA, {}, True),
         (generator.SERVE_SCHEMA, {"max_batch_size": 8}, True),
+        (
+            generator.SERVE_SCHEMA,
+            {
+                "kv_pool_config": {
+                    "role": "context",
+                    "master_address_file": "/job/pool",
+                    "host_memory": "128GiB",
+                }
+            },
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"kv_pool_config": {"role": "decode", "master_address_file": "/job/pool"}},
+            False,
+        ),
+        (generator.SERVE_SCHEMA, {"kv_pool_config": {"role": "generation"}}, False),
         (generator.SERVE_SCHEMA, {"max_batch_szie": 8}, False),
         (generator.SERVE_SCHEMA, {"max_batch_size": "eight"}, False),
         (generator.SERVE_SCHEMA, {"kv_cache_config": {"disk_io_threads": -1}}, False),

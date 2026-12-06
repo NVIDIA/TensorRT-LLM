@@ -1119,6 +1119,9 @@ class DisaggTransferCoordinator:
         # commit_blocks_for_reuse requires the position to be at the prompt end.
         request.context_current_position = request.prompt_len
         self._transceiver.commit_blocks_for_reuse(request)
+        received = getattr(self._kv_cache_manager, "kv_pool_received", None)
+        if received is not None:
+            received(request)
         request.py_kv_transfer_start_time = None
         request.py_kv_transfer_timed_out = False
         return True

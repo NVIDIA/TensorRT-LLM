@@ -47,10 +47,13 @@ size_t tierAllocationGranularity(CacheTier tier, size_t quota)
     {
         // Device memory is mapped and unmapped in this unit and never released any other
         // way, so a large tier wants a large one: the mappings, not the bytes, are what a
-        // bigger quota would otherwise multiply.
+        // bigger quota would otherwise multiply. Peers that read this tier over cuda_ipc
+        // import every unit they touch, and the number of imports a GPU can hold is limited,
+        // so the unit grows to 256 MiB: a 95 GiB tier is 760 units of 128 MiB, a 186 GiB one
+        // 745 of 256 MiB.
         constexpr size_t kPageSize = 2ULL << 20;
         size_t const ratio = quota / (kPageSize * 512);
-        int const exponent = ratio == 0 ? 0 : std::min(4, static_cast<int>(std::log2(ratio)));
+        int const exponent = ratio == 0 ? 0 : std::min(7, static_cast<int>(std::log2(ratio)));
         return kPageSize << exponent;
     }
     // Host memory has no such constraint: madvise and mprotect take any page-aligned range,

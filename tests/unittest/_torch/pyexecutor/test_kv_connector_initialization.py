@@ -16,6 +16,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
@@ -284,3 +285,98 @@ def test_single_group_priorities_follow_new_page_ordinals() -> None:
     assert unchanged.new_block_ids == []
     assert unchanged.priorities == []
     cache.get_page_priorities.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "disagg,worker_opt_in,scheduler_opt_in,v2,expected",
+    [
+        (True, True, True, True, True),
+        (True, True, True, "auto", True),
+        (False, True, True, True, False),
+        (True, False, True, True, False),
+        (True, True, False, True, False),
+        (True, True, True, False, False),
+    ],
+)
+def test_mtp_connector_creator_requires_disagg_and_both_capabilities(
+    disagg, worker_opt_in, scheduler_opt_in, v2, expected
+):
+    from tensorrt_llm._torch.pyexecutor.py_executor_creator import (
+        _connector_runs_speculative_prefill_only,
+    )
+    from tensorrt_llm.llmapi import MTPDecodingConfig
+    from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
+
+    spec = MTPDecodingConfig(num_nextn_predict_layers=1, max_draft_len=1)
+    worker = type("Worker", (), {"supports_speculative_prefill": worker_opt_in})
+    scheduler = type("Scheduler", (), {"supports_speculative_prefill": scheduler_opt_in})
+    transceiver = CacheTransceiverConfig(backend="NIXL") if disagg else None
+    assert (
+        _connector_runs_speculative_prefill_only(spec, worker, scheduler, transceiver, v2)
+        is expected
+    )
+
+
+@pytest.mark.parametrize("context_only", [False, True])
+def test_speculative_prefill_connector_rejects_generation_requests(context_only):
+    from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import KvCacheConnectorManager
+
+    manager = SimpleNamespace(speculative_prefill_only=True, capacity_only=False)
+    manager.refuses = lambda request: KvCacheConnectorManager.refuses(manager, request)
+    request = SimpleNamespace(is_dummy_request=False, is_context_only_request=context_only)
+    if context_only:
+        KvCacheConnectorManager._validate_speculative_prefill_request(manager, request)
+    else:
+        with pytest.raises(NotImplementedError, match="context-only"):
+            KvCacheConnectorManager._validate_speculative_prefill_request(manager, request)
+
+
+@pytest.mark.parametrize("checksums", [None, [13, 17, 23]])
+def test_kv_pool_trim_preserves_per_block_metadata(checksums):
+    from tensorrt_llm._torch.pyexecutor.connectors.kv_pool import KvPoolConnectorScheduler, _Offer
+    from tensorrt_llm._torch.pyexecutor.kv_pool_adapter import Grant
+
+    req = SimpleNamespace(request_id=99)
+    grant = Grant(5, 3, [0, 1, 2], [1, 0, 1], [41, 42, 43], 100, checksums)
+    offer = _Offer(2, 3, grant)
+    scheduler = SimpleNamespace(_offers={99: offer}, _tokens_per_block=64)
+    KvPoolConnectorScheduler.cancel_load(scheduler, req, 128, 192)
+    assert (offer.first, offer.blocks, grant.n) == (3, 2, 2)
+    assert (grant.src, grant.kind, grant.slot) == ([1, 2], [0, 1], [42, 43])
+    assert grant.sums == (None if checksums is None else [17, 23])
+
+
+def test_kv_pool_verification_requires_all_requested_checksums():
+    from tensorrt_llm._torch.pyexecutor.kv_pool_adapter import KvPoolAdapter
+
+    adapter = SimpleNamespace(
+        _views=object(), _block_sums=Mock(side_effect=ValueError("read error"))
+    )
+    dest = np.array([1, 2])
+    for sums in (None, [8]):
+        with pytest.raises(RuntimeError, match="missing checksum"):
+            KvPoolAdapter._verify(adapter, 73, SimpleNamespace(n=2, sums=sums), dest)
+    with pytest.raises(ValueError, match="read error"):
+        KvPoolAdapter._verify(adapter, 73, SimpleNamespace(n=2, sums=[8, 9]), dest)
+
+
+def test_checked_pool_discards_unsigned_lease_from_older_master():
+    from tensorrt_llm._torch.pyexecutor.kv_pool_adapter import KvPoolAdapter, _Stats
+
+    link = SimpleNamespace(
+        rank=5, closed=False, call=Mock(return_value=(18, 1, [2], [0], [7], 30, None))
+    )
+    adapter = SimpleNamespace(
+        managed=True,
+        check=True,
+        _views=object(),
+        link=link,
+        acquire_timeout=1,
+        _stats=_Stats(),
+        release_grant=Mock(),
+    )
+    assert KvPoolAdapter.acquire(adapter, ["key"]) is None
+    assert adapter.release_grant.call_args.args[0].lease == 18
+    adapter.check = False
+    assert KvPoolAdapter.acquire(adapter, ["key"]).lease == 18
+    assert adapter.release_grant.call_count == 1

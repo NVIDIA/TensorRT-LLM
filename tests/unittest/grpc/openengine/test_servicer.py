@@ -1052,6 +1052,46 @@ def test_generate_maps_target_dp_rank_to_strict_scheduling(
     assert scheduling_params.attention_dp_relax is False
 
 
+@pytest.mark.parametrize("kv_balanced, expected_rank", [(True, None), (False, 2)])
+def test_generate_drops_rank_hint_for_kv_balanced_generation_only(
+    kv_balanced: bool, expected_rank
+) -> None:
+    """Under KV-balanced admission the decode worker, not Dynamo, places generation-only requests."""
+    llm = _FakeLlm([])
+    llm.args.enable_attention_dp = True
+    llm.args.tensor_parallel_size = 4
+    llm.args.attention_dp_config = SimpleNamespace(
+        enable_kv_balanced_admission=kv_balanced,
+        kv_cache_routing_conversation_affinity=False,
+    )
+    servicer = OpenEngineInferenceServicer(llm, model="test-model")
+    context = FakeServicerContext(metadata=(("openengine-target-dp-rank", "2"),))
+    request = generation_pb2.GenerateRequest(
+        request_id="request-gen-only-rank",
+        model="test-model",
+        prompt="hello",
+    )
+    session = request.kv.session
+    session.session_id = "42"
+    session.endpoints.add(host="10.0.0.5", port=9100, protocol="UCX")
+    session.attributes_struct.update(
+        {"opaque_state": base64.b64encode(b"kvstate").decode(), "first_gen_tokens": [7]}
+    )
+
+    async def collect_responses() -> None:
+        async for _ in servicer.Generate(request, context):
+            pass
+
+    asyncio.run(collect_responses())
+
+    scheduling_params = llm.generate_kwargs["scheduling_params"]
+    if expected_rank is None:
+        assert scheduling_params is None
+    else:
+        assert scheduling_params.attention_dp_rank == expected_rank
+        assert scheduling_params.attention_dp_relax is False
+
+
 def test_generate_uses_rank_hint_for_first_conversation_turn() -> None:
     """A Dynamo KV route seeds the conversation binding on its first turn."""
     llm = _FakeLlm([])
