@@ -68,6 +68,11 @@ from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, get_sm_v
 from tensorrt_llm.logger import logger
 
 from .interface import Fmha
+from .utils import (
+    MAX_KV_POOL_INDEX,
+    get_current_kv_pool_growth_bound_bytes,
+    kv_pool_rebalance_enabled,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.prims_ts.mla_decode import (
@@ -463,7 +468,12 @@ class PrimsTSSparseMlaFmha(Fmha):
         """Return a ``[rows, 1, 512]`` view of a whole pool rooted at its base pointer.
 
         ``sparse_attn_predict`` emits storage rows relative to the pool base, so
-        the view must start there and span every layer sharing the pool.
+        the view must start there and span every layer sharing the pool. The
+        kernel bounds every read by the view's rows, and the view is cached and
+        captured by decode CUDA graphs, while KV pool rebalancing grows pools in
+        place. With rebalancing the view is therefore sized to rows no pool can
+        outgrow, not to the current buffers, which would cut off rows a later
+        grow adds. Without it the pools keep their startup size.
         """
         from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.params import (
             DeepseekV4AttentionType,
@@ -488,6 +498,9 @@ class PrimsTSSparseMlaFmha(Fmha):
                 if manager._compress_ratios[layer] == compress_ratio
             ]
         total_rows = 0
+        max_offset_rows = 0
+        max_span_rows = 0
+        row_bytes = 0
         for layer in layers:
             buffer = manager.get_buffers(layer, attn_type)
             if buffer.shape[-1] != _LATENT_DIM:
@@ -500,7 +513,15 @@ class PrimsTSSparseMlaFmha(Fmha):
                 raise RuntimeError(
                     f"{attn_type.name} buffer for layer {layer} is not row-aligned to its pool base."
                 )
-            total_rows = max(total_rows, offset // row_bytes + buffer.shape[0] * buffer.shape[1])
+            span_rows = buffer.shape[0] * buffer.shape[1]
+            total_rows = max(total_rows, offset // row_bytes + span_rows)
+            max_offset_rows = max(max_offset_rows, offset // row_bytes)
+            max_span_rows = max(max_span_rows, span_rows)
+        if row_bytes and kv_pool_rebalance_enabled(manager):
+            growth_rows = get_current_kv_pool_growth_bound_bytes() // row_bytes
+            stable_rows = max_offset_rows + max_span_rows + growth_rows
+            # BatchSparseMLADecodePagedTSWrapper._pool rejects a view of 0x7FFFFFFF rows or more.
+            total_rows = min(MAX_KV_POOL_INDEX - 1, max(total_rows, stable_rows))
         view = convert_to_torch_tensor(
             TensorWrapper(base_ptr, manager.dtype, (total_rows, 1, _LATENT_DIM))
         )

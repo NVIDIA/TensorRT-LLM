@@ -2382,6 +2382,8 @@ def resolve_fork_join_attn(
 
 class KVCacheManagerV2(BaseResourceManager):
     gen_preemption_headroom: int = 0
+    # kv_cache_config.enable_kv_pool_rebalance; on the class for instances built without __init__.
+    enable_kv_pool_rebalance: bool = False
     # Host memory this rank donates to remote cache levels (remote_cache_config.donor); closed by shutdown().
     _remote_donor: Optional["RemoteMemDonor"] = None
     # The remote config of a donation this manager owns, started or not; a failure leaves its marker.
@@ -3660,6 +3662,9 @@ class KVCacheManagerV2(BaseResourceManager):
         self.max_blocks_per_seq = self._get_max_blocks_per_seq(self.max_seq_len)
 
         self.enable_block_reuse = kv_cache_config.enable_block_reuse
+        # Rebalancing grows pools in place after startup; attention sizes the KV pool
+        # extents it keeps across steps by it.
+        self.enable_kv_pool_rebalance = bool(kv_cache_config.enable_kv_pool_rebalance)
         self.disk_prefetch_num_reqs = kv_cache_config.disk_prefetch_num_reqs
         enable_conversation_manager = (
             self.enable_block_reuse
