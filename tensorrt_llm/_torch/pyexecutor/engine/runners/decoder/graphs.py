@@ -86,6 +86,24 @@ def _skip_warmup_pass_requested() -> bool:
     return os.environ.get("TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS", "0") == "1"
 
 
+def _skip_capture_warmup_requested() -> bool:
+    """Whether TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=1 asks the capture pass to capture each shape
+    without an eager forward of it first.
+
+    Raises:
+        ValueError: TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1 is set as well. The two switches are
+            alternatives, so at most one of them may be set.
+    """
+    requested = os.environ.get("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP", "0") == "1"
+    if requested and _skip_warmup_pass_requested():
+        raise ValueError(
+            "TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=1 and TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1 cannot be "
+            "set together: the first keeps the warmup-only pass and skips the eager forward before "
+            "each decode CUDA graph capture, the second skips the warmup-only pass. Unset one of them."
+        )
+    return requested
+
+
 def _make_single_token_context_graph_batch(
     scheduled_requests: ScheduledRequests,
     is_multimodal_decode_compatible: Callable[[LlmRequest], bool] | None = None,
@@ -242,6 +260,9 @@ class DecoderCudaGraphs:
     _inforward_split_warmed: bool = False
     # Whether TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1 may capture these graphs in one pass.
     supports_single_pass_capture: ClassVar[bool] = True
+    # Whether TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=1 asks both executors' capture passes to skip
+    # their eager forwards; read once at construction.
+    skip_capture_warmup_requested: bool = False
 
     def __init__(
         self,
@@ -296,6 +317,8 @@ class DecoderCudaGraphs:
         self._sampling_variants: frozenset[str] | None = None
         self._capturing_in_one_pass = False
         self._lora_cache_handoff: Callable[[], None] | None = None
+        # Raises when TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1 is set too, before any warmup runs.
+        self.skip_capture_warmup_requested = _skip_capture_warmup_requested()
 
     def forward_discarded_warmup(
         self,
@@ -1294,8 +1317,9 @@ class DecoderCudaGraphs:
                             torch.cuda.synchronize()
                             # The capture runs the agreed tactics, so the shape runs on them
                             # until the agreement changes none (a rerun can tune new ones).
-                            while agree_tuned_tactics is not None and not self._agreement.agree_flag(
-                                agree_tuned_tactics() == 0
+                            while (
+                                agree_tuned_tactics is not None
+                                and not self._agreement.agree_flag(agree_tuned_tactics() == 0)
                             ):
                                 forward(
                                     batch,

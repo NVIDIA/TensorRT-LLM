@@ -1337,7 +1337,7 @@ def test_skip_capture_warmup_requires_forward_group_agreement(
         (True, True, False, False),
         (False, True, False, True),
     ],
-    ids=["default", "warm_up_before_capture", "lora_autotune", "lora_without_autotuner"],
+    ids=["skip_requested", "warm_up_before_capture", "lora_autotune", "lora_without_autotuner"],
 )
 def test_skip_capture_warmup_on_a_single_rank(
     enable_autotuner: bool, lora_graphs: bool, warm_up_before_capture: bool, expected_skip: bool
@@ -1351,6 +1351,35 @@ def test_skip_capture_warmup_on_a_single_rank(
     )
     observed = _capture_pass_skips(graphs, warm_up_before_capture=warm_up_before_capture)
     assert observed == [expected_skip]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("value,expected", [(None, False), ("0", False), ("1", True)])
+def test_skip_capture_warmup_is_opt_in(
+    monkeypatch: pytest.MonkeyPatch, value: str | None, expected: bool
+) -> None:
+    """Only TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=1 asks the capture passes to skip their eager
+    forwards; by default both executors run them."""
+    monkeypatch.delenv("TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS", raising=False)
+    if value is None:
+        monkeypatch.delenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP", raising=False)
+    else:
+        monkeypatch.setenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP", value)
+    assert decoder_graphs(decoder_config()).skip_capture_warmup_requested is expected
+
+
+@pytest.mark.cpu_only
+def test_skip_capture_warmup_rejects_the_single_pass_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=1 and TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1 are
+    alternatives: building the CUDA graph component with both raises, either alone does not."""
+    monkeypatch.setenv("TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS", "1")
+    monkeypatch.delenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP", raising=False)
+    assert decoder_graphs(decoder_config()).skip_capture_warmup_requested is False
+    monkeypatch.setenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP", "1")
+    with pytest.raises(ValueError, match="cannot be set together"):
+        decoder_graphs(decoder_config())
 
 
 @pytest.mark.cpu_only
@@ -1397,7 +1426,7 @@ def test_skip_capture_warmup_needs_a_forward_group_allgather() -> None:
         (False, True, False, False),
         (False, False, True, False),
     ],
-    ids=["default", "warm_up_before_capture", "lora_autotune", "dwdp"],
+    ids=["skip_requested", "warm_up_before_capture", "lora_autotune", "dwdp"],
 )
 def test_warmup_only_pass_agrees_per_shape_only_for_a_capture_that_may_skip(
     warm_up_before_capture: bool, lora_autotune: bool, dwdp: bool, expected: bool

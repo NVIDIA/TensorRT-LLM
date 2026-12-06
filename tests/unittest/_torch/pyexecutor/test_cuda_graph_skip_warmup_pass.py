@@ -15,7 +15,7 @@
 """The decode CUDA graph capture switches on a real model: the same tokens either way.
 
 TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1 captures in one pass and falls back to two passes safely;
-TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=0 runs an eager forward of each shape before its capture.
+TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=1 captures each shape without an eager forward right before it.
 """
 
 import datetime
@@ -76,11 +76,11 @@ class _Run:
 
 
 def _generate(
-    skip_warmup_pass: bool, move_workspace: bool = False, warm_up_before_capture: bool = False
+    skip_warmup_pass: bool, move_workspace: bool = False, skip_capture_warmup: bool = False
 ) -> _Run:
     """Generate greedily; ``move_workspace`` regrows the shared workspace before the second
     capture of the single pass, as a smaller shape needing more workspace would;
-    ``warm_up_before_capture`` sets TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=0."""
+    ``skip_capture_warmup`` sets TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=1."""
     passes: list[list[bool]] = []
     capture_timeouts: list[set[tuple[bool, bool]]] = []
     capture_eager_counts: list[int] = []
@@ -164,8 +164,8 @@ def _generate(
             patch.setenv("TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS", "1")
         else:
             patch.delenv("TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS", raising=False)
-        if warm_up_before_capture:
-            patch.setenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP", "0")
+        if skip_capture_warmup:
+            patch.setenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP", "1")
         else:
             patch.delenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP", raising=False)
         patch.setattr(moe_comm_timeout_guard, "_DEFAULT_GUARD", guard)
@@ -235,10 +235,9 @@ def two_pass_run() -> _Run:
     run = _generate(skip_warmup_pass=False)
     # The KV-cache estimation executor and the final one.
     assert run.passes == [[True, False], [True, False]]
-    # Neither capture pass runs an eager forward: only the warmup-only pass does, under the
-    # warmup MoE timeouts.
-    assert run.capture_eager_counts == [0, 0]
-    assert run.capture_timeouts[1] == {(False, True), (True, False)}
+    # Each capture pass runs one eager forward per shape, under its serving MoE timeouts.
+    assert run.capture_eager_counts == [len(run.keys)] * 2
+    assert run.capture_timeouts[1] == {(False, True), (False, False), (True, False)}
     return run
 
 
@@ -256,18 +255,18 @@ def test_single_pass_capture_matches_two_passes(two_pass_run: _Run) -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_capture_pass_warmup_forwards_match_the_default(two_pass_run: _Run) -> None:
-    """With an eager forward of each shape before its capture, both executors capture the same
-    graphs and the final one generates the same tokens."""
-    run = _generate(skip_warmup_pass=False, warm_up_before_capture=True)
+def test_capture_pass_without_eager_forwards_matches_two_passes(two_pass_run: _Run) -> None:
+    """Without the capture pass's eager forwards, both executors capture the same graphs and the
+    final one generates the same tokens."""
+    run = _generate(skip_warmup_pass=False, skip_capture_warmup=True)
     assert run.passes == [[True, False], [True, False]]
     assert {key.batch_size for key in run.keys} == {1, 2, 4, 8}
     assert run.keys == two_pass_run.keys
     assert run.replayed == run.keys
     _assert_same_generation(run, two_pass_run)
-    # One eager forward per shape, under the serving MoE timeouts of the capture pass.
-    assert run.capture_eager_counts == [len(run.keys)] * 2
-    assert run.capture_timeouts[1] == {(False, True), (False, False), (True, False)}
+    # Only the warmup-only passes run eager forwards, under the warmup MoE timeouts.
+    assert run.capture_eager_counts == [0, 0]
+    assert run.capture_timeouts[1] == {(False, True), (True, False)}
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

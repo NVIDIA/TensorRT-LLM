@@ -207,14 +207,9 @@ curl http://localhost:8000/server_info
 
 By default the model engine captures its generation CUDA graphs in two passes: the warmup-only pass
 runs every graph shape once, so that shared buffers such as the attention workspace reach their
-largest size before any graph bakes in their addresses, and the capture pass then captures each
-shape. A capture runs no eager forward of its shape first, since the warmup-only pass ran one. It
-does run one when that pass did not run the kernels the capture will: when it ran in the
-autotuner's tuning mode (LoRA CUDA graphs), or when the ranks' agreement at its end still changed
-some of the tactics it tuned. It also runs one when the ranks of the forward group cannot agree on
-skipping it (DWDP). Setting `TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=0` runs an eager forward of each shape
-right before its capture. Setting `TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1` on every rank lets the final
-model engine skip the warmup-only pass:
+largest size before any graph bakes in their addresses, and the capture pass then warms up and
+captures each shape. Setting `TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1` on every rank lets the final model
+engine skip the warmup-only pass:
 
 - Each shape still runs one eager warmup forward right before its capture. These forwards keep the
   warmup MoE communication timeouts, each capture uses the serving ones, and the ranks line up
@@ -233,6 +228,21 @@ model engine skip the warmup-only pass:
 - With the switch, the final model engine's `gen_cuda_graph_capture_seconds` includes each shape's
   eager warmup forward and, after a fallback, the discarded pass; `gen_cuda_graph_warmup_seconds`
   then covers only a fallback's warmup-only pass.
+
+### Skipping the Capture Pass's Eager Forwards (Prototype)
+
+Setting `TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=1` keeps both passes but drops the eager forward that
+the capture pass runs right before each shape's capture, in the KV cache estimation executor and the
+final one alike, since the warmup-only pass already ran every shape. A capture still runs one when
+that pass did not run the kernels the capture will: when it ran in the autotuner's tuning mode (LoRA
+CUDA graphs), or when the ranks' agreement at its end still changed some of the tactics it tuned. It
+also runs one when the ranks of the forward group cannot agree on skipping it (DWDP).
+
+- The switch is an alternative to `TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1`: the model engine raises an
+  error at construction when both are set.
+- A component that rebuilds its state in the eager forward rather than when the batch is prepared
+  would capture stale state without that forward, so compare a model's outputs with and without the
+  switch before relying on it.
 
 ## Unified Cache for Compiled Artifacts
 
