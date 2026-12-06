@@ -38,6 +38,10 @@ if TYPE_CHECKING:
     from nccl.ep import Group
 
 _MIN_NCCL_EP_INT32_TOPK_VERSION = "0.2"
+# First libnccl_ep release whose LL dispatch transports BF16 top-k weights.
+# Older releases only assert FP32, so an NDEBUG build would misread BF16 weights
+# instead of failing; gate on the version, never on a trial dispatch.
+_MIN_NCCL_EP_BF16_TOPK_WEIGHTS_VERSION = "0.3.1"
 _NCCL_RUNTIME_ERRORS = (RuntimeError, OSError)
 _NCCL_AVAILABILITY_ERRORS = (ImportError,) + _NCCL_RUNTIME_ERRORS
 
@@ -63,13 +67,21 @@ def is_nccl_ep_installed() -> bool:
     return _nccl_ep_installed
 
 
+def _read_nccl_ep_version() -> Version:
+    """Return the loaded embedded ``libnccl_ep.so`` version; raise if it cannot be read."""
+    from nccl import ep as nccl_ep
+
+    return Version(str(nccl_ep.get_lib_version()))
+
+
+_NCCL_EP_VERSION_ERRORS = (ImportError, AttributeError, InvalidVersion, RuntimeError, OSError)
+
+
 def get_nccl_ep_version() -> Optional[Version]:
     """Return the loaded embedded ``libnccl_ep.so`` version, if available."""
     try:
-        from nccl import ep as nccl_ep
-
-        return Version(str(nccl_ep.get_lib_version()))
-    except (ImportError, AttributeError, InvalidVersion, RuntimeError, OSError) as e:
+        return _read_nccl_ep_version()
+    except _NCCL_EP_VERSION_ERRORS as e:
         logger.info(f"NCCL EP version unavailable: could not determine it ({e!r})")
         return None
 
@@ -91,6 +103,28 @@ def nccl_ep_supports_version(minimum_version: str) -> bool:
 def _nccl_ep_supports_int32_topk_idx() -> bool:
     """Return True when the loaded libnccl_ep supports int32 input topk_idx."""
     return nccl_ep_supports_version(_MIN_NCCL_EP_INT32_TOPK_VERSION)
+
+
+def nccl_ep_supports_bf16_topk_weights() -> bool:
+    """Return True when the loaded libnccl_ep transports BF16 top-k weights natively.
+
+    Otherwise log the reason once per process.
+    """
+    minimum = _MIN_NCCL_EP_BF16_TOPK_WEIGHTS_VERSION
+    try:
+        version = _read_nccl_ep_version()
+    except _NCCL_EP_VERSION_ERRORS as e:
+        reason = f"the libnccl_ep version is unknown ({e!r})"
+    else:
+        if version >= Version(minimum):
+            return True
+        reason = f"libnccl_ep {version} < {minimum}"
+    logger.info_once(
+        f"NCCL-EP: {reason}, so BF16 top-k weights are widened to FP32 for dispatch "
+        "and restored after it.",
+        key="nccl_ep_bf16_topk_weights_unsupported",
+    )
+    return False
 
 
 def nccl_ep_supports_group_timeout() -> bool:
@@ -116,7 +150,8 @@ class _NcclEpGroupTimeoutProxy:
 
 
 # Singleton EP context keyed by (ep_size, ep_rank, max_tokens, num_experts,
-# hidden, max_top_k, use_internal_fp8_dispatch, layout).
+# hidden, max_top_k, use_internal_fp8_dispatch, external_fp8, external_nvfp4,
+# layout, topk_weights_dtype).
 _ep_group_cache: dict = {}
 _ep_group_refcounts: dict = {}
 
@@ -127,7 +162,9 @@ class NcclEpContext:
     Owns the :class:`nccl.ep.Group`, the source :class:`nccl.core.Communicator`,
     and the rank-major LL persistent receive buffers (tokens, top-k idx / weights,
     per-source-rank counter, optional FP8 scales) wrapped as
-    :class:`nccl.ep.Tensor` descriptors.
+    :class:`nccl.ep.Tensor` descriptors. ``topk_weights_dtype`` is the dtype the
+    top-k weights travel in (FP32, or BF16 with libnccl_ep >= 0.3.1); dispatch
+    inputs must use the same dtype.
 
     Per-step routing handles (``Handle``) are created in ``NcclEP``, not here.
     """
@@ -143,6 +180,7 @@ class NcclEpContext:
         layout: Optional[int] = None,
         external_fp8: bool = False,
         external_nvfp4: bool = False,
+        topk_weights_dtype: torch.dtype = torch.float32,
     ):
         import nccl.core as nccl_core
         from nccl.ep import (
@@ -169,6 +207,11 @@ class NcclEpContext:
         self.uses_internal_fp8_dispatch = use_internal_fp8_dispatch
         self.external_fp8 = external_fp8
         self.external_nvfp4 = external_nvfp4
+        if topk_weights_dtype not in (torch.float32, torch.bfloat16):
+            raise ValueError(
+                f"NCCL-EP top-k weights must be float32 or bfloat16, got {topk_weights_dtype}."
+            )
+        self.topk_weights_dtype = topk_weights_dtype
         self.layout = Layout.RANK_MAJOR if layout is None else Layout(layout)
         self.max_recv_tokens = self.ep_size * max_tokens_per_rank
 
@@ -307,12 +350,13 @@ class NcclEpContext:
             dtype=torch.int32,
             device=device,
         )
-        # Received topk weights: float32 [ep_size, max_tokens_per_rank, max_top_k]
+        # Received topk weights: [ep_size, max_tokens_per_rank, max_top_k] in
+        # the transport dtype (FP32, or the router's native BF16).
         self.recv_topk_weights_buf = torch.empty(
             self.ep_size,
             max_tokens_per_rank,
             max_top_k,
-            dtype=torch.float32,
+            dtype=topk_weights_dtype,
             device=device,
         )
         # Per-source-rank received-token counter (passed via
@@ -448,6 +492,7 @@ def get_nccl_ep_context(
     layout: Optional[int] = None,
     external_fp8: bool = False,
     external_nvfp4: bool = False,
+    topk_weights_dtype: torch.dtype = torch.float32,
 ) -> NcclEpContext:
     """Get or create a singleton :class:`NcclEpContext` for the given configuration."""
     from nccl.ep import Layout
@@ -465,6 +510,7 @@ def get_nccl_ep_context(
         external_fp8,
         external_nvfp4,
         int(layout),
+        topk_weights_dtype,
     )
     if key not in _ep_group_cache:
         _ep_group_cache[key] = NcclEpContext(
@@ -477,6 +523,7 @@ def get_nccl_ep_context(
             layout,
             external_fp8,
             external_nvfp4,
+            topk_weights_dtype,
         )
     _ep_group_refcounts[key] = _ep_group_refcounts.get(key, 0) + 1
     return _ep_group_cache[key]
