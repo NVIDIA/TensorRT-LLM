@@ -605,9 +605,60 @@ class BaseWorker(GenerationExecutor):
                 disagg_request_id=disagg_request_id,
                 cache_salt=request.cache_salt,
                 priority=request.priority)
+            multimodal_data = None
             if request.multimodal_params is not None:
                 # Resolve worker-handoff handles before constructing the input envelope.
                 request.multimodal_params.to_tensor("multimodal_data")
+                multimodal_data = request.multimodal_params.multimodal_data
+                if (request_type
+                        == tllm.RequestType.REQUEST_TYPE_GENERATION_ONLY
+                        and multimodal_input is not None
+                        and not multimodal_data):
+                    multimodal_data = None
+                handoff = request.disaggregated_params
+                if handoff is not None and handoff.request_type == "generation_only" and multimodal_data:
+                    mrope = multimodal_data.get("mrope_config")
+                    if mrope:
+                        from ..inputs.multimodal import \
+                            last_mrope_decode_position
+                        engine = getattr(self.engine, "model_engine", None)
+                        if engine is None:
+                            raise ValueError(
+                                "Generation-only mRoPE input requires a language model worker"
+                            )
+                        config = engine.model.model_config.pretrained_config
+                        limit = getattr(config, "text_config",
+                                        config).max_position_embeddings
+                        deltas = mrope["mrope_position_deltas"]
+                        if deltas.dtype not in (torch.int32, torch.int64
+                                                ) or deltas.numel() != 1:
+                            raise ValueError(
+                                "mRoPE decode requires one integer position delta"
+                            )
+                        delta = int(deltas.item())
+                        first = prompt_len + delta
+                        # Count the positions the executor reserves past the
+                        # budget: with the overlap scheduler a finished
+                        # request can forward one more verify window, and a
+                        # one-model drafter writes past the window.
+                        drafts = engine.max_total_draft_tokens
+                        spec_config = getattr(engine, "spec_config", None)
+                        if spec_config is not None:
+                            from .._torch.speculative.utils import \
+                                get_num_extra_kv_tokens
+                            if not getattr(self.engine,
+                                           "disable_overlap_scheduler", False):
+                                drafts += spec_config.tokens_per_gen_step - 1
+                            drafts += get_num_extra_kv_tokens(spec_config)
+                        # The first step can receive a wider draft from context.
+                        last = max(
+                            first + len(handoff.draft_tokens or []),
+                            last_mrope_decode_position(
+                                prompt_len, executor_request.max_tokens, delta,
+                                drafts))
+                        if first < 0 or last >= limit:
+                            raise ValueError(
+                                "mRoPE decode positions exceed model bounds")
             processors = request.sampling_params.logits_processor
             executor_request = ExecutorRequest(
                 executor_request,
@@ -628,9 +679,7 @@ class BaseWorker(GenerationExecutor):
                     return_routed_experts=request.sampling_params.
                     return_routed_experts,
                     disaggregated_params=request.disaggregated_params,
-                    multimodal_data=(request.multimodal_params.multimodal_data
-                                     if request.multimodal_params is not None
-                                     else None),
+                    multimodal_data=multimodal_data,
                     logits_post_processors=(processors if isinstance(
                         processors, list) else [processors])
                     if processors else None,

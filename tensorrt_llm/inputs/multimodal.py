@@ -38,6 +38,7 @@ _ATTACHED_EMBEDDING_HASH_THREADS = 4
 attached_embedding_hasher = partial(
     blake3, max_threads=_ATTACHED_EMBEDDING_HASH_THREADS)
 _INT32_MAX = 2**31 - 1
+_INT32_MIN = -2**31
 MULTIMODAL_ENCODER_ITEM_METADATA_KEY = "multimodal_encoder_item_metadata"
 
 # Versioned tag prefixed to every content hash so the canonical, self-describing
@@ -668,6 +669,18 @@ def strip_mm_encoder_inputs(mm_data: Dict[str, Any]) -> None:
         mm_data.pop(modality, None)
 
 
+def last_mrope_decode_position(prompt_len: int,
+                               max_tokens: int,
+                               delta: int,
+                               draft_tokens: int = 0) -> int:
+    """Last rotary index in a generation step, including speculative verification.
+
+    Prefill sampled the first token. Decode forwards that token and each
+    subsequent token up to the one that samples the final output.
+    """
+    return prompt_len + delta + max(0, max_tokens - 2) + draft_tokens
+
+
 @dataclass
 class MultimodalInput:
     """Per-logical-unit multimodal metadata for KV-cache hashing (C++ layer).
@@ -796,6 +809,30 @@ class MultimodalInput:
                    multimodal_item_run_cu_offsets=mm_item_run_cu_offsets,
                    multimodal_run_positions=mm_run_positions,
                    multimodal_run_lengths=mm_run_lengths)
+
+    def validate_for_prompt(self, prompt_len: int) -> None:
+        """Check an identity relayed from another worker against its prompt.
+
+        The KV cache key takes eight int32 words per digest, and every item
+        span and run must lie inside the prompt of ``prompt_len`` tokens.
+        """
+        if any(
+                len(digest) != 8 or any(
+                    type(word) is not int
+                    or not _INT32_MIN <= word <= _INT32_MAX for word in digest)
+                for digest in self.multimodal_hashes):
+            raise ValueError(
+                "multimodal_hashes must hold eight int32 values per item")
+        spans = list(
+            zip(self.multimodal_positions, self.multimodal_lengths,
+                strict=True))
+        if self.multimodal_run_positions is not None:
+            spans += zip(self.multimodal_run_positions,
+                         self.multimodal_run_lengths,
+                         strict=True)
+        if any(position + length > prompt_len for position, length in spans):
+            raise ValueError(
+                f"multimodal spans exceed the prompt of {prompt_len} tokens")
 
     def to_tensor(self) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Convert data to tensors"""
@@ -1125,7 +1162,9 @@ class MultimodalParams:
         from tensorrt_llm._torch.shared_tensor import \
             _SharedTensorRebuildMethodRegistry
 
-        if method_key == _SharedTensorRebuildMethodRegistry.REBUILD_CUDA:
+        if method_key == _SharedTensorRebuildMethodRegistry.REBUILD_BYTES:
+            return {'tensor_size', 'dtype', 'data'}.issubset(obj.keys())
+        elif method_key == _SharedTensorRebuildMethodRegistry.REBUILD_CUDA:
             cuda_keys = {'tensor_size', 'storage_handle', 'storage_device'}
             return cuda_keys.issubset(obj.keys())
         elif method_key == _SharedTensorRebuildMethodRegistry.REBUILD_CPU:

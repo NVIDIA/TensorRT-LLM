@@ -8,6 +8,7 @@ import math
 import time
 import traceback
 import weakref
+from copy import deepcopy
 from dataclasses import dataclass, field
 from queue import Empty, Queue
 from typing import (TYPE_CHECKING, Any, Callable, Dict, List, Literal,
@@ -1296,16 +1297,13 @@ class GenerationResult(GenerationResultBase):
             getattr(generation_request, "multimodal_params", None),
             "multimodal_input", None)
         self._multimodal_hashes = getattr(mm_input, "multimodal_hashes", None)
-        mm_positions = getattr(mm_input, "multimodal_positions", None)
-        mm_lengths = getattr(mm_input, "multimodal_lengths", None)
         if (self._disaggregated_params is not None
                 and self._disaggregated_params.request_type == "context_only"
-                and mm_positions is not None):
+                and mm_input is not None):
             # Seed before postprocessing workers receive the request metadata.
             self._disaggregated_params = dataclasses.replace(
                 self._disaggregated_params,
-                multimodal_positions=list(mm_positions),
-                multimodal_lengths=list(mm_lengths),
+                multimodal_input=deepcopy(mm_input),
             )
 
     @property

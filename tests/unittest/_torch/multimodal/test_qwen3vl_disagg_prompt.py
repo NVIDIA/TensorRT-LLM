@@ -22,6 +22,7 @@ from tensorrt_llm.inputs.multimodal import (
 )
 from tensorrt_llm.inputs.registry import (
     BaseMultimodalInputProcessor,
+    DefaultInputProcessor,
     create_input_processor_with_hash,
 )
 from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
@@ -242,7 +243,13 @@ def test_disagg_preprocess_keeps_processor_params_and_mrope(monkeypatch, deepsta
 def test_disagg_decode_rebuilds_only_mrope_params():
     llm = object.__new__(BaseLLM)
     llm._hf_model_config = SimpleNamespace(is_encoder_decoder=False)
-    mrope_ids, mrope_deltas = {"position_ids": "handle"}, {"position_deltas": "handle"}
+    llm.input_processor = DefaultInputProcessor(model_path=None, config=None, tokenizer=None)
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+
+    mrope_ids = SharedTensorContainer.from_tensor_bytes(
+        torch.arange(2).expand(3, 1, 2)
+    ).dump_to_dict()
+    mrope_deltas = SharedTensorContainer.from_tensor_bytes(torch.tensor([[0]])).dump_to_dict()
     disagg = DisaggregatedParams(
         request_type="generation_only",
         mrope_position_ids_handle=mrope_ids,

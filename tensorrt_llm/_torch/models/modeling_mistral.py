@@ -847,14 +847,18 @@ class MistralNativeInputProcessor(MistralPixtralEncoderContract,
     def get_vocab_size(self) -> int:
         return self.config.get_text_config().vocab_size
 
-    def get_mm_token_ids(self) -> torch.Tensor:
+    def get_mm_token_ids(self) -> Optional[torch.Tensor]:
+        if not self._has_vision_encoder():
+            return None
         return torch.tensor([
             self.processor.image_token_id,
             self.processor.image_break_token_id,
             self.processor.image_end_token_id,
         ])
 
-    def get_mm_special_token_ids(self) -> torch.Tensor:
+    def get_mm_special_token_ids(self) -> Optional[torch.Tensor]:
+        if not self._has_vision_encoder():
+            return None
         return torch.tensor([
             self.processor.image_break_token_id,
             self.processor.image_end_token_id,
@@ -907,8 +911,9 @@ class MistralNativeInputProcessor(MistralPixtralEncoderContract,
         images = self.processor.image_list(
             inputs.get("multi_modal_data", {}).get("image"))
         if not images:
-            if self._has_vision_encoder() and not set(
-                    self.get_mm_token_ids().tolist()).isdisjoint(token_ids):
+            mm_token_ids = self.get_mm_token_ids()
+            if mm_token_ids is not None and not set(
+                    mm_token_ids.tolist()).isdisjoint(token_ids):
                 raise ValueError("Image tokens require image data")
             return token_ids, None
         processed = self.processor(text="", images=images)
