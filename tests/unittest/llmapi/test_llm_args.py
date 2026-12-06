@@ -6657,7 +6657,7 @@ class TestDeepSeekV4SparseAttentionConfig:
         config = DeepSeekV4SparseAttentionConfig()
 
         assert config.kv_cache_offload_config == SparseKvCacheOffloadConfig()
-        assert config.kv_cache_offload_config.gpu_cache_factor == 2.0
+        assert config.kv_cache_offload_config.gpu_cache_factor is None
         assert config.kv_cache_offload_config.host_history_size is None
         assert config.get_kv_cache_offload_config() is None
         # Defaults stay valid when a dump passes every field back explicitly.
@@ -6678,7 +6678,8 @@ class TestDeepSeekV4SparseAttentionConfig:
         ) == SparseKvCacheOffloadConfig(gpu_cache_factor=3.0,
                                         host_history_size=1 << 30)
 
-    @pytest.mark.parametrize("field, value", [("gpu_cache_factor", 0.5),
+    @pytest.mark.parametrize("field, value", [("gpu_cache_factor", 0.0),
+                                              ("gpu_cache_factor", -0.5),
                                               ("host_history_size", -1)])
     def test_kv_cache_offload_sizes_reject_out_of_range(self, field, value):
         with pytest.raises(ValidationError, match=field):

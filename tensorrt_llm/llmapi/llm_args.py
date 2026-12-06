@@ -1053,17 +1053,22 @@ class SparseKvCacheOffloadConfig(StrictBaseModel):
     host memory, and each request keeps a GPU cache of the units its selections
     name.
     """
-    gpu_cache_factor: float = Field(
-        default=2.0,
-        ge=1.0,
+    gpu_cache_factor: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
         status="prototype",
         description=
-        "Size of each request's GPU cache for offloaded attention history, in "
-        "selections: the cache holds this many times the units one decode step "
-        "selects, plus the unit being written, rounded up to whole pages. A "
-        "larger cache keeps more history on the GPU between decode steps, so "
-        "fewer units are fetched from host memory, at the cost of GPU memory per "
-        "request.")
+        "GPU cache size per request in multiples of the units selected by all query "
+        "tokens in one decode step. A factor of 1 holds their selections and the units "
+        "being written, rounded up to whole pages. With MTP, startup rejects a cache "
+        "that cannot hold every query's selections and in-flight writes even when the "
+        "selections are disjoint. A factor below 1 can fit if page rounding supplies "
+        "the remaining entries. "
+        "Larger values retain more history between steps. When unset, single-query "
+        "decode retains two selections and multi-query decode retains one per query "
+        "token. Multi-query decode caps "
+        "retention at the device resolve limit.")
     host_history_size: Optional[NonNegativeInt] = Field(
         default=None,
         status="prototype",
@@ -1136,9 +1141,9 @@ class _SparseKvCacheOffloadConfigMixin(StrictBaseModel):
         "attention, the ratio-4 compressed cache for DeepSeek-V4, or the sparse "
         "layers' main K/V for MiniMax-M3. Each decode step fetches the units the "
         "indexer selects into a per-request GPU cache; index keys, sliding-window "
-        "and other resident caches remain on GPU. Requires single-token decode on "
-        "a decode-only worker, such as the generation worker of a disaggregated "
-        "deployment.",
+        "and other resident caches remain on GPU. Requires single-beam decode on "
+        "a generation-only worker. DSA and DeepSeek-V4 also support fixed-length "
+        "one-model MTP-Eagle. MiniMax-M3 requires single-token decode.",
         status="prototype",
     )
     kv_cache_offload_config: SparseKvCacheOffloadConfig = Field(
@@ -1150,8 +1155,11 @@ class _SparseKvCacheOffloadConfigMixin(StrictBaseModel):
 
     @model_validator(mode="after")
     def _validate_offload_sizing(self) -> "_SparseKvCacheOffloadConfigMixin":
-        if not self.enable_kv_cache_offload and self.kv_cache_offload_config != SparseKvCacheOffloadConfig(
-        ):
+        sizing = self.kv_cache_offload_config
+        # Serialized single-query configurations can carry their default factor of two.
+        if not self.enable_kv_cache_offload and (
+                sizing.gpu_cache_factor not in (None, 2.0)
+                or sizing.host_history_size is not None):
             raise ValueError(
                 "kv_cache_offload_config requires enable_kv_cache_offload=True."
             )
@@ -1404,6 +1412,11 @@ class MiniMaxM3SparseAttentionConfig(_SparseKvCacheOffloadConfigMixin,
     @model_validator(mode="after")
     def _validate_msa_configuration(self):
         if self.enable_kv_cache_offload:
+            factor = self.kv_cache_offload_config.gpu_cache_factor
+            if factor is not None and factor < 1:
+                raise ValueError(
+                    "gpu_cache_factor below 1 requires MTP with draft length >= 1."
+                )
             if self.implementation != "msa":
                 raise ValueError(
                     "MiniMax-M3 KV cache offload requires implementation='msa'."
@@ -4242,6 +4255,38 @@ class MTPDecodingConfig(DecodingBaseConfig):
         if n == 1 and not self.use_mtp_vanilla:
             return TorchSpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL
         return TorchSpeculativeDecodingMode.MTP
+
+
+def sparse_offload_speculation_error(
+        spec_config: DecodingBaseConfig, *, allow_speculation: bool,
+        max_batch_size: Optional[int]) -> Optional[str]:
+    """Explain an unsupported speculative configuration before sizing offload buffers."""
+    if not allow_speculation:
+        return (
+            "This sparse attention backend does not support speculative decoding with KV "
+            "cache offload. Remove speculative_config or disable "
+            "sparse_attention_config.enable_kv_cache_offload.")
+    if not (isinstance(spec_config, MTPDecodingConfig)
+            and spec_config.spec_dec_mode.is_mtp_eagle_one_model()
+            and spec_config.max_total_draft_tokens == spec_config.max_draft_len
+            and not spec_config.use_dynamic_tree):
+        return (
+            "Sparse KV cache offload is validated only with one-model MTP-Eagle drafting a linear chain. "
+            "Use speculative_config.decoding_type MTP without use_mtp_vanilla or use_dynamic_tree, "
+            "or disable sparse_attention_config.enable_kv_cache_offload.")
+    if spec_config.draft_len_schedule and not (
+            spec_config._translated_from_max_concurrency and max_batch_size
+            is not None and spec_config.max_concurrency is not None
+            and spec_config.max_concurrency >= max_batch_size):
+        field = "max_concurrency" if spec_config._translated_from_max_concurrency else "draft_len_schedule"
+    elif (spec_config.acceptance_rate_window_size
+          or 0) > 0 and (spec_config.acceptance_rate_threshold or 0) > 0:
+        field = "the acceptance-rate fallback"
+    else:
+        return None
+    return (
+        "Sparse KV cache offload does not support speculative decoding with a variable draft length. "
+        f"Disable {field} or sparse_attention_config.enable_kv_cache_offload.")
 
 
 class PARDDecodingConfig(DecodingBaseConfig):
@@ -10163,7 +10208,27 @@ class TorchLlmArgs(BaseLlmArgs):
 
     @model_validator(mode="after")
     def validate_speculative_config(self):
+        sparse = self.sparse_attention_config
+        if isinstance(sparse, _SparseKvCacheOffloadConfigMixin
+                      ) and self.speculative_config is None:
+            factor = sparse.kv_cache_offload_config.gpu_cache_factor
+            if factor is not None and factor < 1:
+                raise ValueError(
+                    "gpu_cache_factor below 1 requires MTP with draft length >= 1."
+                )
         if self.speculative_config:
+            # AUTO resolves after the checkpoint is loaded. The cache manager validates
+            # that resolved mode before allocating any offload buffers.
+            if (isinstance(sparse, _SparseKvCacheOffloadConfigMixin)
+                    and sparse.enable_kv_cache_offload and not isinstance(
+                        self.speculative_config, AutoDecodingConfig)):
+                error = sparse_offload_speculation_error(
+                    self.speculative_config,
+                    allow_speculation=isinstance(sparse,
+                                                 DeepSeekSparseAttentionConfig),
+                    max_batch_size=self.max_batch_size)
+                if error:
+                    raise ValueError(error)
             if not self.speculative_config.supports_backend(self.backend):
                 raise ValueError(
                     f"Speculation type {self.speculative_config.decoding_type} does not "

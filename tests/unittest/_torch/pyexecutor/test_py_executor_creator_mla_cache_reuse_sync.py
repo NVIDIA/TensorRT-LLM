@@ -42,6 +42,7 @@ from tensorrt_llm.llmapi.llm_args import (
     CacheTransceiverConfig,
     ContextChunkingPolicy,
     ExecutorMemoryType,
+    MTPDecodingConfig,
     MultimodalConfig,
     SleepConfig,
     TorchLlmArgs,
@@ -1092,35 +1093,44 @@ def test_startup_allocation_phases(monkeypatch, estimate):
     assert timers[0].depth == 0
 
 
-@pytest.mark.parametrize("decode_only", [False, True], ids=["default", "decode_only"])
-def test_decode_only_worker_skips_kv_cache_estimation(monkeypatch, decode_only):
-    """A decode-only worker cannot run the dummy-prompt profiling forward."""
-    skip_est_args = []
+@pytest.mark.parametrize(
+    ("offload", "mtp", "explicit_skip", "expected_skip", "expected_decode_profile"),
+    [
+        (False, False, False, False, False),
+        (False, True, False, False, False),
+        (True, False, False, True, False),
+        (True, True, False, False, True),
+        (True, True, True, True, False),
+    ],
+)
+def test_decode_only_kv_cache_estimation(
+    monkeypatch, offload, mtp, explicit_skip, expected_skip, expected_decode_profile
+):
+    llm_args = _make_llm_args()
+    if mtp:
+        llm_args.speculative_config = MTPDecodingConfig(max_draft_len=3)
+    monkeypatch.setattr(sys.modules[__name__], "_make_llm_args", lambda: llm_args)
+    monkeypatch.setenv("TRTLLM_SKIP_KV_CACHE_ESTIMATION", str(int(explicit_skip)))
+    monkeypatch.setattr(py_executor_creator, "is_decode_only", lambda config: offload)
+    modes = []
 
     class RecordingCacheCreator(_DummyKvCacheCreator):
-        """Record whether estimation was disabled at construction."""
-
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
-            skip_est_args.append(kwargs["skip_est"])
+            modes.append((kwargs["skip_est"], kwargs["profile_sparse_decode"]))
 
-    monkeypatch.delenv("TRTLLM_SKIP_KV_CACHE_ESTIMATION", raising=False)
-    monkeypatch.setattr(py_executor_creator, "is_decode_only", lambda config: decode_only)
     _run_create_py_executor(
         monkeypatch,
         sm_version=100,
         kv_cache_quant_algo=QuantAlgo.NO_QUANT,
         kv_cache_creator_cls=RecordingCacheCreator,
-        # A decode-only worker is a disaggregated generation server; creation refuses
-        # one without a cache transceiver.
         cache_transceiver_config=(
             CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
-            if decode_only
+            if offload
             else None
         ),
     )
-
-    assert skip_est_args == [decode_only]
+    assert modes == [(expected_skip, expected_decode_profile)]
 
 
 @pytest.mark.parametrize("failure_stage", ["profiling", "allocation", "rebind"])

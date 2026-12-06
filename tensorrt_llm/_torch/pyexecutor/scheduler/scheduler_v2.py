@@ -2466,6 +2466,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         Returns ``(action, tokens, scheduled_beam_width, req_it_end)``.
         *tokens* is meaningful only when *action* is ``SCHEDULED``.
         """
+        if self.kv_cache_manager.defers_generation_resume(req):
+            return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
+
         beam_width = (
             1 if self._single_beam else req.get_beam_width_by_iter(for_next_iteration=False)
         )

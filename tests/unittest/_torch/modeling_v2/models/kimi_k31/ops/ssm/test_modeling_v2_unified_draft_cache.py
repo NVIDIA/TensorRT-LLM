@@ -479,14 +479,11 @@ class _Generation:
             total_input_len_cp=PROMPT,
         )
         if disagg:
-            # The engine's generation-init allocation: the prompt, the drafts it arrives with and the allocation
-            # beyond them; the mixin then declares the prompt as the draft history.
+            # Gen-init holds the prompt and allocation headroom. Decode reserves its own drafts.
             monkeypatch.setattr(
                 KVCacheManagerV2,
                 "_prepare_disagg_gen_init_cache",
-                lambda self, req: self.kv_cache_map[7].resize(
-                    PROMPT + get_draft_token_length(req) + self._kv_alloc_extra_tokens
-                ),
+                lambda self, req: self.kv_cache_map[7].resize(PROMPT + self._kv_alloc_extra_tokens),
             )
             assert manager._prepare_disagg_gen_init_cache(self.req)
         else:

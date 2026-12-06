@@ -30,6 +30,7 @@
 #include "kv_cache_manager_v2/kvCacheManager.h"
 #include "kv_cache_manager_v2/lifeCycleRegistry.h"
 #include "kv_cache_manager_v2/page.h"
+#include "kv_cache_manager_v2/sparseCacheKernels.h"
 #include "kv_cache_manager_v2/stats.h"
 #include "kv_cache_manager_v2/storage/config.h"
 #include "kv_cache_manager_v2/storage/core.h"
@@ -56,6 +57,7 @@
 #include <nanobind/stl/vector.h>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1848,6 +1850,21 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "set and one resolve. None means the layer selects for itself: it is read as the "
             "layer's own id, so a layer that names nothing never shares, and no explicit id "
             "may name a layer that named nothing.") DEF_COPY(kv::SparseCacheConfig);
+    m.attr("SPARSE_MAX_CACHE_ENTRIES") = kv::SparseCacheConfig::kMaxCacheEntries;
+    m.attr("SPARSE_FLUSH_RANGE_FIELDS") = kv::kFlushRangeFields;
+    m.def(
+        "sparse_max_in_flight_units",
+        [](int tokens, int unitTokens)
+        {
+            TLLM_CHECK_WITH_INFO(tokens >= 0 && unitTokens > 0, "Invalid sparse in-flight token bound or unit size");
+            return kv::SparseCacheConfig::maxInFlightUnits(tokens, unitTokens);
+        },
+        nb::arg("max_in_flight_tokens"), nb::arg("unit_tokens"));
+    m.def("sparse_resolve_max_cache_entries", &kv::sparseResolveMaxCacheEntries, nb::arg("selection_width"),
+        nb::arg("max_in_flight_units"),
+        "The most entries one selection's cache may hold for its resolve to fit the current device's "
+        "shared memory, and at most the entries the probe can name; 0 when no cache fits beside the row. "
+        "Asks the device, so a CUDA context must be current.");
 
     nb::class_<kv::BufferConfig>(m, "BufferConfig")
         .def(nb::init<kv::DataRole, size_t, std::optional<int>, bool, int, int, std::optional<kv::ReusePolicy>, int>(),
@@ -2034,7 +2051,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 bool textOnly, bool enablePartialCommit, kv::PoolRebalanceConfig poolRebalance,
                 kv::Priority coldTierOffloadMinPriority, std::optional<size_t> hostSparsePoolQuota,
                 std::vector<kv::RegionConfig> regions, kv::HostMemBackingConfig hostMemBacking,
-                std::optional<kv::BatchDesc> coldTypicalStep, int reuseMatchAlignment)
+                std::optional<kv::BatchDesc> coldTypicalStep, int reuseMatchAlignment, int sparseMaxInFlightTokens,
+                int sparseQueriesPerRequest)
             {
                 new (cfg) kv::KVCacheManagerConfig();
                 cfg->tokensPerBlock = tokensPerBlock;
@@ -2065,6 +2083,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 cfg->regions = std::move(regions);
                 cfg->hostMemBacking = std::move(hostMemBacking);
                 cfg->coldTypicalStep = std::move(coldTypicalStep);
+                cfg->sparseMaxInFlightTokens = sparseMaxInFlightTokens;
+                cfg->sparseQueriesPerRequest = sparseQueriesPerRequest;
                 // Mirror Python's __post_init__: validate at construction. Config-integrity
                 // failures raise AssertionError (translated below).
                 cfg->validate();
@@ -2080,7 +2100,9 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("host_sparse_pool_quota").none() = std::nullopt,
             nb::arg("regions") = std::vector<kv::RegionConfig>{},
             nb::arg("host_mem_backing") = kv::HostMemBackingConfig{},
-            nb::arg("cold_typical_step").none() = std::nullopt, nb::arg("reuse_match_alignment") = 1)
+            nb::arg("cold_typical_step").none() = std::nullopt, nb::arg("reuse_match_alignment") = 1,
+            nb::arg("sparse_max_in_flight_tokens") = kv::KVCacheManagerConfig{}.sparseMaxInFlightTokens,
+            nb::arg("sparse_queries_per_request") = kv::KVCacheManagerConfig{}.sparseQueriesPerRequest)
         .def_rw("tokens_per_block", &kv::KVCacheManagerConfig::tokensPerBlock)
         .def_rw("cache_tiers", &kv::KVCacheManagerConfig::cacheTiers)
         .def_rw("layers", &kv::KVCacheManagerConfig::layers)
@@ -2099,6 +2121,24 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "Typical step that sizes the cold (host / disk) tiers' pool groups. None keeps the hot tier's "
             "per-layer-group slot-count proportions at cold page sizes.")
         .def_rw("constraints", &kv::KVCacheManagerConfig::constraints)
+        .def_rw("sparse_max_in_flight_tokens", &kv::KVCacheManagerConfig::sparseMaxInFlightTokens,
+            "Tokens a request with a sparse fetch path may hold between history_length and capacity.\n\n"
+            "Those tokens are in flight: a unit they complete has no host copy until history passes "
+            "it, so its GPU cache cell is pinned until then, and every layer's sparse cache must hold "
+            "the units this many tokens span beside a full selection.\n\n"
+            "One is a step that writes a single token per request and keeps it. A step that writes "
+            "several tokens and keeps a prefix of them needs the widest gap a request reaches between "
+            "one history advance and the next.")
+        .def_rw("sparse_queries_per_request", &kv::KVCacheManagerConfig::sparseQueriesPerRequest,
+            "Query tokens a request with a sparse fetch path may feed one step.\n\n"
+            "A fetch takes one selection row per request, this many selections of num_selected_blocks "
+            "back to back, and resolves the row as one list, so every unit the request's queries name "
+            "is resident together.\n\n"
+            "A cache must hold one query's selection beside the in-flight units, not the whole row: "
+            "the queries of a request select overlapping history, and a unit they share takes one "
+            "cell. A row whose distinct units outnumber the cells the cache can give them cannot be "
+            "resolved, and the step that fetches it is fatal to the process. A cache of this many "
+            "selections beside the in-flight units holds every row.")
         .def_rw("host_sparse_pool_quota", &kv::KVCacheManagerConfig::hostSparsePoolQuota,
             "Host bytes the GPU tier's host-backed pools may take. None has the storage manager set it "
             "at construction to 80% of the host memory the host tiers' quotas leave, and keep that value.\n\n"
@@ -2196,10 +2236,9 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "max_input_length", [](kv::KvCache const& self) { return self.maxInputLength(); },
             nb::call_guard<nb::gil_scoped_release>(),
             "Bound on capacity - history_length, or None without a sparse fetch path.\n\n"
-            "One token, and read-only: a sparse request contributes exactly one query token "
-            "per step, because fetch_sparse_pages resolves one selection per request while an "
-            "attention kernel indexes its selection per query token. Prefill and speculative "
-            "decoding give a request several and are out of scope; this is the guard.")
+            "The manager's sparse_max_in_flight_tokens, and read-only: every sparse cache is "
+            "checked at configuration to hold a full selection beside the units that many tokens "
+            "span, so a gap within it always finds a cell for each unit in flight.")
         .def("resize", &kv::KvCache::resize, nb::arg("capacity") = std::nullopt,
             nb::arg("history_length") = std::nullopt, nb::kw_only(), nb::arg("complete_optional_recovery") = false,
             nb::call_guard<nb::gil_scoped_release>())
@@ -3141,8 +3180,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "between steps, so neither can be grown later. Left unset they are derived from the "
             "manager's constraints, which fails when none were declared.\n\n"
             "max_total_input_tokens is the tokens one step may ingest across every row. It sizes the "
-            "write-back's work list; left unset it assumes a decode step, where each row advances by "
-            "one token and so crosses at most one unit boundary.\n\n"
+            "write-back's work list; left unset it assumes a decode step, where a row's history "
+            "crosses only units that were in flight.\n\n"
             "mode applies to every life cycle. Left unset, each takes the smaller table: SHARED where "
             "KVCacheManager.supports_index_mode says it is always available, PER_LAYER otherwise. Set, "
             "it overrides that answer rather than being checked against it, so SHARED may be named "
@@ -3202,7 +3241,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "add_kv_cache() - that pair hands the lease back with every entry free. It also "
             "writes each life cycle's index-table row once instead of twice.\n\n"
             "Raises when either row is out of range, src_row holds nothing, or dst_row is "
-            "occupied. Waits for the previous staging upload. Device tables reach the new row on "
+            "occupied. Moving a row whose history the device advances is not supported yet and raises too. "
+            "Waits for the previous staging upload. Device tables reach the new row on "
             "the next publish(), so a step may resize, move and publish once rather than "
             "publishing per operation.")
         .def(
@@ -3278,7 +3318,12 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "capacity its row already had - capacity this call grants makes room for tokens written "
             "after it. A row whose growth fails still takes its history advance, which needs no "
             "slots and lets the units below it be written back; its result is still 0, since the "
-            "row is not at the state that was asked for.")
+            "row is not at the state that was asked for.\n\n"
+            "For a row whose history the device advances, the member's count -- all a lower capacity "
+            "is checked against -- may be behind the device's. Keep such a row's capacity at or above "
+            "the history its queued advances can reach: below it, the next resolve stops the device. "
+            "Handing back only the capacity a step did not use, once its count is taken up, stays "
+            "above it.")
         .def(
             "flush_sparse_units",
             [](kv::Batch& self, std::vector<int> const& newHistoryLengths)
@@ -3292,44 +3337,107 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "Call this before advancing history, not after: a block must be in its host page before it can "
             "be selected, and resize() refuses a history this has not covered. Bounded by the capacity each "
             "row started from, so a resumed request moving history across a whole prompt writes back "
-            "nothing. Reads the index table as of the last publish.")
+            "nothing. Reads the index table as of the last publish. A row whose history the device advances "
+            "may only repeat its current history here.")
+        .def(
+            "advance_sparse_history",
+            [](kv::Batch& self, DeviceArray1D const& advances, std::optional<DeviceArray1D> const& batchRows)
+            {
+                std::span<int32_t const> rows;
+                if (batchRows)
+                {
+                    TLLM_CHECK_WITH_INFO(batchRows->shape(0) > 0 && batchRows->shape(0) == advances.shape(0)
+                            && batchRows->device_id() == advances.device_id(),
+                        "advance_sparse_history: counts and batch rows must have the same positive length and device");
+                    rows = {batchRows->data(), batchRows->shape(0)};
+                }
+                else
+                {
+                    TLLM_CHECK_WITH_INFO(advances.shape(0) == static_cast<size_t>(self.maxBatchSize()),
+                        "advance_sparse_history: advances must carry one entry per batch row");
+                }
+                auto const* advancesPtr = advances.data();
+                nb::gil_scoped_release rel;
+                self.advanceSparseHistory(advancesPtr, rows);
+            },
+            nb::arg("advances").noconvert(), nb::arg("batch_rows").noconvert().none() = nb::none(),
+            "Advance each row's history by a token count held on the device, writing back the units it "
+            "passes.\n\n"
+            "For a step that writes several tokens per request and keeps a prefix of them, where the step "
+            "itself produces the count kept. It is flush_sparse_units() and the history advance in one, "
+            "both taken from the device, enqueued on the Batch's stream behind the step.\n\n"
+            "advances is int32[max_batch] on the device, in row order: the tokens each row keeps, zero for "
+            "a row that keeps none or holds no member. Order the Batch's stream after whatever produces it. "
+            "With batch_rows, advances are in forward order. batch_rows is a device int32 vector naming every "
+            "published member exactly once, excluding padding. Both vectors have the same length. "
+            "An advance that is negative or passes the row's published capacity stops the device, as does "
+            "a row batch_rows names twice or one the last publish() left free.\n\n"
+            "From this call on the device holds the row's history and the member's own count follows it. "
+            "publish() leaves the row's history alone, so every member must have been published before the "
+            "call, and none the last publish() carried may have left since: the device takes such a row for a "
+            "member until the next publish(). The member's resize() may then raise its history with no "
+            "flush_sparse_units() for it, which is how the host takes up the count once it has read it; give it "
+            "the number the device was given. remove_kv_cache() keeps no write-back record to hold the member's "
+            "history to, so the member may leave before or after taking the count up; it takes the count up "
+            "before it is seated again, since a row is seeded from its member's own history. move() refuses the "
+            "row.\n\n"
+            "Raises when the manager has no sparse cache, and when a life cycle with a fetch path sets "
+            "include_partial_units, even for a one-token advance: only flush_sparse_units() writes back a "
+            "growing unit, so such a cache advances with flush_sparse_units() and resize(). A write-back that "
+            "fails to launch after the advance is queued poisons the manager, since the device has taken the "
+            "count by then.")
+        .def(
+            "history_on_device", [](kv::Batch const& self, int row) { return self.historyOnDevice(kv::BatchRow{row}); },
+            nb::arg("row"),
+            "Whether the device has advanced this row's history since its member was seated, so the "
+            "member's own count may be behind it.")
         .def(
             "prepare_sparse_write_indices",
-            [](kv::Batch& self, std::vector<kv::BufferId> const& buffers, DeviceArray2D const& out, nb::object stream)
+            [](kv::Batch& self, std::vector<kv::BufferId> const& buffers, DeviceArray3D const& out, nb::object stream)
             {
                 if (static_cast<int>(out.shape(0)) != self.maxBatchSize())
                 {
                     throw std::invalid_argument(
                         "prepare_sparse_write_indices: out must carry one row per batch row, not one per "
-                        "query token. A request has at most one unit in flight; prefill and speculative "
-                        "decoding give it several and are out of scope");
+                        "query token");
                 }
                 if (out.shape(1) != buffers.size())
                 {
-                    throw std::invalid_argument("prepare_sparse_write_indices: out's last extent must be len(buffers)");
+                    throw std::invalid_argument(
+                        "prepare_sparse_write_indices: out's middle extent must be len(buffers)");
                 }
                 auto const handle = stream.is_none()
                     ? std::optional<CUstream>{}
                     : std::optional<CUstream>{reinterpret_cast<CUstream>(nb::cast<intptr_t>(stream))};
                 auto* outPtr = out.data();
+                auto const maxInFlightUnits = static_cast<int>(out.shape(2));
                 nb::gil_scoped_release rel;
-                self.prepareSparseWriteIndices(buffers, outPtr, handle);
+                self.prepareSparseWriteIndices(buffers, maxInFlightUnits, outPtr, handle);
             },
             nb::arg("buffers"), nb::arg("out").noconvert(), nb::arg("stream") = nb::none(),
-            "Give each request's in-flight unit a cell, and report where to write it.\n\n"
-            "The unit between the watermarks is the one the model is about to produce. With "
-            "include_partial_units, a newly reserved cell restores its host prefix before exposing "
-            "the write index; resident cells remain intact. Otherwise only a cell is reserved.\n\n"
+            "Give every in-flight unit of each request a cell, and report where to write it.\n\n"
+            "The units between the two watermarks are the ones the model is producing. They have no "
+            "host copy yet -- a unit reaches its page only when resize() carries the watermark past "
+            "it -- so the call assigns cells and leaves their bytes to the model. With "
+            "include_partial_units, a newly reserved cell for the growing unit restores its host "
+            "prefix before the write index is exposed; resident cells remain intact.\n\n"
             "Separate from fetch_sparse_pages because the orders differ. A fetch needs the selection, "
             "which the indexer produces from the previous layer; a write needs only the watermarks, so "
             "it can run first, which is the order the model requires.\n\n"
-            "Idempotent while the watermarks and the reservation hold: a later call, including the "
-            "fetch's own resolve, finds the entry and reuses it. The entry is pinned while its unit is "
-            "in flight, so no fetch can evict it.\n\n"
+            "Idempotent while the reservation holds: a later call, including the fetch's own resolve, "
+            "finds a unit's entry and reuses it. An entry is pinned from the call that assigns it until "
+            "history passes its unit, whether or not capacity still covers the unit in between, so no "
+            "fetch can evict it and a unit that capacity drops and later covers again is reported at "
+            "the same cell.\n\n"
             "buffers is one layer's sparse buffers, exactly as for fetch_sparse_pages. out is "
-            "int32[batch, len(buffers)], written in full, in the same expanded index space "
-            "fetch_sparse_pages produces and relative to the same get_sparse_cache_base_address "
-            "region: BAD_PAGE_INDEX where the row holds no reservation or nothing in flight.\n\n"
+            "int32[batch, len(buffers), units], in the same expanded index space fetch_sparse_pages "
+            "produces and relative to the same get_sparse_cache_base_address region, where units is "
+            "get_sparse_cache_max_in_flight_units for the layer. A buffer's indices land in the slice "
+            "sparse_out_slots gives it, the assignment a fetch uses: buffers that share a slice are "
+            "written once, and slices no buffer uses are left untouched, so read only the slices "
+            "sparse_out_slots returns. Entry i of a row is the cell of unit history_units + i, and "
+            "BAD_PAGE_INDEX where the row holds no reservation or that unit is not below "
+            "capacity_units.\n\n"
             "Device-driven and stream-ordered: enqueues and returns, and every shape is static, so a "
             "CUDA graph can capture it.")
         .def(
@@ -3350,8 +3458,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 {
                     throw std::invalid_argument(
                         "fetch_sparse_pages: selected must carry one row per batch row, not one per query "
-                        "token. A request contributes a single selection per step; prefill and speculative "
-                        "decoding give it several and are out of scope");
+                        "token. The queries a request feeds a step share its row, their selections back to "
+                        "back; prefill gives a request more of them than a row holds and is out of scope");
                 }
                 if (out.shape(1) != buffers.size())
                 {
@@ -3384,9 +3492,11 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "selection together and resolve it once between them: call resolve_sparse_selection "
             "once and fetch_resolved_pages per layer. This rejects them rather than letting the "
             "second resolve count the first's admissions as hits and leave its cells unfilled.\n\n"
-            "selected is int32[batch, topk] unit ordinals, one row per request rather than per "
+            "selected is int32[batch, width] unit ordinals, one row per request rather than per "
             "query token, negative where padded, and must name only units below the history "
-            "watermark. out is int32[batch, len(buffers), topk], "
+            "watermark. width is num_selected_blocks times the config's sparse_queries_per_request: "
+            "a request feeding several query tokens lays their selections back to back, and a unit "
+            "they share is made resident once. out is int32[batch, len(buffers), width], "
             "written in full in the expanded index space: entry k is the index holding "
             "selected[b][k], or BAD_PAGE_INDEX where that slot carries no selection. Compact, in "
             "the selection's own order, because that is the shape sparse attention kernels take.\n\n"
@@ -3400,10 +3510,15 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "fetched in order, since a layer's selection comes from the one before it. Name a stream "
             "only to run ahead of that, and then order it against the batch's stream yourself: the "
             "resolve's scratch and counters are batch state the step clears on that stream.\n\n"
+            "Each captured resolve clears its fetch count on replay, including after an eager resolve "
+            "of the same selection. Order both operations on the batch stream or with stream events.\n\n"
             "unit_masks is int32[batch, topk], the chunks (for M3, the KV heads) that read each selected "
             "unit, one bit per chunk; None reads every chunk. A resident cell lacking a chunk named here is "
             "filled for that chunk alone, and a miss copies only the chunks named, so every reader of a "
-            "unit must be named or its attention reads a cell the cache never filled.")
+            "unit must be named or its attention reads a cell the cache never filled. A row carrying masks "
+            "names each unit at most once: a missed unit is copied once, through the chunks of the position "
+            "that took the miss, so a second position naming it stops the device. Only an unmasked row may "
+            "repeat a unit.")
         .def(
             "resolve_sparse_selection",
             [](kv::Batch& self, std::vector<kv::BufferId> const& buffers, DeviceArray2D const& selected,
@@ -3435,8 +3550,13 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "selection_id: they resolve once between them and then fetch a layer at a time. "
             "buffers names any one member layer -- the residency and the miss list belong to the "
             "selection, not to the layer that happened to name it.\n\n"
-            "The miss list it leaves behind is read by every fetch_resolved_pages that follows, "
-            "and is overwritten by the next resolve of the same selection.")
+            "The miss list and per-slot cell mapping it leaves behind are read by every "
+            "fetch_resolved_pages that follows, and they belong to the life cycle rather than to the "
+            "selection: the next resolve of any selection in the same life cycle overwrites them. "
+            "Fetch every member layer before resolving another selection there, or those fetches "
+            "copy the later selection's units.\n\n"
+            "unit_masks is as fetch_sparse_pages describes it, and a row carrying masks names each unit "
+            "at most once.")
         .def(
             "fetch_resolved_pages",
             [](kv::Batch& self, std::vector<kv::BufferId> const& buffers, DeviceArray2D const& selected,
@@ -3572,8 +3692,10 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             "Cumulative (hits, misses) in selection units since the Batch was built or the "
             "counters were reset.\n\n"
             "A hit is a selected unit the GPU cache already held; a miss is one the fetch copied "
-            "from its host page. Padded selection entries and in-flight units are neither, so they "
-            "are in neither figure.\n\n"
+            "from its host page. Both count selection entries, so a unit several entries name, as the "
+            "query tokens of one request may, is a hit or a miss for each of them though it is copied "
+            "once. Padded selection entries and in-flight units are neither, so they are in neither "
+            "figure.\n\n"
             "Reads on a temporary stream and syncs only that, so the pair may be a few launches "
             "stale -- which does not move a ratio. Synchronise the device first for an exact one.")
         .def(
@@ -3583,11 +3705,38 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 nb::gil_scoped_release rel;
                 return self.peekHitMissCounter().slices;
             },
-            "Cumulative chunk copies the fetches asked for since the counters were reset: per missed unit, "
+            "Cumulative chunk copies the fetches asked for since the counters were reset: per unit copied, "
             "one for each chunk (KV head) it needed. Equals the miss count for a layout with one chunk per "
-            "unit. Read the way peek_hit_miss_counter is.")
+            "unit when no unit is named twice. Read the way peek_hit_miss_counter is.")
         .def("reset_hit_miss_counter", &kv::Batch::resetHitMissCounter,
             "Zero the cumulative pair, on the Batch's stream.")
+        .def(
+            "peek_sparse_cache_peak_use",
+            [](kv::Batch const& self, kv::LayerId layerId)
+            {
+                kv::SparseCachePeakUse use{};
+                {
+                    // Copies a device counter and synchronises, which is not work to hold the
+                    // GIL across; make_tuple below needs it again.
+                    nb::gil_scoped_release rel;
+                    use = self.peekSparseCachePeakUse(layerId);
+                }
+                return nb::make_tuple(use.peak, use.cells);
+            },
+            nb::arg("layer_id"),
+            "(peak, cells) for the layer's sparse cache since the Batch was built or the peaks "
+            "were reset.\n\n"
+            "peak is the most cells one request had in use after a fetch: the cells holding units "
+            "its row named, the cells pinned in flight and the cells its misses took. cells is what "
+            "the cache has. A row needing more than cells cannot be resolved and is fatal to the "
+            "process, so the gap between the two is the room the fetches so far have left. A cache "
+            "narrower than sparse_queries_per_request selections is judged by it, since whether a "
+            "row fits there depends on how far the request's queries overlap.\n\n"
+            "Shared by the layers of one layer group, whose caches are one size. (0, 0) when the "
+            "layer has no sparse fetch path. Reads on a temporary stream and syncs only that, so "
+            "the peak may be a few launches stale.")
+        .def("reset_sparse_cache_peak_use", &kv::Batch::resetSparseCachePeakUse,
+            "Zero every layer group's peak, on the Batch's stream.")
         .def_prop_ro("sparse_arena_bytes", &kv::Batch::sparseArenaBytes,
             "Device bytes every life cycle's sparse arena holds, 0 without sparse offload.\n\n"
             "The arenas sit outside the cache tiers' quota, so a caller budgeting device memory "
@@ -4046,8 +4195,18 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::arg("layer_id"),
             "Cells a request's sparse cache holds per buffer of this layer, in selection units, "
             "counting both the cached history and everything in flight. The lease follows from "
-            "this alone. Only one unit is ever in flight, so the surplus above the selection "
-            "width is retention rather than headroom.")
+            "this alone. What it holds above the selection width and "
+            "get_sparse_cache_max_in_flight_units is retention.")
+        .def(
+            "get_sparse_cache_max_in_flight_units",
+            [](kv::KvCacheManager const& self, kv::LayerId layerId)
+            { return self.sparseCacheMaxInFlightUnits(self.getLayerGroupId(layerId)); },
+            nb::arg("layer_id"),
+            "Units of this layer a request can have in flight: what sparse_max_in_flight_tokens can "
+            "span, since both watermarks round down to units. A layer with include_partial_units "
+            "rounds capacity up instead and is accepted only with sparse_max_in_flight_tokens=1, "
+            "which spans one unit. Zero when the layer has no sparse fetch path. It is the last "
+            "extent of prepare_sparse_write_indices' output.")
         .def(
             "get_sparse_cache_units_per_page",
             [](kv::KvCacheManager const& self, kv::LayerId layerId)
