@@ -43,6 +43,9 @@ struct GpuCacheTierConfig
     size_t quota = 0; // bytes
     // Place KV pages in per-locality-domain physical memory when the device exposes locality domains.
     bool enableLocalityDomains = false;
+    // Optional target slot count for readable history groups in level 0 when paired with a read-in-place GPU level;
+    // excess level-0 granules are returned to the read-in-place level before allocating pools.
+    std::optional<int64_t> hotWindowSlots;
 
     [[nodiscard]] CacheTier tier() const noexcept
     {

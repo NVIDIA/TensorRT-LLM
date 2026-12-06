@@ -52,10 +52,6 @@ class StagingBuffer;
 class StagingBufferManager;
 struct BackgroundDiskWrites; // utils/copyUtils.h
 
-using MigrationRecorder
-    = std::function<void(std::vector<SharedPtr<Page>> const&, std::vector<Slot> const&, CacheLevel, CacheLevel)>;
-using DropRecorder = std::function<void(std::vector<SharedPtr<Page>> const&, CacheLevel)>;
-
 // Immutable bidirectional mapping between lifecycles and pool groups.
 class LifeCyclePoolGroupMapping
 {

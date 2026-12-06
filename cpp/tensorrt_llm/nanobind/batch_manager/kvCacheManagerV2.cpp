@@ -1881,12 +1881,14 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
     nb::class_<kv::GpuCacheTierConfig>(m, "GpuCacheTierConfig")
         .def(
             "__init__",
-            [](kv::GpuCacheTierConfig* self, size_t quota, bool enableLocalityDomains) {
-                new (self) kv::GpuCacheTierConfig{quota, enableLocalityDomains};
+            [](kv::GpuCacheTierConfig* self, size_t quota, bool enableLocalityDomains,
+                std::optional<int64_t> hotWindowSlots) {
+                new (self) kv::GpuCacheTierConfig{quota, enableLocalityDomains, hotWindowSlots};
             },
-            nb::arg("quota"), nb::arg("enable_locality_domains") = false)
+            nb::arg("quota"), nb::arg("enable_locality_domains") = false, nb::arg("hot_window_slots") = nb::none())
         .def_rw("quota", &kv::GpuCacheTierConfig::quota)
         .def_rw("enable_locality_domains", &kv::GpuCacheTierConfig::enableLocalityDomains)
+        .def_rw("hot_window_slots", &kv::GpuCacheTierConfig::hotWindowSlots)
         .def_prop_ro("tier", &kv::GpuCacheTierConfig::tier)
         .def("validate", &kv::GpuCacheTierConfig::validate) DEF_COPY(kv::GpuCacheTierConfig);
 

@@ -45,6 +45,9 @@ class UniqPageLock;
 class SharedPageLock;
 class Page;
 using RetentionExpiryQueue = std::multimap<std::chrono::steady_clock::time_point, WeakPtr<Page>>;
+using MigrationRecorder
+    = std::function<void(std::vector<SharedPtr<Page>> const&, std::vector<Slot> const&, CacheLevel, CacheLevel)>;
+using DropRecorder = std::function<void(std::vector<SharedPtr<Page>> const&, CacheLevel)>;
 
 //! Why a page changed level (the move counters of the storage manager).
 enum class MoveCause : uint8_t

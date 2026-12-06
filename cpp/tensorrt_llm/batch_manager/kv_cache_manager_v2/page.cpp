@@ -593,11 +593,7 @@ std::vector<SharedPageLock> batchedLockPages(KvCache& kvCache, std::vector<Batch
         if (page->scheduledForEviction())
             storeMgr->excludeFromEviction(*page);
 
-    MigrationRecorder const migrationRecorder
-        = [&kvCache](std::vector<SharedPtr<Page>> const& pages, std::vector<Slot> const& slots, CacheLevel srcLevel,
-              CacheLevel dstLevel) { kvCache._recordMigratedSlots(pages, slots, srcLevel, dstLevel); };
-    DropRecorder const dropRecorder = [&kvCache](std::vector<SharedPtr<Page>> const& pages, CacheLevel cacheLevel)
-    { kvCache._recordDroppedPages(pages, cacheLevel); };
+    auto [migrationRecorder, dropRecorder] = kvCache._migrationRecorders();
     if (!pages.empty())
     {
         // Pages go to the level they are locked at: the hot level, or the read-in-place level for the pages

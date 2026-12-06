@@ -383,6 +383,7 @@ class LevelPlan:
     shares: Tuple[
         Tuple[str, float, str], ...
     ] = ()  # (hardware, low share, "given" or "default of <feature>")
+    hot_window_blocks: Optional[int] = None
 
     @property
     def names(self) -> Tuple[str, ...]:
@@ -421,13 +422,13 @@ class LevelPlan:
         return rows
 
 
-def _share_left_by_gpu_hi(manager: object, tokens: int) -> Optional[float]:
+def _share_left_by_gpu_hi(manager: object, tokens: int) -> Tuple[Optional[float], Optional[int]]:
     """The share of the GPU KV budget left when gpu.hi holds ``tokens`` tokens (main's sizing model, with a margin and
-    the 2 MiB granules of its pools); None when the budget is not known."""
+    the 2 MiB granules of its pools), and the padded block target; (None, None) when the budget is not known."""
     quota = getattr(manager, "_cache_levels_gpu_quota", None)
     quota_for = getattr(manager, "_gpu_quota_for_max_tokens", None)
     if not quota or quota_for is None:
-        return None
+        return None, None
     per_block = max(1, int(manager.tokens_per_block))
     utilisation = float(
         getattr(manager._cache_levels_kv_cache_config, "max_util_for_resume", 1.0) or 1.0
@@ -435,7 +436,7 @@ def _share_left_by_gpu_hi(manager: object, tokens: int) -> Optional[float]:
     padded = -(-(tokens + int(tokens * _GPU_HI_MARGIN)) // per_block) * per_block
     # Every level-0 pool is a whole number of 2 MiB granules (one pool per buffer slot; at most four here).
     needed = int(quota_for(padded, utilisation)) + 4 * _POOL_GRANULE
-    return max(0.0, 1.0 - needed / float(quota))
+    return max(0.0, 1.0 - needed / float(quota)), padded // per_block
 
 
 def window_blocks(window: Tuple[int, int], tokens_per_block: int, rewind: int) -> int:
@@ -449,7 +450,7 @@ def window_blocks(window: Tuple[int, int], tokens_per_block: int, rewind: int) -
     )
 
 
-def _mixed_gpu_share(manager: object, choice: LevelChoice) -> float:
+def _mixed_gpu_share(manager: object, choice: LevelChoice) -> Tuple[float, Optional[int]]:
     """gpu.lo's default share under the mixed dtype: gpu.hi holds the first N / last N windows of the requests the
     manager keeps resident (main's count for per-request windows) and one iteration's new tokens (with the overlap
     scheduler also those of the iteration before, whose blocks move after the next one is scheduled), with a margin.
@@ -467,7 +468,7 @@ def _mixed_gpu_share(manager: object, choice: LevelChoice) -> float:
     longest = int(getattr(manager, "max_seq_len", 0) or 0)
     if not choice.chunked_prefill:
         tokens = max(tokens, longest + extra + 2 * per_block)
-    left = _share_left_by_gpu_hi(manager, tokens)
+    left, blocks = _share_left_by_gpu_hi(manager, tokens)
     share = 0.7 if left is None else max(MIN_GPU_LO_SHARE, left)
     logger.info(
         f"First N / last N: default share of gpu.lo {share:.4f} of the GPU KV budget: gpu.hi holds {tokens} tokens, "
@@ -475,12 +476,12 @@ def _mixed_gpu_share(manager: object, choice: LevelChoice) -> float:
         + ("" if choice.chunked_prefill else f", at least the longest request ({longest} tokens)")
         + f" (left {left}). kv_cache_config.cache_levels.{SHARE_FIELD.format('gpu')} pins another share."
     )
-    return share
+    return share, blocks if choice.low_format == "dsv4_records" else None
 
 
 def _shares(
     manager: object, choice: LevelChoice, method: Optional[object]
-) -> Dict[Hardware, Tuple[float, str]]:
+) -> Tuple[Dict[Hardware, Tuple[float, str]], Optional[int]]:
     """Per hardware the low-precision share and its source: the user's ``kv_cache_config.cache_levels`` > the method's
     ``level_shares(manager)`` > the feature's default."""
     written = getattr(manager._cache_levels_kv_cache_config, "cache_levels", None)
@@ -504,6 +505,7 @@ def _shares(
     if choice.feature == COLD_PAGE and Hardware.HOST in given and Hardware.DISK not in given:
         method_shares[Hardware.DISK] = given[Hardware.HOST]  # the disk follows the host
     name = "first_last_n" if choice.feature == MIXED_DTYPE else choice.mode
+    hot_window_blocks: Optional[int] = None
     shares: Dict[Hardware, Tuple[float, str]] = {}
     for hardware in HARDWARE_ORDER:
         if hardware in given:
@@ -514,7 +516,7 @@ def _shares(
             if not choice.gpu_lo:
                 value = 0.0
             elif choice.feature == MIXED_DTYPE:
-                value = _mixed_gpu_share(manager, choice)
+                value, hot_window_blocks = _mixed_gpu_share(manager, choice)
             else:
                 value = MIN_GPU_LO_SHARE  # cold_page_v2: memory pressure fills gpu.lo
             source = f"default of {name}"
@@ -529,7 +531,7 @@ def _shares(
                 f"the {hardware.value} low-precision share {value:g} ({source}) is out of range"
             )
         shares[hardware] = (value, source)
-    return shares
+    return shares, hot_window_blocks
 
 
 def _cells(
@@ -596,7 +598,9 @@ def plan_levels(
                 f"the cache levels take no {tier.tier.name} cache tier (remote_cache_config.level)"
             )
         quota[hardware] = quota.get(hardware, 0) + int(tier.quota)
-    shares = dict(shares) if shares is not None else _shares(manager, choice, method)
+    shares, hot_window_blocks = (
+        (dict(shares), None) if shares is not None else _shares(manager, choice, method)
+    )
     levels = [
         spec
         for hardware in HARDWARE_ORDER
@@ -620,6 +624,7 @@ def plan_levels(
             for hardware in HARDWARE_ORDER
             if any(spec.hardware is hardware for spec in levels)
         ),
+        hot_window_blocks=hot_window_blocks,
     )
 
 
@@ -647,6 +652,8 @@ def level_plan_tiers(cache_tiers: Sequence[object], plan: LevelPlan) -> Tuple[li
             if isinstance(tier, HostCacheTierConfig) and tier.max_quota is not None:
                 # Split the growing host tier's cap in the same proportion as its initial quota.
                 tier.max_quota = max(spec.quota, tier.max_quota * spec.quota // max(1, tier.quota))
+            if spec.name == GPU_HI and plan.hot_window_blocks is not None:
+                tier.hot_window_slots = int(plan.hot_window_blocks)
             tier.quota = spec.quota
             tiers.append(tier)
         precisions.append(

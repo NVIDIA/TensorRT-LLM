@@ -329,6 +329,7 @@ class CacheTierConfig(Protocol):
 class GpuCacheTierConfig:
     quota: int
     enable_locality_domains: bool = False
+    hot_window_slots: int | None = None
     @property
     def tier(self) -> CacheTier: ...
     def validate(self) -> None: ...

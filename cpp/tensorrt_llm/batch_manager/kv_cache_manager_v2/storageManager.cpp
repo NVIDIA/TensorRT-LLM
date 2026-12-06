@@ -624,6 +624,30 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     // From the descriptors: the level's storage does not exist yet.
     auto gpuSlotCounts = computeSlotCountForLevel(config.cacheTiers[kHotLevel], slotSizeLists, hotRatio, mHotMinSlots,
         gpuGranularity, hotSecondBudget, mFixedSlots, mNumLocalityDomains);
+    if (gpuReadLevel.has_value())
+    {
+        if (auto const* hotGpu = std::get_if<GpuCacheTierConfig>(&config.cacheTiers[kHotLevel]);
+            hotGpu != nullptr && hotGpu->hotWindowSlots.has_value() && *hotGpu->hotWindowSlots > 0)
+        {
+            auto capped = gpuSlotCounts;
+            for (PoolGroupIndex pgIdx{0}; pgIdx < slotSizeLists.size(); ++pgIdx)
+            {
+                if (readPoolGroup[pgIdx] && !mFixedSlots[pgIdx].has_value())
+                {
+                    capped[pgIdx]
+                        = std::min(gpuSlotCounts[pgIdx], std::max(mHotMinSlots[pgIdx], *hotGpu->hotWindowSlots));
+                }
+            }
+            size_t const beforeCost = minQuotaForLevel(slotSizeLists, gpuGranularity, gpuSlotCounts, hotSecondBudget);
+            size_t const cappedCost = minQuotaForLevel(slotSizeLists, gpuGranularity, capped, hotSecondBudget);
+            size_t const wholeAligned = roundDown(whole.quota, gpuGranularity);
+            if (cappedCost < beforeCost && cappedCost < wholeAligned)
+            {
+                gpuSlotCounts = std::move(capped);
+                readInPlaceQuota = wholeAligned - cappedCost;
+            }
+        }
+    }
     mLevels.emplace_back(lifeCycleGrouping(kHotLevel), kHotLevel, config.cacheTiers[kHotLevel], slotDescList(kHotLevel),
         gpuSlotCounts, mGpuPhysMemAllocator.get(), HostMemBackingOptions{}, mHostSparsePoolQuota);
     for (PoolGroupIndex pgIdx{0}; pgIdx < numPoolGroups(); ++pgIdx)

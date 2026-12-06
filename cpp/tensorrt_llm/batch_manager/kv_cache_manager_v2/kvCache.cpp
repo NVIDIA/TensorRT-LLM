@@ -824,11 +824,7 @@ bool KvCache::resume(std::optional<CUstream> stream, std::optional<std::vector<L
         TypedVec<LifeCycleId, std::vector<Slot>> tmpSlots(numLc);
         try
         {
-            MigrationRecorder const migrationRecorder
-                = [this](std::vector<SharedPtr<Page>> const& pages, std::vector<Slot> const& slots, CacheLevel srcLevel,
-                      CacheLevel dstLevel) { _recordMigratedSlots(pages, slots, srcLevel, dstLevel); };
-            DropRecorder const dropRecorder = [this](std::vector<SharedPtr<Page>> const& pages, CacheLevel cacheLevel)
-            { _recordDroppedPages(pages, cacheLevel); };
+            auto [migrationRecorder, dropRecorder] = _migrationRecorders();
             if (anyResident)
             {
                 tmpSlots = storageMgr.newGpuSlots(numSlotsNeeded, migrationRecorder, dropRecorder, localityDomainId());
@@ -1577,6 +1573,16 @@ void KvCache::_recordDroppedPages(std::vector<SharedPtr<Page>> const& pages, Cac
     mManager->commitStats({}, iterationStatsByLifeCycle);
 }
 
+std::pair<MigrationRecorder, DropRecorder> KvCache::_migrationRecorders()
+{
+    return {
+        [this](std::vector<SharedPtr<Page>> const& pages, std::vector<Slot> const& slots, CacheLevel srcLevel,
+            CacheLevel dstLevel) { _recordMigratedSlots(pages, slots, srcLevel, dstLevel); },
+        [this](std::vector<SharedPtr<Page>> const& pages, CacheLevel cacheLevel)
+        { _recordDroppedPages(pages, cacheLevel); },
+    };
+}
+
 void KvCache::_recordResizePendingAllocations(BlockOrdinal blockBegin, BlockOrdinal blockEnd,
     TypedVec<LifeCycleId, HalfOpenRange<BlockOrdinal>> const& excludedRanges, bool countAsGeneration)
 {
@@ -2173,13 +2179,7 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
                 allocCounts[lc] = std::max(SlotCount{0}, netAllocCounts[lc]);
             try
             {
-                MigrationRecorder const migrationRecorder
-                    = [this](std::vector<SharedPtr<Page>> const& pages, std::vector<Slot> const& slots,
-                          CacheLevel srcLevel, CacheLevel dstLevel)
-                { _recordMigratedSlots(pages, slots, srcLevel, dstLevel); };
-                DropRecorder const dropRecorder
-                    = [this](std::vector<SharedPtr<Page>> const& pages, CacheLevel cacheLevel)
-                { _recordDroppedPages(pages, cacheLevel); };
+                auto [migrationRecorder, dropRecorder] = _migrationRecorders();
                 newSlots
                     = mManager->storage().newGpuSlots(allocCounts, migrationRecorder, dropRecorder, localityDomainId());
             }
@@ -2527,11 +2527,7 @@ void KvCache::_appendBeams(BeamIndex oldBeamWidth, BeamIndex newBeamWidth)
             slotCounts[lcId] += numNewBeams;
     }
 
-    MigrationRecorder const migrationRecorder
-        = [this](std::vector<SharedPtr<Page>> const& pages, std::vector<Slot> const& slots, CacheLevel srcLevel,
-              CacheLevel dstLevel) { _recordMigratedSlots(pages, slots, srcLevel, dstLevel); };
-    DropRecorder const dropRecorder = [this](std::vector<SharedPtr<Page>> const& pages, CacheLevel cacheLevel)
-    { _recordDroppedPages(pages, cacheLevel); };
+    auto [migrationRecorder, dropRecorder] = _migrationRecorders();
     auto newSlots = storage.newGpuSlots(slotCounts, migrationRecorder, dropRecorder, localityDomainId());
 
     // Page-index rows must exist before locking the copied pages because lock()
@@ -3185,11 +3181,7 @@ std::optional<int> KvCache::acquireSsmSnapshotSlot()
     Slot slot;
     try
     {
-        MigrationRecorder const migrationRecorder
-            = [this](std::vector<SharedPtr<Page>> const& pages, std::vector<Slot> const& slots, CacheLevel srcLevel,
-                  CacheLevel dstLevel) { _recordMigratedSlots(pages, slots, srcLevel, dstLevel); };
-        DropRecorder const dropRecorder = [this](std::vector<SharedPtr<Page>> const& pages, CacheLevel cacheLevel)
-        { _recordDroppedPages(pages, cacheLevel); };
+        auto [migrationRecorder, dropRecorder] = _migrationRecorders();
         auto slots = storageMgr.newSlotsForPoolGroup(
             kHotLevel, storageMgr.getPoolGroupIndex(kHotLevel, *ssmLcId), 1, migrationRecorder, dropRecorder);
         slot = std::move(slots.at(0));
@@ -4347,12 +4339,7 @@ std::vector<std::vector<TransferResult>> KvCache::_transferBlocks(std::vector<Kv
             itemEntry.push_back(e);
         }
         // 4. The move: in the order given, what fits. The statistics of the first request see the migrations.
-        KvCache& first = *caches.front();
-        MigrationRecorder const migrationRecorder
-            = [&first](std::vector<SharedPtr<Page>> const& pages, std::vector<Slot> const& slots, CacheLevel srcLevel,
-                  CacheLevel dstLevel) { first._recordMigratedSlots(pages, slots, srcLevel, dstLevel); };
-        DropRecorder const dropRecorder = [&first](std::vector<SharedPtr<Page>> const& pages, CacheLevel cacheLevel)
-        { first._recordDroppedPages(pages, cacheLevel); };
+        auto [migrationRecorder, dropRecorder] = caches.front()->_migrationRecorders();
         storage.transferPages(dstLevel, items, evictDestination, migrationRecorder, dropRecorder);
     }
     catch (...)
@@ -4644,11 +4631,7 @@ bool KvCache::resizeWithIncomingLevels(std::optional<int> capacity, std::optiona
     // 3. The slots. Each level makes its own room: its unheld pages leave along its own chain of the transition
     //    matrix, or are dropped where the chain ends. Nothing moves between the two levels for the sake of room.
     auto backupHolders = _unlockStaleBlocks(newHist, /*advanceGroupHistory=*/false);
-    MigrationRecorder const migrationRecorder
-        = [this](std::vector<SharedPtr<Page>> const& pages, std::vector<Slot> const& slots, CacheLevel srcLevel,
-              CacheLevel dstLevel) { _recordMigratedSlots(pages, slots, srcLevel, dstLevel); };
-    DropRecorder const dropRecorder = [this](std::vector<SharedPtr<Page>> const& pages, CacheLevel cacheLevel)
-    { _recordDroppedPages(pages, cacheLevel); };
+    auto [migrationRecorder, dropRecorder] = _migrationRecorders();
     TypedVec<LifeCycleId, std::vector<Slot>> inPlaceSlots(numLc);
     TypedVec<LifeCycleId, std::vector<Slot>> hotSlots(numLc);
     auto const rollBack = [&]()
