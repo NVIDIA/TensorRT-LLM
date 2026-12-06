@@ -66,6 +66,9 @@ l0_b300:
   - unittest/_torch/visual_gen/test_attention_flashinfer.py
   # ------------- Visual Gen sparse attention (sm103) ---------------
   - unittest/_torch/visual_gen/sparse_attention/sol/test_sol_attention.py
+  # ------------- FLUX 3 (sm103): Prims-TS GEMMs, fused per-token AdaLN ---------------
+  - unittest/_torch/visual_gen/test_pertoken_adaln.py
+  - unittest/_torch/visual_gen/test_flux3_quantization.py -k "prims_ts"
   - unittest/_torch/kernels/serial
   # unittest/_torch/pyexecutor runs before merge on H100 (l0_h100) and post-merge in l0_dgx_b300 and
   # l0_gb300_multi_gpus. Here only the files with cases H100 skips: Blackwell-only paths and
