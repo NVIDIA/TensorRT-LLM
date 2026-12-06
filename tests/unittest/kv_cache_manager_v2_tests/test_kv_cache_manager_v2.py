@@ -22,7 +22,9 @@ import itertools
 import math
 import os
 import random
+import subprocess
 import sys
+import textwrap
 import threading
 import time
 import unittest
@@ -5099,6 +5101,48 @@ class TestFakeEngineKernels(unittest.TestCase):
                 [blank, blank, [39, 3, 2, 1], blank],
             ],
         )
+
+    def test_batch_check_raises_device_assert_on_corrupt_value(self) -> None:
+        # A device assertion leaves the CUDA context unusable for later tests.
+        child = textwrap.dedent("""
+            import array
+            import sys
+
+            from cuda.bindings import driver as drv
+
+            sys.path.insert(0, sys.argv[1])
+            from cuda_test_utils import _unwrap, init_cuda_once
+            from kernels import ValueBatch
+
+            init_cuda_once()
+            stream = drv.CUstream(0)
+            page = _unwrap(drv.cuMemAlloc(16))
+            _unwrap(drv.cuMemsetD32Async(page, 0, 4, stream))
+
+            batch = ValueBatch(array.array("I", [42]))
+            batch.add(
+                address=int(page),
+                values_per_head=1,
+                num_heads=1,
+                page_tokens=1,
+                layer=0,
+                buffer=0,
+                beam=0,
+                token_offset=0,
+                token_count=1,
+            )
+            batch.launch(stream, check=True)
+            (result,) = drv.cuStreamSynchronize(stream)
+            if result != drv.CUresult.CUDA_ERROR_ASSERT:
+                raise RuntimeError(f"Expected CUDA_ERROR_ASSERT, got {result!r}")
+            """)
+        result = subprocess.run(
+            [sys.executable, "-c", child, _TEST_DIR],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_batch_preserves_head_stride_across_payload_split(self) -> None:
         try:

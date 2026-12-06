@@ -347,7 +347,11 @@ def encode_token(token: TokenIdExt) -> int:
 
 
 class ValueBatch:
-    """Pack page tasks and their `array('I')` token data into CUDA launch arguments."""
+    """Pack 40-byte page tasks and unsigned 32-bit tokens into CUDA launch arguments.
+
+    Args:
+        source_tokens: An `array('I')` of encoded tokens, indexed by each task's token offset.
+    """
 
     def __init__(self, source_tokens: array.array) -> None:
         self._source_tokens = source_tokens
@@ -424,7 +428,13 @@ class ValueBatch:
             address += count * values_per_head * ctypes.sizeof(Value)
 
     def launch(self, stream: CudaStream, *, check: bool) -> None:
-        """Enqueue the tasks on stream. A check mismatch triggers a CUDA device assert."""
+        """Enqueue and consume all pending tasks.
+
+        Args:
+            stream: CUDA stream that orders the tasks with the caller's other work.
+            check: Compare existing values when true, or fill them when false.
+                A mismatch raises a device assertion and leaves the CUDA context unusable.
+        """
         self._finish_chunk()
         if not self._chunks:
             return
