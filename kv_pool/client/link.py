@@ -284,12 +284,6 @@ class RankLink:
             self._send(("m_read_done", None, dict(lease=int(lease))))
 
     # ----------------------------------------------------------- with answer
-    def acquire(self, keys):
-        """Where the leading blocks of `keys` are.
-
-        Returns (lease, n, ranks, kinds, slots, seconds the lease lasts, checksums or None).
-        """
-        return self.call("m_acquire", rank=self.rank, keys=keys)
 
     def peers(self, skip=()):
         """Rank -> what was given at attach (name, node, info) for every rank the master knows, except `skip`."""

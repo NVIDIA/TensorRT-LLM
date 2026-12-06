@@ -455,12 +455,6 @@ class KvPoolAdapter(KeptBlocks):
             unit = vmm_unit(min(r[0] for r in regions))
             if unit:
                 self.gpu.extra["unit"] = unit
-            if self.lend and getattr(self.manager, "num_ugpus", 1) > 1:
-                # a parked keeper has no request behind it that would say which part of the GPU its slots are in
-                self.lend = False
-                logger.info(
-                    "KV pool: this rank lends no room, its KV memory is split by parts of the GPU"
-                )
             if self.check:
                 try:
                     self._views = self._make_views()
@@ -804,8 +798,7 @@ class KvPoolAdapter(KeptBlocks):
                 slots = np.asarray(self.parked_slots(kid), np.int64)
                 ready = torch.cuda.Event()
                 # the allocation queued waits for the slots' previous users on the stream of the KV cache manager
-                stream = getattr(self.manager, "_stream", None)
-                ready.record(stream if stream is not None else torch.cuda.current_stream())
+                ready.record(self.manager._stream)
                 steps, off = [], 0
                 for r, hs in parts:
                     mine = slots[
@@ -1350,11 +1343,6 @@ class KvPoolAdapter(KeptBlocks):
         with self.timed("keeper_close"):
             cache.close()
             self.manager.impl.clear_stats_excluded(keeper_id)
-
-    def need_more(self, blocks: int) -> None:
-        """An admission is short of this many free slots, beyond what is free now."""
-        total, avail = self._pool_stat()
-        self.need(avail + int(blocks), total=total)
 
     def _gpu_reserved(self) -> int:
         """Free slots that admitted requests will still allocate: they are not lent. Executor thread."""

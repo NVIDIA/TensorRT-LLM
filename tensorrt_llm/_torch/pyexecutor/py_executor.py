@@ -7505,15 +7505,13 @@ class PyExecutor:
             # The legacy manager has no preemption path to release them with.
             self._kv_connector_fail(
                 f"failed to load the prefix for request {request.request_id}")
-        fallbacks = getattr(self, "_kv_connector_load_fallbacks", 0) + 1
-        self._kv_connector_load_fallbacks = fallbacks
+        self._kv_connector_load_fallbacks += 1
+        fallbacks = self._kv_connector_load_fallbacks
         if fallbacks <= 20 or fallbacks % 100 == 0:
             logger.warning(
                 f"KV connector load for request {request.py_request_id} failed; "
                 f"recomputing its prefix ({fallbacks} recomputed on this rank)")
-        recomputed = getattr(self, "_kv_connector_recomputed_ids", None)
-        if recomputed is not None:
-            recomputed.add(request.py_request_id)
+        self._kv_connector_recomputed_ids.add(request.py_request_id)
         # Out of the parked state, as a finished load leaves it.
         request.state = LlmRequestState.CONTEXT_INIT
         if not self.kv_cache_manager.preempt_request(request):
@@ -11272,8 +11270,7 @@ class PyExecutor:
         # of the whole prompt (~10 ms at 500k tokens on the request's owner,
         # which the attention-DP fleet then waits for at its next collective).
         if (getattr(self, "_is_kv_manager_v2", False)
-                and (self.kv_cache_manager.num_locality_domains > 1
-                     or getattr(self, "_ad_stock_locality", False))):
+                and self.kv_cache_manager.num_locality_domains > 1):
             for req_item in new_requests:
                 if req_item.is_normal_request:
                     request = req_item.request

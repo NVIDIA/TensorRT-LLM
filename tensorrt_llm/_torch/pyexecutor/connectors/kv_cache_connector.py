@@ -489,14 +489,6 @@ class KvCacheConnectorScheduler(ABC):
     supports_scheduler_async_load: bool = False
     scheduler_async_load_capacity: int = 0
 
-    def start_scheduler_async_loads(self, allocation_fence: AllocationFence) -> None:
-        """Dispatch accepted loads without changing an active forward's metadata.
-
-        Called only after destination allocation and runtime load ownership
-        are established. The worker must fence each destination before DMA.
-        """
-        raise NotImplementedError
-
     def __init__(self, llm_args: TorchLlmArgs):
         self._llm_args = llm_args
         super().__init__()
@@ -1754,9 +1746,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             )
         )
 
-    def park_request_for_async_load(
-        self, request: LlmRequest, allocation_fence: AllocationFence
-    ) -> bool:
+    def park_request_for_async_load(self, request: LlmRequest) -> bool:
         """Start an owner-local load while retaining its pages until completion."""
         if request.request_id not in self.new_async_requests.loading:
             return False
@@ -1764,7 +1754,6 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self.new_async_requests.loading[request.request_id] = request
         # A load-only admission may publish no compute batch to clear this delta.
         self.scheduler_output_manager.external_loads.pop(request.request_id, None)
-        self.scheduler.start_scheduler_async_loads(allocation_fence)
         return True
 
     def build_scheduler_output(

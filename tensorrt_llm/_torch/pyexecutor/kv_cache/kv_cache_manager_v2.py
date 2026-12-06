@@ -2412,6 +2412,8 @@ def resolve_fork_join_attn(
 
 
 class KVCacheManagerV2(BaseResourceManager):
+    # Set while a preempted request's blocks are released, so the KV pool leaves them to the cache.
+    _kv_pool_leave_on_release = False
     gen_preemption_headroom: int = 0
     # Host memory this rank donates to remote cache levels (remote_cache_config.donor); closed by shutdown().
     _remote_donor: Optional["RemoteMemDonor"] = None
@@ -8388,7 +8390,7 @@ class KVCacheManagerV2(BaseResourceManager):
             ready = torch.cuda.Event()
             ready.record(self._allocation_stream)
             self._allocation_ready[request.py_request_id] = ready
-        return manager.park_request_for_async_load(request, self.wait_allocation_fences)
+        return manager.park_request_for_async_load(request)
 
     def report_batch_to_connector(
         self, scheduled_batch: ScheduledRequests, *, finalize_prefix_reservations: bool = True
@@ -10363,7 +10365,7 @@ class KVCacheManagerV2(BaseResourceManager):
             kv_cache,
             tokens,
             create_keeper,
-            leave=getattr(self, "_kv_pool_leave_on_release", False),
+            leave=self._kv_pool_leave_on_release,
         )
 
     def kv_pool_new_keeper(self, keeper_id: int, num_blocks: int):

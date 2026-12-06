@@ -1034,7 +1034,7 @@ def _create_py_executor(
     kv_connector_config = llm_args.kv_connector_config
     # The KV pool: the yaml gives the pool and this server's role, the role sets the rest. Must happen before the
     # KV cache manager is built, which reads the pool settings.
-    kv_pool_config = getattr(llm_args, "kv_pool_config", None)
+    kv_pool_config = llm_args.kv_pool_config
     configure_kv_pool(kv_pool_config)
     if kv_pool_config is not None and kv_pool_config.role == "context" and kv_connector_config is None:
         from tensorrt_llm.llmapi.llm_args import KvCacheConnectorConfig

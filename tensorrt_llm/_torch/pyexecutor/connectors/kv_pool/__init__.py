@@ -156,13 +156,6 @@ class KvPoolConnectorScheduler(KvCacheConnectorScheduler):
         ready = pool.manager.kv_pool_load_ready(request.py_request_id)
         pool.start_load(request.request_id, offer.grant, slots, ready=ready)
 
-    def start_scheduler_async_loads(self, allocation_fence) -> None:
-        """The post-allocation hook already queues the transfer for both scheduler paths.
-
-        The manager records ownership in commit_new_matched_tokens before that hook.
-        Our load thread waits on the allocation's CUDA event before writing any page.
-        """
-
     def request_reset(self, request: LlmRequest) -> None:
         self._drop(request.request_id)
 
@@ -210,9 +203,6 @@ class KvPoolConnectorWorker(KvCacheConnectorWorker):
     supports_attention_dp = True
     supports_speculative_prefill = True
 
-    def __init__(self, llm_args: TorchLlmArgs) -> None:
-        super().__init__(llm_args)
-
     def register_kv_caches(self, kv_cache_tensor) -> None:
         raise NotImplementedError("The KV pool requires the V2 cache layout")
 
@@ -245,4 +235,4 @@ class KvPoolConnectorWorker(KvCacheConnectorWorker):
         """Loads that ended without their blocks (a transfer error, an expired lease, an offer the engine could not
         honour): the engine recomputes those prefixes. The pool's stats line counts them as `recomputed`."""
         pool = local_adapter()
-        return sorted(pool.take_failed_loads()) if pool is not None else []
+        return list(pool.take_failed_loads()) if pool is not None else []
