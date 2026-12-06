@@ -241,6 +241,7 @@ _UNION_KERNEL_SPLITS = [
     (2, 1, True),
     (2, 2, True),
     (2, 8, True),
+    (3, 1, True),
     (3, 2, True),
     (4, 2, True),
     (4, 5, True),

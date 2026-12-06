@@ -114,6 +114,7 @@ l0_b200:
   # below; the other excluded sparse files have their own entries below.
   - unittest/_torch/attention --ignore=unittest/_torch/attention/multi_gpu --ignore=unittest/_torch/attention/sparse --ignore=unittest/_torch/attention/kernels/parallel_hw_agnostic
   - unittest/_torch/attention/sparse --ignore=unittest/_torch/attention/sparse/dsa --ignore=unittest/_torch/attention/sparse/deepseek_v4 --ignore=unittest/_torch/attention/sparse/test_cute_dsl_gvr_topk_decode.py --ignore=unittest/_torch/attention/sparse/msa/test_minimax_m3_sparse_attn_decode.py --ignore=unittest/_torch/attention/sparse/msa/test_msa_proxy_split.py
+  - unittest/_torch/attention/sparse/dsa/test_throwaway_topk_prefill.py::test_qwen_packed_filter_direct_matches_reference
   - unittest/_torch/pyexecutor/kv_cache/test_mixed_precision_kv_cache.py
   # Run cold-JIT MSA coverage separately from the other attention batches.
   # Cold-JIT runs take about 25 minutes; allow a 45-minute budget.

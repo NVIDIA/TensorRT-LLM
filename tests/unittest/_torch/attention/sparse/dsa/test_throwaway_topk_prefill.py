@@ -76,6 +76,7 @@ skip_not_sm100 = pytest.mark.skipif(
 CONFIGS = {
     "ds_v32": (64, 2048, 1),
     "glm_5_3": (32, 2048, 1),
+    "glm_5_3_flash": (32, 512, 1),
     "dsv4_flash": (64, 512, 4),
     "dsv4_pro": (64, 1024, 4),
     # Qwen3.8-Flash-Next: FP8, fixed weights 128 ** -0.5 and unit key scales (kernel contract)
@@ -421,6 +422,68 @@ def test_matches_reference_other_configs(config, qkv, num_q, kv_prefix):
 
 
 @skip_not_sm100
+def test_glm_short_context_uses_fp8_fulltile_filter(monkeypatch):
+    from tensorrt_llm._torch.attention.kernels.blackwell.throwaway_topk.prefill import (
+        fp8_glmfull_fulltile_filter,
+        safe_filter_compile,
+    )
+
+    compiled_kernels = []
+    compile_kernel = safe_filter_compile.cute.compile
+
+    def record_compile(kernel, *args, **kwargs):
+        compiled_kernels.append(kernel)
+        return compile_kernel(kernel, *args, **kwargs)
+
+    safe_filter_compile.compile_filter.cache_clear()
+    monkeypatch.setattr(safe_filter_compile.cute, "compile", record_compile)
+    runner = ThrowawayPrefillTopK(
+        n_heads=32,
+        index_topk=2048,
+        compress_ratio=1,
+        max_context_length=24576,
+        device=torch.device("cuda"),
+        qkv_dtype="fp8",
+    )
+    _check("glm_5_3", 256, 4096, seed=23, runner=runner)
+    assert any(
+        isinstance(kernel, fp8_glmfull_fulltile_filter.FP8PrefillMQALogitsKernel)
+        for kernel in compiled_kernels
+    )
+
+
+@skip_not_sm100
+def test_mxfp4_uses_queue_recovery_kernel(monkeypatch):
+    from tensorrt_llm._torch.attention.kernels.blackwell.throwaway_topk.prefill import (
+        fp4_queue_recovery,
+        queue_recovery_compile,
+    )
+
+    compiled_kernels = []
+    compile_kernel = queue_recovery_compile.cute.compile
+
+    def record_compile(kernel, *args, **kwargs):
+        compiled_kernels.append(kernel)
+        return compile_kernel(kernel, *args, **kwargs)
+
+    queue_recovery_compile._compile_gemm.cache_clear()
+    monkeypatch.setattr(queue_recovery_compile.cute, "compile", record_compile)
+    runner = ThrowawayPrefillTopK(
+        n_heads=64,
+        index_topk=2048,
+        compress_ratio=1,
+        max_context_length=16384,
+        device=torch.device("cuda"),
+        qkv_dtype="mxfp4",
+    )
+    _check("ds_v32", 256, 4096, qkv="mxfp4", seed=24, runner=runner)
+    assert any(
+        isinstance(kernel, fp4_queue_recovery.FP4PrefillMQALogitsKernel)
+        for kernel in compiled_kernels
+    )
+
+
+@skip_not_sm100
 @pytest.mark.parametrize("qkv", ["fp8", "mxfp4"])
 @pytest.mark.parametrize("config", ["ds_v32", "glm_5_3", "dsv4_flash", "dsv4_pro"])
 def test_top_k_boundary(config, qkv):
@@ -441,6 +504,42 @@ def test_matches_reference_qwen():
 def test_qwen_top_k_boundary():
     for num_q, prefix in _boundary_cases("qwen"):
         _check("qwen", num_q, prefix, seed=15, max_context_length=32768)
+
+
+@skip_not_sm100
+def test_qwen_packed_filter_direct_matches_reference():
+    """The direct H4 Qwen API selects valid indices across the K512 boundary."""
+    from tensorrt_llm._torch.attention.kernels.blackwell.throwaway_topk.api import ThrowawayTopK
+
+    num_q, kv_prefix, top_k = 8, 2040, 512
+    inputs = _make_inputs("qwen", num_q, kv_prefix, seed=16)
+    starts = torch.zeros((num_q,), dtype=torch.int32, device="cuda")
+    ends = _causal_ends(num_q, kv_prefix, CONFIGS["qwen"][2]).int()
+    op = ThrowawayTopK(
+        inputs.q,
+        inputs.k,
+        inputs.weights,
+        starts,
+        ends,
+        k_scale=inputs.k_scale,
+        top_k=top_k,
+        logits_dtype=torch.float32,
+        model_config=QWEN_MODEL_CONFIG,
+        math_mode="relu_fast",
+        compression_ratio=CONFIGS["qwen"][2],
+    )
+
+    out = op.run()
+    torch.cuda.synchronize()
+
+    _assert_valid_topk(
+        out,
+        inputs,
+        ends,
+        top_k,
+        "direct Qwen H4 FP8 packed filter",
+        starts=starts,
+    )
 
 
 @skip_not_sm100
@@ -758,6 +857,42 @@ def test_warmup_builds_the_kernels_before_the_first_chunk(monkeypatch, config, q
 
     monkeypatch.setattr(runner._wrapper, "prepare_pool", prepare_pool)
     _check(config, 256, 12288, qkv=qkv, seed=41, runner=runner)
+
+
+@skip_not_sm100
+def test_h32_mxfp4_short_recovery_matches_reference():
+    """GLM-5.3-Flash short-context recovery selects valid exact Top-K indices."""
+    from tensorrt_llm._torch.attention.kernels.blackwell.throwaway_topk.api import ThrowawayTopK
+
+    num_q, kv_prefix, top_k = 8, 4088, 512
+    inputs = _make_inputs("glm_5_3_flash", num_q, kv_prefix, seed=50, qkv="mxfp4")
+    starts = torch.zeros((num_q,), dtype=torch.int32, device="cuda")
+    ends = _causal_ends(num_q, kv_prefix, 1).int()
+    op = ThrowawayTopK(
+        inputs.q,
+        inputs.k,
+        inputs.weights,
+        starts,
+        ends,
+        k_scale=inputs.k_scale,
+        q_scale=inputs.q_scale,
+        top_k=top_k,
+        logits_dtype=torch.float32,
+        model_config="GLM-5.3-Flash",
+        math_mode="relu_fast",
+    )
+
+    out = op.run()
+    torch.cuda.synchronize()
+
+    _assert_valid_topk(
+        out,
+        inputs,
+        ends,
+        top_k,
+        "GLM-5.3-Flash H32 MXFP4 short recovery",
+        starts=starts,
+    )
 
 
 @skip_not_sm100

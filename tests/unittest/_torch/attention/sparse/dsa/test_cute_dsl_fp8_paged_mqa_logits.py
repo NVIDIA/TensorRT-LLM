@@ -153,6 +153,53 @@ def _generate_test_data(
 
 
 @skip_not_sm100
+def test_cute_dsl_fp8_paged_mqa_logits_cold_compile_traces_kernel(monkeypatch):
+    """A cache miss traces the kernel body and produces the reference logits."""
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import \
+        CuteDSLPagedMQALogitsRunner
+    from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
+
+    monkeypatch.setattr(CuteDSLPagedMQALogitsRunner, "kernel_cache", {})
+    data = _generate_test_data(
+        batch_size=1,
+        next_n=1,
+        num_heads=16,
+        head_dim=128,
+        block_kv=128,
+        avg_context_len=128,
+        max_model_len=128,
+        use_int_data=True,
+    )
+    num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+    schedule_meta = get_paged_mqa_logits_metadata(
+        data["context_lens"].unsqueeze(-1), 64, num_sms
+    )
+    expected = paged_mqa_logits_quantized(
+        data["q_fp8"],
+        data["kv_fp8"],
+        data["kv_scales"],
+        data["weights"],
+        data["context_lens"],
+        data["block_table"],
+        data["max_model_len"],
+        data["block_kv"],
+    )
+
+    actual = torch.ops.trtllm.cute_dsl_fp8_paged_mqa_logits(
+        data["q_fp8"],
+        data["kv_fused"],
+        data["weights"],
+        data["context_lens"],
+        data["block_table"],
+        schedule_meta,
+        data["max_model_len"],
+    )
+
+    assert len(CuteDSLPagedMQALogitsRunner.kernel_cache) == 1
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@skip_not_sm100
 @pytest.mark.parametrize("batch_size", [1, 4, 32])
 @pytest.mark.parametrize("next_n", [1, 2, 3, 4])
 @pytest.mark.parametrize("num_heads", [64])
