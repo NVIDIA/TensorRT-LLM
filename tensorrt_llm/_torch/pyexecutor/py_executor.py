@@ -7870,11 +7870,12 @@ class PyExecutor:
             num_pending_request_id_releases=len(
                 self._pending_request_id_releases) +
             len(self._cp_ready_request_id_releases) +
-            len(getattr(self, "_overlap_deferred_request_id_releases", {})) +
-            int(not self.active_requests
-                and bool(getattr(self, "_overlap_request_id_holds", {}))),
+            len(getattr(self, "_overlap_deferred_request_id_releases", {})),
             local_request_id_releases=(tuple(self._pending_request_id_releases)
-                                       if self.dist.cp_size > 1 else ()))
+                                       if self.dist.cp_size > 1 else ()),
+            num_retiring_request_id_holds=int(
+                not self.active_requests
+                and bool(getattr(self, "_overlap_request_id_holds", {}))))
         any_error = any(vector[0] > 0 for vector in vectors)
         any_timeout = any(vector[2] > 0 for vector in vectors)
 
@@ -11299,14 +11300,14 @@ class PyExecutor:
                     len(self._pending_request_id_releases) +
                     len(self._cp_ready_request_id_releases) + len(
                         getattr(self, "_overlap_deferred_request_id_releases",
-                                {})) +
-                    int(not active_requests and bool(
-                        getattr(self, "_overlap_request_id_holds", {}))) +
-                    (len(self._cp_retired_request_ids)
-                     if self.dist.cp_size > 1 else 0),
+                                {})) + (len(self._cp_retired_request_ids)
+                                        if self.dist.cp_size > 1 else 0),
                     local_request_id_releases=(tuple(
                         self._pending_request_id_releases) if self.dist.cp_size
-                                               > 1 else ()))
+                                               > 1 else ()),
+                    num_retiring_request_id_holds=int(
+                        not active_requests and bool(
+                            getattr(self, "_overlap_request_id_holds", {}))))
                 if remote_tail_adp:
                     self._select_remote_tail_phase(all_rank_states, context_ids,
                                                    generation_ids)

@@ -275,7 +275,7 @@ def test_loop_head_steady_state_is_one_gather_and_stashes_rank_states():
         assert all(isinstance(s, RankState) for s in states)
 
 
-def test_loop_head_held_lane_shares_retirement_hint():
+def test_loop_head_held_lane_shares_retiring_work_without_retirement_vote():
     group = _FakeGroup(2)
     executors = [_make_executor(group, rank, active_requests=[]) for rank in range(2)]
     batch = ScheduledRequests()
@@ -286,13 +286,11 @@ def test_loop_head_held_lane_shares_retirement_hint():
 
     for rank, engine in enumerate(executors):
         assert group.ops[rank] == ["allgather_ints"]
-        pending_hints = [
-            state.num_pending_request_id_releases for state in engine._prefetched_rank_states
-        ]
-        assert pending_hints == [
-            0,
-            1,
-        ]
+        retiring_work = [state.num_retiring_requests for state in engine._prefetched_rank_states]
+        assert retiring_work == [0, 1]
+        assert all(
+            state.num_pending_request_id_releases == 0 for state in engine._prefetched_rank_states
+        )
 
 
 def test_loop_head_error_vote_runs_legacy_handler_on_every_rank():

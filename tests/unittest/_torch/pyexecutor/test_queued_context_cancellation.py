@@ -736,29 +736,31 @@ def test_adp_held_lane_shares_idle_decision_before_transfer_poll() -> None:
         engine.num_fetch_requests_cur_rank = 0
         engine.executor_request_queue.get_from_request_queue = Mock(return_value=[])
         engine.request_broadcaster = Mock()
-        if rank == 0:
-            engine.request_broadcaster.broadcast.side_effect = lambda requests, **kwargs: requests
-        else:
-            engine.request_broadcaster.broadcast.return_value = [
-                RequestQueueItem(REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID)
-            ]
+        engine.request_broadcaster.broadcast.return_value = []
 
-    shared_states = [RankState(rank=0), RankState(rank=1, num_pending_request_id_releases=1)]
+    shared_states = [RankState(rank=0), RankState(rank=1, num_retiring_requests=1)]
     root.adp_router.gather_all_rank_states.return_value = shared_states
     peer.adp_router.gather_all_rank_states.return_value = shared_states
     assert peer._fetch_new_requests(peer.waiting_queue, []) == []
     peer_hint = peer.adp_router.gather_all_rank_states.call_args.kwargs[
-        "num_pending_request_id_releases"
+        "num_retiring_request_id_holds"
     ]
     assert peer_hint == 1
     assert root._fetch_new_requests(root.waiting_queue, []) == []
     root_hint = root.adp_router.gather_all_rank_states.call_args.kwargs[
-        "num_pending_request_id_releases"
+        "num_retiring_request_id_holds"
     ]
     assert root_hint == 0
     for engine in (root, peer):
         engine.dist.tp_allreduce.assert_not_called()
-        engine.dist.pp_allgather.assert_called_once()
+        engine.dist.pp_allgather.assert_not_called()
+        assert (
+            engine.adp_router.gather_all_rank_states.call_args.kwargs[
+                "num_pending_request_id_releases"
+            ]
+            == 0
+        )
+        assert engine.request_broadcaster.broadcast.call_args.args[0] == []
         assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
 
 
@@ -1052,7 +1054,7 @@ def test_cp_partial_retirement_uses_the_same_fetch_on_both_ranks(executor: PyExe
         if cp_rank == 0:
             leader_row.append(local_row.copy())
             other_row = local_row.copy()
-            other_row[2] = 0
+            other_row[3] = 0
             return np.asarray([local_row, other_row])
         assert leader_row
         return np.asarray([leader_row[-1], local_row])
@@ -1286,12 +1288,12 @@ def test_cp_inline_retirement_releases_id_only_after_both_owners_report(
     inline_rounds = []
 
     def gather_inline_releases(row):
-        inline_rounds.append((row[3], len(other._pending_request_id_releases)))
+        inline_rounds.append((row[4], len(other._pending_request_id_releases)))
         other_row = np.zeros_like(row)
-        other_row[5::2] = -1
-        other_row[2:4] = len(other._pending_request_id_releases)
+        other_row[6::2] = -1
+        other_row[3:5] = len(other._pending_request_id_releases)
         if other._pending_request_id_releases:
-            other_row[4] = other._pending_request_id_releases[0][0]
+            other_row[5] = other._pending_request_id_releases[0][0]
         return np.asarray([row, other_row])
 
     executor.dist.cp_allgather_int64 = gather_inline_releases

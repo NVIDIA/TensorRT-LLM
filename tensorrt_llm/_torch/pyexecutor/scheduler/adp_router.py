@@ -395,6 +395,7 @@ class ADPRouter(ABC):
         iter_stats_enabled: bool = False,
         num_pending_request_id_releases: int = 0,
         local_request_id_releases: tuple[tuple[int, int | None], ...] = (),
+        num_retiring_request_id_holds: int = 0,
     ) -> list[RankState]:
         """Build local RankState, allgather across DP ranks, return all states.
 
@@ -428,6 +429,9 @@ class ADPRouter(ABC):
                 exchange; CP replicas combine this count before deciding intake.
             local_request_id_releases: Ready-to-send records piggybacked on the
                 existing CP load exchange when their IDs fit int64.
+            num_retiring_request_id_holds: Outstanding batch holds on a rank
+                without active requests; these keep intake live without requesting
+                a retirement exchange.
         """
         local_state = self._build_local_rank_state(
             active_requests,
@@ -439,6 +443,7 @@ class ADPRouter(ABC):
             connector_poll_failed,
             num_pending_request_id_releases,
             local_request_id_releases,
+            num_retiring_request_id_holds,
         )
         serialized = local_state.serialize(include_kv_cache_load)
         if iter_stats_enabled:
@@ -462,6 +467,7 @@ class ADPRouter(ABC):
         num_pending_new_requests: int = 0,
         num_pending_request_id_releases: int = 0,
         local_request_id_releases: tuple[tuple[int, int | None], ...] = (),
+        num_retiring_request_id_holds: int = 0,
     ) -> tuple[list[RankState], list[list[int]]]:
         """``gather_all_rank_states`` with extra per-rank ints on the same allgather.
 
@@ -480,6 +486,7 @@ class ADPRouter(ABC):
             num_pending_new_requests,
             num_pending_request_id_releases=num_pending_request_id_releases,
             local_request_id_releases=local_request_id_releases,
+            num_retiring_request_id_holds=num_retiring_request_id_holds,
         )
         state_ints = local_state.serialize(include_kv_cache_load)
         width = len(state_ints)
@@ -499,6 +506,7 @@ class ADPRouter(ABC):
         connector_poll_failed: bool = False,
         num_pending_request_id_releases: int = 0,
         local_request_id_releases: tuple[tuple[int, int | None], ...] = (),
+        num_retiring_request_id_holds: int = 0,
     ) -> RankState:
         if self.exclude_retiring_requests:
             active_requests_for_overlap = build_active_requests_for_overlap(active_requests)
@@ -507,7 +515,7 @@ class ADPRouter(ABC):
             active_requests_for_overlap = active_requests
             num_retiring_requests = 0
         local_state = self.create_rank_state(active_requests_for_overlap, new_requests or [])
-        local_state.num_retiring_requests = num_retiring_requests
+        local_state.num_retiring_requests = num_retiring_requests + num_retiring_request_id_holds
         local_state.copy_iter_stats_from(iter_stats_payload)
         local_state.num_pending_new_requests = num_pending_new_requests
         if forward_work is not None:
@@ -541,7 +549,7 @@ class ADPRouter(ABC):
         local_state: RankState,
         local_request_id_releases: tuple[tuple[int, int | None], ...],
     ) -> None:
-        """Synchronize CP retirement hints and helix routing loads.
+        """Synchronize CP retirement liveness and helix routing loads.
 
         The CP ranks of one DP group must pop and route the same new requests.
         If they route a request to different DP ranks, it never passes
@@ -572,6 +580,7 @@ class ADPRouter(ABC):
             [
                 local_state.num_active_requests,
                 local_state.num_active_tokens,
+                local_state.num_retiring_requests,
                 local_state.num_pending_request_id_releases,
                 len(local_request_id_releases) if fits_inline else -1,
                 *encoded,
@@ -581,17 +590,18 @@ class ADPRouter(ABC):
             max_requests, max_tokens = states_per_cp_rank[:, :2].max(axis=0)
             local_state.num_active_requests = int(max_requests)
             local_state.num_active_tokens = int(max_tokens)
-        local_state.num_pending_request_id_releases = int(states_per_cp_rank[:, 2].max())
-        if (states_per_cp_rank[:, 3] < 0).any():
+        local_state.num_retiring_requests = int(states_per_cp_rank[:, 2].max())
+        local_state.num_pending_request_id_releases = int(states_per_cp_rank[:, 3].max())
+        if (states_per_cp_rank[:, 4] < 0).any():
             self._cp_request_id_releases = None
         else:
             self._cp_request_id_releases = tuple(
                 tuple(
                     (
-                        int(row[4 + 2 * index]),
-                        None if row[5 + 2 * index] == -1 else int(row[5 + 2 * index]),
+                        int(row[5 + 2 * index]),
+                        None if row[6 + 2 * index] == -1 else int(row[6 + 2 * index]),
                     )
-                    for index in range(int(row[3]))
+                    for index in range(int(row[4]))
                 )
                 for row in states_per_cp_rank
             )

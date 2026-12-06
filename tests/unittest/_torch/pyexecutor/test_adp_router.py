@@ -100,7 +100,7 @@ def _as_state_payload(values):
     return np.asarray(values, dtype=np.int64)
 
 
-def _cp_rank_row(requests=0, tokens=0, pending=0, releases=()):
+def _cp_rank_row(requests=0, tokens=0, pending=0, releases=(), retiring=0):
     fits_inline = len(releases) <= 32 and all(
         0 <= request_id < 1 << 63 and (parent is None or 0 <= parent < 1 << 63)
         for request_id, parent in releases
@@ -112,7 +112,7 @@ def _cp_rank_row(requests=0, tokens=0, pending=0, releases=()):
         for value in (request_id, -1 if parent is None else parent)
     ]
     values.extend([0, -1] * (32 - len(values) // 2))
-    return [requests, tokens, pending, len(releases) if fits_inline else -1, *values]
+    return [requests, tokens, retiring, pending, len(releases) if fits_inline else -1, *values]
 
 
 def _assert_allgathered_state(dist, expected_values):
@@ -1071,6 +1071,28 @@ class TestDefaultADPRouter:
             pending_by_group.append(group)
 
         assert pending_by_group == [[0, 1], [0, 1]]
+
+    @pytest.mark.parametrize("has_cp_helix", [False, True])
+    def test_cp_held_lane_shares_retiring_work_without_retirement_vote(
+        self, has_cp_helix: bool
+    ) -> None:
+        for cp_rank in range(2):
+            dist = _mock_dist(tp_rank=0, tp_size=2, has_cp_helix=has_cp_helix)
+            dist.cp_size = 2
+            dist.cp_allgather_int64.return_value = np.array(
+                [_cp_rank_row(), _cp_rank_row(retiring=1)]
+            )
+            dist.tp_allgather_int64.side_effect = lambda payload: np.asarray([payload])
+
+            [state] = DefaultADPRouter(dist=dist).gather_all_rank_states(
+                [], num_retiring_request_id_holds=int(cp_rank == 1)
+            )
+
+            dist.cp_allgather_int64.assert_called_once_with(
+                _cp_rank_row(retiring=int(cp_rank == 1))
+            )
+            assert state.num_retiring_requests == 1
+            assert state.num_pending_request_id_releases == 0
 
     @pytest.mark.parametrize("helix", [False, True])
     def test_cp_retirements_share_load_exchange_without_an_object_gather(self, helix):
