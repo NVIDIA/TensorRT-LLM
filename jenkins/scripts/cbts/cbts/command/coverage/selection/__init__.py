@@ -20,6 +20,7 @@ import click
 from cbts.command.coverage.selection import artifact as _artifact
 from cbts.command.coverage.selection import audit as _audit
 from cbts.command.coverage.selection import explain as _explain
+from cbts.command.coverage.selection import native_explain as _native_explain
 
 
 @click.group("selection")
@@ -30,3 +31,4 @@ def group() -> None:
 group.add_command(_artifact.main)
 group.add_command(_audit.main)
 group.add_command(_explain.main)
+group.add_command(_native_explain.main)

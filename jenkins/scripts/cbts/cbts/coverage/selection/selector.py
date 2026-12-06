@@ -21,12 +21,25 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from cbts.blocks import ALWAYS_RUN_STAGE_PREFIX
+from cbts.coverage.selection.native_change_analysis import is_native_path
+from cbts.coverage.selection.native_selection import (
+    DEFAULT_NATIVE_MODE,
+    NATIVE_OFF,
+    UNCHANGED_SINCE_DB,
+    NativeCaps,
+    NativeFileImpact,
+    NativeSelectionMixin,
+    default_no_data_policy,
+)
 from cbts.coverage.selection.pytest_change_analysis import PytestImpactIndex
 from cbts.coverage.selection.python_change_analysis import (
     ImportTarget,
     PythonChangeFacts,
     analyze_python_changes,
     import_executed_qualnames,
+    import_time_qualnames,
+    local_call_graph,
     qualnames_for_lines,
 )
 from cbts.coverage.selection.touch_db import (
@@ -64,14 +77,15 @@ class CoverageResult:
     caller_bounded_funcs: list[str] = field(default_factory=list)
     # residual file the forge API returned no patch for (binary / rename / oversized); declines
     no_diff_files: list[str] = field(default_factory=list)
+    native_files: dict[str, NativeFileImpact] = field(default_factory=dict)
 
 
-# Fallback for a changed function with no DB rows: whole file / its importers / nothing.
-NO_DATA_POLICIES = ("file", "importers", "ignore")
+# Fallback for a changed function with no DB rows: whole file / non-import functions / importers / nothing.
+NO_DATA_POLICIES = ("file", "functions", "importers", "ignore")
 DEFAULT_NO_DATA_POLICY = "file"
 
 
-class CoverageSelector:
+class CoverageSelector(NativeSelectionMixin):
     def __init__(
         self,
         db: TouchDB,
@@ -81,7 +95,12 @@ class CoverageSelector:
         launch_markers: tuple[tuple[str, str], ...] = _LAUNCH_MARKERS,
         min_funcs: int = _MIN_FUNCS,
         untrusted_stage_markers: tuple[str, ...] = _UNTRUSTED_STAGE_MARKERS,
-        no_data_policy: str = DEFAULT_NO_DATA_POLICY,
+        no_data_policy: str | None = None,
+        native_mode: str = DEFAULT_NATIVE_MODE,
+        collection_commit: str | None = None,
+        native_index=None,
+        python_bridge=None,
+        caps: NativeCaps | None = None,
         read_source: Callable[[str], str | None] | None = None,
         external_references: Callable[[str, set[str]], set[str]] | None = None,
         external_reference_paths: Callable[[str, set[str]], dict[str, set[str]]] | None = None,
@@ -92,9 +111,16 @@ class CoverageSelector:
         self._launch_markers = launch_markers
         self._min_funcs = min_funcs
         self._untrusted_stage_markers = untrusted_stage_markers
-        self._no_data_policy = no_data_policy
+        self._no_data_policy = no_data_policy or default_no_data_policy(native_mode)
         # Defaults to the checkout; callers explaining a past commit inject their own.
         self._read_source = read_source or self._read_head
+        self._init_native(
+            native_mode=native_mode,
+            collection_commit=collection_commit,
+            native_index=native_index,
+            python_bridge=python_bridge,
+            caps=caps,
+        )
         if external_references is None and external_reference_paths is None:
             reference_index = RepositoryReferenceIndex(self.repo_root)
             self._external_references = reference_index.external_references
@@ -179,7 +205,13 @@ class CoverageSelector:
                 pre_source=reconstruct_diff_pre_image(source, diff),
             )
             if pytest_reason:
-                return impacted, sorted(no_data), sorted(caller_bounded), no_diff, pytest_reason
+                return (
+                    impacted,
+                    sorted(no_data),
+                    sorted(caller_bounded),
+                    no_diff,
+                    pytest_reason,
+                )
             if dependencies.new_class_bindings:
                 # Every method of an added data class is reached through a
                 # consumer of that new class binding. Its declaration has no
@@ -201,7 +233,13 @@ class CoverageSelector:
                             f"import-executed change, no sound bound: {path}::{qualname} "
                             f"({dependencies.limitation})"
                         )
-                        return impacted, sorted(no_data), sorted(caller_bounded), no_diff, why
+                        return (
+                            impacted,
+                            sorted(no_data),
+                            sorted(caller_bounded),
+                            no_diff,
+                            why,
+                        )
                     if not import_resolved:
                         target_tests, target_limitation = self._import_target_impact(
                             cf,
@@ -289,7 +327,11 @@ class CoverageSelector:
                                         )
                                     impacted |= external_tests
                             tests, bounded, limitation = self._qualname_impact(
-                                cf, consumer, dependencies, allow_caller_bound=True
+                                cf,
+                                consumer,
+                                dependencies,
+                                allow_caller_bound=True,
+                                source=source,
                             )
                             if limitation:
                                 return (
@@ -301,24 +343,47 @@ class CoverageSelector:
                                 )
                             impacted |= tests
                             if not self.db.tests_touching_func(cf, consumer):
-                                no_data.add(f"{cf}::{consumer}")
-                                if bounded:
-                                    caller_bounded.add(f"{cf}::{consumer}")
+                                if self._skip_unchanged_no_row and self._unchanged_since_collection(
+                                    cf, consumer, source
+                                ):
+                                    no_data.add(f"{cf}::{consumer}{UNCHANGED_SINCE_DB}")
+                                else:
+                                    no_data.add(f"{cf}::{consumer}")
+                                    if bounded:
+                                        caller_bounded.add(f"{cf}::{consumer}")
                         import_resolved = True
                     continue
                 tests, bounded, limitation = self._qualname_impact(
                     cf,
                     qualname,
                     dependencies,
-                    allow_caller_bound=qualname in dependencies.binding_consumers,
+                    allow_caller_bound=(
+                        qualname in dependencies.binding_consumers
+                        or (
+                            self.native_mode != NATIVE_OFF
+                            and (not dependencies.limitation or import_resolved)
+                        )
+                    ),
+                    source=source,
                 )
                 if limitation:
-                    return impacted, sorted(no_data), sorted(caller_bounded), no_diff, limitation
+                    return (
+                        impacted,
+                        sorted(no_data),
+                        sorted(caller_bounded),
+                        no_diff,
+                        limitation,
+                    )
                 impacted |= tests
                 if not self.db.tests_touching_func(cf, qualname):
-                    no_data.add(f"{cf}::{qualname}")
-                    if bounded:
-                        caller_bounded.add(f"{cf}::{qualname}")
+                    if self._skip_unchanged_no_row and self._unchanged_since_collection(
+                        cf, qualname, source
+                    ):
+                        no_data.add(f"{cf}::{qualname}{UNCHANGED_SINCE_DB}")
+                    else:
+                        no_data.add(f"{cf}::{qualname}")
+                        if bounded:
+                            caller_bounded.add(f"{cf}::{qualname}")
         return impacted, sorted(no_data), sorted(caller_bounded), no_diff, None
 
     def _external_reference_names(self, path: str, names: set[str]) -> set[str]:
@@ -476,7 +541,10 @@ class CoverageSelector:
             prefix = "import target" if require_function else "old import target"
             return None, f"{prefix} is not a {kind}: {target_path}::{target.name}"
         if require_function and target.name not in functions:
-            return None, f"import target is not a static function: {target_path}::{target.name}"
+            return (
+                None,
+                f"import target is not a static function: {target_path}::{target.name}",
+            )
         return (canon(target_path), target.name), None
 
     def _qualname_impact(
@@ -486,23 +554,81 @@ class CoverageSelector:
         dependencies: PythonChangeFacts,
         *,
         allow_caller_bound: bool = False,
+        source: str | None = None,
     ) -> tuple[set[str], bool, str | None]:
         """Return tests, whether local callers bounded them, and any decline reason."""
         tests = self.db.tests_touching_func(cf, qualname)
         if tests:
             return tests, False, None
+        if (
+            self.native_mode != NATIVE_OFF
+            and "<locals>" in qualname
+            and not self.db.records_closures
+            and self.db.file_has_touch_rows(cf)
+        ):
+            return self.db.tests_touching_file(cf), False, None
+        if self._skip_unchanged_no_row and self._unchanged_since_collection(cf, qualname, source):
+            return set(), False, None
         if allow_caller_bound:
-            caller_tests, limitation = self._caller_bound(
-                cf,
-                qualname,
-                dependencies.callers,
-                dependencies.callable_escapes,
-                set(),
+            strict = qualname in dependencies.binding_consumers
+            callers = dependencies.callers
+            escapes = dependencies.callable_escapes
+            if not strict and self.native_mode != NATIVE_OFF and source is not None:
+                lcg = local_call_graph(source)
+                if lcg is not None:
+                    callers, escapes = lcg
+            ext_ref = bool(
+                not strict
+                and self.native_mode != NATIVE_OFF
+                and "." not in qualname
+                and callers.get(qualname)
+                and self._external_reference_names(cf, {qualname})
             )
+            caller_tests, limitation = (
+                (None, None)
+                if ext_ref
+                else self._caller_bound(
+                    cf,
+                    qualname,
+                    callers,
+                    escapes,
+                    set(),
+                    strict=strict,
+                )
+            )
+            if caller_tests is not None:
+                if not strict and self.native_mode != NATIVE_OFF:
+                    caller_tests = caller_tests | self._compile_compensation(cf)
+                return caller_tests, True, None
+            if self.native_mode != NATIVE_OFF and not self.db.file_has_touch_rows(cf):
+                _, bridge = self._ensure_native_tools()
+                candidate_quals = {qualname} | set(callers.get(qualname, ()))
+                cross_tests, _ = self._cross_module_caller_impact(
+                    cf, candidate_quals, getattr(self, "_all_changed", set()), bridge
+                )
+                if cross_tests is not None:
+                    if self._external_reference_paths is not None:
+                        ext_paths = self._external_reference_paths(cf, {qualname.partition(".")[0]})
+                        test_ext = {
+                            k: {p for p in v if p.startswith("tests/")}
+                            for k, v in ext_paths.items()
+                            if any(p.startswith("tests/") for p in v)
+                        }
+                        if test_ext:
+                            ext_t, ext_lim = self._external_test_impact(test_ext)
+                            if ext_lim:
+                                return (
+                                    set(),
+                                    False,
+                                    f"zero-touch residual file (new/uninstrumented): {cf}",
+                                )
+                            cross_tests |= ext_t
+                    return cross_tests, True, None
+                return set(), False, f"zero-touch residual file (new/uninstrumented): {cf}"
             if limitation:
                 return set(), False, limitation
-            if caller_tests is not None:
-                return caller_tests, True, None
+        if not self.db.file_has_touch_rows(cf):
+            return set(), False, f"zero-touch residual file (new/uninstrumented): {cf}"
         return self._no_data_fallback(cf), False, None
 
     def _caller_bound(
@@ -512,6 +638,8 @@ class CoverageSelector:
         callers: dict[str, set[str]],
         caller_escapes: set[str],
         visiting: set[str],
+        *,
+        strict: bool = True,
     ) -> tuple[set[str] | None, str | None]:
         """Resolve every local direct-caller branch to a qualname with DB rows."""
         if qualname in visiting or qualname in caller_escapes or not callers.get(qualname):
@@ -523,10 +651,15 @@ class CoverageSelector:
             if tests:
                 bound |= tests
                 continue
-            if self._external_reference_names(cf, {caller}):
-                return None, f"import-derived caller has external reference(s): {cf}::{caller}"
+            if ("." not in caller or strict) and self._external_reference_names(cf, {caller}):
+                if strict:
+                    return (
+                        None,
+                        f"import-derived caller has external reference(s): {cf}::{caller}",
+                    )
+                return None, None
             transitive, limitation = self._caller_bound(
-                cf, caller, callers, caller_escapes, visiting
+                cf, caller, callers, caller_escapes, visiting, strict=strict
             )
             if transitive is None:
                 return None, limitation
@@ -537,6 +670,10 @@ class CoverageSelector:
         """Tests to force-run for a changed function the DB never captured."""
         if self._no_data_policy == "file":
             return self.db.tests_touching_file(cf)
+        if self._no_data_policy == "functions":
+            src = self._collection_source(cf) if self.collection_commit else self._read_source(cf)
+            excl = import_time_qualnames(src) if src is not None else {"<module>"}
+            return self.db.tests_touching_functions(cf, excl) | self._compile_compensation(cf)
         if self._no_data_policy == "importers":
             return self.db.tests_touching_func(cf, "<module>")
         return set()
@@ -553,22 +690,63 @@ class CoverageSelector:
         diffs: dict[str, str],
         *,
         selection_diffs: dict[str, str] | None = None,
+        changed_files: set[str] | None = None,
     ) -> CoverageResult:
         """Resolve impact from raw source images and optional executable selection diffs."""
-        for path in residual_files:
+        if self.native_mode != NATIVE_OFF:
+            native_list = [p for p in residual_files if is_native_path(p)]
+            py_list = [p for p in residual_files if not is_native_path(p)]
+        else:
+            native_list = []
+            py_list = list(residual_files)
+
+        all_changed = changed_files if changed_files is not None else set(residual_files)
+        self._all_changed = all_changed
+        native_out = self.native_impact(native_list, diffs, all_changed) if native_list else {}
+
+        for path in py_list:
             if not path.endswith(".py"):
-                return CoverageResult(ok=False, reason=f"non-Python residual file: {path}")
-            cf = canon(path)
-            if not self.db.file_has_touch_rows(cf):
                 return CoverageResult(
-                    ok=False, reason=f"zero-touch residual file (new/uninstrumented): {path}"
+                    ok=False,
+                    reason=f"non-Python residual file: {path}",
+                    native_files=native_out,
+                )
+            cf = canon(path)
+            if not self.db.file_has_touch_rows(cf) and self.native_mode == NATIVE_OFF:
+                return CoverageResult(
+                    ok=False,
+                    reason=f"zero-touch residual file (new/uninstrumented): {path}",
+                    native_files=native_out,
                 )
 
         impacted_tests, no_data_funcs, caller_bounded_funcs, no_diff_files, decline = (
-            self._impacted_tests(residual_files, diffs, selection_diffs)
+            self._impacted_tests(py_list, diffs, selection_diffs)
+            if py_list
+            else (set(), [], [], [], None)
         )
         if decline is not None:
-            return CoverageResult(ok=False, reason=decline, no_diff_files=no_diff_files)
+            return CoverageResult(
+                ok=False,
+                reason=decline,
+                no_diff_files=no_diff_files,
+                native_files=native_out,
+            )
+
+        for path, n_imp in native_out.items():
+            if n_imp.status == "declined":
+                return CoverageResult(
+                    ok=False,
+                    reason=f"{n_imp.category}: native change not bounded: {n_imp.reason}",
+                    no_diff_files=no_diff_files,
+                    native_files=native_out,
+                )
+            impacted_tests |= n_imp.tests
+            for nd in n_imp.no_data_consumers:
+                if nd not in no_data_funcs:
+                    no_data_funcs.append(nd)
+            for cb in n_imp.caller_bounded_consumers:
+                if cb not in caller_bounded_funcs:
+                    caller_bounded_funcs.append(cb)
 
         impacted: dict[str, set[str]] = {}
         for test in impacted_tests:
@@ -576,10 +754,23 @@ class CoverageSelector:
             if stage:
                 impacted.setdefault(stage_family(stage), set()).add(nodeid)
 
+        if any(n_imp.library_load_changed for n_imp in native_out.values()) and not any(
+            not fam.startswith(ALWAYS_RUN_STAGE_PREFIX) for fam in impacted
+        ):
+            return CoverageResult(
+                ok=False,
+                reason="native_library_load: library-load change has no GPU stage test",
+                no_diff_files=no_diff_files,
+                native_files=native_out,
+            )
+
         untrusted = self.untrusted_families()
         skippable: dict[str, set[str]] = {}
         n_untrusted = 0
-        for family, known_nodeids in self.db.known_by_family().items():
+        known_families = (
+            self._known_by_family() if self.native_mode != NATIVE_OFF else self.db.known_by_family()
+        )
+        for family, known_nodeids in known_families.items():
             imp = impacted.get(family, set())
             keep_untrusted = {n for n in known_nodeids if f"{family}/{n}" in untrusted}
             n_untrusted += len(keep_untrusted - imp)
@@ -597,4 +788,5 @@ class CoverageSelector:
             n_untrusted=n_untrusted,
             no_data_funcs=no_data_funcs,
             caller_bounded_funcs=caller_bounded_funcs,
+            native_files=native_out,
         )
