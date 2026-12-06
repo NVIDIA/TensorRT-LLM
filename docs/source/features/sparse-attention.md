@@ -485,7 +485,7 @@ sparse_attention_config:
   indexer_kv_dtype: fp8
   enable_kv_cache_offload: true
   kv_cache_offload_config:
-    gpu_cache_factor: 6.0
+    gpu_cache_factor: 2.0
 ```
 
 Enable offload only on the generation worker and use matching KV precision
@@ -496,10 +496,13 @@ single-beam generation, pipeline parallel size 1, and no speculative decoding.
 MSA fixes at 16, times local KV heads), with one additional block reserved for
 writing. A larger factor
 holds more of each request's recently selected blocks on the GPU, so fewer
-decode steps wait for host fetches, at the cost of GPU memory per request. In a
-32K-input decode benchmark on two GB300 GPUs, a factor of 6 reached a 95.5%
-sparse cache hit rate and decoded faster than the default 2.0, which reached
-86.4%. `host_history_size` optionally bounds the host history budget in bytes;
+decode steps wait for host fetches, at the cost of GPU memory per request. On a
+two-GPU GB300 generation worker with attention data parallelism, where each GPU
+holds all four of MiniMax-M3's KV heads, the default factor of 2.0 kept the
+sparse cache hit rate at about 92% from 64 concurrent requests up to the largest
+batch that fit, with NVFP4 or FP8 KV cache and a different 32K-token prompt for
+each request. `host_history_size` optionally bounds the host history budget
+in bytes;
 when unset, sizing follows the shared sparse offload memory planner. CUDA graphs
 reuse the same arena and page-table allocations across batch changes.
 
