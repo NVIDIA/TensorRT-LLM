@@ -539,6 +539,25 @@ starting with an empty selection cache. `TrtllmAttention` prepares the complete
 per-forward state, passes itself to the manager for selection, and then executes
 the selected library.
 
+Importing `tensorrt_llm._torch.flashinfer_utils` installs a narrow lock-timeout
+override for HTTP downloads of TRTLLM-Gen FMHA `checksums.txt` and
+`include/flashInferMetaInfo.h` with an expected checksum. An omitted
+`lock_timeout` becomes 600 seconds in FlashInfer's native downloader. This is a
+total bound for each lock acquisition, not an idle-progress deadline or a bound
+on the owner's HTTP transfer and retries. Every explicit timeout and all other
+download arguments retain FlashInfer's behavior. FlashInfer owns locking,
+post-lock checksum rechecks, temporary files and atomic publication.
+
+The override uses the resolved `FLASHINFER_CUBIN_DIR`, whether explicit or
+default, including when checksum checking is disabled. Ray workers can inherit
+a shared cold cache; MPI's managed per-rank workspaces avoid that sharing unless
+workspace isolation is disabled or a cache is explicitly shared. Complete
+caches and offline misses keep FlashInfer's native lookup paths. Prefer a
+pre-populated cache with `FLASHINFER_NO_DOWNLOAD=1` for offline deployments.
+The override is installed only for a downloader exposing the expected source,
+destination, checksum and lock-timeout parameters; its standalone CPU tests do
+not depend on the attention library's lifetime.
+
 Libraries with a shared JIT module can implement `Fmha.can_prewarm()` and
 `Fmha.prewarm()`. The first checks static layer, dtype and page-size eligibility
 from `FmhaPrewarmConfig`; it does not replace request-level selection.

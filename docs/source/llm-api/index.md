@@ -464,6 +464,18 @@ ranks; populate it before the multi-rank launch, either by installing the
 warm-up run, and set `FLASHINFER_NO_DOWNLOAD=1` so a missing artifact fails
 instead of being downloaded concurrently into the shared directory.
 
+For online HTTP downloads of the TRTLLM-Gen FMHA `checksums.txt` and
+`include/flashInferMetaInfo.h` that supply `expected_sha256`, TensorRT-LLM changes
+an omitted download `lock_timeout` to 600 seconds under the resolved
+`FLASHINFER_CUBIN_DIR`.
+This is a total wait for each native file-lock acquisition, not an idle timeout:
+a peer can still time out while an owner is downloading or retrying beyond that
+bound. Explicit timeouts, local mirrors, complete caches and offline lookup keep
+their native behavior. The policy also applies to cold explicit shared caches
+and when checksum checking is disabled. Omitting `expected_sha256` keeps the
+native timeout; it is different from supplying a checksum while verification
+is disabled.
+
 ## Tips and Troubleshooting
 
 The following tips typically assist new LLM API users who are familiar with other APIs that are part of TensorRT-LLM:
