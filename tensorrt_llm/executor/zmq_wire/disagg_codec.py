@@ -167,6 +167,8 @@ def unsupported_request_reason(req: object) -> Optional[str]:
         return None
     if request_type is not None and str(request_type).lower() not in REQUEST_TYPE_TO_PHASE:
         return f"its disaggregated request_type {request_type!r} is unknown"
+    if getattr(dp, "context_cancellation_token", None) is not None:
+        return "its disaggregated_params.context_cancellation_token has no serve_engine.v1 field"
     if getattr(dp, "prompt_embeds", None) is not None:
         return "its disaggregated_params.prompt_embeds has no serve_engine.v1 field"
     signed_handoff = getattr(dp, "signed_handoff", None)
