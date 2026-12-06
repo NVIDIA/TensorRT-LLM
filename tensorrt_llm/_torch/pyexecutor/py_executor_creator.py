@@ -54,6 +54,7 @@ from ..attention.backends.fp4_mla.config import FP4_MLA_TOKENS_PER_BLOCK
 from ..attention.backends.interface import AttentionRuntimeFeatures
 from ..attention.backends.utils import get_attention_backend
 from ..distributed import Distributed
+from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from ..memory.monitor import pools as monitor_pools
 from ..memory.monitor import providers as monitor_providers
 from ..memory.monitor import settings as monitor_settings
@@ -85,6 +86,9 @@ from .py_executor import PyExecutor
 from .runtime_hooks import runtime_hooks_of
 from .scheduled_encoder_executor import ScheduledEncoderExecutor
 from .scheduler import gen_preemption
+
+if IS_FLASHINFER_AVAILABLE:
+    from ..attention.backends.flashinfer import FlashInferAttention
 
 _MLA_KV_CACHE_REUSE_SUPPORTED_SM_VERSIONS = (90, 100, 103, 107, 120, 121)
 _MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS = (90, 100, 103, 107, 120)
@@ -1024,6 +1028,18 @@ def _create_py_executor(
                                                   checkpoint_loader,
                                                   _startup_timer,
                                                   creation_metrics)
+
+    if (IS_FLASHINFER_AVAILABLE
+            and llm_args.parallel_config.to_mapping().has_cp_helix()
+            and llm_args.sparse_attention_config is None
+            and get_attention_backend(
+                llm_args.attn_backend) is FlashInferAttention):
+        if llm_args.max_beam_width not in (None, 1):
+            raise ValueError(
+                "FlashInfer HELIX generation requires beam width one")
+        if llm_args.speculative_config is not None:
+            raise ValueError(
+                "FlashInfer HELIX generation does not support speculation")
 
     garbage_collection_gen0_threshold = llm_args.garbage_collection_gen0_threshold
     lora_config = llm_args.lora_config

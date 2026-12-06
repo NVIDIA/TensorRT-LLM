@@ -118,6 +118,10 @@ class CopySite(CopySiteEnum):
     # TrtllmAttentionMetadata.
     ATTN_KV_LENS = ("attn.kv_lens", Direction.H2D)
     ATTN_PROMPT_LENS = ("attn.prompt_lens", Direction.H2D)
+    FLASHINFER_HELIX_RUNTIME = ("flashinfer.helix_runtime", Direction.H2D)
+    FLASHINFER_HELIX_WINDOW_INDICES = ("flashinfer.helix_window_indices", Direction.H2D)
+    FLASHINFER_HELIX_WINDOW_MASK = ("flashinfer.helix_window_mask", Direction.H2D)
+    FLASHINFER_HELIX_WINDOW_MASK_INDPTR = ("flashinfer.helix_window_mask_indptr", Direction.H2D)
     CSA2_STEADY_TABLE_COLUMNS = ("csa2.steady_table_columns", Direction.H2D)
     # SpecMetadata: the one-model speculative sampler's per-step Philox seeds and offsets (first read by the forward).
     SPEC_RNG_REQUEST_SEEDS = ("spec.rng_request_seeds", Direction.H2D)

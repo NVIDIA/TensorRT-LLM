@@ -641,15 +641,21 @@ class CUDAGraphRunner:
         promoted_context_request_ids: frozenset[int] = frozenset()
     ) -> List[int]:
         """Total sequence length each generation row of ``batch`` reads, as
-        ``_max_total_seq_len`` takes the longest of."""
+        ``_max_total_seq_len`` takes the longest of. Live HELIX rows use the
+        global prompt length plus the rank-invariant generated-token count;
+        warmup dummies already retain a global token vector."""
         new_tokens_device, next_draft_tokens_device = None, None
         if new_tensors_device is not None:
             new_tokens_device = new_tensors_device.new_tokens
             if isinstance(new_tensors_device, SampleStateTensorsSpec):
                 next_draft_tokens_device = new_tensors_device.next_draft_tokens
         overlap_scheduler_enabled = new_tokens_device is not None
+        has_cp_helix = self.config.mapping.has_cp_helix()
         total_seq_lens = []
         for request in batch.generation_requests:
+            num_tokens = request.max_beam_num_tokens
+            if has_cp_helix and not request.is_dummy:
+                num_tokens += request.total_input_len_cp - request.py_prompt_len
             is_spec_request = get_draft_token_length(
                 request) > 0 or next_draft_tokens_device is not None
             num_draft_tokens = self.spec_config.max_draft_len if is_spec_request else 0
@@ -663,10 +669,10 @@ class CUDAGraphRunner:
                 total_seq_len = request.context_current_position + 1
             # With overlap scheduler disabled or dummy request or not assigned to a batch,
             elif not overlap_scheduler_enabled or request.is_dummy or request.py_batch_idx is None:
-                total_seq_len = request.max_beam_num_tokens + num_draft_tokens
+                total_seq_len = num_tokens + num_draft_tokens
             # Other cases
             else:
-                total_seq_len = request.max_beam_num_tokens + num_draft_tokens + 1
+                total_seq_len = num_tokens + num_draft_tokens + 1
             total_seq_lens.append(total_seq_len)
         return total_seq_lens
 
@@ -1357,6 +1363,7 @@ class CUDAGraphRunner:
         capture_scope: Callable[
             [], contextlib.AbstractContextManager] = contextlib.nullcontext,
         record_tensor_ptrs: bool = False,
+        can_capture: Optional[Callable[[], bool]] = None,
     ) -> Any:
         """Warm up and/or capture the forward pass for a graph key.
 
@@ -1364,6 +1371,8 @@ class CUDAGraphRunner:
         forwards before it. It is entered before the stream capture begins, so
         it may switch the MoE communication timeouts. ``record_tensor_ptrs``
         records the graph's metadata tensor addresses for moved_graph_tensors().
+        ``can_capture`` agrees on backend readiness after the eager warmup and
+        before any rank enters stream capture.
         """
         batch_size = key.batch_size
         # [CUDA graph spec decode padding]
@@ -1445,6 +1454,12 @@ class CUDAGraphRunner:
 
             if self.is_warmup_only:
                 return output
+
+            if can_capture is not None and not can_capture():
+                self.graph_metadata.pop(key)
+                raise RuntimeError(
+                    "Attention metadata is not ready for CUDA graph capture "
+                    "on every rank after warmup.")
 
             graph = torch.cuda.CUDAGraph()
             # Do not keep the eager result live from this runner across graph

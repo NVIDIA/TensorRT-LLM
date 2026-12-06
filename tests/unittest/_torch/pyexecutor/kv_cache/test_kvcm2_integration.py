@@ -546,7 +546,8 @@ def _make_manager_for_cache_tier_test(
                 *,
                 token_num_upper_bound,
                 batch_size=1,
-                max_num_draft_tokens=0: MAX_SEQ_LEN
+                max_num_draft_tokens=0,
+                is_gen=False: MAX_SEQ_LEN
             ),
         ),
         patch.object(
@@ -5795,7 +5796,8 @@ def _index_mapper_capacity_for(
                 *,
                 token_num_upper_bound,
                 batch_size=1,
-                max_num_draft_tokens=0: MAX_SEQ_LEN
+                max_num_draft_tokens=0,
+                is_gen=False: MAX_SEQ_LEN
             ),
         ),
         mock_target(
@@ -6227,7 +6229,8 @@ def _native_config_with_sparse_arena(
                 *,
                 token_num_upper_bound,
                 batch_size=1,
-                max_num_draft_tokens=0: MAX_SEQ_LEN
+                max_num_draft_tokens=0,
+                is_gen=False: MAX_SEQ_LEN
             ),
         ),
         patch.object(
@@ -7589,7 +7592,8 @@ def test_offload_hands_its_host_budget_to_the_manager(monkeypatch) -> None:
                 *,
                 token_num_upper_bound,
                 batch_size=1,
-                max_num_draft_tokens=0: MAX_SEQ_LEN
+                max_num_draft_tokens=0,
+                is_gen=False: MAX_SEQ_LEN
             ),
         ),
         patch.object(
