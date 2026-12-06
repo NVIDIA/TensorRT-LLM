@@ -1003,7 +1003,8 @@ def test_submit_cleans_up_failed_enqueue(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "case", ["cancel_first", "cancel_during_prepare", "submitted", "malformed"])
+    "case",
+    ["cancel_first", "cancel_during_prepare", "auto", "strict", "malformed"])
 def test_context_token_worker_admission_and_late_cancel(case: str) -> None:
     """Use the real submit/cancel boundaries, retaining an unrelated request."""
     from tensorrt_llm.disaggregated_params import (DisaggregatedParams,
@@ -1102,6 +1103,39 @@ def test_context_token_worker_admission_and_late_cancel(case: str) -> None:
         assert worker._results == {8: "healthy"}
         assert worker._client_id_to_request_id == {8: 80}
     else:
+        from tensorrt_llm.executor.worker import _incoming_requests
+        from tensorrt_llm.executor.zmq_wire.disagg_codec import \
+            DisaggNotSupportedError
+        from tensorrt_llm.llmapi.engine_client.proxy import \
+            GenerationExecutorProxy
+
+        # Use the batched classic IPC path so the proxy must serialize the
+        # request and rank zero must decode it before checking admission.
+        sender = Mock(_closed=False)
+        queue = Mock(spec=["get", "hmac_key"], hmac_key=b"test-wire-key")
+        proxy = Mock(spec=GenerationExecutorProxy,
+                     postproc_config=None,
+                     _serve_engine_wire_mode=case,
+                     _request_sender=sender,
+                     _frontend_id=0,
+                     _wire_session_key=None,
+                     request_queue=queue)
+        if case == "strict":
+            with pytest.raises(DisaggNotSupportedError,
+                               match="context_cancellation_token"):
+                GenerationExecutorProxy._send_request(proxy, request)
+            sender.send.assert_not_called()
+            engine.enqueue_request.assert_not_called()
+            assert BaseWorker.cancel_context_cancellation(
+                worker, token) == "not_submitted"
+            return
+        assert GenerationExecutorProxy._send_request(proxy, request)
+        sender.send.assert_called_once()
+        (payload, ) = sender.send.call_args.args
+        assert isinstance(payload, bytes)
+        queue.get.side_effect = [[payload], None]
+        (request, ) = _incoming_requests(queue, serve_engine_wire_mode=case)
+        assert isinstance(request, GenerationRequest)
         BaseWorker.submit(worker, request)
         engine.enqueue_request.assert_called_once()
         envelope = engine.enqueue_request.call_args.args[0]

@@ -893,12 +893,12 @@ class GenerationExecutorProxy(GenerationExecutor):
         return self._resource_governor_queue
 
     def supports_logical_context_cancellation(self) -> bool:
-        """Report the running executor's independent context-retirement capability.
+        """Report whether this proxy can submit a cancellable CTX to its worker.
 
         Returns:
-            True only when the executor owner supports this cancellation contract.
+            True only when both the transport and the worker support the contract.
         """
-        if self.rpc_client is None:
+        if self.rpc_client is None or self._serve_engine_wire_mode == "strict":
             return False
         return self.rpc_client.supports_logical_context_cancellation().remote(
             timeout=5.0) is True

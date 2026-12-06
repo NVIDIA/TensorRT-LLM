@@ -67,6 +67,7 @@ _SCHEDULE_STYLE_NAME_TO_PROTO: dict[str, int] = {
 
 # DisaggregatedParams fields with no counterpart in the contract.
 _UNSUPPORTED_PARAM_FIELDS = (
+    "context_cancellation_token",
     "multimodal_embedding_handles",
     "multimodal_hashes",
     "mrope_position_ids_handle",
