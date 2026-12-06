@@ -12,6 +12,7 @@ DSpark with 7 draft tokens and at most 4 requests per step.
 
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -43,6 +44,10 @@ _ULL_RECIPE = (
     "vr200_kimi-k3-nvfp4-dspark_8k1k_con4_ctx12_dwdp12_"
     "gen1_helix16_moetp16ep1_eplb0_dspark7_ccb-NIXL"
 )
+_ULL_ACCURACY_RECIPE = (
+    "vr200_kimi-k3-nvfp4-dspark_accuracy_gsm8k_ctx12_dwdp12_"
+    "gen1_helix16_moetp16ep1_eplb0_dspark7_ccb-NIXL"
+)
 
 # Recipe file stem -> (context target, generation target).
 _RECIPE_TARGETS = {
@@ -59,6 +64,10 @@ _RECIPE_TARGETS = {
         "kimi_k3_nvfp4__sm_107__helix8_moeep8",
     ),
     _ULL_RECIPE: (
+        "kimi_k3_nvfp4__sm_107__tp1",
+        "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1",
+    ),
+    _ULL_ACCURACY_RECIPE: (
         "kimi_k3_nvfp4__sm_107__tp1",
         "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1",
     ),
@@ -114,6 +123,15 @@ def _worker(stem: str, role: str) -> dict:
     return yaml.safe_load((_RECIPES / f"{stem}.yaml").read_text())["worker_config"][role]
 
 
+def _recipe_env(stem: str) -> dict[str, str]:
+    env_text = (
+        yaml.safe_load((_RECIPES / f"{stem}.yaml").read_text())
+        .get("environment", {})
+        .get("worker_env_var", "")
+    )
+    return dict(item.split("=", 1) for item in shlex.split(env_text) if "=" in item)
+
+
 def _mapping(worker: dict) -> Mapping:
     """``ParallelConfig.to_mapping`` of a worker config (rank 0)."""
     tp = worker.get("tensor_parallel_size", 1)
@@ -161,7 +179,7 @@ def _route_name(model_config, llm_args) -> str:
 def test_each_recipe_role_routes_to_its_target(stem, role):
     worker = _worker(stem, role)
     expected = _RECIPE_TARGETS[stem][0 if role == "ctx" else 1]
-    args = _llm_args(worker, env_overrides={"TRTLLM_DISAGG_ROLE": role})
+    args = _llm_args(worker, env_overrides={**_recipe_env(stem), "TRTLLM_DISAGG_ROLE": role})
     assert _route_name(_model_config(_mapping(worker)), args) == expected
 
 
@@ -357,6 +375,14 @@ def _helix16_moetp16(*, moe_tp_size: int = 16, moe_ep_size: int = 1, **cp_config
     )
 
 
+def _ull_env(**extra: str) -> dict[str, str]:
+    return {
+        "TRTLLM_DISAGG_ROLE": "generation",
+        "TRTLLM_DISAGG_SHARED_DRAFT_KV": "1",
+        **extra,
+    }
+
+
 def _ull_args(**overrides):
     fields = {
         **vars(_FC12),
@@ -366,7 +392,7 @@ def _ull_args(**overrides):
         "guided_decoding_backend": None,
         "disable_overlap_scheduler": False,
         "cuda_graph_config": SimpleNamespace(batch_sizes=[1, 2, 3, 4], enable_padding=True),
-        "env_overrides": {"TRTLLM_DISAGG_ROLE": "generation"},
+        "env_overrides": _ull_env(),
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -441,7 +467,7 @@ def test_ull_declines_other_generation_steps(llm_args, match):
 
 def test_ull_accepts_a_transceiver_when_the_launcher_does_not_forward_the_role(monkeypatch):
     monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
-    args = _ull_args(env_overrides={})
+    args = _ull_args(env_overrides={"TRTLLM_DISAGG_SHARED_DRAFT_KV": "1"})
     assert _route_name(_model_config(_helix16_moetp16()), args).endswith("__helix16_moetp16ep1")
 
 
@@ -474,19 +500,38 @@ def test_ull_requires_helix_fifo_v2():
     )
 
 
+def test_ull_declines_use_cute_dsl_bf16_bmm():
+    model_config = _model_config(_helix16_moetp16())
+    assert _route_name(model_config, _ull_args(use_cute_dsl_bf16_bmm=False)).endswith(
+        "__helix16_moetp16ep1"
+    )
+    with pytest.raises(NoTarget, match="use_cute_dsl_bf16_bmm"):
+        _route_name(model_config, _ull_args(use_cute_dsl_bf16_bmm=True))
+    model_config.use_cute_dsl_bf16_bmm = True
+    with pytest.raises(NoTarget, match="use_cute_dsl_bf16_bmm"):
+        _route_name(model_config, _ull_args())
+
+
 def test_ull_declines_disabled_shared_draft_kv(monkeypatch):
     monkeypatch.delenv("TRTLLM_DISAGG_SHARED_DRAFT_KV", raising=False)
     model_config = _model_config(_helix16_moetp16())
+    with pytest.raises(NoTarget, match="TRTLLM_DISAGG_SHARED_DRAFT_KV=None"):
+        _route_name(model_config, _ull_args(env_overrides={"TRTLLM_DISAGG_ROLE": "generation"}))
     assert _route_name(
-        model_config, _ull_args(env_overrides={"TRTLLM_DISAGG_SHARED_DRAFT_KV": "1"})
+        model_config, _ull_args(env_overrides=_ull_env(TRTLLM_DISAGG_SHARED_DRAFT_KV="1"))
+    ).endswith("__helix16_moetp16ep1")
+    assert _route_name(
+        model_config, _ull_args(env_overrides=_ull_env(TRTLLM_DISAGG_SHARED_DRAFT_KV="auto"))
     ).endswith("__helix16_moetp16ep1")
     with pytest.raises(NoTarget, match="TRTLLM_DISAGG_SHARED_DRAFT_KV='0'"):
-        _route_name(model_config, _ull_args(env_overrides={"TRTLLM_DISAGG_SHARED_DRAFT_KV": "0"}))
+        _route_name(
+            model_config, _ull_args(env_overrides=_ull_env(TRTLLM_DISAGG_SHARED_DRAFT_KV="0"))
+        )
     monkeypatch.setenv("TRTLLM_DISAGG_SHARED_DRAFT_KV", "0")
     with pytest.raises(NoTarget, match="TRTLLM_DISAGG_SHARED_DRAFT_KV='0'"):
-        _route_name(model_config, _ull_args())
+        _route_name(model_config, _ull_args(env_overrides={"TRTLLM_DISAGG_ROLE": "generation"}))
     assert _route_name(
-        model_config, _ull_args(env_overrides={"TRTLLM_DISAGG_SHARED_DRAFT_KV": "1"})
+        model_config, _ull_args(env_overrides=_ull_env(TRTLLM_DISAGG_SHARED_DRAFT_KV="1"))
     ).endswith("__helix16_moetp16ep1")
 
 
@@ -504,7 +549,7 @@ def test_ull_declines_mismatched_fp8_kv_layers(monkeypatch, raw, match):
     monkeypatch.delenv("TLLM_KIMI_K3_BF16_KV_LAYERS", raising=False)
     model_config = _model_config(_helix16_moetp16())
     with pytest.raises(NoTarget, match=match):
-        _route_name(model_config, _ull_args(env_overrides={"TLLM_KIMI_K3_FP8_KV_LAYERS": raw}))
+        _route_name(model_config, _ull_args(env_overrides=_ull_env(TLLM_KIMI_K3_FP8_KV_LAYERS=raw)))
     monkeypatch.setenv("TLLM_KIMI_K3_FP8_KV_LAYERS", raw)
     with pytest.raises(NoTarget, match=match):
         _route_name(model_config, _ull_args())
@@ -516,18 +561,18 @@ def test_ull_accepts_default_and_matching_fp8_kv_layers(monkeypatch):
     model_config = _model_config(_helix16_moetp16())
     assert _route_name(model_config, _ull_args()).endswith("__helix16_moetp16ep1")
     assert _route_name(
-        model_config, _ull_args(env_overrides={"TLLM_KIMI_K3_FP8_KV_LAYERS": "91,92"})
+        model_config, _ull_args(env_overrides=_ull_env(TLLM_KIMI_K3_FP8_KV_LAYERS="91,92"))
     ).endswith("__helix16_moetp16ep1")
     monkeypatch.setenv("TLLM_KIMI_K3_FP8_KV_LAYERS", "91")
     assert _route_name(
-        model_config, _ull_args(env_overrides={"TLLM_KIMI_K3_FP8_KV_LAYERS": "92, 91"})
+        model_config, _ull_args(env_overrides=_ull_env(TLLM_KIMI_K3_FP8_KV_LAYERS="92, 91"))
     ).endswith("__helix16_moetp16ep1")
     monkeypatch.delenv("TLLM_KIMI_K3_FP8_KV_LAYERS", raising=False)
     monkeypatch.setenv("TLLM_KIMI_K3_BF16_KV_LAYERS", "91")
     with pytest.raises(NoTarget, match=r"got \[91\]"):
         _route_name(model_config, _ull_args())
     assert _route_name(
-        model_config, _ull_args(env_overrides={"TLLM_KIMI_K3_FP8_KV_LAYERS": "91,92"})
+        model_config, _ull_args(env_overrides=_ull_env(TLLM_KIMI_K3_FP8_KV_LAYERS="91,92"))
     ).endswith("__helix16_moetp16ep1")
 
 
@@ -539,7 +584,7 @@ def test_route_declines_a_non_ull_helix16_moetp16ep1_before_importing_the_target
 def test_route_returns_the_ull_target(monkeypatch):
     monkeypatch.setenv("TLLM_NUMA_AWARE_WORKER_AFFINITY", "1")
     model_config = _model_config(_helix16_moetp16())
-    args = _ull_args(env_overrides={"TLLM_NUMA_AWARE_WORKER_AFFINITY": "0"})
+    args = _ull_args(env_overrides=_ull_env(TLLM_NUMA_AWARE_WORKER_AFFINITY="0"))
     cls = routing.route(model_config, args, _SM107)
     assert cls.__name__ == _TARGET_CLASSES["kimi_k3_nvfp4__sm_107__helix16_moetp16ep1"]
     assert cls.__module__ == f"{_FAMILY}.kimi_k3_nvfp4__sm_107__helix16_moetp16ep1.modeling"

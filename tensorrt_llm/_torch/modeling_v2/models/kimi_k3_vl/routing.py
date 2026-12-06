@@ -439,12 +439,17 @@ def _check_sm107_ull(model_config: ModelConfig, llm_args: TorchLlmArgs, mapping:
             f"with a KV cache transceiver, got role {role!r}"
         )
     shared_draft_kv = _worker_env(llm_args, "TRTLLM_DISAGG_SHARED_DRAFT_KV")
-    if shared_draft_kv not in (None, "1", "auto"):
+    if shared_draft_kv not in ("1", "auto"):
         raise NoTarget(
-            "the sm107 Kimi K3 ULL target requires a unified draft KV cache, "
+            "the sm107 Kimi K3 ULL target requires a unified draft KV cache "
+            "(TRTLLM_DISAGG_SHARED_DRAFT_KV='1' or 'auto'), "
             f"got TRTLLM_DISAGG_SHARED_DRAFT_KV={shared_draft_kv!r}"
         )
     _check_ull_fp8_kv_layers(model_config.pretrained_config, llm_args, mapping)
+    if getattr(llm_args, "use_cute_dsl_bf16_bmm", False) or getattr(
+        model_config, "use_cute_dsl_bf16_bmm", False
+    ):
+        raise NoTarget("the sm107 Kimi K3 ULL target does not support use_cute_dsl_bf16_bmm")
     if getattr(llm_args, "disable_overlap_scheduler", False):
         raise NoTarget(
             "the sm107 Kimi K3 ULL target requires the overlap scheduler "
