@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import functools
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Literal, Protocol, runtime_checkable
 
 import torch
 
@@ -28,6 +30,8 @@ from tensorrt_llm.math_utils import pad_up
 
 from ...cute_dsl_utils import graph_safe_from_dlpack
 from ...flashinfer_utils import get_env_enable_pdl
+
+FoldMode = Literal["shared_add", "bf16", "bf16_two"]
 
 
 @functools.lru_cache(maxsize=None)
@@ -94,6 +98,12 @@ def _compiled_post_collapse_norm(
     vectors: int = 1,
     residual_after_wait: bool = False,
     moe_rows: int = 0,
+    fold_mode: FoldMode | None = None,
+    fold_topk: int = 0,
+    fold_scores: bool = False,
+    fold_num_experts: int = 0,
+    fold_idx_i32: bool = False,
+    l2_residual: bool = True,
 ):
     import cutlass
     import cutlass.cute as cute
@@ -107,11 +117,16 @@ def _compiled_post_collapse_norm(
         use_pdl=use_pdl,
         post_update=post_update,
         quant=quant,
-        l2_residual=True,
+        l2_residual=l2_residual,
         collapse=collapse,
         vectors=vectors,
         residual_after_wait=residual_after_wait,
         moe_rows=moe_rows,
+        fold_mode=fold_mode,
+        fold_topk=fold_topk,
+        fold_scores=fold_scores,
+        fold_num_experts=fold_num_experts,
+        fold_idx_i32=fold_idx_i32,
     )
     m = cute.sym_int()
     bf16, f32 = cutlass.BFloat16, cutlass.Float32
@@ -125,6 +140,11 @@ def _compiled_post_collapse_norm(
         _mat(bf16, 1, hidden),
         _mat(bf16, m, 4 * hidden),
         _mat(bf16, m, hidden),
+        cutlass.Int64(0),
+        cutlass.Int64(0),
+        cutlass.Int64(0),
+        cutlass.Int64(0),
+        cutlass.Int64(0),
         cutlass.Int64(0),
         cutlass.Int64(0),
         cutlass.Int64(0),
@@ -253,6 +273,171 @@ def mhc_lamport_allreduce(mapping, strategy) -> "LamportAllReduce | MnnvlLamport
     if not can_access_peer(mapping):
         return None
     return LamportAllReduce(get_allreduce_workspace(mapping), mapping.tp_rank, mapping.tp_size)
+
+
+@runtime_checkable
+class _MoeRowsInput(Protocol):
+    """Protocol for un-reduced MoE outputs carrying per-token rows and an optional shared tensor."""
+
+    rows: torch.Tensor | None
+    shared: torch.Tensor | None
+
+    def finalize(self) -> torch.Tensor: ...
+
+
+@dataclass
+class MoeSharedAdd:
+    """Deferred ``shared + routed`` BF16 add folded into :func:`mhc_post_collapse_norm`.
+
+    Attributes:
+        shared: ``[M, H]`` bf16 shared-expert output tensor.
+        routed: ``[M, H]`` (or flat ``[M * H]``) bf16 routed-expert output tensor on the same
+            device as ``shared``.
+    """
+
+    shared: torch.Tensor
+    routed: torch.Tensor
+
+    @property
+    def shape(self) -> torch.Size:
+        return self.shared.shape
+
+    def finalize(self) -> torch.Tensor:
+        return (self.shared.float() + self.routed.reshape_as(self.shared).float()).to(
+            self.shared.dtype
+        )
+
+
+@dataclass
+class MoeCombinePlane:
+    """Unreduced BF16 MoE combine plane folded into :func:`mhc_post_collapse_norm`.
+
+    Attributes:
+        shared: ``[M, H]`` bf16 shared-expert output tensor added to the combined routed output.
+        combine_plane: ``[M, topk, H]`` bf16 unreduced per-slot expert combine plane.
+        topk_idx: ``[M, topk]`` int32 or int64 expert indices; slots outside ``[0, num_experts)``
+            are skipped when ``num_experts > 0``.
+        num_experts: Total number of experts for validity masking; ``<= 0`` disables masking.
+        topk_score: Optional contiguous ``[M, topk]`` fp32 routing weights.
+        single_round: If ``True``, add ``shared`` in FP32 and round to BF16 once; if ``False``,
+            round the routed FP32 sum to BF16 before adding ``shared``.
+        is_live: Optional zero-argument predicate verifying that the underlying borrowed
+            workspace has not been overwritten by a newer MoE launch before consumption.
+    """
+
+    shared: torch.Tensor
+    combine_plane: torch.Tensor
+    topk_idx: torch.Tensor
+    num_experts: int
+    topk_score: torch.Tensor | None = None
+    single_round: bool = False
+    is_live: Callable[[], bool] | None = None
+
+    @property
+    def shape(self) -> torch.Size:
+        return self.shared.shape
+
+    def _check_live(self) -> None:
+        if self.is_live is not None and not self.is_live():
+            raise RuntimeError(
+                "MoeCombinePlane workspace was overwritten by a subsequent MoE launch "
+                "before this combine plane was consumed."
+            )
+
+    def fold_spec(
+        self, m: int, hidden: int, device: torch.device | None = None
+    ) -> tuple[FoldMode, int, bool, int, bool] | None:
+        """Validate layout/alignment invariants for fused kernel execution.
+
+        Args:
+            m: Number of tokens to process.
+            hidden: Hidden dimension size ``H``.
+            device: Expected execution device (defaults to ``self.shared.device``).
+
+        Returns:
+            ``(fold_mode, fold_topk, fold_scores, fold_num_experts, fold_idx_i32)`` when all
+            tensors satisfy the kernel's layout, dtype, device, and alignment preconditions,
+            or ``None`` to fall back to :meth:`finalize`.
+        """
+        self._check_live()
+        plane = self.combine_plane
+        idx = self.topk_idx
+        dev = self.shared.device if device is None else device
+        if (
+            self.shared.shape != (m, hidden)
+            or self.shared.dtype != torch.bfloat16
+            or self.shared.device != dev
+            or plane.ndim != 3
+            or plane.shape[0] < m
+            or plane.device != dev
+            or plane.dtype != torch.bfloat16
+            or plane.shape[2] != hidden
+            or plane.stride(-1) != 1
+            or (plane.stride(0) * 2) % 16
+            or (plane.stride(1) * 2) % 16
+            or plane.data_ptr() % 16
+        ):
+            return None
+        topk = int(plane.shape[1])
+        if not (0 < topk <= 32):
+            return None
+        if self.num_experts > 0 and (
+            idx.ndim != 2
+            or idx.shape[0] < m
+            or idx.shape[1] < topk
+            or idx.device != dev
+            or idx.dtype not in (torch.int32, torch.int64)
+            or idx.stride(-1) != 1
+            or idx.data_ptr() % idx.element_size() != 0
+        ):
+            return None
+        scores = self.topk_score
+        if scores is not None and (
+            scores.ndim != 2
+            or scores.shape[0] < m
+            or scores.shape[1] != topk
+            or scores.device != dev
+            or scores.dtype != torch.float32
+            or scores.stride(0) != topk
+            or scores.stride(1) != 1
+            or scores.data_ptr() % 4 != 0
+        ):
+            return None
+        mode: FoldMode = "bf16" if self.single_round else "bf16_two"
+        return (
+            mode,
+            topk,
+            scores is not None,
+            int(self.num_experts),
+            idx.dtype == torch.int32,
+        )
+
+    def finalize(self) -> torch.Tensor:
+        """Exact FP32 reference reduction fallback matching the fused kernel's rounding."""
+        self._check_live()
+        m, hidden = self.shared.shape
+        plane = self.combine_plane[:m]
+        topk = int(plane.shape[1])
+        acc = torch.zeros((m, hidden), dtype=torch.float32, device=self.shared.device)
+        if self.num_experts > 0:
+            idx = self.topk_idx[:m, :topk]
+            valid = (idx >= 0) & (idx < self.num_experts)
+        else:
+            valid = None
+        for k in range(topk):
+            term = plane[:, k, :].float()
+            if valid is not None:
+                term = torch.where(valid[:, k : k + 1], term, torch.zeros_like(term))
+            if self.topk_score is not None:
+                sc = self.topk_score[:m, k : k + 1].float()
+                if valid is not None:
+                    sc = torch.where(valid[:, k : k + 1], sc, torch.zeros_like(sc))
+                acc = torch.addcmul(acc, term, sc)
+            else:
+                acc = acc + term
+        if self.single_round:
+            return (acc + self.shared.float()).to(self.shared.dtype)
+        return (self.shared.float() + acc.to(self.shared.dtype).float()).to(self.shared.dtype)
 
 
 @dataclass
@@ -542,12 +727,12 @@ def mhc_post_update(
         vectors=_vectors(m, hidden),
     )
     # pre / weight / out are unused without the collapse.
-    fn(x, res_flat, post, comb, post, x[:1], res_out, x, 0, 0, 0, 0)
+    fn(x, res_flat, post, comb, post, x[:1], res_out, x, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     return res_out.view(m, mult, hidden)
 
 
 def mhc_post_collapse_norm(
-    x_prev: torch.Tensor | None,
+    x_prev: torch.Tensor | MoeCombinePlane | MoeSharedAdd | _MoeRowsInput | None,
     residual_prev: torch.Tensor,
     post_mix_prev: torch.Tensor | None,
     comb_mix_prev: torch.Tensor | None,
@@ -572,8 +757,8 @@ def mhc_post_collapse_norm(
     with an FP32 ``nvfp4_scale [1]`` it holds ``fp4_quantize(layer_input, nvfp4_scale, 16, False,
     False)``. With a post update the kernel reads ``residual_prev`` before its
     programmatic-dependency wait unless ``residual_after_wait`` (see ``mHC.split_hc_lagged``).
-    ``x_prev`` may also be an un-reduced MoE output with ``rows`` ``[M, k, H]`` (contiguous per
-    token) and ``shared`` ``[M, H]`` BF16: the kernel sums it as its ``finalize()`` does.
+    ``x_prev`` may also be a :class:`MoeCombinePlane`, :class:`MoeSharedAdd`, or an un-reduced MoE
+    output with ``rows`` ``[M, k, H]`` (contiguous per token) and ``shared`` ``[M, H]`` BF16.
     """
     m, mult, hidden = residual_prev.shape
     assert mult == 4 and residual_prev.dtype == torch.bfloat16
@@ -582,16 +767,77 @@ def mhc_post_collapse_norm(
     pre = pre_mix.reshape(m, mult).to(torch.float32).contiguous()
     weight = norm_weight.to(torch.bfloat16).contiguous().view(1, hidden)
     out = torch.empty((m, hidden), dtype=torch.bfloat16, device=residual_prev.device)
-    rows = getattr(x_prev, "rows", None)
-    if rows is not None and x_prev.shared is None:
-        x_prev, rows = x_prev.finalize(), None
-    elif rows is not None:
-        assert rows.dtype == torch.bfloat16 and rows.shape[0] == m and rows.shape[2] == hidden
-        assert rows.stride(2) == 1 and rows.stride(1) == hidden
-        assert rows.stride(0) == rows.shape[1] * hidden
-        x_prev = x_prev.shared
+
+    moe_rows = 0
+    fold_mode: FoldMode | None = None
+    fold_topk = 0
+    fold_scores = False
+    fold_num_experts = 0
+    fold_idx_i32 = False
+    rows_addr = 0
+    scores_addr = 0
+    idx_addr = 0
+    plane_row_bytes = 0
+    plane_k_bytes = 0
+    idx_row_elems = 0
+    # Keep temporary aligned tensors alive through the raw-pointer kernel launch.
+    routed_buf: torch.Tensor | None = None
+    x_src: torch.Tensor | None = None
+
+    if isinstance(x_prev, MoeCombinePlane):
+        spec = x_prev.fold_spec(m, hidden, residual_prev.device)
+        if spec is None:
+            x_src = x_prev.finalize()
+        else:
+            fold_mode, fold_topk, fold_scores, fold_num_experts, fold_idx_i32 = spec
+            plane = x_prev.combine_plane
+            rows_addr = plane.data_ptr()
+            plane_row_bytes = int(plane.stride(0)) * 2
+            plane_k_bytes = int(plane.stride(1)) * 2
+            if fold_scores:
+                assert x_prev.topk_score is not None
+                scores_addr = x_prev.topk_score.data_ptr()
+            if fold_num_experts > 0:
+                idx_addr = x_prev.topk_idx.data_ptr()
+                idx_row_elems = int(x_prev.topk_idx.stride(0))
+            x_src = x_prev.shared
+    elif isinstance(x_prev, MoeSharedAdd):
+        routed = x_prev.routed
+        if (
+            routed.dtype != torch.bfloat16
+            or routed.device != residual_prev.device
+            or routed.numel() != m * hidden
+        ):
+            raise ValueError(
+                f"MoeSharedAdd.routed must be BF16 with {m * hidden} elements on {residual_prev.device}, "
+                f"got dtype={routed.dtype}, shape={tuple(routed.shape)}, device={routed.device}"
+            )
+        routed_buf = routed.reshape(m, hidden).contiguous()
+        if routed_buf.data_ptr() % 16:
+            routed_buf = routed_buf.clone()
+        rows_addr = routed_buf.data_ptr()
+        fold_mode = "shared_add"
+        x_src = x_prev.shared
+    elif isinstance(x_prev, _MoeRowsInput) and x_prev.rows is not None:
+        if x_prev.shared is None:
+            x_src = x_prev.finalize()
+        else:
+            rows = x_prev.rows
+            assert rows.dtype == torch.bfloat16 and rows.shape[0] == m and rows.shape[2] == hidden
+            assert rows.stride(2) == 1 and rows.stride(1) == hidden
+            assert rows.stride(0) == rows.shape[1] * hidden
+            moe_rows = int(rows.shape[1])
+            rows_addr = rows.data_ptr()
+            x_src = x_prev.shared
+    elif isinstance(x_prev, torch.Tensor):
+        x_src = x_prev
+
     if post_update:
-        x = x_prev.reshape(m, hidden).contiguous()
+        assert isinstance(x_src, torch.Tensor)
+        assert post_mix_prev is not None and comb_mix_prev is not None
+        x = x_src.reshape(m, hidden).contiguous()
+        if x.data_ptr() % 16:
+            x = x.clone()
         post = post_mix_prev.reshape(m, mult).to(torch.float32).contiguous()
         comb = comb_mix_prev.reshape(m, mult * mult).to(torch.float32).contiguous()
         res_out = torch.empty_like(res_flat)
@@ -601,6 +847,7 @@ def mhc_post_collapse_norm(
         post = pre
         comb = pre.new_empty((m, mult * mult))
         res_out = res_flat
+
     quant, quantized, scale_addr = _quantized_outputs(m, hidden, out.device, mxfp8, nvfp4_scale)
     fn = _compiled_post_collapse_norm(
         hidden,
@@ -610,7 +857,13 @@ def mhc_post_collapse_norm(
         quant,
         vectors=_vectors(m, hidden),
         residual_after_wait=residual_after_wait,
-        moe_rows=0 if rows is None else rows.shape[1],
+        moe_rows=moe_rows,
+        fold_mode=fold_mode,
+        fold_topk=fold_topk,
+        fold_scores=fold_scores,
+        fold_num_experts=fold_num_experts,
+        fold_idx_i32=fold_idx_i32,
+        l2_residual=True,
     )
     fn(
         x,
@@ -624,7 +877,12 @@ def mhc_post_collapse_norm(
         quantized[0].data_ptr() if quant else 0,
         quantized[1].data_ptr() if quant else 0,
         scale_addr,
-        0 if rows is None else rows.data_ptr(),
+        rows_addr,
+        scores_addr,
+        idx_addr,
+        plane_row_bytes,
+        plane_k_bytes,
+        idx_row_elems,
     )
     if quant:
         return res_out.view(m, mult, hidden), out, quantized
