@@ -58,15 +58,15 @@ def supported_v_dtypes() -> tuple[str, ...]:
 
 def _compensation_rank(config: DeCoQuantAttentionConfig) -> tuple[int, int]:
     assert deco_attention is not None
-    default_rank = deco_attention.target.default_rank()
+    default_rank = deco_attention.default_rank()
     max_channels = deco_attention.max_comp_channels()
     q_channels = default_rank if config.q_channels is None else config.q_channels
     k_channels = default_rank if config.k_channels is None else config.k_channels
     if q_channels + k_channels > max_channels:
         raise ValueError(
-            f"DeCo-Attention has {max_channels} compensation channels on this GPU, got "
-            f"q_channels={q_channels} and k_channels={k_channels}; a term the config "
-            f"leaves open takes {default_rank}."
+            f"DeCo-Attention has {max_channels} compensation channels on this GPU; an unset "
+            f"term takes {default_rank}. Got q_channels={config.q_channels} and "
+            f"k_channels={config.k_channels}."
         )
     return q_channels, k_channels
 
@@ -245,7 +245,7 @@ class DeCoAttention(AttentionBackend):
             min_rows = min(min_rows, seq_len)
 
         def budget(rate: float) -> int:
-            return min(seq_len, kernels.inputs.sample_count(seq_len, self._rank, rate, min_rows))
+            return min(seq_len, kernels.sample_count(seq_len, self._rank, rate, min_rows))
 
         q_budget = budget(q_rate)
         k_budget = q_budget if k_rate == q_rate else budget(k_rate)

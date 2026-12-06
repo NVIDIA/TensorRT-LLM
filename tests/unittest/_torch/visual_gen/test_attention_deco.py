@@ -324,7 +324,7 @@ def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls
         with pytest.raises(ValueError, match="no kernel for v_dtype='nvfp4'"):
             DeCoAttention(**{**args, "quant_attention_config": deco_recipe("nvfp4")})
     max_channels = deco_attention.max_comp_channels()
-    default_rank = 64 if torch.cuda.get_device_capability(device) == (10, 7) else 32
+    default_rank = deco_attention.default_rank()
     assert DeCoAttention(**args)._rank == (default_rank, default_rank)
     # An open K term makes 128 Q channels impossible on every target.
     with pytest.raises(ValueError, match="takes at most 128 compensation channels"):

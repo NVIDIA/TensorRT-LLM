@@ -48,8 +48,9 @@ def deco_unavailable_reason(
     max_channels = kernels.max_comp_channels()
     if sum(rank) > max_channels:
         return (
-            f"DeCo-Attention has {max_channels} compensation channels on this GPU, got "
-            f"q_channels={rank[0]} and k_channels={rank[1]}."
+            f"DeCo-Attention has {max_channels} compensation channels on this GPU; an unset "
+            f"term takes {kernels.default_rank()}. Got q_channels={q_channels} and "
+            f"k_channels={k_channels}."
         )
     return None
 
@@ -57,7 +58,7 @@ def deco_unavailable_reason(
 def _compensation_rank(
     kernels: ModuleType, q_channels: int | None, k_channels: int | None
 ) -> tuple[int, int]:
-    default_rank = kernels.target.default_rank()
+    default_rank = kernels.default_rank()
     return (
         default_rank if q_channels is None else q_channels,
         default_rank if k_channels is None else k_channels,
@@ -132,7 +133,7 @@ def _basis_inputs(
         min_sample_rows = min(min_sample_rows, seq_len)
 
     def budget(rate: float) -> int:
-        return min(seq_len, kernels.inputs.sample_count(seq_len, rank, rate, min_sample_rows))
+        return min(seq_len, kernels.sample_count(seq_len, rank, rate, min_sample_rows))
 
     q_budget, k_budget = budget(q_sample_rate), budget(k_sample_rate)
     if token_tags is not None:
