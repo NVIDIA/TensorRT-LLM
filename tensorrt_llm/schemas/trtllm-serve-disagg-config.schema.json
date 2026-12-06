@@ -7764,6 +7764,7 @@
         "layer_updates_per_iter": {
           "default": 0,
           "description": "Number of MoE layers whose expert placement is updated per iteration. 0 keeps the initial placement (static EPLB); a positive value enables online EPLB.",
+          "minimum": 0,
           "title": "Layer Updates Per Iter",
           "type": "integer"
         },

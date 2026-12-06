@@ -1193,6 +1193,8 @@ _WARMUP_PLACEMENT = {"start_step": 0, "interval_steps": 4000}
     [
         ({"num_slots": 288}, True),
         ({"mode": "standard", "num_slots": 288, "layer_updates_per_iter": 1}, True),
+        # A negative count is neither static nor online EPLB.
+        ({"num_slots": 288, "layer_updates_per_iter": -1}, False),
         ({"mode": "per_layer_dynamic", "num_slots": 320, "auxiliary_sms": 4}, True),
         (
             {"mode": "per_layer_dynamic", "num_slots": 320, "helper_slot_mode": "shared_banks"},

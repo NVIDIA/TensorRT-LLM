@@ -45,7 +45,8 @@ modeling_v2: require
 ```
 
 To opt out and always use Modeling V1, set `modeling_v2="off"` in the Python
-API or `modeling_v2: off` in the configuration file.
+API or `modeling_v2: "off"` in the configuration file. Quote it there: YAML
+reads a bare `off` as `false`, which the configuration rejects.
 
 Use `require` when you validate or benchmark a ModelCore, so the run cannot fall
 back to Modeling V1 without you noticing. A ModelCore can also read the mode with
@@ -427,7 +428,7 @@ MoE layers into it:
 | Model loader | Creates the balancer around the model when the deployment runs EPLB (`moe_load_balancer_mode`), and registers weight slots and finalizes it after the weights load. |
 | Executor | Wraps every forward in a balancer iteration, turns statistics and updates off during warmup, and shuts the balancer down. |
 | Resolver | Builds a ModelCore for an EPLB deployment only if the ModelCore class lists the deployment's mode in `EPLB_MODES` (see [Routing](#routing)). |
-| Target | Registers its MoE layers, loads its experts by slot, routes expert ids to slot ids, and declines in `route` the layouts it has not measured EPLB at. |
+| Target | Registers its MoE layers, loads its experts by slot, routes expert ids to slot ids, and declines in `route` the layouts it has not measured EPLB at. Under online EPLB it also hands the balancer host copies of its experts, binds its slot weights to it, and runs every forward in its layers' forward scope. |
 
 A ModelCore reaches the balancer only through
 [`catalog/moe/eplb.py`](catalog/moe/eplb.py). The balancer
@@ -447,12 +448,12 @@ the example.
    slot holds. The placement can differ by layer. Without EPLB every expert
    has one slot and a rank's slots are its contiguous expert window, so one
    code path serves both.
-2. **Registration.** At construction, call
-   `EplbLayer.register(slots, top_k, repeat_count)` for every routed MoE
-   layer, in the order the layers run. That includes a draft layer from the
-   ModelCore's checkpoint, with `repeat_count` the number of times one forward
-   runs it (`max_draft_len` for one-model MTP). The loader builds the model
-   inside the balancer's context, so the registration reaches it.
+2. **Registration.** At construction, make one `EplbLayers` and call its
+   `register(slots, top_k, repeat_count)` for every routed MoE layer, in the
+   order the layers run. That includes a draft layer from the ModelCore's
+   checkpoint, with `repeat_count` the number of times one forward runs it
+   (`max_draft_len` for one-model MTP). The loader builds the model inside
+   the balancer's context, so the registration reaches it.
 3. **Weights.** Size every expert weight and per-expert scale by
    `local_slots`, and fill slot `j` from checkpoint expert `slot_experts[j]`.
    An expert in two slots is loaded twice, and a rank reads only the experts
@@ -463,12 +464,69 @@ the example.
    count and `[slot_offset, slot_offset + local_slots)` as this rank's
    window. Pass `None` for `eplb` without EPLB, and the slot ids are the
    expert ids. Every rank that routes the same tokens gets the same slots, so
-   a ModelCore that gathers its tokens before routing stays consistent. Static
-   EPLB's plan is None; the routing is a context so that a mode that places
-   replicas per call can keep its plan until the kernels are enqueued.
+   a ModelCore that gathers its tokens before routing stays consistent; a
+   ModelCore whose ranks each route their own tokens can pass
+   `offset_by_ep_rank=True`, which spreads the ranks' tokens over an
+   expert's replicas. Static EPLB's plan is None; the routing is a context so
+   that a mode that places replicas per call can keep its plan until the
+   kernels are enqueued.
 
 Then list the mode in the ModelCore class, `EPLB_MODES = frozenset({"static"})`,
 and gate the layouts in `route` on `moe_eplb_mode(model_config)`.
+
+### Online EPLB in a ModelCore
+
+Online EPLB (`layer_updates_per_iter > 0`) moves experts between slots while
+the engine serves. Each forward, every routed layer's statistic records which
+experts the tokens chose. Between forwards the balancer recomputes the
+placement of a few layers, copies the moved experts' weights from host memory
+into their new slots and reroutes to them. On top of the four static steps a
+ModelCore does three more, and lists `"online"` in `EPLB_MODES`:
+
+5. **Host copies.** While loading, call
+   `EplbLayer.share_experts(slot_weights, expert_weight)` once per routed
+   layer. `slot_weights` names every per-slot weight -- the operands, their
+   block scales and any per-slot scalar the expert kernel takes -- and
+   `expert_weight(name, expert)` reads one expert's weight in the slot layout,
+   through the same cut and transform as a slot. It is called for the experts
+   in `EplbLayer.host_experts`, this rank's share of its node, so the node
+   holds every expert once. Those experts' checkpoint tensors are then read,
+   which the ModelCore's coverage accounting has to expect.
+6. **Binding.** After loading, call `EplbLayer.bind_slots(slot_weights)`
+   before taking any view of those weights. Binding moves them to memory the
+   balancer can write and registers every slot, and a view taken earlier
+   keeps reading the old storage. Binding the same weights again does
+   nothing, as when the model loader runs a post-load hook twice. Every
+   per-slot value the expert kernel reads has to be a bound slot weight: a
+   value derived once from the slot's expert, such as an output scale
+   computed while taking the views, keeps the old expert's value after a
+   move. The balancer needs host-accessible device memory, which Grace
+   systems have and x86 systems get from GDRCopy.
+7. **The forward.** The balancer hands the layers to the GPU in their
+   registration order every forward and turns to a layer only once the one
+   before it is back, so a layer left open stalls the next forward. Run
+   every forward inside `EplbLayers.forward_scope()`: a layer's first call
+   hands back the earlier layers the forward has not, and leaving the scope
+   hands back every layer still open, in order, also when the forward
+   raised. Scopes nest, so a ModelCore opens one in its core's forward and
+   one around the draft steps that follow in the same engine step; a layer
+   that runs once per draft step then goes back when the outer scope ends,
+   also when the worker drafts nothing. Within that, place the two ends of
+   each layer's hand-over around its own work:
+   * `EplbLayer.prepare()` before the layer's router starts waiting for the
+     hand-over on the balancer's stream, which the layers share, so the
+     router's work hides the wait.
+   * `eplb_call(eplb, ids, rows=..., last=...)` finishes the wait on its first
+     call of a forward and records the router's expert ids; its plan stays
+     None, since the slots change only between forwards. `rows` names the
+     rows that are tokens when the rest are padding, such as the rows an
+     attention-DP gather pads, and `last` marks the last call of a pass over
+     the layer: the forward's last call of a layer that runs once. Without
+     `last`, `release` completes the statistic.
+   * `EplbLayer.release()` after the layer's last expert kernel of the
+     forward hands it back, and no call of the layer may follow in that
+     forward. The forward's stream joins the balancer's when the scope ends,
+     so the hand-back runs beside the rest of the forward.
 
 ### Testing EPLB
 
@@ -476,13 +534,17 @@ A ModelCore that implements EPLB adds:
 
 * **CPU:** its slots and weight manifest under a placement unlike the default
   one, with copies of an expert on several ranks and twice on one rank, and
-  its routing decisions for each EPLB mode and layout.
+  its routing decisions for each EPLB mode and layout. Under online EPLB,
+  also the host copies its load hands over, against what a slot holding the
+  same expert loads.
 * **GPU:** the cells of the catalog EPLB entry and of its expert kernel at
-  the shapes and slot windows the ModelCore calls them with (`TARGET_CELLS`).
+  the shapes and slot windows the ModelCore calls them with (`TARGET_CELLS`),
+  and its registrations against a real balancer in each mode it implements.
 * **Accuracy:** its benchmark with EPLB at every layout it admits, with
   `modeling_v2="require"`. A slot loaded with the wrong expert still produces
   fluent text, so use a placement that differs from the default one in every
-  layer.
+  layer. Under online EPLB, a run long enough for the balancer to move
+  experts in every layer, the draft layer included.
 
 ## Writing operations
 
