@@ -551,7 +551,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             if caps.HasField("metrics") and caps.metrics.iteration_stats_max > 0
             else _DEFAULT_ITER_STATS_BUFFER
         )
-        self._iter_stats_ring: deque[ProtoMessage] = deque(maxlen=iter_max)
+        self._iter_stats_ring: deque[object] = deque(maxlen=iter_max)
         self._kv_events_ring: deque[ProtoMessage] = deque(maxlen=_DEFAULT_KV_EVENTS_BUFFER)
         self._kv_event_seq = 0
         # Monotonic truncation watermark: updated when backend reports truncated=True or
@@ -567,12 +567,15 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
     def capabilities(self) -> ProtoMessage:
         return self._session.capabilities
 
-    def record_iteration_stat(self, stat: object) -> ProtoMessage:
-        """Append one IterationStats into the ring buffer and push to subscribed session."""
-        pb_stat = _convert_iteration_stat(stat)
-        self._iter_stats_ring.append(pb_stat)
-        self._session.push_iteration_stats(pb_stat)
-        return pb_stat
+    def record_iteration_stat(self, stat: object) -> ProtoMessage | None:
+        """Append one IterationStats entry into the ring buffer; convert eagerly only if subscribed."""
+        if self._session.has_iter_stats_subscriber():
+            pb_stat = _convert_iteration_stat(stat)
+            self._iter_stats_ring.append(pb_stat)
+            self._session.push_iteration_stats(pb_stat)
+            return pb_stat
+        self._iter_stats_ring.append(stat)
+        return None
 
     async def publish_kv_events(self, events: list[object], *, truncated: bool = False) -> None:
         """Publish KV events into the append-only ring buffer and wake active subscribers."""
@@ -962,11 +965,18 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 raw_list = await _maybe_call(getter, 0)
                 if raw_list and isinstance(raw_list, (list, tuple)):
                     for item in raw_list:
-                        self._iter_stats_ring.append(_convert_iteration_stat(item))
+                        self._iter_stats_ring.append(item)
             except Exception as exc:
                 logger.debug("llm.get_stats poll skipped: %s", exc)
 
-        items = list(self._iter_stats_ring)
+        items: list[ProtoMessage] = []
+        for idx, raw in enumerate(self._iter_stats_ring):
+            if isinstance(raw, pb.stats_pb2.IterationStats):
+                pb_stat = raw
+            else:
+                pb_stat = _convert_iteration_stat(raw)
+                self._iter_stats_ring[idx] = pb_stat
+            items.append(pb_stat)
         if request.HasField("since_iter"):
             since = int(request.since_iter)
             items = [s for s in items if s.iter > since]

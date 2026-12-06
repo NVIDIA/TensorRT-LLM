@@ -833,9 +833,10 @@ def test_native_cpp_coalescing_preserves_max_frame_seq_avg_decoded_and_drains_un
                 await asyncio.sleep(0.05)
 
                 tokens: list[int] = []
-                avgs: list[float | None] = []
+                row_avgs: list[tuple[list[int], float | None]] = []
                 last_seq = 0
                 received_frame_count = 0
+                received_row_count = 0
                 while True:
                     msg = await stream.read()
                     if msg == grpc.aio.EOF:
@@ -849,8 +850,9 @@ def test_native_cpp_coalescing_preserves_max_frame_seq_avg_decoded_and_drains_un
                     done = False
                     for row in rows:
                         if row.handle == 201:
+                            received_row_count += 1
                             tokens.extend(row.tokens)
-                            avgs.append(row.avg_decoded_tokens_per_iter)
+                            row_avgs.append((list(row.tokens), row.avg_decoded_tokens_per_iter))
                             if row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE:
                                 done = True
                     if done:
@@ -860,12 +862,16 @@ def test_native_cpp_coalescing_preserves_max_frame_seq_avg_decoded_and_drains_un
                     "Expected C++ frame coalescing to trigger (coalesced_frame_count == 0)"
                 )
                 assert received_frame_count < num_steps
+                assert received_row_count < num_steps
                 assert last_seq == num_steps
                 assert tokens == [100 + i for i in range(1, num_steps + 1)]
-                assert len(avgs) == num_steps
-                for idx, val in enumerate(avgs, start=1):
-                    if idx % 2 == 1:
-                        assert val is not None and math.isclose(val, idx * 0.25, rel_tol=1e-6)
+                for row_tokens, val in row_avgs:
+                    steps_in_row = [t - 100 for t in row_tokens]
+                    odd_steps = [s for s in steps_in_row if s % 2 == 1]
+                    if odd_steps:
+                        assert val is not None and math.isclose(
+                            val, odd_steps[-1] * 0.25, rel_tol=1e-6
+                        )
                     else:
                         assert val is None
 
@@ -1612,3 +1618,811 @@ def test_native_cpp_concurrent_stop_safe() -> None:
         t.join(timeout=5.0)
         assert not t.is_alive()
     assert errors == []
+
+
+def _encode_varint(val: int) -> bytes:
+    out = bytearray()
+    v = int(val)
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _encode_len_delim(field_num: int, body: bytes) -> bytes:
+    return _encode_varint((field_num << 3) | 2) + _encode_varint(len(body)) + body
+
+
+@_requires_native
+def test_native_cpp_peek_client_consumed_frame_seq_wire_all_variants_and_malformed() -> None:
+    """Zero-allocation wire peeker matches protobuf across all ClientMessage payloads and bad bytes."""
+    from tensorrt_llm.grpc.engine.native_server import load_native_module
+
+    mod = load_native_module()
+    assert mod is not None
+    peek = mod._peek_client_consumed_frame_seq_for_test
+
+    # 1. SubmitBatch with large prompt payload + piggybacked consumed_frame_seq (field 2 -> field 2).
+    submit_msg = pb.session_pb2.ClientMessage(
+        submit_batch=pb.session_pb2.SubmitBatch(
+            requests=[
+                pb.request_pb2.Request(
+                    handle=1,
+                    prompt_tokens=list(range(2048)),
+                    streaming=True,
+                ),
+                pb.request_pb2.Request(handle=2, prompt_tokens=[7, 8, 9]),
+            ],
+            consumed_frame_seq=42_949_672_97,
+        )
+    )
+    assert peek(submit_msg.SerializeToString()) == 42_949_672_97
+
+    # SubmitBatch with consumed_frame_seq == 0 (omitted in proto3).
+    submit_zero = pb.session_pb2.ClientMessage(
+        submit_batch=pb.session_pb2.SubmitBatch(
+            requests=[pb.request_pb2.Request(handle=3, prompt_tokens=[1, 2])]
+        )
+    )
+    assert peek(submit_zero.SerializeToString()) == 0
+
+    # 2. CancelBatch with cancels[] + all + all_reason + consumed_frame_seq (field 3 -> field 4).
+    cancel_msg = pb.session_pb2.ClientMessage(
+        cancel_batch=pb.session_pb2.CancelBatch(
+            cancels=[
+                pb.session_pb2.CancelItem(
+                    handle=11, reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED
+                ),
+                pb.session_pb2.CancelItem(handle=12, reason=pb.common_pb2.CANCEL_REASON_DEADLINE),
+            ],
+            all=True,
+            all_reason=pb.common_pb2.CANCEL_REASON_SHUTDOWN,
+            consumed_frame_seq=987_654,
+        )
+    )
+    assert peek(cancel_msg.SerializeToString()) == 987_654
+
+    # 3. Standalone Progress (field 4 -> field 1), including max uint64 value.
+    max_u64 = (1 << 64) - 1
+    for seq in (0, 1, 127, 128, 16384, (1 << 53) + 17, max_u64):
+        prog_msg = pb.session_pb2.ClientMessage(
+            progress=pb.session_pb2.Progress(consumed_frame_seq=seq)
+        )
+        assert peek(prog_msg.SerializeToString()) == seq
+
+    # 4. SessionOpen carries no consumed_frame_seq (field 1).
+    open_msg = pb.session_pb2.ClientMessage(
+        open=pb.session_pb2.SessionOpen(
+            version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
+            frontend_label="peeker-test",
+        )
+    )
+    assert peek(open_msg.SerializeToString()) == 0
+
+    # 5. Unknown fields (varint, 64-bit, length-delimited, 32-bit) around valid payload.
+    unknown_prefix = (
+        _encode_varint((99 << 3) | 0)
+        + _encode_varint(123456)
+        + _encode_varint((100 << 3) | 1)
+        + b"\x01\x02\x03\x04\x05\x06\x07\x08"
+        + _encode_len_delim(101, b"unknown-bytes")
+        + _encode_varint((102 << 3) | 5)
+        + b"\xaa\xbb\xcc\xdd"
+    )
+    prog_bytes = pb.session_pb2.ClientMessage(
+        progress=pb.session_pb2.Progress(consumed_frame_seq=555)
+    ).SerializeToString()
+    assert peek(unknown_prefix + prog_bytes + unknown_prefix) == 555
+
+    # Unknown fields inside submessage before consumed_frame_seq.
+    sub_with_unknowns = (
+        _encode_varint((77 << 3) | 1)
+        + b"\x00" * 8
+        + _encode_varint((78 << 3) | 5)
+        + b"\x00" * 4
+        + _encode_len_delim(79, b"skip-me")
+        + _encode_varint((4 << 3) | 0)
+        + _encode_varint(321)
+    )
+    assert peek(_encode_len_delim(3, sub_with_unknowns)) == 321
+
+    # Protobuf oneof last-field-wins semantics (progress followed by open -> 0; open followed by progress -> 77).
+    assert peek(prog_bytes + open_msg.SerializeToString()) == 0
+    assert (
+        peek(
+            open_msg.SerializeToString()
+            + pb.session_pb2.ClientMessage(
+                progress=pb.session_pb2.Progress(consumed_frame_seq=77)
+            ).SerializeToString()
+        )
+        == 77
+    )
+
+    # 6. Malformed / truncated / overlong / invalid wire types must safely return 0 (no crash/UB).
+    valid_submit = submit_msg.SerializeToString()
+    malformed_samples: list[bytes] = [
+        b"",
+        b"\x00",  # field number 0
+        b"\x08",  # truncated varint
+        b"\x12\xff\xff\xff\xff\x0f",  # length exceeds remaining buffer
+        b"\x22\x05\x08\x01",  # submessage truncated
+        b"\x22\x0b" + b"\x80" * 10 + b"\x01",  # 11-byte overlong varint
+        b"\x22\x0b\x08" + b"\xff" * 9 + b"\x02",  # 10th byte sets bits above bit 63
+        b"\x13\x00",  # deprecated group wire type 3
+        b"\x14",  # group end wire type 4
+        b"\x16",  # invalid wire type 6
+        b"\x17",  # invalid wire type 7
+        b"\x22\x04\x0d\x01\x02",  # truncated fixed32 inside submessage
+        b"\x22\x05\x09\x01\x02\x03",  # truncated fixed64 inside submessage
+        b"\xff" * 64,
+    ]
+    # Every non-empty strict prefix of a serialized Progress/SubmitBatch/CancelBatch must not crash.
+    for sample in (
+        valid_submit,
+        cancel_msg.SerializeToString(),
+        prog_bytes,
+    ):
+        for cut in range(1, min(len(sample), 48)):
+            _ = peek(sample[:cut])
+    for bad in malformed_samples:
+        assert peek(bad) == 0
+
+
+@_requires_native
+def test_native_cpp_piggybacked_progress_and_coalesce_encoding_bytes_accounting() -> None:
+    """Piggybacked SubmitBatch/CancelBatch/Progress advance C++ consumed_frame_seq and clear encoding_bytes."""
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        srv = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            model="peek-backpressure-test",
+            server_impl="cpp",
+            limits_overrides={
+                "merge_unconsumed_frames": 2,
+                "merge_unconsumed_bytes": 1,
+                "max_rows_per_frame": 64,
+                "session_hard_unconsumed_bytes": 64 * 1024 * 1024,
+                "session_stall_timeout_ms": 30_000,
+            },
+        )
+        await srv.start()
+        try:
+            async with grpc.aio.insecure_channel(srv.address) as ch:
+                stub = grpc_stubs.SessionServiceStub(ch)
+                out_q: asyncio.Queue[ProtoMessage | None] = asyncio.Queue()
+
+                async def _req_iter() -> AsyncIterator[ProtoMessage]:
+                    while True:
+                        item = await out_q.get()
+                        if item is None:
+                            return
+                        yield item
+
+                stream = stub.Stream(_req_iter())
+                await out_q.put(
+                    pb.session_pb2.ClientMessage(
+                        open=pb.session_pb2.SessionOpen(
+                            version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
+                            frontend_label="peek-bp",
+                        )
+                    )
+                )
+                accepted = await stream.read()
+                assert accepted.WhichOneof("payload") == "accepted"
+
+                assert srv.native_transport is not None
+                cpp = srv.native_transport._cpp
+                assert cpp is not None
+                stream_id = next(iter(srv.native_transport._session_streams))
+
+                # Enqueue 6 frames one by one and read each frame so C++ records 6 distinct
+                # unacked_frames entries (seq 1..6) without coalescing, letting us verify exact
+                # monotonic unacked_bytes drain on SubmitBatch, CancelBatch, and Progress.
+                for seq in range(1, 7):
+                    frame = wire_codec.encode_frame(
+                        [wire_codec.FrameRow(handle=301, seq=0, tokens=[10 + seq])],
+                        frame_seq=seq,
+                        iter_first=seq,
+                        iter_last=seq,
+                    )
+                    raw = pb.session_pb2.ServerMessage(frame=frame).SerializeToString()
+                    assert cpp.send_session_message(  # type: ignore[attr-defined]
+                        stream_id, raw, True, False, False
+                    )
+                    msg = await asyncio.wait_for(stream.read(), timeout=3.0)
+                    assert msg.WhichOneof("payload") == "frame"
+                    assert int(msg.frame.frame_seq) == seq
+
+                stats_before = cpp._session_stats_for_test(stream_id)  # type: ignore[attr-defined]
+                assert stats_before["found"] is True
+                assert stats_before["emitted_frame_seq"] == 6
+                assert stats_before["consumed_frame_seq"] == 0
+                assert stats_before["unacked_bytes"] > 0
+                assert stats_before["encoding_bytes"] == 0
+                assert stats_before["stall_since_ns"] > 0
+
+                # 1) Piggyback consumed_frame_seq=2 on SubmitBatch (empty requests to avoid LLM work).
+                await out_q.put(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(consumed_frame_seq=2)
+                    )
+                )
+                for _ in range(50):
+                    stats_after_submit = cpp._session_stats_for_test(stream_id)  # type: ignore[attr-defined]
+                    if stats_after_submit["consumed_frame_seq"] >= 2:
+                        break
+                    await asyncio.sleep(0.01)
+                assert stats_after_submit["consumed_frame_seq"] == 2
+                assert stats_after_submit["unacked_bytes"] < stats_before["unacked_bytes"]
+
+                # 2) Piggyback consumed_frame_seq=4 on CancelBatch.
+                await out_q.put(
+                    pb.session_pb2.ClientMessage(
+                        cancel_batch=pb.session_pb2.CancelBatch(consumed_frame_seq=4)
+                    )
+                )
+                for _ in range(50):
+                    stats_after_cancel = cpp._session_stats_for_test(stream_id)  # type: ignore[attr-defined]
+                    if stats_after_cancel["consumed_frame_seq"] >= 4:
+                        break
+                    await asyncio.sleep(0.01)
+                assert stats_after_cancel["consumed_frame_seq"] == 4
+                assert stats_after_cancel["unacked_bytes"] < stats_after_submit["unacked_bytes"]
+
+                # 3) Standalone Progress advances consumed_frame_seq to 6, draining unacked_bytes & stall timer.
+                await out_q.put(
+                    pb.session_pb2.ClientMessage(
+                        progress=pb.session_pb2.Progress(consumed_frame_seq=6)
+                    )
+                )
+                for _ in range(50):
+                    stats_final = cpp._session_stats_for_test(stream_id)  # type: ignore[attr-defined]
+                    if stats_final["consumed_frame_seq"] >= 6:
+                        break
+                    await asyncio.sleep(0.01)
+                assert stats_final["consumed_frame_seq"] == 6
+                assert stats_final["unacked_bytes"] == 0
+                assert stats_final["outbox_bytes"] == 0
+                assert stats_final["encoding_bytes"] == 0
+                assert stats_final["stall_since_ns"] == 0
+
+                await out_q.put(None)
+        finally:
+            await srv.stop(grace=1.0)
+
+    asyncio.run(_run())
+
+
+@_requires_native
+def test_native_cpp_coalesce_backpressure_hard_limit_and_zero_leaked_encoding_bytes() -> None:
+    """Hard unconsumed-byte limit trips cleanly under coalescing burst and never leaks encoding_bytes."""
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        srv = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            model="coalesce-bp-limit-test",
+            server_impl="cpp",
+            limits_overrides={
+                "merge_unconsumed_frames": 1,
+                "merge_unconsumed_bytes": 1,
+                "max_rows_per_frame": 16,
+                "max_frame_bytes": 4096,
+                "session_hard_unconsumed_bytes": 16 * 1024,
+                "session_stall_timeout_ms": 30_000,
+            },
+        )
+        await srv.start()
+        try:
+            ch_options = [
+                ("grpc.http2.bdp_probe", 0),
+                ("grpc.http2.lookahead_bytes", 1024),
+            ]
+            async with grpc.aio.insecure_channel(srv.address, options=ch_options) as ch:
+                stub = grpc_stubs.SessionServiceStub(ch)
+                out_q: asyncio.Queue[ProtoMessage | None] = asyncio.Queue()
+
+                async def _req_iter() -> AsyncIterator[ProtoMessage]:
+                    while True:
+                        item = await out_q.get()
+                        if item is None:
+                            return
+                        yield item
+
+                stream = stub.Stream(_req_iter())
+                await out_q.put(
+                    pb.session_pb2.ClientMessage(
+                        open=pb.session_pb2.SessionOpen(
+                            version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
+                            frontend_label="coalesce-bp-hard",
+                        )
+                    )
+                )
+                accepted = await stream.read()
+                assert accepted.WhichOneof("payload") == "accepted"
+
+                assert srv.native_transport is not None
+                cpp = srv.native_transport._cpp
+                assert cpp is not None
+                stream_id = next(iter(srv.native_transport._session_streams))
+
+                # Push ~2 KiB frames without reading or advancing consumed_frame_seq until
+                # hardUnconsumedBytes (16 KiB) trips slow-consumer rejection.
+                rejected_at = 0
+                payload_tokens = list(range(512))
+                for seq in range(1, 64):
+                    frame = wire_codec.encode_frame(
+                        [wire_codec.FrameRow(handle=401, seq=0, tokens=payload_tokens)],
+                        frame_seq=seq,
+                        iter_first=seq,
+                        iter_last=seq,
+                    )
+                    raw = pb.session_pb2.ServerMessage(frame=frame).SerializeToString()
+                    ok = cpp.send_session_message(  # type: ignore[attr-defined]
+                        stream_id, raw, True, False, False
+                    )
+                    if not ok:
+                        rejected_at = seq
+                        break
+
+                assert rejected_at > 0, (
+                    "Expected hardUnconsumedBytes slow-consumer limit to reject send_session_message"
+                )
+
+                # Wait briefly for any in-flight runCoalescedWrite to unwind; encoding_bytes must return to 0.
+                for _ in range(50):
+                    st = cpp._session_stats_for_test(stream_id)  # type: ignore[attr-defined]
+                    if not st["found"] or st["encoding_bytes"] == 0:
+                        break
+                    await asyncio.sleep(0.01)
+                if st["found"]:
+                    assert st["encoding_bytes"] == 0
+
+                # Client stream should observe UNAVAILABLE (or CANCELLED when write unwound via TryCancel).
+                err_code: grpc.StatusCode | None = None
+                try:
+                    while True:
+                        msg = await asyncio.wait_for(stream.read(), timeout=3.0)
+                        if msg == grpc.aio.EOF:
+                            break
+                except grpc.aio.AioRpcError as exc:
+                    err_code = exc.code()
+                assert err_code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.CANCELLED)
+
+                await out_q.put(None)
+        finally:
+            await srv.stop(grace=1.0)
+
+    asyncio.run(_run())
+
+
+@_requires_native
+def test_native_cpp_coalesce_in_row_pure_decode_folding_and_sparse_indices() -> None:
+    """In-row folding merges pure-decode rows while keeping extra/logprobs/replace_from/FIRST_ROW intact."""
+    from tensorrt_llm.grpc.engine.native_server import load_native_module
+
+    mod = load_native_module()
+    assert mod is not None
+    coalesce = mod._coalesce_frames_for_test
+
+    # 1. Pure-decode folding across 3 frames for (handle=10, seq=0): merges into 1 row,
+    #    concatenates tokens in order, takes max(decoding_iter, cached_tokens), keeps latest
+    #    non-zero avg_decoded_tokens_per_iter, and propagates terminal finish/flags/stop_index
+    #    when the incoming terminal row has no extra.
+    f1 = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=10,
+                seq=0,
+                tokens=[101],
+                decoding_iter=1,
+                cached_tokens=5,
+                avg_decoded_tokens_per_iter=1.5,
+            )
+        ],
+        frame_seq=1,
+        iter_first=1,
+        iter_last=1,
+    )
+    f2 = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=10,
+                seq=0,
+                tokens=[102, 103],
+                decoding_iter=2,
+                cached_tokens=9,
+                avg_decoded_tokens_per_iter=0.0,
+            )
+        ],
+        frame_seq=2,
+        iter_first=2,
+        iter_last=2,
+    )
+    f3 = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(
+                handle=10,
+                seq=0,
+                tokens=[104],
+                finish=pb.common_pb2.FINISH_REASON_STOP_SEQUENCE,
+                row_flags=wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE,
+                stop_index=2,
+                decoding_iter=3,
+                cached_tokens=7,
+                avg_decoded_tokens_per_iter=2.25,
+            )
+        ],
+        frame_seq=3,
+        iter_first=3,
+        iter_last=3,
+    )
+
+    m12_raw = coalesce(f1.SerializeToString(), f2.SerializeToString(), 4, 1024 * 1024)
+    assert m12_raw is not None
+    m12 = pb.output_pb2.Frame.FromString(m12_raw)
+    rows12 = wire_codec.decode_frame(m12)
+    assert m12.n_rows == 1
+    assert len(rows12) == 1
+    assert rows12[0].tokens == [101, 102, 103]
+    assert rows12[0].decoding_iter == 2
+    assert rows12[0].cached_tokens == 9
+    assert rows12[0].avg_decoded_tokens_per_iter is not None
+    assert math.isclose(rows12[0].avg_decoded_tokens_per_iter, 1.5, rel_tol=1e-6)
+
+    m123_raw = coalesce(m12_raw, f3.SerializeToString(), 4, 1024 * 1024)
+    assert m123_raw is not None
+    m123 = pb.output_pb2.Frame.FromString(m123_raw)
+    rows123 = wire_codec.decode_frame(m123)
+    assert m123.n_rows == 1
+    assert m123.iter_first == 1
+    assert m123.iter_last == 3
+    assert rows123[0].tokens == [101, 102, 103, 104]
+    assert rows123[0].finish == pb.common_pb2.FINISH_REASON_STOP_SEQUENCE
+    assert rows123[0].row_flags == (
+        wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE
+    )
+    assert rows123[0].stop_index == 2
+    assert rows123[0].decoding_iter == 3
+    assert rows123[0].cached_tokens == 9
+    assert rows123[0].avg_decoded_tokens_per_iter is not None
+    assert math.isclose(rows123[0].avg_decoded_tokens_per_iter, 2.25, rel_tol=1e-6)
+
+    # 2. Mixed frame: rows with extra / logprobs / replace_from / FIRST_ROW must NOT fold,
+    #    while pure-decode rows fold and all subsequent sparse extra/logprobs/replace_from indices
+    #    remain exact.
+    ex_prompt = pb.output_pb2.RowExtra(
+        prompt_info=pb.output_pb2.PromptInfo(engine_request_id=1, prompt_len=42, max_tokens=16)
+    )
+    ex_final_40 = pb.output_pb2.RowExtra(
+        final_info=pb.output_pb2.FinalInfo(
+            usage=pb.output_pb2.Usage(prompt_tokens=4, completion_tokens=7)
+        )
+    )
+    ex_final_60 = pb.output_pb2.RowExtra(
+        final_info=pb.output_pb2.FinalInfo(
+            usage=pb.output_pb2.Usage(prompt_tokens=6, completion_tokens=9)
+        )
+    )
+
+    dst_mixed = wire_codec.encode_frame(
+        [
+            wire_codec.FrameRow(handle=10, seq=0, tokens=[100], decoding_iter=1),
+            wire_codec.FrameRow(
+                handle=20,
+                seq=0,
+                tokens=[200],
+                lp_sampled=[-0.5],
+                lp_rank=[1],
+                lp_topk=[[(200, -0.5), (201, -1.25)]],
+            ),
+            wire_codec.FrameRow(
+                handle=30,
+                seq=0,
+                tokens=[300],
+                row_flags=wire_codec.ROW_FLAG_FIRST_ROW,
+                extra=ex_prompt,
+            ),
+            wire_codec.FrameRow(handle=40, seq=0, tokens=[400], decoding_iter=1),
+            wire_codec.FrameRow(handle=70, seq=0, tokens=[700], decoding_iter=1),
+        ],
+        frame_seq=10,
+        iter_first=10,
+        iter_last=10,
+    )
+    src_mixed = wire_codec.encode_frame(
+        [
+            # Folds into dst row 0 (handle=10, seq=0)
+            wire_codec.FrameRow(handle=10, seq=0, tokens=[101], decoding_iter=2),
+            # Must NOT fold (dst row 1 has logprobs)
+            wire_codec.FrameRow(handle=20, seq=0, tokens=[201]),
+            # Must NOT fold (dst row 2 has extra)
+            wire_codec.FrameRow(handle=30, seq=0, tokens=[301]),
+            # Must NOT fold (incoming terminal row carries FinalInfo extra)
+            wire_codec.FrameRow(
+                handle=40,
+                seq=0,
+                tokens=[401],
+                finish=pb.common_pb2.FINISH_REASON_END_ID,
+                row_flags=wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE,
+                extra=ex_final_40,
+            ),
+            # Must NOT fold (replace_from set)
+            wire_codec.FrameRow(handle=50, seq=0, tokens=[500], replace_from=0),
+            # Trailing extra whose row index shifts because row 0 folded
+            wire_codec.FrameRow(
+                handle=60,
+                seq=0,
+                tokens=[600],
+                finish=pb.common_pb2.FINISH_REASON_LENGTH,
+                row_flags=wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE,
+                extra=ex_final_60,
+            ),
+            # Must NOT fold (incoming has ROW_FLAG_FIRST_ROW)
+            wire_codec.FrameRow(
+                handle=70,
+                seq=0,
+                tokens=[701],
+                row_flags=wire_codec.ROW_FLAG_FIRST_ROW,
+            ),
+        ],
+        frame_seq=11,
+        iter_first=11,
+        iter_last=11,
+    )
+
+    # 5 + 7 - 1 folded = 11 rows; passing max_rows=11 verifies the post-fold row count is checked.
+    mixed_raw = coalesce(
+        dst_mixed.SerializeToString(), src_mixed.SerializeToString(), 11, 1024 * 1024
+    )
+    assert mixed_raw is not None
+    mixed_frame = pb.output_pb2.Frame.FromString(mixed_raw)
+    assert mixed_frame.n_rows == 11
+    assert len(mixed_frame.extras) == 3
+
+    decoded = wire_codec.decode_frame(mixed_frame)
+    assert len(decoded) == 11
+
+    # Row 0: (10, 0) folded tokens=[100, 101], no extra/logprobs
+    assert decoded[0].handle == 10
+    assert decoded[0].tokens == [100, 101]
+    assert decoded[0].decoding_iter == 2
+    assert decoded[0].extra is None
+    assert decoded[0].lp_sampled is None
+
+    # Row 1: (20, 0) preserved its logprobs/rank/topk exactly despite row 0 growing by 1 token
+    assert decoded[1].handle == 20
+    assert decoded[1].tokens == [200]
+    assert decoded[1].lp_sampled is not None and math.isclose(
+        decoded[1].lp_sampled[0], -0.5, rel_tol=1e-6
+    )
+    assert decoded[1].lp_rank == [1]
+    assert decoded[1].lp_topk is not None and len(decoded[1].lp_topk) == 1
+    assert [cid for cid, _ in decoded[1].lp_topk[0]] == [200, 201]
+
+    # Row 2: (30, 0) preserved PromptInfo extra
+    assert decoded[2].handle == 30
+    assert decoded[2].extra is not None
+    assert decoded[2].extra.prompt_info.prompt_len == 42
+
+    # Row 3 & Row 7: (40, 0) kept separate because terminal row had FinalInfo extra
+    assert decoded[3].handle == 40 and decoded[3].tokens == [400] and decoded[3].extra is None
+    assert decoded[7].handle == 40 and decoded[7].tokens == [401]
+    assert decoded[7].extra is not None
+    assert decoded[7].extra.final_info.usage.completion_tokens == 7
+
+    # Row 8: (50, 0) preserved replace_from=0
+    assert decoded[8].handle == 50
+    assert decoded[8].replace_from == 0
+    assert decoded[8].tokens == [500]
+
+    # Row 9: (60, 0) preserved FinalInfo extra after row-index shift
+    assert decoded[9].handle == 60
+    assert decoded[9].extra is not None
+    assert decoded[9].extra.final_info.usage.completion_tokens == 9
+
+    # Row 4 & Row 10: (70, 0) kept separate because incoming had ROW_FLAG_FIRST_ROW
+    assert decoded[4].handle == 70 and decoded[4].tokens == [700]
+    assert decoded[10].handle == 70 and decoded[10].tokens == [701]
+    assert decoded[10].row_flags & wire_codec.ROW_FLAG_FIRST_ROW
+
+
+@_requires_native
+def test_native_cpp_multi_session_concurrent_send_and_drain() -> None:
+    """Two concurrent sessions stream, coalesce, and drain progress simultaneously under per-session locks."""
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        srv = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            model="multi-session-lock-test",
+            server_impl="cpp",
+            limits_overrides={
+                "merge_unconsumed_frames": 2,
+                "merge_unconsumed_bytes": 1,
+                "max_rows_per_frame": 128,
+            },
+        )
+        await srv.start()
+        try:
+            num_steps = 48
+
+            async def _open_session(
+                label: str,
+            ) -> tuple[
+                grpc.aio.Channel,
+                grpc.aio.StreamStreamCall,
+                asyncio.Queue[ProtoMessage | None],
+            ]:
+                ch = grpc.aio.insecure_channel(srv.address)
+                stub = grpc_stubs.SessionServiceStub(ch)
+                out_q: asyncio.Queue[ProtoMessage | None] = asyncio.Queue()
+
+                async def _req_iter() -> AsyncIterator[ProtoMessage]:
+                    while True:
+                        item = await out_q.get()
+                        if item is None:
+                            return
+                        yield item
+
+                stream = stub.Stream(_req_iter())
+                await out_q.put(
+                    pb.session_pb2.ClientMessage(
+                        open=pb.session_pb2.SessionOpen(
+                            version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
+                            frontend_label=label,
+                        )
+                    )
+                )
+                accepted = await asyncio.wait_for(stream.read(), timeout=3.0)
+                assert accepted.WhichOneof("payload") == "accepted"
+                return ch, stream, out_q
+
+            ch1, stream1, q1 = await _open_session("concurrent-s1")
+            ch2, stream2, q2 = await _open_session("concurrent-s2")
+            try:
+                assert srv.native_transport is not None
+                cpp = srv.native_transport._cpp
+                assert cpp is not None
+                for _ in range(50):
+                    if len(srv.native_transport._session_streams) == 2:
+                        break
+                    await asyncio.sleep(0.01)
+                stream_ids = sorted(srv.native_transport._session_streams.keys())
+                assert len(stream_ids) == 2
+                sid1, sid2 = stream_ids
+
+                # Drive both sessions' C++ outboxes concurrently from separate OS threads while
+                # both async clients read frames and send Progress ACKs simultaneously.
+                send_errors: list[BaseException] = []
+                start_barrier = threading.Barrier(2)
+
+                def _sender(stream_id: int, handle: int, token_base: int) -> None:
+                    try:
+                        start_barrier.wait(timeout=3.0)
+                        for step in range(1, num_steps + 1):
+                            is_last = step == num_steps
+                            frame = wire_codec.encode_frame(
+                                [
+                                    wire_codec.FrameRow(
+                                        handle=handle,
+                                        seq=0,
+                                        tokens=[token_base + step],
+                                        finish=(
+                                            pb.common_pb2.FINISH_REASON_LENGTH
+                                            if is_last
+                                            else pb.common_pb2.FINISH_REASON_NOT_FINISHED
+                                        ),
+                                        row_flags=(
+                                            wire_codec.ROW_FLAG_SEQ_FINAL
+                                            | wire_codec.ROW_FLAG_REQUEST_DONE
+                                            if is_last
+                                            else 0
+                                        ),
+                                        decoding_iter=step,
+                                    )
+                                ],
+                                frame_seq=step,
+                                iter_first=step,
+                                iter_last=step,
+                            )
+                            raw = pb.session_pb2.ServerMessage(frame=frame).SerializeToString()
+                            ok = cpp.send_session_message(  # type: ignore[attr-defined]
+                                stream_id, raw, True, False, False
+                            )
+                            if not ok:
+                                raise AssertionError(
+                                    f"send_session_message failed stream={stream_id} step={step}"
+                                )
+                    except BaseException as exc:
+                        send_errors.append(exc)
+
+                async def _reader(
+                    stream: grpc.aio.StreamStreamCall,
+                    out_q: asyncio.Queue[ProtoMessage | None],
+                    expected_handle: int,
+                ) -> tuple[list[int], int]:
+                    tokens: list[int] = []
+                    last_seq = 0
+                    while True:
+                        msg = await asyncio.wait_for(stream.read(), timeout=5.0)
+                        if msg == grpc.aio.EOF:
+                            break
+                        if msg.WhichOneof("payload") != "frame":
+                            continue
+                        assert int(msg.frame.frame_seq) > last_seq
+                        last_seq = int(msg.frame.frame_seq)
+                        rows = wire_codec.decode_frame(msg.frame)
+                        done = False
+                        for row in rows:
+                            assert row.handle == expected_handle
+                            tokens.extend(row.tokens)
+                            if row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE:
+                                done = True
+                        await out_q.put(
+                            pb.session_pb2.ClientMessage(
+                                progress=pb.session_pb2.Progress(consumed_frame_seq=last_seq)
+                            )
+                        )
+                        if done:
+                            break
+                    return tokens, last_seq
+
+                t1 = threading.Thread(target=_sender, args=(sid1, 501, 1000))
+                t2 = threading.Thread(target=_sender, args=(sid2, 502, 2000))
+                t1.start()
+                t2.start()
+
+                (toks1, seq1), (toks2, seq2) = await asyncio.gather(
+                    _reader(stream1, q1, 501),
+                    _reader(stream2, q2, 502),
+                )
+
+                t1.join(timeout=5.0)
+                t2.join(timeout=5.0)
+                assert not t1.is_alive() and not t2.is_alive()
+                assert send_errors == []
+
+                assert seq1 == num_steps
+                assert seq2 == num_steps
+                assert toks1 == [1000 + i for i in range(1, num_steps + 1)]
+                assert toks2 == [2000 + i for i in range(1, num_steps + 1)]
+
+                # Verify both sessions drained unacked_bytes and encoding_bytes cleanly in C++.
+                for sid in (sid1, sid2):
+                    stats: dict[str, object] = {}
+                    for _ in range(50):
+                        stats = cpp._session_stats_for_test(sid)  # type: ignore[attr-defined]
+                        if (
+                            stats.get("found")
+                            and stats.get("consumed_frame_seq") == num_steps
+                            and stats.get("unacked_bytes") == 0
+                        ):
+                            break
+                        await asyncio.sleep(0.01)
+                    assert stats.get("consumed_frame_seq") == num_steps
+                    assert stats.get("unacked_bytes") == 0
+                    assert stats.get("outbox_bytes") == 0
+                    assert stats.get("encoding_bytes") == 0
+                    assert stats.get("stall_since_ns") == 0
+
+                await q1.put(None)
+                await q2.put(None)
+            finally:
+                await ch1.close()
+                await ch2.close()
+        finally:
+            await srv.stop(grace=1.0)
+
+    asyncio.run(_run())

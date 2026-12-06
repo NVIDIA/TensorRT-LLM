@@ -2021,7 +2021,7 @@ def test_malformed_ipv6_media_url_rejects_request_without_killing_session() -> N
     """Malformed IPv6 media URL returns per-request INVALID_ARGUMENT in SubmitAck and keeps session alive."""
 
     async def _run() -> None:
-        llm = FakeLLM(multimodal=True)
+        llm = FakeLLM(modalities=("image", "video"))
         server = EngineGrpcServer(
             "127.0.0.1",
             0,
@@ -2143,6 +2143,642 @@ def test_opened_sessions_receive_unpredictable_non_sequential_session_ids() -> N
                     await call2.done_writing()
                     assert await call1.read() == grpc.aio.EOF
                     assert await call2.read() == grpc.aio.EOF
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_streaming_delta_avoids_full_token_copy_and_stop_prefilter() -> None:
+    """Verify O-2: streaming only slices delta tokens and stop_sequence matching prefilters by tail."""
+    from tensorrt_llm.grpc.engine._output_builder import match_stop_sequence_index
+
+    # 1) Direct stop-sequence matcher tests (tail prefilter, multi-token, numpy-like ints, min index).
+    class _IntLike:
+        def __init__(self, val: int) -> None:
+            self._val = val
+
+        def __int__(self) -> int:
+            return self._val
+
+    from collections.abc import Sequence as _AbcSequence
+
+    class _CountingSeq(_AbcSequence[object]):
+        """Sequence that counts how many elements are indexed or sliced."""
+
+        def __init__(self, data: list[int]) -> None:
+            self._data = data
+            self.item_reads = 0
+            self.slice_reads: list[slice] = []
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+        def __getitem__(self, key: int | slice) -> object:
+            if isinstance(key, slice):
+                self.slice_reads.append(key)
+                return self._data[key]
+            self.item_reads += 1
+            return _IntLike(self._data[key])
+
+    # Non-matching tail touches ONLY the last token (O(1) tail prefilter, zero slices).
+    long_seq = _CountingSeq(list(range(1000)))
+    assert match_stop_sequence_index(long_seq, [[1, 2, 3], [997, 998, 998], [42]]) == -1  # type: ignore[arg-type]
+    assert long_seq.item_reads == 1
+    assert long_seq.slice_reads == []
+
+    # Matching multi-token suffix returns minimum matching index and handles int-like elements.
+    match_seq = _CountingSeq([10, 20, 30, 50, 51])
+    assert (
+        match_stop_sequence_index(
+            match_seq,  # type: ignore[arg-type]
+            [[99], [40, 51], [50, 51], [51]],
+        )
+        == 2
+    )
+    # Single-token stop sequence matches directly via last_tok without extra reads.
+    single_seq = _CountingSeq([1, 2, 3, 77])
+    assert match_stop_sequence_index(single_seq, [[10, 76], [77]]) == 1  # type: ignore[arg-type]
+    assert single_seq.item_reads == 1
+
+    # 2) End-to-end streaming test verifying _run_request slices only [prev_sent:] per step
+    #    rather than converting the entire cumulative token_ids prefix on every decode step.
+    async def _run() -> None:
+        llm = FakeLLM()
+        step_seqs: list[_CountingSeq] = []
+
+        def _handler(inputs: dict[str, list[int]], **_kwargs: object) -> FakeRequestHandle:
+            # 4 streaming steps producing cumulative sequences of length 50, 51, 52, 53 (ending in [50, 51]).
+            base = list(range(100, 150))
+            step_data = [
+                base,
+                base + [199],
+                base + [199, 50],
+                base + [199, 50, 51],
+            ]
+            steps: list[FakeResult] = []
+            for idx, data in enumerate(step_data, start=1):
+                cseq = _CountingSeq(data)
+                step_seqs.append(cseq)
+                is_last = idx == len(step_data)
+                steps.append(
+                    FakeResult(
+                        prompt_token_ids=inputs["prompt_token_ids"],
+                        iter=idx,
+                        decoding_iter=idx,
+                        finished=is_last,
+                        outputs=[
+                            FakeOutput(
+                                index=0,
+                                token_ids=cseq,  # type: ignore[arg-type]
+                                finish_reason="stop" if is_last else None,
+                            )
+                        ],
+                    )
+                )
+            return FakeRequestHandle(steps)
+
+        llm.custom_handler = _handler
+        server = EngineGrpcServer("127.0.0.1", 0, llm, "m-o2", health_check_interval_s=0)
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                stub = grpc_stubs.SessionServiceStub(ch)
+                call, _acc = await _open_session(stub)
+                req = make_basic_request(
+                    handle=1,
+                    streaming=True,
+                    max_tokens=100,
+                    stop=pb.request_pb2.StopParams(
+                        end_id=2,
+                        max_tokens=100,
+                        sequences=[
+                            pb.common_pb2.TokenSeq(tokens=[999]),
+                            pb.common_pb2.TokenSeq(tokens=[50, 51]),
+                        ],
+                    ),
+                )
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(requests=[req])
+                    )
+                )
+                rows: list[wire_codec.FrameRow] = []
+                while True:
+                    msg = await call.read()
+                    if msg.WhichOneof("payload") == "frame":
+                        rows.extend(wire_codec.decode_frame(msg.frame))
+                        if any(r.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE for r in rows):
+                            break
+
+                emitted_tokens = [tok for r in rows for tok in r.tokens]
+                assert emitted_tokens == list(range(100, 150)) + [199, 50, 51]
+                assert rows[-1].finish == pb.common_pb2.FINISH_REASON_STOP_SEQUENCE
+                assert rows[-1].stop_index == 1
+                assert rows[-1].extra is not None
+                assert rows[-1].extra.final_info.usage.completion_tokens == 53
+
+                # Steps 2, 3, 4 must only slice from prev_sent (50, 51, 52), never from index 0.
+                assert step_seqs[1].slice_reads == [slice(50, None, None)]
+                assert step_seqs[2].slice_reads == [slice(51, None, None)]
+                assert step_seqs[3].slice_reads == [slice(52, None, None)]
+                assert step_seqs[1].item_reads == 0
+                assert step_seqs[2].item_reads == 0
+                await call.done_writing()
+                assert await call.read() == grpc.aio.EOF
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_outbox_o1_row_count_slots_and_fast_path_batch_pop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify O-4: slots=True, O(1) outbox row/notice counters, and non-backlog direct batch pop."""
+    from tensorrt_llm.grpc.engine import session_servicer as ss
+
+    # 1) _InflightRequest and _OutboxItem use __slots__ (no __dict__).
+    assert not hasattr(ss._OutboxItem(kind="rows", payload=[]), "__dict__")
+    assert "__slots__" in ss._InflightRequest.__dict__
+    assert "__slots__" in ss._OutboxItem.__dict__
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        server = EngineGrpcServer("127.0.0.1", 0, llm, "m-o4-outbox", health_check_interval_s=0)
+        servicer = server.session_servicer
+        limits = pb.session_pb2.SessionLimits(
+            max_rows_per_frame=64,
+            max_frame_bytes=65536,
+            merge_unconsumed_frames=4,
+            merge_unconsumed_bytes=65536,
+        )
+        sess = ss._SessionState(
+            servicer,
+            session_id=1,
+            frontend_label="o4-unit",
+            effective_minor=1,
+            capabilities=server.capabilities,
+            limits=limits,
+            preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+            want_iteration_stats=False,
+        )
+
+        # Standalone control item with _outbox_rows_count == 0 pops cleanly as standalone.
+        sess.enqueue_ack(pb.common_pb2.SubmitAck(batch_seq=1))
+        assert sess._outbox_rows_count == 0
+        assert sess._outbox_notice_count == 0
+        m_ack = sess.pop_next_server_message()
+        assert m_ack is not None and m_ack.WhichOneof("payload") == "submit_ack"
+
+        # Enqueue a batch of rows + a notice barrier + another batch of rows.
+        r1 = wire_codec.FrameRow(handle=1, tokens=[10, 11])
+        r2 = wire_codec.FrameRow(handle=2, tokens=[20, 21])
+        r3 = wire_codec.FrameRow(handle=3, tokens=[30])
+        sess.enqueue_rows([r1, r2], iter_no=5)
+        sess.enqueue_notice(
+            pb.session_pb2.SessionNotice(
+                kind=pb.session_pb2.SESSION_NOTICE_KIND_DRAINING, message="stop"
+            )
+        )
+        sess.enqueue_rows([r3], iter_no=6)
+        assert sess._outbox_rows_count == 2
+        assert sess._outbox_notice_count == 1
+
+        # Patch _estimate_row_bytes to count calls during pop_next_server_message:
+        # fast path must pop the entire fitting non-coalesced batch with 0 per-row estimates.
+        orig_estimate = ss._estimate_row_bytes
+        est_calls = 0
+
+        def _counting_estimate(row: wire_codec.FrameRow) -> int:
+            nonlocal est_calls
+            est_calls += 1
+            return orig_estimate(row)
+
+        monkeypatch.setattr(ss, "_estimate_row_bytes", _counting_estimate)
+
+        m1 = sess.pop_next_server_message()
+        assert m1 is not None and m1.WhichOneof("payload") == "frame"
+        assert est_calls == 0
+        assert sess._outbox_rows_count == 1
+        assert sess._outbox_notice_count == 1
+        assert [r.handle for r in wire_codec.decode_frame(m1.frame)] == [1, 2]
+
+        # Next is the barrier notice.
+        m2 = sess.pop_next_server_message()
+        assert m2 is not None and m2.WhichOneof("payload") == "notice"
+        assert sess._outbox_rows_count == 1
+        assert sess._outbox_notice_count == 0
+
+        # Control item before notice with rows only AFTER notice still emits standalone.
+        sess.enqueue_notice(
+            pb.session_pb2.SessionNotice(
+                kind=pb.session_pb2.SESSION_NOTICE_KIND_DRAINING, message="b2"
+            )
+        )
+        # Pop remaining row first, then verify ack -> notice -> rows ordering.
+        m3 = sess.pop_next_server_message()
+        assert m3 is not None and m3.WhichOneof("payload") == "frame"
+        assert est_calls == 0
+        assert sess._outbox_rows_count == 0
+        assert sess._outbox_notice_count == 1
+        assert [r.handle for r in wire_codec.decode_frame(m3.frame)] == [3]
+
+        m4 = sess.pop_next_server_message()
+        assert m4 is not None and m4.WhichOneof("payload") == "notice"
+        assert sess._outbox_rows_count == 0
+        assert sess._outbox_notice_count == 0
+
+        # Ack before notice before rows: ack must emit standalone (not cross notice barrier).
+        sess.enqueue_ack(pb.common_pb2.SubmitAck(batch_seq=2))
+        sess.enqueue_notice(
+            pb.session_pb2.SessionNotice(
+                kind=pb.session_pb2.SESSION_NOTICE_KIND_DRAINING, message="b3"
+            )
+        )
+        monkeypatch.setattr(ss, "_estimate_row_bytes", orig_estimate)
+        sess.enqueue_rows([r3], iter_no=7)
+        assert sess._outbox_rows_count == 1
+        assert sess._outbox_notice_count == 1
+        m5 = sess.pop_next_server_message()
+        assert m5 is not None and m5.WhichOneof("payload") == "submit_ack"
+        m6 = sess.pop_next_server_message()
+        assert m6 is not None and m6.WhichOneof("payload") == "notice"
+        m7 = sess.pop_next_server_message()
+        assert m7 is not None and m7.WhichOneof("payload") == "frame"
+        assert sess._outbox_rows_count == 0
+        assert sess._outbox_notice_count == 0
+
+    run_async(_run())
+
+
+def test_raw_bytes_fast_path_parity_and_raw_stub_responses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify O-5: raw-bytes ServerMessage encoding avoids Frame.FromString and works with raw stub."""
+    import time as time_mod
+
+    from tensorrt_llm.grpc.engine import session_servicer as ss
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        server = EngineGrpcServer("127.0.0.1", 0, llm, "m-o5-raw", health_check_interval_s=0)
+        servicer = server.session_servicer
+        limits = pb.session_pb2.SessionLimits(
+            max_rows_per_frame=64,
+            max_frame_bytes=65536,
+            merge_unconsumed_frames=4,
+            merge_unconsumed_bytes=65536,
+        )
+
+        # 1) Byte-identical parity between pop_next_server_message_bytes() and
+        #    pop_next_server_message().SerializeToString() across ack, frame, and notice.
+        sess_proto = ss._SessionState(
+            servicer,
+            session_id=10,
+            frontend_label="o5-proto",
+            effective_minor=1,
+            capabilities=server.capabilities,
+            limits=limits,
+            preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+            want_iteration_stats=False,
+        )
+        sess_raw = ss._SessionState(
+            servicer,
+            session_id=11,
+            frontend_label="o5-raw",
+            effective_minor=1,
+            capabilities=server.capabilities,
+            limits=limits,
+            preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+            want_iteration_stats=False,
+        )
+        ack1 = pb.common_pb2.SubmitAck(batch_seq=1)
+        row1 = wire_codec.FrameRow(
+            handle=7,
+            tokens=[101, 102],
+            row_flags=wire_codec.ROW_FLAG_FIRST_ROW,
+            decoding_iter=1,
+            avg_decoded_tokens_per_iter=1.25,
+        )
+        notice_dead = pb.session_pb2.SessionNotice(
+            kind=pb.session_pb2.SESSION_NOTICE_KIND_ENGINE_DEAD,
+            message="fatal",
+        )
+        for st in (sess_proto, sess_raw):
+            st.enqueue_ack(ack1)
+            st.enqueue_rows([row1], iter_no=3)
+            st.enqueue_notice(notice_dead)
+
+        # Freeze monotonic_ns so emit_time_ns is identical on both sessions.
+        monkeypatch.setattr(time_mod, "monotonic_ns", lambda: 123_456_789)
+
+        proto_frame_msg = sess_proto.pop_next_server_message()
+        assert proto_frame_msg is not None
+
+        # Verify raw fast path calls encode_frame_bytes(..., server_message=True) and never Frame.FromString.
+        encode_bytes_calls: list[bool] = []
+        orig_encode_frame_bytes = wire_codec.encode_frame_bytes
+
+        def _spy_encode_frame_bytes(*args: object, **kwargs: object) -> bytes:
+            encode_bytes_calls.append(bool(kwargs.get("server_message", False)))
+            return orig_encode_frame_bytes(*args, **kwargs)  # type: ignore[arg-type]
+
+        def _forbid_from_string(_data: bytes) -> ProtoMessage:
+            raise AssertionError("Frame.FromString must not be called on raw-bytes hot path")
+
+        monkeypatch.setattr(wire_codec, "encode_frame_bytes", _spy_encode_frame_bytes)
+        monkeypatch.setattr(pb.output_pb2.Frame, "FromString", staticmethod(_forbid_from_string))
+
+        raw_frame_tuple = sess_raw.pop_next_server_message_bytes()
+        assert raw_frame_tuple is not None
+        raw_frame_bytes, is_frame, is_notice, is_dead = raw_frame_tuple
+        assert is_frame is True
+        assert is_notice is False
+        assert is_dead is False
+        assert encode_bytes_calls == [True]
+        assert raw_frame_bytes == proto_frame_msg.SerializeToString()
+
+        proto_notice_msg = sess_proto.pop_next_server_message()
+        raw_notice_tuple = sess_raw.pop_next_server_message_bytes()
+        assert proto_notice_msg is not None and raw_notice_tuple is not None
+        raw_notice_bytes, n_is_frame, n_is_notice, n_is_dead = raw_notice_tuple
+        assert n_is_frame is False
+        assert n_is_notice is True
+        assert n_is_dead is True
+        assert raw_notice_bytes == proto_notice_msg.SerializeToString()
+
+        # Undo FromString monkeypatch before end-to-end gRPC test (which may decode frames in tests).
+        monkeypatch.undo()
+
+        # 2) Direct StreamRaw() vs Stream() parity on servicer and raw pending handoff release.
+        class _DummyCtx:
+            def invocation_metadata(self) -> tuple[tuple[str, str], ...]:
+                return ()
+
+            def cancelled(self) -> bool:
+                return False
+
+            async def abort(self, code: grpc.StatusCode, details: str = "") -> None:
+                raise RuntimeError(f"aborted: {code} {details}")
+
+        async def _single_req_iter() -> AsyncIterator[ProtoMessage]:
+            yield pb.session_pb2.ClientMessage(
+                open=pb.session_pb2.SessionOpen(
+                    version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
+                    frontend_label="o5-direct",
+                )
+            )
+            yield pb.session_pb2.ClientMessage(
+                submit_batch=pb.session_pb2.SubmitBatch(
+                    requests=[make_basic_request(handle=1, max_tokens=2, streaming=False)]
+                )
+            )
+
+        raw_out = [
+            chunk
+            async for chunk in servicer.StreamRaw(_single_req_iter(), _DummyCtx())  # type: ignore[arg-type]
+        ]
+        assert len(raw_out) >= 2
+        assert all(isinstance(chunk, bytes) for chunk in raw_out)
+        assert wire_codec.parse_server_message(raw_out[0])[0] == "accepted"
+        frame_rows_direct: list[wire_codec.FrameRow] = []
+        for chunk in raw_out[1:]:
+            k, p = wire_codec.parse_server_message(chunk)
+            if k == "frame":
+                assert isinstance(p, wire_codec.DecodedFrame)
+                frame_rows_direct.extend(p.rows)
+        assert len(frame_rows_direct) == 1
+        assert frame_rows_direct[0].handle == 1
+        assert len(frame_rows_direct[0].tokens) == 2
+
+        # Direct Stream() still yields ProtoMessage objects for existing direct callers.
+        proto_out = [
+            msg
+            async for msg in servicer.Stream(_single_req_iter(), _DummyCtx())  # type: ignore[arg-type]
+        ]
+        assert all(isinstance(msg, ProtoMessage) for msg in proto_out)
+        assert proto_out[0].WhichOneof("payload") == "accepted"
+
+        # 3) _release_undelivered_handoffs handles raw pre-serialized Frame bytes (pending_out_msg).
+        released_keys: list[list[tuple[str, int]]] = []
+        llm_ho = FakeLLM(
+            disagg_backend="nixl",
+            release_handoffs_fn=lambda ks: (
+                released_keys.append(list(ks)) or ["released"] * len(ks)
+            ),
+        )
+        srv_ho = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm_ho,
+            "m-o5-ho",
+            instance_id="ctx-o5",
+            health_check_interval_s=0,
+        )
+        sess_ho = ss._SessionState(
+            srv_ho.session_servicer,
+            session_id=99,
+            frontend_label="o5-ho",
+            effective_minor=1,
+            capabilities=srv_ho.capabilities,
+            limits=limits,
+            preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+            want_iteration_stats=False,
+        )
+        kv_h = pb.disagg_pb2.KvHandoff(
+            ctx_instance_id="ctx-o5",
+            disagg_request_id=888001,
+            ctx_endpoint="tcp://127.0.0.1:9009",
+        )
+        raw_ho_frame = wire_codec.encode_frame_bytes(
+            [
+                wire_codec.FrameRow(
+                    handle=12,
+                    seq=0,
+                    tokens=[],
+                    finish=pb.common_pb2.FINISH_REASON_CONTEXT_DONE,
+                    row_flags=(
+                        wire_codec.ROW_FLAG_SEQ_FINAL
+                        | wire_codec.ROW_FLAG_REQUEST_DONE
+                        | wire_codec.ROW_FLAG_HAS_EXTRA
+                    ),
+                    extra=pb.output_pb2.RowExtra(
+                        handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=kv_h.SerializeToString())
+                    ),
+                )
+            ],
+            frame_seq=1,
+            iter_first=1,
+            server_message=True,
+        )
+        released_cnt = await srv_ho.session_servicer._release_undelivered_handoffs(
+            sess_ho, pending_out_msg=raw_ho_frame
+        )
+        assert released_cnt == 1
+        assert released_keys == [[("ctx-o5", 888001)]]
+
+        # 4) End-to-end gRPC stream using SessionServiceStub(..., raw_stream_responses=True)
+        #    decoded directly with wire_codec.parse_server_message (zero ServerMessage.FromString).
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                raw_stub = grpc_stubs.SessionServiceStub(ch, raw_stream_responses=True)
+                call = raw_stub.Stream()
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        open=pb.session_pb2.SessionOpen(
+                            version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
+                            frontend_label="o5-raw-client",
+                        )
+                    )
+                )
+                first_raw = await asyncio.wait_for(call.read(), timeout=3.0)
+                assert isinstance(first_raw, bytes)
+                first_kind, first_payload = wire_codec.parse_server_message(first_raw)
+                assert first_kind == "accepted"
+                assert isinstance(first_payload, ProtoMessage)
+                assert first_payload.session_id >= 1
+
+                req = make_basic_request(handle=42, max_tokens=2, streaming=True)
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(requests=[req])
+                    )
+                )
+
+                collected_tokens: list[int] = []
+                saw_ack = False
+                done = False
+                while not done:
+                    item_raw = await asyncio.wait_for(call.read(), timeout=3.0)
+                    assert isinstance(item_raw, bytes)
+                    kind, payload = wire_codec.parse_server_message(item_raw)
+                    if kind == "submit_ack":
+                        saw_ack = True
+                    elif kind == "frame":
+                        assert isinstance(payload, wire_codec.DecodedFrame)
+                        if payload.acks:
+                            saw_ack = True
+                        for r in payload.rows:
+                            assert r.handle == 42
+                            collected_tokens.extend(r.tokens)
+                            if r.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE:
+                                done = True
+
+                assert saw_ack is True
+                assert len(collected_tokens) == 2
+                await call.done_writing()
+                assert await asyncio.wait_for(call.read(), timeout=3.0) == grpc.aio.EOF
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_same_turn_row_aggregation_coalesces_concurrent_requests() -> None:
+    """Verify O-7: concurrent inflight tasks resolving on the same turn coalesce into fewer frames."""
+
+    async def _run() -> None:
+        num_reqs = 8
+        gate = asyncio.Event()
+        ready_count = 0
+        all_waiting = asyncio.Event()
+
+        class _SynchronizedHandle:
+            def __init__(self, tok: int) -> None:
+                self._tok = tok
+                self.aborted = False
+
+            def abort(self) -> None:
+                self.aborted = True
+
+            async def __aiter__(self) -> AsyncIterator[FakeResult]:
+                nonlocal ready_count
+                ready_count += 1
+                if ready_count == num_reqs:
+                    all_waiting.set()
+                await gate.wait()
+                yield FakeResult(
+                    prompt_token_ids=[1, 2],
+                    finished=True,
+                    outputs=[
+                        FakeOutput(
+                            index=0,
+                            token_ids=[self._tok],
+                            finish_reason="length",
+                        )
+                    ],
+                )
+
+        llm = FakeLLM()
+        counter = 0
+
+        def _handler(_inputs: dict[str, list[int]], **_kwargs: object) -> _SynchronizedHandle:
+            nonlocal counter
+            counter += 1
+            return _SynchronizedHandle(100 + counter)
+
+        llm.custom_handler = _handler
+        server = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-o7-batch",
+            limits_overrides={
+                "max_rows_per_frame": 64,
+                "merge_unconsumed_frames": 1000,
+                "merge_unconsumed_bytes": 64 * 1024 * 1024,
+            },
+            health_check_interval_s=0,
+        )
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                stub = grpc_stubs.SessionServiceStub(ch)
+                call, acc = await _open_session(stub)
+                assert acc.WhichOneof("payload") == "accepted"
+
+                reqs = [make_basic_request(handle=i + 1, max_tokens=1) for i in range(num_reqs)]
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(requests=reqs)
+                    )
+                )
+
+                # Wait for SubmitAck first (O1 ordering: ack precedes all output rows).
+                ack_msg = await asyncio.wait_for(call.read(), timeout=3.0)
+                assert ack_msg.WhichOneof("payload") == "submit_ack"
+                assert len(ack_msg.submit_ack.rejected) == 0
+
+                # Wait until all N request tasks are parked on gate, then release them together
+                # so they all wake up and enqueue rows on the same event-loop turn.
+                await asyncio.wait_for(all_waiting.wait(), timeout=3.0)
+                gate.set()
+
+                frame_row_counts: list[int] = []
+                done_handles: set[int] = set()
+                received_tokens: dict[int, list[int]] = {}
+                while len(done_handles) < num_reqs:
+                    msg = await asyncio.wait_for(call.read(), timeout=3.0)
+                    assert msg.WhichOneof("payload") == "frame"
+                    rows = wire_codec.decode_frame(msg.frame)
+                    frame_row_counts.append(len(rows))
+                    for r in rows:
+                        received_tokens.setdefault(r.handle, []).extend(r.tokens)
+                        if r.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE:
+                            done_handles.add(r.handle)
+
+                assert done_handles == set(range(1, num_reqs + 1))
+                assert len(received_tokens) == num_reqs
+                # Same-turn aggregation must pack multiple rows into combined frame(s)
+                # rather than emitting 1 row per frame for all 8 concurrent requests.
+                assert len(frame_row_counts) < num_reqs
+                assert max(frame_row_counts) > 1
+                assert sum(frame_row_counts) == num_reqs
+
+                await call.done_writing()
+                assert await asyncio.wait_for(call.read(), timeout=3.0) == grpc.aio.EOF
         finally:
             await server.stop()
 

@@ -41,6 +41,7 @@ _MsgT = TypeVar("_MsgT", bound=ProtoMessage)
 
 _SHM_SAFE_BASENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SHM_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_SHM_DEFAULT_PREFIX = "trtllm_se_"
 _SHM_PREFIX_LOCAL = threading.local()
 _CUDA_IPC_HANDLE_BYTES = 64
 _CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 0x1
@@ -396,8 +397,9 @@ def decode_frame(frame: ProtoMessage, *, backend: str | None = None) -> list[Fra
 def _parse_row_extras(rows: list[FrameRow]) -> list[FrameRow]:
     """Turn the serialized RowExtra the native decoder leaves on rows into messages."""
     for row in rows:
-        if row.extra is not None:
-            row.extra = pb.output_pb2.RowExtra.FromString(row.extra)
+        if isinstance(row.extra, (bytes, bytearray, memoryview)):
+            raw = row.extra if isinstance(row.extra, bytes) else bytes(row.extra)
+            row.extra = pb.output_pb2.RowExtra.FromString(raw)
     return rows
 
 
@@ -630,8 +632,11 @@ def _coerce_message(
     return item
 
 
+_NativeFrameHeader = tuple[int, int, int, int, int, list[bytes], list[bytes], list[bytes]]
+
+
 def _decoded_frame_from_native(
-    decoded: tuple[tuple[object, ...], list[FrameRow]],
+    decoded: tuple[_NativeFrameHeader, list[FrameRow]],
 ) -> DecodedFrame:
     header, rows = decoded
     frame_seq, iter_first, iter_last, emit_time_ns, _, acks, stats, lora = header
@@ -674,7 +679,23 @@ def encode_frame_bytes(
     backend: str | None = None,
 ) -> bytes:
     """``encode_frame(...)`` serialized, wrapped in ServerMessage{frame} when ``server_message``."""
-    kwargs = dict(
+    native = _native.resolve(backend)
+    if native is not None:
+        return bytes(
+            native.encode_frame(
+                rows,
+                frame_seq=frame_seq,
+                iter_first=iter_first,
+                iter_last=iter_last,
+                emit_time_ns=emit_time_ns,
+                acks=acks,
+                iteration_stats=iteration_stats,
+                lora_set_changed=lora_set_changed,
+                server_message=server_message,
+            )
+        )
+    frame = _encode_frame_python(
+        rows,
         frame_seq=frame_seq,
         iter_first=iter_first,
         iter_last=iter_last,
@@ -683,16 +704,14 @@ def encode_frame_bytes(
         iteration_stats=iteration_stats,
         lora_set_changed=lora_set_changed,
     )
-    native = _native.resolve(backend)
-    if native is not None:
-        return native.encode_frame(rows, server_message=server_message, **kwargs)
-    frame = _encode_frame_python(rows, **kwargs)
     if server_message:
         return pb.session_pb2.ServerMessage(frame=frame).SerializeToString()
     return frame.SerializeToString()
 
 
-def decode_frame_bytes(data: bytes, *, backend: str | None = None) -> DecodedFrame:
+def decode_frame_bytes(
+    data: bytes | bytearray | memoryview, *, backend: str | None = None
+) -> DecodedFrame:
     """Decode serialized Frame bytes. Raises ValueError on malformed bytes or columns."""
     native = _native.resolve(backend)
     if native is not None:
@@ -701,12 +720,14 @@ def decode_frame_bytes(data: bytes, *, backend: str | None = None) -> DecodedFra
 
 
 def parse_server_message(
-    data: bytes, *, backend: str | None = None
+    data: bytes | bytearray | memoryview, *, backend: str | None = None
 ) -> tuple[str | None, DecodedFrame | ProtoMessage | None]:
     """Parse ServerMessage bytes into ``(kind, payload)``.
 
     ``kind`` names the oneof payload (None when unset); a frame payload is a
-    DecodedFrame, any other payload its message. Raises ValueError on malformed bytes.
+    DecodedFrame, any other payload its message. ``backend`` selects the codec
+    implementation (``'auto'``, ``'cpp'``, or ``'python'``). Raises ValueError
+    on malformed bytes.
     """
     native = _native.resolve(backend)
     if native is not None:
@@ -715,7 +736,10 @@ def parse_server_message(
             return None, None
         if kind == "frame":
             return kind, _decoded_frame_from_native(payload)
-        return kind, _SERVER_PAYLOAD_TYPES[kind].FromString(payload)
+        payload_cls = _SERVER_PAYLOAD_TYPES.get(kind)
+        if payload_cls is None:
+            raise ValueError(f"Unsupported ServerMessage payload kind: {kind!r}")
+        return kind, payload_cls.FromString(payload)
     message = _parse_message(pb.session_pb2.ServerMessage, data)
     kind = message.WhichOneof("payload")
     if kind is None:
@@ -725,7 +749,9 @@ def parse_server_message(
     return kind, getattr(message, kind)
 
 
-def parse_client_message(data: bytes, *, backend: str | None = None) -> ClientMessageView:
+def parse_client_message(
+    data: bytes | bytearray | memoryview, *, backend: str | None = None
+) -> ClientMessageView:
     """Parse and validate ClientMessage bytes. Raises ValueError on malformed bytes.
 
     The native parser hands each Request back as bytes that are parsed again here,
@@ -877,21 +903,30 @@ def raw_bytes_to_tensor(
     *,
     prefer_torch: bool = True,
 ) -> object:
-    """Reconstruct torch.Tensor (preferred if installed) or numpy.ndarray from (DType, shape, raw_bytes)."""
+    """Reconstruct torch.Tensor (preferred if installed) or numpy.ndarray from (DType, shape, raw_bytes).
+
+    When torch is unavailable (or ``prefer_torch=False``) and ``dtype`` is ``DTYPE_BF16`` or
+    ``DTYPE_FP8_E4M3``, uses ``ml_dtypes`` when installed to preserve exact dtype and shape, and
+    otherwise returns a shape-preserving ``uint8`` view: ``tuple(shape)`` for 1-byte ``fp8`` or
+    ``(*tuple(shape), 2)`` for 2-byte ``bf16``.
+    """
     info = DTYPE_INFO.get(dtype)
     if info is None:
         raise ValueError(f"Unsupported DType enum: {dtype}")
     np_name, torch_name, itemsize = info
+    dims: list[int] = []
     numel = 1
     for d in shape:
         dim = int(d)
         if dim < 0:
             raise ValueError(f"Negative dimension {dim} in tensor shape {list(shape)}")
+        dims.append(dim)
         numel *= dim
+    shape_tuple = tuple(dims)
     expected = numel * itemsize
     if len(raw) != expected:
         raise ValueError(
-            f"Tensor byte size {len(raw)} != expected {expected} for shape={list(shape)} dtype={torch_name}"
+            f"Tensor byte size {len(raw)} != expected {expected} for shape={dims} dtype={torch_name}"
         )
     if prefer_torch:
         try:
@@ -901,17 +936,25 @@ def raw_bytes_to_tensor(
             if tdtype is None:
                 raise ValueError(f"Installed PyTorch does not support dtype {torch_name!r}")
             if numel == 0:
-                return torch.empty(tuple(shape), dtype=tdtype)
+                return torch.empty(shape_tuple, dtype=tdtype)
             buf = raw if isinstance(raw, bytearray) else bytearray(raw)
-            return torch.frombuffer(buf, dtype=torch.uint8).view(tdtype).reshape(tuple(shape))
+            return torch.frombuffer(buf, dtype=torch.uint8).view(tdtype).reshape(shape_tuple)
         except ImportError:
             pass
     import numpy as np
 
     if np_name in ("bfloat16", "float8_e4m3fn"):
-        # Fallback to uint8 view when torch is unavailable
-        return np.frombuffer(raw, dtype=np.uint8).copy()
-    return np.frombuffer(raw, dtype=np.dtype(np_name)).reshape(tuple(shape)).copy()
+        try:
+            import ml_dtypes
+
+            ml_dt = getattr(ml_dtypes, np_name, None)
+            if ml_dt is not None:
+                return np.frombuffer(raw, dtype=np.dtype(ml_dt)).reshape(shape_tuple).copy()
+        except ImportError:
+            pass
+        u8_shape = (*shape_tuple, itemsize) if itemsize > 1 else shape_tuple
+        return np.frombuffer(raw, dtype=np.uint8).reshape(u8_shape).copy()
+    return np.frombuffer(raw, dtype=np.dtype(np_name)).reshape(shape_tuple).copy()
 
 
 def tensor_to_inline_tensor(tensor: object) -> ProtoMessage:
@@ -930,21 +973,23 @@ def _shm_root_dir() -> Path:
     return Path(tempfile.gettempdir())
 
 
-def _shm_path_for_name(name: str) -> Path:
+def _shm_path_for_name(name: str, *, required_prefix: str = _SHM_DEFAULT_PREFIX) -> Path:
     if not isinstance(name, str) or not name:
-        raise ValueError(f"Invalid SHM name: {name!r}")
+        raise ValueError("invalid shared memory segment name")
     if "\x00" in name:
-        raise ValueError(f"Invalid SHM name containing NUL byte: {name!r}")
+        raise ValueError("invalid shared memory segment name")
     # Strip at most one leading '/' (POSIX shm_open convention); reject any other separators.
     clean = name[1:] if name.startswith("/") else name
     if not clean or clean in (".", "..") or "/" in clean or "\\" in clean:
-        raise ValueError(f"Invalid SHM segment name (path traversal rejected): {name!r}")
+        raise ValueError("invalid shared memory segment name")
     if not _SHM_SAFE_BASENAME_RE.match(clean):
-        raise ValueError(f"Invalid SHM segment name characters: {name!r}")
+        raise ValueError("invalid shared memory segment name")
+    if required_prefix and not clean.startswith(required_prefix):
+        raise ValueError("invalid shared memory segment name")
     root = _shm_root_dir().resolve()
     candidate = root / clean
     if candidate.parent.resolve() != root:
-        raise ValueError(f"SHM path escapes root directory: {name!r}")
+        raise ValueError("invalid shared memory segment name")
     return candidate
 
 
@@ -966,16 +1011,31 @@ def use_shm_token(token: str | None) -> Iterator[None]:
         _SHM_PREFIX_LOCAL.token = prev
 
 
+def _write_all_fd(fd: int, mv: memoryview) -> None:
+    written = 0
+    total = len(mv)
+    while written < total:
+        n = os.write(fd, mv[written:])
+        if n <= 0:
+            raise OSError(errno.EIO, "short write to shared memory segment")
+        written += n
+
+
 def write_shm_bytes(
-    raw: bytes | bytearray | memoryview, *, prefix: str = "trtllm_se_"
+    raw: bytes | bytearray | memoryview, *, prefix: str = _SHM_DEFAULT_PREFIX
 ) -> ProtoMessage:
-    """Write raw bytes-like buffer to a shared-memory file and return common_pb2.ShmLocation."""
+    """Write raw bytes-like buffer to a shared-memory file and return common_pb2.ShmLocation.
+
+    Uses ``posix_fallocate`` + ``mmap`` on the primary path when supported, and falls back to
+    looped ``os.write`` when ``posix_fallocate`` is unavailable or unsupported (``EOPNOTSUPP`` /
+    ``ENOTSUP``) so exhausting ``/dev/shm`` raises a catchable ``OSError`` instead of ``SIGBUS``.
+    """
     active_token = getattr(_SHM_PREFIX_LOCAL, "token", None)
-    if prefix == "trtllm_se_" and active_token:
+    if prefix == _SHM_DEFAULT_PREFIX and active_token:
         name = f"/{prefix}{active_token}_{uuid.uuid4().hex}"
     else:
         name = f"/{prefix}{os.getpid()}_{uuid.uuid4().hex}"
-    path = _shm_path_for_name(name)
+    path = _shm_path_for_name(name, required_prefix=prefix)
     flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -985,21 +1045,22 @@ def write_shm_bytes(
     completed = False
     try:
         if size > 0:
+            use_mmap = False
             if hasattr(os, "posix_fallocate"):
                 try:
                     os.posix_fallocate(fd, 0, size)
+                    use_mmap = True
                 except OSError as exc:
-                    if exc.errno in (
+                    if exc.errno not in (
                         errno.EOPNOTSUPP,
                         getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
                     ):
-                        os.ftruncate(fd, size)
-                    else:
                         raise
+            if use_mmap:
+                with mmap.mmap(fd, size, access=mmap.ACCESS_WRITE) as mm:
+                    mm[:] = mv
             else:
-                os.ftruncate(fd, size)
-            with mmap.mmap(fd, size, access=mmap.ACCESS_WRITE) as mm:
-                mm[:] = mv
+                _write_all_fd(fd, mv)
         completed = True
     finally:
         os.close(fd)
@@ -1014,7 +1075,7 @@ def write_shm_bytes(
 def sweep_shm_token(token: str) -> int:
     """Unlink all regular, same-UID SHM segments matching a per-engine token; return unlink count."""
     validated = _validate_shm_token(token)
-    segment_prefix = f"trtllm_se_{validated}_"
+    segment_prefix = f"{_SHM_DEFAULT_PREFIX}{validated}_"
     try:
         entries = list(_shm_root_dir().iterdir())
     except OSError:
@@ -1044,14 +1105,15 @@ def _read_shm_into_bytearray(
     *,
     unlink: bool = False,
     max_bytes: int | None = None,
+    required_prefix: str = _SHM_DEFAULT_PREFIX,
 ) -> bytearray:
-    path = _shm_path_for_name(loc.name)
+    path = _shm_path_for_name(loc.name, required_prefix=required_prefix)
     offset = int(loc.offset)
     size = int(loc.size)
     if offset < 0 or size < 0:
-        raise ValueError(f"Invalid SHM bounds: offset={offset}, size={size}")
+        raise ValueError("invalid shared memory slice bounds")
     if max_bytes is not None and size > max_bytes:
-        raise ValueError(f"SHM slice size {size} exceeds max_bytes={max_bytes}")
+        raise ValueError("shared memory slice exceeds max_bytes limit")
 
     open_flags = (
         os.O_RDONLY
@@ -1059,19 +1121,18 @@ def _read_shm_into_bytearray(
         | getattr(os, "O_NONBLOCK", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
-    fd = os.open(str(path), open_flags)
+    try:
+        fd = os.open(str(path), open_flags)
+    except OSError as exc:
+        raise ValueError("shared memory segment is unavailable") from exc
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"SHM target is not a regular file: {loc.name!r}")
+            raise ValueError("shared memory target is not a regular file")
         if hasattr(os, "getuid") and st.st_uid != os.getuid():
-            raise PermissionError(
-                f"SHM segment {loc.name!r} uid={st.st_uid} does not match current uid={os.getuid()}"
-            )
+            raise PermissionError("shared memory segment is not owned by current user")
         if offset + size > st.st_size:
-            raise ValueError(
-                f"SHM slice [{offset}:{offset + size}] exceeds segment size {st.st_size}"
-            )
+            raise ValueError("shared memory slice exceeds segment bounds")
         buf = bytearray(size)
         if size > 0:
             with os.fdopen(fd, "rb") as f:
@@ -1079,13 +1140,13 @@ def _read_shm_into_bytearray(
                 f.seek(offset)
                 nread = f.readinto(buf)
                 if nread != size:
-                    raise ValueError(f"SHM short read: got {nread} bytes, expected {size}")
+                    raise ValueError("shared memory short read")
     finally:
         if fd >= 0:
             os.close(fd)
 
     if unlink:
-        unlink_shm(loc)
+        unlink_shm(loc, required_prefix=required_prefix)
     return buf
 
 
@@ -1094,8 +1155,13 @@ def read_shm_bytes(
     *,
     unlink: bool = False,
     max_bytes: int | None = None,
+    required_prefix: str = _SHM_DEFAULT_PREFIX,
 ) -> bytes:
-    return bytes(_read_shm_into_bytearray(loc, unlink=unlink, max_bytes=max_bytes))
+    return bytes(
+        _read_shm_into_bytearray(
+            loc, unlink=unlink, max_bytes=max_bytes, required_prefix=required_prefix
+        )
+    )
 
 
 def read_shm_bytearray(
@@ -1103,23 +1169,24 @@ def read_shm_bytearray(
     *,
     unlink: bool = False,
     max_bytes: int | None = None,
+    required_prefix: str = _SHM_DEFAULT_PREFIX,
 ) -> bytearray:
     """Read an SHM slice directly into a fresh mutable bytearray (avoids bytes->bytearray copy)."""
-    return _read_shm_into_bytearray(loc, unlink=unlink, max_bytes=max_bytes)
+    return _read_shm_into_bytearray(
+        loc, unlink=unlink, max_bytes=max_bytes, required_prefix=required_prefix
+    )
 
 
-def unlink_shm(loc: ProtoMessage) -> None:
-    path = _shm_path_for_name(loc.name)
+def unlink_shm(loc: ProtoMessage, *, required_prefix: str = _SHM_DEFAULT_PREFIX) -> None:
+    path = _shm_path_for_name(loc.name, required_prefix=required_prefix)
     try:
         st = os.lstat(path)
     except FileNotFoundError:
         return
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"Refusing to unlink non-regular SHM path: {loc.name!r}")
+        raise ValueError("refusing to unlink non-regular shared memory path")
     if hasattr(os, "getuid") and st.st_uid != os.getuid():
-        raise PermissionError(
-            f"Refusing to unlink SHM segment {loc.name!r} owned by uid={st.st_uid}"
-        )
+        raise PermissionError("refusing to unlink shared memory segment owned by another user")
     try:
         path.unlink()
     except FileNotFoundError:

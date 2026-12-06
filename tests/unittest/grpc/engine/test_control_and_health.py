@@ -940,3 +940,96 @@ def test_admin_get_memory_report_overflow_to_blob() -> None:
             await server.stop()
 
     run_async(_run())
+
+
+def test_lazy_iteration_stats_conversion_and_http2_server_options(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify O-4 lazy IterationStats conversion and O-6 HTTP/2 server options."""
+    from tensorrt_llm.grpc.engine import control_servicer as cs
+    from tensorrt_llm.grpc.engine.server import _SERVER_OPTIONS
+
+    # Verify O-6 HTTP/2 options align with native C++ EngineGrpcServer.
+    opts = dict(_SERVER_OPTIONS)
+    assert opts["grpc.http2.bdp_probe"] == 1
+    assert opts["grpc.http2.lookahead_bytes"] == 4 * 1024 * 1024
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        server = EngineGrpcServer("127.0.0.1", 0, llm, "m-lazy-stats", health_check_interval_s=0)
+        await server.start()
+        try:
+            orig_convert = cs._convert_iteration_stat
+            convert_calls = 0
+
+            def _counting_convert(raw: object) -> object:
+                nonlocal convert_calls
+                convert_calls += 1
+                return orig_convert(raw)
+
+            monkeypatch.setattr(cs, "_convert_iteration_stat", _counting_convert)
+
+            # 1) Without an active iter_stats subscriber, record_iteration_stat stores raw objects
+            #    and performs ZERO protobuf conversions.
+            assert server.session_servicer.has_iter_stats_subscriber() is False
+            ret1 = server.control_servicer.record_iteration_stat(
+                {"iter": 1, "numActiveRequests": 2}
+            )
+            ret2 = server.control_servicer.record_iteration_stat(
+                {"iter": 2, "numActiveRequests": 3}
+            )
+            assert ret1 is None
+            assert ret2 is None
+            assert convert_calls == 0
+
+            # 2) Calling GetIterationStats converts the buffered entries on demand and caches them.
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                ctl = grpc_stubs.ControlServiceStub(ch)
+                sess_stub = grpc_stubs.SessionServiceStub(ch)
+
+                resp1 = await ctl.GetIterationStats(pb.control_pb2.GetIterationStatsRequest())
+                assert [s.iter for s in resp1.stats] == [1, 2]
+                assert resp1.stats[0].num_active_requests == 2
+                assert convert_calls == 2
+
+                # Second GetIterationStats call reuses cached protobufs (no redundant conversion).
+                resp2 = await ctl.GetIterationStats(
+                    pb.control_pb2.GetIterationStatsRequest(since_iter=1)
+                )
+                assert [s.iter for s in resp2.stats] == [2]
+                assert convert_calls == 2
+
+                # 3) With an active iter_stats subscriber, record_iteration_stat converts eagerly
+                #    and pushes the protobuf onto the subscribed session stream.
+                call = sess_stub.Stream()
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        open=pb.session_pb2.SessionOpen(
+                            version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
+                            frontend_label="stats-sub",
+                            want=pb.session_pb2.SessionPreferences(want_iteration_stats=True),
+                        )
+                    )
+                )
+                acc = await call.read()
+                assert acc.WhichOneof("payload") == "accepted"
+                assert server.session_servicer.has_iter_stats_subscriber() is True
+
+                pb_stat = server.control_servicer.record_iteration_stat(
+                    {"iter": 3, "numActiveRequests": 5}
+                )
+                assert pb_stat is not None
+                assert pb_stat.iter == 3
+                assert convert_calls == 3
+
+                pushed = await asyncio.wait_for(call.read(), timeout=3.0)
+                assert pushed.WhichOneof("payload") == "iteration_stats"
+                assert pushed.iteration_stats.iter == 3
+                assert pushed.iteration_stats.num_active_requests == 5
+
+                await call.done_writing()
+                assert await call.read() == grpc.aio.EOF
+        finally:
+            await server.stop()
+
+    run_async(_run())

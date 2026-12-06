@@ -1221,7 +1221,7 @@ def test_symlinked_lora_path_outside_allowed_dir_rejected_consistently(tmp_path:
 
 def test_malformed_media_urls_and_whitespace_lora_dir_normalization() -> None:
     """Malformed IPv6/port/empty-host media URLs reject cleanly; blank allowed_lora_dir normalizes to None."""
-    llm = FakeLLM(multimodal=True, lora_max=4)
+    llm = FakeLLM(modalities=("image", "video"), lora_max=4)
     caps = CapabilitiesBuilder(llm, model_name="m-mm-url").build()
 
     bad_urls = [

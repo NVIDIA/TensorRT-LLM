@@ -30,22 +30,27 @@ _FINISH_STR_TO_ENUM: dict[str, int] = {
 }
 
 
-def match_stop_sequence_index(tokens: list[int], stop_sequences: list[list[int]]) -> int:
+def match_stop_sequence_index(tokens: Sequence[int], stop_sequences: list[list[int]]) -> int:
     """Return the minimum index in ``stop_sequences`` matching a suffix of ``tokens``, or -1."""
     if not tokens or not stop_sequences:
         return wire_codec.NO_STOP_INDEX
     n = len(tokens)
+    last_tok = int(tokens[-1])
     for idx, seq in enumerate(stop_sequences):
         m = len(seq)
-        if 0 < m <= n and tokens[n - m :] == seq:
-            return idx
+        if 0 < m <= n and seq[-1] == last_tok:
+            if m == 1:
+                return idx
+            start = n - m
+            if all(int(tokens[start + j]) == seq[j] for j in range(m - 1)):
+                return idx
     return wire_codec.NO_STOP_INDEX
 
 
 def resolve_finish_reason(
     output: object,
     mapped: MappedRequest,
-    all_tokens: list[int],
+    all_tokens: Sequence[int],
     *,
     cancel_reason: int = pb.common_pb2.CANCEL_REASON_UNSPECIFIED,
 ) -> tuple[int, int]:
@@ -77,7 +82,7 @@ def resolve_finish_reason(
         if matched != wire_codec.NO_STOP_INDEX:
             stop_index = matched
             fr = pb.common_pb2.FINISH_REASON_STOP_SEQUENCE
-        elif not mapped.ignore_eos and all_tokens and all_tokens[-1] == mapped.end_id:
+        elif not mapped.ignore_eos and all_tokens and int(all_tokens[-1]) == mapped.end_id:
             fr = pb.common_pb2.FINISH_REASON_END_ID
         elif fr == pb.common_pb2.FINISH_REASON_STOP_SEQUENCE:
             stop_index = 0 if mapped.stop_sequences else wire_codec.NO_STOP_INDEX

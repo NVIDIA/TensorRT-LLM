@@ -17,14 +17,15 @@ import subprocess
 import sys
 import types
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
 from google.protobuf import descriptor_pb2
+from google.protobuf.message import Message as ProtoMessage
 
+from tensorrt_llm.contracts.engine.v1 import _native, grpc_stubs
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
-from tensorrt_llm.contracts.engine.v1 import grpc_stubs
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
 
 pytestmark = pytest.mark.cpu_only
@@ -427,6 +428,14 @@ def test_generated_bindings_not_checked_in_and_manifest_check(tmp_path: Path) ->
         "__init__.py": b"",
         ".contracts-generated": b"Owned\n",
     }
+    with pytest.raises(RuntimeError, match="missing .contracts-generated"):
+        gen.write_artifacts(unowned, dummy_artifacts)
+    assert (unowned / "keep.txt").read_text(encoding="utf-8") == "keep\n"
+
+    # Symlinked ownership marker must also be refused.
+    real_marker = tmp_path / "real_marker"
+    real_marker.write_text("fake\n", encoding="utf-8")
+    (unowned / gen._MARKER_NAME).symlink_to(real_marker)
     with pytest.raises(RuntimeError, match="missing .contracts-generated"):
         gen.write_artifacts(unowned, dummy_artifacts)
     assert (unowned / "keep.txt").read_text(encoding="utf-8") == "keep\n"
@@ -1003,10 +1012,10 @@ def test_write_shm_bytes_unlinks_on_write_failure(monkeypatch: pytest.MonkeyPatc
         monkeypatch.setattr(os, "posix_fallocate", _fail_fallocate)
     else:
 
-        def _fail_ftruncate(_fd: int, _length: int) -> None:
+        def _fail_write(_fd: int, _data: object) -> int:
             raise OSError(errno.ENOSPC, "No space left on device")
 
-        monkeypatch.setattr(os, "ftruncate", _fail_ftruncate)
+        monkeypatch.setattr(os, "write", _fail_write)
     with pytest.raises(OSError, match="No space left on device"):
         wc.write_shm_bytes(b"payload-bytes", prefix=prefix_falloc)
     assert [p for p in shm_root.iterdir() if p.name.startswith(prefix_falloc)] == []
@@ -1019,13 +1028,47 @@ def test_write_shm_bytes_unlinks_on_write_failure(monkeypatch: pytest.MonkeyPatc
         def _eopnotsupp_fallocate(_fd: int, _offset: int, _length: int) -> None:
             raise OSError(errno.EOPNOTSUPP, "Operation not supported")
 
+        real_write = os.write
+        short_write_chunks: list[int] = []
+
+        def _short_write(fd: int, data: memoryview) -> int:
+            chunk = bytes(data[:3])
+            short_write_chunks.append(len(chunk))
+            return real_write(fd, chunk)
+
+        def _forbid_mmap(*_args: object, **_kwargs: object) -> object:
+            raise AssertionError("mmap must not be used in posix_fallocate fallback")
+
         monkeypatch.setattr(os, "posix_fallocate", _eopnotsupp_fallocate)
+        monkeypatch.setattr(os, "write", _short_write)
+        monkeypatch.setattr(mmap, "mmap", _forbid_mmap)
         loc = wc.write_shm_bytes(b"fallback-bytes", prefix=prefix_fallback)
         try:
-            assert wc.read_shm_bytes(loc, unlink=True) == b"fallback-bytes"
+            assert len(short_write_chunks) == 5
+            assert (
+                wc.read_shm_bytes(loc, unlink=True, required_prefix=prefix_fallback)
+                == b"fallback-bytes"
+            )
         finally:
-            wc.unlink_shm(loc)
+            wc.unlink_shm(loc, required_prefix=prefix_fallback)
         assert [p for p in shm_root.iterdir() if p.name.startswith(prefix_fallback)] == []
+
+        # ENOSPC mid-write on the looped os.write fallback cleans up the partial segment.
+        prefix_enospc = f"trtllm_test_enospc_{uuid.uuid4().hex[:8]}_"
+        write_calls = 0
+
+        def _fail_enospc_mid_write(fd: int, data: memoryview) -> int:
+            nonlocal write_calls
+            write_calls += 1
+            if write_calls == 1:
+                return real_write(fd, bytes(data[:4]))
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(os, "write", _fail_enospc_mid_write)
+        with pytest.raises(OSError) as exc_enospc:
+            wc.write_shm_bytes(b"abcdefghijkl", prefix=prefix_enospc)
+        assert exc_enospc.value.errno == errno.ENOSPC
+        assert [p for p in shm_root.iterdir() if p.name.startswith(prefix_enospc)] == []
 
         monkeypatch.undo()
 
@@ -1038,6 +1081,97 @@ def test_write_shm_bytes_unlinks_on_write_failure(monkeypatch: pytest.MonkeyPatc
     with pytest.raises(OSError, match="Cannot allocate memory"):
         wc.write_shm_bytes(b"payload-bytes", prefix=prefix_mmap)
     assert [p for p in shm_root.iterdir() if p.name.startswith(prefix_mmap)] == []
+
+
+def test_shm_default_prefix_enforcement_and_sanitized_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Default SHM helpers enforce trtllm_se_ prefix and keep error messages sanitized."""
+    monkeypatch.setattr(wc, "_shm_root_dir", lambda: tmp_path)
+
+    # Non-trtllm_se_ names are rejected by default without echoing segment name or paths.
+    for bad_name in (
+        "",
+        "seg_ok",
+        "/other_prefix_123",
+        "nccl_shm_0",
+        "/TRTLLM_SE_upper",
+        "../etc/passwd",
+        "/trtllm_se_a/b",
+        "trtllm_se_\x00bad",
+    ):
+        with pytest.raises(ValueError, match="invalid shared memory segment name") as exc_info:
+            wc._shm_path_for_name(bad_name)
+        if bad_name:
+            assert bad_name not in str(exc_info.value)
+
+    # Custom prefix segments are rejected under default required_prefix and accepted when explicit.
+    custom_loc = wc.write_shm_bytes(b"custom-payload", prefix="trtllm_test_custom_")
+    try:
+        with pytest.raises(ValueError, match="invalid shared memory segment name") as exc_read:
+            wc.read_shm_bytes(custom_loc)
+        assert custom_loc.name not in str(exc_read.value)
+        with pytest.raises(ValueError, match="invalid shared memory segment name") as exc_unlink:
+            wc.unlink_shm(custom_loc)
+        assert custom_loc.name not in str(exc_unlink.value)
+        assert (
+            wc.read_shm_bytes(custom_loc, required_prefix="trtllm_test_custom_")
+            == b"custom-payload"
+        )
+    finally:
+        wc.unlink_shm(custom_loc, required_prefix="trtllm_test_custom_")
+
+    # OOB, max_bytes, unavailable segment, and UID mismatch errors stay sanitized.
+    payload = b"0123456789abcdef"  # 16 bytes
+    loc = wc.write_shm_bytes(payload)
+    try:
+        with pytest.raises(ValueError, match="exceeds max_bytes limit") as exc_cap:
+            wc.read_shm_bytes(loc, max_bytes=8)
+        assert loc.name not in str(exc_cap.value)
+
+        oob_loc = pb.common_pb2.ShmLocation(name=loc.name, offset=0, size=100)
+        with pytest.raises(ValueError, match="exceeds segment bounds") as exc_oob:
+            wc.read_shm_bytes(oob_loc, max_bytes=1024)
+        assert "16" not in str(exc_oob.value)
+        assert loc.name not in str(exc_oob.value)
+
+        real_fstat = os.fstat
+        fake_uid = os.getuid() + 12345
+
+        def _fake_fstat(fd: int) -> types.SimpleNamespace:
+            st = real_fstat(fd)
+            return types.SimpleNamespace(st_mode=st.st_mode, st_uid=fake_uid, st_size=st.st_size)
+
+        monkeypatch.setattr(wc.os, "fstat", _fake_fstat)
+        with pytest.raises(PermissionError, match="not owned by current user") as exc_uid:
+            wc.read_shm_bytes(loc, max_bytes=1024)
+        assert str(fake_uid) not in str(exc_uid.value)
+        assert str(os.getuid()) not in str(exc_uid.value)
+        assert loc.name not in str(exc_uid.value)
+        monkeypatch.undo()
+        monkeypatch.setattr(wc, "_shm_root_dir", lambda: tmp_path)
+
+        real_lstat = os.lstat
+
+        def _fake_lstat(path: Path) -> types.SimpleNamespace:
+            st = real_lstat(path)
+            return types.SimpleNamespace(st_mode=st.st_mode, st_uid=fake_uid, st_size=st.st_size)
+
+        monkeypatch.setattr(wc.os, "lstat", _fake_lstat)
+        with pytest.raises(PermissionError, match="owned by another user") as exc_ul_uid:
+            wc.unlink_shm(loc)
+        assert str(fake_uid) not in str(exc_ul_uid.value)
+        assert loc.name not in str(exc_ul_uid.value)
+        monkeypatch.undo()
+        monkeypatch.setattr(wc, "_shm_root_dir", lambda: tmp_path)
+    finally:
+        wc.unlink_shm(loc)
+
+    # Reading an unlinked/missing segment raises sanitized ValueError without path echo.
+    with pytest.raises(ValueError, match="unavailable") as exc_missing:
+        wc.read_shm_bytes(loc)
+    assert loc.name not in str(exc_missing.value)
+    assert str(tmp_path) not in str(exc_missing.value)
 
 
 def test_use_shm_token_and_sweep_shm_token() -> None:
@@ -1056,7 +1190,7 @@ def test_use_shm_token_and_sweep_shm_token() -> None:
             # Explicit custom prefix bypasses token scoping.
             loc_custom = wc.write_shm_bytes(b"custom", prefix="trtllm_test_custom_")
             assert f"trtllm_se_{token_a}_" not in loc_custom.name
-            wc.unlink_shm(loc_custom)
+            wc.unlink_shm(loc_custom, required_prefix="trtllm_test_custom_")
         with wc.use_shm_token(token_b):
             loc_b = wc.write_shm_bytes(b"payload-b1")
         # Outside use_shm_token, default PID prefix is restored.
@@ -1108,6 +1242,94 @@ def test_raw_bytes_to_tensor_rejects_negative_dimensions(shape: list[int], raw_l
             bytes(raw_len),
             prefer_torch=False,
         )
+
+
+def test_raw_bytes_to_tensor_numpy_bf16_fp8_preserves_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import numpy as np
+
+    # Force fallback uint8 path even if ml_dtypes happens to be installed.
+    monkeypatch.setitem(sys.modules, "ml_dtypes", None)
+
+    fp8_raw = bytes(range(6))
+    fp8_arr = wc.raw_bytes_to_tensor(
+        pb.common_pb2.DTYPE_FP8_E4M3, [2, 3], fp8_raw, prefer_torch=False
+    )
+    assert isinstance(fp8_arr, np.ndarray)
+    assert fp8_arr.dtype == np.uint8
+    assert fp8_arr.shape == (2, 3)
+    assert fp8_arr.tobytes() == fp8_raw
+
+    bf16_raw = bytes(range(12))
+    bf16_arr = wc.raw_bytes_to_tensor(
+        pb.common_pb2.DTYPE_BF16, [2, 3], bf16_raw, prefer_torch=False
+    )
+    assert isinstance(bf16_arr, np.ndarray)
+    assert bf16_arr.dtype == np.uint8
+    assert bf16_arr.shape == (2, 3, 2)
+    assert bf16_arr.tobytes() == bf16_raw
+
+    # Empty shapes preserve dimensions as well.
+    empty_bf16 = wc.raw_bytes_to_tensor(pb.common_pb2.DTYPE_BF16, [0, 4], b"", prefer_torch=False)
+    assert isinstance(empty_bf16, np.ndarray)
+    assert empty_bf16.dtype == np.uint8
+    assert empty_bf16.shape == (0, 4, 2)
+
+    # When ml_dtypes exposes bfloat16/float8_e4m3fn, use exact dtype and shape.
+    fake_ml_dtypes = types.ModuleType("ml_dtypes")
+    fake_ml_dtypes.bfloat16 = np.uint16  # type: ignore[attr-defined]
+    fake_ml_dtypes.float8_e4m3fn = np.uint8  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ml_dtypes", fake_ml_dtypes)
+
+    bf16_ml = wc.raw_bytes_to_tensor(pb.common_pb2.DTYPE_BF16, [2, 3], bf16_raw, prefer_torch=False)
+    assert isinstance(bf16_ml, np.ndarray)
+    assert bf16_ml.dtype == np.uint16
+    assert bf16_ml.shape == (2, 3)
+    assert bf16_ml.tobytes() == bf16_raw
+
+
+def test_python_to_typed_value_empty_list_and_expected_kind() -> None:
+    # Default (no expected_kind): empty list encodes as JSON "[]" instead of I64List.
+    tv_default = wc.python_to_typed_value([])
+    assert tv_default.WhichOneof("value") == "json"
+    assert tv_default.json == "[]"
+    assert wc.typed_value_to_python(tv_default) == []
+
+    # Explicit I64_LIST hint.
+    tv_i64 = wc.python_to_typed_value([], expected_kind=pb.common_pb2.TYPED_VALUE_KIND_I64_LIST)
+    assert tv_i64.WhichOneof("value") == "i64_list"
+    assert list(tv_i64.i64_list.values) == []
+
+    # Explicit F64_LIST hint (both empty and int-coerced non-empty).
+    tv_f64_empty = wc.python_to_typed_value(
+        [], expected_kind=pb.common_pb2.TYPED_VALUE_KIND_F64_LIST
+    )
+    assert tv_f64_empty.WhichOneof("value") == "f64_list"
+    assert list(tv_f64_empty.f64_list.values) == []
+
+    tv_f64_ints = wc.python_to_typed_value(
+        [1, 2], expected_kind=pb.common_pb2.TYPED_VALUE_KIND_F64_LIST
+    )
+    assert tv_f64_ints.WhichOneof("value") == "f64_list"
+    assert list(tv_f64_ints.f64_list.values) == [1.0, 2.0]
+
+    # Explicit JSON hint.
+    tv_json = wc.python_to_typed_value([], expected_kind=pb.common_pb2.TYPED_VALUE_KIND_JSON)
+    assert tv_json.WhichOneof("value") == "json"
+    assert tv_json.json == "[]"
+
+    # dict_to_typed_extension propagates key_kinds.
+    ext = wc.dict_to_typed_extension(
+        "mm.io",
+        {"ints": [], "floats": [], "any": []},
+        key_kinds={
+            "ints": pb.common_pb2.TYPED_VALUE_KIND_I64_LIST,
+            "floats": pb.common_pb2.TYPED_VALUE_KIND_F64_LIST,
+        },
+    )
+    by_key = {e.key: e.value.WhichOneof("value") for e in ext.entries}
+    assert by_key == {"any": "json", "floats": "f64_list", "ints": "i64_list"}
 
 
 @pytest.mark.parametrize("backend", ["python", "auto"])
@@ -2003,3 +2225,472 @@ def test_setup_extract_from_precompiled_retains_backup_when_restore_fails(
         assert (backups[0] / fname).read_text(encoding="utf-8") == expected
     assert not list(dst_gen.parent.glob("._generated_stage_*"))
     assert "Backup retained on disk" in capfd.readouterr().err
+
+
+def _available_wire_backends() -> list[str]:
+    backends = ["python", "auto"]
+    if _native.native_module() is not None:
+        backends.append("cpp")
+    return backends
+
+
+def _sample_frame_inputs() -> tuple[
+    list[wc.FrameRow],
+    list[ProtoMessage],
+    list[ProtoMessage],
+    list[ProtoMessage],
+]:
+    extra0 = pb.output_pb2.RowExtra(
+        prompt_info=pb.output_pb2.PromptInfo(
+            engine_request_id=1001,
+            prompt_len=16,
+            max_tokens=32,
+        )
+    )
+    rows = [
+        wc.FrameRow(
+            handle=101,
+            seq=0,
+            tokens=[10, 11],
+            finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+            row_flags=wc.ROW_FLAG_FIRST_ROW | wc.ROW_FLAG_HAS_EXTRA,
+            stop_index=wc.NO_STOP_INDEX,
+            replace_from=wc.NO_REPLACE_FROM,
+            cum_logprob=-1.25,
+            decoding_iter=1,
+            cached_tokens=8,
+            lp_sampled=[-0.5, -0.75],
+            lp_rank=[1, 2],
+            lp_topk=[[(10, -0.5), (12, -1.2)], [(11, -0.75)]],
+            extra=extra0,
+            avg_decoded_tokens_per_iter=2.5,
+        ),
+        wc.FrameRow(
+            handle=102,
+            seq=1,
+            tokens=[42],
+            finish=pb.common_pb2.FINISH_REASON_END_ID,
+            row_flags=wc.ROW_FLAG_SEQ_FINAL | wc.ROW_FLAG_REQUEST_DONE,
+            stop_index=0,
+            replace_from=0,
+            cum_logprob=None,
+            decoding_iter=4,
+            cached_tokens=0,
+            lp_sampled=None,
+            lp_rank=None,
+            lp_topk=None,
+            extra=None,
+            avg_decoded_tokens_per_iter=None,
+        ),
+    ]
+    acks: list[ProtoMessage] = [pb.common_pb2.SubmitAck(batch_seq=7)]
+    stats: list[ProtoMessage] = [
+        pb.stats_pb2.IterationStats(iter=11, timestamp_ns=999, num_active_requests=2)
+    ]
+    lora: list[ProtoMessage] = [pb.common_pb2.LoraSetChanged(removed=[55])]
+    return rows, acks, stats, lora
+
+
+def _all_server_message_cases() -> list[tuple[str | None, bytes, type[object], object]]:
+    rows, acks, stats, lora = _sample_frame_inputs()
+    expected_frame = wc.DecodedFrame(
+        frame_seq=7,
+        iter_first=10,
+        iter_last=11,
+        emit_time_ns=123456,
+        rows=wc.decode_frame(
+            wc.encode_frame(
+                rows,
+                frame_seq=7,
+                iter_first=10,
+                iter_last=11,
+                emit_time_ns=123456,
+                acks=acks,
+                iteration_stats=stats,
+                lora_set_changed=lora,
+                backend="python",
+            ),
+            backend="python",
+        ),
+        acks=acks,
+        iteration_stats=stats,
+        lora_set_changed=lora,
+    )
+    accepted = pb.session_pb2.SessionAccepted(
+        version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
+        session_id=42,
+        host_clock_ns=987654321,
+    )
+    submit_ack = pb.common_pb2.SubmitAck(
+        batch_seq=9,
+        rejected=[
+            pb.common_pb2.RejectedRequest(
+                index=0,
+                handle=77,
+                error=pb.common_pb2.ErrorInfo(
+                    code=pb.common_pb2.ERROR_CODE_OVERLOADED,
+                    message="busy",
+                ),
+            )
+        ],
+    )
+    notice = pb.session_pb2.SessionNotice(
+        kind=pb.session_pb2.SESSION_NOTICE_KIND_DRAINING,
+        message="draining",
+    )
+    iter_stats = pb.stats_pb2.IterationStats(
+        iter=15,
+        timestamp_ns=555,
+        num_active_requests=3,
+    )
+    lora_changed = pb.common_pb2.LoraSetChanged(
+        added=[pb.common_pb2.LoraAdapterInfo(adapter_id=7, name="lora-a")],
+        removed=[3],
+    )
+    frame_smsg = wc.encode_frame_bytes(
+        rows,
+        frame_seq=7,
+        iter_first=10,
+        iter_last=11,
+        emit_time_ns=123456,
+        acks=acks,
+        iteration_stats=stats,
+        lora_set_changed=lora,
+        server_message=True,
+        backend="python",
+    )
+    return [
+        (
+            "accepted",
+            pb.session_pb2.ServerMessage(accepted=accepted).SerializeToString(),
+            pb.session_pb2.SessionAccepted,
+            accepted,
+        ),
+        (
+            "frame",
+            frame_smsg,
+            wc.DecodedFrame,
+            expected_frame,
+        ),
+        (
+            "submit_ack",
+            pb.session_pb2.ServerMessage(submit_ack=submit_ack).SerializeToString(),
+            pb.common_pb2.SubmitAck,
+            submit_ack,
+        ),
+        (
+            "notice",
+            pb.session_pb2.ServerMessage(notice=notice).SerializeToString(),
+            pb.session_pb2.SessionNotice,
+            notice,
+        ),
+        (
+            "iteration_stats",
+            pb.session_pb2.ServerMessage(iteration_stats=iter_stats).SerializeToString(),
+            pb.stats_pb2.IterationStats,
+            iter_stats,
+        ),
+        (
+            "lora_set_changed",
+            pb.session_pb2.ServerMessage(lora_set_changed=lora_changed).SerializeToString(),
+            pb.common_pb2.LoraSetChanged,
+            lora_changed,
+        ),
+        (
+            None,
+            pb.session_pb2.ServerMessage().SerializeToString(),
+            type(None),
+            None,
+        ),
+    ]
+
+
+def test_encode_frame_bytes_server_message_and_decode_roundtrip() -> None:
+    """encode_frame_bytes(server_message=...) matches ServerMessage{frame} bytes across backends."""
+    rows, acks, stats, lora = _sample_frame_inputs()
+    ref_frame = wc.encode_frame(
+        rows,
+        frame_seq=7,
+        iter_first=10,
+        iter_last=11,
+        emit_time_ns=123456,
+        acks=acks,
+        iteration_stats=stats,
+        lora_set_changed=lora,
+        backend="python",
+    )
+    assert isinstance(ref_frame, pb.output_pb2.Frame)
+    expected_frame_bytes = ref_frame.SerializeToString()
+    expected_smsg_bytes = pb.session_pb2.ServerMessage(frame=ref_frame).SerializeToString()
+
+    empty_frame = wc.encode_frame([], frame_seq=0, iter_first=0, backend="python")
+    assert isinstance(empty_frame, pb.output_pb2.Frame)
+    expected_empty_smsg = pb.session_pb2.ServerMessage(frame=empty_frame).SerializeToString()
+    assert expected_empty_smsg == b"\x12\x00"
+
+    ack_only_frame = wc.encode_frame([], frame_seq=3, iter_first=5, acks=acks, backend="python")
+    assert isinstance(ack_only_frame, pb.output_pb2.Frame)
+    expected_ack_only_smsg = pb.session_pb2.ServerMessage(frame=ack_only_frame).SerializeToString()
+
+    decoded_by_backend: dict[str, wc.DecodedFrame] = {}
+    for backend in _available_wire_backends():
+        raw_frame = wc.encode_frame_bytes(
+            rows,
+            frame_seq=7,
+            iter_first=10,
+            iter_last=11,
+            emit_time_ns=123456,
+            acks=acks,
+            iteration_stats=stats,
+            lora_set_changed=lora,
+            server_message=False,
+            backend=backend,
+        )
+        raw_smsg = wc.encode_frame_bytes(
+            rows,
+            frame_seq=7,
+            iter_first=10,
+            iter_last=11,
+            emit_time_ns=123456,
+            acks=acks,
+            iteration_stats=stats,
+            lora_set_changed=lora,
+            server_message=True,
+            backend=backend,
+        )
+        assert raw_frame == expected_frame_bytes
+        assert raw_smsg == expected_smsg_bytes
+
+        decoded_frame = wc.decode_frame_bytes(raw_frame, backend=backend)
+        assert decoded_frame == wc.decode_frame_bytes(bytearray(raw_frame), backend=backend)
+        assert decoded_frame == wc.decode_frame_bytes(memoryview(raw_frame), backend=backend)
+
+        kind, parsed = wc.parse_server_message(raw_smsg, backend=backend)
+        assert kind == "frame"
+        assert isinstance(parsed, wc.DecodedFrame)
+        assert parsed == decoded_frame
+        assert parsed.frame_seq == 7
+        assert parsed.iter_first == 10
+        assert parsed.iter_last == 11
+        assert parsed.emit_time_ns == 123456
+        assert parsed.acks == acks
+        assert parsed.iteration_stats == stats
+        assert parsed.lora_set_changed == lora
+        decoded_by_backend[backend] = parsed
+
+        # Empty and ack-only ServerMessage{frame} envelopes match protobuf serialization exactly.
+        empty_smsg = wc.encode_frame_bytes(
+            [], frame_seq=0, iter_first=0, server_message=True, backend=backend
+        )
+        assert empty_smsg == expected_empty_smsg
+        empty_kind, empty_decoded = wc.parse_server_message(empty_smsg, backend=backend)
+        assert empty_kind == "frame"
+        assert isinstance(empty_decoded, wc.DecodedFrame)
+        assert empty_decoded.rows == []
+
+        ack_only_smsg = wc.encode_frame_bytes(
+            [], frame_seq=3, iter_first=5, acks=acks, server_message=True, backend=backend
+        )
+        assert ack_only_smsg == expected_ack_only_smsg
+        ack_kind, ack_decoded = wc.parse_server_message(ack_only_smsg, backend=backend)
+        assert ack_kind == "frame"
+        assert isinstance(ack_decoded, wc.DecodedFrame)
+        assert ack_decoded.rows == []
+        assert ack_decoded.acks == acks
+
+    for backend, decoded in decoded_by_backend.items():
+        assert decoded == decoded_by_backend["python"], f"DecodedFrame mismatch for {backend}"
+
+
+def test_parse_server_message_all_oneof_kinds_and_backend_parity() -> None:
+    """parse_server_message handles all ServerMessage oneofs identically across available backends."""
+    cases = _all_server_message_cases()
+    descriptor_kinds = {
+        field.name
+        for field in pb.session_pb2.ServerMessage.DESCRIPTOR.oneofs_by_name["payload"].fields
+    }
+    tested_kinds = {kind for kind, _, _, _ in cases if kind is not None}
+    assert tested_kinds == descriptor_kinds
+
+    backends = _available_wire_backends()
+    for expected_kind, raw, expected_type, expected_payload in cases:
+        py_res = wc.parse_server_message(raw, backend="python")
+        assert py_res[0] == expected_kind
+        assert type(py_res[1]) is expected_type
+        assert py_res[1] == expected_payload
+
+        for backend in backends:
+            res = wc.parse_server_message(raw, backend=backend)
+            assert res[0] == py_res[0]
+            assert type(res[1]) is type(py_res[1])
+            assert res[1] == py_res[1]
+            assert wc.parse_server_message(bytearray(raw), backend=backend) == res
+            assert wc.parse_server_message(memoryview(raw), backend=backend) == res
+
+    # Malformed ServerMessage wire bytes and corrupt Frame columns raise ValueError on every backend.
+    bad_frame = wc.encode_frame(
+        [wc.FrameRow(handle=1, tokens=[5], finish=0, row_flags=0)],
+        frame_seq=1,
+        iter_first=1,
+        backend="python",
+    )
+    assert isinstance(bad_frame, pb.output_pb2.Frame)
+    bad_frame.handle = b"\x01\x02"
+    bad_frame_smsg = pb.session_pb2.ServerMessage(frame=bad_frame).SerializeToString()
+
+    for backend in backends:
+        with pytest.raises(ValueError):
+            wc.parse_server_message(b"\x12\x05\x0a", backend=backend)
+        with pytest.raises(ValueError, match="handle"):
+            wc.parse_server_message(bad_frame_smsg, backend=backend)
+
+
+def test_wire_codec_native_dispatch_matches_python_for_all_server_messages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify wire_codec's native wrapper glue matches engineWire.cpp's return contract and Python."""
+
+    def _fake_decode_frame(
+        data: bytes | bytearray | memoryview, row_type: type[wc.FrameRow] | None = None
+    ) -> tuple[
+        tuple[int, int, int, int, int, list[bytes], list[bytes], list[bytes]],
+        list[wc.FrameRow],
+    ]:
+        decoded = wc.decode_frame_bytes(data, backend="python")
+        assert row_type is wc.FrameRow
+        native_rows: list[wc.FrameRow] = []
+        for row in decoded.rows:
+            extra_bytes = (
+                row.extra.SerializeToString() if isinstance(row.extra, ProtoMessage) else row.extra
+            )
+            native_rows.append(
+                wc.FrameRow(
+                    handle=row.handle,
+                    tokens=list(row.tokens),
+                    finish=row.finish,
+                    row_flags=row.row_flags,
+                    seq=row.seq,
+                    stop_index=row.stop_index,
+                    replace_from=row.replace_from,
+                    cum_logprob=row.cum_logprob,
+                    decoding_iter=row.decoding_iter,
+                    cached_tokens=row.cached_tokens,
+                    lp_sampled=None if row.lp_sampled is None else list(row.lp_sampled),
+                    lp_rank=None if row.lp_rank is None else list(row.lp_rank),
+                    lp_topk=row.lp_topk,
+                    extra=extra_bytes,
+                    avg_decoded_tokens_per_iter=row.avg_decoded_tokens_per_iter,
+                )
+            )
+        header = (
+            decoded.frame_seq,
+            decoded.iter_first,
+            decoded.iter_last,
+            decoded.emit_time_ns,
+            len(native_rows),
+            [msg.SerializeToString() for msg in decoded.acks],
+            [msg.SerializeToString() for msg in decoded.iteration_stats],
+            [msg.SerializeToString() for msg in decoded.lora_set_changed],
+        )
+        return header, native_rows
+
+    def _fake_encode_frame(
+        rows: Sequence[wc.FrameRow],
+        *,
+        frame_seq: int,
+        iter_first: int = 0,
+        iter_last: int = 0,
+        emit_time_ns: int = 0,
+        acks: Sequence[ProtoMessage | bytes | bytearray | memoryview] = (),
+        iteration_stats: Sequence[ProtoMessage | bytes | bytearray | memoryview] = (),
+        lora_set_changed: Sequence[ProtoMessage | bytes | bytearray | memoryview] = (),
+        server_message: bool = False,
+    ) -> bytes:
+        return wc.encode_frame_bytes(
+            rows,
+            frame_seq=frame_seq,
+            iter_first=iter_first,
+            iter_last=iter_last,
+            emit_time_ns=emit_time_ns,
+            acks=acks,
+            iteration_stats=iteration_stats,
+            lora_set_changed=lora_set_changed,
+            server_message=server_message,
+            backend="python",
+        )
+
+    def _fake_parse_server_message(
+        data: bytes | bytearray | memoryview, row_type: type[wc.FrameRow] | None = None
+    ) -> tuple[str | None, object]:
+        msg = pb.session_pb2.ServerMessage()
+        msg.ParseFromString(bytes(data))
+        kind = msg.WhichOneof("payload")
+        if kind is None:
+            return None, None
+        if kind == "frame":
+            return "frame", _fake_decode_frame(msg.frame.SerializeToString(), row_type)
+        return kind, getattr(msg, kind).SerializeToString()
+
+    fake_native = types.ModuleType("fake_engine_wire")
+    setattr(fake_native, "encode_frame", _fake_encode_frame)
+    setattr(fake_native, "decode_frame", _fake_decode_frame)
+    setattr(fake_native, "parse_server_message", _fake_parse_server_message)
+    monkeypatch.setattr(_native, "_native_module", fake_native)
+
+    rows, acks, stats, lora = _sample_frame_inputs()
+    for server_message in (False, True):
+        assert wc.encode_frame_bytes(
+            rows,
+            frame_seq=7,
+            iter_first=10,
+            iter_last=11,
+            emit_time_ns=123456,
+            acks=acks,
+            iteration_stats=stats,
+            lora_set_changed=lora,
+            server_message=server_message,
+            backend="cpp",
+        ) == wc.encode_frame_bytes(
+            rows,
+            frame_seq=7,
+            iter_first=10,
+            iter_last=11,
+            emit_time_ns=123456,
+            acks=acks,
+            iteration_stats=stats,
+            lora_set_changed=lora,
+            server_message=server_message,
+            backend="python",
+        )
+
+    raw_frame = wc.encode_frame_bytes(
+        rows,
+        frame_seq=7,
+        iter_first=10,
+        iter_last=11,
+        emit_time_ns=123456,
+        acks=acks,
+        iteration_stats=stats,
+        lora_set_changed=lora,
+        server_message=False,
+        backend="python",
+    )
+    assert wc.decode_frame_bytes(raw_frame, backend="cpp") == wc.decode_frame_bytes(
+        raw_frame, backend="python"
+    )
+
+    for _expected_kind, raw, expected_type, expected_payload in _all_server_message_cases():
+        cpp_kind, cpp_payload = wc.parse_server_message(raw, backend="cpp")
+        py_kind, py_payload = wc.parse_server_message(raw, backend="python")
+        assert cpp_kind == py_kind
+        assert type(cpp_payload) is expected_type is type(py_payload)
+        assert cpp_payload == expected_payload == py_payload
+
+    # An unrecognized payload kind from a native module raises ValueError rather than KeyError.
+    setattr(
+        fake_native,
+        "parse_server_message",
+        lambda _data, _row_type=None: ("future_kind", b""),
+    )
+    with pytest.raises(ValueError, match="Unsupported ServerMessage payload kind"):
+        wc.parse_server_message(b"", backend="cpp")

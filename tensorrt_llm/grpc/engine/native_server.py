@@ -688,35 +688,52 @@ class NativeEngineTransport:
     ) -> None:
         unsent_raw: list[bytes] = []
         non_ok_close = False
-        stream_gen = self._session.Stream(q_iter, ctx)  # type: ignore[attr-defined]
+        raw_stream_fn = getattr(self._session, "_stream_raw_envelopes", None)
+        use_raw_envelopes = callable(raw_stream_fn)
+        if use_raw_envelopes:
+            stream_gen = raw_stream_fn(q_iter, ctx)
+        else:
+            stream_gen = self._session.Stream(q_iter, ctx)  # type: ignore[attr-defined]
         stream_aclose = getattr(stream_gen, "aclose", None)
         try:
             async for out_msg in stream_gen:
                 cpp = self._cpp
+                if use_raw_envelopes:
+                    raw = out_msg.raw
+                    is_frame = out_msg.is_frame
+                    is_notice = out_msg.is_notice
+                    is_dead = out_msg.is_dead
+                    accepted_limits = out_msg.accepted_limits
+                else:
+                    which = out_msg.WhichOneof("payload")
+                    is_frame = which == "frame"
+                    is_notice = which == "notice"
+                    is_dead = is_notice and (
+                        int(out_msg.notice.kind) == pb.session_pb2.SESSION_NOTICE_KIND_ENGINE_DEAD
+                    )
+                    accepted_limits = out_msg.accepted.limits if which == "accepted" else None
+                    raw = out_msg.SerializeToString()
+
                 if cpp is None:
-                    if out_msg.WhichOneof("payload") == "frame":
-                        unsent_raw.append(out_msg.SerializeToString())
+                    if is_frame:
+                        unsent_raw.append(raw)
                     non_ok_close = True
                     ctx.mark_cancelled()
                     break
-                which = out_msg.WhichOneof("payload")
-                if which == "accepted":
-                    lim = out_msg.accepted.limits
+                if accepted_limits is not None:
                     cpp.configure_session(  # type: ignore[attr-defined]
                         stream_id,
-                        int(lim.max_rows_per_frame) if lim.max_rows_per_frame > 0 else 1024,
-                        int(lim.max_frame_bytes) if lim.max_frame_bytes > 0 else (16 * 1024 * 1024),
-                        int(lim.merge_unconsumed_frames),
-                        int(lim.merge_unconsumed_bytes),
-                        int(lim.session_hard_unconsumed_bytes),
-                        int(lim.session_stall_timeout_ms),
+                        int(accepted_limits.max_rows_per_frame)
+                        if accepted_limits.max_rows_per_frame > 0
+                        else 1024,
+                        int(accepted_limits.max_frame_bytes)
+                        if accepted_limits.max_frame_bytes > 0
+                        else (16 * 1024 * 1024),
+                        int(accepted_limits.merge_unconsumed_frames),
+                        int(accepted_limits.merge_unconsumed_bytes),
+                        int(accepted_limits.session_hard_unconsumed_bytes),
+                        int(accepted_limits.session_stall_timeout_ms),
                     )
-                is_frame = which == "frame"
-                is_notice = which == "notice"
-                is_dead = is_notice and (
-                    int(out_msg.notice.kind) == pb.session_pb2.SESSION_NOTICE_KIND_ENGINE_DEAD
-                )
-                raw = out_msg.SerializeToString()
                 ok = cpp.send_session_message(  # type: ignore[attr-defined]
                     stream_id,
                     raw,

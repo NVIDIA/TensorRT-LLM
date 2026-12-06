@@ -1712,7 +1712,7 @@ def _validate_http_media_url(raw_url: str, *, field_label: str = "mm.media") -> 
     ``ValueError`` on malformed IPv6 brackets or out-of-range ports.
     """
     if not raw_url or "\x00" in raw_url:
-        return f"{field_label} URL must be a non-empty NUL-free http/https URL"
+        return f"{field_label}: only http/https media URLs are permitted (must be non-empty and NUL-free)"
     try:
         parsed_u = urlparse(raw_url)
         _ = parsed_u.port
@@ -1721,7 +1721,7 @@ def _validate_http_media_url(raw_url: str, *, field_label: str = "mm.media") -> 
     scheme = parsed_u.scheme.lower()
     if scheme not in ("http", "https"):
         return (
-            f"{field_label} only permits http/https schemes (got {scheme!r}); "
+            f"{field_label}: only http/https media URLs are permitted (got scheme {scheme!r}); "
             "local media must be loaded by the frontend and sent as data or blob"
         )
     if not parsed_u.hostname:

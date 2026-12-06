@@ -330,11 +330,56 @@ def test_security_shm_traversal_cuda_ipc_gating_blob_isolation_and_bounds(tmp_pa
     run_async(_run())
 
 
-def test_shm_max_bytes_bounds_uid_and_write_cleanup(
+def test_shm_prefix_max_bytes_sanitized_errors_and_write_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """SHM enforces max_bytes cap, OOB/UID checks, and write-failure unlink."""
+    """SHM enforces trtllm_se_ prefix, max_bytes cap, sanitized errors, and write-failure unlink."""
+    from tensorrt_llm.grpc.engine.blob_store import BlobStore
+    from tensorrt_llm.grpc.engine.capabilities import _validate_tensor_ref_location
+
     monkeypatch.setattr(wire_codec, "_shm_root_dir", lambda: tmp_path)
+
+    # Non-trtllm_se_ prefix is rejected even for otherwise safe basenames across
+    # _shm_path_for_name, read_shm_bytes, unlink_shm, BlobStore, and request validation.
+    store = BlobStore(enable_shm=True)
+    for bad_name in ("seg_ok", "/other_prefix_123", "nccl_shm_0", "/TRTLLM_SE_upper"):
+        with pytest.raises(ValueError, match="invalid shared memory segment name") as exc_path:
+            wire_codec._shm_path_for_name(bad_name)
+        assert bad_name not in str(exc_path.value)
+        assert bad_name.lstrip("/") not in str(exc_path.value)
+
+        bad_loc = pb.common_pb2.ShmLocation(name=bad_name, offset=0, size=4)
+        with pytest.raises(ValueError, match="invalid shared memory segment name") as exc_read:
+            wire_codec.read_shm_bytes(bad_loc, max_bytes=1024)
+        assert bad_name not in str(exc_read.value)
+        assert bad_name.lstrip("/") not in str(exc_read.value)
+
+        with pytest.raises(ValueError, match="invalid shared memory segment name") as exc_unlink:
+            wire_codec.unlink_shm(bad_loc)
+        assert bad_name not in str(exc_unlink.value)
+        assert bad_name.lstrip("/") not in str(exc_unlink.value)
+
+        bad_ref = pb.common_pb2.TensorRef(
+            dtype=pb.common_pb2.DTYPE_U8,
+            shape=[4],
+            shm=bad_loc,
+        )
+        with pytest.raises(ValueError, match="invalid shared memory segment name") as exc_store:
+            store.resolve_tensor_ref_bytes(bad_ref, session_id=1)
+        assert bad_name not in str(exc_store.value)
+        assert bad_name.lstrip("/") not in str(exc_store.value)
+
+        req_err = _validate_tensor_ref_location(
+            bad_ref,
+            field="input.shm",
+            allowed_deliveries={pb.common_pb2.TENSOR_DELIVERY_SHM},
+            blob_store=store,
+            session_id=1,
+        )
+        assert req_err is not None
+        assert req_err.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+        assert bad_name not in req_err.message
+        assert bad_name.lstrip("/") not in req_err.message
 
     # Valid trtllm_se_ write and read.
     payload = b"0123456789abcdef"  # 16 bytes
@@ -345,25 +390,47 @@ def test_shm_max_bytes_bounds_uid_and_write_cleanup(
         assert wire_codec.read_shm_bytes(loc, max_bytes=16) == payload
 
         # max_bytes enforced before reading/allocating.
-        with pytest.raises(ValueError, match="max_bytes"):
+        with pytest.raises(ValueError, match="exceeds max_bytes limit") as exc_max:
             wire_codec.read_shm_bytes(loc, max_bytes=8)
+        assert loc.name not in str(exc_max.value)
+        assert loc.name.lstrip("/") not in str(exc_max.value)
 
-        # Out-of-bounds slice rejected.
+        # Out-of-bounds slice rejected without leaking segment name or exact file size (st_size == 16).
         oob_loc = pb.common_pb2.ShmLocation(name=loc.name, offset=0, size=100)
-        with pytest.raises(ValueError, match="exceeds"):
+        with pytest.raises(ValueError, match="exceeds") as exc_oob:
             wire_codec.read_shm_bytes(oob_loc, max_bytes=1024)
+        assert "16" not in str(exc_oob.value)
+        assert loc.name not in str(exc_oob.value)
+        assert loc.name.lstrip("/") not in str(exc_oob.value)
 
-        # UID mismatch rejected with PermissionError.
+        # UID mismatch rejected with PermissionError without leaking segment name, st_uid, or current uid.
         real_fstat = os.fstat
+        real_lstat = os.lstat
         fake_uid = os.getuid() + 12345
 
         def _fake_fstat(fd: int) -> types.SimpleNamespace:
             st = real_fstat(fd)
             return types.SimpleNamespace(st_mode=st.st_mode, st_uid=fake_uid, st_size=st.st_size)
 
+        def _fake_lstat(path: Path | str) -> types.SimpleNamespace:
+            st = real_lstat(path)
+            return types.SimpleNamespace(st_mode=st.st_mode, st_uid=fake_uid, st_size=st.st_size)
+
         with mock.patch.object(wire_codec.os, "fstat", side_effect=_fake_fstat):
-            with pytest.raises(PermissionError):
+            with pytest.raises(PermissionError) as exc_uid:
                 wire_codec.read_shm_bytes(loc, max_bytes=1024)
+        assert str(fake_uid) not in str(exc_uid.value)
+        assert str(os.getuid()) not in str(exc_uid.value)
+        assert loc.name not in str(exc_uid.value)
+        assert loc.name.lstrip("/") not in str(exc_uid.value)
+
+        with mock.patch.object(wire_codec.os, "lstat", side_effect=_fake_lstat):
+            with pytest.raises(PermissionError) as exc_unlink_uid:
+                wire_codec.unlink_shm(loc)
+        assert str(fake_uid) not in str(exc_unlink_uid.value)
+        assert str(os.getuid()) not in str(exc_unlink_uid.value)
+        assert loc.name not in str(exc_unlink_uid.value)
+        assert loc.name.lstrip("/") not in str(exc_unlink_uid.value)
     finally:
         wire_codec.unlink_shm(loc)
 

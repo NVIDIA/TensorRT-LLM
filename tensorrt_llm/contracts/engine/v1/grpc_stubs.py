@@ -191,20 +191,45 @@ def _unimplemented(context: grpc.ServicerContext | grpc.aio.ServicerContext) -> 
     raise NotImplementedError("Method not implemented!")
 
 
-def _make_stub_callable(channel: grpc.Channel | grpc.aio.Channel, spec: RpcMethodSpec) -> object:
+def _identity_bytes(payload: bytes) -> bytes:
+    return payload
+
+
+def _serialize_proto_or_bytes(
+    msg: ProtoMessage | bytes | bytearray | memoryview,
+    serializer: Callable[[ProtoMessage], bytes],
+) -> bytes:
+    if isinstance(msg, bytes):
+        return msg
+    if isinstance(msg, (bytearray, memoryview)):
+        return bytes(msg)
+    return serializer(msg)
+
+
+def _make_stub_callable(
+    channel: grpc.Channel | grpc.aio.Channel,
+    spec: RpcMethodSpec,
+    *,
+    response_deserializer: Callable[[bytes], object] | None = None,
+) -> object:
     factory = getattr(channel, spec.cardinality)
+    deserializer = (
+        response_deserializer
+        if response_deserializer is not None
+        else spec.response_type.FromString
+    )
     try:
         return factory(
             spec.full_path,
             request_serializer=spec.request_type.SerializeToString,
-            response_deserializer=spec.response_type.FromString,
+            response_deserializer=deserializer,
             _registered_method=True,
         )
     except TypeError:
         return factory(
             spec.full_path,
             request_serializer=spec.request_type.SerializeToString,
-            response_deserializer=spec.response_type.FromString,
+            response_deserializer=deserializer,
         )
 
 
@@ -213,15 +238,22 @@ def _register_servicer(
     methods: dict[str, RpcMethodSpec],
     servicer: object,
     server: grpc.Server | grpc.aio.Server,
+    *,
+    method_overrides: dict[str, tuple[Callable[..., object], Callable[[object], bytes]]]
+    | None = None,
 ) -> None:
-    rpc_method_handlers = {
-        name: _HANDLER_FACTORIES[spec.cardinality](
-            getattr(servicer, name),
+    rpc_method_handlers: dict[str, grpc.RpcMethodHandler] = {}
+    for name, spec in methods.items():
+        if method_overrides is not None and name in method_overrides:
+            handler_fn, resp_serializer = method_overrides[name]
+        else:
+            handler_fn = getattr(servicer, name)
+            resp_serializer = spec.response_type.SerializeToString
+        rpc_method_handlers[name] = _HANDLER_FACTORIES[spec.cardinality](
+            handler_fn,
             request_deserializer=spec.request_type.FromString,
-            response_serializer=spec.response_type.SerializeToString,
+            response_serializer=resp_serializer,
         )
-        for name, spec in methods.items()
-    }
     generic_handler = grpc.method_handlers_generic_handler(service_name, rpc_method_handlers)
     server.add_generic_rpc_handlers((generic_handler,))
     add_registered = getattr(server, "add_registered_method_handlers", None)
@@ -232,8 +264,17 @@ def _register_servicer(
 class SessionServiceStub:
     """Client stub for ``trtllm.engine.v1.SessionService`` (sync or aio channel)."""
 
-    def __init__(self, channel: grpc.Channel | grpc.aio.Channel) -> None:
-        self.Stream = _make_stub_callable(channel, SESSION_SERVICE_METHODS["Stream"])
+    def __init__(
+        self,
+        channel: grpc.Channel | grpc.aio.Channel,
+        *,
+        raw_stream_responses: bool = False,
+    ) -> None:
+        self.Stream = _make_stub_callable(
+            channel,
+            SESSION_SERVICE_METHODS["Stream"],
+            response_deserializer=_identity_bytes if raw_stream_responses else None,
+        )
 
 
 class SessionServiceServicer:
@@ -247,11 +288,34 @@ class SessionServiceServicer:
         _unimplemented(context)
 
 
+def _serialize_server_message_or_raw(
+    msg: ProtoMessage | bytes | bytearray | memoryview,
+) -> bytes:
+    return _serialize_proto_or_bytes(msg, pb.session_pb2.ServerMessage.SerializeToString)
+
+
 def add_SessionServiceServicer_to_server(
     servicer: SessionServiceServicer,
     server: grpc.Server | grpc.aio.Server,
 ) -> None:
-    """Register a ``SessionServiceServicer`` on a sync or aio gRPC server."""
+    """Register a ``SessionServiceServicer`` on a sync or aio gRPC server.
+
+    If ``servicer`` provides a callable ``_stream_raw_for_grpc`` attribute, gRPC registration
+    binds that fast path with a pass-through raw-bytes serializer so pre-serialized
+    ``ServerMessage`` wire bytes bypass an extra protobuf deserialize/re-serialize round-trip.
+    Standard servicers without ``_stream_raw_for_grpc`` keep the exact
+    ``ServerMessage.SerializeToString`` serializer.
+    """
+    stream_raw = getattr(servicer, "_stream_raw_for_grpc", None)
+    if callable(stream_raw):
+        _register_servicer(
+            SESSION_SERVICE_NAME,
+            SESSION_SERVICE_METHODS,
+            servicer,
+            server,
+            method_overrides={"Stream": (stream_raw, _serialize_server_message_or_raw)},
+        )
+        return
     _register_servicer(SESSION_SERVICE_NAME, SESSION_SERVICE_METHODS, servicer, server)
 
 

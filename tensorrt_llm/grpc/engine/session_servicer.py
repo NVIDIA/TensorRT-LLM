@@ -81,7 +81,7 @@ class DisaggCounters:
     gen_watchdog_fired: int = 0
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class _InflightRequest:
     handle: int
     mapped: MappedRequest
@@ -187,7 +187,7 @@ def _unfinished_seq_indices(expected_seqs: int, finished_seqs: set[int]) -> list
     return [s for s in range(target_count) if s not in finished_seqs]
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class _OutboxItem:
     """One queued unit in a session's outbound queue."""
 
@@ -195,6 +195,29 @@ class _OutboxItem:
     payload: object
     iter_no: int = 0
     approx_bytes: int = 0
+
+
+@dataclasses.dataclass(slots=True)
+class _FramePayloadParts:
+    """Intermediate assembled frame fields prior to protobuf or raw-bytes encoding."""
+
+    rows: list[wire_codec.FrameRow]
+    iter_first: int
+    iter_last: int
+    acks: list[ProtoMessage]
+    iter_stats: list[ProtoMessage]
+    lora_deltas: list[ProtoMessage]
+
+
+@dataclasses.dataclass(slots=True)
+class _RawStreamEnvelope:
+    """Pre-serialized ServerMessage plus lightweight metadata for native C++ transport."""
+
+    raw: bytes
+    is_frame: bool = False
+    is_notice: bool = False
+    is_dead: bool = False
+    accepted_limits: ProtoMessage | None = None
 
 
 def _estimate_row_bytes(row: wire_codec.FrameRow) -> int:
@@ -414,6 +437,8 @@ class _SessionState:
         self.unacked_bytes = 0
         self.outbox: deque[_OutboxItem] = deque()
         self.outbox_bytes = 0
+        self._outbox_rows_count = 0
+        self._outbox_notice_count = 0
         self.outbox_event = asyncio.Event()
 
         self.inflight: dict[int, _InflightRequest] = {}
@@ -518,11 +543,24 @@ class _SessionState:
         self._stall_since = None
         self._update_stall_timer(time.monotonic())
 
+    def _popleft_outbox(self) -> _OutboxItem:
+        item = self.outbox.popleft()
+        self.outbox_bytes = max(0, self.outbox_bytes - item.approx_bytes)
+        if item.kind == "rows":
+            self._outbox_rows_count = max(0, self._outbox_rows_count - 1)
+        elif item.kind == "notice":
+            self._outbox_notice_count = max(0, self._outbox_notice_count - 1)
+        return item
+
     def enqueue(self, item: _OutboxItem) -> None:
         if self.closed:
             return
         self.outbox.append(item)
         self.outbox_bytes += item.approx_bytes
+        if item.kind == "rows":
+            self._outbox_rows_count += 1
+        elif item.kind == "notice":
+            self._outbox_notice_count += 1
         self.check_hard_backpressure()
         self.outbox_event.set()
 
@@ -553,40 +591,50 @@ class _SessionState:
             return True
         return False
 
-    def pop_next_server_message(self) -> ProtoMessage | None:
-        """Build the next ServerMessage from the outbox obeying barriers, O1, and coalescing.
+    def _pop_next_outbox_payload(
+        self, *, aggregate_queued_rows: bool = False
+    ) -> ProtoMessage | _FramePayloadParts | None:
+        """Pop the next logical server message payload obeying barriers, O1, and coalescing.
 
-        Rules enforced:
-          1. SessionNotice is a strict barrier: nothing before it merges with anything after it.
-          2. SubmitAck piggybacks onto Frame.acks[] when rows follow before any barrier; if no
-             rows are waiting before the next barrier/end, emits standalone ServerMessage.submit_ack.
-          3. When backlog triggers coalescing (or multiple row items are already queued ahead of
-             the next barrier), rows across iterations are merged up to ``max_rows_per_frame``
-             and ``max_frame_bytes`` without crossing any SessionNotice.
-          4. IterationStats and LoraSetChanged piggyback onto Frame when rows are emitted, else
-             emit standalone ServerMessage.
+        Returns:
+          - ``None`` when the outbox is empty.
+          - A standalone ``ServerMessage`` protobuf (notice / submit_ack / iteration_stats /
+            lora_set_changed) when no rows should be emitted in this message.
+          - A ``_FramePayloadParts`` when rows (and optional piggybacked control items) should
+            be encoded as a ``Frame``.
+
+        When ``aggregate_queued_rows`` is True, multiple row items already queued ahead of the
+        next ``SessionNotice`` barrier (for example from concurrent per-request tasks resolved on
+        the same event-loop turn) are merged into a single ``Frame`` up to ``max_rows_per_frame``
+        and ``max_frame_bytes`` even when backlog coalescing is not active.
         """
         if not self.outbox:
             return None
 
         # Barrier at head: emit notice immediately.
         if self.outbox[0].kind == "notice":
-            item = self.outbox.popleft()
-            self.outbox_bytes = max(0, self.outbox_bytes - item.approx_bytes)
+            item = self._popleft_outbox()
             return pb.session_pb2.ServerMessage(notice=item.payload)
 
-        # Check if any rows exist ahead of the next notice barrier.
-        has_rows_before_barrier = False
-        for it in self.outbox:
-            if it.kind == "notice":
-                break
-            if it.kind == "rows":
-                has_rows_before_barrier = True
-                break
+        # Check if any rows exist ahead of the next notice barrier (O(1) fast path when
+        # no rows are queued or no notice barriers are queued).
+        if self.outbox[0].kind == "rows":
+            has_rows_before_barrier = True
+        elif self._outbox_rows_count == 0:
+            has_rows_before_barrier = False
+        elif self._outbox_notice_count == 0:
+            has_rows_before_barrier = True
+        else:
+            has_rows_before_barrier = False
+            for it in self.outbox:
+                if it.kind == "notice":
+                    break
+                if it.kind == "rows":
+                    has_rows_before_barrier = True
+                    break
 
         if not has_rows_before_barrier:
-            item = self.outbox.popleft()
-            self.outbox_bytes = max(0, self.outbox_bytes - item.approx_bytes)
+            item = self._popleft_outbox()
             if item.kind == "ack":
                 return pb.session_pb2.ServerMessage(submit_ack=item.payload)
             if item.kind == "iter_stats":
@@ -599,6 +647,7 @@ class _SessionState:
         max_rows = max(1, int(self.limits.max_rows_per_frame))
         max_bytes = max(1024, int(self.limits.max_frame_bytes))
         coalesce = self.should_coalesce()
+        merge_rows = coalesce or aggregate_queued_rows
 
         # If leading control item(s) plus the first queued row would exceed max_frame_bytes,
         # emit the leading control item standalone so the combined Frame never exceeds max_bytes.
@@ -611,8 +660,7 @@ class _SessionState:
                     first_row_bytes = _estimate_row_bytes(it.payload[0])
                     break
             if 64 + self.outbox[0].approx_bytes + first_row_bytes > max_bytes:
-                item = self.outbox.popleft()
-                self.outbox_bytes = max(0, self.outbox_bytes - item.approx_bytes)
+                item = self._popleft_outbox()
                 if item.kind == "ack":
                     return pb.session_pb2.ServerMessage(submit_ack=item.payload)
                 if item.kind == "iter_stats":
@@ -645,8 +693,7 @@ class _SessionState:
                     rows or acks or iter_stats or lora_deltas
                 ):
                     break
-                item = self.outbox.popleft()
-                self.outbox_bytes = max(0, self.outbox_bytes - item.approx_bytes)
+                item = self._popleft_outbox()
                 assert isinstance(item.payload, ProtoMessage)
                 acks.append(item.payload)
                 acc_bytes += item.approx_bytes
@@ -655,8 +702,7 @@ class _SessionState:
                     rows or acks or iter_stats or lora_deltas
                 ):
                     break
-                item = self.outbox.popleft()
-                self.outbox_bytes = max(0, self.outbox_bytes - item.approx_bytes)
+                item = self._popleft_outbox()
                 assert isinstance(item.payload, ProtoMessage)
                 iter_stats.append(item.payload)
                 acc_bytes += item.approx_bytes
@@ -665,16 +711,34 @@ class _SessionState:
                     rows or acks or iter_stats or lora_deltas
                 ):
                     break
-                item = self.outbox.popleft()
-                self.outbox_bytes = max(0, self.outbox_bytes - item.approx_bytes)
+                item = self._popleft_outbox()
                 assert isinstance(item.payload, ProtoMessage)
                 lora_deltas.append(item.payload)
                 acc_bytes += item.approx_bytes
             elif head.kind == "rows":
-                if row_items_taken > 0 and not coalesce:
+                if row_items_taken > 0 and not merge_rows:
                     break
                 pending_rows = head.payload
                 assert isinstance(pending_rows, list)
+                # Fast path: pop the entire batch directly without per-row size estimation
+                # when the precomputed batch size fits within remaining frame limits.
+                if (
+                    len(rows) + len(pending_rows) <= max_rows
+                    and acc_bytes + head.approx_bytes <= max_bytes
+                ):
+                    item = self._popleft_outbox()
+                    if not rows:
+                        rows = pending_rows if not merge_rows else list(pending_rows)
+                    else:
+                        rows.extend(pending_rows)
+                    acc_bytes += item.approx_bytes
+                    if iter_first is None:
+                        iter_first = item.iter_no
+                    else:
+                        iter_first = min(iter_first, item.iter_no)
+                    iter_last = max(iter_last, item.iter_no)
+                    row_items_taken += 1
+                    continue
                 # Take as many rows from this item as fit in max_rows & max_bytes.
                 taken_idx = 0
                 for r in pending_rows:
@@ -695,8 +759,7 @@ class _SessionState:
                 iter_last = max(iter_last, head.iter_no)
                 row_items_taken += 1
                 if taken_idx == len(pending_rows):
-                    item = self.outbox.popleft()
-                    self.outbox_bytes = max(0, self.outbox_bytes - item.approx_bytes)
+                    self._popleft_outbox()
                 else:
                     # Split oversized row batch across frames.
                     remaining = pending_rows[taken_idx:]
@@ -716,22 +779,91 @@ class _SessionState:
             if len(lora_deltas) == 1 and not acks and not iter_stats:
                 return pb.session_pb2.ServerMessage(lora_set_changed=lora_deltas[0])
 
-        self.emitted_frame_seq += 1
-        frame = wire_codec.encode_frame(
-            rows,
-            frame_seq=self.emitted_frame_seq,
+        return _FramePayloadParts(
+            rows=rows,
             iter_first=iter_first or 0,
             iter_last=iter_last or (iter_first or 0),
-            emit_time_ns=time.monotonic_ns(),
             acks=acks,
-            iteration_stats=iter_stats,
-            lora_set_changed=lora_deltas,
+            iter_stats=iter_stats,
+            lora_deltas=lora_deltas,
+        )
+
+    def pop_next_server_message(
+        self, *, aggregate_queued_rows: bool = False
+    ) -> ProtoMessage | None:
+        """Build the next ServerMessage from the outbox obeying barriers, O1, and coalescing.
+
+        Rules enforced:
+          1. SessionNotice is a strict barrier: nothing before it merges with anything after it.
+          2. SubmitAck piggybacks onto Frame.acks[] when rows follow before any barrier; if no
+             rows are waiting before the next barrier/end, emits standalone ServerMessage.submit_ack.
+          3. When backlog triggers coalescing (or ``aggregate_queued_rows`` is True), rows across
+             queued row batches are merged up to ``max_rows_per_frame`` and ``max_frame_bytes``
+             without crossing any SessionNotice.
+          4. IterationStats and LoraSetChanged piggyback onto Frame when rows are emitted, else
+             emit standalone ServerMessage.
+        """
+        payload = self._pop_next_outbox_payload(aggregate_queued_rows=aggregate_queued_rows)
+        if payload is None:
+            return None
+        if not isinstance(payload, _FramePayloadParts):
+            return payload
+
+        self.emitted_frame_seq += 1
+        frame = wire_codec.encode_frame(
+            payload.rows,
+            frame_seq=self.emitted_frame_seq,
+            iter_first=payload.iter_first,
+            iter_last=payload.iter_last,
+            emit_time_ns=time.monotonic_ns(),
+            acks=payload.acks,
+            iteration_stats=payload.iter_stats,
+            lora_set_changed=payload.lora_deltas,
         )
         wire_bytes = frame.ByteSize()
         self.unacked_frames.append((self.emitted_frame_seq, wire_bytes))
         self.unacked_bytes += wire_bytes
         self.check_hard_backpressure()
         return pb.session_pb2.ServerMessage(frame=frame)
+
+    def pop_next_server_message_bytes(
+        self, *, aggregate_queued_rows: bool = False
+    ) -> tuple[bytes, bool, bool, bool] | None:
+        """Build the next serialized ``ServerMessage`` wire bytes without protobuf round-trip.
+
+        Returns ``(raw_bytes, is_frame, is_notice, is_dead)`` or ``None`` when outbox is empty.
+        For frames, encodes directly to ``ServerMessage{frame=...}`` wire bytes via
+        ``wire_codec.encode_frame_bytes(..., server_message=True)``, skipping ``Frame.FromString``
+        and re-serialization.
+        """
+        payload = self._pop_next_outbox_payload(aggregate_queued_rows=aggregate_queued_rows)
+        if payload is None:
+            return None
+        if not isinstance(payload, _FramePayloadParts):
+            which = payload.WhichOneof("payload")
+            is_notice = which == "notice"
+            is_dead = is_notice and (
+                int(payload.notice.kind) == pb.session_pb2.SESSION_NOTICE_KIND_ENGINE_DEAD
+            )
+            return payload.SerializeToString(), False, is_notice, is_dead
+
+        self.emitted_frame_seq += 1
+        raw = wire_codec.encode_frame_bytes(
+            payload.rows,
+            frame_seq=self.emitted_frame_seq,
+            iter_first=payload.iter_first,
+            iter_last=payload.iter_last,
+            emit_time_ns=time.monotonic_ns(),
+            acks=payload.acks,
+            iteration_stats=payload.iter_stats,
+            lora_set_changed=payload.lora_deltas,
+            server_message=True,
+        )
+        wire_bytes = len(raw)
+        self.unacked_frames.append((self.emitted_frame_seq, wire_bytes))
+        self.unacked_bytes += wire_bytes
+        self.check_hard_backpressure()
+        return raw, True, False, False
 
 
 class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
@@ -828,6 +960,17 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         """Broadcast a non-barrier LoraSetChanged delta to every active session."""
         for sess in list(self._sessions.values()):
             sess.enqueue_lora_changed(delta)
+
+    def has_iter_stats_subscriber(self) -> bool:
+        """Return True if an active, open session currently subscribes to IterationStats."""
+        sid = self._iter_stats_session_id
+        if sid is None:
+            return False
+        sess = self._sessions.get(sid)
+        if sess is None or sess.closed:
+            self._iter_stats_session_id = None
+            return False
+        return True
 
     def push_iteration_stats(self, stats: ProtoMessage) -> bool:
         """Push one IterationStats to the single subscribed session (SES-08)."""
@@ -1076,7 +1219,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         def _make_prompt_info(
             result: object,
             output: object,
-            all_tokens: list[int],
+            first_gen_token: int | None,
         ) -> tuple[ProtoMessage, list[ProtoMessage]]:
             """Return (primary PromptInfo, extra continuation PromptLogprobs chunks)."""
             prompt_toks = list(getattr(result, "prompt_token_ids", None) or mapped.prompt_tokens)
@@ -1175,7 +1318,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     chunks = build_prompt_logprobs_chunks(
                         prompt_toks,
                         raw_plp,
-                        first_gen_token=all_tokens[0] if all_tokens else None,
+                        first_gen_token=first_gen_token,
                         want_top_k=mapped.want_prompt_logprobs,
                         want_rank=mapped.want_prompt_logprob_rank,
                         max_frame_bytes=int(sess.limits.max_frame_bytes),
@@ -1442,12 +1585,22 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     if seq_idx in finished_seqs:
                         continue
 
-                    all_tokens = [int(t) for t in (getattr(output, "token_ids", None) or ())]
-                    last_completion_counts[seq_idx] = len(all_tokens)
+                    raw_tokens_obj = getattr(output, "token_ids", None)
+                    raw_tokens: Sequence[int]
+                    if raw_tokens_obj is None:
+                        raw_tokens = ()
+                    elif isinstance(raw_tokens_obj, Sequence) and not isinstance(
+                        raw_tokens_obj, (str, bytes)
+                    ):
+                        raw_tokens = raw_tokens_obj
+                    else:
+                        raw_tokens = tuple(raw_tokens_obj)
+                    total_len = len(raw_tokens)
+                    last_completion_counts[seq_idx] = total_len
                     out_cached = int(getattr(output, "cached_tokens", res_cached) or 0)
                     out_dec_iter = int(getattr(output, "decoding_iter", res_dec_iter) or 0)
-                    if out_dec_iter == 0 and all_tokens:
-                        out_dec_iter = len(all_tokens)
+                    if out_dec_iter == 0 and total_len > 0:
+                        out_dec_iter = total_len
                     last_decoding_iter = max(last_decoding_iter, out_dec_iter)
                     last_cached_tokens = max(last_cached_tokens, out_cached)
                     out_avg_d_raw = getattr(output, "avg_decoded_tokens_per_iter", res_avg_d)
@@ -1470,7 +1623,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                         ctx_fr, _ = resolve_finish_reason(
                             output,
                             mapped,
-                            all_tokens,
+                            raw_tokens,
                             cancel_reason=req_state.cancelled_reason,
                         )
                         if (
@@ -1497,7 +1650,8 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                                 | wire_codec.ROW_FLAG_HAS_EXTRA
                             )
                             if not prompt_info_sent:
-                                pi, cont_chunks = _make_prompt_info(result, output, all_tokens)
+                                first_gen_tok = int(raw_tokens[0]) if total_len > 0 else None
+                                pi, cont_chunks = _make_prompt_info(result, output, first_gen_tok)
                                 extra.prompt_info.CopyFrom(pi)
                                 prompt_info_sent = True
                                 for ch in cont_chunks:
@@ -1519,7 +1673,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                                 result,
                                 output,
                                 seq_idx,
-                                len(all_tokens),
+                                total_len,
                                 out_cached,
                                 out_dec_iter,
                                 is_context_done=True,
@@ -1566,11 +1720,15 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     explicit_replace = getattr(output, "replace_from", None)
                     if is_beam:
                         replace_from = int(explicit_replace) if explicit_replace is not None else 0
-                        row_tokens = all_tokens[replace_from:]
+                        row_tokens = [int(t) for t in raw_tokens[replace_from:]]
                         lp_slice_start = replace_from
                     else:
                         replace_from = wire_codec.NO_REPLACE_FROM
-                        row_tokens = all_tokens[prev_sent:]
+                        row_tokens = (
+                            [int(t) for t in raw_tokens[prev_sent:]]
+                            if prev_sent < total_len
+                            else []
+                        )
                         lp_slice_start = prev_sent
 
                     if row_tokens:
@@ -1581,7 +1739,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     fr, stop_index = resolve_finish_reason(
                         output,
                         mapped,
-                        all_tokens,
+                        raw_tokens,
                         cancel_reason=req_state.cancelled_reason,
                     )
                     if fr == pb.common_pb2.FINISH_REASON_NOT_FINISHED and getattr(
@@ -1598,7 +1756,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     if not row_tokens and not is_seq_final and seq_idx in first_row_sent:
                         continue
 
-                    sent_token_counts[seq_idx] = len(all_tokens)
+                    sent_token_counts[seq_idx] = total_len
 
                     flags = wire_codec.ROW_FLAG_NONE
                     extra = pb.output_pb2.RowExtra()
@@ -1608,7 +1766,8 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                         first_row_sent.add(seq_idx)
                         flags |= wire_codec.ROW_FLAG_FIRST_ROW
                         if seq_idx == 0 and not prompt_info_sent:
-                            pi, cont_chunks = _make_prompt_info(result, output, all_tokens)
+                            first_gen_tok = int(raw_tokens[0]) if total_len > 0 else None
+                            pi, cont_chunks = _make_prompt_info(result, output, first_gen_tok)
                             extra.prompt_info.CopyFrom(pi)
                             has_extra = True
                             prompt_info_sent = True
@@ -1629,7 +1788,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     # Streaming output-aligned tensors (always on RowExtra.tensors[], even on SEQ_FINAL).
                     if mapped.streaming and row_tokens:
                         tok_begin = lp_slice_start
-                        tok_end = len(all_tokens)
+                        tok_end = total_len
                         gen_logits_step = getattr(output, "generation_logits_diff", None)
                         if gen_logits_step is None:
                             gen_logits_step = getattr(output, "generation_logits", None)
@@ -1680,12 +1839,12 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                         if raw_lp is not None:
                             raw_lp_list = list(raw_lp)
                             if mapped.phase == pb.common_pb2.PHASE_GENERATION_ONLY and (
-                                (len(all_tokens) > 0 and len(raw_lp_list) == len(all_tokens) - 1)
+                                (total_len > 0 and len(raw_lp_list) == total_len - 1)
                                 or seq_idx in omitted_first_lp_seqs
                             ):
                                 omitted_first_lp_seqs.add(seq_idx)
                                 # Token 0 (transferred from context server) omits its logprob:
-                                # prepend a None slot so index k aligns with all_tokens[k].
+                                # prepend a None slot so index k aligns with raw_tokens[k].
                                 aligned_lp: list[object] = [None, *raw_lp_list]
                                 raw_slice = aligned_lp[
                                     lp_slice_start : lp_slice_start + len(row_tokens)
@@ -1724,7 +1883,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                             result,
                             output,
                             seq_idx,
-                            len(all_tokens),
+                            total_len,
                             out_cached,
                             out_dec_iter,
                             cancel_reason=(
@@ -2068,18 +2227,13 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             self._capabilities.disagg.instance_id if self._capabilities.HasField("disagg") else ""
         )
         for raw in raw_messages:
-            msg = pb.session_pb2.ServerMessage()
             try:
-                msg.ParseFromString(raw)
+                kind, payload = wire_codec.parse_server_message(raw)
             except Exception:
                 continue
-            if msg.WhichOneof("payload") != "frame":
+            if kind != "frame" or not isinstance(payload, wire_codec.DecodedFrame):
                 continue
-            try:
-                rows = wire_codec.decode_frame(msg.frame)
-            except Exception:
-                continue
-            for row in rows:
+            for row in payload.rows:
                 key = self._extract_row_handoff_key(row, default_instance_id)
                 if key is not None and key not in seen:
                     seen.add(key)
@@ -2089,7 +2243,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
     async def _release_undelivered_handoffs(
         self,
         sess: _SessionState,
-        pending_out_msg: ProtoMessage | None = None,
+        pending_out_msg: ProtoMessage | bytes | None = None,
     ) -> int:
         """Drain unsent CONTEXT_DONE handoffs on disconnect and release them on the backend."""
         keys: list[tuple[str, int]] = []
@@ -2104,7 +2258,15 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 seen.add(key)
                 keys.append(key)
 
-        if pending_out_msg is not None and pending_out_msg.WhichOneof("payload") == "frame":
+        if isinstance(pending_out_msg, (bytes, bytearray)):
+            try:
+                kind, parsed = wire_codec.parse_server_message(bytes(pending_out_msg))
+                if kind == "frame" and isinstance(parsed, wire_codec.DecodedFrame):
+                    for row in parsed.rows:
+                        _collect(row)
+            except Exception as exc:
+                logger.debug("Failed to decode pending raw unsent frame during disconnect: %s", exc)
+        elif pending_out_msg is not None and pending_out_msg.WhichOneof("payload") == "frame":
             try:
                 for row in wire_codec.decode_frame(pending_out_msg.frame):
                     _collect(row)
@@ -2112,11 +2274,13 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 logger.debug("Failed to decode pending unsent frame during disconnect: %s", exc)
 
         while sess.outbox:
-            item = sess.outbox.popleft()
+            item = sess._popleft_outbox()
             if item.kind == "rows" and isinstance(item.payload, list):
                 for row in item.payload:
                     _collect(row)
         sess.outbox_bytes = 0
+        sess._outbox_rows_count = 0
+        sess._outbox_notice_count = 0
 
         return await self._release_handoff_keys(keys)
 
@@ -2476,6 +2640,49 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         request_iterator: AsyncIterator[ProtoMessage],
         context: grpc.aio.ServicerContext,
     ) -> AsyncIterator[ProtoMessage]:
+        async for msg in self._stream_impl(request_iterator, context, output_mode="proto"):
+            assert isinstance(msg, ProtoMessage)
+            yield msg
+
+    async def StreamRaw(
+        self,
+        request_iterator: AsyncIterator[ProtoMessage],
+        context: grpc.aio.ServicerContext,
+    ) -> AsyncIterator[bytes]:
+        """Yield pre-serialized ``ServerMessage`` wire bytes without protobuf round-trip."""
+        async for raw in self._stream_impl(request_iterator, context, output_mode="raw_bytes"):
+            assert isinstance(raw, bytes)
+            yield raw
+
+    async def _stream_raw_for_grpc(
+        self,
+        request_iterator: AsyncIterator[ProtoMessage],
+        context: grpc.aio.ServicerContext,
+    ) -> AsyncIterator[bytes]:
+        """GRPC server fast path bound by ``add_SessionServiceServicer_to_server``."""
+        async for raw in self._stream_impl(request_iterator, context, output_mode="raw_bytes"):
+            assert isinstance(raw, bytes)
+            yield raw
+
+    async def _stream_raw_envelopes(
+        self,
+        request_iterator: AsyncIterator[ProtoMessage],
+        context: grpc.aio.ServicerContext,
+    ) -> AsyncIterator[_RawStreamEnvelope]:
+        """Native C++ transport fast path yielding raw ``ServerMessage`` bytes + metadata."""
+        async for env in self._stream_impl(
+            request_iterator, context, output_mode="native_envelope"
+        ):
+            assert isinstance(env, _RawStreamEnvelope)
+            yield env
+
+    async def _stream_impl(
+        self,
+        request_iterator: AsyncIterator[ProtoMessage],
+        context: grpc.aio.ServicerContext,
+        *,
+        output_mode: str = "proto",
+    ) -> AsyncIterator[ProtoMessage | bytes | _RawStreamEnvelope]:
         # Step 1: Handshake — first ClientMessage MUST be SessionOpen.
         try:
             first_msg = await request_iterator.__anext__()
@@ -2541,8 +2748,10 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             metadata_headers=meta_headers,
         )
 
+        use_raw = output_mode != "proto"
+        use_envelope = output_mode == "native_envelope"
         reader_task: asyncio.Task[None] | None = None
-        pending_out_msg: ProtoMessage | None = None
+        pending_out_msg: ProtoMessage | bytes | None = None
         try:
             self._sessions[session_id] = sess
             if want_iter_stats and self._iter_stats_session_id is None:
@@ -2560,7 +2769,16 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 limits=limits,
                 host_clock_ns=time.monotonic_ns(),
             )
-            yield pb.session_pb2.ServerMessage(accepted=accepted)
+            accepted_msg = pb.session_pb2.ServerMessage(accepted=accepted)
+            if use_envelope:
+                yield _RawStreamEnvelope(
+                    raw=accepted_msg.SerializeToString(),
+                    accepted_limits=limits,
+                )
+            elif use_raw:
+                yield accepted_msg.SerializeToString()
+            else:
+                yield accepted_msg
 
             # Spawn reader task to consume subsequent ClientMessages concurrently with outbound frames.
             reader_error: list[tuple[grpc.StatusCode, str]] = []
@@ -2652,6 +2870,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 if int(limits.session_stall_timeout_ms) > 0
                 else 0.25,
             )
+            just_woke = False
             while True:
                 if client_disconnected.is_set() or context.cancelled():
                     return
@@ -2669,17 +2888,59 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     )
                     return
 
-                out_msg = sess.pop_next_server_message()
-                if out_msg is not None:
-                    pending_out_msg = out_msg
-                    yield out_msg
-                    pending_out_msg = None
-                    if (
-                        out_msg.WhichOneof("payload") == "notice"
-                        and out_msg.notice.kind == pb.session_pb2.SESSION_NOTICE_KIND_ENGINE_DEAD
-                    ):
-                        return
+                # Same-turn row aggregation: when waking up with multiple inflight requests and
+                # queued rows without an urgent notice/error/close barrier, yield once with zero
+                # wall-clock delay so sibling already-ready request tasks on this event-loop turn
+                # can enqueue their rows into one combined Frame.
+                if (
+                    just_woke
+                    and len(sess.inflight) > 1
+                    and sess._outbox_rows_count > 0
+                    and sess._outbox_notice_count == 0
+                    and not sess.closed
+                    and not client_eof.is_set()
+                    and not reader_error
+                    and not sess.slow_consumer_tripped
+                ):
+                    just_woke = False
+                    await asyncio.sleep(0)
                     continue
+                just_woke = False
+
+                aggregate_rows = sess._outbox_rows_count > 1 and sess._outbox_notice_count == 0
+                if use_raw:
+                    popped = sess.pop_next_server_message_bytes(
+                        aggregate_queued_rows=aggregate_rows
+                    )
+                    if popped is not None:
+                        raw, is_frame, is_notice, is_dead = popped
+                        pending_out_msg = raw if is_frame else None
+                        if use_envelope:
+                            yield _RawStreamEnvelope(
+                                raw=raw,
+                                is_frame=is_frame,
+                                is_notice=is_notice,
+                                is_dead=is_dead,
+                            )
+                        else:
+                            yield raw
+                        pending_out_msg = None
+                        if is_dead:
+                            return
+                        continue
+                else:
+                    out_msg = sess.pop_next_server_message(aggregate_queued_rows=aggregate_rows)
+                    if out_msg is not None:
+                        pending_out_msg = out_msg
+                        yield out_msg
+                        pending_out_msg = None
+                        if (
+                            out_msg.WhichOneof("payload") == "notice"
+                            and out_msg.notice.kind
+                            == pb.session_pb2.SESSION_NOTICE_KIND_ENGINE_DEAD
+                        ):
+                            return
+                        continue
 
                 if client_eof.is_set() and not sess.inflight and not sess.outbox:
                     return
@@ -2700,6 +2961,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     # cancellation is never swallowed as a TimeoutError in Python 3.11.
                     async with asyncio.timeout(stall_check_s):
                         await sess.outbox_event.wait()
+                    just_woke = True
                 except TimeoutError:
                     pass
         finally:
