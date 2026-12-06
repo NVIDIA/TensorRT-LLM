@@ -6629,7 +6629,7 @@ class PyExecutor:
                 # The cache was dropped and the shared cursor rewound, so drop
                 # the paired draft pool too or it describes abandoned progress.
                 if self.enable_joint_kv_cache_reuse:
-                    self.draft_kv_cache_manager.free_resources(req)
+                    self.draft_kv_cache_manager.free_unadmitted(req)
 
     @nvtx_range("_prefetch_for_context_requests")
     def _prefetch_for_context_requests(self) -> None:
