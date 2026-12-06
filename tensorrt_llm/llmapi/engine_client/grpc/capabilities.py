@@ -934,11 +934,20 @@ class CapabilityCache:
                         f"mm.media[{idx}].source={src!r} is not supported by this engine"
                     )
                 if src == "url":
-                    scheme = urlparse(item.url).scheme.lower()
+                    if not item.url or "\x00" in item.url:
+                        raise ValueError(f"mm.media[{idx}].url must be a non-empty NUL-free URL")
+                    try:
+                        parsed_url = urlparse(item.url)
+                        _ = parsed_url.port
+                    except ValueError as exc:
+                        raise ValueError(f"mm.media[{idx}].url is malformed: {exc}") from exc
+                    scheme = parsed_url.scheme.lower()
                     if scheme not in ("http", "https"):
                         raise ValueError(
                             f"mm.media[{idx}].url only permits http/https schemes (got {scheme!r})"
                         )
+                    if not parsed_url.hostname:
+                        raise ValueError(f"mm.media[{idx}].url must include a non-empty hostname")
         elif mm.mode == pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED:
             if mm.media:
                 raise ValueError("mm.media is not permitted in PREPROCESSED mode")

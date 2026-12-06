@@ -563,9 +563,16 @@ class TestManagedGrpcServeE2E:
         )
         kind = str(engine_block.get("kind", "")).lower()
         assert "engine" in kind and "v1" in kind, f"Unexpected engine.kind in /server_info: {info}"
-        assert engine_block.get("endpoint"), f"Missing engine.endpoint in /server_info: {info}"
-        assert int(engine_block.get("session_id", 0)) > 0, (
-            f"Expected active gRPC session_id > 0 in /server_info: {info}"
+        assert engine_block.get("transport") in ("unix", "tcp"), (
+            f"Missing/invalid engine.transport in /server_info: {info}"
+        )
+        assert engine_block.get("connected") is True, (
+            f"Expected engine.connected=True in /server_info: {info}"
+        )
+        # Default /server_info must not leak raw internal endpoint or BlobService session_id.
+        assert "endpoint" not in engine_block, f"Unexpected raw endpoint in /server_info: {info}"
+        assert "session_id" not in engine_block, (
+            f"Unexpected session_id leak in /server_info: {info}"
         )
 
         if is_native_available():
@@ -1108,12 +1115,16 @@ class TestSeparatedMultiFrontendGrpcServeE2E:
                 )
                 time.sleep(0.25)
 
-            # Confirm /server_info reflects the remote gRPC engine endpoint.
+            # Confirm /server_info reports connected tcp engine without leaking raw endpoint/session_id.
             info_resp = requests.get(f"{fe_url}/server_info", timeout=15.0)
             assert info_resp.status_code == 200, info_resp.text
             info = info_resp.json()
             assert isinstance(info.get("engine"), dict), info
-            assert f"{_HOST}:{eng_port}" in str(info["engine"].get("endpoint", "")), info
+            assert info["engine"].get("kind") == "trtllm.engine.v1", info
+            assert info["engine"].get("transport") == "tcp", info
+            assert info["engine"].get("connected") is True, info
+            assert "endpoint" not in info["engine"], info
+            assert "session_id" not in info["engine"], info
 
             # Send concurrent streaming + non-streaming completions and chat requests
             # across both frontends (fresh connection per request to exercise SO_REUSEPORT).

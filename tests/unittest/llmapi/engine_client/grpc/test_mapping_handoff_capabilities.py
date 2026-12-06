@@ -1418,6 +1418,41 @@ def test_p14_p6_p13_session_limits_media_guards_preprocessed_mm_and_kv_retention
         )
     assert not b64_called
 
+    # 3b) Malformed IPv6 / out-of-range port / empty-host HTTP(S) URLs rejected cleanly.
+    for bad_url in (
+        "http://[invalid",
+        "https://example.com:99999/img.png",
+        "http:///no-host.png",
+        "http://example.com/a\x00b.png",
+    ):
+        with pytest.raises(ValueError):
+            mapper.prepare_request(
+                handle=66,
+                prompt_token_ids=[1, 10],
+                sampling_params=FakeSamplingParams(),
+                multimodal_input={
+                    "mode": "media",
+                    "media": [{"modality": "image", "url": bad_url}],
+                },
+            )
+        with pytest.raises(ValueError):
+            cache.validate_request(
+                pb.request_pb2.Request(
+                    handle=67,
+                    prompt_tokens=[1],
+                    stop=pb.request_pb2.StopParams(end_id=2),
+                    mm=pb.request_pb2.MultimodalInput(
+                        mode=pb.request_pb2.MULTIMODAL_MODE_MEDIA,
+                        media=[
+                            pb.request_pb2.MediaItem(
+                                modality=pb.common_pb2.MODALITY_IMAGE,
+                                url=bad_url,
+                            )
+                        ],
+                    ),
+                )
+            )
+
     # 4) P6-part: real TRT-LLM input_processor outputs (multimodal_data + MultimodalInput dataclass).
     @dataclasses.dataclass
     class _FakePartition:

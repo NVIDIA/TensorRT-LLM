@@ -3200,15 +3200,21 @@ class ServeEngineLLM:
         host_build = ""
         if self._server_info_cache is not None and self._server_info_cache.HasField("server"):
             host_build = str(self._server_info_cache.server.host_build)
+        transport = "unix" if self.endpoint.startswith(("unix:", "unix-abstract:")) else "tcp"
+        session_id = int(self._session.session_id) if self._session else 0
         block: dict[str, object] = {
             "kind": "trtllm.engine.v1",
-            "endpoint": self.endpoint,
+            "transport": transport,
+            "connected": session_id > 0,
             "engine_name": caps.model.engine_name if caps.HasField("model") else "",
             "engine_build": caps.model.engine_build if caps.HasField("model") else "",
             "host_build": host_build,
             "instance_id": caps.disagg.instance_id if caps.HasField("disagg") else "",
-            "session_id": self._session.session_id if self._session else 0,
         }
+        debug_val = os.getenv("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "").strip().lower()
+        if debug_val in ("1", "true", "yes", "on"):
+            block["endpoint"] = self.endpoint
+            block["session_id"] = session_id
         if self._counter is not None:
             block["generate_sent"] = self._counter.value
         return block

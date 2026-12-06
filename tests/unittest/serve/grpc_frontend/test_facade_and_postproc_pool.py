@@ -319,7 +319,9 @@ def test_facade_streaming_nonstreaming_stop_trim_best_of_and_disagg() -> None:
 # ============================================================================
 
 
-def test_facade_beam_overwrite_a3_time_breakdown_metrics_and_adapt_server() -> None:
+def test_facade_beam_overwrite_a3_time_breakdown_metrics_and_adapt_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     async def _run() -> None:
         tok = MockTokenizer()
         caps = make_full_capabilities(vocab_size=len(tok), eos_token_ids=[2], bos_token_id=1)
@@ -544,6 +546,19 @@ def test_facade_beam_overwrite_a3_time_breakdown_metrics_and_adapt_server() -> N
             assert body["tokens_per_block"] == 32
             assert body["kv_cache_hash_algo"] == "sha256"
             assert "engine" in body
+            eng_default = body["engine"]
+            assert eng_default["kind"] == "trtllm.engine.v1"
+            assert eng_default["transport"] == "tcp"
+            assert eng_default["connected"] is True
+            assert "endpoint" not in eng_default
+            assert "session_id" not in eng_default
+
+            # Opt-in debug env exposes raw endpoint and session_id for local diagnostics.
+            monkeypatch.setenv("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "1")
+            debug_body = json.loads((await route.endpoint()).body)
+            assert debug_body["engine"]["endpoint"] == facade.endpoint
+            assert int(debug_body["engine"]["session_id"]) > 0
+            monkeypatch.delenv("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", raising=False)
 
             for exc_obj, expected_code in (
                 (EngineRequestError(pb.common_pb2.ERROR_CODE_OVERLOADED, "busy"), 503),

@@ -1102,8 +1102,13 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(tmp_path: Path) -> No
                     engine_block = info_body.get("engine")
                     assert isinstance(engine_block, dict), info_body
                     assert engine_block.get("kind") == "trtllm.engine.v1"
-                    assert engine_block.get("endpoint") == endpoint
-                    assert int(engine_block.get("session_id", 0)) > 0
+                    assert engine_block.get("transport") == "tcp"
+                    assert engine_block.get("connected") is True
+                    # By default /server_info redacts raw endpoint and omits session_id (SEC-05).
+                    assert "endpoint" not in engine_block
+                    assert "session_id" not in engine_block
+                    assert facade.endpoint == endpoint
+                    assert facade._session is not None and int(facade._session.session_id) > 0
 
                     # 2. /v1/completions (non-streaming)
                     r_comp = await client.post(

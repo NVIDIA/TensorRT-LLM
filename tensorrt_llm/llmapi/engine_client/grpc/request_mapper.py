@@ -1827,7 +1827,14 @@ class RequestMapper:
         url = item.get("url")
         if not isinstance(url, str) or not url:
             raise ValueError("MediaItem requires one of url, data, or blob")
-        parsed = urlparse(url)
+        if "\x00" in url:
+            raise ValueError("MediaItem URL must not contain NUL bytes")
+        try:
+            parsed = urlparse(url)
+            if parsed.scheme.lower() in ("http", "https"):
+                _ = parsed.port
+        except ValueError as exc:
+            raise ValueError(f"Malformed media URL: {exc}") from exc
         scheme = parsed.scheme.lower()
         if scheme == "data":
             if ";base64," not in url:
@@ -1852,6 +1859,8 @@ class RequestMapper:
                 )
             return self._attach_media_bytes(mi, raw, max_inline=max_inline)
         if scheme in ("http", "https"):
+            if not parsed.hostname:
+                raise ValueError("HTTP(S) media URL must include a non-empty hostname")
             mi.url = url
             return mi, None
         if scheme in ("", "file"):

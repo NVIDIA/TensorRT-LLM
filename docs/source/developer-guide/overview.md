@@ -240,9 +240,10 @@ separated mode), the following helper variables control server behavior:
 | `TLLM_ENGINE_GRPC_SERVER_IMPL` | `auto` | Selects the gRPC server implementation: `auto` prefers the native C++ nanobind Callback server and falls back to Python `grpc.aio` if unavailable; `cpp` requires the native C++ server; `python` forces Python `grpc.aio`. |
 | `TLLM_ENGINE_GRPC_CORES` | *(unset)* | Optional CPU core list/ranges (e.g., `0-3,8`) for pinning native C++ gRPC callback threads, isolating them from `TLLM_NUMA_AWARE_WORKER_AFFINITY` worker cores. |
 | `TLLM_ENGINE_GRPC_ADMIN_CAPABILITIES` | *(unset)* | Comma-separated allowlist of CAP-19 admin control RPCs to enable (`profile`, `sleep_wakeup`, `update_weights`, `reset_prefix_cache`, `truncate_kv`, `memory_status`, `memory_report`, or `all`). Disabled by default. |
-| `TLLM_ENGINE_GRPC_ALLOWED_PROFILE_DIR` | *(unset)* | Restricts profiling output paths accepted by admin profile RPCs to the specified directory prefix. |
-| `TLLM_ENGINE_GRPC_ALLOWED_LORA_DIR` | *(unset)* | Restricts LoRA adapter filesystem paths accepted by LoRA management and request loading to the specified directory prefix. |
+| `TLLM_ENGINE_GRPC_ALLOWED_PROFILE_DIR` | *(unset)* | Restricts profiling output paths accepted by admin profile RPCs to the specified directory prefix (fail-closed: profile output paths are rejected unless this variable is set). |
+| `TLLM_ENGINE_GRPC_ALLOWED_LORA_DIR` | *(unset)* | Optional directory prefix restricting LoRA adapter filesystem paths accepted by LoRA management and request loading. When unset, arbitrary local paths are permitted to stay compatible with native `trtllm-serve`; set this variable in multi-tenant deployments to enforce containment. |
 | `TLLM_ENGINE_GRPC_ENABLE_SHM` | *(unset)* | Optional boolean (`0`/`1`/`true`/`false`) overriding POSIX shared-memory blob transfer support. Defaults to enabled for loopback/UDS bindings and disabled for non-loopback bindings. |
+| `TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG` | `0` | Optional boolean (`1`/`true`/`yes`/`on`). When disabled (default), `GET /server_info` redacts the raw backend `engine.endpoint` and omits `engine.session_id` (exposing `engine.transport` and `engine.connected` instead). Enable only for trusted local diagnostics. |
 
 ### Separated Deployment and External Custom Engines
 
