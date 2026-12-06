@@ -296,6 +296,9 @@ class AdaptiveMoeLayerLoadBalancer:
 
     produces_replica_plan = False
     stages_routes = True
+    # The dispatch router can map a batch with context requests too: router_route(records_rows=True)
+    # maps every row without counting it, and record_routed_rows counts the generation rows apart.
+    records_routed_rows = True
 
     def __init__(
         self,
@@ -320,6 +323,11 @@ class AdaptiveMoeLayerLoadBalancer:
         self._route_into = None
         # Local token rows of the forward the calls so far covered (a chunked forward's offset).
         self._rows_seen = 0
+        # (first, counted) of a router_route that left the counting of a batch with context
+        # requests to record_routed_rows; None otherwise.
+        self._routed_rows: tuple[bool, bool] | None = None
+        # How many of those records no record_routed_rows consumed (see _drop_routed_rows).
+        self.dropped_routed_rows = 0
 
     def get_repeat_count(self) -> int:
         return self.repeated_count
@@ -396,6 +404,7 @@ class AdaptiveMoeLayerLoadBalancer:
         graph capture, where the device flag gates every replay.
         """
         statistics = self.statistics
+        self._drop_routed_rows()
         pending, self._pending = self._pending, None
         if pending is not None:
             statistics.record(*pending)
@@ -420,21 +429,27 @@ class AdaptiveMoeLayerLoadBalancer:
 
     update_statistic_with_local_ids = update_local_statistic
 
-    def router_route(self, first: bool) -> tuple:
+    def router_route(self, first: bool, records_rows: bool = False) -> tuple | None:
         """The adaptive route for a backend whose dispatch router maps and counts this layer's routes.
 
         Args:
             first: Whether this is the layer's first call in the forward, which counts the forward.
+            records_rows: Whether the caller will pass the call's expert ids to
+                :meth:`record_routed_rows` after the launch. In a batch with context requests the
+                router then maps every row without counting, and :meth:`record_routed_rows` counts
+                the generation rows.
 
         Returns:
-            None in a batch with context requests (only its generation rows count, which the
-            separate launches record), else
+            None in a batch with context requests unless ``records_rows`` (only its generation rows
+            count, which the separate launches record), else
             ``(table, rows, forwards, enabled, first)``: the layer's packed route table row, its
             statistics rows and forward count, the recording flag where :meth:`update_local_statistic`
             would keep the routes (recording, or under CUDA graph capture, where the flag gates every
-            replay; else a flag that is never set), and ``first``.
+            replay; else, and in a batch with context requests, a flag that is never set), and
+            ``first``.
         """
-        if self.manager.counted_rows is not None:
+        mixed = self.manager.counted_rows is not None
+        if mixed and not records_rows:
             return None  # a batch with context requests counts part of its rows: separate launches
         pending, self._pending = self._pending, None
         if pending is not None:
@@ -443,8 +458,46 @@ class AdaptiveMoeLayerLoadBalancer:
         counted = self.manager.recording or (
             statistics.rows.is_cuda and torch.cuda.is_current_stream_capturing()
         )
-        enabled = statistics.enabled if counted else self._off
+        self._drop_routed_rows()
+        self._routed_rows = (bool(first), bool(counted)) if mixed else None
+        enabled = statistics.enabled if counted and not mixed else self._off
         return self._table_row, statistics.rows, statistics.forwards, enabled, bool(first)
+
+    def _drop_routed_rows(self) -> None:
+        """Forget a router record that no :meth:`record_routed_rows` consumed. Its call was mapped
+        without counting its generation rows, so the statistics miss them unless a separate launch
+        of the same call counted them. The drops are counted in ``dropped_routed_rows`` and
+        warned about once per layer, so a caller that skips ``record_routed_rows`` shows up in the
+        log."""
+        if self._routed_rows is None:
+            return
+        self._routed_rows = None
+        self.dropped_routed_rows += 1
+        if self.dropped_routed_rows == 1:
+            logger.warning(
+                f"adaptive EPLB layer {self.layer_idx}: router_route(records_rows=True) was not "
+                "followed by record_routed_rows, so the router did not count the generation rows "
+                "of its mixed step; further drops of this layer are counted in "
+                "dropped_routed_rows, not logged"
+            )
+
+    def record_routed_rows(self, token_selected_experts: torch.Tensor) -> None:
+        """Count the generation rows of a call the router mapped without counting
+        (:meth:`router_route` with ``records_rows`` in a batch with context requests), as
+        :meth:`update_local_statistic` and :meth:`route` would have: the rows of
+        ``manager.counted_rows`` after the forward's earlier chunks, the forward on its first call
+        (an empty slice counts the forward too). Nothing to do after any other call.
+
+        Args:
+            token_selected_experts: The call's ``[tokens, top_k]`` expert ids, as the router read
+                them.
+        """
+        routed, self._routed_rows = self._routed_rows, None
+        if routed is None:
+            return
+        first, counted = routed
+        if counted:
+            self.statistics.record(self._counted(token_selected_experts, first), first)
 
     def route(
         self,
@@ -472,6 +525,7 @@ class AdaptiveMoeLayerLoadBalancer:
             The slot ids, ``[tokens, top_k]``, or a view of the backend's staging.
         """
         ids = token_selected_experts
+        self._drop_routed_rows()
         pending, self._pending = self._pending, None
         if pending is not None and pending[0] is not ids:
             self.statistics.record(*pending)

@@ -321,11 +321,19 @@ def _run() -> None:
         plain_backend = plain[0].experts.backend
         plain_backends = [layer.experts.backend for layer in plain[:2]]
         router_route = type(backends[0]).routes_adaptive_in_router
+        staged_router_route = type(backends[0]).routes_adaptive_in_router_staged
 
-        def use_router(on: bool) -> None:
+        def use_router(on: bool, staged: Optional[bool] = None) -> None:
+            # ``staged``: whether a layer routed apart from its fused route+quant takes the router's
+            # route too (``routes_adaptive_in_router_staged``); by default as ``on``, so the arm
+            # without the router stages the slots with the route op.
+            staged = on if staged is None else staged
             for backend in backends:
                 backend.routes_adaptive_in_router = (
                     router_route.__get__(backend) if on else (lambda num_tokens: False)
+                )
+                backend.routes_adaptive_in_router_staged = (
+                    staged_router_route.__get__(backend) if staged else (lambda num_tokens: False)
                 )
 
         def record(on: bool) -> None:
@@ -337,6 +345,7 @@ def _run() -> None:
             return [layer(x, all_rank_num_tokens=counts).clone() for layer in layers[:2]]
 
         # Bit for bit, decode and prefill sizes, with the statistics of the router's route.
+        staged_in_router = []  # the row counts whose staged ids the dispatch router mapped
         for rows in (*_DECODE_ROWS, *_PREFILL_ROWS):
             counts = [rows] * world_size
             torch.manual_seed(2000 + rows + rank)
@@ -388,7 +397,52 @@ def _run() -> None:
                 problem = (
                     f"{rows} rows: the router counted {int(stats['forwards'][0].item())} forwards"
                 )
+            # The same layers routed apart from the fused route+quant (as a sigmoid routing or a
+            # hash layer is): the router maps and counts the expert ids the launch stages.
+            stats["storage"].zero_()
+            use_router(False, staged=True)
+            # Whether each layer's bucket router takes the staged ids, and the launches handed the
+            # balancer's route for them (set_adaptive_route_launch): where the router takes them, the
+            # route op must not run instead.
+            took, handed = [], []
+            for backend in backends[:2]:
+                takes, hand = (
+                    backend.routes_adaptive_in_router_staged,
+                    backend.set_adaptive_route_launch,
+                )
+                backend.routes_adaptive_in_router_staged = (
+                    lambda num_tokens, _takes=takes: took.append(_takes(num_tokens)) or took[-1]
+                )
+                backend.set_adaptive_route_launch = (
+                    lambda route, num_tokens, _hand=hand: handed.append(num_tokens)
+                    or _hand(route, num_tokens)
+                )
+            record(True)
+            separate = forward(adaptive, x, counts)
+            record(False)
+            for backend in backends[:2]:
+                del backend.set_adaptive_route_launch
+            use_router(True)
+            torch.cuda.synchronize()
+            if took and all(took):
+                staged_in_router.append(rows)
+                if problem is None and handed != [rows, rows]:
+                    problem = (
+                        f"{rows} rows: the router took the staged ids, the launches got {handed}"
+                    )
+            elif problem is None and handed:
+                problem = f"{rows} rows: a launch got the router's route its bucket does not take"
+            if problem is None and not _same(separate, routed, None if exact else terms):
+                problem = f"{rows} rows: the staged ids' router route differs from the fused one's"
+            if problem is None and not torch.equal(stats["rows"][0].cpu(), picks.cpu()):
+                problem = f"{rows} rows: the staged ids' router statistics differ from the picks"
+            if problem is None and int(stats["forwards"][0].item()) != 1:
+                problem = f"{rows} rows: the staged ids' router counted another forward count"
             _assert_on_all_ranks(problem)
+        # The arm above is not the route op's in disguise: some bucket's router maps the staged ids.
+        _assert_on_all_ranks(
+            None if 64 in staged_in_router else f"no router took the staged ids: {staged_in_router}"
+        )
 
         # balance off: layers of the 512-slot configuration run as the layers without a balancer, on their
         # home slots: the same outputs (bit for bit in one fixed order, else within the order bound of the
@@ -465,8 +519,13 @@ def _run() -> None:
         use_router(True)
         # Kernels per layer call (torch profiler): the router's route launches no route op or staging.
         names = {}
-        for arm, router in (("adaptive_staged", False), ("adaptive_router", True)):
-            use_router(router)
+        arms = (
+            ("adaptive_staged", False, False),
+            ("adaptive_router", True, True),
+            ("adaptive_staged_ids_router", False, True),
+        )
+        for arm, router, staged_router in arms:
+            use_router(router, staged=staged_router)
             x = torch.randn((64, _HIDDEN_SIZE), dtype=torch.bfloat16)
             adaptive[0](x, all_rank_num_tokens=[64] * world_size)
             torch.cuda.synchronize()
@@ -476,16 +535,27 @@ def _run() -> None:
             names[arm] = sorted(
                 e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA
             )
-        staged_only = [
-            n for n in names["adaptive_router"] if "StageInputs" in n or "adaptiveEplbRoute" in n
-        ]
-        _assert_on_all_ranks(
-            None if not staged_only else f"the router's route still launches {staged_only}"
-        )
+
+        # The route op is the adaptiveEplbRoute kernel, or the RouteWriter of the MegaMoE input
+        # staging launch when the layer quantizes its input in the same launch.
+        def is_route_op(name: str) -> bool:
+            return "adaptiveEplbRoute" in name or "RouteWriter" in name
+
+        staged_only = [n for n in names["adaptive_router"] if "StageInputs" in n or is_route_op(n)]
+        route_op = [n for n in names["adaptive_staged_ids_router"] if is_route_op(n)]
+        problem = None
+        if not any(is_route_op(n) for n in names["adaptive_staged"]):
+            problem = f"the route op's arm launches no route op: {names['adaptive_staged']}"
+        elif staged_only:
+            problem = f"the router's route still launches {staged_only}"
+        elif route_op:
+            problem = f"the staged ids' router route still launches {route_op}"
+        _assert_on_all_ranks(problem)
 
         # After every eager pairing has run (as the executor captures after its warmup): a graph captured
-        # on the home tables replays an install's replicated tables as an eager forward routes them (replica
-        # slots hold no copied weights here, so the check is replay against eager, not against the plain layer).
+        # on the home tables replays an install's replicated tables as an eager forward routes them. The
+        # spare slots the replicated tables route to hold another expert's weights (below), so the check is
+        # replay against eager, not against the plain layer.
         tables.copy_(home_tables)
         use_router(True)
         inputs, home = {}, {}
@@ -508,6 +578,16 @@ def _run() -> None:
         # Before any replay: a rank whose capture failed replays nothing, and the replays of its peers
         # would wait in the MegaMoE exchange for it.
         _assert_on_all_ranks(problem)
+        # Before the replicated tables publish: a spare slot that holds no weights (the backend allocates
+        # its slot planes uninitialized and loads the home slots only) could make a NaN that fails the
+        # comparison of two forwards that route alike. Spare slot j of every rank takes a copy of home slot
+        # j: finite, deterministic weights of another expert than the one the tables route there.
+        homes = _NUM_EXPERTS // world_size
+        for backend in backends:
+            for name, _ in backend.slot_weight_planes():
+                plane = backend.get_parameter(name).data
+                plane[homes:].copy_(plane[: plane.shape[0] - homes])
+        torch.cuda.synchronize()
         tables.copy_(replica_tables)
         torch.cuda.synchronize()
         for rows, (graph, slot) in graphs.items():
@@ -526,8 +606,8 @@ def _run() -> None:
                 )
             problem = None
             # The install is seen: from 64 rows on, picks of the replicated experts go to replica slots,
-            # whose (uncopied) weights are not the home copies', so the eager forward on the installed
-            # tables differs from the one on the home tables (a single row may pick no replica).
+            # whose weights (another expert's) are not the home copies', so the eager forward on the
+            # installed tables differs from the one on the home tables (a single row may pick no replica).
             if rows > 1 and _same([eager], [home[rows]], terms):
                 problem = f"{rows} rows: the eager forward on the installed tables is the home one"
             elif not _same([slot], [eager], terms):
@@ -543,6 +623,7 @@ def _run() -> None:
 
         use_router(True)
         backends[0].routes_adaptive_in_router = lambda num_tokens: False
+        backends[0].routes_adaptive_in_router_staged = lambda num_tokens: False
         for rows in (64, 1024):
             counts = [rows] * world_size
             x = torch.randn((rows, _HIDDEN_SIZE), dtype=torch.bfloat16)
@@ -628,26 +709,35 @@ def test_megamoe_adaptive_route_matches(tmp_path) -> None:
 @pytest.mark.parametrize("fails", ["raises", "hangs"])
 def test_a_rank_that_fails_or_hangs_ends_the_run_and_its_workers(tmp_path, fails) -> None:
     """The workers' run of the test above, on threads standing in for the ranks and a process standing
-    in for a worker: a rank that raises fails the run at once although its peer still waits, a run
-    whose rank never ends fails after the timeout, and either way the worker process is killed."""
+    in for a worker: a rank that raises fails the run at once, while its peer still waits (the peer
+    is still blocked when the run returns, well before the run's deadline); a run whose rank never
+    ends fails after the timeout; and either way the worker process is killed."""
     import subprocess
     import time
     from concurrent.futures import ThreadPoolExecutor
 
     worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
-    peers_wait, pool = threading.Event(), ThreadPoolExecutor(2)
+    peers_wait, peer_done, pool = threading.Event(), threading.Event(), ThreadPoolExecutor(2)
     calls = iter(range(2))
+    # The deadline of the run: past the peer's own protective wait when rank 0 raises, so a run
+    # that waited for every rank would return only after the peer, which the check below sees.
+    deadline_s = 60.0 if fails == "raises" else 2.0
     try:
         (tmp_path / str(worker.pid)).touch()
 
         def rank() -> None:
             if next(calls) == 0 and fails == "raises":
                 raise RuntimeError("rank 0 failed before a vote")
-            peers_wait.wait(30)  # in the vote rank 0 never joins, or a kernel that never ends
+            try:
+                peers_wait.wait(30)  # in the vote rank 0 never joins, or a kernel that never ends
+            finally:
+                peer_done.set()
 
         started = time.monotonic()
         with pytest.raises((RuntimeError, AssertionError), match="rank 0 failed|did not end in"):
-            _run_on_workers(pool, rank, 2, str(tmp_path), 2.0)
+            _run_on_workers(pool, rank, 2, str(tmp_path), deadline_s)
+        if fails == "raises":
+            assert not peer_done.is_set(), "the run waited for the peer of the rank that raised"
         assert time.monotonic() - started < 15
         assert worker.wait(timeout=15) == -signal.SIGKILL
     finally:

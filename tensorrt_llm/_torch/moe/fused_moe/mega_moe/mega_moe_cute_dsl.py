@@ -2231,6 +2231,46 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             return False
         return self._router_launch_max_tokens(num_tokens) in self._adaptive_router_buckets
 
+    def routes_adaptive_in_router_staged(self, num_tokens: int) -> bool:
+        """Whether the dispatch router of the bucket for ``num_tokens`` rows can map and count
+        expert ids staged by a separate routing launch (``routing_method.apply`` or the route-only
+        launch). Unlike :meth:`routes_adaptive_in_router`, this needs no fused route+quant, only a
+        bucket whose kernel has the adaptive route (``_adaptive_router_buckets``)."""
+        if not IS_CUTLASS_DSL_AVAILABLE or self._slot_of_expert is not None:
+            return False
+        bucket = self._router_launch_max_tokens(num_tokens)
+        if bucket is None:
+            return False
+        if bucket not in self._adaptive_router_buckets:
+            logger.info_once(
+                f"[MegaMoECuteDsl] adaptive EPLB: bucket {bucket} has no adaptive route in its "
+                "dispatch router, so the routes of a layer without a fused route+quant go through "
+                "the adaptive EPLB route op there",
+                key=("megamoe_staged_router_fallback", bucket),
+            )
+            return False
+        logger.info_once(
+            f"[MegaMoECuteDsl] adaptive EPLB: bucket {bucket} maps and counts staged expert ids in "
+            "its dispatch router (no fused route+quant needed)",
+            key=("megamoe_staged_router", bucket),
+        )
+        return True
+
+    def set_adaptive_route_launch(self, adaptive_route: tuple, num_tokens: int) -> None:
+        """Hand an adaptive balancer's ``router_route`` to the next launch, whose dispatch router
+        maps and counts the expert ids ``run_moe`` stages for ``num_tokens`` rows: the same launch
+        arguments :meth:`try_fused_route_quant` sets for its own routes. Only after
+        :meth:`routes_adaptive_in_router_staged` held for these rows."""
+        table_row, rows, forwards, enabled, first = adaptive_route
+        self._adaptive_route_launch = (
+            table_row,
+            rows,
+            forwards,
+            enabled,
+            int(num_tokens),
+            first,
+        )
+
     def try_fused_route_quant(
         self,
         x: torch.Tensor,
@@ -3225,48 +3265,58 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         primed,
         replica_plan=None,
     ):
-        """Prime each max-token bucket."""
-        for max_T in self._maxt_buckets:
-            if max_T == live_T or (replica_plan is not None and max_T == self._parent_graph_bucket):
-                continue
-            bufs = self._acquire_buffers(
-                top_k=top_k,
-                hidden=hidden,
-                device=device,
-                output_dtype=output_dtype,
-                launch_max_T=max_T,
-            )
-            # A launch without rows: empty routes, so the op writes -1 and 0 into every row of the
-            # bucket.
-            self._stage_inputs(
-                bufs=bufs,
-                x=None,
-                x_sf=None,
-                topk_idx=bufs.topk_idx_local.new_empty((0, top_k)),
-                topk_weights=bufs.topk_weights.new_empty((0, top_k)),
-                num_tokens=0,
-                top_k=top_k,
-                stage_activation=False,
-            )
-            self._launch_megamoe_kernel(
-                activation=bufs.activation,
-                activation_sf=bufs.activation_sf,
-                topk_idx=bufs.topk_idx_local,
-                topk_weights=bufs.topk_weights,
-                weight_view=weight_view,
-                combine_output=bufs.combine_output,
-                shared_workspace=bufs.shared_workspace,
-                world_size=self.ep_size,
-                local_rank=self.ep_rank,
-                top_k=top_k,
-                hidden=hidden,
-                peer_offsets=bufs.peer_offsets,
-                num_tokens=0,
-                output_dtype=output_dtype,
-                launch_max_T=max_T,
-                replica_plan=replica_plan,
-            )
-            primed.append(max_T)
+        """Prime each max-token bucket. An adaptive route handed to the live launch stays for it:
+        the priming launches of the other buckets carry no route of their own."""
+        adaptive_route, self._adaptive_route_launch = self._adaptive_route_launch, None
+        # A failed priming leaves the forward before its live launch, which drops the route.
+        restored = None
+        try:
+            for max_T in self._maxt_buckets:
+                if max_T == live_T or (
+                    replica_plan is not None and max_T == self._parent_graph_bucket
+                ):
+                    continue
+                bufs = self._acquire_buffers(
+                    top_k=top_k,
+                    hidden=hidden,
+                    device=device,
+                    output_dtype=output_dtype,
+                    launch_max_T=max_T,
+                )
+                # A launch without rows: empty routes, so the op writes -1 and 0 into every row of the
+                # bucket.
+                self._stage_inputs(
+                    bufs=bufs,
+                    x=None,
+                    x_sf=None,
+                    topk_idx=bufs.topk_idx_local.new_empty((0, top_k)),
+                    topk_weights=bufs.topk_weights.new_empty((0, top_k)),
+                    num_tokens=0,
+                    top_k=top_k,
+                    stage_activation=False,
+                )
+                self._launch_megamoe_kernel(
+                    activation=bufs.activation,
+                    activation_sf=bufs.activation_sf,
+                    topk_idx=bufs.topk_idx_local,
+                    topk_weights=bufs.topk_weights,
+                    weight_view=weight_view,
+                    combine_output=bufs.combine_output,
+                    shared_workspace=bufs.shared_workspace,
+                    world_size=self.ep_size,
+                    local_rank=self.ep_rank,
+                    top_k=top_k,
+                    hidden=hidden,
+                    peer_offsets=bufs.peer_offsets,
+                    num_tokens=0,
+                    output_dtype=output_dtype,
+                    launch_max_T=max_T,
+                    replica_plan=replica_plan,
+                )
+                primed.append(max_T)
+            restored = adaptive_route
+        finally:
+            self._adaptive_route_launch = restored
 
     def _run_moe(
         self,

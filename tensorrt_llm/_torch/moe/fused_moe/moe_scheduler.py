@@ -289,6 +289,37 @@ class MoEScheduler(ABC):
             or not takes(x.shape[0])
         ):
             return None
+        if getattr(balancer, "records_routed_rows", False):
+            # The forward passes the routed ids to record_routed_rows (FusedCommMoEScheduler), so a
+            # batch with context requests keeps this launch and the decode steps' kernel.
+            return router_route(first, records_rows=True)
+        return router_route(first)
+
+    def _staged_router_route(self, x, routing_aux, route_counters, first: bool) -> Optional[tuple]:
+        """An adaptive balancer's route for a launch whose routes came from a separate routing
+        launch, where the launch bucket's dispatch router maps and counts the staged expert ids
+        (``routes_adaptive_in_router_staged``) and the route op is skipped; or None, and the route
+        op stages the slots. Same guards as :meth:`_router_route` except the fused route+quant."""
+        moe = self.moe
+        balancer = moe.layer_load_balancer
+        router_route = getattr(balancer, "router_route", None)
+        takes = getattr(moe.backend, "routes_adaptive_in_router_staged", None)
+        if (
+            router_route is None
+            or takes is None
+            or routing_aux is not None
+            or moe.apply_router_weight_on_input
+            or moe._using_dynamic_load_balancer()
+            or moe._load_balancer_uses_replica_plan()
+            or isinstance(x, Fp4QuantizedTensor)
+            or route_counters is not None
+            or _routes_recorded()
+            or not takes(x.shape[0])
+        ):
+            return None
+        if getattr(balancer, "records_routed_rows", False):
+            # The forward passes the routed ids to record_routed_rows, as after a fused route.
+            return router_route(first, records_rows=True)
         return router_route(first)
 
     def _try_fused_route_quant(
@@ -1976,12 +2007,18 @@ class FusedCommMoEScheduler(MoEScheduler):
         # remaps the routes after routing, so its layers route separately unless
         # the backend's fused launch hands the planner the expert IDs.
         fuses_route_quant = not uses_replica_plan or moe.backend.replica_plan_fuses_route_quant
+        # Read once, where the head reads it (only a chunk that routes in a fused launch).
+        route_counters = (
+            moe._warmup_placement_route_counters(row_offset)
+            if num_tokens > 0 and fuses_route_quant
+            else None
+        )
         fused_result = (
             self._try_fused_route_quant(
                 x_chunk_real,
                 router_logits_chunk_real,
                 routing_aux,
-                moe._warmup_placement_route_counters(row_offset),
+                route_counters,
                 first=is_first_call,
                 adaptive=True,
             )
@@ -2030,6 +2067,20 @@ class FusedCommMoEScheduler(MoEScheduler):
                 device=device,
             )
 
+        # An adaptive layer whose routes a separate launch produced keeps the expert ids where the
+        # launch bucket's dispatch router maps and counts them, as a fused route+quant would leave
+        # them; a bucket without the adaptive route keeps the balancer's route op below.
+        staged_router_route = None
+        if (
+            num_tokens > 0
+            and fused_result is None
+            and not uses_replica_plan
+            and getattr(moe.layer_load_balancer, "router_route", None) is not None
+        ):
+            staged_router_route = self._staged_router_route(
+                x_chunk_real, routing_aux, route_counters, is_first_call
+            )
+
         # ----- EPLB: update stats + remap expert ids -> slot ids -----
         # Per-layer dynamic EPLB plans from the routes that the layer-wise
         # calibrator records or replays, so they are recorded before the route,
@@ -2051,8 +2102,22 @@ class FusedCommMoEScheduler(MoEScheduler):
                     )
             maps_expert_slots = getattr(moe.backend, "maps_expert_slots", False)
             if fused_result is not None and fused_result.routes_mapped:
-                # The dispatch router maps the bucket's expert ids to slots and counts them.
+                # The dispatch router maps the bucket's expert ids to slots and counts them; in a
+                # batch with context requests the balancer counts the generation rows apart.
                 moe._load_balancer_done_wait_gpu_stage(is_first_call)
+                record_routed_rows = getattr(moe.layer_load_balancer, "record_routed_rows", None)
+                if record_routed_rows is not None:
+                    record_routed_rows(token_selected_experts)
+                token_selected_slots = token_selected_experts
+            elif staged_router_route is not None:
+                # run_moe stages the expert ids into the launch bucket, whose dispatch router maps
+                # and counts them: no statistics update, route op or slot recording here; in a
+                # batch with context requests the balancer counts the generation rows apart.
+                moe._load_balancer_done_wait_gpu_stage(is_first_call)
+                moe.backend.set_adaptive_route_launch(staged_router_route, num_tokens)
+                record_routed_rows = getattr(moe.layer_load_balancer, "record_routed_rows", None)
+                if record_routed_rows is not None:
+                    record_routed_rows(token_selected_experts)
                 token_selected_slots = token_selected_experts
             elif moe.layer_load_balancer and not maps_expert_slots:
                 statistic_allreduce_pending = True
