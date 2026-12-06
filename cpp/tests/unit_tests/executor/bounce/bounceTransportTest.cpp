@@ -61,9 +61,10 @@ void runTransfer(std::string const& tag, std::uint32_t nDescs, std::uint32_t des
     {
         GTEST_SKIP() << "NIXL agent/backend unavailable";
     }
-    bounce_test::wirePair(*A, *B);
+    ASSERT_TRUE(bounce_test::wirePair(*A, *B));
 
     auto bufs = bounce_test::makeXferBufs(nDescs, descBytes, seed);
+    bounce_test::registerDst(*B->agent, bufs);
     auto fut = A->tx->submit(bufs.srcDescs, bufs.dstDescs, B->name);
     ASSERT_EQ(fut.wait_for(std::chrono::seconds(30)), std::future_status::ready) << "transfer hung";
     EXPECT_EQ(fut.get().state, kvc::TransferState::kSUCCESS);
@@ -136,11 +137,13 @@ TEST(BounceTransport, ConcurrentRequestsToSameReceiver)
     {
         GTEST_SKIP() << "NIXL agent/backend unavailable";
     }
-    bounce_test::wirePair(*A, *B);
+    ASSERT_TRUE(bounce_test::wirePair(*A, *B));
 
     // Seed-distinct payloads so any cross-talk between the two in-flight flows fails verification.
     auto bufs1 = bounce_test::makeXferBufs(/*nDescs=*/8, /*descBytes=*/1024, /*seed=*/1);
     auto bufs2 = bounce_test::makeXferBufs(/*nDescs=*/8, /*descBytes=*/1024, /*seed=*/2);
+    bounce_test::registerDst(*B->agent, bufs1);
+    bounce_test::registerDst(*B->agent, bufs2);
     auto fut1 = A->tx->submit(bufs1.srcDescs, bufs1.dstDescs, B->name);
     auto fut2 = A->tx->submit(bufs2.srcDescs, bufs2.dstDescs, B->name);
     ASSERT_EQ(fut1.wait_for(std::chrono::seconds(30)), std::future_status::ready) << "first transfer hung";
@@ -211,6 +214,76 @@ TEST(BounceTransport, ReplacementHandshakeClearsStaleCompatibility)
     EXPECT_FALSE(registered);
     EXPECT_FALSE(node->tx->hasPeerHandshake("peer"));
     node->tx->shutdown();
+}
+
+// A submit to a peer that was never registered, or was forgotten, resolves kPeerDropped at once: no
+// WANT is sent, so nothing waits for requestTimeoutMs.
+TEST(BounceTransport, SubmitToAnUnregisteredPeerFailsAtOnce)
+{
+    if (!bounce_test::hasCuda())
+    {
+        GTEST_SKIP() << "no CUDA device";
+    }
+    b::BounceConfig cfg;
+    cfg.arenaSizeBytes = 1ULL << 20;
+    cfg.maxChunkSizeBytes = 4096;
+    cfg.arenaAllocationGranularityBytes = 256;
+    cfg.requestTimeoutMs = 30000;
+    auto A = bounce_test::makeNode("btUnregA", cfg, /*maxDescs=*/1024);
+    auto B = bounce_test::makeNode("btUnregB", cfg, /*maxDescs=*/1024);
+    if (!A || !B)
+    {
+        GTEST_SKIP() << "NIXL agent/backend unavailable";
+    }
+    auto bufs = bounce_test::makeXferBufs(/*nDescs=*/4, /*descBytes=*/256, /*seed=*/3);
+    auto expectDroppedAtOnce = [&](std::string const& peer)
+    {
+        auto fut = A->tx->submit(bufs.srcDescs, bufs.dstDescs, peer);
+        ASSERT_EQ(fut.wait_for(std::chrono::milliseconds(0)), std::future_status::ready) << peer;
+        EXPECT_EQ(fut.get().state, kvc::TransferState::kFAILURE) << peer;
+        EXPECT_EQ(fut.get().reason, b::BounceFailReason::kPeerDropped) << peer;
+    };
+    expectDroppedAtOnce("btNeverRegistered");
+
+    ASSERT_TRUE(bounce_test::wirePair(*A, *B));
+    A->tx->forgetPeer(B->name);
+    expectDroppedAtOnce(B->name);
+
+    A->tx->shutdown();
+    B->tx->shutdown();
+    bounce_test::freeXferBufs(bufs);
+}
+
+// A real sender writing to a destination the receiver did not register gets a NACK and fails with
+// kPeerNack long before its request timeout.
+TEST(BounceTransport, UnregisteredDestinationFailsWithPeerNack)
+{
+    if (!bounce_test::hasCuda())
+    {
+        GTEST_SKIP() << "no CUDA device";
+    }
+    b::BounceConfig cfg;
+    cfg.arenaSizeBytes = 1ULL << 20;
+    cfg.maxChunkSizeBytes = 4096;
+    cfg.arenaAllocationGranularityBytes = 256;
+    cfg.requestTimeoutMs = 30000;
+    auto A = bounce_test::makeNode("btNackA", cfg, /*maxDescs=*/1024);
+    auto B = bounce_test::makeNode("btNackB", cfg, /*maxDescs=*/1024);
+    if (!A || !B)
+    {
+        GTEST_SKIP() << "NIXL agent/backend unavailable";
+    }
+    ASSERT_TRUE(bounce_test::wirePair(*A, *B));
+    auto bufs = bounce_test::makeXferBufs(/*nDescs=*/8, /*descBytes=*/256, /*seed=*/4);
+    auto fut = A->tx->submit(bufs.srcDescs, bufs.dstDescs, B->name);
+    ASSERT_EQ(fut.wait_for(std::chrono::seconds(5)), std::future_status::ready) << "no NACK";
+    EXPECT_EQ(fut.get().state, kvc::TransferState::kFAILURE);
+    EXPECT_EQ(fut.get().reason, b::BounceFailReason::kPeerNack);
+    EXPECT_FALSE(bounce_test::verifyXferBufs(bufs));
+
+    A->tx->shutdown();
+    B->tx->shutdown();
+    bounce_test::freeXferBufs(bufs);
 }
 
 // Regression: maxChunkSizeBytes can be no larger than the buddy allocator's usable capacity, which
@@ -375,7 +448,9 @@ TEST_P(BounceStreamDependencies, RoundTripSettlesWhileUnrelatedLegacyWorkIsPendi
     // The H100 executor_bounce CI group requires the real NIXL tier; losing its backend must fail.
     ASSERT_NE(sender, nullptr) << "NIXL agent/backend unavailable";
     ASSERT_NE(receiver, nullptr) << "NIXL agent/backend unavailable";
-    bounce_test::wirePair(*sender, *receiver);
+    ASSERT_TRUE(bounce_test::wirePair(*sender, *receiver));
+    bounce_test::ScopedRegistration warmupDst(*receiver->agent, warmup->dst, warmup->total);
+    bounce_test::ScopedRegistration payloadDst(*receiver->agent, payload->dst, payload->total);
 
     auto warmupDone = sender->tx->submit(warmup->srcDescs, warmup->dstDescs, receiver->name);
     ASSERT_EQ(warmupDone.wait_for(std::chrono::seconds(30)), std::future_status::ready);

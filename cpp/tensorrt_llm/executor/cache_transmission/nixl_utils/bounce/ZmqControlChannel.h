@@ -48,9 +48,9 @@ namespace tensorrt_llm::executor::kv_cache::bounce
 //   and registered with addPeer() before the first sendTo().
 //
 // Trust model
-//   Peer identity is the ZMQ routing id the connecting DEALER asserts; the control plane
-//   is unauthenticated, like the existing UCX/ZMQ disaggregation control paths, and
-//   assumes a trusted cluster network.
+//   Peer identity is the ZMQ routing id the connecting DEALER asserts, which any party
+//   that can connect may claim; the channel authenticates nothing. BounceTransport
+//   authorizes each message by the tokens in its header (see BounceMsgHeader).
 //
 // Threading
 //   The ROUTER is touched only by the reactor thread (recv). DEALERs (+ the dealer
