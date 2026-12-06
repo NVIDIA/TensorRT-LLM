@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import abc
 import asyncio
+import contextlib
 import importlib.metadata as importlib_metadata
 import importlib.util
 import ipaddress
@@ -152,8 +153,15 @@ class ClusterStorage(abc.ABC):
                   ttl: int = -1) -> bool:
         ...
 
-    # refresh the key’s ttl
     async def expire(self, key: str, ttl: int) -> bool:
+        """Refresh ``key``'s TTL.
+
+        Returns True when the registration was refreshed and False when the
+        caller must re-register it via ``set()``. ``ttl`` is the duration in
+        seconds; the etcd backend keeps the TTL granted at ``set()`` time and
+        checks whether the cached lease is still alive rather than reading
+        ``key`` on every heartbeat.
+        """
         ...
 
     # get the value of the key, return None if the key does not exist or is expired
@@ -700,6 +708,17 @@ def _rejects_token(error: grpc.RpcError) -> bool:
         and error.details() in _REJECTED_TOKEN_DETAILS)
 
 
+def _write_not_applied(storage: "Etcd3ClusterStorage",
+                       error: grpc.RpcError) -> bool:
+    """Whether etcd definitively rejected a KV write before applying it."""
+    code = error.code()
+    if code == grpc.StatusCode.PERMISSION_DENIED:
+        return True
+    if code == grpc.StatusCode.INVALID_ARGUMENT:
+        return not (storage.logs_in and _rejects_token(error))
+    return False
+
+
 def _describe_error(error: Exception) -> str:
     """Describe ``error`` for a log message.
 
@@ -811,14 +830,67 @@ class Etcd3ClusterStorage(ClusterStorage):
         if self._client is not None:
             self._client.close()
 
-    def _get_lease(self, key: str, ttl: int = -1) -> etcd3.Lease:
+    def _acquire_lease(self,
+                       key: str,
+                       ttl: int = -1) -> tuple[etcd3.Lease | None, bool]:
         if ttl <= 0:
-            return None
+            return None, False
         if self._one_single_lease:
-            return self._instance_lease
-        if key not in self._leases:
-            self._leases[key] = self.client.lease(ttl)
-        return self._leases[key]
+            return self._instance_lease, False
+        lease = self._leases.get(key)
+        if lease is not None:
+            return lease, False
+        return self.client.lease(ttl), True
+
+    def _drop_lease(self, key: str) -> None:
+        if not self._one_single_lease:
+            self._leases.pop(key, None)
+
+    def _cleanup_cluster_uri(self) -> str:
+        client = self._client
+        assert client is not None, "Client must be connected"
+        endpoint = client.endpoint_in_use
+        assert endpoint is not None, "Active etcd endpoint must be selected"
+        for url in self._cluster_uri.split(","):
+            parsed = urlparse(url)
+            if f"{parsed.hostname}:{parsed.port}" == endpoint.netloc:
+                return url
+        raise ValueError(f"Active etcd endpoint {endpoint.netloc!r} not in "
+                         f"{self._cluster_uri!r}")
+
+    def _revoke_lease_sync(self, lease_id: int, cluster_uri: str) -> None:
+        cleanup_client = None
+        try:
+            cleanup_client = self._connect(cluster_uri, **self._client_options)
+            cleanup_client.revoke_lease(lease_id)
+        except grpc.RpcError as e:
+            if e.code() == grpc.StatusCode.NOT_FOUND:
+                return
+            logger.debug(f"Could not revoke unused etcd lease {lease_id}: "
+                         f"{_describe_error(e)}")
+        except (etcd3.Etcd3Exception, OSError, ValueError) as e:
+            logger.debug(f"Could not revoke unused etcd lease {lease_id}: "
+                         f"{_describe_error(e)}")
+        finally:
+            if cleanup_client is not None:
+                cleanup_client.close()
+
+    async def _revoke_unused_lease(self, lease: etcd3.Lease) -> None:
+        cleanup_uri = self._cleanup_cluster_uri()
+        loop = asyncio.get_running_loop()
+        cleanup_future = loop.run_in_executor(None, self._revoke_lease_sync,
+                                              lease.id, cleanup_uri)
+        await asyncio.shield(cleanup_future)
+
+    def _put_with_lease(self, key: str, encoded_value: str,
+                        overwrite_if_exists: bool,
+                        lease: etcd3.Lease | None) -> bool:
+        if not overwrite_if_exists:
+            return self.client.put_if_not_exists(key,
+                                                 encoded_value,
+                                                 lease=lease)
+        self.client.put(key, encoded_value, lease=lease)
+        return True
 
     @property
     def client(self) -> Optional[etcd3.MultiEndpointEtcd3Client]:
@@ -908,13 +980,37 @@ class Etcd3ClusterStorage(ClusterStorage):
                   value: str,
                   overwrite_if_exists: bool = False,
                   ttl: int = -1) -> bool:
-        lease = self._get_lease(key, ttl)
-        value = self._encode_record(key, value)
-        if not overwrite_if_exists:
-            return self.client.put_if_not_exists(key, value, lease=lease)
-        else:
-            self.client.put(key, value, lease=lease)
-            return True
+        encoded_value = self._encode_record(key, value)
+        lease, newly_granted = self._acquire_lease(key, ttl)
+        try:
+            result = self._put_with_lease(key, encoded_value,
+                                          overwrite_if_exists, lease)
+        except grpc.RpcError as e:
+            if (lease is not None and not self._one_single_lease
+                    and e.code() == grpc.StatusCode.NOT_FOUND):
+                self._drop_lease(key)
+                lease, newly_granted = self._acquire_lease(key, ttl)
+                try:
+                    result = self._put_with_lease(key, encoded_value,
+                                                  overwrite_if_exists, lease)
+                except grpc.RpcError as retry_err:
+                    if (newly_granted and lease is not None
+                            and _write_not_applied(self, retry_err)):
+                        await self._revoke_unused_lease(lease)
+                    raise
+            else:
+                if (newly_granted and lease is not None
+                        and _write_not_applied(self, e)):
+                    await self._revoke_unused_lease(lease)
+                raise
+        if result:
+            if lease is None:
+                self._drop_lease(key)
+            elif not self._one_single_lease:
+                self._leases[key] = lease
+        elif newly_granted and lease is not None:
+            await self._revoke_unused_lease(lease)
+        return result
 
     @handle_etcd_error(return_on_error=None)
     async def get(self, key: str) -> str:
@@ -924,16 +1020,27 @@ class Etcd3ClusterStorage(ClusterStorage):
     @handle_etcd_error(return_on_error=False)
     async def delete(self, key: str) -> bool:
         self.client.delete(key)
+        self._drop_lease(key)
 
     @handle_etcd_error(return_on_error=False)
     async def expire(self, key: str, ttl: int) -> bool:
         if ttl <= 0:
             logger.error(f"TTL must be greater than 0, got {ttl}")
             return False
-        lease = self._get_lease(key, ttl)
-        assert lease is not None, "Lease must be created"
+        if self._one_single_lease:
+            lease = self._instance_lease
+            assert lease is not None, "Lease must be created"
+        else:
+            lease = self._leases.get(key)
+            if lease is None:
+                return False
         # TTL will be ignored since it can only be set when creating a lease
-        next(self.client.refresh_lease(lease_id=lease.id), None)
+        with contextlib.closing(
+                self.client.refresh_lease(lease_id=lease.id)) as stream:
+            resp = next(stream, None)
+        if resp is None or resp.TTL <= 0:
+            self._drop_lease(key)
+            return False
         return True
 
     @handle_etcd_error(return_on_error={})
