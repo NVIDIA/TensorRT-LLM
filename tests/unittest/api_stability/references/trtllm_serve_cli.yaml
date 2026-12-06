@@ -177,7 +177,7 @@ commands:
         - "--enable_visual_gen"
       engine_control_timeout:
         type: float
-        default: 30.0
+        default: null
         status: prototype
         required: false
         multiple: false
@@ -195,7 +195,7 @@ commands:
         - "--engine-endpoint"
       engine_ready_timeout:
         type: float
-        default: 300.0
+        default: null
         status: prototype
         required: false
         multiple: false

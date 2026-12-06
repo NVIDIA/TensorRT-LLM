@@ -274,7 +274,9 @@ class DecodedRow:
 class FrameDecoder:
     """Stateful columnar Frame decoder for a single SessionClient.
 
-    Decodes hot columns via wire_codec.decode_frame in bulk, honors ROW_FLAG_HAS_LOGPROBS /
+    Accepts either a pre-decoded ``wire_codec.DecodedFrame`` (from the raw-bytes
+    ``wire_codec.parse_server_message`` fast path) or an ``output_pb2.Frame`` protobuf message
+    (decoded in bulk via ``wire_codec.decode_frame``). Honors ROW_FLAG_HAS_LOGPROBS /
     ROW_FLAG_OMIT_FIRST_LOGPROB / ROW_FLAG_HAS_CUM_LOGPROB, applies per-(handle, seq) beam
     replace_from overwrite semantics, reassembles fragmented PromptLogprobs and TimeBreakdown
     continuations (including SHM/Blob payload_ref), and resolves INLINE / SHM / CUDA_IPC /
@@ -308,19 +310,22 @@ class FrameDecoder:
 
     async def decode(
         self,
-        frame: ProtoMessage,
+        frame: ProtoMessage | wire_codec.DecodedFrame,
         *,
         resolve_tensors: bool = True,
         unlink_shm: bool = False,
         active_handles: Collection[int] | None = None,
     ) -> list[DecodedRow]:
-        """Decode all rows of an output_pb2.Frame in wire order."""
-        try:
-            raw_rows = wire_codec.decode_frame(frame)
-        except ValueError as exc:
-            raise EngineProtocolError(
-                f"Invalid columnar Frame(seq={frame.frame_seq}): {exc}"
-            ) from exc
+        """Decode all rows of an output_pb2.Frame or pre-decoded wire_codec.DecodedFrame."""
+        if isinstance(frame, wire_codec.DecodedFrame):
+            raw_rows = frame.rows
+        else:
+            try:
+                raw_rows = wire_codec.decode_frame(frame)
+            except ValueError as exc:
+                raise EngineProtocolError(
+                    f"Invalid columnar Frame(seq={frame.frame_seq}): {exc}"
+                ) from exc
 
         decoded_rows: list[DecodedRow] = []
         frame_seq = int(frame.frame_seq)
@@ -446,8 +451,18 @@ class FrameDecoder:
         handoff_msg: ProtoMessage | None = None
         resolved_tensors: list[tuple[int, str, int, int, object]] = []
 
-        extra = row.extra
-        if extra is not None and not isinstance(extra, (bytes, bytearray, memoryview)):
+        raw_extra = row.extra
+        extra: ProtoMessage | None
+        if isinstance(raw_extra, (bytes, bytearray, memoryview)):
+            try:
+                extra = wire_codec._parse_message(pb.output_pb2.RowExtra, raw_extra)
+            except ValueError as exc:
+                raise EngineProtocolError(
+                    f"Invalid RowExtra in Frame(seq={frame_seq}, handle={row.handle}): {exc}"
+                ) from exc
+        else:
+            extra = raw_extra
+        if extra is not None:
             # 1) PromptInfo & PromptLogprobs (including fragments & payload_ref)
             if extra.HasField("prompt_info"):
                 prompt_info = extra.prompt_info

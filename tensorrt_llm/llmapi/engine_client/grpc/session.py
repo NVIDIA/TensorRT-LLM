@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable, Sequence
 
 import grpc
+from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
@@ -42,6 +43,51 @@ _DEFAULT_MAX_SUBMIT_BATCH = 256
 _DEFAULT_MAX_SUBMIT_BYTES = 16 << 20  # 16 MiB fallback if server reports 0
 _DEFAULT_PROGRESS_FRAMES = 8
 _DEFAULT_PROGRESS_MS = 250
+
+
+def _decode_server_message(
+    msg: bytes | bytearray | memoryview | ProtoMessage,
+) -> tuple[str | None, wire_codec.DecodedFrame | ProtoMessage | None, int | None]:
+    """Decode raw wire bytes or a ProtoMessage ServerMessage into ``(kind, payload, wire_bytes)``."""
+    if isinstance(msg, (bytes, bytearray, memoryview)):
+        raw = msg if isinstance(msg, bytes) else bytes(msg)
+        try:
+            kind, payload = wire_codec.parse_server_message(raw)
+        except (ValueError, DecodeError) as exc:
+            raise EngineProtocolError(f"Malformed ServerMessage on session stream: {exc}") from exc
+        return kind, payload, len(raw)
+    kind = msg.WhichOneof("payload")
+    if kind is None:
+        return None, None, None
+    return kind, getattr(msg, kind), None
+
+
+def _row_extra_has_remote_blobs(extra: ProtoMessage) -> bool:
+    """Return True if *extra* references any remote blob, SHM, or CUDA IPC output resource."""
+    if extra.HasField("prompt_info"):
+        pi = extra.prompt_info
+        if pi.HasField("prompt_logprobs") and pi.prompt_logprobs.WhichOneof("payload_ref") in (
+            "blob",
+            "shm",
+        ):
+            return True
+        for t in pi.tensors:
+            if t.HasField("ref") and t.ref.WhichOneof("location") in ("blob", "shm", "cuda_ipc"):
+                return True
+    for t in extra.tensors:
+        if t.HasField("ref") and t.ref.WhichOneof("location") in ("blob", "shm", "cuda_ipc"):
+            return True
+    if extra.HasField("final_info"):
+        fi = extra.final_info
+        if fi.HasField("time_breakdown") and fi.time_breakdown.WhichOneof("payload_ref") in (
+            "blob",
+            "shm",
+        ):
+            return True
+        for t in fi.tensors:
+            if t.HasField("ref") and t.ref.WhichOneof("location") in ("blob", "shm", "cuda_ipc"):
+                return True
+    return False
 
 
 @dataclasses.dataclass
@@ -181,7 +227,7 @@ class SessionClient:
     ) -> None:
         self._channel = channel
         self._endpoint = endpoint
-        self._stub = grpc_stubs.SessionServiceStub(channel)
+        self._stub = grpc_stubs.SessionServiceStub(channel, raw_stream_responses=True)
         self._frontend_label = frontend_label or f"{socket.gethostname()}:{os.getpid()}"
         self._capabilities = capabilities if capabilities is not None else CapabilityCache()
         self._blob_client = blob_client if blob_client is not None else BlobClient(channel)
@@ -401,13 +447,18 @@ class SessionClient:
         if first is grpc.aio.EOF or first is None:
             call.cancel()
             raise EngineStartupError("SessionService.Stream closed before SessionAccepted")
-        if first.WhichOneof("payload") != "accepted":
+        try:
+            first_kind, first_payload, _ = _decode_server_message(first)
+        except EngineProtocolError:
+            call.cancel()
+            raise
+        if first_kind != "accepted" or not isinstance(first_payload, ProtoMessage):
             call.cancel()
             raise EngineProtocolError(
-                f"Expected SessionAccepted as first ServerMessage, got {first.WhichOneof('payload')!r}"
+                f"Expected SessionAccepted as first ServerMessage, got {first_kind!r}"
             )
 
-        acc = first.accepted
+        acc = first_payload
         if acc.version.major != pb.PROTOCOL_MAJOR:
             call.cancel()
             raise EngineStartupError(
@@ -452,7 +503,7 @@ class SessionClient:
         await self.close(cancel_inflight=False)
         if channel is not None:
             self._channel = channel
-            self._stub = grpc_stubs.SessionServiceStub(channel)
+            self._stub = grpc_stubs.SessionServiceStub(channel, raw_stream_responses=True)
             self._blob_client.rebind_channel(channel)
             self._decoder = FrameDecoder(self._blob_client)
 
@@ -914,20 +965,31 @@ class SessionClient:
             if not self._closing:
                 self._handle_stream_broken(exc)
 
-    async def _dispatch_server_message(self, msg: ProtoMessage) -> None:
-        kind = msg.WhichOneof("payload")
-        if kind == "submit_ack":
-            self._apply_submit_ack(msg.submit_ack)
-        elif kind == "frame":
-            await self._apply_frame(msg.frame)
-        elif kind == "notice":
-            self._apply_notice(msg.notice)
-        elif kind == "iteration_stats":
-            self._apply_iteration_stats(msg.iteration_stats)
-        elif kind == "lora_set_changed":
-            self._apply_lora_set_changed(msg.lora_set_changed)
-        elif kind == "accepted":
+    async def _dispatch_server_message(
+        self, msg: bytes | bytearray | memoryview | ProtoMessage
+    ) -> None:
+        kind, payload, wire_bytes = _decode_server_message(msg)
+        if kind is None or payload is None:
+            return
+        if kind == "frame":
+            if not isinstance(payload, (ProtoMessage, wire_codec.DecodedFrame)):
+                raise EngineProtocolError(f"Unexpected frame payload type: {type(payload)!r}")
+            await self._apply_frame(payload, wire_bytes=wire_bytes)
+            return
+        if kind == "accepted":
             raise EngineProtocolError("Duplicate SessionAccepted received on open stream")
+        if not isinstance(payload, ProtoMessage):
+            raise EngineProtocolError(
+                f"Unexpected ServerMessage({kind}) payload type: {type(payload)!r}"
+            )
+        if kind == "submit_ack":
+            self._apply_submit_ack(payload)
+        elif kind == "notice":
+            self._apply_notice(payload)
+        elif kind == "iteration_stats":
+            self._apply_iteration_stats(payload)
+        elif kind == "lora_set_changed":
+            self._apply_lora_set_changed(payload)
 
     def _apply_submit_ack(self, ack: ProtoMessage) -> None:
         """Apply O1 SubmitAck: reject listed handles immediately, mark remaining accepted."""
@@ -981,9 +1043,29 @@ class SessionClient:
                 )
                 stream._mark_rejected(exc)
 
-    def _frame_references_remote_blobs(self, frame: ProtoMessage) -> set[int]:
+    def _frame_references_remote_blobs(
+        self, frame: ProtoMessage | wire_codec.DecodedFrame
+    ) -> set[int]:
         """Return request handles in *frame* that reference remote BlobStore/SHM output resources."""
         handles: set[int] = set()
+        if isinstance(frame, wire_codec.DecodedFrame):
+            for row in frame.rows:
+                raw_extra = row.extra
+                if raw_extra is None:
+                    continue
+                if isinstance(raw_extra, (bytes, bytearray, memoryview)):
+                    try:
+                        extra = wire_codec._parse_message(pb.output_pb2.RowExtra, raw_extra)
+                    except ValueError as exc:
+                        logger.warning(
+                            "Failed to inspect DecodedFrame RowExtra for remote blobs: %s", exc
+                        )
+                        continue
+                else:
+                    extra = raw_extra
+                if _row_extra_has_remote_blobs(extra):
+                    handles.add(int(row.handle))
+            return handles
         if not frame.extras or not frame.handle:
             return handles
         row_count = len(frame.handle) // 8
@@ -1013,42 +1095,7 @@ class SessionClient:
             extra_idx = int(extra_indices[row_idx])
             if not (0 <= extra_idx < num_extras):
                 continue
-            extra = frame.extras[extra_idx]
-            has_remote = False
-            if extra.HasField("prompt_info"):
-                pi = extra.prompt_info
-                if pi.HasField("prompt_logprobs") and pi.prompt_logprobs.WhichOneof(
-                    "payload_ref"
-                ) in ("blob", "shm"):
-                    has_remote = True
-                for t in pi.tensors:
-                    if t.HasField("ref") and t.ref.WhichOneof("location") in (
-                        "blob",
-                        "shm",
-                        "cuda_ipc",
-                    ):
-                        has_remote = True
-            for t in extra.tensors:
-                if t.HasField("ref") and t.ref.WhichOneof("location") in (
-                    "blob",
-                    "shm",
-                    "cuda_ipc",
-                ):
-                    has_remote = True
-            if extra.HasField("final_info"):
-                fi = extra.final_info
-                if fi.HasField("time_breakdown") and fi.time_breakdown.WhichOneof(
-                    "payload_ref"
-                ) in ("blob", "shm"):
-                    has_remote = True
-                for t in fi.tensors:
-                    if t.HasField("ref") and t.ref.WhichOneof("location") in (
-                        "blob",
-                        "shm",
-                        "cuda_ipc",
-                    ):
-                        has_remote = True
-            if has_remote:
+            if _row_extra_has_remote_blobs(frame.extras[extra_idx]):
                 handles.add(int(row_handles[row_idx]))
         return handles
 
@@ -1137,7 +1184,12 @@ class SessionClient:
             return
         self._schedule_remote_blob_release(h)
 
-    async def _apply_frame(self, frame: ProtoMessage) -> None:
+    async def _apply_frame(
+        self,
+        frame: ProtoMessage | wire_codec.DecodedFrame,
+        *,
+        wire_bytes: int | None = None,
+    ) -> None:
         # O1: Apply piggybacked acks BEFORE frame rows.
         for ack in frame.acks:
             self._apply_submit_ack(ack)
@@ -1193,7 +1245,13 @@ class SessionClient:
             self._local_consumed_frame_seq = fseq
             if self._first_unreported_frame_time is None:
                 self._first_unreported_frame_time = time.monotonic()
-            self._unreported_frame_bytes += frame.ByteSize()
+            if wire_bytes is not None:
+                frame_bytes = max(0, int(wire_bytes))
+            elif isinstance(frame, wire_codec.DecodedFrame):
+                frame_bytes = 0
+            else:
+                frame_bytes = frame.ByteSize()
+            self._unreported_frame_bytes += frame_bytes
             if self._needs_standalone_progress() and self._flush_event is not None:
                 self._flush_event.set()
 

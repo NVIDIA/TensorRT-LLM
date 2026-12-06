@@ -10,6 +10,7 @@ import importlib.util
 import math
 import struct
 import sys
+from collections.abc import Awaitable, Callable
 from http import HTTPStatus
 from pathlib import Path
 from types import ModuleType
@@ -20,7 +21,7 @@ from google.protobuf.message import Message as ProtoMessage
 from grpc_health.v1 import health_pb2
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
-from tensorrt_llm.contracts.engine.v1 import wire_codec
+from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
 from tensorrt_llm.grpc.engine import EngineGrpcServer
 from tensorrt_llm.grpc.engine.native_server import is_native_available
 from tensorrt_llm.llmapi.engine_client.grpc.blobs import (
@@ -35,7 +36,7 @@ from tensorrt_llm.llmapi.engine_client.grpc.control import (
     kv_event_batch_proto_to_native,
 )
 from tensorrt_llm.llmapi.engine_client.grpc.errors import EngineProtocolError, EngineRequestError
-from tensorrt_llm.llmapi.engine_client.grpc.frame_decoder import FrameDecoder
+from tensorrt_llm.llmapi.engine_client.grpc.frame_decoder import DecodedRow, FrameDecoder
 from tensorrt_llm.llmapi.engine_client.grpc.session import (
     RequestStream,
     SessionClient,
@@ -58,6 +59,7 @@ def _load_local_conftest() -> ModuleType:
 
 _local_conftest = _load_local_conftest()
 MockEngineGrpcServer = _local_conftest.MockEngineGrpcServer
+MockTokenizer = _local_conftest.MockTokenizer
 make_full_capabilities = _local_conftest.make_full_capabilities
 
 # grpc.aio's CyGRPC poller thread (_poll_wrapper) outlives individual asyncio.run() loops.
@@ -2089,5 +2091,732 @@ def test_frame_decoder_omit_first_logprob_beam_alignment_and_streaming_shm_tenso
         )
         with pytest.raises(EngineProtocolError, match="inverted token_range"):
             await dec.decode(inv_cont)
+
+    asyncio.run(_run())
+
+
+# ============================================================================
+# 7. SessionClient.reconnect(channel=...) BlobClient rebinding & facade
+#    _on_session_reconnected + raw-bytes zero-roundtrip deserialization
+# ============================================================================
+
+
+def _assert_decoded_rows_equal(actual: list[DecodedRow], expected: list[DecodedRow]) -> None:
+    """Compare two DecodedRow lists including resolved tensor payloads and NaN fields."""
+    assert len(actual) == len(expected)
+    for got, want in zip(actual, expected):
+        assert got.frame_seq == want.frame_seq
+        assert got.iter_first == want.iter_first
+        assert got.iter_last == want.iter_last
+        assert got.handle == want.handle
+        assert got.seq == want.seq
+        assert got.tokens == want.tokens
+        assert got.replace_from == want.replace_from
+        assert got.all_token_ids == want.all_token_ids
+        assert got.finish == want.finish
+        assert got.row_flags == want.row_flags
+        assert got.stop_index == want.stop_index
+        if got.cum_logprob is None or want.cum_logprob is None:
+            assert got.cum_logprob is want.cum_logprob
+        elif math.isnan(want.cum_logprob):
+            assert math.isnan(got.cum_logprob)
+        else:
+            assert got.cum_logprob == pytest.approx(want.cum_logprob)
+        assert got.decoding_iter == want.decoding_iter
+        assert got.cached_tokens == want.cached_tokens
+        if got.lp_sampled is None or want.lp_sampled is None:
+            assert got.lp_sampled is want.lp_sampled
+        else:
+            assert got.lp_sampled == pytest.approx(want.lp_sampled)
+        assert got.lp_rank == want.lp_rank
+        assert got.lp_topk == want.lp_topk
+        assert got.has_logprobs == want.has_logprobs
+        assert got.omit_first_logprob == want.omit_first_logprob
+        assert got.has_cum_logprob == want.has_cum_logprob
+        if got.avg_decoded_tokens_per_iter is None or want.avg_decoded_tokens_per_iter is None:
+            assert got.avg_decoded_tokens_per_iter is want.avg_decoded_tokens_per_iter
+        else:
+            assert got.avg_decoded_tokens_per_iter == pytest.approx(
+                want.avg_decoded_tokens_per_iter
+            )
+        assert got.ctx_chunks == want.ctx_chunks
+        assert got.prompt_info == want.prompt_info
+        assert got.prompt_logprobs == want.prompt_logprobs
+        assert got.final_info == want.final_info
+        assert got.time_breakdown == want.time_breakdown
+        assert got.step_metrics == want.step_metrics
+        assert got.error == want.error
+        assert got.handoff == want.handoff
+        assert [(k, n, b, e, encode_tensor_raw(t)) for k, n, b, e, t in got.tensors] == [
+            (k, n, b, e, encode_tensor_raw(t)) for k, n, b, e, t in want.tensors
+        ]
+
+
+def test_session_reconnect_rebinds_blob_client_and_invokes_on_session_reconnected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify reconnect(channel=...) rebinds BlobClient and health watcher invokes _on_session_reconnected."""
+    from tensorrt_llm.serve.grpc_frontend.facade import ServeEngineLLM
+
+    async def _run() -> None:
+        srv = MockEngineGrpcServer()
+        endpoint = await srv.start()
+        try:
+            # Part 1: Manual SessionClient.reconnect(channel=new_ch) rebinds BlobClient in-place
+            # while keeping the shared BlobClient reference across SessionClient, FrameDecoder,
+            # and ServeEngineLLM._mapper, and keeps raw_stream_responses=True on the rebound stub.
+            facade = ServeEngineLLM(
+                endpoint=endpoint,
+                tokenizer=MockTokenizer(),
+                check_tokenizer_fingerprint=False,
+                tensor_delivery=[
+                    pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                    pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+                ],
+            )
+            await facade.start(start_health_watcher=False)
+            try:
+                old_blob_client = facade.blobs
+                old_session_id = facade.session.session_id
+                assert old_blob_client.session_id == old_session_id
+                assert facade._mapper is not None
+                assert facade._mapper._blob_client is old_blob_client
+
+                new_ch = grpc.aio.insecure_channel(endpoint)
+                raw_flags: list[bool] = []
+                orig_stub_cls = grpc_stubs.SessionServiceStub
+
+                def _spy_stub(
+                    channel: grpc.aio.Channel, *, raw_stream_responses: bool = False
+                ) -> grpc_stubs.SessionServiceStub:
+                    raw_flags.append(raw_stream_responses)
+                    return orig_stub_cls(channel, raw_stream_responses=raw_stream_responses)
+
+                try:
+                    with monkeypatch.context() as mp:
+                        mp.setattr(grpc_stubs, "SessionServiceStub", _spy_stub)
+                        st_rebound = await facade.session.reconnect(
+                            channel=new_ch, timeout=5.0, max_attempts=1
+                        )
+                    assert raw_flags == [True]
+                    assert st_rebound.session_id > old_session_id
+                    assert facade.session.blob_client is old_blob_client
+                    assert facade.session._decoder._blob_client is old_blob_client
+                    assert facade._mapper._blob_client is old_blob_client
+                    assert old_blob_client._channel is new_ch
+                    assert old_blob_client.session_id == st_rebound.session_id
+
+                    # Confirm Blob RPCs and Session requests both succeed over the rebound channel.
+                    blob_loc = await old_blob_client.upload_blob(b"rebound-channel-blob")
+                    assert await old_blob_client.fetch_blob(blob_loc.blob_id) == (
+                        b"rebound-channel-blob"
+                    )
+                    stream = facade.session.submit(
+                        pb.request_pb2.Request(
+                            handle=1,
+                            prompt_tokens=[10],
+                            streaming=True,
+                            stop=pb.request_pb2.StopParams(end_id=2),
+                        )
+                    )
+                    rows = [r async for r in stream]
+                    assert rows[-1].all_token_ids == [10, 11, 12, 2]
+                finally:
+                    assert facade._channel is not None
+                    await facade.session.reconnect(
+                        channel=facade._channel, timeout=5.0, max_attempts=1
+                    )
+                    await new_ch.close()
+            finally:
+                await facade.aclose()
+
+            # Part 2: Health watcher detects dropped session, reconnects, and invokes
+            # ServeEngineLLM._on_session_reconnected() to refresh capabilities, mapper, LoRAs,
+            # and reset tracking cursors.
+            lost_calls: list[ServeEngineLLM] = []
+            facade_hw = ServeEngineLLM(
+                endpoint=endpoint,
+                tokenizer=MockTokenizer(),
+                check_tokenizer_fingerprint=False,
+                health_poll_interval=0.05,
+                engine_lost_timeout=1.5,
+                on_engine_lost=lost_calls.append,
+                tensor_delivery=[
+                    pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                    pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+                ],
+            )
+            await facade_hw.start(start_health_watcher=True)
+            try:
+                reconnected_calls = 0
+                orig_on_reconnected = facade_hw._on_session_reconnected
+
+                async def _spy_on_reconnected() -> None:
+                    nonlocal reconnected_calls
+                    await orig_on_reconnected()
+                    reconnected_calls += 1
+
+                monkeypatch.setattr(facade_hw, "_on_session_reconnected", _spy_on_reconnected)
+
+                shared_blobs = facade_hw.blobs
+                prev_sid = facade_hw.session.session_id
+                old_mapper = facade_hw._mapper
+                srv.capabilities = make_full_capabilities(max_num_sequences=5)
+                srv.loras[77] = pb.common_pb2.LoraAdapterInfo(
+                    adapter_id=77, name="reconnected_lora", path="/tmp/reconnected_lora"
+                )
+                facade_hw._last_iter_seen = 42
+                facade_hw._last_load_stat_key = (1, 2, 3, 4)
+                facade_hw._kv_events_last_id = 99
+
+                # Drop the underlying session stream so _watch_health triggers reconnect.
+                await facade_hw.session.close(cancel_inflight=False)
+                assert facade_hw.session.connected is False
+
+                for _ in range(150):
+                    if reconnected_calls >= 1 and facade_hw.session.connected:
+                        break
+                    await asyncio.sleep(0.02)
+
+                assert reconnected_calls >= 1
+                assert facade_hw.session.connected is True
+                assert facade_hw.session.session_id > prev_sid
+                assert facade_hw.blobs is shared_blobs
+                assert facade_hw.blobs.session_id == facade_hw.session.session_id
+                assert facade_hw.capabilities.capabilities.sampling.max_num_sequences == 5
+                assert 77 in facade_hw.capabilities.loaded_loras
+                assert facade_hw._mapper is not old_mapper
+                assert facade_hw._mapper is not None
+                assert facade_hw._mapper._blob_client is shared_blobs
+                assert facade_hw._last_iter_seen is None
+                assert facade_hw._last_load_stat_key is None
+                assert facade_hw._kv_events_last_id is None
+                assert lost_calls == []
+
+                # Verify requests flow cleanly on the auto-reconnected session.
+                stream_after = facade_hw.session.submit(
+                    pb.request_pb2.Request(
+                        handle=1,
+                        prompt_tokens=[10],
+                        streaming=False,
+                        stop=pb.request_pb2.StopParams(end_id=2),
+                    )
+                )
+                rows_after = [r async for r in stream_after]
+                assert rows_after[-1].all_token_ids == [10, 11, 12, 2]
+            finally:
+                await facade_hw.aclose()
+        finally:
+            await srv.stop()
+
+    asyncio.run(_run())
+
+
+def test_session_client_raw_bytes_deserialization_and_decoded_frame_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify raw-bytes Stream deserialization bypasses ServerMessage.FromString and decode_frame."""
+
+    async def _run() -> None:
+        # 1) Exact DecodedRow parity between FrameDecoder.decode(DecodedFrame) and
+        #    FrameDecoder.decode(pb.output_pb2.Frame) across multi-frame stateful rows.
+        inline_raw = struct.pack("<3f", 1.5, 2.5, 3.5)
+        ack_pb = pb.common_pb2.SubmitAck(batch_seq=1)
+        iter_stat_pb = pb.stats_pb2.IterationStats(iter=12, num_active_requests=2)
+        lora_pb = pb.common_pb2.LoraSetChanged(
+            added=[pb.common_pb2.LoraAdapterInfo(adapter_id=9, name="l9", path="/tmp/l9")]
+        )
+        proto_f1 = wire_codec.encode_frame(
+            [
+                wire_codec.FrameRow(
+                    handle=10,
+                    seq=0,
+                    tokens=[10, 11],
+                    row_flags=(
+                        wire_codec.ROW_FLAG_FIRST_ROW
+                        | wire_codec.ROW_FLAG_HAS_LOGPROBS
+                        | wire_codec.ROW_FLAG_OMIT_FIRST_LOGPROB
+                        | wire_codec.ROW_FLAG_HAS_CUM_LOGPROB
+                        | wire_codec.ROW_FLAG_HAS_EXTRA
+                    ),
+                    cum_logprob=-0.5,
+                    decoding_iter=1,
+                    cached_tokens=3,
+                    avg_decoded_tokens_per_iter=2.0,
+                    lp_sampled=[float("nan"), -0.5],
+                    lp_rank=[0, 1],
+                    lp_topk=[[], [(11, -0.5)]],
+                    extra=pb.output_pb2.RowExtra(
+                        prompt_info=pb.output_pb2.PromptInfo(
+                            engine_request_id=1010,
+                            prompt_len=4,
+                            max_tokens=16,
+                            prompt_logprobs=pb.output_pb2.PromptLogprobs(
+                                start=0,
+                                count=2,
+                                ids=struct.pack("<2i", 1, 10),
+                                sampled=struct.pack("<2f", -0.2, -0.3),
+                                has_more=False,
+                            ),
+                        ),
+                        tensors=[
+                            pb.output_pb2.OutputTensor(
+                                kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                                token_range=pb.common_pb2.TokenRange(begin=0, end=1),
+                                ref=pb.common_pb2.TensorRef(
+                                    dtype=pb.common_pb2.DTYPE_F32,
+                                    shape=[1, 3],
+                                    inline_bytes=inline_raw,
+                                ),
+                            )
+                        ],
+                    ),
+                )
+            ],
+            frame_seq=1,
+            iter_first=1,
+            iter_last=1,
+            emit_time_ns=123456789,
+            acks=[ack_pb],
+            iteration_stats=[iter_stat_pb],
+            lora_set_changed=[lora_pb],
+        )
+        proto_f2 = wire_codec.encode_frame(
+            [
+                wire_codec.FrameRow(
+                    handle=10,
+                    seq=0,
+                    tokens=[12, 2],
+                    finish=pb.common_pb2.FINISH_REASON_END_ID,
+                    row_flags=(
+                        wire_codec.ROW_FLAG_SEQ_FINAL
+                        | wire_codec.ROW_FLAG_REQUEST_DONE
+                        | wire_codec.ROW_FLAG_HAS_LOGPROBS
+                        | wire_codec.ROW_FLAG_HAS_CUM_LOGPROB
+                        | wire_codec.ROW_FLAG_HAS_EXTRA
+                    ),
+                    replace_from=1,
+                    cum_logprob=-0.8,
+                    decoding_iter=2,
+                    cached_tokens=3,
+                    avg_decoded_tokens_per_iter=1.5,
+                    lp_sampled=[-0.2, -0.1],
+                    lp_rank=[1, 1],
+                    lp_topk=[[(12, -0.2)], [(2, -0.1)]],
+                    extra=pb.output_pb2.RowExtra(
+                        final_info=pb.output_pb2.FinalInfo(
+                            usage=pb.output_pb2.Usage(
+                                prompt_tokens=4, completion_tokens=3, cached_tokens=3
+                            ),
+                            time_breakdown=pb.output_pb2.TimeBreakdown(
+                                steps=[pb.output_pb2.StepTiming(iter=2, token_us=150)],
+                                steps_offset=0,
+                                has_more=False,
+                            ),
+                        )
+                    ),
+                )
+            ],
+            frame_seq=2,
+            iter_first=2,
+            iter_last=3,
+            emit_time_ns=223456789,
+        )
+
+        dec_proto = FrameDecoder(BlobClient(None))
+        rows_proto_1 = await dec_proto.decode(proto_f1)
+        rows_proto_2 = await dec_proto.decode(proto_f2)
+
+        raw_smsg_1 = pb.session_pb2.ServerMessage(frame=proto_f1).SerializeToString()
+        raw_smsg_2 = pb.session_pb2.ServerMessage(frame=proto_f2).SerializeToString()
+        kind_1, df_1 = wire_codec.parse_server_message(raw_smsg_1)
+        kind_2, df_2 = wire_codec.parse_server_message(raw_smsg_2)
+        assert kind_1 == "frame" and isinstance(df_1, wire_codec.DecodedFrame)
+        assert kind_2 == "frame" and isinstance(df_2, wire_codec.DecodedFrame)
+        assert (df_1.frame_seq, df_1.iter_first, df_1.iter_last, df_1.emit_time_ns) == (
+            1,
+            1,
+            1,
+            123456789,
+        )
+        assert len(df_1.acks) == 1 and df_1.acks[0].batch_seq == 1
+        assert len(df_1.iteration_stats) == 1 and df_1.iteration_stats[0].iter == 12
+        assert len(df_1.lora_set_changed) == 1 and df_1.lora_set_changed[0].added[0].adapter_id == 9
+
+        def _forbid_decode_frame(*_args: object, **_kwargs: object) -> object:
+            raise AssertionError("wire_codec.decode_frame must not be called for DecodedFrame")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(wire_codec, "decode_frame", _forbid_decode_frame)
+            dec_raw = FrameDecoder(BlobClient(None))
+            rows_raw_1 = await dec_raw.decode(df_1)
+            rows_raw_2 = await dec_raw.decode(df_2)
+        _assert_decoded_rows_equal(rows_raw_1, rows_proto_1)
+        _assert_decoded_rows_equal(rows_raw_2, rows_proto_2)
+
+        # 2) Real gRPC loopback: verify SessionClient registers raw_stream_responses=True
+        #    (response_deserializer is _identity_bytes, NOT ServerMessage.FromString), parses
+        #    raw bytes via wire_codec.parse_server_message, skips wire_codec.decode_frame,
+        #    tracks wire_bytes from len(raw_msg), honors O1 ordering, and releases remote blobs.
+        srv = MockEngineGrpcServer()
+        srv.reject_handles[2] = pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_OVERLOADED,
+            retry_scope=pb.common_pb2.RETRY_SCOPE_SAME_REQUEST,
+            message="o1 rejected handle 2",
+        )
+        srv.reject_handles[3] = pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+            message="standalone ack rejected handle 3",
+        )
+        blob_payload = struct.pack("<4f", 10.0, 20.0, 30.0, 40.0)
+        blob_id = srv._next_blob_id
+        srv._next_blob_id += 1
+        srv.blobs[blob_id] = blob_payload
+
+        async def _raw_bytes_handler(
+            req: ProtoMessage,
+            ack: ProtoMessage | None,
+            send_msg: Callable[[ProtoMessage], Awaitable[None]],
+            frame_seq_ref: list[int],
+        ) -> None:
+            await send_msg(
+                pb.session_pb2.ServerMessage(
+                    notice=pb.session_pb2.SessionNotice(
+                        kind=pb.session_pb2.SESSION_NOTICE_KIND_CAPABILITIES_CHANGED,
+                        capabilities=make_full_capabilities(max_num_sequences=4),
+                        message="raw-bytes-notice",
+                    )
+                )
+            )
+            await send_msg(
+                pb.session_pb2.ServerMessage(
+                    iteration_stats=pb.stats_pb2.IterationStats(iter=50, num_active_requests=1)
+                )
+            )
+            await send_msg(
+                pb.session_pb2.ServerMessage(
+                    lora_set_changed=pb.common_pb2.LoraSetChanged(
+                        added=[
+                            pb.common_pb2.LoraAdapterInfo(
+                                adapter_id=88, name="standalone_lora", path="/tmp/l88"
+                            )
+                        ]
+                    )
+                )
+            )
+            frame_seq_ref[0] += 1
+            row = wire_codec.FrameRow(
+                handle=req.handle,
+                seq=0,
+                tokens=[10, 11, 2],
+                finish=pb.common_pb2.FINISH_REASON_END_ID,
+                row_flags=(
+                    wire_codec.ROW_FLAG_FIRST_ROW
+                    | wire_codec.ROW_FLAG_SEQ_FINAL
+                    | wire_codec.ROW_FLAG_REQUEST_DONE
+                    | wire_codec.ROW_FLAG_HAS_EXTRA
+                ),
+                extra=pb.output_pb2.RowExtra(
+                    tensors=[
+                        pb.output_pb2.OutputTensor(
+                            kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                            token_range=pb.common_pb2.TokenRange(begin=0, end=1),
+                            ref=pb.common_pb2.TensorRef(
+                                dtype=pb.common_pb2.DTYPE_F32,
+                                shape=[1, 4],
+                                blob=pb.common_pb2.BlobLocation(
+                                    blob_id=blob_id, size=len(blob_payload)
+                                ),
+                            ),
+                        )
+                    ]
+                ),
+            )
+            frame = wire_codec.encode_frame(
+                [row],
+                frame_seq=frame_seq_ref[0],
+                iter_first=1,
+                acks=[ack] if ack is not None else (),
+                iteration_stats=[pb.stats_pb2.IterationStats(iter=51, num_active_requests=1)],
+                lora_set_changed=[
+                    pb.common_pb2.LoraSetChanged(
+                        added=[
+                            pb.common_pb2.LoraAdapterInfo(
+                                adapter_id=89, name="piggyback_lora", path="/tmp/l89"
+                            )
+                        ]
+                    )
+                ],
+            )
+            await send_msg(pb.session_pb2.ServerMessage(frame=frame))
+
+        srv.custom_request_handler = _raw_bytes_handler
+        endpoint = await srv.start()
+        real_ch = grpc.aio.insecure_channel(endpoint)
+        recorded_deserializers: list[object] = []
+
+        class _RecordingChannel:
+            def __init__(self, inner: grpc.aio.Channel) -> None:
+                self._inner = inner
+
+            def stream_stream(self, method: str, *args: object, **kwargs: object) -> object:
+                recorded_deserializers.append(kwargs.get("response_deserializer"))
+                return self._inner.stream_stream(method, *args, **kwargs)
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self._inner, name)
+
+        parsed_records: list[tuple[type[object], str | None, type[object], int]] = []
+        apply_frame_records: list[tuple[type[object], int | None]] = []
+        orig_parse_smsg = wire_codec.parse_server_message
+
+        def _spy_parse_server_message(
+            data: bytes | bytearray | memoryview, *, backend: str | None = None
+        ) -> tuple[str | None, wire_codec.DecodedFrame | ProtoMessage | None]:
+            kind, payload = orig_parse_smsg(data, backend=backend)
+            parsed_records.append((type(data), kind, type(payload), len(data)))
+            return kind, payload
+
+        notices_seen: list[ProtoMessage] = []
+        stats_seen: list[ProtoMessage] = []
+        loras_seen: list[ProtoMessage] = []
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(wire_codec, "decode_frame", _forbid_decode_frame)
+                mp.setattr(wire_codec, "parse_server_message", _spy_parse_server_message)
+
+                sess = SessionClient(
+                    _RecordingChannel(real_ch),  # type: ignore[arg-type]
+                    endpoint=endpoint,
+                    want_iteration_stats=True,
+                    on_notice=notices_seen.append,
+                    on_iteration_stats=stats_seen.append,
+                    on_lora_set_changed=loras_seen.append,
+                )
+                assert recorded_deserializers == [grpc_stubs._identity_bytes]
+
+                orig_apply_frame = sess._apply_frame
+
+                async def _spy_apply_frame(
+                    frame: ProtoMessage | wire_codec.DecodedFrame,
+                    *,
+                    wire_bytes: int | None = None,
+                ) -> None:
+                    apply_frame_records.append((type(frame), wire_bytes))
+                    await orig_apply_frame(frame, wire_bytes=wire_bytes)
+
+                mp.setattr(sess, "_apply_frame", _spy_apply_frame)
+
+                await sess.open()
+                s_ok = sess.submit(
+                    pb.request_pb2.Request(
+                        handle=1,
+                        prompt_tokens=[10],
+                        streaming=True,
+                        stop=pb.request_pb2.StopParams(end_id=2),
+                    )
+                )
+                s_rej = sess.submit(
+                    pb.request_pb2.Request(
+                        handle=2,
+                        prompt_tokens=[10],
+                        streaming=True,
+                        stop=pb.request_pb2.StopParams(end_id=2),
+                    )
+                )
+
+                with pytest.raises(EngineRequestError) as rej_exc:
+                    await s_rej.wait_accepted()
+                assert rej_exc.value.code == pb.common_pb2.ERROR_CODE_OVERLOADED
+
+                got_rows = [r async for r in s_ok]
+                assert len(got_rows) == 1
+                assert got_rows[0].all_token_ids == [10, 11, 2]
+                assert len(got_rows[0].tensors) == 1
+                assert encode_tensor_raw(got_rows[0].tensors[0][4]) == (
+                    pb.common_pb2.DTYPE_F32,
+                    [1, 4],
+                    blob_payload,
+                )
+
+                # Wait for fire-and-forget ReleaseBlobs triggered by DecodedFrame remote-blob scan.
+                for _ in range(50):
+                    if srv.released_blobs_calls:
+                        break
+                    await asyncio.sleep(0.01)
+                assert len(srv.released_blobs_calls) == 1
+                assert list(srv.released_blobs_calls[0].handles) == [1]
+
+                # Trigger a standalone submit_ack (all-rejected batch) over the same raw stream.
+                s_rej_alone = sess.submit(
+                    pb.request_pb2.Request(
+                        handle=3,
+                        prompt_tokens=[10],
+                        streaming=True,
+                        stop=pb.request_pb2.StopParams(end_id=2),
+                    )
+                )
+                with pytest.raises(EngineRequestError) as rej3_exc:
+                    await s_rej_alone.wait_accepted()
+                assert rej3_exc.value.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+
+                # Every stream item arrived as raw bytes and frames decoded directly via DecodedFrame.
+                assert all(data_cls is bytes for data_cls, _, _, _ in parsed_records)
+                seen_kinds = {k for _, k, _, _ in parsed_records}
+                assert {
+                    "accepted",
+                    "submit_ack",
+                    "notice",
+                    "iteration_stats",
+                    "lora_set_changed",
+                    "frame",
+                } <= seen_kinds
+                frame_wire_lens = [sz for _, k, _, sz in parsed_records if k == "frame"]
+                assert len(apply_frame_records) == 1
+                assert apply_frame_records[0] == (wire_codec.DecodedFrame, frame_wire_lens[0])
+                assert frame_wire_lens[0] > 0
+                assert len(notices_seen) == 1
+                assert [s.iter for s in stats_seen] == [50, 51]
+                assert len(loras_seen) == 2
+                assert sess.consumed_frame_seq == 1
+                await sess.close()
+        finally:
+            await real_ch.close()
+            await srv.stop()
+
+        # 3) Defensive compatibility: fake streams yielding ProtoMessage directly, bytearray /
+        #    memoryview raw wire frames, and malformed wire bytes raising EngineProtocolError.
+        class _DummyChannel:
+            def stream_stream(self, *_a: object, **_kw: object) -> object:
+                return lambda *_args, **_kwargs: None
+
+            def unary_unary(self, *_a: object, **_kw: object) -> object:
+                return lambda *_args, **_kwargs: None
+
+            def unary_stream(self, *_a: object, **_kw: object) -> object:
+                return lambda *_args, **_kwargs: None
+
+            def stream_unary(self, *_a: object, **_kw: object) -> object:
+                return lambda *_args, **_kwargs: None
+
+        class _FakeProtoCall:
+            def __init__(self, first_item: object) -> None:
+                self._first = first_item
+                self._reads = 0
+                self._hold = asyncio.Event()
+                self.cancelled = False
+
+            async def write(self, _msg: ProtoMessage) -> None:
+                return None
+
+            async def read(self) -> object:
+                if self._reads == 0:
+                    self._reads += 1
+                    return self._first
+                await self._hold.wait()
+                return grpc.aio.EOF
+
+            async def done_writing(self) -> None:
+                return None
+
+            def cancel(self) -> None:
+                self.cancelled = True
+
+        # 3a) Handshake accepts ProtoMessage ServerMessage directly (for mocked unit tests).
+        acc_msg = pb.session_pb2.ServerMessage(
+            accepted=pb.session_pb2.SessionAccepted(
+                version=pb.common_pb2.ProtocolVersion(
+                    major=pb.PROTOCOL_MAJOR, minor=pb.PROTOCOL_MINOR
+                ),
+                session_id=501,
+                capabilities=make_full_capabilities(),
+                limits=pb.session_pb2.SessionLimits(
+                    progress_interval_frames=100,
+                    progress_interval_ms=60000,
+                ),
+            )
+        )
+        sc_proto = SessionClient(_DummyChannel(), endpoint="127.0.0.1:0")  # type: ignore[arg-type]
+        sc_proto._stub.Stream = lambda: _FakeProtoCall(acc_msg)  # type: ignore[assignment]
+        st_proto = await sc_proto.open()
+        assert st_proto.session_id == 501
+
+        stream_p = RequestStream(sc_proto, 1, pb.common_pb2.PHASE_AGGREGATED)
+        sc_proto._inflight[1] = stream_p
+        proto_frame = wire_codec.encode_frame(
+            [
+                wire_codec.FrameRow(
+                    handle=1,
+                    seq=0,
+                    tokens=[10],
+                    row_flags=wire_codec.ROW_FLAG_FIRST_ROW,
+                )
+            ],
+            frame_seq=1,
+            iter_first=1,
+        )
+        await sc_proto._dispatch_server_message(pb.session_pb2.ServerMessage(frame=proto_frame))
+        assert sc_proto.consumed_frame_seq == 1
+        assert sc_proto._unreported_frame_bytes == proto_frame.ByteSize()
+
+        # bytearray and memoryview payloads parse through wire_codec.parse_server_message.
+        raw_ba_frame = pb.session_pb2.ServerMessage(
+            frame=wire_codec.encode_frame(
+                [
+                    wire_codec.FrameRow(
+                        handle=1,
+                        seq=0,
+                        tokens=[11],
+                        row_flags=wire_codec.ROW_FLAG_NONE,
+                    )
+                ],
+                frame_seq=2,
+                iter_first=2,
+            )
+        ).SerializeToString()
+        prev_unreported = sc_proto._unreported_frame_bytes
+        await sc_proto._dispatch_server_message(bytearray(raw_ba_frame))
+        assert sc_proto.consumed_frame_seq == 2
+        assert sc_proto._unreported_frame_bytes == prev_unreported + len(raw_ba_frame)
+
+        raw_mv_frame = pb.session_pb2.ServerMessage(
+            frame=wire_codec.encode_frame(
+                [
+                    wire_codec.FrameRow(
+                        handle=1,
+                        seq=0,
+                        tokens=[2],
+                        finish=pb.common_pb2.FINISH_REASON_END_ID,
+                        row_flags=(
+                            wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE
+                        ),
+                    )
+                ],
+                frame_seq=3,
+                iter_first=3,
+            )
+        ).SerializeToString()
+        await sc_proto._dispatch_server_message(memoryview(raw_mv_frame))
+        assert sc_proto.consumed_frame_seq == 3
+        assert sc_proto._unreported_frame_bytes == (
+            prev_unreported + len(raw_ba_frame) + len(raw_mv_frame)
+        )
+        got_proto_rows = [r async for r in stream_p]
+        assert got_proto_rows[-1].all_token_ids == [10, 11, 2]
+
+        # Malformed bytes and duplicate SessionAccepted raise EngineProtocolError.
+        with pytest.raises(EngineProtocolError, match="Malformed ServerMessage"):
+            await sc_proto._dispatch_server_message(b"\x12\x05\x0a")
+        with pytest.raises(EngineProtocolError, match="Duplicate SessionAccepted"):
+            await sc_proto._dispatch_server_message(acc_msg.SerializeToString())
+        await sc_proto.close(cancel_inflight=False)
+
+        # 3b) Malformed bytes during open() handshake cancel the call and raise EngineProtocolError.
+        bad_call = _FakeProtoCall(b"\x12\x05\x0a")
+        sc_bad = SessionClient(_DummyChannel(), endpoint="127.0.0.1:0")  # type: ignore[arg-type]
+        sc_bad._stub.Stream = lambda: bad_call  # type: ignore[assignment]
+        with pytest.raises(EngineProtocolError, match="Malformed ServerMessage"):
+            await sc_bad.open()
+        assert bad_call.cancelled is True
 
     asyncio.run(_run())

@@ -282,8 +282,10 @@ def test_serve_cli_routes_managed_grpc_serve_under_strict_dual_switch(
     assert not calls["launch_engine_frontend"]
     kw = calls["launch_managed_grpc_serve"][0]["kwargs"]
     assert kw["port"] == 8123
-    # When --engine-ready-timeout is omitted in managed mode, forward None so launcher keeps 1800s default.
+    # When timeouts are omitted in managed mode, forward None so launcher falls back to
+    # facade defaults (1800.0s ready / 5.0s control).
     assert kw["ready_timeout"] is None
+    assert kw["control_timeout"] is None
 
 
 def test_serve_cli_managed_grpc_allows_timeouts_and_rejects_media_io_kwargs_and_visual_gen(
@@ -364,6 +366,73 @@ def test_serve_cli_routes_engine_endpoint_to_launch_engine_frontend(
     assert kw["control_timeout"] == 12.0
 
 
+def test_serve_cli_omitted_timeouts_forward_none_and_fall_back_to_facade_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Omitted CLI timeouts pass None and fall back to facade defaults (1800.0s / 5.0s)."""
+    facade_mod = pytest.importorskip("tensorrt_llm.serve.grpc_frontend.facade")
+    launch_mod = pytest.importorskip("tensorrt_llm.serve.grpc_frontend.launch")
+    multi_mod = pytest.importorskip("tensorrt_llm.serve.grpc_frontend.multi_frontend")
+
+    assert facade_mod.DEFAULT_READY_TIMEOUT_S == 1800.0
+    assert facade_mod.DEFAULT_CONTROL_TIMEOUT_S == 5.0
+
+    # 1) --engine-endpoint path forwards None for both timeouts.
+    with monkeypatch.context() as mp_cli:
+        res_ext, calls_ext = _run_serve_cli_with_mocks(
+            mp_cli,
+            ["dummy-model", "--engine-endpoint", "127.0.0.1:50051"],
+            env={ENGINE_TRANSPORT_ENV_VAR: None, "TLLM_ENGINE_PROTO_MODE": None},
+        )
+    assert res_ext.exit_code == 0, (
+        f"Unexpected CLI failure: {res_ext.output} / {res_ext.exception!r}"
+    )
+    assert len(calls_ext["launch_engine_frontend"]) == 1
+    ext_kw = calls_ext["launch_engine_frontend"][0]["kwargs"]
+    assert ext_kw["ready_timeout"] is None
+    assert ext_kw["control_timeout"] is None
+
+    # 2) launch_engine_frontend(ready_timeout=None, control_timeout=None) resolves to 1800.0s / 5.0s.
+    captured_single: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        launch_mod,
+        "launch_engine_client_server",
+        lambda *_a, **kw: captured_single.append(kw),
+    )
+    launch_mod.launch_engine_frontend(
+        host="127.0.0.1",
+        port=8125,
+        llm_args={"model": "dummy-model", "num_serve_frontends": 1},
+        endpoint="127.0.0.1:50051",
+        ready_timeout=None,
+        control_timeout=None,
+    )
+    assert len(captured_single) == 1
+    assert captured_single[0]["ready_timeout"] == 1800.0
+    assert captured_single[0]["control_timeout"] == 5.0
+
+    # 3) launch_managed_grpc_serve(ready_timeout=None, control_timeout=None) resolves to 1800.0s / 5.0s.
+    monkeypatch.setenv(ENGINE_TRANSPORT_ENV_VAR, "grpc")
+    monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "strict")
+    monkeypatch.setenv(launch_mod.MANAGED_ENGINE_ENDPOINT_ENV, "127.0.0.1:50051")
+    captured_managed: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        multi_mod,
+        "launch_frontends",
+        lambda cfg: captured_managed.append(
+            {"ready_timeout": cfg.ready_timeout, "control_timeout": cfg.control_timeout}
+        ),
+    )
+    launch_mod.launch_managed_grpc_serve(
+        host="127.0.0.1",
+        port=8126,
+        llm_args={"model": "dummy-model", "num_serve_frontends": 1},
+        ready_timeout=None,
+        control_timeout=None,
+    )
+    assert captured_managed == [{"ready_timeout": 1800.0, "control_timeout": 5.0}]
+
+
 def test_serve_cli_engine_grpc_server_forces_inner_transport_zmq(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -382,16 +451,57 @@ def test_serve_cli_engine_grpc_server_forces_inner_transport_zmq(
     assert llm_args["env_overrides"][ENGINE_TRANSPORT_ENV_VAR] == "zmq"
 
 
+@pytest.mark.parametrize(
+    "flag",
+    ["--engine-ready-timeout", "--engine-control-timeout"],
+)
 def test_serve_cli_rejects_timeouts_without_engine_endpoint(
     monkeypatch: pytest.MonkeyPatch,
+    flag: str,
 ) -> None:
-    result, _calls = _run_serve_cli_with_mocks(
+    result, calls = _run_serve_cli_with_mocks(
         monkeypatch,
-        ["dummy-model", "--gpus_per_node", "1", "--engine-ready-timeout", "10"],
+        ["dummy-model", "--gpus_per_node", "1", flag, "10"],
         env={ENGINE_TRANSPORT_ENV_VAR: None, "TLLM_ENGINE_PROTO_MODE": None},
     )
-    assert result.exit_code != 0
-    assert "--engine-ready-timeout requires --engine-endpoint" in result.output
+    assert result.exit_code == 2
+    assert f"{flag} requires --engine-endpoint or TLLM_ENGINE_TRANSPORT=grpc" in result.output
+    assert all(not v for v in calls.values())
+
+
+@pytest.mark.parametrize(
+    "flag",
+    ["--engine-ready-timeout", "--engine-control-timeout"],
+)
+@pytest.mark.parametrize("bad_value", ["0", "-1", "inf", "nan"])
+@pytest.mark.parametrize(
+    ("mode_args", "env"),
+    [
+        (
+            ["--engine-endpoint", "127.0.0.1:50051"],
+            {ENGINE_TRANSPORT_ENV_VAR: None, "TLLM_ENGINE_PROTO_MODE": None},
+        ),
+        (
+            ["--gpus_per_node", "1"],
+            {ENGINE_TRANSPORT_ENV_VAR: "grpc", "TLLM_ENGINE_PROTO_MODE": "strict"},
+        ),
+    ],
+)
+def test_serve_cli_rejects_non_positive_or_non_finite_timeouts(
+    monkeypatch: pytest.MonkeyPatch,
+    flag: str,
+    bad_value: str,
+    mode_args: list[str],
+    env: Mapping[str, str | None],
+) -> None:
+    result, calls = _run_serve_cli_with_mocks(
+        monkeypatch,
+        ["dummy-model", *mode_args, flag, bad_value],
+        env=env,
+    )
+    assert result.exit_code == 2
+    assert f"{flag} must be a finite number greater than 0" in result.output
+    assert all(not v for v in calls.values())
 
 
 def test_launch_managed_grpc_serve_child_env_and_clean_teardown(

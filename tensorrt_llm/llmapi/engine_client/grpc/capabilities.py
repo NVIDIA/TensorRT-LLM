@@ -862,7 +862,7 @@ class CapabilityCache:
         if out.HasField("metrics"):
             m = out.metrics
             mc = caps.metrics if caps.HasField("metrics") else None
-            if m.perf and (mc is None or not mc.perf):
+            if m.perf and (mc is None or not (mc.perf or mc.forced_perf)):
                 raise ValueError("output.metrics.perf is not supported by this engine")
             if m.time_breakdown and not (mc and mc.time_breakdown):
                 raise ValueError("output.metrics.time_breakdown is not supported by this engine")

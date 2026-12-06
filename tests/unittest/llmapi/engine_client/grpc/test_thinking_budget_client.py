@@ -20,6 +20,7 @@ from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
 from tensorrt_llm.grpc.engine import EngineGrpcServer
 from tensorrt_llm.llmapi.engine_client.grpc.blobs import BlobClient, TensorData
 from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
+from tensorrt_llm.llmapi.engine_client.grpc.frame_decoder import DecodedRow
 from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import MappedRequest
 from tensorrt_llm.llmapi.engine_client.grpc.session import RequestStream, SessionClient
 from tensorrt_llm.llmapi.engine_client.grpc.thinking_budget import (
@@ -678,7 +679,259 @@ def test_thinking_budget_terminal_row_defers_shm_cleanup_across_continuation(
         assert not shm_path.exists()
         assert leg2_handle not in session._deferred_shm_handles
 
+        # _fail_single_inflight forces SHM cleanup for a pinned thinking-budget handle.
+        pinned_fail_h = session.allocate_handle()
+        fail_shm = wc.write_shm_bytes(b"pinned-local-reject-shm")
+        fail_shm_path = wc._shm_path_for_name(fail_shm.name)
+        assert fail_shm_path.exists()
+        blob_client.register_owned_shm(fail_shm, handle=pinned_fail_h)
+        session.defer_handle_shm_cleanup(pinned_fail_h)
+        fail_stream = RequestStream(session, pinned_fail_h, int(pb.common_pb2.PHASE_AGGREGATED))
+        session._inflight[pinned_fail_h] = fail_stream
+        session._fail_single_inflight(
+            pinned_fail_h,
+            fail_stream,
+            int(pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT),
+            "exceeds max_submit_bytes",
+        )
+        assert not fail_shm_path.exists()
+        assert pinned_fail_h not in session._deferred_shm_handles
+
+        # Intermediate cancel() error during continuation must clean up transferred leg-2 SHM.
+        gap_leg1_h = session.allocate_handle()
+        gap_shm = wc.write_shm_bytes(b"continuation-gap-shm")
+        gap_shm_path = wc._shm_path_for_name(gap_shm.name)
+        assert gap_shm_path.exists()
+        blob_client.register_owned_shm(gap_shm, handle=gap_leg1_h)
+
+        class _ExplodingCancelStream:
+            handle = gap_leg1_h
+
+            def cancel(self, reason: int = 0) -> None:
+                raise RuntimeError("cancel failed mid-continuation")
+
+        req_gap = pb.request_pb2.Request(
+            handle=gap_leg1_h,
+            prompt_tokens=[1, 2, 100],
+            stop=pb.request_pb2.StopParams(max_tokens=10),
+            mm=pb.request_pb2.MultimodalInput(mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED),
+        )
+        mapped_gap = MappedRequest(
+            request=req_gap,
+            stop_sequence_entries=[],
+            tensor_keepalives=[gap_shm],
+            thinking_budget_spec=spec,
+        )
+        out_gap = ServeEngineRequestOutput(
+            facade=facade,
+            request_id="tb-gap-cleanup",
+            prompt_token_ids=[1, 2, 100],
+            sampling_params=_SP(max_tokens=10, thinking_token_budget=2),
+            mapped=mapped_gap,
+            stream=_ExplodingCancelStream(),  # type: ignore[arg-type]
+            streaming=True,
+        )
+        gap_row = DecodedRow(
+            frame_seq=3,
+            iter_first=3,
+            iter_last=3,
+            handle=gap_leg1_h,
+            seq=0,
+            tokens=[10, 11, 12],
+            replace_from=wc.NO_REPLACE_FROM,
+            all_token_ids=[10, 11, 12],
+            finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+            row_flags=0,
+            stop_index=-1,
+            cum_logprob=None,
+            decoding_iter=1,
+            cached_tokens=0,
+        )
+        assert out_gap._thinking_monitor is not None
+        gap_trig = out_gap._thinking_monitor.check_step(gap_row.tokens)
+        assert gap_trig is not None
+        with pytest.raises(RuntimeError, match="cancel failed mid-continuation"):
+            out_gap._apply_thinking_budget_continuation(gap_row, gap_trig)
+        assert not gap_shm_path.exists()
+        assert gap_leg1_h not in session._deferred_shm_handles
+        assert out_gap._pinned_shm_handle == 0
+
     asyncio.run(_run())
+
+
+def test_thinking_budget_media_preserves_mm_and_unexpanded_prompt_and_shm_transfer() -> None:
+    """MEDIA continuation keeps mm + raw prompt; PREPROCESSED moves SHM; cap records metrics."""
+    submitted_reqs: list[ProtoMessage] = []
+    cancelled_handles: list[int] = []
+
+    class _FakeStream:
+        def __init__(self, handle: int) -> None:
+            self.handle = handle
+
+        def cancel(self, reason: int = 0) -> None:
+            cancelled_handles.append(self.handle)
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self._next_h = 100
+            self.limits: ProtoMessage | None = None
+
+        def allocate_handle(self) -> int:
+            self._next_h += 1
+            return self._next_h
+
+        def submit(self, req: ProtoMessage, validate: bool = False) -> _FakeStream:
+            submitted_reqs.append(req)
+            return _FakeStream(int(req.handle))
+
+    facade = ServeEngineLLM(endpoint="127.0.0.1:0", tokenizer=MockTokenizer())
+    facade._session = _FakeSession()  # type: ignore[assignment]
+    facade._blob_client = BlobClient(None)
+    spec = ThinkingBudgetSpec(budget=2, start_tokens=(100,), end_tokens=(101,))
+
+    def _make_row(
+        handle: int,
+        tokens: list[int],
+        *,
+        prompt_info: ProtoMessage | None = None,
+        final_info: ProtoMessage | None = None,
+    ) -> DecodedRow:
+        return DecodedRow(
+            frame_seq=1,
+            iter_first=1,
+            iter_last=1,
+            handle=handle,
+            seq=0,
+            tokens=tokens,
+            replace_from=wc.NO_REPLACE_FROM,
+            all_token_ids=list(tokens),
+            finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+            row_flags=0,
+            stop_index=-1,
+            cum_logprob=None,
+            decoding_iter=1,
+            cached_tokens=0,
+            prompt_info=prompt_info,
+            final_info=final_info,
+        )
+
+    # 1) MEDIA mode: leg-1 expanded prompt differs from raw prompt; leg-2 keeps mm and raw prompt.
+    req_media = pb.request_pb2.Request(
+        handle=11,
+        prompt_tokens=[1, 2, 100],
+        stop=pb.request_pb2.StopParams(max_tokens=10),
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_MEDIA,
+            media=[
+                pb.request_pb2.MediaItem(
+                    modality=pb.common_pb2.MODALITY_IMAGE,
+                    url="https://example.com/a.png",
+                )
+            ],
+        ),
+    )
+    mapped_media = MappedRequest(
+        request=req_media,
+        stop_sequence_entries=[],
+        tensor_keepalives=[],
+        thinking_budget_spec=spec,
+    )
+    out_media = ServeEngineRequestOutput(
+        facade=facade,
+        request_id="tb-media",
+        prompt_token_ids=[1, 2, 100],
+        sampling_params=_SP(max_tokens=10, thinking_token_budget=2),
+        mapped=mapped_media,
+        stream=_FakeStream(11),  # type: ignore[arg-type]
+        streaming=True,
+    )
+    row_media = _make_row(
+        11,
+        [10, 11, 12],
+        prompt_info=pb.output_pb2.PromptInfo(expanded_prompt_tokens=[1, 99, 99, 2, 100]),
+    )
+    assert out_media._thinking_monitor is not None
+    trig = out_media._thinking_monitor.check_step(row_media.tokens)
+    assert trig is not None
+    _emitted, _kept, continued = out_media._apply_thinking_budget_continuation(row_media, trig)
+    assert continued is True
+    assert len(submitted_reqs) == 1
+    assert submitted_reqs[0].HasField("mm")
+    assert submitted_reqs[0].mm.mode == pb.request_pb2.MULTIMODAL_MODE_MEDIA
+    assert len(submitted_reqs[0].mm.media) == 1
+    assert submitted_reqs[0].mm.media[0].url == "https://example.com/a.png"
+    assert list(submitted_reqs[0].prompt_tokens) == [1, 2, 100, 10, 11, 101]
+    assert out_media.prompt_token_ids == [1, 99, 99, 2, 100]
+    assert 11 in cancelled_handles
+
+    # 2) PREPROCESSED mode: client-owned SHM transferred to cont_req.handle before leg-1 cancel.
+    shm_loc = pb.common_pb2.ShmLocation(name="trtllm_se_fake", offset=0, size=16)
+    facade._blob_client.register_owned_shm(shm_loc, handle=22)
+    req_prep = pb.request_pb2.Request(
+        handle=22,
+        prompt_tokens=[1, 2, 100],
+        stop=pb.request_pb2.StopParams(max_tokens=10),
+        mm=pb.request_pb2.MultimodalInput(mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED),
+    )
+    mapped_prep = MappedRequest(
+        request=req_prep,
+        stop_sequence_entries=[],
+        tensor_keepalives=[shm_loc],
+        thinking_budget_spec=spec,
+    )
+    out_prep = ServeEngineRequestOutput(
+        facade=facade,
+        request_id="tb-prep",
+        prompt_token_ids=[1, 2, 100],
+        sampling_params=_SP(max_tokens=10, thinking_token_budget=2),
+        mapped=mapped_prep,
+        stream=_FakeStream(22),  # type: ignore[arg-type]
+        streaming=True,
+    )
+    row_prep = _make_row(22, [10, 11, 12])
+    assert out_prep._thinking_monitor is not None
+    trig2 = out_prep._thinking_monitor.check_step(row_prep.tokens)
+    assert trig2 is not None
+    _e2, _k2, cont2 = out_prep._apply_thinking_budget_continuation(row_prep, trig2)
+    assert cont2 is True
+    new_h = int(submitted_reqs[-1].handle)
+    assert new_h != 22
+    assert submitted_reqs[-1].HasField("mm")
+    assert submitted_reqs[-1].mm.mode == pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED
+    assert 22 not in facade._blob_client._owned_shm_by_handle
+    assert facade._blob_client._owned_shm_by_handle.get(new_h) == [shm_loc]
+    assert 22 in cancelled_handles
+
+    # 3) Exhausting max_tokens on a non-final row (final_info=None) still populates metrics_dict.
+    req_cap = pb.request_pb2.Request(
+        handle=33,
+        prompt_tokens=[1, 2, 100],
+        stop=pb.request_pb2.StopParams(max_tokens=3),
+    )
+    mapped_cap = MappedRequest(
+        request=req_cap,
+        stop_sequence_entries=[],
+        tensor_keepalives=[],
+        thinking_budget_spec=spec,
+    )
+    out_cap = ServeEngineRequestOutput(
+        facade=facade,
+        request_id="tb-cap",
+        prompt_token_ids=[1, 2, 100],
+        sampling_params=_SP(max_tokens=3, thinking_token_budget=2),
+        mapped=mapped_cap,
+        stream=_FakeStream(33),  # type: ignore[arg-type]
+        streaming=True,
+    )
+    row_cap = _make_row(33, [10, 11, 12], final_info=None)
+    assert out_cap._thinking_monitor is not None
+    trig3 = out_cap._thinking_monitor.check_step(row_cap.tokens)
+    assert trig3 is not None
+    _e3, _k3, cont3 = out_cap._apply_thinking_budget_continuation(row_cap, trig3)
+    assert cont3 is False
+    assert out_cap.metrics_dict
+    assert out_cap.candidate_metrics
+    assert 33 in cancelled_handles
 
 
 def test_p10_thinking_budget_parser_support_and_inspect_prefix_edge_cases(

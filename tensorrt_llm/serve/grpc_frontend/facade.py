@@ -97,6 +97,7 @@ if TYPE_CHECKING:
     from fastapi.responses import JSONResponse, Response
 
     from tensorrt_llm.serve.detokenize import IncrementalDetokenizer
+    from tensorrt_llm.serve.openai_protocol import UCompletionRequest
 
 
 _AsgiMessage = Mapping[str, object]
@@ -2702,6 +2703,12 @@ class ServeEngineLLM:
         default_opts: list[tuple[str, object]] = [
             ("grpc.max_send_message_length", 64 << 20),
             ("grpc.max_receive_message_length", 64 << 20),
+            ("grpc.keepalive_time_ms", 30_000),
+            ("grpc.keepalive_timeout_ms", 10_000),
+            ("grpc.keepalive_permit_without_calls", 1),
+            ("grpc.http2.max_pings_without_data", 0),
+            ("grpc.http2.bdp_probe", 1),
+            ("grpc.http2.lookahead_bytes", 4 * 1024 * 1024),
         ]
         options = default_opts + self._grpc_options
         self._channel = grpc.aio.insecure_channel(self.endpoint, options=options)
@@ -3995,7 +4002,8 @@ def adapt_server(server: _AdaptableServer, facade: ServeEngineLLM) -> None:
     - Maps ``EngineRequestError`` and ``PostprocError`` to their HTTPStatus in
       ``create_error_response``;
     - Maps ``EngineUnsupportedError`` to HTTP 501;
-    - Allows internal disagg validation to consult engine CAP-15 capabilities.
+    - Allows internal disagg validation to consult engine CAP-15 capabilities and
+      refuses signed disagg handoffs when no ``internal_request_auth_key`` is configured.
     """
     from fastapi.responses import JSONResponse
     from fastapi.routing import APIRoute
@@ -4075,5 +4083,30 @@ def adapt_server(server: _AdaptableServer, facade: ServeEngineLLM) -> None:
             return False
 
         server._has_cache_transceiver_config = _has_cache_transceiver_or_engine_disagg
+
+    # Refuse signed disagg handoff when this frontend has no internal_request_auth_key (DA-2).
+    if hasattr(server, "_validate_internal_disagg_request"):
+        from tensorrt_llm.serve.disagg_auth import (
+            INTERNAL_DISAGG_AUTH_HEADER,
+            request_requires_internal_disagg_auth,
+        )
+
+        orig_validate = getattr(server, "_validate_internal_disagg_request")
+
+        def validate_refusing_unverifiable_sig(request: object, raw_request: object) -> None:
+            orig_validate(request, raw_request)
+            headers = getattr(raw_request, "headers", None) if raw_request is not None else None
+            if (
+                not getattr(server, "_internal_disagg_auth_key", None)
+                and headers is not None
+                and headers.get(INTERNAL_DISAGG_AUTH_HEADER) is not None
+                and request_requires_internal_disagg_auth(cast("UCompletionRequest", request))
+            ):
+                raise ValueError(
+                    "Invalid internal disaggregated request authentication: the request carries a "
+                    "signature, but this worker has no internal_request_auth_key to verify it"
+                )
+
+        setattr(server, "_validate_internal_disagg_request", validate_refusing_unverifiable_sig)
 
     app.add_middleware(_CountGenerationRequests, facade=facade)

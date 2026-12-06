@@ -1565,8 +1565,16 @@ class PostprocPool:
         self._respawn_window_s = 60.0
         self._sessions: dict[int | str, PostprocSession] = {}
         self._drain_task: asyncio.Task[None] | None = None
+        self._owner_pid: int | None = None
         self._started = False
         self._closed = False
+
+    def _check_owner_pid(self) -> None:
+        if self._owner_pid is not None and os.getpid() != self._owner_pid:
+            raise PostprocWorkerError(
+                f"PostprocPool owned by pid {self._owner_pid} cannot be used from forked child "
+                f"pid {os.getpid()}"
+            )
 
     @property
     def num_workers(self) -> int:
@@ -1594,8 +1602,10 @@ class PostprocPool:
 
     def start(self) -> None:
         """Spawn worker processes and start the result routing loop (if an event loop is running)."""
+        self._check_owner_pid()
         if self._started or self._closed:
             return
+        self._owner_pid = os.getpid()
         self._out_queue = self._ctx.Queue()
         self._ctrl_queue = self._ctx.Queue()
         self._respawn_times = [[] for _ in range(self._num_workers)]
@@ -1615,6 +1625,7 @@ class PostprocPool:
 
     def open_session(self, handle: int | str) -> PostprocSession:
         """Open a raw handle-sharded session on the pool."""
+        self._check_owner_pid()
         if self._closed:
             raise PostprocWorkerError("PostprocPool is closed")
         if not self._started:
@@ -1639,6 +1650,7 @@ class PostprocPool:
         max_tokens: Sequence[int | None] | None = None,
     ) -> _ProtocolPostprocSession:
         """Open a request-level postprocessing session routed by ``request_id``."""
+        self._check_owner_pid()
         if self._closed:
             raise PostprocWorkerError("PostprocPool is closed")
         if request_id in self._sessions:
@@ -1685,6 +1697,7 @@ class PostprocPool:
         return _ProtocolPostprocSession(self, request_id, raw_sess, streaming=bool(streaming))
 
     def _enqueue(self, item: PostprocWorkItem) -> None:
+        self._check_owner_pid()
         if (
             self._closed
             or not self._started
@@ -2089,6 +2102,20 @@ class PostprocPool:
             return None
 
     async def aclose(self) -> None:
+        if self._owner_pid is not None and os.getpid() != self._owner_pid:
+            # A forked child inherited references to the parent's queues and worker handles;
+            # never send shutdown sentinels or terminate parent-owned workers from the child.
+            self._closed = True
+            self._drain_task = None
+            self._in_queues.clear()
+            self._procs.clear()
+            self._worker_ready.clear()
+            self._out_queue = None
+            self._ctrl_queue = None
+            for sess in list(self._sessions.values()):
+                sess._fail("PostprocPool closed in forked child")
+            self._sessions.clear()
+            return
         was_closed = self._closed
         self._closed = True
         if (

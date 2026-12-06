@@ -505,10 +505,14 @@ class RequestMapper:
             extra_handoff_attributes=extra_handoff_attributes,
         )
 
-        # If generation_only has orig_elapsed_s, convert to queue_age_us (REQ-07) unless gen-first
+        # If generation_only has orig_elapsed_s, convert to queue_age_us (REQ-07) unless gen-first.
+        # Distinguish caller-explicit queue_age_us (always attached so CapabilityCache rejects when
+        # caps.sched.queue_age is False) from implicitly derived orig_elapsed_s (only attached when
+        # the target engine advertises caps.sched.queue_age).
+        explicit_queue_age = queue_age_us is not None
         eff_queue_age_us = queue_age_us
         if (
-            eff_queue_age_us is None
+            not explicit_queue_age
             and disaggregated_params is not None
             and phase == pb.common_pb2.PHASE_GENERATION_ONLY
         ):
@@ -549,7 +553,12 @@ class RequestMapper:
                 raise ValueError(
                     f"queue_age_us must be a non-negative int, got {eff_queue_age_us!r}"
                 )
-            req.queue_age_us = int(eff_queue_age_us)
+            queue_age_supported = bool(
+                self._caps.capabilities.HasField("sched")
+                and self._caps.capabilities.sched.queue_age
+            )
+            if explicit_queue_age or queue_age_supported:
+                req.queue_age_us = int(eff_queue_age_us)
         if arrival_time_ns is not None:
             req.arrival_time_ns = int(arrival_time_ns)
 
@@ -1003,7 +1012,9 @@ class RequestMapper:
         caps_metrics = (
             self._caps.capabilities.metrics if self._caps.capabilities.HasField("metrics") else None
         )
-        perf_supported = bool(caps_metrics is not None and caps_metrics.perf)
+        perf_supported = bool(
+            caps_metrics is not None and (caps_metrics.perf or caps_metrics.forced_perf)
+        )
         explicit_perf = bool(getattr(sp, "return_perf_metrics", False)) if sp is not None else False
         want_perf = explicit_perf or (self._return_perf_metrics_default and perf_supported)
         want_tb = bool(return_time_breakdown) or (

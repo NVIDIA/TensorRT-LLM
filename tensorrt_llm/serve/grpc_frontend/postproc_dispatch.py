@@ -327,9 +327,9 @@ class FacadePostprocDispatch(DefaultPostprocDispatch):
             return False
         if getattr(promise, "_pp_session", None) is not None:
             return True
-        will_use_pool = getattr(promise, "_will_use_pool", None)
-        if callable(will_use_pool):
-            return bool(will_use_pool())
+        # Deferred-upload promises do not open a pool session until _ensure_submitted() runs.
+        # Populate postproc_args eagerly so an in-process fallback remains valid if the pool
+        # closes before submission completes.
         if hasattr(promise, "_pp_session"):
             return False
         return bool(getattr(promise, "uses_postproc_pool", self.enabled))
@@ -372,11 +372,16 @@ class FacadePostprocDispatch(DefaultPostprocDispatch):
         if postproc_params is None or postproc_params.post_processor is None:
             raise TypeError("postproc_params.post_processor must be callable")
         postproc_args = postproc_params.postproc_args
-        prompt_token_ids = getattr(output, "prompt_token_ids", None)
-        if postproc_args is not None and prompt_token_ids is not None:
-            cur_len = len(prompt_token_ids)
-            if getattr(postproc_args, "num_prompt_tokens", None) != cur_len:
-                postproc_args.num_prompt_tokens = cur_len
+        if postproc_args is not None:
+            if getattr(postproc_args, "tokenizer", None) is None:
+                facade_tok = getattr(getattr(output, "_facade", None), "tokenizer", None)
+                if facade_tok is not None:
+                    setattr(postproc_args, "tokenizer", facade_tok)
+            prompt_token_ids = getattr(output, "prompt_token_ids", None)
+            if prompt_token_ids is not None:
+                cur_len = len(prompt_token_ids)
+                if getattr(postproc_args, "num_prompt_tokens", None) != cur_len:
+                    postproc_args.num_prompt_tokens = cur_len
         post_processor = postproc_params.post_processor
         if self.hook is None:
             return post_processor(output, postproc_args)

@@ -8,15 +8,17 @@ import asyncio
 import dataclasses
 import importlib.util
 import json
+import os
 import signal
 import struct
 import sys
 import types
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from http import HTTPStatus
 from pathlib import Path
 from types import MappingProxyType
 
+import grpc
 import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
@@ -24,18 +26,27 @@ from pydantic import BaseModel
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec
-from tensorrt_llm.llmapi.engine_client.grpc.blobs import TensorData
+from tensorrt_llm.llmapi.engine_client.grpc.blobs import BlobClient, TensorData
+from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
 from tensorrt_llm.llmapi.engine_client.grpc.errors import EngineRequestError, EngineUnsupportedError
 from tensorrt_llm.llmapi.engine_client.grpc.handoff import (
     ClientDisaggregatedParams,
     ClientScheduleStyle,
 )
+from tensorrt_llm.llmapi.engine_client.grpc.request_mapper import MappedRequest, PendingBlobUpload
+from tensorrt_llm.llmapi.engine_client.grpc.thinking_budget import ThinkingBudgetSpec
 from tensorrt_llm.metrics.enums import MetricNames
+from tensorrt_llm.serve.disagg_auth import (
+    INTERNAL_DISAGG_AUTH_HEADER,
+    validate_internal_disagg_request,
+)
+from tensorrt_llm.serve.grpc_frontend import facade as facade_mod
 from tensorrt_llm.serve.grpc_frontend import postproc_pool as pp_mod
 from tensorrt_llm.serve.grpc_frontend.facade import (
     _MAX_DISAGG_INSPECT_BYTES,
     SERVE_COUNTER_HTTP_RECEIVED_BUCKETS,
     ServeEngineLLM,
+    ServeEngineRequestOutput,
     _concat_streaming_tensors,
     _CountGenerationRequests,
     _SeqDetokenizer,
@@ -50,6 +61,7 @@ from tensorrt_llm.serve.grpc_frontend.multi_frontend import (
     postproc_share,
 )
 from tensorrt_llm.serve.grpc_frontend.postproc_dispatch import (
+    FacadePostprocDispatch,
     GenerateCounter,
     PostprocResultView,
     create_postproc_dispatch,
@@ -71,6 +83,7 @@ from tensorrt_llm.serve.grpc_frontend.postproc_pool import (
     PPOutputFinished,
     PPPrefillReady,
     PPPromptInfo,
+    PPResult,
     PPTokenDelta,
     PPTokenLogprob,
     PPUsage,
@@ -680,7 +693,8 @@ def test_postproc_pool_ordering_respawn_overflow_ctrl_queue_and_dispatch(
     )
     assert asm_ctx.outputs[0].disaggregated_params.ctx_request_id == 777
 
-    # Non-streaming skips overflow cap; streaming raises PostprocOverflowError and sends PPClose
+    # Non-streaming shares the bounded pending-event cap (replenished via worker ack_only
+    # credits); exceeding the limit raises PostprocOverflowError and sends PPClose("cancelled").
     async def _run_pool_tests() -> None:
         enqueued: list[PostprocWorkItem] = []
 
@@ -1485,3 +1499,974 @@ def test_stopped_by_sigterm_reraise_false_runs_outer_cleanup(
         guard_default.received = True
         raise asyncio.CancelledError
     assert reraised == [int(signal.SIGTERM)]
+
+
+# ============================================================================
+# 5. Parity & hardening coverage (DA-2, deferred upload, ack_only, health,
+#    pool drain/fork guards, pooled detok skip, media_references, kv buffer)
+# ============================================================================
+
+
+def _make_nonstreaming_ack_only_handler() -> object:
+    """Worker handler factory exercising _RequestRecord ack_only credits in a real subprocess."""
+    records: dict[str, _RequestRecord] = {}
+
+    def _finish_pp(result: object, _args: object) -> dict[str, object]:
+        out0 = getattr(result, "outputs")[0]
+        return {"text": out0.text, "count": len(out0.token_ids)}
+
+    def _handle(item: PostprocWorkItem) -> PostprocResult | None:
+        msg = item.payload
+        if isinstance(msg, PPOpen):
+            rec = _RequestRecord(msg, MockTokenizer(), hook=None)
+            rec.post_processor = _finish_pp
+            records[msg.request_id] = rec
+            return None
+        if isinstance(msg, pp_mod.PPEvent):
+            rec = records.get(msg.request_id)
+            if rec is None:
+                return None
+            pp_res = rec.on_event(msg.event)
+            if rec.final:
+                records.pop(msg.request_id, None)
+            if pp_res is None:
+                return None
+            return PostprocResult(handle=item.handle, output=pp_res, is_final=pp_res.is_final)
+        if isinstance(msg, PPClose):
+            rec = records.pop(msg.request_id, None)
+            if rec is None:
+                return None
+            pp_res = rec.on_close(msg.reason)
+            if pp_res is None:
+                return None
+            return PostprocResult(handle=item.handle, output=pp_res, is_final=pp_res.is_final)
+        return None
+
+    return _handle
+
+
+def test_adapt_server_refuses_unverifiable_disagg_signature_without_key() -> None:
+    """adapt_server() rejects signed protected disagg requests when no auth key is configured."""
+
+    class _FakeOpenAIServer:
+        def __init__(self, auth_key: str | None = None) -> None:
+            self.app = FastAPI()
+            self._is_visual_gen = False
+            self._internal_disagg_auth_key = auth_key
+            self.app.add_api_route("/server_info", self.get_server_info, methods=["GET"])
+
+        async def get_server_info(self) -> JSONResponse:
+            return JSONResponse({})
+
+        def create_error_response(
+            self,
+            message: str,
+            err_type: str = "BadRequestError",
+            status_code: HTTPStatus = HTTPStatus.BAD_REQUEST,
+        ) -> JSONResponse:
+            return JSONResponse({"message": message, "type": err_type}, status_code=status_code)
+
+        def _create_not_supported_error(self, message: str) -> JSONResponse:
+            return JSONResponse({"message": message}, status_code=501)
+
+        def _validate_internal_disagg_request(self, request: object, raw_request: object) -> None:
+            headers = None if raw_request is None else getattr(raw_request, "headers", None)
+            validate_internal_disagg_request(
+                self._internal_disagg_auth_key,
+                request,  # type: ignore[arg-type]
+                headers,
+            )
+
+    facade = ServeEngineLLM(endpoint="127.0.0.1:0", tokenizer=MockTokenizer())
+    server = _FakeOpenAIServer(auth_key=None)
+    adapt_server(server, facade)
+
+    protected_req = types.SimpleNamespace(
+        disaggregated_params=types.SimpleNamespace(
+            encoded_opaque_state="opaque-b64",
+            ctx_info_endpoint="10.0.0.1:9001",
+        )
+    )
+    unprotected_req = types.SimpleNamespace(
+        disaggregated_params=types.SimpleNamespace(
+            encoded_opaque_state=None,
+            ctx_info_endpoint=None,
+        )
+    )
+    non_disagg_req = types.SimpleNamespace(disaggregated_params=None)
+
+    signed_raw = types.SimpleNamespace(headers={INTERNAL_DISAGG_AUTH_HEADER: "sha256=deadbeef"})
+    unsigned_raw = types.SimpleNamespace(headers={})
+
+    # Signed request with protected disagg field is refused when key is unset.
+    with pytest.raises(ValueError, match="no internal_request_auth_key to verify it"):
+        server._validate_internal_disagg_request(protected_req, signed_raw)
+
+    # Unsigned protected disagg request preserves native FutureWarning pass-through behavior.
+    with pytest.warns(FutureWarning):
+        server._validate_internal_disagg_request(protected_req, unsigned_raw)
+
+    # Signed non-disagg or unprotected disagg requests are allowed; unsigned raw_request=None
+    # preserves native FutureWarning pass-through behavior.
+    server._validate_internal_disagg_request(non_disagg_req, signed_raw)
+    server._validate_internal_disagg_request(unprotected_req, signed_raw)
+    with pytest.warns(FutureWarning):
+        server._validate_internal_disagg_request(protected_req, None)
+
+
+def test_facade_client_channel_options_include_keepalive_and_http2_tuning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ServeEngineLLM.start() configures safe client keepalive and HTTP/2 flow-control options."""
+    captured_options: list[tuple[str, object]] = []
+    real_insecure_channel = grpc.aio.insecure_channel
+
+    def _spy_channel(
+        target: str,
+        options: object = None,
+        compression: object = None,
+        interceptors: object = None,
+    ) -> grpc.aio.Channel:
+        if options is not None:
+            captured_options.extend(options)  # type: ignore[arg-type]
+        return real_insecure_channel(
+            target,
+            options=options,  # type: ignore[arg-type]
+            compression=compression,  # type: ignore[arg-type]
+            interceptors=interceptors,  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(grpc.aio, "insecure_channel", _spy_channel)
+
+    async def _run() -> None:
+        tok = MockTokenizer()
+        srv = MockEngineGrpcServer(
+            capabilities=make_full_capabilities(vocab_size=len(tok), eos_token_ids=[2])
+        )
+        endpoint = await srv.start()
+        facade = ServeEngineLLM(
+            endpoint=endpoint,
+            tokenizer=tok,
+            check_tokenizer_fingerprint=False,
+        )
+        try:
+            await facade.start(wait_ready=True, start_health_watcher=False)
+            opt_map = dict(captured_options)
+            assert opt_map["grpc.keepalive_time_ms"] == 30_000
+            assert opt_map["grpc.keepalive_timeout_ms"] == 10_000
+            assert opt_map["grpc.keepalive_permit_without_calls"] == 1
+            assert opt_map["grpc.http2.max_pings_without_data"] == 0
+            assert opt_map["grpc.http2.bdp_probe"] == 1
+            assert opt_map["grpc.http2.lookahead_bytes"] == 4 * 1024 * 1024
+        finally:
+            await facade.aclose()
+            await srv.stop()
+
+    asyncio.run(_run())
+
+
+def test_facade_deferred_abort_keepalive_ctor_rollback_and_dispatch_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deferred abort/keepalive cleanup, ctor rollback, and deferred pool-closed tokenizer fallback."""
+    monkeypatch.setattr(wire_codec, "_shm_root_dir", lambda: tmp_path)
+
+    async def _run() -> None:
+        destroyed_events: list[object] = []
+        cancelled_streams: list[int] = []
+        released_pins: list[tuple[int, bool]] = []
+
+        class _FakeStream:
+            def __init__(self, h: int) -> None:
+                self.handle = h
+
+            def cancel(self, reason: int = 0) -> None:
+                del reason
+                cancelled_streams.append(self.handle)
+
+        class _FakeSession:
+            def __init__(self) -> None:
+                self._next = 50
+                self.limits = pb.session_pb2.SessionLimits(max_request_bytes=1024 * 1024)
+                self.deferred: set[int] = set()
+
+            def allocate_handle(self) -> int:
+                self._next += 1
+                return self._next
+
+            def defer_handle_shm_cleanup(self, h: int) -> None:
+                self.deferred.add(h)
+
+            def release_handle_shm_cleanup(self, h: int, *, cleanup: bool = True) -> None:
+                self.deferred.discard(h)
+                released_pins.append((h, cleanup))
+                if cleanup:
+                    blob_client.cleanup_handle_shm(h)
+
+            def submit(self, req: pb.request_pb2.Request, **_kw: object) -> _FakeStream:
+                return _FakeStream(int(req.handle))
+
+        blob_client = BlobClient(None)  # type: ignore[arg-type]
+        sess = _FakeSession()
+        tok = MockTokenizer()
+        facade = ServeEngineLLM(endpoint="127.0.0.1:0", tokenizer=tok)
+        facade._session = sess  # type: ignore[assignment]
+        facade._blob_client = blob_client
+
+        # 1) Deferred submit task completes BEFORE abort(): abort() harvests stream, cancels it,
+        #    releases deferred SHM handle, unlinks SHM, and closes CUDA IPC keepalives.
+        ka1 = wire_codec._CudaIpcEventKeepalive(destroyed_events.append, "ev-done-task")
+        shm1 = wire_codec.write_shm_bytes(b"deferred-done-shm")
+        shm1_path = wire_codec._shm_path_for_name(shm1.name)
+        blob_client.register_owned_shm(shm1, handle=51)
+        req1 = pb.request_pb2.Request(handle=51, prompt_tokens=[1, 2])
+        mapped1 = MappedRequest(
+            request=req1,
+            stop_sequence_entries=[],
+            tensor_keepalives=[ka1],
+            thinking_budget_spec=ThinkingBudgetSpec(budget=2, start_tokens=(1,), end_tokens=(2,)),
+        )
+        sess.defer_handle_shm_cleanup(51)
+
+        async def _done_coro() -> tuple[MappedRequest, _FakeStream]:
+            return mapped1, _FakeStream(51)
+
+        out_done = ServeEngineRequestOutput(
+            facade=facade,
+            request_id="req-deferred-done-abort",
+            prompt_token_ids=[1, 2],
+            sampling_params=BeamSP(n=1, best_of=1, use_beam_search=False, logprobs=None),
+            mapped=None,
+            stream=None,
+            deferred_submit_coro=_done_coro(),  # type: ignore[arg-type]
+            deferred_handle=51,
+            deferred_keepalives=[ka1],
+        )
+        assert out_done._deferred_submit_task is not None
+        await asyncio.wait_for(asyncio.shield(out_done._deferred_submit_task), timeout=2.0)
+        out_done.abort()
+        assert 51 in cancelled_streams
+        assert 51 not in sess.deferred
+        assert not shm1_path.exists()
+        assert "ev-done-task" in destroyed_events
+
+        # 2) Unstarted deferred_submit_coro aborted immediately still closes deferred keepalives.
+        ka2 = wire_codec._CudaIpcEventKeepalive(destroyed_events.append, "ev-unstarted-coro")
+
+        async def _never_started_coro() -> tuple[MappedRequest, _FakeStream]:
+            return mapped1, _FakeStream(52)
+
+        coro = _never_started_coro()
+        out_unstarted = ServeEngineRequestOutput(
+            facade=facade,
+            request_id="req-unstarted-coro",
+            prompt_token_ids=[1, 2],
+            sampling_params=BeamSP(n=1, best_of=1, use_beam_search=False, logprobs=None),
+            mapped=None,
+            stream=None,
+            deferred_submit_coro=None,
+            deferred_handle=52,
+            deferred_keepalives=[ka2],
+        )
+        out_unstarted._deferred_submit_coro = coro  # type: ignore[assignment]
+        out_unstarted.abort()
+        assert "ev-unstarted-coro" in destroyed_events
+
+        # 3) Pooled __anext__() cancellation cleans up active resources; early is_final releases SHM & keepalives.
+        ka_cancel = wire_codec._CudaIpcEventKeepalive(destroyed_events.append, "ev-pooled-cancel")
+        shm_cancel = wire_codec.write_shm_bytes(b"pooled-cancel-shm")
+        shm_cancel_path = wire_codec._shm_path_for_name(shm_cancel.name)
+        blob_client.register_owned_shm(shm_cancel, handle=60)
+        req_cancel = pb.request_pb2.Request(handle=60, prompt_tokens=[1, 2])
+        mapped_cancel = MappedRequest(
+            request=req_cancel,
+            stop_sequence_entries=[],
+            tensor_keepalives=[ka_cancel],
+            thinking_budget_spec=ThinkingBudgetSpec(budget=2, start_tokens=(1,), end_tokens=(2,)),
+        )
+        out_cancel = ServeEngineRequestOutput(
+            facade=facade,
+            request_id="req-pooled-cancel",
+            prompt_token_ids=[1, 2],
+            sampling_params=BeamSP(n=1, best_of=1, use_beam_search=False, logprobs=None),
+            mapped=mapped_cancel,
+            stream=_FakeStream(60),  # type: ignore[arg-type]
+            streaming=True,
+        )
+        pp_closed_calls: list[str] = []
+        out_cancel._pp_session = types.SimpleNamespace(close=lambda r: pp_closed_calls.append(r))  # type: ignore[assignment]
+        out_cancel._pp_results = asyncio.Queue()
+
+        async def _wait_anext() -> None:
+            await out_cancel.__anext__()
+
+        t_wait = asyncio.create_task(_wait_anext())
+        await asyncio.sleep(0.02)
+        t_wait.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_wait
+        assert out_cancel.finished is True
+        assert 60 in cancelled_streams
+        assert pp_closed_calls == ["cancelled"]
+        assert not shm_cancel_path.exists()
+        assert "ev-pooled-cancel" in destroyed_events
+
+        ka_final = wire_codec._CudaIpcEventKeepalive(destroyed_events.append, "ev-pooled-final")
+        shm_final = wire_codec.write_shm_bytes(b"pooled-final-shm")
+        shm_final_path = wire_codec._shm_path_for_name(shm_final.name)
+        blob_client.register_owned_shm(shm_final, handle=61)
+        req_final = pb.request_pb2.Request(handle=61, prompt_tokens=[1, 2])
+        mapped_final = MappedRequest(
+            request=req_final,
+            stop_sequence_entries=[],
+            tensor_keepalives=[ka_final],
+            thinking_budget_spec=ThinkingBudgetSpec(budget=2, start_tokens=(1,), end_tokens=(2,)),
+        )
+        out_final = ServeEngineRequestOutput(
+            facade=facade,
+            request_id="req-pooled-final",
+            prompt_token_ids=[1, 2],
+            sampling_params=BeamSP(n=1, best_of=1, use_beam_search=False, logprobs=None),
+            mapped=mapped_final,
+            stream=_FakeStream(61),  # type: ignore[arg-type]
+            streaming=True,
+        )
+        out_final._pp_results = asyncio.Queue()
+        out_final._pp_results.put_nowait(PPResult("req-pooled-final", "done-chunk", is_final=True))
+        await out_final.__anext__()
+        assert out_final.finished is True
+        assert not shm_final_path.exists()
+        assert "ev-pooled-final" in destroyed_events
+
+        # 4) generate_async() immediate path rolls back stream, SHM, pin, and keepalive if pool.open() raises.
+        ka_ctor = wire_codec._CudaIpcEventKeepalive(destroyed_events.append, "ev-ctor-rollback")
+        shm_ctor = wire_codec.write_shm_bytes(b"ctor-rollback-shm")
+        shm_ctor_path = wire_codec._shm_path_for_name(shm_ctor.name)
+        next_h = sess._next + 1
+        blob_client.register_owned_shm(shm_ctor, handle=next_h)
+
+        class _ExplodingPool:
+            _closed = False
+
+            def open(self, *_a: object, **_kw: object) -> object:
+                raise PostprocWorkerError("pool open failed")
+
+        class _StubMapper:
+            def prepare_request(
+                self, *, handle: int, **_kw: object
+            ) -> tuple[MappedRequest, list[PendingBlobUpload]]:
+                r = pb.request_pb2.Request(handle=handle, prompt_tokens=[1, 2])
+                return (
+                    MappedRequest(
+                        request=r,
+                        stop_sequence_entries=[],
+                        tensor_keepalives=[ka_ctor],
+                        thinking_budget_spec=ThinkingBudgetSpec(
+                            budget=2, start_tokens=(1,), end_tokens=(2,)
+                        ),
+                    ),
+                    [],
+                )
+
+        facade._mapper = _StubMapper()  # type: ignore[assignment]
+        facade.postproc_pool = _ExplodingPool()  # type: ignore[assignment]
+        with pytest.raises(PostprocWorkerError, match="pool open failed"):
+            facade.generate_async(
+                {"prompt_token_ids": [1, 2]},
+                sampling_params=BeamSP(n=1, best_of=1, use_beam_search=False, logprobs=None),
+                _postproc_params=object(),
+            )
+        assert next_h in cancelled_streams
+        assert next_h not in sess.deferred
+        assert not shm_ctor_path.exists()
+        assert "ev-ctor-rollback" in destroyed_events
+
+        # 5) Deferred-upload promise with healthy pool populates postproc_args eagerly in prepare(),
+        #    and if the pool closes before submission completes, in-process fallback preserves tokenizer
+        #    (and backfills from output._facade.tokenizer if prepare() was bypassed).
+        class _ClosablePool:
+            def __init__(self) -> None:
+                self._closed = False
+
+            def open(self, *_a: object, **_kw: object) -> object:
+                return object()
+
+        closable_pool = _ClosablePool()
+        facade.postproc_pool = closable_pool  # type: ignore[assignment]
+        deferred_prom = ServeEngineRequestOutput(
+            facade=facade,
+            request_id="req-deferred-prepare",
+            prompt_token_ids=[1, 2, 3],
+            sampling_params=BeamSP(n=1, best_of=1, use_beam_search=False, logprobs=None),
+            mapped=None,
+            stream=None,
+            _postproc_params=object(),
+            streaming=False,
+        )
+        assert deferred_prom._pp_session is None
+        dispatch = FacadePostprocDispatch(enabled=True)
+        pp_args = types.SimpleNamespace(tokenizer=None, num_prompt_tokens=None)
+        dispatch.prepare(pp_args, deferred_prom, tokenizer=tok)
+        assert pp_args.tokenizer is tok
+        assert pp_args.num_prompt_tokens == 3
+        assert dispatch.uses_pool_for_result(deferred_prom) is False
+
+        # Pool closes before deferred submit completes -> falls back in-process with valid tokenizer.
+        closable_pool._closed = True
+        seen_tok: list[object] = []
+
+        def _check_tok_pp(_out: object, a: object) -> str:
+            seen_tok.append(getattr(a, "tokenizer", None))
+            return "inproc-ok"
+
+        pp_params = types.SimpleNamespace(post_processor=_check_tok_pp, postproc_args=pp_args)
+        assert dispatch.result(deferred_prom, pp_params) == "inproc-ok"
+        assert seen_tok == [tok]
+
+        # Defense-in-depth: even if postproc_args.tokenizer was None, result() backfills from facade.
+        seen_tok.clear()
+        unprepared_args = types.SimpleNamespace(tokenizer=None, num_prompt_tokens=None)
+        unprepared_params = types.SimpleNamespace(
+            post_processor=_check_tok_pp, postproc_args=unprepared_args
+        )
+        assert dispatch.result(deferred_prom, unprepared_params) == "inproc-ok"
+        assert unprepared_args.tokenizer is tok
+        assert unprepared_args.num_prompt_tokens == 3
+        assert seen_tok == [tok]
+
+    asyncio.run(_run())
+
+
+def test_postproc_pool_nonstreaming_ack_only_credits_and_stalled_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-streaming >limit completes via ack_only credits; stalled worker raises PostprocOverflowError."""
+    monkeypatch.setattr(pp_mod, "POSTPROC_PENDING_EVENT_LIMIT", 128)
+    monkeypatch.setattr(pp_mod, "_ACK_ONLY_BATCH_SIZE", 32)
+
+    async def _run() -> None:
+        # 1) Active worker emits ack_only credits every 32 events -> 300 non-streaming steps pass.
+        pool = PostprocPool(
+            num_workers=1,
+            handler_factory=_make_nonstreaming_ack_only_handler,  # type: ignore[arg-type]
+            start_method="fork",
+        )
+        pool.start()
+        try:
+            open_msg = PPOpen(
+                request_id="req-ns-300",
+                streaming=False,
+                n=1,
+                post_processor="tensorrt_llm.serve.postprocess_handlers.completion_response_post_processor",
+                postproc_args=types.SimpleNamespace(tokenizer=None, num_prompt_tokens=None),
+                detok=DetokOptions(),
+                num_prompt_tokens=4,
+                sampling_params=SimpleSP(max_tokens=400),
+            )
+            raw_sess = pool.open_session("req-ns-300")
+            pool._enqueue(PostprocWorkItem(handle="req-ns-300", kind="open", payload=open_msg))
+            proto_sess = _ProtocolPostprocSession(pool, "req-ns-300", raw_sess, streaming=False)
+
+            results: list[PPResult] = []
+
+            async def _consume() -> None:
+                async for item in proto_sess:
+                    results.append(item)
+
+            consumer = asyncio.create_task(_consume())
+            for i in range(300):
+                # Yield periodically so the drain loop + consumer process incoming ack_only credits.
+                deadline = asyncio.get_running_loop().time() + 10.0
+                while proto_sess._pending >= pp_mod.POSTPROC_PENDING_EVENT_LIMIT - 8:
+                    assert asyncio.get_running_loop().time() < deadline, (
+                        "timed out waiting for ack_only credits to drain pending count"
+                    )
+                    await asyncio.sleep(0.005)
+                proto_sess.send(PPTokenDelta(output_index=0, token_ids=(10 if i % 2 == 0 else 11,)))
+            proto_sess.send(
+                PPOutputFinished(
+                    output_index=0,
+                    reason="length",
+                    usage=PPUsage(prompt_tokens=4, completion_tokens=300, cached_prompt_tokens=0),
+                )
+            )
+            proto_sess.close("done")
+            await asyncio.wait_for(consumer, timeout=10.0)
+            assert len(results) == 1
+            assert results[0].is_final is True
+            assert results[0].chunks["count"] == 300  # type: ignore[index]
+            assert proto_sess._pending == 0
+        finally:
+            await pool.aclose()
+
+        # 2) Stalled worker (never returning ack_only credits) hits PostprocOverflowError past limit.
+        enqueued: list[PostprocWorkItem] = []
+
+        class _StalledStubPool:
+            def __init__(self) -> None:
+                self._sessions: dict[object, object] = {}
+
+            def _enqueue(self, item: PostprocWorkItem) -> None:
+                enqueued.append(item)
+
+        stub_pool = _StalledStubPool()
+        raw_stalled = PostprocSession(pool=stub_pool, handle="req-ns-stalled")  # type: ignore[arg-type]
+        stub_pool._sessions["req-ns-stalled"] = raw_stalled
+        stalled_sess = _ProtocolPostprocSession(
+            pool=stub_pool,  # type: ignore[arg-type]
+            request_id="req-ns-stalled",
+            raw=raw_stalled,
+            streaming=False,
+        )
+        for i in range(pp_mod.POSTPROC_PENDING_EVENT_LIMIT):
+            stalled_sess.send(PPTokenDelta(output_index=0, token_ids=(10 + (i % 3),)))
+        with pytest.raises(PostprocOverflowError):
+            stalled_sess.send(PPTokenDelta(output_index=0, token_ids=(12,)))
+        assert "req-ns-stalled" not in stub_pool._sessions
+        assert any(
+            it.kind == "close"
+            and isinstance(it.payload, PPClose)
+            and it.payload.reason == "cancelled"
+            for it in enqueued
+        )
+
+    asyncio.run(_run())
+
+
+def test_facade_health_watcher_draining_grace_and_engine_lost_callback() -> None:
+    """Health watcher spares draining sessions and invokes on_engine_lost after timeout or DEAD."""
+
+    async def _run() -> None:
+        tok = MockTokenizer()
+        srv = MockEngineGrpcServer(
+            capabilities=make_full_capabilities(vocab_size=len(tok), eos_token_ids=[2])
+        )
+        endpoint = await srv.start()
+        lost_calls: list[ServeEngineLLM] = []
+        facade = ServeEngineLLM(
+            endpoint=endpoint,
+            tokenizer=tok,
+            check_tokenizer_fingerprint=False,
+            health_poll_interval=0.04,
+            engine_lost_timeout=0.12,
+            on_engine_lost=lost_calls.append,
+        )
+        await facade.start(wait_ready=True, start_health_watcher=True)
+        try:
+            assert facade._health_task is not None
+            assert facade.check_health() is True
+
+            # Graceful draining does NOT trigger _mark_engine_lost even past engine_lost_timeout.
+            facade.session._state.draining = True
+            srv.health_state = pb.control_pb2.HEALTH_STATE_NOT_SERVING
+            await asyncio.sleep(0.24)
+            assert lost_calls == []
+            assert facade._executor._fatal_error is None
+
+            # Non-draining unhealthy state past engine_lost_timeout fires on_engine_lost.
+            facade.session._state.draining = False
+            for _ in range(30):
+                if lost_calls:
+                    break
+                await asyncio.sleep(0.03)
+            assert lost_calls == [facade]
+            assert facade.check_health() is False
+            assert facade._executor._fatal_error is not None
+        finally:
+            await facade.aclose()
+            await srv.stop()
+
+    asyncio.run(_run())
+
+
+def test_postproc_pool_drain_exit_marks_closed_and_rejects_new_submits() -> None:
+    """Drain-loop exit (fatal sentinel or unexpected exception) closes the pool and rejects submits."""
+
+    async def _run() -> None:
+        # 1) Fatal worker init error sentinel without worker_id closes pool via drain loop.
+        pool = PostprocPool(num_workers=1, start_method="fork")
+        pool.start()
+        try:
+            sess = pool.open_session(handle=1)
+            assert pool._out_queue is not None
+            pool._out_queue.put(PostprocResult(handle=-1, is_final=True, error="worker init boom"))
+            with pytest.raises(PostprocWorkerError, match="worker init boom"):
+                await asyncio.wait_for(sess.__anext__(), timeout=5.0)
+            if pool._drain_task is not None:
+                await asyncio.wait_for(pool._drain_task, timeout=2.0)
+            assert pool._closed is True
+            with pytest.raises(PostprocWorkerError):
+                pool.open_session(handle=2)
+            with pytest.raises(PostprocWorkerError):
+                pool._enqueue(PostprocWorkItem(handle=2, kind="step", payload="x"))
+        finally:
+            await pool.aclose()
+
+        # 2) Unexpected exception raised out of _poll_out_queue exits _drain_loop and closes pool.
+        pool_exc = PostprocPool(num_workers=1, start_method="fork")
+        pool_exc.start()
+        try:
+            sess_exc = pool_exc.open_session(handle=10)
+            pool_exc._poll_out_queue = lambda: (_ for _ in ()).throw(  # type: ignore[method-assign]
+                RuntimeError("simulated drain poll failure")
+            )
+            with pytest.raises(PostprocWorkerError, match="drain loop exited"):
+                await asyncio.wait_for(sess_exc.__anext__(), timeout=5.0)
+            if pool_exc._drain_task is not None:
+                await asyncio.wait_for(pool_exc._drain_task, timeout=2.0)
+            assert pool_exc._closed is True
+            with pytest.raises(PostprocWorkerError):
+                pool_exc.open_session(handle=11)
+            with pytest.raises(PostprocWorkerError):
+                pool_exc._enqueue(PostprocWorkItem(handle=11, kind="step", payload="x"))
+        finally:
+            await pool_exc.aclose()
+
+    asyncio.run(_run())
+
+
+def test_postproc_pool_pid_guards_stale_sentinel_and_post_fork_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stale worker_pid sentinels are ignored and post-fork children cannot mutate parent pool."""
+
+    async def _run() -> None:
+        pp = PostprocPool(num_workers=2, start_method="fork")
+        pp.start()
+        try:
+            assert pp._owner_pid == os.getpid()
+            sess0 = pp.open_session(handle=0)
+            sess1 = pp.open_session(handle=1)
+            sess0.submit("ping0")
+            sess1.submit("ping1")
+            r0 = await asyncio.wait_for(sess0.__anext__(), timeout=5.0)
+            r1 = await asyncio.wait_for(sess1.__anext__(), timeout=5.0)
+            assert r0.output == "ping0" and r1.output == "ping1"
+
+            # 1) Stale init-failure sentinel with mismatched worker_pid must NOT terminate worker 0.
+            cur_pid0 = pp._procs[0].pid
+            assert pp._out_queue is not None
+            pp._out_queue.put(
+                PostprocResult(
+                    handle=-1,
+                    is_final=True,
+                    error="stale init failure",
+                    worker_id=0,
+                    worker_pid=(cur_pid0 or 0) + 999999,
+                )
+            )
+            sess0.submit("after-stale")
+            r0_after = await asyncio.wait_for(sess0.__anext__(), timeout=5.0)
+            assert r0_after.output == "after-stale"
+            assert pp._procs[0].pid == cur_pid0
+            assert pp._procs[0].is_alive()
+
+            # 2) Simulated post-fork child PID is blocked from open_session/open/_enqueue and
+            #    aclose() detaches without terminating parent workers.
+            real_pid = os.getpid()
+            parent_procs = list(pp._procs)
+            parent_in_queues = list(pp._in_queues)
+            parent_out_queue = pp._out_queue
+            parent_ctrl_queue = pp._ctrl_queue
+            parent_drain_task = pp._drain_task
+            monkeypatch.setattr(os, "getpid", lambda: real_pid + 12345)
+            with pytest.raises(PostprocWorkerError, match="forked child"):
+                pp.open_session(handle=2)
+            with pytest.raises(PostprocWorkerError, match="forked child"):
+                pp._enqueue(PostprocWorkItem(handle=0, kind="step", payload="from-child"))
+
+            # Child aclose() must not kill parent-owned worker processes.
+            await pp.aclose()
+            assert pp._closed is True
+
+            # Restore parent PID & handles BEFORE calling Process.is_alive() (multiprocessing
+            # asserts self._parent_pid == os.getpid()), then confirm parent workers survived.
+            monkeypatch.setattr(os, "getpid", lambda: real_pid)
+            assert all(p.is_alive() for p in parent_procs)
+            pp._closed = False
+            pp._procs = parent_procs
+            pp._in_queues = parent_in_queues
+            pp._out_queue = parent_out_queue
+            pp._ctrl_queue = parent_ctrl_queue
+            pp._drain_task = parent_drain_task
+            sess0.close()
+            sess1.close()
+        finally:
+            await pp.aclose()
+
+    asyncio.run(_run())
+
+
+def test_pooled_pp_feed_skips_main_loop_detok_and_preserves_metrics_and_time_breakdown() -> None:
+    """Pooled _pp_feed skips main event-loop _SeqDetokenizer while preserving metrics and breakdown."""
+
+    class _StubPool:
+        def open(
+            self,
+            request_id: str,
+            postproc_params: object,
+            sampling_params: object,
+            *,
+            streaming: bool,
+            num_outputs: int,
+            num_prompt_tokens: int,
+            engine_stop_texts: bool = False,
+            max_tokens: object = None,
+        ) -> object:
+            del postproc_params, num_prompt_tokens
+            q: asyncio.Queue[PPResult | None] = asyncio.Queue()
+            asm = _WorkerResponseAssembler(
+                sampling_params=sampling_params,
+                tokenizer=MockTokenizer(),
+                num_outputs=num_outputs,
+                engine_stop_texts=engine_stop_texts,
+            )
+            mt = list(max_tokens) if isinstance(max_tokens, (list, tuple)) else [None] * num_outputs
+            steps = StepJoiner(asm, mt)
+
+            class _Sess:
+                def send(self, ev: object) -> None:
+                    changed = steps.apply(ev)  # type: ignore[arg-type]
+                    done = asm.finished
+                    if done or (streaming and changed):
+                        q.put_nowait(
+                            PPResult(
+                                request_id,
+                                {
+                                    "text": asm.outputs[0].text,
+                                    "ids": list(asm.outputs[0].token_ids),
+                                },
+                                done,
+                            )
+                        )
+                        if done:
+                            q.put_nowait(None)
+
+                def close(self, reason: str = "done") -> None:
+                    del reason
+                    q.put_nowait(None)
+
+                async def __aiter__(self) -> AsyncIterator[PPResult]:
+                    while True:
+                        item = await q.get()
+                        if item is None:
+                            return
+                        yield item
+
+            return _Sess()
+
+        async def aclose(self) -> None:
+            return None
+
+    async def _run() -> None:
+        tok = MockTokenizer()
+        caps = make_full_capabilities(vocab_size=len(tok), eos_token_ids=[2], bos_token_id=1)
+        srv = MockEngineGrpcServer(capabilities=caps)
+        cancels: list[tuple[object, object]] = []
+
+        async def handler(
+            req: pb.request_pb2.Request,
+            ack: pb.session_pb2.SubmitAck | None,
+            send_msg: object,
+            frame_seq_ref: list[int],
+        ) -> None:
+            tb = pb.output_pb2.TimeBreakdown(
+                steps=[
+                    pb.output_pb2.StepTiming(
+                        iter=1,
+                        forward_start_us=1000,
+                        forward_end_us=2000,
+                        sample_start_us=2000,
+                        sample_end_us=2500,
+                        gpu_forward_ms=0.8,
+                        gpu_sample_ms=0.2,
+                        token_us=2600,
+                    )
+                ],
+                ctx_chunks=[
+                    pb.output_pb2.StepTiming(
+                        forward_start_us=100,
+                        forward_end_us=400,
+                        sample_start_us=0,
+                        sample_end_us=0,
+                        gpu_forward_ms=0.25,
+                        token_us=450,
+                    ),
+                    pb.output_pb2.StepTiming(
+                        forward_start_us=500,
+                        forward_end_us=900,
+                        sample_start_us=900,
+                        sample_end_us=1000,
+                        gpu_forward_ms=0.35,
+                        gpu_sample_ms=0.05,
+                        token_us=1000,
+                    ),
+                ],
+                ctx_gpu_forward_ms=0.6,
+                ctx_gpu_sample_ms=0.05,
+            )
+            frame_seq_ref[0] += 1
+            f1 = wire_codec.encode_frame(
+                [
+                    wire_codec.FrameRow(
+                        handle=req.handle,
+                        seq=0,
+                        tokens=[10, 11, 12, 2],
+                        finish=pb.common_pb2.FINISH_REASON_END_ID,
+                        row_flags=(
+                            wire_codec.ROW_FLAG_FIRST_ROW
+                            | wire_codec.ROW_FLAG_SEQ_FINAL
+                            | wire_codec.ROW_FLAG_REQUEST_DONE
+                            | wire_codec.ROW_FLAG_HAS_EXTRA
+                        ),
+                        extra=pb.output_pb2.RowExtra(
+                            final_info=pb.output_pb2.FinalInfo(
+                                usage=pb.output_pb2.Usage(
+                                    prompt_tokens=2, completion_tokens=4, cached_tokens=1
+                                ),
+                                timing=pb.output_pb2.RequestTiming(
+                                    host_accept_ns=1000,
+                                    first_scheduled_us=200,
+                                    first_token_us=1000,
+                                    last_token_us=3000,
+                                    first_iter=1,
+                                    last_iter=2,
+                                ),
+                                time_breakdown=tb,
+                            )
+                        ),
+                    )
+                ],
+                frame_seq=frame_seq_ref[0],
+                iter_first=1,
+                acks=[ack] if ack is not None else (),
+            )
+            await send_msg(pb.session_pb2.ServerMessage(frame=f1))  # type: ignore[operator]
+
+        srv.custom_request_handler = handler  # type: ignore[assignment]
+        endpoint = await srv.start()
+        facade = ServeEngineLLM(
+            endpoint=endpoint,
+            tokenizer=tok,
+            check_tokenizer_fingerprint=False,
+            ready_timeout=5.0,
+            control_timeout=2.0,
+        )
+        facade.postproc_pool = _StubPool()  # type: ignore[assignment]
+        try:
+            await facade.start(wait_ready=True, start_health_watcher=False)
+            prom = facade.generate_async(
+                {"prompt_token_ids": [1, 10]},
+                sampling_params=BeamSP(n=1, best_of=1, use_beam_search=False, logprobs=None),
+                streaming=True,
+                return_time_breakdown=True,
+                _postproc_params=object(),
+            )
+            assert prom._detoks == {}
+            assert prom._stream is not None
+            orig_cancel = prom._stream.cancel
+            prom._stream.cancel = (  # type: ignore[method-assign]
+                lambda *a, **kw: (cancels.append((a, kw)), orig_cancel(*a, **kw))
+            )
+
+            res = await prom.aresult()
+            assert res._detoks == {}
+            assert res._stream_finished is True
+            assert res.outputs[0].finish_reason == "stop"
+            assert res.outputs[0].request_perf_metrics is not None
+            assert res.metrics_dict
+            assert res.candidate_metrics
+            assert res.outputs[0]._postprocess_result["text"] == "Hello world"  # type: ignore[index]
+
+            tbm = res.time_breakdown_metrics
+            assert tbm is not None
+            assert "step_metrics" in tbm and len(tbm["step_metrics"]) == 1
+            step0 = tbm["step_metrics"][0]
+            assert step0["iter"] == 1
+            assert step0["gpu_forward_time"] == pytest.approx(0.8)
+            assert step0["gpu_sample_time"] == pytest.approx(0.2)
+            assert step0["forward_end_time"] - step0["forward_start_time"] == pytest.approx(0.001)
+            assert "ctx_chunk_metrics" in tbm and len(tbm["ctx_chunk_metrics"]) == 2
+            assert tbm["ctx_chunk_metrics"][0]["sample_start_time"] is None
+            assert tbm["ctx_chunk_metrics"][0]["sample_end_time"] is None
+            assert tbm["ctx_chunk_metrics"][1]["sample_start_time"] is not None
+            assert tbm["ctx_gpu_forward_time"] == pytest.approx(0.6)
+            assert tbm["ctx_gpu_sample_time"] == pytest.approx(0.05)
+        finally:
+            await facade.aclose()
+            await srv.stop()
+
+    asyncio.run(_run())
+
+
+def test_facade_media_references_image_embeds_and_kv_events_buffer_maxlen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """media_references returns None for image_embeds when preprocessed supported; kv buffer bounded."""
+    # 1) media_references() returns None for image_embeds when PREPROCESSED + precomputed_embeddings
+    caps = make_full_capabilities()
+    facade = ServeEngineLLM(endpoint="127.0.0.1:0", tokenizer=MockTokenizer())
+    facade._capabilities = CapabilityCache(caps)
+
+    msgs_embeds = (
+        m
+        for m in [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_embeds", "image_embeds": {"data": "AAAA"}},
+                ],
+            }
+        ]
+    )
+    assert facade.media_references(msgs_embeds) is None
+
+    # Regular image_url still extracts media references from a single-pass generator.
+    seen_messages: list[object] = []
+
+    def _fake_chat_media_refs(msgs: object) -> dict[str, list[str]]:
+        seen_messages.extend(msgs)  # type: ignore[arg-type]
+        return {"image": ["https://example.com/a.jpg"]}
+
+    monkeypatch.setattr(facade_mod, "chat_media_references", _fake_chat_media_refs)
+    msgs_url = (
+        m
+        for m in [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "https://example.com/a.jpg"}}
+                ],
+            }
+        ]
+    )
+    assert facade.media_references(msgs_url) == {"image": ["https://example.com/a.jpg"]}
+    assert len(seen_messages) == 1
+
+    # When precomputed_embeddings is unsupported, chat_media_references rejects image_embeds.
+    monkeypatch.setattr(facade_mod, "chat_media_references", chat_media_references)
+    caps_media_only = make_full_capabilities()
+    caps_media_only.mm.precomputed_embeddings = False
+    facade._capabilities = CapabilityCache(caps_media_only)
+    with pytest.raises(ValueError, match="image_embeds"):
+        facade.media_references(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "describe"},
+                        {"type": "image_embeds", "image_embeds": {"data": "AAAA"}},
+                    ],
+                }
+            ]
+        )
+
+    # 2) _kv_events_buffer is bounded by _KV_EVENTS_BUFFER_MAXLEN.
+    assert facade._kv_events_buffer.maxlen == facade_mod._KV_EVENTS_BUFFER_MAXLEN
+    maxlen = facade._kv_events_buffer.maxlen
+    assert maxlen is not None and maxlen > 0
+    facade._kv_events_buffer.extend({"event_id": i} for i in range(maxlen + 10))
+    assert len(facade._kv_events_buffer) == maxlen
+    assert facade._kv_events_buffer[0]["event_id"] == 10
+    assert facade._kv_events_buffer[-1]["event_id"] == maxlen + 9

@@ -1563,3 +1563,215 @@ def test_p15_sampling_params_records_logprobs_mode() -> None:
                             if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
                                 recorded.add(sub.value)
     assert "logprobs_mode" in recorded
+
+
+def test_subagent_affinity_id_cross_phase_and_capability_validation() -> None:
+    """Validate sched.subagent_affinity_id mapping and validation across phases."""
+    tok = MockTokenizer()
+    caps = make_full_capabilities()
+    caps.sched.subagent_affinity = True
+    caps.sched.conversation_id = True
+    cache = CapabilityCache(caps)
+    mapper = RequestMapper(cache, tokenizer=tok)
+
+    @dataclasses.dataclass
+    class _Sched:
+        subagent_affinity_id: str | None = None
+
+    # 1) PHASE_AGGREGATED attaches subagent_affinity_id in mapper and CapabilityCache rejects it.
+    with pytest.raises(ValueError, match="PHASE_CONTEXT_ONLY"):
+        mapper.prepare_request(
+            handle=101,
+            prompt_token_ids=[1, 10],
+            scheduling_params=_Sched(subagent_affinity_id="parent-1"),
+            conversation_params="conv-1",
+        )
+    # Without validation, verify RequestMapper attaches subagent_affinity_id on PHASE_AGGREGATED.
+    agg_mapped, _ = mapper.prepare_request(
+        handle=102,
+        prompt_token_ids=[1, 10],
+        scheduling_params=_Sched(subagent_affinity_id="parent-1"),
+        conversation_params="conv-1",
+        validate=False,
+    )
+    assert agg_mapped.request.phase == pb.common_pb2.PHASE_AGGREGATED
+    assert agg_mapped.request.sched.subagent_affinity_id == "parent-1"
+
+    # 2) PHASE_CONTEXT_ONLY validates trimmed parent id and required conversation_id.
+    ctx_dp = ClientDisaggregatedParams(request_type="context_only", disagg_request_id=10)
+    with pytest.raises(ValueError, match="trimmed"):
+        mapper.prepare_request(
+            handle=103,
+            prompt_token_ids=[1, 10],
+            disaggregated_params=ctx_dp,
+            scheduling_params=_Sched(subagent_affinity_id="  padded "),
+            conversation_params="conv-1",
+        )
+    with pytest.raises(ValueError, match="trimmed"):
+        mapper.prepare_request(
+            handle=104,
+            prompt_token_ids=[1, 10],
+            disaggregated_params=ctx_dp,
+            scheduling_params=_Sched(subagent_affinity_id="   "),
+            conversation_params="conv-1",
+        )
+    with pytest.raises(ValueError, match="conversation_id"):
+        mapper.prepare_request(
+            handle=105,
+            prompt_token_ids=[1, 10],
+            disaggregated_params=ctx_dp,
+            scheduling_params=_Sched(subagent_affinity_id="parent-1"),
+        )
+    with pytest.raises(ValueError, match="conversation_id"):
+        mapper.prepare_request(
+            handle=106,
+            prompt_token_ids=[1, 10],
+            disaggregated_params=ctx_dp,
+            scheduling_params=_Sched(subagent_affinity_id="parent-1"),
+            conversation_params="  padded-conv ",
+        )
+
+    ok_mapped, _ = mapper.prepare_request(
+        handle=107,
+        prompt_token_ids=[1, 10],
+        disaggregated_params=ctx_dp,
+        scheduling_params=_Sched(subagent_affinity_id="parent-1"),
+        conversation_params="conv-1",
+    )
+    assert ok_mapped.request.phase == pb.common_pb2.PHASE_CONTEXT_ONLY
+    assert ok_mapped.request.sched.subagent_affinity_id == "parent-1"
+    assert ok_mapped.request.sched.conversation_id == "conv-1"
+
+    # 3) PHASE_GENERATION_ONLY skips attaching subagent_affinity_id even when provided.
+    gen_dp = ClientDisaggregatedParams(
+        request_type="generation_only",
+        disagg_request_id=10,
+        first_gen_tokens=[10],
+        opaque_state=b"kv",
+    )
+    gen_mapped, _ = mapper.prepare_request(
+        handle=108,
+        prompt_token_ids=[1, 10],
+        disaggregated_params=gen_dp,
+        scheduling_params=_Sched(subagent_affinity_id="parent-1"),
+        conversation_params="conv-1",
+    )
+    assert gen_mapped.request.phase == pb.common_pb2.PHASE_GENERATION_ONLY
+    assert not gen_mapped.request.sched.HasField("subagent_affinity_id")
+    assert gen_mapped.request.sched.conversation_id == "conv-1"
+
+    # 4) Capability gate rejects subagent_affinity_id when engine declares subagent_affinity=False.
+    caps_unsupported = make_full_capabilities()
+    caps_unsupported.sched.subagent_affinity = False
+    caps_unsupported.sched.conversation_id = True
+    mapper_unsupported = RequestMapper(CapabilityCache(caps_unsupported), tokenizer=tok)
+    with pytest.raises(ValueError, match="sched.subagent_affinity_id is not supported"):
+        mapper_unsupported.prepare_request(
+            handle=109,
+            prompt_token_ids=[1, 10],
+            disaggregated_params=ctx_dp,
+            scheduling_params=_Sched(subagent_affinity_id="parent-1"),
+            conversation_params="conv-1",
+        )
+
+
+def test_implicit_orig_elapsed_s_queue_age_and_forced_perf_semantics() -> None:
+    """Validate implicit orig_elapsed_s queue_age skipping and forced_perf consistency."""
+    tok = MockTokenizer()
+    gen_dp = ClientDisaggregatedParams(
+        request_type="generation_only",
+        disagg_request_id=42,
+        first_gen_tokens=[10],
+        opaque_state=b"kv",
+        orig_elapsed_s=0.25,
+    )
+
+    # 1) PHASE_GENERATION_ONLY with orig_elapsed_s + caps.sched.queue_age=False skips queue_age_us.
+    caps_no_qa = make_full_capabilities()
+    caps_no_qa.sched.queue_age = False
+    mapper_no_qa = RequestMapper(CapabilityCache(caps_no_qa), tokenizer=tok)
+    mapped_implicit = asyncio.run(
+        mapper_no_qa.map_request(
+            handle=201,
+            prompt_token_ids=[1, 10],
+            sampling_params=FakeSamplingParams(),
+            disaggregated_params=gen_dp,
+        )
+    )
+    assert mapped_implicit.request.phase == pb.common_pb2.PHASE_GENERATION_ONLY
+    assert not mapped_implicit.request.HasField("queue_age_us")
+
+    # Explicit queue_age_us is still attached and rejected when caps.sched.queue_age=False.
+    with pytest.raises(ValueError, match="queue_age_us"):
+        asyncio.run(
+            mapper_no_qa.map_request(
+                handle=202,
+                prompt_token_ids=[1, 10],
+                sampling_params=FakeSamplingParams(),
+                disaggregated_params=gen_dp,
+                queue_age_us=500,
+            )
+        )
+
+    # When caps.sched.queue_age=True, implicit orig_elapsed_s still populates queue_age_us.
+    caps_with_qa = make_full_capabilities()
+    caps_with_qa.sched.queue_age = True
+    mapper_with_qa = RequestMapper(CapabilityCache(caps_with_qa), tokenizer=tok)
+    mapped_with_qa = asyncio.run(
+        mapper_with_qa.map_request(
+            handle=203,
+            prompt_token_ids=[1, 10],
+            sampling_params=FakeSamplingParams(),
+            disaggregated_params=gen_dp,
+        )
+    )
+    assert mapped_with_qa.request.HasField("queue_age_us")
+    assert mapped_with_qa.request.queue_age_us == 250_000
+
+    # 2) caps.metrics.perf=False + caps.metrics.forced_perf=True allows explicit
+    #    return_perf_metrics=True and stays consistent with want_tb / return_perf_metrics_default.
+    caps_forced_perf = make_full_capabilities()
+    caps_forced_perf.metrics.perf = False
+    caps_forced_perf.metrics.forced_perf = True
+    caps_forced_perf.metrics.time_breakdown = True
+    cache_forced_perf = CapabilityCache(caps_forced_perf)
+
+    mapper_forced = RequestMapper(cache_forced_perf, tokenizer=tok)
+    mapped_explicit_perf = asyncio.run(
+        mapper_forced.map_request(
+            handle=204,
+            prompt_token_ids=[1, 10],
+            sampling_params=FakeSamplingParams(return_perf_metrics=True),
+        )
+    )
+    assert mapped_explicit_perf.request.output.metrics.perf is True
+    assert mapped_explicit_perf.request.output.metrics.time_breakdown is True
+
+    # Default return_perf_metrics_default=True also treats forced_perf as perf-supported.
+    mapper_forced_default = RequestMapper(
+        cache_forced_perf, tokenizer=tok, return_perf_metrics_default=True
+    )
+    mapped_default_perf = asyncio.run(
+        mapper_forced_default.map_request(
+            handle=205,
+            prompt_token_ids=[1, 10],
+            sampling_params=FakeSamplingParams(),
+        )
+    )
+    assert mapped_default_perf.request.output.metrics.perf is True
+    assert mapped_default_perf.request.output.metrics.time_breakdown is True
+
+    # Direct CapabilityCache validation accepts perf=True under forced_perf=True, and rejects when both False.
+    req_perf = pb.request_pb2.Request(
+        handle=206,
+        prompt_tokens=[1, 10],
+        stop=pb.request_pb2.StopParams(end_id=2),
+        output=pb.request_pb2.OutputOptions(metrics=pb.request_pb2.MetricsRequest(perf=True)),
+    )
+    cache_forced_perf.validate_request(req_perf)
+
+    caps_neither = make_full_capabilities()
+    caps_neither.metrics.perf = False
+    caps_neither.metrics.forced_perf = False
+    with pytest.raises(ValueError, match="output.metrics.perf"):
+        CapabilityCache(caps_neither).validate_request(req_perf)

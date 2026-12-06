@@ -1559,16 +1559,16 @@ def launch_visual_gen_server(
 @stability_option(
     "--engine-ready-timeout",
     type=float,
-    default=300.0,
-    help="With --engine-endpoint: seconds to wait at startup for the "
-    "engine to become ready (default: 300).",
+    default=None,
+    help="With --engine-endpoint or TLLM_ENGINE_TRANSPORT=grpc: seconds to "
+    "wait at startup for the engine to become ready (default: 1800).",
     status="prototype")
 @stability_option(
     "--engine-control-timeout",
     type=float,
-    default=30.0,
-    help="With --engine-endpoint: seconds allowed for each Control RPC "
-    "to the engine (default: 30).",
+    default=None,
+    help="With --engine-endpoint or TLLM_ENGINE_TRANSPORT=grpc: seconds "
+    "allowed for each Control RPC to the engine (default: 5).",
     status="prototype")
 @stability_option(
     "--grpc",
@@ -1719,8 +1719,8 @@ def serve(
     enable_sleep_mode: bool,
     enable_checkpoint_mode: bool,
     engine_endpoint: Optional[str],
-    engine_ready_timeout: float,
-    engine_control_timeout: float,
+    engine_ready_timeout: Optional[float],
+    engine_control_timeout: Optional[float],
 ) -> None:
     """Running an OpenAI API compatible server
 
@@ -1744,20 +1744,19 @@ def serve(
                          and not grpc and not is_visual_gen)
     uses_engine_grpc_frontend = (engine_endpoint is not None
                                  or managed_grpc_mode)
-    for param_name, flag, timeout in (
-        ("engine_ready_timeout", "--engine-ready-timeout",
-         engine_ready_timeout),
-        ("engine_control_timeout", "--engine-control-timeout",
-         engine_control_timeout),
+    for flag, timeout in (
+        ("--engine-ready-timeout", engine_ready_timeout),
+        ("--engine-control-timeout", engine_control_timeout),
     ):
-        if param_name in explicit_cli_keys and not uses_engine_grpc_frontend:
-            raise click.UsageError(
-                f"{flag} requires --engine-endpoint or TLLM_ENGINE_TRANSPORT=grpc"
-            )
-        # Infinity would overflow the gRPC deadline; NaN fails both checks.
-        if not 0 < timeout < float("inf"):
-            raise click.UsageError(
-                f"{flag} must be a finite number greater than 0")
+        if timeout is not None:
+            if not uses_engine_grpc_frontend:
+                raise click.UsageError(
+                    f"{flag} requires --engine-endpoint or TLLM_ENGINE_TRANSPORT=grpc"
+                )
+            # Infinity would overflow the gRPC deadline; NaN fails both checks.
+            if not 0 < timeout < float("inf"):
+                raise click.UsageError(
+                    f"{flag} must be a finite number greater than 0")
     if engine_endpoint is not None:
         conflicting = {
             "--grpc": grpc,
@@ -2309,8 +2308,7 @@ def serve(
                 multimodal_server_config=multimodal_server_config,
                 num_input_processor_workers=num_input_processor_workers,
                 num_media_load_workers=num_media_load_workers,
-                ready_timeout=(engine_ready_timeout if "engine_ready_timeout"
-                               in explicit_cli_keys else None),
+                ready_timeout=engine_ready_timeout,
                 control_timeout=engine_control_timeout,
                 report_addr=report_addr,
                 server_role=server_role,
