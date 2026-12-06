@@ -22,6 +22,8 @@ from typing import Optional
 
 import torch
 
+from .nonblocking_compile import nonblocking_compile
+
 
 def min_p_renorm_probs(
     probs: torch.Tensor,
@@ -110,7 +112,7 @@ def occurrence_penalized_logits(
 
 class Fusions:
     @staticmethod
-    @torch.compile(dynamic=None, fullgraph=True)
+    @nonblocking_compile(dynamic=None, fullgraph=True)
     def _determine_sampled_rank_impl(
         group_logprobs_cuda: torch.Tensor, sampled_logprobs_cuda: torch.Tensor
     ) -> torch.Tensor:
@@ -128,7 +130,7 @@ class Fusions:
         return Fusions._determine_sampled_rank_impl(group_logprobs_cuda, sampled_logprobs_cuda)
 
     @staticmethod
-    @torch.compile(
+    @nonblocking_compile(
         dynamic=None,
         fullgraph=True,
         options=dict(
@@ -169,7 +171,7 @@ class Fusions:
     # top_p_decay.TopPDecayStore for the feature-level semantics.
 
     @staticmethod
-    @torch.compile(mode="max-autotune-no-cudagraphs")
+    @nonblocking_compile(mode="max-autotune-no-cudagraphs")
     def _top_p_decay_update_impl(
         runtime_top_p: torch.Tensor,
         initial_top_p: torch.Tensor,
@@ -227,7 +229,7 @@ class Fusions:
         )
 
     @staticmethod
-    @torch.compile(mode="max-autotune-no-cudagraphs")
+    @nonblocking_compile(mode="max-autotune-no-cudagraphs")
     def _top_p_decay_gather_impl(
         runtime_top_p: torch.Tensor,
         is_decay_slot: torch.Tensor,
@@ -310,7 +312,7 @@ class Fusions:
     # this op -- it folds inside the penalty graph instead.
 
     @staticmethod
-    @torch.compile(fullgraph=True, mode="max-autotune-no-cudagraphs")
+    @nonblocking_compile(fullgraph=True, mode="max-autotune-no-cudagraphs")
     def _update_beam_occurrence_counts_impl(
         counts_cuda: torch.Tensor,
         active_cuda: torch.Tensor,
@@ -443,7 +445,7 @@ class Fusions:
     # -- the size-1 specialization of the dynamic dim, times the `prefix_seen_cuda` Optional
     # flipping on first use. The beam parameters are per-engine constants and cost nothing.
     @staticmethod
-    @torch.compile(fullgraph=True, mode="max-autotune-no-cudagraphs")
+    @nonblocking_compile(fullgraph=True, mode="max-autotune-no-cudagraphs")
     def _apply_occurrence_penalties_impl(
         logits: torch.Tensor,
         counts_cuda: torch.Tensor,
@@ -619,7 +621,7 @@ class Fusions:
         )
 
     @staticmethod
-    @torch.compile(
+    @nonblocking_compile(
         dynamic=None,
         fullgraph=True,
         options=dict(
