@@ -210,6 +210,846 @@ def test_argmax_performance(N):
 
 
 # ============================================================================
+# Blackwell Persistent GEMM Exact Block-32/64 Gumbel-Max Epilogue Tests
+# ============================================================================
+def _make_mxfp8_unit_scales(m: int, n: int, k: int, device: torch.device):
+    sf_m = (m + 127) // 128
+    sf_n = (n + 127) // 128
+    sf_k = ((k // 32) + 3) // 4
+    sfa = torch.full((sf_m * sf_k * 512,), 127, dtype=torch.uint8, device=device)
+    sfb = torch.full((sf_n * sf_k * 512,), 127, dtype=torch.uint8, device=device)
+    return sfa, sfb, sf_m, sf_n, sf_k
+
+
+@pytest.mark.skipif(
+    getSMVersion() not in (100, 103),
+    reason="Blackwell persistent GEMM argmax epilogue requires SM100/SM103",
+)
+def test_persistent_gemm_gumbel_greedy_and_boundaries():
+    """Verify T<=1e-4 exact greedy parity, CUDA-graph replay, and numerical boundary guards."""
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import make_ptr
+
+    from tensorrt_llm._torch.kernels.blackwell.argmax_epilogue import argmax_tokens_from_keys
+    from tensorrt_llm._torch.kernels.blackwell.dense_blockscaled_gemm_persistent import (
+        Sm100BlockScaledPersistentDenseGemmKernel,
+    )
+    from tensorrt_llm._torch.kernels.blackwell.dense_gemm_persistent import (
+        PersistentDenseGemmKernel,
+    )
+
+    device = torch.device("cuda")
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+
+    def ptr(t: torch.Tensor, dtype, align: int):
+        return make_ptr(dtype, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=align)
+
+    # 1. MXFP8 block-scaled persistent GEMM: T=0 greedy parity across ties, unaligned valid_n,
+    #    non-64-aligned vocab_offset, argmax_mslots=0 multi-M-tile flush, and CUDA-graph replay.
+    m, n, k = 300, 301, 256
+    vocab_offset = 16160
+    gen = torch.Generator(device=device).manual_seed(7)
+    a_f = torch.randint(-2, 3, (m, k), device=device, generator=gen, dtype=torch.int32).float()
+    b_f = torch.randint(-2, 3, (n, k), device=device, generator=gen, dtype=torch.int32).float()
+    # Force columns 5, 17, and 299 to tie as the strict unique maximum on rows 0..3.
+    a_f[:4] = 0.0
+    a_f[:4, 0] = 2.0
+    b_f[:, 0] = 0.0
+    b_f[[5, 17, 299], 0] = 2.0
+    a_fp8 = a_f.to(torch.float8_e4m3fn).contiguous()
+    b_fp8 = b_f.to(torch.float8_e4m3fn).contiguous()
+    sfa, sfb, sf_m, sf_n, sf_k = _make_mxfp8_unit_scales(m, n, k, device)
+    alpha = torch.ones((1,), dtype=torch.float32, device=device)
+    alpha_cute = cute.runtime.from_dlpack(alpha)
+
+    keys = torch.zeros((m,), dtype=torch.int64, device=device)
+    tokens = torch.empty((m,), dtype=torch.int64, device=device)
+    temps = torch.zeros((m,), dtype=torch.float32, device=device)
+    temps[1] = 1e-4  # greedy threshold boundary
+    temps[2] = -1.0  # negative temperature -> greedy
+    temps[3] = float("nan")  # NaN temperature -> greedy
+    seeds = torch.full((m,), -1, dtype=torch.int64, device=device)
+    offsets = torch.full((m,), (1 << 32) - 1, dtype=torch.int64, device=device)
+
+    gemm_mxfp8 = Sm100BlockScaledPersistentDenseGemmKernel(
+        32, (256, 128), (2, 1), argmax_gumbel=True, argmax_mslots=0
+    )
+    clusters = cutlass.utils.HardwareInfo().get_max_active_clusters(2)
+    ptrs_mxfp8 = (
+        ptr(a_fp8, cutlass.Float8E4M3FN, 32),
+        ptr(b_fp8, cutlass.Float8E4M3FN, 32),
+        ptr(sfa, cutlass.Float8E8M0FNU, 16),
+        ptr(sfb, cutlass.Float8E8M0FNU, 16),
+        ptr(keys, cutlass.Int64, 16),
+        ptr(temps, cutlass.Float32, 4),
+        ptr(seeds, cutlass.Int64, 8),
+        ptr(offsets, cutlass.Int64, 8),
+    )
+    compiled_mxfp8 = cute.compile(
+        gemm_mxfp8.wrapper_argmax_gumbel,
+        m,
+        n,
+        k,
+        sf_m,
+        sf_n,
+        sf_k,
+        vocab_offset,
+        1,
+        *ptrs_mxfp8,
+        alpha_cute,
+        clusters,
+        stream,
+        options="--opt-level 2",
+    )
+    expected = torch.argmax((a_f @ b_f.T).to(torch.bfloat16).float(), dim=-1) + vocab_offset
+    assert torch.all(expected[:4] == vocab_offset + 5)
+    compiled_mxfp8(m, n, k, sf_m, sf_n, sf_k, vocab_offset, *ptrs_mxfp8, alpha_cute, stream)
+    argmax_tokens_from_keys(keys, tokens)
+    assert torch.equal(tokens, expected)
+
+    # CUDA-graph capture + replay with updated inputs.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cap_stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        compiled_mxfp8(m, n, k, sf_m, sf_n, sf_k, vocab_offset, *ptrs_mxfp8, alpha_cute, cap_stream)
+        argmax_tokens_from_keys(keys, tokens)
+    for step in range(2):
+        a_new = torch.randint(-2, 3, (m, k), device=device, generator=gen, dtype=torch.int32)
+        a_fp8.copy_(a_new.float().to(torch.float8_e4m3fn))
+        graph.replay()
+        torch.cuda.synchronize()
+        want = (
+            torch.argmax((a_new.float() @ b_f.T).to(torch.bfloat16).float(), dim=-1) + vocab_offset
+        )
+        assert torch.equal(tokens, want), f"CUDA graph replay mismatch at step {step}"
+
+    # 2. BF16 persistent GEMM: Gumbel numerical boundaries (-inf row, NaN, +inf logit, +inf T, Philox).
+    bm, bn, bk = 128, 256, 128
+    max_bf16 = torch.finfo(torch.bfloat16).max
+    a_bf16 = torch.zeros((bm, bk), dtype=torch.bfloat16, device=device)
+    b_bf16 = torch.zeros((bn, bk), dtype=torch.bfloat16, device=device)
+    b_bf16[:, 0] = 1.0
+    b_bf16[:, 1] = -1.0
+    b_bf16[73, 1] = 0.0  # with a[1, 1]=+inf: (+inf)*0=NaN at col 73, (+inf)*(-1)=-inf elsewhere
+    b_bf16[:, 2] = -1.0
+    b_bf16[99, 2] = 1.0  # with a[3, 2]=+inf: +inf at col 99, -inf elsewhere (no NaN)
+    # Columns 0..31 -> -max_bf16, 32..63 -> +max_bf16, 64.. -> -inf (overflow, no inf*0 NaN).
+    b_bf16[:32, 3] = -max_bf16 / 2.0
+    b_bf16[32:64, 3] = max_bf16 / 2.0
+    b_bf16[64:, 4] = -max_bf16
+    # Columns 0..31 -> 3 * 2**31 (exact BF16), 32.. -> -inf for single-block FMA-rounding check.
+    b_bf16[:32, 5] = float(3 * (1 << 31))
+    b_bf16[32:, 6] = -max_bf16
+    a_bf16[:, 0] = 1.0
+    a_bf16[0, 0] = float("-inf")  # row 0: all logits -inf -> must resolve to vocab_offset
+    a_bf16[1, 0] = 0.0
+    a_bf16[1, 1] = float("inf")  # row 1: NaN only at col 73 -> must pick 73 + vocab_offset
+    a_bf16[3, 0] = 0.0
+    a_bf16[3, 2] = float(
+        "inf"
+    )  # row 3: +inf at col 99, -inf elsewhere -> must pick 99 + vocab_offset
+    # Rows 4..67: opposite-maximum finite BF16 blocks at T=+inf with cols >= 64 at -inf.
+    a_bf16[4:68, 0] = 0.0
+    a_bf16[4:68, 3] = 2.0
+    a_bf16[4:68, 4] = 2.0
+    # Rows 68..127: 32 equal huge finite logits (3 * 2**31) at T=1.0 with cols >= 32 at -inf.
+    a_bf16[68:128, 0] = 0.0
+    a_bf16[68:128, 5] = 1.0
+    a_bf16[68:128, 6] = 2.0
+
+    keys_bf16 = torch.zeros((bm,), dtype=torch.int64, device=device)
+    temps_bf16 = torch.ones((bm,), dtype=torch.float32, device=device)
+    temps_bf16[4:68] = float("inf")
+    seeds_bf16 = torch.full((bm,), -1, dtype=torch.int64, device=device)
+    offsets_bf16 = torch.full((bm,), (1 << 32) - 1, dtype=torch.int64, device=device)
+    offsets_bf16[4:68] = torch.arange(64, dtype=torch.int64, device=device) + ((1 << 32) - 32)
+    offsets_bf16[68:128] = torch.arange(60, dtype=torch.int64, device=device) + 1000
+
+    gemm_bf16 = PersistentDenseGemmKernel(
+        cutlass.Float32, False, (128, 128), (1, 1), argmax_gumbel=True
+    )
+    clusters_1 = cutlass.utils.HardwareInfo().get_max_active_clusters(1)
+    ptrs_bf16 = (
+        ptr(a_bf16, cutlass.BFloat16, 16),
+        ptr(b_bf16, cutlass.BFloat16, 16),
+        ptr(keys_bf16, cutlass.Int64, 16),
+        ptr(temps_bf16, cutlass.Float32, 4),
+        ptr(seeds_bf16, cutlass.Int64, 8),
+        ptr(offsets_bf16, cutlass.Int64, 8),
+    )
+    compiled_bf16 = cute.compile(
+        gemm_bf16.wrapper_argmax_gumbel,
+        bm,
+        bn,
+        bk,
+        vocab_offset,
+        *ptrs_bf16,
+        clusters_1,
+        stream,
+        options="--opt-level 2",
+    )
+    compiled_bf16(bm, bn, bk, vocab_offset, *ptrs_bf16, stream)
+    out_bf16 = argmax_tokens_from_keys(keys_bf16)
+    assert out_bf16[0].item() == vocab_offset
+    assert out_bf16[1].item() == vocab_offset + 73
+    assert out_bf16[3].item() == vocab_offset + 99
+    inf_local = out_bf16[4:68] - vocab_offset
+    assert torch.all((inf_local >= 0) & (inf_local < 64))
+    assert bool((inf_local < 32).any()) and bool((inf_local >= 32).any())
+    huge_local = out_bf16[68:128] - vocab_offset
+    assert torch.all((huge_local >= 0) & (huge_local < 32))
+    assert len(set(huge_local.tolist())) > 4
+
+    # 3. Output/workspace validation (invalid dtype, overlap, disjoint tail, 2D keys, OOM before
+    #    launch) must not pollute shared key scratch, and two concurrent streams stay isolated.
+    from unittest.mock import patch
+
+    import tensorrt_llm._torch.kernels.blackwell.argmax_epilogue as ae_mod
+    from tensorrt_llm._torch.kernels.blackwell.argmax_epilogue import bf16_head_argmax
+
+    x_hi = torch.zeros((4, 128), dtype=torch.bfloat16, device=device)
+    w_hi = torch.zeros((128, 128), dtype=torch.bfloat16, device=device)
+    x_hi[:, 0] = 10.0
+    w_hi[9, 0] = 10.0
+    with pytest.raises(ValueError, match="tokens must be contiguous int64"):
+        bf16_head_argmax(x_hi, w_hi, tokens=torch.empty((4,), dtype=torch.int32, device=device))
+    alias_keys = torch.zeros((8,), dtype=torch.int64, device=device)
+    with pytest.raises(ValueError, match="overlap"):
+        bf16_head_argmax(x_hi, w_hi, tokens=alias_keys[:4], keys=alias_keys)
+    # Disjoint tail of an oversized key buffer must remain valid.
+    tail_tokens = bf16_head_argmax(x_hi, w_hi, tokens=alias_keys[4:8], keys=alias_keys)
+    assert torch.all(tail_tokens == 9) and torch.all(alias_keys[:4] == 0)
+    with pytest.raises(ValueError, match="1D contiguous int64"):
+        bf16_head_argmax(x_hi, w_hi, keys=torch.zeros((1, 4), dtype=torch.int64, device=device))
+    with patch("torch.empty", side_effect=torch.OutOfMemoryError("injected")):
+        with pytest.raises(torch.OutOfMemoryError):
+            bf16_head_argmax(x_hi, w_hi)
+    x_lo = torch.zeros((4, 128), dtype=torch.bfloat16, device=device)
+    w_lo = torch.zeros((128, 128), dtype=torch.bfloat16, device=device)
+    x_lo[:, 0] = 1.0
+    w_lo[3, 0] = 1.0
+    valid_out = torch.empty((4,), dtype=torch.int64, device=device)
+    bf16_head_argmax(x_lo, w_lo, tokens=valid_out)
+    assert torch.all(valid_out == 3)
+
+    # Two distinct streams + concurrently captured CUDA graphs use distinct default workspaces.
+    seen_ptrs: list[int] = []
+    orig_key_scratch = ae_mod._key_scratch
+
+    def _spy_key_scratch(rows_arg, dev_arg):
+        buf = orig_key_scratch(rows_arg, dev_arg)
+        seen_ptrs.append(buf.data_ptr())
+        return buf
+
+    s_a, s_b = torch.cuda.Stream(), torch.cuda.Stream()
+    out_a = torch.empty((4,), dtype=torch.int64, device=device)
+    out_b = torch.empty((4,), dtype=torch.int64, device=device)
+    ev_start = torch.cuda.Event()
+    ev_start.record()
+    with patch.object(ae_mod, "_key_scratch", side_effect=_spy_key_scratch):
+        with torch.cuda.stream(s_a):
+            s_a.wait_event(ev_start)
+            bf16_head_argmax(x_hi, w_hi, tokens=out_a)
+        with torch.cuda.stream(s_b):
+            s_b.wait_event(ev_start)
+            bf16_head_argmax(x_lo, w_lo, tokens=out_b)
+    torch.cuda.synchronize()
+    assert len(seen_ptrs) == 2 and seen_ptrs[0] != seen_ptrs[1]
+    assert torch.all(out_a == 9) and torch.all(out_b == 3)
+
+    seen_ptrs.clear()
+    g_a, g_b = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+    with patch.object(ae_mod, "_key_scratch", side_effect=_spy_key_scratch):
+        with torch.cuda.stream(s_a):
+            with torch.cuda.graph(g_a, stream=s_a):
+                bf16_head_argmax(x_hi, w_hi, tokens=out_a)
+        with torch.cuda.stream(s_b):
+            with torch.cuda.graph(g_b, stream=s_b):
+                bf16_head_argmax(x_lo, w_lo, tokens=out_b)
+    assert len(seen_ptrs) == 2 and seen_ptrs[0] != seen_ptrs[1]
+    with torch.cuda.stream(s_a):
+        out_a.zero_()
+        g_a.replay()
+    with torch.cuda.stream(s_b):
+        out_b.zero_()
+        g_b.replay()
+    torch.cuda.synchronize()
+    assert torch.all(out_a == 9) and torch.all(out_b == 3)
+
+    # 4. BF16 add-base with CTA N=128 over multiple N tiles per CTA (sBase tile-boundary barrier)
+    #    with nonzero GEMM contribution shifting row 0's winner to a distinct N tile.
+    ab_m, ab_n, ab_k = 128, 1024, 128
+    x_ab = torch.zeros((ab_m, ab_k), dtype=torch.bfloat16, device=device)
+    w_ab = torch.zeros((ab_n, ab_k), dtype=torch.bfloat16, device=device)
+    base_ab = torch.full((ab_m, ab_n), -2.0, dtype=torch.bfloat16, device=device)
+    base_only_cols = torch.tensor([(r * 137 + 19) % ab_n for r in range(ab_m)], device=device)
+    base_ab[torch.arange(ab_m, device=device), base_only_cols] = 5.0
+    # Row 0: base-only winner is col 19 (tile 0, base=5.0), GEMM-only winner is col 777
+    # (tile 6, dot=16.0, base=-2.0 -> sum=14.0), combined winner is col 531 (tile 4, dot=12.0,
+    # base=4.5 -> sum=16.5).
+    x_ab[0, 0] = 4.0
+    w_ab[531, 0] = 3.0
+    w_ab[777, 0] = 4.0
+    base_ab[0, 531] = 4.5
+    gemm_bf16_ref = (x_ab @ w_ab.T).to(torch.bfloat16).float()
+    want_cols = torch.argmax(base_ab.float() + gemm_bf16_ref, dim=-1)
+    assert want_cols[0].item() == 531
+    assert torch.argmax(base_ab[0].float()).item() == 19
+    assert torch.argmax(gemm_bf16_ref[0]).item() == 777
+    keys_ab = torch.zeros((ab_m,), dtype=torch.int64, device=device)
+    gemm_ab = PersistentDenseGemmKernel(
+        cutlass.Float32, False, (128, 128), (1, 1), argmax_add_base=True, argmax_mslots=0
+    )
+    ptrs_ab = (
+        ptr(x_ab, cutlass.BFloat16, 16),
+        ptr(w_ab, cutlass.BFloat16, 16),
+        ptr(base_ab, cutlass.BFloat16, 2),
+        ptr(keys_ab, cutlass.Int64, 8),
+    )
+    # max_active_clusters=1 forces a single CTA to iterate all 8 consecutive N-tiles.
+    compiled_ab = cute.compile(
+        gemm_ab.wrapper_argmax_base,
+        ab_m,
+        ab_n,
+        ab_k,
+        cutlass.Int64(base_ab.stride(0)),
+        cutlass.Int32(0),
+        *ptrs_ab,
+        1,
+        stream,
+        options="--opt-level 2",
+    )
+    compiled_ab(
+        ab_m, ab_n, ab_k, cutlass.Int64(base_ab.stride(0)), cutlass.Int32(0), *ptrs_ab, stream
+    )
+    assert torch.equal(argmax_tokens_from_keys(keys_ab), want_cols)
+
+    # 5. Alpha-scaled NVFP4 (sf_vec_size=16) masks padded columns AFTER alpha (alpha <= 0).
+    nv_m, nv_n, nv_k = 128, 33, 256
+    a_nv = torch.zeros((nv_m, nv_k // 2), dtype=torch.uint8, device=device)
+    b_nv = torch.zeros((nv_n, nv_k // 2), dtype=torch.uint8, device=device)
+    # FP4 E2M1 nibble 0x2 == +1.0; set first two K elements to +1.0 on a and on cols 0..31 of b.
+    a_nv[:, 0] = 0x22
+    b_nv[:32, 0] = 0x22
+    b_nv[32, 0] = 0x00  # col 32 has dot=0; with alpha=-1 cols 0..31 become -2 < 0 so col 32 wins
+    sf_m_nv = (nv_m + 127) // 128
+    sf_n_nv = (nv_n + 127) // 128
+    sf_k_nv = ((nv_k // 16) + 3) // 4
+    sfa_nv = torch.full((sf_m_nv * 128 * sf_k_nv * 4,), 0x38, dtype=torch.uint8, device=device)
+    sfb_nv = torch.full((sf_n_nv * 128 * sf_k_nv * 4,), 0x38, dtype=torch.uint8, device=device)
+    keys_nv = torch.zeros((nv_m,), dtype=torch.int64, device=device)
+    alpha_nv = torch.tensor([-1.0], dtype=torch.float32, device=device)
+    alpha_nv_cute = cute.runtime.from_dlpack(alpha_nv)
+    gemm_nv = Sm100BlockScaledPersistentDenseGemmKernel(
+        16, (128, 128), (1, 1), argmax_out=True, argmax_mslots=0
+    )
+    ptrs_nv = (
+        ptr(a_nv, cutlass.Float4E2M1FN, 32),
+        ptr(b_nv, cutlass.Float4E2M1FN, 32),
+        ptr(sfa_nv, cutlass.Float8E4M3FN, 16),
+        ptr(sfb_nv, cutlass.Float8E4M3FN, 16),
+        ptr(keys_nv, cutlass.Int64, 8),
+    )
+    compiled_nv = cute.compile(
+        gemm_nv.wrapper_argmax,
+        nv_m,
+        nv_n,
+        nv_k,
+        sf_m_nv,
+        sf_n_nv,
+        sf_k_nv,
+        cutlass.Int32(0),
+        1,
+        *ptrs_nv,
+        alpha_nv_cute,
+        clusters_1,
+        stream,
+        options="--opt-level 2",
+    )
+    compiled_nv(
+        nv_m,
+        nv_n,
+        nv_k,
+        sf_m_nv,
+        sf_n_nv,
+        sf_k_nv,
+        cutlass.Int32(0),
+        *ptrs_nv,
+        alpha_nv_cute,
+        stream,
+    )
+    assert torch.all(argmax_tokens_from_keys(keys_nv) == 32)
+    alpha_nv.fill_(0.0)
+    compiled_nv(
+        nv_m,
+        nv_n,
+        nv_k,
+        sf_m_nv,
+        sf_n_nv,
+        sf_k_nv,
+        cutlass.Int32(0),
+        *ptrs_nv,
+        alpha_nv_cute,
+        stream,
+    )
+    assert torch.all(argmax_tokens_from_keys(keys_nv) == 0)
+    # NVFP4 add-base also applies alpha=-1 before adding base: cols 0..31 get -2+0=-2, col 32 gets 0+1=1.
+    alpha_nv.fill_(-1.0)
+    base_nv = torch.zeros((nv_m, nv_n), dtype=torch.bfloat16, device=device)
+    base_nv[:, 32] = 1.0
+    gemm_nv_ab = Sm100BlockScaledPersistentDenseGemmKernel(
+        16, (128, 128), (1, 1), argmax_out=True, argmax_add_base=True, argmax_mslots=0
+    )
+    ptrs_nv_ab = (
+        ptr(a_nv, cutlass.Float4E2M1FN, 32),
+        ptr(b_nv, cutlass.Float4E2M1FN, 32),
+        ptr(sfa_nv, cutlass.Float8E4M3FN, 16),
+        ptr(sfb_nv, cutlass.Float8E4M3FN, 16),
+        ptr(base_nv, cutlass.BFloat16, 2),
+        ptr(keys_nv, cutlass.Int64, 8),
+    )
+    compiled_nv_ab = cute.compile(
+        gemm_nv_ab.wrapper_argmax_base,
+        nv_m,
+        nv_n,
+        nv_k,
+        sf_m_nv,
+        sf_n_nv,
+        sf_k_nv,
+        cutlass.Int64(base_nv.stride(0)),
+        cutlass.Int32(0),
+        1,
+        *ptrs_nv_ab,
+        alpha_nv_cute,
+        clusters_1,
+        stream,
+        options="--opt-level 2",
+    )
+    compiled_nv_ab(
+        nv_m,
+        nv_n,
+        nv_k,
+        sf_m_nv,
+        sf_n_nv,
+        sf_k_nv,
+        cutlass.Int64(base_nv.stride(0)),
+        cutlass.Int32(0),
+        *ptrs_nv_ab,
+        alpha_nv_cute,
+        stream,
+    )
+    assert torch.all(argmax_tokens_from_keys(keys_nv) == 32)
+
+    # 6. Direct __call__ rejects q_fp8_tensor in argmax_out mode.
+    gemm_reject = Sm100BlockScaledPersistentDenseGemmKernel(32, (128, 128), (1, 1), argmax_out=True)
+
+    @cute.jit
+    def _reject_q_fp8(a_p, b_p, sfa_p, sfb_p, k_p, alpha_t, cur_stream):
+        a_t = cute.make_tensor(a_p, layout=cute.make_ordered_layout((m, k, 1), order=(1, 0, 2)))
+        b_t = cute.make_tensor(b_p, layout=cute.make_ordered_layout((n, k, 1), order=(1, 0, 2)))
+        sfa_t = cute.make_tensor(
+            sfa_p,
+            layout=cute.make_ordered_layout((32, 4, sf_m, 4, sf_k, 1), order=(2, 1, 4, 0, 3, 5)),
+        )
+        sfb_t = cute.make_tensor(
+            sfb_p,
+            layout=cute.make_ordered_layout((32, 4, sf_n, 4, sf_k, 1), order=(2, 1, 4, 0, 3, 5)),
+        )
+        c_t = cute.make_tensor(
+            cute.recast_ptr(k_p, dtype=cutlass.BFloat16),
+            layout=cute.make_ordered_layout((m, n, 1), order=(1, 0, 2)),
+        )
+        q_t = cute.make_tensor(a_p, layout=cute.make_ordered_layout((m, n, 1), order=(1, 0, 2)))
+        am_t = cute.make_tensor(k_p, layout=cute.make_layout(m))
+        gemm_reject(
+            a_t,
+            b_t,
+            sfa_t,
+            sfb_t,
+            c_t,
+            alpha_t,
+            clusters_1,
+            cur_stream,
+            q_fp8_tensor=q_t,
+            argmax_tensor=am_t,
+        )
+
+    with pytest.raises(ValueError, match="q_fp8_tensor"):
+        cute.compile(
+            _reject_q_fp8,
+            ptr(a_fp8, cutlass.Float8E4M3FN, 32),
+            ptr(b_fp8, cutlass.Float8E4M3FN, 32),
+            ptr(sfa, cutlass.Float8E8M0FNU, 16),
+            ptr(sfb, cutlass.Float8E8M0FNU, 16),
+            ptr(keys, cutlass.Int64, 16),
+            alpha_cute,
+            stream,
+        )
+
+    @cute.jit
+    def _reject_custom_epi_bs(a_p, b_p, sfa_p, sfb_p, k_p, alpha_t, cur_stream):
+        a_t = cute.make_tensor(a_p, layout=cute.make_ordered_layout((m, k, 1), order=(1, 0, 2)))
+        b_t = cute.make_tensor(b_p, layout=cute.make_ordered_layout((n, k, 1), order=(1, 0, 2)))
+        sfa_t = cute.make_tensor(
+            sfa_p,
+            layout=cute.make_ordered_layout((32, 4, sf_m, 4, sf_k, 1), order=(2, 1, 4, 0, 3, 5)),
+        )
+        sfb_t = cute.make_tensor(
+            sfb_p,
+            layout=cute.make_ordered_layout((32, 4, sf_n, 4, sf_k, 1), order=(2, 1, 4, 0, 3, 5)),
+        )
+        c_t = cute.make_tensor(
+            cute.recast_ptr(k_p, dtype=cutlass.BFloat16),
+            layout=cute.make_ordered_layout((m, n, 1), order=(1, 0, 2)),
+        )
+        am_t = cute.make_tensor(k_p, layout=cute.make_layout(m))
+        gemm_reject(
+            a_t,
+            b_t,
+            sfa_t,
+            sfb_t,
+            c_t,
+            alpha_t,
+            clusters_1,
+            cur_stream,
+            epilogue_op=lambda x: -x,
+            argmax_tensor=am_t,
+        )
+
+    with pytest.raises(ValueError, match="epilogue_op"):
+        cute.compile(
+            _reject_custom_epi_bs,
+            ptr(a_fp8, cutlass.Float8E4M3FN, 32),
+            ptr(b_fp8, cutlass.Float8E4M3FN, 32),
+            ptr(sfa, cutlass.Float8E8M0FNU, 16),
+            ptr(sfb, cutlass.Float8E8M0FNU, 16),
+            ptr(keys, cutlass.Int64, 16),
+            alpha_cute,
+            stream,
+        )
+
+    gemm_dense_reject = PersistentDenseGemmKernel(
+        cutlass.Float32, False, (128, 128), (1, 1), argmax_out=True
+    )
+
+    @cute.jit
+    def _reject_custom_epi_dense(a_p, b_p, k_p, cur_stream):
+        a_t = cute.make_tensor(a_p, layout=cute.make_ordered_layout((bm, bk, 1), order=(1, 0, 2)))
+        b_t = cute.make_tensor(b_p, layout=cute.make_ordered_layout((bn, bk, 1), order=(1, 0, 2)))
+        c_t = cute.make_tensor(
+            cute.recast_ptr(k_p, dtype=cutlass.BFloat16),
+            layout=cute.make_ordered_layout((bm, bn, 1), order=(1, 0, 2)),
+        )
+        am_t = cute.make_tensor(k_p, layout=cute.make_layout(bm))
+        gemm_dense_reject(
+            a_t,
+            b_t,
+            c_t,
+            clusters_1,
+            cur_stream,
+            epilogue_op=lambda x: -x,
+            argmax_tensor=am_t,
+        )
+
+    with pytest.raises(ValueError, match="epilogue_op"):
+        cute.compile(
+            _reject_custom_epi_dense,
+            ptr(a_bf16, cutlass.BFloat16, 16),
+            ptr(b_bf16, cutlass.BFloat16, 16),
+            ptr(keys_bf16, cutlass.Int64, 16),
+            stream,
+        )
+
+    @cute.jit
+    def _reject_strided_keys_dense(a_p, b_p, k_p, cur_stream):
+        a_t = cute.make_tensor(a_p, layout=cute.make_ordered_layout((bm, bk, 1), order=(1, 0, 2)))
+        b_t = cute.make_tensor(b_p, layout=cute.make_ordered_layout((bn, bk, 1), order=(1, 0, 2)))
+        c_t = cute.make_tensor(
+            cute.recast_ptr(k_p, dtype=cutlass.BFloat16),
+            layout=cute.make_ordered_layout((bm, bn, 1), order=(1, 0, 2)),
+        )
+        am_t = cute.make_tensor(k_p, layout=cute.make_layout((bm,), stride=(2,)))
+        gemm_dense_reject(a_t, b_t, c_t, clusters_1, cur_stream, argmax_tensor=am_t)
+
+    with pytest.raises(ValueError, match="1D contiguous Int64"):
+        cute.compile(
+            _reject_strided_keys_dense,
+            ptr(a_bf16, cutlass.BFloat16, 16),
+            ptr(b_bf16, cutlass.BFloat16, 16),
+            ptr(keys_bf16, cutlass.Int64, 16),
+            stream,
+        )
+
+    @cute.jit
+    def _reject_dyn_batch_bs(
+        a_p, b_p, sfa_p, sfb_p, k_p, alpha_t, dyn_l: cutlass.Int32, cur_stream
+    ):
+        a_t = cute.make_tensor(a_p, layout=cute.make_ordered_layout((m, k, dyn_l), order=(1, 0, 2)))
+        b_t = cute.make_tensor(b_p, layout=cute.make_ordered_layout((n, k, dyn_l), order=(1, 0, 2)))
+        sfa_t = cute.make_tensor(
+            sfa_p,
+            layout=cute.make_ordered_layout(
+                (32, 4, sf_m, 4, sf_k, dyn_l), order=(2, 1, 4, 0, 3, 5)
+            ),
+        )
+        sfb_t = cute.make_tensor(
+            sfb_p,
+            layout=cute.make_ordered_layout(
+                (32, 4, sf_n, 4, sf_k, dyn_l), order=(2, 1, 4, 0, 3, 5)
+            ),
+        )
+        c_t = cute.make_tensor(
+            cute.recast_ptr(k_p, dtype=cutlass.BFloat16),
+            layout=cute.make_ordered_layout((m, n, dyn_l), order=(1, 0, 2)),
+        )
+        am_t = cute.make_tensor(k_p, layout=cute.make_layout(m))
+        gemm_reject(
+            a_t, b_t, sfa_t, sfb_t, c_t, alpha_t, clusters_1, cur_stream, argmax_tensor=am_t
+        )
+
+    with pytest.raises(ValueError, match="static batch dimension L == 1"):
+        cute.compile(
+            _reject_dyn_batch_bs,
+            ptr(a_fp8, cutlass.Float8E4M3FN, 32),
+            ptr(b_fp8, cutlass.Float8E4M3FN, 32),
+            ptr(sfa, cutlass.Float8E8M0FNU, 16),
+            ptr(sfb, cutlass.Float8E8M0FNU, 16),
+            ptr(keys, cutlass.Int64, 16),
+            alpha_cute,
+            cutlass.Int32(2),
+            stream,
+        )
+
+
+@pytest.mark.skipif(
+    getSMVersion() not in (100, 103),
+    reason="Blackwell persistent GEMM argmax epilogue requires SM100/SM103",
+)
+def test_blockscaled_gemm_gumbel_unbiased_sampling():
+    """Verify Block-64 Gumbel-Max epilogue is statistically unbiased, OOB-safe, and slot-invariant."""
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import make_ptr
+
+    from tensorrt_llm._torch.kernels.blackwell.argmax_epilogue import argmax_tokens_from_keys
+    from tensorrt_llm._torch.kernels.blackwell.dense_blockscaled_gemm_persistent import (
+        Sm100BlockScaledPersistentDenseGemmKernel,
+    )
+
+    device = torch.device("cuda")
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+
+    def ptr(t: torch.Tensor, dtype, align: int):
+        return make_ptr(dtype, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=align)
+
+    # Exact MXFP8 logits across 4 Block-64 subtiles with unaligned valid_n=200 and vocab_offset=16160.
+    m, valid_n, k = 4096, 200, 128
+    vocab_offset = 16160
+    base_logits = torch.zeros((valid_n,), dtype=torch.float32, device=device)
+    # 32 active tokens spread across all 4 blocks with non-trivial softmax probabilities.
+    active_cols = torch.linspace(0, valid_n - 1, 32, device=device).long()
+    base_logits.fill_(-8.0)
+    base_logits[active_cols] = torch.linspace(0.0, 2.5, 32, device=device)
+
+    # Encode exact logits via rank-1 dot product: a[:, 0..3] = 1.0, b[j, 0..3] = logit[j] / 4.
+    a_fp8 = torch.zeros((m, k), dtype=torch.float8_e4m3fn, device=device)
+    b_fp8 = torch.zeros((valid_n, k), dtype=torch.float8_e4m3fn, device=device)
+    a_fp8[:, :4] = torch.ones((m, 4), dtype=torch.float32, device=device).to(torch.float8_e4m3fn)
+    b_fp8[:, :4] = (base_logits[:, None] / 4.0).expand(valid_n, 4).to(torch.float8_e4m3fn)
+    exact_bf16_logits = (a_fp8[0:1].float() @ b_fp8.float().T).to(torch.bfloat16).float().squeeze(0)
+
+    sfa, sfb, sf_m, sf_n, sf_k = _make_mxfp8_unit_scales(m, valid_n, k, device)
+    alpha = torch.ones((1,), dtype=torch.float32, device=device)
+    alpha_cute = cute.runtime.from_dlpack(alpha)
+
+    keys = torch.zeros((m,), dtype=torch.int64, device=device)
+    temps = torch.ones((m,), dtype=torch.float32, device=device)
+    seeds = torch.full((m,), 20260101, dtype=torch.int64, device=device)
+    offsets = torch.arange(m, dtype=torch.int64, device=device)
+    # Force rows 0 and 137 to share identical (seed, offset) to check batch-slot invariance.
+    offsets[137] = offsets[0]
+
+    gemm = Sm100BlockScaledPersistentDenseGemmKernel(
+        32,
+        (256, 128),
+        (2, 1),
+        argmax_gumbel=True,
+        wide_argmax_epi=True,
+        b_evict_first=True,
+    )
+    clusters = cutlass.utils.HardwareInfo().get_max_active_clusters(2)
+    ptrs = (
+        ptr(a_fp8, cutlass.Float8E4M3FN, 32),
+        ptr(b_fp8, cutlass.Float8E4M3FN, 32),
+        ptr(sfa, cutlass.Float8E8M0FNU, 16),
+        ptr(sfb, cutlass.Float8E8M0FNU, 16),
+        ptr(keys, cutlass.Int64, 16),
+        ptr(temps, cutlass.Float32, 4),
+        ptr(seeds, cutlass.Int64, 8),
+        ptr(offsets, cutlass.Int64, 8),
+    )
+    compiled = cute.compile(
+        gemm.wrapper_argmax_gumbel,
+        m,
+        valid_n,
+        k,
+        sf_m,
+        sf_n,
+        sf_k,
+        vocab_offset,
+        1,
+        *ptrs,
+        alpha_cute,
+        clusters,
+        stream,
+        options="--opt-level 2",
+    )
+
+    counts = torch.zeros((valid_n,), dtype=torch.float64, device=device)
+    total_samples = 0
+    for rep in range(4):
+        offsets.copy_(torch.arange(rep * m, (rep + 1) * m, dtype=torch.int64, device=device))
+        if rep == 0:
+            offsets[137] = offsets[0]
+        compiled(m, valid_n, k, sf_m, sf_n, sf_k, vocab_offset, *ptrs, alpha_cute, stream)
+        drawn = argmax_tokens_from_keys(keys)
+        assert bool(((drawn >= vocab_offset) & (drawn < vocab_offset + valid_n)).all())
+        if rep == 0:
+            assert drawn[0].item() == drawn[137].item()
+            drawn = torch.cat([drawn[:137], drawn[138:]])
+        counts.scatter_add_(0, drawn - vocab_offset, torch.ones_like(drawn, dtype=torch.float64))
+        total_samples += drawn.numel()
+
+    probs = torch.softmax(exact_bf16_logits.double(), dim=0)
+    expected = probs * total_samples
+    mask = expected >= 20.0
+    dof = int(mask.sum().item()) - 1
+    assert dof >= 15
+    chi2_per_dof = (
+        float((((counts[mask] - expected[mask]) ** 2) / expected[mask]).sum().item()) / dof
+    )
+    assert chi2_per_dof < 2.2, f"Gumbel-Max sampling biased: chi2/dof={chi2_per_dof:.3f}"
+
+
+@pytest.mark.skipif(
+    getSMVersion() not in (100, 103),
+    reason="Blackwell fused head launchers require SM100/SM103",
+)
+@pytest.mark.parametrize("backend", ["bf16", "mxfp8"])
+@pytest.mark.parametrize("temperature", [0.5, 1.0])
+def test_fused_head_launchers_gumbel_unbiased_and_multi_bucket(backend, temperature):
+    """Cover bf16_head_gumbel (Block-32) and mxfp8_head_gumbel (Block-32/64) unbiasedness
+    at T in {0.5, 1.0}, plus exact greedy launchers across 1-CTA / 2-CTA / mslots>0 buckets."""
+    from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+    if not IS_CUTLASS_DSL_AVAILABLE:
+        pytest.skip("CuTe DSL unavailable")
+    from tensorrt_llm._torch.kernels.blackwell.argmax_epilogue import (
+        bf16_head_argmax,
+        bf16_head_gumbel,
+        mxfp8_head_argmax,
+        mxfp8_head_gumbel,
+    )
+
+    device = torch.device("cuda")
+    m, valid_n, k = 4096, 192, 128
+    vocab_offset = 16160
+    base_logits = torch.full((valid_n,), -8.0, dtype=torch.float32, device=device)
+    active_cols = torch.linspace(0, valid_n - 1, 24, device=device).long()
+    base_logits[active_cols] = torch.linspace(0.0, 2.0, 24, device=device)
+
+    temps = torch.full((m,), temperature, dtype=torch.float32, device=device)
+    seeds = torch.full((m,), 20260401, dtype=torch.int64, device=device)
+    offsets = torch.arange(m, dtype=torch.int64, device=device)
+    counts = torch.zeros((valid_n,), dtype=torch.float64, device=device)
+    total_samples = 0
+
+    if backend == "bf16":
+        x_b = torch.zeros((m, k), dtype=torch.bfloat16, device=device)
+        w_b = torch.zeros((valid_n, k), dtype=torch.bfloat16, device=device)
+        x_b[:, 0] = 1.0
+        w_b[:, 0] = base_logits.to(torch.bfloat16)
+        exact_logits = w_b[:, 0].float()
+        for rep in range(4):
+            offsets.copy_(torch.arange(rep * m, (rep + 1) * m, dtype=torch.int64, device=device))
+            drawn = bf16_head_gumbel(
+                x_b, w_b, temps, seeds, offsets, valid_n=valid_n, vocab_offset=vocab_offset
+            )
+            assert bool(((drawn >= vocab_offset) & (drawn < vocab_offset + valid_n)).all())
+            counts.scatter_add_(
+                0, drawn - vocab_offset, torch.ones_like(drawn, dtype=torch.float64)
+            )
+            total_samples += drawn.numel()
+    else:
+        a_fp8 = torch.zeros((m, k), dtype=torch.float8_e4m3fn, device=device)
+        b_fp8 = torch.zeros((valid_n, k), dtype=torch.float8_e4m3fn, device=device)
+        a_fp8[:, :4] = torch.ones((m, 4), dtype=torch.float32, device=device).to(
+            torch.float8_e4m3fn
+        )
+        b_fp8[:, :4] = (base_logits[:, None] / 4.0).expand(valid_n, 4).to(torch.float8_e4m3fn)
+        exact_logits = (a_fp8[0:1].float() @ b_fp8.float().T).to(torch.bfloat16).float().squeeze(0)
+        sfa, sfb, _, _, _ = _make_mxfp8_unit_scales(m, valid_n, k, device)
+        for rep in range(4):
+            offsets.copy_(torch.arange(rep * m, (rep + 1) * m, dtype=torch.int64, device=device))
+            drawn = mxfp8_head_gumbel(
+                a_fp8,
+                sfa,
+                b_fp8,
+                sfb,
+                temps,
+                seeds,
+                offsets,
+                valid_n=valid_n,
+                vocab_offset=vocab_offset,
+            )
+            assert bool(((drawn >= vocab_offset) & (drawn < vocab_offset + valid_n)).all())
+            counts.scatter_add_(
+                0, drawn - vocab_offset, torch.ones_like(drawn, dtype=torch.float64)
+            )
+            total_samples += drawn.numel()
+
+    probs = torch.softmax(exact_logits.double() / temperature, dim=0)
+    expected = probs * total_samples
+    mask = expected >= 20.0
+    dof = int(mask.sum().item()) - 1
+    assert dof >= 10
+    chi2_per_dof = (
+        float((((counts[mask] - expected[mask]) ** 2) / expected[mask]).sum().item()) / dof
+    )
+    assert chi2_per_dof < 2.4, f"{backend} T={temperature} biased: chi2/dof={chi2_per_dof:.3f}"
+
+    # Exercise 1-CTA (24), 2-CTA mslots=0 (200), and 2-CTA mslots>0 (520) greedy launcher buckets.
+    if temperature == 1.0:
+        n_b = 512
+        for rows_b in (24, 200, 520):
+            row_groups = torch.arange(rows_b, device=device) % 16
+            want = row_groups * 31 + 7
+            if backend == "bf16":
+                xb = torch.zeros((rows_b, k), dtype=torch.bfloat16, device=device)
+                wb = torch.zeros((n_b, k), dtype=torch.bfloat16, device=device)
+                for g_idx in range(16):
+                    wb[g_idx * 31 + 7, g_idx] = 4.0
+                xb[torch.arange(rows_b, device=device), row_groups] = 2.0
+                got = bf16_head_argmax(xb, wb, valid_n=n_b)
+            else:
+                ab = torch.zeros((rows_b, k), dtype=torch.float8_e4m3fn, device=device)
+                bb = torch.zeros((n_b, k), dtype=torch.float8_e4m3fn, device=device)
+                for g_idx in range(16):
+                    bb[g_idx * 31 + 7, g_idx] = torch.tensor(4.0, device=device).to(
+                        torch.float8_e4m3fn
+                    )
+                ab[torch.arange(rows_b, device=device), row_groups] = torch.tensor(
+                    2.0, device=device
+                ).to(torch.float8_e4m3fn)
+                sfa_b, sfb_b, _, _, _ = _make_mxfp8_unit_scales(rows_b, n_b, k, device)
+                got = mxfp8_head_argmax(ab, sfa_b, bb, sfb_b, valid_n=n_b)
+            assert torch.equal(got, want)
+
+
+# ============================================================================
 # Manual Test Runner
 # ============================================================================
 if __name__ == "__main__":

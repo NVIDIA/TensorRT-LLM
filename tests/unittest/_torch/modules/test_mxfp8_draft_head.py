@@ -237,3 +237,90 @@ def test_pdl_waits_for_a_delayed_producer():
     stale = run(copy_no_wait, lambda: torch.equal(snap, x_old))
     assert any(stale), "the delayed producer did not overlap a PDL dependent: the test is not valid"
     assert run(head, lambda: int(_keys_to_ids(keys)[0])) == [ref_new] * 5
+
+
+def test_persistent_gemm_path_handles_large_batches_and_graph_replay():
+    """Rows above MAX_ROWS route through the fused MXFP8 persistent GEMM argmax epilogue."""
+    from tensorrt_llm._torch.modules.embedding import LMHead
+
+    mod = _mod()
+    rows, vocab, hidden = 32, 4096, 1024
+    head_mod = LMHead(vocab, hidden, dtype=torch.bfloat16).cuda()
+    head_mod.weight.data.copy_(_weights(vocab, k=hidden, seed=31))
+    draft_head = mod.build_mxfp8_draft_head(head_mod, mapping=None)
+    assert draft_head is not None
+    assert draft_head.supports(rows)
+
+    x = _acts(rows, k=hidden, seed=32)
+    got = draft_head.sample(x)
+    torch.cuda.synchronize()
+    ref = _ref_logits(x, draft_head.values, draft_head.scales)
+    picked = ref.gather(1, got.long()[:, None]).squeeze(1)
+    assert torch.all(ref.max(1).values - picked <= 0.1 * ref.max(1).values.abs() + 0.1)
+    assert torch.all(draft_head._gemm_u64_keys[:rows] == 0)
+
+    # CUDA graph capture and replay re-arms the u64 scratch and updates tokens for new inputs.
+    import gc
+    import weakref
+    from unittest.mock import patch
+
+    assert draft_head._gemm_u64_keys is not None and draft_head._gemm_signed_keys is not None
+    u64_ref = weakref.ref(draft_head._gemm_u64_keys)
+    signed_ref = weakref.ref(draft_head._gemm_signed_keys)
+    initial_cap = draft_head._gemm_u64_keys.numel()
+    stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        with torch.cuda.graph(graph, stream=stream):
+            graph_tokens = draft_head.sample(x)
+    # Failed growth of the second buffer must leave both existing buffer identities untouched.
+    x_big = _acts(initial_cap + 1, k=hidden, seed=34)
+    with patch("torch.full", side_effect=torch.OutOfMemoryError("injected")):
+        with pytest.raises(torch.OutOfMemoryError):
+            draft_head.sample(x_big)
+    assert draft_head._gemm_u64_keys is u64_ref()
+    assert draft_head._gemm_signed_keys is signed_ref()
+    # Restored growth succeeds and production retains retired buffers for the captured graph.
+    big_tokens = draft_head.sample(x_big)
+    torch.cuda.synchronize()
+    assert draft_head._gemm_u64_keys is not None
+    assert draft_head._gemm_u64_keys.numel() >= initial_cap * 2
+    assert big_tokens.shape == (initial_cap + 1,)
+    gc.collect()
+    assert u64_ref() is not None and signed_ref() is not None
+
+    x_new = _acts(rows, k=hidden, seed=33)
+    x.copy_(x_new)
+    graph.replay()
+    torch.cuda.synchronize()
+    ref_new = _ref_logits(x_new, draft_head.values, draft_head.scales)
+    picked_new = ref_new.gather(1, graph_tokens.long()[:, None]).squeeze(1)
+    assert torch.all(ref_new.max(1).values - picked_new <= 0.1 * ref_new.max(1).values.abs() + 0.1)
+    retired_u64 = u64_ref()
+    assert retired_u64 is not None
+    assert torch.all(retired_u64[:rows] == 0)
+
+    # Signed key ordering across shards + partial-tile scale padding (2049 % 128 != 0):
+    # positive winner on shard 1 must beat negative winner on shard 0.
+    shard_rows, shard_vocab = mod.MAX_ROWS + 4, 2049
+    x_s = torch.zeros((shard_rows, hidden), dtype=torch.bfloat16, device="cuda")
+    x_s[:, 0] = 2.0
+    h0 = LMHead(shard_vocab, hidden, dtype=torch.bfloat16).cuda()
+    h0.weight.data.zero_()
+    h0.weight.data[:, 0] = -2.0
+    h0.weight.data[11, 0] = -1.0  # best logit on shard 0 is -2.0 (negative)
+    dh0 = mod.build_mxfp8_draft_head(h0, mapping=None)
+    assert dh0 is not None
+    h1 = LMHead(shard_vocab, hidden, dtype=torch.bfloat16).cuda()
+    h1.weight.data.zero_()
+    h1.weight.data[:, 0] = -2.0
+    h1.weight.data[29, 0] = 1.0  # best logit on shard 1 is +2.0 (positive)
+    dh1 = mod.build_mxfp8_draft_head(h1, mapping=None)
+    assert dh1 is not None
+    dh1.vocab_offset = shard_vocab
+    k0 = dh0.local_keys(x_s).clone()
+    k1 = dh1.local_keys(x_s).clone()
+    scratch = torch.empty((shard_rows,), dtype=torch.int64, device="cuda")
+    merged = mod.decode_keys(torch.cat([k0, k1]), 2, scratch)
+    torch.cuda.synchronize()
+    assert torch.all(merged == shard_vocab + 29)

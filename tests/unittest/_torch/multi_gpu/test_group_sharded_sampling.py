@@ -209,6 +209,10 @@ def _run(world: int, group_size: int) -> bool:
             draft[-1, seed % (DRAFT_LEN + 1) :] += 1
             return hidden, draft
 
+        # Keep the ``plain`` reference on materialized logits even on Blackwell so ``grouped``
+        # is compared against true cuBLAS logits rather than a second fused argmax kernel.
+        plain.spec_worker.takes_fused_target_head = lambda *a, **kw: False
+
         # Greedy: every member runs every call with the same row count before any assertion.
         results = []
         for step in range(STEPS):
@@ -229,6 +233,36 @@ def _run(world: int, group_size: int) -> bool:
             with torch.cuda.graph(graph):
                 out = accept(grouped, hidden, draft)
             graphs[num_gens] = (graph, hidden, draft, out)
+        # Cover warmed zero-width fused capture vs unready full-width capture fallback on Blackwell.
+        group_obj = grouped.spec_worker.group_verify
+        if group_obj is not None and group_obj._local_keys is not None:
+            from unittest.mock import patch
+
+            from tensorrt_llm._torch.kernels.blackwell import argmax_epilogue
+
+            cap_h, cap_d = inputs(1, 3500)
+            cap_norm = norm(cap_h)
+            group_obj.logits(cap_norm)
+            group_obj.sample(group_obj.slice_logits[: group_size * cap_h.shape[0], :0])
+            warm_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(warm_graph):
+                warm_logits = group_obj.logits(cap_norm)
+                warm_toks = group_obj.sample(warm_logits)
+            results.append(warm_logits.shape == (group_size * cap_h.shape[0], 0))
+            with patch.object(argmax_epilogue, "is_bf16_argmax_ready", lambda *a, **kw: False):
+                cold_graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(cold_graph):
+                    cold_logits = group_obj.logits(cap_norm)
+                    cold_toks = group_obj.sample(cold_logits)
+            results.append(
+                cold_logits.shape == (group_size * cap_h.shape[0], group_obj.local_vocab)
+            )
+            new_h, _ = inputs(1, 3600)
+            cap_norm.copy_(norm(new_h))
+            warm_graph.replay()
+            cold_graph.replay()
+            torch.cuda.synchronize()
+            results.append(torch.equal(warm_toks, cold_toks))
         for step in range(STEPS):
             graph, hidden, draft, got = graphs[(1, 25)[step % 2]]
             new_hidden, new_draft = inputs(draft.shape[0], 4000 + step)
