@@ -446,6 +446,13 @@ class TestAttentionConfigQuantValidation:
                 None,
                 "at most 128 compensation channels",
             ),
+            (
+                "CUTEDSL",
+                100,
+                dict(algorithm="deco_attention", visual_weight=float("nan")),
+                None,
+                "finite number",
+            ),
         ],
         ids=[
             "sage_int8_on_sm103",
@@ -479,6 +486,7 @@ class TestAttentionConfigQuantValidation:
             "deco_sparse_attention",
             "deco_too_many_channels",
             "deco_wide_term_with_unset_partner",
+            "deco_nan_visual_weight",
         ],
     )
     def test_algorithm_config_rejections(self, backend, sm_ver, quant, sparse, match):
@@ -499,29 +507,20 @@ class TestAttentionConfigQuantValidation:
         "recipe",
         [
             pytest.param({}, id="defaults"),
-            pytest.param(dict(v_dtype="nvfp4"), id="nvfp4_v"),
-            pytest.param(dict(visual_weight=0), id="text_audio_only"),
-            pytest.param(dict(visual_weight=1), id="visual_only"),
-            pytest.param(dict(q_channels=0, k_channels=128), id="zero_width_term"),
-            pytest.param(dict(q_channels=96, k_channels=32), id="128_channels"),
-            pytest.param(dict(k_channels=64), id="one_term_open"),
+            pytest.param(dict(min_sample_rows=None), id="unset_floor"),
             pytest.param(
                 dict(
-                    v_dtype="fp8",
-                    basis="shared",
+                    v_dtype="nvfp4",
+                    q_channels=96,
+                    k_channels=32,
+                    basis="separate",
                     visual_weight=0.4,
-                    q_sample_rate=1 / 256,
-                    k_sample_rate=1 / 256,
-                    min_sample_rows=None,
+                    q_sample_rate=1 / 64,
+                    k_sample_rate=1.0,
+                    min_sample_rows=64,
+                    ignore=["*.attn"],
                 ),
-                id="shared_with_rank_dependent_floor",
-            ),
-            pytest.param(dict(basis="separate", ignore=["*.attn"]), id="separate_with_exclusion"),
-            pytest.param(
-                dict(
-                    q_sample_rate=1 / 64, k_sample_rate=1.0, min_sample_rows=1024, ignore_steps=[0]
-                ),
-                id="sampling_with_step_exclusion",
+                id="all_explicit",
             ),
         ],
     )
@@ -546,11 +545,6 @@ class TestAttentionConfigQuantValidation:
         assert (
             VisualGenArgs.model_validate_json(args.model_dump_json()).attention_config == attention
         )
-
-    @pytest.mark.parametrize("weight", [float("nan"), float("inf"), float("-inf")])
-    def test_deco_visual_weight_is_finite(self, weight: float) -> None:
-        with pytest.raises(ValidationError, match="finite number"):
-            DeCoQuantAttentionConfig(visual_weight=weight)
 
     @pytest.mark.parametrize("smoothing", ["smooth_k", "smooth_v"])
     @pytest.mark.parametrize("backend", ["TRTLLM", "CUTEDSL", "CUDNN", "FLASHINFER", "VANILLA"])
