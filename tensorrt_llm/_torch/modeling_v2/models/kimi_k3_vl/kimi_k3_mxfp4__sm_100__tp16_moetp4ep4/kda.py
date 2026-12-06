@@ -83,7 +83,10 @@ def _core_inplace(hidden_states: torch.Tensor, layer_key: str, output: torch.Ten
     )
     layer = _BREAK_LAYERS.get(layer_key)
     assert layer is not None, f"no live Kimi K3 KDA layer {layer_key}"
-    layer._core(hidden_states, attrs["attention_metadata"](), output=output)
+    metadata = attrs["attention_metadata"]()
+    layer._core(hidden_states, metadata, output=output)
+    if metadata.num_tokens < output.shape[0]:
+        output[metadata.num_tokens :].zero_()
 
 
 class _ConvTaps(nn.Module):
