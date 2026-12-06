@@ -45,6 +45,10 @@ from cbts.coverage.selection.native_boxes import (
 from cbts.coverage.selection.native_build import BuildRecords, record_name
 from cbts.coverage.selection.native_change_analysis import (
     NANOBIND_SUBMODULE_DIRS,
+    SEED_MACRO,
+    SEED_MEMBER,
+    NativeChangeFacts,
+    Seed,
     check_nanobind_submodules,
     classify_native_path,
     decompose_native_diff,
@@ -54,6 +58,7 @@ from cbts.coverage.selection.native_change_analysis import (
 )
 from cbts.coverage.selection.native_checkout import NativeCheckout
 from cbts.coverage.selection.native_cmake_change import cmake_box, cmake_change
+from cbts.coverage.selection.native_dead_code import exported_patterns
 from cbts.coverage.selection.native_jit import check_jit_contract, fix_jit_contract
 from cbts.coverage.selection.native_modeling_v2 import (
     Mv2Owner,
@@ -61,6 +66,7 @@ from cbts.coverage.selection.native_modeling_v2 import (
     loader_namespace,
     native_owner,
 )
+from cbts.coverage.selection.native_reference_index import NativeReferenceIndex
 from cbts.coverage.selection.native_scopes import EXTERNAL_NAMESPACES
 from cbts.coverage.selection.python_change_analysis import (
     deferred_lines,
@@ -361,3 +367,105 @@ def test_step2_cmake_change_and_build_records(tmp_path: Path) -> None:
         )
         is None
     )
+
+
+def test_step2_and_step3_generator_visibility_and_third_party_namespace_member(
+    tmp_path: Path,
+) -> None:
+    files = {
+        "cpp/tensorrt_llm/kernels/CMakeLists.txt": (
+            "execute_process(COMMAND python3 gen.py)\nadd_library(k STATIC local.cu tile.cpp)\n"
+        ),
+        "cpp/tensorrt_llm/kernels/gen.py": (
+            'print("#include \\"tensorrt_llm/kernels/other.h\\"\\nint x = ENABLE_BF16;\\n")\n'
+        ),
+        "cpp/tensorrt_llm/kernels/other.h": "#pragma once\nint otherRun();\n",
+        "cpp/tensorrt_llm/kernels/local.cu": (
+            "#define ENABLE_BF16 1\nint runLocal() { return ENABLE_BF16; }\n"
+        ),
+        "cpp/tensorrt_llm/kernels/tile.h": (
+            "#pragma once\nnamespace cutlass {\nstruct TileShape {\n    int step();\n};\n}\n"
+        ),
+        "cpp/tensorrt_llm/kernels/tile.cpp": (
+            '#include "tensorrt_llm/kernels/tile.h"\n'
+            "namespace cutlass {\nint TileShape::step() { return 1; }\n}\n"
+        ),
+        "cpp/tensorrt_llm/thop/demoOp.cpp": (
+            '#include "tensorrt_llm/kernels/local.cu"\n'
+            '#include "tensorrt_llm/kernels/tile.h"\n'
+            "void demoOp() { cutlass::TileShape t; int v = runLocal() + t.step(); }\n"
+            'TORCH_LIBRARY_FRAGMENT(trtllm, m) { m.def("demo", &demoOp); }\n'
+        ),
+        "cpp/tensorrt_llm/thop/otherOp.cpp": (
+            '#include "tensorrt_llm/kernels/other.h"\n'
+            "void otherOp() { otherRun(); }\n"
+            'TORCH_LIBRARY_FRAGMENT(trtllm, m) { m.def("other", &otherOp); }\n'
+        ),
+    }
+    for rel, content in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+    co = NativeCheckout(tmp_path, read_source=files.get)
+    idx = NativeReferenceIndex(co)
+
+    macro_facts = NativeChangeFacts(
+        path="cpp/tensorrt_llm/kernels/local.cu",
+        seeds=[Seed("ENABLE_BF16", SEED_MACRO, "cpp/tensorrt_llm/kernels/local.cu")],
+    )
+    reach1 = idx.reach(macro_facts)
+    assert not reach1.limitation
+    assert [e.key() for e in reach1.entries] == ["torch_op:trtllm::demo"]
+    assert [b.key() for b in reach1.fallbacks.ordered()] == ["macro:ENABLE_BF16"]
+
+    member_facts = NativeChangeFacts(
+        path="cpp/tensorrt_llm/kernels/tile.cpp",
+        seeds=[
+            Seed(
+                "step",
+                SEED_MEMBER,
+                "cpp/tensorrt_llm/kernels/tile.cpp",
+                class_name="TileShape",
+                namespace="cutlass",
+            )
+        ],
+    )
+    reach2 = idx.reach(member_facts)
+    assert not reach2.limitation
+    assert [e.key() for e in reach2.entries] == ["torch_op:trtllm::demo"]
+
+
+def test_step3_private_translation_unit_unknown_macro_boxes_instead_of_declining(
+    tmp_path: Path,
+) -> None:
+    files = {
+        "cpp/tensorrt_llm/nanobind/bindings.cpp": (
+            "NB_MAKE_OPAQUE(MyVec);\n"
+            "int useVec() { return 1; }\n"
+            'NB_MODULE(bindings, m) { m.def("use_vec", &useVec); }\n'
+        ),
+    }
+    for rel, content in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+    co = NativeCheckout(tmp_path, read_source=files.get)
+    idx = NativeReferenceIndex(co)
+    diff = (
+        "@@ -1,2 +1,2 @@\n"
+        "-NB_MAKE_OPAQUE(OldVec);\n"
+        "+NB_MAKE_OPAQUE(MyVec);\n"
+        " int useVec() { return 1; }\n"
+    )
+    fc = idx.file_change_facts("cpp/tensorrt_llm/nanobind/bindings.cpp", diff)
+    reach = idx.reach(fc.facts)
+    assert not reach.limitation
+    assert [e.key() for e in reach.entries] == ["nanobind:bindings.use_vec"]
+    assert [b.key() for b in reach.fallbacks.ordered()] == ["macro:NB_MAKE_OPAQUE"]
+
+
+def test_step3_linker_script_exported_patterns() -> None:
+    script = "{ global:trtllm_*; local:*; };"
+    assert exported_patterns(script) == ["trtllm_*"]
