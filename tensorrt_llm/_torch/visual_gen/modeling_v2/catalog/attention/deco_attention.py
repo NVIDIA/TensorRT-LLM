@@ -105,68 +105,58 @@ def _unquantized(
     return out if padded is None else out.masked_fill(padded, 0)
 
 
-def _basis_inputs(
+def _sample_budgets(
     kernels: ModuleType,
-    q: torch.Tensor,
-    k: torch.Tensor,
+    seq_len: int,
     rank: tuple[int, int],
-    key_padding_mask: torch.Tensor | None,
-    token_counts: torch.Tensor | None,
-    token_tags: torch.Tensor | None,
-    visual_weight: float,
     q_sample_rate: float,
     k_sample_rate: float,
     min_sample_rows: int | None,
-) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None, torch.Tensor | None]:
-    """The rows or the modality Grams that estimate the compensation bases: Grams for a tagged
-    sequence, sampled rows otherwise, and neither when the kernels draw their own rows."""
-    if rank == (0, 0):
-        return None, None
-    if (
-        token_tags is None
-        and min_sample_rows is None
-        and q_sample_rate == k_sample_rate == 1 / kernels.constants.SAMPLE_FRAC
-    ):
-        return None, None
-    seq_len = q.shape[1]
+) -> tuple[int, int, int | None]:
     if min_sample_rows is not None:
         min_sample_rows = min(min_sample_rows, seq_len)
+    q_budget, k_budget = (
+        min(seq_len, kernels.sample_count(seq_len, rank, rate, min_sample_rows))
+        for rate in (q_sample_rate, k_sample_rate)
+    )
+    return q_budget, k_budget, min_sample_rows
 
-    def budget(rate: float) -> int:
-        return min(seq_len, kernels.sample_count(seq_len, rank, rate, min_sample_rows))
 
-    q_budget, k_budget = budget(q_sample_rate), budget(k_sample_rate)
-    if token_tags is not None:
-        tokens = None
-        if token_counts is not None:
-            # The kernels read the mask as each sample's count of leading tokens.
-            positions = torch.arange(seq_len, dtype=torch.int32, device=q.device)
-            tokens = positions < token_counts[:, None]
-        grams = kernels.modality_grams(
-            q,
-            k,
-            token_tags,
-            tokens,
-            q_rows=q_budget,
-            k_rows=k_budget,
-            visual_weight=visual_weight,
-        )
-        return None, grams
+def _untagged_rows(
+    kernels: ModuleType,
+    seq_len: int,
+    device: torch.device,
+    rank: tuple[int, int],
+    key_padding_mask: torch.Tensor | None,
+    q_sample_rate: float,
+    k_sample_rate: float,
+    min_sample_rows: int | None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
+    """The sampled rows of an untagged sequence, one draw or one per operand; None when the
+    kernels draw their own rows."""
+    if (
+        min_sample_rows is None
+        and q_sample_rate == k_sample_rate == 1 / kernels.constants.SAMPLE_FRAC
+    ):
+        return None
+    q_budget, k_budget, min_rows = _sample_budgets(
+        kernels, seq_len, rank, q_sample_rate, k_sample_rate, min_sample_rows
+    )
 
     def draw(rate: float) -> torch.Tensor:
         # The sampler keeps its last draws by the identity and version of the caller's mask.
         return kernels.sample_rows(
             seq_len,
-            q.device,
+            device,
             rank=rank,
             tokens=key_padding_mask,
             rate=rate,
-            min_rows=min_sample_rows,
+            min_rows=min_rows,
             prefix=key_padding_mask is not None,
         )
 
     rows = draw(q_sample_rate)
-    return (rows if q_budget == k_budget else (rows, draw(k_sample_rate))), None
+    return rows if q_budget == k_budget else (rows, draw(k_sample_rate))
 
 
 @torch.compiler.disable
@@ -199,19 +189,30 @@ def _launch(
     if key_padding_mask is not None:
         token_counts = key_padding_mask.sum(dim=1, dtype=torch.int32)
     rank = _compensation_rank(kernels, q_channels, k_channels)
-    rows, grams = _basis_inputs(
-        kernels,
-        q,
-        k,
-        rank,
-        key_padding_mask,
-        token_counts,
-        token_tags,
-        visual_weight,
-        q_sample_rate,
-        k_sample_rate,
-        min_sample_rows,
-    )
+    rows = grams = None
+    if rank != (0, 0) and token_tags is not None:
+        q_budget, k_budget, _ = _sample_budgets(
+            kernels, seq_len, rank, q_sample_rate, k_sample_rate, min_sample_rows
+        )
+        tokens = None
+        if token_counts is not None:
+            # The kernels read the mask as each sample's count of leading tokens.
+            positions = torch.arange(seq_len, dtype=torch.int32, device=q.device)
+            tokens = positions < token_counts[:, None]
+        grams = kernels.modality_grams(
+            q, k, token_tags, tokens, q_rows=q_budget, k_rows=k_budget, visual_weight=visual_weight
+        )
+    elif rank != (0, 0):
+        rows = _untagged_rows(
+            kernels,
+            seq_len,
+            q.device,
+            rank,
+            key_padding_mask,
+            q_sample_rate,
+            k_sample_rate,
+            min_sample_rows,
+        )
     with torch.cuda.device(q.device):
         num_bytes = kernels.workspace_size(
             batch_size, seq_len, num_heads, q.device, v_dtype, rank, bases=basis
