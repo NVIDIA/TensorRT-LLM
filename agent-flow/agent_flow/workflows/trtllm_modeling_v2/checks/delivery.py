@@ -16,7 +16,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 import yaml
 
@@ -36,8 +36,9 @@ from ..operators.coverage import (
     collected_test_names,
     entry_tests_dir,
 )
+from .accuracy import REFERENCES_DIR
 
-ACCURACY_REFERENCES_DIR = "tests/integration/defs/accuracy/references"
+ACCURACY_REFERENCES_DIR = REFERENCES_DIR
 ACCURACY_TESTS_DIR = "tests/integration/defs/accuracy"
 TEST_DB_DIR = "tests/integration/test_lists/test-db"
 
@@ -528,7 +529,7 @@ def check_target(repo_root: Path, target_rel: str) -> list[Check]:
     """The workflow's model and weight-loading products exist and are valid Python.
 
     Model lifecycle methods may be inherited or delegated; prefill/decode classes and
-    weight tables are implementation choices. Boot and accuracy gates prove execution.
+    weight tables are implementation choices. The run's e2e test proves execution.
     """
     target = repo_root / target_rel
     checks = []
@@ -616,9 +617,49 @@ def check_routing(repo_root: Path, family: str, target_rel: str) -> list[Check]:
     ]
 
 
-def check_accuracy_reference(repo_root: Path, reference_yaml: str, model_key: str) -> list[Check]:
-    """The anchor this run gated against is written down, keyed by the model."""
-    path = Path(reference_yaml)
+def check_accuracy_reference(
+    repo_root: Path,
+    reference_yaml: str | None,
+    model_key: str,
+    *,
+    task_data: Mapping[str, Any] | None = None,
+    world_size: int = 1,
+) -> list[Check]:
+    """Verify each reference used by delivery, including the generated standalone CI cases."""
+    from ..spec.verification import DEFAULT_BENCHMARK
+
+    if task_data is not None:
+        from ..run.validation import contract as contract_mod
+        from . import accuracy as accuracy_checks
+
+        checked: list[str] = []
+        problems: list[str] = []
+        for test, spec, dataset in contract_mod.benchmark_rows(
+            task_data, world_size, standalone=True
+        ):
+            try:
+                row = accuracy_checks.lookup_reference_row(
+                    spec, test.feature, dataset, deployment=test.deployment
+                )
+                score = row.score
+            except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
+                problems.append(f"{test.feature}:{dataset}: {exc}")
+            else:
+                checked.append(
+                    f"{test.feature}:{dataset} ({row.model_key} in {row.path.name} = {score:g})"
+                )
+        return [
+            Check(
+                name="accuracy:reference",
+                passed=not problems,
+                detail="; ".join(problems)
+                if problems
+                else f"verified {len(checked)} reference row(s): " + "; ".join(checked),
+            )
+        ]
+
+    ref = str(reference_yaml or "").strip() or f"{REFERENCES_DIR}/{DEFAULT_BENCHMARK}.yaml"
+    path = Path(ref)
     if not path.is_absolute():
         path = repo_root / path
     if not path.is_file():
@@ -640,24 +681,108 @@ def check_accuracy_reference(repo_root: Path, reference_yaml: str, model_key: st
 
 
 def accuracy_test_path(repo_root: Path | str, family: str, target: str) -> str:
-    """A target's CI accuracy test under ``ACCURACY_TESTS_DIR``, in the tree's own layout.
+    """A target's CI accuracy test under ``ACCURACY_TESTS_DIR``: the e2e test the run generates.
 
-    Current trees give each target a directory of its own,
-    ``modeling_v2/<family>/<target>/test_accuracy.py``. Older ones keep a
-    family's targets in one file, ``modeling_v2/test_<family>.py``, and the
-    oldest keep it beside the rest, as ``test_modeling_v2_<family>.py``. The
-    package's presence, and whether it still holds per-family files, says which.
+    ``modeling_v2/<family>/<target>/test_e2e.py`` (``checks/e2e.py``).
     """
-    package = Path(repo_root) / ACCURACY_TESTS_DIR / "modeling_v2"
-    if not package.is_dir():
-        return f"test_modeling_v2_{family}.py"
-    if any(package.glob("test_*.py")):
-        return f"modeling_v2/test_{family}.py"
-    return f"modeling_v2/{family}/{target}/test_accuracy.py"
+    return f"modeling_v2/{family}/{Path(target).name}/test_e2e.py"
+
+
+#: Maximum cases in ``e2e_cases.yaml`` for which an unscoped test-db entry is accepted.
+#: Beyond this, ``tests:test-db`` requires per-case selectors (``::Test...::test_e2e[<case-id>]``)
+#: so pre-merge CI stays lean.
+E2E_WHOLE_FILE_MAX_CASES = 2
+_E2E_CASE_SELECTOR = re.compile(r"^[^:]+::([^:]+)::test_e2e\[([^\]]+)\]$")
+
+
+def _e2e_manifest_info(test_path: Path) -> tuple[set[str] | None, str | None, str]:
+    """For a generated ``test_e2e.py``, return ``(case_ids, expected_class, error)``."""
+    if test_path.name != "test_e2e.py":
+        return None, None, ""
+    cases_path = test_path.parent / "e2e_cases.yaml"
+    if not cases_path.is_file():
+        return None, None, f"missing case manifest: {cases_path}"
+    try:
+        data = yaml.safe_load(cases_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        return None, None, f"cannot read {cases_path}: {exc}"
+    if not isinstance(data, dict) or not isinstance(data.get("cases"), list):
+        return None, None, f"invalid manifest {cases_path}: expected a mapping with a `cases` list"
+    ids: set[str] = set()
+    for index, case in enumerate(data["cases"]):
+        if not isinstance(case, dict) or not isinstance(case.get("id"), str) or not case["id"]:
+            return None, None, f"invalid manifest {cases_path}: cases[{index}] has no string `id`"
+        ids.add(case["id"])
+    expected_cls: str | None = None
+    if test_path.is_file():
+        try:
+            tree = ast.parse(test_path.read_text(encoding="utf-8"))
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef) and any(
+                    isinstance(item, ast.FunctionDef) and item.name == "test_e2e"
+                    for item in node.body
+                ):
+                    expected_cls = node.name
+                    break
+        except (OSError, SyntaxError):
+            expected_cls = None
+    if not ids or expected_cls is None:
+        return (
+            None,
+            None,
+            f"expected collected cases in {cases_path} and a test_e2e method in {test_path}",
+        )
+    return ids, expected_cls, ""
+
+
+def _iter_test_db_blocks(parsed: Any) -> list[dict[str, Any]]:
+    """Extract condition/tests blocks from either real ``{version, <ctx>: [...]}`` or list YAML."""
+    blocks: list[dict[str, Any]] = []
+    if isinstance(parsed, dict):
+        for key, entries in parsed.items():
+            if key == "version" or not isinstance(entries, list):
+                continue
+            blocks.extend(e for e in entries if isinstance(e, dict))
+    elif isinstance(parsed, list) and all(isinstance(e, dict) for e in parsed):
+        blocks.extend(parsed)
+    return blocks
+
+
+def _test_db_matches(yml: Path, wanted: str) -> list[tuple[str, str]]:
+    """Matching ``(stage, selector)`` pairs in ``yml`` that select ``wanted``.
+
+    Raises:
+        ValueError: ``yml`` names ``wanted`` but is not valid YAML, so CI cannot read it.
+    """
+    text = yml.read_text(encoding="utf-8")
+    raw_pairs: list[tuple[str, str]] = []
+    try:
+        parsed = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        if wanted in text:
+            raise ValueError(f"{yml.name} names {wanted} but is not valid YAML: {exc}") from exc
+        return []
+    blocks = _iter_test_db_blocks(parsed)
+    if blocks:
+        for block in blocks:
+            terms = (block.get("condition") or {}).get("terms") or {}
+            stage = str(terms.get("stage") or "") if isinstance(terms, dict) else ""
+            for item in block.get("tests") or ():
+                if isinstance(item, str) and item.strip():
+                    raw_pairs.append((stage, item.strip().split()[0]))
+    else:
+        for entry in re.findall(r"^\s*-\s+(\S+)", text, re.MULTILINE):
+            raw_pairs.append(("", entry))
+    matches: list[tuple[str, str]] = []
+    for stage, entry in raw_pairs:
+        path = entry.split("::")[0].rstrip("/")
+        if wanted == path or wanted.startswith(f"{path}/"):
+            matches.append((stage, entry))
+    return matches
 
 
 def check_test_registration(repo_root: Path, accuracy_test: str) -> list[Check]:
-    """The accuracy gate is on a list CI actually reads."""
+    """The target's e2e test is in the tree and on a list CI actually reads."""
     test_path = repo_root / ACCURACY_TESTS_DIR / accuracy_test
     checks = [
         Check(
@@ -666,27 +791,87 @@ def check_test_registration(repo_root: Path, accuracy_test: str) -> list[Check]:
             detail=str(test_path) if test_path.is_file() else f"missing: {test_path}",
         )
     ]
+    case_ids, expected_cls, manifest_error = _e2e_manifest_info(test_path)
+    if manifest_error:
+        checks.append(Check(name="tests:test-db", passed=False, detail=manifest_error))
+        return checks
+
     db = repo_root / TEST_DB_DIR
     # Test-db entries name tests relative to the defs root, by file or by a directory above it.
     wanted = f"{Path(ACCURACY_TESTS_DIR).name}/{accuracy_test}"
     listed: list[str] = []
+    unscoped: list[str] = []
+    invalid_selectors: list[str] = []
+    by_stage: dict[str, list[str]] = {}
     if db.is_dir():
         for yml in sorted(db.glob("*.yml")):
-            entries = re.findall(r"^\s*-\s+(\S+)", yml.read_text(encoding="utf-8"), re.MULTILINE)
-            paths = {entry.split("::")[0].rstrip("/") for entry in entries}
-            if any(wanted == path or wanted.startswith(f"{path}/") for path in paths):
-                listed.append(yml.name)
-    checks.append(
-        Check(
-            name="tests:test-db",
-            passed=bool(listed),
-            detail=(
-                f"{accuracy_test} is listed in {', '.join(listed)}"
-                if listed
-                else f"{accuracy_test} appears in no {TEST_DB_DIR}/*.yml; CI would never run it"
-            ),
+            try:
+                matches = _test_db_matches(yml, wanted)
+            except ValueError as exc:
+                checks.append(Check(name="tests:test-db", passed=False, detail=str(exc)))
+                return checks
+            if not matches:
+                continue
+            listed.append(yml.name)
+            for stage, entry in matches:
+                if case_ids is not None:
+                    matched = _E2E_CASE_SELECTOR.match(entry)
+                    path, sep, _ = entry.partition("::")
+                    if not sep:
+                        unscoped.append(f"{yml.name}:{entry}")
+                    elif path != wanted or matched is None:
+                        invalid_selectors.append(f"{yml.name}:{entry} (invalid path or test node)")
+                    else:
+                        cls_name, cid = matched.group(1), matched.group(2)
+                        if expected_cls and cls_name != expected_cls:
+                            invalid_selectors.append(
+                                f"{yml.name}:{entry} (expected class {expected_cls})"
+                            )
+                        elif cid not in case_ids:
+                            invalid_selectors.append(
+                                f"{yml.name}:{entry} (unknown case id {cid!r})"
+                            )
+                if stage:
+                    selector = entry.partition("::")[2] or entry
+                    by_stage.setdefault(stage, []).append(f"{yml.name}:{selector}")
+    if invalid_selectors:
+        checks.append(
+            Check(
+                name="tests:test-db",
+                passed=False,
+                detail=(
+                    f"{accuracy_test} has invalid test-db selector(s): "
+                    + "; ".join(invalid_selectors)
+                ),
+            )
         )
+        return checks
+    if case_ids is not None and unscoped and len(case_ids) > E2E_WHOLE_FILE_MAX_CASES:
+        checks.append(
+            Check(
+                name="tests:test-db",
+                passed=False,
+                detail=(
+                    f"{accuracy_test} has {len(case_ids)} cases in e2e_cases.yaml but has "
+                    f"unscoped registration(s): {', '.join(unscoped)}; register individual case "
+                    "IDs (`::Test...::test_e2e[<case-id>]`) tiered across pre_merge (1-2 core "
+                    "cases) and post_merge"
+                ),
+            )
+        )
+        return checks
+    detail = (
+        f"{accuracy_test} is listed in {', '.join(listed)}"
+        if listed
+        else f"{accuracy_test} appears in no {TEST_DB_DIR}/*.yml; CI would never run it"
     )
+    if listed and by_stage:
+        summary = "; ".join(
+            f"{stage}: {len(items)} ({', '.join(items)})"
+            for stage, items in sorted(by_stage.items())
+        )
+        detail = f"{detail} [{summary}]"
+    checks.append(Check(name="tests:test-db", passed=bool(listed), detail=detail))
     return checks
 
 
@@ -773,10 +958,12 @@ def verify_delivery(
     repo_root: Path | str,
     target_rel: str,
     family: str,
-    reference_yaml: str,
+    reference_yaml: str | None = None,
     model_key: str,
     accuracy_test: str,
     commit_policy: CommitPolicy | None = None,
+    task_data: Mapping[str, Any] | None = None,
+    world_size: int = 1,
 ) -> DeliveryReport:
     """Run every mechanical delivery check and return the report."""
     root = Path(repo_root)
@@ -785,7 +972,11 @@ def verify_delivery(
     checks.extend(check_target(root, target_rel))
     checks.extend(_dependency_checks(root, target_rel))
     checks.extend(check_routing(root, family, target_rel))
-    checks.extend(check_accuracy_reference(root, reference_yaml, model_key))
+    checks.extend(
+        check_accuracy_reference(
+            root, reference_yaml, model_key, task_data=task_data, world_size=world_size
+        )
+    )
     checks.extend(check_test_registration(root, accuracy_test))
     checks.extend(check_tree_committed(root, (target_rel, MODELING_V2_PACKAGE, CATALOG_TESTS_DIR)))
     if commit_policy is not None:

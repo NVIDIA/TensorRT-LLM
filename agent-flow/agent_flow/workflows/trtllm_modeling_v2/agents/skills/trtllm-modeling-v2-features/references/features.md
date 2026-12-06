@@ -6,7 +6,9 @@ How to read this, and what to do when a path below has moved, is in `SKILL.md`.
 Integration node ids are relative to the integration tests' `defs/` directory
 and need the checkpoints its conftest's `llm_models_root` resolves. Every flag named here
 exists in `examples/llm-api/quickstart_advanced.py`, `trtllm-serve`,
-`trtllm-eval` or `trtllm-modeling-v2 gate`.
+`trtllm-eval` or `trtllm-modeling-v2 gate`. The flow's own checks are tests of
+the run (`spec/verification.py`): `e2e` and `boot` run the target's generated
+`accuracy/modeling_v2/<family>/<target>/test_e2e.py` (`checks/e2e.py`).
 
 ## 0. Common machinery
 
@@ -15,10 +17,10 @@ exists in `examples/llm-api/quickstart_advanced.py`, `trtllm-serve`,
   feature units in `features`; configuration `variants` overlay `runtime`,
   `llm_api_options` or `env` on a unit. `task.example.yaml` documents each key,
   `spec/INTAKE.md` says which variant each request needs.
-- **Running one check.** `trtllm-modeling-v2 gate <boot|accuracy|acceptance|serve|disagg>
-  --task task.yaml --unit <unit or variant> --member <m>`; `--mode off` (boot
-  only) runs the stock path; `--tree <dir>` measures a worktree as it is;
-  `--json` prints the verdict.
+- **Running one check.** `trtllm-modeling-v2 gate <test> --task task.yaml --unit <unit or
+  variant> --member <m>` (`e2e`, `boot`, `serve`, `serve_one_rank`, `disagg` or a test of the
+  spec's own); `--reference <dataset>=<score>` judges a benchmark against a score;
+  `--tree <dir>` measures a worktree as it is; `--json` prints the verdict.
 - **What a gate knows of the configuration.** A gate sends the unit's options
   to the engine and does not read back what the engine resolved.
   `modeling_v2="require"` makes the engine raise rather than fall back to its
@@ -94,13 +96,12 @@ and logs "Disabling KV cache block reuse for the hybrid Mamba model".
   `TRTLLM_KV_GUARD_PAGE=nan` (diagnostic only) make a read of a page the
   request does not own visible instead of returning another request's KV.
 
-**Flow proof.** A boot and an acceptance load run the reuse probe
-(`checks/harness/reuse_probe.py`: one prompt sent twice on the same cache,
-pinned to attention-DP rank 0). With reuse on, the gate fails when the second
-response reports zero `cached_tokens`; boot, accuracy and acceptance fail when
-the engine logs that it turned reuse off. A probe that cannot run fails
-nothing. A `reuse` variant with `gates: [accuracy]` runs no probe: report it
-as configured, not verified.
+**Flow proof.** With block reuse enabled, the `generate` dataset calls
+`run_reuse_probe` in `tests/integration/defs/accuracy/modeling_v2/_e2e.py`.
+It sends the same prompt twice with a fresh cache salt, pinning both requests
+to rank 0 under attention DP. Zero `cached_tokens` on the second response
+fails the dataset. A skipped probe or a dataset without `generate` provides
+no evidence of a cache hit.
 
 **Blind spots.** The probe shows that blocks matched, not that the forward
 over the cached prefix is right; that rests on the benchmark, whose few-shot
@@ -227,33 +228,30 @@ two nodes in `accuracy/test_disaggregated_multinode.py`) runs it. A target's
 disaggregation work is the state the transceiver moves. To start one by hand
 while debugging, `examples/disaggregated/README.md`.
 
-**Flow proof.** The `disagg` unit owes only its `disagg` check
-(`checks/disagg.py`; `gate disagg --unit disagg --member <m>`), and the run's
-`task.yaml` says which of two it is. Read `accuracy.disagg` before writing
+**Flow proof.** The `disagg` unit owes only its disaggregated test(s) under
+`verification.disagg` (`checks/disagg.py`; `gate <test> --unit disagg --member <m>`), and the run's
+`task.yaml` says which of two forms each uses. Read `verification.disagg` before writing
 anything.
 
-*It states `config`, `context` and `generation`:* the three files the tree's
+*It states `deployment: {config, context, generation}`:* the three files the tree's
 own disaggregated examples use, and the flow serves that deployment itself. You
 write no test, launcher or server. Each side is one `trtllm-serve` per instance
 with `--server_role` and its side's file as `--config`, as it is but for the
 gate's `modeling_v2: require` (`gates/disagg/disagg.<unit>.<member>/options.<ctx|gen>.yaml`
 is what it ran; nothing of the unit's options is in it), behind
 `trtllm-serve disaggregated -c` with the stated `config`. The gate passes when
-every server and the proxy came up and the unit's benchmark through the proxy is at or
-above the unit's floor. Its verdict names the server that did not come up and
-its log, in the same directory. `gate disagg` submits the job, across nodes too.
+every server and the proxy came up and the test's benchmark through the proxy meets
+`accuracy_core`'s threshold. Its verdict names the server that did not come up and
+its log, in the same directory. `gate e2e --unit disagg` submits the job, across nodes too.
 
-*It states `test`:* the proof is a test the run
-writes beside the tree's own in `accuracy/test_disaggregated_serving.py`
+*It states `pytest`:* the file, class and method must exist before launch. For examples, see
+`accuracy/test_disaggregated_serving.py`
 (`launch_disaggregated_llm` starts both workers and `trtllm-serve
-disaggregated`), named by `accuracy.disagg.test`. The gate runs it from its
-pytest root as CI does, once, at the member the request validates fully. By
-default that is one pytest on one node, with two engines' devices at the
-member's width, at most a node's (`dep4` on a 4-GPU node: write the test for two
-engines of two; `accuracy.disagg.devices` overrides it, per node). When two
-engines do not fit a node, `accuracy.disagg.nodes: N` runs one pytest on each of
-N nodes of one gates allocation (`MV2FLOW_JOB_NODE_RANK/HOSTS/NODES`), one
-engine's devices per node by default, so the gates session must hold N nodes.
+disaggregated`), named by `verification.disagg.<test>.pytest`. The gate runs it from its
+pytest root as CI does. A bare pytest runs one process per allocated node and launches its own
+engines. The gate uses the gates session's GPU capacity to size the job and reserves at least
+two devices across the job by default. Set `devices` and `nodes` to specify the allocation.
+Multi-node tests receive `MV2FLOW_JOB_NODE_RANK/HOSTS/NODES`.
 The gate passes only when every test the node id selects passed on every node:
 a skip (too few devices, no `LLM_MODELS_ROOT`) fails it.
 
@@ -478,9 +476,10 @@ statistics (`numAcceptedTokens`).
   (`--draft_model_dir` for a separate drafter); greedy output with drafting off
   should agree up to near-ties, and acceptance is in the iteration statistics.
 
-**Flow proof.** Features `mtp`, `eagle3`, `dflash` and `dspark` owe the
-acceptance gate (`checks/acceptance.py`; `gate acceptance --unit <feature>
---member <m>`): accepted tokens per iteration, iteration-weighted over the
+**Flow proof.** Features `mtp`, `eagle3`, `dflash` and `dspark` measure
+acceptance in their `e2e` test (the `acceptance` dataset, `checks/acceptance.py`
+for its workload; `gate e2e --unit <feature> --member <m>`): accepted tokens per
+iteration, iteration-weighted over the
 workload (32 prompts and 32 draft iterations by default), in one load. It
 fails at or below 1.0 and under the floor of the unit's `accuracy.acceptance`
 entry (`min_absolute`, or `measured_reference`, with its `floor_source`). A
@@ -517,8 +516,8 @@ a number the run declares: without one, a drafter that accepts little passes.
 - **Flow proof.** Each member's benchmark, or its boot where no benchmark runs
   at it; no gate reads back the widths the engine ran.
 - **Blind spots.** The reuse probe covers attention-DP rank 0 only. With
-  `benchmark_members: <member>` the benchmark runs at that member alone; the
-  other members rest on their boots (`task.example.yaml`).
+  `verification.<feature>.e2e.members: [<member>]` the benchmark runs at that member alone
+  (`task.example.yaml`).
 
 ## 9. Expert-parallel load balancing (EPLB)
 
@@ -580,7 +579,7 @@ weights load.
 
 **Flow proof.** The flow has no `eplb` feature yet. Prove it as a variant that
 sets `llm_api_options.moe_config.load_balancer` at a `dep` member, with
-`modeling_v2: require`, and read the accuracy gate. The engine read-back does
+`modeling_v2: require`, and read its e2e test. The engine read-back does
 not report the registered layers, so the target's own tests carry that.
 
 **Blind spots.**

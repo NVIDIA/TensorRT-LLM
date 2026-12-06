@@ -63,8 +63,8 @@ goal words cannot say.
 | "<feature> smoke" | the feature in `features`, `profile: {<feature>: smoke}`, its members narrowed | |
 | a KV cache dtype list | base `kv_cache_config.dtype: auto`; one variant per other dtype (`llm_api_options.kv_cache_config.dtype`, `gates: [accuracy]`) | |
 | chunked prefill, block reuse | off in core (`runtime.chunked_prefill: false`, `kv_cache_reuse: false`); one `chunked` variant (`gates: [accuracy]`) with a `max_num_tokens` below the benchmark's prompts (e.g. 512 for 8-shot GSM8K) so they are really split, one `reuse` variant with `runtime: {kv_cache_reuse: true}` (the runtime switch decides: `kv_cache_config.enable_block_reuse` alone is overwritten by it), each only when asked (`chunked_prefill`, `prefix_reuse` in `--goal`) | the core configuration is CUDA graphs and the overlap scheduler at TP/TEP/ADP, the KV and SSM caches in the checkpoint's own dtype; every other feature is one variant on core, never combined unless the request names the combination |
-| disagg, the deployment known ("context 2 x DEP4, generation 3 x TEP4") | the three files the tree's own disaggregated examples use: `accuracy.disagg.config` (the proxy's, for `trtllm-serve disaggregated -c`: `context_servers.num_instances`, `generation_servers.num_instances`), `.context` and `.generation` (the LLM-API options a server of that side takes with `--config`: its own layout, limits, transceiver); the servers' environment in `accuracy.disagg.env` (`UCX_TLS` ...) | **the flow serves it**: one `trtllm-serve` per instance behind `trtllm-serve disaggregated`, the disagg unit's benchmark (the tree's own `trtllm-eval` command of it, with the unit's `benchmark_args`) scored through the proxy and held to that unit's anchor. A server gets its side's file as it is (the gate adds `modeling_v2: require`), nothing of the unit's options. The flow reads only the instances and a server's ranks (`tensor_parallel_size` x `pipeline_parallel_size`), one device a rank. It is one job on one node when its ranks fit; else a job across a gates session's nodes, as a wide member's is |
-| disagg, proven by a test of its own | `accuracy.disagg.test`: the node id of the target's disaggregated-serving accuracy test, written beside the tree's own (the tests that serve through `trtllm-serve disaggregated`, configured, set up and launched as they are), with the environment it reads in `accuracy.disagg.env` (`LLM_MODELS_ROOT` ...); it runs once, at the member the request validates fully. Derive sizes it from the checkpoint: **one node** when a context and a generation engine both fit (`accuracy.disagg.devices`, two engines of two on a 4-GPU node), else `accuracy.disagg.nodes` with one engine per node, as the tree's multi-node disaggregated tests place them | boot and accuracy run one aggregated engine and never cross the hop; a multi-node test runs one pytest process per node of one gates allocation (`MV2FLOW_JOB_NODE_RANK/HOSTS/NODES`), so the gates session must hold that many nodes |
+| disagg, the deployment known ("context 2 x DEP4, generation 3 x TEP4") | `verification.disagg.<test>.deployment: {config, context, generation}` (the three files the tree's own disaggregated examples use: `config` for `trtllm-serve disaggregated -c`, `context` and `generation` for each side's `--config`); the servers' environment in `verification.disagg.<test>.env` (`UCX_TLS` ...) | **the flow serves it**: one `trtllm-serve` per instance behind `trtllm-serve disaggregated`, the test's benchmark (the tree's own `trtllm-eval` command of it, with `evaluator_kwargs`) scored through the proxy and held to `accuracy_core`'s hypothesis-test threshold against its references row. A server gets its side's file as it is (the gate adds `modeling_v2: require`), nothing of the unit's options. The flow reads only the instances and a server's ranks (`tensor_parallel_size` x `pipeline_parallel_size`), one device a rank. It is one job on one node when its ranks fit; else a job across a gates session's nodes, as a wide member's is |
+| disagg, proven by a test of its own | `verification.disagg.<test>.pytest`: the node id of the target's disaggregated-serving accuracy test, written beside the tree's own (the tests that serve through `trtllm-serve disaggregated`, configured, set up and launched as they are), with the environment it reads in `verification.disagg.<test>.env` (`LLM_MODELS_ROOT` ...). Derive sizes it from the checkpoint: **one node** when a context and a generation engine both fit (`verification.disagg.<test>.devices`, two engines of two on a 4-GPU node), else `verification.disagg.<test>.nodes` with one engine per node, as the tree's multi-node disaggregated tests place them | boot and accuracy run one aggregated engine and never cross the hop; a multi-node test runs one pytest process per node of one gates allocation (`MV2FLOW_JOB_NODE_RANK/HOSTS/NODES`), so the gates session must hold that many nodes |
 | any other feature (MTP, speculative, offload ...) | name it in `--goal`; `derive.report.md` and `task.example.yaml` say what its unit owes | the same one-variant-per-axis rule applies |
 | workload isl / osl / concurrency | `max_seq_len = isl + osl`; `max_batch_size` >= the concurrency; both are **global totals**: under attention DP each rank serves its share (`max_batch_size / ranks`, rounded up); `max_num_tokens` = isl (or 8192) | |
 
@@ -74,10 +74,10 @@ failed or when a landing's worker names it. Prove each requested feature **once*
 the request validates fully. One check of any kind covers a feature; the delivery report lists
 the checks behind each (`coverage.yaml`):
 
-- A storage or scheduling variant (a KV dtype, `chunked`, `reuse`) takes `gates: [accuracy]`.
-  That gate judges the variant's score against its unit's. No gate reads the dtype, the
-  chunking or the reuse the engine resolved, and such a variant owes no boot. A variant whose
-  gates include `boot` boots at the members of its unit where its benchmark does not run.
+- A storage or scheduling variant (a KV dtype, `chunked`, `reuse`) takes `gates: [accuracy]`:
+  its `e2e` test judges the variant's score against its unit's. No check reads the dtype, the
+  chunking or the reuse the engine resolved. A variant whose gates include `boot` boots at the
+  members of its unit where its benchmark does not run.
 - Members the request scopes to text-only or aggregate take core alone, not the variants.
 - A feature unit runs at one member (`members: {<feature>: [X]}`), and every variant stays on
   `unit: core`. Each feature then has a check that exercises it (disagg its test, multimodal
@@ -85,47 +85,176 @@ the checks behind each (`coverage.yaml`):
   combination, added only when the request names it. A variant of disagg owes nothing.
 - Leave the profile at `standard` unless the request asks.
 
-`--dry-run` journals the contract's checks per unit and variant; past ~30 deserves a second look.
+`--dry-run` journals the contract's checks per unit and variant, and who declared each (the
+flow, the flow changed by the spec, or the spec); past ~30 deserves a second look.
 
-**Disagg: the deployment or a test.** State the deployment whenever the request says how it is
-served: no agent then writes serving or test code, and the check is the same for every model.
-It needs an anchor row for the disagg unit and its benchmark's data where the gates run (`accuracy.dataset_path`
-or the offline caches).
+**Disagg: the deployment or a test.** State `verification.disagg.<test>.deployment` whenever the
+request says how it is served: no agent then writes serving or test code, and the check is the same
+for every model. It needs an anchor row for the disagg unit and its benchmark's data where the gates
+run (`accuracy.dataset_path` or the offline caches); the benchmark runs under `evaluator_kwargs`,
+which reach `trtllm-eval` as flags, and is held to `accuracy_core`'s threshold against its
+references row. The deployment proxy scores text completions. For MMMU, select a multimodal
+benchmark test with `pytest:`.
 
-A `test` is the other way: the run writes it; the flow deploys nothing of its own. Name the node
-id it will have, say in `notes` which task writes it, and give it what it reads in `accuracy.disagg.env`. A test that skips (too few
-devices, a missing model root) fails the gate: set `accuracy.disagg.devices` when it needs more
-than two engines at its member's width.
+`verification.disagg.<test>.pytest` is the other way: the flow deploys nothing of its own and runs
+the named in-tree pytest node. The test file, class and function must already exist in the tree
+before launch (preflight checks `spec.verification.defined`). Give it what it reads in
+`verification.disagg.<test>.env`. A test that skips (too few devices, a missing model root)
+fails the check: set `verification.disagg.<test>.devices` (or `nodes` across nodes) to match the
+engines it starts.
 
 ## 4. Runtime
 
 `cuda_graph: true`, `overlap_scheduler: true`, `chunked_prefill: false`, `kv_cache_reuse: false`
-(the core configuration; chunking and reuse are variants), `--kv_cache_fraction` around 0.7. Every accuracy gate runs a full benchmark with CUDA graphs: eager
+(the core configuration; chunking and reuse are variants), `--kv_cache_fraction` around 0.7. Every e2e test runs a full benchmark with CUDA graphs: eager
 is 10-50x slower and scores a path the target does not serve.
 Run a unit or variant's accuracy eager only on purpose (a short subset, a capture still being
 built), and say so in `notes`; a benchmark you start by hand runs captured too.
 
-## 5. Accuracy and boot
+## 5. Tests, accuracy and boot
 
-- **Protocol.** Score the benchmark (GSM8K by default) as few-shot completion (no
-  `--apply_chat_template`) unless the model only works chat-formatted. A chat-template protocol on
-  a model that reasons first needs `--max_output_length` >= 1024 and its stop strings, or it scores
-  truncation.
-- **Benchmark and score.** Which benchmark, how much of it and how its score is read are the
-  user's to choose. A subset: `benchmark_args: ["--num_samples=200"]` (the floor's standard
-  error uses that count). Another benchmark: `benchmark`, with an anchor row for it. A benchmark
-  whose output is neither lm-eval's `accuracy:` line nor MMLU's weighted average needs
-  `score_pattern` (a regular expression whose first group is the score, on the anchor's scale)
-  and `samples`; without one, its gate quotes the lines that look like a score and fails.
-- **What fails a check.** Nothing generated, or a benchmark under its floor: the golden rule
-  is the benchmark score close to its reference. Kernel entries are judged by their output
-  distribution against their reference (`trtllm-modeling-v2-entry`).
+- **The run's tests.** The flow derives, per unit and variant, an `e2e` test: one engine per
+  member that answers the boot prompts (`generate`), scores the benchmark and, on a
+  speculator, measures its acceptance, run by the target's generated e2e test
+  (`tests/integration/defs/accuracy/modeling_v2/<family>/<target>/test_e2e.py`, from the spec,
+  written and committed by the flow before the first turn; CI runs the same file). Configuration
+  variants with `gates: [boot, accuracy]` get `boot` at members their benchmark skips (ordinary
+  features run `e2e` on every member unless narrowed in `verification.<feature>.e2e.members`, which
+  does not synthesize `boot` on omitted members); the spec's serve gets `serve` (and
+  `serve_one_rank` at delivery), and `disagg` its test. `verification.<feature>.<name>` changes them, flat: an entry named
+  like one of them replaces what it gives (`datasets`, `members`, `stage`, `timeout`, `env`,
+  `serve`, `config`, `evaluator_kwargs`, `extra_checks`) and keeps the rest, `enabled: false`
+  turns it off, and `pytest` swaps in a test of the tree. Any other name is a test of the
+  spec's own and says its `purpose` and `datasets` or `pytest`.
+- **What `e2e` is for.** It is each feature's foundation test: the whole configuration, the
+  full benchmark against its reference, not cut down. It promises no particular path. A path
+  that runs only at some length, shape or switch is a test of its own: sparse attention, for
+  one, skips its indexer while every request is within its TopK budget, which GSM8K's are.
+  Such a test sets what it needs of the engine in `config` (LLM-API options laid over the
+  feature's at the member: `max_seq_len`, `enable_chunked_prefill`, `sparse_attention_config`;
+  not the parallelism or the speculator, which the member and the feature decide; a
+  configuration the run delivers is a variant), its protocol in `evaluator_kwargs` (laid over
+  `accuracy.evaluator_kwargs`: `num_fewshot`, `chat_template_kwargs`), and in `extra_checks`
+  what shows the path ran: the names of functions of the tree, run after its datasets on the
+  same engine. Their contract is `tests/integration/defs/accuracy/modeling_v2/_e2e.py`'s
+  "Extra checks": `f(result)`, the case's result and nothing else, from which a check derives
+  its bar (the engine's options, the checkpoint's config); it sends nothing, fails by
+  `AssertionError` and returns what it saw. A name is looked up in the target's own
+  `extra_checks.py`, beside its generated test, then in the shared `_extra_checks.py` beside
+  the runner (`sparse_topk_exceeded`: a request outgrew the sparse TopK budget); a name both
+  define is refused, and a function starting with `_` is a helper. A check a single target
+  needs goes in its own file, committed before the run. A changed protocol may need a
+  references row of its own.
+- **One measurement runs once.** A test of datasets that another test of the same feature,
+  member and settings measures (and more) takes that test's pass on the same tree.
+- **Stage placement and landing timings.** Keep `landing` lean: every landing check sits in the
+  agent loop when a task claims it, so keep individual `landing` tests in the 5-15 minute tier. Put
+  heavy benchmarks (`gpqa_diamond`, `longbench_v1`, `longbench_v2`), reasoning/thinking runs, and
+  multi-member (`members: all`) custom checks on `stage: delivery`, and combine datasets that share
+  the same feature, member and engine `config` into one test so the model is loaded once.
+  `--dry-run` summarizes the `landing` vs `delivery` check counts, estimates reference run time from
+  the table below, and warns when heavy benchmarks or thinking-mode runs sit at `stage: landing`.
+
+  Reference run times below **exclude model load** (weight load + JIT cache + CUDA graph
+  capture takes ~4-6 min on TEP4/DEP4 and ~8-9 min on TP4 for the ~1T-class MoE anchor; ~1-2
+  min for a ~30B dense model on 1x B200). Measured anchors are from a ~1T-class (~50B active)
+  NVFP4 MoE on 4x GB300 with CUDA graphs and batch 16; `est.` entries scale from their
+  `accuracy_core.py` workload shape:
+
+  | workload / dataset | shape (`accuracy_core.py`) | ~1T-class MoE ref run (excl. load) | suggested `stage` |
+  |---|---|---|---|
+  | module `pytest` (`devices: 1`) | no full-model load | seconds - 1 min | `landing` |
+  | `generate` / `acceptance` | 2-3 / 32 prompts | < 1 min / ~1-3 min (est.) | `landing` |
+  | `json_mode_eval` / `cnn_dailymail` | 100 x 512 / 512 x 100 | ~1-4 min (est.) | `landing` |
+  | `gsm8k` (non-thinking) | 1319 x 256 out | **~4-6 min** (DEP ~4m, TEP/TP ~6m) | `landing` |
+  | `mmlu` / `mmmu` | 4096 x 2 out / 900 x 512 + vision | ~5-15 min (est.) | `landing` at 1 member; `delivery` for `all` |
+  | `gpqa_diamond` | 198 x 32768 out (~1.1M gen tok) | **~20-32 min** (DEP ~20m, TEP/TP ~32m) | `delivery` |
+  | `longbench_v1` / `longbench_v2` | multi-task / 215 x 120k in, 32k out | ~45-60+ min (est.) | `delivery` |
+
+  For a ~30B BF16 dense model on 1x B200, `e2e` (`generate` + `gsm8k`) runs in ~1-2 min
+  excluding load (~3-5 min total). Scale the table up when:
+  - `chat_template_kwargs.enable_thinking: true`: short-output benchmarks expand into long CoT
+    (~5-20x slower) — keep thinking-mode evaluations on `stage: delivery`;
+  - `max_batch_size` is constrained well below 16 (e.g. very long context): run time grows
+    roughly inversely with batch size;
+  - `members: all` multiplies both run time and model-load overhead by the member count.
+- **Complete test-configuration key reference (`accuracy` and `verification`).** Test settings are
+  split into run-wide defaults under `accuracy` and per-feature, per-test entries under
+  `verification.<feature>.<test>`.
+
+  `accuracy` keys (run-wide defaults; several also accept `{default: ..., <unit>: ...}`):
+
+  | key | meaning |
+  |---|---|
+  | `model_key` | HF model id (`org/model`) keying the references YAML row (flat or per unit) |
+  | `reference_yaml` | optional path to the references YAML (default `tests/integration/defs/accuracy/references/<dataset>.yaml`) |
+  | `discriminators` | row tags matched by `accuracy_core` (`dtype`, `quant_algo`, `kv_cache_quant_algo`, `spec_dec_algo`, `extra_acc_spec`) |
+  | `dataset_path` | optional local dataset directory passed to offline evaluation |
+  | `llm_api_options` | engine options YAML file path (flat or `{default: ..., <unit>: ...}`; inline dict overlays live under `variants.<v>.llm_api_options` or `verification.<f>.<t>.config`) |
+  | `max_seq_len` | engine `max_seq_len` limit for e2e tests |
+  | `max_batch_size` | global `max_batch_size` limit for e2e tests (split per attention-DP rank) |
+  | `evaluator_kwargs` | default `accuracy_core` / `trtllm-eval` protocol (`apply_chat_template`, `chat_template_kwargs`, ...) |
+  | `boot` | default `generate` prompt workload (`prompts`, `prompts_file`, `max_tokens`) |
+  | `acceptance` | speculator `acceptance` workload and floor (`min_absolute`, `measured_reference`, `floor_source`, ...) |
+  | `anchor` | `recorded` (references row) or `relative` (variant judged against its unit's score) |
+
+  `verification.<feature>.<test>` keys (per-test overrides or custom tests):
+
+  | key | meaning |
+  |---|---|
+  | `purpose` | what this test proves and what passing means (required on custom tests) |
+  | `datasets` | ordered catalog list run on one engine (`generate`, `acceptance`, and `accuracy_core` benchmarks) |
+  | `pytest` | repo-relative pytest node id(s) to run from their pytest root |
+  | `deployment` | disaggregated serving files `{config, context, generation}` served by the flow |
+  | `serve` | `true` to send `generate` prompts through `trtllm-serve` instead of in-process `LLM` |
+  | `prompt` | custom prompt for a `serve` test (overrides `accuracy.boot`) |
+  | `max_tokens` | max generated tokens for a `serve` test |
+  | `members` | member name, list of members, or `all` (runs once per member) |
+  | `devices` | per-node GPU count for a single-process module / disagg `pytest` test |
+  | `nodes` | node count for per-node gang `pytest` mode (one pytest process per node) |
+  | `stage` | `landing` (default: runs when claimed or at end of work) or `delivery` (runs after work finishes) |
+  | `timeout` | per-member / per-node timeout in seconds (defaults: `14400` for flow `e2e`/`boot`, `1800` for `serve`, `7200` for `deployment`, `3600` for custom tests) |
+  | `env` | extra environment variables for this test |
+  | `enabled` | `false` to drop a flow-derived test; `true` to enable `serve` / `serve_one_rank` |
+  | `config` | per-test LLM-API options laid over the feature's options (`max_seq_len`, `enable_chunked_prefill`, ...) |
+  | `evaluator_kwargs` | per-test protocol laid over `accuracy.evaluator_kwargs` |
+  | `extra_checks` | post-dataset assertion function names (`f(result)`) in target `extra_checks.py` or shared `_extra_checks.py` |
+- **The catalog.** `generate` (the boot prompts), `acceptance` (a speculator's acceptance length),
+  and the `accuracy_core` benchmarks by their references file: `gsm8k`, `mmlu`,
+  `gpqa_diamond`, `mmmu`, `cnn_dailymail`, `json_mode_eval`, `longbench_v1`, `longbench_v2`.
+  One test's datasets run in order on one load of the engine; another stage is another test.
+  Another evaluation is a test of the tree, named with `pytest`, written to the tree's own
+  harness (`accuracy_core.py`, its references).
+- **Protocol.** Score the benchmark (GSM8K by default) under the protocol its references row was
+  measured under: few-shot completion, or for a model that only works chat-formatted
+  `accuracy.evaluator_kwargs` (accuracy_core's `extra_evaluator_kwargs`, as the tree's own test
+  of the model passes them: `{apply_chat_template: true, fewshot_as_multiturn: true,
+  chat_template_kwargs: {enable_thinking: false}}` for a thinking model scored without
+  thinking). The task's sizes are `accuracy_core.py`'s (for GSM8K, 1319 questions, 4096 input
+  and 256 output tokens, seed 0).
+- **What fails a check.** Nothing generated, a benchmark under `accuracy_core`'s hypothesis
+  test against its references row, or an acceptance at or below 1.0 or under its floor: the
+  golden rule is the benchmark score close to its reference. Kernel entries are judged by
+  their output distribution against their reference (`trtllm-modeling-v2-entry`).
+- **Tests of the tree.** `pytest` names repository-relative node ids (or a list). A whole-model
+  test says `members` (a member, a list, or `all`): it runs once per member and reads that
+  member's configuration from `MV2FLOW_LLM_OPTIONS` (a YAML of LLM-API options) and
+  `MV2FLOW_MODEL`, with `MV2FLOW_FEATURE` and `MV2FLOW_MEMBER`; `{member}` in the node id stands
+  for the member. A module test says `devices` (default 1) and runs once. `stage` is `landing`
+  (the default: when a landing names it) or `delivery` (once the work is done); `timeout` is per
+  member and node, default 3600 seconds; `env` adds variables. The test must be in the tree
+  before launch (preflight reads its file, class and function); it passes when every test it
+  selects passed, and a skip fails it.
 - **Drafting floors.** A unit's `accuracy.acceptance` entry holds its own drafter; a later
   unit that runs the same drafter (`features: [mtp, multimodal]`) is held to the entry of the
   speculator it builds on unless it has its own, then to `default`.
-- **Anchors.** Each unit's anchor is a row of `reference_yaml` under `accuracy.model_key`, which
-  the spec states (`org/model`; the checkpoint path's last two components are no model's name):
-  the user's score, else the reference implementation's (HuggingFace `transformers`, where it
+- **Anchors.** Each unit's anchor is a row of its benchmark's references file
+  (`tests/integration/defs/accuracy/references/<dataset>.yaml`, `reference_yaml`) under
+  `accuracy.model_key`, which the spec states (`org/model`; the checkpoint path's last two
+  components are no model's name), and `accuracy_core` picks the row the engine's
+  configuration names (dtype, quantization, KV-cache quantization, speculation); the spec's
+  `discriminators` say the same for preflight. Its score is
+  the user's, else the reference implementation's (HuggingFace `transformers`, where it
   runs the checkpoint natively), else an earlier run's. Without any, record a **low
   placeholder** (e.g. 10 on GSM8K, in percent): it lets a working target integrate and catches an
   engine that answers nothing. The first benchmark that passes on the placeholder at a member
@@ -133,21 +262,21 @@ built), and say so in `notes`; a benchmark you start by hand runs captured too.
   unit at that member is held to it, as a variant is to its unit's score. Commit the row to the
   run's branch: each check measures a snapshot of a commit and reads its anchor table there, and
   preflight refuses an uncommitted one.
-- **Datasets.** Staged from preflight on, beside the first turns: the spec's
+- **Staging.** A benchmark's dataset is staged from preflight on, beside the first turns: the spec's
   `accuracy.dataset_path`, else the copy under `$LLM_MODELS_ROOT/datasets/` (where the tree's
-  `accuracy_core.py` reads it), else a download into the workspace. A gate waits for one being
-  staged and runs as before without one that could not be; `datasets/status.json` says which.
-  The benchmark itself is the tree's (`trtllm-eval` runs the task `accuracy_core.py` defines: for
-  GSM8K, 1319 questions, 4096 input and 256 output tokens, seed 0).
+  `accuracy_core.py` reads it), else a download into the workspace. A check waits for one being
+  staged, and reads it through a models root that holds it; one that could not be staged runs
+  as before without it; `datasets/status.json` says which.
 - **Variant anchors.** A configuration variant that names no row of its own (`discriminators`,
-  `reference_yaml`, `model_key`, `benchmark`) is judged against its unit's own score at the same
+  `reference_yaml`, `model_key`) is judged against its unit's own score at the same
   member, on the same target (`anchor: relative`): a KV dtype against `auto`, the chunked variant
-  against the unchunked engine. Its floor allows for the error of both scores. A variant that
+  against the unchunked engine (its first benchmark; `accuracy_core`'s test allows for the
+  error of both scores). A variant that
   names a row of its own is judged against that row (its `discriminators` are layered over the
   unit's).
-- **Boot prompts.** Two or three short prompts. Boot and serve require an answer, not a
-  word in it: an answer cut at `max_tokens` passes, and whether it is right is the
-  benchmark's to judge.
+- **Boot prompts.** Two or three short prompts (`accuracy.boot`). The `generate` dataset and
+  serve require an answer, not a word in it: an answer cut at `max_tokens` passes, and whether
+  it is right is the benchmark's to judge.
 
 ## 6. Environment
 

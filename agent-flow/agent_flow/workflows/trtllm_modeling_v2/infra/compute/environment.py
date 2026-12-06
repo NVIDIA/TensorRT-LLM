@@ -22,6 +22,7 @@ from . import SPOOLCTL_PATH, steps
 from .scheduler import SpoolPaths
 from .server_runtime import MULTI_TASK_SLURM_VARS, rank_launch
 from .sessions import (
+    GATE_ROLES,
     MERGED_ENV_VARS,
     SessionSpec,
     describe_sessions,
@@ -378,11 +379,14 @@ def shares_allocation_with_spool(env: "RunEnvironment") -> str | None:
 
 
 def gpus_per_node(data: Mapping[str, Any]) -> int | None:
-    """The most devices one node of the run holds: ``environment`` or one of its sessions."""
+    """The largest per-node capacity among sessions that execute checks."""
     env = data.get("environment") or {}
-    sizes = [env.get("gpus_per_node")] + [
-        s.get("gpus_per_node") for s in env.get("sessions") or () if isinstance(s, Mapping)
-    ]
+    default = env.get("gpus_per_node")
+    sizes = [
+        session.get("gpus_per_node", default)
+        for session in env.get("sessions") or ()
+        if isinstance(session, Mapping) and session.get("role", "any") in GATE_ROLES
+    ] or [default]
     sizes = [s for s in sizes if isinstance(s, int) and not isinstance(s, bool) and s > 0]
     return max(sizes) if sizes else None
 
