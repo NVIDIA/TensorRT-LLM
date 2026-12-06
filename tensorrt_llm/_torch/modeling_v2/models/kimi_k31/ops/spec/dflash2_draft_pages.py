@@ -39,6 +39,10 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.attention.dsa_prefill_share import (
     disagg_role,
 )
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dspark_config import (
+    dspark_draft_window,
+    is_standalone_dspark,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.ssm.unified_draft_cache import (
     DraftHistoryUpdate,
     StandaloneDraftHistory,
@@ -91,11 +95,14 @@ def dflash2_drafter_config(checkpoint: str):
 
 
 def dflash2_draft_window(spec_config) -> Optional[int]:
-    """The sliding window of the DFlash2 MLA drafter ``spec_config`` names, or None.
+    """The sliding window of the drafter ``spec_config`` names, or None.
 
-    :func:`dflash2_sliding_window` of the drafter's config: the window the KV cache manager
+    :func:`dflash2_sliding_window` of a DFlash2 MLA drafter's config, or the causal window of a
+    standalone DSpark drafter (``ops/spec/dspark_config``): the window the KV cache manager
     keeps of the drafter's context. None for any other speculative config.
     """
+    if is_standalone_dspark(spec_config):
+        return dspark_draft_window(spec_config)
     if spec_config is None or not spec_config.spec_dec_mode.is_dflash():
         return None
     checkpoint = getattr(spec_config, "speculative_model", None)
@@ -105,14 +112,15 @@ def dflash2_draft_window(spec_config) -> Optional[int]:
 
 
 def dflash2_context_kv_only(spec_config) -> bool:
-    """Whether this server builds a context-only DFlash drafter (``context_kv_only``).
+    """Whether this server builds a context-only drafter (``context_kv_only``), DFlash2 or
+    standalone DSpark.
 
     A disaggregated context server (:func:`disagg_role` ``context``) never drafts: its drafter
     only builds the prompt's context latents, which the draft pages carry to the generation server.
     """
     return (
         spec_config is not None
-        and spec_config.spec_dec_mode.is_dflash()
+        and (spec_config.spec_dec_mode.is_dflash() or is_standalone_dspark(spec_config))
         and disagg_role() == "context"
     )
 
