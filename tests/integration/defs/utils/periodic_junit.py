@@ -318,6 +318,9 @@ class PeriodicJUnitXML:
         # LogXML will be created only when generating reports
         self.logxml: Optional[LogXML] = None
         self.config = None
+        self._termination_signal: Optional[int] = None
+        self._session: Optional[pytest.Session] = None
+        self._session_finishing = False
 
         # Seconds spent on per-test report files, summarized at session end.
         self._file_io_seconds = {
@@ -455,8 +458,26 @@ class PeriodicJUnitXML:
                 except Exception as e:
                     self._log_warning(f"Error generating periodic report: {e}")
 
-    def pytest_sessionfinish(self):
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_sessionstart(self, session):
+        self._session = session
+        self._session_finishing = False
+        outcome = yield
+        if self._termination_signal is not None:
+            outcome.force_exception(
+                pytest.exit.Exception("Test session interrupted",
+                                      returncode=128 +
+                                      self._termination_signal))
+
+    def pytest_unconfigure(self):
+        self.config = None
+        self._session = None
+
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_sessionfinish(self, session):
         """Generate final report at session end."""
+        self._session_finishing = True
+        yield
         self._cancel_hang_timer()
         try:
             self._generate_report(is_final=True)
@@ -471,6 +492,8 @@ class PeriodicJUnitXML:
             f"report writes {io_seconds['report_write']:.1f}s "
             f"(XML serialization {io_seconds['report_serialize']:.1f}s), "
             f"unfinished-list clears {io_seconds['unfinished_clear']:.1f}s")
+        if self._termination_signal is not None:
+            session.exitstatus = 128 + self._termination_signal
 
     def _process_pending_reports(self):
         """Process all pending reports through LogXML (lightweight mode only)."""
@@ -765,7 +788,17 @@ class PeriodicJUnitXML:
 
         def signal_handler(signum, frame):
             """Handle interrupt signals by saving current progress before exit."""
+            signal.signal(signum, signal.SIG_DFL)
+            if self.config is None or self._termination_signal is not None:
+                os.kill(os.getpid(), signum)
+                return
             signal_name = signal.Signals(signum).name
+            self._termination_signal = signum
+            if self._session is not None:
+                self._session.shouldstop = f"Received {signal_name}"
+                self._session.exitstatus = 128 + signum
+            if self._session_finishing:
+                return
             self._log_warning(
                 f"\n\nReceived {signal_name} signal. Saving test results before exit..."
             )
@@ -800,14 +833,14 @@ class PeriodicJUnitXML:
                 self._log_warning(
                     f"Failed to save results on interruption: {e}")
 
-            # Re-raise the signal to continue normal termination
-            signal.signal(signum, signal.SIG_DFL)
-            os.kill(os.getpid(), signum)
+            if self._session is None:
+                pytest.exit(f"Received {signal_name}", returncode=128 + signum)
+            raise KeyboardInterrupt
 
         # Register handlers for common interrupt signals
         try:
-            signal.signal(signal.SIGINT, signal_handler)  # Ctrl+C
-            signal.signal(signal.SIGTERM, signal_handler)  # Termination signal
+            signal.signal(signal.SIGINT, signal_handler)
+            signal.signal(signal.SIGTERM, signal_handler)
             self._log_info(
                 "Registered signal handlers for graceful shutdown (SIGINT, SIGTERM)"
             )
