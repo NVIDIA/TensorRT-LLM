@@ -321,6 +321,7 @@ def _route_tables_kernel(
     MAX_CTAS_PER_EXPERT: tl.constexpr,
     USE_PDL: tl.constexpr,
     QUANT_H: tl.constexpr = 0,
+    FILL_PADDING: tl.constexpr = True,
 ):
     """One program per token: top-k of its router logits (reduceTopK order),
     the calcSoftmax renormalization, and the token's rows in the local experts'
@@ -363,6 +364,7 @@ def _route_tables_kernel(
             NLP,
             EXPANDED_PAD,
             MAX_CTAS_PER_EXPERT,
+            FILL_PADDING,
         )
     if USE_PDL:
         tl.debug_barrier()
@@ -394,6 +396,7 @@ def _route_token(
     NLP: tl.constexpr,
     EXPANDED_PAD: tl.constexpr,
     MAX_CTAS_PER_EXPERT: tl.constexpr,
+    FILL_PADDING: tl.constexpr = True,
 ):
     """The per-token route + tables work of one program (see
     _route_tables_kernel)."""
@@ -476,6 +479,13 @@ def _route_token(
             tl.store(
                 cta_limit_ptr + cta, tl.minimum((cta + 1) * TILE, offs * TILE + count), mask=has
             )
+        if FILL_PADDING:
+            last_cta = offs + num_cta - 1
+            pad_start = offs * TILE + count
+            has_last = expert & (num_cta > 0)
+            for p in tl.static_range(TILE):
+                idx = last_cta * TILE + p
+                tl.store(p2t_ptr + idx, -1, mask=has_last & (idx >= pad_start))
         total = tl.sum(num_cta, axis=0)
         tl.store(num_ctas_ptr, total)
         tl.store(num_padded_ptr, total * TILE)
@@ -535,6 +545,7 @@ class RouteTables:
         flat: Optional[torch.Tensor] = None,
         x: Optional[torch.Tensor] = None,
         global_scale: Optional[torch.Tensor] = None,
+        fill_padding: bool = True,
     ):
         """(ids, wts, *tables) for the local experts [local_start, local_start +
         num_local), the tables in ``flat`` (allocated when None). x / global_scale:
@@ -590,6 +601,7 @@ class RouteTables:
             MAX_CTAS_PER_EXPERT=triton.cdiv(ROUTER_MAX_TOKENS, tile),
             USE_PDL=use_pdl,
             QUANT_H=x.shape[1] if quant else 0,
+            FILL_PADDING=fill_padding,
             num_warps=_ROUTE_WARPS,
             launch_pdl=use_pdl,
         )
@@ -611,8 +623,9 @@ def _fused_front_compile(
     top_k: int,
     a_stride: int,
     use_pdl: bool,
+    fill_padding: bool = True,
 ):
-    key = (m, k, n, k_warps, num_local, tile, top_k, a_stride, use_pdl)
+    key = (m, k, n, k_warps, num_local, tile, top_k, a_stride, use_pdl, fill_padding)
     fn = _FUSED_FRONT_COMPILED.get(key)
     if fn is None:
         if torch.cuda.is_current_stream_capturing():
@@ -634,6 +647,7 @@ def _fused_front_compile(
             num_local=num_local,
             tile=tile,
             a_stride=a_stride,
+            fill_padding=fill_padding,
         )
         dev = torch.device("cuda")
         a16 = _row_view(m, k, a_stride, torch.bfloat16, dev)
@@ -703,6 +717,7 @@ class FusedFront:
         num_local: int,
         top_k: int,
         k_warps: int,
+        fill_padding: bool = True,
     ):
         """(logits [m, E] bf16, xq [m, H/2] u8, xsf [m, H/16] u8, ids [m, K] int32, bf16 weights [m, K]) with the
         tables written into ``flat`` (prerouted_table_views layout for (m, top_k, num_local, tile)); None when the
@@ -712,7 +727,16 @@ class FusedFront:
         assert flat.dtype == torch.int32 and flat.is_contiguous()
         assert flat.numel() >= sum(prerouted_table_sizes(m, top_k, num_local, tile))
         compiled = _fused_front_compile(
-            m, k, n, k_warps, num_local, tile, top_k, x.stride(0), get_env_enable_pdl()
+            m,
+            k,
+            n,
+            k_warps,
+            num_local,
+            tile,
+            top_k,
+            x.stride(0),
+            get_env_enable_pdl(),
+            fill_padding,
         )
         if compiled is None:
             return None
@@ -759,8 +783,9 @@ def _route_front_compile(
     a_stride: int,
     use_pdl: bool,
     lean: bool = False,
+    fill_padding: bool = True,
 ):
-    key = (m, k, n, num_local, tile, top_k, a_stride, use_pdl, lean)
+    key = (m, k, n, num_local, tile, top_k, a_stride, use_pdl, lean, fill_padding)
     if key in _ROUTE_FRONT_COMPILED:
         return _ROUTE_FRONT_COMPILED[key]  # None: the kernel does not take this shape
     if torch.cuda.is_current_stream_capturing():
@@ -794,7 +819,7 @@ def _route_front_compile(
     if not MoeRouteFrontKernel.supports(**config):
         _ROUTE_FRONT_COMPILED[key] = None
         return None
-    kernel = MoeRouteFrontKernel(use_pdl=use_pdl, **config)
+    kernel = MoeRouteFrontKernel(use_pdl=use_pdl, fill_padding=fill_padding, **config)
     z = cutlass.Int64(0)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     fn = (cute.compile(kernel, z, z, z, z, z, z, z, z, cutlass.Int32(0), stream), kernel.ctas)
@@ -940,7 +965,13 @@ class RouteFront:
         self.lean = lean
 
     def compiled(
-        self, x: torch.Tensor, n: int, tile: int, num_local: int, top_k: int
+        self,
+        x: torch.Tensor,
+        n: int,
+        tile: int,
+        num_local: int,
+        top_k: int,
+        fill_padding: bool = True,
     ) -> Optional[Tuple[Callable[..., None], Any]]:
         """The compiled launch for this call, or None when the kernel does not take it (checked before the router
         GEMM runs, so the caller can still take the stock path)."""
@@ -948,7 +979,16 @@ class RouteFront:
         if m > ROUTE_FRONT_MAX_TOKENS or x.stride(0) % 8 or x.data_ptr() % 16:
             return None
         return _route_front_compile(
-            m, k, n, num_local, tile, top_k, x.stride(0), get_env_enable_pdl(), self.lean
+            m,
+            k,
+            n,
+            num_local,
+            tile,
+            top_k,
+            x.stride(0),
+            get_env_enable_pdl(),
+            self.lean,
+            fill_padding,
         )
 
     def __call__(
@@ -1079,6 +1119,7 @@ class FrontRunner(TunableRunner):
         top_k: int,
         tile_of,
         do_finalize: bool = True,
+        fill_padding: bool = True,
     ):
         self.front = front
         self.gate = gate
@@ -1087,6 +1128,7 @@ class FrontRunner(TunableRunner):
         self.top_k = top_k
         self.tile_of = tile_of
         self.do_finalize = do_finalize
+        self.fill_padding = bool(fill_padding)
 
     def unique_id(self):
         # tile_of(m) is the MoE tactic of calls with this do_finalize, which the tactics offered depend on.
@@ -1096,6 +1138,7 @@ class FrontRunner(TunableRunner):
             self.top_k,
             self.front.fused_only,
             self.do_finalize,
+            self.fill_padding,
         )
 
     def get_valid_tactics(self, inputs, profile, **kwargs):
@@ -1130,7 +1173,9 @@ class FrontRunner(TunableRunner):
         )
         args = (tile, self.local_start, self.num_local, self.top_k)
         if tactic > 0:
-            out = self.front.fused(x, self.gate.weight, gs, flat, *args, tactic)
+            out = self.front.fused(
+                x, self.gate.weight, gs, flat, *args, tactic, fill_padding=self.fill_padding
+            )
             if out is not None:
                 return out
         logits = self.gate(x)
@@ -1143,6 +1188,7 @@ class FrontRunner(TunableRunner):
             flat=flat,
             x=x,
             global_scale=gs,
+            fill_padding=self.fill_padding,
         )
         return logits, xq, xsf, ids, wts
 
@@ -1192,6 +1238,7 @@ class DecodeFront:
         # Per token count: whether an un-finalized call routes in the decode MoE engine (decode_moe.engine_routes),
         # once the backend's engine state exists (everything else it reads is fixed per layer).
         self._engine_route_rows = {}
+        self._engine_rows = {}
 
     def set_expert_prefetch(self, prefetch: "ExpertL2Prefetch", layer_idx: int) -> None:
         self._expert_prefetch = (prefetch, layer_idx)
@@ -1241,20 +1288,45 @@ class DecodeFront:
             self._tables[(m, tile)] = flat
         return flat
 
+    def _uses_engine(
+        self,
+        backend: "TRTLLMGenFp4BlockScaleBase",
+        m: int,
+        top_k: int,
+        do_finalize: bool,
+        output: Optional[torch.Tensor] = None,
+    ) -> bool:
+        """Whether this pre-routed call takes ``DecodeKernel.ENGINE`` (which reads only valid rows)."""
+        if (
+            do_finalize
+            or output is not None
+            or getattr(backend, "decode_engine_state", None) is None
+        ):
+            return False
+        uses = self._engine_rows.get(m)
+        if uses is None:
+            from .decode_moe import backend_takes_engine
+
+            uses = backend_takes_engine(backend, m, top_k, do_finalize=False, output=None)
+            self._engine_rows[m] = uses
+        return uses
+
     def _front_runner(
         self, gate: torch.nn.Module, moe: "ConfigurableMoE", do_finalize: bool
     ) -> FrontRunner:
         backend = moe.backend
+        top_k = moe.routing_method.experts_per_token
         return FrontRunner(
             self,
             gate,
             backend.expert_size_per_partition,
             backend.slot_start,
-            moe.routing_method.experts_per_token,
+            top_k,
             lambda m: (
                 t[0] if (t := self._moe_tactic(backend, m, do_finalize)) is not None else None
             ),
             do_finalize,
+            fill_padding=not self._uses_engine(backend, 1, top_k, do_finalize),
         )
 
     def _front_tactic(
@@ -1336,6 +1408,10 @@ class DecodeFront:
         local_start, num_local = backend.slot_start, backend.expert_size_per_partition
         flat = self._table_buffer(m, top_k, num_local, tile, x.device)
         gs = backend.fc31_input_scale
+        fill_padding = not self._uses_engine(
+            backend, m, top_k, do_finalize, moe_kwargs.get("output")
+        )
+        fill_kw = {} if fill_padding else {"fill_padding": False}
         candidates = None
         if route_front:
             routed = None
@@ -1347,7 +1423,14 @@ class DecodeFront:
                 ids = torch.empty((m, top_k), dtype=torch.int32, device=x.device)
                 wts = torch.empty((m, top_k), dtype=torch.bfloat16, device=x.device)
             else:
-                fn = self.route_front.compiled(x, gate.weight.shape[0], tile, num_local, top_k)
+                fn = self.route_front.compiled(
+                    x,
+                    gate.weight.shape[0],
+                    tile,
+                    num_local,
+                    top_k,
+                    **fill_kw,
+                )
                 if fn is None:
                     return None
                 logits = None
@@ -1368,7 +1451,16 @@ class DecodeFront:
             )
             if k_warps:
                 fused = self.fused(
-                    x, gate.weight, gs, flat, tile, local_start, num_local, top_k, k_warps
+                    x,
+                    gate.weight,
+                    gs,
+                    flat,
+                    tile,
+                    local_start,
+                    num_local,
+                    top_k,
+                    k_warps,
+                    **fill_kw,
                 )
             if fused is not None:
                 logits, xq, xsf, ids, wts = fused
@@ -1376,11 +1468,27 @@ class DecodeFront:
                 # The route + tables launch also quantizes x, so no launch is added.
                 logits = gate(x)
                 ids, wts, *_, xq, xsf = self.route(
-                    logits, top_k, local_start, num_local, tile, flat=flat, x=x, global_scale=gs
+                    logits,
+                    top_k,
+                    local_start,
+                    num_local,
+                    tile,
+                    flat=flat,
+                    x=x,
+                    global_scale=gs,
+                    **fill_kw,
                 )
             else:
                 logits, xq, xsf = self.router_gemm(x, gate.weight, gs)
-                ids, wts, *_ = self.route(logits, top_k, local_start, num_local, tile, flat=flat)
+                ids, wts, *_ = self.route(
+                    logits,
+                    top_k,
+                    local_start,
+                    num_local,
+                    tile,
+                    flat=flat,
+                    **fill_kw,
+                )
         x_in = Fp4QuantizedTensor(xq, xsf, is_sf_swizzled=False)
         out = moe(
             x_in,
