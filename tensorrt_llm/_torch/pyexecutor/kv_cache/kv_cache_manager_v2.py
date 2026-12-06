@@ -48,6 +48,7 @@ from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLay
 from tensorrt_llm._torch.distributed.communicator import Distributed, ReduceOp
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
 from tensorrt_llm._torch.model_config import _get_kv_cache_layer_specs
+from tensorrt_llm._torch.pyexecutor.numa_pinned import numa_pinned_zeros
 from tensorrt_llm._torch.utils import helix_local_len, maybe_compile
 from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError, RestoreMode
 from tensorrt_llm._utils import (
@@ -4342,15 +4343,14 @@ class KVCacheManagerV2(BaseResourceManager):
         # does not index a tensor per request (see get_batch_cache_indices*).
         self._index_scale_ints: List[int] = self.index_scales.tolist()
 
-        # Keep unused block offsets as safe block index 0.
-        self.host_kv_cache_block_offsets = torch.zeros(
+        # Keep unused block offsets as safe block index 0, best-effort pinned on the GPU's NUMA node.
+        self.host_kv_cache_block_offsets = numa_pinned_zeros(
             self.num_pools,
             index_mapper_capacity * self.max_beam_width,
             2,  # key and value
             self.max_blocks_per_seq,
             dtype=torch.int32,
             pin_memory=prefer_pinned(),
-            device="cpu",
         )
         self._prepare_page_table_materializer(index_mapper_capacity)
         if self._use_per_layer_page_tables:
