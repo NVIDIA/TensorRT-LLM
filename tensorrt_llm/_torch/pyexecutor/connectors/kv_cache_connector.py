@@ -519,6 +519,25 @@ class KvCacheConnectorScheduler(ABC):
             Whether the tokens will be loaded asynchronously.
         """
 
+    def probe_num_matched_tokens(
+        self, request: LlmRequest, num_computed_tokens: int
+    ) -> Optional[int]:
+        """Estimate what ``get_num_new_matched_tokens`` would offer, without its effects.
+
+        Used to rank queued context requests, so it may run long before the
+        request's own query, or for a request that is never queried. It may
+        renew the store's read lease (TTL) on the keys it finds, but must not
+        start a transfer, record an offer, or lower what a later query offers.
+        The KV cache V2 scheduler's store-aware ranking, context fill and
+        store lease touch use it; with this base implementation (None) they
+        stay inert.
+
+        Returns:
+            Tokens beyond ``num_computed_tokens`` the connector could supply
+            now, or None when it cannot tell without querying.
+        """
+        return None
+
     def reserve_prefix(
         self, request: LlmRequest, num_computed_tokens: int, reservation_id: int
     ) -> Tuple[int, bool]:
@@ -876,6 +895,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         scheduler: Optional[KvCacheConnectorScheduler],
         *,
         enable_attention_dp: bool = False,
+        context_only: bool = False,
         speculative_prefill_only: bool = False,
     ) -> None:
         """Bind the connector halves and the modes they run in.
@@ -913,6 +933,9 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         #: because this disables most of the per-request path, which is too
         #: much to infer from a merely truthy value.
         self.capacity_only = worker.capacity_only is True
+        #: The server runs context phases only (a disaggregated context server);
+        #: see `KvCacheConnectorConfig.context_only`.
+        self.context_only = context_only is True
         #: See `KvCacheConnectorWorker.reports_failed_loads`. Compared against
         #: True like `capacity_only`, and off for a role that loads nothing.
         self.reports_failed_loads = worker.reports_failed_loads is True and not self.capacity_only
@@ -1312,6 +1335,32 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         finished = self._finished_load_terminations
         self._finished_load_terminations = []
         return finished
+
+    def probe_num_matched_tokens(
+        self, request: LlmRequest, num_computed_tokens: int
+    ) -> Optional[int]:
+        """The leader's side-effect-free estimate of a request's connector prefix.
+
+        See `KvCacheConnectorScheduler.probe_num_matched_tokens`. Without
+        attention DP this is a leader broadcast, so every tensor-parallel rank
+        must call it for the same requests in the same order. A leader-side
+        failure answers None rather than raising: raising on the leader alone
+        would leave the other ranks waiting in the broadcast.
+        """
+        if (self.enable_attention_dp and request.is_dummy_request) or self.capacity_only:
+            return None
+
+        def probe() -> Optional[int]:
+            try:
+                return self.scheduler.probe_num_matched_tokens(request, num_computed_tokens)
+            except Exception as error:  # noqa: BLE001 - see the docstring
+                logger.warning(
+                    f"KV connector prefix probe failed for request {request.request_id}; "
+                    f"ranking it on the local cache only: {type(error).__name__}: {error}"
+                )
+                return None
+
+        return self._run_on_leader(probe)
 
     def query_num_new_matched_tokens(
         self, request: LlmRequest, num_computed_tokens: int

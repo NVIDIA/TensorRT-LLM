@@ -32,6 +32,7 @@ from tensorrt_llm.tensorrt_llm_transfer_agent_binding import (
 from tensorrt_llm.tensorrt_llm_transfer_agent_binding import TransferStatus as CppTransferStatus
 
 from ..base.agent import BaseTransferAgent, RegMemoryDescs, TransferRequest, TransferStatus
+from .bounce_knobs import effective_agent_bounce_params
 
 
 class BindingsNixlTransferStatus(TransferStatus):
@@ -167,6 +168,7 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
 
         # Bounce config stays OUT of backend_params: backend_params is forwarded verbatim to the
         # NIXL backend plugin, while the bounce knobs ride their own BaseAgentConfig fields.
+        agent_bounce_params = effective_agent_bounce_params(agent_bounce_params)
         config = BaseAgentConfig(
             name,
             use_prog_thread,
@@ -232,6 +234,14 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
     def bounce_enabled(self) -> bool:
         """Whether the NIXL bounce v2 fast path is active on this agent."""
         return self._cpp_agent.bounce_enabled
+
+    def set_scatter_order_stream(self, stream_handle: int) -> bool:
+        """Order bounce receive scatters on the CUDA stream ``stream_handle`` (0 = private streams).
+
+        Returns whether the stream is in effect (False when bounce is inactive, the
+        ``scatter_on_order_stream`` knob is off, or the stream is on another device).
+        """
+        return bool(self._cpp_agent.set_scatter_order_stream(int(stream_handle)))
 
     @property
     def bounce_submit_count(self) -> int:

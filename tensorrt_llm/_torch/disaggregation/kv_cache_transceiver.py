@@ -128,7 +128,9 @@ def create_kv_cache_transceiver(
     kv_cache_manager: KVCacheManager | KVCacheManagerV2,
     attention_type: AttentionTypeCpp,
     cache_transceiver_config: CacheTransceiverConfig,
-    mamba_cache_manager: Optional[BaseMambaCacheManager] = None
+    mamba_cache_manager: Optional[BaseMambaCacheManager] = None,
+    draft_kv_cache_manager: Optional[KVCacheManagerV2] = None,
+    draft_ctx_owner: Optional[Any] = None,
 ) -> Optional["KvCacheTransceiver"]:
     resolve_cache_transceiver_config(cache_transceiver_config)
     lifecycle_policy = getenv(_KV_LIFECYCLE_ENFORCEMENT_ENV)
@@ -230,8 +232,13 @@ def create_kv_cache_transceiver(
             KvCacheTransceiverV2
         logger.info("Using KvCacheTransceiverV2")
         # MambaHybridCacheManagerV2 contains both the KV and Mamba pools.
-        return KvCacheTransceiverV2(mapping, dist, kv_cache_manager,
-                                    cache_transceiver_config)
+        return KvCacheTransceiverV2(
+            mapping,
+            dist,
+            kv_cache_manager,
+            cache_transceiver_config,
+            draft_kv_cache_manager=draft_kv_cache_manager,
+            draft_ctx_owner=draft_ctx_owner)
 
     # Explicit legacy runtime: transceiver_runtime is None or "CPP".
     return BindKvCacheTransceiver(mapping, dist, kv_cache_manager,
@@ -630,6 +637,15 @@ class KvCacheTransceiver(ABC):
         retains the cache and may retry.
         """
         self.shutdown()
+
+    def set_execution_stream(self, stream: Any) -> bool:
+        """Register the stream the model forwards run on (after warmup).
+
+        Implementations that copy received KV on the GPU order those copies
+        on this stream, so a copy never runs concurrently with a forward.
+        Returns whether the stream is in use; no-op (False) by default.
+        """
+        return False
 
     def shutdown(self) -> None:
         """Idempotently stop the transceiver and release registered resources.

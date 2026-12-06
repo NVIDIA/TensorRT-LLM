@@ -424,7 +424,7 @@ def _refuse_speculation_next_to_connector(
     """
     if (spec_config is None or (spec_config.max_draft_len or 0) <= 0
             or use_kv_cache_manager_v2 is not True or speculative_prefill_only
-            or connector.capacity_only):
+            or connector.context_only is True or connector.capacity_only):
         return
     raise NotImplementedError(
         "KV connector is not supported with speculative decoding. "
@@ -1607,6 +1607,7 @@ def _create_py_executor(
                 connector_worker,
                 connector_scheduler,
                 enable_attention_dp=mapping.enable_attention_dp,
+                context_only=kv_connector_config.context_only,
                 speculative_prefill_only=speculative_prefill_only)
         except Exception as e:
             logger.error(f"Error instantiating connector: {e}")

@@ -100,19 +100,15 @@ def merge_later_keys_(
 
 def install() -> bool:
     """Register the CUDA merge with the built-in DFlash windowed block attention; returns whether it is registered.
-    Process-wide; installs nothing with ``TRTLLM_M31_DISABLE_NATIVE_DFLASH_MERGE=1``, on a runtime without the
-    attention's merge hook, or without the family op."""
+    Process-wide; installs nothing with ``TRTLLM_M31_DISABLE_NATIVE_DFLASH_MERGE=1`` or without the family op."""
     if not NATIVE_DFLASH_MERGE:
         return False
     from tensorrt_llm._torch.models import modeling_dflash
 
-    register = getattr(modeling_dflash, "set_dflash_merge_future_override", None)
-    if register is None:
-        return False
     try:
         if not hasattr(family_ops(), "minimax_m31_dflash_merge_later_keys"):
             return False
     except NoTarget:
         return False
-    register(merge_later_keys_)
+    modeling_dflash.set_dflash_merge_future_override(merge_later_keys_)
     return True

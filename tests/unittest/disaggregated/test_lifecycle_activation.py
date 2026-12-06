@@ -326,7 +326,7 @@ def test_factory_leaves_python_policy_failure_to_rank_agreement(
 ) -> None:
     """An invalid Python rank must join the collective instead of failing in the factory."""
     monkeypatch.setenv(transceiver._KV_LIFECYCLE_ENFORCEMENT_ENV, "invalid")
-    constructor = Mock(side_effect=lambda *args: _select(activation))
+    constructor = Mock(side_effect=lambda *args, **kwargs: _select(activation))
     monkeypatch.setattr(transceiver, "KvCacheTransceiverV2", constructor)
     monkeypatch.setattr(factory, "is_disagg_inflight_cancel_enabled", lambda: False)
     with pytest.raises(ValueError, match="KV lifecycle initialization rejected"):
