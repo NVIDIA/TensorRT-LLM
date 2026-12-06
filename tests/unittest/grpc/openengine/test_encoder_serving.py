@@ -45,6 +45,8 @@ async def prepared_encode(*args):
 def encoder_inference(tmp_path, monkeypatch):
     llm, _ = model()
     llm.args = SimpleNamespace(mm_encoder_only=True, guided_decoding_backend=None)
+    llm.check_health = lambda: True
+    llm.engine_dead = False
     result, _source_tensors = native_result()
 
     class Handle:
@@ -127,7 +129,7 @@ async def test_prefill_reclaims_native_mrope_results_on_every_exit(monkeypatch, 
     llm, _ = model()
     llm.args = SimpleNamespace(guided_decoding_backend=None)
     llm.tokenizer = None
-    llm._check_health = lambda: True
+    llm.check_health = lambda: True
     fresh, _source_tensors = native_result()
     params = fresh.disaggregated_params
     SharedTensorContainer.release_dict(params.multimodal_embedding_handles.pop())
@@ -275,7 +277,7 @@ async def test_prefill_cancel_waits_for_late_exports_only_for_multimodal_inputs(
     llm, _ = model()
     llm.args = SimpleNamespace(guided_decoding_backend=None)
     llm.tokenizer = None
-    llm._check_health = lambda: True
+    llm.check_health = lambda: True
     waits = []
 
     class Handle:
@@ -373,7 +375,7 @@ async def test_encode_export_release_failure_withdraws_readiness(
     llm, _ = model()
     llm.args = SimpleNamespace(mm_encoder_only=True, guided_decoding_backend=None)
     llm.tokenizer = None
-    llm._check_health = lambda: True
+    llm.check_health = lambda: True
     result, _source_tensors = native_result()
     params = result.disaggregated_params
     expected = [
