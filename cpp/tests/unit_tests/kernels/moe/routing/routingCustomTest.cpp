@@ -1943,4 +1943,36 @@ TYPED_TEST(RoutingCustomKernelTest, DynBlockWithRenormalizeNaive)
     this->runTest(param);
 };
 
+TYPED_TEST(RoutingCustomKernelTest, DynBlockScoresBoundaryE256)
+{
+    auto param = RoutingKernelTestParam()
+                     .withRoutingMethod(RoutingMethodType::Renormalize)
+                     .withPreprocessType(RoutingPreprocessType::SigmoidBias)
+                     .withPostprocessType(RoutingPostprocessType::ScaledSumNormalize)
+                     .withRoutedScalingFactor(2.5f)
+                     .withNumTokens(16)
+                     .withNumExperts(256)
+                     .withTopK(8)
+                     .withTileTokensDim(256)
+                     .withUsePdl(true)
+                     .withGetExpWeights(true)
+                     .build();
+    this->runTest(param);
+};
+
+TYPED_TEST(RoutingCustomKernelTest, DynBlockPostTopKBoundaryE1024)
+{
+    auto param = RoutingKernelTestParam()
+                     .withRoutingMethod(RoutingMethodType::Renormalize)
+                     .withNumTokens(12)
+                     .withNumExperts(896)
+                     .withTopK(16)
+                     .withTileTokensDim(256)
+                     .withUsePdl(true)
+                     .withGetExpWeights(true)
+                     .withUseTopKAsInput(true)
+                     .build();
+    this->runTest(param);
+};
+
 } // namespace
