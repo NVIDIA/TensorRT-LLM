@@ -76,6 +76,7 @@ from tensorrt_llm.llmapi.tokenizer import TokenizerBase, TransformersTokenizer
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.chat_utils import (VALID_MESSAGE_CONTENT_MM_PART_TYPES,
                                            parse_chat_messages_coroutines,
+                                           reject_mixed_media,
                                            resolve_top_level_model_type)
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionMessageParam, ChatCompletionToolsParam, FunctionDefinition,
@@ -1600,6 +1601,7 @@ async def _render_input_tokens(
                                            flat_tool_dicts, chat_template)
     conversation, mm_coroutines, mm_placeholder_counts, mm_item_order = parse_chat_messages_coroutines(
         messages, model_config, multimodal_server_config)
+    reject_mixed_media(conversation, mm_coroutines)
     has_media = any(message.get("media") for message in conversation)
     # Resolved before the tool-form decision: the same source drives both
     # the native-vs-flattened choice and the reasoning-kwargs injection.
@@ -1659,10 +1661,6 @@ async def _render_input_tokens(
     if not has_media:
         return rendered.token_ids, template_text
 
-    if mm_data and mm_embeddings:
-        raise ValueError(
-            "Passing 'multi_modal_data' and 'multi_modal_embeddings' at the "
-            "same time is not supported.")
     inputs = prompt_inputs(
         rendered.text if rendered.text is not None else rendered.token_ids)
     if mm_data:

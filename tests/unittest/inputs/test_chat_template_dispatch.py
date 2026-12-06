@@ -708,7 +708,13 @@ class TestServingChatTemplateGather:
         item_order = [{"modality": "image", "index": 0, "placeholder": "<image>"}]
         ru, captured = self._stub_responses_rendering(
             monkeypatch,
-            conversation=[{"role": "user", "content": "<image>hi", "media": ["image"]}],
+            conversation=[
+                {
+                    "role": "user",
+                    "content": "<image>hi",
+                    "media": [{"modality": "image", "data": "data", "is_embedding": False}],
+                }
+            ],
             mm_result=({"image": ["data"]}, None),
             item_order=item_order,
         )
