@@ -144,6 +144,8 @@ l0_gb300_multi_gpus:
   - unittest/_torch/moe/test_moe_routing.py
   # MegaMoE on four ranks drops padding rows on the SM103 kernel too (SM100: l0_dgx_b200).
   - unittest/_torch/moe/test_megamoe_live_rows_gpu.py::test_megamoe_cutedsl_drops_padding_rows
+  # Adaptive EPLB: expert copies between four local ranks over MNNVL memory (torchrun).
+  - unittest/_torch/moe/multi_gpu/test_adaptive_eplb_transport_peer.py
   # Pre-merge runs it on DGX B200 only.
   - unittest/_torch/moe/test_deepseek_v41_shared_moe.py
   - unittest/_torch/modeling/test_modeling_llama.py

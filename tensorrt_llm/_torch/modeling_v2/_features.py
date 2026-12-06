@@ -295,7 +295,7 @@ class MoeLoadBalancer(AdvancedFeature):
     windows: no replicas under static EPLB and no layer to update under online EPLB.
     """
 
-    #: ``static``, ``online`` or ``per_layer_dynamic``.
+    #: ``static``, ``online``, ``per_layer_dynamic`` or ``adaptive``.
     mode: str
     moe_ep_size: int
 

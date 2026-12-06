@@ -111,7 +111,8 @@ BASE_EXAMPLE_CLASSES = {
         "_ParallelConfig", "CalibConfig", "CapacitySchedulerPolicy",
         "CheckpointIOPolicy", "KvCacheConfig", "SchedulerConfig", "LoadFormat",
         "DynamicBatchConfig", "MoeLoadBalancerConfig",
-        "MoePerLayerDynamicLoadBalancerConfig", "MoeWarmupPlacementConfig"
+        "MoePerLayerDynamicLoadBalancerConfig", "MoeWarmupPlacementConfig",
+        "MoeAdaptiveLoadBalancerConfig"
     ],
     "tensorrt_llm.llmapi.mpi_session": ["RemoteTask", "RemoteWorkerDeath"],
     "tensorrt_llm.llmapi.tokenizer": ["TransformersTokenizer"],

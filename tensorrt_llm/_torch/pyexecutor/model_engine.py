@@ -713,6 +713,15 @@ class ModelEngine:
         return self._cuda_graph_batch_sizes
 
     @property
+    def decode_graph_token_rows(self) -> set[int]:
+        """Token rows of the decoder's pure-generation CUDA graph keys."""
+        return (
+            self._runner._graphs.generation_graph_rows()
+            if isinstance(self._runner, DecoderRunner)
+            else set()
+        )
+
+    @property
     def cuda_graph_padding_enabled(self) -> bool:
         """Return whether decode graph batches are padded to capture sizes."""
         return self._cuda_graph_padding_enabled
