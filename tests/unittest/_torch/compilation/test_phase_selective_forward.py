@@ -241,6 +241,9 @@ def test_decoder_runner_warmup_bypasses_only_auxiliary_phases(monkeypatch, enabl
         reset_padding_dummies=Mock(),
     )
     graphs.preallocate_padding_dummies = Mock()
+    graphs._config = SimpleNamespace(enable_autotuner=False)
+    graphs._lora = SimpleNamespace(cuda_graph_manager=None)
+    graphs._agreement = SimpleNamespace(is_distributed_forward=lambda: False)
     warmup = object.__new__(DecoderWarmup)
     warmup.model = model
     warmup.mapping = SimpleNamespace(cp_size=1, has_cp_helix=lambda: False)

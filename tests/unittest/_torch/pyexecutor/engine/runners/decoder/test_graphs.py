@@ -948,7 +948,9 @@ class TestWarmupCleanup(unittest.TestCase):
             cuda_graph_runner=SimpleNamespace(enabled=True, is_warmup_only=False),
             breakable_cuda_graph_runner=None,
             config=SimpleNamespace(
-                enable_autotuner=True, prefill_cuda_graph_backend=PrefillCudaGraphBackend.PIECEWISE
+                enable_autotuner=True,
+                prefill_cuda_graph_backend=PrefillCudaGraphBackend.PIECEWISE,
+                is_disagg=False,
             ),
             mapping=Mapping(),
             model=SimpleNamespace(modules=lambda: []),
@@ -1008,7 +1010,7 @@ class TestWarmupCleanup(unittest.TestCase):
             patch.object(
                 graphs,
                 "_capture_generation_cuda_graphs",
-                side_effect=lambda _: events.append(("stage", "generation")),
+                side_effect=lambda _, **kwargs: events.append(("stage", "generation")),
             ) as generation,
             patch.object(
                 graphs,
@@ -1270,3 +1272,339 @@ def test_split_warmup_skipped_after_break_graph_capture_or_without_room():
     graphs, resource_manager, forwards_small = _split_warmup_graphs(True, max_num_tokens=32)
     graphs._warm_inforward_split(resource_manager)
     assert forwards == [] and forwards_small == []
+
+
+def _capture_pass_runner() -> MagicMock:
+    runner = MagicMock(enabled=True, is_warmup_only=False, skip_capture_warmup=False)
+    runner.allow_capture.return_value = contextlib.nullcontext()
+    return runner
+
+
+def _capture_pass_skips(graphs: DecoderCudaGraphs, **kwargs: bool) -> list[bool]:
+    """Run both CUDA graph passes and return the skip_capture_warmup flag of the capture pass."""
+    runner = graphs.cuda_graph_runner
+    observed: list[bool] = []
+
+    def record_pass(_rm: object) -> None:
+        if not runner.is_warmup_only:
+            observed.append(runner.skip_capture_warmup)
+
+    with (
+        patch.object(graphs, "run_cuda_graph_warmup", side_effect=record_pass),
+        patch.object(graphs, "_warm_inforward_split"),
+    ):
+        graphs.warmup_and_capture(ResourceManager({}), **kwargs)
+    assert runner.skip_capture_warmup is False
+    return observed
+
+
+def _pass_flags(graphs: DecoderCudaGraphs, **kwargs: bool) -> list[tuple[bool, bool, bool]]:
+    """Run both CUDA graph passes and return, per pass, whether it is warmup-only, whether it
+    agrees on its tuned tactics after each shape, and whether it skips the eager forwards."""
+    runner = graphs.cuda_graph_runner
+    observed: list[tuple[bool, bool, bool]] = []
+
+    def record_pass(_rm: object) -> None:
+        observed.append(
+            (runner.is_warmup_only, graphs._agree_tactics_per_shape, runner.skip_capture_warmup)
+        )
+
+    with (
+        patch.object(graphs, "run_cuda_graph_warmup", side_effect=record_pass),
+        patch.object(graphs, "_warm_inforward_split"),
+    ):
+        graphs.warmup_and_capture(ResourceManager({}), **kwargs)
+    assert runner.skip_capture_warmup is False
+    assert graphs._agree_tactics_per_shape is False
+    return observed
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "rank_flags,expected_skip",
+    [
+        ([True, True], True),
+        ([True, False], False),
+        ([False, True], False),
+        ([False, False], False),
+    ],
+)
+def test_skip_capture_warmup_requires_forward_group_agreement(
+    rank_flags: list[bool], expected_skip: bool
+) -> None:
+    """The capture pass drops its eager forwards only when every rank of the forward group
+    asks to; a mixed pair keeps them on both ranks. The ranks agree before the warmup-only
+    pass, so its collective per-shape tactic agreement runs on both ranks or on neither, and
+    both ranks make the same calls to the allgather."""
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import WarmupAgreement
+
+    mapping = Mapping(world_size=2, tp_size=2)
+    allgathers: list[list[object]] = []
+    for rank, flag in enumerate(rank_flags):
+        peer_dist = MagicMock(world_size=2)
+        # The group answers each call with the ranks' requests. No rank's tactics change at the
+        # end of the warmup-only pass, so that answer also holds for the vote on them.
+        peer_dist.allgather.side_effect = lambda value: [int(f) for f in rank_flags]
+        graphs = decoder_graphs(
+            decoder_config(), mapping=mapping, cuda_graph_runner=_capture_pass_runner()
+        )
+        graphs._agreement = WarmupAgreement(peer_dist, mapping)
+        observed = _pass_flags(graphs, warm_up_before_capture=not flag)
+        assert observed == [(True, expected_skip, False), (False, False, expected_skip)], (
+            f"rank {rank} disagreed with the group"
+        )
+        allgathers.append([value for (value,), _ in peer_dist.allgather.call_args_list])
+    # The request, then only after a unanimous one, the vote on the tactics.
+    assert [len(values) for values in allgathers] == [2 if expected_skip else 1] * 2
+    assert [values[0] for values in allgathers] == [int(flag) for flag in rank_flags]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "enable_autotuner,lora_graphs,warm_up_before_capture,expected_skip",
+    [
+        (True, False, False, True),
+        (True, False, True, False),
+        (True, True, False, False),
+        (False, True, False, True),
+    ],
+    ids=["skip_requested", "warm_up_before_capture", "lora_autotune", "lora_without_autotuner"],
+)
+def test_skip_capture_warmup_on_a_single_rank(
+    enable_autotuner: bool, lora_graphs: bool, warm_up_before_capture: bool, expected_skip: bool
+) -> None:
+    """A single rank skips the capture pass's eager forwards unless asked to run them or its
+    warmup-only pass ran in the AutoTuner's tuning mode (LoRA CUDA graphs with the autotuner)."""
+    graphs = decoder_graphs(
+        decoder_config(enable_autotuner=enable_autotuner),
+        cuda_graph_runner=_capture_pass_runner(),
+        lora=SimpleNamespace(cuda_graph_manager=object() if lora_graphs else None),
+    )
+    observed = _capture_pass_skips(graphs, warm_up_before_capture=warm_up_before_capture)
+    assert observed == [expected_skip]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("value,expected", [(None, False), ("0", False), ("1", True)])
+def test_skip_capture_warmup_is_opt_in(
+    monkeypatch: pytest.MonkeyPatch, value: str | None, expected: bool
+) -> None:
+    """Only TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=1 asks the capture passes to skip their eager
+    forwards; by default both executors run them."""
+    monkeypatch.delenv("TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS", raising=False)
+    if value is None:
+        monkeypatch.delenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP", raising=False)
+    else:
+        monkeypatch.setenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP", value)
+    assert decoder_graphs(decoder_config()).skip_capture_warmup_requested is expected
+
+
+@pytest.mark.cpu_only
+def test_skip_capture_warmup_rejects_the_single_pass_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=1 and TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1 are
+    alternatives: building the CUDA graph component with both raises, either alone does not."""
+    monkeypatch.setenv("TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS", "1")
+    monkeypatch.delenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP", raising=False)
+    assert decoder_graphs(decoder_config()).skip_capture_warmup_requested is False
+    monkeypatch.setenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP", "1")
+    with pytest.raises(ValueError, match="cannot be set together"):
+        decoder_graphs(decoder_config())
+
+
+@pytest.mark.cpu_only
+def test_skip_capture_warmup_keeps_the_eager_forwards_after_a_retune() -> None:
+    """A rank whose tuned tactics the ranks' agreement changed after the warmup-only pass has
+    not run them yet, so its capture pass runs the eager forwards."""
+    graphs = decoder_graphs(decoder_config(), cuda_graph_runner=_capture_pass_runner())
+    runner = graphs.cuda_graph_runner
+    observed: list[bool] = []
+
+    def record_pass(_rm: object) -> None:
+        if runner.is_warmup_only:
+            graphs._retuned_tactics += 1
+        else:
+            observed.append(runner.skip_capture_warmup)
+
+    with (
+        patch.object(graphs, "run_cuda_graph_warmup", side_effect=record_pass),
+        patch.object(graphs, "_warm_inforward_split"),
+    ):
+        graphs.warmup_and_capture(ResourceManager({}), warm_up_before_capture=False)
+    assert observed == [False]
+
+
+@pytest.mark.cpu_only
+def test_skip_capture_warmup_needs_a_forward_group_allgather() -> None:
+    """A distributed forward group that cannot allgather (DWDP) keeps the eager forwards."""
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import WarmupAgreement
+
+    mapping = MagicMock(dwdp_enabled=True)
+    graphs = decoder_graphs(
+        decoder_config(), mapping=mapping, cuda_graph_runner=_capture_pass_runner()
+    )
+    graphs._agreement = WarmupAgreement(MagicMock(world_size=2), mapping)
+    assert _capture_pass_skips(graphs, warm_up_before_capture=False) == [False]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "warm_up_before_capture,lora_autotune,dwdp,expected",
+    [
+        (False, False, False, True),
+        (True, False, False, False),
+        (False, True, False, False),
+        (False, False, True, False),
+    ],
+    ids=["skip_requested", "warm_up_before_capture", "lora_autotune", "dwdp"],
+)
+def test_warmup_only_pass_agrees_per_shape_only_for_a_capture_that_may_skip(
+    warm_up_before_capture: bool, lora_autotune: bool, dwdp: bool, expected: bool
+) -> None:
+    """The warmup-only pass agrees on its tuned tactics after each shape only where the capture
+    pass may run without its eager forwards, and the capture pass never does."""
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import WarmupAgreement
+
+    mapping = MagicMock(dwdp_enabled=True) if dwdp else Mapping()
+    graphs = decoder_graphs(
+        decoder_config(enable_autotuner=True),
+        mapping=mapping,
+        cuda_graph_runner=_capture_pass_runner(),
+        lora=SimpleNamespace(cuda_graph_manager=object() if lora_autotune else None),
+    )
+    if dwdp:
+        graphs._agreement = WarmupAgreement(MagicMock(world_size=2), mapping)
+    observed: list[tuple[bool, bool]] = []
+
+    def record_pass(_rm: object) -> None:
+        observed.append((graphs.cuda_graph_runner.is_warmup_only, graphs._agree_tactics_per_shape))
+
+    with (
+        patch.object(graphs, "run_cuda_graph_warmup", side_effect=record_pass),
+        patch.object(graphs, "_warm_inforward_split"),
+    ):
+        graphs.warmup_and_capture(
+            ResourceManager({}), warm_up_before_capture=warm_up_before_capture
+        )
+    assert observed == [(True, expected), (False, False)]
+    assert graphs._agree_tactics_per_shape is False
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "is_warmup_only,agree_per_shape,has_mxfp8,expected",
+    [
+        (True, True, True, True),
+        (True, False, True, False),
+        (True, True, False, False),
+        (False, True, True, False),
+    ],
+    ids=["mxfp8_warmup", "eager_forwards_kept", "no_mxfp8_tuning", "capture_pass"],
+)
+def test_only_a_warmup_only_pass_tuning_mxfp8_agrees_per_shape(
+    monkeypatch: pytest.MonkeyPatch,
+    is_warmup_only: bool,
+    agree_per_shape: bool,
+    has_mxfp8: bool,
+    expected: bool,
+) -> None:
+    """The generation graphs get the per-shape tactic agreement only in a warmup-only pass that
+    tunes FlashInfer MXFP8 decode tactics and may be followed by a capture without eager
+    forwards."""
+    from tensorrt_llm._torch.modules import linear
+
+    graphs = decoder_graphs(
+        decoder_config(),
+        cuda_graph_runner=Mock(
+            enabled=True, is_warmup_only=is_warmup_only, short_long_seq_len_threshold=None
+        ),
+    )
+    graphs._agree_tactics_per_shape = agree_per_shape
+    methods = [SimpleNamespace(tune_mxfp8_backends=False)] if has_mxfp8 else []
+    monkeypatch.setattr(graphs, "_flashinfer_mxfp8_autotune_methods", lambda: methods)
+    monkeypatch.setattr(linear, "flashinfer_mxfp8_autotune", contextlib.nullcontext)
+    monkeypatch.setattr(graphs, "_capture_prefill_cuda_graphs", lambda resource_manager: None)
+    agreements: list[object] = []
+    monkeypatch.setattr(
+        graphs,
+        "_capture_generation_cuda_graphs",
+        lambda resource_manager, *, agree_tuned_tactics: agreements.append(agree_tuned_tactics),
+    )
+
+    graphs.run_cuda_graph_warmup(ResourceManager({}))
+
+    assert len(agreements) == 1
+    if expected:
+        assert agreements[0].func == graphs._agree_tuned_tactics
+        assert agreements[0].args == (methods,)
+    else:
+        assert agreements[0] is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "own_changes,peer_answers,shape_2_runs",
+    [
+        ([0, 2, 0, 0], None, 2),
+        # The peer answers each shape's batch line-up, then each agreement on its tactics.
+        ([0, 0, 0, 0], [1, 1, 1, 0, 1, 1, 1], 2),
+        ([0, 2, 1, 0, 0], None, 3),
+    ],
+    ids=["this_rank_changed", "a_peer_changed", "the_rerun_changed_more"],
+)
+def test_warmup_only_pass_runs_a_shape_again_while_the_agreement_changes_its_tactics(
+    own_changes: list[int], peer_answers: list[int] | None, shape_2_runs: int
+) -> None:
+    """After each shape's warmup forward the forward group agrees on the tactics tuned so far;
+    while that changes any rank's, every rank runs the shape again, on the agreed tactics,
+    before the next shape. The capture then records only tactics the pass has run."""
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import WarmupAgreement
+
+    runner = decoder_graphs(
+        decoder_config(),
+        cuda_graph_runner=Mock(
+            enabled=True, is_warmup_only=True, short_long_seq_len_threshold=None
+        ),
+    )
+    if peer_answers is not None:
+        mapping = Mapping(world_size=2, tp_size=2)
+        answers = iter(peer_answers)
+        peer_dist = MagicMock(world_size=2)
+        peer_dist.allgather.side_effect = lambda value: [value, next(answers)]
+        runner._agreement = WarmupAgreement(peer_dist, mapping)
+    events: list[object] = []
+    batches: dict[int, ScheduledRequests] = {}
+    changes = iter(own_changes)
+
+    def create_request(
+        resources: ResourceManager, batch_size: int, draft_len: int, *args: object, **kwargs: object
+    ) -> ScheduledRequests:
+        return batches.setdefault(batch_size, ScheduledRequests())
+
+    def forward(batch: ScheduledRequests, resources: ResourceManager, **kwargs: object) -> None:
+        events.append(next(size for size, known in batches.items() if known is batch))
+
+    def agree() -> int:
+        events.append("agree")
+        return next(changes)
+
+    with (
+        patch.object(runner, "_get_graphs_to_capture", return_value=[(4, 0), (2, 0), (1, 0)]),
+        patch.object(
+            runner._dummy_requests, "create_cuda_graph_warmup_request", side_effect=create_request
+        ),
+        patch.object(
+            runner._dummy_requests,
+            "release_batch_context",
+            side_effect=lambda request, resources: contextlib.nullcontext(request),
+        ),
+        patch.object(runner, "forward_discarded_warmup", side_effect=forward),
+        patch.object(torch.cuda, "synchronize"),
+    ):
+        runner._capture_generation_cuda_graphs(Mock(), agree_tuned_tactics=agree)
+
+    assert events == [4, "agree"] + [2, "agree"] * shape_2_runs + [1, "agree"]
+    assert next(changes, None) is None
+    if peer_answers is not None:
+        assert next(answers, None) is None

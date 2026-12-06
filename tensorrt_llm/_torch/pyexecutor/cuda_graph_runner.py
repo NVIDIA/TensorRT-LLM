@@ -457,6 +457,9 @@ class CUDAGraphRunner:
         # CUDA graphs.  Use allow_capture() context manager during warmup.
         self._capture_allowed = False
         self.is_warmup_only = False
+        # Set for a capture pass whose shapes were all warmed by the
+        # warmup-only pass: capture() then starts without an eager forward.
+        self.skip_capture_warmup = False
 
         # Attention-DP padding hint: the per-rank ``(can_run_cuda_graph,
         # batch_size, sample_tier)`` rows that ``_get_padded_batch`` otherwise
@@ -1428,6 +1431,9 @@ class CUDAGraphRunner:
             # https://pytorch.org/docs/stable/notes/cuda.html#cuda-graph-semantics
             # This also lets us initialize states in the attn_metadata and
             # resize the shared attention workspace before any graph is captured.
+            # With skip_capture_warmup, the warmup-only pass has already run
+            # this shape's forward and its state is kept, so capture starts
+            # without one.
             def run_warmup():
                 result = forward_fn(capture_inputs)
                 if postprocess_fn is not None:
@@ -1436,7 +1442,9 @@ class CUDAGraphRunner:
                                                    saved_kv_lens_cuda)
                 return result
 
-            for _ in range(self.WARMUP_STEPS):
+            warmup_steps = (0 if self.skip_capture_warmup
+                            and not self.is_warmup_only else self.WARMUP_STEPS)
+            for _ in range(warmup_steps):
                 if self.is_warmup_only:
                     output = run_warmup()
                 else:
