@@ -26,7 +26,7 @@ Quantized attention is configured through `VisualGenArgs.attention_config.quant_
 
 ### Recipes
 
-A recipe names its algorithm and its Q/K and V formats. The Fields column gives the additional options or links to the config class that defines them. `AttentionConfig` validates the combination against the selected backend at construction time.
+A recipe names its algorithm and its Q/K and V formats. The Fields column lists the other fields the recipe takes and their accepted values. `AttentionConfig` validates the combination against the selected backend at construction time.
 
 | Backend | `qk_dtype` | `v_dtype` | Fields | Common name |
 |---|---|---|---|---|
@@ -43,8 +43,8 @@ A recipe names its algorithm and its Q/K and V formats. The Fields column gives 
 | `CUTEDSL` | `bf16` | `fp8` | — | QK16PV8 |
 | `CUTEDSL` | `mxfp8` | `fp8` | `v_scale_granularity`: `per_tensor`, `per_channel` | MXFP8 Q/K |
 | `CUTEDSL` | `nvfp4` | `fp8` | `v_scale_granularity`: `per_tensor`, `per_channel` | NVFP4 Q/K |
-| `CUTEDSL` | `nvfp4` | `fp8` | [`DeCoQuantAttentionConfig`][deco-config] | DeCo-Attention with FP8 PV (default) and compensation channels (`algorithm: deco_attention`) |
-| `CUTEDSL` | `nvfp4` | `nvfp4` | [`DeCoQuantAttentionConfig`][deco-config] | DeCo-Attention with NVFP4 PV on RTX Blackwell (SM120) (`algorithm: deco_attention`) |
+| `CUTEDSL` | `nvfp4` | `fp8` | `q_channels`, `k_channels`: multiples of 16; `basis`: `shared`, `separate`; `visual_weight`; `q_sample_rate`, `k_sample_rate`; `min_sample_rows` | DeCo-Attention with FP8 PV (default) and compensation channels (`algorithm: deco_attention`) |
+| `CUTEDSL` | `nvfp4` | `nvfp4` | `q_channels`, `k_channels`: multiples of 16; `basis`: `shared`, `separate`; `visual_weight`; `q_sample_rate`, `k_sample_rate`; `min_sample_rows` | DeCo-Attention with NVFP4 PV on RTX Blackwell (SM120) (`algorithm: deco_attention`) |
 | `FLASHINFER` | `mxfp8` | `fp8` | — | MXFP8 Q/K |
 | `FLASHINFER` | `nvfp4` | `fp8` | — | NVFP4 Q/K |
 | `FLASHINFER` | `nvfp4` | `nvfp4` | — | NVFP4 Attention |
@@ -81,6 +81,13 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 | `smooth_k` | bool | `False` | SageAttention only. Subtract the per-channel K mean before quantizing K. |
 | `smooth_v` | bool | `False` | SageAttention only. Subtract the per-channel V mean before quantizing V and add it back to the output. Requires the PrimTS kernels, and attention calls they cannot serve raise an error; see [SageAttention in the `TRTLLM` backend](#sageattention-in-the-trtllm-backend). |
 | `repair_budget` | float in `[0, 1)` | `0.0` | Fraction of tokens VC-Attention appends as V repair rows instead of restoring tile means. `0` restores the means. `VCQuantAttentionConfig` only. |
+| `q_channels` | int ≥ 0, multiple of 16 | unset | Compensation channels of the Q-residual term of DeCo-Attention; `0` drops the term. Unset, the default of the GPU (32, or 64 on SM107). `DeCoQuantAttentionConfig` only. |
+| `k_channels` | int ≥ 0, multiple of 16 | unset | Compensation channels of the K-residual term of DeCo-Attention; `0` drops the term. Unset, the default of the GPU (32, or 64 on SM107). `DeCoQuantAttentionConfig` only. |
+| `basis` | `"shared" \| "separate"` | `"shared"` | Bases of the two compensation terms: one shared basis, or one basis per term from the other operand's Gram matrix. `DeCoQuantAttentionConfig` only. |
+| `visual_weight` | float in `[0, 1]` | `0.7` | Weight of the visual rows in each Q and K Gram matrix of a tagged sequence; text and audio rows together take the rest. `DeCoQuantAttentionConfig` only. |
+| `q_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length that gives the Q Gram sample budget. `DeCoQuantAttentionConfig` only. |
+| `k_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length that gives the K Gram sample budget. `DeCoQuantAttentionConfig` only. |
+| `min_sample_rows` | int ≥ 1 | `1024` | Minimum sample budget per Gram matrix. Unset, twice the channels of the larger compensation term, at least 64. `DeCoQuantAttentionConfig` only. |
 | `ignore` | list of strings | `[]` | Attention module paths that keep their native BF16/FP16 dtype at every step. Uses the same patterns as Linear exclusions. Every config. |
 | `ignore_steps` | list of integers ≥ 0 | `[]` | Steps that use the selected backend's native BF16/FP16 attention for every layer. Step 0 is the first denoising step. Every config. |
 
@@ -338,9 +345,7 @@ attention_config:
 - **Fixed options.** The recipe sets its scaling granularity and smooths V itself with fixed parameters, so `DeCoQuantAttentionConfig` has no block size, `smooth_k`, `smooth_v` or VC-Attention fields. It does not compose with sparse attention (see [Interaction With Other Features](#interaction-with-other-features)).
 - **CUDA graphs.** VisualGen warms up with an eager call of the same shape and configuration, then captures with `torch.cuda.graph`. The eager call compiles the kernels and prepares the rotation matrix and sampling data. Custom callers should also use a PyTorch-managed graph to keep intermediate tensors alive through replay. On replay, DeCo reads the current masks and modality tags and computes valid token counts and sampled rows on the device.
 
-[`DeCoQuantAttentionConfig`][deco-config] defines the fields, their defaults and accepted values. Select it in YAML with `algorithm: deco_attention`. It also supports the common [layer and step exclusions](#layer-and-step-exclusions).
-
-[deco-config]: https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/visual_gen/args.py#:~:text=class%20DeCoQuantAttentionConfig
+The [Configuration Surface](#configuration-surface) table lists the fields of `DeCoQuantAttentionConfig`, their defaults and accepted values. Select it in YAML with `algorithm: deco_attention`. It also supports the common [layer and step exclusions](#layer-and-step-exclusions).
 
 The two terms share the compensation channels that the kernels of the GPU offer:
 
