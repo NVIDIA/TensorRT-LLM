@@ -78,12 +78,3 @@ def reuse_cut(manager: "KVCacheManagerV2", kv_cache: object) -> Optional[int]:
             continue
         return block * per_block
     return None
-
-
-def never_resumed_cut(manager: "KVCacheManagerV2", request_id: int, kv_cache: object) -> bool:
-    """Whether a cache that was created in an earlier pass and has not been resumed yet must be created again with a
-    shorter reuse: the page of the block its reuse ends in went to a low-precision level since (``reuse_cut``)."""
-    return (
-        request_id in manager._cache_levels_never_resumed
-        and reuse_cut(manager, kv_cache) is not None
-    )

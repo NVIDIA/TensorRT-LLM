@@ -60,22 +60,8 @@ class LayerGroupPages:
     num_slots: int
 
 
-class _OneLayerGroup:
-    """``groups`` of a layout that reads ONE layer group at gpu.lo (the record formats)."""
-
-    @property
-    def groups(self) -> Mapping[int, LayerGroupPages]:
-        """Layer group id -> its gpu.lo pool (one entry)."""
-        group = int(self.layer_group_id)
-        return {
-            group: LayerGroupPages(
-                group, int(self.pool_base), int(self.page_bytes), int(self.num_slots)
-            )
-        }
-
-
 @dataclass(frozen=True)
-class CacheLevelsReadLayout(_OneLayerGroup):
+class CacheLevelsReadLayout:
     """Where a reader finds the records in the read-in-place level. Fixed for the life of a manager."""
 
     level: int  # cache level that is read in place
@@ -93,6 +79,16 @@ class CacheLevelsReadLayout(_OneLayerGroup):
     rows_per_block: Mapping[int, int]
     #: (manager layer id, role) -> (byte offset inside a page, bytes) of a buffer the codec copies unchanged.
     buffer_offsets: Mapping[tuple[int, str], tuple[int, int]]
+
+    @property
+    def groups(self) -> Mapping[int, LayerGroupPages]:
+        """The gpu.lo pool containing this layout's records."""
+        group = int(self.layer_group_id)
+        return {
+            group: LayerGroupPages(
+                group, int(self.pool_base), int(self.page_bytes), int(self.num_slots)
+            )
+        }
 
     @property
     def num_pool_rows(self) -> int:

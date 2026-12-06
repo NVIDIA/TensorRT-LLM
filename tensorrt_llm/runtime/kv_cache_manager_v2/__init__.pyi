@@ -2147,7 +2147,11 @@ class KVCacheManager:
         """The level the pages evicted from this level fall into, or None when they are dropped."""
         ...
 
-    def migration_op_pages(self, layer_group_id: LayerGroupId | None = None) -> dict[str, int]:
+    def pressure_target(self, level: CacheLevel, layer_group_id: LayerGroupId) -> int | None:
+        """Default destination for a page of this group under pressure."""
+        ...
+
+    def conversion_pages(self, layer_group_id: LayerGroupId | None = None) -> dict[str, int]:
         """Pages each conversion moved since construction, for one batching layer group or summed.
 
         Keyed by LevelConversion member name ("RAW_COPY", "ENCODE_HIGH", "ENCODE_LOW", "DECODE_HIGH", "DECODE_LOW").
