@@ -532,6 +532,56 @@ def test_constructor_rejects_pool_rebalancing() -> None:
         cache.K3UllCacheManager(kv_cache_config=config)
 
 
+def test_constructor_binds_v2_factory_kwargs(monkeypatch) -> None:
+    """``K3UllCacheManager.__init__`` binds the keyword arguments the V2 recurrent factory
+    passes, forwards them unchanged, and still rejects pool rebalancing before super().__init__."""
+    import inspect
+
+    received = {}
+
+    def fake_base_init(self, **kwargs):
+        received.update(kwargs)
+
+    factory_kwargs = {
+        "mamba_params": NS(),
+        "mamba_layer_mask": [True, False],
+        "kv_cache_config": NS(use_kv_cache_manager_v2=True, enable_kv_pool_rebalance=False),
+        "kv_cache_type": NS(),
+        "layer_mask": [False, True],
+        "num_kv_heads": [None, 1],
+        "head_dim": [0, 576],
+        "tokens_per_block": 128,
+        "max_seq_len": 10240,
+        "max_num_tokens": 32,
+        "is_draft": False,
+        "max_batch_size": 4,
+        "mapping": Mapping(world_size=16, rank=0, tp_size=1, cp_size=16),
+        "dtype": NS(),
+        "spec_config": NS(tokens_per_gen_step=1 + NUM_SPEC),
+        "is_estimating_kv_cache": False,
+        "execution_stream": None,
+        "model_config": NS(),
+        "model": NS(),
+        "sparse_attention_config": None,
+    }
+    inspect.signature(MambaHybridCacheManagerV2.__init__).bind(None, **factory_kwargs)
+    inspect.signature(cache.K3UllCacheManager.__init__).bind(None, **factory_kwargs)
+
+    monkeypatch.setattr(MambaHybridCacheManagerV2, "__init__", fake_base_init)
+    manager = cache.K3UllCacheManager(**factory_kwargs)
+    assert isinstance(manager, cache.K3UllCacheManager)
+    assert received == factory_kwargs
+
+    received.clear()
+    rebalance_kwargs = {
+        **factory_kwargs,
+        "kv_cache_config": NS(use_kv_cache_manager_v2=True, enable_kv_pool_rebalance=True),
+    }
+    with pytest.raises(ValueError, match="enable_kv_pool_rebalance"):
+        cache.K3UllCacheManager(**rebalance_kwargs)
+    assert not received
+
+
 @pytest.mark.parametrize("folded", [True, False])
 def test_block_offset_copy_goes_to_the_open_commit(monkeypatch, folded: bool) -> None:
     calls = []
