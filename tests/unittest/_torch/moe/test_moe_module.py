@@ -88,6 +88,7 @@ from tensorrt_llm._torch.moe.fused_moe import (
     create_moe,
 )
 from tensorrt_llm._torch.moe.fused_moe.communication.deep_ep_low_latency import DeepEPLowLatency
+from tensorrt_llm._torch.moe.fused_moe.fused_moe_vanilla import VanillaMoE
 from tensorrt_llm._torch.moe.fused_moe.impl_environment import collect_moe_environment
 from tensorrt_llm._torch.moe.fused_moe.interface import MoE, MoEWeightLoadingMode
 from tensorrt_llm._torch.moe.fused_moe.moe_load_balancer import (
@@ -731,6 +732,8 @@ def _test_moe_worker_impl(
             # Direct construction: no host post-init to allocate for us, and
             # the branch below reads the backend's quant_method shapes.
             fused_moe.create_weights()
+            if without_pre_quant_scale or omitted_pre_quant_scale_flag:
+                assert isinstance(fused_moe.quant_method, WInt4AFP8FusedMoEMethod)
             # W4A8_MXFP4_MXFP8 needs backend-layout-aware weights.  In
             # particular, MegaMoEDeepGemm and TRTLLMGen can have different
             # padded backend/ref tensor layouts, so create weights after the
@@ -745,6 +748,14 @@ def _test_moe_worker_impl(
                 weights = quantize_util.create_weights(**quant_kwargs)
                 ref_weights = weights
 
+            if without_pre_quant_scale or omitted_pre_quant_scale_flag:
+                for name, value in weights.items():
+                    if name.endswith(".weight_scale"):
+                        weights[name] = torch.full_like(value, 0.00390625)
+                    elif name.endswith(".weight_scale_2"):
+                        weights[name] = torch.full_like(value, 0.125)
+                    elif name.endswith(".input_scale"):
+                        weights[name] = torch.full_like(value, 0.125)
             if without_pre_quant_scale:
                 ref_weights = {
                     key: torch.ones_like(value) if key.endswith(".pre_quant_scale") else value
@@ -777,7 +788,10 @@ def _test_moe_worker_impl(
             fused_moe.load_weights([weights])
             if simulate_sm89_scale_loading:
                 assert fused_moe.backend.sm_version == 90
-                with patch.object(fused_moe.backend, "sm_version", 89):
+                with (
+                    patch.object(fused_moe.backend, "sm_version", 89),
+                    patch.object(fused_moe.backend.quant_config, "pre_quant_scale", True),
+                ):
                     with pytest.raises(KeyError, match=r"\.pre_quant_scale"):
                         fused_moe.quant_method.load_quant_scales(fused_moe.backend, weights)
                 return
@@ -831,6 +845,8 @@ def _test_moe_worker_impl(
                             x, router_logits, all_rank_num_tokens=all_rank_num_tokens
                         )
                 torch.cuda.synchronize()
+                if without_pre_quant_scale or omitted_pre_quant_scale_flag:
+                    assert torch.isfinite(output).all()
                 return output
 
             # Get reference output
@@ -1697,31 +1713,95 @@ def test_configurable_moe_single_gpu(
 
 
 @pytest.mark.parametrize("required_pre_quant_scale", [False, True])
-def test_cutlass_w4a8_without_pre_quant_scale(required_pre_quant_scale: bool) -> None:
-    if not torch.cuda.is_available() or get_sm_version() != 90:
-        pytest.skip("CUTLASS W4A8 ModelOpt scales require SM90")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_cutlass_w4a8_without_pre_quant_scale(
+    required_pre_quant_scale: bool, dtype: torch.dtype
+) -> None:
+    if not torch.cuda.is_available() or get_sm_version() not in (89, 90):
+        pytest.skip("CUTLASS W4A8 ModelOpt scales require SM89 or SM90")
     if not collect_moe_environment().oss_cutlass_moe:
         pytest.skip("CUTLASS W4A8 requires an OSS CUTLASS build")
     _test_moe_worker(
         moe_backend=MoeBackendType.CUTLASS.value,
-        dtype=torch.bfloat16,
+        dtype=dtype,
         quant_algo=QuantAlgo.W4A8_AWQ,
         without_pre_quant_scale=True,
         required_pre_quant_scale=required_pre_quant_scale,
+        model_config=MoeModelConfig(2, 1, 2048, 768),
+        enable_autotune=True,
     )
 
 
-def test_cutlass_w4a8_undeclared_pre_quant_scale() -> None:
-    if not torch.cuda.is_available() or get_sm_version() != 90:
-        pytest.skip("CUTLASS W4A8 ModelOpt scales require SM90")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_cutlass_w4a8_undeclared_pre_quant_scale(dtype: torch.dtype) -> None:
+    if not torch.cuda.is_available() or get_sm_version() not in (89, 90):
+        pytest.skip("CUTLASS W4A8 ModelOpt scales require SM89 or SM90")
     if not collect_moe_environment().oss_cutlass_moe:
         pytest.skip("CUTLASS W4A8 requires an OSS CUTLASS build")
     _test_moe_worker(
         moe_backend=MoeBackendType.CUTLASS.value,
-        dtype=torch.bfloat16,
+        dtype=dtype,
         quant_algo=QuantAlgo.W4A8_AWQ,
         omitted_pre_quant_scale_flag=True,
+        model_config=MoeModelConfig(2, 1, 2048, 768),
+        enable_autotune=True,
     )
+
+
+def test_vanilla_w4a8_without_pre_quant_scale() -> None:
+    if not torch.cuda.is_available() or get_sm_version() not in (89, 90):
+        pytest.skip("W4A8 AWQ requires SM89 or SM90")
+    with torch.random.fork_rng(), torch.device("cuda"):
+        torch.manual_seed(0)
+        num_experts, hidden_size, intermediate_size = 2, 512, 512
+        dtype = torch.bfloat16
+        inputs = torch.randn(4, hidden_size, dtype=dtype)
+        router_logits = torch.randn(4, num_experts, dtype=dtype)
+        routing_method = RenormalizeMoeRoutingMethod(top_k=2)
+        quantize_util_cls, quant_config, quant_kwargs = get_test_quant_params(
+            QuantAlgo.W4A8_AWQ, inputs, MoeBackendType.CUTLASS
+        )
+        quant_config.pre_quant_scale = False
+        quant_kwargs["weight_loading_mode"] = MoEWeightLoadingMode.VANILLA
+        quantize_util = quantize_util_cls(
+            num_experts=num_experts,
+            dtype=dtype,
+            intermediate_size=intermediate_size,
+            hidden_size=hidden_size,
+            quant_config=quant_config,
+        )
+        weights = quantize_util.create_weights(**quant_kwargs)
+        weights = {
+            key: value.squeeze() if key.endswith((".input_scale", ".weight_scale_2")) else value
+            for key, value in weights.items()
+        }
+        ref_weights = {
+            key: torch.ones_like(value) if key.endswith(".pre_quant_scale") else value
+            for key, value in weights.items()
+        }
+        weights = {
+            key: value for key, value in ref_weights.items() if not key.endswith(".pre_quant_scale")
+        }
+        model_config = _create_model_config(
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            dtype=dtype,
+            mapping=Mapping(),
+            quant_config=quant_config,
+            moe_backend="VANILLA",
+        )
+        fused_moe = create_moe(routing_method=routing_method, model_config=model_config)
+        assert isinstance(fused_moe, VanillaMoE)
+        fused_moe.create_weights()
+        fused_moe.load_weights([weights])
+        ref_moe = quantize_util.create_ref_module(routing_method)
+        ref_moe.load_weights([ref_weights])
+        with torch.inference_mode():
+            output = fused_moe(inputs, router_logits)
+            ref_output = ref_moe(inputs, router_logits)
+        assert torch.isfinite(output).all()
+        ref_moe.check_accuracy(output, ref_output)
 
 
 @pytest.mark.parametrize("has_pre_quant_scale", [False, True])
