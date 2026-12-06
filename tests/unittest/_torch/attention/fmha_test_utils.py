@@ -175,6 +175,7 @@ def native_batch(
     *,
     num_contexts: int,
     num_generations: int,
+    head_dim: int = 64,
     chunked_prefill: bool = False,
     tokens_per_block: int = 32,
     extra_page_sizes: frozenset[int] = frozenset(),
@@ -184,7 +185,7 @@ def native_batch(
     Yields the layer, the metadata and the batch's fused QKV rows: ``num_contexts`` fresh
     8-token contexts, then ``num_generations`` one-token steps over an 8-token past.
     """
-    num_heads, num_kv_heads, head_dim, length = 4, 1, 64, 8
+    num_heads, num_kv_heads, length = 4, 1, 8
     manager = KVCacheManager(
         KvCacheConfig(max_tokens=1024, enable_block_reuse=False),
         tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,

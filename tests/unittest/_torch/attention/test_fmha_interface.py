@@ -71,6 +71,109 @@ def test_fallback_support_follows_native_input_requirements(overrides, expected)
 
 
 @_NEEDS_GPU
+@pytest.mark.parametrize("library", ["fallback", "fmha_v2"])
+def test_native_selection_admits_read_only_q_only_context(library: str) -> None:
+    """Selected Q-only context matches fused attention and leaves cached K/V untouched."""
+    with native_batch(
+        torch.bfloat16,
+        num_contexts=1,
+        num_generations=0,
+        head_dim=72 if library == "fmha_v2" else 64,
+        chunked_prefill=True,
+    ) as (
+        attn,
+        metadata,
+        qkv,
+    ):
+        q = qkv[:, : attn.num_heads * attn.head_dim].contiguous()
+        forward_args = native_forward_args(
+            attn,
+            metadata,
+            q,
+            is_fused_qkv=False,
+            update_kv_cache=False,
+            attention_input_type=AttentionInputType.context_only,
+        )
+        fmha = FallbackFmha(attn) if library == "fallback" else FMHA_LIBS[library](attn)
+        reference_args = native_forward_args(
+            attn, metadata, qkv, attention_input_type=AttentionInputType.context_only
+        )
+        fmha.forward(qkv, None, None, metadata, reference_args)
+        manager = metadata.kv_cache_manager
+        assert manager is not None
+        pool = manager.get_buffers(0)
+        assert pool is not None
+        before = pool.view(torch.uint8).clone()
+        assert fmha.is_supported(q, None, None, metadata, forward_args)
+        fmha.forward(q, None, None, metadata, forward_args)
+        torch.testing.assert_close(forward_args.output, reference_args.output, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(pool.view(torch.uint8), before, rtol=0, atol=0)
+
+
+@_NEEDS_GPU
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "cache_update",
+        "fused_qkv",
+        "key_input",
+        "value_input",
+        "query_width",
+        "query_rank",
+        "no_paged_context",
+        "kv_cache_block_offsets",
+        "host_kv_cache_pool_pointers",
+        "host_kv_cache_pool_mapping",
+        "generation",
+        "mixed_batch",
+    ],
+)
+def test_native_selection_rejects_invalid_read_only_q_only_context(
+    monkeypatch: pytest.MonkeyPatch, invalid: str
+) -> None:
+    """Admission rejects malformed read-only calls before constructing or launching an op."""
+    with native_batch(torch.bfloat16, num_contexts=1, num_generations=0, chunked_prefill=True) as (
+        attn,
+        metadata,
+        qkv,
+    ):
+        q = qkv[:, : attn.num_heads * attn.head_dim].contiguous()
+        forward_args = native_forward_args(
+            attn,
+            metadata,
+            q,
+            is_fused_qkv=False,
+            update_kv_cache=False,
+            attention_input_type=AttentionInputType.context_only,
+        )
+        fmha = FallbackFmha(attn)
+        params = fmha.context_params(
+            q, None, None, metadata, forward_args, metadata.effective_workspace, 0, 8, 8
+        )
+        if invalid == "cache_update":
+            forward_args.update_kv_cache = True
+        elif invalid == "fused_qkv":
+            forward_args.is_fused_qkv = True
+        elif invalid == "key_input":
+            params.key_input = q
+        elif invalid == "value_input":
+            params.value_input = q
+        elif invalid == "query_width":
+            params.query_input = q[:, :-1].contiguous()
+        elif invalid == "query_rank":
+            params.query_input = q.flatten()
+        elif invalid == "no_paged_context":
+            metadata.use_paged_context_fmha = False
+        elif invalid == "mixed_batch":
+            params.num_gen_tokens = 1
+        elif invalid.startswith("host_kv_cache_pool_"):
+            monkeypatch.setattr(type(metadata), invalid, property(lambda self: None))
+        elif invalid == "kv_cache_block_offsets":
+            metadata.kv_cache_block_offsets = None
+        assert not fmha.is_phase_supported(params, is_gen=invalid == "generation")
+
+
+@_NEEDS_GPU
 @pytest.mark.parametrize("mode", ["separate", "cross", "sage"])
 def test_fallback_admits_separate_qkv_only_for_cross_and_sage(mode: str) -> None:
     with native_batch(torch.bfloat16, num_contexts=1, num_generations=1) as (attn, metadata, qkv):
