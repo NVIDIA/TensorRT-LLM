@@ -672,6 +672,7 @@ class TestSparseBufferConfig(unittest.TestCase):
                     KVCacheManagerConfig(
                         tokens_per_block=tokens_per_block,
                         cache_tiers=[GpuCacheTierConfig(64 << 20)],
+                        # Bound the sparse host pool to avoid pinning the ~1 GiB default per manager.
                         host_sparse_pool_quota=16 << 20,
                         constraints=[
                             BatchDesc(
@@ -1046,6 +1047,7 @@ class TestSparseCacheReservation(unittest.TestCase):
             KVCacheManagerConfig(
                 tokens_per_block=128,
                 cache_tiers=[GpuCacheTierConfig(64 << 20), HostCacheTierConfig(64 << 20)],
+                # Bound the sparse host pool to avoid pinning the ~1 GiB default per manager.
                 host_sparse_pool_quota=16 << 20,
                 # The cache arena is reserved up front, so a sparse deployment must say
                 # how many requests run together.
@@ -2243,6 +2245,7 @@ class TestSparseFetch(unittest.TestCase):
             KVCacheManagerConfig(
                 tokens_per_block=cls.TOKENS_PER_BLOCK,
                 cache_tiers=[GpuCacheTierConfig(64 << 20), HostCacheTierConfig(64 << 20)],
+                # Bound the sparse host pool to avoid pinning the ~1 GiB default per manager.
                 host_sparse_pool_quota=16 << 20,
                 # The cache arena is reserved up front, so a sparse deployment must say
                 # how many requests run together.
