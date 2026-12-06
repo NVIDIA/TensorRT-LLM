@@ -557,6 +557,113 @@ def _register_fake():
         # Writes ``output`` (and ``output_scale``) in place and uses ``workspace`` as scratch.
         return None
 
+    @torch.library.register_fake("trtllm::engram_adp_hash_exchange")
+    def _(h0: torch.Tensor,
+          h1: torch.Tensor,
+          stride0: int,
+          stride1: int,
+          counts: torch.Tensor,
+          state: torch.Tensor,
+          ticket: torch.Tensor,
+          peers: torch.Tensor,
+          flags_byte_base: int,
+          count: int,
+          rank: int,
+          grid: int,
+          nranks: int,
+          num_layers: int,
+          capacity: int,
+          heads: int,
+          sleep_ns: int = 128) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::engram_adp_owner_push")
+    def _(weight: torch.Tensor, scale: torch.Tensor, offsets: torch.Tensor,
+          counts: torch.Tensor, state: torch.Tensor, ticket: torch.Tensor,
+          peers: torch.Tensor, rows_byte_base: int, flags_byte_base: int,
+          max_count: int, num_rows: int, grid: int, rank: int, nranks: int,
+          layer: int, num_layers: int, capacity: int, heads: int,
+          local_heads: int, head_start: int, dim: int, rpt: int,
+          mxfp4: bool) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::engram_adp_receive_wait")
+    def _(state: torch.Tensor,
+          peers: torch.Tensor,
+          flags_byte_base: int,
+          rank: int,
+          nranks: int,
+          sleep_ns: int = 64) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::engram_fused_gate_collapse_norm")
+    def _(x_prev: Optional[torch.Tensor],
+          hidden_in: torch.Tensor,
+          post_mix: Optional[torch.Tensor],
+          comb_mix: Optional[torch.Tensor],
+          kv: Optional[torch.Tensor],
+          gate_norm_prod: torch.Tensor,
+          pre_mix: torch.Tensor,
+          norm_weight: torch.Tensor,
+          residual_out: torch.Tensor,
+          y_bf16: Optional[torch.Tensor] = None,
+          y_fp8: Optional[torch.Tensor] = None,
+          y_sf: Optional[torch.Tensor] = None,
+          token_mask: Optional[torch.Tensor] = None,
+          engram_eps: float = 1e-5,
+          norm_eps: float = 1e-6,
+          valid_rows: int = -1) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::engram_gate_sm103")
+    def _(hidden: torch.Tensor,
+          kv: torch.Tensor,
+          weight_prod: torch.Tensor,
+          output: torch.Tensor,
+          eps: float,
+          add_residual: bool = True,
+          use_pdl: bool = False) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::ep2_engram_lookup_direct_p2p")
+    def _(weight: torch.Tensor,
+          scale: torch.Tensor,
+          ids: torch.Tensor,
+          offsets: torch.Tensor,
+          local_base_ptr: int,
+          peer_base_ptr: int,
+          slot_bytes: int,
+          state: torch.Tensor,
+          total_tokens: int,
+          r0_tokens: int,
+          my_rank: int,
+          num_heads: int,
+          head_start: int,
+          local_heads: int,
+          packed_row_bytes: int,
+          max_ctas: int = 48,
+          spin_ns: int = 16,
+          mxfp4: bool = True,
+          check_ack: bool = True) -> None:
+        return None
+
+    @torch.library.register_fake("trtllm::ep2_p2p_exchange_v256")
+    def _(remote_src_ptr: int,
+          remote_bytes: int,
+          local_src_ptr: int,
+          local_dst_ptr: int,
+          local_bytes: int,
+          recv_dst_ptr: int,
+          recv_bytes: int,
+          local_base_ptr: int,
+          peer_base_ptr: int,
+          slot_bytes: int,
+          state: torch.Tensor,
+          push_ctas: int = 128,
+          spin_ns: int = 16,
+          use_pdl: bool = True) -> None:
+        return None
+
     @torch.library.register_fake("trtllm::minimax_m3_fp8_indexer_qk_norm_rope")
     def minimax_m3_fp8_indexer_qk_norm_rope_fake(
         qk: torch.Tensor,
