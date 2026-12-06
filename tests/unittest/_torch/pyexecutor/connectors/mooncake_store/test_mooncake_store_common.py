@@ -55,6 +55,7 @@ from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.staging import (
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.validation import (
     NODE_BUDGET_RESERVE_BYTES,
     validate_node_budget,
+    validate_staging_allocation,
 )
 from tensorrt_llm.llmapi.llm_args import MooncakeStoreConfig
 
@@ -782,6 +783,24 @@ def test_validate_node_budget_counts_staging_once_per_direction():
         _budget_config(stage_through_host=False), ranks=2, claimed=2 * 4 * _GIB
     )
     assert "staging_buffer_bytes" not in message
+
+
+def test_validate_staging_allocation_counts_pools_raised_to_one_page():
+    """An 8 MiB budget over eight load workers with 4 MiB pages pins 32 MiB, not 8."""
+    mib = 1024**2
+    pinned, configured = 8 * 4 * mib, 8 * mib
+    # Within what the node check counted: nothing more to check.
+    validate_staging_allocation(configured, configured, ranks_on_node=1, available_bytes=0)
+    validate_staging_allocation(
+        pinned, configured, ranks_on_node=2, available_bytes=2 * pinned + NODE_BUDGET_RESERVE_BYTES
+    )
+    with pytest.raises(ValueError, match="at least one whole page"):
+        validate_staging_allocation(
+            pinned,
+            configured,
+            ranks_on_node=2,
+            available_bytes=2 * pinned + NODE_BUDGET_RESERVE_BYTES - 1,
+        )
 
 
 def test_client_config_renders_the_async_and_staging_settings(tmp_path):

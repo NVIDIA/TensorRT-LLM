@@ -456,3 +456,15 @@ def test_allocation_fence_is_the_cache_managers(manager):
     manager.build_scheduler_output(ScheduledRequests(), None)
     manager.handle_metadata()
     assert manager.worker.get_allocation_fence() is None
+
+
+@pytest.mark.parametrize("reported, released", [(None, True), (True, True), (False, False)])
+def test_shutdown_reports_a_worker_that_may_still_write_the_pools(
+    manager: connector.KvCacheConnectorManager,
+    monkeypatch: pytest.MonkeyPatch,
+    reported: bool | None,
+    released: bool,
+) -> None:
+    """Only an explicit False keeps the pools; the base worker's None releases them."""
+    monkeypatch.setattr(manager.worker, "shutdown", lambda: reported)
+    assert manager.shutdown() is released

@@ -40,7 +40,7 @@ same iteration's metadata, which they bind after the KV cache manager's
 allocation fence.
 """
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequest
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
@@ -122,6 +122,9 @@ class _RequestState:
         "load_blocks",
         "load_async",
         "async_loaded_upto",
+        "local_matched_blocks",
+        "prompt_len",
+        "unsafe_blocks",
         "emitted_saves",
     )
 
@@ -145,6 +148,16 @@ class _RequestState:
         #: Those blocks are the store's already, so they are never written
         #: back.
         self.async_loaded_upto = 0
+        #: Whole blocks the local KV cache matched at the last lookup. This run
+        #: did not compute them, so they are never written back, even when the
+        #: pool offers nothing.
+        self.local_matched_blocks = 0
+        #: Prompt length at the first lookup, which tells a non-final context
+        #: chunk from the last one.
+        self.prompt_len = 0
+        #: Block ordinals whose draft KV did not come from this prompt, which
+        #: are never published; see `MooncakeStoreConnectorScheduler._saves_for`.
+        self.unsafe_blocks: Set[int] = set()
         self.emitted_saves = False
 
 
@@ -172,6 +185,10 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         from tensorrt_llm._torch.speculative import draft_prompt_lookahead
 
         spec_config = getattr(llm_args, "speculative_config", None)
+        if self._config.capacity_only:
+            # Keys nothing, so the draft length does not matter, and AUTO is
+            # still unresolved in the `llm_args` this scheduler is built from.
+            spec_config = None
         if spec_config is not None and spec_config.max_draft_len is None:
             # Vanilla MTP's lookahead is its draft length, so an unresolved one
             # would key draft KV as if the draft read nothing past a block.
@@ -185,6 +202,12 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         # one-model MTP and EAGLE3 unless this server transfers nothing, so the
         # `None` of an unestablished span never keys a page.
         self._prompt_lookahead = draft_prompt_lookahead(spec_config) or 0
+        # Vanilla MTP gets no prompt lookahead at a non-final context chunk's
+        # tail, so its draft KV there follows a sampled token, not the prompt
+        # the block key names (`draft_prompt_lookahead`).
+        self._chunk_tail_breaks_draft_kv = bool(
+            self._prompt_lookahead and spec_config.spec_dec_mode.is_mtp_vanilla()
+        )
         self._requests: Dict[int, _RequestState] = {}
         self._worker: Optional[MooncakeStoreConnectorWorker] = None
         # Saves bound in the last metadata, by request: the block ordinal they
@@ -248,6 +271,9 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         state.load_blocks = 0
         state.load_async = False
         state.async_loaded_upto = 0
+        # Recorded before any early return: a miss must not publish the local
+        # prefix either.
+        state.local_matched_blocks = num_computed_tokens // self._tokens_per_block
 
         if not self._config.role.loads:
             return 0, False
@@ -409,6 +435,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             # remembered separately.
             state.saved_upto = max(
                 state.saved_upto,
+                state.local_matched_blocks,
                 state.load_first_block + state.load_blocks,
                 state.async_loaded_upto,
             )
@@ -533,6 +560,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                     self._tokens_per_block, scope=scope, prompt_lookahead=self._prompt_lookahead
                 )
             )
+            state.prompt_len = len(tokens)
             self._requests[request.request_id] = state
         # The lookup runs before the request is scheduled, so the chain has to
         # be ready before any scheduler output exists.
@@ -606,8 +634,15 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             request_data.computed_position + num_loaded_tokens + request_data.num_scheduled_tokens
         )
         limit = min(self._addressable_blocks(state), computed_end // self._tokens_per_block)
+        if self._chunk_tail_breaks_draft_kv and 0 < computed_end < state.prompt_len:
+            # The last `_prompt_lookahead` positions of this chunk drafted from
+            # a sampled continuation, and no later pass recomputes them.
+            first = max(0, computed_end - self._prompt_lookahead) // self._tokens_per_block
+            last = (computed_end - 1) // self._tokens_per_block
+            state.unsafe_blocks.update(range(first, last + 1))
         for block in range(state.saved_upto, limit):
-            self._append_pages(state, transfers, block)
+            if block not in state.unsafe_blocks:
+                self._append_pages(state, transfers, block)
         return transfers, max(state.saved_upto, limit)
 
     def _append_pages(self, state: _RequestState, transfers: RequestTransfers, block: int) -> None:

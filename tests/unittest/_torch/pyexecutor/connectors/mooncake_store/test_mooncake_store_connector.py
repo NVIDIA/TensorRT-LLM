@@ -82,6 +82,7 @@ from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.worker import (
     MooncakeStoreConnectorWorker,
 )
 from tensorrt_llm.llmapi.llm_args import (
+    AutoDecodingConfig,
     Eagle3DecodingConfig,
     MTPDecodingConfig,
     NGramDecodingConfig,
@@ -1894,8 +1895,28 @@ def test_mooncake_declares_speculative_prefill_support():
             lambda: NGramDecodingConfig(max_draft_len=3, max_matching_ngram_size=2),
             "mode NGRAM",
         ),
+        # A pass with no draft forward would publish blocks without draft KV.
+        (
+            lambda: Eagle3DecodingConfig(
+                max_draft_len=3, speculative_model="draft", draft_len_schedule={1: 3, 4: 0}
+            ),
+            "dynamic draft length",
+        ),
+        (
+            lambda: MTPDecodingConfig(
+                max_draft_len=1, acceptance_rate_window_size=8, acceptance_rate_threshold=0.5
+            ),
+            "speculation gate",
+        ),
     ],
-    ids=["eagle3_separate_cache", "mtp_separate_cache", "suffix_automaton", "ngram"],
+    ids=[
+        "eagle3_separate_cache",
+        "mtp_separate_cache",
+        "suffix_automaton",
+        "ngram",
+        "dynamic_draft_len",
+        "speculation_gate",
+    ],
 )
 def test_worker_refuses_a_drafter_it_cannot_key(
     store_config, fake_store, monkeypatch, make_spec_config, match
@@ -1916,6 +1937,13 @@ def test_worker_refuses_a_drafter_it_cannot_key(
         ("both", lambda: _eagle3(separate_draft_cache=False)),
         ("both", lambda: _mtp(separate_draft_cache=False)),
         ("consumer", lambda: _mtp(separate_draft_cache=False, vanilla=True)),
+        # A consumer publishes nothing, so a pass without a draft forward is harmless.
+        (
+            "consumer",
+            lambda: Eagle3DecodingConfig(
+                max_draft_len=3, speculative_model="draft", draft_len_schedule={1: 3, 4: 0}
+            ),
+        ),
         # A capacity role addresses no page, so its drafter does not matter.
         ("capacity", lambda: _eagle3(separate_draft_cache=True)),
         ("capacity", lambda: NGramDecodingConfig(max_draft_len=3, max_matching_ngram_size=2)),
@@ -1924,6 +1952,7 @@ def test_worker_refuses_a_drafter_it_cannot_key(
         "eagle3",
         "mtp_eagle",
         "mtp_vanilla_consumer",
+        "dynamic_draft_len_consumer",
         "capacity_separate_cache",
         "capacity_ngram",
     ],
@@ -2910,7 +2939,8 @@ def test_shutdown_leaves_the_store_open_under_a_load_still_reading(
             queue_async(worker, RequestTransfers(1, [PageTransfer(b"\x05" * 16, 0, 0)]))
             assert reading.wait(30.0), "the load thread never reached the store"
 
-            worker.shutdown()
+            # Reported, so the executor keeps the KV pools the load still writes.
+            assert worker.shutdown() is False
 
             assert not fake_store.closed
             assert worker._store is fake_store
@@ -2919,7 +2949,9 @@ def test_shutdown_leaves_the_store_open_under_a_load_still_reading(
             assert worker._load_threads
         finally:
             release.set()
-        worker.shutdown()
+        # The released loader exits; wait for that outside the short drain deadline.
+        monkeypatch.setattr(worker_module, "SAVE_DRAIN_TIMEOUT", 30.0)
+        assert worker.shutdown() is True
 
         assert fake_store.closed
         assert worker._store is None
@@ -2946,7 +2978,8 @@ def test_shutdown_skips_loads_still_queued(store_config, fake_store, monkeypatch
             worker.shutdown()
         finally:
             release.set()
-        worker.shutdown()
+        monkeypatch.setattr(worker_module, "SAVE_DRAIN_TIMEOUT", 30.0)
+        assert worker.shutdown() is True
 
         assert [key for keys, _addresses, _sizes in fake_store.get_calls for key in keys] == [
             first_key
@@ -3316,6 +3349,67 @@ def test_scheduler_saves_computed_tail_after_restore(store_config, local_blocks,
     assert [page.page_index for page in metadata.saves[0].pages] == [11 + tail_block]
 
 
+@pytest.mark.parametrize("use_mtp", [False, True], ids=["no_draft", "mtp"])
+def test_scheduler_never_publishes_a_locally_reused_prefix_on_a_miss(store_config, use_mtp):
+    """A pool miss saves only what this pass computes, not the local match.
+
+    The local blocks' draft KV may come from another continuation, so writing
+    them back would key it under this prompt's lookahead.
+    """
+    local_blocks = 2
+    config = MTPDecodingConfig(max_draft_len=1) if use_mtp else None
+    scheduler = make_scheduler(store_config, hit_blocks=0, speculative_config=config)
+    tokens = list(range(4 * TOKENS_PER_BLOCK + 1))
+    request = make_request(1, tokens)
+    assert scheduler.get_num_new_matched_tokens(request, local_blocks * TOKENS_PER_BLOCK) == (
+        0,
+        False,
+    )
+    pages = list(range(10, 15))
+    data = request_data(
+        1,
+        tokens,
+        pages,
+        computed_position=local_blocks * TOKENS_PER_BLOCK,
+        num_scheduled_tokens=2 * TOKENS_PER_BLOCK + 1,
+    )
+    metadata = scheduler.build_connector_meta(SchedulerOutput(new_requests=[data]))
+    assert metadata.loads == []
+    assert [page.page_index for page in metadata.saves[0].pages] == [12, 13]
+
+
+@pytest.mark.parametrize("chunk_blocks", [1, 2], ids=["cut_after_block_0", "cut_after_block_1"])
+def test_vanilla_mtp_never_publishes_a_non_final_chunk_tail(store_config, chunk_blocks):
+    """A non-final chunk's tail drafted from a sampled token, so its block is never saved.
+
+    The block stays out after later chunks advance the save mark, wherever the
+    cut falls, while the blocks around it are published.
+    """
+    config = MTPDecodingConfig(max_draft_len=2, use_mtp_vanilla=True)
+    scheduler = make_scheduler(store_config, hit_blocks=0, speculative_config=config)
+    assert scheduler._prompt_lookahead == 2
+    tokens = list(range(4 * TOKENS_PER_BLOCK + 2))
+    request = make_request(1, tokens)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    pages = list(range(10, 15))
+    chunk = chunk_blocks * TOKENS_PER_BLOCK
+    data = request_data(1, tokens, pages, computed_position=0, num_scheduled_tokens=chunk)
+    metadata = scheduler.build_connector_meta(SchedulerOutput(new_requests=[data]))
+    tail = chunk_blocks - 1
+    saved = [page.page_index for page in metadata.saves[0].pages] if metadata.saves else []
+    assert saved == [10 + block for block in range(chunk_blocks) if block != tail]
+    submit_saves(scheduler, metadata)
+
+    # The final chunk computes the rest; its own tail drafts from real tokens.
+    data = request_data(
+        1, [], [], computed_position=chunk, num_scheduled_tokens=len(tokens) - chunk
+    )
+    metadata = scheduler.build_connector_meta(SchedulerOutput(cached_requests=[data]))
+    saved = [page.page_index for page in metadata.saves[0].pages]
+    assert 10 + tail not in saved
+    assert saved == [10 + block for block in range(chunk_blocks, 4)]
+
+
 def test_scheduler_mtp_keys_require_matching_lookahead(store_config):
     """Block keys cover the prompt token a one-model draft reads past each block."""
     tokens = list(range(3 * TOKENS_PER_BLOCK))
@@ -3656,6 +3750,20 @@ def test_scheduler_does_no_per_request_work_for_a_capacity_only_role(store_confi
     assert metadata.loads == []
     assert metadata.saves == []
     assert scheduler.request_finished(request, [7, 8, 9]) is False
+
+
+def test_capacity_only_scheduler_builds_with_unresolved_auto_drafting(store_config):
+    """AUTO is resolved only in the executor's copy; a role that keys nothing need not wait."""
+    set_pool_setting(store_config, role="capacity")
+    config = AutoDecodingConfig()
+    assert config.max_draft_len is None
+    scheduler = make_scheduler(store_config, speculative_config=config)
+    assert scheduler._prompt_lookahead == 0
+
+
+def test_saving_scheduler_rejects_unresolved_auto_drafting(store_config):
+    with pytest.raises(RuntimeError, match="max_draft_len is still unset"):
+        make_scheduler(store_config, speculative_config=AutoDecodingConfig())
 
 
 def test_scheduler_isolates_requests_by_multimodal_content(store_config):

@@ -41,6 +41,7 @@ __all__ = [
     "validate_llm_args",
     "validate_node_budget",
     "validate_speculative_config",
+    "validate_staging_allocation",
 ]
 
 _GIB = 1 << 30
@@ -147,6 +148,28 @@ def validate_speculative_config(
             f"The mooncake-store connector needs the prompt lookahead of "
             f"speculative decoding mode {mode.name}, which is not established."
         )
+    if config.role.saves:
+        # A pass whose runtime draft length is zero skips the draft forward,
+        # yet its blocks would be published with draft KV it never wrote.
+        if spec_config.draft_len_schedule is not None:
+            raise NotImplementedError(
+                "The mooncake-store connector cannot save KV with a dynamic draft "
+                "length (draft_len_schedule or max_concurrency): a batch above the "
+                "schedule runs no draft forward, so its blocks would be published "
+                "without the draft KV a reader restores. Drop the schedule, or use "
+                "role 'consumer' or 'capacity'."
+            )
+        if (
+            getattr(spec_config, "acceptance_rate_window_size", None)
+            and getattr(spec_config, "acceptance_rate_threshold", None) is not None
+        ):
+            raise NotImplementedError(
+                "The mooncake-store connector cannot save KV with the acceptance-rate "
+                "speculation gate (acceptance_rate_window_size and "
+                "acceptance_rate_threshold): once the gate disables speculation, "
+                "passes run no draft forward, so their blocks would be published "
+                "without draft KV. Drop the gate, or use role 'consumer' or 'capacity'."
+            )
     if should_use_separate_draft_kv_cache(spec_config):
         raise NotImplementedError(
             "The mooncake-store connector does not support a separate draft KV "
@@ -201,13 +224,8 @@ def validate_node_budget(
         available_bytes: Host memory to measure against. Defaults to the
             kernel's own figure.
     """
-    from tensorrt_llm._utils import local_mpi_size
-
     if ranks_on_node is None:
-        try:
-            ranks_on_node = max(1, local_mpi_size())
-        except Exception:  # noqa: BLE001 - a missing communicator must not block startup
-            ranks_on_node = 1
+        ranks_on_node = _local_ranks()
 
     segment_claim = ranks_on_node * max(0, config.global_segment_size)
     # Staging is pinned for the process's lifetime and comes out of the same
@@ -218,8 +236,8 @@ def validate_node_budget(
         # `async_load` adds nothing: the load direction is either the
         # synchronous load pool or the load workers' pools splitting the same
         # budget, never both (see `MooncakeStoreConnectorWorker._open_staging`).
-        # A pool raised to one page because its share is below one page is
-        # warned about when it is allocated, not counted here.
+        # A pool raised to one page because its share is below one page needs
+        # the layout, so `validate_staging_allocation` checks it before pinning.
         directions = int(config.role.loads) + int(config.role.saves)
         staging_claim = ranks_on_node * directions * config.staging_buffer_bytes
 
@@ -277,6 +295,66 @@ def validate_node_budget(
         f"weights and the runtime's own host buffers. {remedy} "
         f"Contribution is per rank, so a server's demand on its node grows "
         f"with its parallelism."
+    )
+
+
+def _local_ranks() -> int:
+    """Ranks of this server on this node: the local MPI communicator's size."""
+    from tensorrt_llm._utils import local_mpi_size
+
+    try:
+        return max(1, local_mpi_size())
+    except Exception:  # noqa: BLE001 - a missing communicator must not block startup
+        return 1
+
+
+def validate_staging_allocation(
+    pinned_bytes: int,
+    configured_bytes: int,
+    *,
+    ranks_on_node: Optional[int] = None,
+    available_bytes: Optional[int] = None,
+) -> None:
+    """Reject staging pools that pin more than the node check counted, and cannot fit.
+
+    `validate_node_budget` runs before the layout is known and counts
+    `staging_buffer_bytes` per direction. A pool is never smaller than one
+    page, so a share below one page (for example the budget split over many
+    asynchronous load workers) pins more. Once the layout is known, the pools'
+    real size is checked against what the node still has, before any is pinned.
+
+    Args:
+        pinned_bytes: What this rank's staging pools will pin.
+        configured_bytes: What `validate_node_budget` counted for them.
+        ranks_on_node: Ranks of this server sharing this physical node.
+            Defaults to the local MPI communicator's size.
+        available_bytes: Host memory to measure against. Defaults to the
+            kernel's own figure.
+
+    Raises:
+        ValueError: When the ranks here cannot pin that much and keep the reserve.
+    """
+    if pinned_bytes <= configured_bytes:
+        return
+    if ranks_on_node is None:
+        ranks_on_node = _local_ranks()
+    if available_bytes is None:
+        available_bytes = _available_host_memory()
+    if available_bytes is None:
+        return
+    claimed = ranks_on_node * pinned_bytes
+    budget = available_bytes - NODE_BUDGET_RESERVE_BYTES
+    if claimed <= budget:
+        return
+    raise ValueError(
+        f"mooncake-store: {ranks_on_node} rank(s) on this node would pin "
+        f"{claimed / _GIB:.2f} GiB of staging, more than the "
+        f"{ranks_on_node * configured_bytes / _GIB:.2f} GiB staging_buffer_bytes "
+        "allows, because every staging pool holds at least one whole page. Only "
+        f"{available_bytes / _GIB:.1f} GiB is available and "
+        f"{NODE_BUDGET_RESERVE_BYTES / _GIB:.0f} GiB of that is reserved. Raise "
+        "staging_buffer_bytes to at least one page per pool, lower "
+        "async_load_workers, or turn off stage_through_host."
     )
 
 

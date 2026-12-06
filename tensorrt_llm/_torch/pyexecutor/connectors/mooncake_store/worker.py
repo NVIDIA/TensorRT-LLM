@@ -109,6 +109,7 @@ from .validation import (
     validate_llm_args,
     validate_node_budget,
     validate_speculative_config,
+    validate_staging_allocation,
 )
 
 __all__ = ["MooncakeStoreConnectorWorker", "resolve_local_worker"]
@@ -818,9 +819,10 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 name=f"mooncake-store-load-{self._rank}-{index}",
                 daemon=True,
             )
+            thread.start()
+            # Only a started thread can be joined at shutdown.
             self._load_threads.append(thread)
             started.append(ready)
-            thread.start()
         for ready in started:
             ready.wait()
         with self._load_lock:
@@ -921,6 +923,19 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             budget,
             max_bytes_per_page,
         )
+        worker_slots = 0
+        if self._async_load:
+            _, worker_slots = plan_slot_geometry(
+                max_bytes_per_page, batch, budget // self._async_workers
+            )
+        # Checked before anything is pinned: a pool below one page is raised to
+        # one, which the node check could not count without the layout.
+        pinned = slot_bytes * (
+            num_slots * int(loads and not self._async_load)
+            + worker_slots * self._async_workers * int(self._async_load)
+            + num_slots * int(saves)
+        )
+        validate_staging_allocation(pinned, budget * (int(loads) + int(saves)))
         if loads and not self._async_load:
             self._load_staging = HostStagingPool(
                 slot_bytes=slot_bytes,
@@ -930,7 +945,6 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             )
         if self._async_load:
             share = budget // self._async_workers
-            _, worker_slots = plan_slot_geometry(max_bytes_per_page, batch, share)
             self._warn_raised_to_one_page(
                 [f"async-load-{index}" for index in range(self._async_workers)],
                 share,
@@ -1939,8 +1953,14 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 pages += 1
         return keys, addresses, sizes, pages
 
-    def shutdown(self) -> None:
-        """Stop the transfer threads, then release what they used. Idempotent."""
+    def shutdown(self) -> bool:
+        """Stop the transfer threads, then release what they used. Idempotent.
+
+        Returns:
+            False when a thread did not stop in time and may still write the KV
+            pools, which the executor must then keep; True once everything is
+            released.
+        """
         # What accumulated since the last line would otherwise be lost.
         self._maybe_log_hole_stats(force=True)
         self._maybe_log_load_stats(force=True)
@@ -1971,7 +1991,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                 "buffers are left in place rather than freed under a transfer still "
                 "using them."
             )
-            return
+            return False
         self._save_thread = None
         self._load_threads = []
         if self._store is not None:
@@ -1998,6 +2018,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         if _LOCAL_WORKER is self:
             _LOCAL_WORKER = None
             _LOCAL_WORKER_READY.clear()
+        return True
 
     def _close_staging(self) -> None:
         """Hand back every staging pool's registration before the store closes.

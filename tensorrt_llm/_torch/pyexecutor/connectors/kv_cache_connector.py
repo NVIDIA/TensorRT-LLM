@@ -469,11 +469,17 @@ class KvCacheConnectorWorker(ABC):
             "implement drop_bound_saves"
         )
 
-    def shutdown(self) -> None:
+    def shutdown(self) -> Optional[bool]:
         """Release whatever this worker holds, once the executor is done with it.
 
         Called once, after the executor's worker thread has joined, so no
         transfer can start afterwards. Implementations must be idempotent.
+
+        Returns:
+            False when a transfer may still be using the KV pools, for example
+            a thread that did not stop in time. The executor then keeps the
+            pools allocated until the process exits. Anything else, including
+            the default None, means the pools may be freed.
         """
 
 
@@ -1982,12 +1988,20 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             self._prefix_completion_tracker.forget(reservation_id)
             self._finish_load(request, is_async=load.is_async)
 
-    def shutdown(self) -> None:
+    def shutdown(self) -> bool:
+        """Shut the worker down.
+
+        Returns:
+            False when the worker reports a transfer that may still use the KV
+            pools, so they must outlive this executor; see
+            `KvCacheConnectorWorker.shutdown`.
+        """
         try:
-            self.worker.shutdown()
+            released = self.worker.shutdown()
         finally:
             if self._prefix_completion_tracker is not None:
                 self._prefix_completion_tracker.close()
+        return released is not False
 
     def _finish_load(self, request: LlmRequest, is_async: bool) -> None:
         if request.request_id in self._deferred_load_terminations:

@@ -807,7 +807,14 @@ without attention DP.
   without a draft are unchanged. A block whose lookahead runs past the prompt is neither offered
   nor saved.
 * Only the blocks a pass has computed are saved, although one-model speculation allocates pages
-  past every context chunk.
+  past every context chunk. A prefix matched in the local KV cache is never written back, whether
+  or not the pool offered anything.
+* Vanilla MTP gets no prompt lookahead at the end of a non-final context chunk, so the draft KV of
+  that chunk's last `max_draft_len` positions follows a sampled token. The blocks holding them are
+  never saved; the rest of the prompt is.
+* A role that saves rejects a dynamic draft length (`draft_len_schedule` or `max_concurrency`) and
+  the acceptance-rate speculation gate: a pass without a draft forward would publish blocks without
+  their draft KV.
 * Loads and saves move whole pages of every layer group, which includes the draft layers sharing
   the target KV cache. Any other drafter, and draft layers in a separate KV cache, are refused at
   startup, since their KV would be missing or stale after a restored prefix. A `role: capacity`
@@ -824,7 +831,8 @@ block boundary the pool serves from.
 * `off`, the default, has the worker declare
   [`drops_reuse_match_backoff`](#2-worker-interface-kvcacheconnectorworker): local hits are used
   whole. The draft KV at the tail of a reused block may belong to a different next token, which can
-  lower draft acceptance but never changes the output.
+  lower draft acceptance. Strict acceptance preserves greedy output, but relaxed acceptance and
+  seeded sampling can produce different text.
 * `align` keeps the backoff, and `KVCacheManagerV2` aligns the match down to a block instead
   (`requires_block_aligned_reuse`, which a role that reads the pool always declares). The pool then
   serves the trimmed block along with the rest of the prefix, at the cost of that block's transfer.

@@ -3297,8 +3297,17 @@ class PyExecutor:
                 return False
             if self.worker_started:
                 self.worker_thread.join()
-            if self.kv_connector_manager is not None and not self._kv_connector_failed:
-                self.kv_connector_manager.shutdown()
+            if (self.kv_connector_manager is not None
+                    and not self._kv_connector_failed
+                    and self.kv_connector_manager.shutdown() is False):
+                # A transfer may still write the KV pools, so they must not be
+                # freed below.
+                self._kv_connector_failed = True
+                _failed_kv_connector_executors[id(self)] = self
+                logger.error(
+                    "KV connector did not drain its transfers; retaining DMA "
+                    "resources until process exit. Process restart is required."
+                )
             if self.dist.pp_size > 1 and self.worker_started:
                 # The worker thread has exited, so no PP traffic needs progress.
                 self._pp_mpi_progress_stop.set()
