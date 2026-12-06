@@ -34,6 +34,8 @@ word carries that ordered value instead of the FP32 bits.
 
 from __future__ import annotations
 
+from typing import Optional
+
 import cutlass
 import cutlass.cute as cute
 from cutlass import BFloat16, Float32, Int32, Int64
@@ -49,6 +51,10 @@ from tensorrt_llm._torch.kernels.blackwell.mhc.mhc_split_boundary import (
     _st_s32,
     _st_s64,
     _st_v4,
+)
+from tensorrt_llm._torch.kernels.blackwell.utils import (
+    griddepcontrol_launch_dependents,
+    griddepcontrol_wait,
 )
 from tensorrt_llm.math_utils import ceil_div, pad_up
 
@@ -270,10 +276,12 @@ class DSparkMarkovChainKernel:
       w1     [vocab, D]            bf16   full Markov embedding
       bonus  [B]                   int64  token preceding position 0
       out    [B, K]                int32  draft tokens (-1 when no candidate exists)
+      next   [B, K + 1]            int32  with ``next_tokens``: ``[int32(bonus), out]``
       ws     [nranks + 2]          int64  exchange buffers of every rank, flag words, layout words
 
     With ``packed``, candidates reduce as int64 keys and position 0's latent rows load with the
-    base logits.
+    base logits. With ``use_pdl`` only the static ``W2`` slice (and with ``packed`` the workspace
+    table) is read before ``griddepcontrol.wait``.
     """
 
     threads = 256
@@ -288,6 +296,9 @@ class DSparkMarkovChainKernel:
         vocab: int,
         nranks: int,
         num_ctas: int,
+        next_tokens: bool = False,
+        use_pdl: bool = False,
+        min_smem: int = 0,
         packed: bool = False,
     ):
         threads = self.threads
@@ -319,6 +330,9 @@ class DSparkMarkovChainKernel:
         self.local_bytes = pad_up(block * batch * num_ctas * 8, 16)
         rank_bytes = pad_up(block * batch * nranks * 8, 16)
         self.launch_slots = (self.local_bytes + rank_bytes) // 16
+        self.next_tokens = next_tokens
+        self.use_pdl = use_pdl
+        self.min_smem = min_smem
         self.packed = packed
 
     def smem_bytes(self) -> int:
@@ -328,7 +342,7 @@ class DSparkMarkovChainKernel:
         red = 4 * self.num_warps * self.batch * 4 + self.batch * 4
         ranks = 2 * self.nranks * self.batch * 4
         # Each allocation (at most 10) may be padded to its 16-byte alignment.
-        return w2 + base + lat + red + ranks + 10 * 16
+        return max(w2 + base + lat + red + ranks + 10 * 16, self.min_smem)
 
     @cute.jit
     def __call__(
@@ -338,6 +352,7 @@ class DSparkMarkovChainKernel:
         gW1: cute.Tensor,
         gBonus: cute.Tensor,
         gOut: cute.Tensor,
+        gNext: Optional[cute.Tensor],
         gWs: cute.Tensor,
         rank: Int32,
         offset: Int32,
@@ -354,12 +369,13 @@ class DSparkMarkovChainKernel:
         )
         copy_f32 = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), Float32, num_bits_per_copy=128)
         self.kernel(
-            gBase, gW2, gW1, gBonus, gOut, gWs, rank, offset, copy_bf16, copy_vec, copy_f32
+            gBase, gW2, gW1, gBonus, gOut, gNext, gWs, rank, offset, copy_bf16, copy_vec, copy_f32
         ).launch(
             grid=[self.num_ctas, 1, 1],
             block=[self.threads, 1, 1],
             smem=self.smem_bytes(),
             stream=stream,
+            use_pdl=self.use_pdl,
         )
 
     @cute.kernel
@@ -370,6 +386,7 @@ class DSparkMarkovChainKernel:
         gW1: cute.Tensor,
         gBonus: cute.Tensor,
         gOut: cute.Tensor,
+        gNext: Optional[cute.Tensor],
         gWs: cute.Tensor,
         rank: Int32,
         offset: Int32,
@@ -484,6 +501,9 @@ class DSparkMarkovChainKernel:
             own = Int64(gWs[rank])
             peer = Int64(gWs[tidx % NR])
 
+        if cutlass.const_expr(self.use_pdl):
+            griddepcontrol_wait()
+
         # ---- exchange state of this launch (read before any CTA bumps the arrival counter) ----
         # ``flag`` is the launch epoch (0 .. _TAG_MOD - 1: slot ``flag % 3``, entry tag
         # ``flag + 1``), advanced by this kernel at the end of every launch.
@@ -544,6 +564,10 @@ class DSparkMarkovChainKernel:
         prev = cute.make_rmem_tensor(cute.make_layout((B,)), Int32)
         for b in cutlass.range_constexpr(B):
             prev[b] = Int32(gBonus[b])
+        if cutlass.const_expr(self.next_tokens):
+            if bid == 0:
+                if tidx < B:
+                    gNext[tidx, 0] = Int32(gBonus[tidx])
         wv = cute.make_rmem_tensor(cute.make_layout((VEC,)), BFloat16)
 
         for k in cutlass.range_constexpr(K):
@@ -607,6 +631,7 @@ class DSparkMarkovChainKernel:
                     rank_v,
                     tok,
                     gOut,
+                    gNext,
                     own,
                     peer,
                     data_off,
@@ -629,6 +654,7 @@ class DSparkMarkovChainKernel:
                     rank_i,
                     tok,
                     gOut,
+                    gNext,
                     gWs,
                     own,
                     data_off,
@@ -642,6 +668,9 @@ class DSparkMarkovChainKernel:
                 )
             for b in cutlass.range_constexpr(B):
                 prev[b] = tok[b]
+
+        if cutlass.const_expr(self.use_pdl):
+            griddepcontrol_launch_dependents()
 
         # ---- hand the triple buffer to the next launch once every CTA has read the flag ----
         if bid == 0:
@@ -680,6 +709,7 @@ class DSparkMarkovChainKernel:
         rank_k,
         tok,
         gOut,
+        gNext,
         own,
         peer,
         data_off,
@@ -755,6 +785,8 @@ class DSparkMarkovChainKernel:
             tok[tidx] = ti
             if bid == 0:
                 gOut[tidx, k] = ti
+                if cutlass.const_expr(self.next_tokens):
+                    gNext[tidx, k + 1] = ti
         cute.arch.sync_threads()
 
     @cute.jit
@@ -769,6 +801,7 @@ class DSparkMarkovChainKernel:
         rank_i,
         tok,
         gOut,
+        gNext,
         gWs,
         own,
         data_off,
@@ -780,7 +813,7 @@ class DSparkMarkovChainKernel:
         lane,
         neg_inf,
     ) -> None:
-        """Position ``k``'s winner of every row into ``tok`` (and ``gOut`` by CTA 0);
+        """Position ``k``'s winner of every row into ``tok`` (and ``gOut`` / ``gNext`` by CTA 0);
         ``push_v`` / ``push_i`` hold the CTA's per-warp candidates."""
         B: cutlass.Constexpr = self.batch
         NR: cutlass.Constexpr = self.nranks
@@ -845,4 +878,6 @@ class DSparkMarkovChainKernel:
             tok[tidx] = ti
             if bid == 0:
                 gOut[tidx, k] = ti
+                if cutlass.const_expr(self.next_tokens):
+                    gNext[tidx, k + 1] = ti
         cute.arch.sync_threads()
