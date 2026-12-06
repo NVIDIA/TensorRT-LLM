@@ -35,8 +35,8 @@ from .runtime import Basis, not_under_capture
 _NOT_DRAWN = 1 << 30
 # Smallest number of positions a priority table is built for.
 _MIN_PRIORITIES = 1 << 16
-# The last draws of given tokens outside a capture, the newest first: per draw its key (token_tags, tokens, their
-# version counters, s, device, row count, prefix mode), its rows and the event of their completion on the draw stream.
+# The last draws of given tokens outside a capture, the newest first: per draw its key (tokens, their version
+# counter, s, device, row count, prefix mode), its rows and the event of their completion on the draw stream.
 # Two are kept: the rows of Q and the rows of K of a call may be draws of two rates.
 _KEPT_DRAWS = 2
 _token_draws = []
@@ -178,7 +178,7 @@ def _on_current_stream(cached: tuple[torch.Tensor, torch.cuda.Event | None]) -> 
 def _tags_and_priorities(
     token_tags: torch.Tensor, s: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return the flat modality tags and the same seeded priority per position for both kinds of draw."""
+    """Return the flat modality tags and the seeded priority of every position."""
     if token_tags.numel() != s:
         raise ValueError(f"token_tags must hold {s} tags, got {tuple(token_tags.shape)}")
     tags = token_tags.to(device).reshape(-1)
@@ -190,7 +190,6 @@ def _tags_and_priorities(
 def sample_rows(
     s: int,
     device: torch.device | str = "cuda",
-    token_tags: torch.Tensor | None = None,
     rank: int | tuple[int, int] | list[int] | None = None,
     tokens: torch.Tensor | None = None,
     *,
@@ -199,33 +198,23 @@ def sample_rows(
     prefix: bool = False,
 ) -> torch.Tensor:
     """Return the draw of the tokens that estimate a compensation basis: int32 indices, for
-    m = sample_count(s, rank, rate, min_rows) [min(m, s)] of the default draw, [m] with token_tags, [B, m] with
-    `tokens`.
+    m = sample_count(s, rank, rate, min_rows) [min(m, s)] of the default draw, [B, m] with `tokens`.
 
-    * Default draw (neither token_tags nor tokens): the first min(m, s) tokens of a permutation from a CUDA generator
-      seeded 0, built once per length, m and device: the same tokens every call, and the draw of a smaller m is the
-      start of a larger one's.
-    * token_tags (integer tensor [s]) marks the modality of every token of a packed multimodal sequence: 0 video,
-      positive text or audio, negative padding (never drawn). The tagged draw takes half its rows from the text and
-      audio tokens, so both groups weigh equally in the basis where the video tokens would otherwise leave the others
-      almost unsampled.
-        - A group with fewer tokens than its share gives them all and the other group fills the draw.
-        - A sequence with fewer than m tokens repeats its draw; one without tokens gets row 0.
-        - A group gives its tokens in a fixed pseudo-random order of the positions: the same tags, the same rows.
-    * tokens (bool tensor [B, s]): True where a batch element holds a token, whatever the tag of the position. Without
-      token_tags the draw takes the valid tokens in the order of the default permutation and repeats them if needed.
+    * Default draw (no tokens): the first min(m, s) tokens of a permutation from a CUDA generator seeded 0, built
+      once per length, m and device: the same tokens every call, and the draw of a smaller m is the start of a
+      larger one's.
+    * tokens (bool tensor [B, s]): True where a batch element holds a token. The draw takes the valid tokens in the
+      order of the default permutation and repeats them if needed; a sample without tokens gets row 0.
       With prefix=True, use the first n positions of each sample, where n is the number of True entries in its
       mask. This follows the kernels' valid prefix lengths and lets repeated calls reuse the original mask's draw.
-    * A draw with token_tags or tokens runs on the device and reads nothing back to the host: a torch.cuda.CUDAGraph
-      can capture it. Outside a capture the last _KEPT_DRAWS are reused when all supplied tensors have version counters
-      and their identities and versions match. Inference tensors have no version counter and are sampled again.
+    * A draw with tokens runs on the device and reads nothing back to the host: a torch.cuda.CUDAGraph can capture
+      it. Outside a capture the last _KEPT_DRAWS are reused when the mask has a version counter and its identity and
+      version match. Inference tensors have no version counter and are sampled again.
     * The rows may be shared with later calls; clone them before writing. A CPU draw uses the requested channels
       or the minimum sampling floor with no rank, independent of GPU architecture.
     """
     device = _indexed(device)
-    graph = (
-        _capture_graph(device) if s == 0 or token_tags is not None or tokens is not None else None
-    )
+    graph = _capture_graph(device) if s == 0 or tokens is not None else None
     if device.type == "cpu":
         pair = (0, 0) if rank is None else _explicit_rank(rank, None)
         m = _sample_count(s, pair, rate, min_rows)
@@ -236,72 +225,39 @@ def sample_rows(
     ):
         raise ValueError(f"tokens must be a bool tensor [B, {s}], got {tuple(tokens.shape)}")
     if s == 0:
-        if token_tags is not None and token_tags.numel() != 0:
-            raise ValueError(f"token_tags must hold 0 tags, got {tuple(token_tags.shape)}")
-        shape = (m,) if token_tags is not None else (0,)
-        if tokens is not None:
-            shape = (tokens.shape[0], m)
+        shape = (0,) if tokens is None else (tokens.shape[0], m)
         return torch.zeros(shape, dtype=torch.int32, device=device)
-    if token_tags is None and tokens is None:
+    if tokens is None:
         return _on_current_stream(_sample_rows(s, device, m))
     # Even a hit in the draw cache must warm the rank table needed by a subsequent capture.
-    rank_table = _permutation_ranks(s, device) if token_tags is None else None
-    tag_version, token_version = _version(token_tags), _version(tokens)
+    rank_table = _permutation_ranks(s, device)
+    token_version = _version(tokens)
     key = None
-    if (
-        graph is None
-        and (token_tags is None or tag_version is not None)
-        and (tokens is None or token_version is not None)
-    ):
-        key = (token_tags, tokens, tag_version, token_version, s, device, m, prefix)
+    if graph is None and token_version is not None:
+        key = (tokens, token_version, s, device, m, prefix)
         for kept, rows, drawn in _token_draws:
-            if kept[0] is token_tags and kept[1] is tokens and kept[2:] == key[2:]:
+            if kept[0] is tokens and kept[1:] == key[1:]:
                 if drawn is not None:
                     # Wait for the producer and keep this storage live on the consumer after cache eviction.
                     stream = torch.cuda.current_stream(device)
                     stream.wait_event(drawn)
                     rows.record_stream(stream)
                 return rows
-    token_counts = None
-    if tokens is not None:
-        tokens = tokens.to(device)
-        if token_tags is None or prefix:
-            token_counts = tokens.sum(-1, keepdim=True)
-            if prefix:
-                tokens = torch.arange(s, device=device) < token_counts
+    tokens = tokens.to(device)
+    token_counts = tokens.sum(-1, keepdim=True)
+    if prefix:
+        tokens = torch.arange(s, device=device) < token_counts
     k = min(m, s)
-    slot = torch.arange(m, device=device)
-    if token_tags is None:
-        assert rank_table is not None and token_counts is not None
-        priority = _on_current_stream(rank_table)
-        if graph is not None:
-            graph.retain_object(priority, synchronize_before_release=True)
-        elif priority.is_cuda:
-            # Eviction can precede the last consumer stream's read.
-            priority.record_stream(torch.cuda.current_stream(device))
-        drawn_rows = torch.where(tokens, priority, s).topk(k, largest=False).indices
-        num_drawn = token_counts.clamp(max=m)
-        index = slot % num_drawn.clamp(min=1)
-    else:
-        tags, priority = _tags_and_priorities(token_tags, s, device)
-        if tokens is not None:
-            tags = torch.where(tokens, tags, -1)
-        # Video tokens and the others, one group per leading index.
-        groups = torch.stack([tags == 0, tags > 0])
-        # The first k tokens of each group in priority order; behind the tokens of a shorter group come positions
-        # that no slot below reads.
-        video_rows, other_rows = (
-            torch.where(groups, priority, _NOT_DRAWN).topk(k, largest=False).indices
-        )
-        num_video, num_other = groups.sum(-1, keepdim=True)
-        take_other = num_other.clamp(max=m // 2)
-        take_video = torch.minimum(num_video, m - take_other)
-        take_other = torch.minimum(num_other, m - take_video)
-        num_drawn = take_video + take_other
-        slot = slot % num_drawn.clamp(min=1)
-        index = torch.where(slot < take_video, slot, slot - take_video + k)
-        drawn_rows = torch.cat([video_rows, other_rows], dim=-1)
-    # Slot j holds draw j modulo the number drawn, the video tokens first: a short draw repeats.
+    priority = _on_current_stream(rank_table)
+    if graph is not None:
+        graph.retain_object(priority, synchronize_before_release=True)
+    elif priority.is_cuda:
+        # Eviction can precede the last consumer stream's read.
+        priority.record_stream(torch.cuda.current_stream(device))
+    drawn_rows = torch.where(tokens, priority, s).topk(k, largest=False).indices
+    num_drawn = token_counts.clamp(max=m)
+    # Slot j holds draw j modulo the number drawn: a short draw repeats.
+    index = torch.arange(m, device=device) % num_drawn.clamp(min=1)
     rows = drawn_rows.gather(-1, index)
     rows = rows.masked_fill(num_drawn == 0, 0).to(torch.int32)
     if key is not None:
@@ -316,7 +272,7 @@ def _priorities(
     device: torch.device, capacity: int
 ) -> tuple[torch.Tensor, torch.cuda.Event | None]:
     """Return the int32 priorities below `capacity` and their CUDA ready event. Position i has the same distinct
-    30-bit priority whatever the capacity, so a tagged sequence draws the same rows in every process."""
+    30-bit priority whatever the capacity, so a tagged sequence orders its visual rows the same in every process."""
     not_under_capture(device, "priorities of the drawn tokens")
     # Every step is a bijection of the 30-bit integers.
     mask = _NOT_DRAWN - 1
@@ -382,7 +338,7 @@ def hadamard(device: torch.device | str) -> torch.Tensor:
 def _ordered_rows(
     tags: torch.Tensor, tokens: torch.Tensor | None, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pack all valid text/audio in sequence order, then valid visuals in the tagged sampler's order."""
+    """Pack all valid text/audio in sequence order, then valid visuals in priority order."""
     seq_len = tags.numel()
     tags, priority = _tags_and_priorities(tags, seq_len, device)
     keys = torch.where(tags == 0, priority, _NOT_DRAWN).masked_fill(tags > 0, -1)[None]

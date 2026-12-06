@@ -465,7 +465,6 @@ def test_deco_temporary_inputs_require_pytorch_graph(require_deco_kernels):
 
     calls = (
         lambda: deco_attention.sample_rows(seq_len, device, tokens=mask),
-        lambda: deco_attention.sample_rows(seq_len, device, token_tags=tags),
         lambda: deco_attention.sample_rows(0, device),
         lambda: grams(q, tags),
         lambda: grams(empty, empty_tags),
@@ -539,7 +538,7 @@ def test_deco_mask_holes_follow_the_valid_prefix(require_deco_kernels, kernel_in
     assert torch.equal(captured, expected)
 
     # Standalone callers may instead select the actual bits. The same tensor caches both draws.
-    sample_args = dict(tokens=holes, min_rows=1024, **kwargs)
+    sample_args = dict(tokens=holes, min_rows=1024)
     raw = deco_attention.sample_rows(seq_len, device, **sample_args)
     compact = deco_attention.sample_rows(seq_len, device, **sample_args, prefix=True)
     assert deco_attention.sample_rows(seq_len, device, **sample_args) is raw
@@ -576,29 +575,35 @@ def test_deco_zero_rank_skips_sampling(
     assert torch.equal(captured, attn.forward(q, k, v, token_tags=tags, key_padding_mask=mask))
 
 
-def test_deco_tagged_draw_priority_is_ready_across_streams(require_deco_kernels) -> None:
-    """A second stream can use the priority table while its first draw is still in flight."""
+def test_deco_gram_priority_is_ready_across_streams(require_deco_kernels) -> None:
+    """A second stream can use the priority table while its first tagged Gram is still in flight."""
     device = require_deco_kernels()
     seq_len = 4096
-    with torch.inference_mode():
-        first_tags = torch.arange(seq_len, dtype=torch.int32, device=device) % 3
-        other_tags = first_tags.clone()
+    tags = torch.arange(seq_len, dtype=torch.int32, device=device) % 3
+    q, k, _ = _random_qkv(1, seq_len, 1, device)
+
+    def grams() -> torch.Tensor:
+        return deco_attention.modality_grams(
+            q, k, tags, None, q_rows=64, k_rows=64, visual_weight=0.7
+        )
+
     torch.cuda.synchronize(device)
     producer, consumer = (torch.cuda.Stream(device=device) for _ in range(2))
-    # Warm the sampling ops and allocations of both streams before delaying the cold table.
+    # Warm the Gram kernel and the allocations of both streams before delaying the cold table.
     with torch.cuda.stream(producer):
-        expected = deco_attention.sample_rows(seq_len, device, first_tags)
+        expected = grams()
     with torch.cuda.stream(consumer):
-        deco_attention.sample_rows(seq_len, device, other_tags)
+        grams()
     torch.cuda.synchronize(device)
     deco_attention.inputs._priorities.cache_clear()
 
     with torch.cuda.stream(producer):
+        # The delay keeps the producer's table in flight when the consumer asks for it.
         torch.cuda._sleep(400_000_000)
         before_table = producer.record_event()
-        first = deco_attention.sample_rows(seq_len, device, first_tags)
+        first = grams()
     with torch.cuda.stream(consumer):
-        other = deco_attention.sample_rows(seq_len, device, other_tags)
+        other = grams()
     consumer.synchronize()
     table_started = before_table.query()
     producer.synchronize()
@@ -1268,67 +1273,31 @@ def test_deco_delegates_short_calls(
 
 @pytest.mark.cpu_only
 def test_deco_standalone_sample_rows_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Sampling tagged CPU tensors owns no CUDA target and preserves empty batch shapes."""
+    """Sampling on the CPU owns no CUDA target and preserves empty batch shapes."""
 
     def no_target():
         pytest.fail("CPU sampling tried to discover a CUDA kernel family")
 
     monkeypatch.setattr(deco_attention.inputs.target, "family", no_target)
-    tags = torch.tensor([0, 1, 2, -1])
-    rows = deco_attention.sample_rows(4, "cpu", tags, rank=32, min_rows=3)
-    assert set(rows.tolist()) == {0, 1, 2}
-    untagged = deco_attention.sample_rows(4, "cpu", rank=32, min_rows=3)
+    rows = deco_attention.sample_rows(4, "cpu", rank=32, min_rows=3)
     order = torch.randperm(4, generator=torch.Generator("cpu").manual_seed(0))
-    assert torch.equal(untagged, order[:3].int())
+    assert torch.equal(rows, order[:3].int())
 
-    tags = tags[:0]
     mask = torch.empty(2, 0, dtype=torch.bool)
-    for extra, shape in (
-        ({}, (0,)),
-        ({"token_tags": tags}, (3,)),
-        ({"tokens": mask}, (2, 3)),
-        ({"token_tags": tags, "tokens": mask}, (2, 3)),
-    ):
+    for extra, shape in (({}, (0,)), ({"tokens": mask}, (2, 3))):
         rows = deco_attention.sample_rows(0, "cpu", rank=32, min_rows=3, **extra)
         assert rows.device.type == "cpu" and rows.dtype == torch.int32
         assert torch.equal(rows, torch.zeros(shape, dtype=torch.int32))
 
 
-def test_deco_standalone_tagged_sample_rows(require_deco_kernels) -> None:
-    """Standalone callers can request an equal count of visual and nonvisual rows."""
+def test_deco_standalone_sample_rows(require_deco_kernels) -> None:
+    """Standalone callers pass their own draw of rows to the preparation."""
     device = require_deco_kernels()
     batch_size, seq_len, num_heads = 1, 4096, 2
     q, k, v = _random_qkv(batch_size, seq_len, num_heads, device, q_scale=4.0)
-    token_tags = torch.zeros(seq_len, dtype=torch.int32, device=device)
-    token_tags[:100] = 1
-    token_tags[100:160] = 2
-    token_tags[-8:] = -1
-    num_rows = deco_attention.inputs.sample_count(seq_len)
-    rows = deco_attention.sample_rows(seq_len, device, token_tags)
-    drawn = token_tags[rows.long()]
-    assert (drawn >= 0).all() and rows.unique().numel() == num_rows
-    assert int((drawn > 0).sum()) == num_rows // 2
-    with torch.inference_mode():
-        assert torch.equal(deco_attention.sample_rows(seq_len, device, token_tags.clone()), rows)
-    assert deco_attention.sample_rows(seq_len, device, token_tags) is rows
-    token_tags[:1000] = 1
-    updated = deco_attention.sample_rows(seq_len, device, token_tags)
-    assert int((updated < 1000).sum()) == num_rows // 2
-
-    # A group short of its half gives all its tokens and the other group fills the draw; tags
-    # with fewer tokens than the draw repeat them; a sequence of padding draws row 0.
-    mostly_text = torch.ones(seq_len, dtype=torch.int32, device=device)
-    mostly_text[:5] = 0
-    draw = deco_attention.sample_rows(seq_len, device, mostly_text)
-    assert draw.unique().numel() == num_rows
-    assert int((mostly_text[draw.long()] == 0).sum()) == 5
-    few_tokens = torch.full((seq_len,), -1, dtype=torch.int32, device=device)
-    few_tokens[:50] = 1
-    draw = deco_attention.sample_rows(seq_len, device, few_tokens)
-    assert draw.unique().tolist() == list(range(50))
-    padding = torch.full((seq_len,), -1, dtype=torch.int32, device=device)
-    draw = deco_attention.sample_rows(seq_len, device, padding)
-    assert draw.numel() == num_rows and not draw.any()
+    num_rows = deco_attention.sample_count(seq_len)
+    rows = deco_attention.sample_rows(seq_len, device)
+    assert rows.unique().numel() == num_rows
 
     # The preparation takes a draw of fewer rows than twice its rank and rejects an empty one.
     lens = torch.tensor([seq_len], dtype=torch.int32, device=device)
@@ -1343,15 +1312,15 @@ def test_deco_standalone_tagged_sample_rows(require_deco_kernels) -> None:
     beyond[0], last[0] = seq_len + 5, seq_len - 1
     assert torch.equal(_kernels(q, k, v, rows=beyond), _kernels(q, k, v, rows=last))
 
-    # With a mask the rows come from the tokens of the mask.
-    text_last = torch.zeros(seq_len, dtype=torch.int32, device=device)
-    text_last[3000:] = 1  # text at the end; the tags mark no padding
+    # With a mask the rows come from the tokens of the mask; fewer tokens than the draw repeat,
+    # and a sample without tokens draws row 0.
     positions = torch.arange(seq_len, device=device)[None]
-    for num_tokens in (3500, 3100):
+    for num_tokens in (3500, 50, 0):
         key_padding_mask = positions < num_tokens
-        rows = deco_attention.sample_rows(seq_len, device, text_last, tokens=key_padding_mask)
-        assert rows.shape == (batch_size, num_rows) and int(rows.max()) < num_tokens
-        assert int((rows >= 3000).sum()) == num_rows // 2
+        rows = deco_attention.sample_rows(seq_len, device, tokens=key_padding_mask)
+        assert rows.shape == (batch_size, num_rows)
+        assert int(rows.max()) < max(num_tokens, 1)
+        assert rows.unique().numel() == max(min(num_rows, num_tokens), 1)
 
 
 @pytest.mark.parametrize("v_dtype", V_DTYPES)

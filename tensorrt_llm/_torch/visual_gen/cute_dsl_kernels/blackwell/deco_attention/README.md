@@ -50,7 +50,7 @@ attention(operands, out)                   # BF16 [B, S, H, 128] out
 | `workspace_size(batch, seq_len, heads, device, pv, rank, *, bases)` | The bytes of workspace of a call, a small multiple of the bytes of `q`. |
 | `prepare(q, k, v, workspace, pv, rank, rows, valid_seq_lens, *, bases, grams, basis)` | The operands of the attention, views into the workspace that hold until it is written again. |
 | `attention(operands, out, *, rescale_threshold)` | `out`, written by the attention kernel. |
-| `sample_rows(seq_len, device, token_tags, rank, tokens, *, rate, min_rows, prefix)` | Basis row indices for `prepare`. With `prefix=True`, each mask describes a valid prefix by its token count. |
+| `sample_rows(seq_len, device, rank, tokens, *, rate, min_rows, prefix)` | Basis row indices for `prepare`. With `prefix=True`, each mask describes a valid prefix by its token count. |
 | `modality_grams(q, k, token_tags, tokens, *, q_rows, k_rows, visual_weight)` | FP32 Q and K Gram matrices with the caller's modality weights, ready for `prepare(..., grams=...)`. |
 
 `workspace_size` and `prepare` raise `ValueError` for a PV format or a rank that the GPU does not offer, for an
@@ -79,10 +79,10 @@ with `rows` and `basis`. A pair (`rank`, `rows`, `basis`) is a tuple or a list o
 - **CUDA graphs.** After an eager warm-up with the same shape and arguments, `prepare` and `attention` can
   run in one graph using the supplied workspace and output. Warm-up compiles their kernels and builds the
   sampled rows and rotation matrix. A first use of any of them during capture raises a `RuntimeError`.
-  For untagged sampling with a mask, warm the sequence length immediately before capture. If four other
+  For sampling with a mask, warm the sequence length immediately before capture. If four other
   (length, device) pairs evict its inverse permutation before capture starts, warm that length again.
   Once captured, a PyTorch CUDA graph retains its table until reset or
-  destruction. Use `torch.cuda.graph` for masked or tagged sampling and for tagged Grams so PyTorch manages
+  destruction. Use `torch.cuda.graph` for masked sampling and for tagged Grams so PyTorch manages
   the intermediate storage throughout replay. Replay reads the current contents of the mask and tags.
   Clone sampled rows before modifying them because eager calls can share a cached draw.
 
@@ -123,10 +123,10 @@ attention(operands, out, rescale_threshold=2.0)
   `sample_rows(seq_len, rank=rank)`, holds 1/256 of the tokens and
   at least twice the channels of the larger term (never fewer than 64). `rate` and `min_rows` change both:
   `sample_rows(seq_len, rank=rank, rate=1 / 64, min_rows=256)`; the draws of one length are nested, a smaller one
-  being the start of a larger one. With `tokens` (bool `[B, seq_len]`, true for a token), with
-  or without tags, every batch element gets the draw of its own tokens, `[B, m]`. An untagged draw visits valid
+  being the start of a larger one. With `tokens` (bool `[B, seq_len]`, true for a token),
+  every batch element gets the draw of its own tokens, `[B, m]`. The draw visits valid
   tokens in the same permutation order as the unmasked draw. Eager calls can reuse the last two draws when the
-  supplied mask and tags have matching identities and version counters. Inference tensors have no version counter,
+  supplied mask has a matching identity and version counter. Inference tensors have no version counter,
   so each call samples them again. A draw may hold fewer rows than the default. An empty one is rejected. A
   Gram matrix is summed in parts (`GRAM_PART_ROWS` rows, per family), so that a basis of many rows, up to every
   token, is as accurate as one of few.
