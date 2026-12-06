@@ -52,6 +52,11 @@ DB and pass `--coverage-db`::
 
     PYTHONPATH=jenkins/scripts/cbts python3 -m cbts.command dryrun \\
         --window 40 --filter all --coverage-db /path/to/cbts_touchmap.sqlite
+
+Changed `cpp/` files decline the coverage tier unless `--native-mode enabled` (sound C++
+analysis) or `--native-mode enhanced` (plus its unsound extensions) is passed through to
+`cbts.command main`; `--coverage-db-meta` supplies the DB commit the `enhanced` mode
+compares against.
 """
 
 from __future__ import annotations
@@ -67,6 +72,9 @@ from pathlib import Path
 from typing import Optional
 
 import click
+
+from cbts.command.native_common import native_impact_lines
+from cbts.coverage.selection.native_selection import NATIVE_MODES, NATIVE_OFF
 
 THIS_FILE = Path(__file__).resolve()
 # jenkins/scripts/cbts/cbts/command/dryrun.py -> jenkins/scripts/cbts (outer vendor dir);
@@ -93,12 +101,14 @@ def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
 
 
 def _list_changed_files(repo: Path, sha: str) -> list[str]:
-    out = _git(repo, "show", "--name-only", "--pretty=format:", sha).stdout
+    out = _git(repo, "show", "--first-parent", "--name-only", "--pretty=format:", sha).stdout
     return [ln for ln in out.splitlines() if ln.strip()]
 
 
 def _file_diff(repo: Path, sha: str, path: str) -> str:
-    return _git(repo, "diff", f"{sha}^", sha, "--", path, check=False).stdout
+    return _git(
+        repo, "show", "--first-parent", "--pretty=format:", sha, "--", path, check=False
+    ).stdout
 
 
 def _split_range(expr: str) -> tuple[str, str, str]:
@@ -137,7 +147,11 @@ def _resolve_pr(subject: str, sha: str) -> tuple[str, str]:
 
 
 def _run_cbts(
-    payload: dict, test_db: Path, groovy: Path, repo: Path, coverage_db: Optional[str] = None
+    payload: dict,
+    test_db: Path,
+    groovy: Path,
+    repo: Path,
+    main_args: tuple[str, ...] = (),
 ) -> dict:
     """Invoke `cbts.command main` as a subprocess against one payload and parse its decision JSON.
 
@@ -159,10 +173,9 @@ def _run_cbts(
         str(test_db),
         "--groovy-file",
         str(groovy),
+        *main_args,
     ]
     env = dict(os.environ, PYTHONPATH=str(CBTS_OUTER_DIR))
-    if coverage_db:
-        argv += ["--coverage-db", coverage_db]
     try:
         res = subprocess.run(argv, capture_output=True, text=True, check=False, env=env)
     finally:
@@ -233,7 +246,20 @@ def _fmt_summary(
             lines.append(f"  - [{src}] {rest}" if rest else f"  - [{src}]")
         else:
             lines.append(f"  - {r}")
+    lines.extend(_fmt_native_impact(result.get("native_impact") or []))
     return "\n".join(lines) + "\n"
+
+
+def _fmt_native_impact(items: list[dict]) -> list[str]:
+    """The decision's report of each changed C++ file (`native_impact_lines`)."""
+    if not items:
+        return []
+    lines = [f"native_impact ({len(items)} C++ file(s)):"]
+    for item in items:
+        first, *rest = native_impact_lines(item)
+        lines.append(f"  - {first}")
+        lines.extend(f"    {line}" for line in rest)
+    return lines
 
 
 def _index_row(label: str, pr_url: str, files: list[str], subject: str, result: dict) -> str:
@@ -290,7 +316,7 @@ def _cbts_for_snapshot(
     files: list[str],
     diffs: dict[str, str],
     pr_dir: Path,
-    coverage_db: Optional[str] = None,
+    main_args: tuple[str, ...] = (),
 ) -> dict:
     """Run CBTS against the tree at `tip_sha` over `files`/`diffs`.
 
@@ -309,7 +335,7 @@ def _cbts_for_snapshot(
             test_db = wt / TEST_DB_REL
             groovy = wt / GROOVY_REL
             shared_out = wt / "cbts_test_db"
-            result = _run_cbts(payload, test_db, groovy, wt, coverage_db)
+            result = _run_cbts(payload, test_db, groovy, wt, main_args)
             if shared_out.exists():
                 for yml in shared_out.glob("*.yml"):
                     shutil.copy2(yml, pr_dir / yml.name)
@@ -322,7 +348,7 @@ def _replay_one(
     repo: Path,
     sha: str,
     out_dir: Path,
-    coverage_db: Optional[str] = None,
+    main_args: tuple[str, ...] = (),
 ) -> tuple[str, str, list[str], str, dict, bool]:
     subject = _git(repo, "log", "-1", "--pretty=%s", sha).stdout.strip()
     label, pr_url = _resolve_pr(subject, sha)
@@ -330,10 +356,11 @@ def _replay_one(
     tests_only = _is_tests_only(files)
     pr_dir = _prep_pr_dir(out_dir, label)
     diffs = {f: _file_diff(repo, sha, f) for f in files}
-    result = _cbts_for_snapshot(repo, sha, files, diffs, pr_dir, coverage_db)
+    result = _cbts_for_snapshot(repo, sha, files, diffs, pr_dir, main_args)
     (pr_dir / "summary.txt").write_text(
         _fmt_summary(pr_url, sha, subject, files, result, tests_only)
     )
+    (pr_dir / "decision.json").write_text(json.dumps(result, indent=2) + "\n")
     return label, pr_url, files, subject, result, tests_only
 
 
@@ -341,7 +368,7 @@ def _replay_range(
     repo: Path,
     range_expr: str,
     out_dir: Path,
-    coverage_db: Optional[str] = None,
+    main_args: tuple[str, ...] = (),
 ) -> tuple[str, str, list[str], str, dict, bool]:
     """Replay the cumulative diff of a git range as a single CBTS run.
 
@@ -360,10 +387,11 @@ def _replay_range(
     pr_url = f"range {range_expr} (base={base_disp}, tip={tip_sha[:8]})"
     pr_dir = _prep_pr_dir(out_dir, label)
     diffs = {f: _file_diff_range(repo, diff_arg, f) for f in files}
-    result = _cbts_for_snapshot(repo, tip_sha, files, diffs, pr_dir, coverage_db)
+    result = _cbts_for_snapshot(repo, tip_sha, files, diffs, pr_dir, main_args)
     (pr_dir / "summary.txt").write_text(
         _fmt_summary(pr_url, tip_sha, subject, files, result, tests_only)
     )
+    (pr_dir / "decision.json").write_text(json.dumps(result, indent=2) + "\n")
     return label, pr_url, files, subject, result, tests_only
 
 
@@ -472,6 +500,19 @@ def _positive_int(ctx, param, value):
     default=None,
     help="path to cbts_touchmap.sqlite; enables the coverage tier (Tier 2) in `cbts.command main`",
 )
+@click.option(
+    "--coverage-db-meta",
+    default=None,
+    help="pass --coverage-db-meta to `cbts.command main`: a JSON whose `commit` names the "
+    "DB's collection commit (`coverage selection artifact --print-selection` writes one)",
+)
+@click.option(
+    "--native-mode",
+    type=click.Choice(NATIVE_MODES),
+    default=NATIVE_OFF,
+    help="pass --native-mode to `cbts.command main`: 'enabled' bounds changed cpp/ files "
+    "soundly, 'enhanced' adds its unsound extensions (default: off)",
+)
 @click.option("--out", default="cbts_dryrun", help="output directory (default: cbts_dryrun)")
 @click.option(
     "--repo-root",
@@ -487,6 +528,8 @@ def main(
     shas_opt,
     range_expr,
     coverage_db,
+    coverage_db_meta,
+    native_mode,
     out,
     repo_root,
     keep_stale,
@@ -506,6 +549,8 @@ def main(
             list(shas_opt),
             range_expr,
             coverage_db,
+            coverage_db_meta,
+            native_mode,
             out,
             repo_root,
             keep_stale,
@@ -521,13 +566,18 @@ def _run(
     shas_arg,
     range_expr,
     coverage_db,
+    coverage_db_meta,
+    native_mode,
     out,
     repo_root,
     keep_stale,
 ) -> int:
     repo = Path(repo_root).resolve()
     if not (repo / GROOVY_REL).exists():
-        print(f"error: --repo-root does not look like a TRT-LLM checkout: {repo}", file=sys.stderr)
+        print(
+            f"error: --repo-root does not look like a TRT-LLM checkout: {repo}",
+            file=sys.stderr,
+        )
         return 2
 
     # Coverage tier is opt-in: it needs a separately downloaded touch DB.
@@ -540,6 +590,14 @@ def _run(
             "cbts_touchmap.sqlite, and pass --coverage-db <path>.",
             file=sys.stderr,
         )
+
+    main_args: tuple[str, ...] = ()
+    if coverage_db:
+        main_args += ("--coverage-db", coverage_db)
+    if native_mode != NATIVE_OFF:
+        main_args += ("--native-mode", native_mode)
+    if coverage_db_meta:
+        main_args += ("--coverage-db-meta", str(Path(coverage_db_meta).resolve()))
 
     # Drop stale worktree metadata from interrupted prior runs so
     # `git worktree add` doesn't trip on dangling entries.
@@ -558,7 +616,7 @@ def _run(
     if range_expr:
         print(f"Replaying cumulative range: {range_expr}", file=sys.stderr)
         try:
-            row = _replay_range(repo, range_expr, out_dir, coverage_db)
+            row = _replay_range(repo, range_expr, out_dir, main_args)
         except subprocess.CalledProcessError as e:
             print(f"git error: {e.stderr.strip()}", file=sys.stderr)
             return 1
@@ -586,7 +644,7 @@ def _run(
             )
         for sha in shas:
             try:
-                row = _replay_one(repo, sha, out_dir, coverage_db)
+                row = _replay_one(repo, sha, out_dir, main_args)
             except subprocess.CalledProcessError as e:
                 print(f"  {sha[:8]}: git error: {e.stderr.strip()}", file=sys.stderr)
                 continue
@@ -609,7 +667,10 @@ def _run(
         scope = result.get("scope") if "_error" not in result else "ERROR"
         counts[scope] = counts.get(scope, 0) + 1
     print(f"\nDone. Output: {out_dir}", file=sys.stderr)
-    print(f"Scopes: {dict(sorted(counts.items(), key=lambda kv: -kv[1]))}", file=sys.stderr)
+    print(
+        f"Scopes: {dict(sorted(counts.items(), key=lambda kv: -kv[1]))}",
+        file=sys.stderr,
+    )
     return 0
 
 

@@ -48,6 +48,46 @@ def _is_multi_gpu_stage(name: str) -> bool:
     return bool(_MULTI_GPU_RE.search(name))
 
 
+def _native_fields(decision: dict) -> dict:
+    mode = decision.get("native_mode") or "off"
+    if mode == "off":
+        return {}
+    impacts = decision.get("native_impact") or []
+    mapped = [x for x in impacts if x.get("status") in ("mapped", "no_op", "test_only")]
+    declined = [x for x in impacts if x.get("status") == "declined"]
+    own_declined = [x for x in declined if x.get("category") != "native_not_analysed"]
+    cat = (
+        own_declined[0].get("category", "")
+        if own_declined
+        else (declined[0].get("category", "") if declined else "")
+    )
+    if decision.get("native_impacted_cases") is not None:
+        impacted_cases = int(decision["native_impacted_cases"])
+    elif mapped and all(
+        isinstance(x.get("cases"), dict) and not x.get("cases_truncated") for x in mapped
+    ):
+        impacted_cases = len(
+            {
+                (fam, nid)
+                for x in mapped
+                for fam, nids in (x.get("cases") or {}).items()
+                for nid in nids
+            }
+        )
+    else:
+        impacted_cases = sum(int(x.get("case_count") or 0) for x in mapped)
+    return {
+        "s_native_mode": mode,
+        "s_native_status": ("declined" if declined else "mapped") if impacts else "",
+        "s_native_decline_category": cat,
+        "l_native_files": len(impacts),
+        "l_native_mapped_files": len(mapped),
+        "l_native_impacted_cases": impacted_cases,
+        "l_native_excluded_call_sites": sum(int(x.get("excluded_count") or 0) for x in impacts),
+        "l_native_box_fallbacks": sum(int(x.get("box_fallback_count") or 0) for x in impacts),
+    }
+
+
 def _multi_gpu_scheduled(
     status: str, multi_gpu_required: bool, multi_gpu_label_gate_open: bool
 ) -> bool:
@@ -237,6 +277,7 @@ def build_document(
         # the stages or test DB used by this CI run.
         "b_cbts_applied": cbts_applied,
         "b_coverage_pilot_eligible": coverage_pilot_eligible,
+        **_native_fields(decision),
         "flat_detail": {
             "hit_stages": affected,
             "scopes": list(decision.get("scopes") or []),
@@ -251,7 +292,9 @@ def build_document(
 
 @click.command("report-decision", context_settings={"help_option_names": ["-h", "--help"]})
 @click.option(
-    "--status", required=True, help="pre_merge / post_merge / fallback / deferred / disabled."
+    "--status",
+    required=True,
+    help="pre_merge / post_merge / fallback / deferred / disabled.",
 )
 @click.option("--reason", default="", help="Reason text (deferred only).")
 @click.option("--decision", default=None, help="Path to `cbts.command main`'s decision JSON.")

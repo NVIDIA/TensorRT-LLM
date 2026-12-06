@@ -227,6 +227,14 @@ def INFRA_DRY_RUN = "infra_dry_run"
 // CBTS per-test coverage is limited to the official post-merge pipeline.
 @Field
 def ENABLE_CBTS_COVERAGE = true
+// Version-controlled rollout switch for the CBTS native C++ analysis, kept in Groovy
+// like ENABLE_CBTS_COVERAGE above and passed to `cbts.command main --native-mode`.
+// "off": any cpp/ residual file declines Tier 2; "enabled": changed cpp/ files are
+// bounded soundly; "enhanced": enabled plus unsound extensions that may skip affected
+// tests (jenkins/scripts/cbts/cbts/coverage/selection/SELECTION.md §10.1). `main` rejects
+// any other value, which falls back to the command-selected stages.
+@Field
+def CBTS_NATIVE_MODE = "off"
 // Version-controlled Tier 2 application policy. Coverage decisions are evaluated
 // for every eligible PR, but only these authors receive coverage-based narrowing.
 // Keep the policy in the infra-owned Groovy boundary so rollout requires infra review.
@@ -387,6 +395,13 @@ def POST_MERGE_BUILD_NUMBER = "post_merge_build_number"
 // jenkins/ci_versions.properties.
 @Field
 def TRTLLM_RELEASE_REPO = "TRTLLM_RELEASE_REPO"
+// Whether the build jobs record, after a successful build, what it compiled beyond the
+// checkout for the CBTS native analysis, and the x86_64 one also writes the prebuilt imports
+// manifest from its own files (Build.groovy recordCbtsBuild): only where CBTS coverage runs and
+// CBTS_NATIVE_MODE is not "off". Set once in setupPipelineEnvironment and passed in globalVars,
+// which the build jobs read reliably.
+@Field
+def CBTS_BUILD_RECORD = "cbts_build_record"
 def globalVars = [
     (GITHUB_PR_API_URL): gitlabParamsFromBot.get('github_pr_api_url', null),
     (BASE_COMMIT): gitlabParamsFromBot.get('base_commit', null),
@@ -407,6 +422,7 @@ def globalVars = [
     (JOB_TYPE): env.JOB_BASE_NAME,
     (POST_MERGE_BUILD_NUMBER): (env.JOB_NAME ==~ /.*PostMerge.*/) ? env.BUILD_NUMBER : null,
     (TRTLLM_RELEASE_REPO): null,
+    (CBTS_BUILD_RECORD): false,
 ]
 globalVars[BUILD_BRANCH] = resolveBuildBranch(globalVars)
 // Compare against "true" rather than relying on Groovy truthiness: the bot phrase
@@ -610,6 +626,8 @@ def setupPipelineEnvironment(pipeline, testFilter, globalVars)
         testFilter[(CBTS_COVERAGE)] = ENABLE_CBTS_COVERAGE && (env.JOB_NAME ==~ /.*PostMerge.*/)
     }
     pipeline.echo("CBTS coverage eligible: ${testFilter[(CBTS_COVERAGE)]}")
+    globalVars[CBTS_BUILD_RECORD] = CBTS_NATIVE_MODE != "off" && testFilter[(CBTS_COVERAGE)] &&
+        testFilter[(IS_POST_MERGE)] && !GEN_POST_MERGE_BUILDS_ONLY
     testFilter[(OSS_COMPLIANCE_FILE_CHANGED)] = getOssComplianceFileChanged(pipeline, globalVars)
     getContainerURIs().each { k, v ->
         globalVars[k] = v
@@ -1416,10 +1434,18 @@ def getCbtsResult(pipeline, testFilter, globalVars)
             return null
         }
         def coveragePilotEligible = false
+        def nativeArgs = " --native-mode ${CBTS_NATIVE_MODE}"
+        // With the native analysis on, a selection run stops at a limit past what a normal run
+        // takes: the run given the coverage DB may make two native analyses (the coverage
+        // tier's and the report's), each within its 120 s budget (NativeCaps.seconds), besides
+        // the rest of its work. A run stopped at the limit fails like any other here, and CBTS
+        // falls back to the command-selected stages. With it off, the run is as without the
+        // native analysis.
+        def selectionLimit = CBTS_NATIVE_MODE == "off" ? "" : "timeout 600 "
         // Ask Python which file patterns need diffs, fetch them.
         def patternsOut = sh(
             script: "cd ${LLM_ROOT} && PYTHONPATH=jenkins/scripts/cbts " +
-                    "python3 -m cbts.command main --list-needed-diffs",
+                    "python3 -m cbts.command main --list-needed-diffs${nativeArgs}",
             returnStdout: true,
         ).trim()
         def needsDiffFor = patternsOut ? patternsOut.readLines().collect { it.trim() }.findAll { it } : []
@@ -1444,7 +1470,7 @@ def getCbtsResult(pipeline, testFilter, globalVars)
         writeFile file: inputPath, text: inputJson
 
         def mainCmd = "cd ${LLM_ROOT} && PYTHONPATH=jenkins/scripts/cbts " +
-                      "python3 -m cbts.command main cbts_input.json"
+                      "${selectionLimit}python3 -m cbts.command main cbts_input.json${nativeArgs}"
         def output = sh(script: mainCmd, returnStdout: true)
         def result = _cbtsParseSelectionResult(output)
 
@@ -1692,6 +1718,19 @@ def _cbtsCoverageAudit(pipeline, globalVars, String residualPath)
         pipeline.echo("CBTS audit: Tier-2 residual applies cleanly to the selected coverage DB")
         sh("cd ${LLM_ROOT} && PYTHONPATH=jenkins/scripts/cbts " +
            "python3 -m cbts.command coverage selection audit --db ${ready.path}")
+        if (CBTS_NATIVE_MODE != "off") {
+            // The inputs of the native analysis, saved beside the DB: the prebuilt imports
+            // manifest and the build records of the pinned build, each else the newest of an
+            // earlier build. Without one the analysis only loses precision, so this step has a
+            // time limit of its own and its failure leaves the DB in use. Reading inputs that
+            // are there takes seconds. `save_native_inputs` unlinks stale sidecars up front so
+            // a timeout or failure mid-download never leaves mismatched earlier inputs behind.
+            withEnv(artifactEnv) {
+                sh("cd ${LLM_ROOT} && PYTHONPATH=jenkins/scripts/cbts timeout 300 " +
+                   "python3 -m cbts.command coverage selection artifact " +
+                   "--native-inputs cbts_cov --build ${pinPlan.build} || true")
+            }
+        }
         return [db: ready, pilotEligible: pilotEligible]
     } catch (InterruptedException e) {
         throw e
