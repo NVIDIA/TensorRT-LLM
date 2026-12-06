@@ -359,7 +359,7 @@ class PhasedFmha(Fmha):
         else:
             kv_row_total = (
                 _host_sum(metadata.kv_lens_runtime, 0, num_seqs)
-                if metadata.kv_lens_runtime is not None
+                if metadata.kv_lens_runtime is not None and (k is not None or v is not None)
                 else None
             )
             params.key_input = _kv_rows(k, num_ctx_tokens, kv_row_total) if k is not None else None

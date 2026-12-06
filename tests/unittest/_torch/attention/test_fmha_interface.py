@@ -14,7 +14,7 @@
 # limitations under the License.
 
 from contextlib import nullcontext
-from types import MethodType
+from types import MethodType, SimpleNamespace
 from typing import cast
 from unittest.mock import Mock, patch
 
@@ -22,10 +22,17 @@ import pytest
 import torch
 from fmha_test_utils import FakeAttention, native_batch, native_forward_args
 
+from tensorrt_llm._torch.attention.backends import trtllm as trtllm_backend
+from tensorrt_llm._torch.attention.backends.fmha import phased
 from tensorrt_llm._torch.attention.backends.fmha.fallback import NATIVE_FMHA_LIBS, FallbackFmha
+from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
+    FlashInferTrtllmGenFmha,
+)
+from tensorrt_llm._torch.attention.backends.fmha.fmha_v2 import FmhaV2Fmha
 from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha, FmhaPhase
 from tensorrt_llm._torch.attention.backends.fmha.phased import PhasedFmha
 from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
+from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen import TrtllmGenFmha
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionForwardArgs,
     AttentionInputType,
@@ -36,6 +43,7 @@ from tensorrt_llm._torch.attention.backends.sparse.params import (
     SparseRuntimeParams,
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
+from tensorrt_llm._utils import is_sm_100f
 
 
 class _MinimalFmha(Fmha):
@@ -391,3 +399,374 @@ def test_native_libraries_filter_static_sm_availability(monkeypatch: pytest.Monk
     assert not trtllm_gen.TrtllmGenFmha.is_available(cast(TrtllmAttention, attn))
     assert fmha_v2.FmhaV2Fmha.is_available(cast(TrtllmAttention, attn))
     assert xqa.XqaFmha.is_available(cast(TrtllmAttention, attn))
+
+
+# KV-pool bound that _RecordingContextFmha reports for libraries that need one.
+_TOTAL_NUM_BLOCKS = 7
+
+
+class _RecordingContextFmha(PhasedFmha):
+    """Records the context-phase host calls of TrtllmAttention's context plan instead of running kernels."""
+
+    def __init__(self, attn: TrtllmAttention, events: list[tuple]) -> None:
+        super().__init__(attn)
+        self.events = events
+
+    def prepare_workspace(self, q, k, v, metadata, forward_args, workspace) -> None:
+        self.events.append(("prepare", self.attn.layer_idx))
+
+    def _get_total_num_blocks(self, meta) -> int:
+        self.events.append(("total_num_blocks", self.attn.layer_idx))
+        return _TOTAL_NUM_BLOCKS
+
+    def context_params(
+        self,
+        q,
+        k,
+        v,
+        metadata,
+        forward_args,
+        workspace,
+        total_num_blocks,
+        max_q_len,
+        max_kv_len,
+        num_gen_tokens=0,
+    ):
+        return SimpleNamespace(
+            layer_idx=self.attn.layer_idx,
+            output=forward_args.output,
+            total_num_blocks=total_num_blocks,
+            max_q_len=max_q_len,
+            max_kv_len=max_kv_len,
+        )
+
+    def run_context(self, params) -> None:
+        self.events.append(("run_context", params))
+
+    def forward(self, q, k, v, metadata, forward_args) -> None:
+        self.events.append(("forward", self.attn.layer_idx, forward_args.output))
+
+
+class _PlanTrtllmGenFmha(_RecordingContextFmha, TrtllmGenFmha):
+    pass
+
+
+class _PlanFlashInferTrtllmGenFmha(_RecordingContextFmha, FlashInferTrtllmGenFmha):
+    pass
+
+
+class _PlanFmhaV2Fmha(_RecordingContextFmha, FmhaV2Fmha):
+    pass
+
+
+def _context_plan_layer(
+    fmha_cls: type[_RecordingContextFmha], events: list[tuple], layer_idx: int = 0
+):
+    """A TrtllmAttention layer that caches context plans, whose FMHA manager selects one fmha_cls instance."""
+    attn = Mock(spec=TrtllmAttention)
+    attn.layer_idx = layer_idx
+    attn.local_layer_idx = None
+    attn.get_local_layer_idx.return_value = layer_idx
+    attn.num_heads = 2
+    attn.num_kv_heads = 1
+    attn.head_dim = 4
+    attn.is_mla_enable = False
+    attn.sparse_params = None
+    attn.print_skip_softmax_stat = False
+    attn.cache_context_plan = True
+    attn.kv_scale_orig_quant = None
+    attn.kv_scale_quant_orig = None
+    attn._context_plan_layer_key = (fmha_cls, attn.num_heads, attn.num_kv_heads, attn.head_dim)
+    attn._context_plan_fmha = None
+    attn._context_plan_fmha_owner = None
+    attn._context_plan_counter_rows = 0
+    attn._ensure_rope_table_size = Mock()
+    attn._quantize_sage_inputs.return_value = None
+    attn.out_head_size.return_value = attn.head_dim
+    for name in (
+        "_run_context_plan",
+        "_is_plain_context_call",
+        "_context_plan_sig",
+        "_context_plan_matches",
+        "_build_context_plan",
+        "_context_plan_fmha_for",
+    ):
+        setattr(attn, name, MethodType(getattr(TrtllmAttention, name), attn))
+    attn.create_output = Mock(wraps=MethodType(TrtllmAttention.create_output, attn))
+    fmha = fmha_cls(attn, events)
+    attn._fmha_manager = Mock()
+    attn._fmha_manager.fmha_libs = [fmha]
+    attn._fmha_manager.select.return_value = fmha
+    return attn, fmha
+
+
+def _context_only_metadata(
+    prompt_lens: tuple[int, ...] = (3, 5), kv_lens: tuple[int, ...] = (3, 6)
+) -> TrtllmAttentionMetadata:
+    """Metadata of a context-only step over a KV cache (a cached prefix of kv - prompt tokens per request)."""
+    metadata = Mock(spec=TrtllmAttentionMetadata)
+    prompt = torch.tensor(prompt_lens, dtype=torch.int32)
+    kv = torch.tensor(kv_lens, dtype=torch.int32)
+    metadata.num_contexts = len(prompt_lens)
+    metadata.num_generations = 0
+    metadata.num_ctx_tokens = sum(prompt_lens)
+    metadata.is_cross = False
+    metadata.prompt_lens_cpu_runtime = prompt
+    metadata.prompt_lens_cuda_runtime = prompt.clone()
+    metadata.kv_lens_runtime = kv
+    metadata.kv_lens_cuda_runtime = kv.clone()
+    metadata.host_request_types_runtime = torch.zeros_like(prompt)
+    metadata.kv_cache_block_offsets = torch.zeros(1, dtype=torch.int32)
+    metadata.host_kv_cache_pool_pointers = torch.zeros(1, dtype=torch.int64)
+    metadata.effective_workspace = torch.empty(0, dtype=torch.int8)
+    metadata.kv_cache_manager = Mock(max_attention_window_vec=[64, 64, 64])
+    metadata.cu_q_seqlens = None
+    metadata.cu_kv_seqlens = None
+    metadata.beam_width = 1
+    metadata.max_context_q_len_override = None
+    metadata.spec_decoding_bl_tree_mask = None
+    metadata.spec_bl_tree_first_sparse_mask_offset_kv = None
+    metadata.helix_position_offsets = None
+    metadata.enable_flash_mla = False
+    metadata.max_num_sequences = 4
+    metadata.max_num_requests = 4
+    metadata.locality_domain_enabled = False
+    metadata.is_cuda_graph = False
+    metadata.workspace_reclaimable = True
+    metadata.max_seq_len = 64
+    metadata.zero_fill_attention_output = False
+    metadata.use_paged_context_fmha = False
+    metadata.context_plan = None
+    metadata.presented_token_major.return_value = nullcontext()
+    return metadata
+
+
+def _fused_qkv(metadata: TrtllmAttentionMetadata) -> torch.Tensor:
+    # Rows of a (num_heads=2, num_kv_heads=1, head_dim=4) _context_plan_layer.
+    return torch.randn(metadata.num_ctx_tokens, (2 + 2 * 1) * 4)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "fmha_cls",
+    [_PlanTrtllmGenFmha, _PlanFlashInferTrtllmGenFmha],
+    ids=["trtllm_gen", "flashinfer_trtllm_gen"],
+)
+def test_context_plan_serves_every_layer_of_a_context_only_step(
+    fmha_cls: type[_RecordingContextFmha],
+) -> None:
+    """One selection per step; every layer, called without an output, allocates one and runs the context kernel.
+
+    Only a library that needs the KV-pool bound reads it.
+    """
+    events: list[tuple] = []
+    layers = [_context_plan_layer(fmha_cls, events, layer_idx) for layer_idx in range(3)]
+    metadata = _context_only_metadata()
+    q = _fused_qkv(metadata)
+
+    outputs = []
+    for attn, _ in layers:
+        forward_args = AttentionForwardArgs(attention_input_type=AttentionInputType.context_only)
+        output = TrtllmAttention.forward(attn, q, None, None, metadata, forward_args)
+        assert output is forward_args.output
+        assert output.shape == (metadata.num_ctx_tokens, attn.num_heads * attn.head_dim)
+        assert output.dtype == q.dtype
+        attn.create_output.assert_called_once()
+        assert attn.create_output.call_args.kwargs["is_quantize_output"] is False
+        assert attn.create_output.call_args.kwargs["is_gen_only"] is False
+        outputs.append(output)
+
+    assert [attn._fmha_manager.select.call_count for attn, _ in layers] == [1, 0, 0]
+    assert metadata.context_plan.fmha_cls is fmha_cls
+    # Each layer prepares its own library instance once.
+    assert [e for e in events if e[0] == "prepare"] == [("prepare", i) for i in range(3)]
+    assert not [e for e in events if e[0] == "forward"]
+    runs = [e[1] for e in events if e[0] == "run_context"]
+    assert [params.layer_idx for params in runs] == [0, 1, 2]
+    assert all(params.output is output for params, output in zip(runs, outputs))
+    assert {(params.max_q_len, params.max_kv_len) for params in runs} == {(5, 6)}
+    block_reads = [e[1] for e in events if e[0] == "total_num_blocks"]
+    if fmha_cls.NEEDS_BLOCK_EXTENT:
+        assert {params.total_num_blocks for params in runs} == {_TOTAL_NUM_BLOCKS}
+        # Plan build, then the per-layer check of the KV-pool bound.
+        assert block_reads == [0, 0, 1, 2]
+    else:
+        assert {params.total_num_blocks for params in runs} == {0}
+        assert block_reads == []
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("case", ["mixed_batch", "quantized_output"])
+def test_context_plan_does_not_allocate_for_calls_it_cannot_serve(case: str) -> None:
+    events: list[tuple] = []
+    attn, _ = _context_plan_layer(_PlanTrtllmGenFmha, events)
+    metadata = _context_only_metadata()
+    forward_args = AttentionForwardArgs()
+    if case == "mixed_batch":
+        metadata.num_generations = 1
+    else:
+        forward_args.out_scale = torch.ones(1)
+
+    assert not attn._run_context_plan(_fused_qkv(metadata), None, None, metadata, forward_args)
+
+    assert forward_args.output is None
+    attn.create_output.assert_not_called()
+    attn._fmha_manager.select.assert_not_called()
+    assert metadata.context_plan is None
+    assert events == []
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("case", ["locality_domains", "uncovered_library"])
+def test_declined_context_plan_hands_its_output_to_the_regular_path(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """A call the plan declines after allocating its output runs on the regular path with that output.
+
+    The locality-domain check sees the allocated output (it does not split a call without one).
+    """
+    events: list[tuple] = []
+    fmha_cls = _PlanFmhaV2Fmha if case == "uncovered_library" else _PlanTrtllmGenFmha
+    attn, _ = _context_plan_layer(fmha_cls, events)
+    attn._attention_partitions = lambda q, k, v, metadata, forward_args: iter(
+        [(q, k, v, forward_args)]
+    )
+    monkeypatch.setattr(
+        trtllm_backend, "prepare_sparse_runtime_params", lambda *args: SparseRuntimeParams()
+    )
+    split_outputs = []
+    if case == "locality_domains":
+
+        def split(attn, metadata, forward_args) -> bool:
+            split_outputs.append(forward_args.output)
+            return forward_args.output is not None
+
+        monkeypatch.setattr(trtllm_backend, "_locality_domain_attention_enabled", split)
+    metadata = _context_only_metadata()
+    forward_args = AttentionForwardArgs(attention_input_type=AttentionInputType.context_only)
+
+    output = TrtllmAttention.forward(attn, _fused_qkv(metadata), None, None, metadata, forward_args)
+
+    attn.create_output.assert_called_once()
+    assert output is forward_args.output
+    assert events == [("forward", 0, output)]
+    if case == "locality_domains":
+        assert split_outputs and split_outputs[0] is output
+        assert metadata.context_plan is None
+        attn._fmha_manager.select.assert_called_once()
+    else:
+        assert metadata.context_plan.fmha_cls is None
+        assert attn._fmha_manager.select.call_count == 2
+
+
+@pytest.mark.cpu_only
+def test_context_plan_is_rebuilt_when_the_step_state_changes() -> None:
+    events: list[tuple] = []
+    attn, _ = _context_plan_layer(_PlanTrtllmGenFmha, events)
+    metadata = _context_only_metadata()
+    q = _fused_qkv(metadata)
+
+    def run():
+        forward_args = AttentionForwardArgs(attention_input_type=AttentionInputType.context_only)
+        assert attn._run_context_plan(q, None, None, metadata, forward_args)
+        return metadata.context_plan
+
+    first = run()
+    assert run() is first
+    assert attn._fmha_manager.select.call_count == 1
+
+    # TrtllmAttentionMetadata drops the plan when the lengths or the batch can change.
+    metadata.context_plan = None
+    second = run()
+    assert second is not first
+    assert attn._fmha_manager.select.call_count == 2
+
+    # A plan bound to replaced length tensors is not reused.
+    metadata.kv_lens_runtime = torch.tensor([3, 9], dtype=torch.int32)
+    third = run()
+    assert third is not second
+    assert attn._fmha_manager.select.call_count == 3
+    assert third.max_kv_len == 9
+    assert [e[1].max_kv_len for e in events if e[0] == "run_context"] == [6, 6, 6, 9]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("separate_kv", [False, True], ids=["fused_qkv", "separate_kv"])
+def test_context_params_read_kv_lengths_only_for_separate_kv(
+    monkeypatch: pytest.MonkeyPatch, separate_kv: bool
+) -> None:
+    """The host sum of the KV lengths only sizes separate K / V rows."""
+    attn = FakeAttention()
+    attn.num_heads = 2
+    fmha = TrtllmGenFmha(cast(TrtllmAttention, attn))
+    host_sum = Mock(wraps=phased._host_sum)
+    monkeypatch.setattr(phased, "_host_sum", host_sum)
+    metadata = Mock(spec=TrtllmAttentionMetadata)
+    metadata.num_contexts = 2
+    metadata.num_ctx_tokens = 8
+    metadata.kv_lens_runtime = torch.tensor([3, 6], dtype=torch.int32)
+    metadata.kv_lens_cuda_runtime = metadata.kv_lens_runtime.clone()
+    metadata.prompt_lens_cuda_runtime = torch.tensor([3, 5], dtype=torch.int32)
+    metadata.cache_indirection = None
+    metadata.beam_width = 1
+    metadata.tokens_per_block = 32
+    metadata.is_cross = False
+    q_heads = attn.num_heads if separate_kv else attn.num_heads + 2 * attn.num_kv_heads
+    q = torch.randn(metadata.num_ctx_tokens, q_heads * attn.head_dim)
+    # Separate K / V span the full KV (cached prefix included): 3 + 6 rows.
+    k, v = (
+        (torch.randn(9, attn.num_kv_heads * attn.head_dim) for _ in range(2))
+        if separate_kv
+        else (None, None)
+    )
+    forward_args = AttentionForwardArgs(
+        output=torch.empty(metadata.num_ctx_tokens, attn.num_heads * attn.head_dim),
+        is_fused_qkv=not separate_kv,
+        attention_window_size=64,
+    )
+
+    params = fmha.context_params(
+        q, k, v, metadata, forward_args, torch.empty(0, dtype=torch.int8), 0, 5, 6
+    )
+
+    if separate_kv:
+        host_sum.assert_called_once_with(metadata.kv_lens_runtime, 0, 2)
+        assert params.key_input is k and params.value_input is v
+        assert params.query_input is q and params.qkv_input is None
+    else:
+        host_sum.assert_not_called()
+        assert params.key_input is None and params.value_input is None
+        assert params.qkv_input is q and params.query_input is None
+    assert params.num_tokens == metadata.num_ctx_tokens
+    assert params.max_past_kv_length == 6
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not is_sm_100f(), reason="needs an SM100-family GPU"
+)
+def test_context_plan_output_matches_the_regular_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Layers on the step's TrtllmGenFmha context plan write the output the regular path writes."""
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "trtllm_gen")
+    with native_batch(torch.bfloat16, num_contexts=2, num_generations=0) as (attn, metadata, qkv):
+
+        def layer(cache_context_plan: bool) -> TrtllmAttention:
+            return TrtllmAttention(
+                layer_idx=0,
+                num_heads=attn.num_heads,
+                head_dim=attn.head_dim,
+                num_kv_heads=attn.num_kv_heads,
+                cache_context_plan=cache_context_plan,
+            )
+
+        regular, planned = layer(False), layer(True)
+        expected = regular.forward(qkv.clone(), None, None, metadata, AttentionForwardArgs())
+        assert metadata.context_plan is None
+        # The second call reuses the plan the first one built.
+        actual = [
+            planned.forward(qkv.clone(), None, None, metadata, AttentionForwardArgs())
+            for _ in range(2)
+        ]
+        plan = metadata.context_plan
+        assert plan is not None and plan.fmha_cls is TrtllmGenFmha
+        for output in actual:
+            torch.testing.assert_close(output, expected, rtol=0, atol=0)

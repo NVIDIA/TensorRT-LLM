@@ -13,13 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
+from torch import nn
 from transformers import Qwen3Config
 from transformers import Qwen3ForCausalLM as HFQwen3ForCausalLM
 
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.models import modeling_qwen3
 from tensorrt_llm._torch.models.modeling_qwen3 import Qwen3DecoderLayer, Qwen3ForCausalLM
 from tensorrt_llm._torch.models.modeling_utils import get_registered_model_class
 
@@ -96,3 +101,30 @@ def test_qwen3_for_causal_lm_forward():
     assert actual_logits.dtype == torch.float32
     assert torch.isfinite(actual_logits).all()
     torch.testing.assert_close(actual_logits, reference_logits.float(), atol=1e-2, rtol=2e-3)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("enable_attention_dp", [False, True], ids=["tp", "attention_dp"])
+def test_decoder_layer_caches_context_plans_without_attention_dp(
+    monkeypatch: pytest.MonkeyPatch, enable_attention_dp: bool
+) -> None:
+    """With attention DP each rank's step differs, so its layers do not share a context plan."""
+    built = {}
+
+    def record_init(self, *args, **kwargs) -> None:
+        nn.Module.__init__(self)
+        built.update(kwargs)
+
+    monkeypatch.setattr(modeling_qwen3.Qwen3Attention, "__init__", record_init)
+    monkeypatch.setattr(modeling_qwen3, "GatedMLP", Mock())
+    monkeypatch.setattr(modeling_qwen3, "RMSNorm", Mock())
+    model_config = SimpleNamespace(
+        pretrained_config=SimpleNamespace(
+            hidden_size=8, intermediate_size=16, rms_norm_eps=1e-6, torch_dtype=torch.bfloat16
+        ),
+        mapping=SimpleNamespace(enable_attention_dp=enable_attention_dp, tp_size=2),
+    )
+
+    Qwen3DecoderLayer(model_config, layer_idx=0)
+
+    assert built["cache_context_plan"] is (not enable_attention_dp)
