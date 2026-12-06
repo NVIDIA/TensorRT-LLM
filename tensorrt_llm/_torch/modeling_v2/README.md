@@ -268,6 +268,12 @@ ModelCore's own kernels run the experts. A ModelCore that declares neither honor
 tactic: under one, `modeling_v2="auto"` builds the built-in model instead and
 `"require"` fails. The [Kimi K3 ModelCores](models/kimi_k3_vl/) declare both.
 
+While `TRTLLM_MLA_ROPE_HADAMARD=1` is set
+([MLA RoPE mixing](../../../docs/source/features/quantization.md)), the resolver
+treats every ModelCore of a model whose MLA latent has a RoPE part as `NoTarget`:
+the built-in MLA RoPE kernels then store the RoPE part of the keys in a mixed
+basis, and a ModelCore applies the RoPE with kernels of its own.
+
 How the model loader resolves a ModelCore:
 
 ```text
