@@ -53503,7 +53503,7 @@ file, You can obtain one at https://www.mozilla.org/MPL/2.0/.
   - `Homepage`: https://github.com/pytest-dev/pytest-rerunfailures
 
 
-## pytest-split (0.10.0)
+## pytest-split (0.11.0)
 
 ### Licenses
 License: `MIT`
