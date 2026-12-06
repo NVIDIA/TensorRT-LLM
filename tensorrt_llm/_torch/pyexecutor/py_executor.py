@@ -930,6 +930,11 @@ class PyExecutor:
     _benchmark_gate_rearm_pending = False
     # Whether the KV cache manager is a KVCacheManagerV2; set at construction.
     _is_kv_manager_v2 = False
+    # Device memory in use as read for the last measured record, or at startup
+    # before the first one. Zero-duration records (idle heartbeats, queue
+    # snapshots) report it instead of querying CUDA, which can be unavailable
+    # while the engine is idle (e.g. while its CUDA state is checkpointed).
+    _last_gpu_mem_usage = 0
     # Context chunks given back since the last stats record, by cause, and their tokens.
     _num_skipped_forward_ctx_chunks = 0
     _num_dropped_ctx_chunks = 0
@@ -4183,8 +4188,10 @@ class PyExecutor:
         stats.num_completed_requests = num_completed_requests
         stats.max_num_active_requests = self.max_num_active_requests
 
-        end, total_gpu_memory = torch.cuda.mem_get_info()
-        stats.gpu_mem_usage = total_gpu_memory - end
+        if consume_deltas:
+            free_gpu_memory, total_gpu_memory = torch.cuda.mem_get_info()
+            self._last_gpu_mem_usage = total_gpu_memory - free_gpu_memory
+        stats.gpu_mem_usage = self._last_gpu_mem_usage
         stats.cpu_mem_usage = 0
         stats.pinned_mem_usage = 0
 
@@ -7921,6 +7928,9 @@ class PyExecutor:
         Kubernetes Inference Gateway EPP) before any inference request."""
         if not self.enable_iter_perf_stats:
             return
+        # Zero-duration records report this value until the first measured one.
+        free_gpu_memory, total_gpu_memory = torch.cuda.mem_get_info()
+        self._last_gpu_mem_usage = total_gpu_memory - free_gpu_memory
         stats = self._get_init_iter_stats(0, 0)
         kv_cache_manager = self.resource_manager.resource_managers.get(
             ResourceManagerType.KV_CACHE_MANAGER)
