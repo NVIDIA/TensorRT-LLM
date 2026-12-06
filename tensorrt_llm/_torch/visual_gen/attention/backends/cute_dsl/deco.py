@@ -115,7 +115,7 @@ class DeCoAttention(AttentionBackend):
                 "DeCo-Attention has kernels for SM100, SM103, SM107 and SM120 GPUs only."
             )
         v_dtype = quant_attention_config.v_dtype
-        if v_dtype is not None and v_dtype not in v_dtypes:
+        if v_dtype not in v_dtypes:
             raise ValueError(
                 f"DeCo-Attention has no kernel for v_dtype={v_dtype!r} on this GPU, whose "
                 f"kernels take v_dtype in {v_dtypes}."

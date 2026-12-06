@@ -370,14 +370,13 @@ def test_deco_layer_construction(require_deco_kernels, deco_recipe, kernel_calls
     "recipe_fields",
     [
         {},
-        {"v_dtype": None, "basis": "shared"},
         {"v_dtype": "fp8", "basis": "separate"},
         {"v_dtype": "nvfp4"},
     ],
-    ids=["omitted", "null", *V_DTYPES],
+    ids=["omitted", *V_DTYPES],
 )
 def test_deco_recipe_uses_the_requested_or_default_pv(
-    require_deco_kernels, kernel_inputs: list, recipe_fields: dict[str, str | None]
+    require_deco_kernels, kernel_inputs: list, recipe_fields: dict[str, str]
 ) -> None:
     """The algorithm-only recipe uses FP8 PV and a shared basis. Explicit PV and basis
     choices reach the matching kernel with the same modality-weighted Grams."""

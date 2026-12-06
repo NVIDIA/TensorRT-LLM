@@ -499,7 +499,6 @@ class TestAttentionConfigQuantValidation:
         "recipe",
         [
             pytest.param({}, id="defaults"),
-            pytest.param(dict(v_dtype=None), id="null_v"),
             pytest.param(dict(v_dtype="nvfp4"), id="nvfp4_v"),
             pytest.param(dict(visual_weight=0), id="text_audio_only"),
             pytest.param(dict(visual_weight=1), id="visual_only"),

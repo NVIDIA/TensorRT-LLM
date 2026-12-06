@@ -287,12 +287,12 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         status="prototype",
         description="Q/K quantization format. nvfp4 is a block-scaled format.",
     )
-    v_dtype: Optional[Literal["fp8", "nvfp4"]] = Field(
+    v_dtype: Literal["fp8", "nvfp4"] = Field(
         "fp8",
         status="prototype",
         description=(
-            "V quantization format. The default is fp8 on every supported GPU. "
-            "An explicit null also selects fp8. Explicit nvfp4 requires SM120."
+            "V quantization format. fp8 is the 8-bit floating-point element format, the default "
+            "on every supported GPU; nvfp4 is a block-scaled format, on SM120."
         ),
     )
     q_channels: Optional[int] = Field(

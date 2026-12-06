@@ -30,8 +30,7 @@ def deco_unavailable_reason(
 ) -> str | None:
     """Why the current GPU has no DeCo-Attention kernel for the recipe; None when it has one.
 
-    An unset ``v_dtype`` is the kernels' default format, and an unset channel count is the GPU's
-    default.
+    An unset channel count is the GPU's default.
     """
     try:
         kernels = _kernels()
@@ -40,7 +39,7 @@ def deco_unavailable_reason(
         return f"The DeCo-Attention kernels do not import: {error}"
     except NotImplementedError:
         return "DeCo-Attention has kernels for SM100, SM103, SM107 and SM120 GPUs only."
-    if qk_dtype != "nvfp4" or (v_dtype is not None and v_dtype not in formats):
+    if qk_dtype != "nvfp4" or v_dtype not in formats:
         return (
             f"DeCo-Attention has no kernel for qk_dtype={qk_dtype!r}, v_dtype={v_dtype!r} on this "
             f"GPU, whose kernels take qk_dtype='nvfp4' with v_dtype in {formats}."
@@ -174,7 +173,7 @@ def _launch(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    v_dtype: str | None,
+    v_dtype: str,
     key_padding_mask: torch.Tensor | None,
     token_tags: torch.Tensor | None,
     q_channels: int | None,
@@ -270,7 +269,7 @@ class DeCoAttention(OpWrapper):
         k: torch.Tensor,
         v: torch.Tensor,
         *,
-        v_dtype: str | None,
+        v_dtype: str,
         key_padding_mask: torch.Tensor | None = None,
         token_tags: torch.Tensor | None = None,
         q_channels: int | None = None,
@@ -315,7 +314,7 @@ class DeCoAttention(OpWrapper):
         k: torch.Tensor,
         v: torch.Tensor,
         *,
-        v_dtype: str | None,
+        v_dtype: str,
         key_padding_mask: torch.Tensor | None = None,
         token_tags: torch.Tensor | None = None,
         q_channels: int | None = None,
@@ -349,7 +348,7 @@ class DeCoAttention(OpWrapper):
         k: torch.Tensor,
         v: torch.Tensor,
         *,
-        v_dtype: str | None,
+        v_dtype: str,
         key_padding_mask: torch.Tensor | None = None,
         token_tags: torch.Tensor | None = None,
         q_channels: int | None = None,

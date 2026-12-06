@@ -502,22 +502,15 @@
           "type": "string"
         },
         "v_dtype": {
-          "anyOf": [
-            {
-              "enum": [
-                "fp8",
-                "nvfp4"
-              ],
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
           "default": "fp8",
-          "description": "V quantization format. The default is fp8 on every supported GPU. An explicit null also selects fp8. Explicit nvfp4 requires SM120.",
+          "description": "V quantization format. fp8 is the 8-bit floating-point element format, the default on every supported GPU; nvfp4 is a block-scaled format, on SM120.",
+          "enum": [
+            "fp8",
+            "nvfp4"
+          ],
           "status": "prototype",
-          "title": "V Dtype"
+          "title": "V Dtype",
+          "type": "string"
         },
         "visual_weight": {
           "default": 0.7,
