@@ -1107,6 +1107,7 @@ class PyExecutor:
             defer_generation_only_release=defer_generation_only_release,
         )
         self._resources_released = False
+        self._kv_cache_managers_preserved = False
         self._closed = False
         self._gen_preemption_settings = gen_preemption
         self._initialize_execution(
@@ -3094,17 +3095,26 @@ class PyExecutor:
             self._mpi_progress_thread = None
             self._mpi_progress_thread_exit_hook = None
 
-    def release_resources(self) -> None:
+    def release_resources(
+        self,
+        *,
+        preserve_kv_cache_managers: bool = False,
+    ) -> None:
         """Stop a profiling phase and detach resources before cache replacement.
 
         Call collectively after consuming profiling responses. Graph destruction
         precedes workspace release. Transfers drain before cache release, while
         deferred registrations are released after the pools are unmapped. Model
         engines, weights and the execution stream remain valid.
+
+        When ``preserve_kv_cache_managers`` is True, KV cache managers remain
+        alive (and registered with the memory monitor) so the caller can expand
+        them in place instead of tearing down and re-creating them.
         """
         if self._closed or self._resources_released:
             raise RuntimeError("Executor resources are already released")
-        if not self._release_execution_resources():
+        if not self._release_execution_resources(
+                preserve_kv_cache_managers=preserve_kv_cache_managers):
             raise RuntimeError(
                 "Cannot release resources after an executor hang")
         self.resource_manager = None
@@ -3170,12 +3180,19 @@ class PyExecutor:
         if self.draft_model_engine is not None:
             del self.draft_model_engine
 
-    def _release_execution_resources(self,
-                                     *,
-                                     release_model_owned_graphs: bool = False
-                                     ) -> bool:
+    def _release_execution_resources(
+            self,
+            *,
+            release_model_owned_graphs: bool = False,
+            preserve_kv_cache_managers: bool = False) -> bool:
         """Stop execution and release GPU resources; retain model ownership."""
         if getattr(self, "_shutdown_runtime_complete", False):
+            # If an earlier release preserved KV cache managers and failed during
+            # pool teardown, a subsequent non-preserved shutdown must still shut
+            # down those preserved managers once before retrying pool cleanup.
+            if (not preserve_kv_cache_managers
+                    and getattr(self, "_kv_cache_managers_preserved", False)):
+                self._shutdown_preserved_kv_cache_managers()
             return self._release_execution_pools()
         # Released whichever step below raises or returns early: a live
         # registration would keep the next executor in this process from
@@ -3285,6 +3302,16 @@ class PyExecutor:
         # empty_cache), the subsequent CUDA graph teardown can trigger a
         # device-wide cudaErrorIllegalAddress when the driver touches metadata
         # for the now-freed memory regions.
+        #
+        # When preserving KV cache managers, release any CUDA-graph padding
+        # dummy requests BEFORE engine.release_executor_resources() calls
+        # runner.clear() -> reset_padding_dummies() (which drops the runner's
+        # dict entries without freeing their KV cache allocations).
+        if preserve_kv_cache_managers and self.resource_manager is not None:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            for runner in self._sleep_graph_runners():
+                runner.release_padding_dummies(self.resource_manager)
         for engine in (self.model_engine, self.draft_model_engine):
             if engine is not None:
                 engine.release_executor_resources(
@@ -3296,15 +3323,46 @@ class PyExecutor:
         if self.kv_cache_transceiver is not None:
             self.kv_cache_transceiver.prepare_shutdown()
         if self.resource_manager is not None:
-            self._shutdown_resource_managers(
-                self.resource_manager.resource_managers.values())
+            if preserve_kv_cache_managers:
+                preserved_types = (
+                    ResourceManagerType.KV_CACHE_MANAGER,
+                    ResourceManagerType.DRAFT_KV_CACHE_MANAGER,
+                    ResourceManagerType.CROSS_KV_CACHE_MANAGER,
+                )
+                managers_to_shutdown = [
+                    manager for manager_type, manager in
+                    self.resource_manager.resource_managers.items()
+                    if manager_type not in preserved_types
+                ]
+            else:
+                managers_to_shutdown = self.resource_manager.resource_managers.values(
+                )
+            self._shutdown_resource_managers(managers_to_shutdown)
         if self.kv_cache_transceiver is not None:
             # Backends that defer deregistration release it after the pools.
             self.kv_cache_transceiver.shutdown()
         # Retry a later failure without repeating request publication, graph
         # release, or resource-manager shutdown.
+        self._kv_cache_managers_preserved = bool(
+            preserve_kv_cache_managers and self.resource_manager is not None)
         self._shutdown_runtime_complete = True
         return self._release_execution_pools()
+
+    def _shutdown_preserved_kv_cache_managers(self) -> None:
+        """Shut down KV cache managers left alive by an earlier preserved release."""
+        self._kv_cache_managers_preserved = False
+        if self.resource_manager is None:
+            return
+        preserved_types = (
+            ResourceManagerType.KV_CACHE_MANAGER,
+            ResourceManagerType.DRAFT_KV_CACHE_MANAGER,
+            ResourceManagerType.CROSS_KV_CACHE_MANAGER,
+        )
+        preserved = [
+            self.resource_manager.resource_managers.get(manager_type)
+            for manager_type in preserved_types
+        ]
+        self._shutdown_resource_managers(preserved)
 
     @staticmethod
     def _shutdown_resource_managers(managers) -> None:
@@ -3333,6 +3391,7 @@ class PyExecutor:
             self.dense_dwdp_manager = None
         # Released in full: the next release, after a rebind or of resources a
         # failed rebind bound, starts over.
+        self._kv_cache_managers_preserved = False
         self._shutdown_runtime_complete = False
         self._shutdown_sampler_complete = False
         return True
