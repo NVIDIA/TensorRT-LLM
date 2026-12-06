@@ -8102,6 +8102,19 @@ class BaseLlmArgs(StrictBaseModel):
         "Guided decoding backend. llguidance is supported in PyTorch backend only."
     )
 
+    guided_decoding_rank_split: bool = Field(
+        default=False,
+        status="prototype",
+        description=
+        "Split the guided decoding bitmask build across the tensor parallel ranks of one node: each rank fills "
+        "its share of the rows and the ranks exchange them through shared host memory, instead of every rank "
+        "building all rows. Needs guided_decoding_backend, tensor_parallel_size > 1, one node, no attention data "
+        "parallelism, no pipeline or context parallelism, and DSpark speculative decoding. "
+        "Useful when the grammars are complex (for example JSON schemas with many properties or bounded strings) "
+        "and many guided requests run together, so that building the mask takes longer than the target forward "
+        "step. With simple grammars (enum, regular expression, small schemas) or fast targets it brings no "
+        "benefit.")
+
     batched_logits_processor: Optional[object] = Field(
         default=None,
         description="Batched logits processor.",
@@ -9790,6 +9803,28 @@ class TorchLlmArgs(BaseLlmArgs):
         return self
 
     @model_validator(mode="after")
+    def _validate_guided_decoding_rank_split(self) -> 'TorchLlmArgs':
+        if not self.guided_decoding_rank_split:
+            return self
+        unmet = [
+            reason for ok, reason in (
+                (self.guided_decoding_backend is not None,
+                 "guided_decoding_backend to be set"),
+                (isinstance(self.speculative_config, DSparkDecodingConfig),
+                 "speculative_config to be DSpark"),
+                (self.tensor_parallel_size > 1, "tensor_parallel_size > 1"),
+                (not self.enable_attention_dp, "enable_attention_dp to be off"),
+                (self.pipeline_parallel_size == 1
+                 and self.context_parallel_size == 1,
+                 "pipeline_parallel_size == 1 and context_parallel_size == 1"),
+            ) if not ok
+        ]
+        if unmet:
+            raise ValueError("guided_decoding_rank_split requires " +
+                             ", ".join(unmet) + ".")
+        return self
+
+    @model_validator(mode="after")
     def validate_encode_only_torch_compile_config(self) -> 'TorchLlmArgs':
         if (self.encode_only and self.torch_compile_config is not None
                 and self.torch_compile_config.enable_piecewise_cuda_graph):
@@ -10249,7 +10284,17 @@ class TorchLlmArgs(BaseLlmArgs):
                         self.speculative_config.speculative_model)
                     defer_helix = draft is None or _is_mla_dflash_drafter(draft)
                 rs_parallel_active = self.context_parallel_size > 1 and not defer_helix
-                rs_guided_active = self.guided_decoding_backend is not None
+                # Guided decoding is allowed with rejection sampling for DSpark
+                # only. Its verification runs against the grammar-masked target,
+                # which keeps rejection sampling lossless for any draft
+                # distribution q, and its workers sample the draft block
+                # unmasked and roll the grammar matcher back after
+                # verification; unit tests cover both workers. PARD, DFlash
+                # and the other methods stay gated: nothing covers their
+                # guided path with rejection sampling yet, and lifting the
+                # gate for them is a follow-up.
+                rs_guided_active = (self.guided_decoding_backend is not None
+                                    and not spec_mode.is_dspark())
                 rs_sa_active = getattr(self.speculative_config, "sa_config",
                                        None) is not None
                 rs_relaxed_active = getattr(
@@ -10283,7 +10328,7 @@ class TorchLlmArgs(BaseLlmArgs):
                             reasons.append(
                                 f"spec mode {spec_mode.name} is not a supported "
                                 "rejection-sampling path (supported: the Eagle3 "
-                                "one-model path, vanilla MTP, PARD, DFlash, and "
+                                "one-model path, vanilla MTP, PARD, DFlash, DSpark, and "
                                 "DraftTarget one-model)")
                         if rs_sa_active:
                             reasons.append("SA (sa_config) is active")
