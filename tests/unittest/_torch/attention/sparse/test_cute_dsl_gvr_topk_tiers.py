@@ -35,6 +35,7 @@ import torch
 
 import tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops  # noqa: F401
 from tensorrt_llm._torch.kernels.blackwell.top_k import gvr_topk_decode_dispatch as tier_dispatch
+from tensorrt_llm._torch.kernels.blackwell.top_k import gvr_topk_decode_tp as tp_tier
 from tensorrt_llm._torch.kernels.blackwell.top_k.single_pass_multi_cta_radix_topk_cluster import (  # noqa: E501
     _query_max_cluster_size,
 )
@@ -419,6 +420,22 @@ def test_tiers_tp(npad, bs, top_k, kind, tie_aware_check):
     )
     _assert_tier_routes(logits, pre_idx, seq_lens, top_k, "tp")
     out = _run_op(logits, pre_idx, seq_lens, top_k)
+    tie_aware_check(out, logits, seq_lens, top_k, next_n=NEXT_N, compress_ratio=CR)
+
+
+@skip_not_sm100
+def test_tp_entrypoint_launches_gvr_tp_kernel(tie_aware_check):
+    """Direct TP entrypoint reaches ``GvrTpKernel.gvr_tp_kernel`` without
+    relying on the public op's host dispatcher."""
+    npad, bs, top_k = 4096, 256, 512
+    logits, pre_idx, seq_lens = _make_tier_inputs(
+        bs, npad, top_k, seed=20261205, kind="randn", varlen=True
+    )
+    out = torch.empty(bs, top_k, dtype=torch.int32, device="cuda")
+
+    tp_tier.tp_topk(logits, pre_idx, seq_lens, out, top_k, next_n=NEXT_N, cr=CR)
+    torch.cuda.synchronize()
+
     tie_aware_check(out, logits, seq_lens, top_k, next_n=NEXT_N, compress_ratio=CR)
 
 
