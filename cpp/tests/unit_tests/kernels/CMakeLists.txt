@@ -118,6 +118,16 @@ add_tllm_gtest(
   LABELS
   "unit;kernels;rope;gpu")
 add_tllm_gtest(
+  fusedQKNormRopeDtypeTest
+  OWNER
+  kernel
+  SOURCES
+  fusedQKNormRopeDtypeTest.cpp
+  LINK_LIBRARIES
+  tllm::kernel_fused_qk_norm_rope
+  LABELS
+  "unit;kernels;rope")
+add_tllm_gtest(
   shiftKCacheKernelTest
   OWNER
   kernel

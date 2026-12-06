@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <cuda_runtime.h>
+#include <library_types.h>
 
 TRTLLM_NAMESPACE_BEGIN
 
@@ -39,6 +40,7 @@ void launchFusedQKNormRope(
     float const eps,         // Epsilon for RMS normalization
     void const* q_weight,    // RMSNorm weights for query [head_dim]
     void const* k_weight,    // RMSNorm weights for key [head_dim]
+    cudaDataType_t dtype,    // Matching QKV and weight dtype: CUDA_R_16F or CUDA_R_16BF
     float const base,        // Base for RoPE computation
     bool const interleave,   // Whether RoPE is applied in interleave mode (non-Neox style)
     int const* position_ids, // Position IDs for RoPE [num_tokens]
