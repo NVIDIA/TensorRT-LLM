@@ -49,7 +49,9 @@ def test_deco_attention(cell, require_deco_kernels):
     assert prepare.call_count == int(quantized)
     if any(paddings) and quantized:
         assert prepare.call_args.kwargs["valid_seq_lens"].tolist() == valid.tolist()
-        assert prepare.call_args.kwargs["rows"] is not None
+        # A tagged sequence estimates the bases from the modality Grams.
+        assert prepare.call_args.kwargs["rows"] is None
+        assert prepare.call_args.kwargs["grams"] is not None
     assert torch.equal(actual[~tokens_mask], torch.zeros_like(actual[~tokens_mask]))
     expected = deco_attention.reference(q, k, v, **kwargs)
     out, ref = actual[tokens_mask], expected[tokens_mask]
