@@ -90,7 +90,7 @@ finally:
 
 with temporary_sys_path(_TEST_DIR):
     from fake_engine import FakeEngine, Step
-    from kernels import fill_values
+    from kv_test_kernels import fill_values
 
 
 class TestPendingSsmSnapshot(unittest.TestCase):

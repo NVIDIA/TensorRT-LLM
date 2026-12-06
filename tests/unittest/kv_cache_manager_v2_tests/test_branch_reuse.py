@@ -63,7 +63,7 @@ finally:
         sys.path.remove(_TEST_DIR)
 
 with temporary_sys_path(_TEST_DIR):
-    from kernels import check_values, fill_values
+    from kv_test_kernels import check_values, fill_values
     from test_kv_cache_manager_v2 import create_config
 
 KEY = DataRole("key")
