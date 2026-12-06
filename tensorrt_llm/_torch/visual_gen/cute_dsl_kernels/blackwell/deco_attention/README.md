@@ -7,30 +7,33 @@ Attention kernels of DeCo-Attention in CuTe DSL, with their preparation. A call 
 per head for BF16 `q`, `k`, `v` of shape [B, S, H, 128], the queries and keys of one sequence, and returns BF16
 [B, S, H, 128].
 
-Every kernel runs the QK on NVFP4 Q' and K' of 128 + 2 x rank channels, where the 2 x rank channels compensate the
-quantization error of the scores. The kernels of a GPU family differ in the PV, selected by `pv`:
+Every kernel runs the QK on NVFP4 Q' and K' of 128 head channels and r_q + r_k compensation channels, which
+compensate the quantization error of the scores: r_q channels for the rounding residual of Q and r_k for that of K.
+The kernels of a GPU family differ in the PV, selected by `pv`:
 
-| GPU family | `pv` | P and V | Row sum | `rank` |
+| GPU family | `pv` | P and V | Row sum | r_q + r_k |
 |---|---|---|---|---|
-| `tcgen05`: B200, GB300, Rubin | `"fp8"` | E4M3, V smoothed over 128 keys | ones column of the PV MMA | 32; 64 where `ranks()` lists it |
-| `sm120`: RTX PRO 6000 | `"nvfp4"` (default) | NVFP4, V smoothed over 16 keys | in the softmax | 32 |
-| `sm120`: RTX PRO 6000 | `"fp8"` | E4M3, V smoothed over 128 keys | in the softmax | 32 |
+| `tcgen05`: B200, GB300, Rubin | `"fp8"` (default) | E4M3, V smoothed over 128 keys | ones column of the PV MMA | up to 64 on Blackwell, 128 on Rubin |
+| `sm120`: RTX PRO 6000 | `"fp8"` (default) | E4M3, V smoothed over 128 keys | in the softmax | up to 64 |
+| `sm120`: RTX PRO 6000 | `"nvfp4"` | NVFP4, V smoothed over 16 keys | in the softmax | up to 64 |
 
 The family is fixed per process: that of CUDA device 0, or of `CUTE_DSL_ARCH` when it is set.
 
-Requirements: `nvidia-cutlass-dsl` (the kernels are validated with 4.8.0 and 4.8.1), `apache-tvm-ffi`, PyTorch with
-CUDA, `cuda-bindings` (all installed by TensorRT-LLM's `requirements.txt`).
-The package imports its own modules relatively and nothing else of TensorRT-LLM.
+TensorRT-LLM's `requirements.txt` installs PyTorch with CUDA, `nvidia-cutlass-dsl` (validated with 4.8.0 and 4.8.1),
+`apache-tvm-ffi`, `cuda-bindings` and Triton. The tagged Gram reduction uses Triton.
+The package imports its own modules relatively and, of TensorRT-LLM, only its logger (`tensorrt_llm.logger`).
 
 ## Interface
 
 ```python
 import torch
 
-from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention import attention, prepare, workspace_size
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention import (
+    attention, prepare, sample_rows, workspace_size,
+)
 
 q, k, v = (torch.randn(1, 4096, 8, 128, dtype=torch.bfloat16, device="cuda") for _ in range(3))
-size = workspace_size(batch=1, seq_len=4096, heads=8)       # pv=None: the family's default kernel; rank=32
+size = workspace_size(batch=1, seq_len=4096, heads=8)       # FP8 PV and the GPU's default ranks
 workspace = torch.empty(size, dtype=torch.uint8, device="cuda")
 out = torch.empty_like(q)
 
@@ -40,39 +43,48 @@ attention(operands, out)                   # BF16 [B, S, H, 128] out
 
 | Function | Result |
 |---|---|
-| `pv_formats()`, `ranks()` | The PV formats and the ranks of the current GPU; `NotImplementedError` on a GPU without kernels. |
-| `min_seq_len(pv)` | The shortest sequence of the kernel: one token, or 128 for `"fp8"` on `sm120`. |
-| `workspace_size(batch, seq_len, heads, device, pv, rank)` | The bytes of workspace of a call, a small multiple of the bytes of `q`. |
-| `prepare(q, k, v, workspace, pv, rank, rows, valid_seq_lens)` | The operands of the attention, views into the workspace that hold until it is written again. |
-| `attention(operands, out)` | `out`, written by the attention kernel. |
-| `sample_rows(seq_len, device, token_tags, rank)` | The default `rows` of `prepare`. |
+| `pv_formats()` | The PV formats of the current GPU; `NotImplementedError` on a GPU without kernels. |
+| `max_comp_channels()` | The most compensation channels r_q + r_k of the current GPU: 64, or 128 with the 256-channel QK. |
+| `rescale_thresholds(pv)` | The rescale thresholds that the attention of a PV format offers on the current GPU, the default first. |
+| `min_seq_len(pv)` | On SM120 the default FP8 kernel requires 128 tokens. Explicit NVFP4 on SM120 and FP8 on the other supported GPUs take as few as one token. |
+| `workspace_size(batch, seq_len, heads, device, pv, rank, *, bases)` | The bytes of workspace of a call, a small multiple of the bytes of `q`. |
+| `prepare(q, k, v, workspace, pv, rank, rows, valid_seq_lens, *, bases, grams, basis)` | The operands of the attention, views into the workspace that hold until it is written again. |
+| `attention(operands, out, *, rescale_threshold)` | `out`, written by the attention kernel. |
+| `sample_rows(seq_len, device, rank, tokens, *, rate, min_rows, prefix)` | Basis row indices for `prepare`. With `prefix=True`, each mask describes a valid prefix by its token count. |
+| `modality_grams(q, k, token_tags, tokens, *, q_rows, k_rows, visual_weight)` | FP32 Q and K Gram matrices with the caller's modality weights, ready for `prepare(..., grams=...)`. |
 
-`workspace_size` and `prepare` raise `ValueError` for a PV format or rank that the GPU does not offer and for a
-sequence shorter than `min_seq_len(pv)`.
+`workspace_size` and `prepare` raise `ValueError` for a PV format or a rank that the GPU does not offer, for an
+unknown `bases` and for a sequence shorter than `min_seq_len(pv)`. Caller-supplied `grams` is mutually exclusive
+with `rows` and `basis`. A pair (`rank`, `rows`, `basis`) is a tuple or a list of two.
 
 - **Tensors.** `q`, `k`, `v` and `out` are BF16 tensors of one shape on one device, at 256-byte aligned addresses:
   every allocation is, and a view into one at an offset of a multiple of 128 elements. `out` is contiguous; `q`, `k`
   and `v` are contiguous or the slices of a fused projection `[B, S, Hq + 2 Hkv, 128]`, which the preparation reads
   in place at the projection's pitch.
 - **Workspace.** The caller owns it: a one-dimensional `uint8` tensor on the device of `q`, of at least
-  `workspace_size(...)` bytes, at an address that is a multiple of 256. Its content does not matter. The functions
-  keep nothing between calls and a call writes every byte it reads, so one buffer serves calls of any shape that
-  fits, in any order.
-- **Basis rows.** `rows` are the int32 indices of the tokens the compensation basis is estimated on, a
-  one-dimensional tensor on the device of `q` at a 16-byte aligned address (as every allocation is). The default,
-  `sample_rows(seq_len, rank=rank)`, holds 1/256 of the tokens and at least 2 x rank of them. A packed multimodal
-  sequence passes
-  `rows=sample_rows(seq_len, token_tags=tags, rank=rank)`, which takes half of the rows from the text and audio
-  tokens; it runs on the device and reads nothing back, and with `tokens` (bool `[B, seq_len]`, true for a token)
-  every batch element gets the draw of its own tokens. The last tagged draw is kept for the calls that pass the same
-  tensors. A draw may hold fewer rows than 2 x rank; an empty one is rejected.
-- **Rank.** `rank=64` doubles the compensation channels where `ranks()` lists it.
-- **Compilation.** Kernels compile on first use and are cached per device and rank. Both attention families take the
-  shape at run time; the `sm120` attention compiles once per device, launch kind and with or without lengths.
-- **CUDA graphs.** A call enqueues its launches on the current stream, reads nothing back from the device and
-  allocates nothing, so both calls can be captured into one graph after one eager call of the shape. The eager call
-  compiles the kernels and builds the sampled rows of the sequence length and the rotation matrix of the device; a
-  first use of any of them under capture raises a `RuntimeError`. Every compilation is logged with its key and time.
+  `workspace_size(...)` bytes, at an address that is a multiple of 256. The same buffer can serve calls of
+  different shapes. Each preparation writes its operands and scratch. A caller-supplied basis can be reused
+  across calls as described below.
+- **Compilation.** Kernels compile on first use and are cached per device and key. A key holds what changes the
+  generated code: arguments of the call (the rank, the bases kind, the rescale threshold, valid lengths and the
+  form of their rows, a passed basis) and what a family derives from the shape and the SM count. The visual weight,
+  the row counts and the values of a passed basis are run-time values. CuTe DSL compilations are logged with
+  their key and time (logger `tensorrt_llm.logger`). Triton manages the tagged Gram kernel's compile cache.
+- **Reproducibility.** A call returns the same bits for the same inputs on one GPU, whatever the workspace held.
+  On sm_100a and sm_103a the work units of a last partial wave of the attention (a unit is two 128-row query tiles
+  of one head; the wave has fewer units than the GPU has SMs) are split into pieces of the key sequence over the
+  idle SMs, and each piece starts its own softmax anchor: the output of those units follows the SM count of the
+  GPU, with the same error against the exact attention. sm_107a does not split, so its output does not depend on
+  the SM count.
+- **CUDA graphs.** After an eager warm-up with the same shape and arguments, `prepare` and `attention` can
+  run in one graph using the supplied workspace and output. Warm-up compiles their kernels and builds the
+  sampled rows and rotation matrix. A first use of any of them during capture raises a `RuntimeError`.
+  For sampling with a mask, warm the sequence length immediately before capture. If four other
+  (length, device) pairs evict its inverse permutation before capture starts, warm that length again.
+  Once captured, a PyTorch CUDA graph retains its table until reset or
+  destruction. Use `torch.cuda.graph` for masked sampling and for tagged Grams so PyTorch manages
+  the intermediate storage throughout replay. Replay reads the current contents of the mask and tags.
+  Clone sampled rows before modifying them because eager calls can share a cached draw.
 
 ```python
 graph = torch.cuda.CUDAGraph()
@@ -80,6 +92,67 @@ with torch.cuda.graph(graph):
     attention(prepare(q, k, v, workspace), out)
 graph.replay()     # after writing new data into q, k, v
 ```
+
+## Compensation
+
+```python
+rank = (48, 16)
+size = workspace_size(batch=1, seq_len=4096, heads=8, rank=rank, bases="separate")
+separate_workspace = torch.empty(size, dtype=torch.uint8, device=q.device)
+operands = prepare(q, k, v, separate_workspace, rank=rank, bases="separate")
+attention(operands, out, rescale_threshold=2.0)
+```
+
+- **Rank.** `rank` gives the compensation channels of the two terms: a pair (r_q, r_k), an int r for (r, r), or
+  `None` for the GPU's default (32 / 32 on B200, GB300 and RTX PRO 6000, 64 / 64 on Rubin). Both are multiples of 16 from 0 up,
+  and their sum is at most `max_comp_channels()`. The Q-residual term projects the rounding residual of Q on r_q
+  directions, the K-residual term that of K on r_k directions; 0 drops a term. Up to 64 channels in all the QK has
+  192 channels, above it 256; channels the terms do not fill are zero blocks. The attention kernels do not depend
+  on how the channels are divided between the terms.
+- **Bases.** `bases="shared"` is the default in both VisualGen and the kernel API. It takes the leading r_q
+  and r_k eigenvectors of Gq / tr(Gq) + Gk / tr(Gk). `bases="separate"` takes the Q-residual directions
+  from Gk and the K-residual directions from Gq. With one separate term alone, the other operand supplies
+  its basis. A Gram matrix whose trace is below `MIN_GRAM_TRACE` (2^-100, `constants.py`) counts as
+  zero, as that of zero rows does: it leaves the sum, and a term whose sum is zero takes an orthonormal set that
+  follows no token. Rows that small give scores too small to move a softmax weight, so the term has nothing to
+  compensate.
+- **Basis rows.** `rows` are the int32 indices of the tokens the Gram matrices are estimated on, a one-dimensional
+  tensor on the device of `q` at a 16-byte aligned address (as every allocation is). A pair `(rows_q, rows_k)`
+  gives Gq and Gk rows of their own. Both tensors must be one-dimensional, or both must use the
+  per-sample form `[B, m]` with `valid_seq_lens`. Their sample counts can differ. The default,
+  `sample_rows(seq_len, rank=rank)`, holds 1/256 of the tokens and
+  at least twice the channels of the larger term (never fewer than 64). `rate` and `min_rows` change both:
+  `sample_rows(seq_len, rank=rank, rate=1 / 64, min_rows=256)`; the draws of one length are nested, a smaller one
+  being the start of a larger one. With `tokens` (bool `[B, seq_len]`, true for a token),
+  every batch element gets the draw of its own tokens, `[B, m]`. The draw visits valid
+  tokens in the same permutation order as the unmasked draw. Eager calls can reuse the last two draws when the
+  supplied mask has a matching identity and version counter. Inference tensors have no version counter,
+  so each call samples them again. A draw may hold fewer rows than the default. An empty one is rejected. A
+  Gram matrix is summed in parts (`GRAM_PART_ROWS` rows, per family), so that a basis of many rows, up to every
+  token, is as accurate as one of few.
+- **Packed modalities.** Pass the result of `modality_grams` to `prepare(..., grams=...)`. Supply
+  `visual_weight` in `[0, 1]` along with the visual row budgets `q_rows` and `k_rows`. When both groups are
+  present, each Gram is `visual_weight` times the mean outer product of the sampled visual rows plus
+  `1 - visual_weight` times the mean over all valid text and audio rows. A sample with one valid group
+  uses its mean at full weight. An empty sample produces zero Grams. The returned tensor is
+  contiguous FP32 with shape `[2, B, H, 128, 128]`, Q first and K second. The eigensolver applies its usual trace
+  normalization to those matrices.
+- **Caller basis.** `prepare` returns the basis it used as `operands.basis`. Each tensor is FP32
+  `[B, H, directions, 128]` in the rotated frame, with the leading direction last. A shared basis or a single
+  active term returns one tensor. Two active terms with `bases="separate"` return a pair. Rank (0, 0) returns `None`.
+  Its rows are orthonormal, and the last r of them span the space of the r largest eigenvalues of the Gram matrix.
+  `prepare(..., basis=...)` of a later call with the same batch, heads, rank and bases runs no eigensolver and does
+  not use `rows`. The returned basis is a view into the workspace: the next call on that workspace that computes a
+  basis writes it to the same place, and a call of another shape, rank or bases lays the workspace out anew, so a
+  view is only valid while every intervening call on that workspace has the same shape, rank and bases and
+  supplies the basis. To retain a single tensor, use `operands.basis.clone()`. For a pair, use
+  `tuple(u.clone() for u in operands.basis)`.
+- **Rescale threshold.** `attention(..., rescale_threshold=T)` takes one of `rescale_thresholds(pv)`: the running
+  maximum of a row, its anchor, moves, and the output is rescaled, only when a key tile exceeds it by more than T
+  binades (default 4). T trades the reach of P below the anchor against rescales: a lower value keeps weights
+  further below the anchor and rescales more often. With FP8 PV the E4M3 codes of P reach 2^-(18 - T) of the
+  anchor, and the kernels offer the values that keep at least the reach of the default: 4, 0 and 2. NVFP4 PV on
+  `sm120` also offers 6 and 8.
 
 ## Valid lengths
 
@@ -98,31 +171,40 @@ tokens on its first n = clamp(valid_seq_lens[b], 0, S) positions and padding aft
   `attention` has run. A CUDA graph captured with a lengths tensor holds its address: the caller writes other
   lengths into the same tensor before a replay. A graph captured without lengths takes none later.
 - **Basis rows.** The default draw is mapped into each valid prefix. `rows` given by the caller are taken as given,
-  one-dimensional for every batch element or [B, m] per batch element; a row from n on stands for token n - 1.
+  one-dimensional for every batch element or [B, m] per batch element; a row from n on stands for token n - 1. A
+  draw of another rate or minimum, or a second row set, is therefore made within the valid tokens:
+
+```python
+seq_len = q.shape[1]
+tokens = torch.arange(seq_len, device=q.device)[None] < lens[:, None]   # bool [B, seq_len]
+rows = sample_rows(seq_len, q.device, tokens=tokens, rate=1 / 64, min_rows=256)   # int32 [B, m]
+attention(prepare(q, k, v, workspace, rows=rows, valid_seq_lens=lens), out)
+```
 
 ## Method
 
 For a score s = q k^T, quantizing q and k to NVFP4 leaves the first-order error dq k^T + q dk^T. The preparation
 rotates the 128 head channels of Q and K with a fixed sign-randomized Hadamard matrix, estimates on the basis rows
-the r = 32 directions that hold most of the energy of Q and K, and appends 2 x r compensation channels: the rounding
-residual of one operand, projected on the directions, against the projection of the other operand. The QK is then
-one block-scaled NVFP4 product over 192 channels (256 at r = 64).
+the directions that hold most of the energy of Q and K, and appends r_q + r_k compensation channels: the rounding
+residual of one operand, projected on the directions of its term, against the projection of the other operand.
+The QK is then one block-scaled NVFP4 product over 192 channels (256 above 64 compensation channels).
 
 The attention runs the online softmax over tiles of 128 keys. It forms P without an exponential instruction: a fused
 multiply-add puts the scaled score on the subnormal grid of FP32, and a hardware conversion rounds it to E4M3 or
-E2M1. The running maximum of a row moves, and the output is rescaled, only when a tile exceeds it by more than 4
-binades. The E4M3 codes of P hold weights down to 2^-14 of the row's anchor; a smaller weight rounds to zero and
-leaves the row sum with it, so a row whose mass lies in thousands of keys that far below its maximum loses that
-mass. V smoothing subtracts from V its means over blocks of keys before the cast and adds them back weighted by
-the block sums of P.
+E2M1. The running maximum of a row moves, and the output is rescaled, only when a tile exceeds it by more than T
+binades (4 by default). The E4M3 codes of P hold weights down to 2^-(18 - T) of the row's anchor, 2^-14 at the
+default T; a smaller weight rounds to zero and leaves the row sum with it, so a row whose mass lies in thousands of
+keys that far below its maximum loses that mass. V smoothing subtracts from V its means over blocks of keys before
+the cast and adds them back weighted by the block sums of P.
 
 ## Layout
 
 ```
 tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell/deco_attention/
-  api.py          workspace_size, prepare, attention, pv_formats, ranks: argument checks, dispatch to the family
-  inputs.py       the sampled tokens of the compensation basis and the Hadamard rotation
-  constants.py    head dimension, ranks, QK channels, rescale threshold, score prescale
+  api.py          workspace_size, prepare, attention and the queries of the GPU: argument checks, defaults,
+                  dispatch to the family
+  inputs.py       compensation ranks, sampled rows, weighted modality Grams and the Hadamard rotation
+  constants.py    head dimension, QK channels and blocks, bases, rescale threshold, score prescale
   target.py       compile target and the hardware capabilities the kernels branch on
   runtime.py      the buffers of a call in the workspace, pointers, the current stream, the compile cache
   common/         what both families use: inline PTX and its emitter (ptx.py), DSL primitive imports (dsl.py),
@@ -140,9 +222,10 @@ tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell/deco_attention/
     fp8pv/            the FP8-PV kernel and its preparation chain
 ```
 
-- A family package exports `pv_formats`, `ranks`, `workspace_size`, `prepare` and `attention` and dispatches on the
-  PV format to a kernel package. Its `layout` lists the buffers of a call in their order in the workspace;
-  `workspace_size` and `prepare` share it.
+- A family package exports `DEFAULT_PV`, `pv_formats`, `max_comp_channels`, `min_seq_len`, `workspace_size`,
+  `prepare`, `attention` and `basis`, takes resolved arguments from `api.py` (the compensation of a call as one
+  record, `inputs.Compensation`) and dispatches on the PV format to a kernel package. Its `layout` lists the
+  buffers of a call in their order in the workspace; `workspace_size` and `prepare` share it.
 - The module docstrings describe the schedule of each kernel and the passes of its preparation. A long kernel body
   is a sequence of named steps that share a `State` object (`common/state.py`).
 - Inline PTX is in `common/ptx.py`, `tcgen05/ptx.py` and `sm120/ptx/` only: operations the DSL does not offer in

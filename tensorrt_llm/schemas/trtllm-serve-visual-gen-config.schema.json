@@ -388,7 +388,7 @@
     },
     "DeCoQuantAttentionConfig": {
       "additionalProperties": false,
-      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores; V is smoothed over blocks of keys and quantized to fp8,\nor to nvfp4 on SM120. The recipe sets every scaling granularity itself, so the config\nnames only the element formats.",
+      "description": "DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).\n\nnvfp4 Q/K are Hadamard-rotated and carry compensation channels for the first-order\nquantization error of the scores, on bases estimated from sampled Q/K rows; V is smoothed\nover blocks of keys and quantized to fp8, or to nvfp4 on SM120. The recipe sets every\nscaling granularity itself, so the config names the element formats, the compensation\nchannels and how their bases are estimated.",
       "properties": {
         "algorithm": {
           "const": "deco_attention",
@@ -396,6 +396,17 @@
           "description": "Quantized attention algorithm discriminator.",
           "status": "prototype",
           "title": "Algorithm",
+          "type": "string"
+        },
+        "basis": {
+          "default": "shared",
+          "description": "Bases of the two compensation terms. shared: one basis for both terms, from one eigensolve on the sum of the trace-normalized Q and K Gram matrices. separate: with both terms active, the Q-residual basis from the K Gram matrix and the K-residual basis from the Q Gram matrix, which takes a second eigensolve.",
+          "enum": [
+            "shared",
+            "separate"
+          ],
+          "status": "prototype",
+          "title": "Basis",
           "type": "string"
         },
         "ignore": {
@@ -417,6 +428,71 @@
           "title": "Ignore Steps",
           "type": "array"
         },
+        "k_channels": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "multipleOf": 16,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Compensation channels of the K-residual term, a multiple of 16; 0 drops the term. Unset, the default of the GPU.",
+          "status": "prototype",
+          "title": "K Channels"
+        },
+        "k_sample_rate": {
+          "default": 0.015625,
+          "description": "Fraction of the full sequence length, including padding, used to set the K Gram sample budget. In tagged sequences the budget applies to visual rows.",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0,
+          "status": "prototype",
+          "title": "K Sample Rate",
+          "type": "number"
+        },
+        "min_sample_rows": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": 1024,
+          "description": "Minimum sample budget per Gram matrix. Tagged sequences use at most the available valid visual rows. Untagged draws may repeat rows from a short valid prefix. Unset, twice the channels of the larger compensation term, at least 64.",
+          "status": "prototype",
+          "title": "Min Sample Rows"
+        },
+        "q_channels": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "multipleOf": 16,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Compensation channels of the Q-residual term, a multiple of 16; 0 drops the term. Unset, the default of the GPU.",
+          "status": "prototype",
+          "title": "Q Channels"
+        },
+        "q_sample_rate": {
+          "default": 0.015625,
+          "description": "Fraction of the full sequence length, including padding, used to set the Q Gram sample budget. In tagged sequences the budget applies to visual rows.",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0,
+          "status": "prototype",
+          "title": "Q Sample Rate",
+          "type": "number"
+        },
         "qk_dtype": {
           "const": "nvfp4",
           "default": "nvfp4",
@@ -427,7 +503,7 @@
         },
         "v_dtype": {
           "default": "fp8",
-          "description": "V quantization format. fp8 is the 8-bit floating-point element format; nvfp4 is a block-scaled format, on SM120.",
+          "description": "V quantization format. fp8 is the 8-bit floating-point element format, the default on every supported GPU; nvfp4 is a block-scaled format, on SM120.",
           "enum": [
             "fp8",
             "nvfp4"
@@ -435,6 +511,15 @@
           "status": "prototype",
           "title": "V Dtype",
           "type": "string"
+        },
+        "visual_weight": {
+          "default": 0.7,
+          "description": "Weight of the visual mean in each tagged Q and K Gram matrix. The combined text and audio group receives the remaining weight. A sole valid group receives weight 1.",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "status": "prototype",
+          "title": "Visual Weight",
+          "type": "number"
         }
       },
       "title": "DeCoQuantAttentionConfig",

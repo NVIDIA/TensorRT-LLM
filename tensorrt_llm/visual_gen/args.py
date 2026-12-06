@@ -261,13 +261,19 @@ class VCQuantAttentionConfig(BaseQuantAttentionConfig):
     )
 
 
+_DECO_MAX_COMPENSATION_CHANNELS = 128
+DeCoChannels = Annotated[int, Field(ge=0, multiple_of=16, strict=True)]
+DeCoSampleRate = Annotated[float, Field(gt=0.0, le=1.0, strict=True, allow_inf_nan=False)]
+
+
 class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
     """DeCo-Attention recipe of the CUTEDSL backend (``algorithm: deco_attention``).
 
     nvfp4 Q/K are Hadamard-rotated and carry compensation channels for the first-order
-    quantization error of the scores; V is smoothed over blocks of keys and quantized to fp8,
-    or to nvfp4 on SM120. The recipe sets every scaling granularity itself, so the config
-    names only the element formats.
+    quantization error of the scores, on bases estimated from sampled Q/K rows; V is smoothed
+    over blocks of keys and quantized to fp8, or to nvfp4 on SM120. The recipe sets every
+    scaling granularity itself, so the config names the element formats, the compensation
+    channels and how their bases are estimated.
     """
 
     algorithm: Literal["deco_attention"] = Field(
@@ -284,10 +290,88 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
         "fp8",
         status="prototype",
         description=(
-            "V quantization format. fp8 is the 8-bit floating-point element format; nvfp4 is a "
-            "block-scaled format, on SM120."
+            "V quantization format. fp8 is the 8-bit floating-point element format, the default "
+            "on every supported GPU; nvfp4 is a block-scaled format, on SM120."
         ),
     )
+    q_channels: Optional[DeCoChannels] = Field(
+        None,
+        status="prototype",
+        description=(
+            "Compensation channels of the Q-residual term, a multiple of 16; 0 drops the "
+            "term. Unset, the default of the GPU."
+        ),
+    )
+    k_channels: Optional[DeCoChannels] = Field(
+        None,
+        status="prototype",
+        description=(
+            "Compensation channels of the K-residual term, a multiple of 16; 0 drops the "
+            "term. Unset, the default of the GPU."
+        ),
+    )
+    basis: Literal["shared", "separate"] = Field(
+        "shared",
+        status="prototype",
+        description=(
+            "Bases of the two compensation terms. shared: one basis for both terms, from one "
+            "eigensolve on the sum of the trace-normalized Q and K Gram matrices. separate: "
+            "with both terms active, the Q-residual basis from the K Gram matrix and the "
+            "K-residual basis from the Q Gram matrix, which takes a second eigensolve."
+        ),
+    )
+    visual_weight: float = Field(
+        0.7,
+        ge=0.0,
+        le=1.0,
+        strict=True,
+        allow_inf_nan=False,
+        status="prototype",
+        description=(
+            "Weight of the visual mean in each tagged Q and K Gram matrix. The combined text "
+            "and audio group receives the remaining weight. A sole valid group receives weight 1."
+        ),
+    )
+    q_sample_rate: DeCoSampleRate = Field(
+        1 / 64,
+        status="prototype",
+        description=(
+            "Fraction of the full sequence length, including padding, used to set the Q Gram "
+            "sample budget. In tagged sequences the budget applies to visual rows."
+        ),
+    )
+    k_sample_rate: DeCoSampleRate = Field(
+        1 / 64,
+        status="prototype",
+        description=(
+            "Fraction of the full sequence length, including padding, used to set the K Gram "
+            "sample budget. In tagged sequences the budget applies to visual rows."
+        ),
+    )
+    min_sample_rows: Optional[int] = Field(
+        1024,
+        ge=1,
+        strict=True,
+        status="prototype",
+        description=(
+            "Minimum sample budget per Gram matrix. Tagged sequences use at most the available "
+            "valid visual rows. Untagged draws may repeat rows from a short valid prefix. "
+            "Unset, twice the channels of the larger compensation term, at least 64."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_deco_attention(self) -> "DeCoQuantAttentionConfig":
+        half = _DECO_MAX_COMPENSATION_CHANNELS // 2
+        q_channels = half if self.q_channels is None else self.q_channels
+        k_channels = half if self.k_channels is None else self.k_channels
+        if q_channels + k_channels > _DECO_MAX_COMPENSATION_CHANNELS:
+            raise ValueError(
+                f"DeCo-Attention takes at most {_DECO_MAX_COMPENSATION_CHANNELS} compensation "
+                f"channels; an unset term takes {half} on the widest supported GPU. Got "
+                f"q_channels={self.q_channels} and k_channels={self.k_channels}."
+            )
+        return self
 
 
 def _quant_attention_tag(value: Any) -> Optional[str]:
