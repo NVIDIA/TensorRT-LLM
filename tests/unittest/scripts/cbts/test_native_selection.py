@@ -41,12 +41,22 @@ from cbts.coverage.selection.native_boxes import (
     TemplateSite,
     ToolFile,
 )
+from cbts.coverage.selection.native_change_analysis import (
+    NANOBIND_SUBMODULE_DIRS,
+    check_nanobind_submodules,
+    classify_native_path,
+    decompose_native_diff,
+    fix_nanobind_submodules,
+    is_native_path,
+    parse_cpp,
+)
 from cbts.coverage.selection.native_modeling_v2 import (
     Mv2Owner,
     identifier,
     loader_namespace,
     native_owner,
 )
+from cbts.coverage.selection.native_scopes import EXTERNAL_NAMESPACES
 from cbts.coverage.selection.python_change_analysis import (
     deferred_lines,
     import_time_qualnames,
@@ -180,3 +190,70 @@ def test_pre1_module_bindings_and_python_analysis_helpers() -> None:
     callers, _ = lcg
     assert "outer" in callers.get("helper", set())
     assert qualname_source(src, "helper") == "def helper():\n    return 1"
+
+
+def test_step1_parse_cpp_and_decompose_diff(tmp_path: Path) -> None:
+    assert is_native_path("cpp/tensorrt_llm/kernels/foo.cu")
+    assert classify_native_path("cpp/tests/unit_tests/fooTest.cpp").kind == "test_only"
+    assert classify_native_path("cpp/kernels/fmha_v2/setup.py").kind == "jit_source"
+    assert "torch_ext" not in EXTERNAL_NAMESPACES
+
+    # Guard: modeling_v2.cmake identifier normalization matches native_modeling_v2.identifier
+    mv2_cmake = (_REPO_ROOT / "cpp/cmake/modules/modeling_v2.cmake").read_text(encoding="utf-8")
+    assert "_modeling_v2_ident" in mv2_cmake
+
+    pre = (
+        "TRTLLM_NAMESPACE_BEGIN\n"
+        "namespace kernels {\n"
+        "static_assert(\n"
+        "    1 == 1,\n"
+        '    "old message");\n'
+        "template <int N>\n"
+        "__global__ __launch_bounds__(256, 2) void myKernel(float* x) {\n"
+        "    x[0] = 1.0f;\n"
+        "}\n"
+        "}\n"
+        "TRTLLM_NAMESPACE_END\n"
+    )
+    post = pre.replace('"old message"', '"new message"').replace(
+        "x[0] = 1.0f;", "__syncwarp();\n    x[0] = 1.0f;"
+    )
+    diff = (
+        "@@ -3,7 +3,8 @@\n"
+        " static_assert(\n"
+        "     1 == 1,\n"
+        '-    "old message");\n'
+        '+    "new message");\n'
+        " template <int N>\n"
+        " __global__ __launch_bounds__(256, 2) void myKernel(float* x) {\n"
+        "+    __syncwarp();\n"
+        "     x[0] = 1.0f;\n"
+        " }\n"
+    )
+    facts = decompose_native_diff("cpp/tensorrt_llm/kernels/foo.cu", post, diff)
+    assert not facts.limitation
+    assert [s.name for s in facts.seeds] == ["myKernel"]
+    assert facts.seeds[0].namespace == "tensorrt_llm::kernels"
+
+    thop_nb = parse_cpp(
+        'void initBindings(nb::module_& m) { m.def("helper_op", &helperOp); }\n',
+        path="cpp/tensorrt_llm/nanobind/thop/bindings.cpp",
+    )
+    assert [e.key() for stmt in thop_nb.statements for e in stmt.entries()] == [
+        "nanobind:thop.helper_op"
+    ]
+
+    # Guard & closed-loop auto-fix test for nanobind submodule directories
+    nb_err = check_nanobind_submodules(_REPO_ROOT)
+    assert nb_err is None, nb_err
+    stale_map = {k: v for k, v in NANOBIND_SUBMODULE_DIRS.items() if k != "thop"}
+    nb_drift = check_nanobind_submodules(_REPO_ROOT, current_map=stale_map)
+    assert nb_drift is not None
+    assert "python3 -m cbts.coverage.selection.native_change_analysis --fix" in nb_drift
+    nca_src = (
+        _REPO_ROOT / "jenkins/scripts/cbts/cbts/coverage/selection/native_change_analysis.py"
+    ).read_text(encoding="utf-8")
+    nca_tmp = tmp_path / "native_change_analysis.py"
+    nca_tmp.write_text(nca_src.replace('    "thop": "thop",\n', ""), encoding="utf-8")
+    assert fix_nanobind_submodules(_REPO_ROOT, target_file=nca_tmp)
+    assert '    "thop": "thop",\n' in nca_tmp.read_text(encoding="utf-8")
