@@ -319,6 +319,7 @@ class PeriodicJUnitXML:
         # LogXML will be created only when generating reports
         self.logxml: Optional[LogXML] = None
         self._report_dirty = False
+        self._report_generation_active = False
         self.config = None
         self._termination_signals: list[int] = []
         self._session: Optional[pytest.Session] = None
@@ -549,6 +550,17 @@ class PeriodicJUnitXML:
             f"Processed {report_count} reports in {elapsed:.1f}ms ({elapsed/report_count:.2f}ms per report)"
         )
 
+    def _raise_if_cancelled(self):
+        """Unwind recorded cancellation outside reporter-owned operations."""
+        if (not self._termination_signals or self._session_finishing
+                or self._tearing_down):
+            return
+        if self._session is None:
+            signum = self._termination_signals[0]
+            pytest.exit(f"Received {signal.Signals(signum).name}",
+                        returncode=128 + signum)
+        raise KeyboardInterrupt
+
     def _generate_report(self, is_final=False):
         """
         Generate XML report with executed tests.
@@ -558,20 +570,29 @@ class PeriodicJUnitXML:
         Args:
             is_final: Kept for compatibility but not used (always writes to same file)
         """
-        # Process pending reports (batch processing for performance)
-        if self.pending_reports:
-            self._process_pending_reports()
-
-        if self.logxml is None or not self.logxml.node_reporters_ordered:
+        if self._report_generation_active:
             return
+        termination_count = len(self._termination_signals)
+        try:
+            self._report_generation_active = True
+            # Process pending reports (batch processing for performance)
+            if self.pending_reports:
+                self._process_pending_reports()
 
-        if self._report_dirty:
-            self._write_report(self.logxml, is_final)
+            if self.logxml is None or not self.logxml.node_reporters_ordered:
+                return
 
-        clear_start = time.perf_counter()
-        self._clear_saved_unfinished_tests()
-        self._file_io_seconds["unfinished_clear"] += (time.perf_counter() -
-                                                      clear_start)
+            if self._report_dirty:
+                self._write_report(self.logxml, is_final)
+
+            clear_start = time.perf_counter()
+            self._clear_saved_unfinished_tests()
+            self._file_io_seconds["unfinished_clear"] += (time.perf_counter() -
+                                                          clear_start)
+        finally:
+            self._report_generation_active = False
+            if len(self._termination_signals) != termination_count:
+                self._raise_if_cancelled()
 
     def _write_report(self, logxml: LogXML, is_final: bool) -> None:
         """Serialize and atomically publish changed report data."""
@@ -824,7 +845,7 @@ class PeriodicJUnitXML:
             if self._session is not None:
                 self._session.shouldstop = f"Received {signal_name}"
                 self._session.exitstatus = 128 + signum
-            if self._session_finishing:
+            if self._session_finishing or self._report_generation_active:
                 return
             self._log_warning(
                 f"\n\nReceived {signal_name} signal. Saving test results before exit..."
@@ -860,10 +881,7 @@ class PeriodicJUnitXML:
                 self._log_warning(
                     f"Failed to save results on interruption: {e}")
 
-            if self._session is None:
-                pytest.exit(f"Received {signal_name}", returncode=128 + signum)
-            if not self._tearing_down:
-                raise KeyboardInterrupt
+            self._raise_if_cancelled()
 
         # Register handlers for common interrupt signals
         try:

@@ -29,6 +29,7 @@ import os
 import signal
 import subprocess
 import sys
+import tarfile
 import time
 import xml.etree.ElementTree as ET
 from io import StringIO
@@ -511,8 +512,39 @@ def test_restarted_nodeid_stays_tracked_until_second_publication(
         ("ordinary", 10, 1, 1),
         ("retry", 10, 2, 1),
         ("late", 10, 2, 2),
+        pytest.param(
+            "interrupt",
+            1,
+            1,
+            1,
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="requires SIGTERM"),
+        ),
+        pytest.param(
+            "checkpoint",
+            1,
+            2,
+            2,
+            marks=pytest.mark.skipif(
+                sys.platform != "linux", reason="requires Linux snapshot tools"
+            ),
+        ),
+        pytest.param(
+            "staging",
+            1,
+            1,
+            1,
+            marks=pytest.mark.skipif(sys.platform != "linux", reason="requires SIGTERM"),
+        ),
     ],
-    ids=["batch-flushed", "pending-at-finish", "failed-publication", "finish-hook-report"],
+    ids=[
+        "batch-flushed",
+        "pending-at-finish",
+        "failed-publication",
+        "finish-hook-report",
+        "interrupted-periodic-write",
+        "checkpoint-during-write",
+        "signal-during-staging-file-creation",
+    ],
 )
 def test_sessionfinish_only_publishes_changed_reports(
     tmp_path: Path,
@@ -521,13 +553,50 @@ def test_sessionfinish_only_publishes_changed_reports(
     expected_attempts: int,
     expected_publications: int,
 ) -> None:
+    report_relative = "stage/results.xml" if scenario == "checkpoint" else "results.xml"
     (tmp_path / "conftest.py").write_text(
-        "import json, os\n"
+        "import json, os, signal, subprocess, time\n"
+        "from contextlib import contextmanager\n"
         "from pathlib import Path\n"
+        "from types import SimpleNamespace\n"
+        "import pytest\n"
         "from _pytest.reports import TestReport\n"
+        "import periodic_junit\n"
         "from periodic_junit import PeriodicJUnitXML\n"
         "replace = os.replace\n"
         "counts = {'attempts': 0, 'publications': 0}\n"
+        "interrupted = False\n"
+        "def interrupt_once():\n"
+        "    global interrupted\n"
+        "    if not interrupted:\n"
+        "        interrupted = True\n"
+        "        Path('interrupted-writer').touch()\n"
+        "        os.kill(os.getpid(), signal.SIGTERM)\n"
+        "@contextmanager\n"
+        "def observed_open(*args, **kwargs):\n"
+        "    with open(*args, **kwargs) as handle:\n"
+        f"        if {scenario!r} == 'staging' and Path(args[0]).name == 'results.xml.tmp':\n"
+        "            interrupt_once()\n"
+        "        write = handle.write\n"
+        "        def observed_write(text):\n"
+        "            global interrupted\n"
+        "            result = write(text)\n"
+        "            if text.startswith('<testsuites>') and not interrupted:\n"
+        f"                if {scenario!r} == 'interrupt':\n"
+        "                    interrupt_once()\n"
+        f"                elif {scenario!r} == 'checkpoint' and counts['publications'] == 1:\n"
+        "                    interrupted = True\n"
+        "                    environment = dict(os.environ, WORKSPACE=str(Path.cwd()),\n"
+        "                        STAGE_NAME='stage', PROGRESS_TAR='checkpoint.tar.gz', LABEL='checkpoint',\n"
+        "                        PROGRESS_HASH_FILE='', FINAL_SNAPSHOT='', TIMEOUT_XML_SCRIPT='',\n"
+        "                        TIMEOUT_INPUT_FINAL='', POST_TAG='')\n"
+        "                    subprocess.run(['bash', os.environ['PROGRESS_SNAPSHOT_SCRIPT']],\n"
+        f"                        env=environment, check=True, capture_output=True, timeout={_POLL_TIMEOUT / 2})\n"
+        "                    Path('snapshot-ran').touch()\n"
+        "            return result\n"
+        "        if Path(args[0]).name.startswith('results.xml'):\n"
+        "            handle.write = observed_write\n"
+        "        yield handle\n"
         "def observed_replace(source, destination):\n"
         "    is_xml = Path(destination).name == 'results.xml'\n"
         "    if is_xml:\n"
@@ -540,8 +609,14 @@ def test_sessionfinish_only_publishes_changed_reports(
         "def pytest_configure(config):\n"
         "    global reporter\n"
         "    os.replace = observed_replace\n"
-        f"    reporter = PeriodicJUnitXML('results.xml', batch_size={batch_size}, "
+        f"    reporter = PeriodicJUnitXML({report_relative!r}, batch_size={batch_size}, "
         "save_unfinished_test=True)\n"
+        f"    if {scenario!r} in {{'interrupt', 'staging', 'checkpoint'}}:\n"
+        "        periodic_junit.open = observed_open\n"
+        f"    if {scenario!r} == 'interrupt':\n"
+        "        periodic_junit.time = SimpleNamespace(\n"
+        "            time=lambda: 10.001 if interrupted else 9.999, perf_counter=time.perf_counter)\n"
+        "        reporter.suite_start_time = 0\n"
         "    config.pluginmanager.register(reporter, 'periodic-junit')\n"
         "def pytest_sessionfinish(session):\n"
         f"    if {scenario!r} == 'late':\n"
@@ -554,7 +629,10 @@ def test_sessionfinish_only_publishes_changed_reports(
         "    Path('writes.json').write_text(json.dumps(counts))\n"
         "    os.replace = replace\n"
     )
-    (tmp_path / "test_child.py").write_text("def test_one():\n    pass\n")
+    (tmp_path / "test_child.py").write_text(
+        "def test_one():\n    pass\n"
+        + ("def test_two():\n    pass\n" if scenario == "checkpoint" else "")
+    )
     helper_root = Path(__file__).resolve().parents[2] / "integration" / "defs" / "utils"
     tests_root = Path(__file__).resolve().parents[2]
     environment = dict(
@@ -563,6 +641,9 @@ def test_sessionfinish_only_publishes_changed_reports(
         PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
         PYTEST_ADDOPTS="",
         PYTEST_PLUGINS="",
+        PROGRESS_SNAPSHOT_SCRIPT=str(
+            Path(__file__).resolve().parents[3] / "jenkins/scripts/progress_snapshot.sh"
+        ),
     )
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "test_child.py"],
@@ -572,13 +653,34 @@ def test_sessionfinish_only_publishes_changed_reports(
         text=True,
         timeout=_POLL_TIMEOUT,
     )
-    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.returncode == (143 if scenario in {"interrupt", "staging"} else 0), (
+        result.stdout + result.stderr
+    )
     assert json.loads((tmp_path / "writes.json").read_text()) == {
         "attempts": expected_attempts,
         "publications": expected_publications,
     }
-    names = {case.get("name") for case in ET.parse(tmp_path / "results.xml").iter("testcase")}
-    assert names == ({"test_one", "test_late"} if scenario == "late" else {"test_one"})
+    report_path = tmp_path / report_relative
+    names = {case.get("name") for case in ET.parse(report_path).iter("testcase")}
+    expected_names = {"test_one"}
+    if scenario == "late":
+        expected_names.add("test_late")
+    elif scenario == "checkpoint":
+        expected_names.add("test_two")
+    assert names == expected_names
+    if scenario in {"interrupt", "staging"}:
+        assert (tmp_path / "interrupted-writer").exists()
+    if scenario == "interrupt":
+        assert ET.parse(report_path).find("testsuite[@time='9.999']") is not None
+    elif scenario == "checkpoint":
+        assert (tmp_path / "snapshot-ran").exists()
+        with tarfile.open(tmp_path / "checkpoint.tar.gz") as archive:
+            snapshot_xml = archive.extractfile("stage/results.xml")
+            assert snapshot_xml is not None
+            assert {case.get("name") for case in ET.parse(snapshot_xml).iter("testcase")} == {
+                "test_one"
+            }
+    assert not Path(str(report_path) + ".tmp").exists()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires POSIX signal delivery")
@@ -591,6 +693,7 @@ def test_sessionfinish_only_publishes_changed_reports(
         (signal.SIGTERM, "sessionstart", None),
         (signal.SIGTERM, "sessionfinish", None),
         (signal.SIGTERM, "teardown", None),
+        (signal.SIGTERM, "teardown-failure", None),
         (signal.SIGTERM, "sessionfinish-exit", None),
         (None, "sessionfinish-exit", None),
         (signal.SIGTERM, "sessionfinish", "finish-wait-entered"),
@@ -610,6 +713,7 @@ def test_sessionfinish_only_publishes_changed_reports(
         "sessionstart",
         "sessionfinish",
         "fixture-teardown",
+        "fixture-teardown-failure",
         "sessionfinish-explicit-exit",
         "sessionfinish-explicit-exit-without-signal",
         "second-sigterm-during-sessionfinish",
@@ -649,16 +753,28 @@ def test_signal_unwinds_test_resources(
         "from periodic_junit import PeriodicJUnitXML\n"
         "def warning(message):\n"
         "    print(message, flush=True)\n"
-        "    if os.environ['INTERRUPTION_POINT'] == 'teardown' and 'Received ' in message:\n"
+        "    if os.environ['INTERRUPTION_POINT'].startswith('teardown') and 'Received ' in message:\n"
         "        Path('teardown-signal-observed').touch()\n"
         "    if os.environ['REPEAT_SIGNAL'].startswith('handler-ready') and 'Received ' in message:\n"
         "        Path(os.environ['REPEAT_SIGNAL']).touch()\n"
         "        signal.pause()\n"
         "def pytest_configure(config):\n"
+        "    if os.environ['INTERRUPTION_POINT'] == 'teardown-failure':\n"
+        "        from scripts.beam_component_qa import QaReport\n"
+        "        config.pluginmanager.register(QaReport(Path.cwd()), 'qa-report')\n"
         "    batch_size = 10 if os.environ['INTERRUPTION_POINT'].startswith('sessionfinish') else 1\n"
         "    reporter = PeriodicJUnitXML('results.xml', batch_size=batch_size, "
         "save_unfinished_test=True, dump_hang_traceback=True, logger={'warning': warning})\n"
         "    config.pluginmanager.register(reporter, 'periodic-junit')\n"
+        "@pytest.hookimpl(trylast=True)\n"
+        "def pytest_runtest_logreport(report):\n"
+        "    if (os.environ['INTERRUPTION_POINT'] == 'teardown-failure'\n"
+        "            and report.when == 'teardown' and report.failed):\n"
+        "        Path('failed-teardown-dispatched').touch()\n"
+        "@pytest.hookimpl(trylast=True)\n"
+        "def pytest_runtest_logfinish(nodeid, location):\n"
+        "    if os.environ['INTERRUPTION_POINT'] == 'teardown-failure' and nodeid.endswith('::test_interrupted'):\n"
+        "        Path('interrupted-logfinish').touch()\n"
         "def pytest_sessionstart(session):\n"
         "    if os.environ['INTERRUPTION_POINT'] == 'sessionstart':\n"
         "        Path('ready').touch()\n"
@@ -695,7 +811,7 @@ def test_signal_unwinds_test_resources(
         "    Path('session-cleaned').touch()\n"
         "@pytest.fixture\n"
         "def worker_resource(request):\n"
-        "    if os.environ['INTERRUPTION_POINT'] == 'teardown':\n"
+        "    if os.environ['INTERRUPTION_POINT'].startswith('teardown'):\n"
         "        worker = subprocess.Popen([sys.executable, '-c', "
         "'import sys; sys.stdin.buffer.read()'], stdin=subprocess.PIPE)\n"
         "        def cleanup_worker():\n"
@@ -706,7 +822,7 @@ def test_signal_unwinds_test_resources(
         "@pytest.fixture\n"
         "def resource(worker_resource, request):\n"
         "    yield\n"
-        "    if os.environ['INTERRUPTION_POINT'] == 'teardown':\n"
+        "    if os.environ['INTERRUPTION_POINT'].startswith('teardown'):\n"
         "        Path('ready').touch()\n"
         f"        deadline = time.monotonic() + {_POLL_TIMEOUT}\n"
         "        while not Path('begin-teardown-wait').exists():\n"
@@ -717,6 +833,8 @@ def test_signal_unwinds_test_resources(
         "            assert time.monotonic() < deadline\n"
         "            time.sleep(0.01)\n"
         "    Path('fixture-cleaned').touch()\n"
+        "    if os.environ['INTERRUPTION_POINT'] == 'teardown-failure':\n"
+        "        raise RuntimeError('finalizer failed after SIGTERM')\n"
     )
     (tmp_path / "test_child.py").write_text(
         "from pathlib import Path\n"
@@ -814,7 +932,7 @@ def test_signal_unwinds_test_resources(
             assert (tmp_path / "ready").exists()
             if signal_number is not None:
                 process.send_signal(signal_number)
-            if interruption_point == "teardown":
+            if interruption_point.startswith("teardown"):
                 assert _wait_until(lambda: (tmp_path / "teardown-signal-observed").exists())
                 (tmp_path / "begin-teardown-wait").touch()
                 assert _wait_until(lambda: (tmp_path / "teardown-wait-entered").exists())
@@ -871,10 +989,29 @@ def test_signal_unwinds_test_resources(
             assert process.returncode == expected_status, output
     if not interruption_point.startswith(("sessionfinish", "postsession")):
         assert not (tmp_path / "next-test-ran").exists(), output
-    if interruption_point == "teardown":
+    if interruption_point.startswith("teardown"):
         assert (tmp_path / "fixture-worker-cleaned").read_text() == "0", output
+    if interruption_point == "teardown-failure":
+        qa_report = json.loads((tmp_path / "report.json").read_text())
+        phases = [
+            entry
+            for entry in qa_report["reports"]
+            if entry["nodeid"].endswith("::test_interrupted")
+        ]
+        assert [(entry["phase"], entry["outcome"]) for entry in phases] == [
+            ("setup", "passed"),
+            ("call", "passed"),
+            ("teardown", "failed"),
+        ]
+        assert "finalizer failed after SIGTERM" in phases[-1]["details"]
+        assert (tmp_path / "failed-teardown-dispatched").exists(), output
+        assert (tmp_path / "interrupted-logfinish").exists(), output
     if interruption_point != "sessionstart":
         report = ET.parse(tmp_path / "results.xml")
         assert any(case.get("name") == "test_completed" for case in report.iter("testcase"))
+        if interruption_point == "teardown-failure":
+            teardown_error = report.find(".//testcase[@name='test_interrupted']/error")
+            assert teardown_error is not None
+            assert "finalizer failed after SIGTERM" in "".join(teardown_error.itertext())
     if interruption_point in {"test", "postcancel-native"}:
         assert "test_interrupted" in (tmp_path / "unfinished_test.txt").read_text()
