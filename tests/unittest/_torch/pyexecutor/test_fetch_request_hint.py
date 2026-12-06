@@ -47,7 +47,7 @@ def _make_stub_executor(rank=0, queued_items=None):
     stub.is_shutdown = False
     # Iteration stats off: the idle wait publishes no heartbeats.
     stub.enable_iter_perf_stats = False
-    stub.dist = Mock(rank=rank)
+    stub.dist = Mock(rank=rank, world_size=2)
     stub.hang_detector = MagicMock()
     stub.executor_request_queue = Mock()
     stub.executor_request_queue.get_from_request_queue = Mock(return_value=list(queued_items))

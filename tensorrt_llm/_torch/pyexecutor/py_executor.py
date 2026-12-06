@@ -10363,13 +10363,13 @@ class PyExecutor:
         self.request_accumulated[:] = deferred
         return cancellations
 
-    def _fetch_and_enqueue_requests(
-            self,
-            waiting_queue: WaitingQueue,
-            total_num_live_requests: int,
-            new_requests_hint: Optional[int] = None,
-            pending_request_id_releases: bool = False,
-            request_id_vote_needed: bool = False) -> None:
+    def _fetch_and_enqueue_requests(self,
+                                    waiting_queue: WaitingQueue,
+                                    total_num_live_requests: int,
+                                    new_requests_hint: Optional[int] = None,
+                                    pending_request_id_releases: bool = False,
+                                    request_id_vote_needed: bool = False,
+                                    skip_batch_fill: bool = False) -> None:
         """Fetch requests from request_queue and enqueue to waiting_queue.
 
         Args:
@@ -10390,6 +10390,8 @@ class PyExecutor:
                 additional executor pass before an otherwise idle fetch.
             request_id_vote_needed: Whether rank zero requests a retirement
                 exchange in this broadcast slot.
+            skip_batch_fill: Whether retiring-only work must progress without
+                waiting for another request to fill the intake batch.
         """
         if (not self.enable_attention_dp
                 and getattr(self, "enable_iter_perf_stats", False)
@@ -10503,7 +10505,8 @@ class PyExecutor:
                 timeout = datetime.timedelta(0)
             fetch_kwargs = {
                 "wait_for_batch":
-                not (pending_retirement or releases_only or self.is_shutdown or
+                not (pending_retirement or releases_only or skip_batch_fill
+                     or self.is_shutdown or
                      (self._benchmark_sweep and self._benchmark_stage_draining))
             }
             if idle_tick is not None:
@@ -10580,8 +10583,8 @@ class PyExecutor:
         # Validate and filter requests
         new_requests = self._handle_special_queue_items(new_requests)
 
-        if (self.dist.rank == 0 and self.dist.world_size > 1
-                and not self.enable_attention_dp and new_requests):
+        if (new_requests and not self.enable_attention_dp
+                and self.dist.rank == 0 and self.dist.world_size > 1):
             self.executor_request_queue.mark_dispatched_request_ids(
                 new_requests)
         waiting_queue.add_requests(new_requests)
@@ -11377,6 +11380,7 @@ class PyExecutor:
             self._maybe_advance_benchmark_stage(total_num_live_requests)
 
         # 2. Fetch and enqueue to waiting queue
+        retiring_only = False
         if self.enable_attention_dp:
             votes_pending = any(state.num_pending_request_id_releases
                                 for state in all_rank_states)
@@ -11399,11 +11403,11 @@ class PyExecutor:
                                            or root_has_unfinished_id))
         self._fetch_and_enqueue_requests(
             waiting_queue,
-            0 if self.enable_attention_dp and retiring_only else
             total_num_live_requests,
             new_requests_hint=new_requests_hint,
             pending_request_id_releases=pending_request_id_releases,
-            request_id_vote_needed=request_id_vote_needed)
+            request_id_vote_needed=request_id_vote_needed,
+            skip_batch_fill=retiring_only)
         self._cancel_queued_requests(waiting_queue)
 
         # 2b. GEN slot preemption: resume paused requests, then pause running
