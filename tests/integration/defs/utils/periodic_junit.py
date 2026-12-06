@@ -30,6 +30,7 @@ import threading
 import time
 import traceback
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
 from contextlib import nullcontext
 from datetime import datetime
 from typing import Optional, TextIO
@@ -317,7 +318,12 @@ class PeriodicJUnitXML:
 
         # LogXML will be created only when generating reports
         self.logxml: Optional[LogXML] = None
+        self._report_dirty = False
         self.config = None
+        self._termination_signals: list[int] = []
+        self._session: Optional[pytest.Session] = None
+        self._session_finishing = False
+        self._tearing_down = False
 
         # Seconds spent on per-test report files, summarized at session end.
         self._file_io_seconds = {
@@ -455,8 +461,39 @@ class PeriodicJUnitXML:
                 except Exception as e:
                     self._log_warning(f"Error generating periodic report: {e}")
 
-    def pytest_sessionfinish(self):
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_sessionstart(self, session):
+        self._session = session
+        self._session_finishing = False
+        outcome = yield
+        if self._termination_signals:
+            outcome.force_exception(
+                pytest.exit.Exception("Test session interrupted",
+                                      returncode=128 +
+                                      self._termination_signals[0]))
+
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_runtest_teardown(self) -> Iterator[None]:
+        self._tearing_down = True
+        try:
+            yield
+        finally:
+            self._tearing_down = False
+
+    def pytest_unconfigure(self):
+        self.config = None
+        self._session = None
+
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+    def pytest_sessionfinish(self, session):
         """Generate final report at session end."""
+        self._session_finishing = True
+        try:
+            self._generate_report(is_final=True)
+        except Exception as error:
+            self._log_warning(
+                f"Error generating report before session cleanup: {error}")
+        outcome = yield
         self._cancel_hang_timer()
         try:
             self._generate_report(is_final=True)
@@ -471,12 +508,19 @@ class PeriodicJUnitXML:
             f"report writes {io_seconds['report_write']:.1f}s "
             f"(XML serialization {io_seconds['report_serialize']:.1f}s), "
             f"unfinished-list clears {io_seconds['unfinished_clear']:.1f}s")
+        if self._termination_signals:
+            session.exitstatus = 128 + self._termination_signals[0]
+            if outcome.excinfo is not None:
+                exception = outcome.excinfo[1]
+                if isinstance(exception, pytest.exit.Exception):
+                    exception.returncode = session.exitstatus
 
     def _process_pending_reports(self):
         """Process all pending reports through LogXML (lightweight mode only)."""
         if not self.pending_reports:
             return
 
+        self._report_dirty = True
         report_count = len(self.pending_reports)
         self._log_info(
             f"Processing {report_count} pending reports through LogXML...")
@@ -521,6 +565,16 @@ class PeriodicJUnitXML:
         if self.logxml is None or not self.logxml.node_reporters_ordered:
             return
 
+        if self._report_dirty:
+            self._write_report(self.logxml, is_final)
+
+        clear_start = time.perf_counter()
+        self._clear_saved_unfinished_tests()
+        self._file_io_seconds["unfinished_clear"] += (time.perf_counter() -
+                                                      clear_start)
+
+    def _write_report(self, logxml: LogXML, is_final: bool) -> None:
+        """Serialize and atomically publish changed report data."""
         temp_file = None
         write_start = time.perf_counter()
         try:
@@ -536,9 +590,9 @@ class PeriodicJUnitXML:
                 suite_stop_time = time.time()
                 suite_time_delta = suite_stop_time - self.suite_start_time
 
-                stats = self.logxml.stats
+                stats = logxml.stats
                 numtests = sum(stats.values()) - getattr(
-                    self.logxml, 'cnt_double_fail_tests', 0)
+                    logxml, 'cnt_double_fail_tests', 0)
 
                 # Build XML structure
                 logfile.write('<?xml version="1.0" encoding="utf-8"?>')
@@ -557,7 +611,7 @@ class PeriodicJUnitXML:
                 )
 
                 # Add all test cases using pytest's node reporters
-                for node_reporter in self.logxml.node_reporters_ordered:
+                for node_reporter in logxml.node_reporters_ordered:
                     suite_node.append(node_reporter.to_xml())
 
                 testsuites = ET.Element("testsuites")
@@ -569,6 +623,7 @@ class PeriodicJUnitXML:
 
             # Atomic rename to final location
             os.replace(temp_file, output_file)
+            self._report_dirty = False
             self._file_io_seconds["report_write"] += (time.perf_counter() -
                                                       write_start)
 
@@ -585,11 +640,6 @@ class PeriodicJUnitXML:
                 except OSError:
                     pass
             raise
-
-        clear_start = time.perf_counter()
-        self._clear_saved_unfinished_tests()
-        self._file_io_seconds["unfinished_clear"] += (time.perf_counter() -
-                                                      clear_start)
 
     def _clear_saved_unfinished_tests(self) -> None:
         """Clear completed records only after their XML has been published."""
@@ -765,7 +815,17 @@ class PeriodicJUnitXML:
 
         def signal_handler(signum, frame):
             """Handle interrupt signals by saving current progress before exit."""
+            self._termination_signals.append(signum)
+            signal.signal(signum, signal.SIG_DFL)
+            if self.config is None or len(self._termination_signals) > 1:
+                os.kill(os.getpid(), signum)
+                return
             signal_name = signal.Signals(signum).name
+            if self._session is not None:
+                self._session.shouldstop = f"Received {signal_name}"
+                self._session.exitstatus = 128 + signum
+            if self._session_finishing:
+                return
             self._log_warning(
                 f"\n\nReceived {signal_name} signal. Saving test results before exit..."
             )
@@ -800,14 +860,15 @@ class PeriodicJUnitXML:
                 self._log_warning(
                     f"Failed to save results on interruption: {e}")
 
-            # Re-raise the signal to continue normal termination
-            signal.signal(signum, signal.SIG_DFL)
-            os.kill(os.getpid(), signum)
+            if self._session is None:
+                pytest.exit(f"Received {signal_name}", returncode=128 + signum)
+            if not self._tearing_down:
+                raise KeyboardInterrupt
 
         # Register handlers for common interrupt signals
         try:
-            signal.signal(signal.SIGINT, signal_handler)  # Ctrl+C
-            signal.signal(signal.SIGTERM, signal_handler)  # Termination signal
+            signal.signal(signal.SIGINT, signal_handler)
+            signal.signal(signal.SIGTERM, signal_handler)
             self._log_info(
                 "Registered signal handlers for graceful shutdown (SIGINT, SIGTERM)"
             )

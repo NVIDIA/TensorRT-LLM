@@ -24,7 +24,10 @@ by directory the same way ``test_test_to_stage_mapping.py`` imports from
 """
 
 import faulthandler
+import json
 import os
+import signal
+import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
@@ -499,3 +502,379 @@ def test_restarted_nodeid_stays_tracked_until_second_publication(
     _complete_test(reporter, nodeid)
     reporter._generate_report()
     assert unfinished.read_text() == ""
+
+
+@pytest.mark.parametrize(
+    "scenario,batch_size,expected_attempts,expected_publications",
+    [
+        ("ordinary", 1, 1, 1),
+        ("ordinary", 10, 1, 1),
+        ("retry", 10, 2, 1),
+        ("late", 10, 2, 2),
+    ],
+    ids=["batch-flushed", "pending-at-finish", "failed-publication", "finish-hook-report"],
+)
+def test_sessionfinish_only_publishes_changed_reports(
+    tmp_path: Path,
+    scenario: str,
+    batch_size: int,
+    expected_attempts: int,
+    expected_publications: int,
+) -> None:
+    (tmp_path / "conftest.py").write_text(
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "from _pytest.reports import TestReport\n"
+        "from periodic_junit import PeriodicJUnitXML\n"
+        "replace = os.replace\n"
+        "counts = {'attempts': 0, 'publications': 0}\n"
+        "def observed_replace(source, destination):\n"
+        "    is_xml = Path(destination).name == 'results.xml'\n"
+        "    if is_xml:\n"
+        "        counts['attempts'] += 1\n"
+        f"        if {scenario!r} == 'retry' and counts['attempts'] == 1:\n"
+        "            raise OSError('publication failed')\n"
+        "    replace(source, destination)\n"
+        "    if is_xml:\n"
+        "        counts['publications'] += 1\n"
+        "def pytest_configure(config):\n"
+        "    global reporter\n"
+        "    os.replace = observed_replace\n"
+        f"    reporter = PeriodicJUnitXML('results.xml', batch_size={batch_size}, "
+        "save_unfinished_test=True)\n"
+        "    config.pluginmanager.register(reporter, 'periodic-junit')\n"
+        "def pytest_sessionfinish(session):\n"
+        f"    if {scenario!r} == 'late':\n"
+        "        for phase in ('setup', 'call', 'teardown'):\n"
+        "            report = TestReport(nodeid='late.py::test_late', "
+        "location=('late.py', 0, 'test_late'), keywords={}, outcome='passed', "
+        "longrepr=None, when=phase, sections=[], duration=0.01)\n"
+        "            session.config.hook.pytest_runtest_logreport(report=report)\n"
+        "def pytest_unconfigure(config):\n"
+        "    Path('writes.json').write_text(json.dumps(counts))\n"
+        "    os.replace = replace\n"
+    )
+    (tmp_path / "test_child.py").write_text("def test_one():\n    pass\n")
+    helper_root = Path(__file__).resolve().parents[2] / "integration" / "defs" / "utils"
+    tests_root = Path(__file__).resolve().parents[2]
+    environment = dict(
+        os.environ,
+        PYTHONPATH=os.pathsep.join((str(helper_root), str(tests_root))),
+        PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+        PYTEST_ADDOPTS="",
+        PYTEST_PLUGINS="",
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "test_child.py"],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=_POLL_TIMEOUT,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads((tmp_path / "writes.json").read_text()) == {
+        "attempts": expected_attempts,
+        "publications": expected_publications,
+    }
+    names = {case.get("name") for case in ET.parse(tmp_path / "results.xml").iter("testcase")}
+    assert names == ({"test_one", "test_late"} if scenario == "late" else {"test_one"})
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires POSIX signal delivery")
+@pytest.mark.parametrize(
+    "signal_number,interruption_point,repeat_signal",
+    [
+        (signal.SIGINT, "test", None),
+        (signal.SIGTERM, "test", None),
+        (signal.SIGTERM, "caught", None),
+        (signal.SIGTERM, "sessionstart", None),
+        (signal.SIGTERM, "sessionfinish", None),
+        (signal.SIGTERM, "teardown", None),
+        (signal.SIGTERM, "sessionfinish-exit", None),
+        (None, "sessionfinish-exit", None),
+        (signal.SIGTERM, "sessionfinish", "finish-wait-entered"),
+        (signal.SIGTERM, "sessionfinish", "nested-sigint"),
+        (signal.SIGTERM, "postsession", None),
+        (signal.SIGINT, "postsession-python", None),
+        (signal.SIGINT, "postsession-native", None),
+        (signal.SIGTERM, "postcancel-native", None),
+        (signal.SIGTERM, "test", "cleanup-ready"),
+        (signal.SIGTERM, "test", "handler-ready"),
+        (signal.SIGTERM, "test", "handler-ready-sigint"),
+    ],
+    ids=[
+        "sigint",
+        "sigterm",
+        "caught-keyboard-interrupt",
+        "sessionstart",
+        "sessionfinish",
+        "fixture-teardown",
+        "sessionfinish-explicit-exit",
+        "sessionfinish-explicit-exit-without-signal",
+        "second-sigterm-during-sessionfinish",
+        "nested-different-signal-during-claim",
+        "postsession",
+        "later-python-owner",
+        "later-native-owner",
+        "other-signal-native-owner-after-cancel",
+        "second-sigterm",
+        "second-sigterm-during-report",
+        "second-different-signal-during-report",
+    ],
+)
+def test_signal_unwinds_test_resources(
+    tmp_path: Path, signal_number: int | None, interruption_point: str, repeat_signal: str | None
+) -> None:
+    later_owner = interruption_point in {
+        "postsession-python",
+        "postsession-native",
+        "postcancel-native",
+    }
+
+    def later_delivery_observed() -> bool:
+        if interruption_point == "postsession-python":
+            return (tmp_path / "later-handler-ran").exists()
+        trace = tmp_path / "later-traceback.txt"
+        return trace.exists() and "Current thread" in trace.read_text()
+
+    (tmp_path / "conftest.py").write_text(
+        "from pathlib import Path\n"
+        "import os\n"
+        "import signal\n"
+        "import subprocess\n"
+        "import sys\n"
+        "import time\n"
+        "import pytest\n"
+        "from periodic_junit import PeriodicJUnitXML\n"
+        "def warning(message):\n"
+        "    print(message, flush=True)\n"
+        "    if os.environ['INTERRUPTION_POINT'] == 'teardown' and 'Received ' in message:\n"
+        "        Path('teardown-signal-observed').touch()\n"
+        "    if os.environ['REPEAT_SIGNAL'].startswith('handler-ready') and 'Received ' in message:\n"
+        "        Path(os.environ['REPEAT_SIGNAL']).touch()\n"
+        "        signal.pause()\n"
+        "def pytest_configure(config):\n"
+        "    batch_size = 10 if os.environ['INTERRUPTION_POINT'].startswith('sessionfinish') else 1\n"
+        "    reporter = PeriodicJUnitXML('results.xml', batch_size=batch_size, "
+        "save_unfinished_test=True, dump_hang_traceback=True, logger={'warning': warning})\n"
+        "    config.pluginmanager.register(reporter, 'periodic-junit')\n"
+        "def pytest_sessionstart(session):\n"
+        "    if os.environ['INTERRUPTION_POINT'] == 'sessionstart':\n"
+        "        Path('ready').touch()\n"
+        "        signal.pause()\n"
+        "@pytest.hookimpl(tryfirst=True)\n"
+        "def pytest_sessionfinish(session):\n"
+        "    point = os.environ['INTERRUPTION_POINT']\n"
+        "    if point.startswith('sessionfinish'):\n"
+        "        if os.environ['REPEAT_SIGNAL'] == 'nested-sigint':\n"
+        "            signals = signal.Signals\n"
+        "            def nested_signal(signum):\n"
+        "                if signum == signal.SIGTERM:\n"
+        "                    os.kill(os.getpid(), signal.SIGINT)\n"
+        "                return signals(signum)\n"
+        "            signal.Signals = nested_signal\n"
+        "        Path('ready').touch()\n"
+        f"        deadline = time.monotonic() + {_POLL_TIMEOUT}\n"
+        "        if os.environ['SEND_SIGNAL']:\n"
+        "            while session.exitstatus != 143:\n"
+        "                assert time.monotonic() < deadline\n"
+        "                time.sleep(0.01)\n"
+        "            Path('finish-signal-observed').touch()\n"
+        "        while not Path('begin-finish-wait').exists():\n"
+        "            assert time.monotonic() < deadline\n"
+        "            time.sleep(0.01)\n"
+        "        Path('finish-wait-entered').touch()\n"
+        "        if os.environ['REPEAT_SIGNAL'] == 'finish-wait-entered':\n"
+        "            signal.pause()\n"
+        "        if point == 'sessionfinish-exit':\n"
+        "            pytest.exit('finishing hook exit', returncode=1)\n"
+        "@pytest.fixture(scope='session', autouse=True)\n"
+        "def session_resource():\n"
+        "    yield\n"
+        "    Path('session-cleaned').touch()\n"
+        "@pytest.fixture\n"
+        "def worker_resource(request):\n"
+        "    if os.environ['INTERRUPTION_POINT'] == 'teardown':\n"
+        "        worker = subprocess.Popen([sys.executable, '-c', "
+        "'import sys; sys.stdin.buffer.read()'], stdin=subprocess.PIPE)\n"
+        "        def cleanup_worker():\n"
+        "            worker.stdin.close()\n"
+        f"            status = worker.wait(timeout={_POLL_TIMEOUT})\n"
+        "            Path('fixture-worker-cleaned').write_text(str(status))\n"
+        "        request.addfinalizer(cleanup_worker)\n"
+        "@pytest.fixture\n"
+        "def resource(worker_resource, request):\n"
+        "    yield\n"
+        "    if os.environ['INTERRUPTION_POINT'] == 'teardown':\n"
+        "        Path('ready').touch()\n"
+        f"        deadline = time.monotonic() + {_POLL_TIMEOUT}\n"
+        "        while not Path('begin-teardown-wait').exists():\n"
+        "            assert time.monotonic() < deadline\n"
+        "            time.sleep(0.01)\n"
+        "        Path('teardown-wait-entered').touch()\n"
+        "        while request.session.exitstatus != 143:\n"
+        "            assert time.monotonic() < deadline\n"
+        "            time.sleep(0.01)\n"
+        "    Path('fixture-cleaned').touch()\n"
+    )
+    (tmp_path / "test_child.py").write_text(
+        "from pathlib import Path\n"
+        "import faulthandler\n"
+        "import os\n"
+        "import signal\n"
+        "import pytest\n"
+        "def test_completed():\n"
+        "    point = os.environ['INTERRUPTION_POINT']\n"
+        "    if point == 'postsession-python':\n"
+        "        def later_handler(signum, frame):\n"
+        "            Path('later-handler-ran').touch()\n"
+        "        signal.signal(signal.SIGINT, later_handler)\n"
+        "    elif point in {'postsession-native', 'postcancel-native'}:\n"
+        "        global native_trace\n"
+        "        native_trace = open('later-traceback.txt', 'w')\n"
+        "        faulthandler.register(signal.SIGINT, file=native_trace, all_threads=True)\n"
+        "def test_interrupted(resource):\n"
+        "    try:\n"
+        "        point = os.environ['INTERRUPTION_POINT']\n"
+        "        if point in {'test', 'postcancel-native'}:\n"
+        "            Path('ready').touch()\n"
+        "            signal.pause()\n"
+        "        elif point == 'caught':\n"
+        "            with pytest.raises(KeyboardInterrupt):\n"
+        "                Path('ready').touch()\n"
+        "                signal.pause()\n"
+        "    except Exception:\n"
+        "        Path('caught-error').touch()\n"
+        "        return\n"
+        "    finally:\n"
+        "        Path('cleanup-ready').touch()\n"
+        "        if os.environ['REPEAT_SIGNAL'] == 'cleanup-ready':\n"
+        "            signal.pause()\n"
+        "        Path('body-cleaned').touch()\n"
+        "def test_not_after_cancel():\n"
+        "    Path('next-test-ran').touch()\n"
+    )
+    helper_root = Path(__file__).resolve().parents[2] / "integration" / "defs" / "utils"
+    tests_root = Path(__file__).resolve().parents[2]
+    environment = dict(
+        os.environ,
+        PYTHONPATH=os.pathsep.join((str(helper_root), str(tests_root))),
+        PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+        PYTEST_ADDOPTS="",
+        PYTEST_PLUGINS="",
+        REPEAT_SIGNAL=repeat_signal or "",
+        INTERRUPTION_POINT=interruption_point,
+        SEND_SIGNAL="1" if signal_number is not None else "",
+    )
+    command = [sys.executable, "-m", "pytest", "-q", "test_child.py"]
+    repeat_number = (
+        signal.SIGINT
+        if repeat_signal in {"handler-ready-sigint", "nested-sigint"}
+        else signal_number
+    )
+    if interruption_point.startswith("postsession") or interruption_point == "postcancel-native":
+        expected_status = 143 if interruption_point == "postcancel-native" else 0
+        ready_file = "postcancel-ready" if interruption_point == "postcancel-native" else "ready"
+        completion = (
+            "Path('later-handler-ran').exists()"
+            if interruption_point == "postsession-python"
+            else "Path('later-traceback.txt').exists() and "
+            "'Current thread' in Path('later-traceback.txt').read_text()"
+        )
+        command = [
+            sys.executable,
+            "-c",
+            "from pathlib import Path\n"
+            "import pytest, signal, time\n"
+            f"assert pytest.main(['-q', 'test_child.py']) == {expected_status}\n"
+            f"Path({ready_file!r}).touch()\n"
+            f"if {later_owner!r}:\n"
+            f"    deadline = time.monotonic() + {_POLL_TIMEOUT}\n"
+            "    while not Path('begin-completion-wait').exists():\n"
+            "        assert time.monotonic() < deadline\n"
+            "        time.sleep(0.01)\n"
+            "    Path('completion-wait-entered').touch()\n"
+            f"    while not ({completion}):\n"
+            "        assert time.monotonic() < deadline\n"
+            "        time.sleep(0.01)\n"
+            "else:\n"
+            "    signal.pause()\n",
+        ]
+    with subprocess.Popen(
+        command,
+        cwd=tmp_path,
+        env=environment,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    ) as process:
+        try:
+            assert _wait_until(lambda: (tmp_path / "ready").exists() or process.poll() is not None)
+            assert (tmp_path / "ready").exists()
+            if signal_number is not None:
+                process.send_signal(signal_number)
+            if interruption_point == "teardown":
+                assert _wait_until(lambda: (tmp_path / "teardown-signal-observed").exists())
+                (tmp_path / "begin-teardown-wait").touch()
+                assert _wait_until(lambda: (tmp_path / "teardown-wait-entered").exists())
+            if interruption_point == "postcancel-native":
+                assert _wait_until(
+                    lambda: (tmp_path / "postcancel-ready").exists() or process.poll() is not None
+                )
+                assert (tmp_path / "postcancel-ready").exists()
+                process.send_signal(signal.SIGINT)
+            if later_owner:
+                assert _wait_until(later_delivery_observed)
+                (tmp_path / "begin-completion-wait").touch()
+                assert _wait_until(lambda: (tmp_path / "completion-wait-entered").exists())
+            if interruption_point.startswith("sessionfinish"):
+                if signal_number is not None and repeat_signal != "nested-sigint":
+                    assert _wait_until(lambda: (tmp_path / "finish-signal-observed").exists())
+                    if interruption_point != "sessionfinish-exit":
+                        report = ET.parse(tmp_path / "results.xml")
+                        assert any(
+                            case.get("name") == "test_completed" for case in report.iter("testcase")
+                        )
+                (tmp_path / "begin-finish-wait").touch()
+                if repeat_signal != "nested-sigint":
+                    assert _wait_until(lambda: (tmp_path / "finish-wait-entered").exists())
+            if repeat_signal and repeat_signal != "nested-sigint":
+                assert _wait_until(
+                    lambda: (tmp_path / repeat_signal).exists() or process.poll() is not None
+                )
+                assert (tmp_path / repeat_signal).exists()
+                process.send_signal(repeat_number)
+            output, _ = process.communicate(timeout=_POLL_TIMEOUT)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=_POLL_TIMEOUT)
+    assert not (tmp_path / "caught-error").exists(), output
+    if repeat_signal:
+        assert process.returncode == -repeat_number, output
+    else:
+        if interruption_point != "sessionstart":
+            assert (tmp_path / "body-cleaned").exists(), output
+            assert (tmp_path / "fixture-cleaned").exists(), output
+            assert (tmp_path / "session-cleaned").exists(), output
+        if interruption_point == "postsession":
+            assert process.returncode == -signal_number, output
+        elif interruption_point == "postsession-python":
+            assert process.returncode == 0, output
+            assert (tmp_path / "later-handler-ran").exists(), output
+        elif interruption_point in {"postsession-native", "postcancel-native"}:
+            assert process.returncode == 0, output
+            assert "Current thread" in (tmp_path / "later-traceback.txt").read_text(), output
+        else:
+            expected_status = 128 + signal_number if signal_number is not None else 1
+            assert process.returncode == expected_status, output
+    if not interruption_point.startswith(("sessionfinish", "postsession")):
+        assert not (tmp_path / "next-test-ran").exists(), output
+    if interruption_point == "teardown":
+        assert (tmp_path / "fixture-worker-cleaned").read_text() == "0", output
+    if interruption_point != "sessionstart":
+        report = ET.parse(tmp_path / "results.xml")
+        assert any(case.get("name") == "test_completed" for case in report.iter("testcase"))
+    if interruption_point in {"test", "postcancel-native"}:
+        assert "test_interrupted" in (tmp_path / "unfinished_test.txt").read_text()
