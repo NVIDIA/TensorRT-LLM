@@ -1477,15 +1477,19 @@ class TestImageEdit:
         assert "mask input is not supported" in resp.json()["message"]
         assert gen.last_params is None
 
-    def test_image_edit_rejects_too_many_input_images(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("field", ["image", "image_reference"])
+    def test_image_edit_rejects_too_many_input_images(self, tmp_path, monkeypatch, field):
         """Input image count is capped before files are materialized."""
         client, gen = self._client(tmp_path, monkeypatch)
+        item = _b64_white_png_1x1()
+        if field == "image_reference":
+            item = {"content": item, "format": "base64"}
 
         resp = client.post(
             "/v1/images/edits",
             json={
                 "prompt": "split layers",
-                "image": [_b64_white_png_1x1()] * 17,
+                field: [item] * 17,
                 "response_format": "b64_json",
             },
         )
@@ -1612,6 +1616,70 @@ class TestImageEdit:
         )
 
         assert resp.status_code == 400
+        assert gen.last_params is None
+
+    @pytest.mark.parametrize("reference_format", ["path", "base64", "url"])
+    def test_image_edit_reference_reaches_the_engine_as_its_bytes(
+        self, tmp_path, monkeypatch, reference_format
+    ):
+        """Each ``image_reference`` format is read at the boundary, under the
+        route's own checks, and conditions the edit on the referenced image."""
+        from types import SimpleNamespace
+
+        png = _write_reference_png(tmp_path)
+        content = {
+            "path": str(png),
+            "base64": base64.b64encode(png.read_bytes()).decode(),
+            "url": "https://example.com/ref.png",
+        }[reference_format]
+        monkeypatch.setenv("TRTLLM_MEDIA_ALLOWED_INPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(
+            "tensorrt_llm.visual_gen.params._safe_request_get",
+            lambda url, **kwargs: SimpleNamespace(content=png.read_bytes()),
+        )
+        client, gen = self._client(tmp_path, monkeypatch)
+
+        resp = client.post(
+            "/v1/images/edits",
+            json={
+                "prompt": "split layers",
+                "image_reference": {"content": content, "format": reference_format},
+                "response_format": "b64_json",
+            },
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert gen.last_route_params is not None
+        assert gen.last_route_params.image_reference[0].format == "bytes"
+        assert gen.last_ref_bytes["image_reference"] == [png.read_bytes()]
+
+    def test_image_edit_path_reference_is_refused_without_an_input_dir(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("TRTLLM_MEDIA_ALLOWED_INPUT_DIR", raising=False)
+        client, gen = self._client(tmp_path, monkeypatch)
+
+        resp = client.post(
+            "/v1/images/edits",
+            json={
+                "prompt": "split layers",
+                "image_reference": {
+                    "content": str(_write_reference_png(tmp_path)),
+                    "format": "path",
+                },
+                "response_format": "b64_json",
+            },
+        )
+
+        assert resp.status_code == 400, resp.text
+        assert gen.last_params is None
+
+    def test_image_edit_without_an_input_image_is_rejected(self, tmp_path, monkeypatch):
+        client, gen = self._client(tmp_path, monkeypatch)
+
+        resp = client.post(
+            "/v1/images/edits", json={"prompt": "split layers", "response_format": "b64_json"}
+        )
+
+        assert resp.status_code == 422, resp.text
         assert gen.last_params is None
 
     async def _probe_health_during_edit(
