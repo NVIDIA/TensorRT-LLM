@@ -140,7 +140,7 @@ def test_busy_zero_hint_with_connector_still_fetches():
 def test_pending_control_with_draining_connector_ignores_hint():
     # A draining control request still receives prefix-load completions: the
     # fetch admits only existing-work cancellations, without trusting the hint.
-    cancel = RequestQueueItem(11, is_canceled_request=True)
+    cancel = RequestQueueItem(11, is_canceled_request=True, cancel_admission_id=11)
     future = RequestQueueItem(12, Mock())
     stub = _with_connector(_make_stub_executor(queued_items=[cancel, future]), draining_loads=True)
     stub.control_requests = [RequestQueueItem(CONTROL_REQUEST_ID)]

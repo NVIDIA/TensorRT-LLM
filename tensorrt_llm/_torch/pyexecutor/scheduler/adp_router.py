@@ -65,6 +65,8 @@ KV_BALANCE_WINDOW = 32
 # A request passed over in this many admitting rounds while in that window is
 # admitted next (under PRIORITY, a request pushed out of the window starts over).
 KV_BALANCE_MAX_SKIPPED_ROUNDS = 64
+_CP_INLINE_RETIREMENT_LIMIT = 32
+_MAX_SIGNED_REQUEST_ID = (1 << 63) - 1
 
 
 def _prompt_trimmed_prefix(request) -> int:
@@ -264,6 +266,7 @@ class ADPRouter(ABC):
     def __init__(self, dist: Distributed, has_seq_slot_headroom: bool = False):
         self.dist = dist
         self.exclude_retiring_requests = has_seq_slot_headroom
+        self._cp_request_id_releases: tuple[tuple[tuple[int, int | None], ...], ...] | None = ()
 
     def admission_rank(self, req_item: RequestQueueItem) -> Optional[int]:
         """The only rank a waiting request may be admitted on, or ``None`` for any.
@@ -390,6 +393,8 @@ class ADPRouter(ABC):
         include_kv_cache_load: bool = False,
         num_pending_new_requests: int = 0,
         iter_stats_enabled: bool = False,
+        num_pending_request_id_releases: int = 0,
+        local_request_id_releases: tuple[tuple[int, int | None], ...] = (),
     ) -> list[RankState]:
         """Build local RankState, allgather across DP ranks, return all states.
 
@@ -419,6 +424,10 @@ class ADPRouter(ABC):
             iter_stats_enabled: Whether iteration stats are collected. It must be
                 identical on every rank (config-derived, not "a payload is
                 pending"), because it picks the collective.
+            num_pending_request_id_releases: Retirements awaiting the response
+                exchange; CP replicas combine this count before deciding intake.
+            local_request_id_releases: Ready-to-send records piggybacked on the
+                existing CP load exchange when their IDs fit int64.
         """
         local_state = self._build_local_rank_state(
             active_requests,
@@ -428,6 +437,8 @@ class ADPRouter(ABC):
             forward_work,
             num_connector_transfers,
             connector_poll_failed,
+            num_pending_request_id_releases,
+            local_request_id_releases,
         )
         serialized = local_state.serialize(include_kv_cache_load)
         if iter_stats_enabled:
@@ -449,6 +460,8 @@ class ADPRouter(ABC):
         iter_stats_payload: RankIterStatsPayload | None = None,
         include_kv_cache_load: bool = False,
         num_pending_new_requests: int = 0,
+        num_pending_request_id_releases: int = 0,
+        local_request_id_releases: tuple[tuple[int, int | None], ...] = (),
     ) -> tuple[list[RankState], list[list[int]]]:
         """``gather_all_rank_states`` with extra per-rank ints on the same allgather.
 
@@ -461,7 +474,12 @@ class ADPRouter(ABC):
         The router's own state construction and routing logic are untouched.
         """
         local_state = self._build_local_rank_state(
-            active_requests, None, iter_stats_payload, num_pending_new_requests
+            active_requests,
+            None,
+            iter_stats_payload,
+            num_pending_new_requests,
+            num_pending_request_id_releases=num_pending_request_id_releases,
+            local_request_id_releases=local_request_id_releases,
         )
         state_ints = local_state.serialize(include_kv_cache_load)
         width = len(state_ints)
@@ -479,6 +497,8 @@ class ADPRouter(ABC):
         forward_work: tuple[int, int] | None = None,
         num_connector_transfers: int = 0,
         connector_poll_failed: bool = False,
+        num_pending_request_id_releases: int = 0,
+        local_request_id_releases: tuple[tuple[int, int | None], ...] = (),
     ) -> RankState:
         if self.exclude_retiring_requests:
             active_requests_for_overlap = build_active_requests_for_overlap(active_requests)
@@ -494,8 +514,9 @@ class ADPRouter(ABC):
             local_state.num_context_requests, local_state.num_generation_requests = forward_work
         local_state.num_connector_transfers = num_connector_transfers
         local_state.connector_poll_failed = connector_poll_failed
-        if self.dist.has_cp_helix:
-            self._use_max_load_across_cp(local_state)
+        local_state.num_pending_request_id_releases = num_pending_request_id_releases
+        if self.dist.cp_size > 1:
+            self._use_max_load_across_cp(local_state, local_request_id_releases)
         return local_state
 
     def gather_iter_stats(self, iter_stats_payload: RankIterStatsPayload | None) -> list[RankState]:
@@ -515,8 +536,12 @@ class ADPRouter(ABC):
         responses = self.dist.tp_allgather(local_state.serialize())
         return [RankState.deserialize(data=resp) for resp in responses]
 
-    def _use_max_load_across_cp(self, local_state: RankState) -> None:
-        """Replace this DP rank's request and token counts with their CP-group maximum.
+    def _use_max_load_across_cp(
+        self,
+        local_state: RankState,
+        local_request_id_releases: tuple[tuple[int, int | None], ...],
+    ) -> None:
+        """Synchronize CP retirement hints and helix routing loads.
 
         The CP ranks of one DP group must pop and route the same new requests.
         If they route a request to different DP ranks, it never passes
@@ -527,13 +552,61 @@ class ADPRouter(ABC):
         rank before its peers, so the CP ranks' own loads can differ. With the
         maximum, every CP rank gathers the same loads over TP, and no CP rank
         goes over ``max_num_active_requests``.
+
+        Every CP rank also needs the same pending-retirement hint before its TP
+        exchange; otherwise their world-wide intake broadcasts can diverge.
         """
-        loads_per_cp_rank = self.dist.cp_allgather_int64(
-            [local_state.num_active_requests, local_state.num_active_tokens]
+        fits_inline = len(local_request_id_releases) <= _CP_INLINE_RETIREMENT_LIMIT and all(
+            0 <= request_id <= _MAX_SIGNED_REQUEST_ID
+            and (parent_id is None or 0 <= parent_id <= _MAX_SIGNED_REQUEST_ID)
+            for request_id, parent_id in local_request_id_releases
         )
-        max_requests, max_tokens = loads_per_cp_rank.max(axis=0)
-        local_state.num_active_requests = int(max_requests)
-        local_state.num_active_tokens = int(max_tokens)
+        encoded = [
+            value
+            for request_id, parent_id in local_request_id_releases
+            if fits_inline
+            for value in (request_id, -1 if parent_id is None else parent_id)
+        ]
+        encoded.extend([0, -1] * (_CP_INLINE_RETIREMENT_LIMIT - len(encoded) // 2))
+        states_per_cp_rank = self.dist.cp_allgather_int64(
+            [
+                local_state.num_active_requests,
+                local_state.num_active_tokens,
+                local_state.num_pending_request_id_releases,
+                len(local_request_id_releases) if fits_inline else -1,
+                *encoded,
+            ]
+        )
+        if self.dist.has_cp_helix:
+            max_requests, max_tokens = states_per_cp_rank[:, :2].max(axis=0)
+            local_state.num_active_requests = int(max_requests)
+            local_state.num_active_tokens = int(max_tokens)
+        local_state.num_pending_request_id_releases = int(states_per_cp_rank[:, 2].max())
+        if (states_per_cp_rank[:, 3] < 0).any():
+            self._cp_request_id_releases = None
+        else:
+            self._cp_request_id_releases = tuple(
+                tuple(
+                    (
+                        int(row[4 + 2 * index]),
+                        None if row[5 + 2 * index] == -1 else int(row[5 + 2 * index]),
+                    )
+                    for index in range(int(row[3]))
+                )
+                for row in states_per_cp_rank
+            )
+
+    def take_cp_request_id_releases(
+        self, local_releases: tuple[tuple[int, int | None], ...]
+    ) -> tuple[tuple[tuple[int, int | None], ...], ...]:
+        """Consume this pass's CP retirements, using objects only for overflow."""
+        releases_by_cp = self._cp_request_id_releases
+        self._cp_request_id_releases = ()
+        if releases_by_cp is None:
+            return tuple(self.dist.cp_allgather(local_releases, small_payload=True))
+        if not releases_by_cp and local_releases:
+            raise RuntimeError("CP retirement records were not gathered before intake")
+        return releases_by_cp
 
     def pop_requests(
         self,

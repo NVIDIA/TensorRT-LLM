@@ -82,6 +82,7 @@ class _InFlight:
     """A launched batch whose forward the completion thread still has to wait for and publish."""
 
     requests: list[LlmRequest]
+    admission_ids: dict[int, int | None]
     done: torch.cuda.Event
     iteration: int
     host_start: float
@@ -269,9 +270,9 @@ class ScheduledEncoderExecutor:
         # Ids of the launched, unpublished requests, and of those among them cancelled since;
         # and ids whose cancellation was sent but not yet taken by the loop.
         self._cancel_lock = threading.Lock()
-        self._launched_ids: set[int] = set()
-        self._cancelled_after_launch: set[int] = set()
-        self._cancel_sent: set[int] = set()
+        self._launched_ids: set[tuple[int, int | None]] = set()
+        self._cancelled_after_launch: set[tuple[int, int | None]] = set()
+        self._cancel_sent: set[tuple[int, int]] = set()
         self._response_channel = ResponseChannel()
         self._iter_counter = 0
         self._profiler = ProfileController(
@@ -437,7 +438,7 @@ class ScheduledEncoderExecutor:
             mark_error_delivered=self._event_loop_error_delivered.set,
         )
 
-    def cancel_request(self, id: int) -> None:
+    def cancel_request(self, id: int, *, client_id: int | None = None) -> None:
         """Cancel a request; it finishes as cancelled unless its batch's completion was settled.
 
         The completion thread settles a batch in ``_cancel_launched``, just before publishing it.
@@ -448,8 +449,14 @@ class ScheduledEncoderExecutor:
         # A launched batch may complete before the loop takes the queued cancellation;
         # rank 0, which publishes, checks this record then.
         with self._cancel_lock:
-            self._cancel_sent.add(id)
-        self._request_queue.enqueue_cancel_request(id)
+            admission_id = self._request_queue.enqueue_cancel_request(
+                id, expected_client_id=client_id
+            )
+            if admission_id is not None:
+                self._cancel_sent.add((id, admission_id))
+
+    def cancel_request_for_client(self, id: int, client_id: int) -> None:
+        self.cancel_request(id, client_id=client_id)
 
     def start_profile(
         self,
@@ -639,14 +646,21 @@ class ScheduledEncoderExecutor:
         if self._broadcaster.sync_clock:
             self._waiting_queue.set_now(self._broadcaster.rank0_now)
 
-        canceled_ids = set()
         rejected = []
+        canceled_requests: set[tuple[int, int]] = set()
         for item in items:
             if item.is_shutdown_request:
                 self.is_shutdown = True
                 break
             if item.is_canceled_request:
-                canceled_ids.add(item.id)
+                if item.cancel_admission_id is None:
+                    continue
+                request_owner = (item.id, item.cancel_admission_id)
+                canceled_requests.add(request_owner)
+                with self._cancel_lock:
+                    if request_owner in self._launched_ids:
+                        self._cancelled_after_launch.add(request_owner)
+                    self._cancel_sent.discard(request_owner)
             elif item.is_profile_start_request:
                 self._profiler.apply_start_config(item.profile_config or {})
             elif item.is_profile_stop_request:
@@ -663,11 +677,8 @@ class ScheduledEncoderExecutor:
 
         if self.dist.rank == 0:
             self._respond_with_errors(rejected)
-        if canceled_ids:
-            with self._cancel_lock:
-                self._cancelled_after_launch.update(canceled_ids & self._launched_ids)
-                self._cancel_sent -= canceled_ids
-            self._cancel_waiting(canceled_ids)
+        if canceled_requests:
+            self._cancel_waiting(canceled_requests)
 
     @nvtx_range("_check_admissible")
     def _check_admissible(self, item: RequestQueueItem) -> None:
@@ -689,9 +700,11 @@ class ScheduledEncoderExecutor:
                 f"max_num_tokens ({self.max_num_tokens})."
             )
 
-    def _cancel_waiting(self, request_ids: set[int]) -> None:
+    def _cancel_waiting(self, request_owners: set[tuple[int, int]]) -> None:
         """Finish queued requests as cancelled; ids no longer queued are launched or completed."""
-        items = [item for item in self._waiting_queue if item.id in request_ids]
+        items = [
+            item for item in self._waiting_queue if (item.id, item.admission_id) in request_owners
+        ]
         if not items:
             return
         self._waiting_queue.remove_by_ids({item.id for item in items})
@@ -706,7 +719,7 @@ class ScheduledEncoderExecutor:
                 response = request.create_response()
                 if response is not None:
                     responses.append((item.id, response))
-        self._publish(responses, (item.id for item in items))
+        self._publish(responses, (item.id for item in items), queued_items=items)
 
     @nvtx_range("_run")
     def _run(self, items: list[RequestQueueItem]) -> None:
@@ -767,10 +780,11 @@ class ScheduledEncoderExecutor:
             self._fail(requests, error)
             return
         with self._cancel_lock:
-            self._launched_ids.update(item.id for item in items)
+            self._launched_ids.update((item.id, item.admission_id) for item in items)
         self._in_flight.put(
             _InFlight(
                 requests=requests,
+                admission_ids={item.id: item.admission_id for item in items},
                 done=done,
                 iteration=self._iter_counter,
                 host_start=host_start,
@@ -812,19 +826,18 @@ class ScheduledEncoderExecutor:
         A cancelled request's exports are retired; a cancellation that arrives after this
         point finds the request completed.
         """
-        request_ids = {request.py_request_id for request in flight.requests if not request.is_child}
+        request_owners = set(flight.admission_ids.items())
         with self._cancel_lock:
-            self._launched_ids -= request_ids
-            cancelled_ids = (self._cancelled_after_launch | self._cancel_sent) & request_ids
-            self._cancelled_after_launch -= cancelled_ids
-        if not cancelled_ids:
+            self._launched_ids -= request_owners
+            cancelled_owners = (self._cancelled_after_launch | self._cancel_sent) & request_owners
+            self._cancelled_after_launch -= cancelled_owners
+        if not cancelled_owners:
             return
-        cancelled = [
-            request
-            for request in flight.requests
-            if (request.parent_request_id if request.is_child else request.py_request_id)
-            in cancelled_ids
-        ]
+        cancelled = []
+        for request in flight.requests:
+            parent_id = request.parent_request_id if request.is_child else request.py_request_id
+            if (parent_id, flight.admission_ids[parent_id]) in cancelled_owners:
+                cancelled.append(request)
         self._completion.retire(cancelled)
         for request in cancelled:
             # Replaces the reason LENGTH set by _complete.
@@ -901,6 +914,7 @@ class ScheduledEncoderExecutor:
         ]
         released = [request.py_request_id for request in requests]
         fatal = self._error_budget.consume(error_msg)
+        drained: list[RequestQueueItem] = []
         if fatal:
             logger.error(f"Fatal error detected, initiating shutdown: {error_msg}")
             self._fatal_error = error
@@ -924,7 +938,7 @@ class ScheduledEncoderExecutor:
             released.extend(item.id for item in drained)
             self._request_queue.enqueue_shutdown_request()
         if self.dist.rank == 0:
-            self._publish(responses, released)
+            self._publish(responses, released, queued_items=drained)
         if fatal and self.dist.world_size > 1:
             raise RuntimeError(f"Fatal error: {error_msg}") from error
 
@@ -936,13 +950,24 @@ class ScheduledEncoderExecutor:
             )
             for item, error in rejected
         ]
-        self._publish(responses, (item.id for item, _ in rejected))
+        self._publish(
+            responses,
+            (item.id for item, _ in rejected),
+            queued_items=(item for item, _ in rejected),
+        )
 
     @nvtx_range("_publish")
     def _publish(
-        self, responses: list[tuple[int, LlmResponse]], finished_ids: Iterable[int]
+        self,
+        responses: list[tuple[int, LlmResponse]],
+        finished_ids: Iterable[int],
+        queued_items: Iterable[RequestQueueItem] = (),
     ) -> None:
         if responses:
             self._response_channel.publish(responses)
         for request_id in finished_ids:
             self._response_channel.release(request_id)
+            self._request_queue.release_request_id(request_id)
+        for item in queued_items:
+            for child_id in item.child_req_ids or ():
+                self._request_queue.release_request_id(child_id, item.id)

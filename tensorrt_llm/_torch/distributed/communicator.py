@@ -307,6 +307,10 @@ class Distributed(ABC):
     def cp_allgather(self, obj, *, small_payload: bool = False):
         pass
 
+    def pp_allgather(self, obj):
+        """Gather values from stages of the same pipeline group."""
+        raise NotImplementedError
+
     def tp_cp_allgather(self, obj, *, small_payload: bool = False):
         """Allgather across both TP and CP dimensions.
 

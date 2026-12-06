@@ -2068,6 +2068,7 @@ def test_request_terminated_before_first_context_releases_packed_output(recorded
         _make_encoder_decoder_request(2, "token", 5),
     )
     executor = _make_encoder_step_executor()
+    executor.executor_request_queue = Mock()
     packed = StorageWeakRef(
         _run_encoder_step_and_poll(executor, [cancelled, sibling]).hidden_states.untyped_storage()
     )
@@ -2163,6 +2164,7 @@ def test_getter_methods(mock_executor):
 
 def _make_executor_with_kv_cache_manager(kv_cache_manager: object | None) -> PyExecutor:
     executor = PyExecutor.__new__(PyExecutor)
+    executor.dist = types.SimpleNamespace(rank=0, tp_size=1, cp_size=1, pp_size=1, world_size=1)
     executor.kv_cache_transceiver = None
     executor.kv_connector_manager = None
     executor.dense_dwdp_manager = None
@@ -2348,7 +2350,11 @@ def test_adp_running_counts_update_without_a_new_block_sample():
     executor.enable_attention_dp = True
     executor.enable_iter_perf_stats = False
     executor._kv_load_tracker.idle_sampled = True
-    executor.dist = types.SimpleNamespace(rank=0, tp_rank=0)
+    executor.dist = types.SimpleNamespace(
+        rank=0, tp_rank=0, tp_size=2, cp_size=1, pp_size=1, world_size=2
+    )
+    executor._pending_request_id_releases = []
+    executor._cp_ready_request_id_releases = []
     states = [
         RankState(
             rank=rank,
@@ -4089,7 +4095,7 @@ def _run_non_adp_fetch(active_requests, *, exclude_retiring_requests, max_num_ac
         canceled_req_ids=[],
         enable_iter_perf_stats=False,
         num_fetch_requests=0,
-        dist=Mock(cp_config={}, cp_rank=0, cp_size=1, rank=0),
+        dist=Mock(cp_config={}, cp_rank=0, cp_size=1, rank=0, world_size=1),
         kv_cache_transceiver=None,
         _should_exclude_last_generation_logits=lambda: False,
         _kv_load_tracker=KvLoadTracker(None, rank=0, enabled=False),
@@ -4180,7 +4186,7 @@ def test_non_adp_fetch_pops_a_full_batch_beside_retiring_requests(
         canceled_req_ids=[],
         enable_iter_perf_stats=False,
         num_fetch_requests=0,
-        dist=Mock(cp_config={}, cp_rank=0, cp_size=1, rank=0, tp_size=1),
+        dist=Mock(cp_config={}, cp_rank=0, cp_size=1, rank=0, tp_size=1, world_size=1),
         kv_cache_transceiver=None,
         _should_exclude_last_generation_logits=lambda: False,
         _kv_load_tracker=KvLoadTracker(None, rank=0, enabled=False),
@@ -5583,7 +5589,6 @@ class TestPendingTransferResponseFlush:
             side_effect=[(scheduled_batch, None), (None, None)]
         )
         executor._check_benchmark_disagg_gate = Mock(return_value=(True, False))
-        executor._terminate_requests = Mock()
         executor._pause_requests = Mock()
         executor._can_queue = Mock(return_value=(False, None))
         executor.kv_connector_manager = None

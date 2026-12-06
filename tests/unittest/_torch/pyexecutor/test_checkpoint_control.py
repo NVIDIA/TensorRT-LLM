@@ -29,6 +29,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheM
 from tensorrt_llm._torch.pyexecutor.profiling import ProfileController
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+from tensorrt_llm.bindings.executor import Request, SamplingConfig
 from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.executor.checkpoint import (
     CheckpointContext,
@@ -215,11 +216,26 @@ def test_thread_support_enters_startup_agreement(monkeypatch, size, level, passe
     assert comm.allgather.call_count == int(size > 1)
 
 
-def _protected_engine():
+def _protected_engine(admit_request_id: int | None = None):
     """Use the production queue and control context without starting a GPU loop."""
     engine = object.__new__(PyExecutor)
     engine.dist = SimpleNamespace(rank=0, world_size=1, pp_size=1, cp_size=1)
     engine.executor_request_queue = ExecutorRequestQueue(engine.dist, 4, False, 0)
+    if admit_request_id is not None:
+        queue = engine.executor_request_queue
+        assert (
+            queue.enqueue_request(
+                Request(
+                    input_token_ids=[1],
+                    max_tokens=1,
+                    sampling_config=SamplingConfig(),
+                    client_id=1,
+                    disagg_request_id=admit_request_id,
+                )
+            )
+            == admit_request_id
+        )
+        assert queue.get_request_queue().get_nowait().id == admit_request_id
     engine._control_action_lock = threading.Lock()
     engine.control_request_barrier = threading.Event()
     engine.control_action_done = threading.Event()
@@ -612,8 +628,9 @@ def test_revocation_during_restore_rebind(native_control) -> None:
     assert queue._checkpoint_validation_token is None
 
 
-def test_late_cancel_is_not_executable_work(protected_engine: PyExecutor) -> None:
+def test_late_cancel_is_not_executable_work() -> None:
     """A disconnected response can leave cancellation behind a parked sentinel."""
+    protected_engine = _protected_engine(admit_request_id=123)
     queue = protected_engine.executor_request_queue
     worker = SimpleNamespace(engine=protected_engine, _client_id_to_request_id={1: 123})
     assert not protected_engine.can_enqueue_requests()
