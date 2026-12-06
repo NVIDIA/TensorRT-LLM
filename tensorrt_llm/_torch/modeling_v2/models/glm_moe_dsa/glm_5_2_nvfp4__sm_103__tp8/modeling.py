@@ -260,6 +260,14 @@ class ModelingV2Glm52Nvfp4Sm103Tp8(GlmMoeDsaForCausalLM):
         self.plan = plan
         adopt_model(self, self.plan)
         dispatch.check_rank_uniform_adopted(adopted_state(self), world_size)
+        # The step boundary's eager DSA metadata work: on generation-only graph replays the dead uploads and the eager
+        # MQA-logits schedule go to host twins (the replayed graph rebuilds them before any reader), and block-table
+        # uploads the device already holds are skipped (lt_boundary.py). Data movement only: c30 TP8 b1 MTP5
+        # -0.08 ms per step, greedy tokens identical.
+        from .lt_boundary import enable_block_table_skip, enable_boundary_trim
+
+        enable_block_table_skip()
+        enable_boundary_trim()
 
     @property
     def runtime_hooks(self) -> RuntimeHooks:

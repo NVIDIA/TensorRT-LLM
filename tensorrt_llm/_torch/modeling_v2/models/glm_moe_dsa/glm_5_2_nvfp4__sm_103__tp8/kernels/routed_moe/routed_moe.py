@@ -27,6 +27,16 @@ host-side state (types, shapes, dtypes, routing configuration and the device)
 before any device work, so an ineligible call site keeps the native path with
 no side effect.
 
+Calls of 9..24 rows (``routed_output`` only; two to four requests at MTP5 are
+12, 18 and 24) run the wide expert-cluster variant (``kernel_xcw.py``,
+schedule ``xcw``): the same schedule with a 16-row token tile and up to four
+expert rounds per cluster for 9..16 rows (32 clusters cover 128 distinct
+experts), a 24-row tile and up to six rounds for 17..24 rows (192), followed
+by the same finalize kernel. Every row of a wide call is bit for bit the row the
+8-row kernel computes for it in a call of at most 8 rows. Calls of at most 8
+rows compile and run exactly the 8-row kernels; the hop_routing and
+shared_expert_prefetch forks keep ``MAX_ROWS`` (``eligibility(max_rows=...)``).
+
 Outputs follow the routed_moe contract: the finalized routed output ``[R, 6144]`` BF16, or
 the native unfinalized tuple ``(fc2_output [R*8, 6144] BF16, expert scales
 [R, 8] BF16, expanded_idx_to_permuted_idx [R, 8] int32)`` whose permutation is
@@ -90,6 +100,10 @@ INTER = 256
 NUM_EXPERTS = 256
 TOP_K = 8
 MAX_ROWS = 8
+#: Rows of the wide expert-cluster variants (``kernel_xcw``): a 16-row tile for 9..16 rows and
+#: a 24-row tile for 17..24 rows.
+WIDE16_MAX_ROWS = 16
+WIDE_MAX_ROWS = 24
 ROUTED_SCALING = 2.5
 
 _NUM_ADDRS = 19
@@ -118,6 +132,21 @@ XC_MAX_CLUSTERS = 32
 XC_RAW_CLUSTERS = 26
 XC_RED_CLUSTERS = 24
 XC_MIN_CLUSTERS = 24
+# Wide variant (9..16 rows): weight ring depth and the cap on clusters per expert in a partial
+# last round (0: every cluster, as the 8-row kernel).
+XCW_NUM_STAGES = 7
+XCW_TAIL_SHARE = 0
+# 24-row tile: its FC1 operand (24 x 3 KB) and scales (24 x 1.5 KB) leave room for a 5-stage
+# weight ring with the rounds interleaved (FC1(r), then FC2(r - 1)) so that the FC2 operand
+# needs two stages instead of one per round; 8 TMEM accumulator stages (24 columns each)
+XCW24_NUM_STAGES = 5
+XCW24_ACC_STAGES = 8
+XCW24_B2_STAGES = 2
+# TMEM accumulator stages of the wide variant: FC2 tiles the MMA may run ahead of the epilogue
+# (16 columns each) while the epilogue finishes the last FC1 round.
+XCW_ACC_STAGES = 12
+# Wide variant L2 bulk prefetch bits (``kernel_xcw.L2PFW_*``; 0: none)
+XCW_L2PF = 0
 # selector IDs of the pre-MoE hops that emit the router logits (the router contract)
 _LOGIT_HOPS = ("post_attention_hop", "router_gemm")
 
@@ -146,6 +175,41 @@ def xc_kernel_args() -> dict:
         l2pf=0,
         two_round_clusters=0,
         acc_stages=4,
+    )
+
+
+def xcw_kernel_args(rows: int = WIDE16_MAX_ROWS) -> dict:
+    """Launch parameters of the wide expert-cluster kernel (``kernel_xcw``) for ``rows`` rows.
+
+    9..16 rows: 16-row tile, 4 rounds, a 7-stage ring (the shared-memory budget of 16 rows),
+    ``XCW_ACC_STAGES`` TMEM accumulator stages. 17..24 rows: 24-row tile, 6 rounds, a
+    ``XCW24_NUM_STAGES``-stage ring, ``XCW24_ACC_STAGES`` accumulator stages, rounds interleaved
+    over ``XCW24_B2_STAGES`` FC2 operand stages. Both: PDL trigger
+    ``late``, at least ``XC_MIN_CLUSTERS`` working clusters, ``XCW_TAIL_SHARE`` clusters per
+    expert at most in a partial last round."""
+    from .kernel_xcw import WIDE24_MAX_ROUNDS, WIDE24_NTOK, WIDE_MAX_ROUNDS, WIDE_NTOK
+
+    if rows > WIDE16_MAX_ROWS:
+        return dict(
+            ntok=WIDE24_NTOK,
+            max_rounds=WIDE24_MAX_ROUNDS,
+            num_stages=XCW24_NUM_STAGES,
+            trigger="late",
+            min_clusters=XC_MIN_CLUSTERS,
+            tail_share=XCW_TAIL_SHARE,
+            acc_stages=XCW24_ACC_STAGES,
+            l2pf=XCW_L2PF,
+            b2_stages=XCW24_B2_STAGES,
+        )
+    return dict(
+        ntok=WIDE_NTOK,
+        max_rounds=WIDE_MAX_ROUNDS,
+        num_stages=XCW_NUM_STAGES,
+        trigger="late",
+        min_clusters=XC_MIN_CLUSTERS,
+        tail_share=XCW_TAIL_SHARE,
+        acc_stages=XCW_ACC_STAGES,
+        l2pf=XCW_L2PF,
     )
 
 
@@ -215,10 +279,14 @@ class _Workspace:
         self.himg = torch.zeros(MAX_SLOTS * HBUF_BYTES, dtype=torch.uint8, device=device)
         self.hflag = torch.zeros(MAX_SLOTS * FC1_MT, dtype=torch.int32, device=device)
         self.dummy = torch.zeros(64, dtype=torch.int32, device=device)
-        # expert-cluster schedule, finalized mode: raw rows and routing
-        # weights consumed by the finalize kernel
-        self.rows = torch.empty(MAX_ROWS * TOP_K, HIDDEN, dtype=torch.bfloat16, device=device)
-        self.scales = torch.empty(MAX_ROWS, TOP_K, dtype=torch.bfloat16, device=device)
+        # the identity permutation the wide schedule writes when the caller does not take it
+        # (finalized output, or raw rows into a consumer's buffers): rows x 8 int32, more than
+        # ``dummy`` holds (the 8-row kernels write 64 entries there)
+        self.idx = torch.zeros(WIDE_MAX_ROWS * TOP_K, dtype=torch.int32, device=device)
+        # expert-cluster schedules, finalized mode: raw rows and routing
+        # weights consumed by the finalize kernel (sized for the wide variant)
+        self.rows = torch.empty(WIDE_MAX_ROWS * TOP_K, HIDDEN, dtype=torch.bfloat16, device=device)
+        self.scales = torch.empty(WIDE_MAX_ROWS, TOP_K, dtype=torch.bfloat16, device=device)
         # per-output-tile arrival counters of the in-kernel finalize; the
         # closing CTA resets its tile's counter
         self.tile_count = torch.zeros(64, dtype=torch.int32, device=device)
@@ -413,11 +481,15 @@ def _bulk_copy_ready(x: torch.Tensor) -> torch.Tensor:
     return x.clone(memory_format=torch.contiguous_format)
 
 
-def eligibility(module, x: torch.Tensor, router_logits: torch.Tensor) -> Tuple[bool, str]:
+def eligibility(
+    module, x: torch.Tensor, router_logits: torch.Tensor, max_rows: int = MAX_ROWS
+) -> Tuple[bool, str]:
     """Decide routed_moe support for this call from host-side state only.
 
     ``module`` is the served ``ConfigurableMoE`` wrapper or a bare
-    TRT-LLM-Gen NVFP4 leaf.
+    TRT-LLM-Gen NVFP4 leaf. ``max_rows``: ``MAX_ROWS`` (the 8-row kernels; the
+    forks in hop_routing / shared_expert_prefetch keep it) or ``WIDE_MAX_ROWS``
+    (``routed_output``: 9..16 rows run the wide variant).
     """
     if not torch.cuda.is_available() or x.device.type != "cuda":
         return False, "not on CUDA"
@@ -427,8 +499,8 @@ def eligibility(module, x: torch.Tensor, router_logits: torch.Tensor) -> Tuple[b
     if x.dtype != torch.bfloat16 or x.dim() != 2 or x.shape[1] != HIDDEN:
         return False, f"activation {tuple(x.shape)} {x.dtype}"
     rows = x.shape[0]
-    if rows < 1 or rows > MAX_ROWS:
-        return False, f"{rows} rows outside [1, {MAX_ROWS}]"
+    if rows < 1 or rows > min(max_rows, WIDE_MAX_ROWS):
+        return False, f"{rows} rows outside [1, {min(max_rows, WIDE_MAX_ROWS)}]"
     if not x.is_contiguous() or not router_logits.is_contiguous():
         return False, "non-contiguous input"
     if (
@@ -482,20 +554,33 @@ class RoutedMoe:
         """``(num_ctas, finalize, debug, schedule, grid, red, prefetch spec, delay injection)`` of a
         launch."""
         sched = self.schedule(rows, finalize, red)
-        grid = self._xc_ctas(rows, finalize, red) if sched == "xc" else self.num_ctas
+        grid = self._xc_ctas(rows, finalize, red) if sched in ("xc", "xcw") else self.num_ctas
         spec = self._spec() if sched == "xc" else None
         spec_key = spec[1:] if spec is not None else None
-        return (self.num_ctas, finalize, debug, sched, grid, red, spec_key, DELAY_INJECTION)
+        key = (self.num_ctas, finalize, debug, sched, grid, red, spec_key, DELAY_INJECTION)
+        if sched == "xcw":
+            key += (tuple(sorted(xcw_kernel_args(rows).items())),)
+        return key
 
     def schedule(self, rows: int = MAX_ROWS, finalize: bool = True, red: bool = False) -> str:
-        """``xc`` (expert clusters) or ``v6`` (grid-wide hand-off).
+        """``xc`` (expert clusters) or ``v6`` (grid-wide hand-off) for at most
+        ``MAX_ROWS`` rows; ``xcw`` (the wide expert-cluster variant) or ``none``
+        (not supported: the caller keeps the native path) for more.
 
         ``xc`` needs enough co-resident clusters for two rounds to cover the
         largest distinct-expert count of a ``rows``-row call (8 per row);
-        otherwise the grid-wide schedule runs.
+        otherwise the grid-wide schedule runs. ``xcw`` needs the same with
+        the wide variant's rounds (``xcw_kernel_args``), and has no FP32 accumulator output.
         """
         from .kernel_xc import CLUSTER, MAX_ROUNDS
 
+        if rows > MAX_ROWS:
+            if red or rows > WIDE_MAX_ROWS:
+                return "none"
+            rounds = xcw_kernel_args(rows)["max_rounds"]
+            if (self._xc_ctas(rows, finalize, red) // CLUSTER) * rounds < rows * TOP_K:
+                return "none"
+            return "xcw"
         if (self._xc_ctas(rows, finalize, red) // CLUSTER) * MAX_ROUNDS < rows * TOP_K:
             return "v6"
         return "xc"
@@ -520,10 +605,13 @@ class RoutedMoe:
         """
         from .kernel_xc import CLUSTER, MAX_ROUNDS
 
+        rounds = MAX_ROUNDS
+        if rows > MAX_ROWS:
+            rounds = xcw_kernel_args(rows)["max_rounds"]
         co_resident = min(XC_MAX_CLUSTERS, _max_active_clusters(self.device, CLUSTER))
         clusters = co_resident
         if not finalize and _logits_from_hop():
-            need = -(-rows * TOP_K // MAX_ROUNDS)
+            need = -(-rows * TOP_K // rounds)
             base = XC_RED_CLUSTERS if red else XC_RAW_CLUSTERS
             clusters = min(co_resident, max(base, need))
         n = CLUSTER * clusters
@@ -558,7 +646,9 @@ class RoutedMoe:
 
             ptrs = self._pointers(make_ptr, cute, cutlass)
             stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-            if key[3] == "xc":
+            if key[3] == "xcw":
+                fns = self._compile_wide(key, ptrs, stream, finalize, debug, rows)
+            elif key[3] == "xc":
                 from .kernel_xc import RoutedMoeExpertClusterKernel, RoutedMoeFinalizeKernel
 
                 inkernel = finalize and self.inkernel_finalize()
@@ -610,6 +700,33 @@ class RoutedMoe:
                 fns = (cute.compile(kern.run, *ptrs, *ints, cutlass.Int32(1), stream), None)
             _COMPILED[key] = fns
             return fns
+
+    def _compile_wide(self, key, ptrs, stream, finalize: bool, debug: int, rows: int):
+        """The wide expert-cluster kernel (raw tuple) and, for finalized output, the same
+        ``RoutedMoeFinalizeKernel`` as the 8-row schedule."""
+        import cutlass
+        import cutlass.cute as cute
+
+        from .kernel_xc import DELAY_FINALIZE, RoutedMoeFinalizeKernel
+        from .kernel_xcw import RoutedMoeWideExpertClusterKernel
+
+        delay, delay_ns = DELAY_INJECTION
+        kern = RoutedMoeWideExpertClusterKernel(
+            key[4], debug=debug, delay=delay, delay_ns=delay_ns, **xcw_kernel_args(rows)
+        )
+        ints = [cutlass.Int64(0)] * _NUM_XC_ADDRS
+        routed = cute.compile(kern.run, *ptrs, *ints, cutlass.Int32(1), stream)
+        fin = None
+        if finalize:
+            fin = cute.compile(
+                RoutedMoeFinalizeKernel(delay_ns=delay_ns if delay & DELAY_FINALIZE else 0).run,
+                cutlass.Int64(0),
+                cutlass.Int64(0),
+                cutlass.Int64(0),
+                cutlass.Int32(1),
+                stream,
+            )
+        return (routed, fin)
 
     def _pointers(self, make_ptr, cute, cutlass):
         m = self.module
@@ -688,18 +805,23 @@ class RoutedMoe:
             m.fc2_alpha.data_ptr(),
             m.fc31_input_scale.data_ptr(),
         ]
-        if self.schedule(rows, do_finalize, red) == "xc":
+        sched = self.schedule(rows, do_finalize, red)
+        if sched == "none":
+            raise ValueError(f"routed_moe has no schedule for {rows} rows (red={red})")
+        if sched in ("xc", "xcw"):
+            # unused permutation output: the 8-row kernels' 64 entries fit ``dummy``
+            idx_sink = ws.idx if sched == "xcw" else ws.dummy
             if red:
                 out = red_out
-                raw_rows, raw_scale, raw_idx = ws.rows, ws.scales, ws.dummy
+                raw_rows, raw_scale, raw_idx = ws.rows, ws.scales, idx_sink
             elif do_finalize:
-                raw_rows, raw_scale, raw_idx = ws.rows, ws.scales, ws.dummy
+                raw_rows, raw_scale, raw_idx = ws.rows, ws.scales, idx_sink
                 if out is None:
                     out = torch.empty(rows, HIDDEN, dtype=torch.bfloat16, device=x.device)
             elif raw_out is not None:
                 out = ws.dummy
                 raw_rows, raw_scale = raw_out
-                raw_idx = ws.dummy
+                raw_idx = idx_sink
             else:
                 out = ws.dummy
                 raw_rows = torch.empty(rows * TOP_K, HIDDEN, dtype=torch.bfloat16, device=x.device)
@@ -717,7 +839,7 @@ class RoutedMoe:
                 m.w2_weight.data_ptr(),
                 m.w2_weight_scale.data_ptr(),
             ]
-            spec = self._spec()
+            spec = self._spec() if sched == "xc" else None
             addrs.append(spec[0].data_ptr() if spec is not None else ws.dummy.data_ptr())
             assert len(addrs) == _NUM_XC_ADDRS
             routed_fn(*ptrs, *[cutlass.Int64(a) for a in addrs], cutlass.Int32(rows), stream)
@@ -773,11 +895,12 @@ def _engaged_runner(
     do_finalize: bool,
     feature: str = "routed_moe",
     red: bool = False,
+    max_rows: int = MAX_ROWS,
 ) -> Optional["RoutedMoe"]:
     """The runner for this call, or ``None`` (decided before any device work)."""
     from ... import dispatch
 
-    ok, reason = eligibility(module, x, router_logits)
+    ok, reason = eligibility(module, x, router_logits, max_rows)
     owner = resolve_expert_owner(module)[0] if ok else None
     if ok:
         rm = getattr(owner, "routing_method", None)
@@ -795,6 +918,10 @@ def _engaged_runner(
     runner = getattr(owner, "_routed_moe_runner", None) if ok else None
     if ok and runner is not None and runner.bias.data_ptr() != routing_bias.data_ptr():
         runner = None
+    if ok and x.shape[0] > MAX_ROWS:
+        probe = runner if runner is not None else RoutedMoe(owner, routing_bias)
+        if probe.schedule(x.shape[0], do_finalize, red) != "xcw":
+            ok, reason = False, f"no wide schedule for {x.shape[0]} rows"
     if ok and torch.cuda.is_current_stream_capturing():
         # Compiling or allocating the workspace inside a capture would record
         # the workspace initialization into the graph; the model's eager
@@ -819,10 +946,15 @@ def routed_output(
 ) -> Optional[List[torch.Tensor]]:
     """Entry point for the routed-MoE call site; ``None`` means "use the native path".
 
+    Up to ``MAX_ROWS`` rows run the 8-row kernels, 9..``WIDE_MAX_ROWS`` rows the wide variants
+    (a 16-row tile up to 16 rows, a 24-row tile above).
+
     The decision is made before any device work, so returning ``None`` leaves
     no side effect behind.
     """
-    runner = _engaged_runner(module, routing_bias, x, router_logits, do_finalize)
+    runner = _engaged_runner(
+        module, routing_bias, x, router_logits, do_finalize, max_rows=WIDE_MAX_ROWS
+    )
     if runner is None:
         return None
     return runner(x, router_logits, do_finalize=do_finalize)

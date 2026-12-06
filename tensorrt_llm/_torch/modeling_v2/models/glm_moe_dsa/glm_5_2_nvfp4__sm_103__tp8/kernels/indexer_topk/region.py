@@ -90,10 +90,16 @@ def indexer_topk_decode(
     """Run the ``indexer_topk`` decode top-k when it is selected.
 
     Returns True when it filled ``out`` (the generation rows of the top-k buffer). Its
-    eligibility is checked from host state before any device work.
+    eligibility is checked from host state before any device work. The request-sharded
+    variant (``indexer_topk_shard``) serves the call first when it is selected and the step
+    is inside its shapes; it decides from host state identical on every rank.
     """
     if not dispatch.is_enabled("indexer_topk"):
         return False
+    if dispatch.is_enabled("indexer_topk_shard") and dispatch.get_impl(
+        "indexer_topk_shard", "shard_indexer_decode"
+    )(indexer, metadata, q_fp8, weights, token_offset, num_gen_tokens, out):
+        return True
     return dispatch.get_impl("indexer_topk", "indexer_decode")(
         indexer, metadata, q_fp8, weights, token_offset, num_gen_tokens, out
     )

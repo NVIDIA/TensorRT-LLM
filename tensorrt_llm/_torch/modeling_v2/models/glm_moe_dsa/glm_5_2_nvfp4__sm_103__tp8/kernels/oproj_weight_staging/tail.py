@@ -37,7 +37,7 @@ from typing import Optional
 import torch
 
 from ... import dispatch
-from ..attention_output_tail.kernels import INTO_HOP_SPARSE_DECODE_SCHEDULE
+from ..attention_output_tail.kernels import INTO_HOP_SPARSE_DECODE_SCHEDULE, ROW_TILE
 from ..attention_output_tail.tail import MAX_INTO_HOP_ROWS, AttnTail
 from .kernels import (
     DEFAULT_STAGE,
@@ -99,7 +99,10 @@ class StagedAttnTail(AttnTail):
         attention_output_tail_prefetch, launching ``stage_tail``. Returns ``None`` (native
         projection) when ``defer_w_uv`` declined the call; runs attention_output_tail's own
         ``project`` when the staging geometry does not fit this layer."""
-        if not self._staging_ok:
+        if not self._staging_ok or (
+            self._pending is not None and self._pending.num_rows > ROW_TILE
+        ):
+            # 17-48 rows run attention_output_tail's wide kernels (no staging, no publish).
             return super().project(mla, attn_output, all_reduce_params)
         del all_reduce_params
         self._armed = False

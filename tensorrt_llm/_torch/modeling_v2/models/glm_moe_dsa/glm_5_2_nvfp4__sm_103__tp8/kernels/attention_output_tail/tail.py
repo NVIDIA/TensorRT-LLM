@@ -74,10 +74,13 @@ from .kernels import (
     TAIL_PREFETCH_SCHEDULE,
     TAIL_PREFETCH_SPARSE_DECODE_HOP_SCHEDULE,
     TAIL_PREFETCH_SPARSE_DECODE_SCHEDULE,
+    WIDE_MAX_ROWS,
     TailConfig,
     attn_tail,
+    attn_tail_wide,
     check_tail_shapes,
     check_weights,
+    check_wide_shapes,
 )
 from .prefetch import PrefetchConfig, WeightPrefetch, check_prefetch_tensors
 
@@ -86,13 +89,18 @@ TAIL_PREFETCH_PATH = "attention_output_tail_prefetch"
 INTO_HOP_PATH = "attention_output_into_hop"
 _JOIN_POINTS = ("before_wuv", "before_oproj", "after_oproj")
 _PREFETCH_LAYERS = ("all", "shared", "full")
-MAX_ENGAGED_ROWS = 8
-"""Largest row count attention_output_tail takes: the kernels support 16, but above 8 rows the
-tail needs a second n8 MMA tile and more ``v`` traffic, and the native tail runs."""
+MAX_ENGAGED_ROWS = 16
+"""Largest row count of the 1-16-row tail kernels (``attn_tail``)."""
+MAX_WIDE_ROWS = WIDE_MAX_ROWS
+"""Largest row count the wide kernels take: rows 17-``TailConfig.wide_max_rows`` (at
+most 48) run ``attn_tail_wide`` (the same per-row arithmetic, so every row is
+bit-identical to the 1-16-row tail's) when the schedule's engine is ``cute_stream``
+without the off-path prefetch."""
 SUPPORTED_TP_SIZE = 8
 """o_proj tensor-parallel width attention_output_tail is verified for (the GEN role's TP8)."""
 ENGAGED_DOMAIN = (
-    f"GEN-only calls of 1-{MAX_ENGAGED_ROWS} token rows, "
+    f"GEN-only calls of 1-{MAX_ENGAGED_ROWS} token rows "
+    f"(17-wide_max_rows <= {MAX_WIDE_ROWS} on the wide kernels), "
     f"TP{SUPPORTED_TP_SIZE}, no attention DP; any draft length "
     "and request mix within that row count"
 )
@@ -109,6 +117,11 @@ class _Packet:
     latent: torch.Tensor
     output_ptr: int
     num_rows: int
+
+
+def _wide_capable(config: TailConfig) -> bool:
+    """Whether a tail schedule takes 17-48 rows (static: engine and prefetch only)."""
+    return config.oproj_engine == "cute_stream" and not config.prefetch_l2
 
 
 def _static_reason(mla) -> Optional[str]:
@@ -170,6 +183,8 @@ class AttnTail:
         self.config = config
         self.engaged_calls = 0
         self.declined_calls = 0
+        self.wide_calls = 0
+        """Engaged calls of 17-48 rows (``attn_tail_wide``)."""
         self._static_ok: Optional[bool] = None
         self.static_reason: Optional[str] = None
         """Why this layer never takes attention_output_tail (``None`` if it can); set on the
@@ -198,6 +213,14 @@ class AttnTail:
         # Allocated on the first eager call so a CUDA graph never captures
         # their zeroing.
         self._state: Optional[torch.Tensor] = None
+
+    def _max_rows(self) -> int:
+        """Largest row count this layer's schedule takes (static)."""
+        if _wide_capable(self.config):
+            return max(
+                min(ROW_TILE, MAX_ENGAGED_ROWS), min(self.config.wide_max_rows, MAX_WIDE_ROWS)
+            )
+        return min(ROW_TILE, MAX_ENGAGED_ROWS)
 
     def _check_static(self, mla) -> bool:
         if self._static_ok is None:
@@ -236,7 +259,7 @@ class AttnTail:
             self._check_static(mla)
             and not is_in_breakable_cuda_graph()
             and attn_metadata.num_contexts == 0
-            and 1 <= num_rows <= min(ROW_TILE, MAX_ENGAGED_ROWS)
+            and 1 <= num_rows <= self._max_rows()
         )
         if armed and self.config.oproj_engine == "fused" and self._state is None:
             if torch.cuda.is_current_stream_capturing():
@@ -424,12 +447,21 @@ class AttnTail:
             # fork, if any, is still joined in project).
             return False
         num_rows = latent.shape[0]
+        if num_rows > min(ROW_TILE, MAX_ENGAGED_ROWS):
+            shapes = (
+                check_wide_shapes(
+                    latent, mla.v_b_proj, mla.o_proj.weight, num_rows, num_rows, self.config
+                )
+                if _wide_capable(self.config)
+                else "rows above the 1-16-row kernels"
+            )
+        else:
+            shapes = check_tail_shapes(latent, mla.v_b_proj, mla.o_proj.weight, num_rows, num_rows)
         eligible = (
             attn_metadata.num_contexts == 0
-            and 1 <= num_rows <= min(ROW_TILE, MAX_ENGAGED_ROWS)
+            and 1 <= num_rows <= self._max_rows()
             and output.shape[0] == num_rows
-            and check_tail_shapes(latent, mla.v_b_proj, mla.o_proj.weight, num_rows, num_rows)
-            is None
+            and shapes is None
         )
         if not eligible:
             self.declined_calls += 1
@@ -490,6 +522,8 @@ class AttnTail:
                 f"[glm_moe_dsa] attention_output_tail/{self.layer_key}: tail packet does not match "
                 "the output projection input"
             )
+        if packet.num_rows > ROW_TILE:
+            return self._project_wide(mla, attn_output, packet)
         join = self.config.prefetch_join
         if join == "before_wuv":
             self._join_prefetch()
@@ -518,6 +552,26 @@ class AttnTail:
             self._into_hop_published = True
             self.into_hop_published_calls += 1
         # Always joined before the layer's forward returns.
+        self._join_prefetch()
+        return partial
+
+    def _project_wide(self, mla, attn_output: torch.Tensor, packet: _Packet) -> torch.Tensor:
+        """17-48 rows: the wide kernels (``attn_tail_wide``); never published into the
+        post_attention_hop transport (it holds 8 rows)."""
+        if self._into_hop is not None:
+            self._into_hop = None
+            self.into_hop_declined_calls += 1
+        if self.config.prefetch_join == "before_wuv":
+            self._join_prefetch()
+        partial = attn_tail_wide(
+            packet.latent,
+            mla.v_b_proj,
+            mla.o_proj.weight,
+            packet.num_rows,
+            out_rows=attn_output.shape[0],
+            config=self.config,
+        )
+        self.wide_calls += 1
         self._join_prefetch()
         return partial
 

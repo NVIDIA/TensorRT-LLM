@@ -71,3 +71,29 @@ add_modeling_v2_target(
   ARCHS 100f
   SOURCES *.cu *.cpp
   REQUIRES MULTI_DEVICE)
+
+# The persistent grid needs one resident CTA on each of the 152 SMs.
+set(gb300_mega_source
+    "${CMAKE_CURRENT_SOURCE_DIR}/../glm_5_3_nvfp4__sm_103__tp16/csrc/glmMegakernel.cu"
+)
+set_property(
+  SOURCE "${gb300_mega_source}" APPEND
+  PROPERTY COMPILE_DEFINITIONS
+           GLM52_FLAGS_MODE=5
+           GLM52_IO_MODE=3
+           GLM52_SETUP_MODE=1
+           GLM52_LISTS_MODE=2
+           GLM52_LEAN=1
+           GLM52_STAMPS_MODE=1
+           GLM52_STATIC_FLAGS=2752ll
+           GLM52_SMEM_MAIN=200704)
+set_property(
+  SOURCE "${gb300_mega_source}" APPEND
+  PROPERTY COMPILE_OPTIONS --maxrregcount=200 --ftz=false --prec-div=true
+           --prec-sqrt=true)
+add_modeling_v2_target(
+  glm_moe_dsa glm_5_3_nvfp4__sm_103__tp16
+  ARCHS 103a
+  SOURCES *.cu *.cpp
+  DEPS cuda_driver
+  REQUIRES MULTI_DEVICE)

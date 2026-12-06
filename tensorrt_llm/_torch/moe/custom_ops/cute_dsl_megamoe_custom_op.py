@@ -39,7 +39,7 @@ import dataclasses
 import functools
 import math
 import weakref
-from typing import Any, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 import torch
 
@@ -1095,8 +1095,33 @@ def _megamoe_problem_key(
     ) + ((True,) if ready_generation_from_device else ())
 
 
+# Default tactics a modeling_v2 target registers for its own runner keys, as (predicate on the runner key, tactic),
+# consulted after the built-in tables. Process-wide: a target registers before it builds any MegaMoE runner.
+_REGISTERED_SHAPE_TUNED_TACTICS: List[Tuple[Callable[[Tuple], bool], Tuple]] = []
+
+
+def register_shape_tuned_megamoe_tactic(matches: Callable[[Tuple], bool], tactic: Tuple) -> None:
+    """Make ``tactic`` the default of every runner key that ``matches`` accepts and no built-in table covers.
+
+    The key is ``_megamoe_problem_key``'s tuple. Only a measured tactic belongs here: it replaces the token-bucket
+    fallback without profiling.
+    """
+    if (matches, tactic) not in _REGISTERED_SHAPE_TUNED_TACTICS:
+        _REGISTERED_SHAPE_TUNED_TACTICS.append((matches, tactic))
+
+
 def _shape_tuned_megamoe_tactic(problem_key: Tuple) -> Optional[Tuple]:
     """Static default tactic of a measured runner key, or None."""
+    tactic = _shape_tuned_builtin_megamoe_tactic(problem_key)
+    if tactic is None:
+        for matches, registered in _REGISTERED_SHAPE_TUNED_TACTICS:
+            if matches(problem_key):
+                return registered
+    return tactic
+
+
+def _shape_tuned_builtin_megamoe_tactic(problem_key: Tuple) -> Optional[Tuple]:
+    """Static default tactic of a runner key in the built-in tables, or None."""
     tactic = _SM107_DSV4_PRO_DEFAULT_TACTICS.get(problem_key)
     if tactic is None:
         tactic = _SM107_DSV41_FLASH_DEFAULT_TACTICS.get(problem_key)
@@ -1254,10 +1279,29 @@ def _max_active_clusters(cluster_size: int, sm_version: Optional[int] = None) ->
     return int(cutlass_utils.HardwareInfo().get_max_active_clusters(cluster_size))
 
 
+# SMs a model leaves out of the MegaMoE persistent grid for decode buckets (at most
+# ``_RESERVED_SM_MAX_TOKENS_PER_RANK`` tokens per rank), so that kernels on a concurrent stream (a BF16 shared
+# expert's SiLU and FC2 under attention DP) run beside MegaMoE instead of after its CTAs leave. Process-wide: a model
+# sets it (``reserve_megamoe_sms``) before it builds any MegaMoE kernel. The cluster counts key the compiled kernel,
+# its name and the tactic cache. Every work tile is still computed whole by one CTA, so the outputs are unchanged.
+_megamoe_reserved_sms = 0
+_RESERVED_SM_MAX_TOKENS_PER_RANK = 256
+
+
+def reserve_megamoe_sms(count: int) -> None:
+    """Leave ``count`` SMs out of the persistent grid of every decode-bucket MegaMoE kernel built after this call
+    (whole fallback cluster groups first, then preferred clusters)."""
+    global _megamoe_reserved_sms
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        raise ValueError(f"count must be a non-negative int, got {count!r}.")
+    _megamoe_reserved_sms = count
+
+
 def _launch_cluster_configuration(
     preferred_cluster_shape,
     fallback_cluster_shape=None,
     sm_version: Optional[int] = None,
+    max_tokens_per_rank: Optional[int] = None,
 ) -> Tuple[int, Optional[int], Optional[int], int]:
     """Resolve canonical launch slots and physical mixed-CGA occupancy.
 
@@ -1268,10 +1312,19 @@ def _launch_cluster_configuration(
     therefore one canonical scheduler slot.
     """
     preferred_size = int(preferred_cluster_shape[0]) * int(preferred_cluster_shape[1])
+    reserved = (
+        _megamoe_reserved_sms
+        if max_tokens_per_rank is not None
+        and max_tokens_per_rank <= _RESERVED_SM_MAX_TOKENS_PER_RANK
+        else 0
+    )
     if fallback_cluster_shape is None or tuple(fallback_cluster_shape[:2]) == tuple(
         preferred_cluster_shape[:2]
     ):
         launch_cluster_count = _max_active_clusters(preferred_size, sm_version)
+        launch_cluster_count = max(
+            1, launch_cluster_count - (reserved + preferred_size - 1) // preferred_size
+        )
         return (
             launch_cluster_count,
             None,
@@ -1293,6 +1346,13 @@ def _launch_cluster_configuration(
     split_factor = preferred_size // fallback_size
     remaining_fallback_clusters = (fallback_cta_capacity - preferred_cta_capacity) // fallback_size
     fallback_cluster_count = remaining_fallback_clusters // split_factor * split_factor
+    # Reserved SMs: whole fallback cluster groups first (one group is one canonical slot), then preferred clusters.
+    while reserved > 0 and fallback_cluster_count >= split_factor:
+        fallback_cluster_count -= split_factor
+        reserved -= split_factor * fallback_size
+    while reserved > 0 and preferred_cluster_count > 1:
+        preferred_cluster_count -= 1
+        reserved -= preferred_size
     launch_cluster_count = preferred_cluster_count + fallback_cluster_count // split_factor
     physical_cta_count = (
         preferred_cluster_count * preferred_size + fallback_cluster_count * fallback_size
@@ -1433,6 +1493,13 @@ def _construct_megamoe_kernel(
         impl_values["weight_evict_first"] = bool(common["weight_evict_first"])
     bucket = _sm107_tactic_bucket(int(common["max_tokens_per_rank"])) if sm_version == 107 else None
     genphase = bucket is not None and bucket not in _SM107_GENERIC_KERNEL_BUCKETS
+    if common.get("skip_topk_reduce", False):
+        # The caller reduces the BF16 combine plane itself and masks invalid routes as TopkReduce does
+        # (``topk_reduce_input_region``), so neither the reduce nor the route reset is launched.
+        if sm_version == 107 or ugpu_weight_layout != "none":
+            raise ValueError("skip_topk_reduce applies to the SM100/SM103 MegaMoE kernel only.")
+        impl_values["skip_topk_reduce"] = True
+        impl_values["skip_topk_reduce_consumer_masks"] = True
     if common.get("combine_dedup", False):
         # TensorRT-LLM enables dedup on the SM107 generic kernel only. ImplDesc drops undeclared
         # keys, so the generation-phase kernel, which lacks the option, would build without it.
@@ -2718,6 +2785,18 @@ if IS_MEGAMOE_OP_AVAILABLE:
         global _ACTIVE_MEGAMOE_CUTE_BUFFER_CACHE
         _ACTIVE_MEGAMOE_CUTE_BUFFER_CACHE = cache
 
+    # The plane region of the last launch with ``skip_topk_reduce``; taken by its caller right after the launch.
+    _MEGAMOE_SKIPPED_TOPK_REDUCE_PLANE: Optional[dict] = None
+
+    def take_megamoe_skipped_topk_reduce_plane() -> dict:
+        """The ``topk_reduce_input_region`` of the last launch with ``skip_topk_reduce`` (byte offset in its
+        ``shared_workspace``, shape, stride, ``num_experts``), once."""
+        global _MEGAMOE_SKIPPED_TOPK_REDUCE_PLANE
+        region, _MEGAMOE_SKIPPED_TOPK_REDUCE_PLANE = _MEGAMOE_SKIPPED_TOPK_REDUCE_PLANE, None
+        if region is None:
+            raise RuntimeError("no MegaMoE launch skipped its top-k reduce since the last take")
+        return region
+
     def set_active_megamoe_profiling_scratch(regions) -> None:
         """Set (``None`` clears) the :class:`MegaMoeSymmRegions` used for
         AutoTuner profiling on the current call (set by the backend around
@@ -2846,6 +2925,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 cluster_shape,
                 fallback_cluster_shape,
                 sm_version,
+                max_tokens_per_rank,
             )
             schedule_hint = schedule_policy[1]
             common = dict(
@@ -3338,9 +3418,11 @@ if IS_MEGAMOE_OP_AVAILABLE:
             )
             return config
 
-        def _build_kernel_once(self, tactic: Tuple):
+        def _build_kernel_once(self, tactic: Tuple, skip_topk_reduce: bool = False):
             validate_megamoe_tactic(tactic, sm_version=self.sm_version)
-            cached = self.__class__.kernel_cache.get(self._tactic_cache_key(tactic))
+            cached = self.__class__.kernel_cache.get(
+                self._compile_cache_key(self._tactic_cache_key(tactic), skip_topk_reduce)
+            )
             if cached is not None:
                 return cached[1]
             (
@@ -3366,6 +3448,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 cluster_shape,
                 fallback_cluster_shape,
                 self.sm_version,
+                self.max_tokens_per_rank,
             )
             schedule_hint = schedule_policy[1]
             common = dict(
@@ -3418,6 +3501,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 shared_intermediate_size=self.shared_intermediate_size,
                 shared_gate_up_clamp=self.shared_gate_up_clamp,
                 helper_expert_count=self.helper_expert_count,
+                skip_topk_reduce=bool(skip_topk_reduce),
                 **_LOCKED_KERNEL_KWARGS,
             )
             if self.ready_generation_from_device:
@@ -3457,6 +3541,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 cluster_shape,
                 fallback_cluster_shape,
                 self.sm_version,
+                self.max_tokens_per_rank,
             )
             return (
                 self.unique_id(),
@@ -3483,18 +3568,34 @@ if IS_MEGAMOE_OP_AVAILABLE:
             """Default tactic of this runner; a subclass with its own kernels overrides it."""
             return _default_megamoe_tactic_for_key(self._tactic_lookup_key(), num_tokens=num_tokens)
 
+        @staticmethod
+        def _compile_cache_key(cache_key: Tuple, skip_topk_reduce: bool) -> Tuple:
+            """The compiled-kernel key. A skipped top-k reduce changes only the launches after the fused
+            kernel (no TopkReduce, no route reset), so it keys the compiled kernel but not ``cache_key``'s
+            local workspace and barrier fence: both variants run the same barrier protocol on the same
+            workspaces and may alternate on one bucket without a re-fence."""
+            return (cache_key, "skip_topk_reduce") if skip_topk_reduce else cache_key
+
         def _resolve_kernel_descriptor(
-            self, tactic: Tuple, *, allow_fallback: bool
+            self, tactic: Tuple, *, allow_fallback: bool, skip_topk_reduce: bool = False
         ) -> Tuple[Any, Tuple]:
             # Cache static geometry, not this per-launch runner or its tensors.
             # Keep the requested tactic and fallback policy in the key so a
             # rejected heuristic is resolved only once without accepting an
             # invalid explicitly selected tactic.
-            key = (self._tactic_cache_key(tactic), allow_fallback)
+            key = (
+                self._compile_cache_key(self._tactic_cache_key(tactic), skip_topk_reduce),
+                allow_fallback,
+            )
             cached = self.__class__._kernel_descriptor_cache.get(key)
             if cached is None:
+                build = (
+                    functools.partial(self._build_kernel_once, skip_topk_reduce=True)
+                    if skip_topk_reduce
+                    else self._build_kernel_once
+                )
                 cached = _resolve_megamoe_kernel_tactic(
-                    tactic, allow_fallback=allow_fallback, build=self._build_kernel_once
+                    tactic, allow_fallback=allow_fallback, build=build
                 )
                 self.__class__._kernel_descriptor_cache[key] = cached
             return cached
@@ -3507,6 +3608,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             peer_offsets: Optional[List[int]] = None,
             shared_workspace: Optional[torch.Tensor] = None,
             shared_num_tokens: int = 0,
+            skip_topk_reduce: bool = False,
             **kwargs,
         ) -> None:
             del kwargs
@@ -3556,6 +3658,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             kernel, tactic_t = self._resolve_kernel_descriptor(
                 tactic_t,
                 allow_fallback=use_default_tactic and self.ugpu_weight_layout == "none",
+                skip_topk_reduce=skip_topk_reduce,
             )
             if shared_workspace is not None:
                 _require_megamoe_shared_workspace(
@@ -3837,12 +3940,13 @@ if IS_MEGAMOE_OP_AVAILABLE:
                         int(self._helper_ready_generation)
                     )
             # The cache key distinguishes helper topology and generation ABI.
-            cached = self.__class__.kernel_cache.get(cache_key)
+            compile_key = self._compile_cache_key(cache_key, skip_topk_reduce)
+            cached = self.__class__.kernel_cache.get(compile_key)
             if cached is None:
                 if _capturing and self.ready_generation_from_device and self.tactic_autotune:
                     raise RuntimeError("Parent MegaMoE graph reached an uncompiled tuned kernel")
                 compiled = cute.compile(kernel, **runtime_kwargs)
-                self.__class__.kernel_cache[cache_key] = (compiled, kernel)
+                self.__class__.kernel_cache[compile_key] = (compiled, kernel)
             else:
                 compiled = cached[0]
             # Eager launches must not overlap the dispatch router: in eager warmup that
@@ -3853,8 +3957,11 @@ if IS_MEGAMOE_OP_AVAILABLE:
                 and self.helper_expert_count == 0
                 and getattr(kernel, "use_pdl", False)
             ):
-                compiled = self._eager_compiled(cache_key, kernel, runtime_kwargs)
+                compiled = self._eager_compiled(compile_key, kernel, runtime_kwargs)
             compiled(**runtime_kwargs)
+            if skip_topk_reduce:
+                global _MEGAMOE_SKIPPED_TOPK_REDUCE_PLANE
+                _MEGAMOE_SKIPPED_TOPK_REDUCE_PLANE = kernel.topk_reduce_input_region()
             return combine_output
 
         def _eager_compiled(self, cache_key: Tuple, kernel: Any, runtime_kwargs: dict) -> Any:
@@ -4023,6 +4130,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
         # every row of shared_num_tokens.
         shared_live_row_word: Optional[torch.Tensor] = None,
         precomputed_tactic: Optional[str] = None,
+        skip_topk_reduce: bool = False,
     ) -> None:
         """Run the fused MegaMoE CuteDSL NVFP4 kernel.
 
@@ -4062,6 +4170,12 @@ if IS_MEGAMOE_OP_AVAILABLE:
         SM's die in the kernel, with one fixed tactic; other capacities use the
         generic kernel on the same allocation with the default tactic.
         Localized runs have no fallback tactic.
+
+        ``skip_topk_reduce`` (SM100/SM103, form-A, BF16 combine, default tactic) leaves the top-k
+        reduction to the caller: ``combine_output`` is not written, and
+        ``take_megamoe_skipped_topk_reduce_plane`` describes the (tokens, top-k, hidden) BF16 plane in
+        ``shared_workspace`` (FC2 rows before the top-k weights). The caller reduces it on the launch
+        stream, masking routes outside ``[0, num_experts)`` (zero cell and score) as TopkReduce does.
         """
         if precomputed_tactic is not None and tactic_autotune:
             raise ValueError(
@@ -4156,6 +4270,12 @@ if IS_MEGAMOE_OP_AVAILABLE:
             if any(tensor is None for tensor in shared_inputs):
                 raise ValueError("The fused shared expert needs all six shared tensors.")
             inputs.extend(shared_inputs)
+        if skip_topk_reduce and (
+            tactic_autotune or in_kernel_fc2_reduce or combine_format != "bf16"
+        ):
+            raise ValueError(
+                "skip_topk_reduce needs the default tactic, the standalone reduce and the bf16 combine."
+            )
         if not tactic_autotune:
             # Opt-OUT (default; serving never opts in): skip the AutoTuner.
             # ``choose_one`` is NOT a safe no-op -- in tuning mode a cache miss
@@ -4171,6 +4291,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
                     peer_offsets=peer_offsets,
                     shared_workspace=shared_workspace,
                     shared_num_tokens=shared_num_tokens,
+                    skip_topk_reduce=skip_topk_reduce,
                 )
             finally:
                 # Release the cached runner reference to this generation's terminal tensor.
@@ -4317,5 +4438,6 @@ if IS_MEGAMOE_OP_AVAILABLE:
         hot_expert_weight_ready_generation_tensor: Optional[torch.Tensor] = None,
         shared_live_row_word: Optional[torch.Tensor] = None,
         precomputed_tactic: Optional[str] = None,
+        skip_topk_reduce: bool = False,
     ) -> None:
         return None

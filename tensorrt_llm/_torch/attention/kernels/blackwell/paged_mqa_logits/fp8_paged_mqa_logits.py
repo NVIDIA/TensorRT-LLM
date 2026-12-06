@@ -33,6 +33,13 @@ defaults the traced kernel body, the launch and the ABI are unchanged.
                       after their last logits store and the TMEM release; a
                       dependent grid still has to wait before reading logits.
 
+  kv_cache_policy     Opt-in 64-bit L2 cache policy (``createpolicy`` operand, e.g. evict-first
+                      0x12F0000000000000) on the KV and scale TMA loads, so a caller that
+                      reads the logits right after (the top-k) finds them in L2 while the
+                      K cache streams through once.  Cache hint only: same loads, same
+                      arithmetic, bit-identical logits.  None (default) issues the copies
+                      without a hint: the default build is the previous kernel.
+
   early_prologue      Opt-in (default off; refused together with ``pdl``): the
                       five pipelines are created with ``defer_init``, each TMA
                       warp initializes exactly the mbarriers it produces on and
@@ -317,6 +324,7 @@ class FP8MQALogitsKernel:
         fused_weight_scale: bool = False,
         pdl: bool = False,
         early_prologue: bool = False,
+        kv_cache_policy: int | None = None,
     ):
         if (acc_dtype, epi_dtype) not in (
             (cutlass.Float32, cutlass.Float32),
@@ -450,6 +458,9 @@ class FP8MQALogitsKernel:
                 f"num_next_n_atoms={num_next_n_atoms} > 1"
             )
         self.early_prologue = bool(early_prologue)
+        # Opt-in 64-bit L2 cache policy of the KV and scale TMA loads (module docstring,
+        # ``kv_cache_policy``); None issues them without a hint (the previous copies).
+        self.kv_cache_policy = kv_cache_policy
         self.qscale_bytes = 4
         self.qscale_stage_stride = (
             (self.N * self.qscale_bytes + 127) // 128 * 128
@@ -533,6 +544,13 @@ class FP8MQALogitsKernel:
         self.cta_group = tcgen05.CtaGroup.ONE
         self.cluster_shape_mn = (1, 1)
         self.mma_tiler_mn = (block_kv, self.N)
+
+    def _kv_copy(self, atom, src, dst, **kwargs):
+        """TMA copy of a KV or scale tile, with the ``kv_cache_policy`` hint when one is set."""
+        if cutlass.const_expr(self.kv_cache_policy is not None):
+            cute.copy(atom, src, dst, cache_policy=cutlass.Int64(self.kv_cache_policy), **kwargs)
+        else:
+            cute.copy(atom, src, dst, **kwargs)
 
     def _atom_seq(self, qa):
         """Native sequence (block_table / context_lens row) of a q_atom_idx.
@@ -1646,14 +1664,14 @@ class FP8MQALogitsKernel:
                     early_bar_0 = kv_pipeline_0.producer_get_barrier(kv_prod_state_0)
                     early_stage_0 = kv_prod_state_0.index
                     for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                        cute.copy(
+                        self._kv_copy(
                             tma_atom_a,
                             tAgA_0[(None, 0, 0, early_blks_0[i])],
                             tAsA_0[(None, i, early_stage_0)],
                             tma_bar_ptr=early_bar_0,
                             mcast_mask=a_mcast_mask,
                         )
-                        cute.copy(
+                        self._kv_copy(
                             tma_atom_s,
                             tSgS_0[(None, 0, early_blks_0[i])],
                             tSsS_0[(None, i, early_stage_0)],
@@ -1670,14 +1688,14 @@ class FP8MQALogitsKernel:
                     early_bar_1 = kv_pipeline_1.producer_get_barrier(kv_prod_state_1)
                     early_stage_1 = kv_prod_state_1.index
                     for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                        cute.copy(
+                        self._kv_copy(
                             tma_atom_a,
                             tAgA_1[(None, 0, 0, early_blks_1[i])],
                             tAsA_1[(None, i, early_stage_1)],
                             tma_bar_ptr=early_bar_1,
                             mcast_mask=a_mcast_mask,
                         )
-                        cute.copy(
+                        self._kv_copy(
                             tma_atom_s,
                             tSgS_1[(None, 0, early_blks_1[i])],
                             tSsS_1[(None, i, early_stage_1)],
@@ -1865,14 +1883,14 @@ class FP8MQALogitsKernel:
                         bar = kv_pipeline_0.producer_get_barrier(kv_prod_state_0)
                         stage = kv_prod_state_0.index
                         for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                            cute.copy(
+                            self._kv_copy(
                                 tma_atom_a,
                                 tAgA_0[(None, 0, 0, phys_blks[i])],
                                 tAsA_0[(None, i, stage)],
                                 tma_bar_ptr=bar,
                                 mcast_mask=a_mcast_mask,
                             )
-                            cute.copy(
+                            self._kv_copy(
                                 tma_atom_s,
                                 tSgS_0[(None, 0, phys_blks[i])],
                                 tSsS_0[(None, i, stage)],
@@ -1884,14 +1902,14 @@ class FP8MQALogitsKernel:
                     bar = kv_pipeline_0.producer_get_barrier(kv_prod_state_0)
                     stage = kv_prod_state_0.index
                     for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                        cute.copy(
+                        self._kv_copy(
                             tma_atom_a,
                             tAgA_0[(None, 0, 0, phys_blks[i])],
                             tAsA_0[(None, i, stage)],
                             tma_bar_ptr=bar,
                             mcast_mask=a_mcast_mask,
                         )
-                        cute.copy(
+                        self._kv_copy(
                             tma_atom_s,
                             tSgS_0[(None, 0, phys_blks[i])],
                             tSsS_0[(None, i, stage)],
@@ -1995,14 +2013,14 @@ class FP8MQALogitsKernel:
                         bar = kv_pipeline_1.producer_get_barrier(kv_prod_state_1)
                         stage = kv_prod_state_1.index
                         for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                            cute.copy(
+                            self._kv_copy(
                                 tma_atom_a,
                                 tAgA_1[(None, 0, 0, phys_blks[i])],
                                 tAsA_1[(None, i, stage)],
                                 tma_bar_ptr=bar,
                                 mcast_mask=a_mcast_mask,
                             )
-                            cute.copy(
+                            self._kv_copy(
                                 tma_atom_s,
                                 tSgS_1[(None, 0, phys_blks[i])],
                                 tSsS_1[(None, i, stage)],
@@ -2014,14 +2032,14 @@ class FP8MQALogitsKernel:
                     bar = kv_pipeline_1.producer_get_barrier(kv_prod_state_1)
                     stage = kv_prod_state_1.index
                     for i in cutlass.range_constexpr(NUM_BLOCKS_PER_MMA):
-                        cute.copy(
+                        self._kv_copy(
                             tma_atom_a,
                             tAgA_1[(None, 0, 0, phys_blks[i])],
                             tAsA_1[(None, i, stage)],
                             tma_bar_ptr=bar,
                             mcast_mask=a_mcast_mask,
                         )
-                        cute.copy(
+                        self._kv_copy(
                             tma_atom_s,
                             tSgS_1[(None, 0, phys_blks[i])],
                             tSsS_1[(None, i, stage)],

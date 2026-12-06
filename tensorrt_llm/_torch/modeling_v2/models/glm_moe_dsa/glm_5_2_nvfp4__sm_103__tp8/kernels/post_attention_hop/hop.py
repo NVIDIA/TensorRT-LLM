@@ -51,6 +51,15 @@ across nodes, or MNNVL) and the GPU has at least ``8 * rows`` SMs (cluster of
 ``AllReduce`` is on MNNVL and for row counts whose grid fits the smallest SM
 count of the group.
 
+Rows 9-24 (router form only) run the wide hop (``csrc/postAttentionHopWide.cu``):
+the same arithmetic per row, so each row's ``normed``, ``residual_out`` and
+``router_logits`` are bit-identical to the 8-row hop's for that row, with up to
+8 rows per CTA instead of 3. It exchanges through a second multicast workspace
+of 24-row buffers with its own protocol state, created next to the 8-row one;
+the 8-row hop, the into-hop transport and the live-row hop never touch it. The
+native path these calls replace (all-reduce + RMSNorm + router GEMM) is not
+bit-identical to the hop, as at 1-8 rows.
+
 Eligibility is decided from rank-uniform facts only (feature selection, the
 group's capability and SM count agreed at construction, the call site's native
 all-reduce configuration, dtype and shape of the call), so all ranks take the
@@ -84,6 +93,14 @@ WORKSPACE_BYTES = LAMPORT_BUFFER_BYTES * NUM_LAMPORT_BUFFERS
 CLUSTER_CTAS = 8
 ROUTER_EXPERT_GROUPS = 4
 ROUTER_MAX_ROW_GROUPS = 3
+# The wide hop (router form, 9-24 rows; csrc/postAttentionHopWide.h): its own
+# workspace of 24-row Lamport buffers, and 4 x WIDE_ROW_GROUPS clusters of 8 CTAs
+# (postAttentionHopWideRowGroups' default plan).
+WIDE_MIN_ROWS = MAX_ROWS + 1
+WIDE_MAX_ROWS = 24
+WIDE_LAMPORT_BUFFER_BYTES = WIDE_MAX_ROWS * NUM_RANKS * HIDDEN_SIZE * 2
+WIDE_WORKSPACE_BYTES = WIDE_LAMPORT_BUFFER_BYTES * NUM_LAMPORT_BUFFERS
+WIDE_ROW_GROUPS = 3
 
 # Host-side call counters for dispatch-engagement reporting. They count Python
 # calls (eager runs and CUDA graph captures), not graph replays.
@@ -98,7 +115,8 @@ def engagement_counts() -> Dict[str, int]:
     """Copy of the host-side call counters.
 
     Keys: ``engaged`` (hop calls), ``engaged_router`` (hop calls that also
-    produced router logits), ``native_fallback`` (calls ``can_run`` sent to the
+    produced router logits), ``engaged_wide`` (9-24-row hop calls),
+    ``native_fallback`` (calls ``can_run`` sent to the
     native path) and ``native_fallback:<reason>`` per reason.
     """
     return dict(_counts)
@@ -116,12 +134,20 @@ def required_sms(rows: int, router: bool) -> int:
     ``8 * rows`` fits the SM count; the hop reproduces that layout. With router
     logits every CTA of the grid (``4 * min(rows, 3)`` clusters of 8 CTAs, one
     CTA per SM) must be co-resident, because CTAs spin on data that other CTAs
-    of every rank publish.
+    of every rank publish. The wide hop (``rows > MAX_ROWS``, router form only)
+    has ``4 * WIDE_ROW_GROUPS`` clusters for every row count.
     """
+    if rows > MAX_ROWS:
+        return CLUSTER_CTAS * ROUTER_EXPERT_GROUPS * WIDE_ROW_GROUPS
     need = CLUSTER_CTAS * rows
     if router:
         need = max(need, CLUSTER_CTAS * ROUTER_EXPERT_GROUPS * min(rows, ROUTER_MAX_ROW_GROUPS))
     return need
+
+
+def _wide_ops():
+    """The namespace of the wide hop's ops (``csrc/postAttentionHopWideOp.cpp``)."""
+    return native_ops
 
 
 def native_allreduce_ineligibility(
@@ -246,6 +272,14 @@ class PostAttnHop:
         self.flags = None
         self.comm = None
         self.min_sm_count = 0
+        # The wide hop's workspace (9-24 rows); without it those calls stay native.
+        self.wide_enabled = False
+        self.wide_disabled_reason = "hop disabled"
+        self.wide_handle = None
+        self.wide_uc_buffer = None
+        self.wide_mc_ptr = 0
+        self.wide_flags = None
+        self.wide_max_clusters = 0
 
         # Local capability first, agreed over the world communicator so that
         # either every rank creates the TP communicator and workspace or none.
@@ -302,6 +336,71 @@ class PostAttnHop:
             return
         self.comm = comm
         self.enabled = True
+        self._create_wide_workspace(comm, mapping, force_mn)
+
+    def _create_wide_workspace(self, comm, mapping: Mapping, force_mn: bool) -> None:
+        """Create the wide hop's workspace, collectively; if any rank fails, 9-24-row calls
+        stay native on every rank (the 8-row hop is unaffected)."""
+        from tensorrt_llm._torch.distributed.ops import (
+            _make_mnnvl_mcast_buffer,
+            _mnnvl_device_index,
+        )
+
+        error: Optional[Exception] = None
+        try:
+            self.wide_handle = _make_mnnvl_mcast_buffer(
+                comm,
+                WIDE_WORKSPACE_BYTES,
+                mapping,
+                use_fabric_handle=force_mn or mapping.is_multi_node(),
+            )
+            self.wide_uc_buffer = self.wide_handle.get_uc_buffer(
+                mapping.tp_rank, (WIDE_WORKSPACE_BYTES // 4,), torch.float32, 0
+            )
+            self.wide_mc_ptr = self.wide_handle.get_mc_buffer((1,), torch.float32, 0).data_ptr()
+            self.wide_flags = torch.tensor(
+                [0, 0, 0, 0],
+                dtype=torch.int32,
+                device=torch.device("cuda", _mnnvl_device_index(mapping)),
+            )
+            with torch.inference_mode():
+                self.wide_uc_buffer.fill_(-0.0)
+                self.wide_flags.zero_()
+            torch.cuda.synchronize()
+            # Co-residency of the grid: the most clusters of the wide kernel the device holds at
+            # once, over every row count (an idle device; the grid needs 4 x WIDE_ROW_GROUPS).
+            with torch.cuda.device(_mnnvl_device_index(mapping)):
+                clusters = min(
+                    int(_wide_ops().post_attention_hop_wide_max_active_clusters(rows, 0))
+                    for rows in range(WIDE_MIN_ROWS, WIDE_MAX_ROWS + 1)
+                )
+        except (RuntimeError, ValueError, AttributeError, OSError) as err:
+            error = err
+            clusters = 0
+        ok = comm.allreduce(0 if error is not None else 1) == comm.Get_size()
+        from mpi4py import MPI
+
+        self.wide_max_clusters = comm.allreduce(clusters, op=MPI.MIN)
+        if ok and self.wide_max_clusters < ROUTER_EXPERT_GROUPS * WIDE_ROW_GROUPS:
+            ok = False
+            error = ValueError(
+                f"the device holds {self.wide_max_clusters} wide-hop clusters at once, the grid has "
+                f"{ROUTER_EXPERT_GROUPS * WIDE_ROW_GROUPS}"
+            )
+        if ok:
+            self.wide_enabled = True
+            self.wide_disabled_reason = ""
+        else:
+            self.wide_disabled_reason = (
+                f"wide workspace setup failed: {error}"
+                if error is not None
+                else "wide workspace setup failed on another rank"
+            )
+            self.wide_handle = None
+            self.wide_uc_buffer = None
+            self.wide_mc_ptr = 0
+            self.wide_flags = None
+        log_capability(FEATURE, "post_attn_hop_wide", self.wide_enabled, self.wide_disabled_reason)
 
     def reset_protocol(self) -> None:
         """Fill every Lamport buffer with the sentinel and zero the protocol state.
@@ -312,6 +411,9 @@ class PostAttnHop:
         with torch.inference_mode():
             self.uc_buffer.fill_(-0.0)
             self.flags.zero_()
+            if self.wide_enabled:
+                self.wide_uc_buffer.fill_(-0.0)
+                self.wide_flags.zero_()
         torch.cuda.synchronize()
 
     def call_ineligibility(
@@ -321,7 +423,11 @@ class PostAttnHop:
         norm_weight: torch.Tensor,
         router_weight: Optional[torch.Tensor] = None,
     ) -> Optional[str]:
-        """Reason this call must take the native path, or None (no device work)."""
+        """Reason this call is outside the 8-row hop's domain, or None (no device work).
+
+        The into-hop transport shares the 8-row hop's workspace and asks this question too,
+        so it never takes the wide hop's rows (see :meth:`wide_call_ineligibility`).
+        """
         if not self.enabled:
             return "hop disabled"
         if residual is None:
@@ -352,6 +458,61 @@ class PostAttnHop:
             return "SM count"
         return None
 
+    def wide_call_ineligibility(
+        self,
+        hidden_states: torch.Tensor,
+        residual: Optional[torch.Tensor],
+        norm_weight: torch.Tensor,
+        router_weight: Optional[torch.Tensor] = None,
+    ) -> Optional[str]:
+        """Reason a call of more than ``MAX_ROWS`` rows cannot take the wide hop, or None
+        (rank-uniform facts, no device work)."""
+        if not self.enabled:
+            return "hop disabled"
+        if residual is None:
+            return "no residual"
+        if (
+            hidden_states.dtype != torch.bfloat16
+            or residual.dtype != torch.bfloat16
+            or norm_weight.dtype != torch.bfloat16
+        ):
+            return "dtype"
+        if (
+            hidden_states.dim() < 2
+            or hidden_states.shape[-1] != HIDDEN_SIZE
+            or residual.shape != hidden_states.shape
+            or norm_weight.shape != (HIDDEN_SIZE,)
+        ):
+            return "shape"
+        rows = hidden_states.numel() // HIDDEN_SIZE
+        if not WIDE_MIN_ROWS <= rows <= WIDE_MAX_ROWS:
+            return f"rows outside [1, {WIDE_MAX_ROWS}]"
+        if router_weight is None:
+            return f"more than {MAX_ROWS} rows without router weight"
+        if (
+            router_weight.dtype != torch.bfloat16
+            or router_weight.shape != (NUM_EXPERTS, HIDDEN_SIZE)
+            or not router_weight.is_contiguous()
+        ):
+            return "router weight"
+        if not self.wide_enabled:
+            return "wide hop disabled"
+        if required_sms(rows, True) > self.min_sm_count:
+            return "SM count"
+        return None
+
+    def _ineligibility(
+        self,
+        hidden_states: torch.Tensor,
+        residual: Optional[torch.Tensor],
+        norm_weight: torch.Tensor,
+        router_weight: Optional[torch.Tensor],
+    ) -> Optional[str]:
+        """The 8-row hop's check up to ``MAX_ROWS`` rows, the wide hop's above."""
+        if hidden_states.numel() > MAX_ROWS * HIDDEN_SIZE:
+            return self.wide_call_ineligibility(hidden_states, residual, norm_weight, router_weight)
+        return self.call_ineligibility(hidden_states, residual, norm_weight, router_weight)
+
     def can_run(
         self,
         hidden_states: torch.Tensor,
@@ -363,7 +524,7 @@ class PostAttnHop:
 
         A False answer is counted as a native fallback (engagement_counts).
         """
-        reason = self.call_ineligibility(hidden_states, residual, norm_weight, router_weight)
+        reason = self._ineligibility(hidden_states, residual, norm_weight, router_weight)
         if reason is not None:
             _count("native_fallback")
             _count(f"native_fallback:{reason}")
@@ -385,6 +546,22 @@ class PostAttnHop:
         _count("engaged")
         if router_weight is not None:
             _count("engaged_router")
+        if hidden_states.numel() > MAX_ROWS * HIDDEN_SIZE:
+            # 9-24 rows: the wide hop, on its own workspace (router form only).
+            _count("engaged_wide")
+            normed, residual_out, logits = _wide_ops().post_attention_hop_wide(
+                hidden_states.contiguous(),
+                residual.contiguous(),
+                norm_weight.contiguous(),
+                float(eps),
+                router_weight,
+                self.wide_uc_buffer,
+                self.wide_mc_ptr,
+                self.wide_flags,
+                self.rank,
+                NUM_RANKS,
+            )
+            return normed, residual_out, logits
         normed, residual_out, logits = native_ops.post_attention_hop(
             hidden_states.contiguous(),
             residual.contiguous(),

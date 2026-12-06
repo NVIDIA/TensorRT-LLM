@@ -182,6 +182,9 @@ FAST_PATHS: Tuple[FastPath, ...] = (
     FastPath("rope_kv_append"),
     # Indexer logits and top-k selection on decode steps.
     FastPath("indexer_topk"),
+    # The indexer_topk region with the requests sharded over the ranks and the selected rows
+    # gathered through a multicast exchange.
+    FastPath("indexer_topk_shard", depends_on=("indexer_topk",)),
     # Top-k over the KV pages each rank owns, merged across the ranks.
     FastPath("cross_rank_topk"),
     # The cross-rank top-k with a cluster merge of the per-rank candidates.
@@ -626,6 +629,8 @@ class Phase(enum.Enum):
 
 
 _PHASE: List[Optional[Phase]] = [None]
+# Steps entered in this process: a fast path that prepares state once per step keys it on this.
+_STEP_SERIAL: List[int] = [0]
 
 
 class _Step:
@@ -640,6 +645,7 @@ class _Step:
     def __enter__(self) -> None:
         self._previous = _PHASE[0]
         _PHASE[0] = self._phase
+        _STEP_SERIAL[0] += 1
 
     def __exit__(self, *exc_info: Any) -> None:
         _PHASE[0] = self._previous
@@ -653,6 +659,11 @@ def step(phase: Phase) -> _Step:
 def phase() -> Optional[Phase]:
     """The phase of the model step being run, or None outside a step."""
     return _PHASE[0]
+
+
+def step_serial() -> int:
+    """How many step scopes this process entered (nested scopes count); changes every step."""
+    return _STEP_SERIAL[0]
 
 
 # --------------------------------------------------------------------------------------------------
@@ -806,6 +817,7 @@ DECLINE_KINDS: Tuple[DeclineSite, ...] = (
     _site("deferred_norm_evict_hints", f"projection_layer{_LAYER}", cells="projection_layer"),
     _site("rope_kv_append", "rope|scatter_defer|bridge", per_call=True),
     _site("indexer_topk", "indexer_decode", per_call=True),
+    _site("indexer_topk_shard", "shard_decode", per_call=True),
     _site("cross_rank_topk", "cp_indexer_decode", per_call=True),
     _site("cross_rank_topk_cluster_merge", "cp_indexer_decode", per_call=True),
     _site("cross_rank_topk_global_emit", "cp_indexer_decode", per_call=True),
@@ -979,6 +991,7 @@ KERNEL_DIRECTORY: Mapping[str, str] = {
     "draft_absorbed_query": "absorbed_query",
     "shared_indexer_absorbed_query": "absorbed_query",
     "cross_rank_topk": "indexer_topk",
+    "indexer_topk_shard": "indexer_topk",
     "attention_output_tail_prefetch": "attention_output_tail",
     "attention_output_into_hop": "attention_output_tail",
     "routed_moe_into_hop": "routed_moe",
@@ -1015,6 +1028,9 @@ REQUIRED_FEATURES: Mapping[str, FrozenSet[str]] = {
 NUMERICAL_VARIANTS: Dict[str, Tuple[Optional[str], Tuple[str, ...]]] = {
     # Exact top-k over each page owner's indexer K, identical on every rank.
     "cross_rank_topk": (None, ("rank-consistent",)),
+    # Each request's rows are indexer_topk's on the rank that owns the request (same logits
+    # kernel, same top-k launch); every rank then holds the owner's rows.
+    "indexer_topk_shard": (None, ("rank-consistent",)),
     # The cluster merge's rows are byte-identical to the cross-rank top-k's (same set and order).
     "cross_rank_topk_cluster_merge": (None, ("rank-consistent",)),
     # Its id rows are the cluster merge's; its pool and copy rows are the values of the
