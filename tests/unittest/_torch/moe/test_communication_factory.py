@@ -790,3 +790,40 @@ def test_nccl_ep_falls_back_for_unsupported_quantized_configuration(
     context = comm._ctx = object()
     comm.set_quant_config(QuantConfig(quant_algo=quant_algo))
     assert comm._ctx is context
+
+
+@pytest.mark.parametrize("backend", ["DeepEP", "DeepEPLowLatency"])
+def test_auto_selection_does_not_fallback_after_deepep_init_failure(monkeypatch, backend):
+    from tensorrt_llm._torch.moe.fused_moe.deep_ep_utils import DeepEPBootstrapError
+
+    monkeypatch.delenv("TRTLLM_FORCE_COMM_METHOD", raising=False)
+    monkeypatch.setenv("TRTLLM_CAN_USE_DEEP_EP", "1")
+    monkeypatch.setattr(communication_factory, "NVLinkOneSided", _strategy_unavailable)
+    monkeypatch.setattr(communication_factory, "NVLinkTwoSided", _strategy_unavailable)
+    monkeypatch.setattr(
+        communication_factory.CommunicationFactory,
+        "_get_nccl_ep_unavailable_reason",
+        lambda *args: "unavailable in this test",
+    )
+    deep = Mock(side_effect=RuntimeError("unsupported before collective setup"))
+    low = Mock()
+    low.MAX_TOP_K = 16
+    monkeypatch.setattr(communication_factory, "DeepEP", deep)
+    monkeypatch.setattr(communication_factory, "DeepEPLowLatency", low)
+    failed = deep if backend == "DeepEP" else low
+    failed.side_effect = DeepEPBootstrapError("collective init failed")
+    fallback = Mock()
+    monkeypatch.setattr(communication_factory, "AllGatherReduceScatter", fallback)
+
+    with pytest.raises(DeepEPBootstrapError, match="collective init failed"):
+        communication_factory.CommunicationFactory.create_strategy(
+            _make_model_config(),
+            num_experts=32,
+            num_slots=32,
+            top_k=8,
+            expert_size_per_partition=16,
+            hidden_size=4096,
+        )
+    fallback.assert_not_called()
+    if backend == "DeepEP":
+        low.assert_not_called()
