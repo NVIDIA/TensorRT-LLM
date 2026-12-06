@@ -33,7 +33,7 @@ import pickle
 import sys
 import tempfile
 import traceback
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import nullcontext
 from itertools import product
 from typing import List, NamedTuple, Optional
@@ -64,7 +64,7 @@ from _torch.moe.moe_test_utils import (
     skip_if_insufficient_gpu_memory,
     supports_autotuner_capture,
 )
-from _torch.moe.quantize_utils import get_test_quant_params
+from _torch.moe.quantize_utils import W4A8AWQRefGatedMLPFusedMoE, get_test_quant_params
 from mpi4py import MPI
 from mpi4py.futures import MPIPoolExecutor
 from transformers.configuration_utils import PretrainedConfig
@@ -282,7 +282,7 @@ def _setup_autotuner_for_test(mapping):
 
 
 @pytest.fixture
-def isolated_autotuner():
+def isolated_autotuner() -> Iterator[None]:
     with patch.object(
         AutoTuner, "_instance", AutoTuner(warmup=0, repeat=1, stream_delay_micro_secs=10)
     ):
@@ -347,7 +347,7 @@ def _run_autotune_test(
     backend_type,
     quant_algo,
     run_all_tactics=False,
-    use_cache=True,
+    use_cache: bool = True,
 ):
     """Run autotune phase and tactic replay test.
 
@@ -1753,6 +1753,110 @@ def test_configurable_moe_single_gpu(
     )
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "weight_loading_mode", [MoEWeightLoadingMode.VANILLA, MoEWeightLoadingMode.W4A8_CUSTOM]
+)
+def test_w4a8_reference_sm89_rounding(
+    dtype: torch.dtype, weight_loading_mode: MoEWeightLoadingMode
+) -> None:
+    reference = W4A8AWQRefGatedMLPFusedMoE(
+        num_experts=1,
+        routing_method=RenormalizeMoeRoutingMethod(top_k=1),
+        hidden_size=4,
+        intermediate_size=4,
+        dtype=dtype,
+        weight_loading_mode=weight_loading_mode,
+        scaling_group_size=2,
+    )
+    inputs = torch.eye(4, dtype=dtype, device="cuda") * 0.125
+    weights = torch.tensor([[3, 7], [-5, 2], [1, -3], [6, 4]], dtype=torch.int8, device="cuda")
+    group_scales = torch.tensor(
+        [[0.1875, 0.1875], [0.15625, 0.15625]], dtype=torch.float32, device="cuda"
+    )
+    input_scale = torch.tensor([0.125], dtype=torch.float32, device="cuda")
+    secondary_scale = None
+    expected_alpha = 0.125
+    if weight_loading_mode == MoEWeightLoadingMode.VANILLA:
+        secondary_scale = torch.tensor([0.5], dtype=torch.float32, device="cuda")
+        group_scales = group_scales * secondary_scale
+        expected_alpha *= 0.5
+    expected_weights = torch.tensor(
+        [[0.5625, 1.25], [-0.9375, 0.375], [0.15625, -0.46875], [0.9375, 0.625]],
+        dtype=torch.float32,
+        device="cuda",
+    )
+    with patch("_torch.moe.quantize_utils.get_sm_version", return_value=89):
+        output = reference._process_layer(
+            inputs, weights, group_scales, input_scale, weight_scale_2=secondary_scale
+        )
+    torch.testing.assert_close(output.float(), expected_weights * expected_alpha, rtol=0, atol=0)
+    assert output.dtype == dtype
+
+
+@pytest.mark.parametrize("fuse_swiglu_quantization", [False, True])
+@pytest.mark.parametrize("scalar_input_scale", [False, True])
+@pytest.mark.parametrize(
+    "dtype,gate_scale,up_scale,input_scale,pre_quant_scale,expected_fused,expected_separate",
+    [
+        pytest.param(torch.bfloat16, 0.4375, 0.125, 1.0, 1.0, 0.03515625, 0.03125, id="bf16-unit"),
+        pytest.param(
+            torch.float16, 0.4375, 0.125, 1.0, 1.0, 0.03515625, 0.03515625, id="fp16-unit"
+        ),
+        pytest.param(torch.bfloat16, 1.125, 1.25, 0.09375, 1.5, 1.5, 1.5, id="bf16-combined"),
+        pytest.param(torch.float16, 1.125, 1.25, 0.09375, 1.5, 1.5, 1.5, id="fp16-combined"),
+        pytest.param(
+            torch.bfloat16, 2.75, 0.6875, 0.09375, 1.0, 1.6875, 1.6875, id="bf16-separate"
+        ),
+        pytest.param(torch.float16, 2.75, 0.6875, 0.09375, 1.0, 1.6875, 1.6875, id="fp16-separate"),
+    ],
+)
+def test_w4a8_reference_sm89_swiglu_rounding(
+    fuse_swiglu_quantization: bool,
+    scalar_input_scale: bool,
+    dtype: torch.dtype,
+    gate_scale: float,
+    up_scale: float,
+    input_scale: float,
+    pre_quant_scale: float,
+    expected_fused: float,
+    expected_separate: float,
+) -> None:
+    dim = 128
+    reference = W4A8AWQRefGatedMLPFusedMoE(
+        num_experts=1,
+        routing_method=RenormalizeMoeRoutingMethod(top_k=1),
+        hidden_size=dim,
+        intermediate_size=dim,
+        dtype=dtype,
+        weight_loading_mode=MoEWeightLoadingMode.VANILLA,
+        fuse_swiglu_quantization=fuse_swiglu_quantization,
+    )
+    identity = torch.eye(dim, dtype=torch.uint8, device="cuda")
+    packed_weight = identity[::2] | (identity[1::2] << 4)
+    weights = {}
+    for projection, group_scale in (("w1", gate_scale), ("w2", 1.0), ("w3", up_scale)):
+        prefix = f"0.{projection}"
+        weights[f"{prefix}.weight"] = packed_weight
+        weights[f"{prefix}.weight_scale"] = torch.full(
+            (dim, 1), group_scale, dtype=torch.float32, device="cuda"
+        )
+        weights[f"{prefix}.input_scale"] = torch.ones(
+            () if scalar_input_scale else (1,), dtype=torch.float32, device="cuda"
+        )
+        weights[f"{prefix}.weight_scale_2"] = torch.ones(1, dtype=torch.float32, device="cuda")
+        weights[f"{prefix}.pre_quant_scale"] = torch.ones(dim, dtype=dtype, device="cuda")
+    weights["0.w2.input_scale"].fill_(input_scale)
+    weights["0.w2.pre_quant_scale"].fill_(pre_quant_scale)
+    reference.load_weights([weights])
+    inputs = torch.ones((1, dim), dtype=dtype, device="cuda")
+    router_logits = torch.zeros((1, 1), dtype=torch.float32, device="cuda")
+    with patch("_torch.moe.quantize_utils.get_sm_version", return_value=89):
+        output = reference(inputs, router_logits)
+    expected_value = expected_fused if fuse_swiglu_quantization else expected_separate
+    torch.testing.assert_close(output, torch.full_like(output, expected_value), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("required_pre_quant_scale", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.usefixtures("isolated_autotuner")
@@ -1838,7 +1942,10 @@ def test_vanilla_w4a8_without_pre_quant_scale() -> None:
         assert isinstance(fused_moe, VanillaMoE)
         fused_moe.create_weights()
         fused_moe.load_weights([weights])
-        ref_moe = quantize_util.create_ref_module(routing_method)
+        ref_moe = quantize_util.create_ref_module(
+            routing_method,
+            ref_cls=functools.partial(W4A8AWQRefGatedMLPFusedMoE, fuse_swiglu_quantization=False),
+        )
         ref_moe.load_weights([ref_weights])
         with torch.inference_mode():
             output = fused_moe(inputs, router_logits)
@@ -1964,6 +2071,9 @@ def _check_cutlass_w4a8_sharded_vanilla_scales(
 
         backend = fused_moe.backend
         kernel_dtype = torch.float16 if get_sm_version() == 89 else torch.bfloat16
+        input_scale_value = (1 + 2.0**-12) * 2.0**-13
+        fc2_weight_scale_value = (1 + 2.0**-11) * 2.0**-13
+        fc31_weight_scale_value = (1 + 2.0**-12) * 3 * 2.0**-25
         for name, value in weights.items():
             if name.endswith(".weight_scale"):
                 expert_id, projection, _ = name.split(".")
@@ -1982,32 +2092,38 @@ def _check_cutlass_w4a8_sharded_vanilla_scales(
                     3 * 2.0**-26 * (1 + 0.375 * torch.finfo(kernel_dtype).eps)
                 )
             elif name.endswith(".input_scale"):
-                weights[name] = torch.full_like(value, 2.0**-13, dtype=torch.float32)
+                weights[name] = torch.full_like(value, input_scale_value, dtype=torch.float32)
             elif name.endswith(".weight_scale_2"):
                 weights[name] = torch.full_like(
                     value,
-                    2.0**-13 if ".w2." in name else 3 * 2.0**-25,
+                    fc2_weight_scale_value if ".w2." in name else fc31_weight_scale_value,
                     dtype=torch.float32,
                 )
         fused_moe.load_weights([weights])
         torch.testing.assert_close(
-            backend.fc2_alpha, torch.full_like(backend.fc2_alpha, 2.0**-26), rtol=0, atol=0
+            backend.fc2_alpha,
+            torch.full_like(backend.fc2_alpha, input_scale_value * fc2_weight_scale_value),
+            rtol=0,
+            atol=0,
         )
         torch.testing.assert_close(
             backend.fc31_alpha,
-            torch.full_like(backend.fc31_alpha, 3 * 2.0**-38),
+            torch.full_like(backend.fc31_alpha, input_scale_value * fc31_weight_scale_value),
             rtol=0,
             atol=0,
         )
         for local_id, expert_id in enumerate((2, 3)):
-            expected_fc31_weights = torch.cat(
-                [
-                    weights[f"{expert_id}.{projection}.weight_scale"][intermediate_size // 2 :]
-                    for projection in ("w3", "w1")
-                ]
-            ).double() / (3 * 2.0**-25)
+            expected_fc31_weights = (
+                torch.cat(
+                    [
+                        weights[f"{expert_id}.{projection}.weight_scale"][intermediate_size // 2 :]
+                        for projection in ("w3", "w1")
+                    ]
+                ).double()
+                / fc31_weight_scale_value
+            )
             expected_fc2_weights = (
-                weights[f"{expert_id}.w2.weight_scale"][:, 1:].double() / 2.0**-13
+                weights[f"{expert_id}.w2.weight_scale"][:, 1:].double() / fc2_weight_scale_value
             )
             for buffer, expected, interleave in (
                 (backend.fc31_weight_scale, expected_fc31_weights, backend.interleave[0]),

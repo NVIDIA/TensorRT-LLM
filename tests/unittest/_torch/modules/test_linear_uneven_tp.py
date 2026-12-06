@@ -1298,8 +1298,9 @@ class TestW4A8AWQMLP(_AWQMLPMixin):
         "weight_mode", [WeightMode.FUSED_QKV_LINEAR, WeightMode.FUSED_GATE_UP_LINEAR]
     )
     @pytest.mark.parametrize("remove_scale", [False, True])
+    @pytest.mark.parametrize("declared_scale", [False, True])
     def test_fused_pre_quant_scale_reload(
-        self, weight_mode: WeightMode, remove_scale: bool
+        self, weight_mode: WeightMode, remove_scale: bool, declared_scale: bool
     ) -> None:
         dim = 256
         dtype = torch.bfloat16
@@ -1309,14 +1310,15 @@ class TestW4A8AWQMLP(_AWQMLPMixin):
         pre_quant_scale = torch.linspace(0.5, 1.5, dim, dtype=dtype, device="cuda")
         for weight in weights:
             weight["pre_quant_scale"] = pre_quant_scale
+        quant_config = QuantConfig(quant_algo=self.quant_algo, group_size=128)
+        if declared_scale:
+            quant_config.pre_quant_scale = True
         linear = Linear(
             dim,
             dim * len(weights),
             bias=False,
             dtype=dtype,
-            quant_config=QuantConfig(
-                quant_algo=self.quant_algo, group_size=128, pre_quant_scale=True
-            ),
+            quant_config=quant_config,
             weights_loading_config=WeightsLoadingConfig(weight_mode=weight_mode),
             tensor_parallel_mode=TensorParallelMode.COLUMN,
         )
