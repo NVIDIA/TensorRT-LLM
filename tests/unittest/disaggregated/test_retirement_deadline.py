@@ -622,7 +622,9 @@ def test_worker_explicitly_selects_session_deadline(direction: str, enabled: boo
     worker._sender = Mock(_enforce_physical_ownership=True)
     worker._receiver = Mock(_enforce_physical_ownership=True)
     worker._aux_buffer = None
-    worker._config = SimpleNamespace(tx_timeout_s=1.0, tx_overall_timeout_s=5.0, rx_timeout_s=5.0)
+    worker._config = SimpleNamespace(
+        tx_timeout_s=1.0, tx_overall_timeout_s=5.0, rx_timeout_s=5.0, transfer_handoff_aux=False
+    )
     request = SimpleNamespace(
         py_disaggregated_params=DisaggregatedParams(disagg_request_id=4),
         py_request_id=4,
@@ -809,7 +811,7 @@ def test_timeout_progress_reports_publication_not_remote_submission() -> None:
 
     assert "ctx_submission=unknown" in description
     assert "publication_may_have_escaped=True" in description
-    assert "expected_writer_results=4" in description  # KV and AUX each need two writers.
+    assert "expected_writer_results=2" in description  # Only KV has remote writers.
     assert "received_writer_results=1" in description
     assert "in_doubt_writers=1" in description
     assert before == snapshot_state()
@@ -842,7 +844,7 @@ def test_timeout_progress_does_not_wait_for_busy_metadata(side: str, locked: str
     expected = (
         "session_busy"
         if locked == "session"
-        else ("unavailable_tasks=1" if side == "tx" else "unavailable_owners=2")
+        else ("unavailable_tasks=1" if side == "tx" else "unavailable_owners=1")
     )
     assert expected in results[0]
     if side == "rx":
@@ -946,7 +948,9 @@ def test_complete_session_stops_deadline_before_delayed_consumer_poll(direction:
         assert session.send_aux() is auxiliary
     else:
         session, _, _ = _settled_rx_session(watchdog, succeeded=True)
-        session.process_aux_agent_result(7, transfer_mod.AgentResult.SUCCESS)
+        session.process_aux_agent_result(
+            7, transfer_mod.AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN
+        )
     assert session._retirement._pieces_complete
     assert not session._retirement._claims
     clock.return_value = 100.0
@@ -977,8 +981,10 @@ def test_final_completion_precedes_delayed_perf_logging(final_piece: str, monkey
         assert session.try_begin_transfer(
             0, {"sender"}, {7}, publish=lambda: published.add(7), published_writers=published
         )
-        session.process_aux_agent_result(7, transfer_mod.AgentResult.SUCCESS)
         _publish_report_tokens(session)
+        session.process_aux_agent_result(
+            7, transfer_mod.AgentResult.SUCCESS, _KV_RESULT_REPORT_TOKEN
+        )
         finish = partial(
             session.process_kv_agent_result,
             7,
@@ -1017,7 +1023,7 @@ def test_final_completion_precedes_delayed_perf_logging(final_piece: str, monkey
             is_last_slice=True,
             meta_type=transfer_mod.WriteMetaType.AUX if need_aux else transfer_mod.WriteMetaType.KV,
         )
-        deliver = sender._deliver_aux_to_agent if need_aux else sender._deliver_kv_to_agent
+        deliver = sender._send_aux_result if need_aux else sender._deliver_kv_to_agent
         finish = partial(deliver, meta)
 
     def delayed_diagnostic(*args):
@@ -1159,7 +1165,7 @@ def test_expired_fanout_rejects_queued_peer_but_retains_submitted_sibling() -> N
 
 @pytest.mark.parametrize("need_aux", [False, True])
 def test_expired_second_receive_preserves_existing_claims(need_aux: bool) -> None:
-    """Reject an expired receive even when idle; retain any previously published AUX."""
+    """Reject an expired receive after the previous KV writer has finished."""
     clock = Mock(return_value=10.0)
     watchdog = RetirementWatchdog(Mock(), clock=clock)
     receiver = _receiver(watchdog)
@@ -1173,6 +1179,7 @@ def test_expired_second_receive_preserves_existing_claims(need_aux: bool) -> Non
         4, params, receiver, timeout_s=5.0, retirement_watchdog=watchdog
     )
     task = session.prepare_receive(Chunk([], [], TokenRange(0, 16), False))
+    assert task is not None
     task.expected_transfers = 1
     assert session.try_begin_transfer(0, {"sender"}, {7})
     _publish_report_tokens(session)
@@ -1180,6 +1187,7 @@ def test_expired_second_receive_preserves_existing_claims(need_aux: bool) -> Non
         7, 0, True, transfer_mod.AgentResult.SUCCESS, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
     )
     second = session.prepare_receive(Chunk([], [], TokenRange(16, 32), True))
+    assert second is not None
     second.expected_transfers = 1
     publish = Mock()
     clock.return_value = 15.0
@@ -1187,17 +1195,15 @@ def test_expired_second_receive_preserves_existing_claims(need_aux: bool) -> Non
         session.try_begin_transfer(1, {"sender"}, {7}, publish=publish, published_writers=set())
     publish.assert_not_called()
     assert second.cancel_unpublished()
-    assert second.resources_drained is not need_aux
-    expected_claims = [session._aux_physical_owner] if need_aux else []
-    assert list(session._retirement._claims.values()) == expected_claims
-    if need_aux:
-        assert not session._aux_physical_owner.resources_drained
+    assert second.resources_drained
+    assert session._retirement is not None
+    assert not session._retirement._claims
+    session.cancel_local()
     clock.return_value = 20.0
     watchdog.progress()
-    assert (watchdog.fatal is not None) is need_aux
-    assert session.close() is not need_aux
-    if not need_aux:
-        watchdog.stop()
+    assert watchdog.fatal is None
+    assert session.close()
+    watchdog.stop()
 
 
 def _settled_rx_session(
@@ -1232,7 +1238,9 @@ def _settled_rx_session(
     session.process_kv_agent_result(
         7, 0, True, result, kv_result_report_token=_KV_RESULT_REPORT_TOKEN
     )
-    session.process_aux_agent_result(7, result)
+    session.process_aux_agent_result(
+        7, result, _KV_RESULT_REPORT_TOKEN, payload=b"inline-first-token"
+    )
     assert session.resources_drained()
     assert not session._retirement._claims
     return session, task, aux
@@ -1262,13 +1270,28 @@ def test_late_receive_evidence_cannot_escape_retirement_deadline(
             kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
         )
         if payload == "kv"
-        else partial(session.process_aux_agent_result, 7)
+        else partial(session.process_aux_agent_result, 7, report_token=_KV_RESULT_REPORT_TOKEN)
     )
     result = (
         transfer_mod.AgentResult.SUCCESS
         if evidence == "contradictory"
         else transfer_mod.AgentResult.IN_DOUBT
     )
+    if payload == "aux":
+        # AUX callbacks copy locally under the lock; they cannot reopen a remote claim.
+        copies = aux.install_payload.call_count
+        report(result)
+        assert aux.install_payload.call_count == copies
+        assert session._retirement is not None
+        assert not session._retirement._claims
+        assert session.resources_drained()
+        assert session.close()
+        aux.free_slot.assert_called_once_with(1)
+        clock.return_value = 100.0
+        watchdog.progress()
+        notify.assert_not_called()
+        watchdog.stop()
+        return
     if not closed and evidence == "contradictory":
         with pytest.raises(RuntimeError, match="contradictory terminal evidence"):
             report(result)
@@ -1302,7 +1325,7 @@ def test_late_receive_evidence_cannot_escape_retirement_deadline(
     assert task.logical_outcome is original
     assert not session.close()
     assert session._receiver._sessions[4] is session
-    aux.free_slot.assert_not_called()
+    aux.free_slot.assert_called_once_with(1)
 
 
 def test_restored_receive_claim_can_settle_safely_before_original_deadline() -> None:
@@ -1365,12 +1388,11 @@ def test_new_ambiguity_after_success_does_not_inherit_expired_request_clock() ->
     assert watchdog.fatal is not None
     assert (watchdog.fatal.started_at, watchdog.fatal.deadline) == (30.0, 35.0)
     notify.assert_called_once_with(watchdog.fatal)
-    aux.free_slot.assert_not_called()
+    aux.free_slot.assert_called_once_with(1)
 
 
-@pytest.mark.parametrize("reservation_boundary", ["kv", "aux"])
 def test_receive_reserves_kv_and_aux_atomically_against_cancellation(
-    monkeypatch: pytest.MonkeyPatch, reservation_boundary: str
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Cancellation cannot strand half of a never-published receive reservation."""
     watchdog = RetirementWatchdog(Mock())
@@ -1379,9 +1401,7 @@ def test_receive_reserves_kv_and_aux_atomically_against_cancellation(
     task = session.prepare_receive(Chunk([], [], TokenRange(0, 16), True))
     assert task is not None
     task.expected_transfers = 1
-    owner = (
-        task._get_physical_owner() if reservation_boundary == "kv" else session._aux_physical_owner
-    )
+    owner = task._get_physical_owner()
     original_seal = owner.seal_writer_cohort
     attempted = threading.Event()
     interleaved, errors = [], []
@@ -1425,8 +1445,7 @@ def test_receive_reserves_kv_and_aux_atomically_against_cancellation(
     assert session.status is SessionStatus.CANCELLED
     assert not session.resources_drained()
     task.record_writer_result(7, False)
-    assert not session.resources_drained()
-    session._aux_physical_owner.record_writer_result(7, False)
+    assert session.resources_drained()
     assert session.close()
     watchdog.stop()
 
@@ -1483,7 +1502,10 @@ def test_shutdown_retires_unpublished_generation_first_session(
         session._logical_outcomes.fail(RuntimeError("earlier failure"))
     worker = object.__new__(transfer_mod.TransferWorker)
     worker._retirement_watchdog = watchdog
-    assert not session.close()
+    if prepared:
+        assert not session.close()
+    else:
+        assert session.resources_drained()
     worker.request_shutdown()
     assert session.close()
     assert session.close()
@@ -1536,7 +1558,6 @@ def test_receiver_deadline_retains_kv_aux_and_registration(trigger: str) -> None
     watchdog.progress()
     assert watchdog.fatal is not None
     task.record_writer_result(7, False)
-    session._aux_physical_owner.record_writer_result(7, False)
     assert not session.resources_drained()
     assert not session.close()
     assert receiver._sessions[4] is session

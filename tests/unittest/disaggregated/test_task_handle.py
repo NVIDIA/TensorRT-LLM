@@ -801,7 +801,8 @@ def test_receive_aux_failure_precedes_late_kv_success() -> None:
     session.mark_transferring(task.slice_id)
     handle = TaskHandle(session, task, TOKENS)
 
-    session.process_aux_agent_result(0, AgentResult.FAILED)
+    _publish_report_tokens(session, (0,))
+    session.process_aux_agent_result(0, AgentResult.FAILED, _KV_RESULT_REPORT_TOKEN)
     outcome = handle.poll()
     assert isinstance(outcome, Failed)
     assert "aux transfer failed" in outcome.reason

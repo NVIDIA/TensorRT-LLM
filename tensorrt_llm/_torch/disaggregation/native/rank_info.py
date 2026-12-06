@@ -27,9 +27,8 @@ from tensorrt_llm._utils import get_size_in_bytes
 
 # Native transfer wire-protocol version. Bumped whenever the control-plane
 # frames change so a mismatched peer is rejected at registration instead of
-# failing or hanging per request. Version 4 recognizes failure-driven
-# cancellation and retains the destination until its writers settle.
-NATIVE_TRANSFER_PROTOCOL_VERSION = 4
+# failing or hanging per request. Version 7 carries AUX data in the result message.
+NATIVE_TRANSFER_PROTOCOL_VERSION = 7
 # A peer whose RankInfo carries no version field predates the versioned frames.
 _LEGACY_PROTOCOL_VERSION = 1
 
@@ -76,6 +75,10 @@ class RankInfo:
     aux_meta: Optional[AuxBufferMeta] = None
     page_table: Optional[KVCachePageTable] = None
     bounded_replay_on_generation: bool = False
+    # Semantic identity of the cached state (model, layout, cache format, scales and the
+    # transferred managers), compared by the peer registrar before any transfer; None for
+    # peers that declare none. Carries digests only, never scale values or weights.
+    cache_identity: Optional[dict] = None
     protocol_version: int = NATIVE_TRANSFER_PROTOCOL_VERSION
     context_first_ownership: bool = False
     # Layers a unified KV cache manager owns for the drafter (layer specs with
@@ -117,6 +120,7 @@ class RankInfo:
         kv_cache_manager: KVCacheManager,
         device_id: int,
         aux_buffer_meta: Optional[AuxBufferMeta] = None,
+        cache_identity: Optional[dict] = None,
     ) -> "RankInfo":
         m = kv_cache_manager.mapping
         kvm = kv_cache_manager
@@ -136,8 +140,7 @@ class RankInfo:
         )
         # Explicit draft layers (layer specs) ride the target's pages and
         # requests; folded MTP/Eagle layers travel as ordinary layers.
-        get_draft_view = getattr(kvm, "get_draft_kv_cache_view", None)
-        shares_draft_layers = get_draft_view is not None and get_draft_view() is kvm
+        shares_draft_layers = getattr(kvm, "holds_draft_layers", False) is True
         draft_layer_ids = kvm.draft_layer_ids if shares_draft_layers else ()
         ignored_roles = frozenset(getattr(kvm, "get_disagg_ignored_roles", lambda: ())())
         if ignored_roles:
@@ -179,6 +182,7 @@ class RankInfo:
             bounded_replay_on_generation=getattr(kvm, "bounded_replay_on_generation", False),
             num_draft_layers=len(draft_layer_ids),
             draft_kv_dtype=draft_kv_dtype,
+            cache_identity=cache_identity,
             draft_layers_reshard_across_tp=bool(draft_layer_ids)
             and getattr(kvm, "hosts_unified_draft_layers", False),
         )

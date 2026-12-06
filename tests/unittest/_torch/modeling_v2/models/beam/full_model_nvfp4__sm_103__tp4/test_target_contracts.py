@@ -73,15 +73,22 @@ def test_checkpoint_digests_follow_diagnostic_mode(diagnostics, tmp_path) -> Non
     target = SimpleNamespace(
         checkpoint_dir=checkpoint,
         model=SimpleNamespace(diagnostics=diagnostics, load=load),
+        draft_model=None,
+        load_record=None,
+        kv_cache_quant_algo=None,
     )
+    target._check_kv_cache_scales = Target._check_kv_cache_scales.__get__(target)
+    target._apply_kv_cache_scales = Target._apply_kv_cache_scales.__get__(target)
     assert Target.load_checkpoint(target, checkpoint) is record
     load.assert_called_once_with(checkpoint, record_digests=diagnostics)
+    assert target.load_record is record
 
 
 @pytest.mark.parametrize("length", [128, 512, 8192])
 @pytest.mark.parametrize("retention", ["sliding", "full", "normalized", "extended"])
 def test_cache_allows_estimator_and_short_sequence_geometry(length, retention):
     component = SimpleNamespace(
+        kv_cache_dtype=DataType.BF16,
         head_dim=128,
         local_kv_heads=2,
         window=512,
@@ -104,6 +111,7 @@ def test_cache_allows_estimator_and_short_sequence_geometry(length, retention):
 )
 def test_cache_rejects_incompatible_retention(length, layer, window):
     component = SimpleNamespace(
+        kv_cache_dtype=DataType.BF16,
         head_dim=128,
         local_kv_heads=2,
         window=512,
@@ -169,7 +177,7 @@ def test_quantization_file_precedes_inline_recipe(tmp_path):
 
 @pytest.mark.parametrize("scheme", ["FP8", "NVFP4", "unknown", {"type": "float", "num_bits": 8}])
 def test_flat_recipe_never_silently_disables_requested_kv_quantization(recipe_specs, scheme):
-    with pytest.raises(ValueError, match="BF16 KV cache"):
+    with pytest.raises(ValueError, match="kv_cache_scheme"):
         nvfp4_layout.check_recipe(
             dict(
                 quant_method="modelopt", quant_algo="NVFP4", group_size=16, kv_cache_scheme=scheme

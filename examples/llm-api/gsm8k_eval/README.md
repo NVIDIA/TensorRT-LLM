@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Pinned GSM8K evaluation over a chat endpoint
 
 `examples/llm-api/eval_gsm8k.py` evaluates the first N questions (1 to 1,319) of the GSM8K test
@@ -42,7 +47,7 @@ python examples/llm-api/eval_gsm8k.py \
 
 Managed server: the evaluator launches `trtllm-serve <MODEL> --config <CONFIG>` bound to
 `127.0.0.1` on a free port, evaluates, and stops every process of that launch (and only those)
-when the run ends, fails, times out or is interrupted:
+when the run ends, fails, times out or is interrupted (including a terminal hangup):
 
 ```bash
 python examples/llm-api/eval_gsm8k.py \
@@ -98,7 +103,7 @@ not an accuracy result. Completed records are retained where storage permits.
 ## Protocol
 
 The Beam-specific protocol id is `beam-gsm8k-first100-public-v1`;
-`gsm8k_eval/manifest.json` freezes its settings, including `reasoning_effort: 128`. To reproduce or resume a historical Beam run, pass
+`gsm8k_eval/manifest.json` freezes its settings, including `reasoning_effort: 128`. To select this protocol, pass
 `--chat-template-kwargs '{"reasoning_effort":128}'`. Beam CI supplies this explicitly.
 Other template settings, including the default with no kwargs, use `gsm8k-chat-v1`;
 changing the request fields requires a fresh output directory.
@@ -223,6 +228,33 @@ written to the test's temporary output directory.
 
 QA selects this gate through `tests/integration/test_lists/qa/functional/llm_function_core.txt`.
 Full 1,319-question GSM8K evaluation remains manual-only.
+
+## Optimized aggregated recipe test
+
+The separate `tests/integration/defs/accuracy/modeling_v2/beam/full_model_nvfp4__sm_103__tp4/test_nvfp4_serving_gsm8k.py` test uses
+`examples/configs/curated/beam-nvfp4-dflash2-fp8kv-aggregated.yaml` with DFlash2 and FP8 KV cache
+on four GB300 GPUs. QA selects it separately in
+`tests/integration/test_lists/qa/functional/llm_function_core.txt`.
+
+For nightly evaluation, stage the [target and matching drafter](../../../docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md#prerequisites) in
+`LLM_MODELS_ROOT/beam/nvfp4-dflash2-fp8kv/{target,drafter}/`. The test uses the Beam recipe’s
+bundled FP8 scales by default. A staged `kv_cache_scales.json` beside those directories takes precedence.
+The public dataset belongs at `datasets/openai/gsm8k`. QA can override the three
+asset paths with `TRTLLM_TEST_TARGET_RELATIVE_PATH`, `TRTLLM_TEST_DRAFTER_RELATIVE_PATH`
+and `TRTLLM_TEST_KV_SCALES_RELATIVE_PATH`. Relative paths are resolved below the models root.
+The staging directory or a drafter/scale override enables the test. Set
+`TRTLLM_RUN_NVFP4_SERVING_GSM8K100=1` on a designated worker to fail if staging
+is missing, or `0` to skip. An unconfigured worker skips the optimized test.
+
+The test renders the recipe and runs the same evaluator with 100 questions and the recipe's `max_batch_size`
+as concurrency. The 45-minute timeout includes a cleanup reserve. Its criterion is at least
+95 correct answers, defined in `tests/integration/defs/accuracy/gsm8k_first100/criterion.json`
+and bound to the protocol manifest. On the same server load, the optimized QA case also
+checks DFlash acceptance against its entry in `tests/integration/defs/accuracy/references/acceptance_length.yaml`.
+It reads the speculative counters from each of the 100 scored replies and computes
+`1 + sum(accepted draft tokens) / sum(verification steps)`. Warmup and retried failures
+are excluded. A scored reply without valid counters fails the acceptance check. Results go to
+`<--output-dir>/nvfp4_serving_gsm8k_first100`.
 
 ## Comparing results
 
