@@ -1130,6 +1130,8 @@ class ModelingV2Qwen3827BNvfp4Sm120Tp1(
         # replaced before materialization so it never takes storage.
         self.lm_head = _LMHead(self.model)
         self.logits_processor = LogitsProcessor()
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     def validate_request(self, request) -> None:
         """Admission check, run by the executor on every new request: an image or video

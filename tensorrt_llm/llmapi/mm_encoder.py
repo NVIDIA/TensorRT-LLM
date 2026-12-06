@@ -32,6 +32,9 @@ class MultimodalEncoder(_TorchLLM):
         # TODO: Make this adaptive based on model-specific max_mm_token_length (see _test_llm_multimodal_general)
         if 'max_num_tokens' not in kwargs or kwargs['max_num_tokens'] is None:
             kwargs['max_num_tokens'] = 16384
+        # Set before argument validation, which maps TLLM_MULTIMODAL_DISAGGREGATED
+        # onto disable_mm_encoder for every other worker.
+        kwargs['mm_encoder_only'] = True
 
         super().__init__(model,
                          trust_remote_code=trust_remote_code,

@@ -405,7 +405,6 @@ def test_qwenvl_breakable_prefill_rejects_custom_decoder(monkeypatch, wrapper_cl
     class CustomWrapper(wrapper_cls):
         pass
 
-    monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
     # Checking Qwen2 must leave an unrelated lazy decoder registration untouched.
     monkeypatch.setitem(sys.modules, "tensorrt_llm._torch.models.modeling_exaone4", None)
     config = ModelConfig(
@@ -417,7 +416,8 @@ def test_qwenvl_breakable_prefill_rejects_custom_decoder(monkeypatch, wrapper_cl
             num_hidden_layers=0,
             rms_norm_eps=1e-6,
             dtype=torch.bfloat16,
-        )
+        ),
+        disable_mm_encoder=True,
     )
     stock = wrapper_cls(config, disable_fuse_rope=True)
     assert type(stock.language_model) is Qwen2ForCausalLM
@@ -432,6 +432,130 @@ def test_qwenvl_breakable_prefill_rejects_custom_decoder(monkeypatch, wrapper_cl
     assert type(custom.language_model) is CustomDecoder
     with pytest.raises(ValueError, match="CustomDecoder comes from a custom module"):
         check_breakable_prefill_startup(custom)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        "Qwen2VLForConditionalGeneration",
+        "Qwen2_5_VLForConditionalGeneration",
+        "KimiK25ForConditionalGeneration",
+        "Exaone4_5_ForConditionalGeneration",
+        "LlavaNextForConditionalGeneration",
+        "Step3p7ForConditionalGeneration",
+    ],
+)
+def test_multimodal_constructor_admission(monkeypatch, architecture):
+    """With disable_mm_encoder the real model skips its tower and admission fails only media."""
+    from _torch.pyexecutor.executor_test_utils import make_partial_executor
+    from _torch.pyexecutor.llm_request_factory import make_llm_request
+    from transformers import LlavaNextConfig, Qwen2_5_VLConfig, Qwen2VLConfig
+
+    from tensorrt_llm._torch.models import modeling_step3p7vl
+    from tensorrt_llm._torch.models.modeling_exaone4_5 import Exaone4_5Config
+    from tensorrt_llm._torch.models.modeling_utils import get_registered_model_class
+    from tensorrt_llm.bindings.executor import RequestType
+
+    text = dict(
+        hidden_size=16,
+        vocab_size=32,
+        num_hidden_layers=0,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        max_position_embeddings=32,
+        rms_norm_eps=1e-6,
+    )
+    vision = dict(
+        depth=0,
+        hidden_size=16,
+        num_heads=1,
+        out_hidden_size=16,
+        patch_size=2,
+        temporal_patch_size=2,
+        spatial_merge_size=2,
+        in_channels=3,
+        fullatt_block_indexes=[],
+        window_size=8,
+    )
+    if architecture == "KimiK25ForConditionalGeneration":
+        config = PretrainedConfig(
+            text_config=PretrainedConfig(**text),
+            vision_config=dict(vt_hidden_size=16, vt_num_hidden_layers=0, vt_num_attention_heads=1),
+        )
+        # The DeepSeek text backbone allocates its auxiliary CUDA streams even with zero layers.
+        monkeypatch.setattr(torch.cuda, "Stream", MagicMock())
+    elif architecture == "Exaone4_5_ForConditionalGeneration":
+        config = Exaone4_5Config(
+            text_config=dict(**text, architectures=["Exaone4ForCausalLM"]), vision_config=vision
+        )
+    elif architecture == "LlavaNextForConditionalGeneration":
+        config = LlavaNextConfig(
+            text_config=dict(**text, model_type="llama", architectures=["LlamaForCausalLM"]),
+            vision_config=dict(
+                model_type="clip_vision_model",
+                hidden_size=16,
+                num_hidden_layers=0,
+                num_attention_heads=1,
+                image_size=4,
+                patch_size=2,
+            ),
+        )
+    elif architecture == "Step3p7ForConditionalGeneration":
+        config = PretrainedConfig(
+            text_config=PretrainedConfig(**text),
+            vision_config=PretrainedConfig(width=16, heads=1, layers=0, patch_size=2, image_size=4),
+        )
+        monkeypatch.setattr(modeling_step3p7vl, "Step3p7ForCausalLM", MagicMock())
+        # The deferred loader explicitly moves the vision tower to CUDA after building it.
+        monkeypatch.setattr(
+            modeling_step3p7vl.Step3p7VisionTower, "to", lambda tower, device: tower
+        )
+    elif architecture == "Qwen2VLForConditionalGeneration":
+        config = Qwen2VLConfig(text_config=text, vision_config=vision)
+        # The HF vision transformer requires FlashAttention even with zero vision layers.
+        monkeypatch.setattr(
+            modeling_qwen2vl, "Qwen2VisionTransformerPretrainedModel", torch.nn.Identity
+        )
+    else:
+        config = Qwen2_5_VLConfig(text_config=text, vision_config=vision)
+    config.architectures = [architecture]
+    config.dtype = torch.bfloat16
+    model_cls = get_registered_model_class(architecture)
+    assert model_cls is not None
+    # The shared Qwen vision layers allocate the rotary lookup table on CUDA.
+    monkeypatch.setattr(modeling_qwen2vl, "RotaryEmbedding", torch.nn.Identity)
+
+    def build_model(disable_mm_encoder):
+        model = model_cls(
+            ModelConfig(
+                pretrained_config=copy.deepcopy(config), disable_mm_encoder=disable_mm_encoder
+            ),
+            disable_fuse_rope=True,
+        )
+        if architecture == "Step3p7ForConditionalGeneration":
+            model.load_weights({})
+        return model
+
+    model = build_model(True)
+    assert model.mm_encoder is None and build_model(False).mm_encoder is not None
+
+    image, video, text_request = requests = [
+        make_llm_request(i, RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION, max_tokens=1)
+        for i in range(3)
+    ]
+    image.py_multimodal_data = {"image": {"pixel_values": torch.ones(1)}}
+    video.py_multimodal_data = {"video": {"pixel_values_videos": torch.ones(1)}}
+    errors = MagicMock()
+    executor = make_partial_executor(
+        model_engine=SimpleNamespace(model=model),
+        _fetch_new_requests=MagicMock(return_value=requests),
+        _handle_errors=errors,
+        _validate_request_budget=MagicMock(),
+    )
+    assert executor._fetch_and_activate_new_requests() == [text_request]
+    assert [call.kwargs["requests"] for call in errors.call_args_list] == [[image], [video]]
+    assert all("runs no multimodal encoder" in call.args[0] for call in errors.call_args_list)
 
 
 @pytest.mark.cpu_only

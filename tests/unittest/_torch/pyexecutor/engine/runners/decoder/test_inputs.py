@@ -33,6 +33,7 @@ from tensorrt_llm._torch.attention.backends.vanilla import VanillaAttention
 from tensorrt_llm._torch.host_staging import HostUploader
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
 from tensorrt_llm._torch.models.modeling_multimodal_utils import get_multimodal_embeddings
+from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor import step_inputs
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
     _NO_EXTRA_INPUTS,
@@ -343,25 +344,38 @@ class TestCachedKvTokenLogging(unittest.TestCase):
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("stages_inputs", [False, True])
-@pytest.mark.parametrize("multimodal", [False, True])
-def test_breakable_prefill_replays_multimodal_batches_only_with_staged_inputs(
-    stages_inputs: bool, multimodal: bool
+@pytest.mark.parametrize(
+    "multimodal_params, delta_read_slots, decoder_model, requires_staging",
+    [
+        pytest.param([], [], False, False, id="text"),
+        pytest.param([object()], [], False, True, id="multimodal-params"),
+        pytest.param([], [1], False, True, id="cached-mrope-delta"),
+        pytest.param([], [1], True, False, id="cached-mrope-delta-decoder-model"),
+    ],
+)
+def test_breakable_prefill_replays_multimodal_or_mrope_delta_batches_only_with_staged_inputs(
+    stages_inputs: bool,
+    multimodal_params: list[object],
+    delta_read_slots: list[int],
+    decoder_model: bool,
+    requires_staging: bool,
 ) -> None:
-    """Multimodal batches replay a breakable prefill graph only when replay refreshes the
-    body inputs; a runner on the plain text body keeps them eager, as before."""
+    """Multimodal parameters require fresh inputs on replay, and so do cached mRoPE deltas
+    when a wrapper builds them outside the text body it replays."""
+    body = object.__new__(DecoderModelForCausalLM)
     preparer = object.__new__(DecoderInputPreparer)
     preparer._config = SimpleNamespace(
         enable_attention_dp=False,
         prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
         prefill_cuda_graph_num_tokens=[8],
-        use_mrope=False,
+        use_mrope=True,
     )
-    preparer.model = None
+    preparer.model = body if decoder_model else SimpleNamespace(llm=body)
     preparer.mapping = None
     preparer.dist = None
     preparer._buffers = SimpleNamespace(
         input_ids_cuda=torch.ones(16, dtype=torch.int),
-        position_ids_cuda=torch.ones(16, dtype=torch.int),
+        mrope_position_ids_cuda=torch.ones(3, 1, 16, dtype=torch.int),
     )
     preparer.breakable_cuda_graph_runner = SimpleNamespace(
         is_capturing=False,
@@ -375,7 +389,9 @@ def test_breakable_prefill_replays_multimodal_batches_only_with_staged_inputs(
         total_num_tokens=5,
         num_ctx_requests=1,
         remote_tail_modes=set(),
-        lists=SimpleNamespace(multimodal_params_list=[object()] if multimodal else []),
+        lists=SimpleNamespace(
+            multimodal_params_list=multimodal_params, mrope_delta_read_seq_slots=delta_read_slots
+        ),
     )
     attn_metadata = SimpleNamespace(padded_num_tokens=None)
     incoming_flag = get_per_request_prefill_cuda_graph_flag()
@@ -388,7 +404,7 @@ def test_breakable_prefill_replays_multimodal_batches_only_with_staged_inputs(
             False,
             is_dummy=False,
         )
-        replays = stages_inputs or not multimodal
+        replays = stages_inputs or not requires_staging
         assert host.virtual_num_tokens == (8 if replays else 5)
         assert attn_metadata.padded_num_tokens == (8 if replays else None)
         assert get_per_request_prefill_cuda_graph_flag() is replays

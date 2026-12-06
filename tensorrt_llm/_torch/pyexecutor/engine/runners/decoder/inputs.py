@@ -27,6 +27,7 @@ from tensorrt_llm._torch.host_staging import HostUploader
 from tensorrt_llm._torch.kernels.spec_step_copies import op as spec_step_copies
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import _build_request_multimodal_input
+from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor import device_copy, step_inputs
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import enable_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph_runner import BreakableCUDAGraphRunner
@@ -3312,9 +3313,17 @@ class DecoderInputPreparer:
             supports_mixed_breakable = getattr(
                 layer_model, "disagg_remote_tail_replay", False
             ) and not getattr(layer_model, "disagg_context_only", False)
+            # A wrapper that replays its text model's body (no encoder) builds the cached mRoPE
+            # deltas outside that body. The Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3-VL-MoE,
+            # Cosmos3 and Cosmos3 Edge bodies read them, so a replay would miss them. A decoder
+            # model's position buffer already includes them.
+            needs_fresh_inputs = host.lists.multimodal_params_list or (
+                host.lists.mrope_delta_read_seq_slots
+                and not isinstance(self.model, DecoderModelForCausalLM)
+            )
             breakable_eligible = (
                 replay_plan is None
-                and (not host.lists.multimodal_params_list or breakable_runner.stages_inputs)
+                and (not needs_fresh_inputs or breakable_runner.stages_inputs)
                 and (
                     not host.remote_tail_modes
                     or (supports_mixed_breakable and host.remote_tail_modes == {"destination"})
