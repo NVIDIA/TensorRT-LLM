@@ -1697,6 +1697,38 @@ def _validate_tensor_ref_location(
     )
 
 
+def _normalize_optional_dir(path: str | None) -> str | None:
+    """Normalize an optional directory configuration value (blank/whitespace -> None)."""
+    if isinstance(path, str):
+        stripped = path.strip()
+        return stripped or None
+    return None
+
+
+def _validate_http_media_url(raw_url: str, *, field_label: str = "mm.media") -> str | None:
+    """Validate that ``raw_url`` is a syntactically valid http(s) URL with a non-empty host.
+
+    Returns ``None`` on success, or a concise error message on rejection. Never raises
+    ``ValueError`` on malformed IPv6 brackets or out-of-range ports.
+    """
+    if not raw_url or "\x00" in raw_url:
+        return f"{field_label} URL must be a non-empty NUL-free http/https URL"
+    try:
+        parsed_u = urlparse(raw_url)
+        _ = parsed_u.port
+    except ValueError as exc:
+        return f"{field_label} URL is malformed: {exc}"
+    scheme = parsed_u.scheme.lower()
+    if scheme not in ("http", "https"):
+        return (
+            f"{field_label} only permits http/https schemes (got {scheme!r}); "
+            "local media must be loaded by the frontend and sent as data or blob"
+        )
+    if not parsed_u.hostname:
+        return f"{field_label} URL must include a non-empty hostname"
+    return None
+
+
 def _validate_contained_directory(
     directory: str,
     allowed_dir: str | None,
@@ -2379,11 +2411,10 @@ def validate_request(
                     "lora.path must not contain NUL bytes",
                     field="lora.path",
                 )
-            effective_lora_dir = allowed_lora_dir
+            effective_lora_dir = _normalize_optional_dir(allowed_lora_dir)
             if effective_lora_dir is None and lora_registry is not None:
                 reg_dir = getattr(lora_registry, "allowed_lora_dir", None)
-                if isinstance(reg_dir, str) and reg_dir.strip():
-                    effective_lora_dir = reg_dir
+                effective_lora_dir = _normalize_optional_dir(reg_dir)
             canonical_lora_path = lora.path
             if effective_lora_dir is not None:
                 resolved_path, lora_dir_err = _validate_contained_directory(
@@ -2485,14 +2516,14 @@ def validate_request(
                         field="mm.media",
                     )
                 if src_oneof == "url":
-                    raw_url = item.url
-                    parsed_u = urlparse(raw_url)
-                    scheme = parsed_u.scheme.lower()
-                    if scheme not in ("http", "https"):
+                    url_err = _validate_http_media_url(
+                        item.url,
+                        field_label=f"mm.media[{idx}].url",
+                    )
+                    if url_err is not None:
                         return _err(
                             EC.ERROR_CODE_INVALID_ARGUMENT,
-                            f"mm.media[{idx}].url only permits http/https schemes (got {scheme!r}); "
-                            "local media must be loaded by the frontend and sent as data or blob",
+                            url_err,
                             field="mm.media",
                         )
                 elif src_oneof == "blob" and blob_store is not None:

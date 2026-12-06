@@ -20,7 +20,7 @@ from google.protobuf.message import Message as ProtoMessage
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
 
-from .capabilities import _validate_contained_directory
+from .capabilities import _normalize_optional_dir, _validate_contained_directory
 from .health import EngineHealthServicer
 from .session_servicer import SessionServiceServicer
 
@@ -77,11 +77,7 @@ class LoraRegistry:
     ) -> None:
         self._max_loras = int(max_loras)
         self._validate_path_exists = validate_path_exists
-        self._allowed_lora_dir = (
-            allowed_lora_dir.strip()
-            if isinstance(allowed_lora_dir, str) and allowed_lora_dir.strip()
-            else None
-        )
+        self._allowed_lora_dir = _normalize_optional_dir(allowed_lora_dir)
         self._lock = threading.RLock()
         self._loaded: dict[int, ProtoMessage] = {}  # adapter_id -> LoraAdapterInfo
         # Remembers the first path bound to an adapter_id (engine keeps weights under that id).
@@ -545,8 +541,8 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         )
         self._startup_metrics_ms = dict(startup_metrics_ms or {})
         self._diag_info = dict(diag_info or {})
-        self._allowed_profile_dir = allowed_profile_dir
-        self._allowed_lora_dir = allowed_lora_dir
+        self._allowed_profile_dir = _normalize_optional_dir(allowed_profile_dir)
+        self._allowed_lora_dir = _normalize_optional_dir(allowed_lora_dir)
         self._max_inline_memory_report_bytes = max(1024, int(max_inline_memory_report_bytes))
 
         caps = session_servicer.capabilities

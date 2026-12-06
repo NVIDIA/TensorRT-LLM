@@ -185,17 +185,33 @@ class EngineGrpcServer:
         self._bg_tasks: set[asyncio.Task[object]] = set()
         self._health_task: asyncio.Task[object] | None = None
         self._server_role = server_role
-        self._allowed_kv_offload_dir = allowed_kv_offload_dir
+        self._allowed_kv_offload_dir = (
+            allowed_kv_offload_dir.strip()
+            if isinstance(allowed_kv_offload_dir, str) and allowed_kv_offload_dir.strip()
+            else None
+        )
         if allowed_profile_dir is None:
             env_profile_dir = os.getenv("TLLM_ENGINE_GRPC_ALLOWED_PROFILE_DIR")
             allowed_profile_dir = (
                 env_profile_dir.strip() if env_profile_dir and env_profile_dir.strip() else None
+            )
+        else:
+            allowed_profile_dir = (
+                allowed_profile_dir.strip()
+                if isinstance(allowed_profile_dir, str) and allowed_profile_dir.strip()
+                else None
             )
         self._allowed_profile_dir = allowed_profile_dir
         if allowed_lora_dir is None:
             env_lora_dir = os.getenv("TLLM_ENGINE_GRPC_ALLOWED_LORA_DIR")
             allowed_lora_dir = (
                 env_lora_dir.strip() if env_lora_dir and env_lora_dir.strip() else None
+            )
+        else:
+            allowed_lora_dir = (
+                allowed_lora_dir.strip()
+                if isinstance(allowed_lora_dir, str) and allowed_lora_dir.strip()
+                else None
             )
         self._allowed_lora_dir = allowed_lora_dir
         self._native_transport: NativeEngineTransport | None = None
@@ -536,6 +552,12 @@ class EngineGrpcServer:
                 await self._server.stop(grace=grace)
         finally:
             self._blob_store.release_all()
+            try:
+                from tensorrt_llm.inputs.media_io import _close_aiohttp_session
+
+                await _close_aiohttp_session()
+            except Exception as exc:
+                logger.debug("EngineGrpcServer media_io session cleanup skipped: %s", exc)
         logger.info("EngineGrpcServer stopped")
         tllm_logger.info("EngineGrpcServer stopped")
 

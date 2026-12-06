@@ -1217,3 +1217,51 @@ def test_symlinked_lora_path_outside_allowed_dir_rejected_consistently(tmp_path:
     # Direct registry.load with the escaping symlink must also raise ValueError.
     with pytest.raises(ValueError, match="allowed_lora_dir"):
         registry.load(2, "escape", str(escape_symlink))
+
+
+def test_malformed_media_urls_and_whitespace_lora_dir_normalization() -> None:
+    """Malformed IPv6/port/empty-host media URLs reject cleanly; blank allowed_lora_dir normalizes to None."""
+    llm = FakeLLM(multimodal=True, lora_max=4)
+    caps = CapabilitiesBuilder(llm, model_name="m-mm-url").build()
+
+    bad_urls = [
+        "http://[invalid",
+        "https://example.com:99999/img.png",
+        "http:///no-host.png",
+        "http://example.com/a\x00b.png",
+        "file:///etc/passwd",
+    ]
+    for bad_url in bad_urls:
+        req = make_basic_request(
+            mm=pb.request_pb2.MultimodalInput(
+                mode=pb.request_pb2.MULTIMODAL_MODE_MEDIA,
+                media=[
+                    pb.request_pb2.MediaItem(
+                        modality=pb.common_pb2.MODALITY_IMAGE,
+                        url=bad_url,
+                    )
+                ],
+            )
+        )
+        err = validate_request(req, caps)
+        assert err is not None, f"expected rejection for {bad_url!r}"
+        assert err.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+        assert err.field == "mm.media"
+
+    # Valid http(s) URL passes syntax/scheme gate.
+    ok_req = make_basic_request(
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_MEDIA,
+            media=[
+                pb.request_pb2.MediaItem(
+                    modality=pb.common_pb2.MODALITY_IMAGE,
+                    url="https://example.com:8443/img.png",
+                )
+            ],
+        )
+    )
+    assert validate_request(ok_req, caps) is None
+
+    # Blank/whitespace allowed_lora_dir normalizes to None consistently with env-var parsing.
+    req_lora = make_basic_request(lora=pb.request_pb2.LoraRef(adapter_id=1, path="/loras/v1"))
+    assert validate_request(req_lora, caps, allowed_lora_dir="   ") is None

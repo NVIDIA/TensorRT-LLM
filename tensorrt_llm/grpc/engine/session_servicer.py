@@ -29,7 +29,6 @@ import secrets
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from urllib.parse import urlparse
 
 import grpc
 from google.protobuf.message import Message as ProtoMessage
@@ -52,7 +51,9 @@ from ._output_builder import (
 )
 from .blob_store import BlobQuotaExceededError, BlobStore, TensorDeliveryError
 from .capabilities import (
+    _normalize_optional_dir,
     _validate_contained_directory,
+    _validate_http_media_url,
     build_session_limits,
     filter_capabilities_for_minor,
     validate_request,
@@ -250,21 +251,30 @@ def _submit_retry_scope_for_phase(phase: int) -> int:
     return pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
 
 
+class _MediaDecodeClientError(ValueError):
+    """Raised when media decoding fails due to a client-supplied invalid/blocked URL or payload."""
+
+
 async def _decode_media_items_for_llm(
     mm: object,
     llm: object,
 ) -> tuple[dict[str, list[object]], dict[str, list[object]], list[dict[str, object]]]:
     """Fetch and decode MEDIA-mode MediaItems into PIL/tensor/audio objects for TRT-LLM."""
-    # Validate URL schemes before importing optional media_io dependencies so non-http(s)
-    # schemes are rejected deterministically in every environment.
+    # Validate URL syntax and schemes before importing optional media_io dependencies so
+    # malformed or non-http(s) URLs are rejected deterministically in every environment.
     media_items = getattr(mm, "media_items", ()) or ()
     for item in media_items:
         if item.get("source_kind") == "url" and isinstance(item.get("source"), str):
-            scheme = urlparse(item["source"]).scheme.lower()
-            if scheme not in ("http", "https"):
-                raise ValueError("only http/https media URLs are permitted on engine side")
+            url_err = _validate_http_media_url(item["source"], field_label="mm.media.url")
+            if url_err is not None:
+                raise _MediaDecodeClientError(url_err)
 
-    from tensorrt_llm.inputs.media_io import AudioMediaIO, ImageMediaIO, VideoMediaIO
+    from tensorrt_llm.inputs.media_io import (
+        AudioMediaIO,
+        ImageMediaIO,
+        MediaFetchError,
+        VideoMediaIO,
+    )
     from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 
     input_processor = getattr(llm, "input_processor", None)
@@ -281,7 +291,7 @@ async def _decode_media_items_for_llm(
             cls_map = {"image": ImageMediaIO, "video": VideoMediaIO, "audio": AudioMediaIO}
             io_cls = cls_map.get(mod)
             if io_cls is None:
-                raise ValueError(f"Unsupported modality for decoding: {mod!r}")
+                raise _MediaDecodeClientError(f"Unsupported modality for decoding: {mod!r}")
             mod_ovr = {
                 k.split(".", 1)[1]: v for k, v in io_overrides.items() if k.startswith(f"{mod}.")
             }
@@ -296,12 +306,23 @@ async def _decode_media_items_for_llm(
         src_kind = item.get("source_kind")
         src = item["source"]
         if src_kind in ("data", "blob") and isinstance(src, (bytes, bytearray, memoryview)):
-            decoded = await _get_io(mod).async_load_bytes(bytes(src))  # type: ignore[attr-defined]
+            try:
+                decoded = await _get_io(mod).async_load_bytes(bytes(src))  # type: ignore[attr-defined]
+            except ValueError as exc:
+                raise _MediaDecodeClientError(f"Invalid {mod} media payload: {exc}") from exc
         elif src_kind == "url" and isinstance(src, str):
-            scheme = urlparse(src).scheme.lower()
-            if scheme not in ("http", "https"):
-                raise ValueError("only http/https media URLs are permitted on engine side")
-            decoded = await _get_io(mod).async_load(src)  # type: ignore[attr-defined]
+            url_err = _validate_http_media_url(src, field_label="mm.media.url")
+            if url_err is not None:
+                raise _MediaDecodeClientError(url_err)
+            try:
+                decoded = await _get_io(mod).async_load(src)  # type: ignore[attr-defined]
+            except MediaFetchError as exc:
+                raise _MediaDecodeClientError(f"Failed to fetch {mod} media URL") from exc
+            except (ValueError, RuntimeError) as exc:
+                # media_io raises RuntimeError on SSRF / non-public IP / redirect / size-limit violations;
+                # map to a generic client error without echoing resolved internal IP details.
+                logger.warning("Rejected %s media URL during decode: %s", mod, exc)
+                raise _MediaDecodeClientError(f"Rejected or invalid {mod} media URL") from exc
         else:
             decoded = src
         mod_list = mm_data.setdefault(mod, [])
@@ -738,8 +759,8 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         self._logits_processor_registry = dict(logits_processor_registry or {})
         self._on_engine_dead = on_engine_dead
         self._on_counters_changed = on_counters_changed
-        self._allowed_kv_offload_dir = allowed_kv_offload_dir
-        self._allowed_lora_dir = allowed_lora_dir
+        self._allowed_kv_offload_dir = _normalize_optional_dir(allowed_kv_offload_dir)
+        self._allowed_lora_dir = _normalize_optional_dir(allowed_lora_dir)
 
         self._next_engine_req_id = 1
         self._iter_counter = 0
@@ -1871,6 +1892,20 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 )
                 if cancel_rows:
                     sess.enqueue_rows(cancel_rows, self._next_iter())
+        except _MediaDecodeClientError as exc:
+            if not req_state.terminal_emitted and not sess.closed:
+                req_state.terminal_emitted = True
+                err_rows = _make_synthesized_terminal_rows(
+                    finish=pb.common_pb2.FINISH_REASON_ERROR,
+                    error_info=pb.common_pb2.ErrorInfo(
+                        code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                        retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
+                        field="mm.media",
+                        message=str(exc),
+                    ),
+                )
+                if err_rows:
+                    sess.enqueue_rows(err_rows, self._next_iter())
         except (BlobQuotaExceededError, TensorDeliveryError) as exc:
             if not req_state.terminal_emitted and not sess.closed:
                 req_state.terminal_emitted = True
@@ -2233,8 +2268,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 effective_lora_dir = self._allowed_lora_dir
                 if effective_lora_dir is None and self._lora_registry is not None:
                     reg_dir = getattr(self._lora_registry, "allowed_lora_dir", None)
-                    if isinstance(reg_dir, str) and reg_dir.strip():
-                        effective_lora_dir = reg_dir
+                    effective_lora_dir = _normalize_optional_dir(reg_dir)
                 if effective_lora_dir is not None:
                     resolved_lora, lora_dir_err = _validate_contained_directory(
                         raw_lora_path,

@@ -2017,6 +2017,104 @@ def test_monotonic_handle_tracking_bounded_memory_and_duplicate_rejection() -> N
     run_async(_run())
 
 
+def test_malformed_ipv6_media_url_rejects_request_without_killing_session() -> None:
+    """Malformed IPv6 media URL returns per-request INVALID_ARGUMENT in SubmitAck and keeps session alive."""
+
+    async def _run() -> None:
+        llm = FakeLLM(multimodal=True)
+        server = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-mm-malformed-url",
+            health_check_interval_s=0,
+        )
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                stub = grpc_stubs.SessionServiceStub(ch)
+                call, _acc = await _open_session(stub)
+
+                bad_req = make_basic_request(
+                    handle=1,
+                    mm=pb.request_pb2.MultimodalInput(
+                        mode=pb.request_pb2.MULTIMODAL_MODE_MEDIA,
+                        media=[
+                            pb.request_pb2.MediaItem(
+                                modality=pb.common_pb2.MODALITY_IMAGE,
+                                url="http://[invalid",
+                            )
+                        ],
+                    ),
+                )
+                good_req = make_basic_request(handle=2, max_tokens=2, streaming=False)
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(requests=[bad_req, good_req])
+                    )
+                )
+
+                rejected: list[ProtoMessage] = []
+                done_2 = False
+                while not done_2:
+                    msg = await asyncio.wait_for(call.read(), timeout=3.0)
+                    kind = msg.WhichOneof("payload")
+                    if kind == "submit_ack":
+                        rejected.extend(msg.submit_ack.rejected)
+                    elif kind == "frame":
+                        for a in msg.frame.acks:
+                            rejected.extend(a.rejected)
+                        for row in wire_codec.decode_frame(msg.frame):
+                            if row.handle == 2 and (
+                                row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE
+                            ):
+                                done_2 = True
+
+                assert [(r.index, r.handle, r.error.code) for r in rejected] == [
+                    (0, 1, pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT),
+                ]
+                await call.done_writing()
+                assert await call.read() == grpc.aio.EOF
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_media_decode_ssrf_rejection_maps_to_invalid_argument_without_ip_echo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """media_io SSRF RuntimeError maps to ERROR_CODE_INVALID_ARGUMENT without echoing internal IP."""
+
+    async def _run() -> None:
+        from tensorrt_llm.grpc.engine.session_servicer import (
+            _decode_media_items_for_llm,
+            _MediaDecodeClientError,
+        )
+        from tensorrt_llm.inputs import media_io
+
+        async def _fake_async_load(self: object, _url: str) -> object:
+            raise RuntimeError("URL resolves to a non-public address (169.254.169.254)")
+
+        monkeypatch.setattr(media_io.ImageMediaIO, "async_load", _fake_async_load)
+        mm = types.SimpleNamespace(
+            media_items=[
+                {
+                    "modality": "image",
+                    "source_kind": "url",
+                    "source": "http://internal.example/meta.png",
+                    "uuid": None,
+                }
+            ],
+            io_options={},
+        )
+        with pytest.raises(_MediaDecodeClientError) as exc_info:
+            await _decode_media_items_for_llm(mm, FakeLLM())
+        assert "169.254.169.254" not in str(exc_info.value)
+
+    run_async(_run())
+
+
 def test_opened_sessions_receive_unpredictable_non_sequential_session_ids() -> None:
     """Opened sessions receive non-zero, non-sequential, high-entropy 64-bit session_ids."""
 
