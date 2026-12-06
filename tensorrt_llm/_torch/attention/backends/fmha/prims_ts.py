@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 import os
+import weakref
 from collections.abc import Callable
 from functools import cache
 from importlib import import_module
@@ -288,9 +289,14 @@ class PrimsTSFmha(PhasedFmha):
         # Dense MLA's quantization scales are fixed for this layer/model. PrimTS
         # takes host scalars, so read them once during eager warmup, not capture.
         self._mla_fp8_scales: tuple[float, float] | None = None
-        # Decode plans retain views into the shared workspace and are invalidated
-        # whenever its underlying allocation changes.
+        # Decode plans retain views into the shared workspace and follow its
+        # underlying allocation (_update_workspace_allocation): the allocation,
+        # its tensor, and the arguments each cached decode plan was made with
+        # (standard decode: positional and keyword arguments and scratch bytes).
         self._workspace_allocation: Optional[tuple[object, ...]] = None
+        self._workspace_ref: Optional[weakref.ref[torch.Tensor]] = None
+        self._decode_plan_args: dict[int, tuple[tuple[Any, ...], dict[str, Any], int]] = {}
+        self._mla_decode_plan_args: dict[tuple[int, int], dict[str, Any]] = {}
         # Byte range reserved for PrimTS decode scratch within the caller-owned
         # shared FMHA workspace.
         self._decode_workspace_offset_bytes: Optional[int] = None
@@ -914,7 +920,12 @@ class PrimsTSFmha(PhasedFmha):
         return sequence_lengths[:batch_size]
 
     def _update_workspace_allocation(self, workspace: torch.Tensor) -> None:
-        """Invalidate plans that retain views into a reallocated workspace."""
+        """Keep the decode plans, which retain views into the workspace, on its current allocation.
+
+        When the workspace grew in place (a later shape's preparation resized the same tensor), the cached plans
+        are made again on the new allocation, so every shape planned so far stays planned for CUDA graph capture.
+        A plan of another workspace is dropped.
+        """
 
         storage = workspace.untyped_storage()
         allocation = (
@@ -927,9 +938,28 @@ class PrimsTSFmha(PhasedFmha):
         )
         if allocation == self._workspace_allocation:
             return
+        same_workspace = self._workspace_ref is not None and self._workspace_ref() is workspace
         self._workspace_allocation = allocation
-        self._decode_wrappers.clear()
-        self._mla_decode_wrappers.clear()
+        self._workspace_ref = weakref.ref(workspace)
+        if not same_workspace:
+            self._decode_wrappers.clear()
+            self._decode_plan_args.clear()
+            self._mla_decode_wrappers.clear()
+            self._mla_decode_plan_args.clear()
+            return
+        root_bytes = workspace.reshape(-1).view(torch.uint8)
+        for batch_size, (args, kwargs, scratch_bytes) in self._decode_plan_args.items():
+            # The tail prepare_workspace reserves for this batch's scratch on the grown workspace.
+            offset = (
+                (root_bytes.numel() - scratch_bytes) // _WORKSPACE_ALIGNMENT * _WORKSPACE_ALIGNMENT
+            )
+            self._decode_wrappers[batch_size].plan(
+                *args, **kwargs, workspace_buffer=root_bytes[offset : offset + scratch_bytes]
+            )
+        for key, kwargs in self._mla_decode_plan_args.items():
+            self._mla_decode_wrappers[key].plan(
+                **kwargs, workspace_buffer=root_bytes, zero_empty_rows=False
+            )
 
     def _get_or_plan_context_wrapper(
         self,
@@ -1010,7 +1040,7 @@ class PrimsTSFmha(PhasedFmha):
         from tensorrt_llm._torch.attention.backends.prims_ts.decode import BatchDecodePagedTSWrapper
 
         wrapper = BatchDecodePagedTSWrapper(kv_layout="HND")
-        wrapper.plan(
+        args = (
             workspace_buffer.device,
             batch_size,
             num_qo_heads,
@@ -1018,6 +1048,8 @@ class PrimsTSFmha(PhasedFmha):
             head_dim,
             page_size,
             max_kv_len,
+        )
+        kwargs = dict(
             max_q_len=seq_len_q,
             packed_query=False,
             q_dtype=q_dtype,
@@ -1025,11 +1057,12 @@ class PrimsTSFmha(PhasedFmha):
             out_dtype=output_dtype,
             mask_type=mask_type,
             window_left=window_left,
-            workspace_buffer=workspace_buffer,
             softmax_scale=softmax_scale,
             output_scale=output_scale,
         )
+        wrapper.plan(*args, **kwargs, workspace_buffer=workspace_buffer)
         self._decode_wrappers[batch_size] = wrapper
+        self._decode_plan_args[batch_size] = (args, kwargs, workspace_buffer.numel())
         return wrapper
 
     def _get_or_plan_mla_decode_wrapper(
@@ -1088,6 +1121,7 @@ class PrimsTSFmha(PhasedFmha):
         wrapper.plan(**plan_kwargs, workspace_buffer=workspace_buffer, zero_empty_rows=False)
         self._mla_decode_plan_profiles.add(_MlaDecodePlan(**plan_kwargs))
         self._mla_decode_wrappers[key] = wrapper
+        self._mla_decode_plan_args[key] = plan_kwargs
         return wrapper
 
     @staticmethod
@@ -1326,6 +1360,7 @@ class PrimsTSFmha(PhasedFmha):
             if self._mla_decode_plan_capacity != max_seq_len:
                 if self._mla_decode_plan_capacity is not None:
                     self._mla_decode_wrappers.clear()
+                    self._mla_decode_plan_args.clear()
                     self._mla_decode_plan_profiles.clear()
                 self._mla_decode_plan_capacity = max_seq_len
 

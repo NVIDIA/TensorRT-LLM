@@ -2177,6 +2177,44 @@ def test_workspace_allocation_change_invalidates_only_workspace_bound_wrappers()
     assert fmha._mla_decode_wrappers == {}
 
 
+def test_workspace_grown_in_place_replans_the_cached_decode_plans() -> None:
+    """A workspace grown in place (a later CUDA-graph warmup shape's preparation
+    resized the same tensor) keeps every cached decode plan: each is made again
+    on the new allocation, a standard decode's at the tail its batch reserves.
+    Capture then finds each shape the warmup-only pass planned."""
+    attn = _Attention()
+    fmha = PrimsTSFmha(attn)
+    workspace = torch.empty(256, dtype=torch.uint8)
+    fmha._update_workspace_allocation(workspace)
+    decode, mla = Mock(), Mock()
+    fmha._decode_wrappers[4] = decode
+    fmha._decode_plan_args[4] = (("cuda", 4), {"max_q_len": 1}, 64)
+    fmha._mla_decode_wrappers[(4, 1)] = mla
+    fmha._mla_decode_plan_args[(4, 1)] = {"batch_size": 4}
+
+    fmha._update_workspace_allocation(workspace)
+    decode.plan.assert_not_called()
+    mla.plan.assert_not_called()
+
+    workspace.resize_(1000)
+    fmha._update_workspace_allocation(workspace)
+
+    decode.plan.assert_called_once()
+    assert decode.plan.call_args.args == ("cuda", 4)
+    kwargs = dict(decode.plan.call_args.kwargs)
+    scratch = kwargs.pop("workspace_buffer")
+    assert kwargs == {"max_q_len": 1}
+    assert scratch.numel() == 64
+    assert scratch.data_ptr() == workspace.data_ptr() + (1000 - 64) // 32 * 32
+    mla.plan.assert_called_once()
+    kwargs = dict(mla.plan.call_args.kwargs)
+    root = kwargs.pop("workspace_buffer")
+    assert kwargs == {"batch_size": 4, "zero_empty_rows": False}
+    assert (root.data_ptr(), root.numel()) == (workspace.data_ptr(), 1000)
+    assert fmha._decode_wrappers == {4: decode}
+    assert fmha._mla_decode_wrappers == {(4, 1): mla}
+
+
 def _get_test_mla_wrapper(
     fmha: PrimsTSFmha,
     block_tables: torch.Tensor,
