@@ -1,14 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import json
 import secrets
 import string
 import uuid
 from functools import lru_cache, partial
 from pathlib import Path
-from typing import (Any, Callable, Coroutine, Dict, Iterable, List, Literal,
-                    Optional, Tuple, TypeAlias, TypedDict, Union, cast)
+from typing import (Any, Awaitable, Callable, Coroutine, Dict, Iterable, List,
+                    Literal, Optional, Tuple, TypeAlias, TypedDict, Union, cast)
 
 from openai.types.chat import (ChatCompletionContentPartImageParam,
                                ChatCompletionContentPartInputAudioParam)
@@ -598,6 +599,44 @@ def parse_chat_messages_coroutines(
                     if resolve_media else mm_data_tracker.discard_all_async())
     return (conversation, mm_coroutine, mm_placeholder_counts,
             mm_data_tracker.item_order())
+
+
+def conversation_media(
+        conversation: List[ConversationMessage]) -> List[MultimodalData]:
+    """The media items of a parsed conversation, in message order."""
+    return [
+        item for message in conversation for item in message.get("media") or ()
+    ]
+
+
+def close_media_loads(conversation: List[ConversationMessage],
+                      mm_coroutine: Awaitable[Any]) -> None:
+    """Close the media loads of a parsed request before any has started.
+
+    For a caller that rejects the request without awaiting `mm_coroutine`.
+    Each item's load is a coroutine that only `mm_coroutine` starts, so
+    closing them loads and decodes nothing, and Python reports none of them
+    as never awaited.
+    """
+    if asyncio.iscoroutine(mm_coroutine):
+        mm_coroutine.close()
+    for item in conversation_media(conversation):
+        if asyncio.iscoroutine(item["data"]):
+            item["data"].close()
+
+
+def reject_mixed_media(conversation: List[ConversationMessage],
+                       mm_coroutine: Awaitable[Any]) -> None:
+    """Reject raw media mixed with embeddings before loading either."""
+    is_embedding = {
+        item["is_embedding"]
+        for item in conversation_media(conversation)
+    }
+    if is_embedding == {True, False}:
+        close_media_loads(conversation, mm_coroutine)
+        raise ValueError(
+            "Passing 'multi_modal_data' and 'multi_modal_embeddings' at the same time is not supported."
+        )
 
 
 def make_tool_call_id(id_type: str = "random", func_name=None, idx=None):

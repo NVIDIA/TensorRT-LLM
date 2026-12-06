@@ -26,7 +26,7 @@ The engine is stubbed, so what these tests read is the prompt dict as it leaves
 import base64
 import io
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import torch
@@ -223,3 +223,71 @@ def test_aggregated_request_keeps_media(route_client, media_kind):
     prompt = _post(route_client, media_kind, None)
 
     assert prompt[prompt_key]
+
+
+class _MistralNativeModelConfig(_StubModelConfig):
+    """A model whose chat renderer needs the loaded media."""
+
+    model_type = "mistral_common"
+
+
+@pytest.mark.parametrize(
+    "route, model_config, make_parts, prompt_token_ids, error",
+    [
+        pytest.param(
+            "/v1/chat/completions",
+            _StubModelConfig,
+            [_image_url_part, _image_embeds_part],
+            RELAYED_TOKEN_IDS,
+            "at the same time is not supported",
+            id="mixed",
+        ),
+        pytest.param(
+            "/v1/responses",
+            _StubModelConfig,
+            [_image_url_part, _image_embeds_part],
+            None,
+            "at the same time is not supported",
+            id="responses-mixed",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            _MistralNativeModelConfig,
+            [_image_embeds_part],
+            None,
+            "renders its prompt from the loaded media",
+            id="rendered-from-media",
+        ),
+    ],
+)
+def test_refused_media_is_rejected_before_any_is_loaded(
+    tmp_path, route, model_config, make_parts, prompt_token_ids, error
+):
+    """A request a route refuses for its media loads and decodes none of it."""
+    generate_async = Mock()
+    server = make_stub_openai_server(tmp_path, MODEL, model_config(), generate_async)
+    app = FastAPI()
+    app.add_api_route("/v1/chat/completions", server.openai_chat, methods=["POST"])
+    app.add_api_route("/v1/responses", server.openai_responses, methods=["POST"])
+    content = [{"type": "text", "text": "Describe the image."}]
+    message = {"role": "user", "content": content + [make() for make in make_parts]}
+    if route == "/v1/responses":
+        # This route looks up the chat template before it renders and loads the media.
+        server.chat_template = "{% for m in messages %}{{ m['content'] }}{% endfor %}"
+        body = {"model": MODEL, "input": [message]}
+    else:
+        body = {"model": MODEL, "messages": [message], "max_tokens": 4}
+    if prompt_token_ids is not None:
+        body["prompt_token_ids"] = prompt_token_ids
+
+    with (
+        patch("tensorrt_llm.serve.chat_utils._load_request_media") as load,
+        patch("tensorrt_llm.serve.chat_utils.async_load_base64_tensor") as decode,
+    ):
+        response = TestClient(app).post(route, json=body)
+
+    assert response.status_code == 400, response.text
+    assert error in response.text
+    load.assert_not_awaited()
+    decode.assert_not_awaited()
+    generate_async.assert_not_called()
