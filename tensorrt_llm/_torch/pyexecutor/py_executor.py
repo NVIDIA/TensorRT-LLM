@@ -144,8 +144,7 @@ from .kv_cache_stats import (ConversationActivityStats,
 from .llm_request import (ATTENTION_DP_DUMMY_REQUEST_ID, REQUEST_TYPE_MAPPING,
                           ExecutorRequest, LlmRequest, LlmRequestState,
                           LlmResponse, MultimodalEncoderRequestError,
-                          get_draft_token_length, get_mm_context_chunk_start,
-                          get_mm_items_for_chunk, get_mm_pending_items,
+                          get_draft_token_length, get_mm_pending_items,
                           initialize_multimodal_encoder_request,
                           is_mm_context_chunk_ready,
                           needs_multimodal_item_encoding,
@@ -170,9 +169,9 @@ from .sampler import (AsyncWorkerMixin, Sampler, SamplerEvent, SampleState,
                       SampleStateTensors)
 from .sampler.sampler_common import SampleType
 from .sampler.sampler_features import first_stop_reason
-from .scheduler import (RequestScheduler, ScheduledRequests,
-                        SerializableSchedulerOutput, WaitingQueue,
-                        create_waiting_queue)
+from .scheduler import (MultimodalScheduler, RequestScheduler,
+                        ScheduledRequests, SerializableSchedulerOutput,
+                        WaitingQueue, create_waiting_queue)
 from .scheduler.adp_router import (ADPRouter, RankIterStatsPayload, RankState,
                                    count_retiring_requests, is_retiring_request)
 from .scheduler.ctx_decoder_batch import (CtxDecoderBatcher,
@@ -10841,7 +10840,8 @@ class PyExecutor:
             new_requests: List[RequestQueueItem]) -> List[RequestQueueItem]:
         """Apply MM encoder item/token budgets to capacity-admitted requests.
 
-        Active requests consume this iteration's encoder budget first.
+        Active requests in local prefill consume this iteration's budget first.
+        Queued generation-only requests use no encoder capacity.
         Chunked DEFAULT scheduling charges only the current chunk; EAGER
         also charges future items. New requests preserve waiting-queue FCFS
         order: once the head cannot make encoder progress, later requests
@@ -10864,23 +10864,14 @@ class PyExecutor:
                 progressed = True
             return progressed
 
+        assert isinstance(self.scheduler, MultimodalScheduler)
+        chunk_unit = (None if self.scheduler.prepares_future_items else
+                      self.scheduler.context_chunk_unit_size)
         for request in self.active_requests:
             state = request.py_mm_encoder_state
             if state is None:
                 continue
-            if (self.scheduler.context_chunk_unit_size is not None
-                    and not self.scheduler.prepares_future_items):
-                begin = get_mm_context_chunk_start(request)
-                # A completed chunk resets its size before the next scheduling pass.
-                chunk_size = (request.context_chunk_size
-                              or self.scheduler.context_chunk_unit_size)
-                pending_item_indices = [
-                    item_idx for item_idx in get_mm_items_for_chunk(
-                        request, begin, begin + chunk_size)
-                    if not state.item_ready[item_idx]
-                ]
-            else:
-                pending_item_indices = get_mm_pending_items(request)
+            pending_item_indices = get_mm_pending_items(request, chunk_unit)
             if pending_item_indices:
                 consume_pending(state.encoder_token_lengths,
                                 pending_item_indices)
@@ -10892,7 +10883,11 @@ class PyExecutor:
             if blocked:
                 deferred.append(queue_item)
                 continue
-            mm_data = getattr(queue_item.request, "py_multimodal_data", None)
+            if (queue_item.request is None or queue_item.request.request_type
+                    == RequestType.REQUEST_TYPE_GENERATION_ONLY):
+                admitted.append(queue_item)
+                continue
+            mm_data = queue_item.request.py_multimodal_data
             try:
                 item_metadata = (get_multimodal_item_metadata(mm_data)
                                  if isinstance(mm_data, dict) else None)
