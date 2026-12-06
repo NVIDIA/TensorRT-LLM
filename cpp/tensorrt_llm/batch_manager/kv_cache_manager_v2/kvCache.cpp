@@ -2840,12 +2840,14 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
                 existingPage = nullptr;
             }
             bool isLocked = std::holds_alternative<SharedPageLock>(bp);
+            auto const& storage = mManager->storage();
             if (existingPage != nullptr && existingPage->cacheLevel != kHotLevel
-                && mManager->storage().hasRemoteLevel())
+                && (storage.hasRemoteLevel()
+                    || (existingPage->cacheLevel != storage.readInPlaceLevel()
+                        && storage.lockLevel(*existingPage) != kHotLevel)))
             {
-                // The tree's copy is cold and ours, with the same tokens, is on the GPU: ours supersedes it. Moving the
-                // copy back would read it and take a GPU slot whose eviction can reach the remote level, synchronous
-                // transfers either way. A request still holding the cold copy keeps it until it lets go.
+                // Keep the recomputed page. Restoring the old copy could need a slot in a full read-in-place
+                // pool or trigger remote I/O. Other requests retain their references to the old copy.
                 if (auto* lock = std::get_if<SharedPageLock>(&bp))
                 {
                     auto up = dynamicPointerCast<UncommittedPage>(lock->page());

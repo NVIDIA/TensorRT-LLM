@@ -214,6 +214,37 @@ def test_a_page_that_falls_through_a_full_gpu_lo_is_booked_as_such() -> None:
         _close(manager, reader, filler)
 
 
+def test_commit_recomputed_suffix_with_full_read_in_place_pool() -> None:
+    tiers = [
+        GpuCacheTierConfig(quota=8 * PAGE_BYTES),
+        GpuCacheTierConfig(quota=2 * LOW_PAGE_BYTES),
+        HostCacheTierConfig(quota=8 * LOW_PAGE_BYTES),
+    ]
+    cells = [(0, 1, TransitionKind.BOTH), (0, 2, TransitionKind.ALGORITHM)]
+    manager = _manager(tiers, [HIGH, LOW, LOW], cells)
+    stream = torch.cuda.Stream()
+    first = reader = None
+    try:
+        prompt = list(range(3 * TOKENS_PER_BLOCK))
+        first = _committed(manager, stream, prompt, reuse=True)
+        first.suspend()
+        assert manager.transfer_blocks([first], [[0, 1, 2]], 2) == [[MOVED] * 3]
+
+        # The reused prefix pins both low GPU slots. The suffix was recomputed in a hot slot.
+        prefix = 2 * TOKENS_PER_BLOCK
+        reader = manager.create_kv_cache(ReuseScope(), prompt[:prefix])
+        assert reader.resume(stream.cuda_stream) and reader.resize(len(prompt))
+        assert reader.get_page_info(0)["level"].tolist() == [1, 1, 0]
+        hot_slot = reader.get_base_page_indices(0)[2]
+        reader.commit(prompt[prefix:])
+        matched, info = _tree(manager, prompt)
+        assert matched == len(prompt) and info["level"].tolist() == [1, 1, 0]
+        assert info["slot"][2] == hot_slot
+        assert first.get_page_info(0)["level"][2] == 2
+    finally:
+        _close(manager, reader, first)
+
+
 def test_a_layer_group_without_slots_in_gpu_lo_leaves_the_gpu_as_it_is() -> None:
     """Cold page without re-quantization with a high-precision host level.
 
