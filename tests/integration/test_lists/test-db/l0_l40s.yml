@@ -15,6 +15,14 @@ l0_l40s:
       stage: pre_merge
       backend: pytorch
   tests:
+  - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_without_pre_quant_scale
+  - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_undeclared_pre_quant_scale
+  - unittest/_torch/moe/test_moe_module.py::test_cutlass_w4a8_sharded_vanilla_scales
+  - unittest/_torch/moe/test_moe_module.py::test_vanilla_w4a8_without_pre_quant_scale
+  - unittest/_torch/modules/test_linear_uneven_tp.py::TestW4A8AWQMLP::test_optional_pre_quant_scale
+  - unittest/_torch/modules/test_linear_uneven_tp.py::TestW4A8AWQMLP::test_required_pre_quant_scale
+  - unittest/_torch/modules/test_linear_uneven_tp.py::TestW4A8AWQMLP::test_fused_pre_quant_scale_reload
+  - unittest/_torch/modules/test_linear_uneven_tp.py::TestW4A8AWQMLP::test_fp32_group_scale_normalization
   # ------------- PyTorch tests ---------------
   # Multimodal modeling tests
   - unittest/_torch/modeling/test_modeling_siglip.py

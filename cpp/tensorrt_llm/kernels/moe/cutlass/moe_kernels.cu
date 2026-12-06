@@ -4147,13 +4147,24 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, Enab
 
         if (!use_ampere_activation_fusion)
         {
-            using GatedActOutputType = std::conditional_t<use_w4afp8, BackBoneType, T>;
             bool const use_per_expert_act_scale
                 = Self::useAwq(quant_params) ? quant_params.groupwise.fc2.use_per_expert_act_scale : false;
-            doGatedActivation<GatedActOutputType, UnfusedGemmOutputType>(reinterpret_cast<GatedActOutputType*>(output),
-                static_cast<UnfusedGemmOutputType const*>(intermediate_result), expert_first_token_offset, inter_size,
-                expanded_num_rows, num_experts_per_node, fc1_activation_type, stream, use_per_expert_act_scale,
-                static_cast<UnfusedGemmOutputType const*>(fc2_prequant_scale));
+            if (fc2_prequant_scale)
+            {
+                doGatedActivation<T, UnfusedGemmOutputType>(output,
+                    static_cast<UnfusedGemmOutputType const*>(intermediate_result), expert_first_token_offset,
+                    inter_size, expanded_num_rows, num_experts_per_node, fc1_activation_type, stream,
+                    use_per_expert_act_scale, static_cast<UnfusedGemmOutputType const*>(fc2_prequant_scale));
+            }
+            else
+            {
+                using GatedActOutputType = std::conditional_t<use_w4afp8, BackBoneType, T>;
+                doGatedActivation<GatedActOutputType, UnfusedGemmOutputType>(
+                    reinterpret_cast<GatedActOutputType*>(output),
+                    static_cast<UnfusedGemmOutputType const*>(intermediate_result), expert_first_token_offset,
+                    inter_size, expanded_num_rows, num_experts_per_node, fc1_activation_type, stream,
+                    use_per_expert_act_scale, nullptr);
+            }
 
             sync_check_cuda_error(stream);
         }

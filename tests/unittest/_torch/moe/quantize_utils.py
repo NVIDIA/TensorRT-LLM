@@ -2903,6 +2903,7 @@ class W4A8AWQRefGatedMLPFusedMoE(nn.Module):
         bias=False,
         weight_loading_mode: MoEWeightLoadingMode = MoEWeightLoadingMode.W4A8_CUSTOM,
         scaling_group_size: int = 128,
+        fuse_swiglu_quantization: bool = True,
     ):
         super().__init__()
         self.num_experts = num_experts
@@ -2913,6 +2914,7 @@ class W4A8AWQRefGatedMLPFusedMoE(nn.Module):
         self.bias = bias
         self.weight_loading_mode = weight_loading_mode
         self.scaling_group_size = scaling_group_size
+        self.fuse_swiglu_quantization = fuse_swiglu_quantization
         # Store raw quantized weights for forward computation
         self.weights = None
 
@@ -2921,7 +2923,7 @@ class W4A8AWQRefGatedMLPFusedMoE(nn.Module):
         unpacker = torch.ops.trtllm.unpack_int4_packed_tensor_to_int8
         # ModelOpt W4A8 packs pairs of 4b weights in the output dimension into one 8b element.
         if self.weight_loading_mode == MoEWeightLoadingMode.VANILLA:
-            return unpacker(weight.T.contiguous()).cuda()
+            return unpacker(weight.T.contiguous().view(torch.int8)).cuda()
         # The custom W4A8 quantization script packs pairs of 4b weight in the input dimension.
         else:
             return unpacker(weight.contiguous()).T.contiguous().cuda()
@@ -2949,17 +2951,40 @@ class W4A8AWQRefGatedMLPFusedMoE(nn.Module):
         3. Dequantize weight using weight_scale
         4. Compute matmul and scale output
         """
-        # Step 1: Apply pre_quant_scale (AWQ smoothing) if present
-        if pre_quant_scale is not None:
-            act = act * pre_quant_scale
+        sm89 = get_sm_version() == 89
+        if sm89:
+            inv_scale = input_scale.float().reciprocal()
+            if self.fuse_swiglu_quantization:
+                if pre_quant_scale is not None:
+                    inv_scale = pre_quant_scale.to(self.dtype).float() * inv_scale
+                act = act * inv_scale.to(self.dtype)
+            else:
+                if pre_quant_scale is not None:
+                    act = act * pre_quant_scale.to(self.dtype)
+                act = (
+                    act.float() * inv_scale
+                    if self.dtype == torch.bfloat16
+                    else act.float() / input_scale.float()
+                )
+        else:
+            if pre_quant_scale is not None:
+                act = act * pre_quant_scale
+            inv_scale = (1.0 / input_scale).to(self.dtype)
+            act = act * inv_scale
 
-        # Step 2: Quantize activation to FP8 and dequantize back (Q/DQ simulation)
-        # The kernel applies the reciprocal scale in fp16 precision (expandInputRowsKernel
-        # PRE_QUANT_AWQ path: frag_elems[e] * prequant_scales[...] where both are fp16),
-        # then converts to fp8 via arrayConvert. Match this by computing the reciprocal
-        # in fp16 and multiplying instead of dividing in fp32.
-        inv_scale = (1.0 / input_scale).to(self.dtype)
-        act = torch.clamp((act * inv_scale), -448.0, 448.0).to(torch.float8_e4m3fn).to(self.dtype)
+        act = torch.clamp(act, -448.0, 448.0).to(torch.float8_e4m3fn).to(self.dtype)
+
+        if sm89:
+            normalized_scale = weight_scale.float()
+            output_scale = input_scale.float()
+            if weight_scale_2 is not None:
+                normalized_scale = normalized_scale / weight_scale_2.float()
+                output_scale = output_scale * weight_scale_2.float()
+            normalized_scale = normalized_scale.half().repeat_interleave(
+                self.scaling_group_size, dim=0
+            )
+            quantized_weight = (weight.half() * normalized_scale).to(torch.float8_e4m3fn).float()
+            return (torch.matmul(act.float(), quantized_weight) * output_scale).to(self.dtype)
 
         # Step 3: Dequantize weight
         weight = (
@@ -3071,7 +3096,12 @@ class W4A8AWQRefGatedMLPFusedMoE(nn.Module):
             # The kernel computes SwiGLU in float32 (doActivationKernel uses
             # ComputeElem = Array<float, N>), so match that precision here.
             fc1, gate = fc1.chunk(2, dim=-1)
-            fc1 = (fc1.float() * F.silu(gate.float())).to(fc1.dtype)
+            activated_fc1 = fc1.float() * F.silu(gate.float())
+            fc1 = (
+                activated_fc1
+                if self.fuse_swiglu_quantization and get_sm_version() == 89
+                else activated_fc1.to(fc1.dtype)
+            )
 
             # Forward pass: down_proj (fc2)
             fc2 = self._process_layer(
