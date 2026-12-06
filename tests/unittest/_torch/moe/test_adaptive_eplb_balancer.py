@@ -1400,6 +1400,66 @@ def test_a_failed_launch_host_part_raises_on_every_rank_before_any_enters_the_ex
     )
 
 
+@pytest.mark.parametrize("failure", [10, 19])  # a timed launch of the first pass; of the second
+def test_a_timed_launch_that_cannot_be_prepared_after_the_probes_stops_every_rank_there(
+    monkeypatch, failure
+):
+    """Every launch of the MegaMoE timing loop, in every pass, votes its host part before its
+    kernel: a host part that fails on one rank after the probes passed fails every rank there,
+    none waiting in the kernel's exchange alone."""
+    from tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_cute_dsl import (
+        TrtllmCutedslMegaMoeNvfp4Impl as MegaMoE,
+    )
+
+    exchange, event = Barrier(2, timeout=5), SimpleNamespace(record=lambda: None)
+    event.elapsed_time = lambda other: 1.0
+    for name, stub in (("synchronize", lambda *a: None), ("_sleep", lambda c: None)):
+        monkeypatch.setattr(torch.cuda, name, stub)
+    monkeypatch.setattr(torch.cuda, "Event", lambda enable_timing=False: event)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    class Backend:
+        slot_id_dtype = torch.int32
+
+        def __init__(self, rank):
+            self.rank, self.hosts, self.kernels = rank, 0, 0
+
+        def max_sm_clock_mhz(self):
+            return 1000
+
+        def prepare_time_decode_steps(self, tokens, mhz):
+            def launch(step, agree=None):
+                self.hosts += 1
+                error = (
+                    MemoryError("quantize_input")
+                    if (self.rank, self.hosts) == (1, failure)
+                    else None
+                )
+                if agree is not None:
+                    agree(error)
+                if error is not None:
+                    raise error
+                exchange.wait()
+                self.kernels += 1
+
+            return lambda steps, **kw: MegaMoE._time_decode_launches(
+                launch, steps, sm_clock_mhz=mhz, **kw
+            )
+
+    backends = [Backend(0), Backend(1)]
+
+    def run(rank, gather):
+        timer = calibrate.LiveTimer(
+            backends[rank], rank, 4, SimpleNamespace(reps=2, warmup=1, iters=2), gather
+        )
+        timer.device = torch.device("cpu")
+        return timer.designs(1, 1, np.array([[[1, 0, 0], [1, 0, 0]]] * 2))
+
+    results, votes = _two_ranks(run)
+    assert not exchange.broken and results[0] == results[1], results
+    assert results[0].startswith("AgreedFailure") and backends[0].kernels == backends[1].kernels
+
+
 def _fit_settings():
     return calibrate.Settings(designs=32, fixed_designs=4, reps=3, iters=1, warmup=0, holdout_z=3.0)
 

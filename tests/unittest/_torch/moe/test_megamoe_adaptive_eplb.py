@@ -185,6 +185,17 @@ def test_the_token_tile_is_the_mma_n_times_the_cluster_n(tactic_name, bucket, ro
     assert op.megamoe_token_tile_rows(tactic) == rows == tactic[0][1] * tactic[1][1]
 
 
+def test_kimi_k31_buckets_take_their_tuned_token_tiles():
+    """Kimi K3.1 EP16 (the replica-slot geometry resolves to the home tactic): bucket 512 runs the N256
+    tactic (256 token rows), bucket 128 the generation-phase N128 default (128 token rows)."""
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    for bucket, rows in ((512, 256), (128, 128)):
+        key = op._sm107_kimi_k3_problem_key(16, bucket, 60)
+        tactic = op._sm107_genphase_shape_tactic(key) or op._SM107_GENPHASE_TACTICS[bucket]
+        assert op.megamoe_token_tile_rows(op._unpack_tactic(tactic)) == rows
+
+
 def test_an_adaptive_route_launch_builds_its_dsl_scalars_once():
     """An adaptive route launch's DSL scalars are made once per value, not per launch: a layer
     launches with the same device addresses and few row counts."""

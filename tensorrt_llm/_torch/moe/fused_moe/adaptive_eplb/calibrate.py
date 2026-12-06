@@ -491,11 +491,14 @@ class LiveTimer:
         if why is not None:
             self._agree(why)  # the vote of the peers' first probe
         for rep, (order, ordered_steps) in enumerate(passes):
-            probes = dict(agree=agree, probes=[ordered_steps[0], *kinds]) if rep == 0 else {}
+            # Every launch of every pass votes its host part (outside the timed interval).
+            probes = dict(probes=[ordered_steps[0], *kinds]) if rep == 0 else {}
             # A local failure after the launches (reading the events) is this pass's gather entry,
             # so every rank raises at the same gather instead of posting different collectives.
             try:
-                mine = time_steps(ordered_steps, warmup=s.warmup, iters=s.iters, **probes)
+                mine = time_steps(
+                    ordered_steps, warmup=s.warmup, iters=s.iters, agree=agree, **probes
+                )
             except AgreedFailure:
                 raise  # every rank raised it at the same probe
             except Exception as error:  # noqa: BLE001 - all EP ranks must see it

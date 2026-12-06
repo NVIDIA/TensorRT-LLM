@@ -1514,8 +1514,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             launch(step, agree)
         torch.cuda.synchronize()
         start = time.perf_counter()
-        for _ in range(warmup + iters):
-            launch(steps[0])
+        for _ in range(warmup + iters):  # these and the timed launches vote too, outside the events
+            launch(steps[0], agree)
         host_us = (time.perf_counter() - start) * 1e6 / (warmup + iters)
         torch.cuda.synchronize()
         # Twice the enqueue time at the highest clock: the launches queue up behind the sleep.
@@ -1526,10 +1526,10 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             end_event = torch.cuda.Event(enable_timing=True)
             torch.cuda._sleep(cycles)
             for _ in range(warmup):
-                launch(step)
+                launch(step, agree)
             start_event.record()
             for _ in range(iters):
-                launch(step)
+                launch(step, agree)
             end_event.record()
             events.append((start_event, end_event))
         torch.cuda.synchronize()

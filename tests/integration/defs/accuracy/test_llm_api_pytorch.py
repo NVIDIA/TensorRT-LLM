@@ -2721,28 +2721,43 @@ def _adaptive_eplb_decode_burst(llm):
 
 def _assert_adaptive_eplb_installed(test_name,
                                     stats,
+                                    ranks,
                                     *,
                                     require_install: bool = False):
-    # The balancer reports its counters in the iteration statistics: the
-    # balancer must still run at the last iteration with completed windows and
-    # decisions. Below 32 rows per expert per decode step (see the README's
-    # "When to turn it on" table: DEP4 at batch 64 routes 24 rows/expert on
-    # DSpark-5 and 16 on MTP-3; Kimi K3.1 DEP16 at batch 12 routes 27.4), the
-    # calibrated time model can retain the home layout with ``no_payback`` on
-    # natural prompts (4-GPU skewed-load installation, routing and CUDA graph
-    # replay are gated by ``test_megamoe_adaptive_route_e2e.py``); wide-EP runs
-    # at >=64 rows/expert pass ``require_install=True``.
-    samples = [s.get("moeLoadBalancerStats") for s in stats]
-    last = next((sample for sample in reversed(samples) if sample), {})
-    enabled = last.get("enabled")
-    windows = last.get("windows", 0)
-    decisions = last.get("decisions", 0)
-    installs = last.get("installs", 0)
-    assert enabled == 1, f"{test_name}: adaptive EPLB is not on: {last}"
-    assert windows > 0, f"{test_name}: no statistics window closed: {last}"
-    assert decisions > 0, f"{test_name}: no balancer decision recorded: {last}"
-    if require_install:
-        assert installs > 0, f"{test_name}: no layout installed: {last}"
+    # The balancer reports its counters in the iteration statistics: on every
+    # attention-DP rank (``0..ranks-1``, as a rank can stop before its peers
+    # see it; idle rows carry no counters) the balancer must still run at the
+    # last iteration with completed windows and decisions. Below 32 rows per
+    # expert per decode step (see the README's "When to turn it on" table: DEP4
+    # at batch 64 routes 24 rows/expert on DSpark-5 and 16 on MTP-3; Kimi K3.1
+    # DEP16 at batch 12 routes 27.4), the calibrated time model can retain the
+    # home layout with ``no_payback`` on natural prompts (4-GPU skewed-load
+    # installation, routing and CUDA graph replay are gated by
+    # ``test_megamoe_adaptive_route_e2e.py``); wide-EP runs at >=64 rows/expert
+    # pass ``require_install=True``.
+    latest = {}
+    for s in stats:
+        sample = s.get("moeLoadBalancerStats")
+        if sample:
+            latest[s.get("attentionDpRank")] = sample
+    missing = sorted(set(range(ranks)) - set(latest))
+    assert not missing, (
+        f"{test_name}: no adaptive EPLB statistics from attention DP ranks"
+        f" {missing}")
+    for rank, last in sorted(latest.items(), key=lambda item: str(item[0])):
+        enabled = last.get("enabled")
+        windows = last.get("windows", 0)
+        decisions = last.get("decisions", 0)
+        installs = last.get("installs", 0)
+        assert enabled == 1, (
+            f"{test_name}: adaptive EPLB is not on (rank {rank}): {last}")
+        assert windows > 0, (
+            f"{test_name}: no statistics window closed (rank {rank}): {last}")
+        assert decisions > 0, (
+            f"{test_name}: no balancer decision recorded (rank {rank}): {last}")
+        if require_install:
+            assert installs > 0, (
+                f"{test_name}: no layout installed (rank {rank}): {last}")
 
 
 MEGAMOE_CUTEDSL_TACTIC = "cutedsl.mega_moe"
@@ -2821,6 +2836,7 @@ def _gsm8k_dep4_megamoe_cutedsl(model_name,
             _print_adaptive_eplb_trace("eval", stats)
             _assert_adaptive_eplb_installed(acceptance_key,
                                             stats,
+                                            ep_size,
                                             require_install=ep_size >= 16)
 
 
