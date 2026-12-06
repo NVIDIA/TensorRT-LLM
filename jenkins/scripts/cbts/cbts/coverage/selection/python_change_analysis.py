@@ -18,7 +18,9 @@ from __future__ import annotations
 import ast
 import sys
 import textwrap
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 
 @dataclass
@@ -56,7 +58,7 @@ class PythonChangeFacts:
     new_class_bindings: set[str] = field(default_factory=set)
 
 
-def _substatements(node: ast.stmt):
+def substatements(node: ast.stmt):
     """Yield direct sub-statements of a compound statement (no new scope)."""
     for field_name in ("body", "orelse", "finalbody"):
         yield from getattr(node, field_name, None) or []
@@ -64,6 +66,15 @@ def _substatements(node: ast.stmt):
         yield from handler.body
     for case in getattr(node, "cases", None) or []:
         yield from case.body
+
+
+@lru_cache(maxsize=512)
+def _parsed_scopes(source: str) -> tuple[ast.Module, tuple[_Scope, ...]] | None:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    return tree, tuple(_collect_scopes(tree))
 
 
 def _collect_scopes(tree: ast.Module) -> list[_Scope]:
@@ -78,14 +89,21 @@ def _collect_scopes(tree: ast.Module) -> list[_Scope]:
                 # Every def/class owns its own body, closures included: the collector
                 # records a named closure under its own full qualname.
                 scopes.append(
-                    _Scope(qual, sig_start, body_start, node.end_lineno, qual, enclosing_attr)
+                    _Scope(
+                        qual,
+                        sig_start,
+                        body_start,
+                        node.end_lineno,
+                        qual,
+                        enclosing_attr,
+                    )
                 )
                 if isinstance(node, ast.ClassDef):
                     walk(node.body, qual + ".", qual)
                 else:
                     walk(node.body, qual + ".<locals>.", qual)
             else:
-                subs = list(_substatements(node))
+                subs = list(substatements(node))
                 if subs:
                     walk(subs, prefix, enclosing_attr)
 
@@ -93,7 +111,7 @@ def _collect_scopes(tree: ast.Module) -> list[_Scope]:
     return scopes
 
 
-def _innermost(line: int, scopes: list[_Scope]) -> _Scope | None:
+def _innermost(line: int, scopes: Sequence[_Scope]) -> _Scope | None:
     best: _Scope | None = None
     for s in scopes:
         if s.sig_start <= line <= s.body_end and (best is None or s.sig_start > best.sig_start):
@@ -101,7 +119,7 @@ def _innermost(line: int, scopes: list[_Scope]) -> _Scope | None:
     return best
 
 
-def _attribute(line: int, scopes: list[_Scope]) -> str:
+def _attribute(line: int, scopes: Sequence[_Scope]) -> str:
     best = _innermost(line, scopes)
     if best is None:
         return "<module>"
@@ -110,11 +128,10 @@ def _attribute(line: int, scopes: list[_Scope]) -> str:
 
 def qualnames_for_lines(source: str, lines: set[int]) -> tuple[set[str], bool]:
     """Return (qualnames, ok); ok=False when the source cannot be parsed."""
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
+    parsed = _parsed_scopes(source)
+    if parsed is None:
         return set(), False
-    scopes = _collect_scopes(tree)
+    _, scopes = parsed
     return {_attribute(ln, scopes) for ln in lines}, True
 
 
@@ -132,7 +149,7 @@ def import_executed_qualnames(source: str) -> set[str]:
                 else:
                     walk(node.body, qual + ".<locals>.")
             else:
-                walk(list(_substatements(node)), prefix)
+                walk(list(substatements(node)), prefix)
 
     try:
         walk(ast.parse(source).body, "")
@@ -757,7 +774,10 @@ def _safe_signature_addition(
         old_node.returns is None
         and node.returns is not None
         and _safe_annotation(
-            node.returns, annotation_load_names, annotation_generic_names, annotation_modules
+            node.returns,
+            annotation_load_names,
+            annotation_generic_names,
+            annotation_modules,
         )
     )
     if (
@@ -919,7 +939,9 @@ def _direct_scope_bindings_before(statements: list[ast.stmt], line: int) -> set[
     )
 
 
-def _definition_start(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> int:
+def _definition_start(
+    node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
+) -> int:
     return min([node.lineno, *(decorator.lineno for decorator in node.decorator_list)])
 
 
@@ -998,7 +1020,7 @@ def _recorded_definition_groups(
                 else:
                     walk(node.body, qualname + ".<locals>.")
             else:
-                walk(list(_substatements(node)), prefix)
+                walk(list(substatements(node)), prefix)
 
     if tree is not None:
         walk(tree.body, "")
@@ -1109,7 +1131,13 @@ class _FunctionNames(ast.NodeVisitor):
         ]
         if node.returns is not None:
             parts.append(node.returns)
-        for argument in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg):
+        for argument in (
+            *args.posonlyargs,
+            *args.args,
+            *args.kwonlyargs,
+            args.vararg,
+            args.kwarg,
+        ):
             if argument is not None and argument.annotation is not None:
                 parts.append(argument.annotation)
         for part in parts:
@@ -1645,3 +1673,516 @@ def analyze_python_changes(
         new_declaration_bindings=new_declaration_bindings,
         new_class_bindings=new_class_bindings,
     )
+
+
+# --- Native pre-1 shared Python queries -------------------------------------
+
+_ITERATING_BUILTINS = frozenset(
+    {
+        "all",
+        "any",
+        "frozenset",
+        "list",
+        "max",
+        "min",
+        "next",
+        "set",
+        "sorted",
+        "sum",
+        "tuple",
+    }
+)
+_KEY_BUILTINS = frozenset({"max", "min", "sorted"})
+_PLAIN_BUILTINS = frozenset({"staticmethod", "classmethod", "property"})
+_PLAIN_IMPORTS = {
+    "abc": frozenset({"abstractmethod"}),
+    "functools": frozenset({"cache", "lru_cache"}),
+}
+
+
+def decorator_name(decorator: ast.expr) -> str:
+    """Dotted name of `@a.b` or `@a.b(...)`, else `""`."""
+    target = decorator.func if isinstance(decorator, ast.Call) else decorator
+    parts: list[str] = []
+    while isinstance(target, ast.Attribute):
+        parts.append(target.attr)
+        target = target.value
+    if isinstance(target, ast.Name):
+        parts.append(target.id)
+        return ".".join(reversed(parts))
+    return ""
+
+
+def getattr_literal(node: ast.AST) -> str | None:
+    """Attribute name string literal of `getattr(x, 'name', ...)`, else None."""
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "getattr"
+        and len(node.args) >= 2
+        and isinstance(node.args[1], ast.Constant)
+        and isinstance(node.args[1].value, str)
+    ):
+        return node.args[1].value
+    return None
+
+
+def bound_by(node: ast.AST) -> set[str]:
+    """Names bound directly by `node` itself."""
+    if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+        return {node.id}
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return {node.name}
+    if isinstance(node, ast.Import):
+        return {alias.asname or alias.name.partition(".")[0] for alias in node.names}
+    if isinstance(node, ast.ImportFrom):
+        return {alias.asname or alias.name for alias in node.names}
+    if isinstance(node, ast.arg):
+        return {node.arg}
+    if isinstance(node, ast.ExceptHandler) and node.name:
+        return {node.name}
+    if isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+        return {node.name}
+    if isinstance(node, ast.MatchMapping) and node.rest:
+        return {node.rest}
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return set(node.names)
+    return set()
+
+
+def is_main_guard(node: ast.stmt) -> bool:
+    """Whether `node` is `if __name__ == '__main__':`."""
+    if not isinstance(node, ast.If) or not isinstance(node.test, ast.Compare):
+        return False
+    cmp = node.test
+    if len(cmp.ops) != 1 or not isinstance(cmp.ops[0], ast.Eq) or len(cmp.comparators) != 1:
+        return False
+    left, right = cmp.left, cmp.comparators[0]
+    return (
+        isinstance(left, ast.Name)
+        and left.id == "__name__"
+        and isinstance(right, ast.Constant)
+        and right.value == "__main__"
+    ) or (
+        isinstance(right, ast.Name)
+        and right.id == "__name__"
+        and isinstance(left, ast.Constant)
+        and left.value == "__main__"
+    )
+
+
+def qualname_source(source: str, qualname: str) -> str | None:
+    """Source slice of the unique definition named `qualname` (including decorators), else None."""
+    parsed = _parsed_scopes(source)
+    if parsed is None:
+        return None
+    tree, _ = parsed
+    groups = _recorded_definition_groups(tree)
+    nodes = groups.get(qualname)
+    if not nodes or len(nodes) != 1:
+        return None
+    node = nodes[0]
+    start = _definition_start(node)
+    end = node.end_lineno or start
+    lines = source.splitlines()
+    return "\n".join(lines[start - 1 : end])
+
+
+def import_time_qualnames(source: str) -> set[str]:
+    """Qualnames that may execute at module import time (`<module>`, classes, and top-level calls)."""
+    out = import_executed_qualnames(source)
+    parsed = _parsed_scopes(source)
+    if parsed is None:
+        return out
+    tree, _ = parsed
+    top_funcs = {
+        n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    postponed = any(
+        isinstance(s, ast.ImportFrom)
+        and s.module == "__future__"
+        and any(a.name == "annotations" for a in s.names)
+        for s in tree.body
+    )
+
+    def scan_expr(expr: ast.AST | None) -> None:
+        if expr is None or isinstance(expr, (ast.Lambda, ast.GeneratorExp)):
+            return
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id in top_funcs
+        ):
+            out.add(expr.func.id)
+        for child in ast.iter_child_nodes(expr):
+            scan_expr(child)
+
+    def walk_stmts(stmts: Sequence[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in stmt.decorator_list:
+                    if isinstance(dec, ast.Name) and dec.id in top_funcs:
+                        out.add(dec.id)
+                    else:
+                        scan_expr(dec)
+                for default in (
+                    *stmt.args.defaults,
+                    *(d for d in stmt.args.kw_defaults if d is not None),
+                ):
+                    scan_expr(default)
+                if not postponed:
+                    for arg in (
+                        *stmt.args.posonlyargs,
+                        *stmt.args.args,
+                        *stmt.args.kwonlyargs,
+                        *(filter(None, (stmt.args.vararg, stmt.args.kwarg))),
+                    ):
+                        scan_expr(arg.annotation)
+                    scan_expr(stmt.returns)
+            elif isinstance(stmt, ast.ClassDef):
+                for dec in stmt.decorator_list:
+                    if isinstance(dec, ast.Name) and dec.id in top_funcs:
+                        out.add(dec.id)
+                    else:
+                        scan_expr(dec)
+                for base in stmt.bases:
+                    scan_expr(base)
+                for kw in stmt.keywords:
+                    scan_expr(kw.value)
+                walk_stmts(stmt.body)
+            elif is_main_guard(stmt):
+                assert isinstance(stmt, ast.If)
+                walk_stmts(stmt.orelse)
+            else:
+                for child in ast.iter_child_nodes(stmt):
+                    if not isinstance(child, ast.stmt):
+                        scan_expr(child)
+                walk_stmts(list(substatements(stmt)))
+
+    walk_stmts(tree.body)
+    return out
+
+
+def plain_decorators(tree: ast.Module) -> set[str]:
+    """Decorator names in `tree` that are side-effect-free standard decorators."""
+    bound = _statically_bound_names(tree)
+    if "*" in bound:
+        return set()
+    plain = set(_PLAIN_BUILTINS - bound)
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and not node.level and node.module in _PLAIN_IMPORTS:
+            allowed = _PLAIN_IMPORTS[node.module]
+            for alias in node.names:
+                local = alias.asname or alias.name
+                if alias.name in allowed:
+                    plain.add(local)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in _PLAIN_IMPORTS and not alias.asname:
+                    for dec in _PLAIN_IMPORTS[alias.name]:
+                        plain.add(f"{alias.name}.{dec}")
+    return plain
+
+
+def method_receiver(
+    function: ast.FunctionDef | ast.AsyncFunctionDef, in_class: bool = True
+) -> str | None:
+    """First parameter name (`self`/`cls`) of a class method unless `@staticmethod`."""
+    if not in_class:
+        return None
+    for dec in function.decorator_list:
+        if decorator_name(dec).rpartition(".")[2] == "staticmethod":
+            return None
+    pos = [*function.args.posonlyargs, *function.args.args]
+    return pos[0].arg if pos else None
+
+
+@lru_cache(maxsize=64)
+def deferred_lines(source: str) -> dict[int, tuple[str, int]]:
+    """Lines inside a lambda or generator expression not consumed in place."""
+    parsed = _parsed_scopes(source)
+    if parsed is None:
+        return {}
+    tree, _ = parsed
+    parents: dict[int, ast.AST] = {
+        id(child): parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)
+    }
+    bound = _statically_bound_names(tree)
+
+    def consumed_in_place(node: ast.AST) -> bool:
+        parent = parents.get(id(node))
+        if isinstance(node, ast.Lambda):
+            if isinstance(parent, ast.Call):
+                if isinstance(parent.func, ast.Attribute) and parent.func.attr in (
+                    "checkpoint_restore",
+                    "_run_on_leader",
+                ):
+                    return True
+                if isinstance(parent.func, ast.Name) and parent.func.id in ("if_generate",):
+                    return True
+            if isinstance(parent, ast.keyword) and parent.arg == "key":
+                call = parents.get(id(parent))
+                if isinstance(call, ast.Call):
+                    if isinstance(call.func, ast.Name) and call.func.id in (_KEY_BUILTINS - bound):
+                        return True
+                    if isinstance(call.func, ast.Attribute) and call.func.attr == "sort":
+                        return True
+            return False
+        if isinstance(node, ast.GeneratorExp):
+            if isinstance(parent, ast.Call):
+                if (
+                    parent.args
+                    and parent.args[0] is node
+                    and (
+                        (
+                            isinstance(parent.func, ast.Name)
+                            and parent.func.id in (_ITERATING_BUILTINS - bound)
+                        )
+                        or (
+                            isinstance(parent.func, ast.Attribute)
+                            and parent.func.attr == "fromiter"
+                        )
+                    )
+                ):
+                    if (
+                        isinstance(parent.func, ast.Name)
+                        and parent.func.id in ("max", "min")
+                        and len(parent.args) != 1
+                    ):
+                        return False
+                    return True
+                if (
+                    len(parent.args) == 1
+                    and parent.args[0] is node
+                    and isinstance(parent.func, ast.Attribute)
+                    and parent.func.attr == "join"
+                    and isinstance(parent.func.value, ast.Constant)
+                    and isinstance(parent.func.value.value, (str, bytes))
+                ):
+                    return True
+            if isinstance(parent, (ast.For, ast.comprehension)) and parent.iter is node:
+                return True
+            if isinstance(parent, ast.Starred):
+                return True
+        return False
+
+    out: dict[int, tuple[str, int]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Lambda) and not consumed_in_place(node):
+            kind, start = "lambda", node.lineno
+            targets: Sequence[ast.AST] = (node.body,)
+        elif isinstance(node, ast.GeneratorExp) and not consumed_in_place(node):
+            kind, start = "generator expression", node.lineno
+            targets = (
+                node.elt,
+                *node.generators[0].ifs,
+                *node.generators[1:],
+            )
+        else:
+            continue
+        for sub in targets:
+            for child in ast.walk(sub):
+                if isinstance(child, (ast.Name, ast.Attribute, ast.Call, ast.Constant)) and hasattr(
+                    child, "lineno"
+                ):
+                    out.setdefault(child.lineno, (kind, start))
+    return out
+
+
+def method_call_edges(tree: ast.Module) -> tuple[dict[str, set[str]], set[str]]:
+    """Return `(callers_by_qualname, escaping_qualnames)` for class methods in `tree`."""
+    classes = _recorded_classes(tree)
+    callers: dict[str, set[str]] = {}
+    escapes: set[str] = set()
+    plain = plain_decorators(tree)
+    rebound = _direct_scope_bindings([n for n in tree.body if not isinstance(n, ast.ClassDef)])
+
+    class_methods: dict[str, set[str]] = {}
+    bases_of: dict[str, list[str]] = {}
+    multi_base: set[str] = set()
+    all_method_names: set[str] = set()
+    for cname, cnode in classes.items():
+        if "." in cname:
+            continue
+        methods = {
+            stmt.name
+            for stmt in cnode.body
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        class_methods[cname] = methods
+        all_method_names |= methods
+        bnames: list[str] = []
+        for b in cnode.bases:
+            bnames.append(b.id if isinstance(b, ast.Name) else "")
+        bases_of[cname] = bnames
+        if len(bnames) > 1 or any(not b or b not in classes for b in bnames):
+            if bnames:
+                multi_base.add(cname)
+
+    descendants: dict[str, set[str]] = {c: set() for c in class_methods}
+    for cname in class_methods:
+        pending = list(bases_of.get(cname, []))
+        seen: set[str] = set()
+        while pending:
+            parent = pending.pop()
+            if parent not in class_methods or parent in seen:
+                continue
+            seen.add(parent)
+            descendants[parent].add(cname)
+            pending.extend(bases_of.get(parent, []))
+
+    def resolve_method(cname: str, mname: str) -> str | None:
+        cur = cname
+        seen_c: set[str] = set()
+        while cur in class_methods and cur not in seen_c:
+            seen_c.add(cur)
+            if mname in class_methods[cur]:
+                return f"{cur}.{mname}"
+            b = bases_of.get(cur, [])
+            if len(b) != 1 or not b[0]:
+                return None if b else None
+            cur = b[0]
+        return None
+
+    for cname, methods in class_methods.items():
+        cnode = classes[cname]
+        for stmt in cnode.body:
+            if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            mqual = f"{cname}.{stmt.name}"
+            if (stmt.name.startswith("__") and stmt.name.endswith("__")) or any(
+                decorator_name(d) not in plain for d in stmt.decorator_list
+            ):
+                escapes.add(mqual)
+            rec = method_receiver(stmt, in_class=True)
+            local_bound = {
+                n.id
+                for n in ast.walk(stmt)
+                if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))
+            }
+            if rec and rec in local_bound:
+                rec = None
+            called_attrs: set[int] = set()
+            for child in ast.walk(stmt):
+                if isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute):
+                    called_attrs.add(id(child.func))
+                    val = child.func.value
+                    mname = child.func.attr
+                    if mname not in all_method_names:
+                        continue
+                    if isinstance(val, ast.Name) and rec and val.id == rec:
+                        target = resolve_method(cname, mname)
+                        if (
+                            target is None
+                            or cname in multi_base
+                            or any(d in multi_base for d in descendants[cname])
+                        ):
+                            for c2, ms in class_methods.items():
+                                if mname in ms:
+                                    escapes.add(f"{c2}.{mname}")
+                        else:
+                            callers.setdefault(target, set()).add(mqual)
+                            for d in descendants[cname]:
+                                if mname in class_methods[d]:
+                                    callers.setdefault(f"{d}.{mname}", set()).add(mqual)
+                    elif (
+                        isinstance(val, ast.Name)
+                        and val.id in class_methods
+                        and val.id not in rebound
+                        and val.id not in local_bound
+                    ):
+                        target = resolve_method(val.id, mname)
+                        if target is not None and val.id not in multi_base:
+                            callers.setdefault(target, set()).add(mqual)
+                        else:
+                            for c2, ms in class_methods.items():
+                                if mname in ms:
+                                    escapes.add(f"{c2}.{mname}")
+                    else:
+                        for c2, ms in class_methods.items():
+                            if mname in ms:
+                                escapes.add(f"{c2}.{mname}")
+            for child in ast.walk(stmt):
+                if (
+                    isinstance(child, ast.Attribute)
+                    and id(child) not in called_attrs
+                    and child.attr in all_method_names
+                ):
+                    for c2, ms in class_methods.items():
+                        if child.attr in ms:
+                            escapes.add(f"{c2}.{child.attr}")
+                elif (lit := getattr_literal(child)) and lit in all_method_names:
+                    for c2, ms in class_methods.items():
+                        if lit in ms:
+                            escapes.add(f"{c2}.{lit}")
+    return callers, escapes
+
+
+@lru_cache(maxsize=64)
+def local_call_graph(source: str) -> tuple[dict[str, set[str]], set[str]] | None:
+    """Return `(callers_by_qualname, escaping_qualnames)` across top-level functions and methods."""
+    parsed = _parsed_scopes(source)
+    if parsed is None:
+        return None
+    tree, scopes = parsed
+    definition_groups = _recorded_definition_groups(tree)
+    import_qualnames = import_executed_qualnames(source)
+    plain = plain_decorators(tree)
+    deferred = set(deferred_lines(source))
+
+    module_functions = {
+        node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    facts = {
+        qualname: [
+            _FunctionNames(node)
+            for node in nodes
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ]
+        for qualname, nodes in definition_groups.items()
+    }
+    callers: dict[str, set[str]] = {}
+    escapes: set[str] = set()
+    for caller, variants in facts.items():
+        for fact in variants:
+            for callee in fact.calls & module_functions:
+                if callee not in fact.bound or callee in fact.globals:
+                    callers.setdefault(callee, set()).add(caller)
+            for name in fact.nested_loaded | {
+                loaded
+                for loaded in fact.loaded
+                if loaded not in fact.bound or loaded in fact.globals
+            }:
+                if name in module_functions:
+                    escapes.add(name)
+
+    for qualname, nodes in definition_groups.items():
+        if len(nodes) > 1:
+            escapes.add(qualname)
+        for node in nodes:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if any(decorator_name(d) not in plain for d in node.decorator_list):
+                    escapes.add(qualname)
+                for child in ast.walk(node):
+                    if (
+                        isinstance(child, ast.Name)
+                        and isinstance(child.ctx, ast.Load)
+                        and child.id in module_functions
+                        and getattr(child, "lineno", 0) in deferred
+                    ):
+                        escapes.add(child.id)
+
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Name)
+            and isinstance(node.ctx, ast.Load)
+            and node.id in module_functions
+            and _attribute(node.lineno, scopes) in import_qualnames
+        ):
+            escapes.add(node.id)
+
+    m_callers, m_escapes = method_call_edges(tree)
+    for k, v in m_callers.items():
+        callers.setdefault(k, set()).update(v)
+    escapes |= m_escapes
+    return callers, escapes

@@ -33,6 +33,68 @@ copies merge into the same file identity. Other Python files under `tests/` are 
 Collection scope is independent of selection eligibility: the coverage selector still accepts only
 core Python residuals. Extra rows accumulate evidence for future support.
 
+### 1.1 Ops of compiled graphs
+
+Dynamo traces a compiled region without running its frames, so a call site inside it records no row
+(§5.5). Every graph it captures is handed to the backend through one method of torch,
+`OutputGraph.call_user_compiler(self, gm, example_inputs)` in `torch/_dynamo/output_graph.py`
+(torch 2.14), whichever the backend: default Inductor, as VisualGen and `torch.compile` /
+`maybe_compile` decorated functions use, or TensorRT-LLM's compile backend,
+`Backend.__call__(self, gm, example_inputs)` in `tensorrt_llm/_torch/compilation/backend.py`. Each
+torch op is an explicit call target of that graph. The tracker reads the ops of every graph either
+call receives (`compiled_ops.py`: node targets, ops wrapped by higher-order ops such as
+`auto_functionalized`, and subgraphs) and records them as rows of the reserved file
+`<compiled graph ops>`, qualname `<namespace>::<op>`:
+
+- PY_START of those two code objects is never disabled, so every graph counts, not only a test's
+  first. A graph that reaches both is read twice into one set, so its rows are not repeated.
+- The graph is read by position, the argument after `self`, so a renamed parameter still reads.
+  A value there that does not read as a graph module (no `graph` holding `nodes`), as when torch or
+  the backend moves the graph to another parameter, counts as a graph whose ops cannot be read: the
+  test gets `<unreadable graph>` and `<any backend>`; so does a graph calling, as a module, one
+  without a graph (an `nn.Module` Dynamo did not inline), whose ops no graph shows. Two guards in
+  the CPU stages (`test_collection_scope.py`) fail when that contract changes: the installed torch's
+  `OutputGraph.call_user_compiler` must take its graph as a `GraphModule`-annotated positional
+  parameter right after `self` (skipped without torch), and so must `Backend.__call__`, read with
+  `ast` from `tensorrt_llm/_torch/compilation/backend.py`.
+- Once its process has compiled a graph, a test gets every op the process has compiled so far, when
+  it starts (`switch_test_context`) and whenever it compiles: it may run graphs compiled under an
+  earlier test, which reach no backend again. A test before the process's first graph gets none.
+- Such a test also gets the qualname `<any backend>`, whichever backend received the graph,
+  even when the graph holds no op.
+- A graph whose ops cannot be read marks every later test of the process with the qualname
+  `<unreadable graph>`.
+
+The torch method is found without importing torch: the bootstrap runs before torch, and the tracker
+only looks it up in `sys.modules` once `torch._dynamo` has finished importing, which is before any
+graph is captured. If that torch has no `OutputGraph.call_user_compiler`, or it takes no graph after
+`self`, the graphs of other backends cannot be read: from then on every test of the process that
+builds a `torch.fx.GraphModule` (every captured graph is one) or enters `Backend.__call__`, and
+every later test of that process, gets `<unreadable graph>` and `<any backend>`, which the selector
+treats as holding every op. These names have no run-time fallback of their own: under a renamed
+`torch._dynamo` the tracker never looks the method up, and with the method missing, a renamed
+constructor shows no graph being built. So the torch guard above also fails, rather than skips, when
+the installed torch does not import `torch._dynamo` or `torch._dynamo.output_graph`, or when the
+constructor of `torch.fx.GraphModule` runs code under another qualname than `GraphModule.__init__`.
+
+No product code changes: the tracker reads the graph argument of those frames from its own callback.
+
+A test's op rows go to a companion case in the same stage, its node id followed by
+`::<compiled graph ops>` (`compiled_ops_case`), never to the test's own case, which keeps only the
+functions the test entered. No pytest node id ends so: its last part is a name, or ends with `]`
+after its parameters. Behind a stage prefix the suffix stays last, `normalize_test_id` keeps it, and
+`unwrap_unittest` reads no unit-test entry through it. So every query of a test's own case reads
+what it reads in a DB collected without op rows: whether the DB knows the test, its footprint, the
+near-empty and the other completeness signals (`../selection/SELECTION.md` §6). A test that recorded
+only op rows, as one skipped after its process compiled, has no row of its own. The selector reads a
+companion case's rows as its test's (`TouchDB.tests_touching_compiled_ops`). A companion case is
+otherwise a case like any other, with no outcome: the DB's lists and counts of tests hold it as an
+untrusted one (the merged DB's `tests`; the audit's known and untrusted tests and its footprint
+minimum and maximum; `explain`'s known count of each stage and its forced-kept list; the untrusted
+counts the decision reports, `../selection/SELECTION.md` §6), and no test-db entry names it. The ops of a graph compiled outside any test stay in
+the empty context, which names no test. These rows name no function of the repository, so the
+coverage rate leaves them out; the merged DB's `file`/`functions` counts include them.
+
 ## 2. How
 
 `sys.monitoring`'s `PY_START` event (Python 3.12+, tool id 4):
@@ -162,7 +224,8 @@ These rows describe execution, not every test that depends on a shared fixture. 
 
 | Blind spot                                     | Reason                                                                                                                                                     |
 |------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| C++ / nanobind implementations                 | PY_START only sees Python frames; the C++ side of KV cache manager, scheduler and decoder is invisible                                                     |
+| C++ / nanobind implementations                 | PY_START only sees Python frames; the C++ side of KV cache manager, scheduler and decoder is invisible (selection maps C++ changes to their Python call sites statically, `../selection/SELECTION.md` §10) |
+| Call sites inlined by Dynamo                   | `torch.compile` traces the Python bytecode of compiled regions without running those frames, so their callees record no rows; the ops of the compiled graphs are recorded instead (§1.1), and selection adds the tests whose graphs held a torch op a C++ change reaches, and the file's tests that compiled a graph (entered `Backend.__call__`, or were marked `<any backend>`) to a narrowed bound of a function without rows (none in the `enhanced` native mode; `../selection/SELECTION.md` §5.1, §10) |
 | Other test bodies and helpers                  | Under `tests/`, the default include patterns select only `test_common/` and `conftest.py`                                                                  |
 | Ray stages                                     | excluded from coverage collection                                                                                                                          |
 | Multi-node stages                              | excluded; the channel design is single-producer, so a multi-node stage would need its address published somewhere shared                                  |
@@ -212,8 +275,12 @@ whether or not the record is sound.
 
 The per-process files ride back inside `results-<stage>.tar.gz`. Post-merge architecture
 checkpoints first upload single-GPU `cbts_pystart_report_x86_64.tar.gz` and
-`cbts_pystart_report_SBSA.tar.gz`, which the selector requires and hierarchically merges.
+`cbts_pystart_report_SBSA.tar.gz`. Unless `CBTS_NATIVE_MODE` is `"off"`, each architecture's
+post-merge build writes its build record, and the x86_64 one also the prebuilt imports manifest of
+the revision, from its own files, and uploads them to `${UPLOAD_PATH}/cbts-coverage/`; a failure
+there fails nothing, but the build's upload waits for that step, 15 minutes at most
+(`../selection/SELECTION.md` §8).
 Multi-GPU coverage remains in each stage's result archive, including partial data after test
 failures. The later `Test Coverage` stage merges all collected single-GPU and multi-GPU files and
-uploads `${UPLOAD_PATH}/cbts-coverage/cbts_pystart_report.tar.gz` for the full report. The selector
-continues to use the single-GPU architecture checkpoints.
+uploads `${UPLOAD_PATH}/cbts-coverage/cbts_pystart_report.tar.gz` for the full report, which the
+selector validates and uses directly.

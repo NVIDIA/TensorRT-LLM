@@ -28,6 +28,18 @@ from types import CodeType
 from typing import Iterable, Mapping, Optional
 
 from cbts.coverage.collection.compact_db import canonicalize_path, write_leaf_database
+from cbts.coverage.collection.compiled_ops import (
+    ANY_BACKEND,
+    COMPILE_BACKEND,
+    COMPILED_OPS_FILE,
+    GRAPH_HANDOFF,
+    GRAPH_MODULE_INIT,
+    UNREADABLE_GRAPH,
+    GraphHandoff,
+    compiled_ops_case,
+    graph_argument,
+    graph_ops,
+)
 
 _MON = getattr(sys, "monitoring", None)
 _DEFAULT_TOOL_ID = int(os.environ.get("CBTS_PYSTART_TOOL_ID", "4"))
@@ -37,12 +49,38 @@ REPOSITORY_ROOT = str(Path(__file__).resolve().parents[6])
 Taint = tuple[str, str, str, str]
 
 
-def read_source_config(path: str | os.PathLike[str] | None = None) -> configparser.ConfigParser:
+def read_source_config(
+    path: str | os.PathLike[str] | None = None,
+) -> configparser.ConfigParser:
     """Read collection settings with the checkout path resolved in this process."""
     config = configparser.ConfigParser(defaults={"repository_root": REPOSITORY_ROOT})
     with open(path or Path(__file__).with_name("coveragerc.template"), encoding="utf-8") as stream:
         config.read_file(stream)
     return config
+
+
+def recorded_trees(template: str | None = None) -> tuple[str, ...]:
+    """Top-level script trees outside `tensorrt_llm/` and `tests/` recorded by `coveragerc.template`."""
+    if template is None:
+        try:
+            template = Path(__file__).with_name("coveragerc.template").read_text(encoding="utf-8")
+        except OSError:
+            return ()
+    config = configparser.ConfigParser(defaults={"repository_root": REPOSITORY_ROOT})
+    try:
+        config.read_string(template)
+        include = config.get("run", "include", fallback="")
+    except configparser.Error:
+        return ()
+    trees: list[str] = []
+    for raw in include.splitlines():
+        item = raw.strip()
+        if not item or "/" not in item:
+            continue
+        top = f"{item.partition('/')[0]}/"
+        if top not in ("tensorrt_llm/", "tests/") and top not in trees:
+            trees.append(top)
+    return tuple(trees)
 
 
 class PyStartTracker:
@@ -72,6 +110,10 @@ class PyStartTracker:
         # co_filename -> absolute source path, or "" if excluded.
         self._source_files: dict[str, str] = {}
         self._active = False
+        self._compiled = False
+        self._compiled_ops: set[str] = set()
+        self._compiled_ops_complete = True
+        self._graph_handoff = GraphHandoff()
         self._save_lock = threading.Lock()  # serialize periodic-thread and atexit saves
         self._suffix = ""
         self._new_suffix()
@@ -101,6 +143,40 @@ class PyStartTracker:
 
     # Skip synthetic genexpr / lambda frames. See COLLECTION.md §5.1 for detail.
     _SKIP_QUALNAMES = frozenset(("<genexpr>", "<lambda>"))
+    _GRAPH_ENTRIES = frozenset((GRAPH_HANDOFF[1], GRAPH_MODULE_INIT))
+
+    def _record_compiled_ops(self) -> None:
+        case = compiled_ops_case(self._ctx)
+        rows = self._data.setdefault(case, set())
+        rows.add((COMPILED_OPS_FILE, ANY_BACKEND))
+        for op in tuple(self._compiled_ops):
+            rows.add((COMPILED_OPS_FILE, op))
+        if not self._compiled_ops_complete:
+            rows.add((COMPILED_OPS_FILE, UNREADABLE_GRAPH))
+
+    def _record_compiled_graph(self, frame) -> None:
+        if frame is None:
+            self._compiled_ops_complete = False
+        else:
+            try:
+                gm = graph_argument(frame)
+                self._compiled_ops.update(graph_ops(gm))
+            except Exception:
+                self._compiled_ops_complete = False
+        self._graph_handoff.resolve(sys.modules)
+        if self._graph_handoff.missing:
+            self._compiled_ops_complete = False
+        self._compiled = True
+        self._record_compiled_ops()
+
+    def _on_graph_entry(self, code: CodeType) -> bool:
+        self._graph_handoff.resolve(sys.modules)
+        if self._graph_handoff.code is code:
+            self._record_compiled_graph(sys._getframe(2))
+            return True
+        if self._graph_handoff.missing and code.co_qualname == GRAPH_MODULE_INIT:
+            self._record_compiled_graph(None)
+        return self._graph_handoff.pending
 
     def _on_py_start(self, code: CodeType, offset: int):
         # A tracker fault must never propagate into monitored host code.
@@ -115,6 +191,15 @@ class PyStartTracker:
                 qual = code.co_qualname
                 if qual.rpartition(".")[2] not in self._SKIP_QUALNAMES:
                     self._data.setdefault(self._ctx, set()).add((fn, qual))
+                if (
+                    qual == COMPILE_BACKEND[1]
+                    and canonicalize_path(fn, self.repository_root) == COMPILE_BACKEND[0]
+                ):
+                    self._record_compiled_graph(sys._getframe(1))
+                    return None
+            elif code.co_qualname in self._GRAPH_ENTRIES:
+                if self._on_graph_entry(code):
+                    return None
         # Disable this code object's PY_START (for this tool) until the next test's restart_events().
         return _MON.DISABLE
 
@@ -137,6 +222,9 @@ class PyStartTracker:
 
     def switch_test_context(self, nodeid: Optional[str]) -> None:
         self._ctx = nodeid or ""
+        if self._ctx and self._compiled:
+            with contextlib.suppress(Exception):
+                self._record_compiled_ops()
         if self._active:
             # Same contract as _on_py_start: a tracker fault must never propagate into
             # the caller, which here is pytest's own per-test hookwrapper (or a
@@ -160,7 +248,12 @@ class PyStartTracker:
         conflated with "this process" -- only ``None`` substitutes ``self.process_uid``.
         """
         self._taints.add(
-            (self.process_uid if process_uid is None else process_uid, nodeid or "", kind, reason)
+            (
+                self.process_uid if process_uid is None else process_uid,
+                nodeid or "",
+                kind,
+                reason,
+            )
         )
 
     def note_process_diagnostic(self, process_uid: str, facts: Mapping[str, str]) -> None:
@@ -178,7 +271,7 @@ class PyStartTracker:
         snap = self._data.copy()  # atomic shallow copy; each set snapshotted below
         outcomes = dict(self._outcomes)
         taints = set(self._taints)
-        diagnostics = dict(self._diagnostics)
+        diagnostics = {uid: dict(facts) for uid, facts in list(self._diagnostics.items())}
         if not snap and not outcomes and not taints and not diagnostics:
             return None
         # Serialize saves so the periodic-save thread and the atexit final save never race on the
@@ -186,7 +279,8 @@ class PyStartTracker:
         with self._save_lock:
             os.makedirs(self.data_dir, exist_ok=True)
             path = os.path.join(
-                self.data_dir, f".cbtscov.{self.stage}.{self._suffix}.pid{os.getpid()}.sqlite"
+                self.data_dir,
+                f".cbtscov.{self.stage}.{self._suffix}.pid{os.getpid()}.sqlite",
             )
             # Keep in-progress files outside the .cbtscov.* input namespace. A report or archive
             # running concurrently must only ever discover the atomically published final path.
