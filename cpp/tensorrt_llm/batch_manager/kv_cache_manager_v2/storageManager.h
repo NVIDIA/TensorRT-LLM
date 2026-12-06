@@ -722,6 +722,7 @@ public:
     [[nodiscard]] DiskCopyCounters diskCopyCounters() const noexcept;
 
     friend class KvCacheManager;
+    friend class Page;
     // White-box test introspection reaches computePoolGroupSlotsForBatch() via friendship
     // (mirrors Python's _compute_slots_for_batch).
     friend class KvCacheIntrospection;

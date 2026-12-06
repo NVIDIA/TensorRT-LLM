@@ -161,10 +161,10 @@ private:
     friend class StorageManager;
     friend class UncommittedPage; // convertToCommitted() hands the pressure target to the committed page
     Priority mPriority;
-    int8_t mPressureTarget = -1;  // a cache level, or -1 = none
     int mPartialCopyHolders = 0;
     std::optional<std::chrono::milliseconds> mRetentionDuration;
-    std::optional<RetentionExpiryQueue::iterator> mRetentionExpiry;
+    RetentionExpiryQueue::iterator mRetentionExpiry; // end() when unscheduled
+    int8_t mPressureTarget = -1;                     // a cache level, or -1 = none
 };
 
 // ---------------------------------------------------------------------------
@@ -218,15 +218,11 @@ public:
 class UncommittedPage : public Page
 {
 public:
+    //! A peer fills this whole page at the read-in-place level. Keep this flag alongside Page's pressure target.
+    bool incoming = false;
     KvCache* kvCache;
     BlockOrdinal ordinal;
     BeamIndex beamIndex;
-    //! Reserved for a block whose bytes arrive from a peer (disaggregated serving, KvCache::resizeWithIncomingLevels):
-    //! the request does not write into this page, the peer writes the whole page in the format of the level the page is
-    //! at. Such a page is created at the read-in-place level and is locked there like a committed page
-    //! (StorageManager::lockLevel); every other uncommitted page lives at the hot level only. The mark ends with
-    //! the page: the committed page a commit makes of it is an ordinary committed page at the same level.
-    bool incoming = false;
 
     UncommittedPage(KvCache& kvc, BlockOrdinal ord, LifeCycleId lc, CacheLevel level, BeamIndex bi = kDefaultBeamIndex);
 

@@ -46,6 +46,7 @@ Page::Page(StorageManager* mgr, LifeCycleId lc, CacheLevel level, Priority prio)
     , cacheLevel(level)
     , nodeRef(std::nullopt)
     , mPriority(prio)
+    , mRetentionExpiry(mgr->mRetentionExpiries.end())
 {
 }
 

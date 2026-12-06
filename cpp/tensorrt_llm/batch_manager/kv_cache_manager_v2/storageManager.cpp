@@ -2635,17 +2635,17 @@ void StorageManager::updatePriority(Page& page, Priority priority)
 
 void StorageManager::cancelRetentionExpiry(Page& page)
 {
-    if (page.mRetentionExpiry.has_value())
+    if (page.mRetentionExpiry != mRetentionExpiries.end())
     {
-        mRetentionExpiries.erase(*page.mRetentionExpiry);
-        page.mRetentionExpiry.reset();
+        mRetentionExpiries.erase(page.mRetentionExpiry);
+        page.mRetentionExpiry = mRetentionExpiries.end();
     }
 }
 
 void StorageManager::scheduleRetentionExpiry(Page& page)
 {
     if (page.status() == PageStatus::DROPPABLE && page.mRetentionDuration.has_value()
-        && page.priority() != kPriorityDefault && !page.mRetentionExpiry.has_value())
+        && page.priority() != kPriorityDefault && page.mRetentionExpiry == mRetentionExpiries.end())
     {
         page.mRetentionExpiry = mRetentionExpiries.emplace(
             std::chrono::steady_clock::now() + *page.mRetentionDuration, page.sharedFromThis());
@@ -2661,7 +2661,7 @@ void StorageManager::refreshRetention()
         mRetentionExpiries.erase(mRetentionExpiries.begin());
         if (page)
         {
-            page->mRetentionExpiry.reset();
+            page->mRetentionExpiry = mRetentionExpiries.end();
             // A prefetch may hold storage without claiming or extending its retention interval.
             updatePriority(*page, kPriorityDefault);
         }
