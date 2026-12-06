@@ -48,7 +48,8 @@ _SERVER_OPTIONS: list[tuple[str, int]] = [
     ("grpc.keepalive_timeout_ms", 10_000),
     ("grpc.keepalive_permit_without_calls", 1),
     ("grpc.http2.max_pings_without_data", 0),
-    ("grpc.http2.min_ping_interval_without_data_ms", 10_000),
+    ("grpc.http2.min_recv_ping_interval_without_data_ms", 10_000),
+    ("grpc.so_reuseport", 0),
 ]
 
 
@@ -180,6 +181,8 @@ class EngineGrpcServer:
         self._health_check_interval_s = float(health_check_interval_s)
         self._started_at_unix_ms = int(time.time() * 1000)
         self._stopping = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._bg_tasks: set[asyncio.Task[object]] = set()
         self._health_task: asyncio.Task[object] | None = None
         self._server_role = server_role
         self._allowed_kv_offload_dir = allowed_kv_offload_dir
@@ -318,12 +321,26 @@ class EngineGrpcServer:
 
         if use_native:
             self._server: grpc.aio.Server | None = None
+            native_max_bytes = _MAX_MESSAGE_BYTES
+            if server_options is not None:
+                opt_sizes: list[int] = []
+                for opt_key, opt_val in server_options:
+                    if opt_key in (
+                        "grpc.max_receive_message_length",
+                        "grpc.max_send_message_length",
+                    ):
+                        if isinstance(opt_val, int) and not isinstance(opt_val, bool):
+                            opt_sizes.append(opt_val)
+                if opt_sizes:
+                    positive_sizes = [sz for sz in opt_sizes if sz > 0]
+                    if positive_sizes:
+                        native_max_bytes = max(positive_sizes)
             self._native_transport = NativeEngineTransport(
                 bind_address=bind_addr,
                 session_servicer=self._session,
                 control_servicer=self._control,
                 blob_servicer=self._blob_servicer,
-                max_message_bytes=_MAX_MESSAGE_BYTES,
+                max_message_bytes=native_max_bytes,
                 core_affinity=grpc_core_affinity,
             )
             self._sync_native_health_state(self._health.state)
@@ -381,16 +398,27 @@ class EngineGrpcServer:
     def _sync_native_health_state(self, state: int) -> None:
         if self._native_transport is None:
             return
-        msg = "engine dead" if state == pb.control_pb2.HEALTH_STATE_DEAD else ""
+        engine_ok = self._control._engine_is_healthy()
+        if state == pb.control_pb2.HEALTH_STATE_DEAD:
+            msg = "engine dead"
+        elif state == pb.control_pb2.HEALTH_STATE_NOT_SERVING and not engine_ok:
+            msg = "executor unhealthy"
+        else:
+            msg = ""
         tb = str(self._capabilities.disagg.transfer_backend or "")
         ah = int(self._session.disagg_counters.active_handoffs)
         self._native_transport.set_health_state(
-            state, message=msg, transfer_backend=tb, active_handoffs=ah
+            state,
+            message=msg,
+            transfer_backend=tb,
+            active_handoffs=ah,
+            executor_ok=engine_ok,
         )
 
     def _sync_native_load_counters(self) -> None:
         if self._native_transport is not None:
             self._native_transport.sync_disagg_counters_to_load_snapshot()
+            self._sync_native_health_state(self._health.state)
 
     def add_service(self, register: Callable[[grpc.aio.Server], None]) -> None:
         """Register an additional gRPC servicer on this server before ``start()``."""
@@ -398,14 +426,39 @@ class EngineGrpcServer:
             raise RuntimeError("add_service() is only supported with server_impl='python'")
         register(self._server)
 
+    def _schedule_health_state(self, loop: asyncio.AbstractEventLoop, state: int) -> None:
+        task: asyncio.Task[object] = loop.create_task(self._health.set_state(state))
+        self._bg_tasks.add(task)
+
+        def _on_done(done_task: asyncio.Task[object]) -> None:
+            self._bg_tasks.discard(done_task)
+            if not done_task.cancelled():
+                exc = done_task.exception()
+                if exc is not None:
+                    logger.warning("EngineGrpcServer background health update failed: %s", exc)
+
+        task.add_done_callback(_on_done)
+
     def _on_engine_dead_cb(self, _reason: str) -> None:
         if self._native_transport is not None:
             self._sync_native_health_state(pb.control_pb2.HEALTH_STATE_DEAD)
         try:
-            loop = asyncio.get_running_loop()
-            loop.create_task(self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD))
+            running_loop = asyncio.get_running_loop()
         except RuntimeError:
-            pass
+            running_loop = None
+        if running_loop is not None:
+            self._schedule_health_state(running_loop, pb.control_pb2.HEALTH_STATE_DEAD)
+            return
+        saved_loop = self._loop
+        if saved_loop is not None and not saved_loop.is_closed():
+            try:
+                saved_loop.call_soon_threadsafe(
+                    self._schedule_health_state,
+                    saved_loop,
+                    pb.control_pb2.HEALTH_STATE_DEAD,
+                )
+            except RuntimeError:
+                pass
 
     def mark_engine_dead(self, reason: str = "engine fatal error") -> None:
         """Transition server and all active sessions into sticky ENGINE_DEAD state."""
@@ -413,11 +466,14 @@ class EngineGrpcServer:
 
     async def start(self) -> None:
         """Start serving ``trtllm.engine.v1`` RPCs and transition HealthState to SERVING."""
+        self._loop = asyncio.get_running_loop()
         if self._native_transport is not None:
             await self._native_transport.start()
         elif self._server is not None:
             await self._server.start()
-        if self._control._engine_is_healthy():
+        if self._session.is_engine_dead:
+            await self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD)
+        elif self._control._engine_is_healthy():
             await self._health.set_state(pb.control_pb2.HEALTH_STATE_SERVING)
         else:
             await self._health.set_state(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
@@ -471,6 +527,9 @@ class EngineGrpcServer:
                 self._health_task.cancel()
                 await asyncio.gather(self._health_task, return_exceptions=True)
                 self._health_task = None
+            if self._bg_tasks:
+                await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
+                self._bg_tasks.clear()
             if self._native_transport is not None:
                 await self._native_transport.stop(grace=grace)
             elif self._server is not None:

@@ -44,6 +44,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -62,6 +65,9 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+static_assert(std::endian::native == std::endian::little,
+    "engineService packs little-endian columns with memcpy and needs a little-endian target");
 
 namespace nb = ::nanobind;
 
@@ -84,6 +90,12 @@ constexpr std::string_view kHealthCheckMethod = "/grpc.health.v1.Health/Check";
 constexpr std::string_view kHealthWatchMethod = "/grpc.health.v1.Health/Watch";
 
 constexpr int kMaxGrpcMessageBytes = 64 * 1024 * 1024;
+// Inbound event queue high-water caps: once reached, streaming reactors pause StartRead()
+// (applying HTTP/2 flow-control backpressure) until Python drains below the low-water mark.
+constexpr size_t kMaxInboundEvents = 65536;
+constexpr size_t kMaxInboundBytes = 256ULL * 1024 * 1024;
+constexpr size_t kResumeInboundEvents = kMaxInboundEvents / 2;
+constexpr size_t kResumeInboundBytes = kMaxInboundBytes / 2;
 
 // Event kinds delivered to Python intake threads.
 enum EventKind : int
@@ -156,10 +168,50 @@ std::chrono::nanoseconds clampTimeoutNs(double sec, double minSec, double maxSec
 }
 
 #if !defined(_WIN32)
-// Parse comma/range CPU list such as "0-3,8,10-11".
+// Parse a non-negative integer CPU ID strictly within [0, CPU_SETSIZE - 1], rejecting garbage
+// or overflow. Returns std::nullopt if the token is empty or malformed.
+std::optional<int> parseCpuIdToken(std::string_view token)
+{
+    size_t start = 0;
+    while (start < token.size() && std::isspace(static_cast<unsigned char>(token[start])))
+    {
+        ++start;
+    }
+    size_t end = token.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(token[end - 1])))
+    {
+        --end;
+    }
+    if (start == end)
+    {
+        return std::nullopt;
+    }
+    std::string trimmed(token.substr(start, end - start));
+    if (!std::isdigit(static_cast<unsigned char>(trimmed[0])))
+    {
+        return std::nullopt;
+    }
+    errno = 0;
+    char* endPtr = nullptr;
+    unsigned long val = std::strtoul(trimmed.c_str(), &endPtr, 10);
+    if (endPtr != trimmed.c_str() + trimmed.size() || errno == ERANGE)
+    {
+        return std::nullopt;
+    }
+    if (val >= static_cast<unsigned long>(CPU_SETSIZE))
+    {
+        return std::nullopt;
+    }
+    return static_cast<int>(val);
+}
+
+// Parse comma/range CPU list such as "0-3, 8, 10-11".
+// Trims whitespace around tokens and range bounds, validates every ID strictly < CPU_SETSIZE,
+// and guards against integer overflow or unbounded loops on malformed/large ranges.
 std::vector<int> parseCpuList(std::string const& spec)
 {
     std::vector<int> cpus;
+    constexpr int kMaxCpuId = CPU_SETSIZE - 1;
     size_t i = 0;
     while (i < spec.size())
     {
@@ -168,17 +220,29 @@ std::vector<int> parseCpuList(std::string const& spec)
         {
             j = spec.size();
         }
-        std::string part = spec.substr(i, j - i);
+        std::string_view part(spec.data() + i, j - i);
         size_t dash = part.find('-');
-        if (!part.empty() && part[0] >= '0' && part[0] <= '9')
+        if (dash == std::string_view::npos)
         {
-            int a = std::atoi(part.c_str());
-            int b = (dash == std::string::npos) ? a : std::atoi(part.c_str() + dash + 1);
-            for (int c = a; c <= b; ++c)
+            if (auto cpu = parseCpuIdToken(part); cpu.has_value())
             {
-                if (c >= 0 && c < CPU_SETSIZE)
+                cpus.push_back(*cpu);
+            }
+        }
+        else
+        {
+            auto loOpt = parseCpuIdToken(part.substr(0, dash));
+            auto hiOpt = parseCpuIdToken(part.substr(dash + 1));
+            if (loOpt.has_value() && hiOpt.has_value())
+            {
+                int const lo = std::max(0, *loOpt);
+                int const hi = std::min(kMaxCpuId, *hiOpt);
+                if (lo <= hi)
                 {
-                    cpus.push_back(c);
+                    for (int c = lo; c <= hi; ++c)
+                    {
+                        cpus.push_back(c);
+                    }
                 }
             }
         }
@@ -198,12 +262,11 @@ void maybeApplyGrpcCoreAffinity(std::string const& coreList)
     {
         return;
     }
-    thread_local bool applied = false;
-    if (applied)
+    thread_local std::string appliedSpec;
+    if (appliedSpec == coreList)
     {
         return;
     }
-    applied = true;
     auto cpus = parseCpuList(coreList);
     if (cpus.empty())
     {
@@ -213,9 +276,13 @@ void maybeApplyGrpcCoreAffinity(std::string const& coreList)
     CPU_ZERO(&set);
     for (int c : cpus)
     {
-        CPU_SET(c, &set);
+        if (c >= 0 && c < CPU_SETSIZE)
+        {
+            CPU_SET(c, &set);
+        }
     }
     pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    appliedSpec = coreList;
 #endif
 }
 
@@ -258,6 +325,128 @@ std::vector<std::pair<std::string, std::string>> extractMetadata(grpc::CallbackS
 // ---------------------------------------------------------------------------
 // Native Frame coalescing (merges consecutive Frame messages when backlogged)
 // ---------------------------------------------------------------------------
+
+// Fast zero-allocation protobuf wire peek for ServerMessage.frame.frame_seq without
+// deserializing the full Frame payload (which may contain multi-MB inline tensors/logprobs).
+// Wire layout from session.proto / output.proto:
+//   ServerMessage.frame = field 2 (wire type 2 = length-delimited, tag byte 0x12)
+//   Frame.frame_seq     = field 1 (wire type 0 = varint, tag byte 0x08)
+bool readVarint(uint8_t const* data, size_t size, size_t* pos, uint64_t* out)
+{
+    uint64_t result = 0;
+    unsigned shift = 0;
+    while (*pos < size)
+    {
+        uint8_t const b = data[(*pos)++];
+        result |= static_cast<uint64_t>(b & 0x7Fu) << shift;
+        if ((b & 0x80u) == 0)
+        {
+            *out = result;
+            return true;
+        }
+        shift += 7;
+        if (shift >= 64)
+        {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool skipProtoField(uint8_t const* data, size_t size, size_t* pos, uint32_t wireType)
+{
+    switch (wireType)
+    {
+    case 0: // varint
+    {
+        uint64_t ignored = 0;
+        return readVarint(data, size, pos, &ignored);
+    }
+    case 1: // 64-bit
+        if (size - *pos < 8)
+        {
+            return false;
+        }
+        *pos += 8;
+        return true;
+    case 2: // length-delimited
+    {
+        uint64_t len = 0;
+        if (!readVarint(data, size, pos, &len) || len > static_cast<uint64_t>(size - *pos))
+        {
+            return false;
+        }
+        *pos += static_cast<size_t>(len);
+        return true;
+    }
+    case 5: // 32-bit
+        if (size - *pos < 4)
+        {
+            return false;
+        }
+        *pos += 4;
+        return true;
+    default: return false;
+    }
+}
+
+bool peekFrameSeqWire(std::string_view serialized, uint64_t* outSeq)
+{
+    auto const* data = reinterpret_cast<uint8_t const*>(serialized.data());
+    size_t const size = serialized.size();
+    size_t pos = 0;
+    while (pos < size)
+    {
+        uint64_t tag = 0;
+        if (!readVarint(data, size, &pos, &tag))
+        {
+            return false;
+        }
+        uint32_t const fieldNum = static_cast<uint32_t>(tag >> 3);
+        uint32_t const wireType = static_cast<uint32_t>(tag & 0x7u);
+        if (fieldNum == 2 && wireType == 2)
+        {
+            uint64_t frameLen = 0;
+            if (!readVarint(data, size, &pos, &frameLen) || frameLen > static_cast<uint64_t>(size - pos))
+            {
+                return false;
+            }
+            size_t const frameEnd = pos + static_cast<size_t>(frameLen);
+            size_t fpos = pos;
+            uint64_t seq = 0;
+            while (fpos < frameEnd)
+            {
+                uint64_t ftag = 0;
+                if (!readVarint(data, frameEnd, &fpos, &ftag))
+                {
+                    return false;
+                }
+                uint32_t const fFieldNum = static_cast<uint32_t>(ftag >> 3);
+                uint32_t const fWireType = static_cast<uint32_t>(ftag & 0x7u);
+                if (fFieldNum == 1 && fWireType == 0)
+                {
+                    if (!readVarint(data, frameEnd, &fpos, &seq))
+                    {
+                        return false;
+                    }
+                    *outSeq = seq;
+                    return true;
+                }
+                if (!skipProtoField(data, frameEnd, &fpos, fWireType))
+                {
+                    return false;
+                }
+            }
+            *outSeq = seq;
+            return true;
+        }
+        if (!skipProtoField(data, size, &pos, wireType))
+        {
+            return false;
+        }
+    }
+    return false;
+}
 
 uint32_t readU32LE(char const* p)
 {
@@ -620,7 +809,6 @@ struct OutboundSessionMsg
 {
     std::string serialized;
     bool isFrame = false;
-    bool isNoticeBarrier = false;
     bool isEngineDead = false;
     uint64_t frameSeq = 0;
     size_t byteSize = 0;
@@ -662,10 +850,16 @@ struct SharedState
     std::mutex mutex;
     std::condition_variable eventCv;
     std::condition_variable controlCv;
-    std::condition_variable drainCv;
 
     std::deque<EventItem> sessionEvents;
+    size_t sessionEventsBytes = 0;
     std::deque<EventItem> controlEvents;
+    size_t controlEventsBytes = 0;
+
+    // Reactors whose StartRead() was paused due to inbound event queue backpressure (SEC-01).
+    // Resumed in takeSessionEvents() / takeControlEvents() once queues drain below low-water mark.
+    std::vector<SessionReactor*> pausedSessionReaders;
+    std::vector<ClientStreamReactor*> pausedClientStreamReaders;
 
     std::unordered_map<uint64_t, std::shared_ptr<SessionSlot>> sessions;
     std::unordered_map<uint64_t, UnaryCallReactor*> unaryCalls;
@@ -675,21 +869,41 @@ struct SharedState
 
     uint64_t nextId = 1;
     std::atomic<bool> stopped{false};
-    std::atomic<bool> closing{false};
 
     // Fast-path C++ snapshots (Guardrail #3: Health / GetLoad answered without Python GIL)
     int healthState = static_cast<int>(pb::HEALTH_STATE_STARTING);
+    bool healthExecutorOk = true;
     std::string healthMessage;
     std::string healthTransferBackend;
     uint32_t activeHandoffs = 0;
     std::string cachedLoadBytes; // serialized pb::LoadInfo (optional; empty -> delegate to Python)
     uint64_t cachedLoadUpdatedSteadyNs = 0;
-    bool fastHealthEnabled = true;
 
     std::string grpcCoreAffinity;
-    std::atomic<uint64_t> activeReactors{0};
     std::atomic<uint64_t> coalescedFrameCount{0};
 };
+
+static void pushSessionEventLocked(SharedState& state, EventItem&& ev)
+{
+    state.sessionEventsBytes += ev.payload.size();
+    state.sessionEvents.push_back(std::move(ev));
+}
+
+static void pushControlEventLocked(SharedState& state, EventItem&& ev)
+{
+    state.controlEventsBytes += ev.payload.size();
+    state.controlEvents.push_back(std::move(ev));
+}
+
+static bool isSessionQueueBackpressuredLocked(SharedState const& state)
+{
+    return state.sessionEvents.size() >= kMaxInboundEvents || state.sessionEventsBytes >= kMaxInboundBytes;
+}
+
+static bool isControlQueueBackpressuredLocked(SharedState const& state)
+{
+    return state.controlEvents.size() >= kMaxInboundEvents || state.controlEventsBytes >= kMaxInboundBytes;
+}
 
 // RAII hold guard keeping a refcounted reactor alive across a gRPC callback or external call
 // so synchronous OnDone() -> removeHold() cannot delete the reactor while caller code still runs.
@@ -748,7 +962,7 @@ static bool emitSessionUnsentEventsLocked(SharedState& state, SessionSlot& slot)
         ev.kind = kSessionUnsentFrame;
         ev.id = slot.streamId;
         ev.payload = std::move(msg);
-        state.sessionEvents.push_back(std::move(ev));
+        pushSessionEventLocked(state, std::move(ev));
     }
     slot.unsentMessages.clear();
     return true;
@@ -764,7 +978,6 @@ public:
     explicit HealthWatchReactor(std::shared_ptr<SharedState> state)
         : mState(std::move(state))
     {
-        mState->activeReactors.fetch_add(1, std::memory_order_relaxed);
         ReactorHoldGuard guard(this);
         StartRead(&mReqBuf);
     }
@@ -922,7 +1135,7 @@ public:
         {
             std::lock_guard lock(mState->mutex);
             mWriting = false;
-            if (!ok || mCancelled || mStopping)
+            if (!ok || mCancelled)
             {
                 if (!mFinished)
                 {
@@ -933,8 +1146,19 @@ public:
             }
             else if (mHasPending)
             {
+                // Flush any queued terminal transition (e.g. NOT_SERVING on shutdown) even if
+                // mStopping is already true, then finish with Status::OK on the next OnWriteDone.
                 prepareWriteLocked();
                 writeAgain = true;
+            }
+            else if (mStopping)
+            {
+                if (!mFinished)
+                {
+                    mFinished = true;
+                    finishNow = true;
+                    finishSt = Status::OK;
+                }
             }
         }
         if (writeAgain)
@@ -975,10 +1199,6 @@ public:
                 auto& vec = mState->healthWatchers;
                 vec.erase(std::remove(vec.begin(), vec.end(), this), vec.end());
             }
-        }
-        if (mState->activeReactors.fetch_sub(1, std::memory_order_acq_rel) == 1)
-        {
-            mState->drainCv.notify_all();
         }
         removeHold();
     }
@@ -1022,12 +1242,26 @@ public:
         : mState(std::move(state))
         , mHandler(std::move(fn))
     {
-        mState->activeReactors.fetch_add(1, std::memory_order_relaxed);
+        ReactorHoldGuard hold(this);
         StartRead(&mReqBuf);
+    }
+
+    void addHold() noexcept
+    {
+        mHolds.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void removeHold() noexcept
+    {
+        if (mHolds.fetch_sub(1, std::memory_order_acq_rel) == 1)
+        {
+            delete this;
+        }
     }
 
     void OnReadDone(bool ok) override
     {
+        ReactorHoldGuard hold(this);
         if (!ok)
         {
             Finish(Status(StatusCode::CANCELLED, "request read failed"));
@@ -1046,16 +1280,13 @@ public:
 
     void OnDone() override
     {
-        if (mState->activeReactors.fetch_sub(1, std::memory_order_acq_rel) == 1)
-        {
-            mState->drainCv.notify_all();
-        }
-        delete this;
+        removeHold();
     }
 
 private:
     std::shared_ptr<SharedState> mState;
     std::function<Status(std::string const&, std::string*)> mHandler;
+    std::atomic<uint32_t> mHolds{1};
     ByteBuffer mReqBuf;
     ByteBuffer mRespBuf;
 };
@@ -1069,8 +1300,8 @@ class SessionReactor final : public grpc::ServerGenericBidiReactor
 public:
     SessionReactor(std::shared_ptr<SharedState> state, grpc::CallbackServerContext* ctx)
         : mState(std::move(state))
+        , mCtx(ctx)
     {
-        mState->activeReactors.fetch_add(1, std::memory_order_relaxed);
         maybeApplyGrpcCoreAffinity(mState->grpcCoreAffinity);
 
         auto meta = extractMetadata(ctx);
@@ -1100,7 +1331,7 @@ public:
                 ev.id = mStreamId;
                 ev.method = std::string(kSessionStreamMethod);
                 ev.metadata = std::move(meta);
-                mState->sessionEvents.push_back(std::move(ev));
+                pushSessionEventLocked(*mState, std::move(ev));
             }
         }
         if (finishStopped)
@@ -1130,6 +1361,51 @@ public:
         }
     }
 
+    // Resume a StartRead() previously paused by inbound queue backpressure.
+    // Must be called WITHOUT mState->mutex held after takeSessionEvents() claimed this reactor
+    // with addHold() and incremented mReadLaunchDepth.
+    void resumePausedRead()
+    {
+        StartRead(&mReadBuf);
+        completeReadLaunch();
+        removeHold();
+    }
+
+    // Must be called WITH mState->mutex held. Claims a paused read for resumption outside lock.
+    bool claimPausedReadLocked()
+    {
+        if (!mReadPaused || mReading || mReadEof || mFinished || mCancelled || mPendingFinish
+            || mState->stopped.load(std::memory_order_relaxed) || (mSlot && mSlot->closing))
+        {
+            mReadPaused = false;
+            return false;
+        }
+        mReadPaused = false;
+        mReading = true;
+        ++mReadLaunchDepth;
+        addHold();
+        return true;
+    }
+
+    // Safely invoke TryCancel() on the gRPC ServerContext to unwind a flow-control-stalled
+    // StartWrite() (must only be called while holding a ReactorHoldGuard / mHolds, and before
+    // OnDone() clears mCtxAlive).
+    void tryCancelContext()
+    {
+        grpc::CallbackServerContext* ctx = nullptr;
+        {
+            std::lock_guard lock(mState->mutex);
+            if (mCtxAlive && mCtx != nullptr)
+            {
+                ctx = mCtx;
+            }
+        }
+        if (ctx != nullptr)
+        {
+            ctx->TryCancel();
+        }
+    }
+
     void OnReadDone(bool ok) override
     {
         ReactorHoldGuard guard(this);
@@ -1153,7 +1429,7 @@ public:
                     EventItem ev;
                     ev.kind = kSessionClientEof;
                     ev.id = mStreamId;
-                    mState->sessionEvents.push_back(std::move(ev));
+                    pushSessionEventLocked(*mState, std::move(ev));
                     notifySession = true;
                 }
                 if (mCancelled)
@@ -1200,6 +1476,7 @@ public:
             }
         }
 
+        bool notifySession = false;
         {
             std::lock_guard lock(mState->mutex);
             mReading = false;
@@ -1236,16 +1513,33 @@ public:
                 ev.kind = kSessionMessage;
                 ev.id = mStreamId;
                 ev.payload = std::move(raw);
-                mState->sessionEvents.push_back(std::move(ev));
-                mReading = true;
-                ++mReadLaunchDepth;
-                addHold();
-                readAgain = true;
+                pushSessionEventLocked(*mState, std::move(ev));
+                notifySession = true;
+                if (isSessionQueueBackpressuredLocked(*mState))
+                {
+                    // Pause StartRead() to exert HTTP/2 flow-control backpressure until Python
+                    // drains sessionEvents below low-water mark in takeSessionEvents().
+                    if (!mReadPaused)
+                    {
+                        mReadPaused = true;
+                        mState->pausedSessionReaders.push_back(this);
+                    }
+                }
+                else
+                {
+                    mReading = true;
+                    ++mReadLaunchDepth;
+                    addHold();
+                    readAgain = true;
+                }
             }
+        }
+        if (notifySession)
+        {
+            mState->eventCv.notify_one();
         }
         if (readAgain)
         {
-            mState->eventCv.notify_one();
             StartRead(&mReadBuf);
             completeReadLaunch();
             removeHold();
@@ -1256,17 +1550,219 @@ public:
         }
     }
 
+    // Must be called WITH mState->mutex held. Evaluates slow-consumer hard byte ceiling and stall
+    // timeout even while mWriting == true (when HTTP/2 flow control stalls StartWrite). Returns true
+    // if slow-consumer abort was triggered on this call (setting *doCancelCtx when a write is in
+    // flight so the caller can invoke TryCancel() after releasing the lock).
+    bool enforceSlowConsumerLocked(bool* doCancelCtx, bool* notifySession)
+    {
+        if (mFinished || !mSlot || mSlot->finishWithStatus)
+        {
+            return false;
+        }
+        std::string slowReason;
+        if (!checkSlowConsumerLocked(*mSlot, &slowReason))
+        {
+            return false;
+        }
+        stashUnsentOutboxLocked(*mSlot);
+        mSlot->closing = true;
+        mSlot->finishWithStatus = true;
+        mSlot->finishStatus = Status(StatusCode::UNAVAILABLE, slowReason);
+        requestPendingFinishLocked(mSlot->finishStatus);
+        if (!mCancelEventEmitted)
+        {
+            mCancelEventEmitted = true;
+            EventItem ev;
+            ev.kind = kSessionCancelled;
+            ev.id = mStreamId;
+            pushSessionEventLocked(*mState, std::move(ev));
+            *notifySession = true;
+        }
+        if (mWriting && mCtxAlive && mCtx != nullptr)
+        {
+            *doCancelCtx = true;
+        }
+        return true;
+    }
+
+    // Must be called WITH mState->mutex held. Allows an explicit non-OK status from finishSession()
+    // to upgrade an already-latched OK or generic CANCELLED pending finish status before Finish(),
+    // and requests TryCancel() when a write is stalled in flight so Finish() can actually run.
+    void overridePendingFinishStatusLocked(Status const& status, bool* doCancelCtx = nullptr)
+    {
+        if (mFinished)
+        {
+            return;
+        }
+        if (mPendingFinish)
+        {
+            StatusCode const prev = mPendingFinishStatus.error_code();
+            if (prev == StatusCode::OK
+                || (prev == StatusCode::CANCELLED && status.error_code() != StatusCode::CANCELLED))
+            {
+                mPendingFinishStatus = status;
+            }
+        }
+        if (doCancelCtx != nullptr && !status.ok() && mWriting && mCtxAlive && mCtx != nullptr)
+        {
+            *doCancelCtx = true;
+        }
+    }
+
     // Must be called WITH mState->mutex held. Claims mWriting or mFinished atomically inside the
     // caller's critical section so OnCancel/OnWriteDone cannot Finish before the caller executes
     // startPreparedWrite() or finishNow() after releasing the lock.
-    void prepareNextForExternalLocked(bool* doWrite, bool* doFinish, Status* finishSt)
+    // Note: if coalescing is needed, pops the frames to merge into *coalesceBatch and marks
+    // mWriting = true so the caller can perform protobuf ParseFromString/coalesceFrameInto/
+    // SerializeAsString OUTSIDE mState->mutex, then call commitCoalescedWriteAndStart().
+    struct CoalesceBatch
     {
-        prepareNextLocked(doWrite, doFinish, finishSt);
+        std::vector<OutboundSessionMsg> items;
+        uint32_t maxRowsPerFrame = 1024;
+        uint32_t maxFrameBytes = 16 * 1024 * 1024;
+        uint64_t emittedFrameSeqSnapshot = 0;
+    };
+
+    void prepareNextForExternalLocked(bool* doWrite, bool* doFinish, Status* finishSt, bool* doCancelCtx = nullptr,
+        bool* notifySession = nullptr, CoalesceBatch* coalesceBatch = nullptr)
+    {
+        prepareNextLocked(doWrite, doFinish, finishSt, doCancelCtx, notifySession, coalesceBatch);
     }
 
     void startPreparedWrite()
     {
         StartWrite(&mWriteBuf);
+    }
+
+    // Executes deferred frame coalescing OUTSIDE mState->mutex, commits the resulting frame to
+    // slot accounting under mState->mutex, and kicks off StartWrite(&mWriteBuf).
+    // Caller must hold a ReactorHoldGuard / addHold() until this returns.
+    void runCoalescedWrite(CoalesceBatch&& batch)
+    {
+        if (batch.items.empty())
+        {
+            return;
+        }
+        OutboundSessionMsg item = std::move(batch.items.front());
+        std::vector<OutboundSessionMsg> unmerged;
+        uint64_t mergedCount = 0;
+
+        pb::ServerMessage baseMsg;
+        if (baseMsg.ParseFromString(item.serialized) && baseMsg.has_frame())
+        {
+            // Intentionally keep maxSeq (not contiguous renumbering): Python's _SessionState tracks
+            // unacked_frames using its assigned frame_seq, so preserving maxSeq ensures client
+            // consumed_frame_seq drains every absorbed frame cleanly in both C++ and Python.
+            uint64_t maxSeq = baseMsg.frame().frame_seq();
+            size_t idx = 1;
+            for (; idx < batch.items.size(); ++idx)
+            {
+                pb::ServerMessage nextMsg;
+                if (!nextMsg.ParseFromString(batch.items[idx].serialized) || !nextMsg.has_frame())
+                {
+                    break;
+                }
+                if (!coalesceFrameInto(
+                        *baseMsg.mutable_frame(), nextMsg.frame(), batch.maxRowsPerFrame, batch.maxFrameBytes))
+                {
+                    break;
+                }
+                maxSeq = std::max(maxSeq, nextMsg.frame().frame_seq());
+                ++mergedCount;
+            }
+            for (; idx < batch.items.size(); ++idx)
+            {
+                unmerged.push_back(std::move(batch.items[idx]));
+            }
+            uint64_t seq = (maxSeq > 0) ? maxSeq : (batch.emittedFrameSeqSnapshot + 1);
+            if (mergedCount > 0)
+            {
+                mState->coalescedFrameCount.fetch_add(mergedCount, std::memory_order_relaxed);
+                baseMsg.mutable_frame()->set_frame_seq(seq);
+                item.serialized = baseMsg.SerializeAsString();
+                item.byteSize = item.serialized.size();
+            }
+            else if (baseMsg.frame().frame_seq() != seq)
+            {
+                baseMsg.mutable_frame()->set_frame_seq(seq);
+                item.serialized = baseMsg.SerializeAsString();
+                item.byteSize = item.serialized.size();
+            }
+            item.frameSeq = seq;
+        }
+        else
+        {
+            for (size_t idx = 1; idx < batch.items.size(); ++idx)
+            {
+                unmerged.push_back(std::move(batch.items[idx]));
+            }
+        }
+
+        bool doWrite = false;
+        bool doFinish = false;
+        Status finishSt = Status::OK;
+        {
+            std::lock_guard lock(mState->mutex);
+            // Put any unmerged frames back at the front of the outbox in original order.
+            if (mSlot && !unmerged.empty())
+            {
+                for (auto it = unmerged.rbegin(); it != unmerged.rend(); ++it)
+                {
+                    mSlot->outboxBytes += it->byteSize;
+                    mSlot->outbox.push_front(std::move(*it));
+                }
+            }
+            if (mFinished || mCancelled || (mSlot && mSlot->finishWithStatus && !mSlot->finishStatus.ok()))
+            {
+                mWriting = false;
+                if (mSlot && item.isFrame && !item.serialized.empty())
+                {
+                    mSlot->unsentMessages.push_back(std::move(item.serialized));
+                }
+                if (mSlot)
+                {
+                    stashUnsentOutboxLocked(*mSlot);
+                }
+                if (!mPendingFinish && !mFinished)
+                {
+                    requestPendingFinishLocked(mSlot && mSlot->finishWithStatus
+                            ? mSlot->finishStatus
+                            : Status(StatusCode::CANCELLED, "session cancelled"));
+                }
+                tryClaimDeferredFinishLocked(&doFinish, &finishSt);
+            }
+            else
+            {
+                if (mSlot && item.isFrame && item.frameSeq > 0)
+                {
+                    mSlot->emittedFrameSeq = std::max(mSlot->emittedFrameSeq, item.frameSeq);
+                    mSlot->unackedFrames.emplace_back(item.frameSeq, item.byteSize);
+                    mSlot->unackedBytes += item.byteSize;
+                    updateStallTimerLocked(*mSlot, steadyNowNs());
+                }
+                mLastWriteWasEngineDead = item.isEngineDead;
+                mInflightWriteIsFrame = item.isFrame;
+                if (item.isFrame)
+                {
+                    mInflightWriteSerialized = item.serialized;
+                }
+                else
+                {
+                    mInflightWriteSerialized.clear();
+                }
+                mWriteBuf = toBuffer(item.serialized);
+                doWrite = true;
+            }
+        }
+        if (doWrite)
+        {
+            StartWrite(&mWriteBuf);
+        }
+        else if (doFinish)
+        {
+            Finish(finishSt);
+        }
     }
 
     void finishNow(Status status)
@@ -1279,8 +1775,10 @@ public:
         ReactorHoldGuard guard(this);
         bool doWrite = false;
         bool doFinish = false;
+        bool doCancelCtx = false;
         bool notifyCancelled = false;
         Status finishSt = Status::OK;
+        CoalesceBatch coalesceBatch;
         {
             std::lock_guard lock(mState->mutex);
             mWriting = false;
@@ -1309,7 +1807,7 @@ public:
                     EventItem ev;
                     ev.kind = kSessionCancelled;
                     ev.id = mStreamId;
-                    mState->sessionEvents.push_back(std::move(ev));
+                    pushSessionEventLocked(*mState, std::move(ev));
                     notifyCancelled = true;
                 }
                 requestPendingFinishLocked(mSlot && mSlot->finishWithStatus
@@ -1332,14 +1830,22 @@ public:
             {
                 mInflightWriteSerialized.clear();
                 mInflightWriteIsFrame = false;
-                prepareNextLocked(&doWrite, &doFinish, &finishSt);
+                prepareNextLocked(&doWrite, &doFinish, &finishSt, &doCancelCtx, &notifyCancelled, &coalesceBatch);
             }
         }
         if (notifyCancelled)
         {
             mState->eventCv.notify_one();
         }
-        if (doWrite)
+        if (doCancelCtx)
+        {
+            tryCancelContext();
+        }
+        if (!coalesceBatch.items.empty())
+        {
+            runCoalescedWrite(std::move(coalesceBatch));
+        }
+        else if (doWrite)
         {
             StartWrite(&mWriteBuf);
         }
@@ -1374,7 +1880,7 @@ public:
                 EventItem ev;
                 ev.kind = kSessionCancelled;
                 ev.id = mStreamId;
-                mState->sessionEvents.push_back(std::move(ev));
+                pushSessionEventLocked(*mState, std::move(ev));
                 notifyCancelled = true;
             }
             if (!mReading && !mFinished)
@@ -1398,6 +1904,14 @@ public:
         bool notifySession = false;
         {
             std::lock_guard lock(mState->mutex);
+            mCtxAlive = false;
+            mCtx = nullptr;
+            if (mReadPaused)
+            {
+                mReadPaused = false;
+                auto& vec = mState->pausedSessionReaders;
+                vec.erase(std::remove(vec.begin(), vec.end(), this), vec.end());
+            }
             if (mSlot)
             {
                 mSlot->reactor = nullptr;
@@ -1418,7 +1932,7 @@ public:
                     EventItem ev;
                     ev.kind = kSessionCancelled;
                     ev.id = mStreamId;
-                    mState->sessionEvents.push_back(std::move(ev));
+                    pushSessionEventLocked(*mState, std::move(ev));
                     notifySession = true;
                 }
             }
@@ -1427,10 +1941,6 @@ public:
         if (notifySession)
         {
             mState->eventCv.notify_one();
-        }
-        if (mState->activeReactors.fetch_sub(1, std::memory_order_acq_rel) == 1)
-        {
-            mState->drainCv.notify_all();
         }
         removeHold();
     }
@@ -1540,12 +2050,32 @@ private:
         }
     }
 
-    void prepareNextLocked(bool* doWrite, bool* doFinish, Status* finishSt)
+    void prepareNextLocked(bool* doWrite, bool* doFinish, Status* finishSt, bool* doCancelCtx = nullptr,
+        bool* notifySession = nullptr, CoalesceBatch* coalesceBatch = nullptr)
     {
         *doWrite = false;
         *doFinish = false;
-        if (mFinished || mWriting)
+        if (mFinished)
         {
+            return;
+        }
+        if (mWriting)
+        {
+            // Enforce hardUnconsumedBytes and stallTimeoutMs even while an HTTP/2 write is
+            // stalled in flight (NATIVE-03); cancelling the context unwinds the blocked write.
+            bool localCancel = false;
+            bool localNotify = false;
+            if (enforceSlowConsumerLocked(&localCancel, &localNotify))
+            {
+                if (doCancelCtx != nullptr && localCancel)
+                {
+                    *doCancelCtx = true;
+                }
+                if (notifySession != nullptr && localNotify)
+                {
+                    *notifySession = true;
+                }
+            }
             return;
         }
         if (mPendingFinish)
@@ -1569,21 +2099,19 @@ private:
         }
 
         // Check C++ slow-consumer hard backpressure before writing next frame.
-        std::string slowReason;
-        if (!mSlot->finishWithStatus && checkSlowConsumerLocked(*mSlot, &slowReason))
         {
-            stashUnsentOutboxLocked(*mSlot);
-            mSlot->closing = true;
-            mSlot->finishWithStatus = true;
-            mSlot->finishStatus = Status(StatusCode::UNAVAILABLE, slowReason);
-            if (!mCancelEventEmitted)
+            bool localCancel = false;
+            bool localNotify = false;
+            if (enforceSlowConsumerLocked(&localCancel, &localNotify))
             {
-                mCancelEventEmitted = true;
-                EventItem ev;
-                ev.kind = kSessionCancelled;
-                ev.id = mStreamId;
-                mState->sessionEvents.push_back(std::move(ev));
-                mState->eventCv.notify_one();
+                if (notifySession != nullptr && localNotify)
+                {
+                    *notifySession = true;
+                }
+                else if (localNotify)
+                {
+                    mState->eventCv.notify_one();
+                }
             }
         }
 
@@ -1603,11 +2131,40 @@ private:
                 && ((mSlot->mergeUnconsumedFrames > 0 && unconsumedFrames >= mSlot->mergeUnconsumedFrames)
                     || (mSlot->mergeUnconsumedBytes > 0 && unconsumedBytes >= mSlot->mergeUnconsumedBytes));
 
+            if (shouldCoalesce && coalesceBatch != nullptr)
+            {
+                // Pop consecutive Frame messages up to maxFrameBytes (conservative pre-bound) and
+                // release mState->mutex before running protobuf ParseFromString / coalesceFrameInto /
+                // SerializeAsString so other sessions and Health/GetLoad are never blocked.
+                coalesceBatch->maxRowsPerFrame = mSlot->maxRowsPerFrame;
+                coalesceBatch->maxFrameBytes = mSlot->maxFrameBytes;
+                coalesceBatch->emittedFrameSeqSnapshot = mSlot->emittedFrameSeq;
+                size_t accumBytes = item.byteSize;
+                coalesceBatch->items.push_back(std::move(item));
+                while (!mSlot->outbox.empty() && mSlot->outbox.front().isFrame)
+                {
+                    if (mSlot->maxFrameBytes > 0 && accumBytes + mSlot->outbox.front().byteSize > mSlot->maxFrameBytes
+                        && coalesceBatch->items.size() >= 2)
+                    {
+                        break;
+                    }
+                    size_t const nextSz = mSlot->outbox.front().byteSize;
+                    accumBytes += nextSz;
+                    coalesceBatch->items.push_back(std::move(mSlot->outbox.front()));
+                    mSlot->outbox.pop_front();
+                    mSlot->outboxBytes = (mSlot->outboxBytes > nextSz) ? (mSlot->outboxBytes - nextSz) : 0;
+                }
+                mWriting = true;
+                return;
+            }
             if (shouldCoalesce)
             {
                 pb::ServerMessage baseMsg;
                 if (baseMsg.ParseFromString(item.serialized) && baseMsg.has_frame())
                 {
+                    // Intentionally preserve maxSeq (not contiguous renumbering) so client
+                    // consumed_frame_seq stays aligned with Python's unacked_frames / unacked_bytes
+                    // tracking across all absorbed frames.
                     uint64_t maxSeq = baseMsg.frame().frame_seq();
                     uint64_t mergedCount = 0;
                     while (!mSlot->outbox.empty() && mSlot->outbox.front().isFrame)
@@ -1648,21 +2205,36 @@ private:
             }
             else if (item.isFrame)
             {
-                // Preserve Python's encoded frame_seq (fallback only if 0) so client
-                // consumed_frame_seq stays synchronized across C++ and Python accounting.
-                pb::ServerMessage msg;
-                if (msg.ParseFromString(item.serialized) && msg.has_frame())
+                // Single-frame hot path: read frame_seq via zero-allocation wire peek (or pre-parsed
+                // item.frameSeq) so mState->mutex is never held across full protobuf deserialization.
+                // Only fall back to full parse/re-serialize when frame_seq is 0 (needs assignment).
+                uint64_t origSeq = item.frameSeq;
+                bool peeked = (origSeq > 0);
+                if (!peeked)
                 {
-                    uint64_t origSeq = msg.frame().frame_seq();
-                    uint64_t seq = (origSeq > 0) ? origSeq : (mSlot->emittedFrameSeq + 1);
-                    mSlot->emittedFrameSeq = std::max(mSlot->emittedFrameSeq, seq);
-                    if (origSeq != seq)
+                    peeked = peekFrameSeqWire(item.serialized, &origSeq);
+                }
+                if (peeked && origSeq > 0)
+                {
+                    mSlot->emittedFrameSeq = std::max(mSlot->emittedFrameSeq, origSeq);
+                    item.frameSeq = origSeq;
+                }
+                else
+                {
+                    pb::ServerMessage msg;
+                    if (msg.ParseFromString(item.serialized) && msg.has_frame())
                     {
-                        msg.mutable_frame()->set_frame_seq(seq);
-                        item.serialized = msg.SerializeAsString();
-                        item.byteSize = item.serialized.size();
+                        uint64_t parsedSeq = msg.frame().frame_seq();
+                        uint64_t seq = (parsedSeq > 0) ? parsedSeq : (mSlot->emittedFrameSeq + 1);
+                        mSlot->emittedFrameSeq = std::max(mSlot->emittedFrameSeq, seq);
+                        if (parsedSeq != seq)
+                        {
+                            msg.mutable_frame()->set_frame_seq(seq);
+                            item.serialized = msg.SerializeAsString();
+                            item.byteSize = item.serialized.size();
+                        }
+                        item.frameSeq = seq;
                     }
-                    item.frameSeq = seq;
                 }
             }
 
@@ -1699,6 +2271,8 @@ private:
 
     std::shared_ptr<SharedState> mState;
     std::shared_ptr<SessionSlot> mSlot;
+    grpc::CallbackServerContext* mCtx = nullptr;
+    bool mCtxAlive = true;
     uint64_t mStreamId = 0;
     ByteBuffer mReadBuf;
     ByteBuffer mWriteBuf;
@@ -1707,6 +2281,7 @@ private:
     std::atomic<uint32_t> mHolds{1};
     uint32_t mReadLaunchDepth = 0;
     bool mReading = true;
+    bool mReadPaused = false;
     bool mWriting = false;
     bool mFinished = false;
     bool mPendingFinish = false;
@@ -1732,7 +2307,6 @@ public:
         , mMetadata(extractMetadata(ctx))
         , mFastControlHealth(fastControlHealth)
     {
-        mState->activeReactors.fetch_add(1, std::memory_order_relaxed);
         ReactorHoldGuard guard(this);
         StartRead(&mReqBuf);
     }
@@ -1797,14 +2371,17 @@ public:
                     {
                         int st = mState->healthState;
                         bool alive = (st != static_cast<int>(pb::HEALTH_STATE_DEAD));
-                        bool healthy = (st == static_cast<int>(pb::HEALTH_STATE_SERVING)
-                            || st == static_cast<int>(pb::HEALTH_STATE_DEGRADED));
+                        // Align with Python control_servicer.py: during graceful DRAINING
+                        // (HEALTH_STATE_NOT_SERVING while executor is alive and healthy),
+                        // executor_loop and transceiver remain ok=true; they are only unhealthy
+                        // when engine is DEAD or explicitly reported unhealthy.
+                        bool executorOk = alive && mState->healthExecutorOk;
                         hresp.set_state(static_cast<pb::HealthState>(st));
                         hresp.set_active_handoffs(mState->activeHandoffs);
                         auto* c1 = hresp.add_checks();
                         c1->set_name("executor_loop");
-                        c1->set_ok(healthy);
-                        c1->set_message(healthy
+                        c1->set_ok(executorOk);
+                        c1->set_message(executorOk
                                 ? "ok"
                                 : (mState->healthMessage.empty() ? "executor unhealthy" : mState->healthMessage));
                         auto* c2 = hresp.add_checks();
@@ -1815,7 +2392,7 @@ public:
                         {
                             auto* c3 = hresp.add_checks();
                             c3->set_name("transceiver");
-                            c3->set_ok(healthy);
+                            c3->set_ok(executorOk);
                             c3->set_message(mState->healthTransferBackend);
                         }
                     }
@@ -1852,6 +2429,12 @@ public:
                 finishNow = true;
                 finishSt = Status(StatusCode::UNAVAILABLE, "server stopped");
             }
+            else if (isControlQueueBackpressuredLocked(*mState))
+            {
+                mFinished = true;
+                finishNow = true;
+                finishSt = Status(StatusCode::RESOURCE_EXHAUSTED, "control queue overloaded");
+            }
             else
             {
                 mCallId = mState->nextId++;
@@ -1863,7 +2446,7 @@ public:
                 ev.method = mMethod;
                 ev.payload = std::move(reqData);
                 ev.metadata = std::move(mMetadata);
-                mState->controlEvents.push_back(std::move(ev));
+                pushControlEventLocked(*mState, std::move(ev));
             }
         }
         if (finishNow)
@@ -1926,10 +2509,6 @@ public:
                 mState->unaryCalls.erase(mCallId);
             }
         }
-        if (mState->activeReactors.fetch_sub(1, std::memory_order_acq_rel) == 1)
-        {
-            mState->drainCv.notify_all();
-        }
         removeHold();
     }
 
@@ -1960,7 +2539,6 @@ public:
         , mMethod(std::move(method))
         , mMetadata(extractMetadata(ctx))
     {
-        mState->activeReactors.fetch_add(1, std::memory_order_relaxed);
         ReactorHoldGuard guard(this);
         StartRead(&mReqBuf);
     }
@@ -2021,6 +2599,12 @@ public:
                 finishNow = true;
                 finishSt = Status(StatusCode::UNAVAILABLE, "server stopped");
             }
+            else if (isControlQueueBackpressuredLocked(*mState))
+            {
+                mFinished = true;
+                finishNow = true;
+                finishSt = Status(StatusCode::RESOURCE_EXHAUSTED, "control queue overloaded");
+            }
             else
             {
                 mCallId = mState->nextId++;
@@ -2032,7 +2616,7 @@ public:
                 ev.method = mMethod;
                 ev.payload = std::move(reqData);
                 ev.metadata = std::move(mMetadata);
-                mState->controlEvents.push_back(std::move(ev));
+                pushControlEventLocked(*mState, std::move(ev));
             }
         }
         if (finishNow)
@@ -2043,12 +2627,12 @@ public:
         mState->controlCv.notify_one();
     }
 
-    void enqueueWriteLocked(std::string data, bool* shouldWrite)
+    bool enqueueWriteLocked(std::string data, bool* shouldWrite)
     {
         *shouldWrite = false;
         if (mFinished || mCancelled || mFinishPending)
         {
-            return;
+            return false;
         }
         mOutbox.push_back(std::move(data));
         if (!mWriting)
@@ -2059,6 +2643,7 @@ public:
             addHold();
             *shouldWrite = true;
         }
+        return true;
     }
 
     void requestFinishLocked(Status status, bool* shouldFinish)
@@ -2070,6 +2655,11 @@ public:
         }
         mFinishPending = true;
         mFinishStatus = std::move(status);
+        if (!mFinishStatus.ok())
+        {
+            // Non-OK aborts/shutdown must not drain stale queued chunks before delivering error.
+            mOutbox.clear();
+        }
         if (!mWriting)
         {
             mFinished = true;
@@ -2099,11 +2689,24 @@ public:
             mWriting = false;
             if (!ok || mCancelled)
             {
+                mOutbox.clear();
                 if (!mFinished)
                 {
                     mFinished = true;
                     doFinish = true;
-                    finishSt = Status(StatusCode::CANCELLED, "stream write failed");
+                    finishSt = (mFinishPending && !mFinishStatus.ok())
+                        ? mFinishStatus
+                        : Status(StatusCode::CANCELLED, "stream write failed");
+                }
+            }
+            else if (mFinishPending && !mFinishStatus.ok())
+            {
+                mOutbox.clear();
+                if (!mFinished)
+                {
+                    mFinished = true;
+                    doFinish = true;
+                    finishSt = mFinishStatus;
                 }
             }
             else if (!mOutbox.empty())
@@ -2137,13 +2740,14 @@ public:
         {
             std::lock_guard lock(mState->mutex);
             mCancelled = true;
+            mOutbox.clear();
             if (mRegistered)
             {
                 EventItem ev;
                 ev.kind = kCallCancelled;
                 ev.id = mCallId;
                 ev.method = mMethod;
-                mState->controlEvents.push_back(std::move(ev));
+                pushControlEventLocked(*mState, std::move(ev));
             }
             if (!mReading && !mWriting && !mFinished)
             {
@@ -2166,10 +2770,6 @@ public:
             {
                 mState->serverStreams.erase(mCallId);
             }
-        }
-        if (mState->activeReactors.fetch_sub(1, std::memory_order_acq_rel) == 1)
-        {
-            mState->drainCv.notify_all();
         }
         removeHold();
     }
@@ -2204,15 +2804,29 @@ public:
         , mMethod(std::move(method))
         , mMetadata(extractMetadata(ctx))
     {
-        mState->activeReactors.fetch_add(1, std::memory_order_relaxed);
+        bool finishStopped = false;
         {
             std::lock_guard lock(mState->mutex);
-            mCallId = mState->nextId++;
-            mRegistered = true;
-            mReading = true;
-            ++mReadLaunchDepth;
-            addHold();
-            mState->clientStreams[mCallId] = this;
+            if (mState->stopped.load(std::memory_order_relaxed))
+            {
+                mReading = false;
+                mFinished = true;
+                finishStopped = true;
+            }
+            else
+            {
+                mCallId = mState->nextId++;
+                mRegistered = true;
+                mReading = true;
+                ++mReadLaunchDepth;
+                addHold();
+                mState->clientStreams[mCallId] = this;
+            }
+        }
+        if (finishStopped)
+        {
+            Finish(Status(StatusCode::UNAVAILABLE, "server stopped"));
+            return;
         }
         StartRead(&mReadBuf);
         completeReadLaunch();
@@ -2232,9 +2846,38 @@ public:
         }
     }
 
+    // Must be called WITH mState->mutex held. Claims a paused StartRead() for resumption outside lock.
+    bool claimPausedReadLocked()
+    {
+        if (!mReadPaused || mReading || mFinished || mCancelled || mHasPendingReply || mHasPendingFail
+            || mState->stopped.load(std::memory_order_relaxed))
+        {
+            mReadPaused = false;
+            return false;
+        }
+        mReadPaused = false;
+        mReading = true;
+        ++mReadLaunchDepth;
+        addHold();
+        return true;
+    }
+
+    void resumePausedRead()
+    {
+        StartRead(&mReadBuf);
+        completeReadLaunch();
+        removeHold();
+    }
+
     void OnReadDone(bool ok) override
     {
         ReactorHoldGuard guard(this);
+        // Copy potentially multi-MB UploadBlob chunk outside mState->mutex (NATIVE-12).
+        std::string payload;
+        if (ok)
+        {
+            payload = toString(mReadBuf);
+        }
         bool readAgain = false;
         bool doReplyNow = false;
         bool doFailNow = false;
@@ -2301,7 +2944,7 @@ public:
                     ev.metadata = std::move(mMetadata);
                     mSentMeta = true;
                 }
-                mState->controlEvents.push_back(std::move(ev));
+                pushControlEventLocked(*mState, std::move(ev));
                 notifyControl = true;
             }
             else
@@ -2310,18 +2953,31 @@ public:
                 ev.kind = kClientStreamMsg;
                 ev.id = mCallId;
                 ev.method = mMethod;
-                ev.payload = toString(mReadBuf);
+                ev.payload = std::move(payload);
                 if (!mSentMeta)
                 {
                     ev.metadata = std::move(mMetadata);
                     mSentMeta = true;
                 }
-                mState->controlEvents.push_back(std::move(ev));
+                pushControlEventLocked(*mState, std::move(ev));
                 notifyControl = true;
-                mReading = true;
-                ++mReadLaunchDepth;
-                addHold();
-                readAgain = true;
+                if (isControlQueueBackpressuredLocked(*mState))
+                {
+                    // Pause StartRead() to exert HTTP/2 flow-control backpressure until Python
+                    // drains controlEvents below low-water mark in takeControlEvents().
+                    if (!mReadPaused)
+                    {
+                        mReadPaused = true;
+                        mState->pausedClientStreamReaders.push_back(this);
+                    }
+                }
+                else
+                {
+                    mReading = true;
+                    ++mReadLaunchDepth;
+                    addHold();
+                    readAgain = true;
+                }
             }
         }
         if (notifyControl)
@@ -2421,7 +3077,7 @@ public:
                 ev.kind = kCallCancelled;
                 ev.id = mCallId;
                 ev.method = mMethod;
-                mState->controlEvents.push_back(std::move(ev));
+                pushControlEventLocked(*mState, std::move(ev));
                 notifyControl = true;
             }
             if (!mReading && !mFinished && !mHasPendingReply && !mHasPendingFail)
@@ -2452,14 +3108,16 @@ public:
     {
         {
             std::lock_guard lock(mState->mutex);
+            if (mReadPaused)
+            {
+                mReadPaused = false;
+                auto& vec = mState->pausedClientStreamReaders;
+                vec.erase(std::remove(vec.begin(), vec.end(), this), vec.end());
+            }
             if (mRegistered)
             {
                 mState->clientStreams.erase(mCallId);
             }
-        }
-        if (mState->activeReactors.fetch_sub(1, std::memory_order_acq_rel) == 1)
-        {
-            mState->drainCv.notify_all();
         }
         removeHold();
     }
@@ -2511,6 +3169,7 @@ private:
     std::atomic<uint32_t> mHolds{1};
     uint32_t mReadLaunchDepth = 0;
     bool mReading = true;
+    bool mReadPaused = false;
     bool mRegistered = false;
     bool mSentMeta = false;
     bool mCancelled = false;
@@ -2602,12 +3261,7 @@ public:
             // run_probe == true falls through to Python intake).
             if (rpc == "Health")
             {
-                bool useFast = false;
-                {
-                    std::lock_guard lock(mState->mutex);
-                    useFast = mState->fastHealthEnabled;
-                }
-                return new UnaryCallReactor(mState, method, ctx, useFast);
+                return new UnaryCallReactor(mState, method, ctx, /*fastControlHealth=*/true);
             }
 
             // Fast-path C++ GetLoad when Python has published a fresh snapshot (<2s) — zero GIL.
@@ -2721,15 +3375,42 @@ public:
     }
 
     // Set C++ HealthState (updates standard grpc.health.v1 Check + active Watch streams, zero GIL).
-    void setHealthState(
-        int healthState, std::string const& message, std::string const& transferBackend, uint32_t activeHandoffs)
+    // DEAD is sticky (CB-05): once HEALTH_STATE_DEAD is recorded, transitions back to non-DEAD are ignored.
+    void setHealthState(int healthState, std::string const& message, std::string const& transferBackend,
+        uint32_t activeHandoffs, std::optional<bool> executorOk = std::nullopt)
     {
         nb::gil_scoped_release release;
         std::vector<HealthWatchReactor*> toWrite;
         {
             std::lock_guard lock(mState->mutex);
+            int const deadState = static_cast<int>(pb::HEALTH_STATE_DEAD);
+            if (mState->healthState == deadState && healthState != deadState)
+            {
+                return;
+            }
             mState->healthState = healthState;
             mState->healthMessage = message;
+            if (executorOk.has_value())
+            {
+                mState->healthExecutorOk = *executorOk && (healthState != deadState);
+            }
+            else if (healthState == deadState)
+            {
+                mState->healthExecutorOk = false;
+            }
+            else if (healthState == static_cast<int>(pb::HEALTH_STATE_SERVING)
+                || healthState == static_cast<int>(pb::HEALTH_STATE_DEGRADED))
+            {
+                mState->healthExecutorOk = true;
+            }
+            else if (healthState == static_cast<int>(pb::HEALTH_STATE_NOT_SERVING))
+            {
+                // During normal graceful drain (NOT_SERVING with empty/draining message),
+                // executor_loop and transceiver remain healthy; only mark unhealthy when an
+                // explicit unhealthy error message is supplied.
+                mState->healthExecutorOk = (message.find("unhealthy") == std::string::npos
+                    && message.find("dead") == std::string::npos && message.find("fatal") == std::string::npos);
+            }
             if (!transferBackend.empty())
             {
                 mState->healthTransferBackend = transferBackend;
@@ -2779,30 +3460,103 @@ public:
     }
 
     // Poll next batch of SessionService events (blocks without GIL up to timeout seconds).
+    // Also sweeps active sessions for stall timeouts (NATIVE-03) and resumes any session readers
+    // paused by inbound queue backpressure (SEC-01) once sessionEvents drains below low-water mark.
     nb::object takeSessionEvents(std::optional<double> timeout)
     {
         std::deque<EventItem> batch;
+        std::vector<SessionReactor*> readersToResume;
+        std::vector<SessionReactor*> stalledToCancel;
+        std::vector<std::pair<SessionReactor*, Status>> stalledToFinish;
         bool stoppedEmpty = false;
         {
             nb::gil_scoped_release release;
-            std::unique_lock lock(mState->mutex);
-            auto pred = [this] { return !mState->sessionEvents.empty() || mState->stopped.load(); };
-            if (timeout.has_value())
             {
-                auto dur = clampTimeoutNs(*timeout, 0.0, 86400.0);
-                mState->eventCv.wait_for(lock, dur, pred);
+                std::unique_lock lock(mState->mutex);
+                auto pred = [this] { return !mState->sessionEvents.empty() || mState->stopped.load(); };
+                if (timeout.has_value())
+                {
+                    auto dur = clampTimeoutNs(*timeout, 0.0, 86400.0);
+                    mState->eventCv.wait_for(lock, dur, pred);
+                }
+                else
+                {
+                    mState->eventCv.wait(lock, pred);
+                }
+                // Periodically enforce slow-consumer stall timeouts across active sessions even
+                // when StartWrite() is stalled in HTTP/2 flow control (mWriting == true).
+                if (!mState->stopped.load(std::memory_order_relaxed))
+                {
+                    for (auto& [id, slot] : mState->sessions)
+                    {
+                        if (!slot || slot->closing || slot->finishWithStatus || slot->reactor == nullptr)
+                        {
+                            continue;
+                        }
+                        if (slot->stallTimeoutMs == 0 && slot->hardUnconsumedBytes == 0)
+                        {
+                            continue;
+                        }
+                        bool doCancelCtx = false;
+                        bool notifyUnused = false;
+                        if (slot->reactor->enforceSlowConsumerLocked(&doCancelCtx, &notifyUnused))
+                        {
+                            if (doCancelCtx)
+                            {
+                                slot->reactor->addHold();
+                                stalledToCancel.push_back(slot->reactor);
+                            }
+                            else
+                            {
+                                bool doWrite = false;
+                                bool doFinish = false;
+                                Status finishSt = Status::OK;
+                                slot->reactor->prepareNextForExternalLocked(&doWrite, &doFinish, &finishSt);
+                                if (doFinish)
+                                {
+                                    slot->reactor->addHold();
+                                    stalledToFinish.emplace_back(slot->reactor, std::move(finishSt));
+                                }
+                            }
+                        }
+                    }
+                }
+                if (mState->sessionEvents.empty() && mState->stopped.load())
+                {
+                    stoppedEmpty = true;
+                }
+                else
+                {
+                    batch.swap(mState->sessionEvents);
+                    mState->sessionEventsBytes = 0;
+                    if (!mState->pausedSessionReaders.empty() && mState->sessionEvents.size() <= kResumeInboundEvents
+                        && mState->sessionEventsBytes <= kResumeInboundBytes)
+                    {
+                        std::vector<SessionReactor*> paused;
+                        paused.swap(mState->pausedSessionReaders);
+                        for (auto* r : paused)
+                        {
+                            if (r->claimPausedReadLocked())
+                            {
+                                readersToResume.push_back(r);
+                            }
+                        }
+                    }
+                }
             }
-            else
+            for (auto* r : stalledToCancel)
             {
-                mState->eventCv.wait(lock, pred);
+                r->tryCancelContext();
+                r->removeHold();
             }
-            if (mState->sessionEvents.empty() && mState->stopped.load())
+            for (auto& [r, st] : stalledToFinish)
             {
-                stoppedEmpty = true;
+                r->finishNow(std::move(st));
+                r->removeHold();
             }
-            else
+            for (auto* r : readersToResume)
             {
-                batch.swap(mState->sessionEvents);
+                r->resumePausedRead();
             }
         }
         if (stoppedEmpty)
@@ -2813,30 +3567,53 @@ public:
     }
 
     // Poll next batch of ControlService / BlobService events (blocks without GIL up to timeout seconds).
+    // Resumes any paused ClientStreamReactor readers once controlEvents drains below low-water mark (SEC-01).
     nb::object takeControlEvents(std::optional<double> timeout)
     {
         std::deque<EventItem> batch;
+        std::vector<ClientStreamReactor*> readersToResume;
         bool stoppedEmpty = false;
         {
             nb::gil_scoped_release release;
-            std::unique_lock lock(mState->mutex);
-            auto pred = [this] { return !mState->controlEvents.empty() || mState->stopped.load(); };
-            if (timeout.has_value())
             {
-                auto dur = clampTimeoutNs(*timeout, 0.0, 86400.0);
-                mState->controlCv.wait_for(lock, dur, pred);
+                std::unique_lock lock(mState->mutex);
+                auto pred = [this] { return !mState->controlEvents.empty() || mState->stopped.load(); };
+                if (timeout.has_value())
+                {
+                    auto dur = clampTimeoutNs(*timeout, 0.0, 86400.0);
+                    mState->controlCv.wait_for(lock, dur, pred);
+                }
+                else
+                {
+                    mState->controlCv.wait(lock, pred);
+                }
+                if (mState->controlEvents.empty() && mState->stopped.load())
+                {
+                    stoppedEmpty = true;
+                }
+                else
+                {
+                    batch.swap(mState->controlEvents);
+                    mState->controlEventsBytes = 0;
+                    if (!mState->pausedClientStreamReaders.empty()
+                        && mState->controlEvents.size() <= kResumeInboundEvents
+                        && mState->controlEventsBytes <= kResumeInboundBytes)
+                    {
+                        std::vector<ClientStreamReactor*> paused;
+                        paused.swap(mState->pausedClientStreamReaders);
+                        for (auto* r : paused)
+                        {
+                            if (r->claimPausedReadLocked())
+                            {
+                                readersToResume.push_back(r);
+                            }
+                        }
+                    }
+                }
             }
-            else
+            for (auto* r : readersToResume)
             {
-                mState->controlCv.wait(lock, pred);
-            }
-            if (mState->controlEvents.empty() && mState->stopped.load())
-            {
-                stoppedEmpty = true;
-            }
-            else
-            {
-                batch.swap(mState->controlEvents);
+                r->resumePausedRead();
             }
         }
         if (stoppedEmpty)
@@ -2851,12 +3628,24 @@ public:
     bool sendSessionMessage(
         uint64_t streamId, nb::bytes const& data, bool isFrame, bool isNoticeBarrier, bool isEngineDead)
     {
+        (void) isNoticeBarrier;
         std::string copy(data.c_str(), data.size());
         nb::gil_scoped_release release;
+        // Zero-allocation wire peek of frame_seq outside mState->mutex so single-frame hot path
+        // does not parse protobuf under the global lock (NATIVE-12).
+        uint64_t peekedSeq = 0;
+        if (isFrame)
+        {
+            peekFrameSeqWire(copy, &peekedSeq);
+        }
         SessionReactor* reactor = nullptr;
         bool doWrite = false;
         bool doFinish = false;
+        bool doCancelCtx = false;
+        bool notifySession = false;
+        bool accepted = true;
         Status finishSt = Status::OK;
+        SessionReactor::CoalesceBatch coalesceBatch;
         {
             std::lock_guard lock(mState->mutex);
             auto it = mState->sessions.find(streamId);
@@ -2869,28 +3658,51 @@ public:
             msg.byteSize = copy.size();
             msg.serialized = std::move(copy);
             msg.isFrame = isFrame;
-            msg.isNoticeBarrier = isNoticeBarrier;
             msg.isEngineDead = isEngineDead;
+            msg.frameSeq = peekedSeq;
             slot.outboxBytes += msg.byteSize;
             slot.outbox.push_back(std::move(msg));
             reactor = slot.reactor;
-            reactor->prepareNextForExternalLocked(&doWrite, &doFinish, &finishSt);
-            if (doWrite || doFinish)
+            reactor->prepareNextForExternalLocked(
+                &doWrite, &doFinish, &finishSt, &doCancelCtx, &notifySession, &coalesceBatch);
+            if (slot.closing)
+            {
+                // Slow-consumer backpressure aborted this session on this enqueue (NATIVE-08):
+                // return false so Python stops enqueuing immediately and runs non-OK cleanup.
+                accepted = false;
+            }
+            bool const hasCoalesce = !coalesceBatch.items.empty();
+            if (doWrite || doFinish || doCancelCtx || hasCoalesce)
             {
                 reactor->addHold();
             }
         }
-        if (doWrite)
+        bool const hasCoalesce = !coalesceBatch.items.empty();
+        if (notifySession)
+        {
+            mState->eventCv.notify_one();
+        }
+        if (doCancelCtx)
+        {
+            reactor->tryCancelContext();
+        }
+        if (hasCoalesce)
+        {
+            reactor->runCoalescedWrite(std::move(coalesceBatch));
+        }
+        else if (doWrite)
         {
             reactor->startPreparedWrite();
-            reactor->removeHold();
         }
         else if (doFinish)
         {
             reactor->finishNow(std::move(finishSt));
+        }
+        if (doWrite || doFinish || doCancelCtx || hasCoalesce)
+        {
             reactor->removeHold();
         }
-        return true;
+        return accepted;
     }
 
     void finishSession(uint64_t streamId, int grpcCode, std::string const& message)
@@ -2899,7 +3711,10 @@ public:
         SessionReactor* reactor = nullptr;
         bool doWrite = false;
         bool doFinish = false;
+        bool doCancelCtx = false;
+        bool notifySession = false;
         Status finishSt = Status::OK;
+        SessionReactor::CoalesceBatch coalesceBatch;
         {
             std::lock_guard lock(mState->mutex);
             auto it = mState->sessions.find(streamId);
@@ -2921,26 +3736,44 @@ public:
                 }
                 // Error aborts preserve unsent frames for Python handoff release and drop outbox.
                 stashUnsentOutboxLocked(slot);
+                slot.reactor->overridePendingFinishStatusLocked(slot.finishStatus, &doCancelCtx);
             }
             else if (!hasPriorNonOk)
             {
                 slot.finishStatus = Status::OK;
             }
             reactor = slot.reactor;
-            reactor->prepareNextForExternalLocked(&doWrite, &doFinish, &finishSt);
-            if (doWrite || doFinish)
+            reactor->prepareNextForExternalLocked(
+                &doWrite, &doFinish, &finishSt, &doCancelCtx, &notifySession, &coalesceBatch);
+            bool const hasCoalesce = !coalesceBatch.items.empty();
+            if (doWrite || doFinish || doCancelCtx || hasCoalesce)
             {
                 reactor->addHold();
             }
         }
-        if (doWrite)
+        bool const hasCoalesce = !coalesceBatch.items.empty();
+        if (notifySession)
+        {
+            mState->eventCv.notify_one();
+        }
+        if (doCancelCtx)
+        {
+            reactor->tryCancelContext();
+        }
+        if (hasCoalesce)
+        {
+            reactor->runCoalescedWrite(std::move(coalesceBatch));
+        }
+        else if (doWrite)
         {
             reactor->startPreparedWrite();
-            reactor->removeHold();
         }
         else if (doFinish)
         {
             reactor->finishNow(std::move(finishSt));
+        }
+        if (doWrite || doFinish || doCancelCtx || hasCoalesce)
+        {
             reactor->removeHold();
         }
     }
@@ -3078,6 +3911,7 @@ public:
         nb::gil_scoped_release release;
         ServerStreamReactor* reactor = nullptr;
         bool shouldWrite = false;
+        bool accepted = false;
         {
             std::lock_guard lock(mState->mutex);
             auto it = mState->serverStreams.find(callId);
@@ -3086,14 +3920,14 @@ public:
                 return false;
             }
             reactor = it->second;
-            reactor->enqueueWriteLocked(std::move(copy), &shouldWrite);
+            accepted = reactor->enqueueWriteLocked(std::move(copy), &shouldWrite);
         }
         if (shouldWrite && reactor != nullptr)
         {
             reactor->startPreparedWrite();
             reactor->removeHold();
         }
-        return true;
+        return accepted;
     }
 
     void finishServerStream(uint64_t callId, int grpcCode, std::string const& message)
@@ -3123,13 +3957,38 @@ public:
     {
         std::unique_ptr<grpc::Server> server;
         {
-            std::lock_guard stopLock(mStopMutex);
+            std::unique_lock stopLock(mStopMutex);
+            if (mStopDone)
+            {
+                return;
+            }
             if (!mServer)
             {
+                // Another thread already claimed shutdown and is running Shutdown()/Wait() (NATIVE-10).
+                // Wait until it completes before returning so ~NativeEngineGrpcServer() cannot destroy
+                // mService while gRPC callback threads are still active.
+                mStopCv.wait(stopLock, [this] { return mStopDone; });
                 return;
             }
             server = std::move(mServer);
         }
+
+        // RAII guard ensures mStopDone is signalled even if any unexpected exception unwinds stop().
+        struct StopDoneNotifier
+        {
+            std::mutex& mutex;
+            std::condition_variable& cv;
+            bool& done;
+
+            ~StopDoneNotifier() noexcept
+            {
+                {
+                    std::lock_guard lock(mutex);
+                    done = true;
+                }
+                cv.notify_all();
+            }
+        } stopDoneGuard{mStopMutex, mStopCv, mStopDone};
 
         auto const deadline = std::chrono::system_clock::now() + clampTimeoutNs(graceSeconds, 0.1, 86400.0);
         Status const shutdownStatus(StatusCode::UNAVAILABLE, "server shutting down");
@@ -3139,11 +3998,14 @@ public:
         std::vector<ClientStreamReactor*> cstreamsToFinish;
         std::vector<std::pair<ServerStreamReactor*, Status>> sstreamsToFinish;
         std::vector<SessionReactor*> sessionsToWrite;
+        std::vector<std::pair<SessionReactor*, SessionReactor::CoalesceBatch>> sessionsToCoalesce;
         std::vector<std::pair<SessionReactor*, Status>> sessionsToFinish;
         {
             std::lock_guard lock(mState->mutex);
-            mState->closing.store(true, std::memory_order_release);
             mState->stopped.store(true, std::memory_order_release);
+            // Clear paused-reader lists on shutdown so no stale pointers linger; reactors finish below.
+            mState->pausedSessionReaders.clear();
+            mState->pausedClientStreamReaders.clear();
             for (auto* w : mState->healthWatchers)
             {
                 w->stopLocked(watchersToFinish);
@@ -3184,19 +4046,33 @@ public:
             }
             for (auto& [id, slot] : mState->sessions)
             {
+                // Preserve any queued DRAINING / ENGINE_DEAD notice or tail frames already in
+                // slot->outbox so they drain cleanly before server->Shutdown(deadline) forces close (B-07).
+                // Only set closing + finishWithStatus once outbox has been drained, or use
+                // shutdownStatus when force-closing an empty/idle session that has no explicit status.
                 slot->closing = true;
                 if (!slot->finishWithStatus)
                 {
                     slot->finishWithStatus = true;
-                    slot->finishStatus = Status::OK;
+                    // When pending terminal notices/frames are queued, finish cleanly with OK after
+                    // flushing them; when no frames are queued, mark UNAVAILABLE so synchronous
+                    // drainUnsentSessionMessages() sees nonOkClosing if needed.
+                    slot->finishStatus = slot->outbox.empty() ? shutdownStatus : Status::OK;
                 }
                 if (slot->reactor != nullptr)
                 {
                     bool doWrite = false;
                     bool doFinish = false;
                     Status finishSt = Status::OK;
-                    slot->reactor->prepareNextForExternalLocked(&doWrite, &doFinish, &finishSt);
-                    if (doWrite)
+                    SessionReactor::CoalesceBatch coalesceBatch;
+                    slot->reactor->prepareNextForExternalLocked(
+                        &doWrite, &doFinish, &finishSt, nullptr, nullptr, &coalesceBatch);
+                    if (!coalesceBatch.items.empty())
+                    {
+                        slot->reactor->addHold();
+                        sessionsToCoalesce.emplace_back(slot->reactor, std::move(coalesceBatch));
+                    }
+                    else if (doWrite)
                     {
                         slot->reactor->addHold();
                         sessionsToWrite.push_back(slot->reactor);
@@ -3229,6 +4105,11 @@ public:
         for (auto& [r, st] : sstreamsToFinish)
         {
             r->finishNow(st);
+            r->removeHold();
+        }
+        for (auto& [r, batch] : sessionsToCoalesce)
+        {
+            r->runCoalescedWrite(std::move(batch));
             r->removeHold();
         }
         for (auto* r : sessionsToWrite)
@@ -3284,6 +4165,8 @@ private:
     std::shared_ptr<SharedState> mState;
     EngineGenericService mService;
     std::mutex mStopMutex;
+    std::condition_variable mStopCv;
+    bool mStopDone = false;
     std::unique_ptr<grpc::Server> mServer;
     int mBoundPort = 0;
 };
@@ -3313,7 +4196,7 @@ void initBindings(nb::module_& m)
         .def_prop_ro("coalesced_frame_count", &NativeEngineGrpcServer::coalescedFrameCount)
         .def("set_health_state", &NativeEngineGrpcServer::setHealthState, nb::arg("health_state"),
             nb::arg("message") = std::string(), nb::arg("transfer_backend") = std::string(),
-            nb::arg("active_handoffs") = 0u)
+            nb::arg("active_handoffs") = 0u, nb::arg("executor_ok") = nb::none())
         .def("set_load_snapshot", &NativeEngineGrpcServer::setLoadSnapshot, nb::arg("data"))
         .def("configure_session", &NativeEngineGrpcServer::configureSession, nb::arg("stream_id"),
             nb::arg("max_rows_per_frame"), nb::arg("max_frame_bytes"), nb::arg("merge_unconsumed_frames"),
@@ -3337,7 +4220,7 @@ void initBindings(nb::module_& m)
 
 } // namespace tensorrt_llm::nanobind::engine_service
 
-#ifdef TRTLLM_ENGINE_SERVICE_STANDALONE
+#if defined(TRTLLM_ENGINE_SERVICE_STANDALONE)
 NB_MODULE(_engine_service_native, m)
 {
     m.doc() = "Standalone nanobind C++ gRPC Callback server for trtllm.engine.v1";

@@ -2373,13 +2373,20 @@ def validate_request(
                     "lora.path must be non-empty when set",
                     field="lora.path",
                 )
+            if "\x00" in lora.path:
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    "lora.path must not contain NUL bytes",
+                    field="lora.path",
+                )
             effective_lora_dir = allowed_lora_dir
             if effective_lora_dir is None and lora_registry is not None:
                 reg_dir = getattr(lora_registry, "allowed_lora_dir", None)
                 if isinstance(reg_dir, str) and reg_dir.strip():
                     effective_lora_dir = reg_dir
+            canonical_lora_path = lora.path
             if effective_lora_dir is not None:
-                _, lora_dir_err = _validate_contained_directory(
+                resolved_path, lora_dir_err = _validate_contained_directory(
                     lora.path,
                     effective_lora_dir,
                     field_label="lora.path",
@@ -2391,10 +2398,14 @@ def validate_request(
                         lora_dir_err,
                         field="lora.path",
                     )
+                assert resolved_path is not None
+                canonical_lora_path = resolved_path
+            else:
+                canonical_lora_path = os.path.realpath(lora.path)
             if lora_registry is not None:
                 check_conflict = getattr(lora_registry, "check_path_conflict", None)
                 if callable(check_conflict):
-                    conflict = check_conflict(int(lora.adapter_id), lora.path)
+                    conflict = check_conflict(int(lora.adapter_id), canonical_lora_path)
                     if conflict is not None:
                         return _err(
                             EC.ERROR_CODE_LORA_CONFLICT,

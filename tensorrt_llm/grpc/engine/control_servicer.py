@@ -104,10 +104,22 @@ class LoraRegistry:
             return [self._loaded[k] for k in sorted(self._loaded)]
 
     def check_path_conflict(self, adapter_id: int, path: str) -> str | None:
+        compare_path = path
+        if self._allowed_lora_dir is not None:
+            resolved_path, dir_err = _validate_contained_directory(
+                path,
+                self._allowed_lora_dir,
+                field_label="adapter.path",
+                config_label="allowed_lora_dir",
+            )
+            if dir_err is None and resolved_path is not None:
+                compare_path = resolved_path
+        elif path and "\x00" not in path:
+            compare_path = os.path.realpath(path)
         with self._lock:
             prev = self._bound_path.get(adapter_id)
-            if prev is not None and prev != path:
-                return f"LoRA adapter_id={adapter_id} already bound to path {prev!r}, cannot bind to {path!r}"
+            if prev is not None and prev != compare_path:
+                return f"LoRA adapter_id={adapter_id} already bound to path {prev!r}, cannot bind to {compare_path!r}"
             return None
 
     def load(
@@ -123,6 +135,8 @@ class LoraRegistry:
         """
         if not path:
             raise ValueError("adapter.path must be non-empty")
+        if "\x00" in path:
+            raise ValueError("adapter.path must not contain NUL bytes")
         if self._allowed_lora_dir is not None:
             resolved_path, dir_err = _validate_contained_directory(
                 path,
@@ -134,6 +148,8 @@ class LoraRegistry:
                 raise ValueError(dir_err)
             assert resolved_path is not None
             path = resolved_path
+        else:
+            path = os.path.realpath(path)
         if fmt == pb.common_pb2.LORA_FORMAT_UNSPECIFIED:
             fmt = pb.common_pb2.LORA_FORMAT_HF
         if self._validate_path_exists and not os.path.exists(path):
@@ -1453,7 +1469,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                     combined = ("[" + ",".join(reports_json) + "]").encode("utf-8")
                     blob_store = self._session.blob_store
                     ephemeral_sid = blob_store.alloc_ephemeral_session_id()
-                    loc = blob_store.put_bytes(ephemeral_sid, combined)
+                    loc = blob_store.put_blob(ephemeral_sid, combined)
                     report_info = pb.control_pb2.MemoryReportInfo(
                         blob=loc,
                         blob_session_id=ephemeral_sid,

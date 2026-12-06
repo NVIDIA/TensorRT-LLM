@@ -1877,3 +1877,175 @@ def test_native_pyexecutor_time_breakdown_metrics_from_result() -> None:
             await server.stop()
 
     run_async(_run())
+
+
+def test_release_handoff_keys_retry_on_error_and_in_transfer_suppresses_after_released() -> None:
+    """_release_handoff_keys retries after exception or IN_TRANSFER, and suppresses duplicate after RELEASED."""
+
+    async def _run() -> None:
+        calls: list[list[tuple[str, int]]] = []
+        outcomes: list[BaseException | list[int]] = [
+            RuntimeError("transient failure"),
+            [pb.control_pb2.RELEASE_HANDOFF_STATUS_IN_TRANSFER],
+            [pb.control_pb2.RELEASE_HANDOFF_STATUS_RELEASED],
+            [pb.control_pb2.RELEASE_HANDOFF_STATUS_RELEASED],
+        ]
+
+        def _release_handoffs(keys: list[tuple[str, int]]) -> list[int]:
+            calls.append(list(keys))
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        llm = FakeLLM(disagg_backend="nixl", release_handoffs_fn=_release_handoffs)
+        server = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-handoff-retry",
+            instance_id="ctx-retry",
+            health_check_interval_s=0,
+        )
+        servicer = server.session_servicer
+        key = ("ctx-retry", 4242)
+
+        # 1) Exception must NOT mark key as released; retry must invoke release_handoffs again.
+        assert await servicer._release_handoff_keys([key]) == 0
+        assert calls == [[key]]
+        assert servicer.disagg_counters.released_undelivered_handoffs == 0
+
+        # 2) IN_TRANSFER must NOT suppress subsequent retry.
+        assert await servicer._release_handoff_keys([key]) == 0
+        assert calls == [[key], [key]]
+        assert servicer.disagg_counters.released_undelivered_handoffs == 0
+
+        # 3) RELEASED increments counter and marks key as terminally handled.
+        assert await servicer._release_handoff_keys([key]) == 1
+        assert calls == [[key], [key], [key]]
+        assert servicer.disagg_counters.released_undelivered_handoffs == 1
+
+        # 4) Subsequent call for the already-RELEASED key is suppressed (no extra backend call).
+        assert await servicer._release_handoff_keys([key]) == 0
+        assert calls == [[key], [key], [key]]
+        assert servicer.disagg_counters.released_undelivered_handoffs == 1
+
+    run_async(_run())
+
+
+def test_monotonic_handle_tracking_bounded_memory_and_duplicate_rejection() -> None:
+    """Monotonic handles advance O(1) watermark while still rejecting <= watermark and > watermark duplicates."""
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        server = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-handle-watermark",
+            limits_overrides={"max_submit_batch": 512, "max_inflight_requests": 512},
+            health_check_interval_s=0,
+        )
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                stub = grpc_stubs.SessionServiceStub(ch)
+                call, acc = await _open_session(stub)
+                sid = acc.accepted.session_id
+                sess = server.session_servicer._sessions[sid]
+
+                # Claim a large monotonic run of handles (1..1000) directly via claim_handle and
+                # verify sparse above-watermark set stays empty (O(1) memory).
+                for h in range(1, 1001):
+                    assert sess.claim_handle(h) is True
+                assert sess._contiguous_used_max == 1000
+                assert len(sess._used_handles_above) == 0
+
+                # Out-of-order handle > watermark is tracked in sparse set, then compacted when gap closes.
+                assert sess.claim_handle(1002) is True
+                assert sess._contiguous_used_max == 1000
+                assert sess._used_handles_above == {1002}
+                # Duplicate out-of-order > watermark rejected.
+                assert sess.claim_handle(1002) is False
+
+                # Fill gap 1001 -> watermark compacts through 1002, sparse set empties.
+                assert sess.claim_handle(1001) is True
+                assert sess._contiguous_used_max == 1002
+                assert len(sess._used_handles_above) == 0
+
+                # Verify end-to-end gRPC SubmitBatch rejects duplicates both <= watermark (e.g. 500)
+                # and out-of-order > watermark (e.g. 1050 submitted twice).
+                reqs = [
+                    make_basic_request(handle=500, max_tokens=1, streaming=False),
+                    make_basic_request(handle=1050, max_tokens=1, streaming=False),
+                    make_basic_request(handle=1050, max_tokens=1, streaming=False),
+                ]
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(requests=reqs)
+                    )
+                )
+
+                rejected: list[ProtoMessage] = []
+                done_1050 = False
+                while not done_1050:
+                    msg = await asyncio.wait_for(call.read(), timeout=3.0)
+                    kind = msg.WhichOneof("payload")
+                    if kind == "submit_ack":
+                        rejected.extend(msg.submit_ack.rejected)
+                    elif kind == "frame":
+                        for a in msg.frame.acks:
+                            rejected.extend(a.rejected)
+                        for row in wire_codec.decode_frame(msg.frame):
+                            if row.handle == 1050 and (
+                                row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE
+                            ):
+                                done_1050 = True
+
+                assert [(r.index, r.handle, r.error.code) for r in rejected] == [
+                    (0, 500, pb.common_pb2.ERROR_CODE_DUPLICATE_HANDLE),
+                    (2, 1050, pb.common_pb2.ERROR_CODE_DUPLICATE_HANDLE),
+                ]
+                assert sess._contiguous_used_max == 1002
+                assert sess._used_handles_above == {1050}
+
+                await call.done_writing()
+                assert await call.read() == grpc.aio.EOF
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_opened_sessions_receive_unpredictable_non_sequential_session_ids() -> None:
+    """Opened sessions receive non-zero, non-sequential, high-entropy 64-bit session_ids."""
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        server = EngineGrpcServer("127.0.0.1", 0, llm, "m-sid-rand", health_check_interval_s=0)
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                stub = grpc_stubs.SessionServiceStub(ch)
+                call1, acc1 = await _open_session(stub)
+                call2, acc2 = await _open_session(stub)
+                try:
+                    sid1 = int(acc1.accepted.session_id)
+                    sid2 = int(acc2.accepted.session_id)
+                    assert sid1 > 0
+                    assert sid2 > 0
+                    assert sid1 != sid2
+                    assert abs(sid2 - sid1) != 1
+                    assert sid1 < (1 << 64)
+                    assert sid2 < (1 << 64)
+                    # Reject trivial sequential allocation (1, 2) by requiring high-bit entropy.
+                    assert max(sid1, sid2) > (1 << 32)
+                finally:
+                    await call1.done_writing()
+                    await call2.done_writing()
+                    assert await call1.read() == grpc.aio.EOF
+                    assert await call2.read() == grpc.aio.EOF
+        finally:
+            await server.stop()
+
+    run_async(_run())

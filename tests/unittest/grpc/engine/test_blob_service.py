@@ -725,3 +725,117 @@ def test_encode_tensor_ref_inline_then_cuda_ipc_and_streaming_delivery_negotiati
             session_id=1,
             preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
         )
+
+
+def test_streaming_tensor_slice_replace_from_truncates_stale_tail_and_preserves_1d_shape() -> None:
+    """Short replace_from overwrites truncate trailing bytes/quota; 1D per-step slices keep [1, D] shape."""
+    from tensorrt_llm.grpc.engine._output_builder import (
+        StreamingTensorSegment,
+        append_streaming_tensor_slice,
+    )
+    from tensorrt_llm.grpc.engine.blob_store import BlobStore
+
+    store = BlobStore(session_quota_bytes=4096, host_quota_bytes=4096)
+    segments: dict[tuple[int, int, int, str], StreamingTensorSegment] = {}
+
+    # 1) Write 3 tokens of shape [3, 4] (12 bytes total), then overwrite from replace_from=1 with
+    #    only 1 token (4 bytes) so the resulting segment has 2 tokens (8 bytes) with no stale tail.
+    step1 = {
+        "dtype": pb.common_pb2.DTYPE_U8,
+        "shape": [3, 4],
+        "raw_bytes": b"AAAABBBBCCCC",
+    }
+    out1 = append_streaming_tensor_slice(
+        step1,
+        segments=segments,
+        handle=1,
+        seq=0,
+        kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+        name=None,
+        token_begin=0,
+        token_end=3,
+        blob_store=store,
+        session_id=7,
+    )
+    assert out1.HasField("ref")
+    blob_id = int(out1.ref.blob.blob_id)
+    assert list(out1.ref.shape) == [3, 4]
+    assert store.get_bytes(blob_id, session_id=7) == b"AAAABBBBCCCC"
+    assert store.session_used_bytes(7) == 12
+
+    step2_shorter = {
+        "dtype": pb.common_pb2.DTYPE_U8,
+        "shape": [1, 4],
+        "raw_bytes": b"DDDD",
+    }
+    out2 = append_streaming_tensor_slice(
+        step2_shorter,
+        segments=segments,
+        handle=1,
+        seq=0,
+        kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+        name=None,
+        token_begin=1,
+        token_end=2,
+        blob_store=store,
+        session_id=7,
+        replace_from=1,
+    )
+    assert not out2.HasField("ref")
+    assert store.get_bytes(blob_id, session_id=7) == b"AAAADDDD"
+    assert store.session_used_bytes(7) == 8
+    seg = segments[(1, 0, pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS, "")]
+    assert seg.tokens_written == 2
+
+    # 2) 1D per-step feature vector [6] (e.g. a single-token logits vector) must NOT be sliced
+    #    along axis 0 or lose its feature dimension D=6.
+    one_d_step = {
+        "dtype": pb.common_pb2.DTYPE_U8,
+        "shape": [6],
+        "raw_bytes": b"123456",
+    }
+    out_1d = append_streaming_tensor_slice(
+        one_d_step,
+        segments=segments,
+        handle=2,
+        seq=0,
+        kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+        name=None,
+        token_begin=0,
+        token_end=1,
+        blob_store=store,
+        session_id=7,
+    )
+    assert out_1d.HasField("ref")
+    assert list(out_1d.ref.shape) == [1, 6]
+    assert store.get_bytes(int(out_1d.ref.blob.blob_id), session_id=7) == b"123456"
+    seg_1d = segments[(2, 0, pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS, "")]
+    assert seg_1d.trailing_shape == (6,)
+    assert seg_1d.bytes_per_token == 6
+
+    # Also verify non-dict array-like 1D object does not slice along feature axis.
+    class _Fake1DArray:
+        shape = (6,)
+
+        def __getitem__(self, _idx: object) -> object:
+            raise AssertionError("1D per-step tensor must not be sliced along axis 0")
+
+    with mock.patch.object(
+        wire_codec,
+        "tensor_to_raw_bytes",
+        return_value=(pb.common_pb2.DTYPE_U8, [6], b"ABCDEF"),
+    ):
+        out_1d_obj = append_streaming_tensor_slice(
+            _Fake1DArray(),
+            segments=segments,
+            handle=3,
+            seq=0,
+            kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+            name=None,
+            token_begin=0,
+            token_end=1,
+            blob_store=store,
+            session_id=7,
+        )
+    assert list(out_1d_obj.ref.shape) == [1, 6]
+    assert store.get_bytes(int(out_1d_obj.ref.blob.blob_id), session_id=7) == b"ABCDEF"

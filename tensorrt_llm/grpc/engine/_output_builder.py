@@ -301,15 +301,19 @@ def build_prompt_logprobs_chunks(
 
 
 def _timedelta_to_us(value: object) -> int | None:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
+    if isinstance(value, float):
+        if math.isfinite(value) and value >= 0:
+            return int(round(value * 1_000_000.0))
+        return None
+    if isinstance(value, int):
         return max(0, int(value))
     total_seconds = getattr(value, "total_seconds", None)
     if callable(total_seconds):
         sec = float(total_seconds())
         if math.isfinite(sec) and sec >= 0:
-            return int(sec * 1_000_000)
+            return int(round(sec * 1_000_000.0))
     return None
 
 
@@ -387,8 +391,12 @@ def build_request_timing(
     denom = reused + missed
     hit_rate = float(reused / denom) if denom > 0 else 0.0
 
+    # Align timing.host_accept_ns with the same clock origin used for relative *_us fields
+    # and TimeBreakdown (arrival_time when present, falling back to Python host_accept_ns).
+    anchor_ns = arrival_us * 1000 if arrival_us is not None else host_accept_ns
+
     timing = pb.output_pb2.RequestTiming(
-        host_accept_ns=host_accept_ns,
+        host_accept_ns=anchor_ns,
         kv_blocks=pb.output_pb2.KvBlockStats(
             allocated=allocated,
             new_blocks=new_blocks,
@@ -459,7 +467,7 @@ def _infer_time_breakdown_t0_seconds(
         return obj.get(k, default) if isinstance(obj, Mapping) else getattr(obj, k, default)
 
     candidates: list[float] = []
-    for seq_key in ("ctx_chunk_metrics", "step_metrics"):
+    for seq_key in ("ctx_chunk_metrics", "step_metrics", "ctx_chunks", "steps"):
         seq = _get(raw, seq_key)
         if not isinstance(seq, Sequence) or isinstance(seq, (str, bytes)):
             continue
@@ -482,6 +490,25 @@ def _infer_time_breakdown_t0_seconds(
     if candidates:
         return min(candidates)
     return float(host_accept_ns) / 1_000_000_000.0
+
+
+def _has_native_step_timestamps(seq: object) -> bool:
+    if not isinstance(seq, Sequence) or isinstance(seq, (str, bytes)):
+        return False
+    for item in seq:
+        if isinstance(item, pb.output_pb2.StepTiming):
+            continue
+        for k in (
+            "forward_start_time",
+            "forward_end_time",
+            "sample_start_time",
+            "sample_end_time",
+            "token_time",
+        ):
+            val = item.get(k, None) if isinstance(item, Mapping) else getattr(item, k, None)
+            if val is not None:
+                return True
+    return False
 
 
 def build_time_breakdown(
@@ -524,8 +551,12 @@ def build_time_breakdown(
     native_chunks = _get(raw, "ctx_chunk_metrics", None)
     native_cgf = _get(raw, "ctx_gpu_forward_time", None)
     native_cgs = _get(raw, "ctx_gpu_sample_time", None)
-    uses_native_schema = any(
-        x is not None for x in (native_steps, native_chunks, native_cgf, native_cgs)
+    raw_steps = native_steps if native_steps is not None else _get(raw, "steps")
+    raw_chunks = native_chunks if native_chunks is not None else _get(raw, "ctx_chunks")
+    uses_native_schema = (
+        any(x is not None for x in (native_steps, native_chunks, native_cgf, native_cgs))
+        or _has_native_step_timestamps(raw_steps)
+        or _has_native_step_timestamps(raw_chunks)
     )
 
     t0_s = (
@@ -586,8 +617,6 @@ def build_time_breakdown(
             st.gpu_sample_ms = float(gs)  # type: ignore[arg-type]
         return st
 
-    raw_steps = native_steps if native_steps is not None else _get(raw, "steps")
-    raw_chunks = native_chunks if native_chunks is not None else _get(raw, "ctx_chunks")
     steps = [_to_step(x) for x in (raw_steps if isinstance(raw_steps, Sequence) else ())]
     ctx_chunks = [_to_step(x) for x in (raw_chunks if isinstance(raw_chunks, Sequence) else ())]
     tb = pb.output_pb2.TimeBreakdown(steps=steps, ctx_chunks=ctx_chunks)
@@ -875,18 +904,25 @@ def append_streaming_tensor_slice(
         dt = int(tensor_slice["dtype"])
         shape = [int(d) for d in tensor_slice["shape"]]
         raw = bytes(tensor_slice["raw_bytes"])
-        if shape and shape[0] > n_tok and token_end <= shape[0]:
+        if len(shape) >= 2 and shape[0] > n_tok and token_end <= shape[0]:
             bpt = len(raw) // shape[0]
             raw = raw[token_begin * bpt : token_end * bpt]
             shape = [n_tok, *shape[1:]]
+        elif len(shape) == 1 and n_tok == 1:
+            # 1D per-step feature vector [D] represents a single token step -> shape [1, D].
+            shape = [1, shape[0]]
     else:
         # Native CompletionOutput exposes cumulative generation_logits / additional_generation_outputs
-        # rather than per-step diffs; slice [token_begin:token_end] along axis 0 when cumulative.
+        # rather than per-step diffs; slice [token_begin:token_end] along axis 0 only when the
+        # tensor is >= 2D (axis 0 is token dimension) so 1D per-step feature vectors [D] are not
+        # sliced along their feature axis.
         t_shape = getattr(tensor_slice, "shape", None)
-        if t_shape is not None and len(t_shape) >= 1 and int(t_shape[0]) > n_tok:
+        if t_shape is not None and len(t_shape) >= 2 and int(t_shape[0]) > n_tok:
             if token_end <= int(t_shape[0]):
                 tensor_slice = tensor_slice[token_begin:token_end]  # type: ignore[index]
         dt, shape, raw = wire_codec.tensor_to_raw_bytes(tensor_slice)
+        if len(shape) == 1 and n_tok == 1:
+            shape = [1, shape[0]]
 
     bytes_per_token = len(raw) // n_tok if n_tok > 0 else len(raw)
     trailing = tuple(shape[1:]) if len(shape) > 1 else ()
@@ -894,7 +930,10 @@ def append_streaming_tensor_slice(
     seg = segments.get(seg_key)
 
     if seg is None:
-        loc = blob_store.create_append_blob(session_id, handle=handle, initial_data=raw)
+        initial_data = raw
+        if token_begin > 0 and bytes_per_token > 0:
+            initial_data = (b"\x00" * (token_begin * bytes_per_token)) + raw
+        loc = blob_store.create_append_blob(session_id, handle=handle, initial_data=initial_data)
         seg = StreamingTensorSegment(
             blob_id=int(loc.blob_id),
             dtype=dt,
@@ -919,8 +958,8 @@ def append_streaming_tensor_slice(
 
     if replace_from != wire_codec.NO_REPLACE_FROM:
         offset_bytes = replace_from * seg.bytes_per_token
-        blob_store.write_at_blob(session_id, seg.blob_id, offset_bytes, raw)
-        seg.tokens_written = max(seg.tokens_written, token_end)
+        blob_store.write_at_blob(session_id, seg.blob_id, offset_bytes, raw, truncate=True)
+        seg.tokens_written = token_end
     else:
         blob_store.append_blob(session_id, seg.blob_id, raw)
         seg.tokens_written = max(seg.tokens_written, token_end)

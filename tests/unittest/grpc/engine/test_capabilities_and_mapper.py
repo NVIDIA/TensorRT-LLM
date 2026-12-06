@@ -1142,3 +1142,78 @@ def test_forced_perf_enables_server_time_breakdown_when_supported() -> None:
     mapped = map_request(req, caps)
     assert mapped.want_perf is True
     assert mapped.want_time_breakdown is True
+
+
+def test_timedelta_to_us_float_seconds_precision() -> None:
+    """_timedelta_to_us converts float seconds to exact microseconds without truncating to int seconds."""
+    from datetime import timedelta
+
+    from tensorrt_llm.grpc.engine._output_builder import _timedelta_to_us
+
+    assert _timedelta_to_us(0.00125) == 1250
+    assert _timedelta_to_us(1.5) == 1_500_000
+    assert _timedelta_to_us(0.0) == 0
+    assert _timedelta_to_us(timedelta(seconds=0.0025)) == 2500
+    assert _timedelta_to_us(42) == 42
+    assert _timedelta_to_us(-0.5) is None
+    assert _timedelta_to_us(float("nan")) is None
+    assert _timedelta_to_us(float("inf")) is None
+    assert _timedelta_to_us(True) is None
+    assert _timedelta_to_us(None) is None
+
+
+def test_symlinked_lora_path_outside_allowed_dir_rejected_consistently(tmp_path: Path) -> None:
+    """Symlinked LoRA path escaping allowed_lora_dir is rejected by validate_request and check_path_conflict."""
+    allowed_dir = tmp_path / "allowed_loras"
+    inside_dir = allowed_dir / "adapter_v1"
+    inside_dir.mkdir(parents=True)
+    inside_symlink = allowed_dir / "adapter_v1_link"
+    inside_symlink.symlink_to(inside_dir)
+
+    outside_dir = tmp_path / "outside_loras"
+    outside_dir.mkdir()
+    escape_symlink = allowed_dir / "escape_link"
+    escape_symlink.symlink_to(outside_dir)
+
+    llm = FakeLLM(lora_max=4)
+    caps = CapabilitiesBuilder(llm, model_name="m-lora-symlink").build()
+    registry = LoraRegistry(max_loras=4, allowed_lora_dir=str(allowed_dir))
+    registry.load(1, "v1", str(inside_dir))
+
+    # 1) Symlink staying inside allowed_lora_dir pointing to the bound target matches without conflict.
+    req_ok = make_basic_request(lora=pb.request_pb2.LoraRef(adapter_id=1, path=str(inside_symlink)))
+    assert (
+        validate_request(
+            req_ok,
+            caps,
+            lora_registry=registry,
+            allowed_lora_dir=str(allowed_dir),
+        )
+        is None
+    )
+    assert registry.check_path_conflict(1, str(inside_symlink)) is None
+
+    # 2) Symlink escaping allowed_lora_dir is rejected in validate_request (both for an existing
+    #    adapter_id and a brand-new adapter_id) and rejected/flagged by check_path_conflict.
+    for adapter_id in (1, 2):
+        req_escape = make_basic_request(
+            lora=pb.request_pb2.LoraRef(adapter_id=adapter_id, path=str(escape_symlink))
+        )
+        err = validate_request(
+            req_escape,
+            caps,
+            lora_registry=registry,
+            allowed_lora_dir=str(allowed_dir),
+        )
+        assert err is not None
+        assert err.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+        assert err.field == "lora.path"
+
+    # check_path_conflict must also reject/flag the escaping symlink for bound adapter_id=1
+    # (and does not mistakenly treat it as matching the bound path).
+    conflict_msg = registry.check_path_conflict(1, str(escape_symlink))
+    assert conflict_msg is not None
+
+    # Direct registry.load with the escaping symlink must also raise ValueError.
+    with pytest.raises(ValueError, match="allowed_lora_dir"):
+        registry.load(2, "escape", str(escape_symlink))

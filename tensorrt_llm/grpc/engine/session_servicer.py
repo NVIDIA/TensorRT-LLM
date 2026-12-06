@@ -24,6 +24,8 @@ import dataclasses
 import inspect
 import logging
 import math
+import os
+import secrets
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -49,7 +51,12 @@ from ._output_builder import (
     resolve_finish_reason,
 )
 from .blob_store import BlobQuotaExceededError, BlobStore, TensorDeliveryError
-from .capabilities import build_session_limits, filter_capabilities_for_minor, validate_request
+from .capabilities import (
+    _validate_contained_directory,
+    build_session_limits,
+    filter_capabilities_for_minor,
+    validate_request,
+)
 from .request_mapper import MappedRequest, RequestMapper
 
 logger = logging.getLogger(__name__)
@@ -84,6 +91,99 @@ class _InflightRequest:
     cancelled_reason: int = pb.common_pb2.CANCEL_REASON_UNSPECIFIED
     terminal_emitted: bool = False
     disagg_request_id: int | None = None
+    finished_seqs: set[int] = dataclasses.field(default_factory=set)
+
+
+def _split_time_breakdown_pieces(
+    tb: ProtoMessage,
+    *,
+    max_frame_bytes: int,
+    blob_store: BlobStore,
+    session_id: int,
+    handle: int,
+    preferred_deliveries: tuple[int, ...],
+) -> tuple[list[ProtoMessage], ProtoMessage]:
+    """Ensure ``TimeBreakdown`` fits within ``max_frame_bytes`` per output.proto.
+
+    Returns ``(prefix_pieces, final_piece)`` where each ``prefix_piece`` has
+    ``has_more=True`` and must be emitted on a non-final row ahead of ``SEQ_FINAL``,
+    and ``final_piece`` goes on ``FinalInfo.time_breakdown``.
+    """
+    budget = max(512, int(max_frame_bytes * 0.85))
+    if tb.ByteSize() <= budget or tb.WhichOneof("payload_ref") is not None:
+        return [], tb
+
+    # Option 2 (output.proto): out-of-band SHM / Blob reference when negotiated and steps/chunks
+    # exceed a single frame budget. Prefer continuation splitting when only INLINE is allowed.
+    raw = tb.SerializeToString()
+    for delivery in preferred_deliveries:
+        if delivery == pb.common_pb2.TENSOR_DELIVERY_SHM:
+            if not blob_store.check_quota(session_id, len(raw)):
+                raise BlobQuotaExceededError(
+                    f"TimeBreakdown SHM size {len(raw)} exceeds session blob quota"
+                )
+            shm_loc = wire_codec.write_shm_bytes(raw)
+            try:
+                blob_store.register_shm(session_id, shm_loc, handle=handle)
+            except BaseException:
+                wire_codec.unlink_shm(shm_loc)
+                raise
+            return [], pb.output_pb2.TimeBreakdown(shm=shm_loc)
+        if delivery == pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH:
+            blob_loc = blob_store.put_blob(session_id, raw, handle=handle)
+            return [], pb.output_pb2.TimeBreakdown(blob=blob_loc)
+
+    # Option 1 (output.proto): split steps[] and ctx_chunks[] into continuation pieces so no
+    # single Frame exceeds max_frame_bytes.
+    all_steps = list(tb.steps)
+    all_chunks = list(tb.ctx_chunks)
+    has_cgf = tb.HasField("ctx_gpu_forward_ms")
+    has_cgs = tb.HasField("ctx_gpu_sample_ms")
+
+    pieces: list[ProtoMessage] = []
+    step_idx = 0
+    chunk_idx = 0
+    while True:
+        piece = pb.output_pb2.TimeBreakdown(
+            steps_offset=step_idx,
+            ctx_chunks_offset=chunk_idx,
+        )
+        added = 0
+        while step_idx < len(all_steps):
+            st = all_steps[step_idx]
+            st_size = st.ByteSize() + 4
+            if added > 0 and piece.ByteSize() + st_size > budget:
+                break
+            piece.steps.append(st)
+            step_idx += 1
+            added += 1
+        while chunk_idx < len(all_chunks):
+            ch = all_chunks[chunk_idx]
+            ch_size = ch.ByteSize() + 4
+            if added > 0 and piece.ByteSize() + ch_size > budget:
+                break
+            piece.ctx_chunks.append(ch)
+            chunk_idx += 1
+            added += 1
+
+        more = step_idx < len(all_steps) or chunk_idx < len(all_chunks)
+        piece.has_more = more
+        if not more:
+            if has_cgf:
+                piece.ctx_gpu_forward_ms = tb.ctx_gpu_forward_ms
+            if has_cgs:
+                piece.ctx_gpu_sample_ms = tb.ctx_gpu_sample_ms
+            pieces.append(piece)
+            break
+        pieces.append(piece)
+
+    return pieces[:-1], pieces[-1]
+
+
+def _unfinished_seq_indices(expected_seqs: int, finished_seqs: set[int]) -> list[int]:
+    """Return sorted sequence indices that have not yet emitted SEQ_FINAL."""
+    target_count = max(1, expected_seqs)
+    return [s for s in range(target_count) if s not in finished_seqs]
 
 
 @dataclasses.dataclass
@@ -297,13 +397,41 @@ class _SessionState:
 
         self.inflight: dict[int, _InflightRequest] = {}
         # Tracks every explicitly set handle ever seen in this session (never reused after
-        # REQUEST_DONE or rejection, per request.proto:28-31).
-        self.used_handles: set[int] = set()
+        # REQUEST_DONE or rejection, per request.proto:28-31). Uses O(1) memory for normal
+        # monotonically increasing handles via a contiguous watermark plus a sparse set for
+        # out-of-order handles above the watermark.
+        self._has_zero_handle = False
+        self._contiguous_used_max = 0
+        self._used_handles_above: set[int] = set()
         self.streaming_segments: dict[tuple[int, int, int, str], StreamingTensorSegment] = {}
         self.closed = False
         self.slow_consumer_tripped = False
         self.slow_consumer_reason = ""
         self._stall_since: float | None = None
+
+    def is_handle_used(self, handle: int) -> bool:
+        """Return True if ``handle`` has already been claimed in this session."""
+        if handle == 0:
+            return self._has_zero_handle
+        if 1 <= handle <= self._contiguous_used_max:
+            return True
+        return handle in self._used_handles_above
+
+    def claim_handle(self, handle: int) -> bool:
+        """Atomically record ``handle`` if unused. Returns False if already claimed."""
+        if self.is_handle_used(handle):
+            return False
+        if handle == 0:
+            self._has_zero_handle = True
+            return True
+        if handle == self._contiguous_used_max + 1:
+            self._contiguous_used_max = handle
+            while (self._contiguous_used_max + 1) in self._used_handles_above:
+                self._contiguous_used_max += 1
+                self._used_handles_above.remove(self._contiguous_used_max)
+            return True
+        self._used_handles_above.add(handle)
+        return True
 
     @property
     def unconsumed_frames(self) -> int:
@@ -451,6 +579,27 @@ class _SessionState:
         max_bytes = max(1024, int(self.limits.max_frame_bytes))
         coalesce = self.should_coalesce()
 
+        # If leading control item(s) plus the first queued row would exceed max_frame_bytes,
+        # emit the leading control item standalone so the combined Frame never exceeds max_bytes.
+        if self.outbox[0].kind != "rows":
+            first_row_bytes = 0
+            for it in self.outbox:
+                if it.kind == "notice":
+                    break
+                if it.kind == "rows" and isinstance(it.payload, list) and it.payload:
+                    first_row_bytes = _estimate_row_bytes(it.payload[0])
+                    break
+            if 64 + self.outbox[0].approx_bytes + first_row_bytes > max_bytes:
+                item = self.outbox.popleft()
+                self.outbox_bytes = max(0, self.outbox_bytes - item.approx_bytes)
+                if item.kind == "ack":
+                    return pb.session_pb2.ServerMessage(submit_ack=item.payload)
+                if item.kind == "iter_stats":
+                    return pb.session_pb2.ServerMessage(iteration_stats=item.payload)
+                if item.kind == "lora_changed":
+                    return pb.session_pb2.ServerMessage(lora_set_changed=item.payload)
+                return None
+
         acks: list[ProtoMessage] = []
         iter_stats: list[ProtoMessage] = []
         lora_deltas: list[ProtoMessage] = []
@@ -471,7 +620,9 @@ class _SessionState:
                 # safe: attach acks before rows or while coalescing.
                 if rows and not coalesce:
                     break
-                if acc_bytes + head.approx_bytes > max_bytes and rows:
+                if acc_bytes + head.approx_bytes > max_bytes and (
+                    rows or acks or iter_stats or lora_deltas
+                ):
                     break
                 item = self.outbox.popleft()
                 self.outbox_bytes = max(0, self.outbox_bytes - item.approx_bytes)
@@ -479,7 +630,9 @@ class _SessionState:
                 acks.append(item.payload)
                 acc_bytes += item.approx_bytes
             elif head.kind == "iter_stats":
-                if acc_bytes + head.approx_bytes > max_bytes and rows:
+                if acc_bytes + head.approx_bytes > max_bytes and (
+                    rows or acks or iter_stats or lora_deltas
+                ):
                     break
                 item = self.outbox.popleft()
                 self.outbox_bytes = max(0, self.outbox_bytes - item.approx_bytes)
@@ -487,7 +640,9 @@ class _SessionState:
                 iter_stats.append(item.payload)
                 acc_bytes += item.approx_bytes
             elif head.kind == "lora_changed":
-                if acc_bytes + head.approx_bytes > max_bytes and rows:
+                if acc_bytes + head.approx_bytes > max_bytes and (
+                    rows or acks or iter_stats or lora_deltas
+                ):
                     break
                 item = self.outbox.popleft()
                 self.outbox_bytes = max(0, self.outbox_bytes - item.approx_bytes)
@@ -503,7 +658,9 @@ class _SessionState:
                 taken_idx = 0
                 for r in pending_rows:
                     rb = _estimate_row_bytes(r)
-                    if rows and (len(rows) + 1 > max_rows or acc_bytes + rb > max_bytes):
+                    if (rows or acks or iter_stats or lora_deltas) and (
+                        len(rows) + 1 > max_rows or acc_bytes + rb > max_bytes
+                    ):
                         break
                     rows.append(r)
                     acc_bytes += rb
@@ -528,6 +685,15 @@ class _SessionState:
                     head.approx_bytes = rem_bytes
                     self.outbox_bytes = max(0, self.outbox_bytes - consumed_b)
                     break
+
+        if not rows:
+            # Leading control items filled the frame budget before any row fit.
+            if len(acks) == 1 and not iter_stats and not lora_deltas:
+                return pb.session_pb2.ServerMessage(submit_ack=acks[0])
+            if len(iter_stats) == 1 and not acks and not lora_deltas:
+                return pb.session_pb2.ServerMessage(iteration_stats=iter_stats[0])
+            if len(lora_deltas) == 1 and not acks and not iter_stats:
+                return pb.session_pb2.ServerMessage(lora_set_changed=lora_deltas[0])
 
         self.emitted_frame_seq += 1
         frame = wire_codec.encode_frame(
@@ -575,7 +741,6 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         self._allowed_kv_offload_dir = allowed_kv_offload_dir
         self._allowed_lora_dir = allowed_lora_dir
 
-        self._next_session_id = 1
         self._next_engine_req_id = 1
         self._iter_counter = 0
 
@@ -583,12 +748,20 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         self._iter_stats_session_id: int | None = None
         self._active_disagg_ids: set[int] = set()
         self._released_handoff_keys: dict[tuple[str, int], None] = {}
+        self._inflight_release_handoff_keys: set[tuple[str, int]] = set()
         self.disagg_counters = DisaggCounters()
         self.dropped_rows = 0
 
         self._draining = False
         self._engine_dead = False
         self._engine_dead_reason = ""
+
+    def _alloc_session_id(self) -> int:
+        """Allocate an unpredictable non-zero 63-bit session ID."""
+        while True:
+            sid = secrets.randbits(63) | 1
+            if sid not in self._sessions:
+                return sid
 
     @property
     def capabilities(self) -> ProtoMessage:
@@ -697,33 +870,40 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     message=reason,
                     engine_fatal=True,
                 )
-                extra = pb.output_pb2.RowExtra(
-                    final_info=pb.output_pb2.FinalInfo(
-                        usage=pb.output_pb2.Usage(
-                            prompt_tokens=len(req_state.mapped.prompt_tokens),
-                            completion_tokens=0,
-                            cached_tokens=0,
+                req_mapped = req_state.mapped
+                is_beam_req = req_mapped.use_beam_search or req_mapped.beam_width > 1
+                exp_seqs = req_mapped.num_return_beams if is_beam_req else req_mapped.num_sequences
+                remaining_seqs = _unfinished_seq_indices(exp_seqs, req_state.finished_seqs)
+                for idx_s, s_idx in enumerate(remaining_seqs):
+                    req_state.finished_seqs.add(s_idx)
+                    is_last = idx_s == len(remaining_seqs) - 1
+                    row_flags = wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_HAS_EXTRA
+                    if is_last:
+                        row_flags |= wire_codec.ROW_FLAG_REQUEST_DONE
+                    extra = pb.output_pb2.RowExtra(
+                        final_info=pb.output_pb2.FinalInfo(
+                            usage=pb.output_pb2.Usage(
+                                prompt_tokens=len(req_mapped.prompt_tokens),
+                                completion_tokens=0,
+                                cached_tokens=0,
+                            ),
+                            decoding=pb.output_pb2.DecodingStats(
+                                decoding_iter=0,
+                                avg_decoded_tokens_per_iter=0.0,
+                            ),
                         ),
-                        decoding=pb.output_pb2.DecodingStats(
-                            decoding_iter=0,
-                            avg_decoded_tokens_per_iter=0.0,
-                        ),
-                    ),
-                    error=err,
-                )
-                rows.append(
-                    wire_codec.FrameRow(
-                        handle=req_state.handle,
-                        tokens=[],
-                        finish=pb.common_pb2.FINISH_REASON_ERROR,
-                        row_flags=(
-                            wire_codec.ROW_FLAG_SEQ_FINAL
-                            | wire_codec.ROW_FLAG_REQUEST_DONE
-                            | wire_codec.ROW_FLAG_HAS_EXTRA
-                        ),
-                        extra=extra,
+                        error=err,
                     )
-                )
+                    rows.append(
+                        wire_codec.FrameRow(
+                            handle=req_state.handle,
+                            seq=s_idx,
+                            tokens=[],
+                            finish=pb.common_pb2.FINISH_REASON_ERROR,
+                            row_flags=row_flags,
+                            extra=extra,
+                        )
+                    )
             if rows:
                 sess.enqueue_rows(rows, self._next_iter())
             sess.enqueue_notice(
@@ -814,7 +994,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
 
         sent_token_counts: dict[int, int] = {}
         first_row_sent: set[int] = set()
-        finished_seqs: set[int] = set()
+        finished_seqs: set[int] = req_state.finished_seqs
         prompt_info_sent = False
         first_token_ns: int | None = None
         last_token_ns: int | None = None
@@ -824,6 +1004,53 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         last_cached_tokens = 0
         last_prompt_len = len(mapped.prompt_tokens)
         last_completion_counts: dict[int, int] = {}
+        engine_finished = False
+        omitted_first_lp_seqs: set[int] = set()
+
+        def _make_synthesized_terminal_rows(
+            *,
+            finish: int,
+            cancel_reason: int = pb.common_pb2.CANCEL_REASON_UNSPECIFIED,
+            error_info: ProtoMessage | None = None,
+        ) -> list[wire_codec.FrameRow]:
+            """Synthesize per-unfinished-sequence terminal rows without duplicating SEQ_FINAL."""
+            remaining_seqs = _unfinished_seq_indices(expected_seqs, finished_seqs)
+            if not remaining_seqs:
+                return []
+            out_rows: list[wire_codec.FrameRow] = []
+            for idx_s, s_idx in enumerate(remaining_seqs):
+                finished_seqs.add(s_idx)
+                is_last = idx_s == len(remaining_seqs) - 1
+                r_flags = wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_HAS_EXTRA
+                if is_last:
+                    r_flags |= wire_codec.ROW_FLAG_REQUEST_DONE
+                comp_toks = last_completion_counts.get(s_idx, 0)
+                fi_msg = pb.output_pb2.FinalInfo(
+                    usage=pb.output_pb2.Usage(
+                        prompt_tokens=last_prompt_len,
+                        completion_tokens=comp_toks,
+                        cached_tokens=last_cached_tokens,
+                    ),
+                    decoding=pb.output_pb2.DecodingStats(
+                        decoding_iter=last_decoding_iter,
+                        avg_decoded_tokens_per_iter=0.0,
+                    ),
+                    cancel_reason=cancel_reason,
+                )
+                row_extra = pb.output_pb2.RowExtra(final_info=fi_msg)
+                if error_info is not None:
+                    row_extra.error.CopyFrom(error_info)
+                out_rows.append(
+                    wire_codec.FrameRow(
+                        handle=handle,
+                        seq=s_idx,
+                        tokens=[],
+                        finish=finish,
+                        row_flags=r_flags,
+                        extra=row_extra,
+                    )
+                )
+            return out_rows
 
         def _make_prompt_info(
             result: object,
@@ -952,8 +1179,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             *,
             cancel_reason: int = pb.common_pb2.CANCEL_REASON_UNSPECIFIED,
             is_context_done: bool = False,
-        ) -> ProtoMessage:
-            del seq_idx
+        ) -> tuple[ProtoMessage, list[wire_codec.FrameRow]]:
             avg_tpi = getattr(result, "avg_decoded_tokens_per_iter", None)
             if avg_tpi is None:
                 avg_tpi = float(comp_tokens / dec_iter) if dec_iter > 0 else 0.0
@@ -1006,10 +1232,44 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                         last_iter=last_iter,
                     )
                 )
+            cont_tb_rows: list[wire_codec.FrameRow] = []
             if mapped.want_time_breakdown:
                 tb = build_time_breakdown(result, output, host_accept_ns=req_state.host_accept_ns)
                 if tb is not None:
-                    fi.time_breakdown.CopyFrom(tb)
+                    if not mapped.want_perf and not fi.HasField("timing"):
+                        # Populate timing.host_accept_ns anchor so clients can align relative
+                        # StepTiming.*_us offsets even when metrics.perf is false (F5).
+                        anchor_timing = build_request_timing(
+                            output,
+                            host_accept_ns=req_state.host_accept_ns,
+                            first_token_ns=first_token_ns,
+                            last_token_ns=last_token_ns,
+                            first_iter=first_iter or last_iter,
+                            last_iter=last_iter,
+                        )
+                        fi.timing.host_accept_ns = anchor_timing.host_accept_ns
+                    tb_prefix_pieces, tb_final_piece = _split_time_breakdown_pieces(
+                        tb,
+                        max_frame_bytes=int(sess.limits.max_frame_bytes),
+                        blob_store=self._blob_store,
+                        session_id=sess.session_id,
+                        handle=handle,
+                        preferred_deliveries=sess.preferred_deliveries,
+                    )
+                    for tb_piece in tb_prefix_pieces:
+                        cont_tb_rows.append(
+                            wire_codec.FrameRow(
+                                handle=handle,
+                                seq=seq_idx,
+                                tokens=[],
+                                finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+                                row_flags=wire_codec.ROW_FLAG_HAS_EXTRA,
+                                extra=pb.output_pb2.RowExtra(
+                                    final_info=pb.output_pb2.FinalInfo(time_breakdown=tb_piece)
+                                ),
+                            )
+                        )
+                    fi.time_breakdown.CopyFrom(tb_final_piece)
 
             # FI-07: non-streaming generation logits, additional_generation, and routed_experts.
             if not mapped.streaming:
@@ -1069,7 +1329,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             ctx_chunks_stats = build_context_chunk_stats(result)
             if ctx_chunks_stats is not None:
                 fi.ctx_chunks.CopyFrom(ctx_chunks_stats)
-            return fi
+            return fi, cont_tb_rows
 
         try:
             if req_state.engine_handle is None:
@@ -1093,6 +1353,8 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                             logger.warning("abort failed for handle=%s: %s", handle, exc)
                     raise asyncio.CancelledError()
             async for result in req_state.engine_handle:  # type: ignore[attr-defined]
+                if getattr(result, "finished", False):
+                    engine_finished = True
                 if sess.closed or self._engine_dead:
                     return
                 iter_no = int(getattr(result, "iter", 0) or 0) or self._next_iter()
@@ -1118,29 +1380,12 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                             retry_scope=_submit_retry_scope_for_phase(mapped.phase),
                             message=msg_str,
                         )
-                    fi = pb.output_pb2.FinalInfo(
-                        usage=pb.output_pb2.Usage(
-                            prompt_tokens=last_prompt_len,
-                            completion_tokens=sum(last_completion_counts.values()),
-                            cached_tokens=last_cached_tokens,
-                        ),
-                        decoding=pb.output_pb2.DecodingStats(
-                            decoding_iter=last_decoding_iter,
-                            avg_decoded_tokens_per_iter=0.0,
-                        ),
-                    )
-                    row = wire_codec.FrameRow(
-                        handle=handle,
-                        tokens=[],
+                    err_rows = _make_synthesized_terminal_rows(
                         finish=pb.common_pb2.FINISH_REASON_ERROR,
-                        row_flags=(
-                            wire_codec.ROW_FLAG_SEQ_FINAL
-                            | wire_codec.ROW_FLAG_REQUEST_DONE
-                            | wire_codec.ROW_FLAG_HAS_EXTRA
-                        ),
-                        extra=pb.output_pb2.RowExtra(final_info=fi, error=err_info),
+                        error_info=err_info,
                     )
-                    sess.enqueue_rows([row], iter_no)
+                    if err_rows:
+                        sess.enqueue_rows(err_rows, iter_no)
                     return
 
                 outputs = list(getattr(result, "outputs", None) or ())
@@ -1168,6 +1413,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
 
                 batch_rows: list[wire_codec.FrameRow] = []
                 cont_plp_rows: list[wire_codec.FrameRow] = []
+                cont_tb_rows: list[wire_codec.FrameRow] = []
                 now_ns = time.monotonic_ns()
 
                 for out_idx, output in enumerate(outputs):
@@ -1188,7 +1434,8 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                         float(out_avg_d_raw) if out_avg_d_raw is not None else None
                     )
 
-                    # Context-only disagg leg -> CONTEXT_DONE row with unsigned SignedHandoff.
+                    # Context-only disagg leg -> CONTEXT_DONE row with unsigned SignedHandoff,
+                    # unless a single-beam request stopped on its first token without a handoff.
                     if is_ctx_only:
                         out_disagg = getattr(output, "disaggregated_params", None)
                         has_handoff = out_disagg is not None and (
@@ -1199,36 +1446,55 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                         )
                         if not has_handoff and not getattr(result, "finished", False):
                             continue
-                        if first_token_ns is None:
-                            first_token_ns = now_ns
-                        last_token_ns = now_ns
-
-                        extra = pb.output_pb2.RowExtra()
-                        flags = (
-                            wire_codec.ROW_FLAG_FIRST_ROW
-                            | wire_codec.ROW_FLAG_SEQ_FINAL
-                            | wire_codec.ROW_FLAG_REQUEST_DONE
-                            | wire_codec.ROW_FLAG_HAS_EXTRA
+                        ctx_fr, _ = resolve_finish_reason(
+                            output,
+                            mapped,
+                            all_tokens,
+                            cancel_reason=req_state.cancelled_reason,
                         )
-                        if not prompt_info_sent:
-                            pi, cont_chunks = _make_prompt_info(result, output, all_tokens)
-                            extra.prompt_info.CopyFrom(pi)
-                            prompt_info_sent = True
-                            for ch in cont_chunks:
-                                cont_plp_rows.append(
-                                    wire_codec.FrameRow(
-                                        handle=handle,
-                                        seq=0,
-                                        tokens=[],
-                                        finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
-                                        row_flags=wire_codec.ROW_FLAG_HAS_EXTRA,
-                                        extra=pb.output_pb2.RowExtra(
-                                            prompt_info=pb.output_pb2.PromptInfo(prompt_logprobs=ch)
-                                        ),
+                        if (
+                            not has_handoff
+                            and not is_beam
+                            and ctx_fr
+                            in (
+                                pb.common_pb2.FINISH_REASON_END_ID,
+                                pb.common_pb2.FINISH_REASON_STOP_SEQUENCE,
+                            )
+                        ):
+                            # Fall through to normal terminal row emission with first token.
+                            pass
+                        else:
+                            if first_token_ns is None:
+                                first_token_ns = now_ns
+                            last_token_ns = now_ns
+
+                            extra = pb.output_pb2.RowExtra()
+                            flags = (
+                                wire_codec.ROW_FLAG_FIRST_ROW
+                                | wire_codec.ROW_FLAG_SEQ_FINAL
+                                | wire_codec.ROW_FLAG_REQUEST_DONE
+                                | wire_codec.ROW_FLAG_HAS_EXTRA
+                            )
+                            if not prompt_info_sent:
+                                pi, cont_chunks = _make_prompt_info(result, output, all_tokens)
+                                extra.prompt_info.CopyFrom(pi)
+                                prompt_info_sent = True
+                                for ch in cont_chunks:
+                                    cont_plp_rows.append(
+                                        wire_codec.FrameRow(
+                                            handle=handle,
+                                            seq=0,
+                                            tokens=[],
+                                            finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+                                            row_flags=wire_codec.ROW_FLAG_HAS_EXTRA,
+                                            extra=pb.output_pb2.RowExtra(
+                                                prompt_info=pb.output_pb2.PromptInfo(
+                                                    prompt_logprobs=ch
+                                                )
+                                            ),
+                                        )
                                     )
-                                )
-                        extra.final_info.CopyFrom(
-                            _make_final_info(
+                            fi_msg, tb_rows = _make_final_info(
                                 result,
                                 output,
                                 seq_idx,
@@ -1237,41 +1503,42 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                                 out_dec_iter,
                                 is_context_done=True,
                             )
-                        )
-                        cap_d = self._capabilities.disagg
-                        prompt_toks_out = list(
-                            getattr(result, "prompt_token_ids", None) or mapped.prompt_tokens
-                        )
-                        expanded = (
-                            prompt_toks_out if prompt_toks_out != mapped.prompt_tokens else None
-                        )
-                        signed_ho = build_signed_handoff(
-                            out_disagg or mapped.disaggregated_params,
-                            ctx_instance_id=cap_d.instance_id,
-                            transfer_backend=cap_d.transfer_backend,
-                            expanded_prompt_tokens=expanded,
-                            handoff_ttl_ms=int(cap_d.handoff_ttl_ms),
-                        )
-                        extra.handoff.CopyFrom(signed_ho)
-                        self.disagg_counters.context_done_emitted += 1
-                        self.notify_counters_changed()
-                        finished_seqs.add(seq_idx)
-                        req_state.terminal_emitted = True
-                        # CONTEXT_DONE row carries no tokens (common.proto:64).
-                        batch_rows.append(
-                            wire_codec.FrameRow(
-                                handle=handle,
-                                seq=seq_idx,
-                                tokens=[],
-                                finish=pb.common_pb2.FINISH_REASON_CONTEXT_DONE,
-                                row_flags=flags,
-                                decoding_iter=out_dec_iter if mapped.want_decoding_stats else 0,
-                                cached_tokens=out_cached,
-                                extra=extra,
-                                avg_decoded_tokens_per_iter=out_avg_d,
+                            extra.final_info.CopyFrom(fi_msg)
+                            cont_tb_rows.extend(tb_rows)
+                            cap_d = self._capabilities.disagg
+                            prompt_toks_out = list(
+                                getattr(result, "prompt_token_ids", None) or mapped.prompt_tokens
                             )
-                        )
-                        break
+                            expanded = (
+                                prompt_toks_out if prompt_toks_out != mapped.prompt_tokens else None
+                            )
+                            signed_ho = build_signed_handoff(
+                                out_disagg or mapped.disaggregated_params,
+                                ctx_instance_id=cap_d.instance_id,
+                                transfer_backend=cap_d.transfer_backend,
+                                expanded_prompt_tokens=expanded,
+                                handoff_ttl_ms=int(cap_d.handoff_ttl_ms),
+                            )
+                            extra.handoff.CopyFrom(signed_ho)
+                            self.disagg_counters.context_done_emitted += 1
+                            self.notify_counters_changed()
+                            finished_seqs.add(seq_idx)
+                            req_state.terminal_emitted = True
+                            # CONTEXT_DONE row carries no tokens (common.proto:64).
+                            batch_rows.append(
+                                wire_codec.FrameRow(
+                                    handle=handle,
+                                    seq=seq_idx,
+                                    tokens=[],
+                                    finish=pb.common_pb2.FINISH_REASON_CONTEXT_DONE,
+                                    row_flags=flags,
+                                    decoding_iter=out_dec_iter if mapped.want_decoding_stats else 0,
+                                    cached_tokens=out_cached,
+                                    extra=extra,
+                                    avg_decoded_tokens_per_iter=out_avg_d,
+                                )
+                            )
+                            break
 
                     # Normal (AGGREGATED / GENERATION_ONLY) sequence row.
                     prev_sent = sent_token_counts.get(seq_idx, 0)
@@ -1388,10 +1655,26 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     lp_topk = None
                     if mapped.want_logprobs is not None and row_tokens:
                         raw_lp = getattr(output, "logprobs", None)
+                        omit_first_lp_on_row = False
                         if raw_lp is not None:
-                            raw_slice = list(raw_lp)[
-                                lp_slice_start : lp_slice_start + len(row_tokens)
-                            ]
+                            raw_lp_list = list(raw_lp)
+                            if mapped.phase == pb.common_pb2.PHASE_GENERATION_ONLY and (
+                                (len(all_tokens) > 0 and len(raw_lp_list) == len(all_tokens) - 1)
+                                or seq_idx in omitted_first_lp_seqs
+                            ):
+                                omitted_first_lp_seqs.add(seq_idx)
+                                # Token 0 (transferred from context server) omits its logprob:
+                                # prepend a None slot so index k aligns with all_tokens[k].
+                                aligned_lp: list[object] = [None, *raw_lp_list]
+                                raw_slice = aligned_lp[
+                                    lp_slice_start : lp_slice_start + len(row_tokens)
+                                ]
+                                if lp_slice_start == 0:
+                                    omit_first_lp_on_row = True
+                            else:
+                                raw_slice = raw_lp_list[
+                                    lp_slice_start : lp_slice_start + len(row_tokens)
+                                ]
                         else:
                             raw_slice = None
                         lp_sampled, lp_rank, lp_topk = extract_token_logprobs(
@@ -1402,6 +1685,8 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                         )
                         if lp_sampled is not None:
                             flags |= wire_codec.ROW_FLAG_HAS_LOGPROBS
+                            if omit_first_lp_on_row:
+                                flags |= wire_codec.ROW_FLAG_OMIT_FIRST_LOGPROB
 
                     cum_lp = getattr(output, "cumulative_logprob", None)
                     if cum_lp is not None:
@@ -1414,21 +1699,21 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     if is_seq_final:
                         finished_seqs.add(seq_idx)
                         flags |= wire_codec.ROW_FLAG_SEQ_FINAL
-                        extra.final_info.CopyFrom(
-                            _make_final_info(
-                                result,
-                                output,
-                                seq_idx,
-                                len(all_tokens),
-                                out_cached,
-                                out_dec_iter,
-                                cancel_reason=(
-                                    req_state.cancelled_reason
-                                    if fr == pb.common_pb2.FINISH_REASON_CANCELLED
-                                    else pb.common_pb2.CANCEL_REASON_UNSPECIFIED
-                                ),
-                            )
+                        fi_msg, tb_rows = _make_final_info(
+                            result,
+                            output,
+                            seq_idx,
+                            len(all_tokens),
+                            out_cached,
+                            out_dec_iter,
+                            cancel_reason=(
+                                req_state.cancelled_reason
+                                if fr == pb.common_pb2.FINISH_REASON_CANCELLED
+                                else pb.common_pb2.CANCEL_REASON_UNSPECIFIED
+                            ),
                         )
+                        extra.final_info.CopyFrom(fi_msg)
+                        cont_tb_rows.extend(tb_rows)
                         has_extra = True
 
                     if has_extra:
@@ -1456,30 +1741,51 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
 
                 # Mark REQUEST_DONE on the final row of the request.
                 if (
-                    not is_ctx_only
+                    not req_state.terminal_emitted
                     and batch_rows
                     and (len(finished_seqs) >= expected_seqs or getattr(result, "finished", False))
                 ):
                     batch_rows[-1].row_flags |= wire_codec.ROW_FLAG_REQUEST_DONE
                     req_state.terminal_emitted = True
+                elif (
+                    not req_state.terminal_emitted
+                    and not batch_rows
+                    and getattr(result, "finished", False)
+                    and len(finished_seqs) >= expected_seqs
+                ):
+                    req_state.terminal_emitted = True
 
-                # Enqueue primary rows first, then any continuation PromptLogprobs chunks
-                # (if this was the terminal row, emit continuation chunks *before* SEQ_FINAL / REQUEST_DONE).
+                # Enqueue rows respecting chunk-0-before-continuations and continuation-before-SEQ_FINAL:
+                #   1. If cont_plp_rows exist and any batch row is terminal (SEQ_FINAL / REQUEST_DONE),
+                #      locate the exact row carrying PromptInfo (chunk 0) regardless of its index in
+                #      batch_rows, split PromptInfo into a dedicated FIRST_ROW ahead of cont_plp_rows,
+                #      then emit cont_plp_rows (one outbox item per chunk), then any cont_tb_rows,
+                #      then batch_rows.
+                #   2. If cont_plp_rows exist and batch_rows is non-terminal, enqueue batch_rows first
+                #      (containing chunk 0), then each cont_plp_row individually.
+                #   3. Any TimeBreakdown continuation pieces (has_more=True) always precede the
+                #      SEQ_FINAL row and are enqueued one piece per outbox item to respect max_frame_bytes.
                 if cont_plp_rows:
-                    if batch_rows and (
-                        (batch_rows[-1].row_flags & wire_codec.ROW_FLAG_REQUEST_DONE)
-                        or (batch_rows[0].row_flags & wire_codec.ROW_FLAG_SEQ_FINAL)
-                    ):
-                        # Split FIRST_ROW + PromptInfo into a dedicated non-final row so all
-                        # continuation PromptLogprobs chunks precede any SEQ_FINAL / REQUEST_DONE row
-                        # regardless of len(batch_rows) (single or multi-sequence / beam).
-                        if (
-                            batch_rows[0].row_flags & wire_codec.ROW_FLAG_FIRST_ROW
-                            and batch_rows[0].extra is not None
-                            and not isinstance(batch_rows[0].extra, (bytes, bytearray, memoryview))
-                            and batch_rows[0].extra.HasField("prompt_info")
-                        ):
-                            orig = batch_rows[0]
+                    has_terminal_row = any(
+                        bool(
+                            r.row_flags
+                            & (wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE)
+                        )
+                        for r in batch_rows
+                    )
+                    if batch_rows and has_terminal_row:
+                        prompt_row_idx: int | None = None
+                        for br_idx, br in enumerate(batch_rows):
+                            if (
+                                (br.row_flags & wire_codec.ROW_FLAG_FIRST_ROW)
+                                and br.extra is not None
+                                and not isinstance(br.extra, (bytes, bytearray, memoryview))
+                                and br.extra.HasField("prompt_info")
+                            ):
+                                prompt_row_idx = br_idx
+                                break
+                        if prompt_row_idx is not None:
+                            orig = batch_rows[prompt_row_idx]
                             assert isinstance(orig.extra, ProtoMessage)
                             first_extra = pb.output_pb2.RowExtra(prompt_info=orig.extra.prompt_info)
                             first_row = wire_codec.FrameRow(
@@ -1498,76 +1804,54 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                             sess.enqueue_rows([first_row], iter_no)
                             for c_row in cont_plp_rows:
                                 sess.enqueue_rows([c_row], iter_no)
+                            for tb_row in cont_tb_rows:
+                                sess.enqueue_rows([tb_row], iter_no)
                             sess.enqueue_rows(batch_rows, iter_no)
                         else:
+                            # Chunk 0 was already emitted in an earlier iteration; continuations
+                            # still strictly precede terminal batch_rows.
                             for c_row in cont_plp_rows:
                                 sess.enqueue_rows([c_row], iter_no)
+                            for tb_row in cont_tb_rows:
+                                sess.enqueue_rows([tb_row], iter_no)
                             sess.enqueue_rows(batch_rows, iter_no)
                     else:
-                        sess.enqueue_rows(batch_rows, iter_no)
+                        if batch_rows:
+                            sess.enqueue_rows(batch_rows, iter_no)
                         for c_row in cont_plp_rows:
                             sess.enqueue_rows([c_row], iter_no)
+                        for tb_row in cont_tb_rows:
+                            sess.enqueue_rows([tb_row], iter_no)
                 elif batch_rows:
+                    for tb_row in cont_tb_rows:
+                        sess.enqueue_rows([tb_row], iter_no)
                     sess.enqueue_rows(batch_rows, iter_no)
 
                 if req_state.terminal_emitted:
                     return
 
-            # Stream ended without terminal row -> synthesize CANCELLED or ERROR.
+            # Engine async iterator exited cleanly (exhausted).
+            engine_finished = True
+
+            # Stream ended without terminal row -> synthesize CANCELLED or ERROR per unfinished seq.
             if not req_state.terminal_emitted and not sess.closed:
                 req_state.terminal_emitted = True
                 if req_state.cancelled_reason != pb.common_pb2.CANCEL_REASON_UNSPECIFIED:
-                    fr = pb.common_pb2.FINISH_REASON_CANCELLED
-                    extra = pb.output_pb2.RowExtra(
-                        final_info=pb.output_pb2.FinalInfo(
-                            usage=pb.output_pb2.Usage(
-                                prompt_tokens=last_prompt_len,
-                                completion_tokens=sum(last_completion_counts.values()),
-                                cached_tokens=last_cached_tokens,
-                            ),
-                            decoding=pb.output_pb2.DecodingStats(
-                                decoding_iter=last_decoding_iter,
-                                avg_decoded_tokens_per_iter=0.0,
-                            ),
-                            cancel_reason=req_state.cancelled_reason,
-                        )
+                    synth_rows = _make_synthesized_terminal_rows(
+                        finish=pb.common_pb2.FINISH_REASON_CANCELLED,
+                        cancel_reason=req_state.cancelled_reason,
                     )
                 else:
-                    fr = pb.common_pb2.FINISH_REASON_ERROR
-                    extra = pb.output_pb2.RowExtra(
-                        final_info=pb.output_pb2.FinalInfo(
-                            usage=pb.output_pb2.Usage(
-                                prompt_tokens=last_prompt_len,
-                                completion_tokens=sum(last_completion_counts.values()),
-                                cached_tokens=last_cached_tokens,
-                            ),
-                            decoding=pb.output_pb2.DecodingStats(
-                                decoding_iter=last_decoding_iter,
-                                avg_decoded_tokens_per_iter=0.0,
-                            ),
-                        ),
-                        error=pb.common_pb2.ErrorInfo(
+                    synth_rows = _make_synthesized_terminal_rows(
+                        finish=pb.common_pb2.FINISH_REASON_ERROR,
+                        error_info=pb.common_pb2.ErrorInfo(
                             code=pb.common_pb2.ERROR_CODE_INTERNAL,
                             retry_scope=_submit_retry_scope_for_phase(mapped.phase),
                             message="engine stream terminated without a final output",
                         ),
                     )
-                sess.enqueue_rows(
-                    [
-                        wire_codec.FrameRow(
-                            handle=handle,
-                            tokens=[],
-                            finish=fr,
-                            row_flags=(
-                                wire_codec.ROW_FLAG_SEQ_FINAL
-                                | wire_codec.ROW_FLAG_REQUEST_DONE
-                                | wire_codec.ROW_FLAG_HAS_EXTRA
-                            ),
-                            extra=extra,
-                        )
-                    ],
-                    self._next_iter(),
-                )
+                if synth_rows:
+                    sess.enqueue_rows(synth_rows, self._next_iter())
         except asyncio.CancelledError:
             if (
                 not req_state.terminal_emitted
@@ -1581,36 +1865,12 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     if req_state.cancelled_reason != pb.common_pb2.CANCEL_REASON_UNSPECIFIED
                     else pb.common_pb2.CANCEL_REASON_SHUTDOWN
                 )
-                extra = pb.output_pb2.RowExtra(
-                    final_info=pb.output_pb2.FinalInfo(
-                        usage=pb.output_pb2.Usage(
-                            prompt_tokens=last_prompt_len,
-                            completion_tokens=sum(last_completion_counts.values()),
-                            cached_tokens=last_cached_tokens,
-                        ),
-                        decoding=pb.output_pb2.DecodingStats(
-                            decoding_iter=last_decoding_iter,
-                            avg_decoded_tokens_per_iter=0.0,
-                        ),
-                        cancel_reason=reason,
-                    )
+                cancel_rows = _make_synthesized_terminal_rows(
+                    finish=pb.common_pb2.FINISH_REASON_CANCELLED,
+                    cancel_reason=reason,
                 )
-                sess.enqueue_rows(
-                    [
-                        wire_codec.FrameRow(
-                            handle=handle,
-                            tokens=[],
-                            finish=pb.common_pb2.FINISH_REASON_CANCELLED,
-                            row_flags=(
-                                wire_codec.ROW_FLAG_SEQ_FINAL
-                                | wire_codec.ROW_FLAG_REQUEST_DONE
-                                | wire_codec.ROW_FLAG_HAS_EXTRA
-                            ),
-                            extra=extra,
-                        )
-                    ],
-                    self._next_iter(),
-                )
+                if cancel_rows:
+                    sess.enqueue_rows(cancel_rows, self._next_iter())
         except (BlobQuotaExceededError, TensorDeliveryError) as exc:
             if not req_state.terminal_emitted and not sess.closed:
                 req_state.terminal_emitted = True
@@ -1619,80 +1879,47 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     if isinstance(exc, BlobQuotaExceededError)
                     else pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
                 )
-                extra = pb.output_pb2.RowExtra(
-                    final_info=pb.output_pb2.FinalInfo(
-                        usage=pb.output_pb2.Usage(
-                            prompt_tokens=last_prompt_len,
-                            completion_tokens=sum(last_completion_counts.values()),
-                            cached_tokens=last_cached_tokens,
-                        ),
-                        decoding=pb.output_pb2.DecodingStats(
-                            decoding_iter=last_decoding_iter,
-                            avg_decoded_tokens_per_iter=0.0,
-                        ),
-                    ),
-                    error=pb.common_pb2.ErrorInfo(
+                err_rows = _make_synthesized_terminal_rows(
+                    finish=pb.common_pb2.FINISH_REASON_ERROR,
+                    error_info=pb.common_pb2.ErrorInfo(
                         code=err_code,
                         retry_scope=_submit_retry_scope_for_phase(mapped.phase),
                         field="output.tensors",
                         message=str(exc),
                     ),
                 )
-                sess.enqueue_rows(
-                    [
-                        wire_codec.FrameRow(
-                            handle=handle,
-                            tokens=[],
-                            finish=pb.common_pb2.FINISH_REASON_ERROR,
-                            row_flags=(
-                                wire_codec.ROW_FLAG_SEQ_FINAL
-                                | wire_codec.ROW_FLAG_REQUEST_DONE
-                                | wire_codec.ROW_FLAG_HAS_EXTRA
-                            ),
-                            extra=extra,
-                        )
-                    ],
-                    self._next_iter(),
-                )
+                if err_rows:
+                    sess.enqueue_rows(err_rows, self._next_iter())
         except Exception as exc:
             logger.exception("Unhandled error streaming request handle=%s", handle)
             if not req_state.terminal_emitted and not sess.closed:
                 req_state.terminal_emitted = True
-                extra = pb.output_pb2.RowExtra(
-                    final_info=pb.output_pb2.FinalInfo(
-                        usage=pb.output_pb2.Usage(
-                            prompt_tokens=last_prompt_len,
-                            completion_tokens=sum(last_completion_counts.values()),
-                            cached_tokens=last_cached_tokens,
-                        ),
-                        decoding=pb.output_pb2.DecodingStats(
-                            decoding_iter=last_decoding_iter,
-                            avg_decoded_tokens_per_iter=0.0,
-                        ),
-                    ),
-                    error=pb.common_pb2.ErrorInfo(
+                err_rows = _make_synthesized_terminal_rows(
+                    finish=pb.common_pb2.FINISH_REASON_ERROR,
+                    error_info=pb.common_pb2.ErrorInfo(
                         code=pb.common_pb2.ERROR_CODE_INTERNAL,
                         retry_scope=_submit_retry_scope_for_phase(mapped.phase),
                         message=str(exc),
                     ),
                 )
-                sess.enqueue_rows(
-                    [
-                        wire_codec.FrameRow(
-                            handle=handle,
-                            tokens=[],
-                            finish=pb.common_pb2.FINISH_REASON_ERROR,
-                            row_flags=(
-                                wire_codec.ROW_FLAG_SEQ_FINAL
-                                | wire_codec.ROW_FLAG_REQUEST_DONE
-                                | wire_codec.ROW_FLAG_HAS_EXTRA
-                            ),
-                            extra=extra,
-                        )
-                    ],
-                    self._next_iter(),
-                )
+                if err_rows:
+                    sess.enqueue_rows(err_rows, self._next_iter())
         finally:
+            if req_state.engine_handle is not None and not engine_finished:
+                abort_fn = getattr(req_state.engine_handle, "abort", None)
+                if callable(abort_fn):
+                    try:
+                        abort_fn()
+                    except Exception as exc:
+                        logger.warning("abort failed for handle=%s: %s", handle, exc)
+                aclose_fn = getattr(req_state.engine_handle, "aclose", None)
+                if callable(aclose_fn):
+                    try:
+                        close_res = aclose_fn()
+                        if inspect.isawaitable(close_res):
+                            await close_res
+                    except Exception as exc:
+                        logger.debug("aclose failed for handle=%s: %s", handle, exc)
             removed = False
             if sess.inflight.get(handle) is req_state:
                 del sess.inflight[handle]
@@ -1711,21 +1938,22 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             return 0
 
         executor = getattr(self._llm, "_executor", None)
-        keys = [k for k in keys if k not in self._released_handoff_keys]
-        if not keys:
+        pending_keys = [
+            k
+            for k in keys
+            if k not in self._released_handoff_keys and k not in self._inflight_release_handoff_keys
+        ]
+        if not pending_keys:
             return 0
-        for k in keys:
-            self._released_handoff_keys[k] = None
-        while len(self._released_handoff_keys) > 4096:
-            self._released_handoff_keys.pop(next(iter(self._released_handoff_keys)))
         release_fn = getattr(self._llm, "release_handoffs", None) or getattr(
             executor, "release_handoffs", None
         )
         if not callable(release_fn):
             return 0
 
+        self._inflight_release_handoff_keys.update(pending_keys)
         try:
-            res = release_fn(keys)
+            res = release_fn(pending_keys)
             if inspect.isawaitable(res):
                 statuses = await res
             else:
@@ -1733,6 +1961,8 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         except Exception as exc:
             logger.warning("Failed to release undelivered handoffs on disconnect: %s", exc)
             return 0
+        finally:
+            self._inflight_release_handoff_keys.difference_update(pending_keys)
 
         released_count = 0
         pending_cancelled_count = 0
@@ -1742,7 +1972,13 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             "in_transfer": pb.control_pb2.RELEASE_HANDOFF_STATUS_IN_TRANSFER,
             "pending_cancelled": pb.control_pb2.RELEASE_HANDOFF_STATUS_PENDING_CANCELLED,
         }
-        for st in statuses or ():
+        terminal_statuses = {
+            pb.control_pb2.RELEASE_HANDOFF_STATUS_RELEASED,
+            pb.control_pb2.RELEASE_HANDOFF_STATUS_NOT_FOUND,
+            pb.control_pb2.RELEASE_HANDOFF_STATUS_PENDING_CANCELLED,
+        }
+        status_list = list(statuses or ())
+        for idx, st in enumerate(status_list):
             st_enum = (
                 int(st)
                 if isinstance(st, int)
@@ -1750,10 +1986,14 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     str(st).lower(), pb.control_pb2.RELEASE_HANDOFF_STATUS_NOT_FOUND
                 )
             )
+            if idx < len(pending_keys) and st_enum in terminal_statuses:
+                self._released_handoff_keys[pending_keys[idx]] = None
             if st_enum == pb.control_pb2.RELEASE_HANDOFF_STATUS_RELEASED:
                 released_count += 1
             elif st_enum == pb.control_pb2.RELEASE_HANDOFF_STATUS_PENDING_CANCELLED:
                 pending_cancelled_count += 1
+        while len(self._released_handoff_keys) > 4096:
+            self._released_handoff_keys.pop(next(iter(self._released_handoff_keys)))
         if released_count or pending_cancelled_count:
             self.disagg_counters.released_undelivered_handoffs += released_count
             self.disagg_counters.pending_cancelled_handoffs += pending_cancelled_count
@@ -1887,7 +2127,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
 
             # Handles remain unique for the lifetime of the session and are never reused after
             # REQUEST_DONE or rejection (request.proto:28-31).
-            if handle in sess.used_handles or handle in sess.inflight:
+            if handle in sess.inflight or not sess.claim_handle(handle):
                 rejected.append(
                     pb.common_pb2.RejectedRequest(
                         index=idx,
@@ -1901,7 +2141,6 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     )
                 )
                 continue
-            sess.used_handles.add(handle)
 
             if self._engine_dead:
                 rejected.append(
@@ -1964,8 +2203,71 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 )
                 continue
 
+            # Canonicalize per-request LoRA path once BEFORE validate_request so containment
+            # checks, LoraRegistry.check_path_conflict, register_on_demand, and RequestMapper
+            # all observe the exact same resolved path (no symlink / trailing-slash drift).
+            req_for_validate = req
+            canonical_lora_path: str | None = None
+            if (
+                req.HasField("lora")
+                and req.lora.HasField("path")
+                and req.lora.path
+                and sess.capabilities.HasField("lora")
+                and sess.capabilities.lora.path_loading
+            ):
+                raw_lora_path = str(req.lora.path)
+                if "\x00" in raw_lora_path:
+                    rejected.append(
+                        pb.common_pb2.RejectedRequest(
+                            index=idx,
+                            handle=handle,
+                            error=pb.common_pb2.ErrorInfo(
+                                code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                                retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
+                                field="lora.path",
+                                message="lora.path must not contain NUL bytes",
+                            ),
+                        )
+                    )
+                    continue
+                effective_lora_dir = self._allowed_lora_dir
+                if effective_lora_dir is None and self._lora_registry is not None:
+                    reg_dir = getattr(self._lora_registry, "allowed_lora_dir", None)
+                    if isinstance(reg_dir, str) and reg_dir.strip():
+                        effective_lora_dir = reg_dir
+                if effective_lora_dir is not None:
+                    resolved_lora, lora_dir_err = _validate_contained_directory(
+                        raw_lora_path,
+                        effective_lora_dir,
+                        field_label="lora.path",
+                        config_label="allowed_lora_dir",
+                    )
+                    if lora_dir_err is not None or resolved_lora is None:
+                        rejected.append(
+                            pb.common_pb2.RejectedRequest(
+                                index=idx,
+                                handle=handle,
+                                error=pb.common_pb2.ErrorInfo(
+                                    code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                                    retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
+                                    field="lora.path",
+                                    message=lora_dir_err or "invalid lora.path",
+                                ),
+                            )
+                        )
+                        continue
+                    canonical_lora_path = resolved_lora
+                else:
+                    canonical_lora_path = os.path.realpath(raw_lora_path)
+
+                if canonical_lora_path != raw_lora_path:
+                    req_copy = pb.request_pb2.Request()
+                    req_copy.CopyFrom(req)
+                    req_copy.lora.path = canonical_lora_path
+                    req_for_validate = req_copy
+
             err = validate_request(
-                req,
+                req_for_validate,
                 sess.capabilities,
                 sess.limits,
                 effective_minor=sess.effective_minor,
@@ -1981,40 +2283,37 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 rejected.append(pb.common_pb2.RejectedRequest(index=idx, handle=handle, error=err))
                 continue
 
-            try:
-                mapped = mapper.map(req, session_id=sess.session_id)
-            except Exception as exc:
-                rejected.append(
-                    pb.common_pb2.RejectedRequest(
-                        index=idx,
-                        handle=handle,
-                        error=pb.common_pb2.ErrorInfo(
-                            code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
-                            retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
-                            message=str(exc),
-                        ),
-                    )
-                )
-                continue
+            req_for_map = req_for_validate
 
-            # If LoRA carries path and is new, register it; defer LoraSetChanged broadcast until
-            # AFTER SubmitAck is enqueued (O1 ordering).
+            # Register on-demand LoRA path BEFORE mapping so RequestMapper uses the exact
+            # bound/canonical path; defer LoraSetChanged broadcast until AFTER SubmitAck (O1).
             if (
-                req.HasField("lora")
-                and req.lora.HasField("path")
+                req_for_map.HasField("lora")
+                and req_for_map.lora.HasField("path")
                 and self._lora_registry is not None
             ):
                 register_on_demand = getattr(self._lora_registry, "register_on_demand", None)
                 if callable(register_on_demand):
                     try:
                         info, added = register_on_demand(
-                            int(req.lora.adapter_id),
-                            req.lora.name or f"lora-{req.lora.adapter_id}",
-                            req.lora.path,
-                            int(req.lora.format),
+                            int(req_for_map.lora.adapter_id),
+                            req_for_map.lora.name or f"lora-{req_for_map.lora.adapter_id}",
+                            canonical_lora_path or req_for_map.lora.path,
+                            int(req_for_map.lora.format),
                         )
                         if added:
                             pending_lora_added.append(info)
+                        info_path = getattr(info, "path", None)
+                        if (
+                            isinstance(info_path, str)
+                            and info_path
+                            and info_path != req_for_map.lora.path
+                        ):
+                            if req_for_map is req:
+                                req_copy = pb.request_pb2.Request()
+                                req_copy.CopyFrom(req)
+                                req_for_map = req_copy
+                            req_for_map.lora.path = info_path
                     except ValueError as exc:
                         rejected.append(
                             pb.common_pb2.RejectedRequest(
@@ -2058,13 +2357,29 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                         )
                         continue
 
+            try:
+                mapped = mapper.map(req_for_map, session_id=sess.session_id)
+            except Exception as exc:
+                rejected.append(
+                    pb.common_pb2.RejectedRequest(
+                        index=idx,
+                        handle=handle,
+                        error=pb.common_pb2.ErrorInfo(
+                            code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+                            retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
+                            message=str(exc),
+                        ),
+                    )
+                )
+                continue
+
             if (
                 phase == pb.common_pb2.PHASE_CONTEXT_ONLY
                 and mapped.disaggregated_params is not None
                 and getattr(mapped.disaggregated_params, "disagg_request_id", None) is not None
             ):
                 batch_disagg_ids.add(int(mapped.disaggregated_params.disagg_request_id))
-            accepted_pairs.append((req, mapped))
+            accepted_pairs.append((req_for_map, mapped))
 
         # Phase 2 (O1 invariant): Enqueue SubmitAck BEFORE LoraSetChanged and before launching tasks.
         ack = pb.common_pb2.SubmitAck(batch_seq=batch_seq, rejected=rejected)
@@ -2155,8 +2470,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             return
 
         effective_minor = min(client_minor, pb.PROTOCOL_MINOR)
-        session_id = self._next_session_id
-        self._next_session_id += 1
+        session_id = self._alloc_session_id()
 
         filtered_caps = filter_capabilities_for_minor(self._capabilities, effective_minor)
         want = open_msg.want if open_msg.HasField("want") else None
@@ -2192,106 +2506,112 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             want_iteration_stats=want_iter_stats,
             metadata_headers=meta_headers,
         )
-        self._sessions[session_id] = sess
-        if want_iter_stats and self._iter_stats_session_id is None:
-            self._iter_stats_session_id = session_id
 
-        # Send SessionAccepted as first ServerMessage.
-        accepted = pb.session_pb2.SessionAccepted(
-            version=pb.common_pb2.ProtocolVersion(
-                major=pb.PROTOCOL_MAJOR,
-                minor=effective_minor,
-            ),
-            session_id=session_id,
-            capabilities=filtered_caps,
-            limits=limits,
-            host_clock_ns=time.monotonic_ns(),
-        )
-        yield pb.session_pb2.ServerMessage(accepted=accepted)
-
-        # Spawn reader task to consume subsequent ClientMessages concurrently with outbound frames.
-        reader_error: list[tuple[grpc.StatusCode, str]] = []
-        client_eof = asyncio.Event()
-        client_disconnected = asyncio.Event()
-
-        def _on_rpc_done(_ctx: object) -> None:
-            if context.cancelled():
-                client_disconnected.set()
-                sess.outbox_event.set()
-
-        if hasattr(context, "add_done_callback"):
-            context.add_done_callback(_on_rpc_done)
-
-        async def _reader() -> None:
-            try:
-                async for msg in request_iterator:
-                    if sess.closed or sess.slow_consumer_tripped:
-                        return
-                    kind = msg.WhichOneof("payload")
-                    if kind == "submit_batch":
-                        sb = msg.submit_batch
-                        if (
-                            limits.max_submit_batch > 0
-                            and len(sb.requests) > limits.max_submit_batch
-                        ):
-                            reader_error.append(
-                                (
-                                    grpc.StatusCode.INVALID_ARGUMENT,
-                                    f"SubmitBatch count {len(sb.requests)} exceeds "
-                                    f"max_submit_batch {limits.max_submit_batch}",
-                                )
-                            )
-                            sess.outbox_event.set()
-                            return
-                        if limits.max_submit_bytes > 0 and sb.ByteSize() > limits.max_submit_bytes:
-                            reader_error.append(
-                                (
-                                    grpc.StatusCode.INVALID_ARGUMENT,
-                                    f"SubmitBatch bytes {sb.ByteSize()} exceeds "
-                                    f"max_submit_bytes {limits.max_submit_bytes}",
-                                )
-                            )
-                            sess.outbox_event.set()
-                            return
-                        await self._handle_submit_batch(sess, sb)
-                    elif kind == "cancel_batch":
-                        self._handle_cancel_batch(sess, msg.cancel_batch)
-                    elif kind == "progress":
-                        sess.advance_progress(int(msg.progress.consumed_frame_seq))
-                    elif kind == "open":
-                        reader_error.append(
-                            (
-                                grpc.StatusCode.INVALID_ARGUMENT,
-                                "duplicate SessionOpen on an already opened stream",
-                            )
-                        )
-                        sess.outbox_event.set()
-                        return
-                    else:
-                        reader_error.append(
-                            (
-                                grpc.StatusCode.INVALID_ARGUMENT,
-                                f"unknown or empty ClientMessage payload: {kind!r}",
-                            )
-                        )
-                        sess.outbox_event.set()
-                        return
-            except asyncio.CancelledError:
-                client_disconnected.set()
-                raise
-            except Exception as exc:
-                logger.debug("Session %d reader exited: %s", session_id, exc)
-                client_disconnected.set()
-            finally:
-                if context.cancelled():
-                    client_disconnected.set()
-                client_eof.set()
-                sess.outbox_event.set()
-
-        reader_task = asyncio.create_task(_reader())
-
+        reader_task: asyncio.Task[None] | None = None
         pending_out_msg: ProtoMessage | None = None
         try:
+            self._sessions[session_id] = sess
+            if want_iter_stats and self._iter_stats_session_id is None:
+                self._iter_stats_session_id = session_id
+
+            # Send SessionAccepted as first ServerMessage inside the cleanup try/finally
+            # so immediate disconnect on/before this yield never leaks session state.
+            accepted = pb.session_pb2.SessionAccepted(
+                version=pb.common_pb2.ProtocolVersion(
+                    major=pb.PROTOCOL_MAJOR,
+                    minor=effective_minor,
+                ),
+                session_id=session_id,
+                capabilities=filtered_caps,
+                limits=limits,
+                host_clock_ns=time.monotonic_ns(),
+            )
+            yield pb.session_pb2.ServerMessage(accepted=accepted)
+
+            # Spawn reader task to consume subsequent ClientMessages concurrently with outbound frames.
+            reader_error: list[tuple[grpc.StatusCode, str]] = []
+            client_eof = asyncio.Event()
+            client_disconnected = asyncio.Event()
+
+            def _on_rpc_done(_ctx: object) -> None:
+                if context.cancelled():
+                    client_disconnected.set()
+                    sess.outbox_event.set()
+
+            if hasattr(context, "add_done_callback"):
+                context.add_done_callback(_on_rpc_done)
+
+            async def _reader() -> None:
+                try:
+                    async for msg in request_iterator:
+                        if sess.closed or sess.slow_consumer_tripped:
+                            return
+                        kind = msg.WhichOneof("payload")
+                        if kind == "submit_batch":
+                            sb = msg.submit_batch
+                            if (
+                                limits.max_submit_batch > 0
+                                and len(sb.requests) > limits.max_submit_batch
+                            ):
+                                reader_error.append(
+                                    (
+                                        grpc.StatusCode.INVALID_ARGUMENT,
+                                        f"SubmitBatch count {len(sb.requests)} exceeds "
+                                        f"max_submit_batch {limits.max_submit_batch}",
+                                    )
+                                )
+                                sess.outbox_event.set()
+                                return
+                            if (
+                                limits.max_submit_bytes > 0
+                                and sb.ByteSize() > limits.max_submit_bytes
+                            ):
+                                reader_error.append(
+                                    (
+                                        grpc.StatusCode.INVALID_ARGUMENT,
+                                        f"SubmitBatch bytes {sb.ByteSize()} exceeds "
+                                        f"max_submit_bytes {limits.max_submit_bytes}",
+                                    )
+                                )
+                                sess.outbox_event.set()
+                                return
+                            await self._handle_submit_batch(sess, sb)
+                        elif kind == "cancel_batch":
+                            self._handle_cancel_batch(sess, msg.cancel_batch)
+                        elif kind == "progress":
+                            sess.advance_progress(int(msg.progress.consumed_frame_seq))
+                        elif kind == "open":
+                            reader_error.append(
+                                (
+                                    grpc.StatusCode.INVALID_ARGUMENT,
+                                    "duplicate SessionOpen on an already opened stream",
+                                )
+                            )
+                            sess.outbox_event.set()
+                            return
+                        else:
+                            reader_error.append(
+                                (
+                                    grpc.StatusCode.INVALID_ARGUMENT,
+                                    f"unknown or empty ClientMessage payload: {kind!r}",
+                                )
+                            )
+                            sess.outbox_event.set()
+                            return
+                except asyncio.CancelledError:
+                    client_disconnected.set()
+                    raise
+                except Exception as exc:
+                    logger.debug("Session %d reader exited: %s", session_id, exc)
+                    client_disconnected.set()
+                finally:
+                    if context.cancelled():
+                        client_disconnected.set()
+                    client_eof.set()
+                    sess.outbox_event.set()
+
+            reader_task = asyncio.create_task(_reader())
+
             stall_check_s = max(
                 0.02,
                 min(0.25, (int(limits.session_stall_timeout_ms) / 1000.0) / 4.0)
@@ -2359,8 +2679,9 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                         self._iter_stats_session_id = other_id
                         break
 
-            reader_task.cancel()
-            await asyncio.gather(reader_task, return_exceptions=True)
+            if reader_task is not None:
+                reader_task.cancel()
+                await asyncio.gather(reader_task, return_exceptions=True)
 
             # Cancel all remaining in-flight requests and await their cleanup.
             tasks_to_wait: list[asyncio.Task[object]] = []

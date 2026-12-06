@@ -874,3 +874,69 @@ def test_enable_shm_defaults_by_loopback_and_env_override(monkeypatch: pytest.Mo
             await s_exp.stop()
 
     run_async(_run())
+
+
+def test_admin_get_memory_report_overflow_to_blob() -> None:
+    """Admin get_memory_report exceeding max_inline_bytes spills into BlobStore and is fetchable."""
+
+    async def _run() -> None:
+        large_report = {
+            "rank": 0,
+            "allocated_bytes": 65536,
+            "detail": "x" * 2048,
+        }
+        llm = FakeLLM(enable_admin=True, memory_reports=[large_report])
+        server = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-admin-blob",
+            admin_capabilities={"memory_report": True},
+            health_check_interval_s=0,
+        )
+        # Force inline threshold below the serialized report payload size.
+        server._control._max_inline_memory_report_bytes = 1024
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                ctl = grpc_stubs.ControlServiceStub(ch)
+                blob_stub = grpc_stubs.BlobServiceStub(ch)
+
+                resp = await ctl.Admin(
+                    pb.control_pb2.AdminRequest(
+                        get_memory_report=pb.control_pb2.GetMemoryReportCommand()
+                    )
+                )
+                assert resp.message == "ok"
+                assert resp.WhichOneof("result") == "memory_report"
+                mr = resp.memory_report
+                assert len(mr.reports_json) == 0
+                assert mr.HasField("blob")
+                assert mr.blob.blob_id > 0
+                assert mr.blob.size > 1024
+                assert len(mr.blob.digest) == 32
+                assert mr.blob_session_id > 0
+                assert mr.blob_ttl_ms == server.blob_store.blob_ttl_ms
+
+                chunks: list[bytes] = []
+                async for ch_msg in blob_stub.FetchBlob(
+                    pb.control_pb2.FetchBlobRequest(
+                        session_id=mr.blob_session_id,
+                        blob_id=mr.blob.blob_id,
+                    )
+                ):
+                    chunks.append(ch_msg.data)
+                fetched = json.loads(b"".join(chunks).decode("utf-8"))
+                assert fetched == [large_report]
+
+                rel = await blob_stub.ReleaseBlobs(
+                    pb.control_pb2.ReleaseBlobsRequest(
+                        session_id=mr.blob_session_id,
+                        blob_ids=[mr.blob.blob_id],
+                    )
+                )
+                assert rel.released_count == 1
+        finally:
+            await server.stop()
+
+    run_async(_run())

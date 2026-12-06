@@ -35,10 +35,13 @@ Coverage:
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -47,6 +50,7 @@ pytestmark = pytest.mark.cpu_only
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 FETCH_CACHE = REPO_ROOT / "3rdparty" / "fetch_cache.py"
+FETCH_CACHE_WRAPPER = REPO_ROOT / "3rdparty" / "fetch_cache_wrapper.py"
 
 # Hermetic git identity so the test doesn't read the host's git config.
 _GIT_IDENT = {
@@ -358,6 +362,205 @@ def test_lfs_pool(workspace: Path) -> None:
     assert bare_lfs_path.stat().st_ino == bare_inode, (
         "second update unexpectedly rewrote the existing LFS object"
     )
+
+
+def _load_wrapper_module() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("fetch_cache_wrapper", FETCH_CACHE_WRAPPER)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _run_wrapper(
+    cache_dir: Path, *args: str | Path, cwd: Path | None = None, check: bool = True
+) -> subprocess.CompletedProcess[str]:
+    env = _env()
+    real_git = shutil.which("git")
+    assert real_git is not None, "git binary not found on PATH"
+    env["_TRTLLM_REAL_GIT"] = real_git
+    env["TRTLLM_FETCHCONTENT_CACHE"] = str(cache_dir)
+    return subprocess.run(
+        [
+            sys.executable,
+            str(FETCH_CACHE_WRAPPER),
+            "-c",
+            "protocol.file.allow=always",
+            *(str(a) for a in args),
+        ],
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        check=check,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+
+
+def _setup_multi_submodule_fixture(workspace: Path) -> tuple[Path, Path, dict[str, Path]]:
+    """Build a parent repo with three submodules and populate a cache for all of them."""
+    cache = workspace / "cache"
+    parent_upstream = _init_bare(workspace / "parent.git")
+    sub_specs = {
+        "cares": "third_party/cares/cares",
+        "re2": "third_party/re2",
+        "skipped": "third_party/skipped",
+    }
+    sub_upstreams: dict[str, Path] = {}
+    for name in sub_specs:
+        upstream = _init_bare(workspace / f"{name}.git")
+        seed = _init_worktree(workspace / f"{name}_seed", str(upstream))
+        _commit(seed, {f"{name}.txt": f"{name}-v1\n".encode()}, f"init {name}")
+        _git("push", "origin", "main", cwd=seed)
+        sub_upstreams[name] = upstream
+
+    par_seed = _init_worktree(workspace / "par_seed", str(parent_upstream))
+    _commit(par_seed, {"top.txt": b"top-v1\n"}, "p1")
+    for name, rel_path in sub_specs.items():
+        _git("submodule", "add", _file_url(sub_upstreams[name]), rel_path, cwd=par_seed)
+    _git("commit", "-m", "add three submodules", cwd=par_seed)
+    _git("push", "origin", "main", cwd=par_seed)
+
+    # Populate cache with parent and all three submodules.
+    src = workspace / "src"
+    _git("clone", "--recurse-submodules", parent_upstream, src)
+    _set_origin_url(src, "https://example.com/parent.git")
+    _fetch_cache_update(cache, src)
+
+    bares = {name: cache / "full" / f"{name}.git" for name in sub_specs}
+    for bare in bares.values():
+        assert (bare / "HEAD").is_file(), f"missing {bare}"
+    return cache, parent_upstream, bares
+
+
+# ---------------------------------------------------------------------------
+# wrapper — submodule update --init with selective positional paths
+# ---------------------------------------------------------------------------
+
+
+def test_wrapper_submodule_parser_and_filter() -> None:
+    wrapper = _load_wrapper_module()
+    parser = wrapper._make_submodule_update_parser()
+
+    ns_pos = wrapper._strict_parse(
+        parser,
+        ["--recursive", "--init", "third_party/cares/cares", "third_party/re2", "third_party/zlib"],
+        "git submodule update",
+    )
+    assert ns_pos.init is True
+    assert ns_pos.recursive is True
+    assert ns_pos.paths == ["third_party/cares/cares", "third_party/re2", "third_party/zlib"]
+
+    ns_sep = wrapper._strict_parse(
+        parser,
+        ["--init", "--", "third_party/re2/", "./third_party/zlib"],
+        "git submodule update",
+    )
+    assert ns_sep.init is True
+    assert ns_sep.recursive is False
+    assert ns_sep.paths == ["third_party/re2/", "./third_party/zlib"]
+
+    ns_empty = wrapper._strict_parse(parser, ["--init"], "git submodule update")
+    assert ns_empty.paths == []
+
+    with pytest.raises(RuntimeError, match="unrecognized `git submodule update`"):
+        wrapper._strict_parse(parser, ["--init", "--unknown-flag"], "git submodule update")
+
+    entries = [
+        ('submodule."third_party/cares/cares"', "third_party/cares/cares"),
+        ('submodule."third_party/re2"', "third_party/re2"),
+        ('submodule."third_party/skipped"', "third_party/skipped"),
+    ]
+    matched, unmatched = wrapper._filter_submodules(
+        entries,
+        ["./third_party/cares/cares/", "third_party/re2"],
+    )
+    assert [path for _, path in matched] == ["third_party/cares/cares", "third_party/re2"]
+    assert unmatched == []
+
+    # Directory-prefix match covers nested submodules under third_party/cares.
+    matched_prefix, unmatched_prefix = wrapper._filter_submodules(entries, ["third_party/cares"])
+    assert [path for _, path in matched_prefix] == ["third_party/cares/cares"]
+    assert unmatched_prefix == []
+
+    # Unknown path is reported as unmatched so caller can delegate to real git.
+    matched_unknown, unmatched_unknown = wrapper._filter_submodules(
+        entries,
+        ["third_party/re2", "third_party/nonexistent"],
+    )
+    assert [path for _, path in matched_unknown] == ["third_party/re2"]
+    assert unmatched_unknown == ["third_party/nonexistent"]
+
+
+@pytest.mark.parametrize(
+    "update_args",
+    [
+        ["--recursive", "--init", "third_party/cares/cares", "third_party/re2"],
+        ["--recursive", "--init", "--", "./third_party/cares/cares/", "third_party/re2/"],
+    ],
+    ids=["positional-paths", "double-dash-normalized-paths"],
+)
+def test_wrapper_submodule_update_selective_paths(workspace: Path, update_args: list[str]) -> None:
+    cache, parent_upstream, bares = _setup_multi_submodule_fixture(workspace)
+
+    consumer = workspace / "consumer"
+    _git("clone", _file_url(parent_upstream), consumer)
+
+    res = _run_wrapper(cache, "submodule", "update", *update_args, cwd=consumer)
+    assert res.returncode == 0, f"wrapper failed:\n{res.stdout}\n{res.stderr}"
+
+    # Requested submodules were initialized using the cache reference (zero own objects).
+    for name, rel_path in [("cares", "third_party/cares/cares"), ("re2", "third_party/re2")]:
+        assert (consumer / rel_path / f"{name}.txt").read_bytes() == f"{name}-v1\n".encode()
+        gitdir = consumer / ".git" / "modules" / rel_path
+        assert _alternates_target(gitdir) == str((bares[name] / "objects").resolve())
+        assert _local_object_counts(consumer / rel_path) == (0, 0)
+
+    # Unrequested submodule must NOT have been cloned or initialized.
+    assert not (consumer / "third_party" / "skipped" / "skipped.txt").exists()
+    assert not (consumer / ".git" / "modules" / "third_party" / "skipped").exists()
+
+
+def test_wrapper_submodule_update_all_when_no_paths(workspace: Path) -> None:
+    cache, parent_upstream, bares = _setup_multi_submodule_fixture(workspace)
+
+    consumer = workspace / "consumer"
+    _git("clone", _file_url(parent_upstream), consumer)
+
+    res = _run_wrapper(cache, "submodule", "update", "--recursive", "--init", cwd=consumer)
+    assert res.returncode == 0, f"wrapper failed:\n{res.stdout}\n{res.stderr}"
+
+    for name, rel_path in [
+        ("cares", "third_party/cares/cares"),
+        ("re2", "third_party/re2"),
+        ("skipped", "third_party/skipped"),
+    ]:
+        assert (consumer / rel_path / f"{name}.txt").read_bytes() == f"{name}-v1\n".encode()
+        gitdir = consumer / ".git" / "modules" / rel_path
+        assert _alternates_target(gitdir) == str((bares[name] / "objects").resolve())
+        assert _local_object_counts(consumer / rel_path) == (0, 0)
+
+
+def test_wrapper_submodule_update_unmatched_path_matches_git_error(workspace: Path) -> None:
+    cache, parent_upstream, _ = _setup_multi_submodule_fixture(workspace)
+
+    consumer = workspace / "consumer"
+    _git("clone", _file_url(parent_upstream), consumer)
+
+    res = _run_wrapper(
+        cache,
+        "submodule",
+        "update",
+        "--init",
+        "--",
+        "third_party/re2",
+        "third_party/does_not_exist",
+        cwd=consumer,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "did not match" in res.stderr
+    assert not (consumer / "third_party" / "re2" / "re2.txt").exists()
 
 
 if __name__ == "__main__":

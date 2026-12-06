@@ -318,6 +318,7 @@ class _FakeNativeMod:
         self.session_event_responses: list[object] = []
         self.control_event_responses: list[object] = []
         self.health_states: list[tuple[int, str, str, int]] = []
+        self.health_executor_ok: list[bool | None] = []
         self.load_snapshots: list[bytes] = []
 
     def NativeEngineGrpcServer(self, _bind: str, _max_bytes: int, _affinity: str) -> _FakeNativeMod:
@@ -337,8 +338,10 @@ class _FakeNativeMod:
         message: str = "",
         transfer_backend: str = "",
         active_handoffs: int = 0,
+        executor_ok: bool | None = None,
     ) -> None:
         self.health_states.append((health_state, message, transfer_backend, active_handoffs))
+        self.health_executor_ok.append(executor_ok)
 
     def set_load_snapshot(self, data: bytes) -> None:
         self.load_snapshots.append(bytes(data))
@@ -732,39 +735,34 @@ def test_native_cpp_empty_upload_blob_returns_invalid_argument() -> None:
 
 @_requires_native
 def test_native_cpp_coalescing_preserves_max_frame_seq_avg_decoded_and_drains_unacked() -> None:
-    """Under C++ frame coalescing, avg_decoded_tokens_per_iter is preserved and unacked_frames drains to 0."""
+    """C++ coalescing increments coalesced_frame_count, keeps avg_decoded, and drains unacked."""
 
     async def _run() -> None:
-        num_steps = 12
-        steps = [
-            FakeResult(
-                prompt_token_ids=[1, 2],
-                avg_decoded_tokens_per_iter=(float(s) * 0.25 if s % 2 == 1 else None),
-                outputs=[
-                    FakeOutput(
-                        index=0,
-                        token_ids=[100 + i for i in range(1, s + 1)],
-                        finish_reason="length" if s == num_steps else None,
-                    )
-                ],
-                finished=(s == num_steps),
-                iter=s,
-            )
-            for s in range(1, num_steps + 1)
-        ]
+        # Use a direct burst of frames sent through cpp.send_session_message so frames queue
+        # deterministically inside C++ SessionSlot::outbox (bypassing Python-side coalescing) and
+        # exercise C++ coalesceFrameInto(), max frame_seq preservation, and unacked drain.
+        num_steps = 128
         llm = FakeLLM()
-        llm.custom_handler = lambda _inp, **_kw: FakeRequestHandle(steps)
         srv = EngineGrpcServer(
             "127.0.0.1",
             0,
             llm,
             model="coalesce-native-test",
             server_impl="cpp",
-            limits_overrides={"merge_unconsumed_frames": 2, "merge_unconsumed_bytes": 1},
+            limits_overrides={
+                "merge_unconsumed_frames": 2,
+                "merge_unconsumed_bytes": 1,
+                "max_rows_per_frame": 256,
+            },
         )
         await srv.start()
         try:
-            async with grpc.aio.insecure_channel(srv.address) as ch:
+            # Constrain HTTP/2 initial stream window so unread server frames back up in C++ outbox.
+            ch_options = [
+                ("grpc.http2.bdp_probe", 0),
+                ("grpc.http2.lookahead_bytes", 1024),
+            ]
+            async with grpc.aio.insecure_channel(srv.address, options=ch_options) as ch:
                 stub = grpc_stubs.SessionServiceStub(ch)
                 out_q: asyncio.Queue[ProtoMessage | None] = asyncio.Queue()
 
@@ -787,33 +785,64 @@ def test_native_cpp_coalescing_preserves_max_frame_seq_avg_decoded_and_drains_un
                 accepted = await stream.read()
                 assert accepted.WhichOneof("payload") == "accepted"
 
-                await out_q.put(
-                    pb.session_pb2.ClientMessage(
-                        submit_batch=pb.session_pb2.SubmitBatch(
-                            requests=[
-                                pb.request_pb2.Request(
-                                    handle=201,
-                                    prompt_tokens=[1, 2],
-                                    streaming=True,
-                                    stop=pb.request_pb2.StopParams(max_tokens=num_steps, end_id=2),
-                                )
-                            ],
-                        )
-                    )
-                )
+                assert srv.native_transport is not None
+                cpp = srv.native_transport._cpp
+                assert cpp is not None
+                assert len(srv.native_transport._session_streams) == 1
+                stream_id = next(iter(srv.native_transport._session_streams))
+                sess = next(iter(srv.session_servicer._sessions.values()))
 
-                # Delay reading briefly so frames accumulate in C++ outbox before draining.
+                # Inject serialized single-row frames directly into the C++ outbox back-to-back
+                # (while the client is not reading and with large per-frame padding so TCP/HTTP2
+                # flow control holds mWriting == true while later frames pile up in C++ outbox).
+                for s in range(1, num_steps + 1):
+                    row = wire_codec.FrameRow(
+                        handle=201,
+                        seq=0,
+                        tokens=[100 + s],
+                        finish=(
+                            pb.common_pb2.FINISH_REASON_LENGTH
+                            if s == num_steps
+                            else pb.common_pb2.FINISH_REASON_NOT_FINISHED
+                        ),
+                        row_flags=(
+                            wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE
+                            if s == num_steps
+                            else 0
+                        ),
+                        avg_decoded_tokens_per_iter=(float(s) * 0.25 if s % 2 == 1 else None),
+                    )
+                    frame = wire_codec.encode_frame(
+                        [row],
+                        frame_seq=s,
+                        iter_first=s,
+                        iter_last=s,
+                    )
+                    msg = pb.session_pb2.ServerMessage(frame=frame)
+                    raw = msg.SerializeToString()
+                    # Mirror Python _SessionState unacked accounting so progress drain is also checked.
+                    sess.emitted_frame_seq = s
+                    sess.unacked_frames.append((s, len(raw)))
+                    sess.unacked_bytes += len(raw)
+                    ok = cpp.send_session_message(  # type: ignore[attr-defined]
+                        stream_id, raw, True, False, False
+                    )
+                    assert ok, f"send_session_message failed at step {s}"
+
+                # Delay reading briefly while C++ outbox drains/coalesces.
                 await asyncio.sleep(0.05)
 
                 tokens: list[int] = []
                 avgs: list[float | None] = []
                 last_seq = 0
+                received_frame_count = 0
                 while True:
                     msg = await stream.read()
                     if msg == grpc.aio.EOF:
                         break
                     if msg.WhichOneof("payload") != "frame":
                         continue
+                    received_frame_count += 1
                     assert msg.frame.frame_seq > last_seq
                     last_seq = int(msg.frame.frame_seq)
                     rows = wire_codec.decode_frame(msg.frame)
@@ -827,6 +856,11 @@ def test_native_cpp_coalescing_preserves_max_frame_seq_avg_decoded_and_drains_un
                     if done:
                         break
 
+                assert srv.native_transport.coalesced_frame_count > 0, (
+                    "Expected C++ frame coalescing to trigger (coalesced_frame_count == 0)"
+                )
+                assert received_frame_count < num_steps
+                assert last_seq == num_steps
                 assert tokens == [100 + i for i in range(1, num_steps + 1)]
                 assert len(avgs) == num_steps
                 for idx, val in enumerate(avgs, start=1):
@@ -841,10 +875,10 @@ def test_native_cpp_coalescing_preserves_max_frame_seq_avg_decoded_and_drains_un
                     )
                 )
                 await asyncio.sleep(0.05)
-                for sess in srv.session_servicer._sessions.values():
-                    assert len(sess.unacked_frames) == 0
-                    assert sess.unacked_bytes == 0
-                    assert sess.emitted_frame_seq == sess.consumed_frame_seq
+                for s_obj in srv.session_servicer._sessions.values():
+                    assert len(s_obj.unacked_frames) == 0
+                    assert s_obj.unacked_bytes == 0
+                    assert s_obj.emitted_frame_seq == s_obj.consumed_frame_seq
                 await out_q.put(None)
         finally:
             await srv.stop(grace=1.0)
@@ -1490,3 +1524,91 @@ def test_native_bridge_closes_generators_on_break_and_reports_cancelled_server_s
         )
 
     asyncio.run(_run())
+
+
+@_requires_native
+def test_native_cpp_health_sticky_dead_draining_checks_and_parse_cpu_list_edges() -> None:
+    """Verify sticky HEALTH_STATE_DEAD, DRAINING executor_loop/transceiver ok=True, and core_affinity edge specs."""
+
+    async def _run() -> None:
+        # Exercise whitespace-padded and extreme-range core_affinity specs (must not hang or crash).
+        llm = FakeLLM()
+        srv = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            model="health-edge-test",
+            server_impl="cpp",
+            grpc_core_affinity=" 0 , 0-2147483647 , bad-range ",
+        )
+        await srv.start()
+        try:
+            assert srv.native_transport is not None
+            async with grpc.aio.insecure_channel(srv.address) as ch:
+                ctl = grpc_stubs.ControlServiceStub(ch)
+                hlth = health_pb2_grpc.HealthStub(ch)
+
+                # During graceful draining (NOT_SERVING), executor_loop stays ok=True (aligned with Python).
+                srv.native_transport.set_health_state(
+                    pb.control_pb2.HEALTH_STATE_NOT_SERVING,
+                    message="",
+                    transfer_backend="nixl",
+                    active_handoffs=3,
+                )
+                h_drain = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
+                assert h_drain.state == pb.control_pb2.HEALTH_STATE_NOT_SERVING
+                assert h_drain.active_handoffs == 3
+                checks_drain = {c.name: c for c in h_drain.checks}
+                assert checks_drain["executor_loop"].ok is True
+                assert checks_drain["adapter"].ok is True
+                assert checks_drain["transceiver"].ok is True
+
+                # Transition to DEAD must be sticky: subsequent SERVING update is ignored.
+                srv.native_transport.set_health_state(
+                    pb.control_pb2.HEALTH_STATE_DEAD,
+                    message="engine dead",
+                )
+                srv.native_transport.set_health_state(
+                    pb.control_pb2.HEALTH_STATE_SERVING,
+                    message="",
+                )
+                h_dead = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
+                assert h_dead.state == pb.control_pb2.HEALTH_STATE_DEAD
+                checks_dead = {c.name: c for c in h_dead.checks}
+                assert checks_dead["executor_loop"].ok is False
+                assert checks_dead["adapter"].ok is False
+                assert checks_dead["transceiver"].ok is False
+
+                liveness = await hlth.Check(health_pb2.HealthCheckRequest(service="liveness"))
+                assert liveness.status == health_pb2.HealthCheckResponse.NOT_SERVING
+        finally:
+            await srv.stop(grace=1.0)
+
+    asyncio.run(_run())
+
+
+@_requires_native
+def test_native_cpp_concurrent_stop_safe() -> None:
+    """Concurrent NativeEngineGrpcServer.stop() calls wait for Shutdown/Wait instead of racing teardown."""
+    from tensorrt_llm.grpc.engine.native_server import load_native_module
+
+    mod = load_native_module()
+    assert mod is not None
+    cpp_srv = mod.NativeEngineGrpcServer("127.0.0.1:0", 4 * 1024 * 1024, "")
+    barrier = threading.Barrier(3)
+    errors: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            barrier.wait(timeout=2.0)
+            cpp_srv.stop(0.2)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+    assert errors == []

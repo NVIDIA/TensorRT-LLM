@@ -215,6 +215,7 @@ class NativeEngineTransport:
         self._control_thread: threading.Thread | None = None
         self._load_refresh_task: asyncio.Task[object] | None = None
         self._last_load_proto: ProtoMessage | None = None
+        self._last_load_steady_ns: int = 0
 
         # Active stream state tracked on the asyncio loop
         self._session_streams: dict[
@@ -335,19 +336,33 @@ class NativeEngineTransport:
         message: str = "",
         transfer_backend: str = "",
         active_handoffs: int = 0,
+        executor_ok: bool | None = None,
     ) -> None:
         cpp = self._cpp
         if cpp is None or self._stopped:
             return
-        cpp.set_health_state(  # type: ignore[attr-defined]
-            int(health_state),
-            str(message),
-            str(transfer_backend),
-            int(active_handoffs),
-        )
+        if executor_ok is None:
+            cpp.set_health_state(  # type: ignore[attr-defined]
+                int(health_state),
+                str(message),
+                str(transfer_backend),
+                int(active_handoffs),
+            )
+        else:
+            cpp.set_health_state(  # type: ignore[attr-defined]
+                int(health_state),
+                str(message),
+                str(transfer_backend),
+                int(active_handoffs),
+                bool(executor_ok),
+            )
 
-    def set_load_snapshot(self, load_proto: ProtoMessage) -> None:
+    def set_load_snapshot(
+        self, load_proto: ProtoMessage, *, _refresh_steady_ts: bool = True
+    ) -> None:
         self._last_load_proto = load_proto
+        if _refresh_steady_ts:
+            self._last_load_steady_ns = time.monotonic_ns()
         cpp = self._cpp
         if cpp is None or self._stopped:
             return
@@ -359,14 +374,27 @@ class NativeEngineTransport:
         Preserves off-GIL GetLoad serving while ensuring zero-latency visibility of
         accepted_aggregated / accepted_context_only / accepted_generation_only /
         context_done_emitted counters immediately after request acceptance or handoff.
+
+        Never publishes a synthetic zeroed snapshot before the first real load refresh
+        completes, and skips publishing once the last real refresh exceeds the C++ 2s
+        staleness TTL so stale KV metrics are never masked by ongoing counter updates.
         """
-        if self._stopped:
+        if self._stopped or self._last_load_proto is None:
+            return
+        now_steady_ns = time.monotonic_ns()
+        if (
+            self._last_load_steady_ns == 0
+            or now_steady_ns < self._last_load_steady_ns
+            or (now_steady_ns - self._last_load_steady_ns) >= 2_000_000_000
+        ):
+            # Last real GetLoad refresh is stale; clear the C++ fast-path cache so GetLoad
+            # falls through to Python ControlService.GetLoad instead of serving stale KV data.
+            cpp = self._cpp
+            if cpp is not None:
+                cpp.set_load_snapshot(b"")  # type: ignore[attr-defined]
             return
         load = pb.control_pb2.LoadInfo()
-        if self._last_load_proto is not None:
-            load.CopyFrom(self._last_load_proto)
-        else:
-            load.sampled_at_unix_nanos = time.time_ns()
+        load.CopyFrom(self._last_load_proto)
         load.inflight_handles = self._session.total_inflight_handles()  # type: ignore[attr-defined]
         load.dropped_rows = self._session.dropped_rows  # type: ignore[attr-defined]
         dc = self._session.disagg_counters  # type: ignore[attr-defined]
@@ -392,7 +420,7 @@ class NativeEngineTransport:
                     gen_watchdog_fired=dc.gen_watchdog_fired,
                 )
             )
-        self.set_load_snapshot(load)
+        self.set_load_snapshot(load, _refresh_steady_ts=False)
 
     async def start(self) -> None:
         self._loop = asyncio.get_running_loop()

@@ -343,8 +343,20 @@ class BlobStore:
             rec.last_activity_monotonic = time.monotonic()
             return len(rec.data)
 
-    def write_at_blob(self, session_id: int, blob_id: int, offset: int, chunk: bytes) -> int:
-        """Write/overwrite bytes at ``offset`` in an append-only blob (for beam replace_from)."""
+    def write_at_blob(
+        self,
+        session_id: int,
+        blob_id: int,
+        offset: int,
+        chunk: bytes,
+        *,
+        truncate: bool = False,
+    ) -> int:
+        """Write/overwrite bytes at ``offset`` in an append-only blob (for beam replace_from).
+
+        When ``truncate=True``, any trailing bytes past ``offset + len(chunk)`` are removed
+        and their quota charge is released so shortened beam hypotheses do not expose stale data.
+        """
         offset = int(offset)
         if offset < 0:
             raise ValueError(f"write_at_blob offset must be >= 0, got {offset}")
@@ -359,7 +371,29 @@ class BlobStore:
                 self._charge_locked(rec.session_id, grow)
                 rec.data.extend(b"\x00" * grow)
             rec.data[offset:end] = chunk
+            if truncate and end < len(rec.data):
+                shrink = len(rec.data) - end
+                del rec.data[end:]
+                self._release_charge_locked(rec.session_id, shrink)
             rec.digest = b""
+            rec.last_activity_monotonic = time.monotonic()
+            return len(rec.data)
+
+    def truncate_blob(self, session_id: int, blob_id: int, new_size: int) -> int:
+        """Shrink an append-only blob's logical byte size to ``new_size``, releasing excess quota."""
+        new_size = int(new_size)
+        if new_size < 0:
+            raise ValueError(f"truncate_blob new_size must be >= 0, got {new_size}")
+        with self._lock:
+            rec = self._records.get(blob_id)
+            if rec is None or rec.session_id != session_id:
+                raise BlobNotFoundError(f"blob_id={blob_id} not found for session {session_id}")
+            cur_len = len(rec.data)
+            if new_size < cur_len:
+                shrink = cur_len - new_size
+                del rec.data[new_size:]
+                self._release_charge_locked(rec.session_id, shrink)
+                rec.digest = b""
             rec.last_activity_monotonic = time.monotonic()
             return len(rec.data)
 
@@ -418,9 +452,7 @@ class BlobStore:
             if rec is None:
                 raise BlobNotFoundError(f"blob_id={blob_id} not found")
             if session_id is not None and rec.session_id != session_id:
-                raise BlobNotFoundError(
-                    f"blob_id={blob_id} is owned by session {rec.session_id}, not {session_id}"
-                )
+                raise BlobNotFoundError(f"blob_id={blob_id} not found for session {session_id}")
             if rec.shm_location is not None:
                 max_shm = (
                     self.session_quota_bytes
@@ -454,9 +486,7 @@ class BlobStore:
             if rec is None:
                 raise BlobNotFoundError(f"blob_id={blob_id} not found")
             if rec.session_id != session_id:
-                raise BlobNotFoundError(
-                    f"blob_id={blob_id} is owned by session {rec.session_id}, not {session_id}"
-                )
+                raise BlobNotFoundError(f"blob_id={blob_id} not found for session {session_id}")
             rec.last_activity_monotonic = time.monotonic()
             if rec.shm_location is not None:
                 max_shm = (
