@@ -442,20 +442,26 @@ def _segment_record_stamps(run_dir: str) -> dict:
     return stamps
 
 
-def _ranks_recorded_since(run_dir: str, stamps: dict) -> set:
-    """Ranks whose segment record is new or rewritten since `stamps` was taken.
+def _records_since(run_dir: str, stamps: dict) -> set:
+    """(rank, role) of each segment record new or rewritten since `stamps` was taken.
 
     Not a count of records: a record is named by host and pid, and the test
     session reuses MPI worker processes across engines, so an engine can
     rewrite an earlier engine's record instead of adding one. A rewrite renames
     a new file into place, which changes the inode.
     """
-    ranks = set()
+    records = set()
     for path, stamp in _segment_record_stamps(run_dir).items():
         if stamps.get(path) != stamp:
             with open(path) as handle:
-                ranks.add(int(json.load(handle)["rank"]))
-    return ranks
+                record = json.load(handle)
+            records.add((int(record["rank"]), str(record["role"])))
+    return records
+
+
+def _ranks_recorded_since(run_dir: str, stamps: dict) -> set:
+    """Ranks whose segment record is new or rewritten since `stamps` was taken."""
+    return {rank for rank, _ in _records_since(run_dir, stamps)}
 
 
 def _rank0_rows(stats) -> list:
@@ -496,28 +502,38 @@ def test_mooncake_e2e_prefix_reuse_on_attention_dp_consumers(
     cold_token_ids = list(cold_output[0].outputs[0].token_ids)
 
     records_before = _segment_record_stamps(mooncake_pool.run_dir)
-    warm = LLM(
-        **llm_kwargs(
-            mooncake_pool,
-            tensor_parallel_size=2,
-            enable_attention_dp=True,
-            max_batch_size=1,
-            disable_overlap_scheduler=disable_overlap_scheduler,
-            enable_iter_perf_stats=True,
-            iter_stats_max_iterations=-1,
-            kv_connector_config=KvCacheConnectorConfig(
-                connector="mooncake-store",
-                mooncake_store=mooncake_pool.config.model_copy(update={"role": "consumer"}),
-            ),
-        )
-    )
+    # Workers read their role from the rendered client config that
+    # `MOONCAKE_CONFIG_PATH` names, which takes precedence over `llm_args`.
+    with open(mooncake_pool.config_path) as handle:
+        rendered_role = json.load(handle).get("role", "both")
+    _set_client_settings(mooncake_pool.config_path, role="consumer")
     try:
-        warm_outputs = warm.generate([PROMPT] * 4, sampling_params)
-        warm_stats = warm.get_stats(timeout=30)
+        warm = LLM(
+            **llm_kwargs(
+                mooncake_pool,
+                tensor_parallel_size=2,
+                enable_attention_dp=True,
+                max_batch_size=1,
+                disable_overlap_scheduler=disable_overlap_scheduler,
+                enable_iter_perf_stats=True,
+                iter_stats_max_iterations=-1,
+                kv_connector_config=KvCacheConnectorConfig(
+                    connector="mooncake-store",
+                    mooncake_store=mooncake_pool.config.model_copy(update={"role": "consumer"}),
+                ),
+            )
+        )
+        try:
+            warm_outputs = warm.generate([PROMPT] * 4, sampling_params)
+            warm_stats = warm.get_stats(timeout=30)
+        finally:
+            warm.shutdown()
     finally:
-        warm.shutdown()
-    joined = _ranks_recorded_since(mooncake_pool.run_dir, records_before)
-    assert joined == {0, 1}, f"Expected both attention-DP consumers, got {sorted(joined)}."
+        _set_client_settings(mooncake_pool.config_path, role=rendered_role)
+    joined = _records_since(mooncake_pool.run_dir, records_before)
+    assert joined == {(0, "consumer"), (1, "consumer")}, (
+        f"Expected both attention-DP ranks as consumers, got {sorted(joined)}."
+    )
     assert warm_stats, "The warm engine returned no iteration statistics to assert on."
     assert _connector_cached_tokens(warm_stats) > 0, (
         "Rank 0 recomputed the prefix instead of reading the producer's full-head pages."

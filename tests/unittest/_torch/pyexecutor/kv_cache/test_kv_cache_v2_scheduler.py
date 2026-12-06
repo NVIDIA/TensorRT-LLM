@@ -333,6 +333,8 @@ def make_disagg_request(
     req.is_context_init_state = False
     req.is_generation_in_progress_state = False
     req.is_first_context_chunk = True
+    # A generation-init request has computed nothing locally yet.
+    req.context_current_position = 0
     req.lora_task_id = lora_task_id
     req.num_draft_tokens = num_draft_tokens
     req.has_draft_tokens = num_draft_tokens > 0
@@ -6963,9 +6965,9 @@ def test_generation_init_deadlock_diagnostics_identify_blocked_request() -> None
     scheduler = make_scheduler(manager)
     scheduler._DEADLOCK_STALL_ITERS = 2
     request = make_disagg_request(17, prompt_len=100)
-    scheduler.schedule_request([request], set())
-    with pytest.raises(RuntimeError, match="0 generation and 0 context and 1 generation-init"):
-        scheduler.schedule_request([request], set())
+    # The first stalled pass only counts; the second fails the request alone.
+    assert scheduler.schedule_request([request], set()).failed_requests == []
+    assert ids(scheduler.schedule_request([request], set()).failed_requests) == [17]
     summary = scheduler._summarize_stall([request], [], set(), set())
     assert "1 generation-init request(s) blocked" in summary
     assert "DISAGG_GENERATION_INIT" in summary

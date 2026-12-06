@@ -586,6 +586,7 @@ def test_dspark_context_worker_rejects_requests_that_would_decode(
         disable_overlap_scheduler=not overlap,
         _configure_csa2_remote_tail=Mock(),
         _is_kv_manager_v2=True,
+        kv_cache_manager=types.SimpleNamespace(validate_completion_capacity=Mock()),
         kv_cache_transceiver=None,
         max_beam_width=1,
         _validate_token_id_range=Mock(),
@@ -604,9 +605,11 @@ def test_dspark_context_worker_rejects_requests_that_would_decode(
     if rejected:
         with pytest.raises(ValueError, match="DSpark context worker cannot run decode"):
             PyExecutor._validate_request(executor, request)
+        executor.kv_cache_manager.validate_completion_capacity.assert_not_called()
         executor.sampler.validate_request.assert_not_called()
     else:
         PyExecutor._validate_request(executor, request)
+        executor.kv_cache_manager.validate_completion_capacity.assert_called_once_with(request)
         executor.sampler.validate_request.assert_called_once_with(request)
 
 
@@ -730,7 +733,9 @@ def test_retention_duration_rejected_with_reuse_under_agg_helix(
         _configure_csa2_remote_tail=Mock(),
         _is_kv_manager_v2=True,
         _kv_connector_moves_kv=False,
-        kv_cache_manager=types.SimpleNamespace(enable_block_reuse=enable_block_reuse),
+        kv_cache_manager=types.SimpleNamespace(
+            enable_block_reuse=enable_block_reuse, validate_completion_capacity=Mock()
+        ),
         dist=types.SimpleNamespace(
             mapping=types.SimpleNamespace(has_cp_helix=lambda: has_cp_helix), pp_size=1
         ),
@@ -6304,10 +6309,17 @@ def test_track_unique_tokens_contract(
     )
 
 
-@pytest.mark.parametrize("route", ["transceiver", "connector"])
-def test_completion_reservation_routes_cannot_rebalance_pools(route: str) -> None:
+@pytest.mark.parametrize("route", [None, "transceiver", "connector"])
+def test_kv_transfer_routes_cannot_rebalance_pools(route: str | None) -> None:
+    """A KV transceiver or connector, the routes completion reservation runs on, blocks rebalance."""
     executor = object.__new__(PyExecutor)
     executor.enable_kv_pool_rebalance = True
+    executor._sleeping_memory_tags = set()
+    executor.is_warmup = False
+    executor.is_shutdown = False
+    executor.drafter = None
+    executor.iter_counter = 0
+    executor._rebalance_check_interval = 1
     executor.kv_cache_transceiver = Mock() if route == "transceiver" else None
     executor.kv_connector_manager = Mock() if route == "connector" else None
-    assert not executor._can_pause_for_rebalance()
+    assert executor._can_pause_for_rebalance() is (route is None)

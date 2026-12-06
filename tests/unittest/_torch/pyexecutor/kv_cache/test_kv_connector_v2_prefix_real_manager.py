@@ -1295,11 +1295,21 @@ def test_skipped_generation_retains_pages_and_mooncake_save_ownership(
     executor._num_skipped_forward_ctx_chunks = 0
     executor._num_reverted_ctx_tokens = 0
     request = make_request(prompt_len=TOKENS_PER_BLOCK)
-    # The real Mooncake scheduler logic, without an external store.
+    # The real Mooncake scheduler logic, without an external store. Mirror the
+    # state `__init__` sets; the fake worker reports which bound saves it queued.
+    submitted: list[set[int]] = []
     store_scheduler = object.__new__(MooncakeStoreConnectorScheduler)
     store_scheduler._config = MooncakeStoreConnectorConfig(master_server_address="unused:1")
     store_scheduler._tokens_per_block = TOKENS_PER_BLOCK
+    store_scheduler._prompt_lookahead = 0
+    store_scheduler._chunk_tail_breaks_draft_kv = False
     store_scheduler._requests = {}
+    store_scheduler._worker = SimpleNamespace(
+        take_submitted_saves=lambda: submitted.pop(0) if submitted else set()
+    )
+    store_scheduler._unconfirmed_saves = {}
+    store_scheduler._async_load = False
+    store_scheduler._pending_async_loads = []
     state = store_scheduler._state_for(request, request.get_tokens(0), ReuseScope())
     reset = Mock(wraps=store_scheduler.request_reset)
     monkeypatch.setattr(connector.scheduler, "request_reset", reset)
@@ -1320,6 +1330,10 @@ def test_skipped_generation_retains_pages_and_mooncake_save_ownership(
         saves = store_scheduler.build_connector_meta(before)
         assert saves.saves
         assert state.emitted_saves
+        assert state.saved_upto == 0
+        # The forward that bound the save ran and the worker queued it; the
+        # skipped passes below submit nothing.
+        submitted.append({request.request_id})
         pages = manager.get_page_indices_by_layer_group(request)
         tokens = list(state.tokens)
         published = connector.scheduler_output_manager.requests[request.request_id]
@@ -1345,6 +1359,8 @@ def test_skipped_generation_retains_pages_and_mooncake_save_ownership(
             assert after.cached_requests[0].new_tokens == []
             assert all(not group for group in after.cached_requests[0].new_block_ids_by_layer_group)
             assert not store_scheduler.build_connector_meta(after).saves
+            # Confirmed by the first skipped pass's build, and not moved by the others.
+            assert state.saved_upto == 1
             assert state.tokens == tokens
             assert state.pages == dict(enumerate(pages))
         assert store_scheduler.request_finished(request, [])
