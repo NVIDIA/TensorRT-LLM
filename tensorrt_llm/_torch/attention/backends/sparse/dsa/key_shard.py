@@ -102,6 +102,25 @@ def key_shard_checked_publish() -> bool:
     return os.environ.get("TRTLLM_DSA_HELIX_KEY_SHARD_CHECKED", "0") == "1"
 
 
+def key_shard_push_first_rows() -> int:
+    """Most rows of a checked one-kernel Helix merge that pushes its keys before it sorts them
+    (TRTLLM_DSA_HELIX_KEY_SHARD_PUSH_FIRST_MAX_ROWS=<rows>, 0 = off, the default).
+
+    Every rank of the group needs every rank's keys before it can select, so what a rank does before its push
+    delays all of them. The kernel of ``pack_merge_owned`` sorts the rank's candidates by position first, because
+    its own winners leave in that order; the other ranks only need the set. Up to this many rows (and at most
+    ``KEY_SHARD_FUSED_MAX_ROWS``) the kernel pushes the candidates as the local Top-K left them and does what
+    only this rank needs (the sort, the paged-pool indices of its candidates, the padding of the output row) while
+    the keys travel. Same rows, counts and flags as without it. Ranks with different values work together: the
+    pushed keys, counts and checksum of a row are the same set either way."""
+    rows = int(os.environ.get("TRTLLM_DSA_HELIX_KEY_SHARD_PUSH_FIRST_MAX_ROWS", "0"))
+    if rows < 0:
+        raise ValueError(
+            f"TRTLLM_DSA_HELIX_KEY_SHARD_PUSH_FIRST_MAX_ROWS={rows}: a row count, 0 for off"
+        )
+    return rows
+
+
 # Most rows of a checked merge that runs as one kernel (pack, wait, merge). Each row's program waits for the
 # same row's programs on the other ranks, so every program must be resident at once on every rank: far fewer
 # than the SMs of a GPU hold, whatever else runs beside them.
@@ -281,6 +300,7 @@ def _ks_pack_row(
     SORT: tl.constexpr,
     OWNER: tl.constexpr,
     CHECKED: tl.constexpr,
+    PAIRS: tl.constexpr,
 ):
     """Push this rank's ``L`` candidate keys of one row and the row header into every rank's receive slot and
     publish one flag per rank (the row's local scores already sit in this rank's workspace).
@@ -289,7 +309,11 @@ def _ks_pack_row(
     into this rank's own receive cell, where its select step reads them back.
 
     ``CHECKED`` (not with ``OWNER``): publish with one plain store per rank instead of the flag, the epoch's low 16
-    bits over a 48-bit checksum of the row's keys, boundary and counts (``_ks_take_row`` validates it)."""
+    bits over a 48-bit checksum of the row's keys, boundary and counts (``_ks_take_row`` validates it).
+
+    ``PAIRS`` (not with ``OWNER``): the ranks' buffers are 16 bytes apart (``KeyShardTopKMerge`` checks it), so
+    with a ``keys_ptr`` the kernel knows to be 16-byte aligned a thread stores its two keys at once. Every store
+    into a peer's buffer crosses the NVLink fabric on its own."""
     slot = (e & 1).to(tl.int64)
     n = tl.load(rowlen_ptr + row)
     src = logits_ptr + row * logits_stride
@@ -326,7 +350,10 @@ def _ks_pack_row(
         tl.atomic_xchg(i32_ptr + 4 * rw + cell + d32o, e, sem="release", scope="sys")
     else:
         for p in tl.static_range(W):
-            tl.store(recv + tl.load(dk_ptr + p) + j, key)
+            dkp = tl.load(dk_ptr + p)
+            if PAIRS:
+                dkp = tl.multiple_of(dkp, 2)
+            tl.store(recv + dkp + j, key)
         wv = tl.arange(0, W)
         dk = tl.load(dk_ptr + wv)
         d32 = tl.load(d32_ptr + wv)
@@ -747,6 +774,7 @@ def _ks_pack_kernel(
         SORT,
         OWNER,
         CHECKED,
+        False,
     )
 
 
@@ -914,6 +942,7 @@ def _ks_pack_merge_kernel(
         SORT,
         False,
         True,
+        False,
     )
     _ks_merge_row(
         row,
@@ -947,6 +976,231 @@ def _ks_pack_merge_kernel(
         PAGED,
         True,
     )
+    _ks_advance_epoch(state_ptr, e, num_rows)
+
+
+@triton.jit
+def _ks_reselect_own(
+    row,
+    n,
+    thr,
+    f32_ptr,
+    LW,
+    rank,
+    orow,
+    req_ptr,
+    bt_ptr,
+    bt_stride,
+    bt_cols,
+    page_stride,
+    layer_base,
+    W: tl.constexpr,
+    TPB: tl.constexpr,
+    CH: tl.constexpr,
+    PAGED: tl.constexpr,
+):
+    """Write this rank's keys of one row at or above ``thr``, read from its ``n`` local scores, to ``orow``:
+    ascending local token indices, or with ``PAGED`` their paged-pool indices. Returns their count. The owned
+    part of ``_ks_merge_row``'s exact re-selection."""
+    off = tl.zeros([], tl.int32)
+    row_scores = f32_ptr + row * LW
+    for c0 in range(0, n, CH):
+        cc = c0 + tl.arange(0, CH)
+        m = cc < n
+        s = tl.load(row_scores + cc, mask=m, other=0.0, cache_modifier=".cv")
+        g = ((cc // TPB) * W + rank) * TPB + (cc % TPB)
+        sel = m & (_order_key(s, g) >= thr)
+        pos = off + tl.cumsum(sel.to(tl.int32), axis=0) - 1
+        own = cc.to(tl.int64)
+        if PAGED:
+            own = _ks_pool_index(
+                own, sel, row, req_ptr, bt_ptr, bt_stride, bt_cols, page_stride, layer_base, TPB
+            )
+        tl.store(orow + pos, own.to(tl.int32), mask=sel)
+        off += tl.sum(sel.to(tl.int32), axis=0)
+    return off
+
+
+# One binary, as for _ks_pack_merge_kernel. ``keys_ptr`` is specialized on its alignment: the workspace is aligned
+# to 16 bytes, and the kernel needs to know it to store two keys at a time.
+@triton.jit(
+    do_not_specialize=[
+        "logits_stride",
+        "out_stride",
+        "num_rows",
+        "rows_max",
+        "LW",
+        "max_spin",
+        "rank",
+        "bt_stride",
+        "bt_cols",
+        "page_stride",
+        "layer_base",
+    ],
+    do_not_specialize_on_alignment=[
+        "logits_ptr",
+        "topk_ptr",
+        "rowlen_ptr",
+        "i32_ptr",
+        "f32_ptr",
+        "dk_ptr",
+        "d32_ptr",
+        "out_ptr",
+        "state_ptr",
+        "count_ptr",
+        "empty_ptr",
+        "req_ptr",
+        "bt_ptr",
+    ],
+)
+def _ks_push_merge_kernel(
+    logits_ptr,
+    logits_stride,
+    topk_ptr,
+    rowlen_ptr,
+    keys_ptr,
+    i32_ptr,
+    f32_ptr,
+    dk_ptr,
+    d32_ptr,
+    out_ptr,
+    out_stride,
+    state_ptr,
+    num_rows,
+    rows_max,
+    LW,
+    max_spin,
+    rank,
+    count_ptr,
+    empty_ptr,
+    req_ptr,
+    bt_ptr,
+    bt_stride,
+    bt_cols,
+    page_stride,
+    layer_base,
+    W: tl.constexpr,
+    K: tl.constexpr,
+    L: tl.constexpr,
+    TPB: tl.constexpr,
+    CH: tl.constexpr,
+    EMPTY: tl.constexpr,
+    PAGED: tl.constexpr,
+):
+    """``_ks_pack_merge_kernel`` (sorted rows) with the push first: the same rows, counts and flags.
+
+    Every rank waits for every rank's keys, so the time from the launch to a rank's push is on the path of the
+    whole group, and what a rank does between its push and the arrival of the last keys is not. The other ranks
+    only use a rank's candidates as a set (the threshold key, the certificate, the checksum), so:
+      1. push the candidates in the order the local Top-K left them, two keys per store, then the row's header
+         and checksum (``_ks_pack_row`` with ``CHECKED``, without its sort and with ``PAIRS``);
+      2. while they travel: sort this rank's candidates by position, map them to paged-pool indices (``PAGED``)
+         and write the ``-1`` of the output row past the ``L`` entries its winners can take;
+      3. take the row (``_ks_take_row``), select the threshold key, and write the candidates at or above it,
+         which are already in output order.
+    A row that needs the exact re-selection is written from the local scores as in ``_ks_merge_row``.
+
+    Design credit: pushing ahead of the local work and storing two words per 16-byte store follow the Top-K
+    exchange of vLLM's Kimi K3.1 sparse attention (``topk_exchange.py``, Apache-2.0). No code is taken from it."""
+    row = tl.program_id(0).to(tl.int64)
+    e = tl.load(state_ptr) + 1
+    # The candidates as the local Top-K left them, two keys per store.
+    _ks_pack_row(
+        row,
+        e,
+        logits_ptr,
+        logits_stride,
+        topk_ptr,
+        rowlen_ptr,
+        keys_ptr,
+        i32_ptr,
+        dk_ptr,
+        d32_ptr,
+        rank,
+        rows_max,
+        W,
+        L,
+        TPB,
+        False,
+        False,
+        True,
+        True,
+    )
+
+    # This rank's candidates in output order (ascending positions, the padding last), with their keys again:
+    # the scores are in this rank's workspace and do not change before its next call.
+    slot = (e & 1).to(tl.int64)
+    rw = rows_max * W
+    n = tl.load(rowlen_ptr + row)
+    src = logits_ptr + row * logits_stride
+    j = tl.arange(0, L)
+    idx = tl.load(topk_ptr + row * L + j)
+    valid = idx >= 0
+    idx_s = tl.sort(tl.where(valid, idx, 2147483647))
+    valid_s = idx_s != 2147483647
+    safe_s = tl.where(valid_s, idx_s, 0)
+    score_s = tl.load(src + safe_s.to(tl.int64), mask=valid_s, other=0.0)
+    gidx_s = ((safe_s // TPB) * W + rank) * TPB + (safe_s % TPB)
+    own = tl.where(valid_s, _order_key(score_s, gidx_s), _INT64_MIN)
+    g = safe_s.to(tl.int64)
+    if PAGED:
+        g = _ks_pool_index(
+            g, valid_s, row, req_ptr, bt_ptr, bt_stride, bt_cols, page_stride, layer_base, TPB
+        )
+    orow = out_ptr + row * out_stride
+    kk = tl.arange(0, K)
+    tl.store(orow + kk, tl.full([K], -1, tl.int32), mask=kk >= L)
+    # The exact re-selection may write winners past L: after these stores.
+    tl.debug_barrier()
+
+    sent_w, cnt, boundary_w, flat, complete = _ks_take_row(
+        keys_ptr, i32_ptr, state_ptr, slot, row, rw, e, max_spin, W, L
+    )
+    if tl.sum(sent_w, axis=0) >= K:
+        thr = _kth_largest(flat, flat > _INT64_MIN, K)
+    else:
+        thr = tl.full([], _INT64_MIN_PLUS1, tl.int64)
+    if complete == 0:
+        # A row that never became complete: no key passes.
+        thr = tl.full([], _INT64_MAX, tl.int64)
+    fail = tl.sum(((cnt > sent_w) & ((boundary_w >> 32) >= (thr >> 32))).to(tl.int32), axis=0) > 0
+    if fail:
+        tl.atomic_add(state_ptr + 2, 1)
+        thr_all = _ks_exact_threshold(
+            i32_ptr, f32_ptr, d32_ptr, row, slot, rw, LW, tl.sum(cnt, axis=0), W, K, TPB, CH
+        )
+        nsel = _ks_reselect_own(
+            row,
+            n,
+            thr_all,
+            f32_ptr,
+            LW,
+            rank,
+            orow,
+            req_ptr,
+            bt_ptr,
+            bt_stride,
+            bt_cols,
+            page_stride,
+            layer_base,
+            W,
+            TPB,
+            CH,
+            PAGED,
+        )
+        tl.store(orow + kk, tl.full([K], -1, tl.int32), mask=kk >= nsel)
+        tl.store(count_ptr + row, nsel)
+        if EMPTY:
+            tl.store(empty_ptr + row, (nsel == 0).to(tl.uint8))
+    else:
+        sel = valid_s & (own >= thr)
+        pos = tl.cumsum(sel.to(tl.int32), axis=0) - 1
+        tl.store(orow + pos, g.to(tl.int32), mask=sel)
+        nsel = tl.sum(sel.to(tl.int32), axis=0)
+        tl.store(orow + j, tl.full([L], -1, tl.int32), mask=j >= nsel)
+        tl.store(count_ptr + row, nsel)
+        if EMPTY:
+            tl.store(empty_ptr + row, (nsel == 0).to(tl.uint8))
     _ks_advance_epoch(state_ptr, e, num_rows)
 
 
@@ -1095,6 +1349,8 @@ class KeyShardTopKMerge:
     ``checked`` (``merge_owned`` only, not with ``owner_rows``): publish by checksum instead of by flag; see
     ``key_shard_checked_publish``. ``pack_merge_owned`` then serves up to ``KEY_SHARD_FUSED_MAX_ROWS`` rows as one
     kernel.
+    ``push_first_rows`` (with ``checked``): up to this many rows that kernel pushes the keys before it sorts
+    them; see ``key_shard_push_first_rows``.
     """
 
     # Tokens per KV page of the token indices the merge reads and writes.
@@ -1112,11 +1368,14 @@ class KeyShardTopKMerge:
         owner_rows: bool = False,
         pdl: bool = True,
         checked: bool = False,
+        push_first_rows: int = 0,
     ):
         assert not (checked and owner_rows), "an owner-row merge publishes by flag"
         # The one-kernel form waits for its peers inside the kernel; it has no place for a wait on a predecessor.
         assert not (checked and pdl), "a checked merge launches without PDL"
+        assert checked or not push_first_rows, "only a checked merge pushes its keys first"
         self.checked = checked
+        self.push_first_rows = min(push_first_rows, KEY_SHARD_FUSED_MAX_ROWS)
         self.world = len(buffers)
         assert self.world & (self.world - 1) == 0, "the merge needs a power-of-two group size"
         self.rank = rank
@@ -1155,6 +1414,10 @@ class KeyShardTopKMerge:
         base = mine.data_ptr()
         deltas = [b.data_ptr() - base for b in buffers]
         assert all(d % 8 == 0 for d in deltas) and base % 16 == 0
+        # The push-first kernel stores 16 bytes at a time into every rank's buffer. Where the buffers are not 16
+        # bytes apart this rank keeps the sorting kernel (ranks on different kernels work together).
+        if any(d % 16 for d in deltas):
+            self.push_first_rows = 0
         dev = mine.device
         byte_off = mine.storage_offset() * mine.element_size()
         n_keys = 2 * rows_max * self.world * (self.local_k + 2)
@@ -1240,6 +1503,11 @@ class KeyShardTopKMerge:
         """Whether ``pack_merge_owned`` serves ``rows`` rows as one kernel."""
         return self.checked and 0 < rows <= KEY_SHARD_FUSED_MAX_ROWS
 
+    def pushes_first(self, rows: int) -> bool:
+        """Whether the one kernel of ``pack_merge_owned`` pushes the keys of ``rows`` rows before it sorts them
+        (it writes sorted rows only)."""
+        return self.fuses(rows) and rows <= self.push_first_rows and self.sorted_rows
+
     def pack_merge_owned(
         self,
         local_topk: torch.Tensor,
@@ -1273,7 +1541,7 @@ class KeyShardTopKMerge:
             assert req_idx.shape[0] >= rows
             assert block_table.dtype == torch.int32 and block_table.ndim == 2
             assert block_table.stride(1) == 1
-        _ks_pack_merge_kernel[(rows,)](
+        args = (
             self.local_logits,
             self.local_width,
             local_topk,
@@ -1300,16 +1568,32 @@ class KeyShardTopKMerge:
             block_table.shape[1] if paged is not None else 0,
             page_stride,
             layer_base,
-            W=self.world,
-            K=self.top_k,
-            L=self.local_k,
-            TPB=KEY_SHARD_TOKENS_PER_BLOCK,
-            CH=2048,
-            SORT=self.sorted_rows,
-            EMPTY=empty is not None,
-            PAGED=paged is not None,
-            num_warps=self.warps,
         )
+        if self.pushes_first(rows):
+            _ks_push_merge_kernel[(rows,)](
+                *args,
+                W=self.world,
+                K=self.top_k,
+                L=self.local_k,
+                TPB=KEY_SHARD_TOKENS_PER_BLOCK,
+                CH=2048,
+                EMPTY=empty is not None,
+                PAGED=paged is not None,
+                num_warps=self.warps,
+            )
+        else:
+            _ks_pack_merge_kernel[(rows,)](
+                *args,
+                W=self.world,
+                K=self.top_k,
+                L=self.local_k,
+                TPB=KEY_SHARD_TOKENS_PER_BLOCK,
+                CH=2048,
+                SORT=self.sorted_rows,
+                EMPTY=empty is not None,
+                PAGED=paged is not None,
+                num_warps=self.warps,
+            )
         self._row_lens = row_lens
 
     def merge_owned(
@@ -1492,12 +1776,15 @@ def get_key_shard_merge(
     owner_rows: bool = False,
     pdl: bool = True,
     checked: bool = False,
+    push_first_rows: int = 0,
 ) -> KeyShardTopKMerge:
     """The TP group's merge workspace (collective on first use; call outside CUDA graph capture).
 
     ``owner_rows``: reduce each row on one owner rank (Helix ``merge_owned`` only, ``key_shard_owner_rows``).
     ``pdl``: launch the pack and merge with programmatic dependent launch.
-    ``checked``: publish by checksum (Helix ``merge_owned`` only, ``key_shard_checked_publish``)."""
+    ``checked``: publish by checksum (Helix ``merge_owned`` only, ``key_shard_checked_publish``).
+    ``push_first_rows``: with ``checked``, push the keys before the sort up to this many rows
+    (``key_shard_push_first_rows``)."""
     key = (
         mapping.tp_size,
         mapping.tp_rank,
@@ -1509,6 +1796,7 @@ def get_key_shard_merge(
         owner_rows,
         pdl,
         checked,
+        push_first_rows,
     )
     merge = _KEY_SHARD_MERGES.get(key)
     if merge is not None:
@@ -1543,6 +1831,7 @@ def get_key_shard_merge(
         owner_rows=owner_rows,
         pdl=pdl,
         checked=checked,
+        push_first_rows=push_first_rows,
     )
     merge.handle = handle
     merge.comm = comm

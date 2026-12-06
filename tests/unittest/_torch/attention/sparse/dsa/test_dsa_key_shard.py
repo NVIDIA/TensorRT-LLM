@@ -172,7 +172,9 @@ def test_key_shard_merge_exact_pdl(world, local_k):
     assert all(s[1] == 0 for s in stats), "epoch ticket not reset"
 
 
-def _run_owned(ks, world, rows, local_k, owner_rows, calls=2, checked=False):
+def _run_owned(
+    ks, world, rows, local_k, owner_rows, calls=2, checked=False, push_first=0, shuffle=None
+):
     """Helix form of the merge: every rank keeps only its own winners, as local token indices, and their count.
 
     Rank ``r``'s rows must be the unsharded Top-K restricted to the keys ``r`` owns (page ``g`` on rank
@@ -181,11 +183,15 @@ def _run_owned(ks, world, rows, local_k, owner_rows, calls=2, checked=False):
 
     ``checked``: the checksum publish. Where the workspace fuses the rows, every rank's pack + merge kernel runs
     at once, each on its own stream (the kernels wait for each other, as on the ranks of a real group).
+    ``push_first``: the row limit of the push-first kernel, one value or one per rank (0: the sorting kernel).
+    ``shuffle``: a generator; every rank hands its candidates over in a random order, the ``-1`` padding of a
+    short row included (a merge that writes sorted rows takes them in any order).
     """
     R = len(rows)
     width = max(-(-max(s.numel() for s in rows) // (TPB * world)) * TPB, 4)
     need = ks.KeyShardTopKMerge.bytes_needed(R, K, world, local_k, width)
     bufs = [torch.zeros(need, dtype=torch.uint8, device="cuda") for _ in range(world)]
+    limits = push_first if isinstance(push_first, (list, tuple)) else [push_first] * world
     merges = [
         ks.KeyShardTopKMerge(
             bufs,
@@ -200,10 +206,13 @@ def _run_owned(ks, world, rows, local_k, owner_rows, calls=2, checked=False):
             owner_rows=owner_rows,
             pdl=False,
             checked=checked,
+            push_first_rows=limits[r],
         )
         for r in range(world)
     ]
     fused = checked and merges[0].fuses(R)
+    for r in range(world):
+        assert merges[r].pushes_first(R) == bool(fused and R <= limits[r])
     streams = [torch.cuda.Stream() for _ in range(world)] if fused else []
     ref = [_top(s, torch.arange(s.numel(), device="cuda"), K) for s in rows]
     want = []
@@ -227,6 +236,8 @@ def _run_owned(ks, world, rows, local_k, owner_rows, calls=2, checked=False):
                 lens[i] = pos.numel()
                 sel = _top(s[pos], torch.arange(pos.numel(), device="cuda"), local_k)
                 local[i, : sel.numel()] = sel.int()
+                if shuffle is not None:
+                    local[i] = local[i][torch.randperm(local_k, device="cuda", generator=shuffle)]
             packed.append((local, lens))
             if not fused:
                 merges[r].pack(local, lens)
@@ -472,6 +483,337 @@ def test_key_shard_checked_merge_needs_a_key_per_thread():
         ks.KeyShardTopKMerge(bufs, 0, R, K, width, local_k=local_k, pdl=False, checked=True)
     with pytest.raises(AssertionError, match="without PDL"):
         ks.KeyShardTopKMerge(bufs, 0, R, K, width, local_k=512, pdl=True, checked=True)
+
+
+@skip_no_sm90
+@pytest.mark.parametrize("world", [2, 8])
+@pytest.mark.parametrize("kind", ["normal", "ties", "hotspot"])
+@pytest.mark.parametrize("local_k", [512, 128])
+def test_key_shard_merge_owned_push_first(world, kind, local_k):
+    """The one-kernel Helix merge that pushes its keys before it sorts them: the rows of ``merge_owned``, on the
+    candidate path and on the exact re-selection (2 ranks, or 128 keys per rank), from local Top-K rows in a
+    random order, with the padding of the short rows anywhere in them."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import key_shard as ks
+
+    gen = torch.Generator(device="cuda")
+    gen.manual_seed(world * 1000 + len(kind) + local_k)
+    lens = [0, 1, 63, 130, 1500, 2048, 2049, 3000, 20000, 70000]
+    rows = _make_rows(kind, lens, gen)
+    stats = _run_owned(
+        ks, world, rows, local_k, False, checked=True, push_first=len(lens), shuffle=gen
+    )
+    assert all(s[3] == 0 for s in stats), "spin timeout"
+    assert all(s[1] == 0 for s in stats), "epoch ticket not reset"
+    if local_k * world < K:
+        assert stats[0][2] > 0
+
+
+@skip_no_sm90
+@pytest.mark.parametrize("limits", [[4] * 8, [64, 0] * 4])
+def test_key_shard_push_first_row_limit_and_mixed_ranks(limits):
+    """More rows than the limit: the sorting kernel. Ranks on different kernels work together (a row's pushed
+    keys, counts and checksum are the same set)."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import key_shard as ks
+
+    gen = torch.Generator(device="cuda")
+    gen.manual_seed(23)
+    lens = [0, 1, 63, 130, 1500, 2049, 3000, 20000, 70000]
+    rows = _make_rows("normal", lens, gen)
+    stats = _run_owned(ks, 8, rows, 512, False, checked=True, push_first=limits, shuffle=gen)
+    assert all(s[3] == 0 for s in stats), "spin timeout"
+    assert all(s[1] == 0 for s in stats), "epoch ticket not reset"
+
+
+@skip_no_sm90
+@pytest.mark.parametrize("world, local_k", [(8, 512), (2, 128)])
+def test_key_shard_push_first_writes_the_rows_of_the_sorting_kernel(world, local_k):
+    """Paged output with the empty-row flags, as the Helix indexer calls it: the push-first kernel writes the same
+    rows, counts and flags as the sorting one-kernel merge, entry by entry, with a missing page among the kept
+    entries; 2 ranks of 128 keys take the exact re-selection, whose winners go past the first ``local_k``
+    entries of a row."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import key_shard as ks
+
+    gen = torch.Generator(device="cuda")
+    gen.manual_seed(world * 31 + local_k)
+    lens = [0, 1, 130, 131, 2049, 3000, 20000, 20001, 70000, 70000]
+    rows = _make_rows("hotspot", lens, gen)
+    R = len(rows)
+    width = max(-(-max(lens) // (TPB * world)) * TPB, 4)
+    need = ks.KeyShardTopKMerge.bytes_needed(R, K, world, local_k, width)
+    pages = width // TPB
+    page_stride, layer_base = 93 * TPB, 17 * TPB
+    req_idx = (torch.arange(R, device="cuda") // 2).int()
+    tables = []
+    for _ in range(world):
+        table = torch.randperm(4096, device="cuda", generator=gen)[: (R // 2) * pages].int()
+        table = table.view(R // 2, pages).contiguous()
+        table[2, 0] = -1  # a missing page of the third request
+        tables.append(table)
+    results = []
+    for push_first in (0, R):
+        bufs = [torch.zeros(need, dtype=torch.uint8, device="cuda") for _ in range(world)]
+        merges = [
+            ks.KeyShardTopKMerge(
+                bufs,
+                r,
+                R,
+                K,
+                width,
+                local_k=local_k,
+                max_spin=1 << 26,
+                pdl=False,
+                checked=True,
+                push_first_rows=push_first,
+            )
+            for r in range(world)
+        ]
+        assert all(m.pushes_first(R) == bool(push_first) for m in merges)
+        streams = [torch.cuda.Stream() for _ in range(world)]
+        # The same candidate order for both kernels.
+        order = torch.Generator(device="cuda")
+        order.manual_seed(5)
+        for _ in range(2):  # both receive slots
+            outs = [torch.full((R, K), -7, dtype=torch.int32, device="cuda") for _ in range(world)]
+            counts = [torch.full((R,), -7, dtype=torch.int32, device="cuda") for _ in range(world)]
+            flags = [
+                torch.full((R + 1,), 2, dtype=torch.uint8, device="cuda") for _ in range(world)
+            ]
+            packed = []
+            for r in range(world):
+                logits = merges[r].local_logits[:R]
+                logits.fill_(-1.0)
+                cand = torch.full((R, local_k), -1, dtype=torch.int32, device="cuda")
+                row_lens = torch.zeros(R, dtype=torch.int32, device="cuda")
+                for i, s in enumerate(rows):
+                    pos = _local_positions(s.numel(), r, world)
+                    logits[i, : pos.numel()] = s[pos]
+                    row_lens[i] = pos.numel()
+                    sel = _top(s[pos], torch.arange(pos.numel(), device="cuda"), local_k)
+                    cand[i, : sel.numel()] = sel.int()
+                    cand[i] = cand[i][torch.randperm(local_k, device="cuda", generator=order)]
+                packed.append((cand, row_lens))
+            torch.cuda.synchronize()
+            for r in range(world):
+                with torch.cuda.stream(streams[r]):
+                    merges[r].pack_merge_owned(
+                        *packed[r],
+                        outs[r],
+                        counts[r],
+                        flags[r].view(torch.bool),
+                        (req_idx, tables[r], page_stride, layer_base),
+                    )
+            for stream in streams:
+                stream.synchronize()
+            results.append((outs, counts, flags))
+        stats = [m.stats() for m in merges]
+        assert all(s[3] == 0 for s in stats), "spin timeout"
+        assert all(s[1] == 0 for s in stats), "epoch ticket not reset"
+        if local_k * world < K:
+            assert stats[0][2] > 0, "the exact re-selection did not run"
+    # results: the two calls of the sorting kernel, then the two calls of the push-first kernel.
+    for call in range(2):
+        (outs_a, counts_a, flags_a), (outs_b, counts_b, flags_b) = results[call], results[2 + call]
+        for r in range(world):
+            assert torch.equal(outs_a[r], outs_b[r]), f"call {call} rank {r}: rows"
+            assert torch.equal(counts_a[r], counts_b[r]), f"call {call} rank {r}: counts"
+            assert torch.equal(flags_a[r], flags_b[r]), f"call {call} rank {r}: flags"
+            assert int(flags_b[r][R]) == 2, f"call {call} rank {r}: wrote past the rows"
+        assert sum(int(c.sum()) for c in counts_b) == sum(min(K, n) for n in lens)
+    # The missing page is hit, and (2 ranks) some row keeps more than local_k entries.
+    assert any(
+        bool(
+            ((outs_b[r][4:6] < 0) & (torch.arange(K, device="cuda") < counts_b[r][4:6, None])).any()
+        )
+        for r in range(world)
+    )
+    if local_k * world < K:
+        assert max(int(c.max()) for c in counts_b) > local_k
+
+
+@skip_no_sm90
+def test_key_shard_push_first_alternates_with_the_sorting_kernel():
+    """One workspace whose row count goes back and forth across the limit, as the steps of a server do: the two
+    kernels share the receive slots and the epoch."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import key_shard as ks
+
+    world, local_k, rows_max, limit = 8, 512, 8, 4
+    gen = torch.Generator(device="cuda")
+    gen.manual_seed(77)
+    lens = [70000, 130, 20000, 3000, 0, 2049, 1500, 63]
+    rows = _make_rows("normal", lens, gen)
+    width = max(-(-max(lens) // (TPB * world)) * TPB, 4)
+    need = ks.KeyShardTopKMerge.bytes_needed(rows_max, K, world, local_k, width)
+    bufs = [torch.zeros(need, dtype=torch.uint8, device="cuda") for _ in range(world)]
+    merges = [
+        ks.KeyShardTopKMerge(
+            bufs,
+            r,
+            rows_max,
+            K,
+            width,
+            local_k=local_k,
+            max_spin=1 << 26,
+            pdl=False,
+            checked=True,
+            push_first_rows=limit,
+        )
+        for r in range(world)
+    ]
+    streams = [torch.cuda.Stream() for _ in range(world)]
+    want = []
+    for r in range(world):
+        per_row = []
+        for s in rows:
+            sel = _top(s, torch.arange(s.numel(), device="cuda"), K)
+            mine = sel[(sel // TPB) % world == r]
+            per_row.append(sorted(((mine // TPB) // world * TPB + mine % TPB).tolist()))
+        want.append(per_row)
+    kernels = []
+    for call, R in enumerate((2, 6, 4, 8, 1, 5, 3, 3, 7, 2)):
+        kernels.append(merges[0].pushes_first(R))
+        assert kernels[-1] == (R <= limit)
+        # Other rows of the batch every call: a slot never holds what the call before left in it.
+        picks = [(3 * call + i) % len(rows) for i in range(R)]
+        packed = []
+        for r in range(world):
+            logits = merges[r].local_logits[:R]
+            logits.fill_(-1.0)
+            cand = torch.full((R, local_k), -1, dtype=torch.int32, device="cuda")
+            row_lens = torch.zeros(R, dtype=torch.int32, device="cuda")
+            for i, q in enumerate(picks):
+                pos = _local_positions(rows[q].numel(), r, world)
+                logits[i, : pos.numel()] = rows[q][pos]
+                row_lens[i] = pos.numel()
+                sel = _top(rows[q][pos], torch.arange(pos.numel(), device="cuda"), local_k)
+                cand[i, : sel.numel()] = sel.int()
+                cand[i] = cand[i][torch.randperm(local_k, device="cuda", generator=gen)]
+            packed.append((cand, row_lens))
+        outs = [torch.full((R, K), -7, dtype=torch.int32, device="cuda") for _ in range(world)]
+        counts = [torch.full((R,), -7, dtype=torch.int32, device="cuda") for _ in range(world)]
+        flags = [torch.full((R + 1,), 2, dtype=torch.uint8, device="cuda") for _ in range(world)]
+        torch.cuda.synchronize()
+        for r in range(world):
+            with torch.cuda.stream(streams[r]):
+                merges[r].pack_merge_owned(
+                    *packed[r], outs[r], counts[r], flags[r].view(torch.bool)
+                )
+        for stream in streams:
+            stream.synchronize()
+        for r in range(world):
+            for i, q in enumerate(picks):
+                c = int(counts[r][i])
+                assert outs[r][i, :c].tolist() == want[r][q], f"call {call} rank {r} row {i}"
+                assert bool((outs[r][i, c:] == -1).all()), f"call {call} rank {r} row {i}: padding"
+                assert int(flags[r][i]) == (c == 0), f"call {call} rank {r} row {i}: flag"
+            assert int(flags[r][R]) == 2, f"call {call} rank {r}: wrote past the rows"
+    # Both directions of the change were taken.
+    changes = list(zip(kernels, kernels[1:]))
+    assert (True, False) in changes and (False, True) in changes
+    stats = [m.stats() for m in merges]
+    assert all(s[3] == 0 for s in stats), "spin timeout"
+    assert all(s[1] == 0 for s in stats), "epoch ticket not reset"
+
+
+@skip_no_sm90
+def test_key_shard_push_first_needs_buffers_16_bytes_apart():
+    """The push-first kernel stores two keys (16 bytes) at a time into every rank's buffer. A rank that sees the
+    buffer of a peer 8 bytes off keeps the sorting kernel."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import key_shard as ks
+
+    world, local_k, R, width = 2, 512, 4, 256
+    need = ks.KeyShardTopKMerge.bytes_needed(R, K, world, local_k, width)
+    assert need % 16 == 0
+    block = torch.zeros(2 * need + 16, dtype=torch.uint8, device="cuda")
+
+    def merge(peer_offset):
+        bufs = [block[:need], block[need + peer_offset : 2 * need + peer_offset]]
+        return ks.KeyShardTopKMerge(
+            bufs, 0, R, K, width, local_k=local_k, pdl=False, checked=True, push_first_rows=R
+        )
+
+    apart_16 = merge(0)
+    assert apart_16.push_first_rows == R and apart_16.pushes_first(R)
+    apart_8 = merge(8)
+    assert apart_8.push_first_rows == 0 and not apart_8.pushes_first(R)
+    assert apart_8.fuses(R)
+
+
+@skip_no_sm90
+def test_key_shard_push_first_gives_up_with_empty_rows():
+    """A push-first merge whose peers never publish stops after ``max_spin`` polls: every row keeps nothing."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import key_shard as ks
+
+    world, local_k, R, width = 2, 512, 3, 4096
+    need = ks.KeyShardTopKMerge.bytes_needed(R, K, world, local_k, width)
+    bufs = [torch.zeros(need, dtype=torch.uint8, device="cuda") for _ in range(world)]
+    merge = ks.KeyShardTopKMerge(
+        bufs,
+        0,
+        R,
+        K,
+        width,
+        local_k=local_k,
+        max_spin=2000,
+        pdl=False,
+        checked=True,
+        push_first_rows=R,
+    )
+    scores = torch.randn(R, width, device="cuda")
+    merge.local_logits[:R] = scores
+    lens = torch.full((R,), width, dtype=torch.int32, device="cuda")
+    local = torch.topk(scores, local_k, dim=1).indices.int().contiguous()
+    out = torch.full((R, K), -7, dtype=torch.int32, device="cuda")
+    count = torch.full((R,), -7, dtype=torch.int32, device="cuda")
+    empty = torch.zeros(R, dtype=torch.bool, device="cuda")
+    assert merge.pushes_first(R)
+    merge.pack_merge_owned(local, lens, out, count, empty)
+    torch.cuda.synchronize()
+    assert bool((out == -1).all()) and bool((count == 0).all()) and bool(empty.all())
+    assert merge.stats()[3] == R
+
+
+def test_key_shard_push_first_switch(monkeypatch):
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import key_shard as ks
+
+    name = "TRTLLM_DSA_HELIX_KEY_SHARD_PUSH_FIRST_MAX_ROWS"
+    monkeypatch.delenv(name, raising=False)
+    assert ks.key_shard_push_first_rows() == 0
+    monkeypatch.setenv(name, "12")
+    assert ks.key_shard_push_first_rows() == 12
+    monkeypatch.setenv(name, "0")
+    assert ks.key_shard_push_first_rows() == 0
+    for bad in ("-1", "on"):
+        monkeypatch.setenv(name, bad)
+        with pytest.raises(ValueError):
+            ks.key_shard_push_first_rows()
+
+
+@skip_no_sm90
+def test_key_shard_push_first_applies_to_the_checked_one_kernel_merge_only():
+    from tensorrt_llm._torch.attention.backends.sparse.dsa import key_shard as ks
+
+    world, local_k, R, width = 2, 512, 80, 256
+    need = ks.KeyShardTopKMerge.bytes_needed(R, K, world, local_k, width)
+    bufs = [torch.zeros(need, dtype=torch.uint8, device="cuda") for _ in range(world)]
+
+    def merge(**kwargs):
+        return ks.KeyShardTopKMerge(bufs, 0, R, K, width, local_k=local_k, pdl=False, **kwargs)
+
+    with pytest.raises(AssertionError, match="only a checked merge"):
+        merge(push_first_rows=8)
+    off = merge(checked=True)
+    assert off.push_first_rows == 0 and not off.pushes_first(6)
+    on = merge(checked=True, push_first_rows=12)
+    assert on.pushes_first(1) and on.pushes_first(12) and not on.pushes_first(13)
+    assert not on.pushes_first(0)
+    # Never past the rows the one kernel serves.
+    wide = merge(checked=True, push_first_rows=1000)
+    assert wide.push_first_rows == ks.KEY_SHARD_FUSED_MAX_ROWS
+    assert wide.pushes_first(ks.KEY_SHARD_FUSED_MAX_ROWS)
+    assert not wide.pushes_first(ks.KEY_SHARD_FUSED_MAX_ROWS + 1)
+    # Unsorted rows keep the kernel that writes them.
+    on.sorted_rows = False
+    assert not on.pushes_first(6)
 
 
 def test_key_shard_checked_publish_switch(monkeypatch):
