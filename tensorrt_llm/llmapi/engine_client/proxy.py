@@ -63,7 +63,8 @@ from ...executor.utils import (EngineDeadError, ErrorResponse, PackedResponses,
 from ...executor.worker import GenerationExecutorWorker, worker_main
 from ...executor.worker_process_monitor import (WorkerProcessIdentity,
                                                 WorkerProcessMonitor)
-from ...executor.zmq_wire.transport import get_zmq_wire_mode
+from ...executor.zmq_wire.transport import \
+    validate_engine_transport_and_proto_mode
 from ..llm_args import TorchLlmArgs
 from ..mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
                            RemoteMpiCommSessionClient,
@@ -400,7 +401,13 @@ class GenerationExecutorProxy(GenerationExecutor):
         logger.info(f"[startup][pid={os.getpid()}] executor_proxy: start")
         postproc_worker_config = postproc_worker_config or PostprocWorkerConfig(
         )
-        self._serve_engine_wire_mode = get_zmq_wire_mode()
+        transport, proto_mode = validate_engine_transport_and_proto_mode()
+        if transport == "grpc":
+            raise ValueError(
+                "TLLM_ENGINE_TRANSPORT=grpc is currently supported only via "
+                "`trtllm-serve` (offline LLM() support is planned in a "
+                "follow-up); use TLLM_ENGINE_TRANSPORT=zmq for offline LLM().")
+        self._serve_engine_wire_mode = proto_mode
         self._wire_session_key = object()
         if self._serve_engine_wire_mode != "off":
             from .zmq_wire import reset_proxy_wire_state
@@ -2134,7 +2141,13 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                 f"use ids 1..{num_lanes - 1} (id 0 is the launcher)")
         postproc_worker_config = postproc_worker_config or PostprocWorkerConfig(
         )
-        self._serve_engine_wire_mode = get_zmq_wire_mode()
+        transport, proto_mode = validate_engine_transport_and_proto_mode()
+        if transport == "grpc":
+            raise ValueError(
+                "TLLM_ENGINE_TRANSPORT=grpc is currently supported only via "
+                "`trtllm-serve` (offline LLM() support is planned in a "
+                "follow-up); use TLLM_ENGINE_TRANSPORT=zmq for offline LLM().")
+        self._serve_engine_wire_mode = proto_mode
         self._wire_session_key = object()
         if self._serve_engine_wire_mode != "off":
             from .zmq_wire import reset_proxy_wire_state

@@ -16,8 +16,10 @@ import asyncio
 import atexit
 import contextlib
 import gc
+import ipaddress
 import json
 import os
+import re
 import secrets
 import signal
 import socket
@@ -60,6 +62,8 @@ from tensorrt_llm.commands.serve_cli._net import (_bind_listener,
 from tensorrt_llm.commands.utils import (collect_explicit_cli_keys,
                                          get_is_diffusion_only_model)
 from tensorrt_llm.executor.utils import MAX_NUM_FRONTENDS, LlmLauncherEnvs
+from tensorrt_llm.executor.zmq_wire.transport import (
+    ENGINE_TRANSPORT_ENV_VAR, validate_engine_transport_and_proto_mode)
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.llmapi.disagg_utils import (
     CtxGenServerConfig, DisaggClusterConfig, DisaggServerConfig,
@@ -533,7 +537,8 @@ def _resolve_default_num_serve_frontends(
     if requested or num_frontends <= 1:
         return llm_args
     if grpc:
-        # OpenEngine supports several frontends, but only when asked to.
+        # --grpc supports several frontends with the OpenEngine protocol only,
+        # and only when asked to.
         reason = "--grpc"
     elif port == 0 or report_addr:
         reason = "--port 0 / --report_addr"
@@ -1392,10 +1397,10 @@ def launch_visual_gen_server(
     # LlmArgs keeps 1: only trtllm-serve spawns frontends.
     default=8,
     help="Number of HTTP or OpenEngine frontend processes serving one "
-    "executor; values > 1 share the serving port via "
-    "SO_REUSEPORT (classic IPC executor path only). Without an explicit "
-    "value, --grpc and configurations that support a single frontend only "
-    "use 1 and log why.",
+    "executor or engine; values > 1 share the serving port via SO_REUSEPORT "
+    "(classic IPC executor path and --engine-endpoint only). Without an "
+    "explicit value, --grpc and configurations that support a single "
+    "frontend only use 1 and log why.",
     status="beta")
 @stability_option("--num_input_processor_workers",
                   type=click.IntRange(min=1),
@@ -1545,13 +1550,34 @@ def launch_visual_gen_server(
     "a middleware class or an async HTTP middleware function.",
     status="prototype")
 @stability_option(
+    "--engine-endpoint",
+    type=str,
+    default=None,
+    help="Serve the OpenAI API from an external trtllm.engine.v1 engine at "
+    "host:port (or unix:///path) instead of loading the model.",
+    status="prototype")
+@stability_option(
+    "--engine-ready-timeout",
+    type=float,
+    default=300.0,
+    help="With --engine-endpoint: seconds to wait at startup for the "
+    "engine to become ready (default: 300).",
+    status="prototype")
+@stability_option(
+    "--engine-control-timeout",
+    type=float,
+    default=30.0,
+    help="With --engine-endpoint: seconds allowed for each Control RPC "
+    "to the engine (default: 30).",
+    status="prototype")
+@stability_option(
     "--grpc",
     is_flag=True,
     default=False,
     help="Run the selected gRPC protocol instead of the OpenAI HTTP server.",
     status="prototype")
 @stability_option("--grpc-protocol",
-                  type=click.Choice(["smg", "openengine"]),
+                  type=click.Choice(["smg", "openengine", "engine"]),
                   default="smg",
                   help="Protocol used when --grpc is enabled.",
                   status="prototype")
@@ -1692,6 +1718,9 @@ def serve(
     enable_locality_domains: bool,
     enable_sleep_mode: bool,
     enable_checkpoint_mode: bool,
+    engine_endpoint: Optional[str],
+    engine_ready_timeout: float,
+    engine_control_timeout: float,
 ) -> None:
     """Running an OpenAI API compatible server
 
@@ -1702,6 +1731,64 @@ def serve(
         # VisualGen reports no startup error category or startup state.
         _mark_visual_gen()
     logger.set_level(log_level)
+    # Fail fast on invalid TLLM_ENGINE_TRANSPORT / TLLM_ENGINE_PROTO_MODE
+    # combinations before loading configs or starting any engine process.
+    engine_transport, _engine_proto_mode = (
+        validate_engine_transport_and_proto_mode())
+    explicit_cli_keys = collect_explicit_cli_keys(
+        exclude=("extra_llm_api_options", "config", "config_overrides"))
+    for param_name, flag, timeout in (
+        ("engine_ready_timeout", "--engine-ready-timeout",
+         engine_ready_timeout),
+        ("engine_control_timeout", "--engine-control-timeout",
+         engine_control_timeout),
+    ):
+        if param_name in explicit_cli_keys and engine_endpoint is None:
+            raise click.UsageError(f"{flag} requires --engine-endpoint")
+        # Infinity would overflow the gRPC deadline; NaN fails both checks.
+        if not 0 < timeout < float("inf"):
+            raise click.UsageError(
+                f"{flag} must be a finite number greater than 0")
+    if engine_endpoint is not None:
+        conflicting = {
+            "--grpc": grpc,
+            "--enable_sleep_mode": enable_sleep_mode,
+            "--enable_checkpoint_mode": enable_checkpoint_mode,
+            # The frontend has no llm_id to register in the metadata server.
+            "--metadata_server_config_file": metadata_server_config_file,
+            "--visual_gen_args": visual_gen_args,
+            "--enable_visual_gen": enable_visual_gen,
+            # The engine decodes the media; it has no carrier for these.
+            "--media_io_kwargs": media_io_kwargs,
+        }
+        used = [name for name, value in conflicting.items() if value]
+        if used:
+            raise click.UsageError(
+                f"--engine-endpoint cannot be combined with {', '.join(used)}")
+        if engine_endpoint.startswith(("unix:", "unix-abstract:")):
+            valid_endpoint = len(engine_endpoint.split(":", 1)[1]) > 0
+        else:
+            engine_host, _, engine_port = engine_endpoint.rpartition(":")
+            if engine_host.startswith("[") and engine_host.endswith("]"):
+                try:
+                    ipaddress.IPv6Address(engine_host[1:-1])
+                    valid_host = True
+                except ValueError:
+                    valid_host = False
+            else:
+                valid_host = re.fullmatch(r"[A-Za-z0-9._-]+",
+                                          engine_host) is not None
+            valid_endpoint = (valid_host and engine_port.isascii()
+                              and engine_port.isdigit()
+                              and 0 < int(engine_port) < 65536)
+        if not valid_endpoint:
+            raise click.UsageError(
+                "--engine-endpoint must be host:port (with an IPv6 host in "
+                "brackets as in [::1]:8000) or unix:///path, got "
+                f"{engine_endpoint!r}")
+        if gpus_per_node is None:
+            # No executor runs here, so the node needs no GPU.
+            gpus_per_node = 1
     if enable_checkpoint_mode and enable_sleep_mode:
         raise click.UsageError(
             "--enable_checkpoint_mode and --enable_sleep_mode cannot be combined. "
@@ -1800,9 +1887,6 @@ def serve(
                 f"Failed to import custom module from {custom_module_dir}: {e}")
             raise e
 
-    explicit_cli_keys = collect_explicit_cli_keys(
-        exclude=("extra_llm_api_options", "config", "config_overrides"))
-
     if not is_visual_gen and get_is_diffusion_only_model(model):
         is_visual_gen = True
         _mark_visual_gen()
@@ -1846,11 +1930,13 @@ def serve(
                                  param_hint="--media_io_kwargs") from error
 
     def _serve_llm():
-        try:
-            from tensorrt_llm.usage.usage_lib import _mark_llm_startup
-            _mark_llm_startup()
-        except Exception:
-            pass
+        # Remote engine paths never build an LLM, so they are not an LLM startup.
+        if engine_endpoint is None:
+            try:
+                from tensorrt_llm.usage.usage_lib import _mark_llm_startup
+                _mark_llm_startup()
+            except Exception:
+                pass
         nonlocal server_role, allow_request_chat_template
         llm_args, _ = get_llm_args(
             model=model,
@@ -1956,11 +2042,13 @@ def serve(
         llm_args = _apply_effective_telemetry_config(llm_args,
                                                      telemetry=telemetry)
         # Preserve requested settings for failures before entering the LLM constructor.
-        try:
-            from tensorrt_llm.usage.usage_lib import _capture_startup_context
-            _capture_startup_context(requested=llm_args)
-        except Exception:
-            pass
+        if engine_endpoint is None:
+            try:
+                from tensorrt_llm.usage.usage_lib import \
+                    _capture_startup_context
+                _capture_startup_context(requested=llm_args)
+            except Exception:
+                pass
 
         metadata_server_cfg = parse_metadata_server_config_file(
             metadata_server_config_file)
@@ -1976,6 +2064,10 @@ def serve(
             disagg_cluster_config = DisaggClusterConfig(
                 cluster_uri=disagg_cluster_uri)
 
+        if (engine_endpoint is not None and disagg_cluster_config is not None
+                and server_role is None):
+            raise click.UsageError(
+                "--engine-endpoint with a disagg_cluster needs --server_role")
         if metadata_server_cfg is not None or disagg_cluster_config is not None:
             assert (
                 server_role is not None
@@ -1991,7 +2083,8 @@ def serve(
                 "num_serve_frontends", num_serve_frontends)
             if effective_num_serve_frontends != 1 and grpc_protocol != "openengine":
                 raise click.UsageError(
-                    "Multiple gRPC frontends require --grpc-protocol openengine."
+                    "Multiple gRPC frontends require --grpc-protocol openengine "
+                    "(for engine, pass --num_serve_frontends on the --engine-endpoint frontend)."
                 )
 
             # gRPC mode: launch gRPC server instead of OpenAI HTTP server
@@ -2009,7 +2102,7 @@ def serve(
                 "metadata_server_config_file":
                 metadata_server_config_file,
                 "server_role":
-                server_role,
+                server_role if grpc_protocol != "engine" else None,
                 "disagg_cluster_config":
                 disagg_cluster_config,
             }
@@ -2036,6 +2129,55 @@ def serve(
                                   port=port,
                                   llm_args=llm_args,
                                   served_model_name=served_model_name)
+            elif grpc_protocol == "engine":
+                if server_role not in (None, ServerRole.CONTEXT,
+                                       ServerRole.GENERATION):
+                    raise click.UsageError(
+                        "--grpc --grpc-protocol engine serves "
+                        "--server_role CONTEXT or GENERATION only, got "
+                        f"{server_role.name}")
+                try:
+                    from tensorrt_llm.grpc.engine.server import \
+                        launch_engine_grpc_server
+                except ImportError as error:
+                    raise click.ClickException(
+                        f"Failed to import trtllm.engine.v1 gRPC server support: {error}. "
+                        "Restore the required gRPC runtime with `python -m pip "
+                        "install \"grpcio>=1.73.1,<2\" "
+                        "\"grpcio-health-checking>=1.73.1,<1.82\"`.") from error
+
+                if server_role is not None:
+                    role = server_role.name.lower()
+                    os.environ[DisaggLauncherEnvs.TLLM_DISAGG_ROLE] = role
+                    llm_args = {
+                        **llm_args,
+                        "env_overrides": {
+                            **dict(llm_args.get("env_overrides") or {}),
+                            DisaggLauncherEnvs.TLLM_DISAGG_ROLE.value:
+                            role,
+                        },
+                    }
+                # Ensure the inner PyTorchLLM executor inside the gRPC engine
+                # server uses ZMQ IPC rather than tripping the offline LLM()
+                # TLLM_ENGINE_TRANSPORT=grpc guard.
+                os.environ[ENGINE_TRANSPORT_ENV_VAR] = "zmq"
+                llm_args = {
+                    **llm_args,
+                    "env_overrides": {
+                        **dict(llm_args.get("env_overrides") or {}),
+                        ENGINE_TRANSPORT_ENV_VAR:
+                        "zmq",
+                    },
+                }
+                _check_context_only_settings(llm_args, warn=True)
+                with _provision_kv_cache_pool(llm_args,
+                                              owns_engine=True) as llm_args:
+                    launch_engine_grpc_server(
+                        host,
+                        port,
+                        llm_args,
+                        served_model_name=served_model_name,
+                        server_role=server_role)
             else:
                 try:
                     from tensorrt_llm.grpc.openengine.server import \
@@ -2066,6 +2208,87 @@ def serve(
                         metrics_port=8001 if openengine_metrics_port is None
                         else openengine_metrics_port,
                         subagent_affinity_auth_key=internal_disagg_auth_key)
+        elif engine_endpoint is not None:
+            if server_role not in (None, ServerRole.CONTEXT,
+                                   ServerRole.GENERATION):
+                raise click.UsageError(
+                    "--engine-endpoint serves --server_role CONTEXT or "
+                    f"GENERATION only, got {server_role.name}")
+            try:
+                from tensorrt_llm.serve.grpc_frontend.launch import \
+                    launch_engine_frontend
+            except ImportError as error:
+                raise click.ClickException(
+                    f"Failed to import the trtllm.engine.v1 gRPC client: {error}. "
+                    "Restore its runtime with `python -m pip install "
+                    "\"grpcio>=1.73.1,<2\" "
+                    "\"grpcio-health-checking>=1.73.1,<1.82\" "
+                    "\"protobuf>=6.30.2,<7\" \"uvloop>=0.19.0,<0.23.0\"`."
+                ) from error
+            launch_engine_frontend(
+                host=host,
+                port=port,
+                llm_args=llm_args,
+                endpoint=engine_endpoint,
+                tool_parser=tool_parser,
+                middleware=middleware,
+                chat_template=chat_template,
+                served_model_name=served_model_name,
+                allow_request_chat_template=allow_request_chat_template,
+                multimodal_server_config=multimodal_server_config,
+                num_input_processor_workers=num_input_processor_workers,
+                num_media_load_workers=num_media_load_workers,
+                ready_timeout=engine_ready_timeout,
+                control_timeout=engine_control_timeout,
+                report_addr=report_addr,
+                server_role=server_role,
+                disagg_cluster_config=disagg_cluster_config,
+                internal_disagg_auth_key=internal_disagg_auth_key,
+            )
+        elif engine_transport == "grpc":
+            if enable_sleep_mode or enable_checkpoint_mode:
+                raise click.UsageError(
+                    "TLLM_ENGINE_TRANSPORT=grpc cannot be combined with "
+                    "--enable_sleep_mode or --enable_checkpoint_mode.")
+            if metadata_server_cfg is not None:
+                raise click.UsageError(
+                    "TLLM_ENGINE_TRANSPORT=grpc cannot be combined with "
+                    "--metadata_server_config_file.")
+            if server_role not in (None, ServerRole.CONTEXT,
+                                   ServerRole.GENERATION):
+                raise click.UsageError(
+                    "TLLM_ENGINE_TRANSPORT=grpc serves --server_role CONTEXT "
+                    f"or GENERATION only, got {server_role.name}")
+            try:
+                from tensorrt_llm.serve.grpc_frontend.launch import \
+                    launch_managed_grpc_serve
+            except ImportError as error:
+                raise click.ClickException(
+                    f"Failed to import the trtllm.engine.v1 gRPC frontend: {error}. "
+                    "Restore its runtime with `python -m pip install "
+                    "\"grpcio>=1.73.1,<2\" "
+                    "\"grpcio-health-checking>=1.73.1,<1.82\" "
+                    "\"protobuf>=6.30.2,<7\" \"uvloop>=0.19.0,<0.23.0\"`."
+                ) from error
+            launch_managed_grpc_serve(
+                host=host,
+                port=port,
+                llm_args=llm_args,
+                tool_parser=tool_parser,
+                middleware=middleware,
+                chat_template=chat_template,
+                served_model_name=served_model_name,
+                allow_request_chat_template=allow_request_chat_template,
+                multimodal_server_config=multimodal_server_config,
+                num_input_processor_workers=num_input_processor_workers,
+                num_media_load_workers=num_media_load_workers,
+                ready_timeout=engine_ready_timeout,
+                control_timeout=engine_control_timeout,
+                report_addr=report_addr,
+                server_role=server_role,
+                disagg_cluster_config=disagg_cluster_config,
+                internal_disagg_auth_key=internal_disagg_auth_key,
+            )
         else:
             # Default: launch OpenAI HTTP server
             launch_server(
@@ -2116,6 +2339,9 @@ def serve(
         if grpc:
             raise click.UsageError(
                 "--grpc is not supported by the VisualGen server")
+        if engine_endpoint is not None:
+            raise click.UsageError(
+                "--engine-endpoint is not supported by the VisualGen server")
         _serve_visual_gen()
     else:
         _serve_llm()

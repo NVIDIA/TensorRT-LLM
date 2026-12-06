@@ -1,0 +1,1194 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU unit tests for trtllm.engine.v1 ControlClient, BlobClient, FrameDecoder, and SessionClient."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import math
+import struct
+import sys
+from http import HTTPStatus
+from pathlib import Path
+from types import ModuleType
+
+import grpc
+import pytest
+from google.protobuf.message import Message as ProtoMessage
+from grpc_health.v1 import health_pb2
+
+from tensorrt_llm.contracts.engine.v1 import bindings as pb
+from tensorrt_llm.contracts.engine.v1 import wire_codec
+from tensorrt_llm.grpc.engine import EngineGrpcServer
+from tensorrt_llm.grpc.engine.native_server import is_native_available
+from tensorrt_llm.llmapi.engine_client.grpc.blobs import (
+    BlobClient,
+    TensorData,
+    decode_tensor_raw,
+    encode_tensor_raw,
+)
+from tensorrt_llm.llmapi.engine_client.grpc.control import (
+    ControlClient,
+    iteration_stats_proto_to_native,
+    kv_event_batch_proto_to_native,
+)
+from tensorrt_llm.llmapi.engine_client.grpc.errors import EngineProtocolError, EngineRequestError
+from tensorrt_llm.llmapi.engine_client.grpc.frame_decoder import FrameDecoder
+from tensorrt_llm.llmapi.engine_client.grpc.session import (
+    RequestStream,
+    SessionClient,
+    SessionState,
+)
+
+
+def _load_local_conftest() -> ModuleType:
+    name = "_trtllm_engine_grpc_client_conftest"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().with_name("conftest.py")
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_local_conftest = _load_local_conftest()
+MockEngineGrpcServer = _local_conftest.MockEngineGrpcServer
+make_full_capabilities = _local_conftest.make_full_capabilities
+
+# grpc.aio's CyGRPC poller thread (_poll_wrapper) outlives individual asyncio.run() loops.
+pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
+
+
+def _load_engine_server_conftest() -> ModuleType:
+    """Load FakeLLM test doubles from tests/unittest/grpc/engine/conftest.py."""
+    name = "_trtllm_grpc_engine_conftest"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = Path(__file__).resolve().parents[3] / "grpc" / "engine" / "conftest.py"
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ============================================================================
+# 1. ControlClient: all 13 RPCs + P-1 health + Admin(get_memory_report)
+# ============================================================================
+
+
+def test_control_client_all_13_rpcs_p1_health_and_memory_report() -> None:
+    async def _run() -> None:
+        srv = MockEngineGrpcServer()
+        srv.iter_stats.append(
+            pb.stats_pb2.IterationStats(
+                iter=10,
+                timestamp_ns=123456,
+                wall_time_unix_ms=1700000000000,
+                iter_latency_ms=4.5,
+                num_active_requests=2,
+                num_queued_requests=1,
+                kv=pb.stats_pb2.KvCacheStats(
+                    max_num_blocks=1024,
+                    free_num_blocks=900,
+                    used_num_blocks=124,
+                    tokens_per_block=32,
+                    cache_hit_rate=0.75,
+                ),
+            )
+        )
+        srv.kv_events.append(
+            pb.stats_pb2.KvEvent(
+                event_id=1,
+                window_size=4096,
+                dp_rank=0,
+                kind=pb.stats_pb2.KV_EVENT_KIND_STORED,
+                stored=pb.stats_pb2.KvEventStored(
+                    parent_hash=0,
+                    blocks=[
+                        pb.stats_pb2.KvStoredBlock(
+                            block_hash=999,
+                            tokens=[pb.stats_pb2.KvUniqueToken(token_id=10, token_extra_id=0)],
+                            cache_level=0,
+                            priority=35,
+                            mm_keys=[
+                                pb.stats_pb2.KvMmKey(hash=b"\xab" * 4, uuid="img-1", start_offset=0)
+                            ],
+                        )
+                    ],
+                ),
+            )
+        )
+        endpoint = await srv.start()
+        channel = grpc.aio.insecure_channel(endpoint)
+        try:
+            ctl = ControlClient(channel, timeout=5.0)
+
+            # P-1 standard grpc.health.v1.Health ("" / liveness / readiness / inference)
+            for svc_name in ("", "liveness", "readiness", "inference"):
+                status = await ctl.grpc_health_check(svc_name)
+                assert status == health_pb2.HealthCheckResponse.SERVING
+            assert await ctl.is_grpc_ready() is True
+            assert await ctl.is_grpc_live() is True
+
+            # Verify NOT_SERVING mapping when DEAD
+            srv.health_state = pb.control_pb2.HEALTH_STATE_DEAD
+            assert await ctl.is_grpc_live() is False
+            assert await ctl.is_grpc_ready() is False
+            srv.health_state = pb.control_pb2.HEALTH_STATE_SERVING
+
+            # CTL-01 GetInfo
+            info = await ctl.get_info()
+            assert info.capabilities.model.engine_name == "mock-engine"
+            assert info.server.startup_metrics_ms["model_load_ms"] == pytest.approx(12.5)
+
+            # CTL-02 Health
+            h = await ctl.health(probe=True)
+            assert h.state == pb.control_pb2.HEALTH_STATE_SERVING
+            assert len(h.checks) == 2
+
+            # CTL-03 GetLoad + P-2 sampled_at_unix_nanos
+            load = await ctl.get_load()
+            assert load.running_requests == 2
+            assert load.HasField("sampled_at_unix_nanos") and load.sampled_at_unix_nanos > 0
+            assert load.per_dp_rank[0].HasField("sampled_at_unix_nanos")
+
+            # CTL-04 GetKvCapacity
+            cap = await ctl.get_kv_capacity()
+            assert cap.max_blocks == 1024 and cap.tokens_per_block == 32
+
+            # CTL-05 GetIterationStats
+            istats = await ctl.get_iteration_stats(since_iter=5, max_count=10)
+            assert len(istats.stats) == 1
+            native_stat = iteration_stats_proto_to_native(istats.stats[0])
+            assert native_stat["iter"] == 10
+            assert native_stat["kvCacheStats"]["usedNumBlocks"] == 124
+
+            # CTL-06 SubscribeKvEvents & CTL-07 GetKvEvents
+            sub_batches = [b async for b in ctl.subscribe_kv_events(from_event_id=0)]
+            assert len(sub_batches) == 1
+            native_evs = kv_event_batch_proto_to_native(sub_batches[0], default_hash_algo="sha256")
+            assert native_evs[0]["data"]["type"] == "stored"
+            assert native_evs[0]["data"]["blocks"][0]["mm_keys"][0]["uuid"] == "img-1"
+            pulled = await ctl.get_kv_events(max_count=5)
+            assert len(pulled.events) == 1
+
+            # CTL-08 ReleaseHandoffs
+            rel = await ctl.release_handoffs([("mock-ctx-inst-0", 12345)])
+            assert rel.results[0].status == pb.control_pb2.RELEASE_HANDOFF_STATUS_RELEASED
+
+            # CTL-09 GetTransceiverState
+            tstate = await ctl.get_transceiver_state()
+            assert tstate == b"mock-transceiver-state-v1"
+
+            # CTL-10..12 LoraLoad / LoraList / LoraUnload
+            loaded = await ctl.lora_load(10, "adapter10", "/tmp/lora10")
+            assert loaded.adapter_id == 10
+            listed = await ctl.lora_list()
+            assert [a.adapter_id for a in listed] == [10]
+            await ctl.lora_unload(10)
+            assert await ctl.lora_list() == []
+
+            # CTL-14 Admin (all 9 subcommands incl. GetMemoryReport inline + blob fallback)
+            assert (
+                await ctl.admin_start_profile(output_dir="/tmp/p", num_steps=2, activities=["cpu"])
+            ).message == "ok:start_profile"
+            assert (await ctl.admin_stop_profile()).message == "ok:stop_profile"
+            assert (await ctl.admin_sleep(["kv_cache"])).message == "ok:sleep"
+            assert (await ctl.admin_wakeup(["kv_cache"])).message == "ok:wakeup"
+            assert (
+                await ctl.admin_update_weights({"w": "h1"}, finalize=False)
+            ).message == "ok:update_weights"
+            assert (await ctl.admin_reset_prefix_cache()).message == "ok:reset_prefix_cache"
+            assert (await ctl.admin_truncate_kv([([1, 2, 3], 1)])).message == "ok:truncate_kv"
+            mem_status = await ctl.admin_get_memory_status()
+            assert mem_status.state == pb.control_pb2.RUNTIME_MEMORY_STATE_RUNNING
+            mem_report = await ctl.admin_get_memory_report()
+            assert mem_report == ['{"rank":0,"allocated_bytes":1024}']
+            assert len(srv.received_admin) == 9
+        finally:
+            await channel.close()
+            await srv.stop()
+
+    asyncio.run(_run())
+
+
+# ============================================================================
+# 2. BlobClient: INLINE / SHM / BLOB_FETCH / Bounds / Negotiated-delivery guards
+# ============================================================================
+
+
+def test_blob_client_inline_shm_remote_blob_fetch_and_security_guards() -> None:
+    with pytest.raises(ValueError, match="negative dimension"):
+        decode_tensor_raw(pb.common_pb2.DTYPE_F32, [-2, -3], b"\x00" * 24)
+
+    async def _run() -> None:
+        srv = MockEngineGrpcServer()
+        endpoint = await srv.start()
+        channel = grpc.aio.insecure_channel(endpoint)
+        try:
+            blobs = BlobClient(channel, session_id=101, chunk_bytes=16)
+
+            # INLINE
+            t_small = TensorData(
+                pb.common_pb2.DTYPE_F32, (2, 2), struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)
+            )
+            ref_inline, _ = await blobs.make_tensor_ref(
+                t_small,
+                supported_deliveries=[pb.common_pb2.TENSOR_DELIVERY_INLINE],
+                max_inline_bytes=1024,
+            )
+            assert ref_inline.WhichOneof("location") == "inline_bytes"
+            assert encode_tensor_raw(await blobs.read_tensor_ref(ref_inline)) == encode_tensor_raw(
+                t_small
+            )
+
+            # SHM
+            ref_shm, _ = await blobs.make_tensor_ref(
+                t_small,
+                supported_deliveries=[pb.common_pb2.TENSOR_DELIVERY_SHM],
+                max_inline_bytes=4,
+                prefer_shm=True,
+            )
+            assert ref_shm.WhichOneof("location") == "shm"
+            assert encode_tensor_raw(
+                await blobs.read_tensor_ref(ref_shm, unlink_shm=True)
+            ) == encode_tensor_raw(t_small)
+
+            # BLOB_FETCH (multi-chunk upload + range fetch + release)
+            big_raw = struct.pack("<32f", *[float(i) for i in range(32)])
+            t_big = TensorData(pb.common_pb2.DTYPE_F32, (8, 4), big_raw)
+            ref_blob, _ = await blobs.make_tensor_ref(
+                t_big,
+                supported_deliveries=[
+                    pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                    pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+                ],
+                max_inline_bytes=16,
+            )
+            assert ref_blob.WhichOneof("location") == "blob"
+            got_full = await blobs.read_tensor_ref(ref_blob)
+            assert encode_tensor_raw(got_full) == encode_tensor_raw(t_big)
+
+            # Incremental slice read (rows 2..4 -> 2*4*4 = 32 bytes at offset 32)
+            got_slice = await blobs.read_tensor_ref(
+                ref_blob, byte_offset=32, byte_length=32, shape_override=[2, 4]
+            )
+            assert encode_tensor_raw(got_slice) == (
+                pb.common_pb2.DTYPE_F32,
+                [2, 4],
+                big_raw[32:64],
+            )
+
+            released = await blobs.release_blobs(blob_ids=[ref_blob.blob.blob_id])
+            assert released == 1
+            assert ref_blob.blob.blob_id not in srv.blobs
+
+            # Reject unnegotiated SHM / CUDA_IPC delivery
+            restricted_blobs = BlobClient(
+                None,
+                allowed_deliveries=[
+                    pb.common_pb2.TENSOR_DELIVERY_INLINE,
+                    pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+                ],
+            )
+            shm_loc = wire_codec.write_shm_bytes(b"abcd")
+            try:
+                with pytest.raises(EngineProtocolError, match="TENSOR_DELIVERY_SHM"):
+                    await restricted_blobs.read_tensor_ref(
+                        pb.common_pb2.TensorRef(
+                            dtype=pb.common_pb2.DTYPE_U8, shape=[4], shm=shm_loc
+                        )
+                    )
+                with pytest.raises(EngineProtocolError, match="TENSOR_DELIVERY_SHM"):
+                    await restricted_blobs.read_payload_ref(shm=shm_loc)
+            finally:
+                wire_codec.unlink_shm(shm_loc)
+            with pytest.raises(EngineProtocolError, match="TENSOR_DELIVERY_CUDA_IPC"):
+                await restricted_blobs.read_tensor_ref(
+                    pb.common_pb2.TensorRef(
+                        dtype=pb.common_pb2.DTYPE_U8,
+                        shape=[4],
+                        cuda_ipc=pb.common_pb2.CudaIpcLocation(
+                            mem_handle=b"\x01" * 64, offset=0, size=4
+                        ),
+                    )
+                )
+
+            # Enforce max_shm_bytes and slice bounds on SHM / CUDA_IPC
+            bounded_blobs = BlobClient(channel, session_id=101, max_shm_bytes=16)
+            big_shm = wire_codec.write_shm_bytes(b"x" * 32)
+            small_shm = wire_codec.write_shm_bytes(b"01234567")
+            try:
+                with pytest.raises(ValueError, match="max_bytes"):
+                    await bounded_blobs.read_tensor_ref(
+                        pb.common_pb2.TensorRef(
+                            dtype=pb.common_pb2.DTYPE_U8, shape=[32], shm=big_shm
+                        )
+                    )
+                with pytest.raises(ValueError, match="max_bytes"):
+                    await bounded_blobs.read_payload_ref(shm=big_shm)
+                with pytest.raises(EngineProtocolError, match="exceeds location size"):
+                    await bounded_blobs.read_tensor_ref(
+                        pb.common_pb2.TensorRef(
+                            dtype=pb.common_pb2.DTYPE_U8, shape=[8], shm=small_shm
+                        ),
+                        byte_offset=4,
+                        byte_length=8,
+                        shape_override=[8],
+                    )
+                with pytest.raises(EngineProtocolError, match="exceeds location size"):
+                    await bounded_blobs.read_tensor_ref(
+                        pb.common_pb2.TensorRef(
+                            dtype=pb.common_pb2.DTYPE_U8,
+                            shape=[8],
+                            cuda_ipc=pb.common_pb2.CudaIpcLocation(
+                                mem_handle=b"\x01" * 64, offset=0, size=8
+                            ),
+                        ),
+                        byte_offset=4,
+                        byte_length=8,
+                        shape_override=[8],
+                        allow_cuda_ipc=True,
+                    )
+            finally:
+                wire_codec.unlink_shm(big_shm)
+                wire_codec.unlink_shm(small_shm)
+        finally:
+            await channel.close()
+            await srv.stop()
+
+    asyncio.run(_run())
+
+
+# ============================================================================
+# 3. FrameDecoder: ROW_FLAG_HAS_LOGPROBS / HAS_CUM_LOGPROB / OMIT_FIRST_LOGPROB /
+#    avg_decoded_tokens_per_iter / beam replace_from / fragments / payload_ref
+# ============================================================================
+
+
+def test_frame_decoder_row_flags_avg_decoded_beam_fragments_and_tensors() -> None:
+    async def _run() -> None:
+        srv = MockEngineGrpcServer()
+        endpoint = await srv.start()
+        channel = grpc.aio.insecure_channel(endpoint)
+        try:
+            blobs = BlobClient(channel, session_id=101)
+            dec = FrameDecoder(blobs)
+
+            # 1) Explicit ROW_FLAG_HAS_LOGPROBS, ROW_FLAG_HAS_CUM_LOGPROB, ROW_FLAG_OMIT_FIRST_LOGPROB,
+            #    and avg_decoded_tokens_per_iter hot column.
+            f_flags = wire_codec.encode_frame(
+                [
+                    wire_codec.FrameRow(
+                        handle=100,
+                        seq=0,
+                        tokens=[10, 11],
+                        row_flags=(
+                            wire_codec.ROW_FLAG_FIRST_ROW
+                            | wire_codec.ROW_FLAG_HAS_LOGPROBS
+                            | wire_codec.ROW_FLAG_OMIT_FIRST_LOGPROB
+                            | wire_codec.ROW_FLAG_HAS_CUM_LOGPROB
+                        ),
+                        cum_logprob=-0.75,
+                        avg_decoded_tokens_per_iter=2.5,
+                        lp_sampled=[float("nan"), -0.75],
+                        lp_rank=[0, 2],
+                        lp_topk=[[], [(11, -0.75)]],
+                    ),
+                    wire_codec.FrameRow(
+                        handle=101,
+                        seq=0,
+                        tokens=[20],
+                        row_flags=wire_codec.ROW_FLAG_FIRST_ROW,
+                        cum_logprob=None,
+                    ),
+                ],
+                frame_seq=1,
+                iter_first=1,
+            )
+            r_flags = await dec.decode(f_flags)
+            assert r_flags[0].has_logprobs is True
+            assert r_flags[0].omit_first_logprob is True
+            assert r_flags[0].has_cum_logprob is True
+            assert r_flags[0].cum_logprob == pytest.approx(-0.75)
+            assert r_flags[0].avg_decoded_tokens_per_iter == pytest.approx(2.5)
+            # First slot stripped due to ROW_FLAG_OMIT_FIRST_LOGPROB
+            assert r_flags[0].lp_sampled == pytest.approx([-0.75])
+            assert r_flags[0].lp_rank == [2]
+            assert r_flags[0].lp_topk == [[(11, pytest.approx(-0.75))]]
+
+            # Row without ROW_FLAG_HAS_LOGPROBS / ROW_FLAG_HAS_CUM_LOGPROB ignores padding NaNs
+            assert r_flags[1].has_logprobs is False
+            assert r_flags[1].has_cum_logprob is False
+            assert r_flags[1].lp_sampled is None
+            assert r_flags[1].cum_logprob is None
+
+            # Genuine NaN cum_logprob with ROW_FLAG_HAS_CUM_LOGPROB set is preserved
+            f_nan = wire_codec.encode_frame(
+                [
+                    wire_codec.FrameRow(
+                        handle=102,
+                        seq=0,
+                        tokens=[21],
+                        row_flags=(
+                            wire_codec.ROW_FLAG_FIRST_ROW
+                            | wire_codec.ROW_FLAG_SEQ_FINAL
+                            | wire_codec.ROW_FLAG_REQUEST_DONE
+                            | wire_codec.ROW_FLAG_HAS_CUM_LOGPROB
+                        ),
+                        cum_logprob=float("nan"),
+                    )
+                ],
+                frame_seq=2,
+                iter_first=2,
+            )
+            r_nan = await dec.decode(f_nan)
+            assert r_nan[0].has_cum_logprob is True
+            assert r_nan[0].cum_logprob is not None and math.isnan(r_nan[0].cum_logprob)
+
+            # 2) Beam search replace_from overwrite semantics
+            f1 = wire_codec.encode_frame(
+                [
+                    wire_codec.FrameRow(
+                        handle=1,
+                        seq=0,
+                        tokens=[10, 11, 12],
+                        row_flags=(
+                            wire_codec.ROW_FLAG_FIRST_ROW
+                            | wire_codec.ROW_FLAG_HAS_LOGPROBS
+                            | wire_codec.ROW_FLAG_HAS_CUM_LOGPROB
+                        ),
+                        replace_from=0,
+                        cum_logprob=-1.2,
+                        lp_sampled=[-0.4, -0.4, -0.4],
+                    )
+                ],
+                frame_seq=3,
+                iter_first=3,
+            )
+            r1 = await dec.decode(f1)
+            assert r1[0].all_token_ids == [10, 11, 12]
+
+            f2 = wire_codec.encode_frame(
+                [
+                    wire_codec.FrameRow(
+                        handle=1,
+                        seq=0,
+                        tokens=[20, 21, 22],
+                        finish=pb.common_pb2.FINISH_REASON_END_ID,
+                        row_flags=(
+                            wire_codec.ROW_FLAG_SEQ_FINAL
+                            | wire_codec.ROW_FLAG_REQUEST_DONE
+                            | wire_codec.ROW_FLAG_HAS_LOGPROBS
+                            | wire_codec.ROW_FLAG_HAS_CUM_LOGPROB
+                        ),
+                        replace_from=1,
+                        cum_logprob=-0.9,
+                        lp_sampled=[-0.2, -0.2, -0.1],
+                    )
+                ],
+                frame_seq=4,
+                iter_first=4,
+            )
+            r2 = await dec.decode(f2)
+            assert r2[0].all_token_ids == [10, 20, 21, 22]
+            assert r2[0].cum_logprob == pytest.approx(-0.9)
+
+            # 3) Fragmented PromptLogprobs (has_more=True -> False) + fragmented TimeBreakdown
+            #    + streaming append-only RowExtra.tensors[]
+            plp_part1 = pb.output_pb2.PromptLogprobs(
+                start=0,
+                count=2,
+                ids=struct.pack("<2i", 10, 11),
+                sampled=struct.pack("<2f", -0.5, -0.6),
+                has_more=True,
+            )
+            plp_part2 = pb.output_pb2.PromptLogprobs(
+                start=2,
+                count=1,
+                ids=struct.pack("<1i", 12),
+                sampled=struct.pack("<1f", -0.7),
+                has_more=False,
+            )
+            tb_part1 = pb.output_pb2.TimeBreakdown(
+                steps=[pb.output_pb2.StepTiming(iter=1, token_us=100)],
+                steps_offset=0,
+                has_more=True,
+            )
+            tb_part2 = pb.output_pb2.TimeBreakdown(
+                steps=[pb.output_pb2.StepTiming(iter=2, token_us=200)],
+                ctx_gpu_forward_ms=1.5,
+                steps_offset=1,
+                has_more=False,
+            )
+
+            gen_raw = struct.pack("<6f", 1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+            blob_loc = await blobs.upload_blob(gen_raw)
+            fa = wire_codec.encode_frame(
+                [
+                    wire_codec.FrameRow(
+                        handle=2,
+                        seq=0,
+                        tokens=[10],
+                        row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                        extra=pb.output_pb2.RowExtra(
+                            prompt_info=pb.output_pb2.PromptInfo(
+                                engine_request_id=200,
+                                prompt_len=3,
+                                max_tokens=10,
+                                prompt_logprobs=plp_part1,
+                            ),
+                            final_info=pb.output_pb2.FinalInfo(time_breakdown=tb_part1),
+                            tensors=[
+                                pb.output_pb2.OutputTensor(
+                                    kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                                    token_range=pb.common_pb2.TokenRange(begin=0, end=1),
+                                    ref=pb.common_pb2.TensorRef(
+                                        dtype=pb.common_pb2.DTYPE_F32,
+                                        shape=[1, 3],
+                                        blob=pb.common_pb2.BlobLocation(
+                                            blob_id=blob_loc.blob_id, size=12
+                                        ),
+                                    ),
+                                )
+                            ],
+                        ),
+                    )
+                ],
+                frame_seq=5,
+                iter_first=5,
+            )
+            ra = await dec.decode(fa)
+            assert ra[0].prompt_logprobs is None
+            assert ra[0].time_breakdown is None
+            assert len(ra[0].tensors) == 1
+            assert encode_tensor_raw(ra[0].tensors[0][4]) == (
+                pb.common_pb2.DTYPE_F32,
+                [1, 3],
+                gen_raw[:12],
+            )
+
+            fb = wire_codec.encode_frame(
+                [
+                    wire_codec.FrameRow(
+                        handle=2,
+                        seq=0,
+                        tokens=[11],
+                        finish=pb.common_pb2.FINISH_REASON_END_ID,
+                        row_flags=(
+                            wire_codec.ROW_FLAG_SEQ_FINAL
+                            | wire_codec.ROW_FLAG_REQUEST_DONE
+                            | wire_codec.ROW_FLAG_HAS_EXTRA
+                        ),
+                        extra=pb.output_pb2.RowExtra(
+                            prompt_info=pb.output_pb2.PromptInfo(prompt_logprobs=plp_part2),
+                            final_info=pb.output_pb2.FinalInfo(time_breakdown=tb_part2),
+                            tensors=[
+                                pb.output_pb2.OutputTensor(
+                                    kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                                    token_range=pb.common_pb2.TokenRange(begin=1, end=2),
+                                )
+                            ],
+                        ),
+                    )
+                ],
+                frame_seq=6,
+                iter_first=6,
+            )
+            rb = await dec.decode(fb)
+            assert rb[0].prompt_logprobs is not None
+            assert rb[0].prompt_logprobs.ids == [10, 11, 12]
+            assert rb[0].time_breakdown is not None
+            assert [s.iter for s in rb[0].time_breakdown.steps] == [1, 2]
+            assert rb[0].time_breakdown.ctx_gpu_forward_ms == pytest.approx(1.5)
+            assert encode_tensor_raw(rb[0].tensors[0][4]) == (
+                pb.common_pb2.DTYPE_F32,
+                [1, 3],
+                gen_raw[12:24],
+            )
+
+            # 4) PromptLogprobs via Blob payload_ref preserving outer has_more=True
+            inner_part1 = pb.output_pb2.PromptLogprobs(
+                start=0,
+                count=2,
+                ids=struct.pack("<2i", 20, 21),
+                sampled=struct.pack("<2f", -0.1, -0.2),
+                has_more=False,
+            )
+            blob_part1 = await blobs.upload_blob(inner_part1.SerializeToString())
+            fc1 = wire_codec.encode_frame(
+                [
+                    wire_codec.FrameRow(
+                        handle=7,
+                        seq=0,
+                        tokens=[10],
+                        row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                        extra=pb.output_pb2.RowExtra(
+                            prompt_info=pb.output_pb2.PromptInfo(
+                                prompt_logprobs=pb.output_pb2.PromptLogprobs(
+                                    start=0,
+                                    count=2,
+                                    blob=blob_part1,
+                                    has_more=True,
+                                )
+                            )
+                        ),
+                    )
+                ],
+                frame_seq=7,
+                iter_first=7,
+            )
+            rc1 = await dec.decode(fc1)
+            assert rc1[0].prompt_logprobs is None
+
+            fc2 = wire_codec.encode_frame(
+                [
+                    wire_codec.FrameRow(
+                        handle=7,
+                        seq=0,
+                        tokens=[2],
+                        finish=pb.common_pb2.FINISH_REASON_END_ID,
+                        row_flags=(
+                            wire_codec.ROW_FLAG_SEQ_FINAL
+                            | wire_codec.ROW_FLAG_REQUEST_DONE
+                            | wire_codec.ROW_FLAG_HAS_EXTRA
+                        ),
+                        extra=pb.output_pb2.RowExtra(
+                            prompt_info=pb.output_pb2.PromptInfo(
+                                prompt_logprobs=pb.output_pb2.PromptLogprobs(
+                                    start=2,
+                                    count=1,
+                                    ids=struct.pack("<1i", 22),
+                                    sampled=struct.pack("<1f", -0.3),
+                                    has_more=False,
+                                )
+                            )
+                        ),
+                    )
+                ],
+                frame_seq=8,
+                iter_first=8,
+            )
+            rc2 = await dec.decode(fc2)
+            assert rc2[0].prompt_logprobs is not None
+            assert rc2[0].prompt_logprobs.ids == [20, 21, 22]
+        finally:
+            await channel.close()
+            await srv.stop()
+
+    asyncio.run(_run())
+
+
+# ============================================================================
+# 4. SessionClient: same-turn batching, O1 Ack, Progress, CancelBatch,
+#    Notices, Disconnect synthesis, Blob release, Oversize & Close guards
+# ============================================================================
+
+
+def test_session_client_batching_o1_ack_progress_cancel_and_notices() -> None:
+    async def _run() -> None:
+        srv = MockEngineGrpcServer()
+        srv.reject_handles[2] = pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_OVERLOADED,
+            retry_scope=pb.common_pb2.RETRY_SCOPE_SAME_REQUEST,
+            field="sampling.num_sequences",
+            message="queue full",
+        )
+        endpoint = await srv.start()
+        channel = grpc.aio.insecure_channel(endpoint)
+        try:
+            notices_seen: list[ProtoMessage] = []
+            lora_deltas: list[ProtoMessage] = []
+            iter_stats_seen: list[ProtoMessage] = []
+
+            sess = SessionClient(
+                channel,
+                endpoint=endpoint,
+                want_iteration_stats=True,
+                on_notice=notices_seen.append,
+                on_lora_set_changed=lora_deltas.append,
+                on_iteration_stats=iter_stats_seen.append,
+            )
+            st = await sess.open()
+            assert st.session_id >= 100
+            assert st.version_major == pb.PROTOCOL_MAJOR
+
+            # Submit 3 requests in the same event-loop turn -> coalesced into ONE SubmitBatch
+            s1 = sess.submit(
+                pb.request_pb2.Request(
+                    handle=1,
+                    prompt_tokens=[10],
+                    streaming=True,
+                    stop=pb.request_pb2.StopParams(end_id=2),
+                )
+            )
+            s2 = sess.submit(
+                pb.request_pb2.Request(
+                    handle=2,
+                    prompt_tokens=[10],
+                    streaming=True,
+                    stop=pb.request_pb2.StopParams(end_id=2),
+                )
+            )
+            s3 = sess.submit(
+                pb.request_pb2.Request(
+                    handle=3,
+                    prompt_tokens=[10],
+                    streaming=False,
+                    stop=pb.request_pb2.StopParams(end_id=2),
+                )
+            )
+
+            with pytest.raises(EngineRequestError) as exc_info:
+                await s2.wait_accepted()
+            assert exc_info.value.code == pb.common_pb2.ERROR_CODE_OVERLOADED
+            assert exc_info.value.http_status == HTTPStatus.SERVICE_UNAVAILABLE
+            assert exc_info.value.retry_scope == pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
+            assert exc_info.value.field == "sampling.num_sequences"
+
+            rows1 = [row async for row in s1]
+            rows3 = [row async for row in s3]
+            assert rows1[-1].all_token_ids == [10, 11, 12, 2]
+            assert rows3[-1].all_token_ids == [10, 11, 12, 2]
+            assert len(srv.received_batches) == 1
+            assert [r.handle for r in srv.received_batches[0].requests] == [1, 2, 3]
+
+            # Progress feedback arrives via frame count or timer fallback
+            await asyncio.sleep(0.25)
+            assert srv.received_progress
+            assert max(srv.received_progress) >= sess.consumed_frame_seq
+
+            # CancelBatch on a slow streaming request
+            async def slow_handler(req, ack, send_msg, _frame_seq_ref):
+                if ack is not None:
+                    await send_msg(pb.session_pb2.ServerMessage(submit_ack=ack))
+                await asyncio.sleep(5.0)
+
+            srv.custom_request_handler = slow_handler
+            s4 = sess.submit(
+                pb.request_pb2.Request(
+                    handle=4,
+                    prompt_tokens=[10],
+                    streaming=True,
+                    stop=pb.request_pb2.StopParams(end_id=2),
+                )
+            )
+            await s4.wait_accepted()
+            s4.cancel(reason=pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED)
+            rows4 = [row async for row in s4]
+            assert rows4[-1].finish == pb.common_pb2.FINISH_REASON_CANCELLED
+            assert len(srv.received_cancels) == 1
+
+            # Notices: LoraSetChanged, IterationStats, CAPABILITIES_CHANGED, DRAINING -> reconnect
+            async def notice_handler(req, ack, send_msg, frame_seq_ref):
+                if ack is not None:
+                    await send_msg(pb.session_pb2.ServerMessage(submit_ack=ack))
+                await send_msg(
+                    pb.session_pb2.ServerMessage(
+                        lora_set_changed=pb.common_pb2.LoraSetChanged(
+                            added=[
+                                pb.common_pb2.LoraAdapterInfo(
+                                    adapter_id=55, name="dyn_lora", path="/tmp/dyn"
+                                )
+                            ]
+                        )
+                    )
+                )
+                await send_msg(
+                    pb.session_pb2.ServerMessage(
+                        iteration_stats=pb.stats_pb2.IterationStats(iter=77, num_active_requests=1)
+                    )
+                )
+                new_caps = make_full_capabilities(max_num_sequences=2)
+                await send_msg(
+                    pb.session_pb2.ServerMessage(
+                        notice=pb.session_pb2.SessionNotice(
+                            kind=pb.session_pb2.SESSION_NOTICE_KIND_CAPABILITIES_CHANGED,
+                            capabilities=new_caps,
+                            message="updated",
+                        )
+                    )
+                )
+                await send_msg(
+                    pb.session_pb2.ServerMessage(
+                        notice=pb.session_pb2.SessionNotice(
+                            kind=pb.session_pb2.SESSION_NOTICE_KIND_DRAINING,
+                            message="shutting down",
+                        )
+                    )
+                )
+                frame_seq_ref[0] += 1
+                row = wire_codec.FrameRow(
+                    handle=req.handle,
+                    seq=0,
+                    tokens=[10, 2],
+                    finish=pb.common_pb2.FINISH_REASON_END_ID,
+                    row_flags=(
+                        wire_codec.ROW_FLAG_FIRST_ROW
+                        | wire_codec.ROW_FLAG_SEQ_FINAL
+                        | wire_codec.ROW_FLAG_REQUEST_DONE
+                    ),
+                )
+                await send_msg(
+                    pb.session_pb2.ServerMessage(
+                        frame=wire_codec.encode_frame(
+                            [row], frame_seq=frame_seq_ref[0], iter_first=1
+                        )
+                    )
+                )
+
+            srv.custom_request_handler = notice_handler
+            s5 = sess.submit(
+                pb.request_pb2.Request(
+                    handle=5, prompt_tokens=[10], stop=pb.request_pb2.StopParams(end_id=2)
+                )
+            )
+            rows5 = [r async for r in s5]
+            assert rows5[-1].all_token_ids == [10, 2]
+            assert len(lora_deltas) == 1
+            assert len(iter_stats_seen) == 1 and iter_stats_seen[0].iter == 77
+            assert sess.draining is True
+            assert sess.capabilities.capabilities.sampling.max_num_sequences == 2
+            assert len(notices_seen) == 2
+
+            with pytest.raises(EngineRequestError) as drain_exc:
+                sess.submit(
+                    pb.request_pb2.Request(
+                        handle=6, prompt_tokens=[10], stop=pb.request_pb2.StopParams(end_id=2)
+                    )
+                )
+            assert drain_exc.value.code == pb.common_pb2.ERROR_CODE_DRAINING
+            assert drain_exc.value.http_status == HTTPStatus.SERVICE_UNAVAILABLE
+
+            srv.custom_request_handler = None
+            st2 = await sess.reconnect()
+            assert st2.session_id > st.session_id
+            assert sess.draining is False
+            await sess.close()
+        finally:
+            await channel.close()
+            await srv.stop()
+
+    asyncio.run(_run())
+
+
+def test_session_disconnect_batch_splitting_blob_release_and_oversize_guard() -> None:
+    async def _run() -> None:
+        # 1) Disconnect synthesizes SLOW_CONSUMER + RETRY_SCOPE_FROM_PREFILL for GENERATION_ONLY
+        srv_disc = MockEngineGrpcServer()
+        srv_disc.disconnect_mode = "slow_consumer"
+        ep_disc = await srv_disc.start()
+        ch_disc = grpc.aio.insecure_channel(ep_disc)
+        try:
+            sess = SessionClient(ch_disc, endpoint=ep_disc)
+            await sess.open()
+            kv = pb.disagg_pb2.KvHandoff(
+                disagg_request_id=555,
+                schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+                first_gen_tokens=[10],
+            )
+            req = pb.request_pb2.Request(
+                handle=10,
+                prompt_tokens=[10],
+                phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+                stop=pb.request_pb2.StopParams(end_id=2),
+                disagg=pb.request_pb2.DisaggParams(
+                    request_id=555,
+                    schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+                    handoff=wire_codec.sign_handoff(kv),
+                ),
+            )
+            stream = sess.submit(req)
+            with pytest.raises(EngineRequestError) as exc_info:
+                await stream.wait_accepted()
+            assert exc_info.value.code == pb.common_pb2.ERROR_CODE_SLOW_CONSUMER
+            assert exc_info.value.retry_scope == pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
+            assert exc_info.value.http_status == HTTPStatus.SERVICE_UNAVAILABLE
+            await sess.close()
+        finally:
+            await ch_disc.close()
+            await srv_disc.stop()
+
+        # 2) SubmitBatch splitting by max_submit_batch + ReleaseBlobs on REQUEST_DONE
+        limits = pb.session_pb2.SessionLimits(
+            max_rows_per_frame=64,
+            max_frame_bytes=4 << 20,
+            max_inflight_requests=64,
+            max_submit_batch=2,
+            max_submit_bytes=4 << 20,
+            max_request_bytes=1 << 20,
+            progress_interval_frames=16,
+            progress_interval_ms=200,
+        )
+        srv = MockEngineGrpcServer(limits=limits)
+        ep = await srv.start()
+        ch = grpc.aio.insecure_channel(ep)
+        try:
+            sess = SessionClient(ch, endpoint=ep)
+            await sess.open()
+            streams = [
+                sess.submit(
+                    pb.request_pb2.Request(
+                        handle=i + 1,
+                        prompt_tokens=[10],
+                        stop=pb.request_pb2.StopParams(end_id=2),
+                    )
+                )
+                for i in range(5)
+            ]
+            for s in streams:
+                rows = [r async for r in s]
+                assert rows[-1].finish == pb.common_pb2.FINISH_REASON_END_ID
+            assert [len(b.requests) for b in srv.received_batches] == [2, 2, 1]
+
+            # Remote output blob triggers fire-and-forget ReleaseBlobs on REQUEST_DONE
+            blob_payload = struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)
+            blob_id = srv._next_blob_id
+            srv._next_blob_id += 1
+            srv.blobs[blob_id] = blob_payload
+
+            async def remote_blob_handler(req, ack, send_msg, frame_seq_ref):
+                frame_seq_ref[0] += 1
+                extra = pb.output_pb2.RowExtra(
+                    tensors=[
+                        pb.output_pb2.OutputTensor(
+                            kind=pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS,
+                            token_range=pb.common_pb2.TokenRange(begin=0, end=1),
+                            ref=pb.common_pb2.TensorRef(
+                                dtype=pb.common_pb2.DTYPE_F32,
+                                shape=[1, 4],
+                                blob=pb.common_pb2.BlobLocation(
+                                    blob_id=blob_id, size=len(blob_payload)
+                                ),
+                            ),
+                        )
+                    ]
+                )
+                row = wire_codec.FrameRow(
+                    handle=req.handle,
+                    seq=0,
+                    tokens=[10],
+                    finish=pb.common_pb2.FINISH_REASON_END_ID,
+                    row_flags=(
+                        wire_codec.ROW_FLAG_FIRST_ROW
+                        | wire_codec.ROW_FLAG_SEQ_FINAL
+                        | wire_codec.ROW_FLAG_REQUEST_DONE
+                        | wire_codec.ROW_FLAG_HAS_EXTRA
+                    ),
+                    extra=extra,
+                )
+                acks = [ack] if ack is not None else []
+                frame = wire_codec.encode_frame(
+                    [row], frame_seq=frame_seq_ref[0], iter_first=1, acks=acks
+                )
+                await send_msg(pb.session_pb2.ServerMessage(frame=frame))
+
+            srv.custom_request_handler = remote_blob_handler
+            s_blob = sess.submit(
+                pb.request_pb2.Request(
+                    handle=42,
+                    prompt_tokens=[1, 10],
+                    streaming=True,
+                    stop=pb.request_pb2.StopParams(end_id=2),
+                )
+            )
+            rows_blob = [row async for row in s_blob]
+            assert len(rows_blob) == 1 and rows_blob[0].is_request_done is True
+            for _ in range(50):
+                if srv.released_blobs_calls:
+                    break
+                await asyncio.sleep(0.01)
+            assert len(srv.released_blobs_calls) == 1
+            assert list(srv.released_blobs_calls[0].handles) == [42]
+            assert srv.released_blobs_calls[0].session_id == sess.session_id
+            await sess.close()
+        finally:
+            await ch.close()
+            await srv.stop()
+
+        # 3) Oversize request guard + close() flushes CancelBatch(all=True, SHUTDOWN) without racing
+        class _DummyChannel:
+            def stream_stream(self, *_a: object, **_kw: object) -> object:
+                return lambda *_args, **_kwargs: None
+
+            def unary_unary(self, *_a: object, **_kw: object) -> object:
+                return lambda *_args, **_kwargs: None
+
+            def unary_stream(self, *_a: object, **_kw: object) -> object:
+                return lambda *_args, **_kwargs: None
+
+            def stream_unary(self, *_a: object, **_kw: object) -> object:
+                return lambda *_args, **_kwargs: None
+
+        sc = SessionClient(_DummyChannel(), endpoint="127.0.0.1:0")  # type: ignore[arg-type]
+        sc._connected = True
+        sc._state = SessionState(
+            session_id=1,
+            version_major=1,
+            version_minor=1,
+            limits=pb.session_pb2.SessionLimits(max_submit_bytes=64, max_submit_batch=4),
+            host_clock_ns=0,
+        )
+        big_req = pb.request_pb2.Request(
+            handle=1, prompt_tokens=list(range(200)), stop=pb.request_pb2.StopParams(end_id=2)
+        )
+        with pytest.raises(ValueError, match="max_submit_bytes"):
+            sc.submit(big_req, validate=False)
+        assert sc.inflight_count == 0
+
+        sc._flush_event = asyncio.Event()
+        writes: list[ProtoMessage] = []
+        entered_first_write = asyncio.Event()
+        release_first_write = asyncio.Event()
+
+        class _FakeCall:
+            async def write(self, msg: ProtoMessage) -> None:
+                writes.append(msg)
+                if len(writes) == 1:
+                    entered_first_write.set()
+                    await release_first_write.wait()
+
+            async def done_writing(self) -> None:
+                return None
+
+            def cancel(self) -> None:
+                return None
+
+        sc._call = _FakeCall()
+        inflight_stream = RequestStream(sc, 2, pb.common_pb2.PHASE_AGGREGATED)
+        sc._inflight[2] = inflight_stream
+        sc._pending_cancels.append((1, pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED))
+        sc._flush_event.set()
+        sc._writer_task = asyncio.create_task(sc._writer_loop())
+        await asyncio.wait_for(entered_first_write.wait(), timeout=2.0)
+
+        close_task = asyncio.create_task(sc.close(cancel_inflight=True))
+        await asyncio.sleep(0.02)
+        release_first_write.set()
+        await asyncio.wait_for(close_task, timeout=2.0)
+        with pytest.raises(EngineRequestError):
+            await inflight_stream.wait_accepted()
+
+        cancel_batches = [
+            m.cancel_batch for m in writes if m.WhichOneof("payload") == "cancel_batch"
+        ]
+        assert any(
+            cb.all and cb.all_reason == pb.common_pb2.CANCEL_REASON_SHUTDOWN
+            for cb in cancel_batches
+        )
+
+    asyncio.run(_run())
+
+
+# ============================================================================
+# 5. Real PR-1 EngineGrpcServer loopback (Python & C++ nanobind when available)
+# ============================================================================
+
+
+@pytest.mark.parametrize("server_impl", ["python", "cpp"])
+def test_client_loopback_against_real_engine_grpc_server(server_impl: str) -> None:
+    if server_impl == "cpp" and not is_native_available():
+        pytest.skip("Native C++ engine_service extension not built in this environment")
+
+    gconf = _load_engine_server_conftest()
+    FakeLLM = gconf.FakeLLM
+    FakeOutput = gconf.FakeOutput
+    FakeRequestHandle = gconf.FakeRequestHandle
+    FakeResult = gconf.FakeResult
+
+    async def _run() -> None:
+        llm = FakeLLM()
+
+        def _handler(inputs: object, **_kwargs: object) -> object:
+            assert isinstance(inputs, dict)
+            prompt = list(inputs["prompt_token_ids"])
+            return FakeRequestHandle(
+                [
+                    FakeResult(
+                        prompt_token_ids=prompt,
+                        outputs=[
+                            FakeOutput(
+                                index=0,
+                                token_ids=[10],
+                                cumulative_logprob=-0.25,
+                                logprobs=[{10: -0.25}],
+                            )
+                        ],
+                        iter=1,
+                        decoding_iter=1,
+                        avg_decoded_tokens_per_iter=1.0,
+                    ),
+                    FakeResult(
+                        prompt_token_ids=prompt,
+                        outputs=[
+                            FakeOutput(
+                                index=0,
+                                token_ids=[10, 11, 2],
+                                finish_reason="stop",
+                                cumulative_logprob=-0.6,
+                                logprobs=[{10: -0.25}, {11: -0.25}, {2: -0.1}],
+                            )
+                        ],
+                        finished=True,
+                        iter=2,
+                        decoding_iter=2,
+                        avg_decoded_tokens_per_iter=1.5,
+                    ),
+                ]
+            )
+
+        llm.custom_handler = _handler
+
+        server = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            model="loopback-model",
+            server_impl=server_impl,
+            admin_capabilities={"memory_status": True, "memory_report": True},
+            health_check_interval_s=0,
+        )
+        await server.start()
+        channel = grpc.aio.insecure_channel(server.address)
+        try:
+            ctl = ControlClient(channel, timeout=5.0)
+            assert await ctl.is_grpc_ready() is True
+            info = await ctl.get_info()
+            assert info.capabilities.model.name == "loopback-model"
+
+            sess = SessionClient(channel, endpoint=server.address)
+            st = await sess.open()
+            assert st.session_id > 0
+
+            req = pb.request_pb2.Request(
+                handle=1,
+                request_id="real-loopback-1",
+                prompt_tokens=[1, 10],
+                streaming=True,
+                stop=pb.request_pb2.StopParams(end_id=2, max_tokens=8),
+                output=pb.request_pb2.OutputOptions(
+                    logprobs=1,
+                    metrics=pb.request_pb2.MetricsRequest(decoding_stats=True),
+                ),
+            )
+            stream = sess.submit(req)
+            rows = [r async for r in stream]
+            assert len(rows) >= 1
+            assert rows[-1].all_token_ids == [10, 11, 2]
+            assert rows[-1].finish == pb.common_pb2.FINISH_REASON_END_ID
+            assert rows[-1].has_logprobs is True
+            assert rows[-1].has_cum_logprob is True
+            assert rows[-1].cum_logprob == pytest.approx(-0.6)
+            assert rows[-1].avg_decoded_tokens_per_iter == pytest.approx(1.5)
+            await sess.close()
+        finally:
+            await channel.close()
+            await server.stop(grace=1.0)
+
+    asyncio.run(_run())
