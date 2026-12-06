@@ -46,7 +46,7 @@ if TYPE_CHECKING:
 # the grid and the slots beyond exit before their mainloop).
 _SPLIT_PLAN_MAX_REQUESTS = 1024
 # CuteDSLNVMlaDecodeBlackwellRunner._MAX_SPLIT_KV: the largest grid any tactic uses.
-_SPLIT_PLAN_MAX_SPLIT = 32
+_SPLIT_PLAN_MAX_SPLIT = 64
 # mma_qk_tiler N of every tactic: the KV tile a split is made of.
 _SPLIT_PLAN_KV_TILE = 128
 # Shortest piece worth its partial-output write and reduction read.
@@ -166,17 +166,18 @@ def launch_mla_split_kv_plan(
             or not tensor.is_cuda
         ):
             raise ValueError(f"{name} must be a contiguous CUDA int32 vector of >= {num_requests}")
+    max_split = max(max_split, 1)
     _mla_split_kv_plan_kernel[(1,)](
         cache_seqs,
         plan,
         num_requests,
         max(rows_per_request, 1),
         max(wave_clusters, 1),
-        max(max_split, 1),
+        max_split,
         KV_TILE=_SPLIT_PLAN_KV_TILE,
         MIN_TILES=_SPLIT_PLAN_MIN_TILES,
         PIECE_COST=_SPLIT_PLAN_PIECE_COST_TILES,
-        MAX_PIECES=_SPLIT_PLAN_MAX_SPLIT,
+        MAX_PIECES=min(max_split, _SPLIT_PLAN_MAX_SPLIT),
         BLOCK=_SPLIT_PLAN_MAX_REQUESTS,
         num_warps=4,
     )
@@ -722,7 +723,9 @@ class CuteDslMlaFmha(PhasedFmha):
         # dynamic dim as a float32 ``torch.rand`` tensor while profiling, i.e.
         # 4x the int8 byte count, which may cause OOM.
         required_workspace_numel = math.ceil(
-            self._required_workspace_size(num_heads, seq_len_q, d_latent, meta.max_num_requests)
+            self._required_workspace_size(
+                num_heads, seq_len_q, d_latent, meta.max_num_requests, kernel_dtype
+            )
             / params.workspace.element_size()
         )
         workspace = params.workspace[:required_workspace_numel]
@@ -732,7 +735,7 @@ class CuteDslMlaFmha(PhasedFmha):
             softmax_scale, output_scale = self._get_fp8_scales(q, params.fwd)
 
         block_split_kvs = self._split_kv_plan(
-            meta, cache_seqs_base, batch_size, seq_len_q, num_heads
+            meta, cache_seqs_base, batch_size, seq_len_q, num_heads, kernel_dtype
         )
         output_view = output.view(batch_size, seq_len_q, num_heads, d_latent)
 
@@ -840,10 +843,11 @@ class CuteDslMlaFmha(PhasedFmha):
         batch_size: int,
         seq_len_q: int,
         num_heads: int,
+        kernel_dtype: torch.dtype,
     ) -> Optional[torch.Tensor]:
         """This step's per-request split-KV counts, planned once per step.
 
-        The plan depends only on the step's KV lengths and the decode geometry,
+        The plan depends on the step's KV lengths, decode geometry and split cap,
         so the first CuTe DSL MLA layer of a step launches it and the others
         reuse it (``_invalidate_mla_scheduler_buffers`` resets the key when the
         lengths change). None (uniform split) when it cannot be planned here.
@@ -864,7 +868,19 @@ class CuteDslMlaFmha(PhasedFmha):
         runner = CuteDSLNVMlaDecodeBlackwellRunner
         rows_per_request = runner.get_num_q_tiles(num_heads, seq_len_q)
         wave_clusters = max(runner._get_max_active_blocks() // runner._CLUSTER_SHAPE_MNK[0], 1)
-        key = (batch_size, rows_per_request, wave_clusters, cache_seqs.data_ptr(), plan.data_ptr())
+        max_split = (
+            runner._MAX_SPLIT_KV
+            if kernel_dtype == torch.float8_e4m3fn and batch_size * rows_per_request == 1
+            else runner._MULTI_ROW_MAX_SPLIT_KV
+        )
+        key = (
+            batch_size,
+            rows_per_request,
+            wave_clusters,
+            max_split,
+            cache_seqs.data_ptr(),
+            plan.data_ptr(),
+        )
         if getattr(meta, "_cute_dsl_mla_split_plan_key", None) != key:
             launch_mla_split_kv_plan(
                 cache_seqs,
@@ -872,6 +888,7 @@ class CuteDslMlaFmha(PhasedFmha):
                 num_requests=batch_size,
                 rows_per_request=rows_per_request,
                 wave_clusters=wave_clusters,
+                max_split=max_split,
             )
             meta._cute_dsl_mla_split_plan_key = key
         return plan[:batch_size]
@@ -904,6 +921,7 @@ class CuteDslMlaFmha(PhasedFmha):
         seq_len_q: int,
         kv_lora_rank: int,
         max_num_requests: int,
+        kernel_dtype: Optional[torch.dtype],
     ) -> int:
         """Bytes this kernel owns at the FRONT of the shared attention workspace."""
         import cutlass
@@ -912,12 +930,19 @@ class CuteDslMlaFmha(PhasedFmha):
             CuteDSLNVMlaDecodeBlackwellRunner,
         )
 
-        return CuteDSLNVMlaDecodeBlackwellRunner.get_max_padded_workspace_size(
+        runner = CuteDSLNVMlaDecodeBlackwellRunner
+        max_split_kv = (
+            runner._MULTI_ROW_MAX_SPLIT_KV
+            if kernel_dtype in (torch.float16, torch.bfloat16)
+            else runner._MAX_SPLIT_KV
+        )
+        return runner.get_max_padded_workspace_size(
             num_heads,
             seq_len_q,
             kv_lora_rank,
             max_num_requests,
             cutlass.Float32,
+            max_split_kv=max_split_kv,
         )
 
     def prepare_workspace(
@@ -934,6 +959,7 @@ class CuteDslMlaFmha(PhasedFmha):
             q.shape[0] // metadata.num_generations,
             self.attn.kv_lora_rank,
             metadata.max_num_requests,
+            self._get_kernel_dtype(self.attn, q),
         )
         current_workspace_size = workspace.numel() * workspace.element_size()
         if current_workspace_size < required_workspace_size:
