@@ -123,6 +123,7 @@ from .dwdp import DwdpManager
 from .engine.model_setup import DYNAMO_RECOMPILE_LIMIT
 from .error_classification import ErrorBudget
 from .executor_request_queue import (PREFIX_LOAD_COMPLETION_REQUEST_ID,
+                                     REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID,
                                      ExecutorRequestQueue,
                                      RequestAdmissionState, RequestQueueItem)
 from .gpu_keepalive import GpuKeepalive
@@ -10364,7 +10365,8 @@ class PyExecutor:
             waiting_queue: WaitingQueue,
             total_num_live_requests: int,
             new_requests_hint: Optional[int] = None,
-            pending_request_id_releases: bool = False) -> None:
+            pending_request_id_releases: bool = False,
+            request_id_vote_needed: bool = False) -> None:
         """Fetch requests from request_queue and enqueue to waiting_queue.
 
         Args:
@@ -10383,6 +10385,8 @@ class PyExecutor:
                 probe path unchanged.
             pending_request_id_releases: Whether an ID retirement needs an
                 additional executor pass before an otherwise idle fetch.
+            request_id_vote_needed: Whether rank zero requests a retirement
+                exchange in this broadcast slot.
         """
         if (not self.enable_attention_dp
                 and getattr(self, "enable_iter_perf_stats", False)
@@ -10423,6 +10427,12 @@ class PyExecutor:
                 and not self.is_shutdown
                 and not self._has_pending_connector_transfers()
                 and not pending_retirement and not pending_request_id_releases)
+        ray_transport = (self._disable_mpi and not self.enable_attention_dp
+                         and self.dist.world_size > 1)
+        coordinate_ray_idle = (
+            ray_transport and not self.dist.has_pp
+            and not (self._benchmark_sweep and self.is_benchmark_disagg)
+            and self.dist.supports_single_round_broadcast)
         # Only trust the hint on the busy path; `idle`, `control_pending` and
         # the hint are identical on all ranks, so every rank takes the same
         # branch. A connector delivers prefix-load completions through this
@@ -10472,6 +10482,10 @@ class PyExecutor:
                     seconds=_BENCHMARK_STAGE_STALL_WARN_SECONDS / 2)
                 timeout = wake if timeout is None else min(timeout, wake)
 
+        if (coordinate_ray_idle and idle
+                and not self.request_broadcaster.prefer_cpu_next):
+            timeout = datetime.timedelta(0)
+
         # Fetch requests from rank 0
         new_requests = []
         if control_pending:
@@ -10514,6 +10528,10 @@ class PyExecutor:
                     RequestQueueItem(PREFIX_LOAD_COMPLETION_REQUEST_ID,
                                      finished_prefix_load_ids=completed))
 
+        if self.dist.rank == 0 and request_id_vote_needed:
+            new_requests.insert(
+                0, RequestQueueItem(REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID))
+
         first_token_timer = getattr(self, "_first_token_timer", None)
         if first_token_timer is not None:
             first_token_timer.observe(self.active_requests, time.monotonic())
@@ -10528,16 +10546,20 @@ class PyExecutor:
         # prefer_cpu=idle: on the idle path non-root ranks park in the probe
         # for as long as rank 0 blocks on the queue (up to 20 min) -- that
         # wait must not hold a spinning NCCL kernel under the 600 s watchdog.
-        # The transport choice must be identical on every rank, so `idle` has
-        # to be too: it follows the all-rank live-request count and the
-        # replicated waiting queue.
+        # ADP's all-rank live-request count keeps its idle choice identical;
+        # non-ADP Ray instead shares the next transport in the broadcast.
         # A benchmark schedule keeps the CPU transport throughout: without
         # attention DP, a rank that retires a timed-out request alone reaches
         # `idle` first, and the stage-vote request must still reach every rank.
         broadcast_kwargs = {
             "prefer_cpu":
+            self.request_broadcaster.prefer_cpu_next if coordinate_ray_idle else
             idle or (self._benchmark_sweep and self.is_benchmark_disagg)
+            or ray_transport
         }
+        if coordinate_ray_idle:
+            broadcast_kwargs["coordinate_idle"] = True
+            broadcast_kwargs["idle_after_fetch"] = idle
         if use_hint and new_requests_hint > 0:
             # Every rank agrees rank 0 holds requests: skip the count probe.
             broadcast_kwargs["known_nonempty"] = True
@@ -11196,8 +11218,9 @@ class PyExecutor:
         replica_retirement_pending = False
         if self.enable_attention_dp:
             if self.dist.pp_size > 1:
-                replica_retirement_pending = self._exchange_pp_request_id_releases(
-                )
+                replica_retirement_pending = bool(
+                    self._pending_pp_request_id_releases
+                    or self._pp_retired_request_ids)
             # NOTE: gather_all_rank_states is called here (before step 3)
             # because _pop_from_waiting_queue needs the rank states
             # from the allgather result. Moving it to step 5 would require an
@@ -11321,15 +11344,10 @@ class PyExecutor:
                      for s in all_rank_states if s.rank == 0), None)
         else:
             if self.dist.world_size > 1:
-                replica_retirement_pending = self._exchange_cp_request_id_releases(
-                )
-                for request_id, parent_id in self._cp_ready_request_id_releases:
-                    if self.dist.rank == 0 or self.gather_all_responses:
-                        self._response_channel.release(request_id)
-                    if self.dist.rank == 0:
-                        self.executor_request_queue.release_request_id(
-                            request_id, parent_id)
-                self._cp_ready_request_id_releases.clear()
+                replica_retirement_pending = bool(
+                    self._pending_request_id_releases
+                    or self._cp_retired_request_ids
+                    or self._cp_ready_request_id_releases)
             total_num_live_requests = len(active_requests)
             total_num_active_requests = total_num_live_requests
             if self.adp_router.exclude_retiring_requests:
@@ -11353,14 +11371,29 @@ class PyExecutor:
             pending_request_id_releases = any(
                 state.num_pending_request_id_releases
                 for state in all_rank_states)
+            request_id_vote_needed = (self.dist.pp_size > 1
+                                      and pending_request_id_releases)
+            if self.dist.pp_size > 1:
+                pending_request_id_releases |= bool(
+                    self._overlap_request_id_holds)
         else:
+            root_has_unfinished_id = (
+                self.dist.world_size > 1 and self.dist.rank == 0
+                and not total_num_live_requests and not len(waiting_queue)
+                and self.executor_request_queue.has_reserved_request_ids())
             pending_request_id_releases = replica_retirement_pending or bool(
-                getattr(self, "_overlap_deferred_request_id_releases", {}))
+                getattr(self, "_overlap_deferred_request_id_releases",
+                        {})) or root_has_unfinished_id or bool(
+                            self._overlap_request_id_holds)
+            request_id_vote_needed = (self.dist.world_size > 1
+                                      and (replica_retirement_pending
+                                           or root_has_unfinished_id))
         self._fetch_and_enqueue_requests(
             waiting_queue,
             total_num_live_requests,
             new_requests_hint=new_requests_hint,
-            pending_request_id_releases=pending_request_id_releases)
+            pending_request_id_releases=pending_request_id_releases,
+            request_id_vote_needed=request_id_vote_needed)
         self._cancel_queued_requests(waiting_queue)
 
         # 2b. GEN slot preemption: resume paused requests, then pause running
@@ -11578,6 +11611,18 @@ class PyExecutor:
                 self._apply_profile_stop_config()
             elif req_item.is_benchmark_stage_vote_request:
                 self._benchmark_stage_vote_pending = True
+            elif req_item.is_request_id_retirement_vote_request:
+                if self.enable_attention_dp:
+                    self._exchange_pp_request_id_releases()
+                else:
+                    self._exchange_cp_request_id_releases()
+                    for request_id, parent_id in self._cp_ready_request_id_releases:
+                        if self.dist.rank == 0 or self.gather_all_responses:
+                            self._response_channel.release(request_id)
+                        if self.dist.rank == 0:
+                            self.executor_request_queue.release_request_id(
+                                request_id, parent_id)
+                    self._cp_ready_request_id_releases.clear()
             else:
                 if req_item.is_normal_request and req_item.id in pending_cancel_ids:
                     cancellation_cutoffs[req_item.id] = len(

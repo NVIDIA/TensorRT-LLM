@@ -28,6 +28,7 @@ PROFILE_STOP_REQUEST_ID = -4
 PREFIX_LOAD_COMPLETION_REQUEST_ID = -5
 # Rank 0 asks every rank to vote on draining the current benchmark stage.
 BENCHMARK_STAGE_VOTE_REQUEST_ID = -6
+REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID = -7
 # Shortest wait between two idle_tick calls in get_from_request_queue.
 _MIN_IDLE_TICK_WAIT_S = 0.001
 
@@ -94,7 +95,8 @@ class RequestQueueItem:
                     or self.is_control_request or self.is_profile_start_request
                     or self.is_profile_stop_request
                     or self.is_prefix_load_completion_request
-                    or self.is_benchmark_stage_vote_request)
+                    or self.is_benchmark_stage_vote_request
+                    or self.is_request_id_retirement_vote_request)
 
     @property
     def is_prefix_load_completion_request(self):
@@ -115,6 +117,10 @@ class RequestQueueItem:
     @property
     def is_benchmark_stage_vote_request(self):
         return self.id == BENCHMARK_STAGE_VOTE_REQUEST_ID
+
+    @property
+    def is_request_id_retirement_vote_request(self):
+        return self.id == REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID
 
 
 class ExecutorRequestQueue:
@@ -712,6 +718,10 @@ class ExecutorRequestQueue:
 
     def get_request_queue_size(self) -> int:
         return self.request_queue.qsize()
+
+    def has_reserved_request_ids(self) -> bool:
+        with self.enqueue_lock:
+            return bool(self._inflight_request_ids)
 
     def get_request_queue(self) -> queue.Queue[RequestQueueItem]:
         return self.request_queue

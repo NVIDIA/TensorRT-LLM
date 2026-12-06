@@ -20,6 +20,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.pp_termination import (
     DisaggPPTerminationHandler,
 )
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
+    REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID,
     ExecutorRequestQueue,
     RequestQueueItem,
 )
@@ -659,6 +660,55 @@ def test_retirement_does_not_skip_batch_wait_with_live_requests(
     assert get_requests.call_args.kwargs["wait_for_batch"] is True
 
 
+@pytest.mark.parametrize("world_size,pp_size", [(2, 1), (4, 4)])
+def test_parallel_fetch_does_not_vote_without_retirement(
+    executor: PyExecutor, world_size: int, pp_size: int
+) -> None:
+    executor.dist.world_size = world_size
+    executor.dist.pp_size = pp_size
+    executor.dist.tp_size = world_size // pp_size
+    executor.dist.allgather = Mock(side_effect=AssertionError("unexpected retirement vote"))
+    executor.executor_request_queue.get_from_request_queue = Mock(return_value=[])
+    executor.request_broadcaster = Mock()
+    executor.request_broadcaster.broadcast.return_value = []
+
+    assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+    executor.dist.allgather.assert_not_called()
+    assert not executor.request_broadcaster.broadcast.call_args.args[0]
+
+
+def test_ray_broadcast_transport_remains_shared_while_owner_is_busy() -> None:
+    root = _make_executor()
+    peer = _make_executor()
+    for rank, engine in enumerate((root, peer)):
+        engine.dist.rank = rank
+        engine.dist.world_size = engine.dist.tp_size = 2
+        engine.dist.supports_single_round_broadcast = True
+        engine._disable_mpi = True
+        engine.kv_cache_transceiver = None
+        engine.request_broadcaster = Mock(prefer_cpu_next=False)
+        engine.request_broadcaster.broadcast.return_value = []
+        engine.executor_request_queue.get_from_request_queue = Mock(return_value=[])
+    peer._overlap_request_id_holds[1] = 1
+
+    for engine in (root, peer):
+        assert engine._fetch_new_requests(engine.waiting_queue, []) == []
+        assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
+    assert root.executor_request_queue.get_from_request_queue.call_args.args[
+        0
+    ] == datetime.timedelta(0)
+    assert root.request_broadcaster.broadcast.call_args.kwargs["idle_after_fetch"] is True
+    assert peer.request_broadcaster.broadcast.call_args.kwargs["idle_after_fetch"] is False
+
+    for engine in (root, peer):
+        engine.request_broadcaster.prefer_cpu_next = True
+        assert engine._fetch_new_requests(engine.waiting_queue, []) == []
+        assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is True
+    assert root.executor_request_queue.get_from_request_queue.call_args.args[
+        0
+    ] == datetime.timedelta(seconds=1200)
+
+
 @pytest.mark.parametrize("tp_size,cp_size", [(2, 1), (1, 2)])
 def test_plain_cp_retains_id_during_peer_resource_update(
     executor: PyExecutor, tp_size: int, cp_size: int
@@ -816,10 +866,19 @@ def test_adp_pipeline_waits_for_downstream_resource_update(executor: PyExecutor)
             + ([None] if engine._overlap_deferred_request_id_releases else [])
             for engine in (executor, downstream)
         ]
+        vote_due = bool(snapshots[0] or executor._pp_retired_request_ids)
         for engine in (executor, downstream):
+            engine.request_broadcaster.broadcast.return_value = (
+                [RequestQueueItem(REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID)] if vote_due else []
+            )
             assert engine._fetch_new_requests(engine.waiting_queue, []) == []
             engine.dist.tp_allreduce.assert_not_called()
             assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
+
+    for engine in (executor, downstream):
+        assert engine._fetch_new_requests(engine.waiting_queue, []) == []
+        assert engine.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is False
+    assert sent == []
 
     def reject_during_update(*_args, **_kwargs) -> None:
         with pytest.raises(ValueError, match="already in use"):
@@ -862,7 +921,9 @@ def test_plain_tp_parked_owner_keeps_fetch_nonidle(executor: PyExecutor) -> None
         engine.dist.tp_size = engine.dist.world_size = 2
         engine.dist.mapping = SimpleNamespace(tp_group=[0, 1], pp_rank=0, cp_rank=0)
         engine.request_broadcaster = Mock()
-        engine.request_broadcaster.broadcast.return_value = []
+        engine.request_broadcaster.broadcast.return_value = [
+            RequestQueueItem(REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID)
+        ]
         engine.executor_request_queue.get_from_request_queue = Mock(return_value=[])
     peer._free_request_resources = Mock()
     peer._release_multimodal_resources = Mock()

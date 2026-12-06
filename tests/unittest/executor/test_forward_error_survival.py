@@ -29,7 +29,11 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import EncoderGroup, MultimodalModelMixin
-from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
+    REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID,
+    ExecutorRequestQueue,
+    RequestQueueItem,
+)
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmRequestState,
     LlmResponse,
@@ -642,7 +646,14 @@ def test_pp_context_microbatch_keeps_id_until_resources_are_updated(
     executor._kv_load_tracker = Mock(enabled=False, begin_step=Mock(return_value=None))
     executor._kv_cache_capacity = 0
     executor.adp_router = SimpleNamespace(exclude_retiring_requests=False)
-    executor._fetch_and_enqueue_requests = Mock()
+
+    def deliver_retirement_vote(*_args, **kwargs):
+        if kwargs["request_id_vote_needed"]:
+            executor._handle_special_queue_items(
+                [RequestQueueItem(REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID)]
+            )
+
+    executor._fetch_and_enqueue_requests = Mock(side_effect=deliver_retirement_vote)
     executor._cancel_queued_requests = Mock()
     executor._pop_from_waiting_queue = Mock(return_value=([], {}))
     executor.should_exclude_last_generation_logits = False
@@ -650,6 +661,7 @@ def test_pp_context_microbatch_keeps_id_until_resources_are_updated(
     executor._num_embeddings = None
     executor.num_fetch_requests = 0
     assert executor._fetch_new_requests(executor.waiting_queue, []) == []
+    assert executor._fetch_and_enqueue_requests.call_args.kwargs["request_id_vote_needed"] is True
     assert request_id not in executor._response_channel.result_wait_queues
     assert executor.executor_request_queue.enqueue_request(new_request()) == request_id
 

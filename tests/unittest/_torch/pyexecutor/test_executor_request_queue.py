@@ -20,8 +20,8 @@ from unittest.mock import Mock, patch
 import pytest
 
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
-    SHUTDOWN_REQUEST_ID, ExecutorRequestQueue, RequestAdmissionState,
-    RequestQueueItem)
+    REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID, SHUTDOWN_REQUEST_ID,
+    ExecutorRequestQueue, RequestAdmissionState, RequestQueueItem)
 from tensorrt_llm._torch.pyexecutor.request_inputs import (ExecutorRequest,
                                                            PythonRequestInputs)
 from tensorrt_llm.bindings.executor import Request, SamplingConfig
@@ -421,8 +421,10 @@ def test_enqueue_request_after_shutdown(executor_queue):
 
 def test_shutdown_releases_parent_and_child_request_ids(integration_queue):
     request_id = 1 << 40
+    assert not integration_queue.has_reserved_request_ids()
     integration_queue.enqueue_request(
         _native_request(request_id, num_return_sequences=2))
+    assert integration_queue.has_reserved_request_ids()
     (child_id, ) = integration_queue.request_queue.get_nowait().child_req_ids
 
     with pytest.raises(RuntimeError, match="before shutdown"):
@@ -434,6 +436,7 @@ def test_shutdown_releases_parent_and_child_request_ids(integration_queue):
         request_id, child_id
     }
     assert integration_queue._inflight_request_ids == set()
+    assert not integration_queue.has_reserved_request_ids()
     assert integration_queue._remaining_request_ids == {}
     assert integration_queue._parent_request_ids == {}
     assert integration_queue._admission_ids == {}
@@ -736,6 +739,7 @@ def test_request_queue_item_special_types():
     normal_req = RequestQueueItem(1, mock_request)
     cancel_req = RequestQueueItem(2, is_canceled_request=True)
     shutdown_req = RequestQueueItem(SHUTDOWN_REQUEST_ID)
+    retirement_vote = RequestQueueItem(REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID)
 
     # Test normal request
     assert normal_req.is_normal_request
@@ -751,6 +755,8 @@ def test_request_queue_item_special_types():
     assert shutdown_req.is_shutdown_request
     assert not shutdown_req.is_canceled_request
     assert not shutdown_req.is_normal_request
+    assert retirement_vote.is_request_id_retirement_vote_request
+    assert not retirement_vote.is_normal_request
 
 
 def test_queue_size_methods(executor_queue):

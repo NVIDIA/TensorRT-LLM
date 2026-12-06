@@ -1199,6 +1199,69 @@ def test_single_round_idle_path_keeps_cpu_probe():
     assert dist.calls == [("broadcast_int64", [0], True)]
 
 
+@pytest.mark.parametrize("sync_clock", [False, True])
+def test_coordinated_ray_broadcast_switches_transport_on_idle_envelope(sync_clock):
+    dist = _SingleRoundDist(rank=0)
+    broadcaster = RequestBroadcaster(dist, MagicMock(), sync_clock=sync_clock)
+    requests = [_make_broadcast_item(1)]
+
+    assert broadcaster.prefer_cpu_next
+    assert broadcaster.broadcast(requests, prefer_cpu=True, coordinate_idle=True) == requests
+    assert dist.calls[0][0] == "broadcast_int64"
+    assert dist.calls[0][-1] is True
+    assert not broadcaster.prefer_cpu_next
+
+    dist.calls.clear()
+    assert broadcaster.broadcast([], prefer_cpu=False, coordinate_idle=True) == []
+    assert dist.calls[0][0] == (
+        "broadcast_or_none_with_header" if sync_clock else "broadcast_or_none"
+    )
+    assert dist.calls[0][1] is None
+    assert not broadcaster.prefer_cpu_next
+
+    dist.calls.clear()
+    assert (
+        broadcaster.broadcast(
+            requests, prefer_cpu=False, coordinate_idle=True, idle_after_fetch=True
+        )
+        == requests
+    )
+    assert dist.calls[0][1] == requests
+    assert not broadcaster.prefer_cpu_next
+
+    dist.calls.clear()
+    assert (
+        broadcaster.broadcast([], prefer_cpu=False, coordinate_idle=True, idle_after_fetch=True)
+        == []
+    )
+    assert dist.calls[0][1] == []
+    assert broadcaster.prefer_cpu_next
+
+    dist.calls.clear()
+    assert broadcaster.broadcast([], prefer_cpu=True, coordinate_idle=True) == []
+    assert dist.calls[0][0] == "broadcast_int64"
+    assert dist.calls[0][-1] is True
+
+
+def test_coordinated_ray_broadcast_peer_follows_root_idle_envelope():
+    requests = [_make_broadcast_item(1)]
+    dist = _SingleRoundDist(rank=1, received=requests)
+    dist.broadcast_int64 = Mock(return_value=[1])
+    dist.broadcast = Mock(return_value=requests)
+    broadcaster = RequestBroadcaster(dist, MagicMock())
+
+    assert broadcaster.broadcast([], prefer_cpu=True, coordinate_idle=True) == requests
+    assert not broadcaster.prefer_cpu_next
+
+    dist._received = None
+    assert broadcaster.broadcast([], prefer_cpu=False, coordinate_idle=True) == []
+    assert not broadcaster.prefer_cpu_next
+
+    dist._received = []
+    assert broadcaster.broadcast([], prefer_cpu=False, coordinate_idle=True) == []
+    assert broadcaster.prefer_cpu_next
+
+
 def test_merge_helix_requests_with_padding():
     """Test merge_helix_requests with basic valid input."""
 

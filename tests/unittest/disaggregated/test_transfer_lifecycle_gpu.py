@@ -635,8 +635,12 @@ def _worker(args: argparse.Namespace) -> None:
     executor._pending_request_id_releases = []
     executor._cp_ready_request_id_releases = []
     executor._cp_retired_request_ids = {}
+    executor.canceled_req_ids = []
     if rank == 0:
-        executor.executor_request_queue = Mock(spec=["release_request_id"])
+        executor.executor_request_queue = Mock(
+            spec=["release_request_id", "has_reserved_request_ids"]
+        )
+        executor.executor_request_queue.has_reserved_request_ids.return_value = True
     world.Barrier()
     if rank == 1 and not context_first:
         _record(directory, f"{role}.1.blocked", state="MPI_Barrier")
@@ -1178,6 +1182,10 @@ def _exercise_live_session(
         executor._terminate_request(request)
     executor.disagg._retire_cancelled_gen_receives()
     if context_first and executor.dist.world_size > 1:
+        from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
+            REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID,
+            RequestQueueItem,
+        )
         from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import FCFSWaitingQueue
 
         assert executor._pending_request_id_releases == [(request.py_request_id, None)]
@@ -1189,7 +1197,14 @@ def _exercise_live_session(
         executor.enable_iter_perf_stats = False
         executor.adp_router = Mock(exclude_retiring_requests=False)
         executor._maybe_advance_benchmark_stage = Mock()
-        executor._fetch_and_enqueue_requests = Mock()
+
+        def deliver_retirement_vote(*_args, **kwargs):
+            assert kwargs["request_id_vote_needed"]
+            executor._handle_special_queue_items(
+                [RequestQueueItem(REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID)]
+            )
+
+        executor._fetch_and_enqueue_requests = Mock(side_effect=deliver_retirement_vote)
         executor._cancel_queued_requests = Mock()
         executor._pop_from_waiting_queue = Mock(return_value=([], {}))
         executor.should_exclude_last_generation_logits = False
