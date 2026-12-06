@@ -447,36 +447,37 @@ class DecoderCudaGraphs:
         Attention kernels can switch implementations at smaller batch sizes and
         require a larger workspace, so the first pass grows the workspace to
         its maximum size. The second pass captures each shape without resizing
-        the workspace. It runs one more eager forward of the shape first only with
-        ``warm_up_before_capture``, or when the first pass did not run every kernel
-        the capture does. Without it, the first pass runs a shape again when the
-        ranks' agreement on the tactics the shape tuned changed them, so it has run
-        the tactics the capture will. ``allow_single_pass`` lets
-        ``TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1`` try one pass first.
+        the workspace. It runs one more eager forward of the shape first when
+        ``warm_up_before_capture`` asks for it on any rank of the forward group,
+        or when the first pass did not run every kernel the capture does. Without
+        it, the first pass runs a shape again when the ranks' agreement on the
+        tactics the shape tuned changed them, so it has run the tactics the capture
+        will. ``allow_single_pass`` lets ``TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1`` try
+        one pass first.
         """
         with self.cuda_graph_runner.allow_capture():
             if not (allow_single_pass and self._capture_in_one_pass(resource_manager)):
                 self.cuda_graph_runner.is_warmup_only = True
                 self._retuned_tactics = 0
-                # The capture pass may run without the eager forwards only when they are neither
-                # requested nor needed (LoRA tuning) and the forward group can agree on it.
-                self._agree_tactics_per_shape = not (
-                    warm_up_before_capture or self._autotunes_lora()
-                ) and not (
-                    self._agreement.is_distributed_forward() and self._agreement.allgather() is None
+                # The capture pass may run without the eager forwards only when no rank of the
+                # forward group asks for them or needs them: in the AutoTuner's tuning mode
+                # (LoRA CUDA graphs), the warmup-only pass selects some kernels only tuning
+                # selects (CuTe DSL MLA decode below its batch floor). The ranks decide before
+                # the warmup-only pass because its per-shape tactic agreement is collective.
+                may_skip = self._agree_skip_capture_warmup(
+                    not (warm_up_before_capture or self._autotunes_lora())
                 )
+                self._agree_tactics_per_shape = may_skip
                 try:
                     self.run_cuda_graph_warmup(resource_manager)
                 finally:
                     self.cuda_graph_runner.is_warmup_only = False
                     self._agree_tactics_per_shape = False
                 self.reset_padding_dummies()
-                # The warmup-only pass does not run every kernel the capture does when it runs
-                # in the tuning mode, which selects some kernels only tuning selects (CuTe DSL
-                # MLA decode below its batch floor), or when the ranks' agreement at its end
-                # still changes tactics it tuned.
-                self.cuda_graph_runner.skip_capture_warmup = self._agree_skip_capture_warmup(
-                    not (warm_up_before_capture or self._autotunes_lora() or self._retuned_tactics)
+                # A rank whose tuned tactics the ranks' agreement at the end of the warmup-only
+                # pass still changed has not run them, so every rank keeps the eager forwards.
+                self.cuda_graph_runner.skip_capture_warmup = (
+                    may_skip and self._agree_skip_capture_warmup(not self._retuned_tactics)
                 )
                 try:
                     # Captured graphs keep the MoE communication timeouts that were

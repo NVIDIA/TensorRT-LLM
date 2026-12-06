@@ -1298,6 +1298,27 @@ def _capture_pass_skips(graphs: DecoderCudaGraphs, **kwargs: bool) -> list[bool]
     return observed
 
 
+def _pass_flags(graphs: DecoderCudaGraphs, **kwargs: bool) -> list[tuple[bool, bool, bool]]:
+    """Run both CUDA graph passes and return, per pass, whether it is warmup-only, whether it
+    agrees on its tuned tactics after each shape, and whether it skips the eager forwards."""
+    runner = graphs.cuda_graph_runner
+    observed: list[tuple[bool, bool, bool]] = []
+
+    def record_pass(_rm: object) -> None:
+        observed.append(
+            (runner.is_warmup_only, graphs._agree_tactics_per_shape, runner.skip_capture_warmup)
+        )
+
+    with (
+        patch.object(graphs, "run_cuda_graph_warmup", side_effect=record_pass),
+        patch.object(graphs, "_warm_inforward_split"),
+    ):
+        graphs.warmup_and_capture(ResourceManager({}), **kwargs)
+    assert runner.skip_capture_warmup is False
+    assert graphs._agree_tactics_per_shape is False
+    return observed
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "rank_flags,expected_skip",
@@ -1312,20 +1333,30 @@ def test_skip_capture_warmup_requires_forward_group_agreement(
     rank_flags: list[bool], expected_skip: bool
 ) -> None:
     """The capture pass drops its eager forwards only when every rank of the forward group
-    asks to; a mixed pair keeps them on both ranks."""
+    asks to; a mixed pair keeps them on both ranks. The ranks agree before the warmup-only
+    pass, so its collective per-shape tactic agreement runs on both ranks or on neither, and
+    both ranks make the same calls to the allgather."""
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import WarmupAgreement
 
     mapping = Mapping(world_size=2, tp_size=2)
+    allgathers: list[list[object]] = []
     for rank, flag in enumerate(rank_flags):
         peer_dist = MagicMock(world_size=2)
+        # The group answers each call with the ranks' requests. No rank's tactics change at the
+        # end of the warmup-only pass, so that answer also holds for the vote on them.
         peer_dist.allgather.side_effect = lambda value: [int(f) for f in rank_flags]
         graphs = decoder_graphs(
             decoder_config(), mapping=mapping, cuda_graph_runner=_capture_pass_runner()
         )
         graphs._agreement = WarmupAgreement(peer_dist, mapping)
-        observed = _capture_pass_skips(graphs, warm_up_before_capture=not flag)
-        assert observed == [expected_skip], f"rank {rank} disagreed with the group"
-        peer_dist.allgather.assert_called_once_with(int(flag))
+        observed = _pass_flags(graphs, warm_up_before_capture=not flag)
+        assert observed == [(True, expected_skip, False), (False, False, expected_skip)], (
+            f"rank {rank} disagreed with the group"
+        )
+        allgathers.append([value for (value,), _ in peer_dist.allgather.call_args_list])
+    # The request, then only after a unanimous one, the vote on the tactics.
+    assert [len(values) for values in allgathers] == [2 if expected_skip else 1] * 2
+    assert [values[0] for values in allgathers] == [int(flag) for flag in rank_flags]
 
 
 @pytest.mark.cpu_only
