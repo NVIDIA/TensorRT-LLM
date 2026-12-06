@@ -22,7 +22,6 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.rows import (
     row_page_layouts,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mixed_precision_staging import MixedPrecisionKVStaging
-from tensorrt_llm.logger import logger
 from tensorrt_llm.runtime.kv_cache_manager_v2 import NDEBUG
 
 #: Page index of a block that has no page in a level.
@@ -112,28 +111,6 @@ class CacheLevelsStagingLayout:
     @property
     def layer_group_id(self) -> int:
         return self.layer_group_ids[0]
-
-    @property
-    def page_bytes(self) -> int:
-        return self.groups[self.layer_group_id].page_bytes
-
-    @property
-    def pool_base(self) -> int:
-        return self.groups[self.layer_group_id].pool_base
-
-    @property
-    def num_slots(self) -> int:
-        return self.groups[self.layer_group_id].num_slots
-
-    @property
-    def rows_per_page(self) -> int:
-        """(K or V, token, head) rows of every staged layer in one page of the first staged layer group."""
-        group = self.layer_group_id
-        return sum(
-            layer.kv_factor * self.tokens_per_block * layer.num_kv_heads
-            for layer in self.layers.values()
-            if layer.layer_group_id == group
-        )
 
 
 class CacheLevelsStagingSource:
@@ -436,7 +413,6 @@ def attach_cache_levels_staging_reader(
         )
     low_format = getattr(codec_provider, "low_format", None)
 
-    outside = None  # judged when the levels were chosen (dense_staging_reasons)
     reader = CacheLevelsStagingReader(
         manager,
         CacheLevelsStagingLayout(
@@ -446,18 +422,9 @@ def attach_cache_levels_staging_reader(
             groups=groups,
             layers=layers,
         ),
-        staged_by=_staged_by(type(manager), outside),
+        staged_by=_staged_by(type(manager), None),
     )
     reader.attach(manager)
-    if not reader.staged_by:
-        # The start-up reasons keep such a deployment without a low GPU level (dense_staging_reasons); a
-        # caller that attached all the same is told at the first block that reaches that level.
-        logger.warning(
-            f"Cache levels staging: the model of {type(manager).__name__} has attention modules that call "
-            f"their backend outside main's mixed-precision staging context ({', '.join(outside)}): no "
-            "layer group counts as read through the staging, and a step with a block in the low GPU level "
-            "is refused"
-        )
     return reader
 
 

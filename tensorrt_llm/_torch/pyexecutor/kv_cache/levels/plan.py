@@ -863,6 +863,26 @@ def nvfp4_rows_problem(facts: CacheLevelsFacts) -> Optional[str]:
     return None
 
 
+def sparse_record_low_formats(
+    facts: CacheLevelsFacts, record_format: str, fallback: object
+) -> tuple:
+    """Shared low-format declaration for sparse families with an FP8 record format on gpu.lo."""
+    from tensorrt_llm.bindings import DataType
+
+    offload = getattr(facts.sparse_attention_config, "enable_kv_cache_offload", False)
+    if offload or getattr(facts.kv_cache_config, "dtype", None) == "fp8_ds_mla":
+        return ()
+    if facts.kv_dtype == DataType.BF16:
+        return fallback(facts)
+    if facts.kv_dtype != DataType.FP8:
+        return ()
+    problems = sparse_read_path_problems(facts.kv_cache_config, facts.attn_backend)
+    return (
+        LowFormat(record_format, True, "; ".join(problems) or None, RECORD_PROVIDER),
+        LowFormat(COLD_PAGE_BLOB, provider=COLD_PAGE_BLOB_PROVIDER),
+    )
+
+
 def create_codec_provider(
     manager_cls: type,
     low_format: Optional[str],

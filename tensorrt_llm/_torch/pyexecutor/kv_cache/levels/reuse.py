@@ -23,18 +23,22 @@ def _gpu_lo_cut(
     native, level1 = manager.impl, CacheLevel(capacity.level1)
     pools = native.get_life_cycle_pool_group_indices(level1)
     stats = native.get_storage_statistics(level1)
+    blocks = -(-reused // per_block)
     for layer_group in range(len(pools)):
         if not native.is_read_in_place_layer_group(layer_group):
             continue
         total = int(stats[int(pools[layer_group])].total)
         limit = max(1, total - max(1, total // 10))
-        levels = kv_cache.get_page_info(layer_group)["level"][: -(-reused // per_block)]
-        in_gpu_lo = [
-            block
-            for block, level in enumerate(levels)
-            if int(level) > 0
-            and int(native.return_level(CacheLevel(int(level)), layer_group)) == capacity.level1
-        ]
+        if blocks <= limit:
+            continue
+        levels = kv_cache.get_page_info(layer_group)["level"][:blocks].tolist()
+        low_sources = {
+            level
+            for level in set(levels)
+            if level > 0
+            and int(native.return_level(CacheLevel(level), layer_group)) == capacity.level1
+        }
+        in_gpu_lo = [block for block, level in enumerate(levels) if level in low_sources]
         if len(in_gpu_lo) > limit:
             return in_gpu_lo[limit] * per_block
     return None

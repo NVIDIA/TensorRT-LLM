@@ -338,42 +338,9 @@ class DeepseekV4CacheManager(SparseOffloadCacheMixin, KVCacheManagerV2):
     @classmethod
     def cache_levels_low_formats(cls, facts: object) -> tuple:
         """FP8 level 0: the 288-byte ``dsv4_records`` of the compressed history, read in gpu.lo, and main's page."""
-        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import (
-            COLD_PAGE_BLOB,
-            COLD_PAGE_BLOB_PROVIDER,
-            RECORD_PROVIDER,
-            LowFormat,
-            sparse_read_path_problems,
-        )
+        from tensorrt_llm._torch.pyexecutor.kv_cache.levels.plan import sparse_record_low_formats
 
-        config = facts.kv_cache_config
-        record_problems = [
-            reason
-            for reason, holds in (
-                (
-                    f"the KV cache dtype is {facts.kv_dtype}; level 0 must be FP8",
-                    facts.kv_dtype != DataType.FP8,
-                ),
-                (
-                    "kv_cache_config.dtype='fp8_ds_mla'",
-                    getattr(config, "dtype", None) == "fp8_ds_mla",
-                ),
-                (
-                    "sparse KV cache offload",
-                    getattr(facts.sparse_attention_config, "enable_kv_cache_offload", False),
-                ),
-            )
-            if holds
-        ]
-        if not record_problems:
-            problems = sparse_read_path_problems(config, facts.attn_backend)
-            return (
-                LowFormat("dsv4_records", True, "; ".join(problems) or None, RECORD_PROVIDER),
-                LowFormat(COLD_PAGE_BLOB, provider=COLD_PAGE_BLOB_PROVIDER),
-            )
-        if facts.kv_dtype == DataType.BF16 and len(record_problems) == 1:
-            return super().cache_levels_low_formats(facts)
-        return ()
+        return sparse_record_low_formats(facts, "dsv4_records", super().cache_levels_low_formats)
 
     @classmethod
     def create_cache_levels_codec_provider(
