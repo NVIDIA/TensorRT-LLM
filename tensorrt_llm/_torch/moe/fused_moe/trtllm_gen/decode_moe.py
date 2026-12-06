@@ -7,7 +7,8 @@ produces the runner's gemm2 rows bit for bit and returns its ``do_finalize=False
 * ``ENGINE``: a pre-routed SwiGLU call, FC1 -> SwiGLU -> NVFP4 -> FC2 in one persistent launch (``moe_nvfp4_engine``);
   given the router GEMM's per-tile candidates it also routes the call (:func:`engine_routes`).
 * ``CUTE_FC2``: up to :data:`MAX_TOKENS` tokens whose FC2 cubin ``moe_lowm_fc2`` reproduces: the runner's FC1, then
-  FC2 on ``moe_lowm_fc2`` (two smaller CTAs per SM).
+  FC2 on ``moe_lowm_fc2`` (two smaller CTAs per SM); on SM103, eligible calls run the native SM103 low-M tcgen05 FC1
+  and packed-sSFB FC2 kernels bit for bit.
 * ``CUBIN``: the runner's own FC1 and FC2 (also where it runs its fine-grained-sync pair, which has no FC1-only
   entry: ``TLLM_USE_FINE_GRAINED_SYNC`` with such a cubin for the shape).
 
@@ -20,13 +21,15 @@ so the MoE-output all-reduce can poll their rows instead of waiting for FC2.
 """
 
 import enum
+import functools
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 
-from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE, sm_reserve
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.utils import ActType_TrtllmGen
 from tensorrt_llm._utils import get_sm_version
 
@@ -445,17 +448,437 @@ def fc1_only_args(run_args: Sequence[object]) -> Tuple[object, ...]:
     )
 
 
-def run_cute_fc2(
+#: Maximum tokens served by the SM103 Low-M tcgen05 NVFP4 FC1+SwiGLU+Quant kernel.
+SM103_LOWM_FC1_MAX_TOKENS = 48
+#: Maximum tokens served by the SM103 compact M<=2 FC1 variant (157 KB SMEM, 4-stage).
+SM103_LOWM_FC1_COMPACT_M2_MAX_TOKENS = 2
+#: SM103 FC2 3-CTA/SM variant: 3 stages, 60 KB SMEM, 64-col TMEM.
+SM103_FC2_COMPACT_3CTA = 0
+#: SM103 FC2 2-CTA/SM variant: 5 stages, 99 KB SMEM, 64-col TMEM.
+SM103_FC2_PIPELINED_2CTA = 1
+
+
+@functools.lru_cache(maxsize=None)
+def _sm_count(device_index: int) -> int:
+    return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+
+
+def _available_sms(device: torch.device) -> int:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    return max(1, _sm_count(idx) - sm_reserve())
+
+
+def _device_sm_version(device_index: int) -> int:
+    major, minor = torch.cuda.get_device_capability(device_index)
+    return major * 10 + minor
+
+
+@functools.lru_cache(maxsize=None)
+def _sm103_lowm_moe_supported_for_device(device_index: int) -> bool:
+    if not torch.cuda.is_available() or _device_sm_version(device_index) != 103:
+        return False
+    op = getattr(torch.ops.trtllm, "sm103_lowm_moe_supported", None)
+    if op is None:
+        return False
+    with torch.cuda.device(device_index):
+        return bool(op())
+
+
+def sm103_lowm_moe_supported(device: Optional[torch.device] = None) -> bool:
+    """Return whether the target CUDA device and binary support native SM103 low-M MoE ops.
+
+    Args:
+        device: Optional target device. When ``None`` or an index-less CUDA device, queries the
+            current CUDA device; non-CUDA devices always return ``False``.
+    """
+    if device is not None:
+        if device.type != "cuda":
+            return False
+        if device.index is not None:
+            return _sm103_lowm_moe_supported_for_device(device.index)
+    if not torch.cuda.is_available():
+        return False
+    return _sm103_lowm_moe_supported_for_device(torch.cuda.current_device())
+
+
+def _sm103_fc2_default_variant(max_ctas: int) -> int:
+    return SM103_FC2_COMPACT_3CTA if max_ctas <= 16 else SM103_FC2_PIPELINED_2CTA
+
+
+def _sm103_fc2_grid_ctas(variant: int, max_ctas: int, hidden: int, device: torch.device) -> int:
+    avail_sms = _available_sms(device)
+    m_tiles = hidden // 128
+    max_work = max(1, max_ctas * m_tiles)
+    ctas_per_sm = 3 if variant == SM103_FC2_COMPACT_3CTA else 2
+    return min(max_work, avail_sms * ctas_per_sm)
+
+
+def sm103_lowm_fc2_applies(
+    args: "FP4BlockScaleMoEInputs",
+    act: torch.Tensor,
+    act_sf: torch.Tensor,
+) -> bool:
+    """Return whether the native SM103 packed-sSFB 64-col TMEM FC2 kernel serves this call.
+
+    Args:
+        args: TRTLLM-Gen FP4 block-scale MoE input bundle containing FC2 weights and scales.
+        act: Permuted NVFP4 FC1 output tensor ``[rows, inter // 2]``.
+        act_sf: Swizzled 8x4 E4M3 activation scale tensor from FC1.
+    """
+    w2, w2_sf = args.gemm2_weights, args.gemm2_weights_scale
+    if (
+        not sm103_lowm_moe_supported(w2.device)
+        or getattr(args, "gemm2_bias", None) is not None
+        or args.output2_scale_scalar is None
+        or w2.dim() != 3
+        or w2_sf.dim() != 3
+        or not (w2.is_contiguous() and w2_sf.is_contiguous())
+        or not (act.is_contiguous() and act_sf.is_contiguous())
+        or act.data_ptr() % 16 != 0
+        or act_sf.data_ptr() % 4 != 0
+    ):
+        return False
+    hidden = int(w2.shape[1])
+    inter = int(w2.shape[2]) * 2
+    return hidden > 0 and hidden % 128 == 0 and inter >= 256 and (inter % 256) in (0, 64)
+
+
+def _launch_sm103_lowm_fc2(
+    gemm1_output: torch.Tensor,
+    gemm1_output_scale: torch.Tensor,
+    args: "FP4BlockScaleMoEInputs",
+    cta_batch: torch.Tensor,
+    cta_limit: torch.Tensor,
+    num_ctas: torch.Tensor,
+    out: torch.Tensor,
+    cubin_tile_k: Optional[int],
+    variant_override: Optional[int],
+) -> None:
+    act_u8 = gemm1_output.view(torch.uint8)
+    act_sf_u8 = gemm1_output_scale.view(torch.uint8)
+    w2_u8 = args.gemm2_weights.view(torch.uint8)
+    w2_sf_u8 = args.gemm2_weights_scale.view(torch.uint8)
+    scale = args.output2_scale_scalar.contiguous()
+    cta_batch_c = cta_batch.contiguous()
+    cta_limit_c = cta_limit.contiguous()
+    num_ctas_c = num_ctas.view(-1).contiguous()
+    max_ctas = max(
+        1,
+        min(
+            int(cta_batch_c.numel()),
+            int(act_u8.shape[0]) // TILE_N,
+            int(out.shape[0]) // TILE_N,
+        ),
+    )
+    hidden = int(w2_u8.shape[1])
+    inter = int(w2_u8.shape[2]) * 2
+    zero_tail = inter % (cubin_tile_k or 256) != 0
+    variant = (
+        _sm103_fc2_default_variant(max_ctas) if variant_override is None else int(variant_override)
+    )
+    grid_ctas = _sm103_fc2_grid_ctas(variant, max_ctas, hidden, w2_u8.device)
+    torch.ops.trtllm.sm103_lowm_moe_fc2(
+        act_u8,
+        act_sf_u8,
+        w2_u8,
+        w2_sf_u8,
+        scale,
+        cta_batch_c,
+        cta_limit_c,
+        num_ctas_c,
+        max_ctas,
+        out,
+        variant,
+        grid_ctas,
+        bool(get_env_enable_pdl()),
+        0,
+        zero_tail,
+    )
+
+
+def run_sm103_lowm_fc2(
     fc1_outputs: List[torch.Tensor],
     args: "FP4BlockScaleMoEInputs",
     lamport_out: Optional[torch.Tensor],
     cubin_tile_k: Optional[int] = None,
     record: bool = False,
+    variant_override: Optional[int] = None,
 ) -> List[torch.Tensor]:
-    """``CUTE_FC2`` on the FC1-only runner's outputs, bit for bit the FC2 cubin of tile K ``cubin_tile_k`` (None: the
-    kernel's); returns the runner's ``do_finalize=False`` triple. ``record``: the rows :func:`precedes` vouches for."""
-    from tensorrt_llm._torch.kernels.blackwell.moe_lowm_fc2 import moe_lowm_fc2
+    """Run the SM103 packed-sSFB 64-col TMEM FC2 kernel on ``fc1_outputs``.
 
+    Args:
+        fc1_outputs: 8-tensor tuple produced by FC1 (native or TRTLLM-Gen FC1-only runner).
+        args: TRTLLM-Gen FP4 block-scale MoE input bundle.
+        lamport_out: Optional Lamport output buffer to write rows into directly.
+        cubin_tile_k: Reference FC2 cubin K tile size for signed-zero tail parity (None = 256).
+        record: Whether to record the launched node in ``_LAST_FC2`` for :func:`precedes`.
+        variant_override: Optional explicit variant (0 = 3-CTA/SM, 1 = 2-CTA/SM); when ``None``,
+            selects deterministically from ``max_ctas`` without collectives.
+    """
+    return _run_fc2(
+        fc1_outputs,
+        args,
+        lamport_out,
+        cubin_tile_k=cubin_tile_k,
+        record=record,
+        use_sm103=True,
+        variant_override=variant_override,
+    )
+
+
+def sm103_lowm_fc1_applies(
+    args: "FP4BlockScaleMoEInputs",
+    act_type: int,
+    *,
+    top_k: int,
+    local_num_experts: int,
+    routing_tables: Optional[torch.Tensor],
+    routing_tiles: Tuple[int, ...],
+    prerouted: Optional[Tuple[List[torch.Tensor], torch.Tensor, torch.Tensor]],
+    use_dp: bool,
+    do_finalize: bool,
+    output: Optional[torch.Tensor],
+) -> bool:
+    """Return whether the native SM103 tcgen05 NVFP4 FC1+SwiGLU+Quant kernel serves this call.
+
+    Args:
+        args: TRTLLM-Gen FP4 block-scale MoE input bundle.
+        act_type: TRTLLM-Gen activation type enum integer.
+        top_k: Number of experts selected per token.
+        local_num_experts: Number of experts owned by this rank.
+        routing_tables: Optional precomputed routing tables from fused route-quant.
+        routing_tiles: Tile sizes present in ``routing_tables``.
+        prerouted: Optional caller-owned tile-8 routing tables tuple.
+        use_dp: Whether data-parallel communication is active.
+        do_finalize: Whether FC2 finalize reduction is requested.
+        output: Optional preallocated finalized output buffer.
+    """
+    x, w13, w13_sf = args.hidden_states, args.gemm1_weights, args.gemm1_weights_scale
+    if (
+        not sm103_lowm_moe_supported(w13.device)
+        or use_dp
+        or do_finalize
+        or output is not None
+        or act_type != int(ActType_TrtllmGen.SwiGlu)
+        or args.hidden_states_scale is None
+        or args.gemm1_bias is not None
+        or args.gemm2_bias is not None
+        or args.gemm1_alpha is not None
+        or args.gemm1_beta is not None
+        or args.output1_scale_scalar is None
+        or args.output1_scale_gate_scalar is None
+        or args.output2_scale_scalar is None
+        or x.dim() != 2
+        or w13.dim() != 3
+        or w13_sf.dim() != 3
+        or not (x.is_contiguous() and w13.is_contiguous() and w13_sf.is_contiguous())
+        or x.data_ptr() % 16 != 0
+        or args.hidden_states_scale.data_ptr() % 4 != 0
+    ):
+        return False
+    m = int(x.shape[0])
+    if not 1 <= m <= SM103_LOWM_FC1_MAX_TOKENS:
+        return False
+    hidden = int(w13.shape[2]) * 2
+    inter = int(w13.shape[1]) // 2
+    if (
+        w13.shape[1] != 2 * inter
+        or x.shape[1] * 2 != hidden
+        or hidden % 512 != 0
+        or inter == 0
+        or inter % 64 != 0
+    ):
+        return False
+    has_rt8 = routing_tables is not None and TILE_N in routing_tiles
+    has_prerouted = prerouted is not None
+    has_topk_ids = (
+        args.topk_ids is not None
+        and args.topk_weights is not None
+        and tuple(args.topk_ids.shape) == (m, top_k)
+        and m * top_k <= 1024
+        and local_num_experts <= 512
+    )
+    return has_rt8 or has_prerouted or has_topk_ids
+
+
+def run_sm103_lowm_fc1(
+    args: "FP4BlockScaleMoEInputs",
+    *,
+    top_k: int,
+    local_expert_offset: int,
+    local_num_experts: int,
+    routing_tables: Optional[torch.Tensor],
+    routing_tiles: Tuple[int, ...],
+    routing_max_ctas: int,
+    prerouted: Optional[Tuple[List[torch.Tensor], torch.Tensor, torch.Tensor]],
+    lamport_out: Optional[torch.Tensor],
+) -> List[torch.Tensor]:
+    """Run SM103 tcgen05 NVFP4 FC1+SwiGLU+Quant (5-stage K512 or compact 4-stage M<=2) and
+    return the 8-tensor tuple consumed by :func:`run_cute_fc2`.
+
+    Args:
+        args: TRTLLM-Gen FP4 block-scale MoE input bundle.
+        top_k: Number of experts selected per token.
+        local_expert_offset: First global expert id owned by this rank.
+        local_num_experts: Number of experts owned by this rank.
+        routing_tables: Optional precomputed routing tables from fused route-quant.
+        routing_tiles: Tile sizes present in ``routing_tables``.
+        routing_max_ctas: Optional upper bound on active tile-8 CTAs from routing tables.
+        prerouted: Optional caller-owned tile-8 routing tables tuple.
+        lamport_out: Optional Lamport output buffer sized for FC2 output rows.
+    """
+    x = args.hidden_states
+    w13 = args.gemm1_weights
+    w2 = args.gemm2_weights
+    dev = w13.device
+    m = int(x.shape[0])
+    hidden = int(w13.shape[2]) * 2
+    inter = int(w13.shape[1]) // 2
+    k_groups = inter // 64
+    enable_pdl = bool(get_env_enable_pdl())
+
+    has_rt8 = routing_tables is not None and TILE_N in routing_tiles
+    if has_rt8:
+        ti = list(routing_tiles).index(TILE_N)
+        p2t = routing_tables[ti, 1].contiguous()
+        cta_batch = routing_tables[ti, 2].contiguous()
+        cta_limit = routing_tables[ti, 3].contiguous()
+        num_ctas = routing_tables[ti, 4, :1].contiguous()
+        bound = max_num_tiles(m, top_k, local_num_experts, TILE_N)
+        eff_mc = min(int(cta_batch.numel()), bound)
+        if routing_max_ctas > 0:
+            eff_mc = min(eff_mc, int(routing_max_ctas))
+        eff_mc = max(1, eff_mc)
+        perm_out = torch.empty((0, TILE_N), dtype=torch.int32, device=dev)
+    elif prerouted is not None:
+        tables, _, _ = prerouted
+        e2p_pr, p2t, cta_batch, cta_limit, num_ctas, _ = tables
+        p2t = p2t.contiguous()
+        cta_batch = cta_batch.contiguous()
+        cta_limit = cta_limit.contiguous()
+        num_ctas = num_ctas.view(-1).contiguous()
+        eff_mc = max(
+            1, min(int(cta_batch.numel()), max_num_tiles(m, top_k, local_num_experts, TILE_N))
+        )
+        perm_out = e2p_pr
+    else:
+        eff_mc = max(1, max_num_tiles(m, top_k, local_num_experts, TILE_N))
+        p2t = torch.empty((eff_mc * TILE_N,), dtype=torch.int32, device=dev)
+        cta_batch = torch.empty((eff_mc,), dtype=torch.int32, device=dev)
+        cta_limit = torch.empty((eff_mc,), dtype=torch.int32, device=dev)
+        num_ctas = torch.empty((1,), dtype=torch.int32, device=dev)
+        perm_out = torch.empty((m, top_k), dtype=torch.int32, device=dev)
+        assert args.topk_ids is not None
+        torch.ops.trtllm.sm103_build_tile8_tables(
+            args.topk_ids.contiguous(),
+            int(local_expert_offset),
+            int(local_num_experts),
+            perm_out,
+            p2t,
+            cta_batch,
+            cta_limit,
+            num_ctas,
+            enable_pdl,
+        )
+
+    cap_rows = max(eff_mc * TILE_N, TILE_N)
+    h_ws = torch.empty((cap_rows, inter // 2), dtype=torch.uint8, device=dev)
+    hsf_ws = torch.empty((eff_mc * k_groups * 32,), dtype=torch.uint8, device=dev)
+    if lamport_out is not None and lamport_out.shape[0] >= cap_rows:
+        gemm2_out = _lamport_out_view(lamport_out, cap_rows, int(w2.shape[1]))
+    else:
+        gemm2_out = torch.empty((cap_rows, int(w2.shape[1])), dtype=torch.bfloat16, device=dev)
+
+    compact_m2 = m <= SM103_LOWM_FC1_COMPACT_M2_MAX_TOKENS
+    avail_sms = _available_sms(dev)
+    max_work = max(1, eff_mc * k_groups)
+    # Both 4-stage (157 KB) and 5-stage (201 KB) FC1 fit 1 CTA/SM; cap the grid to 1 wave so
+    # resident CTAs stream work without repeating barrier init, TMEM alloc, and pipeline fill.
+    grid_ctas = min(max_work, avail_sms)
+    k1_tiles = hidden // 512
+    pdl_kt = (k1_tiles - 2) if compact_m2 else (k1_tiles - 3)
+    pdl_kt = max(0, pdl_kt)
+
+    torch.ops.trtllm.sm103_lowm_moe_fc1(
+        x.view(torch.uint8),
+        args.hidden_states_scale.view(torch.uint8).reshape(m, -1).contiguous(),
+        p2t,
+        cta_batch,
+        cta_limit,
+        num_ctas,
+        eff_mc,
+        w13.view(torch.uint8),
+        args.gemm1_weights_scale.view(torch.uint8),
+        args.output1_scale_scalar.contiguous(),
+        args.output1_scale_gate_scalar.contiguous(),
+        args.gemm1_clamp_limit.contiguous() if args.gemm1_clamp_limit is not None else None,
+        h_ws,
+        hsf_ws,
+        compact_m2,
+        grid_ctas,
+        3,
+        enable_pdl,
+        pdl_kt,
+    )
+    empty_wts = torch.empty((0,), dtype=torch.bfloat16, device=dev)
+    return [h_ws, hsf_ws, gemm2_out, empty_wts, perm_out, cta_batch, cta_limit, num_ctas]
+
+
+def run_fc1_for_cute_fc2(
+    args: "FP4BlockScaleMoEInputs",
+    act_type: int,
+    *,
+    top_k: int,
+    local_expert_offset: int,
+    local_num_experts: int,
+    routing_tables: Optional[torch.Tensor],
+    routing_tiles: Tuple[int, ...],
+    routing_max_ctas: int,
+    prerouted: Optional[Tuple[List[torch.Tensor], torch.Tensor, torch.Tensor]],
+    use_dp: bool,
+    do_finalize: bool,
+    output: Optional[torch.Tensor],
+    lamport_out: Optional[torch.Tensor],
+    fallback_fc1: Callable[[], List[torch.Tensor]],
+    use_sm103: bool = False,
+) -> List[torch.Tensor]:
+    """Run native SM103 low-M FC1 when opted in and applicable, else invoke ``fallback_fc1``."""
+    if use_sm103 and sm103_lowm_fc1_applies(
+        args,
+        act_type,
+        top_k=top_k,
+        local_num_experts=local_num_experts,
+        routing_tables=routing_tables,
+        routing_tiles=routing_tiles,
+        prerouted=prerouted,
+        use_dp=use_dp,
+        do_finalize=do_finalize,
+        output=output,
+    ):
+        return run_sm103_lowm_fc1(
+            args,
+            top_k=top_k,
+            local_expert_offset=local_expert_offset,
+            local_num_experts=local_num_experts,
+            routing_tables=routing_tables,
+            routing_tiles=routing_tiles,
+            routing_max_ctas=routing_max_ctas,
+            prerouted=prerouted,
+            lamport_out=lamport_out,
+        )
+    return fallback_fc1()
+
+
+def _run_fc2(
+    fc1_outputs: List[torch.Tensor],
+    args: "FP4BlockScaleMoEInputs",
+    lamport_out: Optional[torch.Tensor],
+    *,
+    cubin_tile_k: Optional[int],
+    record: bool,
+    use_sm103: bool,
+    variant_override: Optional[int] = None,
+) -> List[torch.Tensor]:
     (
         gemm1_output,
         gemm1_output_scale,
@@ -469,23 +892,60 @@ def run_cute_fc2(
     out = gemm2_output
     if lamport_out is not None:
         out = _lamport_out_view(lamport_out, gemm2_output.shape[0], gemm2_output.shape[1])
-    moe_lowm_fc2(
-        gemm1_output.view(torch.uint8),
-        gemm1_output_scale.view(torch.uint8),
-        args.gemm2_weights.view(torch.uint8),
-        args.gemm2_weights_scale.view(torch.uint8),
-        args.output2_scale_scalar,
-        cta_batch,
-        cta_limit,
-        num_ctas.view(-1),
-        out,
-        cubin_k_tile=cubin_tile_k,
-    )
+    if use_sm103:
+        _launch_sm103_lowm_fc2(
+            gemm1_output,
+            gemm1_output_scale,
+            args,
+            cta_batch,
+            cta_limit,
+            num_ctas,
+            out,
+            cubin_tile_k,
+            variant_override,
+        )
+    else:
+        from tensorrt_llm._torch.kernels.blackwell.moe_lowm_fc2 import moe_lowm_fc2
+
+        moe_lowm_fc2(
+            gemm1_output.view(torch.uint8),
+            gemm1_output_scale.view(torch.uint8),
+            args.gemm2_weights.view(torch.uint8),
+            args.gemm2_weights_scale.view(torch.uint8),
+            args.output2_scale_scalar,
+            cta_batch,
+            cta_limit,
+            num_ctas.view(-1),
+            out,
+            cubin_k_tile=cubin_tile_k,
+        )
     if record:
         state = _capture_state()
         _LAST_FC2.ptr = out.data_ptr()
         _LAST_FC2.node = (state[0], state[1][0]) if state and len(state[1]) == 1 else None
     return [out, expert_weights, expanded_idx_to_permuted_idx]
+
+
+def run_cute_fc2(
+    fc1_outputs: List[torch.Tensor],
+    args: "FP4BlockScaleMoEInputs",
+    lamport_out: Optional[torch.Tensor],
+    cubin_tile_k: Optional[int] = None,
+    record: bool = False,
+    use_sm103: bool = False,
+) -> List[torch.Tensor]:
+    """Run ``CUTE_FC2`` on FC1 outputs (native SM103 packed-sSFB FC2 when ``use_sm103`` is set
+    and eligible, else CuTe DSL ``moe_lowm_fc2``), bit for bit matching the FC2 cubin of tile K
+    ``cubin_tile_k`` (None: 256). Returns the runner's ``do_finalize=False`` triple. ``record``
+    records the launch for :func:`precedes`."""
+    return _run_fc2(
+        fc1_outputs,
+        args,
+        lamport_out,
+        cubin_tile_k=cubin_tile_k,
+        record=record,
+        use_sm103=use_sm103 and sm103_lowm_fc2_applies(args, fc1_outputs[0], fc1_outputs[1]),
+    )
 
 
 @dataclass
