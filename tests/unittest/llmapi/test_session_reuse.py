@@ -625,7 +625,7 @@ def cached_pool_hooks(reuse_cache, monkeypatch):
 def test_child_process_drains_cached_pools(cached_pool_hooks, capfd):
     hooks, pool = cached_pool_hooks
     hooks.pytest_runtest_setup(_PlainItem())
-    subprocess.run([sys.executable, "-c", "pass"], check=True)
+    subprocess.run([sys.executable, "-c", "pass"], check=True, timeout=60)
     assert pool.shut
     assert "draining before child process" in capfd.readouterr().out
     hooks.pytest_runtest_teardown(_PlainItem())
@@ -645,9 +645,9 @@ def test_device_query_keeps_cached_pools(cached_pool_hooks):
     # The skip-marker fixtures run nvidia-smi before most multi-GPU tests.
     hooks, pool = cached_pool_hooks
     hooks.pytest_runtest_setup(_PlainItem())
-    subprocess.run("nvidia-smi -L", shell=True, capture_output=True)
+    subprocess.run("nvidia-smi -L", shell=True, capture_output=True, timeout=60)
     with contextlib.suppress(FileNotFoundError):  # no driver on this host
-        subprocess.run(["nvidia-smi", "-L"], capture_output=True)
+        subprocess.run(["nvidia-smi", "-L"], capture_output=True, timeout=60)
     hooks.pytest_runtest_teardown(_PlainItem())
     assert not pool.shut
 
@@ -657,7 +657,7 @@ def test_spawn_after_teardown_keeps_cached_pools(cached_pool_hooks):
     hooks, pool = cached_pool_hooks
     hooks.pytest_runtest_setup(_PlainItem())
     hooks.pytest_runtest_teardown(_PlainItem())
-    subprocess.run([sys.executable, "-c", "pass"], check=True)
+    subprocess.run([sys.executable, "-c", "pass"], check=True, timeout=60)
     assert not pool.shut
 
 

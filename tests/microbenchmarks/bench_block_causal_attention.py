@@ -360,8 +360,9 @@ def environment() -> dict:
             text=True,
             check=True,
             cwd=Path(__file__).resolve().parent,
+            timeout=60,
         ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         sha = None
     props = torch.cuda.get_device_properties(DEV)
     return {

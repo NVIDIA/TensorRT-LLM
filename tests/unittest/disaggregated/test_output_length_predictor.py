@@ -715,6 +715,7 @@ def test_fit_children_get_the_server_import_path(tmp_path, monkeypatch):
         ],
         capture_output=True,
         check=False,
+        timeout=60,
     )
     assert result.stdout.strip() == b"7", result.stderr
 
