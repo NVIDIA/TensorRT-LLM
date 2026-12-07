@@ -26,7 +26,7 @@ _FAMILY = "tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl"
 # The KDA glue of each SM107 target: its modeling.py.
 _SM107_KDA = tuple(
     f"{_FAMILY}.kimi_k3_nvfp4__sm_107__{target}.modeling"
-    for target in ("tp1", "dep16", "helix8_moeep8", "helix8_moetp2ep4")
+    for target in ("tp1", "dep16", "helix8_moeep8", "helix8_moetp2ep4", "helix16_moetp4ep4")
 )
 
 

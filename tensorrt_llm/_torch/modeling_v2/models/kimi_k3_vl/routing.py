@@ -296,6 +296,10 @@ _SM107_TARGETS = {
         "generation over Helix CP8 (tp 1, no attention DP, NCCL off for the all-to-all), "
         "MoE TP2 x EP4, moe_config.backend CUTEDSL_FC12"
     ),
+    "kimi_k3_nvfp4__sm_107__helix16_moetp4ep4": (
+        "generation over Helix CP16 (tp 1, no attention DP, NCCL off and fifo v2 for the "
+        "all-to-all), MoE TP4 x EP4, moe_config.backend CUTEDSL_FC12"
+    ),
     "kimi_k3_nvfp4__sm_107__dep16": (
         "generation with attention DP over 16 ranks (tp 16), MoE EP16, "
         "moe_config.backend MEGAMOE_CUTEDSL"
@@ -340,11 +344,13 @@ def _sm107_target(mapping, llm_args) -> Optional[str]:
         and mapping.cp_size == 16
         and mapping.tp_size == 1
         and not mapping.enable_attention_dp
-        and moe == (16, 1)
         and mapping.cp_config.get("use_nccl_for_alltoall") is False
         and mapping.cp_config.get("fifo_version", 2) == 2
     ):
-        return "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1"
+        if moe == (4, 4) and backend == "CUTEDSL_FC12":
+            return "kimi_k3_nvfp4__sm_107__helix16_moetp4ep4"
+        if moe == (16, 1):
+            return "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1"
     if (
         mapping.enable_attention_dp
         and mapping.world_size == 16
@@ -574,6 +580,17 @@ def _check_sm107(model_config: ModelConfig, llm_args: TorchLlmArgs) -> str:
         raise NoTarget(
             f"{seen}: no sm107 Kimi K3 target serves this layout. The targets: {layouts}"
         )
+    if target == "kimi_k3_nvfp4__sm_107__helix16_moetp4ep4":
+        if not mapping.moe_tp_ep_user_specified:
+            raise NoTarget(
+                "the sm107 Kimi K3 helix16_moetp4ep4 target requires explicit MoE TP4 x EP4 "
+                "(set moe_tensor_parallel_size=4 and moe_expert_parallel_size=4)"
+            )
+        for flag in ("use_cute_dsl_bf16_bmm", "use_cute_dsl_blockscaling_bmm"):
+            if getattr(llm_args, flag, False) or getattr(model_config, flag, False):
+                raise NoTarget(
+                    f"the sm107 Kimi K3 helix16_moetp4ep4 target does not support {flag}"
+                )
     if target == "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1":
         _check_sm107_ull(model_config, llm_args, mapping)
     logger.info(
@@ -612,6 +629,12 @@ def route(
             )
 
             return ModelingV2KimiK3Nvfp4Sm107Helix8Moetp2ep4
+        if target == "kimi_k3_nvfp4__sm_107__helix16_moetp4ep4":
+            from .kimi_k3_nvfp4__sm_107__helix16_moetp4ep4.modeling import (
+                ModelingV2KimiK3Nvfp4Sm107Helix16Moetp4ep4,
+            )
+
+            return ModelingV2KimiK3Nvfp4Sm107Helix16Moetp4ep4
         if target == "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1":
             from .kimi_k3_nvfp4__sm_107__helix16_moetp16ep1.modeling import (
                 ModelingV2KimiK3Nvfp4Sm107Helix16Moetp16ep1,

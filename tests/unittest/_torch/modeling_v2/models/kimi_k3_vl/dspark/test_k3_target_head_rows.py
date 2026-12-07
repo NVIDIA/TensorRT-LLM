@@ -40,7 +40,13 @@ def _path(target):
 
 @pytest.mark.parametrize(
     "target,skips",
-    [("helix8_moeep8", True), ("helix8_moetp2ep4", True), ("dep16", False), ("tp1", False)],
+    [
+        ("helix8_moeep8", True),
+        ("helix8_moetp2ep4", True),
+        ("helix16_moetp4ep4", True),
+        ("dep16", False),
+        ("tp1", False),
+    ],
 )
 @pytest.mark.parametrize("num_contexts", [0, 1])
 def test_generation_only_batch_skips_the_gather_on_tail_v2(target, skips, num_contexts):

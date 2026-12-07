@@ -39,12 +39,17 @@ import pytest
 from torch import nn
 
 K3_RUBIN = "tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl"
-TARGETS = ("tp1", "helix8_moeep8", "helix8_moetp2ep4", "dep16")
+TARGETS = ("tp1", "helix8_moeep8", "helix8_moetp2ep4", "helix16_moetp4ep4", "dep16")
 #: The glue module of each SM107 target: the target's modeling.py.
 _GLUE = {t: f"kimi_k3_nvfp4__sm_107__{t}.modeling" for t in TARGETS}
 #: The glue modules with the CuTe routing tail and the FP8 weight-read MLA projections whose probes
 #: this file pins (dep16's are in its own file).
-_ROUTED_GLUES = (_GLUE["tp1"], _GLUE["helix8_moeep8"], _GLUE["helix8_moetp2ep4"])
+_ROUTED_GLUES = (
+    _GLUE["tp1"],
+    _GLUE["helix8_moeep8"],
+    _GLUE["helix8_moetp2ep4"],
+    _GLUE["helix16_moetp4ep4"],
+)
 
 
 def _k3_module(name):
@@ -72,6 +77,7 @@ _TARGET_CLASSES = {
     "tp1": "ModelingV2KimiK3Nvfp4Sm107Tp1",
     "helix8_moeep8": "ModelingV2KimiK3Nvfp4Sm107Helix8Moeep8",
     "helix8_moetp2ep4": "ModelingV2KimiK3Nvfp4Sm107Helix8Moetp2ep4",
+    "helix16_moetp4ep4": "ModelingV2KimiK3Nvfp4Sm107Helix16Moetp4ep4",
     "dep16": "ModelingV2KimiK3Nvfp4Sm107Dep16",
 }
 
@@ -189,8 +195,12 @@ def test_latent_down_fusion_feeds_the_fc12_experts():
     projection hands the routed experts its own NVFP4 output only where they run the FC12 kernels,
     whose input is quantized with ``fp4_quantize`` against ``fc31_input_scale``, as
     k3_latent_down_fp4 quantizes it. tp1 and dep16 do not fuse it."""
-    assert {t for t in TARGETS if _constants(t).ld_fused} == {"helix8_moeep8", "helix8_moetp2ep4"}
-    for target in ("helix8_moeep8", "helix8_moetp2ep4"):
+    assert {t for t in TARGETS if _constants(t).ld_fused} == {
+        "helix8_moeep8",
+        "helix8_moetp2ep4",
+        "helix16_moetp4ep4",
+    }
+    for target in ("helix8_moeep8", "helix8_moetp2ep4", "helix16_moetp4ep4"):
         source = inspect.getsource(_k3_module(_GLUE[target]).K3MoERuntime._fused_latent_input)
         assert '"CUTEDSL_FC12"' in source and "fc31_input_scale" in source, target
     for glue in (_GLUE["tp1"], _GLUE["dep16"]):
@@ -205,6 +215,7 @@ def test_router_precision_and_megamoe_follow_the_target():
         "tp1",
         "helix8_moeep8",
         "helix8_moetp2ep4",
+        "helix16_moetp4ep4",
     }
     assert {t for t in TARGETS if _constants(t).megamoe_experts is not None} == {"dep16"}
     megamoe = _constants("dep16").megamoe_experts
@@ -440,7 +451,12 @@ def test_router_picks_the_routing_kernel(glue):
 
 #: This rank's routed experts, per target with the routing tail (none runs attention DP; dep16, the
 #: attention-DP target, never uses the tail and has its own test).
-_ROUTED_LOCAL = {"tp1": 896, "helix8_moeep8": 112, "helix8_moetp2ep4": 224}
+_ROUTED_LOCAL = {
+    "tp1": 896,
+    "helix8_moeep8": 112,
+    "helix8_moetp2ep4": 224,
+    "helix16_moetp4ep4": 224,
+}
 
 
 @pytest.mark.parametrize("target", sorted(_ROUTED_LOCAL))
@@ -586,7 +602,7 @@ _EXPECTED_READS = {
             "takes_prequantized_input",
             "next_ar_push",
         }
-        for target in ("helix8_moeep8", "helix8_moetp2ep4")
+        for target in ("helix8_moeep8", "helix8_moetp2ep4", "helix16_moetp4ep4")
     },
 }
 
