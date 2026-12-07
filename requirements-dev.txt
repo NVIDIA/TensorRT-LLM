@@ -49,6 +49,7 @@ pytest>=8.4,<9.1
 pytest-asyncio
 pytest-csv
 pytest-env
+pytest-forked
 pytest-xdist
 pytest-timeout==2.4.0
 pytest-split
