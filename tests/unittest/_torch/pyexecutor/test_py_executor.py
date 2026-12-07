@@ -144,6 +144,7 @@ def _run_forward_step(executor, batch, new_tensors=None):
         return PyExecutor._forward_step(executor, batch, new_tensors)
 
 
+@pytest.mark.usefixtures("host_completion_mode")
 def test_intermediate_pp_records_blocking_sampler_event_before_host_wait(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
