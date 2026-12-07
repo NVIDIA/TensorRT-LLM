@@ -2462,14 +2462,6 @@ class KVCacheManagerV2(BaseResourceManager):
     _planned_donation: Optional[RemoteCacheConfig] = None
     # True while a __init__ wrapped by _withdraws_remote_donation_on_error runs.
     _guarding_construction: bool = False
-    # A standalone draft pool on a disagg generation worker that sizes gen-init requests for the
-    # window behind the prompt end; the callback seeds the drafter's empty window
-    # (engage_disagg_gen_init_window). Declared on the class so instances built without __init__
-    # keep the plain mirror path.
-    _disagg_gen_init_window: Optional[Callable[[int, int, int], None]] = None
-    # The same pool also receives the drafter context window over the cache transceiver
-    # (engage_disagg_draft_kv_receive): its gen-init pages are then RDMA destinations.
-    _disagg_draft_kv_receive: bool = False
     # Filled lazily by _cold_pool_group_membership(); the grouping is fixed after construction.
     # Declared on the class so it is present even when an instance is built without running __init__.
     _cold_pool_group_membership_cache: Optional[tuple[tuple[int, frozenset[int]], ...]] = None
@@ -9045,56 +9037,6 @@ class KVCacheManagerV2(BaseResourceManager):
             f"windows={self.max_attention_window_vec}, gpu_max_tokens={self._gpu_max_tokens}]"
         )
 
-    def engage_disagg_gen_init_window(self, on_gen_init: Callable[[int, int, int], None]) -> None:
-        """Size disagg gen-init requests' draft mirrors for the window behind the prompt end.
-
-        ``on_gen_init(request_id, prompt_len, tokens_per_block)`` runs for each such request; the
-        drafter worker seeds its empty window there (DFlashWorker.seed_disagg_empty_window).
-        """
-        assert self.is_draft, "only a draft KV cache manager sizes the drafter window"
-        self._disagg_gen_init_window = on_gen_init
-
-    def engage_disagg_draft_kv_receive(self) -> None:
-        """Receive the drafter context window into the gen-init window (cache transceiver only).
-
-        The window sizing (``engage_disagg_gen_init_window``) is engaged first, for the same model.
-        """
-        assert self.is_draft, "only a draft KV cache manager receives the drafter context window"
-        assert self._disagg_gen_init_window is not None, (
-            "the drafter window transfer needs the gen-init window sizing engaged"
-        )
-        self._disagg_draft_kv_receive = True
-
-    @property
-    def disagg_draft_kv_receive_engaged(self) -> bool:
-        """Whether this draft pool receives the drafter context window."""
-        return self._disagg_draft_kv_receive
-
-    def _prepare_disagg_gen_init_draft(self, req: LlmRequest, kv_cache) -> None:
-        """Hold the drafter window behind the prompt for a disagg gen-init request.
-
-        Mirrors ``prepare_disagg_gen_init``: capacity for the prompt plus the draft tokens, and
-        ``history_length = prompt_len``, so a windowed pool keeps only the pages behind the prompt
-        end (the window the context side ships) instead of the whole prompt, which its funding
-        never covered. Its drafter starts from an empty window at the prompt end unless the window
-        arrives. When it can arrive, a readiness event joins the target's receive fence: RDMA cannot
-        observe the stream order of the recycled pages.
-        """
-        target = req.prompt_len + get_draft_token_length(req) + self._kv_alloc_extra_tokens
-        capacity = max(kv_cache.capacity, target)
-        if not kv_cache.resize(capacity, history_length=req.prompt_len):
-            raise RuntimeError(
-                f"Draft KV cache disagg gen-init resize failed for request "
-                f"{req.py_request_id}: could not resize to {capacity} tokens"
-                f"{self._draft_pool_diagnostic()}"
-            )
-        self._after_shrink(req.py_request_id, kv_cache)
-        self._disagg_gen_init_window(req.py_request_id, req.prompt_len, self.tokens_per_block)
-        if self._disagg_draft_kv_receive:
-            ready = torch.cuda.Event()
-            ready.record(self._stream)
-            self._disagg_receive_ready[req.py_request_id] = ready
-
     def _prepare_draft_resources(self, scheduled_batch: ScheduledRequests):
         """Create/resize KV caches in the draft V2 manager for scheduled requests.
 
@@ -9131,9 +9073,6 @@ class KVCacheManagerV2(BaseResourceManager):
                     raise RuntimeError(
                         f"Failed to resume draft KV cache for request {req.py_request_id}"
                     )
-                if self._disagg_gen_init_window is not None and req.is_disagg_generation_init_state:
-                    self._prepare_disagg_gen_init_draft(req, kv_cache)
-                    continue
                 draft_len = get_draft_token_length(req) if req.is_last_context_chunk else 0
                 capacity = (
                     req.context_current_position

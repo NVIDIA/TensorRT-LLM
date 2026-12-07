@@ -85,21 +85,6 @@ def transfer_window_bypass_eligible(transceiver, dist, is_kv_manager_v2: bool) -
     )
 
 
-class _ReceiveReadyEvents:
-    """The readiness events of one receive destination that spans two pools (the target's and a
-    standalone drafter's): ready only once every one has completed."""
-
-    def __init__(self, events: List["torch.cuda.Event"]) -> None:
-        self._events = events
-
-    def query(self) -> bool:
-        return all(event.query() for event in self._events)
-
-    def synchronize(self) -> None:
-        for event in self._events:
-            event.synchronize()
-
-
 class DisaggTransferCoordinator:
     """Disagg transfer entry points used by every executor loop variant.
 
@@ -116,7 +101,6 @@ class DisaggTransferCoordinator:
     # Since take_gen_receive_counters: most deferred receives pending at once, and the wait (s).
     _max_deferred_gen_receives = 0
     _gen_receive_ready_wait_s = 0.0
-    _draft_kv_cache_manager = None
     _transfer_outcomes: Optional[list[int]] = None
 
     def __init__(
@@ -845,7 +829,6 @@ class DisaggTransferCoordinator:
         self._effects.prepare_gen_resources(admitted)
         self._emit_admission_diagnostics(admitted)
         self._started_gen_receives.update((req.py_request_id, req) for req in admitted)
-        self._merge_draft_receive_fences(admitted, fences, defer_unready)
 
         # gen_only_no_context has no CTX worker, so mark each request as
         # transmission-complete immediately.
@@ -913,10 +896,7 @@ class DisaggTransferCoordinator:
         admitted = [req for req in deferred if req.state == LlmRequestState.DISAGG_GENERATION_INIT]
         if not wait_all and self._post_ready_gen_receives_first:
             ready = [
-                req
-                for req in admitted
-                if self._kv_cache_manager.disagg_receive_ready_done(req)
-                and self._draft_receive_ready_done(req)
+                req for req in admitted if self._kv_cache_manager.disagg_receive_ready_done(req)
             ]
             if len(ready) != len(admitted):
                 ready_ids = {id(req) for req in ready}
@@ -925,9 +905,6 @@ class DisaggTransferCoordinator:
                     return
                 admitted = ready
         self._wait_gen_receive_ready(admitted)
-        # The forward step that deferred these receives has run, so waiting on the draft pool's
-        # readiness events here does not stall the step.
-        self._merge_draft_receive_fences(admitted, {}, defer_unready=False)
         self._started_gen_receives.update((req.py_request_id, req) for req in admitted)
         self._start_gen_receives(admitted)
 
@@ -1014,54 +991,6 @@ class DisaggTransferCoordinator:
         if take is None:
             return {}
         return {req.py_request_id: take(req) for req in requests}
-
-    def _take_admission_fences(
-        self, requests: List[LlmRequest]
-    ) -> Dict[int, Optional["torch.cuda.Event"]]:
-        """Take each request's readiness events from the target and any draft pool, merged."""
-        fences = self._take_receive_fences(requests)
-        self._merge_draft_receive_fences(requests, fences, defer_unready=True)
-        return fences
-
-    def _draft_kv_receive_engaged(self) -> bool:
-        """Whether a draft pool receives the drafter context window."""
-        return getattr(self._draft_kv_cache_manager, "disagg_draft_kv_receive_engaged", False)
-
-    def _draft_receive_ready_done(self, req: LlmRequest) -> bool:
-        """Whether the draft pool's admission work on *req*'s pages is done (no wait)."""
-        return not self._draft_kv_receive_engaged() or (
-            self._draft_kv_cache_manager.disagg_receive_ready_done(req)
-        )
-
-    def _merge_draft_receive_fences(
-        self,
-        requests: List[LlmRequest],
-        fences: Dict[int, Optional["torch.cuda.Event"]],
-        defer_unready: bool,
-    ) -> None:
-        """Fold the draft pool's readiness events into the receive fences.
-
-        Only a draft pool that receives the drafter context window records one, during
-        ``prepare_gen_resources``. Deferred publication then polls both events; otherwise the
-        executor waits here, as the target pool's event is waited on in ``prepare_resources``.
-        """
-        if not self._draft_kv_receive_engaged():
-            return
-        manager = self._draft_kv_cache_manager
-        for req in requests:
-            if not defer_unready:
-                # The manager keeps the event until its wait completes.
-                manager.wait_disagg_receive_ready([req])
-                continue
-            draft_ready = manager.take_disagg_receive_ready(req)
-            if draft_ready is None:
-                continue
-            target_ready = fences.get(req.py_request_id)
-            fences[req.py_request_id] = (
-                draft_ready
-                if target_ready is None
-                else _ReceiveReadyEvents([target_ready, draft_ready])
-            )
 
     def _publish_ready_gen_receives(self) -> None:
         """Start the asynchronous receive of each waiting request whose
@@ -1600,7 +1529,7 @@ class DisaggTransferCoordinator:
                 if rid not in self._unpublished_gen_receives:
                     self._unpublished_gen_receives[rid] = (
                         request,
-                        self._take_admission_fences([request]).get(rid),
+                        self._take_receive_fences([request]).get(rid),
                     )
                 del self._deferred_gen_receives[index]
                 return
@@ -1691,7 +1620,7 @@ class DisaggTransferCoordinator:
             and request_id not in self._unpublished_gen_receives
         ):
             # A deferred admission may still have its CUDA fence in the cache manager.
-            ready = self._take_admission_fences([request]).get(request_id)
+            ready = self._take_receive_fences([request]).get(request_id)
             if ready is not None:
                 self._unpublished_gen_receives[request_id] = (request, ready)
         # A locally empty replica still owes a vote until all accessors on its
@@ -1763,8 +1692,6 @@ class DisaggTransferCoordinator:
                 if self._is_kv_manager_v2 and not self._kv_cache_manager.disagg_receive_ready_done(
                     request
                 ):
-                    return False
-                if not self._draft_receive_ready_done(request):
                     return False
                 if not self._transceiver.cancel_request(request):
                     return False

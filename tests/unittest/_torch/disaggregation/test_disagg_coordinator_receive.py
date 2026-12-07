@@ -569,34 +569,6 @@ def test_without_deferral_no_fence_is_taken_and_receives_start_at_admission() ->
     assert h.transceiver.call_log[0] == "request_and_receive_async:1"
 
 
-def test_nonblocking_pass_leaves_a_request_whose_draft_pool_is_not_ready() -> None:
-    """wait_all=False posts only the requests whose target and draft pools are both ready."""
-    ready = {1: True, 2: False}
-    draft = SimpleNamespace(
-        disagg_draft_kv_receive_engaged=True,
-        disagg_receive_ready_done=lambda req: ready[req.py_request_id],
-        take_disagg_receive_ready=lambda req: None,
-        wait_disagg_receive_ready=lambda reqs: None,
-    )
-    h = CoordinatorHarness(is_kv_manager_v2=True, draft_kv_cache_manager=draft)
-    h.kv_cache_manager.disagg_receive_ready_done = lambda req: True
-    h.kv_cache_manager.wait_disagg_receive_ready = Mock()
-    first, second = _gen_init(h, 1), _gen_init(h, 2)
-    h.coordinator._deferred_gen_receives = [first, second]
-
-    h.coordinator.start_deferred_gen_receives(wait_all=False)
-
-    assert "request_and_receive_async:1" in h.transceiver.call_log
-    assert "request_and_receive_async:2" not in h.transceiver.call_log
-    assert h.coordinator._deferred_gen_receives == [second]
-
-    ready[2] = True
-    h.coordinator.start_deferred_gen_receives(wait_all=True)
-
-    assert h.transceiver.call_log.count("request_and_receive_async:2") == 1
-    assert h.coordinator._deferred_gen_receives == []
-
-
 # -- receive completion -------------------------------------------------------
 
 _COMPLETE = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE

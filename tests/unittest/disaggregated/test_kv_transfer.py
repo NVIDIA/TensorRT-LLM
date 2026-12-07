@@ -2272,13 +2272,6 @@ def _single_vram_pool_page_table(tpb, kind):
     )
 
 
-def _sender(registrar):
-    """A sender bound to ``registrar`` only: no drafter context window travels."""
-    sender = object.__new__(transfer_mod.Sender)
-    sender._registrar = registrar
-    return sender
-
-
 def _helix_kv_write_meta_block_pairs(src_table, dst_table, cp_rank, cp_size, prompt_len, tpb):
     """Run Sender._build_kv_write_meta for one Helix receiver; return (src, dst) block pairs.
 
@@ -2340,7 +2333,9 @@ def _helix_kv_write_meta_block_pairs(src_table, dst_table, cp_rank, cp_size, pro
         unique_rid=task._unique_rid,
         slice_id=0,
     )
-    meta = _sender(registrar)._build_kv_write_meta(task, req_info)
+    meta = transfer_mod.Sender._build_kv_write_meta(
+        SimpleNamespace(_registrar=registrar), task, req_info
+    )
     return list(zip(meta.src_ptrs.tolist(), meta.dst_ptrs.tolist()))
 
 
@@ -2434,7 +2429,9 @@ def _helix_ring_write_meta(
         unique_rid=task._unique_rid,
         slice_id=0,
     )
-    return _sender(registrar)._build_kv_write_meta(task, req_info)
+    return transfer_mod.Sender._build_kv_write_meta(
+        SimpleNamespace(_registrar=registrar), task, req_info
+    )
 
 
 @pytest.mark.cpu_only

@@ -6595,8 +6595,6 @@ def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> RuntimeHooks:
     * ``executor_events`` (``M31ExecutorEvents``): with TLLM_AUTOTUNER_CACHE_PATH set, the FlashInfer MXFP8 tactics
       tuned in warmup and the decode-graph pass are saved with the cache after warmup, so a restart reuses them instead
       of re-profiling.
-    * ``disagg_draft_kv``: in disaggregated serving the drafter's prompt context window travels with the target's KV,
-      so a generation worker's drafter does not start from an empty window.
     * ``skip_greedy_rng_upload``: all-greedy speculative batches never read the Philox seeds.
     * ``spec_step_fold``: the spec sampler's slot stores and the engine's next-step input gathers; the decode forward
       stores its outputs and stages the next step's inputs at its own tail (``M3SpecStepFold``).
@@ -6647,7 +6645,6 @@ def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> RuntimeHooks:
         loop_on_execution_stream=True,
         merge_tuned_tactics_across_ranks=True,
         executor_events=M31ExecutorEvents(),
-        disagg_draft_kv=True,
         skip_greedy_rng_upload=True,
         pack_spec_rng_uploads=STEP_PHILOX_PACK,
         spec_small_h2d=STEP_SMALL_H2D,

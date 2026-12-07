@@ -4,7 +4,7 @@
 from abc import ABC, abstractmethod
 from collections import deque, namedtuple
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any
 
 import numpy as np
 import torch
@@ -169,14 +169,7 @@ class AuxBufferBase(ABC):
 
 
 class AuxBuffer(AuxBufferBase):
-    def __init__(
-        self,
-        max_slot_num: int,
-        beam_width: int,
-        max_draft_len: int,
-        device: str = "cpu",
-        draft_ctx: bool = False,
-    ):
+    def __init__(self, max_slot_num: int, beam_width: int, max_draft_len: int, device: str = "cpu"):
         # public constructor args remain the same, internals are private
         self._max_slot_num = int(max_slot_num)
         self._beam_width = int(beam_width)
@@ -239,21 +232,6 @@ class AuxBuffer(AuxBufferBase):
             ),
             device=self._device,
         )
-
-        # The context side's standalone-drafter (ctx_len, ctx_base, valid) per slot, only when
-        # the drafter context window ships (disaggregation/draft_kv.py): appended after the four
-        # buffers above, so without it the layout is unchanged. valid=0 means the window was not
-        # shipped for the request: the generation side's drafter starts empty.
-        self._draft_ctx_buffer: Optional[torch.Tensor] = None
-        if draft_ctx:
-            buf = torch.zeros(self._max_slot_num, 3, dtype=data_type, device=self._device)
-            self._draft_ctx_buffer = buf
-            meta = self._meta
-            meta.ptrs = np.append(meta.ptrs, np.int64(buf.data_ptr()))
-            meta.size = np.append(meta.size, np.int64(buf.numel() * buf.element_size()))
-            meta.item_sizes = np.append(
-                meta.item_sizes, np.int64(buf[0].numel() * buf.element_size())
-            )
 
     def alloc_slot(self) -> AuxSlot:
         if not self._free_slots:
@@ -327,13 +305,6 @@ class AuxBuffer(AuxBufferBase):
         self._prompt_token_counts_buffer[slot].copy_(
             torch.tensor([prompt_tokens, cached_tokens], dtype=torch.int32, device=self._device)
         )
-        if self._draft_ctx_buffer is not None:
-            ctx_len, ctx_base, valid = getattr(request, "py_draft_ctx_aux", None) or (0, 0, False)
-            self._draft_ctx_buffer[slot].copy_(
-                torch.tensor(
-                    [ctx_len, ctx_base, 1 if valid else 0], dtype=torch.int32, device=self._device
-                )
-            )
 
     @staticmethod
     def _resolve_prompt_token_counts(request: LlmRequest) -> tuple[int, int]:
@@ -364,13 +335,3 @@ class AuxBuffer(AuxBufferBase):
         first_gen_tokens, draft_tokens = self.get_slot_tokens(slot)
         prompt_tokens, cached_tokens = self._prompt_token_counts_buffer[slot].tolist()
         return first_gen_tokens, draft_tokens, (int(prompt_tokens), int(cached_tokens))
-
-    def get_slot_draft_ctx(self, slot: int) -> Optional[tuple[int, int, bool]]:
-        """The context side's drafter ``(ctx_len, ctx_base, valid)`` in the slot, or None when the
-        buffer has no drafter-context slot."""
-        if self._draft_ctx_buffer is None:
-            return None
-        if slot not in self._occupied_slots:
-            raise ValueError(f"Cannot read slot {slot}: slot is not currently allocated.")
-        ctx_len, ctx_base, valid = self._draft_ctx_buffer[slot].tolist()
-        return int(ctx_len), int(ctx_base), bool(valid)

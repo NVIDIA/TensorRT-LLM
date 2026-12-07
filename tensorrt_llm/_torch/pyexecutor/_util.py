@@ -57,7 +57,6 @@ from ..attention.backends import get_sparse_attn_kv_cache_manager
 from ..attention.backends.interface import AttentionRuntimeFeatures
 from ..attention.backends.sparse.params import \
     get_indexer_mqa_logits_workspace_bytes
-from ..disaggregation.draft_kv import select_disagg_draft_kv_cache_manager
 from ..disaggregation.kv_cache_transceiver import (AttentionTypeCpp,
                                                    create_kv_cache_transceiver)
 from ..distributed.communicator import Distributed, ReduceOp
@@ -5769,27 +5768,6 @@ def validate_seq_slot_pool_covers_admission(max_num_sequences: int,
         "shortfall means one of them was re-derived from max_batch_size.")
 
 
-def engage_disagg_gen_init_window(model, draft_kv_cache_manager) -> bool:
-    """Size a disagg generation worker's gen-init draft mirrors for their window.
-
-    Only for a model that opts in (RuntimeHooks.disagg_draft_kv) with a separate V2 draft pool
-    and a drafter that can start from an empty window; every other model keeps the stock mirror
-    path. Without it a windowed standalone draft pool is resized for the whole prompt and fails
-    past its funding.
-    """
-    if not isinstance(draft_kv_cache_manager, KVCacheManagerV2):
-        return False
-    if not runtime_hooks_of(model).disagg_draft_kv:
-        return False
-    worker = getattr(model, "spec_worker", None)
-    if worker is None or not hasattr(worker, "seed_disagg_empty_window"):
-        return False
-    worker.engage_disagg_gen_init_window()
-    draft_kv_cache_manager.engage_disagg_gen_init_window(
-        worker.seed_disagg_empty_window)
-    return True
-
-
 def create_py_executor_resources(
     *,
     dist,
@@ -6219,12 +6197,6 @@ def create_py_executor_resources(
     if isinstance(kv_cache_manager, BaseMambaCacheManager):
         mamba_cache_manager = kv_cache_manager
 
-    # A standalone drafter's context window ships with the prompt KV only for a
-    # model that opts in (RuntimeHooks.disagg_draft_kv) and has a separate draft
-    # pool; every other model passes None and keeps the target-only transfer.
-    # The generation side's window sizing does not depend on the transfer: it
-    # is engaged first.
-    disagg_draft_kv_cache_manager = None
     if is_disagg:
         # Transfer options the model opts into; both sides must apply them before
         # the transceiver exports its pools and creates its transfer agent.
@@ -6234,27 +6206,13 @@ def create_py_executor_resources(
         fabric_writer.set_model_default(transfer_hooks.kv_fabric_write)
         bounce_knobs.set_model_scatter_on_order_stream(
             transfer_hooks.bounce_scatter_on_order_stream)
-        draft_kv_cache_manager = resources.get(
-            ResourceManagerType.DRAFT_KV_CACHE_MANAGER)
-        engage_disagg_gen_init_window(model_engine.model,
-                                      draft_kv_cache_manager)
-        disagg_draft_kv_cache_manager = select_disagg_draft_kv_cache_manager(
-            model_engine.model, draft_kv_cache_manager)
     # Disaggregated serving's KV transfer buffers are allocated in C++ with
     # no size exposed to Python; the memory monitor names them by measuring.
     with monitor_startup.region(monitor_names.REGION_KV_TRANSFER_BUFFERS,
                                 per_executor=True):
         kv_cache_transceiver = create_kv_cache_transceiver(
-            mapping,
-            dist,
-            kv_cache_manager,
-            attention_type,
-            cache_transceiver_config,
-            mamba_cache_manager,
-            draft_kv_cache_manager=disagg_draft_kv_cache_manager,
-            draft_ctx_owner=(model_engine.model.spec_worker
-                             if disagg_draft_kv_cache_manager is not None else
-                             None))
+            mapping, dist, kv_cache_manager, attention_type,
+            cache_transceiver_config, mamba_cache_manager)
 
     waiting_queue_policy = (scheduler_config.waiting_queue_policy
                             if scheduler_config is not None else

@@ -5291,14 +5291,12 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2ctx(MiniMaxM3ForCausalLM):
     video data is refused.
     """
 
-    # The DSpark draft window ships with the context KV in disaggregated serving; the step loop is otherwise the
-    # built-in model's. The late-compile detector arms after warmup, as on the generation targets: the server marks
-    # ready and logs any compile after it.
+    # The step loop is the built-in model's. The late-compile detector arms after warmup, as on the generation
+    # targets: the server marks ready and logs any compile after it.
     runtime_hooks = RuntimeHooks(
         sparse_attention=_msa_engine.sparse_attention_classes(),
         attention_backend_cls=_MSA_BACKEND_CLS,
         kv_cache_manager_cls=_MSA_KV_CACHE_MANAGER_CLS,
-        disagg_draft_kv=True,
         late_compile_detect=True,
         **M31_ENGINE_FEATURES,
         **M31_CTX_WORKER,

@@ -17,7 +17,7 @@ import os
 import weakref
 from collections import deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
 from torch import nn
@@ -619,43 +619,6 @@ def dflash_windows_span_a_page(windows: Optional[List[Optional[int]]], page_size
     return all(window >= page_size for window in windows or () if window is not None)
 
 
-# Bound on the disagg drafter-context maps (context-side store events, generation-side seeds): an
-# entry is normally consumed within an iteration, so only requests that failed or were cancelled in
-# between linger, and the oldest are dropped first.
-_DISAGG_DRAFT_CTX_MAP_CAP = 8192
-
-# Windowed context store: a disagg context worker that ships the drafter's window
-# (disaggregation/draft_kv.py) stores, per prompt, only the rows that window can reach. Every drafter layer of a
-# windowed drafter (e.g. a DSpark drafter of sliding_attention layers) attends at most ``window_left`` positions
-# behind its block-decode queries, and those queries start at the prompt end, so a prompt row more than
-# ``window_left + 1`` positions behind the prompt end is never read: not by the context worker (it does not draft
-# context requests), not by the generation worker it ships to (the window pages below are stale and released), not
-# after the transfer (an unpaired draft pool publishes nothing to its radix tree). The store skips those rows: no
-# fc + hidden_norm projection, no K / V GEMM, no paged write. The slot's context length still advances over them, so
-# positions, the shipped (ctx_len, ctx_base) and every row that can be read are unchanged.
-# ``_WINDOWED_CTX_STORE_MARGIN`` extra rows (1024, a multiple of every page and attention tile size in use)
-# stay stored below the reach, so no attention tile that starts below the window lands on a page this store skipped.
-# Kill switch: TRTLLM_DFLASH_DISABLE_WINDOWED_CTX_STORE=1 (every prompt row stored).
-_WINDOWED_CTX_STORE_OFF = env_switch("TRTLLM_DFLASH_DISABLE_WINDOWED_CTX_STORE") is True
-_WINDOWED_CTX_STORE_MARGIN = 1024
-
-
-def windowed_ctx_store_skip_rows(
-    prompt_len: Optional[int], first_pos: int, chunk_len: int, reach: int
-) -> int:
-    """Leading rows of a context chunk the windowed store may skip.
-
-    A chunk covers target positions ``[first_pos, first_pos + chunk_len)`` of a prompt of ``prompt_len`` tokens. The
-    drafter reads back at most ``reach`` positions from the prompt end (window + margin), so rows below
-    ``prompt_len - reach`` are skipped. 0 for an unknown or inconsistent prompt length (the chunk would end past it).
-    """
-    if prompt_len is None or chunk_len <= 0 or reach <= 0 or first_pos < 0:
-        return 0
-    if first_pos + chunk_len > prompt_len:
-        return 0
-    return max(0, min(chunk_len, prompt_len - reach - first_pos))
-
-
 def dflash_rebased_ctx_rows(rows: torch.Tensor, base_pages: torch.Tensor) -> torch.Tensor:
     """Block-table rows shifted left by ``base_pages`` entries each.
 
@@ -784,12 +747,6 @@ class DFlashSpecMetadata(SpecMetadata):
             # slot starts empty at its row's absolute position, on a page
             # boundary (_seed_generation_slot).
             num_contexts = max(0, len(self.request_ids) - self.num_generations)
-            # A disagg generation request whose drafter context window arrived
-            # with its prompt KV (seed_disagg_draft_ctx) starts from that window
-            # instead, applied when the request first holds a real slot: a slot
-            # taken earlier would have been evicted above, and the dummy slot is
-            # never seeded.
-            seeds = getattr(worker, "_disagg_draft_ctx_seeds", None)
             row_starts = None
             for row, rid in enumerate(self.request_ids[num_contexts:], start=num_contexts):
                 if (
@@ -806,23 +763,6 @@ class DFlashSpecMetadata(SpecMetadata):
                             "it shares the dummy slot and will draft poorly."
                         )
                         continue
-                    seed = seeds.pop(rid, None) if seeds else None
-                    if seed is not None:
-                        if worker._ctx_block_tables is not None:
-                            # Only a pool-bound context addresses the draft
-                            # pool's pages; the private arena numbers every
-                            # slot from 0 and has nothing to rebase.
-                            ctx_len, ctx_base, prompt_len = seed
-                            if (
-                                ctx_len <= worker._max_ctx
-                                and ctx_base * worker._ctx_page_size <= worker._max_ctx
-                            ):
-                                updates[slot] = ctx_len
-                                bases[slot] = ctx_base
-                                worker._req_ctx_pos[rid] = prompt_len
-                                continue
-                            # A window past the drafter's context capacity cannot be
-                            # read; the slot starts as without a received window.
                     if self.host_position_ids is None or self.seq_lens is None:
                         raise RuntimeError(
                             f"DFlash: no host positions to seed the slot of generation request {rid}"
@@ -984,18 +924,6 @@ class DFlashWorker(SpecWorkerBase):
     # draft_slot_trail_tokens). Set in _lazy_init_ctx_buffers.
     _ctx_pool_windowed = False
     _ctx_pool_trail = 0
-    # Disaggregated serving with the drafter context window shipped (disaggregation/draft_kv.py),
-    # engaged by the cache transceiver only. Class-level so workers built without __init__ stay off.
-    _disagg_draft_kv_engaged: bool = False
-    # Context side: request id -> (store event, ctx_len, ctx_base) of its latest prefill store.
-    _disagg_draft_ctx_ready: Optional[Dict[int, Tuple[torch.cuda.Event, int, int]]] = None
-    # Generation side of disaggregated serving: request id -> (ctx_len, ctx_base, prompt_len) its
-    # drafter slot starts from (seed_disagg_draft_ctx). Class-level so workers built without
-    # __init__ never seed.
-    _disagg_draft_ctx_seeds: Optional[Dict[int, Tuple[int, int, int]]] = None
-    # Windowed context store: the drafter's widest attention window in rows (0: a layer attends the full context),
-    # None until resolved.
-    _windowed_ctx_store_reach: Optional[int] = None
 
     # A model's opt-ins (the enable_* methods): lean glue, and its one-launch
     # replacements of stock steps (None keeps the stock lines). Class-level so
@@ -2222,95 +2150,6 @@ class DFlashWorker(SpecWorkerBase):
             self._ctx_paged_append = get_dflash_paged_append()
         return self._ctx_paged_append
 
-    def engage_disagg_gen_init_window(self) -> None:
-        """Seed disagg generation requests' drafter slots (see ``seed_disagg_draft_ctx``)."""
-        if self._disagg_draft_ctx_seeds is None:
-            self._disagg_draft_ctx_seeds = {}
-
-    def engage_disagg_draft_kv(self) -> None:
-        """Track the drafter context for the disagg draft-window transfer (cache transceiver only).
-
-        A context worker then records an event after each prefill store, which the send waits on
-        before publishing; a generation worker seeds each received request's context length over
-        the empty window its gen-init sizing seeded.
-        """
-        self._disagg_draft_kv_engaged = True
-        self._disagg_draft_ctx_ready = {}
-        self.engage_disagg_gen_init_window()
-
-    @staticmethod
-    def _bound_disagg_draft_ctx_map(entries: dict) -> None:
-        while len(entries) > _DISAGG_DRAFT_CTX_MAP_CAP:
-            entries.pop(next(iter(entries)))
-
-    def _record_disagg_draft_ctx_ready(self, spec_metadata, num_contexts: int) -> None:
-        """Context side of the disagg draft window: an event after this batch's drafter store.
-
-        Recorded on the current (execution) stream right after ``_store_prefill_context``, and
-        never while capturing a graph (context batches run eagerly). Each context request keeps
-        its latest store's event with the slot's host ``(ctx_len, ctx_base)``, read here because
-        the slot may be recycled before the send. No host synchronization.
-        """
-        if not self._disagg_draft_kv_engaged or num_contexts <= 0:
-            return
-        if torch.cuda.is_current_stream_capturing():
-            return
-        request_ids = spec_metadata.request_ids
-        if not request_ids:
-            return
-        event = torch.cuda.Event()
-        event.record()
-        ready = self._disagg_draft_ctx_ready
-        for rid in request_ids[:num_contexts]:
-            slot = self._req_to_slot.get(rid)
-            if slot is None:
-                ctx_len, ctx_base = 0, 0
-            else:
-                ctx_len, ctx_base = self._ctx_len_host[slot], self._ctx_base_host[slot]
-            # Re-inserted so the dict stays ordered by the latest store.
-            ready.pop(rid, None)
-            ready[rid] = (event, int(ctx_len), int(ctx_base))
-        self._bound_disagg_draft_ctx_map(ready)
-
-    def take_disagg_draft_ctx_ready(
-        self, request_id: int
-    ) -> Optional[Tuple[torch.cuda.Event, int, int]]:
-        """Hand over a context request's latest drafter-store event with its (ctx_len, ctx_base)."""
-        ready = self._disagg_draft_ctx_ready
-        return None if ready is None else ready.pop(request_id, None)
-
-    def seed_disagg_draft_ctx(
-        self,
-        request_id: int,
-        ctx_len: int,
-        ctx_base: int,
-        prompt_len: int,
-    ) -> None:
-        """Generation side: the drafter state a disagg generation request's slot starts from.
-
-        Applied by ``DFlashSpecMetadata.prepare`` when the request first holds a real slot.
-        """
-        seeds = self._disagg_draft_ctx_seeds
-        if seeds is None:
-            return
-        seeds.pop(request_id, None)
-        seeds[request_id] = (int(ctx_len), int(ctx_base), int(prompt_len))
-        self._bound_disagg_draft_ctx_map(seeds)
-
-    def seed_disagg_empty_window(
-        self, request_id: int, prompt_len: int, tokens_per_block: int
-    ) -> None:
-        """Start a disagg generation request's drafter from an empty window at the prompt end.
-
-        That is what ``DFlashSpecMetadata.prepare`` does for a generation request with no seed
-        (``_seed_generation_slot``), so this only drops a seed recorded earlier for the id.
-        ``prompt_len`` and ``tokens_per_block`` are accepted for the cache manager's gen-init
-        callback signature.
-        """
-        seeds = self._disagg_draft_ctx_seeds
-        if seeds is not None:
-            seeds.pop(request_id, None)
-
     def enable_lean_glue(self, draft_model, enabled: bool = True) -> None:
         """Skip the drafter's copies whose consumer reads strided views (worker and draft model); off by default.
         The values are bitwise the same; only the copies go."""
@@ -2662,61 +2501,6 @@ class DFlashWorker(SpecWorkerBase):
                 return [width * self._ctx_page_size] * num_contexts
         return (self._ctx_block_counts[:num_contexts] * self._ctx_page_size).tolist()
 
-    def _windowed_ctx_store_resolve(self, draft_model) -> int:
-        """Windowed context store reach in rows (window + margin), or 0 (off). The drafter's windows are resolved once;
-        the worker conditions are read per store, since the transceiver engages and the draft pool binds after the first
-        (warmup) stores: every drafter layer windowed, the drafter context in the managed draft pool, unpaired (nothing
-        published for reuse), and this worker shipping the window (disagg)."""
-        if (
-            _WINDOWED_CTX_STORE_OFF
-            or not self._disagg_draft_kv_engaged
-            or self._ctx_block_tables is None
-            or self._ctx_reuse_addressable
-        ):
-            return 0
-        window = self._windowed_ctx_store_reach
-        if window is None:
-            window = 0
-            resolve = getattr(draft_model, "_resolve_block_attention", None)
-            num_layers = len(getattr(getattr(draft_model, "model", None), "layers", []) or [])
-            if resolve is not None and num_layers > 0:
-                lefts = [int(resolve(layer_idx)[1][0]) for layer_idx in range(num_layers)]
-                if min(lefts) >= 0:
-                    window = max(lefts) + 1
-            self._windowed_ctx_store_reach = window
-        return window + _WINDOWED_CTX_STORE_MARGIN if window > 0 else 0
-
-    def _windowed_ctx_store_skips(
-        self, draft_model, spec_metadata, attn_metadata, num_contexts: int
-    ) -> Optional[List[int]]:
-        """Per context request, the leading chunk rows the windowed context store skips; None when it skips nothing
-        this step."""
-        if num_contexts == 0:
-            return None
-        # Resolved first: a worker that does not take it never queries the device.
-        reach = self._windowed_ctx_store_resolve(draft_model)
-        if reach <= 0 or torch.cuda.is_current_stream_capturing():
-            return None
-        host_pos = spec_metadata.host_position_ids
-        keyed = getattr(spec_metadata, "ctx_prompt_lens", None)
-        if host_pos is None or keyed is None:
-            return None
-        ids, prompt_lens = keyed
-        # A list left from another batch (a prepare path that did not refresh it) is never applied.
-        if (
-            len(prompt_lens) != num_contexts
-            or tuple(spec_metadata.request_ids[:num_contexts]) != ids
-        ):
-            return None
-        skips = []
-        offset = 0
-        for i in range(num_contexts):
-            slen = int(attn_metadata._seq_lens[i])
-            first = int(host_pos[offset]) if slen > 0 and offset < host_pos.numel() else -1
-            skips.append(windowed_ctx_store_skip_rows(prompt_lens[i], first, slen, reach))
-            offset += slen
-        return skips if sum(skips) else None
-
     def _store_prefill_context(
         self,
         draft_model,
@@ -2744,31 +2528,8 @@ class DFlashWorker(SpecWorkerBase):
             return
 
         # Project context tokens through fc + hidden_norm
-        # (windowed context store: only the rows the drafter can read; proj_row[i] is
-        # where request i's first kept row sits in ctx_proj).
         ctx_hs = captured_hs[:num_ctx_tokens]
-        skips = self._windowed_ctx_store_skips(
-            draft_model, spec_metadata, attn_metadata, attn_metadata.num_contexts
-        )
-        proj_row = None
-        if skips is None:
-            ctx_proj = draft_model.project_target_hidden(ctx_hs)
-        else:
-            segments, proj_row, kept, row = [], [], 0, 0
-            for i, skip in enumerate(skips):
-                slen = int(attn_metadata._seq_lens[i])
-                proj_row.append(kept)
-                if slen > skip:
-                    segments.append(ctx_hs[row + skip : row + slen])
-                    kept += slen - skip
-                row += slen
-            ctx_proj = (
-                None
-                if not segments
-                else draft_model.project_target_hidden(
-                    segments[0] if len(segments) == 1 else torch.cat(segments, dim=0)
-                )
-            )
+        ctx_proj = draft_model.project_target_hidden(ctx_hs)
 
         # Split by request and store/append accumulated context.
         # Context requests may arrive in chunks (chunked prefill), so we must
@@ -2798,16 +2559,7 @@ class DFlashWorker(SpecWorkerBase):
         for i in range(num_contexts):
             req_id = spec_metadata.request_ids[i]
             slen = int(attn_metadata._seq_lens[i])
-            skip = 0 if skips is None else skips[i]
-            chunk_proj = (
-                ctx_proj[offset : offset + slen].detach()
-                if proj_row is None
-                else (
-                    None
-                    if skip >= slen
-                    else ctx_proj[proj_row[i] : proj_row[i] + slen - skip].detach()
-                )
-            )
+            chunk_proj = ctx_proj[offset : offset + slen].detach()
             chunk_pos = (
                 None
                 if fused_prefill is not None
@@ -2888,12 +2640,6 @@ class DFlashWorker(SpecWorkerBase):
             # even when the slot is full so the next chunk still reads as a
             # continuation.
             self._req_ctx_pos[req_id] = first_pos + slen
-            if actual > 0 and skip:
-                # Windowed context store: the context length covers the whole chunk; the skipped leading rows are
-                # never read.
-                ctx_len_updates[slot] = end
-                cur += skip
-                actual -= skip
             if actual > 0:
                 cache_dtype = (
                     self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype
@@ -3121,7 +2867,6 @@ class DFlashWorker(SpecWorkerBase):
             self._store_prefill_context(
                 draft_model, spec_metadata, attn_metadata, position_ids, total_target_tokens
             )
-            self._record_disagg_draft_ctx_ready(spec_metadata, num_contexts)
             # Rebuild batch_to_slot after prefill assigns new slots
             if self._ctx_buf_inited and spec_metadata.request_ids:
                 self._rebuild_batch_to_slot(spec_metadata.request_ids)

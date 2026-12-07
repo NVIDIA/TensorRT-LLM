@@ -54,7 +54,6 @@ SWITCHES: Dict[str, str] = {
     ),
     "DEP_TACTIC_PIN": "each attention-DP rank's own tuned GEMM tactic (no cross-rank merge)",
     "DEP_TACTIC_BUNDLE": "no bundled tactic pins, and a tuning run without the FlashInfer MXFP8 tactics in its cache",
-    "DEP_DISAGG_DRAFT_KV": "an empty drafter window at the start of a disaggregated request",
     # Model items (modeling and the item modules).
     "DEP_DSPARK_GLUE": "the in-tree DSpark drafter glue (ops/dspark/dspark_glue_install installs nothing)",
     "DEP_GEMM_PROVIDER": "the small-M decode MXFP8 GEMMs on FlashInfer's pinned tactic",

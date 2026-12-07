@@ -83,7 +83,7 @@ _KERNEL = (
 def dep_runtime_hooks() -> RuntimeHooks:
     """The target's step-loop hooks: the sm_107 TP targets' hooks wherever this target's path takes them, each under
     the TP targets' kill switch, in four groups, plus the late-compile detector (it only logs), the cross-rank
-    tactic merge, the tactic bundle and the disaggregated draft window.
+    tactic merge and the tactic bundle.
 
     * Tactic merge (``TRTLLM_M31_DISABLE_DEP_TACTIC_PIN=1`` keeps the per-rank choice): every attention-DP rank tunes
       its GEMMs on its own, and rank-local profiling noise otherwise leaves the ranks serving different tactics for
@@ -127,10 +127,6 @@ def dep_runtime_hooks() -> RuntimeHooks:
     * Fixes (``DEP_FIX_HOOKS``): the standalone drafter's pool takes its per-step reserve with a guard page. The
       pool's sizing / resize fixes are always on: without them a windowed drafter's mirror can run out of pages
       mid-serving.
-    * Draft window (``DEP_DISAGG_DRAFT_KV``): the drafter's prompt window travels with the target's KV, so this
-      worker's drafter starts from the prompt instead of an empty window. That changes the drafts and so the
-      acceptance length, not the target's distribution. A request whose context worker ships no window starts from an
-      empty one.
 
     Never armed: the short-sequence identity selection and the greedy-only Philox skip.
     ``TRTLLM_M31_DISABLE_<GROUP>=1`` turns a group off; ``TRTLLM_M31_DISABLE_DEP_HOOKS=1`` keeps the built-in model's
@@ -205,7 +201,6 @@ def dep_runtime_hooks() -> RuntimeHooks:
         # executor thread on two dedicated cores.
         disagg_gen_completion_reservation=True,
         executor_thread_pin_cores=2,
-        disagg_draft_kv=not m31_disabled("DEP_DISAGG_DRAFT_KV"),
         ctx_batch_wait_skip=True,
         postlaunch_admission=True,
         gpu_timestamps=True,

@@ -9129,7 +9129,6 @@ def _runtime_hooks(spec_fold: Optional[M3SpecStepFold]) -> RuntimeHooks:
         **M31_GEN_WORKER,
         # The FlashInfer MXFP8 tactics saved into an explicit autotuner cache after warmup.
         executor_events=M31ExecutorEvents(),
-        disagg_draft_kv=True,
         first_content_emit_iters=FIRST_CONTENT_EMIT_ITERS,
         mxfp8_pinned_tactics=True,
         late_compile_detect=True,

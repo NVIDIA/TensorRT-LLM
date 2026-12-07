@@ -446,13 +446,6 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine KV cache manager - patch_unchanged_draft_block_offsets: a draft block-table copy
     # that changed in a few pages is patched with one host row copy; the copy is the manager's.
     patch_unchanged_draft_block_offsets: bool = False
-    # Under disaggregated serving, ship a standalone drafter's context window (its separate draft
-    # KV pool) alongside the target's KV, so the generation worker drafts from the prompt instead
-    # of an empty window. Takes effect only with a separate draft KV cache manager on both sides
-    # (see disaggregation/draft_kv.py).
-    # MV2-EXCEPTION(modelcore): engine KV transfer - disagg_draft_kv: ships the drafter's separate KV window with the
-    # target KV between disaggregated workers; the wire format belongs to the transceiver.
-    disagg_draft_kv: bool = False
     # A non-blocking request fetch skips batch_wait_timeout_ms while the executor already holds context work for its
     # next step (a waiting request that is not generation-only, or an active request still in CONTEXT_INIT): the
     # wait then only delays that step. Read by this model's executor at construction; kill switch
