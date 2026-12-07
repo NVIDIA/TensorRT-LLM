@@ -293,11 +293,16 @@ class DeepseekV41Attention(nn.Module):
         )
         self.index_heads = index_heads
         self.index_head_dim = index_head_dim
-        # Offer cutedsl_splitk on SM100/SM103; runtime FORCE_DETERMINISTIC gating is evaluated
-        # in one place (mxfp8_splitk_allowed / is_force_deterministic) so init and call time agree.
+        # Opt in to cutedsl_splitk on SM100/SM103 only when explicitly enabled via
+        # CSA2SparseAttentionConfig.enable_mxfp8_splitk (default False). wq_a and wkv share
+        # allowed backends so fused QKV-A decode remains eligible; FORCE_DETERMINISTIC=1
+        # still disables Split-K at runtime via is_force_deterministic() / mxfp8_splitk_allowed().
+        enable_splitk = bool(sparse_params is not None and sparse_params.enable_mxfp8_splitk)
         splitk_backends = (
             [*MXFP8_DEFAULT_BACKENDS, "cutedsl_splitk"]
-            if projection_quantization == "mxfp8" and get_sm_version() in (100, 103)
+            if projection_quantization == "mxfp8"
+            and enable_splitk
+            and get_sm_version() in (100, 103)
             else None
         )
         self.wq_a = Linear(

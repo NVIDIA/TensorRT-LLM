@@ -372,7 +372,20 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
 
     def forward(self, inputs: list[torch.Tensor], tactic=-1) -> torch.Tensor:
         if tactic == -1:
-            for runner in self.runners.values():
+            # Prefer deterministic CuTe DSL backends when falling back without a tuned tactic,
+            # skipping cutedsl_splitk when FORCE_DETERMINISTIC=1.
+            preferred = [
+                name
+                for name in ("cutedsl_dense", "cutedsl_swap_ab", *self.runners)
+                if name in self.runners
+                and not (name == "cutedsl_splitk" and is_force_deterministic())
+            ]
+            seen: set[str] = set()
+            for name in preferred:
+                if name in seen:
+                    continue
+                seen.add(name)
+                runner = self.runners[name]
                 supported = (
                     runner._supports(inputs)
                     if isinstance(runner, FlashInferMXFP8GemmRunner)
@@ -384,7 +397,7 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
         backend, sub_tactic = tactic
         if backend == "cutedsl_splitk" and is_force_deterministic():
             # A profiling cache written without determinism must not launch non-deterministic
-            # Split-K under FORCE_DETERMINISTIC=1; fall back to an allowed deterministic backend.
+            # Split-K under FORCE_DETERMINISTIC=1; fall back to a deterministic backend.
             return self.forward(inputs, tactic=-1)
         return self.runners[backend](inputs, tactic=sub_tactic)
 

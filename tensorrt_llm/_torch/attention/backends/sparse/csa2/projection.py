@@ -1197,6 +1197,7 @@ def _grouped_output_cache_key(
     depth: int,
     groups: int,
     quantize_output: bool,
+    active: int,
 ) -> tuple:
     tile, cluster = tactic.tile, tactic.cluster
     reclaim_sc = quantize_output
@@ -1216,7 +1217,14 @@ def _grouped_output_cache_key(
         depth,
         groups,
         quantize_output,
+        active,
     )
+
+
+def _max_active_clusters_for(cluster: tuple[int, int]) -> int:
+    import cutlass
+
+    return cutlass.utils.HardwareInfo().get_max_active_clusters(cluster[0] * cluster[1])
 
 
 def _run_grouped_output_mxfp8(
@@ -1240,9 +1248,10 @@ def _run_grouped_output_mxfp8(
     tile, cluster = tactic.tile, tactic.cluster
     reclaim_sc = quantize_output
     wide_fp8_epi = quantize_output and tile[1] % 64 == 0 and rank % 64 == 0
+    active = _max_active_clusters_for(cluster)
     store = cache if isinstance(cache, jit_share.SharedKernelCache) else _COMPILED
     key = _grouped_output_cache_key(
-        quantized.device.index, tactic, rank, depth, groups, quantize_output
+        quantized.device.index, tactic, rank, depth, groups, quantize_output, active
     )
     if key not in store and torch.cuda.is_current_stream_capturing():
         logger.warning(
@@ -1299,7 +1308,6 @@ def _run_grouped_output_mxfp8(
             early_pdl_mode=tactic.early_pdl_mode if tactic.early_pdl_mode > 0 else 1,
             pdl_prefetch_b=tactic.pdl_prefetch_b,
         )
-        active = cutlass.utils.HardwareInfo().get_max_active_clusters(cluster[0] * cluster[1])
         store[key] = cute.compile(
             kernel.wrapper_grouped,
             rows,
@@ -1420,7 +1428,11 @@ def grouped_output_mxfp8(
         or rank % 128
     ):
         raise ValueError("CSA2 grouped MXFP8 O-A projection got an unsupported input")
-    if tune is None:
+    capturing = torch.cuda.is_current_stream_capturing()
+    if capturing:
+        # Never profile or compile inside CUDA graph capture.
+        tune = False
+    elif tune is None:
         from tensorrt_llm._torch.modules.linear import _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE
 
         tune = _FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.get() or AutoTuner.get().is_tuning_mode
@@ -1446,7 +1458,7 @@ def grouped_output_mxfp8(
             tactic = -1
         # Check kernel compilation BEFORE running inverse_rope_mxfp8 so capture misses do not
         # record discarded inverse-RoPE kernels into the CUDA graph.
-        if torch.cuda.is_current_stream_capturing():
+        if capturing:
             cfg = (
                 _default_grouped_output_tactic(rows)
                 if tactic == -1
@@ -1458,7 +1470,13 @@ def grouped_output_mxfp8(
                 else _COMPILED
             )
             key = _grouped_output_cache_key(
-                output.device.index, cfg, rank, depth, groups, quantize_output
+                output.device.index,
+                cfg,
+                rank,
+                depth,
+                groups,
+                quantize_output,
+                _max_active_clusters_for(cfg.cluster),
             )
             if key not in store:
                 logger.warning(

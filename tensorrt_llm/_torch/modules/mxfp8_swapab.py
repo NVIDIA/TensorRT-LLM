@@ -297,6 +297,7 @@ def _run_cutedsl_mxfp8_gemm(
     sf_m, sf_n, sf_k = _pad(m_exec, 128) // 128, _pad(n, 128) // 128, _pad(k // 32, 4) // 4
     alpha = _get_alpha(act.device)
 
+    clusters = cutlass.utils.HardwareInfo().get_max_active_clusters(cfg.cluster[0] * cfg.cluster[1])
     store = _resolve_cache(cache)
     key = (
         cfg.tile,
@@ -311,6 +312,7 @@ def _run_cutedsl_mxfp8_gemm(
         cfg.pdl_prefetch_b,
         cfg.split_k,
         act.device.index,
+        clusters,
     )
     compiled = store.get(key)
     if compiled is None:
@@ -330,9 +332,6 @@ def _run_cutedsl_mxfp8_gemm(
             early_pdl_mode=cfg.early_pdl_mode if cfg.early_pdl_mode > 0 else 1,
             pdl_prefetch_a=cfg.pdl_prefetch_a,
             pdl_prefetch_b=cfg.pdl_prefetch_b,
-        )
-        clusters = cutlass.utils.HardwareInfo().get_max_active_clusters(
-            cfg.cluster[0] * cfg.cluster[1]
         )
 
         def ptr(t: torch.Tensor, dtype: type[cutlass.Numeric], align: int) -> cute.Pointer:

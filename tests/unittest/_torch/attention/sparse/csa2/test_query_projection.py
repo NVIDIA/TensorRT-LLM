@@ -349,6 +349,20 @@ def test_fp8_query_gemm_tma_pad_and_autotuner_bitwise(monkeypatch, with_amax):
     assert torch.equal(sliced_out.view(torch.uint8), expected.view(torch.uint8))
     assert bool((sentinel_buf[m:] == 0x5A).all())
 
+    # Sweep rows > 128 (m=300) so all Mid-M / 2-CTA tactics are also verified bitwise.
+    if not with_amax:
+        high_m = 300
+        hi_inputs = _problem(high_m, heads, k=k, seed=509)
+        _, hi_expected = query_gemm_rope(*hi_inputs, quantize=True)
+        assert hi_expected is not None
+        hi_quant_q = torch.empty((high_m, heads * 512), dtype=torch.float8_e4m3fn, device="cuda")
+        hi_tactics = runner.get_valid_tactics(list(hi_inputs), None)
+        assert len(hi_tactics) >= 4
+        for tactic in hi_tactics:
+            hi_quant_q.fill_(float("nan"))
+            assert runner(list(hi_inputs), tactic=tactic, quant_q=hi_quant_q)
+            assert torch.equal(hi_quant_q.view(torch.uint8), hi_expected.view(torch.uint8)), tactic
+
 
 @skip_pre_blackwell
 @torch.inference_mode()

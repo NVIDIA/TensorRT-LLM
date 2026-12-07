@@ -1775,13 +1775,22 @@ def test_mxfp8_splitk_cutedsl_accuracy_and_determinism_guard(monkeypatch, tmp_pa
     det_out = unified(inputs, tactic=("cutedsl_splitk", tactic))
     assert torch.equal(det_out, expected)
 
-    # Prime the loaded Split-K cache entry under FORCE_DETERMINISTIC=1, capture a CUDA graph,
-    # and replay on fresh inputs to prove deterministic fallback executes inside the graph.
+    # Prime/re-tune the loaded Split-K cache entry under FORCE_DETERMINISTIC=1: warmup evicts
+    # the stale Split-K entry and selects/caches the best deterministic winner for CUDA graph
+    # capture and fresh-input replay.
     with flashinfer_mxfp8_autotune():
         warm_det = custom_ops_module.mxfp8_gemm_autotuned(
             *inputs, output_dtype=torch.bfloat16, allowed_backends=allowed
         )
     assert torch.equal(warm_det, expected)
+    hit, _, new_winner, _ = reloaded.profiling_cache.search_cache(
+        custom_ops_module._MXFP8_GEMM_AUTOTUNED_OP,
+        [unified],
+        tuple(t.shape for t in inputs),
+        unified.tuning_config,
+        apply_map_to_tuning_buckets=False,
+    )
+    assert hit and new_winner[0] == "cutedsl_dense"
     det_graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(det_graph):
         cap_det = custom_ops_module.mxfp8_gemm_autotuned(

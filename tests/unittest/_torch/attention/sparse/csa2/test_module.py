@@ -2359,6 +2359,7 @@ def test_checkpoint_owned_config_and_cache_factory():
         "enable_heuristic_topk": False,
         "use_self_sampling_topk": True,
         "use_gvr_emission": False,
+        "enable_mxfp8_splitk": False,
     }
     assert {key: config.model_dump()[key] for key in expected} == expected
     assert not config.needs_separate_short_long_cuda_graphs()
@@ -2366,10 +2367,16 @@ def test_checkpoint_owned_config_and_cache_factory():
     metadata = config.to_sparse_metadata_params(pretrained_config=SimpleNamespace(**text))
     assert lowered.layout == metadata.layout
     assert lowered.use_fp8_staging is None
+    assert not lowered.enable_mxfp8_splitk
     tuned = CSA2SparseAttentionConfig(
-        indexer_max_chunk_size=4096, q_split_threshold=-1, use_cute_dsl_topk=False
+        indexer_max_chunk_size=4096,
+        q_split_threshold=-1,
+        use_cute_dsl_topk=False,
+        enable_mxfp8_splitk=True,
     )
-    assert not tuned.to_sparse_params(pretrained_config={"text_config": text}).use_cute_dsl_topk
+    tuned_params = tuned.to_sparse_params(pretrained_config={"text_config": text})
+    assert not tuned_params.use_cute_dsl_topk
+    assert tuned_params.enable_mxfp8_splitk
     tuned_metadata = tuned.to_sparse_metadata_params(pretrained_config=SimpleNamespace(**text))
     assert (tuned_metadata.indexer_max_chunk_size, tuned_metadata.q_split_threshold) == (4096, -1)
     assert metadata.layout.compress_ratios == (0, 2, 2, 1)
@@ -3876,7 +3883,9 @@ def test_grouped_output_mxfp8_fast_epilogue_and_autotuner_bitwise(monkeypatch, r
     # discarded inverse-RoPE kernel into the CUDA graph.
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection as proj_mod
 
-    monkeypatch.setattr(proj_mod, "_COMPILED", {})
+    empty_cache: dict = {}
+    monkeypatch.setattr(proj_mod, "_COMPILED", empty_cache)
+    monkeypatch.setattr(GroupedOutputMXFP8Runner, "kernel_cache", empty_cache)
     monkeypatch.setattr(
         proj_mod,
         "inverse_rope_mxfp8",
@@ -3909,3 +3918,30 @@ def test_grouped_output_mxfp8_fast_epilogue_and_autotuner_bitwise(monkeypatch, r
             ws_bad,
             alpha,
         )
+
+
+@skip_pre_blackwell
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_csa2_mxfp8_splitk_opt_in_controls_all_projections():
+    """Split-K stays off by default on wq_a/wkv/o_b_proj and opts all three in only when
+    CSA2Params.enable_mxfp8_splitk=True with MXFP8 quantization on SM100/SM103."""
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("SM100/SM103 only")
+
+    default_model, _ = _native_model(projection_quantization="mxfp8")
+    for proj in (default_model.wq_a, default_model.wkv, default_model.o_b_proj):
+        assert "cutedsl_splitk" not in proj.mxfp8_allowed_backends
+
+    optin_model, _ = _native_model(
+        projection_quantization="mxfp8", sparse_options={"enable_mxfp8_splitk": True}
+    )
+    for proj in (optin_model.wq_a, optin_model.wkv, optin_model.o_b_proj):
+        assert "cutedsl_splitk" in proj.mxfp8_allowed_backends
+    assert optin_model.wq_a.mxfp8_allowed_backends == optin_model.wkv.mxfp8_allowed_backends
+
+    bf16_model, _ = _native_model(
+        projection_quantization="bf16", sparse_options={"enable_mxfp8_splitk": True}
+    )
+    for proj in (bf16_model.wq_a, bf16_model.wkv, bf16_model.o_b_proj):
+        assert "cutedsl_splitk" not in proj.mxfp8_allowed_backends
