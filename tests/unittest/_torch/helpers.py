@@ -279,7 +279,8 @@ def make_stand_in_multimodal_model(owner_cls: type, decoder_cls: type,
     model = object.__new__(owner_cls)
     torch.nn.Module.__init__(model)
     model.llm = decoder
-    model.model_config = SimpleNamespace(disable_mm_encoder=False)
+    model.model_config = SimpleNamespace(disable_mm_encoder=False,
+                                         extra_attrs={})
     return model
 
 
@@ -311,6 +312,7 @@ def make_breakable_prefill_runner(model: torch.nn.Module,
     decoder_runner = object.__new__(DecoderRunner)
     decoder_runner._model = model
     decoder_runner._dist = dist
+    decoder_runner._moe_load_balancer = None
     decoder_runner._mapping = SimpleNamespace(tp_size=tp_size)
     decoder_runner._config = SimpleNamespace(
         prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,

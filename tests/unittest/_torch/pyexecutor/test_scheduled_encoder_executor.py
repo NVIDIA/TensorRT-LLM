@@ -10,6 +10,7 @@ delivery are real.
 """
 
 import gc
+import json
 import re
 import threading
 import time
@@ -659,12 +660,23 @@ def _cuda_memory_allocated() -> int:
 def test_a_launched_request_whose_result_is_not_delivered_frees_its_exports(cause):
     with _harness(completion="multimodal", max_batch_size=1) as h:
         h.runner.embedding_device = "cuda"
+        run_done = None
         if cause == "failed":
 
             def fail_after_the_export(*args, **kwargs):
                 raise RuntimeError("bad step")
 
             h.executor._perf_manager.append_step_metrics = fail_after_the_export
+            run_done = threading.Event()
+            run = h.executor._run
+
+            def run_and_report(items: list[RequestQueueItem]) -> None:
+                try:
+                    return run(items)
+                finally:
+                    run_done.set()
+
+            h.executor._run = run_and_report
         allocated = _cuda_memory_allocated()
         h.runner.hold()
         launched = h.submit(py_multimodal_data=_image_data())
@@ -683,6 +695,9 @@ def test_a_launched_request_whose_result_is_not_delivered_frees_its_exports(caus
             else response.error_msg == "bad step"
         )
         del response
+        if run_done is not None:
+            # _fail publishes the error while _run still holds the forward's CUDA outputs.
+            assert run_done.wait(timeout=30)
 
         assert _cuda_memory_allocated() == allocated
         assert undelivered
@@ -787,7 +802,15 @@ def test_shutdown_runs_queued_requests_first(completion):
 
 
 def test_profiling_writes_a_trace_of_the_window(tmp_path):
+    scope_name = "test::scheduled_encoder_forward"
+    operand = torch.ones(1, device="cpu")
+
+    def record_worker_add():
+        with torch.profiler.record_function(scope_name):
+            operand.add(operand)
+
     with _harness() as h:
+        h.runner.on_forward = record_worker_add
         h.executor.start_worker()
         h.executor.start_profile(output_dir=str(tmp_path), activities=["CPU"])
         deadline = time.monotonic() + 30
@@ -800,7 +823,22 @@ def test_profiling_writes_a_trace_of_the_window(tmp_path):
 
         assert not h.executor._profiler.enabled
         (trace,) = tmp_path.glob("trtllm-trace-*-rank-0.json")
-        assert trace.stat().st_size > 0
+
+    events = json.loads(trace.read_text())["traceEvents"]
+    (scope,) = (
+        event
+        for event in events
+        if event.get("name") == scope_name and event.get("cat") == "user_annotation"
+    )
+    assert any(
+        event.get("name") == "aten::add"
+        and event.get("ph") == "X"
+        and event["pid"] == scope["pid"]
+        and event["tid"] == scope["tid"]
+        and event["ts"] >= scope["ts"]
+        and event["ts"] + event["dur"] <= scope["ts"] + scope["dur"]
+        for event in events
+    )
 
 
 def test_line_profiler_profiles_the_loop_by_default(tmp_path, monkeypatch):
