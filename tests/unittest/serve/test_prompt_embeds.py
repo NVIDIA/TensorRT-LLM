@@ -299,6 +299,25 @@ def test_chat_unsupported_combinations(
     assert server.generator.generate_calls == []
 
 
+@pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
+@pytest.mark.parametrize("route", ["completion", "chat"])
+def test_disaggregated_request_rejected(
+    serve_env: ServeTestEnv, route: str, request_type: str
+) -> None:
+    """A disaggregated worker refuses prompt_embeds on either route."""
+    server, client = _client(serve_env)
+    rows = torch.zeros(2, HIDDEN)
+    params = {"disaggregated_params": {"request_type": request_type}}
+    with client:
+        if route == "completion":
+            response = _completion(client, prompt_embeds=_b64(rows), **params)
+        else:
+            response = _chat(client, [{"role": "user", "content": [_part(rows)]}], **params)
+    assert response.status_code == 400
+    assert "not supported with disaggregated serving" in response.json()["message"]
+    assert server.generator.generate_calls == []
+
+
 def test_chat_part_with_image_rejected(serve_env: ServeTestEnv) -> None:
     """A part beside an image is refused before the image loads (this URL is never fetched)."""
     server = serve_env.build_openai_server(

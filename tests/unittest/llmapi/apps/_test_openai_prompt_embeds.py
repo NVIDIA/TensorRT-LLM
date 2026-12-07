@@ -119,6 +119,8 @@ def _assert_same_greedy_path(reference: Any, candidate: Any) -> None:
             assert cand_tok in ref_top, (step, ref_tok, cand_tok, ref_top)
             gap = abs(ref_top[ref_tok] - ref_top[cand_tok])
             assert gap <= LOGPROB_ATOL, (step, ref_tok, cand_tok, ref_top)
+            drift = abs(ref_top[cand_tok] - cand_lp.token_logprobs[step])
+            assert drift <= LOGPROB_ATOL, (step, cand_tok, drift)
             return
         drift = abs(ref_lp.token_logprobs[step] - cand_lp.token_logprobs[step])
         assert drift <= LOGPROB_ATOL, (step, ref_tok, drift)
