@@ -1290,6 +1290,22 @@ class TestEmbedsParts:
             parse_chat_message_content_part(part, mm_tracker)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("part_type", ["image_embeds", "video_embeds"])
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), 3.4e38])
+    async def test_non_finite_or_out_of_range_values_are_rejected(
+        self, mm_tracker, part_type, value
+    ):
+        import torch
+
+        # 3.4e38 is finite in float32 but overflows float16 and bfloat16.
+        embedding = torch.zeros(4, 8)
+        embedding[1, 2] = value
+        part = {"type": part_type, part_type: {"data": _b64_tensor(embedding)}}
+        load = parse_chat_message_content_part(part, mm_tracker)["data"]
+        with pytest.raises(ValueError, match="NaN, Inf or values outside"):
+            await load
+
+    @pytest.mark.asyncio
     async def test_integer_embeddings_are_rejected(self, mm_tracker):
         import torch
 
@@ -1325,7 +1341,9 @@ class TestEmbedsParts:
         part = {"type": "image_embeds", "image_embeds": {"data": data}}
         first = parse_chat_message_content_part(part, mm_tracker)
         first["data"].close()
-        with pytest.raises(ValueError, match="exceed the"):
+        with pytest.raises(
+            ValueError, match=f"exceed the .* set by {_chat_utils.MM_EMBEDS_MAX_BYTES_ENV}"
+        ):
             parse_chat_message_content_part(part, mm_tracker)
 
     @pytest.mark.asyncio

@@ -99,6 +99,9 @@ VALID_MESSAGE_CONTENT_MM_PART_TYPES = frozenset([
 
 MM_EMBEDS_MAX_BYTES_ENV = "TRTLLM_MM_EMBEDS_MAX_BYTES"
 DEFAULT_MM_EMBEDS_MAX_BYTES = 256 * 1024 * 1024
+# float16's largest finite value. Larger values, NaN and Inf would reach the
+# logits as NaN, which fails the sampler's device-side assert.
+_MM_EMBEDS_MAX_ABS = 65504.0
 
 # Metadata a client may send next to "data", per embeddings part type.
 _EMBEDS_METADATA_KEYS = {
@@ -178,10 +181,14 @@ def _parse_embeds_part(
         for key, value in content.items() if key != "data" and value is not None
     }
     max_bytes = mm_embeds_max_bytes()
-    mm_data_tracker.charge_embedding_payload(len(data), max_bytes)
+    mm_data_tracker.charge_embedding_payload(len(data),
+                                             max_bytes,
+                                             setting=MM_EMBEDS_MAX_BYTES_ENV)
 
     async def decode() -> Any:
-        tensor = await async_load_base64_tensor(data, max_bytes=max_bytes)
+        tensor = await async_load_base64_tensor(data,
+                                                max_bytes=max_bytes,
+                                                max_abs=_MM_EMBEDS_MAX_ABS)
         if not metadata:
             return tensor
         return {"mm_embeddings": tensor, **metadata}

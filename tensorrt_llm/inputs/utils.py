@@ -489,7 +489,23 @@ def _b64decode_strict(text: str, strip_whitespace: bool = False) -> bytes:
     return b"".join(parts)
 
 
-def load_base64_tensor(data: str, *, max_bytes: int) -> torch.Tensor:
+def _check_values(tensor: torch.Tensor, max_abs: float) -> None:
+    """Reject NaN, Inf and values outside ``[-max_abs, max_abs]``."""
+    if tensor.numel():
+        # amin/amax propagate NaN and read a strided view in place; Python
+        # floats avoid rounding the bound to the tensor's dtype.
+        dims = tuple(range(tensor.dim()))
+        low = float(torch.amin(tensor, dim=dims))
+        high = float(torch.amax(tensor, dim=dims))
+        if not (-max_abs <= low and high <= max_abs):
+            raise ValueError(f"Tensor payload holds NaN, Inf or values "
+                             f"outside +-{max_abs}.")
+
+
+def load_base64_tensor(data: str,
+                       *,
+                       max_bytes: int,
+                       max_abs: Optional[float] = None) -> torch.Tensor:
     """Decode one tensor from base64-encoded ``torch.save`` bytes.
 
     The payload is never unpickled: its archive and pickle are checked and the
@@ -509,6 +525,8 @@ def load_base64_tensor(data: str, *, max_bytes: int) -> torch.Tensor:
         max_bytes: Upper bound on the decoded ``torch.save`` file, which
             holds about 1.5 KB of records besides the tensor's storage; a
             positive int of at most ``sys.maxsize``.
+        max_abs: If set, NaN, Inf and values whose magnitude exceeds it are
+            refused.
 
     Returns:
         The decoded tensor on CPU.
@@ -565,20 +583,28 @@ def load_base64_tensor(data: str, *, max_bytes: int) -> torch.Tensor:
         raise ValueError(f"Tensor payload is {len(content)} bytes, over the "
                          f"{max_bytes}-byte limit.")
     spec, storage = _read_tensor_archive(content, max_bytes)
-    return storage.view(spec.dtype).as_strided(spec.size, spec.stride,
-                                               spec.offset)
+    tensor = storage.view(spec.dtype).as_strided(spec.size, spec.stride,
+                                                 spec.offset)
+    if max_abs is not None:
+        _check_values(tensor, max_abs)
+    return tensor
 
 
-async def async_load_base64_tensor(data: str, *,
-                                   max_bytes: int) -> torch.Tensor:
+async def async_load_base64_tensor(
+        data: str,
+        *,
+        max_bytes: int,
+        max_abs: Optional[float] = None) -> torch.Tensor:
     """Run :func:`load_base64_tensor` off the event loop.
 
     It runs on the media decode executor ``BaseMediaIO`` publishes, else on
     the loop's default executor.
     """
+    kwargs = {} if max_abs is None else {"max_abs": max_abs}
     return await BaseMediaIO._run_in_executor(load_base64_tensor,
                                               data,
-                                              max_bytes=max_bytes)
+                                              max_bytes=max_bytes,
+                                              **kwargs)
 
 
 def load_image(image: Union[str, Image.Image],
@@ -1001,20 +1027,26 @@ class MultimodalDataTracker:
 
         return _retrieve(self._data), _retrieve(self._embeddings)
 
-    def charge_embedding_payload(self, num_chars: int, max_bytes: int) -> None:
+    def charge_embedding_payload(self,
+                                 num_chars: int,
+                                 max_bytes: int,
+                                 *,
+                                 setting: Optional[str] = None) -> None:
         """Charge a base64 embeddings payload against the request's byte limit.
 
         Raises `ValueError` once the request's payloads together could decode
-        to more than `max_bytes`, before any of them is decoded.
+        to more than `max_bytes`, before any of them is decoded. `setting`
+        names where the limit is configured, for the error message.
         """
         if not self._charge_embeddings:
             return
         self._embedding_payload_chars += num_chars
         max_chars = 4 * ((max_bytes + 2) // 3)
         if self._embedding_payload_chars > max_chars:
+            source = f" set by {setting}" if setting else ""
             raise ValueError(
                 f"Embedding payloads in this request exceed the {max_bytes}-"
-                "byte limit.")
+                f"byte limit{source}.")
 
     def add_data(self,
                  media_type: str,

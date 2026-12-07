@@ -334,8 +334,10 @@ grid and timing.
    The embedding parts of one request share a byte limit,
    ``TRTLLM_MM_EMBEDS_MAX_BYTES`` (default 256 MiB), checked against their
    base64 length before anything is decoded. It applies to ``image_embeds``
-   and ``video_embeds`` alike. Both take float16, bfloat16 or float32
-   tensors; cast float64 embeddings before sending them.
+   and ``video_embeds`` alike, and counts every embeddings part the request
+   carries, resent conversation history included. Both take float16, bfloat16 or float32
+   tensors; cast float64 embeddings before sending them. Tensors holding NaN,
+   Inf or values outside +-65504 (float16's range) are rejected.
 
 **Audio**
 
