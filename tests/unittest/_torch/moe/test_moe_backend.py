@@ -5571,8 +5571,16 @@ def test_sm107_glm52_genphase_rows_apply_to_their_key_only(monkeypatch: pytest.M
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("model", ["deepseek_v4_1_flash", "kimi_k3_1", "glm_5_2"])
-def test_sm107_ep16_genphase_rows_apply_to_their_key_only(model: str) -> None:
+@pytest.mark.parametrize(
+    ("model", "world_size"),
+    [
+        ("deepseek_v4_1_flash", 16),
+        ("kimi_k3_1", 16),
+        ("kimi_k3_1", 32),
+        ("glm_5_2", 16),
+    ],
+)
+def test_sm107_ep16_genphase_rows_apply_to_their_key_only(model: str, world_size: int) -> None:
     from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as megamoe_op
 
     shapes = {
@@ -5601,21 +5609,61 @@ def test_sm107_ep16_genphase_rows_apply_to_their_key_only(model: str) -> None:
             apply_topk_in_fc1=True,
         ),
     }
-    n128_lead14 = ([256, 128, 256], [4, 1, 1], None, ("decode", 14), "atomic_counter")
-    n128_lead27 = ([256, 128, 256], [4, 1, 1], None, ("decode", 27), "atomic_counter")
-    n256_lead14 = ([256, 256, 256], [4, 1, 1], None, ("decode", 14), "atomic_counter")
+    n128_lead14 = megamoe_op._unpack_tactic(
+        (
+            [256, 128, 256],
+            [4, 1, 1],
+            None,
+            ("decode", 14),
+            "atomic_counter",
+            "epi_warps",
+            True,
+            1,
+            1,
+            (2, 4),
+        )
+    )
+    n128_lead27 = megamoe_op._unpack_tactic(
+        (
+            [256, 128, 256],
+            [4, 1, 1],
+            None,
+            ("decode", 27),
+            "atomic_counter",
+            "epi_warps",
+            True,
+            1,
+            1,
+            (1, 1),
+        )
+    )
+    n256_lead14 = megamoe_op._unpack_tactic(
+        (
+            [256, 256, 256],
+            [4, 1, 1],
+            None,
+            ("decode", 14),
+            "atomic_counter",
+            "epi_warps",
+            True,
+            2,
+            1,
+            (1, 1),
+        )
+    )
     rows = {
-        "deepseek_v4_1_flash": {
+        ("deepseek_v4_1_flash", 16): {
             192: n128_lead14,
             256: n128_lead14,
             384: n256_lead14,
             512: n128_lead14,
         },
-        "kimi_k3_1": {256: n128_lead27, 384: n256_lead14, 512: n256_lead14},
-        "glm_5_2": {384: n128_lead14, 512: n128_lead14},
-    }[model]
+        ("kimi_k3_1", 16): {256: n128_lead27, 384: n256_lead14, 512: n256_lead14},
+        ("kimi_k3_1", 32): {b: n256_lead14 for b in (192, 256, 384, 512)},
+        ("glm_5_2", 16): {384: n128_lead14, 512: n128_lead14},
+    }[(model, world_size)]
 
-    def default(world_size: int, capacity: int) -> Tuple:
+    def default(ep_size: int, capacity: int) -> Tuple:
         fields = dict(shapes[model])
         experts = fields.pop("num_experts")
         intermediate = fields["intermediate_size_per_partition"]
@@ -5623,8 +5671,8 @@ def test_sm107_ep16_genphase_rows_apply_to_their_key_only(model: str) -> None:
             **{
                 **dict(
                     sm_version=107,
-                    world_size=world_size,
-                    num_experts_per_rank=experts // world_size,
+                    world_size=ep_size,
+                    num_experts_per_rank=experts // ep_size,
                     expand_intermediate_size_per_partition=2 * intermediate,
                     max_tokens_per_rank=capacity,
                     output_dtype=torch.bfloat16,
@@ -5644,14 +5692,14 @@ def test_sm107_ep16_genphase_rows_apply_to_their_key_only(model: str) -> None:
         return megamoe_op._unpack_tactic(megamoe_op._SM107_GENPHASE_TACTICS[bucket])
 
     for bucket, row in rows.items():
-        # Any capacity that rounds up to the bucket takes the row at EP16 ...
+        # Any capacity that rounds up to the bucket takes the row at world_size ...
         for capacity in (bucket - 1, bucket):
-            assert default(16, capacity)[:5] == row, (bucket, capacity)
+            assert default(world_size, capacity) == row, (bucket, capacity)
         # ... and EP8 keeps the bucket entry (GLM 5.2 at EP4 has its own rows).
         assert default(8, bucket) == bucket_entry(bucket), bucket
     # Buckets without a row keep their bucket entry.
-    for capacity in (128, 1024):
-        assert default(16, capacity) == bucket_entry(capacity), capacity
+    for capacity in (128, 768, 1024):
+        assert default(world_size, capacity) == bucket_entry(capacity), capacity
 
 
 @pytest.mark.cpu_only
