@@ -68,15 +68,6 @@ def load_base64_image(parsed_url: str) -> Image.Image:
     return image
 
 
-def load_base64_image_embeds(str_content: str) -> torch.Tensor:
-    content_bytes = base64.b64decode(str_content)
-    with BytesIO(content_bytes) as buf:
-        image_data: torch.Tensor = torch.load(buf,
-                                              weights_only=True,
-                                              map_location="cpu")
-    return image_data
-
-
 # A ``torch.save`` pickle of one tensor is a single call
 # ``_rebuild_tensor_v2(storage, offset, size, stride, requires_grad,
 # OrderedDict())`` whose storage is a persistent id. Client payloads are never
@@ -892,7 +883,7 @@ class ConversationMessage(TypedDict, total=False):
     tools: List[Dict[str, Any]]
 
 
-async def _gather_or_cancel(*aws: Any) -> List[Any]:
+async def gather_or_cancel(*aws: Any) -> List[Any]:
     """`asyncio.gather` that cancels the others when one fails, then raises."""
     tasks = [asyncio.ensure_future(aw) for aw in aws]
     try:
@@ -973,7 +964,7 @@ class MultimodalDataTracker:
             if not pairs:
                 return None
             modality_keys, coroutines = zip(*pairs)
-            results = await _gather_or_cancel(*coroutines)
+            results = await gather_or_cancel(*coroutines)
             out: dict[str, list] = defaultdict(list)
             for modality, result in zip(modality_keys, results):
                 out[modality].append(result)
@@ -983,7 +974,7 @@ class MultimodalDataTracker:
             return None, None
         # _data and _embeddings also gathered concurrently
         with _time_input_processing("media_load"):
-            data_result, embed_result = await _gather_or_cancel(
+            data_result, embed_result = await gather_or_cancel(
                 _retrieve(self._data), _retrieve(self._embeddings))
         return data_result, embed_result
 
@@ -1102,10 +1093,11 @@ class MultimodalDataTracker:
 
     def placeholder_order(self,
                           start: int = 0) -> List[Dict[str, Union[str, int]]]:
-        """`item_order` over every item, embeddings included.
+        """`item_order`'s entries for every item, embeddings included.
 
-        `start` drops the items added before it, so a message can order
-        only its own items.
+        Here `index` counts the item's modality across raw media and
+        embeddings alike. `start` drops the items added before it, so a
+        message can order only its own items.
         """
         return self._in_prompt_order(self._placeholder_order[start:])
 

@@ -7,6 +7,7 @@ import re
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import torch
 
 from tensorrt_llm.inputs import MultimodalDataTracker
 from tensorrt_llm.inputs.media_io import AudioMediaIO
@@ -1211,7 +1212,7 @@ class TestRequestLocalMediaPaths:
         assert str(missing) not in str(excinfo.value)
 
 
-def _b64_tensor(tensor) -> str:
+def _b64_tensor(tensor: torch.Tensor) -> str:
     import base64
     import io
 
@@ -1387,6 +1388,7 @@ class TestEmbedsParts:
         [
             ("limit_same_message", "exceed the"),
             ("limit_next_message", "exceed the"),
+            ("limit_after_text_message", "exceed the"),
             ("tool_call", "must be valid JSON"),
             ("registration", "Unknown modality"),
         ],
@@ -1417,6 +1419,14 @@ class TestEmbedsParts:
             messages = [{"role": "user", "content": [part, part]}]
         elif failure == "limit_next_message":
             messages = [{"role": "user", "content": [part]}] * 2
+        elif failure == "limit_after_text_message":
+            # Only the tracker still holds the first message's load.
+            text = {"role": "user", "content": "and then"}
+            messages = [
+                {"role": "user", "content": [part]},
+                text,
+                {"role": "user", "content": [part]},
+            ]
         elif failure == "tool_call":
             tool_call = {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{"}}
             messages = [{"role": "assistant", "content": [part], "tool_calls": [tool_call]}]
@@ -1498,9 +1508,19 @@ class TestEmbedsParts:
             messages, MagicMock(), None, model_type_override=model_type
         )
         await mm_coroutines
+        # The parse registered the model.
+        assert MULTIMODAL_PLACEHOLDER_REGISTRY.get_prompt_modality_order(model_type) == (
+            "image",
+            "video",
+            "audio",
+        )
+        placeholders = {
+            modality: MULTIMODAL_PLACEHOLDER_REGISTRY.get_placeholder(model_type, modality)
+            for modality in ("image", "video")
+        }
+        pattern = "|".join(re.escape(p) for p in placeholders.values())
         for message, modality in zip(conversation, ("video", "image")):
-            placeholder = MULTIMODAL_PLACEHOLDER_REGISTRY.get_placeholder(model_type, modality)
-            assert placeholder in message["content"]
+            assert re.findall(pattern, message["content"]) == [placeholders[modality]]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("slow_is_embedding", [False, True])

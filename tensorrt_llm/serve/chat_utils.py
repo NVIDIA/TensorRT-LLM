@@ -57,7 +57,8 @@ class ImageEmbedsData(TypedDict, total=False):
 class VideoEmbedsData(TypedDict, total=False):
     """Serialized video embeddings with the grid and timing they were encoded with."""
     data: Required[str]
-    video_grid_thw: Required[List[int]]
+    # Required by the model, which rejects a video item without it.
+    video_grid_thw: List[int]
     video_timestamps: List[float]
     fps: float
     frames_indices: List[int]
@@ -161,7 +162,7 @@ def _parse_embeds_part(
     runs off the event loop; the decoder returns no tensor larger than its
     archive, so this bounds the decoded tensors too. A part with metadata
     yields the `{"mm_embeddings": tensor, **metadata}` item the LLM API takes
-    in `multi_modal_embeddings`; a bare image part yields the tensor.
+    in `multi_modal_embeddings`; a part without metadata yields the tensor.
     """
     if not isinstance(content, dict):
         raise ValueError(
@@ -175,7 +176,7 @@ def _parse_embeds_part(
         raise ValueError(
             f"Unsupported '{part_type}' fields: {sorted(unknown)}; "
             f"allowed: {sorted(_EMBEDS_METADATA_KEYS[part_type])}.")
-    # A JSON null means the key is absent.
+    # A JSON null on an allowed metadata key means the key is absent.
     metadata = {
         key: value
         for key, value in content.items() if key != "data" and value is not None

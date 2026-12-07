@@ -40,9 +40,9 @@ from pydantic import ValidationError
 
 from tensorrt_llm.inputs.tokenization import tokenize_prompt
 from tensorrt_llm.inputs.utils import (
-    _gather_or_cancel,
     apply_chat_template,
     async_apply_chat_template,
+    gather_or_cancel,
     renders_from_loaded_media,
     uses_tokenizer_native_renderer,
 )
@@ -333,7 +333,7 @@ async def render_conversation_with_media(
     """
     if not renders_from_loaded_media(res.model_type):
         # A render failure cancels the media loads still running.
-        rendered, media = await _gather_or_cancel(
+        rendered, media = await gather_or_cancel(
             render_conversation(res, **render_kwargs), mm_coroutines
         )
         return rendered, media

@@ -23,6 +23,7 @@ question into an assistant turn.
 import asyncio
 
 import pytest
+import torch
 
 from tensorrt_llm.inputs.utils import MultimodalDataTracker
 from tensorrt_llm.serve.chat_utils import parse_chat_message_content
@@ -901,7 +902,7 @@ def test_image_request_reaches_the_chat_messages(image_part):
     ]
 
 
-def _video_embeds_request(embedding):
+def _video_embeds_request(embedding: torch.Tensor) -> ResponsesRequest:
     import base64
     import io
 
@@ -921,7 +922,7 @@ def _video_embeds_request(embedding):
     return ResponsesRequest(model="m", input=[_user_item(describe, video, typed=False)])
 
 
-async def _responses_inputs(monkeypatch, request):
+async def _responses_inputs(monkeypatch: pytest.MonkeyPatch, request: ResponsesRequest) -> dict:
     from types import SimpleNamespace
     from unittest.mock import Mock
 
