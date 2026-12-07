@@ -146,7 +146,8 @@ participating MPI rank through the launcher's normal environment mechanism:
     their cards' devices; a card in a VRF is pinned by its VRF already, when
     its address bound there. NIQL keeps a plain listener beside the pinned
     one, and if the pinned connection fails at setup it connects the plain
-    one, so a pair is never half pinned. Each end logs the pair's outcome,
+    one. A pair with a VRF at one end only is bound by its VRF at that end
+    and stays unpinned at the other. Each end logs the pair's outcome,
     as NIQL reports it, with NIQL's verdict: at DEBUG when pinned, at INFO
     when it stays unpinned for a reason.
 
@@ -174,8 +175,11 @@ participating MPI rank through the launcher's normal environment mechanism:
     likewise does not connect to a follower when its connection would leave
     from such a device: the one that holds the address the connection leaves
     from, which is the leader's own card's address when it binds inside that
-    card's VRF, else the source address the kernel picks for the connection
-    (policy routing included). The remote tier applies the same rules to a
+    card's VRF, else the source address the kernel picks for a UDP socket
+    connected to the follower (policy routing included). The check does not
+    see a policy rule that selects by protocol or port, or one that selects
+    by the card's address, which the plain connection binds after a pinned
+    one fails at setup. The remote tier applies the same rules to a
     TCP channel's path as to an RDMA card (``niql_remote_path_rules``). An address
     they cannot judge is refused: an IPv6 address, or one that no local device
     holds and no route reaches. For an address that no local device holds, the
