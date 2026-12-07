@@ -62,7 +62,9 @@ _MAX_ERROR_LOC_LEN = 200
 _MAX_ERROR_MSG_LEN = 300
 _SURROGATE_ESCAPE = re.compile(rb"\\u[dD][89a-fA-F]")
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
-_LARGE_INT = re.compile(rb"\d{309}")
+_DIGITS_TO_ONE = bytes.maketrans(b"0123456789", b"1" * 10)
+_LARGE_INT_RUN = b"1" * 309
+
 
 _UNSUPPORTED_SYSTEMONE_FIELDS = frozenset(
     {
@@ -232,7 +234,7 @@ def decode_body(data: bytes, encodings: list[str]) -> tuple[bytes, Any]:
         text = raw.decode("utf-8")
         if text.startswith("\ufeff"):
             raise ValueError("JSON must not start with a UTF-8 byte order mark")
-        parse_int = _number if _LARGE_INT.search(raw) else None
+        parse_int = _number if _LARGE_INT_RUN in raw.translate(_DIGITS_TO_ONE) else None
         body = json.loads(
             text,
             parse_int=parse_int,

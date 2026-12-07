@@ -18,7 +18,11 @@ from tensorrt_llm.executor.utils import context_length_exceeded_message
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.serve.decision import routes
 from tensorrt_llm.serve.decision.openai import OpenAIDecisionRequest
-from tensorrt_llm.serve.decision.scoring import DecisionRequestError, ReadResult
+from tensorrt_llm.serve.decision.scoring import (
+    DecisionControlTokenError,
+    DecisionRequestError,
+    ReadResult,
+)
 from tensorrt_llm.serve.encode_batcher import QueueFullError
 from tensorrt_llm.serve.render import chat
 
@@ -443,6 +447,13 @@ def test_systemone_applies_typesafe_request_rules(serve_env, scoring):
             headers["content-encoding"] = encoding
         return client.post("/v1/systemone", content=content, headers=headers)
 
+    digits_308 = json.dumps(
+        {
+            "model": server.model,
+            "state": [int("1" * 308)] * 4,
+            "questions": {"q": {"type": "noul"}},
+        }
+    ).encode()
     accepted = [
         (wire, "identity"),
         (gzip.compress(wire), "gzip"),
@@ -451,6 +462,7 @@ def test_systemone_applies_typesafe_request_rules(serve_env, scoring):
         (zstd.compress(wire), "zstd"),
         (zstd.compress(wire[:9]) + zstd.compress(wire[9:]), "zstd"),
         (json.dumps({**body, "state": _nested(64)}).encode(), None),
+        (digits_308, None),
     ]
     for content, encoding in accepted:
         res = post(content, encoding)
@@ -522,6 +534,14 @@ def test_context_and_model_errors_keep_protocol_shape(serve_env, scoring):
     for route, body in [("systemone", state), ("decisions", oa)]:
         res = client.post(f"/v1/{route}", json={**body, "model": server.model})
         assert res.status_code == 500 and "checkpoint" not in res.text
+    scoring.side_effect = DecisionControlTokenError(
+        "the model opened a control token ('<think>') at the answer position"
+    )
+    for route, body in [("systemone", state), ("decisions", oa)]:
+        res = client.post(f"/v1/{route}", json={**body, "model": server.model})
+        assert res.status_code == 500
+        assert res.headers.get("x-should-retry") == "false"
+        assert "<think>" in res.text
 
 
 @pytest.mark.asyncio
@@ -794,6 +814,64 @@ def test_openai_enforces_body_cap_and_validates_off_event_loop(serve_env, monkey
     )
     assert too_many.status_code == 400
     assert too_many.json()["error"]["param"] == "questions"
+
+    # Many invalid instruction parts fail fast (single error, no per-item blowup).
+    bad_parts = client.post(
+        "/v1/decisions",
+        content=json.dumps(
+            {
+                "model": server.model,
+                "input": "x",
+                "questions": [{"type": "predicate", "instructions": [{}] * 16384}] * 4,
+            }
+        ).encode(),
+        headers={"content-type": "application/json"},
+    )
+    assert bad_parts.status_code == 400
+    assert bad_parts.json()["error"]["param"]
+
+    # Over 1,000 unknown keys collapse to a summary count without echoing all keys.
+    many_extra = {f"extra_{i}": 1 for i in range(1200)}
+    too_many_errors = client.post(
+        "/v1/decisions",
+        json={
+            "model": server.model,
+            "input": "x",
+            "questions": [{"type": "predicate", "instructions": "True?"}],
+            **many_extra,
+        },
+    )
+    assert too_many_errors.status_code == 400
+    many_err = too_many_errors.json()["error"]
+    assert "validation errors" in many_err["message"]
+    assert many_err["param"] is None
+
+    # A very long unknown key is truncated in param, and a top-level key named "body" is preserved.
+    body_key_res = client.post(
+        "/v1/decisions",
+        json={
+            "model": server.model,
+            "input": "x",
+            "questions": [{"type": "predicate", "instructions": "True?"}],
+            "body": 1,
+        },
+    )
+    assert body_key_res.status_code == 400
+    assert body_key_res.json()["error"]["param"] == "body"
+
+    long_extra_key = "x" * 500
+    long_param_res = client.post(
+        "/v1/decisions",
+        json={
+            "model": server.model,
+            "input": "x",
+            "questions": [{"type": "predicate", "instructions": "True?"}],
+            long_extra_key: 1,
+        },
+    )
+    assert long_param_res.status_code == 400
+    long_param = long_param_res.json()["error"]["param"]
+    assert long_param is not None and len(long_param) <= 200 and long_param.endswith("…")
     scoring.assert_not_awaited()
 
     # Valid body decodes and validates off the event loop and reaches the handler unchanged.
@@ -832,3 +910,14 @@ def test_openai_enforces_body_cap_and_validates_off_event_loop(serve_env, monkey
     assert len(built) == 1
     assert decode_threads[0] is not handler_threads[0]
     assert seen_questions[0] is built[0].questions[0]
+
+
+def test_mount_decision_endpoints_isolates_unexpected_startup_errors(serve_env, monkeypatch):
+    monkeypatch.setattr(
+        routes, "decision_reader", Mock(side_effect=ZeroDivisionError("broken template"))
+    )
+    server = serve_env.build_openai_server(AggConfig())
+    paths = {path for path, _ in effective_routes(server.app)}
+    assert "/v1/chat/completions" in paths
+    assert "/v1/systemone" not in paths
+    assert "/v1/decisions" not in paths

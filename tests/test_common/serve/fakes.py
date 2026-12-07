@@ -416,6 +416,7 @@ class _FakeGeneratorMixin:
     ) -> None:
         self.args = args
         self._hf_model_dir = args.model  # read by OpenAIServer._init_llm
+        self._generation_config = None
         self._tokenizer = make_fake_tokenizer()
         # BaseLLM.tokenizer returns input_processor.tokenizer; completions call
         # the input processor for text prompts. The real DefaultInputProcessor

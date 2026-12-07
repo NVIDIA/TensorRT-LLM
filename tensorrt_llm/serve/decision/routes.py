@@ -5,7 +5,7 @@
 import asyncio
 import logging
 import math
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -13,7 +13,6 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
-from pydantic import ValidationError
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect
 
@@ -21,8 +20,9 @@ from tensorrt_llm.executor.utils import CONTEXT_LENGTH_EXCEEDED_CODE
 
 from ..encode_batcher import QueueFullError
 from . import openai, systemone
-from .openai import OpenAIDecisionRequest, OpenAIDecisionResponse
+from .openai import OpenAIDecisionRequest, OpenAIDecisionResponse, OpenAIValidationError
 from .scoring import (
+    DecisionControlTokenError,
     DecisionReadout,
     DecisionRequestError,
     ReadQuestion,
@@ -39,9 +39,6 @@ from .systemone import (
 
 if TYPE_CHECKING:
     from ..openai_server import OpenAIServer
-
-_OPENAI_UNION_BRANCH_ERROR_TYPES = frozenset({"string_type", "list_type", "dict_type", "bool_type"})
-_OPENAI_DISCRIMINATOR_TAGS = frozenset({"predicate", "choice", "score"})
 
 
 def _content_encodings(request: Request) -> list[str]:
@@ -64,9 +61,9 @@ class _DecisionBodyError(ValueError):
 async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
     data = bytearray()
     async for chunk in request.stream():
-        data += chunk
-        if len(data) > max_bytes:
+        if len(data) + len(chunk) > max_bytes:
             raise _DecisionBodyError(413, f"The request body exceeds {max_bytes >> 20} MiB.")
+        data += chunk
     return bytes(data)
 
 
@@ -91,47 +88,6 @@ async def _read_openai_body(request: Request, encodings: list[str]) -> None:
     request._json = validated
 
 
-def _is_pydantic_union_tag(part: Any, index: int, parts: Sequence[Any]) -> bool:
-    if not isinstance(part, str):
-        return False
-    if part in ("str", "bool", "int", "float", "constrained-str") or "[" in part:
-        return True
-    if part and part[0].isupper():
-        return True
-    if (
-        part in _OPENAI_DISCRIMINATOR_TAGS
-        and index > 0
-        and isinstance(parts[index - 1], int)
-        and index + 1 < len(parts)
-    ):
-        return True
-    return False
-
-
-def _clean_openai_loc(loc: Sequence[Any]) -> list[str]:
-    body_loc = list(loc[1:]) if loc and loc[0] == "body" else list(loc)
-    return [
-        str(part)
-        for i, part in enumerate(body_loc)
-        if not _is_pydantic_union_tag(part, i, body_loc)
-    ]
-
-
-def _select_openai_error(errors: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
-    """Prefer a specific field error over a generic union-branch type mismatch."""
-
-    def _rank(err: Mapping[str, Any]) -> tuple[int, int]:
-        loc = err.get("loc", ())
-        cleaned = _clean_openai_loc(loc)
-        tail_is_union_tag = bool(loc) and _is_pydantic_union_tag(loc[-1], len(loc) - 1, loc)
-        is_generic_branch = (
-            tail_is_union_tag and err.get("type") in _OPENAI_UNION_BRANCH_ERROR_TYPES
-        )
-        return (0 if is_generic_branch else 1, len(cleaned))
-
-    return max(errors, key=_rank)
-
-
 def decision_route_handler(route: APIRoute) -> Callable[[Request], Awaitable[Response]]:
     """Validate a public JSON request and format errors for its decision protocol."""
     handle = APIRoute.get_route_handler(route)
@@ -144,6 +100,7 @@ def decision_route_handler(route: APIRoute) -> Callable[[Request], Awaitable[Res
         *,
         param: str | None = None,
         code: str | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> JSONResponse:
         metrics = getattr(request.app.state, "_decision_metrics_collector", None)
         if metrics is not None and status >= 400:
@@ -155,7 +112,7 @@ def decision_route_handler(route: APIRoute) -> Callable[[Request], Awaitable[Res
                 status, "invalid_request_error"
             )
             body = {"error": {"message": message, "type": category, "code": code, "param": param}}
-        return JSONResponse(body, status_code=status)
+        return JSONResponse(body, status_code=status, headers=headers)
 
     def request_error(request: Request, exc: DecisionRequestError) -> JSONResponse:
         if not systemone_route:
@@ -181,16 +138,15 @@ def decision_route_handler(route: APIRoute) -> Callable[[Request], Awaitable[Res
             return error(request, exc.status, str(exc))
         except SystemOneValidationError as exc:
             return error(request, 422, exc.errors)
-        except (RequestValidationError, ValidationError) as exc:
+        except OpenAIValidationError as exc:
+            return error(request, 400, exc.message, param=exc.param)
+        except RequestValidationError as exc:
             if systemone_route:
                 return error(request, 422, systemone.truncate_validation_errors(exc.errors()))
-            selected = _select_openai_error(exc.errors())
-            param = (
-                None
-                if selected["type"] == "json_invalid"
-                else ".".join(_clean_openai_loc(selected["loc"])) or None
+            message, param = openai.format_openai_validation_errors(
+                exc.errors(), strip_body_prefix=True
             )
-            return error(request, 400, selected["msg"], param=param)
+            return error(request, 400, message, param=param)
         except HTTPException as exc:
             return error(
                 request,
@@ -206,6 +162,9 @@ def decision_route_handler(route: APIRoute) -> Callable[[Request], Awaitable[Res
             return error(request, 529 if systemone_route else 429, str(exc))
         except ClientDisconnect:
             return Response(status_code=499)
+        except DecisionControlTokenError as exc:
+            logging.getLogger(__name__).warning("Decision scoring failed: %s", exc)
+            return error(request, 500, str(exc), headers={"x-should-retry": "false"})
         except Exception:
             logging.getLogger(__name__).exception("Decision scoring failed")
             return error(request, 500, "Decision scoring failed.")
@@ -263,7 +222,11 @@ async def _read(
 
 def mount_decision_endpoints(app: FastAPI, server: "OpenAIServer") -> None:
     """Serve both decision endpoints when the loaded model has a candidate readout."""
-    reader = decision_reader(server)
+    try:
+        reader = decision_reader(server)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("/v1/systemone and /v1/decisions are off: %s", exc)
+        return
     if reader is None:
         return
     app.state._decision_metrics_collector = server.metrics_collector

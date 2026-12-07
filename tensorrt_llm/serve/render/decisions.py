@@ -9,11 +9,12 @@ import asyncio
 import json
 import re
 import string
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterable, Mapping
 from dataclasses import dataclass
 from itertools import product
 from typing import Any, Literal
 
+import jinja2
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from tensorrt_llm.inputs.chat_template_guard import validate_chat_template_kwargs
@@ -27,17 +28,21 @@ from tensorrt_llm.tokenizer.deepseek_v4 import DeepseekV4Tokenizer
 from tensorrt_llm.tokenizer.deepseek_v32 import DeepseekV32Tokenizer
 from tensorrt_llm.tokenizer.deepseek_v41 import DeepseekV41Tokenizer
 
-from .chat import _finish, _template_kwargs, render_conversation
+from .chat import _finish, _is_passthrough_model, _template_kwargs, render_conversation
 from .resources import RenderResources
 
 _NOUL_YES_VARIANTS = ("yes", "Yes", "YES")
 _NOUL_NO_VARIANTS = ("no", "No", "NO")
 _PAIR_SAMPLE_LABELS = ("AA", "BB", "CC", "DD")
+_PROBE_BODY = "decision probe 7f3a only."
+_PROBE_ASSISTANT = "decision answer 9c4e"
 _OPEN_REASONING_TAGS = (
     ("<think>", "</think>"),
     ("<mm:think>", "</mm:think>"),
     ("<|open|>think<|sep|>", "<|close|>think<|sep|>"),
 )
+_OPEN_REASONING_OPENERS = frozenset(open_tag for open_tag, _ in _OPEN_REASONING_TAGS)
+_OPEN_REASONING_SET = frozenset(tag for pair in _OPEN_REASONING_TAGS for tag in pair)
 
 
 class DecisionRequestError(ValueError):
@@ -54,6 +59,18 @@ class DecisionRequestError(ValueError):
         self.question: str | None = None
 
 
+class _OpenReasoningError(ValueError):
+    """Raised when a rendered prompt leaves a reasoning block open at the answer position."""
+
+
+def _context_length_exceeded_message(max_context: int, num_tokens: int) -> str:
+    return (
+        f"This model's maximum context length is {max_context} tokens. "
+        f"However, your messages resulted in {num_tokens} tokens. "
+        "Please reduce the length of the messages."
+    )
+
+
 def _is_control_marker(token: str) -> bool:
     return (
         len(token) > 2
@@ -63,40 +80,160 @@ def _is_control_marker(token: str) -> bool:
     )
 
 
-def _control_pattern(tokenizer: Any) -> re.Pattern[str] | None:
-    """Match the start of each added-token marker, such as ``<|im_end|>`` or ``[INST]``.
+def read_added_tokens(tokenizer: Any) -> dict[str, tuple[int, bool]]:
+    """Return ``{token: (id, is_special)}`` with at most one read of ``added_tokens_decoder``."""
+    result: dict[str, tuple[int, bool]] = {}
+    try:
+        decoder = getattr(tokenizer, "added_tokens_decoder", None)
+    except NotImplementedError:
+        decoder = None
+    if isinstance(decoder, Mapping) and decoder:
+        for tid, added in decoder.items():
+            content = getattr(added, "content", None)
+            if isinstance(content, str):
+                result[content] = (int(tid), bool(getattr(added, "special", False)))
+    for token, tid in tokenizer.get_added_vocab().items():
+        if isinstance(token, str) and token not in result:
+            result[token] = (int(tid), True)
+    return result
 
-    Markers are added tokens that begin with punctuation and contain no whitespace. Ordinary
-    added words and whitespace runs stay as written.
+
+def added_vocab_ids(
+    tokenizer: Any,
+    *,
+    added_tokens: Mapping[str, tuple[int, bool]] | None = None,
+) -> frozenset[int]:
+    """Return the set of added-vocabulary token IDs for ``tokenizer``."""
+    tokens = read_added_tokens(tokenizer) if added_tokens is None else added_tokens
+    return frozenset(tid for tid, _ in tokens.values())
+
+
+def resolve_template_source(res: RenderResources) -> str | None:
+    """Return the Jinja chat template string when inspectable, or ``None`` for Python renderers."""
+    if res.tokenizer is None or isinstance(
+        res.tokenizer, (DeepseekV32Tokenizer, DeepseekV4Tokenizer, DeepseekV41Tokenizer)
+    ):
+        return None
+    tokenizer = getattr(res.tokenizer, "tokenizer", res.tokenizer)
+    if uses_tokenizer_native_renderer(tokenizer, res.processor, res.default_chat_template):
+        return None
+    try:
+        template = resolve_hf_chat_template(
+            tokenizer, res.processor, res.default_chat_template, None
+        )
+    except (ValueError, TypeError):
+        return None
+    return template if isinstance(template, str) else None
+
+
+def _render_trie(root: dict[str, Any]) -> str:
+    rendered: dict[int, str] = {}
+    stack: list[tuple[dict[str, Any], bool]] = [(root, False)]
+    while stack:
+        node, ready = stack.pop()
+        if "" in node:
+            rendered[id(node)] = ""
+            continue
+        if not ready:
+            stack.append((node, True))
+            for ch in sorted(node):
+                sub = node[ch]
+                if "" not in sub:
+                    stack.append((sub, False))
+            continue
+        leaves: list[str] = []
+        branches: list[str] = []
+        for ch in sorted(node):
+            sub = node[ch]
+            if "" in sub:
+                leaves.append(ch)
+            else:
+                branches.append(re.escape(ch) + rendered[id(sub)])
+        if len(leaves) == 1:
+            branches.append(re.escape(leaves[0]))
+        elif len(leaves) > 1:
+            branches.append("[" + "".join(re.escape(c) for c in leaves) + "]")
+        rendered[id(node)] = branches[0] if len(branches) == 1 else "(?:" + "|".join(branches) + ")"
+    return rendered[id(root)]
+
+
+def _build_trie_regex(tails: Iterable[str]) -> str:
+    root: dict[str, Any] = {}
+    for tail in tails:
+        if not tail:
+            continue
+        node = root
+        for ch in tail:
+            if "" in node:
+                break
+            node = node.setdefault(ch, {})
+        else:
+            node.clear()
+            node[""] = None
+    return _render_trie(root)
+
+
+def _should_escape_marker(token: str, is_special: bool, template_source: str | None) -> bool:
+    if not _is_control_marker(token):
+        return False
+    if (
+        template_source is None
+        or is_special
+        or token in _OPEN_REASONING_SET
+        or token.startswith(("<|", "<｜"))
+    ):
+        return True
+    return token in template_source
+
+
+def _control_pattern(
+    tokenizer: Any,
+    *,
+    template_source: str | None = None,
+    added_tokens: Mapping[str, tuple[int, bool]] | None = None,
+) -> re.Pattern[str] | None:
+    """Match the start of each added control-marker token, such as ``<|im_end|>`` or ``[INST]``.
+
+    Markers are punctuation-prefixed, whitespace-free added tokens. When ``template_source`` is
+    available, non-special added tokens outside ``_OPEN_REASONING_SET`` and pipe-framed control
+    delimiters (``<|...|>``) that do not appear in the chat template (such as Gemma's HTML tags)
+    are left untouched.
     """
+    tokens = read_added_tokens(tokenizer) if added_tokens is None else added_tokens
     rests: dict[str, set[str]] = {}
-    for token in tokenizer.get_added_vocab():
-        if _is_control_marker(token):
+    for token, (_tid, is_special) in tokens.items():
+        if _should_escape_marker(token, is_special, template_source):
             rests.setdefault(token[0], set()).add(token[1:])
     if not rests:
         return None
     return re.compile(
         "|".join(
-            re.escape(first)
-            + r"\\*(?="
-            + "|".join(map(re.escape, sorted(tails, key=len, reverse=True)))
-            + ")"
+            re.escape(first) + r"\\*(?=" + _build_trie_regex(tails) + ")"
             for first, tails in sorted(rests.items())
         )
     )
 
 
-def control_marker_token_ids(tokenizer: Any) -> dict[int, str]:
-    """Return added control-marker token IDs (excluding standard BOS/EOS/PAD/UNK specials)."""
+def control_marker_token_ids(
+    tokenizer: Any,
+    *,
+    extra_eos_ids: Iterable[int] = (),
+    added_tokens: Mapping[str, tuple[int, bool]] | None = None,
+) -> dict[int, str]:
+    """Return special control-marker and reasoning-opener token IDs, excluding BOS/EOS/PAD/UNK."""
+    tokens = read_added_tokens(tokenizer) if added_tokens is None else added_tokens
     standard_specials = {
         tid
         for attr in ("bos_token_id", "eos_token_id", "pad_token_id", "unk_token_id")
         if (tid := getattr(tokenizer, attr, None)) is not None
     }
+    standard_specials.update(extra_eos_ids)
     return {
         tid: token
-        for token, tid in tokenizer.get_added_vocab().items()
-        if _is_control_marker(token) and tid not in standard_specials
+        for token, (tid, is_special) in tokens.items()
+        if _is_control_marker(token)
+        and (is_special or token in _OPEN_REASONING_OPENERS)
+        and tid not in standard_specials
     }
 
 
@@ -165,9 +302,15 @@ def _generic_body(
     return "\n".join(lines)
 
 
-def _boundary(tokenizer: Any, text: str, ids: list[int]) -> tuple[str, list[int]]:
+def _boundary(
+    tokenizer: Any,
+    text: str,
+    ids: list[int],
+    *,
+    added_ids: frozenset[int] | None = None,
+) -> tuple[str, list[int]]:
     """After the last added token, a tokenizer can often check a short independent suffix."""
-    added = set(tokenizer.get_added_vocab().values())
+    added = added_ids if added_ids is not None else frozenset(tokenizer.get_added_vocab().values())
     for i in range(len(ids) - 1, -1, -1):
         if ids[i] in added:
             marker = tokenizer.convert_ids_to_tokens(ids[i])
@@ -203,6 +346,20 @@ def _extended_token(
     return None
 
 
+def _check_prompt_token_limit(
+    num_tokens: int,
+    *,
+    max_prompt_tokens: int | None,
+    max_context: int | None,
+) -> None:
+    if max_prompt_tokens is not None and num_tokens > max_prompt_tokens:
+        reported = max_context if max_context is not None else max_prompt_tokens
+        raise DecisionRequestError(
+            _context_length_exceeded_message(reported, num_tokens),
+            context_length=True,
+        )
+
+
 def _read_labels(
     tokenizer: Any,
     text: str,
@@ -211,10 +368,18 @@ def _read_labels(
     *,
     leading_ids: tuple[int, ...] = (),
     rendered_labels: dict[str, str] | None = None,
+    added_ids: frozenset[int] | None = None,
+    max_prompt_tokens: int | None = None,
+    max_context: int | None = None,
 ) -> tuple[list[int], list[int]]:
     if ids is None:
         ids = tokenizer.encode(text, add_special_tokens=False)
-    prefix, tail = _boundary(tokenizer, text, ids)
+    _check_prompt_token_limit(
+        len(ids) + len(leading_ids),
+        max_prompt_tokens=max_prompt_tokens,
+        max_context=max_context,
+    )
+    prefix, tail = _boundary(tokenizer, text, ids, added_ids=added_ids)
     label_ids: list[int] = []
     for label in labels:
         rendered = rendered_labels[label] if rendered_labels and label in rendered_labels else label
@@ -237,13 +402,21 @@ def _read_noul_groups(
     *,
     leading_ids: tuple[int, ...],
     rendered_labels: dict[str, str],
+    added_ids: frozenset[int] | None = None,
+    max_prompt_tokens: int | None = None,
+    max_context: int | None = None,
 ) -> tuple[list[int], list[int], list[list[int]]]:
     ids = tokenizer.encode(text, add_special_tokens=False)
-    prefix, tail = _boundary(tokenizer, text, ids)
+    _check_prompt_token_limit(
+        len(ids) + len(leading_ids),
+        max_prompt_tokens=max_prompt_tokens,
+        max_context=max_context,
+    )
+    prefix, tail = _boundary(tokenizer, text, ids, added_ids=added_ids)
     groups: list[list[int]] = []
     seen: set[int] = set()
     for variants in (_NOUL_YES_VARIANTS, _NOUL_NO_VARIANTS):
-        group: list[int] = []
+        group = []
         for variant in variants:
             if variant not in rendered_labels:
                 continue
@@ -265,9 +438,10 @@ def _pair_labels(
     *,
     leading_ids: tuple[int, ...] = (),
     label_prefix: str = "",
+    added_ids: frozenset[int] | None = None,
 ) -> list[str]:
     ids = tokenizer.encode(probe, add_special_tokens=False)
-    prefix, tail = _boundary(tokenizer, probe, ids)
+    prefix, tail = _boundary(tokenizer, probe, ids, added_ids=added_ids)
     labels: list[str] = []
     tokens: set[int] = set()
     for pair in product(string.ascii_uppercase, repeat=2):
@@ -327,6 +501,8 @@ def _analyze_probe_outputs(
     base_text: str,
     labels: list[str],
     full_texts: list[str | None],
+    *,
+    added_ids: frozenset[int] | None = None,
 ) -> _ProbedKind:
     fallback = _ProbedKind(leading_ids=(), rendered={label: label for label in labels})
     if len(labels) < 2:
@@ -357,7 +533,7 @@ def _analyze_probe_outputs(
     trailing_text_len = _common_suffix_len(text_suffixes, max_len=min_text_len - 1)
     trimmed_texts = [ts[:-trailing_text_len] if trailing_text_len else ts for ts in text_suffixes]
 
-    base_prefix, base_tail = _boundary(tokenizer, base_text, base_ids)
+    base_prefix, base_tail = _boundary(tokenizer, base_text, base_ids, added_ids=added_ids)
     unk_id = getattr(tokenizer, "unk_token_id", None)
     rendered: dict[str, str] = {}
     label_prefixes: set[str] = set()
@@ -397,24 +573,55 @@ def _check_answer_boundary(text: str, body: str) -> None:
     parts = text.rsplit(body, 1)
     if len(parts) == 1:
         parts = text.rsplit(body.strip(), 1)
-    tail = parts[-1]
-    for open_tag, close_tag in _OPEN_REASONING_TAGS:
-        if tail.rfind(open_tag) > tail.rfind(close_tag):
-            raise ValueError("the chat template leaves reasoning open at the answer position")
+    if len(parts) > 1:
+        tail = parts[-1]
+        for open_tag, close_tag in _OPEN_REASONING_TAGS:
+            if tail.rfind(open_tag) > tail.rfind(close_tag):
+                raise _OpenReasoningError(
+                    "the chat template leaves reasoning open at the answer position"
+                )
+        return
+    # When a template edits the body (for example stripping /no_think), anchor on the closing line.
+    closing = body.rstrip().rsplit("\n", 1)[-1]
+    if closing:
+        closing_parts = text.rsplit(closing, 1)
+        if len(closing_parts) > 1:
+            tail = closing_parts[-1]
+            for open_tag, close_tag in _OPEN_REASONING_TAGS:
+                if tail.rfind(open_tag) > tail.rfind(close_tag):
+                    raise _OpenReasoningError(
+                        "the chat template leaves reasoning open at the answer position"
+                    )
+            return
+    stripped = text.rstrip()
+    for open_tag, _ in _OPEN_REASONING_TAGS:
+        if stripped.endswith(open_tag):
+            raise _OpenReasoningError(
+                "the chat template leaves reasoning open at the answer position"
+            )
 
 
-def _render_probe_sync(res: RenderResources, body: str = "x") -> str:
-    # Render a text-only probe without touching MULTIMODAL_PLACEHOLDER_REGISTRY so mount-time
-    # probing stays lazy and does not import model definitions during OpenAIServer.__init__.
-    conversation: list[dict[str, Any]] = [{"role": "user", "content": body}]
+def _render_probe_sync(
+    res: RenderResources,
+    body: str = _PROBE_BODY,
+    *,
+    system: str = "",
+    assistant_content: str | None = None,
+) -> str:
+    conversation: list[dict[str, Any]] = [{"role": "system", "content": system}] if system else []
+    conversation.append({"role": "user", "content": body})
+    if assistant_content is not None:
+        conversation.append({"role": "assistant", "content": assistant_content})
+    add_generation_prompt = assistant_content is None
     kwargs, injected = _decision_template_kwargs(res)
     if isinstance(res.tokenizer, (DeepseekV32Tokenizer, DeepseekV4Tokenizer, DeepseekV41Tokenizer)):
+        ds_conversation = [{**msg, "media": []} for msg in conversation]
         rendered = apply_chat_template(
             **_template_kwargs(
                 res,
-                conversation=[{"role": "user", "content": body, "media": []}],
-                mm_placeholder_counts=[{}],
-                add_generation_prompt=True,
+                conversation=ds_conversation,
+                mm_placeholder_counts=[{} for _ in ds_conversation],
+                add_generation_prompt=add_generation_prompt,
                 tools=None,
                 documents=None,
                 chat_template=None,
@@ -429,7 +636,7 @@ def _render_probe_sync(res: RenderResources, body: str = "x") -> str:
             rendered = tokenizer.apply_chat_template(
                 conversation,
                 tokenize=False,
-                add_generation_prompt=True,
+                add_generation_prompt=add_generation_prompt,
                 **kwargs,
             )
         else:
@@ -447,7 +654,7 @@ def _render_probe_sync(res: RenderResources, body: str = "x") -> str:
                     conversation=conversation,
                     tokenize=False,
                     return_dict=False,
-                    add_generation_prompt=True,
+                    add_generation_prompt=add_generation_prompt,
                     chat_template=hf_chat_template,
                     **kwargs,
                 )
@@ -456,7 +663,7 @@ def _render_probe_sync(res: RenderResources, body: str = "x") -> str:
                     conversation=conversation,
                     tokenize=False,
                     return_dict=False,
-                    add_generation_prompt=True,
+                    add_generation_prompt=add_generation_prompt,
                     chat_template=hf_chat_template,
                     **kwargs,
                 )
@@ -472,15 +679,28 @@ def _render_probe_sync(res: RenderResources, body: str = "x") -> str:
     text = finished.text
     if text is None:
         raise ValueError("decision scoring requires a losslessly tokenizable chat template")
-    _check_answer_boundary(text, body)
+    if assistant_content is None:
+        _check_answer_boundary(text, body)
+        if body not in text:
+            raise ValueError("the chat template dropped plain text user content")
+    elif assistant_content not in text:
+        raise ValueError("the chat template dropped plain text assistant content")
     return text
 
 
-def probe_decision_template(res: RenderResources) -> None:
+def probe_decision_template(
+    res: RenderResources,
+    *,
+    check_assistant_turn: bool = True,
+    system: str = "",
+) -> None:
     """Verify synchronously at mount time that the model's tokenizer and template can serve decisions.
 
     Args:
         res: Server rendering resources.
+        check_assistant_turn: Whether to also verify that the template renders a plain-text
+            assistant turn (required for generation-logit label probing).
+        system: Optional fixed system message sent by the readout on every request.
 
     Raises:
         ValueError: If the model, tokenizer, or chat template cannot serve first-token decisions.
@@ -490,6 +710,13 @@ def probe_decision_template(res: RenderResources) -> None:
     unavailable = res.extension.decision_unavailable_reason()
     if unavailable is not None:
         raise ValueError(unavailable)
+    try:
+        if _is_passthrough_model(res):
+            raise ValueError(
+                "this model renders its prompt in its input processor, which decision reads skip"
+            )
+    except ImportError as exc:
+        raise ValueError(f"unable to inspect model content format: {exc}") from exc
     if res.tokenizer is None:
         raise ValueError("decision scoring requires a tokenizer")
     tokenizer = getattr(res.tokenizer, "tokenizer", res.tokenizer)
@@ -497,7 +724,11 @@ def probe_decision_template(res: RenderResources) -> None:
         raise ValueError(
             "decision scoring requires a Hugging Face tokenizer with an answer-position template"
         )
-    _render_probe_sync(res)
+    if not callable(getattr(tokenizer, "get_added_vocab", None)):
+        raise ValueError("decision scoring requires a tokenizer with get_added_vocab()")
+    _render_probe_sync(res, _PROBE_BODY, system=system)
+    if check_assistant_turn:
+        _render_probe_sync(res, _PROBE_BODY, system=system, assistant_content=_PROBE_ASSISTANT)
 
 
 async def _render_messages(
@@ -538,24 +769,36 @@ async def _probe_kind(
     cache: dict[str, Any],
     kind_key: str,
     labels: list[str],
+    *,
+    added_ids: frozenset[int] | None = None,
 ) -> _ProbedKind:
     cached = cache.get(kind_key)
     if cached is not None:
         return cached
     base_text = cache.get("_probe_base")
     if base_text is None:
-        base_text = await _render_text(res, "x", "")
+        base_text = await _render_text(res, _PROBE_BODY, "")
         cache["_probe_base"] = base_text
-    full_texts = [
-        await _render_messages(
-            res,
-            [{"role": "user", "content": "x"}, {"role": "assistant", "content": label}],
-            add_generation_prompt=False,
-        )
-        for label in labels
-    ]
+    try:
+        full_texts = [
+            await _render_messages(
+                res,
+                [{"role": "user", "content": _PROBE_BODY}, {"role": "assistant", "content": label}],
+                add_generation_prompt=False,
+            )
+            for label in labels
+        ]
+    except (ValueError, TypeError, jinja2.TemplateError):
+        probed = _ProbedKind(leading_ids=(), rendered={label: label for label in labels})
+        cache[kind_key] = probed
+        return probed
     probed = await asyncio.to_thread(
-        _analyze_probe_outputs, tokenizer, base_text, labels, full_texts
+        _analyze_probe_outputs,
+        tokenizer,
+        base_text,
+        labels,
+        full_texts,
+        added_ids=added_ids,
     )
     cache[kind_key] = probed
     return probed
@@ -566,6 +809,12 @@ async def render_generation_decisions(
     state: Any,
     questions: list[ReadQuestion],
     label_cache: dict[str, Any] | None = None,
+    *,
+    controls: re.Pattern[str] | None = None,
+    controls_ready: bool = False,
+    added_ids: frozenset[int] | None = None,
+    max_prompt_tokens: int | None = None,
+    max_context: int | None = None,
 ) -> AsyncGenerator[RenderedDecision, None]:
     """Render decision questions for first-token generation-logit readout.
 
@@ -574,6 +823,11 @@ async def render_generation_decisions(
         state: Shared evidence text or JSON value serialized and escaped once per request.
         questions: Normalized decision questions in request order.
         label_cache: Optional per-server cache for template-probed label tokens.
+        controls: Optional precompiled control-marker escape pattern.
+        controls_ready: Whether ``controls`` was already precomputed for this server.
+        added_ids: Optional precomputed set of added-vocabulary token IDs.
+        max_prompt_tokens: Optional prompt token budget enforced before label discovery.
+        max_context: Optional context length reported in context-length errors.
 
     Yields:
         A :class:`RenderedDecision` for each question in request order.
@@ -586,10 +840,18 @@ async def render_generation_decisions(
     if unavailable is not None:
         raise ValueError(unavailable)
     tokenizer = getattr(res.tokenizer, "tokenizer", res.tokenizer)
-    controls = _control_pattern(tokenizer)
+    if not controls_ready or added_ids is None:
+        added_tokens = read_added_tokens(tokenizer)
+        if not controls_ready:
+            controls = _control_pattern(
+                tokenizer,
+                template_source=resolve_template_source(res),
+                added_tokens=added_tokens,
+            )
+        if added_ids is None:
+            added_ids = added_vocab_ids(tokenizer, added_tokens=added_tokens)
     state_text = await asyncio.to_thread(_format_escaped, state, controls, compact=True)
     cache = label_cache if label_cache is not None else {}
-    pair_labels: list[str] = cache.get("_pair_labels", [])
 
     for index, q in enumerate(questions):
         try:
@@ -601,43 +863,71 @@ async def render_generation_decisions(
                     cache,
                     "noul",
                     [*_NOUL_YES_VARIANTS, *_NOUL_NO_VARIANTS],
+                    added_ids=added_ids,
                 )
             elif q.kind == "score":
                 probed = await _probe_kind(
-                    res, tokenizer, cache, "score", [str(i) for i in range(10)]
+                    res,
+                    tokenizer,
+                    cache,
+                    "score",
+                    [str(i) for i in range(10)],
+                    added_ids=added_ids,
                 )
             else:
                 count = len(q.names)
                 if count > len(string.ascii_uppercase):
                     probed = await _probe_kind(
-                        res, tokenizer, cache, "choice_pair", list(_PAIR_SAMPLE_LABELS)
+                        res,
+                        tokenizer,
+                        cache,
+                        "choice_pair",
+                        list(_PAIR_SAMPLE_LABELS),
+                        added_ids=added_ids,
                     )
+                    pair_labels: list[str] = cache.get("_pair_labels", [])
                     if len(pair_labels) < count:
                         probe = cache.get("_probe_base")
                         if probe is None:
-                            probe = await _render_text(res, "x", "")
+                            probe = await _render_text(res, _PROBE_BODY, "")
                             cache["_probe_base"] = probe
-                        pair_labels = await asyncio.to_thread(
+                        computed_pairs = await asyncio.to_thread(
                             _pair_labels,
                             tokenizer,
                             probe,
                             count,
                             leading_ids=probed.leading_ids,
                             label_prefix=probed.label_prefix,
+                            added_ids=added_ids,
                         )
-                        cache["_pair_labels"] = pair_labels
+                        if len(computed_pairs) > len(cache.get("_pair_labels", ())):
+                            cache["_pair_labels"] = computed_pairs
+                        pair_labels = cache["_pair_labels"]
                     labels = pair_labels[:count]
                 else:
                     probed = await _probe_kind(
-                        res, tokenizer, cache, "choice_single", list(string.ascii_uppercase)
+                        res,
+                        tokenizer,
+                        cache,
+                        "choice_single",
+                        list(string.ascii_uppercase),
+                        added_ids=added_ids,
                     )
                     labels = list(string.ascii_uppercase[:count])
-            body = _generic_body(state_text, q, labels, controls)
+            body = await asyncio.to_thread(_generic_body, state_text, q, labels, controls)
         except DecisionRequestError as exc:
             exc.index = index
             raise
 
-        text = await _render_text(res, body, "")
+        try:
+            text = await _render_text(res, body, "")
+        except _OpenReasoningError as exc:
+            err = DecisionRequestError(
+                "The chat template turned reasoning on for this question's text."
+            )
+            err.index = index
+            raise err from exc
+
         try:
             if q.kind == "noul":
                 ids, label_ids, label_groups = await asyncio.to_thread(
@@ -646,12 +936,16 @@ async def render_generation_decisions(
                     text,
                     leading_ids=probed.leading_ids,
                     rendered_labels=probed.rendered,
+                    added_ids=added_ids,
+                    max_prompt_tokens=max_prompt_tokens,
+                    max_context=max_context,
                 )
                 yield RenderedDecision(ids, label_ids, None, label_groups=label_groups)
             else:
+                wide_choice = q.kind == "choice" and len(q.names) > len(string.ascii_uppercase)
                 rendered_map = (
                     {label: f"{probed.label_prefix}{label}" for label in labels}
-                    if q.kind == "choice" and len(q.names) > len(string.ascii_uppercase)
+                    if wide_choice
                     else probed.rendered
                 )
                 ids, label_ids = await asyncio.to_thread(
@@ -661,6 +955,9 @@ async def render_generation_decisions(
                     labels,
                     leading_ids=probed.leading_ids,
                     rendered_labels=rendered_map,
+                    added_ids=added_ids,
+                    max_prompt_tokens=max_prompt_tokens,
+                    max_context=max_context,
                 )
                 yield RenderedDecision(ids, label_ids, None)
         except ValueError as exc:

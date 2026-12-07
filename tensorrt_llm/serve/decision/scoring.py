@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
@@ -30,11 +31,16 @@ from tensorrt_llm.serve.render.decisions import (
     DecisionRequestError,
     ReadQuestion,
     RenderedDecision,
+    _control_pattern,
+    added_vocab_ids,
     control_marker_token_ids,
     probe_decision_template,
+    read_added_tokens,
     render_generation_decisions,
+    resolve_template_source,
 )
 from tensorrt_llm.serve.render.pplx_decision import (
+    _PPLX_SYSTEM,
     PPLX_DECIDER_ARCHITECTURE,
     PPLX_DECIDER_NUM_LABELS,
     load_pplx_decision_config,
@@ -48,6 +54,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.serve.openai_server import OpenAIServer
 
 __all__ = [
+    "DecisionControlTokenError",
     "DecisionReadout",
     "DecisionRequestError",
     "GenerationLogitsReadout",
@@ -57,6 +64,10 @@ __all__ = [
     "decision_reader",
     "score_decision_questions",
 ]
+
+
+class DecisionControlTokenError(RuntimeError):
+    """Raised when the model's top next token at the answer position is a control marker."""
 
 
 @dataclass
@@ -69,7 +80,7 @@ class ReadResult:
 
 
 def _distribution(logits: torch.Tensor, indices: list[int], temperature: float) -> list[float]:
-    selected = logits.float()[indices]
+    selected = logits[indices].float()
     if not torch.isfinite(selected).all():
         raise RuntimeError("the model returned non-finite candidate logits")
     # Shift before applying the temperature so a small, positive temperature cannot overflow.
@@ -78,11 +89,21 @@ def _distribution(logits: torch.Tensor, indices: list[int], temperature: float) 
 
 def _grouped_distribution(logits: torch.Tensor, groups: list[list[int]]) -> list[float]:
     flat = [tid for group in groups for tid in group]
-    selected = logits.float()[flat]
+    selected = logits[flat].float()
     if not torch.isfinite(selected).all():
         raise RuntimeError("the model returned non-finite candidate logits")
-    scores = torch.stack([torch.logsumexp(logits.double()[group], dim=0) for group in groups])
+    scores = torch.stack([torch.logsumexp(logits[group].double(), dim=0) for group in groups])
     return torch.softmax(scores - scores.max(), dim=0).tolist()
+
+
+def _generation_config_eos_ids(generator: Any) -> frozenset[int]:
+    gen_config = getattr(generator, "_generation_config", None)
+    eos = getattr(gen_config, "eos_token_id", None)
+    if isinstance(eos, int) and not isinstance(eos, bool):
+        return frozenset({eos})
+    if isinstance(eos, (list, tuple, set, frozenset)):
+        return frozenset(tid for tid in eos if isinstance(tid, int) and not isinstance(tid, bool))
+    return frozenset()
 
 
 def _is_prompt_limit_error(message: str) -> bool:
@@ -163,19 +184,25 @@ async def _generate_read(
         probabilities = _grouped_distribution(logits, row.label_groups)
     else:
         probabilities = _distribution(logits, row.label_ids, 1.0)
+    top_val, top_idx = torch.max(logits, dim=0)
+    if not torch.isfinite(top_val):
+        raise RuntimeError("the model returned a non-finite vocabulary distribution")
     if control_markers:
-        top_id = int(torch.argmax(logits).item())
+        top_id = int(top_idx.item())
         if (
             top_id in control_markers
             and top_id not in row.label_ids
-            and logits[top_id].item() > logits[row.label_ids].max().item()
+            and top_val.item() > logits[row.label_ids].max().item()
         ):
-            raise RuntimeError(
+            raise DecisionControlTokenError(
                 f"the model opened a control token ({control_markers[top_id]!r}) at the answer position"
             )
-    mass = logits.log_softmax(dim=-1)[row.label_ids].exp().sum().item()
-    if not math.isfinite(mass):
+    weights = (logits - top_val).exp()
+    total_weight = weights.sum().item()
+    label_weight = weights[row.label_ids].sum().item()
+    if not (math.isfinite(total_weight) and total_weight > 0 and math.isfinite(label_weight)):
         raise RuntimeError("the model returned a non-finite vocabulary distribution")
+    mass = label_weight / total_weight
     return ReadResult(
         probabilities,
         len(result.prompt_token_ids),
@@ -210,6 +237,10 @@ class GenerationLogitsReadout(DecisionReadout):
     max_context: int | None = None
     max_prompt_tokens: int | None = None
     label_cache: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
+    control_pattern: re.Pattern[str] | None = field(default=None, compare=False, repr=False)
+    control_pattern_ready: bool = field(default=False, compare=False, repr=False)
+    control_markers: dict[int, str] | None = field(default=None, compare=False, repr=False)
+    added_token_ids: frozenset[int] | None = field(default=None, compare=False, repr=False)
     max_choices: int = 255
 
     @classmethod
@@ -247,10 +278,25 @@ class GenerationLogitsReadout(DecisionReadout):
             return str(exc)
         return None
 
+    def _effective_prompt_limit(self) -> int | None:
+        if self.max_prompt_tokens is not None:
+            return self.max_prompt_tokens
+        return self.max_context - 1 if self.max_context is not None else None
+
     def render(
         self, res: RenderResources, state: Any, questions: list[ReadQuestion]
     ) -> AsyncGenerator[RenderedDecision, None]:
-        return render_generation_decisions(res, state, questions, label_cache=self.label_cache)
+        return render_generation_decisions(
+            res,
+            state,
+            questions,
+            label_cache=self.label_cache,
+            controls=self.control_pattern,
+            controls_ready=self.control_pattern_ready,
+            added_ids=self.added_token_ids,
+            max_prompt_tokens=self._effective_prompt_limit(),
+            max_context=self.max_context,
+        )
 
     async def read(
         self,
@@ -259,26 +305,26 @@ class GenerationLogitsReadout(DecisionReadout):
         *,
         raw_request: Request | None = None,
     ) -> ReadResult:
-        limit = (
-            self.max_prompt_tokens
-            if self.max_prompt_tokens is not None
-            else (self.max_context - 1 if self.max_context is not None else None)
-        )
+        limit = self._effective_prompt_limit()
         if limit is not None and len(row.token_ids) > limit:
             reported = self.max_context if self.max_context is not None else limit
             raise DecisionRequestError(
                 context_length_exceeded_message(reported, len(row.token_ids)),
                 context_length=True,
             )
-        tokenizer = getattr(server, "tokenizer", None)
-        inner_tokenizer = (
-            getattr(tokenizer, "tokenizer", tokenizer) if tokenizer is not None else None
-        )
-        markers = (
-            control_marker_token_ids(inner_tokenizer)
-            if inner_tokenizer is not None and hasattr(inner_tokenizer, "get_added_vocab")
-            else None
-        )
+        markers = self.control_markers
+        if markers is None:
+            tokenizer = getattr(server, "tokenizer", None)
+            inner_tokenizer = (
+                getattr(tokenizer, "tokenizer", tokenizer) if tokenizer is not None else None
+            )
+            if inner_tokenizer is not None and callable(
+                getattr(inner_tokenizer, "get_added_vocab", None)
+            ):
+                markers = control_marker_token_ids(
+                    inner_tokenizer,
+                    extra_eos_ids=_generation_config_eos_ids(getattr(server, "generator", None)),
+                )
         try:
             if raw_request is not None or markers:
                 return await _generate_read(
@@ -296,6 +342,10 @@ class PplxHeadReadout(DecisionReadout):
     """Read calibrated candidate probabilities from a PPLX-Decider classification head."""
 
     config: dict[str, Any]
+    max_input_tokens: int | None = field(default=None, compare=False, repr=False)
+    control_pattern: re.Pattern[str] | None = field(default=None, compare=False, repr=False)
+    control_pattern_ready: bool = field(default=False, compare=False, repr=False)
+    added_token_ids: frozenset[int] | None = field(default=None, compare=False, repr=False)
     max_choices: int = PPLX_DECIDER_NUM_LABELS
 
     @classmethod
@@ -321,15 +371,40 @@ class PplxHeadReadout(DecisionReadout):
         if server.encode_batcher is None or PPLX_DECIDER_ARCHITECTURE not in architectures:
             return None, "serve this decision checkpoint with trtllm-serve embeddings"
         try:
-            probe_decision_template(res)
+            probe_decision_template(res, check_assistant_turn=False, system=_PPLX_SYSTEM)
         except (ValueError, TypeError, jinja2.TemplateError) as exc:
             return None, str(exc)
-        return cls(config=config), None
+        inner_tokenizer = getattr(res.tokenizer, "tokenizer", res.tokenizer)
+        template_source = resolve_template_source(res)
+        added_tokens = read_added_tokens(inner_tokenizer)
+        return (
+            cls(
+                config=config,
+                max_input_tokens=getattr(server.encode_batcher, "_max_input_len", None),
+                control_pattern=_control_pattern(
+                    inner_tokenizer,
+                    template_source=template_source,
+                    added_tokens=added_tokens,
+                ),
+                control_pattern_ready=True,
+                added_token_ids=added_vocab_ids(inner_tokenizer, added_tokens=added_tokens),
+            ),
+            None,
+        )
 
     def render(
         self, res: RenderResources, state: Any, questions: list[ReadQuestion]
     ) -> AsyncGenerator[RenderedDecision, None]:
-        return render_pplx_decisions(res, state, questions, self.config["codes"])
+        return render_pplx_decisions(
+            res,
+            state,
+            questions,
+            self.config["codes"],
+            controls=self.control_pattern,
+            controls_ready=self.control_pattern_ready,
+            added_ids=self.added_token_ids,
+            max_input_tokens=self.max_input_tokens,
+        )
 
     async def read(
         self,
@@ -360,7 +435,25 @@ def decision_reader(server: OpenAIServer) -> DecisionReadout | None:
         return None
     args: Any = server.generator.args
     max_context, max_prompt_tokens = _prompt_bounds(args)
-    return GenerationLogitsReadout(max_context=max_context, max_prompt_tokens=max_prompt_tokens)
+    inner_tokenizer = getattr(res.tokenizer, "tokenizer", res.tokenizer)
+    template_source = resolve_template_source(res)
+    added_tokens = read_added_tokens(inner_tokenizer)
+    return GenerationLogitsReadout(
+        max_context=max_context,
+        max_prompt_tokens=max_prompt_tokens,
+        control_pattern=_control_pattern(
+            inner_tokenizer,
+            template_source=template_source,
+            added_tokens=added_tokens,
+        ),
+        control_pattern_ready=True,
+        control_markers=control_marker_token_ids(
+            inner_tokenizer,
+            extra_eos_ids=_generation_config_eos_ids(server.generator),
+            added_tokens=added_tokens,
+        ),
+        added_token_ids=added_vocab_ids(inner_tokenizer, added_tokens=added_tokens),
+    )
 
 
 async def score_decision_questions(

@@ -19,9 +19,13 @@ from .decisions import (
     RenderedDecision,
     _control_pattern,
     _format_escaped,
+    _OpenReasoningError,
     _read_labels,
     _render_text,
     _text,
+    added_vocab_ids,
+    read_added_tokens,
+    resolve_template_source,
 )
 from .resources import RenderResources
 
@@ -77,7 +81,7 @@ def validate_pplx_checkpoint_contract(
     if require_calibration:
         try:
             temperature = float(config["temperature"])
-        except (KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"unreadable decision checkpoint configuration: {exc!r}") from exc
         if not (0 < temperature < math.inf):
             failures.append("temperature must be finite and positive")
@@ -156,6 +160,11 @@ async def render_pplx_decisions(
     state: Any,
     questions: list[ReadQuestion],
     codes: list[str],
+    *,
+    controls: re.Pattern[str] | None = None,
+    controls_ready: bool = False,
+    added_ids: frozenset[int] | None = None,
+    max_input_tokens: int | None = None,
 ) -> AsyncGenerator[RenderedDecision, None]:
     """Render decision questions into PPLX-Decider prompt token IDs and answer-code indices.
 
@@ -164,6 +173,10 @@ async def render_pplx_decisions(
         state: Shared evidence text or JSON value serialized and escaped once per request.
         questions: Normalized decision questions in request order.
         codes: Ordered answer codes from the checkpoint's ``decision_config.json``.
+        controls: Optional precompiled control-marker escape pattern.
+        controls_ready: Whether ``controls`` was already precomputed for this server.
+        added_ids: Optional precomputed set of added-vocabulary token IDs.
+        max_input_tokens: Optional EncodeBatcher input limit enforced before label discovery.
 
     Yields:
         A :class:`RenderedDecision` for each question in request order.
@@ -176,19 +189,48 @@ async def render_pplx_decisions(
     if unavailable is not None:
         raise ValueError(unavailable)
     tokenizer = getattr(res.tokenizer, "tokenizer", res.tokenizer)
-    controls = _control_pattern(tokenizer)
+    if not controls_ready or added_ids is None:
+        added_tokens = read_added_tokens(tokenizer)
+        if not controls_ready:
+            controls = _control_pattern(
+                tokenizer,
+                template_source=resolve_template_source(res),
+                added_tokens=added_tokens,
+            )
+        if added_ids is None:
+            added_ids = added_vocab_ids(tokenizer, added_tokens=added_tokens)
     state_text = await asyncio.to_thread(_format_escaped, state, controls, compact=False)
 
     for index, q in enumerate(questions):
         try:
-            body, indices = pplx_body(state, q, codes, controls, state_text=state_text)
+            body, indices = await asyncio.to_thread(
+                pplx_body, state, q, codes, controls, state_text=state_text
+            )
         except DecisionRequestError as exc:
             exc.index = index
             raise
         labels = [codes[i] for i in indices]
-        text = await _render_text(res, body, _PPLX_SYSTEM)
         try:
-            ids, label_ids = await asyncio.to_thread(_read_labels, tokenizer, text, labels)
+            text = await _render_text(res, body, _PPLX_SYSTEM)
+        except _OpenReasoningError as exc:
+            err = DecisionRequestError(
+                "The chat template turned reasoning on for this question's text."
+            )
+            err.index = index
+            raise err from exc
+        try:
+            ids, label_ids = await asyncio.to_thread(
+                _read_labels,
+                tokenizer,
+                text,
+                labels,
+                added_ids=added_ids,
+                max_prompt_tokens=max_input_tokens,
+                max_context=max_input_tokens,
+            )
+        except DecisionRequestError as exc:
+            exc.index = index
+            raise
         except ValueError as exc:
             err = DecisionRequestError(
                 f"This model cannot encode the answer labels for {q.kind!r} questions."

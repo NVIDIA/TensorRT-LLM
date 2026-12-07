@@ -162,13 +162,43 @@ def test_decision_reader_matches_the_loaded_model(serve_env, monkeypatch):
     # Partially constructed servers without a tokenizer attribute are treated as unavailable.
     assert scoring.decision_reader(SimpleNamespace(use_harmony=False)) is None
 
-    # Encoder-decoder models are excluded even when they have a chat template.
+    # Encoder-decoder and passthrough models are excluded even when they have a chat template.
     generation.model_config = SimpleNamespace(model_type="t5", is_encoder_decoder=True)
     assert scoring.decision_reader(generation) is None
     generation.model_config = None
     generation.generator._hf_model_config = SimpleNamespace(is_encoder_decoder=True)
     assert scoring.decision_reader(generation) is None
     generation.generator._hf_model_config = None
+    generation.model_config = SimpleNamespace(model_type="llava_llama")
+    warning.reset_mock()
+    assert scoring.decision_reader(generation) is None
+    assert any("input processor" in call.args[0] for call in warning.call_args_list)
+
+    # Templates that drop plain-text user content or crash on plain-text assistant turns are
+    # refused at mount time.
+    generation.model_config = SimpleNamespace(model_type="llama")
+    saved_template = generation.tokenizer.tokenizer.chat_template
+    generation.tokenizer.tokenizer.chat_template = (
+        "{% for m in messages %}[INST] "
+        "{% for c in m['content'] if c is mapping %}{{ c['text'] }}{% endfor %}"
+        " [/INST]{% endfor %}"
+    )
+    assert scoring.decision_reader(generation) is None
+    generation.tokenizer.tokenizer.chat_template = (
+        "{% for m in messages %}"
+        "{% if m['role'] == 'assistant' %}{{ m['content'][0]['text'] + '</s>' }}"
+        "{% else %}<|user|>{{ m['content'] }}{% endif %}"
+        "{% endfor %}{% if add_generation_prompt %}<|assistant|>{% endif %}"
+    )
+    assert scoring.decision_reader(generation) is None
+    generation.tokenizer.tokenizer.chat_template = (
+        "{% for m in messages %}"
+        "{% if m['role'] == 'assistant' %}{{ m['content'][0]['text'] }}"
+        "{% else %}<|user|>{{ m['content'] }}{% endif %}"
+        "{% endfor %}{% if add_generation_prompt %}<|assistant|>{% endif %}"
+    )
+    assert scoring.decision_reader(generation) is None
+    generation.tokenizer.tokenizer.chat_template = saved_template
 
     # Muse Spark, non-HF tokenizers, incompatible template kwargs, and reasoning-only templates
     # are gated off at mount without crashing server startup.
@@ -226,12 +256,16 @@ async def test_user_text_cannot_insert_model_control_tokens(serve_env):
     tokenizer = server.tokenizer.tokenizer
     controls = ["<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|im_end|>", "<think>"]
     controls += ["<｜User｜>", "[INST]"]
-    markup = ["<tool_call>"]
+    markup = ["<tool_call>", "<|fim_prefix|>"]
+    html_tag = "<td>"
     plain = "mug < 5 > 3"
     tokenizer.add_tokens(controls, special_tokens=True)
-    tokenizer.add_tokens(["yes", "no", plain, "\\", *markup])
+    tokenizer.add_tokens(["yes", "no", plain, "\\", html_tag, *markup])
+    # A non-special added token referenced by the chat template or pipe-framed (<|...|>) is
+    # escaped; unused plain markup such as Gemma HTML tags stays untouched.
+    tokenizer.chat_template += "{% if false %}<tool_call>{% endif %}"
     controls += markup
-    state = " ".join([plain, *controls])
+    state = " ".join([plain, html_tag, *controls])
     questions = [
         ReadQuestion("noul", text, ["yes", "no"], [None, None]) for text in ("<think>", r"<\think>")
     ]
@@ -245,7 +279,20 @@ async def test_user_text_cannot_insert_model_control_tokens(serve_env):
     assert first.token_ids != second.token_ids
     for row in rows:
         assert tokenizer.convert_tokens_to_ids(plain) in row.token_ids
+        assert tokenizer.convert_tokens_to_ids(html_tag) in row.token_ids
         assert set(row.token_ids).isdisjoint(tokenizer.convert_tokens_to_ids(controls))
+
+    # Iterative prefix-trie control pattern handles long tokens and overlapping markers cleanly.
+    long_marker = "<|" + "x" * 1500 + "|>"
+    trie_tok = SimpleNamespace(
+        get_added_vocab=lambda: {f"<|tok_{i}|>": i for i in range(1000)}
+        | {"<|tok": 1000, "<|tok_extended|>": 1001, long_marker: 1002}
+    )
+    pattern = render_decisions_mod._control_pattern(trie_tok)
+    assert pattern is not None
+    assert render_decisions_mod._escape_text("<|tok_500|> <|tok", pattern) == r"<\|tok_500|> <\|tok"
+    assert render_decisions_mod._escape_text(long_marker, pattern) == "<\\" + long_marker[1:]
+    assert render_decisions_mod._escape_text("<a" * 50_000, pattern) == "<a" * 50_000
 
 
 @pytest.mark.asyncio
@@ -361,8 +408,52 @@ async def test_generate_read_rejects_control_token_argmax(serve_env):
     server.generator.generate_async = scripted_generate
     row = RenderedDecision([1, 2], [yes_id, no_id], None, label_groups=[[yes_id], [no_id]])
     markers = render_decisions_mod.control_marker_token_ids(tokenizer)
-    with pytest.raises(RuntimeError, match="<think>"):
+    with pytest.raises(scoring.DecisionControlTokenError, match="<think>"):
         await scoring._generate_read(server, row, control_markers=markers)
+
+    # Generation-config EOS IDs (such as Gemma-3 <end_of_turn>) are excluded from control markers,
+    # and bool/malformed scalar values do not crash or strip unrelated token IDs.
+    tokenizer.add_tokens(["<end_of_turn>"], special_tokens=True)
+    eot_id = tokenizer.convert_tokens_to_ids("<end_of_turn>")
+    server.generator._generation_config = SimpleNamespace(eos_token_id=True)
+    assert scoring._generation_config_eos_ids(server.generator) == frozenset()
+    server.generator._generation_config = SimpleNamespace(eos_token_id=2.0)
+    assert scoring._generation_config_eos_ids(server.generator) == frozenset()
+    server.generator._generation_config = SimpleNamespace(eos_token_id=[eot_id])
+    reader = scoring.decision_reader(server)
+    assert isinstance(reader, GenerationLogitsReadout)
+    assert reader.control_markers is not None
+    assert think_id in reader.control_markers
+    assert eot_id not in reader.control_markers
+
+    # Driving an alternate EOS token to the top succeeds, and large common logit offsets stay exact.
+    eot_logits = torch.full((1, len(tokenizer)), 1e8)
+    eot_logits[0, eot_id] = 1e8 + 2.0
+    server.generator.script(ScriptedOutput())
+
+    def eot_generate(*args):
+        req = orig_generate(*args)
+        req.outputs[0].generation_logits = eot_logits
+        return req
+
+    server.generator.generate_async = eot_generate
+    ok_res = await scoring._generate_read(server, row, control_markers=reader.control_markers)
+    assert ok_res.label_mass is not None and 0.0 < ok_res.label_mass < 1.0
+
+    # Four equal 1e8 logits with two labels must yield mass 0.5 (no FP32 logsumexp cancellation).
+    shifted_logits = torch.full((1, 4), 1e8)
+    server.generator.script(ScriptedOutput())
+
+    def shifted_generate(*args):
+        req = orig_generate(*args)
+        req.outputs[0].generation_logits = shifted_logits
+        return req
+
+    server.generator.generate_async = shifted_generate
+    server._logit_bias_vocab_size = lambda: 4
+    shifted_row = RenderedDecision([1], [0, 1], None)
+    shifted_res = await scoring._generate_read(server, shifted_row)
+    assert shifted_res.label_mass == pytest.approx(0.5)
 
 
 @pytest.mark.asyncio
@@ -635,3 +726,107 @@ async def test_backend_context_errors_map_to_question_index(
         assert raised.value.index == 1
     else:
         assert raised.value is exc
+
+
+@pytest.mark.asyncio
+async def test_per_question_open_reasoning_and_probe_fallback(serve_env, monkeypatch):
+    # A template that toggles reasoning on only when user text contains '/think' mounts cleanly
+    # and rejects affected questions as DecisionRequestError (HTTP 400), not HTTP 500.
+    server = serve_env.build_openai_server(AggConfig())
+    tokenizer = server.tokenizer.tokenizer
+    tokenizer.add_tokens(["yes", "no"])
+    tokenizer.chat_template = (
+        "{% for m in messages %}<|{{ m['role'] }}|>{{ m['content'] }}{% endfor %}"
+        "{% if add_generation_prompt %}<|assistant|>"
+        "{% if '/think' in messages[-1]['content'] %}<think>\n{% endif %}{% endif %}"
+    )
+    reader = scoring.decision_reader(server)
+    assert isinstance(reader, GenerationLogitsReadout)
+    res = RenderResources.from_server(server)
+    q = ReadQuestion("noul", "Is it a laptop?", ["yes", "no"], [None, None])
+    with pytest.raises(scoring.DecisionRequestError, match="reasoning") as raised:
+        async for _ in reader.render(res, "https://example.com/thinkpad", [q]):
+            pass
+    assert raised.value.index == 0
+
+    # A template that strips /no_think from user text and closes <think></think> does not
+    # falsely reject user evidence quoting <mm:think>.
+    tokenizer.chat_template = (
+        "{% for m in messages %}<|{{ m['role'] }}|>{{ m['content'] | replace('/no_think', '') }}"
+        "{% endfor %}{% if add_generation_prompt %}<|assistant|><think></think>\n{% endif %}"
+    )
+    edited_rows = [
+        row async for row in render_generation_decisions(res, "/no_think quote <mm:think>", [q])
+    ]
+    assert len(edited_rows) == 1
+
+    # A runtime error during the assistant-turn label probe falls back instead of failing with 500.
+    orig_render_messages = render_decisions_mod._render_messages
+
+    async def fail_assistant_probe(res_arg, messages, *, add_generation_prompt):
+        if not add_generation_prompt:
+            raise ValueError("assistant turn unavailable")
+        return await orig_render_messages(
+            res_arg, messages, add_generation_prompt=add_generation_prompt
+        )
+
+    monkeypatch.setattr(render_decisions_mod, "_render_messages", fail_assistant_probe)
+    rows = [row async for row in render_generation_decisions(res, "plain state", [q])]
+    assert len(rows) == 1
+    assert rows[0].label_groups == [
+        [tokenizer.convert_tokens_to_ids("yes")],
+        [tokenizer.convert_tokens_to_ids("no")],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_prompt_token_limit_short_circuits_before_label_discovery(serve_env, monkeypatch):
+    server = serve_env.build_openai_server(AggConfig())
+    tokenizer = server.tokenizer.tokenizer
+    tokenizer.add_tokens(["A", "B", "C", "D"])
+    server.generator.args.max_seq_len = 40
+    server.generator.args.max_num_tokens = 40
+    reader = scoring.decision_reader(server)
+    assert isinstance(reader, GenerationLogitsReadout)
+    res = RenderResources.from_server(server)
+
+    # Warm the label probe cache once.
+    choice_q = ReadQuestion("choice", "Pick.", ["c0", "c1", "c2", "c3"], [None] * 4)
+    warm = [row async for row in reader.render(res, "hi", [choice_q])]
+    assert len(warm) == 1 and len(warm[0].label_ids) == 4
+
+    # A whitespace-heavy prompt whose actual token count fits must NOT be falsely rejected.
+    whitespace_ok = [row async for row in reader.render(res, " " * 2000 + "hi", [choice_q])]
+    assert len(whitespace_ok) == 1
+
+    # An oversize prompt fails right after the single prompt encode, before any per-label encodes.
+    encode_calls = 0
+    orig_encode = tokenizer.encode
+
+    def counting_encode(*args, **kwargs):
+        nonlocal encode_calls
+        encode_calls += 1
+        return orig_encode(*args, **kwargs)
+
+    monkeypatch.setattr(tokenizer, "encode", counting_encode)
+    huge_state = " ".join(["hello"] * 60)
+    with pytest.raises(scoring.DecisionRequestError, match="maximum context length") as raised:
+        async for _ in reader.render(res, huge_state, [choice_q]):
+            pass
+    assert raised.value.context_length is True
+    assert raised.value.index == 0
+    assert encode_calls == 1
+
+    # Same post-encode short-circuit on the PPLX path.
+    encode_calls = 0
+    pplx_reader = PplxHeadReadout(
+        config={"codes": ["A", "B", "C", "D"], "token_ids": [1, 2, 3, 4], "temperature": 1.0},
+        max_input_tokens=40,
+        control_pattern_ready=True,
+    )
+    with pytest.raises(scoring.DecisionRequestError, match="maximum context length") as pplx_err:
+        async for _ in pplx_reader.render(res, huge_state, [choice_q]):
+            pass
+    assert pplx_err.value.context_length is True
+    assert pplx_err.value.index == 0
+    assert encode_calls == 1
