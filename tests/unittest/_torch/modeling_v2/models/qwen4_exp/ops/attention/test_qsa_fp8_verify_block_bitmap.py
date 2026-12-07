@@ -120,7 +120,7 @@ def test_block_bitmap_bitwise_parity(monkeypatch, conc):
         seen_kernels.append((self.block_bm, getattr(self, "bm_rounds", 1)))
 
     monkeypatch.setattr(mod._VerifyKernel, "__init__", _spy_init)
-    mod._COMPILED_G.clear()
+    mod._COMPILED.clear()
     o_bbm = mod.fp8_sparse_gqa_verify_grouped(
         q,
         pool[:, 0],

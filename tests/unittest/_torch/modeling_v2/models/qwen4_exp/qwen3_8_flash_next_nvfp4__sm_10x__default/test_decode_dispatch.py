@@ -983,7 +983,7 @@ def test_unset_default_on_switches_log_no_warning_when_inapplicable(monkeypatch)
         M.TEP_INDEX_PREFETCH_ENV,
         M.TEP_GQA_E4M3_ENV,
         M.DP_GQA_BITMAP_ENV,
-        M.DP_DRAFT_GQA_G1_ENV,
+        M.DP_DRAFT_GQA_GROUPED1_ENV,
     ):
         monkeypatch.delenv(env, raising=False)
     monkeypatch.setattr(M.torch.cuda, "get_device_capability", lambda *a: (10, 0))
@@ -998,9 +998,9 @@ def test_unset_default_on_switches_log_no_warning_when_inapplicable(monkeypatch)
         head_dim=256,
         mapping=SimpleNamespace(world_size=1, tp_size=1),
     )
-    assert M._tep_index_prefetch(core, torch.device("cpu")) is False
+    assert M._tep_index_prefetch(core) is False
     assert M._tep_gqa_e4m3(core, torch.device("cpu")) is False
-    assert M._dp_gqa_bitmap(core, torch.device("cpu")) == 0
+    assert M._dp_gqa_bitmap(core) == 0
     assert M._dp_draft_gqa_g1(core) is False
     assert warned == []
 
