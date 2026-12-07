@@ -16,14 +16,14 @@ import grpc
 
 from tensorrt_llm.conversation_params import ConversationParams
 from tensorrt_llm.inputs.media_io import (
+    AudioMediaIO,
+    ImageMediaIO,
     MediaFetchError,
+    VideoMediaIO,
     _decoded_video_bytes,
-    _InputAudioMediaIO,
-    _InputImageMediaIO,
-    _InputVideoMediaIO,
 )
 from tensorrt_llm.inputs.multimodal import _validate_media_io_kwargs
-from tensorrt_llm.inputs.multimodal_data import AudioData, _DecodedMedia
+from tensorrt_llm.inputs.multimodal_data import AudioData
 from tensorrt_llm.inputs.registry import INPUT_PROCESSOR_REGISTRY, BaseMultimodalInputProcessor
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 
@@ -535,7 +535,7 @@ async def _load_media_item(
 
 
 def _image_loader_factory(llm: Any, _budget: _DecodedMediaBudget) -> _MediaLoader:
-    image_io = _media_io_for_model(llm, "image", _InputImageMediaIO)
+    image_io = _media_io_for_model(llm, "image", ImageMediaIO)
 
     async def load(item: generation_pb2.MediaItem, index: int) -> Any:
         return await _load_media_item(item, image_io, index, "image")
@@ -547,7 +547,7 @@ def _video_loader_factory(llm: Any, budget: _DecodedMediaBudget) -> _MediaLoader
     video_io = _media_io_for_model(
         llm,
         "video",
-        _InputVideoMediaIO,
+        VideoMediaIO,
         {"decoded_memory_reserver": budget.reserve},
     )
 
@@ -559,7 +559,7 @@ def _video_loader_factory(llm: Any, budget: _DecodedMediaBudget) -> _MediaLoader
 
 def _audio_loader_factory(llm: Any, budget: _DecodedMediaBudget) -> _MediaLoader:
     audio_io = _media_io_for_model(
-        llm, "audio", _InputAudioMediaIO, {"decoded_memory_reserver": budget.reserve}
+        llm, "audio", AudioMediaIO, {"decoded_memory_reserver": budget.reserve}
     )
 
     async def load(item: generation_pb2.MediaItem, index: int) -> Any:
@@ -815,11 +815,7 @@ async def _load_prepared_input(prepared: _PreparedInput, llm: Any) -> str | dict
         async with semaphore:
             decoded = await loaders[handler.name](item, index)
             if not handler.reserves_decoded_bytes:
-                budget.charge(
-                    handler.decoded_bytes(
-                        decoded.value if isinstance(decoded, _DecodedMedia) else decoded
-                    )
-                )
+                budget.charge(handler.decoded_bytes(decoded))
             return decoded
 
     tasks = [

@@ -39,7 +39,6 @@ from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.multimodal_data import \
     BaseModalityData as BaseModalityData
 from tensorrt_llm.inputs.multimodal_data import VideoData as VideoData
-from tensorrt_llm.inputs.multimodal_data import _DecodedMedia
 from tensorrt_llm.inputs.qwen4_thinking import (
     is_qwen4_tokenizer, normalize_qwen4_chat_template_kwargs)
 from tensorrt_llm.inputs.registry import (INPUT_PROCESSOR_REGISTRY,
@@ -2695,13 +2694,6 @@ def apply_chat_template(
             raise ValueError("The Mistral-native format renders chats with "
                              "mistral-common's MistralTokenizer, not "
                              f"{type(tokenizer).__name__}")
-        if mm_data and isinstance(images := mm_data.get("image"), list):
-            mm_data = {
-                **mm_data, "image": [
-                    image.value if isinstance(image, _DecodedMedia) else image
-                    for image in images
-                ]
-            }
         try:
             return tokenizer.render_chat(
                 _openai_chat_messages(conversation, mm_placeholder_counts),
