@@ -323,3 +323,25 @@ def test_reuse_fit_cut_trims_incoming_low_blocks_only_when_contended_and_hot_fit
     # 4. Two blocks already resident in gpu.lo + 37 incoming from host.lo, 4 avail -> keeps 2 resident + 2 incoming.
     mgr, kc = _make_manager(43, 0, 4, 300, 54, [1, 1] + [2] * 37)
     assert reuse_fit_cut(mgr, kc, prompt_tokens=180 * 32) == 4 * 32
+
+    # 5. Two layer groups sharing one gpu.lo pool (3+3=6 incoming vs 4 available) -> trims to 2 blocks (64 tokens).
+    shared_stats = {
+        0: [SimpleNamespace(total=512, free=300, evictable=54)],
+        1: [SimpleNamespace(total=10, free=4, evictable=0)],
+    }
+    shared_native = SimpleNamespace(
+        get_life_cycle_pool_group_indices=lambda lv: [0, 0],
+        get_storage_statistics=lambda lv: shared_stats[int(lv)],
+        is_read_in_place_layer_group=lambda g: True,
+        return_level=lambda lv, g: 1 if int(lv) in (1, 2) else 0,
+    )
+    shared_mgr = SimpleNamespace(
+        impl=shared_native,
+        tokens_per_block=32,
+        _cache_levels_capacity=SimpleNamespace(level1=1),
+    )
+    shared_kc = SimpleNamespace(
+        num_committed_tokens=3 * 32,
+        get_page_info=lambda g: {"level": np.array([2, 2, 2], dtype=np.int32)},
+    )
+    assert reuse_fit_cut(shared_mgr, shared_kc, prompt_tokens=10 * 32) == 2 * 32
