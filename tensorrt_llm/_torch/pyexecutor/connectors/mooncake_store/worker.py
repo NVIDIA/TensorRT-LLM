@@ -1133,25 +1133,22 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             # Before the store closes and the cache manager frees the pools,
             # so the fabric holds no registration over memory handed out again.
             self._unregister_pools()
-        store, self._store = self._store, None
-        store_closed = True
-        if store is not None:
             try:
-                status = store.close()
+                status = self._store.close()
             except Exception as exc:
-                store_closed = False
                 logger.warning(
                     f"mooncake-store close failed: {type(exc).__name__}: {exc}\n"
                     f"{traceback.format_exc()}"
                 )
             else:
                 if isinstance(status, int) and status != 0:
-                    store_closed = False
                     logger.warning(
                         f"mooncake-store close returned nonzero status {status}; "
                         "leaving registered staging buffers in place rather than "
                         "freeing memory the fabric may still hold."
                     )
+                else:
+                    self._store = None
         # Released only after the store is closed, since it holds registrations
         # against this memory, and after the GPU is done coding through it.
         for stream in (self._load_stream, self._save_stream):
@@ -1163,7 +1160,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                         f"mooncake-store stream synchronize failed during shutdown: "
                         f"{type(exc).__name__}: {exc}"
                     )
-        if store_closed:
+        if self._store is None:
             self._load_staging = None
             self._save_staging = None
             for arena in (self._load_arena, self._save_arena):

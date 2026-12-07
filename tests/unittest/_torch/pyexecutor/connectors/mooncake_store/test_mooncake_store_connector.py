@@ -1997,7 +1997,19 @@ def test_shutdown_retains_staging_arenas_when_store_close_fails(
         monkeypatch.setattr(fake_store, "close", close_store)
         worker.shutdown()
         assert freed == []
+        assert worker._store is fake_store
         assert worker._load_arena is not None and worker._save_arena is not None
+        # Repeated shutdown (for example from __del__) keeps the arenas until close succeeds.
+        worker.shutdown()
+        assert freed == []
+        assert worker._store is fake_store
+        assert worker._load_arena is not None and worker._save_arena is not None
+        # Once close succeeds, shutdown releases both arenas cleanly.
+        monkeypatch.setattr(fake_store, "close", lambda: 0)
+        worker.shutdown()
+        assert len(freed) == 2
+        assert worker._store is None
+        assert worker._load_arena is None and worker._save_arena is None
 
 
 @pytest.mark.parametrize(
