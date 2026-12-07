@@ -1154,6 +1154,47 @@ def test_prims_ts_autotune_is_opt_in(monkeypatch):
     assert configs() == (None, None, planes)
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "enabled, tuning, rank, expected",
+    [
+        pytest.param(False, False, 0, {"load": True}, id="off"),
+        pytest.param(True, True, 0, {"tune": True}, id="tuning_pass_rank0"),
+        pytest.param(True, True, 1, {"tune": False}, id="tuning_pass_rank1"),
+        pytest.param(True, False, 1, {"load": True}, id="later_pass"),
+    ],
+)
+def test_run_warmup_tunes_prims_ts_on_rank_0_and_loads_afterwards(
+    monkeypatch, enabled, tuning, rank, expected
+):
+    """The tuning pass tunes on rank 0 only; later passes load rank 0's tactics on every rank."""
+    from unittest.mock import MagicMock
+
+    # Sibling test module; pytest prepends its directory.
+    from test_flux3_pipeline import cpu_pipeline
+
+    from tensorrt_llm._torch.visual_gen.models.flux3 import pipeline_flux3
+
+    pipeline = cpu_pipeline()
+    pipeline.forward = MagicMock()
+    monkeypatch.setattr(type(pipeline), "rank", property(lambda self: rank))
+    get_tuner = MagicMock(return_value=SimpleNamespace(is_tuning_mode=tuning))
+    monkeypatch.setattr(pipeline_flux3, "AutoTuner", SimpleNamespace(get=get_tuner))
+    monkeypatch.setattr(prims_ts, "autotune_enabled", lambda: enabled)
+    contexts = []
+
+    def autotune_context(device, **kwargs):
+        contexts.append(kwargs)
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(prims_ts, "autotune_context", autotune_context)
+    pipeline._run_warmup(64, 80, 1, 2)
+    assert contexts == [expected]
+    assert pipeline.forward.called
+    # With autotuning off the AutoTuner is never built; it needs a GPU.
+    assert get_tuner.called == enabled
+
+
 @requires_prims_ts
 def test_prims_ts_autotune_tunes_fp8r_blocks_and_tracks_trtllm(tmp_path, monkeypatch):
     """FP8R blocks tune, then load the saved tactics and replay them eagerly and in a graph.
