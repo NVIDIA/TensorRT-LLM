@@ -12,10 +12,10 @@ each case maps to a real workload. The orthogonal dimensions are bounded:
 * default cross on every cacheable config: phase {ctx, gen, mix} x
   precision {bf16, fp8-KV} x KV-manager {v1, v2}, at page_size=32, layout=HND.
   T5/BART encoder-decoder cross-attention uses V2 only.
-* the non-default dimension values (page_size=64, layout=NHD, dtype=fp16) are
-  exercised on a small representative set (GQA / MHA / MQA) to avoid a full
-  cross blow-up -- page/manager/layout are mostly head-config-independent. For
-  single-KV-head configs, NHD duplicates HND and is canonicalized to HND.
+* the non-default dimension values (page_size=64, dtype=fp16) are exercised on
+  a small representative set (GQA / MHA / MQA) to avoid a full cross blow-up --
+  page/manager are mostly head-config-independent. TRTLLM stores only the HND
+  layout; the FlashInfer suites cover NHD.
 
 Gen-only batches are also replayed through a captured CUDA graph; backends that
 cannot serve a case (dtype/layout/feature) are skipped via the capability matrix
@@ -48,11 +48,11 @@ _BF16 = ("bfloat16", None)
 _FP16 = ("float16", None)
 _FP8 = ("bfloat16", "fp8")
 
-# Core dimensions crossed on EVERY config; non-default values (page=64, NHD,
-# fp16) are added only for the representative configs below.
+# Core dimensions crossed on EVERY config; non-default values (page=64, fp16)
+# are added only for the representative configs below.
 _CORE_PRECISIONS, _CORE_LAYOUTS, _CORE_PAGES = [_BF16, _FP8], ["HND"], [32]
 _EXTRA_PRECISIONS = [_FP16, _BF16, _FP8]
-_EXTRA_LAYOUTS, _EXTRA_PAGES = ["HND", "NHD"], [32, 64]
+_EXTRA_LAYOUTS, _EXTRA_PAGES = ["HND"], [32, 64]
 _EXTRA_CONFIG_IDS = (
     "llama3_8b_gqa",
     "llama2_7b_decilm_7b_mha",

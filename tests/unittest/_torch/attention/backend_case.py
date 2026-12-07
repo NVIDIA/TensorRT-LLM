@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass
 from typing import Dict, List, Optional
 from unittest.mock import patch
 
+import pytest
 import torch
 from backend_capability import BACKEND_CAPS, unsupported_reason
 from kv_cache_utils import apply_rope, fill_kv_cache_logical, make_position_ids
@@ -1769,10 +1770,15 @@ def run_case(case: BackendCase, *, seed: int = 0) -> Dict[str, torch.Tensor]:
     attention implementation, and retain a bounded end-to-end check with the
     backend's own selection.
     A gen-only batch is additionally replayed through a captured CUDA graph.
+    Skips when no backend under test supports the case, so a case cannot pass
+    on the golden alone.
 
     Returns the per-backend outputs (including ``"VANILLA"`` golden) for callers
     that want the raw tensors (e.g. the minimizer).
     """
+    skip_reasons = [unsupported_reason(backend, case) for backend in BACKENDS_UNDER_TEST]
+    if all(skip_reasons):
+        pytest.skip("; ".join(skip_reasons))
     is_mla = case.is_mla
     if case.is_sparse:
         if case.is_mla:
