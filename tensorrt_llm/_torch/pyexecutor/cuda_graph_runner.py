@@ -3383,6 +3383,11 @@ class EncoderCUDAGraphRunner:
                 pin_memory=prefer_pinned())
 
     @staticmethod
+    def _extra_input_symbolic(spec: EncodeExtraInputSpec) -> Tuple[str, int]:
+        """``(symbolic_dim_name, axis)`` for a spec's single symbolic dim."""
+        return spec.symbolic_dim()
+
+    @staticmethod
     def _extra_input_padded_size(spec: EncodeExtraInputSpec,
                                  key: EncoderKeyType) -> int:
         """Padded bucket size for a spec's symbolic axis.
@@ -4003,7 +4008,7 @@ class EncoderCUDAGraphRunner:
         """
         for spec in self.extra_input_specs:
             user_tensor = inputs[spec.name]
-            sym, axis = spec.symbolic_dim()
+            sym, axis = self._extra_input_symbolic(spec)
             actual_len = int(user_tensor.shape[axis])
             padded_size = self._extra_input_padded_size(spec, key)
             if actual_len > padded_size:
