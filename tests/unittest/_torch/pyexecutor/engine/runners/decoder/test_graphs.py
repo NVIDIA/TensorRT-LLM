@@ -1342,9 +1342,10 @@ def test_skip_capture_warmup_requires_forward_group_agreement(
     allgathers: list[list[object]] = []
     for rank, flag in enumerate(rank_flags):
         peer_dist = MagicMock(world_size=2)
-        # The group answers each call with the ranks' requests. No rank's tactics change at the
-        # end of the warmup-only pass, so that answer also holds for the vote on them.
-        peer_dist.allgather.side_effect = lambda value: [int(f) for f in rank_flags]
+        # The group answers each call with the ranks' votes: their requests, and no FlashInfer
+        # MXFP8 tuning. No rank's tactics change at the end of the warmup-only pass, so that
+        # answer also holds for the vote on them.
+        peer_dist.allgather.side_effect = lambda value: [[int(f), 0] for f in rank_flags]
         graphs = decoder_graphs(
             decoder_config(), mapping=mapping, cuda_graph_runner=_capture_pass_runner()
         )
@@ -1356,7 +1357,84 @@ def test_skip_capture_warmup_requires_forward_group_agreement(
         allgathers.append([value for (value,), _ in peer_dist.allgather.call_args_list])
     # The request, then only after a unanimous one, the vote on the tactics.
     assert [len(values) for values in allgathers] == [2 if expected_skip else 1] * 2
-    assert [values[0] for values in allgathers] == [int(flag) for flag in rank_flags]
+    assert [values[0] for values in allgathers] == [[int(flag), 0] for flag in rank_flags]
+
+
+def _rank_of_two_passes(
+    tunes_mxfp8: bool, votes: list[list[int]]
+) -> tuple[list[tuple[bool, bool]], list[object]]:
+    """Run both CUDA graph passes over two generation shapes on one rank of a pair that asks to
+    skip the capture pass's eager forwards. The pair answers the first allgather with ``votes``;
+    on every later one the peer sends what this rank sends, as both build the same batches and
+    no tactics change. Returns, per forward, whether it is warmup-only and whether its pass skips
+    the eager forwards, and the values this rank sent to the allgathers."""
+    from tensorrt_llm._torch.modules import linear
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import WarmupAgreement
+
+    mapping = Mapping(world_size=2, tp_size=2)
+    runner = _capture_pass_runner()
+    runner.short_long_seq_len_threshold = None
+    graphs = decoder_graphs(decoder_config(), mapping=mapping, cuda_graph_runner=runner)
+    peer_dist = MagicMock(world_size=2)
+    first_answer = [votes]
+    peer_dist.allgather.side_effect = lambda value: (
+        first_answer.pop() if first_answer else [value, value]
+    )
+    graphs._agreement = WarmupAgreement(peer_dist, mapping)
+    methods = [SimpleNamespace(tune_mxfp8_backends=False)] if tunes_mxfp8 else []
+    forwards: list[tuple[bool, bool]] = []
+
+    def forward(batch: ScheduledRequests, resources: ResourceManager, **kwargs: object) -> None:
+        forwards.append((runner.is_warmup_only, runner.skip_capture_warmup))
+
+    with (
+        patch.object(graphs, "_flashinfer_mxfp8_autotune_methods", return_value=methods),
+        patch.object(linear, "flashinfer_mxfp8_autotune", contextlib.nullcontext),
+        patch.object(graphs, "_get_graphs_to_capture", return_value=[(2, 0), (1, 0)]),
+        patch.object(
+            graphs._dummy_requests,
+            "create_cuda_graph_warmup_request",
+            side_effect=lambda *args, **kwargs: ScheduledRequests(),
+        ),
+        patch.object(
+            graphs._dummy_requests,
+            "release_batch_context",
+            side_effect=lambda request, resources: contextlib.nullcontext(request),
+        ),
+        patch.object(graphs, "forward_discarded_warmup", side_effect=forward),
+        patch.object(graphs, "_forward_warmup", side_effect=forward),
+        patch.object(graphs, "_capture_prefill_cuda_graphs"),
+        patch.object(graphs, "_warm_inforward_split"),
+        patch.object(torch.cuda, "synchronize"),
+    ):
+        graphs.warmup_and_capture(ResourceManager({}), warm_up_before_capture=False)
+    return forwards, [value for (value,), _ in peer_dist.allgather.call_args_list]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "rank_tunes_mxfp8,expected_skip",
+    [([True, True], True), ([True, False], False), ([False, True], False)],
+    ids=["both_tune", "only_rank_0_tunes", "only_rank_1_tunes"],
+)
+def test_skip_capture_warmup_requires_the_same_mxfp8_tuning_on_every_rank(
+    rank_tunes_mxfp8: list[bool], expected_skip: bool
+) -> None:
+    """Both ranks ask to skip the capture pass's eager forwards, but only a rank that tunes
+    FlashInfer MXFP8 decode GEMMs agrees on their tactics after each warmup shape, and a rank
+    without the optional FlashInfer op tunes none. A pair that differs in it keeps the eager
+    forwards on both ranks and neither agrees per shape, so both make the same collective calls
+    through both passes."""
+    votes = [[1, int(tunes)] for tunes in rank_tunes_mxfp8]
+    runs = [_rank_of_two_passes(tunes, votes) for tunes in rank_tunes_mxfp8]
+    for rank, (forwards, _) in enumerate(runs):
+        assert forwards == [(True, False)] * 2 + [(False, expected_skip)] * 2, f"rank {rank}"
+    # Each rank's vote; per warmup shape, every rank's batch and, where the skip may happen, the
+    # agreement on the shape's tuned tactics; then only after an agreed request, the vote on
+    # the tactics; and per capture shape, every rank's batch.
+    warmup_shape = [1, 1] if expected_skip else [1]
+    rest = warmup_shape * 2 + ([[1, 0]] if expected_skip else []) + [1] * 2
+    assert [sent for _, sent in runs] == [[vote] + rest for vote in votes]
 
 
 @pytest.mark.cpu_only

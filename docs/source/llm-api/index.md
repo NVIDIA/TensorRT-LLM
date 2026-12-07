@@ -237,7 +237,8 @@ executor and the final one alike, since the warmup-only pass already ran every s
 still runs one when that pass did not run the kernels the capture will: when it ran in the
 autotuner's tuning mode (LoRA CUDA graphs), or when the ranks' agreement at its end still changed
 some of the tactics it tuned. It also runs one on every rank when a rank of the forward group runs
-without the switch, or when the ranks cannot agree on skipping it (DWDP).
+without the switch, when only some of the ranks tune FlashInfer MXFP8 decode GEMMs (the optional
+FlashInfer op is missing on the others), or when the ranks cannot agree on skipping it (DWDP).
 
 - The switch is an alternative to `TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1`: the model engine raises an
   error at construction when both are set.
