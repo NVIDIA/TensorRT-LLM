@@ -354,17 +354,70 @@ def test_a_rehearsal_queues_the_listed_flashinfer_modules_before_its_forwards(mo
 
 
 @pytest.mark.cpu_only
-def test_a_rehearsal_queues_the_sampling_kernels_without_a_forward(monkeypatch):
+@pytest.mark.parametrize("kv_cache", [False, True], ids=["no_kv_cache", "kv_cache"])
+def test_a_rehearsal_queues_the_prewarms_kernels_without_a_forward(monkeypatch, kv_cache):
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import warmup
 
     queued = []
-    monkeypatch.setattr(warmup, "queue_sampling_module_build", lambda: queued.append(True))
-    # No KV cache manager: the rehearsal runs no forward, as the warmup's early returns do.
-    no_kv_cache = SimpleNamespace(get_resource_manager=lambda _: None)
-    warmup.DecoderWarmup.rehearse(SimpleNamespace(), no_kv_cache)
-    assert queued == [True]
+    monkeypatch.setattr(warmup, "queue_sampling_module_build", lambda: queued.append("sampling"))
+    monkeypatch.setattr(
+        warmup,
+        "_queue_minimax_m3_msa_indexer_builds",
+        lambda runner, manager: queued.append(("msa_indexer", manager)),
+    )
+    manager = object() if kv_cache else None
+    resources = SimpleNamespace(get_resource_manager=lambda _: manager)
+    # No KV cache manager, or no context warmups: the rehearsal runs no forward, as the
+    # warmup's early returns do. The MSA indexer's prewarm needs the KV cache manager.
+    runner = SimpleNamespace(_context_warmups_supported=False, mapping=SimpleNamespace(cp_size=1))
+    warmup.DecoderWarmup.rehearse(runner, resources)
+    assert queued == ["sampling"] + ([("msa_indexer", manager)] if kv_cache else [])
+
+
+@pytest.mark.cpu_only
+def test_the_rehearsal_leaves_the_msa_indexer_prewarm_to_load_its_variants(monkeypatch):
+    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import msa_indexer
+
+    runs = []
+    monkeypatch.setattr(msa_indexer, "_run_split_proxy_variants", lambda *args: runs.append(args))
+    msa_indexer.prewarm_split_proxy_variants.cache_clear()
+    args = (torch.float8_e4m3fn, 8, 64)
+    try:
+        msa_indexer.queue_split_proxy_variant_builds(*args)
+        msa_indexer.prewarm_split_proxy_variants(*args)
+        msa_indexer.prewarm_split_proxy_variants(*args)
+    finally:
+        msa_indexer.prewarm_split_proxy_variants.cache_clear()
+    # The rehearsal's run queues the builds; the warmup's first call still runs, to load them.
+    assert runs == [args, args]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "warmup_configs, max_batch_size, expected",
+    [
+        ([(512, 0), (4, 1)], 64, [(512, 0), (4, 1), (512, 1)]),
+        # Generation only, or no generation batch (a context-only cache, guided decoding, PP).
+        ([(256, 64)], 64, [(256, 64)]),
+        ([(512, 0)], 64, [(512, 0)]),
+        # One request per step: no step has both kinds of rows.
+        ([(512, 0), (4, 1)], 1, [(512, 0), (4, 1)]),
+    ],
+    ids=["mixed", "generation_only", "no_generation", "batch_size_1"],
+)
+def test_the_rehearsal_adds_a_mixed_batch_where_it_has_both_kinds_of_batch(
+    warmup_configs, max_batch_size, expected
+):
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import _rehearsal_configs
+
+    config = SimpleNamespace(
+        max_batch_size=max_batch_size, max_seq_len=1 << 20, max_total_draft_tokens=3
+    )
+    assert _rehearsal_configs(SimpleNamespace(_config=config), warmup_configs) == expected
 
 
 @pytest.mark.cpu_only

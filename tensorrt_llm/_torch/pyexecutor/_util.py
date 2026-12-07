@@ -2178,9 +2178,10 @@ class KvCacheCreator:
 
     def _get_token_num_for_rehearsal(self) -> int:
         """KV cache capacity for the KernelBuilder rehearsal's forwards
-        (``DecoderWarmup.rehearse``), which run one batch at a time: the larger
-        of the autotuner warmup's context batch and its generation-only batch,
-        as ``create_warmup_request`` allocates them."""
+        (``DecoderWarmup.rehearse``), which run one batch at a time: the largest
+        of the autotuner warmup's context batch, its generation-only batch and
+        the rehearsal's mixed batch (``_rehearsal_configs``), as
+        ``create_warmup_request`` allocates them."""
         # The warmup's batch bounds are the model engine's.
         engine = self._model_engine
         tokens_per_block = self._tokens_per_block
@@ -2205,12 +2206,16 @@ class KvCacheCreator:
             1,
             min(engine.batch_size,
                 engine.max_num_tokens // (1 + engine.max_total_draft_tokens)))
-        gen_blocks = num_gen_requests * engine.max_beam_width * ceil_div(
+        gen_request_blocks = engine.max_beam_width * ceil_div(
             1 + extra_kv_tokens + engine.max_draft_loop_tokens,
             tokens_per_block)
+        gen_blocks = num_gen_requests * gen_request_blocks
+        # The mixed batch: no more context tokens than the context batch,
+        # beside one generation request.
+        mixed_blocks = ctx_blocks + gen_request_blocks
         # get_num_available_tokens also holds back the extra KV and draft
         # tokens of a request.
-        num_blocks = max(ctx_blocks, gen_blocks) + ceil_div(
+        num_blocks = max(mixed_blocks, gen_blocks) + ceil_div(
             extra_kv_tokens + engine.max_total_draft_tokens, tokens_per_block)
         num_blocks *= self._num_kv_pool_groups()
         return num_blocks * tokens_per_block

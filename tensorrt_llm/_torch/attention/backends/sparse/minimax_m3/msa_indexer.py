@@ -274,6 +274,23 @@ def prewarm_split_proxy_variants(dtype: torch.dtype, num_index_heads: int, page_
         num_index_heads: Index heads on this rank.
         page_size: Tokens per page.
     """
+    _run_split_proxy_variants(dtype, num_index_heads, page_size)
+
+
+def queue_split_proxy_variant_builds(
+    dtype: torch.dtype, num_index_heads: int, page_size: int
+) -> None:
+    """In a KernelBuilder rehearsal, queue the builds of the variants prewarm_split_proxy_variants
+    loads; the rehearsal runs none of them.
+
+    It leaves prewarm_split_proxy_variants uncached, so the warmup's call still loads them.
+    Arguments as prewarm_split_proxy_variants'.
+    """
+    _run_split_proxy_variants(dtype, num_index_heads, page_size)
+
+
+def _run_split_proxy_variants(dtype: torch.dtype, num_index_heads: int, page_size: int) -> None:
+    """Run each fmha_sm100 variant segmented proxy plans run, once, on zero inputs."""
     fmha_sm100 = require_msa_module()
     idx_q = torch.zeros(
         _PROXY_SEGMENT_LEN, num_index_heads, MSA_REQUIRED_HEAD_DIM, dtype=dtype, device="cuda"
@@ -549,5 +566,6 @@ __all__ = [
     "MsaIndexer",
     "cutedsl_score_runner",
     "prewarm_split_proxy_variants",
+    "queue_split_proxy_variant_builds",
     "segmented_proxy_plan",
 ]

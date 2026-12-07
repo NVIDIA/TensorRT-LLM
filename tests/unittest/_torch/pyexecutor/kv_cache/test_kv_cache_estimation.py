@@ -51,6 +51,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.dummy_requests import
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import (
     AutotunerWarmupMode,
     _autotuner_warmup_configs,
+    _rehearsal_configs,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerOwner,
@@ -819,8 +820,9 @@ def _make_rehearsal_creator(
 )
 @pytest.mark.parametrize("extra_kv_tokens", [0, 3])
 def test_rehearsal_kv_cache_holds_the_warmup_batches(engine, mode, extra_kv_tokens):
-    """The rehearsal's own KV cache admits the autotuner warmup's batches at
-    their full size without the capacity estimation."""
+    """The rehearsal's own KV cache admits its batches at their full size
+    without the capacity estimation: the autotuner warmup's and, beside a
+    context batch, the mixed one."""
     creator = _make_rehearsal_creator(**engine)
     with (
         patch(
@@ -878,9 +880,18 @@ def test_rehearsal_kv_cache_holds_the_warmup_batches(engine, mode, extra_kv_toke
         get_runtime_tokens_per_gen_step=lambda draft_len: 1 + draft_len,
         release_request_state=None,
     )
-    for num_tokens, num_gen_requests in warmup_configs:
+    tokens_per_gen = 1 + config.max_total_draft_tokens
+    rehearsal_configs = _rehearsal_configs(warmup, warmup_configs)
+    if mode is AutotunerWarmupMode.GENERATION_ONLY:
+        assert rehearsal_configs == warmup_configs
+    else:
+        assert rehearsal_configs[:-1] == warmup_configs and rehearsal_configs[-1][1] == 1
+    for num_tokens, num_gen_requests in rehearsal_configs:
         batch = requests.create_warmup_request(resource_manager, num_tokens, num_gen_requests)
         assert batch is not None
+        # Each batch holds the rows it asks for: the mixed one both kinds.
+        assert len(batch.generation_requests) == num_gen_requests
+        assert bool(batch.context_requests) == (num_tokens > num_gen_requests * tokens_per_gen)
 
 
 @pytest.mark.parametrize("tp_size", [2, 4, 8])

@@ -387,23 +387,26 @@ class DecoderWarmup:
             release_mma_staging_buffers()
 
     def rehearse(self, resource_manager: ResourceManager) -> None:
-        """The autotuner warmup's forwards, run eagerly in the autotuner's build state
-        on whatever weights the model holds, inside the caller's KernelBuilder rehearsal.
+        """The forwards of the rehearsal's batches (``_rehearsal_configs``), run eagerly in the
+        autotuner's build state on whatever weights the model holds, inside the caller's
+        KernelBuilder rehearsal.
 
         They supply the largest shapes: each op the forwards reach sweeps its own shapes
         down from them, and an op that tunes queues the builds its tuning will time.
         Every rank calls it. Its requests are released and its workspaces freed.
 
-        First it queues the build of the sampling kernels the warmup's sampling module prewarm
-        loads, which, like that prewarm, needs no forward.
+        First it queues the builds of the kernels two of the warmup's prewarms load, which,
+        like those prewarms, need no forward: the sampling kernels and the MiniMax-M3 MSA
+        indexer's KV-split proxy variants.
         """
         queue_sampling_module_build()
         kv_cache_manager = resource_manager.get_resource_manager(
             ResourceManagerType.KV_CACHE_MANAGER
         )
-        if kv_cache_manager is None or not self._context_warmups_supported:
+        if kv_cache_manager is None:
             return
-        if self.mapping.cp_size > 1:
+        _queue_minimax_m3_msa_indexer_builds(self, kv_cache_manager)
+        if not self._context_warmups_supported or self.mapping.cp_size > 1:
             return
         if self._config.enable_autotuner:
             # The MXFP8 methods dispatch as the autotuner warmup will tune them.
@@ -411,6 +414,7 @@ class DecoderWarmup:
         warmup_configs, _ = _autotuner_warmup_configs(
             self, resource_manager, _autotuner_warmup_mode(self)
         )
+        warmup_configs = _rehearsal_configs(self, warmup_configs)
         from tensorrt_llm._torch.custom_ops.torch_custom_ops import MoERunner
 
         try:
@@ -2084,40 +2088,93 @@ class DecoderWarmup:
     def _prewarm_minimax_m3_msa_indexer(
         self, kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None
     ) -> None:
-        """Compile the MSA indexer's KV-split proxy variants, which no warmup forward plans."""
-        from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager import (
-            MiniMaxM3KVCacheManagerV2,
-        )
-
-        if not isinstance(kv_cache_manager, MiniMaxM3KVCacheManagerV2):
+        """Load the MSA indexer's KV-split proxy variants, which no warmup forward plans,
+        compiling those the rehearsal did not build (``_queue_minimax_m3_msa_indexer_builds``)."""
+        args = _minimax_m3_msa_indexer_prewarm_args(self, kv_cache_manager)
+        if args is None:
             return
-        sparse_config = self.sparse_attention_config
-        if (
-            not isinstance(sparse_config, MiniMaxM3SparseAttentionConfig)
-            or sparse_config.implementation != "msa"
-        ):
-            return
-
         from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_indexer import (
             prewarm_split_proxy_variants,
         )
 
-        params = sparse_config.to_sparse_metadata_params(
-            pretrained_config=self.model.model_config.pretrained_config
-        )
-        index_dtype = (
-            torch.float8_e4m3fn if kv_cache_manager.indexer_kv_dtype == "fp8" else torch.bfloat16
-        )
         with torch.inference_mode():
-            prewarm_split_proxy_variants(
-                index_dtype,
-                params.sharded_index_head_count(self.mapping),
-                kv_cache_manager.tokens_per_block,
-            )
+            prewarm_split_proxy_variants(*args)
         torch.cuda.synchronize()
         if self.mapping.tp_size > 1 and self.dist is not None:
             self.dist.tp_allgather(1)
         logger.info("MiniMax-M3 MSA indexer prewarm complete")
+
+
+def _minimax_m3_msa_indexer_prewarm_args(
+    warmup: DecoderWarmup, kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None
+) -> tuple[torch.dtype, int, int] | None:
+    """The arguments of the MSA indexer's split-proxy prewarm (``prewarm_split_proxy_variants``)
+    on ``kv_cache_manager``, or None for a model without that indexer. A function of the warmup,
+    not a method: tests run the warmup's methods on stand-in objects."""
+    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager import (
+        MiniMaxM3KVCacheManagerV2,
+    )
+
+    if not isinstance(kv_cache_manager, MiniMaxM3KVCacheManagerV2):
+        return None
+    sparse_config = warmup.sparse_attention_config
+    if (
+        not isinstance(sparse_config, MiniMaxM3SparseAttentionConfig)
+        or sparse_config.implementation != "msa"
+    ):
+        return None
+    params = sparse_config.to_sparse_metadata_params(
+        pretrained_config=warmup.model.model_config.pretrained_config
+    )
+    index_dtype = (
+        torch.float8_e4m3fn if kv_cache_manager.indexer_kv_dtype == "fp8" else torch.bfloat16
+    )
+    return (
+        index_dtype,
+        params.sharded_index_head_count(warmup.mapping),
+        kv_cache_manager.tokens_per_block,
+    )
+
+
+def _queue_minimax_m3_msa_indexer_builds(
+    warmup: DecoderWarmup, kv_cache_manager: KVCacheManager | KVCacheManagerV2
+) -> None:
+    """In the rehearsal, queue the builds of the MSA indexer's KV-split proxy variants, which the
+    warmup's prewarm (``DecoderWarmup._prewarm_minimax_m3_msa_indexer``) then loads. A function of
+    the warmup, not a method: tests run the warmup's methods on stand-in objects."""
+    args = _minimax_m3_msa_indexer_prewarm_args(warmup, kv_cache_manager)
+    if args is None:
+        return
+    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_indexer import (
+        queue_split_proxy_variant_builds,
+    )
+
+    with torch.inference_mode():
+        queue_split_proxy_variant_builds(*args)
+
+
+def _rehearsal_configs(
+    warmup: DecoderWarmup, warmup_configs: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """The rehearsal's batches as ``(num_tokens, num_gen_requests)``: the autotuner warmup's
+    ``warmup_configs`` and, where they have both a context and a generation batch, one mixed
+    batch. Its one generation request and its context rows add up to the context batch's
+    tokens, as far as one request fewer than the batch size holds them. A step with both kinds
+    of rows can take paths that neither a pure prefill nor a pure decode takes, such as those
+    of a model whose decode kernels run pure generation steps only. A function of the warmup,
+    not a method: tests run the warmup's methods on stand-in objects."""
+    context_tokens = [num_tokens for num_tokens, num_gen in warmup_configs if num_gen == 0]
+    if not context_tokens or not any(num_gen for _, num_gen in warmup_configs):
+        return warmup_configs
+    config = warmup._config
+    tokens_per_gen_request = 1 + config.max_total_draft_tokens
+    num_ctx_tokens = min(
+        max(context_tokens) - tokens_per_gen_request,
+        (config.max_batch_size - 1) * (config.max_seq_len - 1),
+    )
+    if num_ctx_tokens < 1:
+        return warmup_configs
+    return [*warmup_configs, (num_ctx_tokens + tokens_per_gen_request, 1)]
 
 
 def _autotuner_warmup_configs(
