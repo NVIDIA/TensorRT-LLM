@@ -108,6 +108,16 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
     if cfg.index_topk is not None and cfg.index_topk % 4:
         raise NoTarget("Token-sparse attention requires a positive top-k divisible by four.")
     cache = llm_args.kv_cache_config
+    if cache.max_attention_window is not None:
+        raise NoTarget(
+            "Nemotron Shortcut requires full-context KV retention; set "
+            "kv_cache_config.max_attention_window=None."
+        )
+    if llm_args.enable_locality_domains:
+        raise NoTarget(
+            "Nemotron Shortcut requires enable_locality_domains=False; its sparse attention "
+            "uses an unsplit K/V pool."
+        )
     if cache.enable_kv_pool_rebalance:
         raise NoTarget(
             "Nemotron Shortcut binds its GDP state and NVFP4 K/V page views once, at the pool "

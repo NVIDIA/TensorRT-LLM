@@ -40,6 +40,8 @@ def _route(
     state="auto",
     stochastic=False,
     rebalance=False,
+    max_attention_window: list[int] | None = None,
+    enable_locality_domains: bool = False,
     attn_dp=False,
     allreduce_strategy="AUTO",
     model_allreduce_strategy=AllReduceStrategy.AUTO,
@@ -109,6 +111,7 @@ def _route(
         model="/tmp/dummy_model",
         modeling_v2="require",
         disable_mm_encoder=disable_mm_encoder,
+        enable_locality_domains=enable_locality_domains,
         attn_backend=attn_backend,
         torch_compile_config=torch_compile_config,
         prefill_cuda_graph_backend=prefill_cuda_graph_backend,
@@ -117,6 +120,7 @@ def _route(
             mamba_ssm_cache_dtype=state,
             mamba_ssm_stochastic_rounding=stochastic,
             enable_kv_pool_rebalance=rebalance,
+            max_attention_window=max_attention_window,
         ),
     )
     return route(model, args, capability)
@@ -239,9 +243,18 @@ def test_sm100_rejects_weights_that_exceed_hbm(quant, world):
         _route(quant, world, 1, capability=(10, 0))
 
 
-def test_rejects_kv_pool_rebalance():
-    with pytest.raises(NoTarget, match="enable_kv_pool_rebalance=False"):
-        _route(QuantAlgo.MIXED_PRECISION, 4, 2, rebalance=True)
+@pytest.mark.parametrize(
+    "kwargs,requirement",
+    [
+        ({"rebalance": True}, "enable_kv_pool_rebalance=False"),
+        ({"max_attention_window": [128]}, "max_attention_window=None"),
+        ({"max_attention_window": [128, 256]}, "max_attention_window=None"),
+        ({"enable_locality_domains": True}, "enable_locality_domains=False"),
+    ],
+)
+def test_rejects_unsupported_cache_layout(kwargs, requirement) -> None:
+    with pytest.raises(NoTarget, match=requirement):
+        _route(QuantAlgo.MIXED_PRECISION, 4, 2, **kwargs)
 
 
 def test_rejects_online_expert_placement():
