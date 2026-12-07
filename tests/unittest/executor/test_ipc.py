@@ -1022,3 +1022,69 @@ class TestIpcPressureTest:
         finally:
             client.close()
             server.close()
+
+
+class TestDestructorFinalization:
+    """Test IPC destructors and close() when module globals are cleared at shutdown."""
+
+    def test_fused_ipc_queue_del_with_cleared_globals(self, monkeypatch):
+        """FusedIpcQueue.__del__/close() must not raise when module globals are None."""
+        import types
+
+        from tensorrt_llm.executor import ipc
+
+        closed = []
+        queue = ipc.FusedIpcQueue.__new__(ipc.FusedIpcQueue)
+        queue.queue = types.SimpleNamespace(close=lambda: closed.append(True))
+        queue._send_thread = None
+        queue._message_counter = 1
+        queue._obj_counter = 2
+
+        monkeypatch.setattr(ipc, "enable_llm_debug", None)
+        monkeypatch.setattr(ipc, "print_colored", None)
+        monkeypatch.setattr(ipc, "sys", None)
+
+        queue.__del__()
+        assert closed == [True]
+
+    def test_zeromq_queue_del_with_cleared_globals(self, monkeypatch):
+        """ZeroMqQueue.__del__/close() must not raise when zmq/CLOSE_LINGER_MS are None."""
+        import types
+
+        from tensorrt_llm.executor import ipc
+
+        events = []
+        queue = ipc.ZeroMqQueue.__new__(ipc.ZeroMqQueue)
+        queue.socket = types.SimpleNamespace(close=lambda: events.append("socket_close"))
+        queue.context = types.SimpleNamespace(term=lambda: events.append("context_term"))
+
+        monkeypatch.setattr(ipc, "zmq", None)
+        monkeypatch.setattr(ipc, "CLOSE_LINGER_MS", None)
+        monkeypatch.setattr(ipc, "sys", None)
+
+        queue.__del__()
+        assert events == ["socket_close", "context_term"]
+        assert queue.socket is None
+        assert queue.context is None
+
+    def test_ipc_del_suppresses_errors_only_during_finalization(self, monkeypatch):
+        """__del__ suppresses teardown exceptions during finalization, but propagates normally."""
+        from tensorrt_llm.executor import ipc
+
+        queue = ipc.FusedIpcQueue.__new__(ipc.FusedIpcQueue)
+        monkeypatch.setattr(
+            queue, "close", lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+        )
+
+        monkeypatch.setattr(ipc, "sys", None)
+        queue.__del__()
+
+        monkeypatch.undo()
+        monkeypatch.setattr(
+            queue, "close", lambda: (_ for _ in ()).throw(RuntimeError("normal"))
+        )
+        try:
+            with pytest.raises(RuntimeError, match="normal"):
+                queue.__del__()
+        finally:
+            queue._skip_del_close = True

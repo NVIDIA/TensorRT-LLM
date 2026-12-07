@@ -320,7 +320,7 @@ class MpiSession(abc.ABC):
             logger.critical("MpiSession MPI_Abort returned")
 
     def shutdown_abort(self, grace: float = 60, reason=None):
-        if sys.is_finalizing():
+        if sys is None or sys.is_finalizing():
             # cannot start thread at interpreter shutdown
             # simply don't wait to avoid hang
             return self.shutdown(wait=False)
@@ -584,14 +584,16 @@ class MpiPoolSession(MpiSession):
             # A dead pool can never be joined; never block on it, no matter
             # what the caller asked for.
             wait = False
-        if self.mpi_pool is not None:
-            logger.info(
-                f"MpiPoolSession.shutdown: joining {self.n_workers} worker(s) "
-                f"(wait={wait})")
+        if getattr(self, 'mpi_pool', None) is not None:
+            if logger is not None:
+                logger.info(
+                    f"MpiPoolSession.shutdown: joining {self.n_workers} worker(s) "
+                    f"(wait={wait})")
             self.mpi_pool.shutdown(wait=wait)
-            logger.info("MpiPoolSession.shutdown: done")
+            if logger is not None:
+                logger.info("MpiPoolSession.shutdown: done")
             self.mpi_pool = None
-            if self._wait_shutdown:
+            if getattr(self, '_wait_shutdown', False):
                 self._wait_workers_exit()
 
     def _collect_worker_identities(self) -> Tuple:
@@ -739,7 +741,11 @@ class MpiPoolSession(MpiSession):
                                         mpi_info=self._mpi_info)
 
     def __del__(self):
-        self.shutdown_abort()
+        try:
+            self.shutdown_abort()
+        except Exception:
+            if sys is not None and not sys.is_finalizing():
+                raise
 
     def __reduce__(self):
         raise TypeError('cannot pickle MPI session')
@@ -826,14 +832,16 @@ class MpiCommSession(MpiSession):
     def shutdown(self, wait=True):
         # Only shutdown the mpi_pool if this instance created it
         # For shared global mpi_pool, we don't shut it down
-        if self.mpi_pool is not None and self.owns_mpi_pool:
-            logger.info(
-                f"MpiCommSession.shutdown: joining {self.n_workers - 1} worker(s) "
-                f"(wait={wait})")
+        if getattr(self, 'mpi_pool', None) is not None and self.owns_mpi_pool:
+            if logger is not None:
+                logger.info(
+                    f"MpiCommSession.shutdown: joining {self.n_workers - 1} worker(s) "
+                    f"(wait={wait})")
             self.mpi_pool.shutdown(wait=wait)
-            logger.info("MpiCommSession.shutdown: mpi_pool done")
+            if logger is not None:
+                logger.info("MpiCommSession.shutdown: mpi_pool done")
         self.mpi_pool = None
-        if self._rank0_dispatcher is not None:
+        if getattr(self, '_rank0_dispatcher', None) is not None:
             if self.owns_mpi_pool:
                 self._rank0_dispatcher.executor.shutdown(wait=wait)
             elif wait:
@@ -880,7 +888,11 @@ class MpiCommSession(MpiSession):
             self.owns_mpi_pool = True
 
     def __del__(self):
-        self.shutdown_abort()
+        try:
+            self.shutdown_abort()
+        except Exception:
+            if sys is not None and not sys.is_finalizing():
+                raise
 
     def __reduce__(self):
         raise TypeError('cannot pickle MPI session')
