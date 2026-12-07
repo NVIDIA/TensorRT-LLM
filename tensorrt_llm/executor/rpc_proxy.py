@@ -67,6 +67,10 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         self.model_world_size = model_world_size
         self._create_mpi_session(model_world_size, mpi_session)
 
+        from .._torch.pyexecutor.forward_hot_reload import \
+            propagate_startup_environment
+        propagate_startup_environment(worker_kwargs.get("llm_args"))
+
         # Inject the generated HMAC key into worker_kwargs for workers
         worker_kwargs['hmac_key'] = self.hmac_key
         self.worker_kwargs = worker_kwargs

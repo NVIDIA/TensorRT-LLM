@@ -15,6 +15,8 @@ import threading
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
 from typing import Any
 
 import click
@@ -39,6 +41,7 @@ from tensorrt_llm.serve._frontend_processes import (
 from tensorrt_llm.serve._perf_metrics_config import resolve_perf_metrics_config
 
 from ._health import OpenEngineHealthServicer
+from ._reload_connection import publish_reload_connection
 from .bindings import encoder_transfer_pb2_grpc, openengine_pb2_grpc
 from .control import OpenEngineControlServicer
 from .coordinator import CoordinationError, Coordinator, FrontendClient
@@ -419,6 +422,7 @@ def launch_server(
         startup_cancelled = threading.Event()
         server = llm = coordinator = frontend = monitor = None
         directory = None
+        reload_connection = ExitStack()
         metrics_directory = metrics = None
         children = []
         failure = None
@@ -588,6 +592,20 @@ def launch_server(
             )
             _disable_gc_if_requested()
             await server.start()
+            connection_dir = os.environ.get("TLLM_EXPERIMENTAL_OPENENGINE_RELOAD_CONNECTION_DIR")
+            if connection_dir and not mode.is_attached_frontend:
+                if (
+                    not host
+                    or not _is_loopback(host)
+                    or not os.environ.get("TLLM_FORWARD_HOT_RELOAD_ADAPTER")
+                ):
+                    raise ValueError(
+                        "OpenEngine reload connection requires loopback serving "
+                        "and an explicit hot-reload adapter"
+                    )
+                reload_connection.enter_context(
+                    publish_reload_connection(llm, Path(connection_dir))
+                )
             serving = True
             if any(child.poll() is not None for child in children):
                 raise RuntimeError("An OpenEngine frontend exited during startup")
@@ -623,26 +641,29 @@ def launch_server(
                         await coordinator.close()
                 finally:
                     try:
-                        if llm is not None:
-                            await asyncio.to_thread(llm.shutdown)
-                            if (
-                                collect_encoder_ipc
-                                and server._needs_encoder_ipc_collection()
-                                and torch.cuda.is_initialized()
-                            ):
-                                preserve_failure = (
-                                    failure is not None or sys.exc_info()[0] is not None
-                                )
-                                try:
-                                    await asyncio.to_thread(torch.cuda.ipc_collect)
-                                except Exception as error:
-                                    if not preserve_failure:
-                                        raise
-                                    logger.error(f"Encoder CUDA IPC cleanup failed: {error}")
-                                else:
-                                    logger.info(
-                                        "Encoder CUDA IPC collection completed after LLM shutdown"
+                        try:
+                            reload_connection.close()
+                        finally:
+                            if llm is not None:
+                                await asyncio.to_thread(llm.shutdown)
+                                if (
+                                    collect_encoder_ipc
+                                    and server._needs_encoder_ipc_collection()
+                                    and torch.cuda.is_initialized()
+                                ):
+                                    preserve_failure = (
+                                        failure is not None or sys.exc_info()[0] is not None
                                     )
+                                    try:
+                                        await asyncio.to_thread(torch.cuda.ipc_collect)
+                                    except Exception as error:
+                                        if not preserve_failure:
+                                            raise
+                                        logger.error(f"Encoder CUDA IPC cleanup failed: {error}")
+                                    else:
+                                        logger.info(
+                                            "Encoder CUDA IPC collection completed after LLM shutdown"
+                                        )
                     finally:
                         if metrics is not None:
                             await metrics.wait_for_collection()
