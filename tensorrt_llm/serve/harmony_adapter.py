@@ -125,14 +125,7 @@ class HarmonyStreamState:
             recipient_changed = prev_recipient != self.parser.current_recipient
 
             if channel_changed or recipient_changed:
-                # Mark any active tool calls as completed if we're leaving a tool call
-                if prev_channel == "commentary" and prev_recipient and "functions." in str(
-                        prev_recipient):
-                    func_name = str(prev_recipient).split("functions.")[-1]
-                    for tool_id, tool_info in self.tool_calls.items():
-                        if tool_info["name"] == func_name and tool_info.get(
-                                "active", True):
-                            tool_info["active"] = False
+                self._mark_tool_call_inactive(prev_channel, prev_recipient)
 
                 # Send closing token for previous channel
                 closing_delta = self._create_closing_token_delta()
@@ -225,20 +218,28 @@ class HarmonyStreamState:
             recipient_changed = prev_recipient != self.parser.current_recipient
 
             if channel_changed or recipient_changed:
-                # Mark any active tool calls as completed if we're leaving a tool call
-                if prev_channel == "commentary" and prev_recipient and "functions." in str(
-                        prev_recipient):
-                    func_name = str(prev_recipient).split("functions.")[-1]
-                    for tool_id, tool_info in self.tool_calls.items():
-                        if tool_info["name"] == func_name and tool_info.get(
-                                "active", True):
-                            tool_info["active"] = False
+                self._mark_tool_call_inactive(prev_channel, prev_recipient)
 
                 # Reset channel state for new channel
                 self.channel_started = False
                 self.current_channel_state = None
 
         return self.parser.messages
+
+    def _mark_tool_call_inactive(self, channel, recipient) -> None:
+        """Mark a tool call complete when the parser leaves its message."""
+        if not recipient or recipient == "assistant":
+            return
+        recipient = str(recipient)
+        if "functions." in recipient and channel in ("analysis", "commentary"):
+            name = recipient.split("functions.")[-1]
+        elif channel == "commentary":
+            name = recipient
+        else:
+            return
+        for tool_info in self.tool_calls.values():
+            if tool_info["name"] == name and tool_info.get("active", True):
+                tool_info["active"] = False
 
     def _create_closing_token_delta(self) -> dict[str, Any] | None:
         """Create closing token delta for channel transition."""
@@ -420,10 +421,8 @@ class HarmonyStreamState:
     def active_tool_call_names(self) -> list[str]:
         """Names of tool calls still 'active' at end-of-request.
 
-        A tool call that was started but never closed (a recipient or channel
-        transition did not occur) means the stream ended inside an incomplete
-        tool invocation, which would otherwise be returned to the caller as an
-        empty or truncated tool_calls (see #17437 / #16377)."""
+        A call remains active if the parser has not left its tool message.
+        """
         return [
             info["name"] for info in self.tool_calls.values()
             if info.get("active", True)
@@ -1600,13 +1599,8 @@ class HarmonyAdapter:
             incomplete = state.active_tool_call_names()
             if incomplete:
                 logger.warning(
-                    "Request %s finished with incomplete (never-closed) tool "
-                    "call(s): %s. Often caused by speculative-decode "
-                    "acceptance truncating a control-token prelude; the tool "
-                    "call was silently dropped (see #17437 / #16377).",
-                    request_id,
-                    incomplete,
-                )
+                    f"Request {request_id} ended or was aborted with active "
+                    f"tool call(s): {incomplete}. The calls may be incomplete.")
             del self._stream_states[request_id]
             logger.debug(f"Cleaned up stream state for request {request_id}")
 

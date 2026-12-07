@@ -1341,12 +1341,7 @@ def test_none_tokenizer_num_postprocess_workers():
 
 
 class TestIncompleteToolCallGuard:
-    """Verify the end-of-request guardrail for unclosed tool calls.
-
-    A tool call that was started but never closed (for example a
-    speculative-decode acceptance truncated a control prelude) must be
-    reported instead of silently dropped.
-    """
+    """Verify cleanup warnings using real Harmony token streams."""
 
     def _make_adapter_state(self):
         from tensorrt_llm.serve.harmony_adapter import HarmonyAdapter
@@ -1358,60 +1353,53 @@ class TestIncompleteToolCallGuard:
         )
         return adapter, request_id, state
 
-    def test_active_tool_call_reported(self):
+    @pytest.mark.parametrize(
+        ("channel", "recipient", "name"),
+        [
+            ("analysis", "functions.search", "search"),
+            ("commentary", "functions.search", "search"),
+            ("commentary", "browser.search", "browser.search"),
+            ("commentary", "python", "python"),
+        ],
+    )
+    @pytest.mark.parametrize("batch_size", [1, 128])
+    @pytest.mark.parametrize("complete", [False, True])
+    def test_cleanup_reports_only_open_calls(self, channel, recipient, name, batch_size, complete):
         adapter, request_id, state = self._make_adapter_state()
-        try:
-            state.tool_calls["call_1"] = {
-                "id": "call_1",
-                "name": "get_weather",
-                "arguments": '{"city":',
-                "index": 0,
-            }
-            assert state.active_tool_call_names() == ["get_weather"]
-        finally:
-            adapter.cleanup_stream_state(request_id)
-
-    def test_closed_tool_call_not_reported(self):
-        adapter, request_id, state = self._make_adapter_state()
-        try:
-            state.tool_calls["call_1"] = {
-                "id": "call_1",
-                "name": "get_weather",
-                "arguments": '{"city":"SF"}',
-                "index": 0,
-                "active": False,
-            }
-            assert state.active_tool_call_names() == []
-        finally:
-            adapter.cleanup_stream_state(request_id)
-
-    def test_cleanup_warns_on_incomplete_tool_call(self):
-        adapter, request_id, state = self._make_adapter_state()
-        state.tool_calls["call_1"] = {
-            "id": "call_1",
-            "name": "search",
-            "arguments": "",
-            "index": 0,
-        }
+        text = f" to={recipient}<|channel|>{channel}<|message|>secret-argument"
+        if complete:
+            text += "<|call|>"
+        tokens = adapter.encoding.encode(text, allowed_special="all")
+        deltas = []
+        for start in range(0, len(tokens), batch_size):
+            deltas.extend(state.process_token_batch(tokens[start : start + batch_size]))
+        calls = [call for delta in deltas for call in delta.get("tool_calls", [])]
+        assert calls and calls[0]["function"]["name"] == name
+        assert state.active_tool_call_names() == ([] if complete else [name])
         with patch("tensorrt_llm.serve.harmony_adapter.logger.warning") as mock_warn:
             adapter.cleanup_stream_state(request_id)
-        assert mock_warn.call_count == 1
-        args = mock_warn.call_args.args
-        assert request_id in args[0]
-        assert "search" in args[1]
+        assert request_id not in adapter._stream_states
+        if complete:
+            mock_warn.assert_not_called()
+        else:
+            mock_warn.assert_called_once()
+            message = " ".join(str(arg) for arg in mock_warn.call_args.args)
+            assert request_id in message
+            assert name in message
+            assert "secret-argument" not in message
 
-    def test_cleanup_no_warning_when_complete(self):
+    def test_repeated_calls_to_same_function_have_separate_ids(self):
         adapter, request_id, state = self._make_adapter_state()
-        state.tool_calls["call_1"] = {
-            "id": "call_1",
-            "name": "get_weather",
-            "arguments": '{"city":"SF"}',
-            "index": 0,
-            "active": False,
-        }
-        with patch("tensorrt_llm.serve.harmony_adapter.logger.warning") as mock_warn:
+        first = " to=functions.search<|channel|>analysis<|message|>{}<|end|>"
+        second = "<|start|>assistant to=functions.search<|channel|>analysis<|message|>{}"
+        tokens = adapter.encoding.encode(first + second, allowed_special="all")
+        try:
+            deltas = state.process_token_batch(tokens)
+            calls = [call for delta in deltas for call in delta.get("tool_calls", [])]
+            assert len({call["id"] for call in calls}) == 2
+            assert state.active_tool_call_names() == ["search"]
+        finally:
             adapter.cleanup_stream_state(request_id)
-        mock_warn.assert_not_called()
 
 
 if __name__ == "__main__":
