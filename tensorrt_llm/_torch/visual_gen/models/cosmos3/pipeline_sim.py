@@ -698,8 +698,8 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         seed: int = 42,
         max_sequence_length: Optional[int] = None,
         frame_rate: Optional[float] = None,
-        use_duration_template: bool = COSMOS3_EXTRA_SPECS["use_duration_template"].default,
-        use_resolution_template: bool = COSMOS3_EXTRA_SPECS["use_resolution_template"].default,
+        use_duration_template: Optional[bool] = None,
+        use_resolution_template: Optional[bool] = None,
         use_system_prompt: Optional[bool] = None,
         use_guardrails: bool = COSMOS3_EXTRA_SPECS["use_guardrails"].default,
         enable_audio: bool = COSMOS3_EXTRA_SPECS["enable_audio"].default,
@@ -742,6 +742,8 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             max_sequence_length=max_sequence_length,
             frame_rate=frame_rate,
             use_system_prompt=use_system_prompt,
+            use_duration_template=use_duration_template,
+            use_resolution_template=use_resolution_template,
             enable_audio=enable_audio,
             output_type=output_type,
             video=video,
@@ -763,12 +765,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
             raise ValueError("Cosmos3 Sim runs one prompt per request.")
         # Every rank tokenizes the same prompt and refuses one the text cache cannot
         # hold alike, before the guardrail, the first-frame encode and the cache.
-        cond_ids = self._prompt_ids(
-            request,
-            prompt,
-            use_duration_template=use_duration_template,
-            use_resolution_template=use_resolution_template,
-        )
+        cond_ids = self._prompt_ids(request, prompt)
         if self._is_text_blocked(prompt, negative_prompt, use_guardrails):
             return PipelineOutput()
         inputs = self._prepare_rollout(request, row_domain_ids, action, seed)
@@ -891,26 +888,13 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
         return domain_name, domain_id, raw_action_dim, row_ids
 
     @nvtx_range("Cosmos3SimPipeline._prompt_ids", color="blue")
-    def _prompt_ids(
-        self,
-        request: _ResolvedRequest,
-        prompt: list[str],
-        *,
-        use_duration_template: bool,
-        use_resolution_template: bool,
-    ) -> torch.Tensor:
+    def _prompt_ids(self, request: _ResolvedRequest, prompt: list[str]) -> torch.Tensor:
         """The prompt's ``L`` tokens ``[1, L]`` on the device, without padding, so the
         tensor's length is the prompt's length. A Sim checkpoint carries its guidance in
         the weights and the rollout runs one prompt per request: no negative prompt is
         tokenized and no mask is built. Raises for a prompt longer than the checkpoint's
         text cache."""
-        prompt, _, system_prompt = self._request_prompts(
-            request,
-            prompt,
-            None,
-            use_duration_template=use_duration_template,
-            use_resolution_template=use_resolution_template,
-        )
+        prompt, _, system_prompt = self._request_prompts(request, prompt, None)
         token_ids = self._prompt_token_ids(
             prompt[0], request.max_sequence_length, request.use_system_prompt, system_prompt
         )
@@ -1133,14 +1117,7 @@ class Cosmos3SimPipeline(Cosmos3OmniMoTPipeline):
                 action=torch.zeros(rows, row_width),
                 action_chunk_size=rows,
             ),
-            # The prompt as given, like the first request's: no sentences appended.
-            dict(
-                height=height,
-                width=width,
-                num_frames=num_frames,
-                use_duration_template=False,
-                use_resolution_template=False,
-            ),
+            dict(height=height, width=width, num_frames=num_frames),
         )
         for request in requests:
             error = None

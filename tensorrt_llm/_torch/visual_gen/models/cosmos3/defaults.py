@@ -12,10 +12,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The Cosmos3 tables: generation defaults per family and mode, the action and
-policy presets per embodiment domain, the prompt templates, and the schema of the
-request's extra parameters. The parameter resolver reads them as the defaults, after
-the request and the checkpoint.
+"""The Cosmos3 tables: which row of defaults a checkpoint takes, the generation
+defaults per row and mode, the action and policy presets per embodiment domain, the
+prompt templates, and the schema of the request's extra parameters. The parameter
+resolver reads them as the defaults, after the request and the checkpoint.
 """
 
 from collections.abc import Mapping
@@ -293,6 +293,9 @@ _POLICY_DEFAULTS: dict[str, dict[str, Any]] = {
 # row for a single control, "mixed" for two or more (``transfer_defaults``).
 _TRANSFER_DEFAULTS: dict[str, dict[str, Any]] = {
     "common": {
+        # Transfer prompts arrive complete: no metadata sentence is appended.
+        "use_duration_template": False,
+        "use_resolution_template": False,
         "num_video_frames_per_chunk": 93,  # frames per autoregressive chunk (4k+1 form)
         "num_conditional_frames": 1,  # overlap frames reused from the previous chunk
         "max_frames": 5000,  # hard cap on total input frames
@@ -321,39 +324,71 @@ _TRANSFER_DEFAULTS: dict[str, dict[str, Any]] = {
     "mixed": {"guidance_scale": 6.0, "control_guidance": 1.0, "flow_shift": 10.0},
 }
 
-# By model family (the architecture recipe name from the transformer config), then
-# by workflow. "video" and "image" are the request's output type, never inferred
-# from the checkpoint name: a task-specialized checkpoint can still be asked to run
-# either. A field "image" omits falls back to the family's "video" row. The
-# "action", "policy" and "transfer" rows are the same for both families.
-COSMOS3_DEFAULTS: dict[str, dict[str, Any]] = {
-    # Nano and Super.
-    "qwen3": {
-        "video": {
-            "height": _DEFAULT_VIDEO_H,
-            "width": _DEFAULT_VIDEO_W,
-            "num_inference_steps": 35,
-            "guidance_scale": 6.0,
-            "max_sequence_length": 4096,
-            "num_frames": 189,
-            "frame_rate": 24.0,
-        },
-        "image": {
-            "height": 1024,
-            "width": 1024,
-            "num_inference_steps": 50,
-            "guidance_scale": 7.0,
-            "guidance_interval": (400.0, 1000.0),
-        },
-        "action": _ACTION_DEFAULTS,
-        "policy": _POLICY_DEFAULTS,
-        "transfer": _TRANSFER_DEFAULTS,
+# Nano and Super. The duration and resolution sentences are part of the prompt
+# format these checkpoints were trained with (``COSMOS3_DURATION_TEMPLATE``).
+_BASE_DEFAULTS: dict[str, Any] = {
+    "video": {
+        "height": _DEFAULT_VIDEO_H,
+        "width": _DEFAULT_VIDEO_W,
+        "num_inference_steps": 35,
+        "guidance_scale": 6.0,
+        "max_sequence_length": 4096,
+        "num_frames": 189,
+        "frame_rate": 24.0,
     },
+    "image": {
+        "height": 1024,
+        "width": 1024,
+        "num_inference_steps": 50,
+        "guidance_scale": 7.0,
+        "guidance_interval": (400.0, 1000.0),
+    },
+    "prompt": {"use_duration_template": True, "use_resolution_template": True},
+    "action": _ACTION_DEFAULTS,
+    "policy": _POLICY_DEFAULTS,
+    "transfer": _TRANSFER_DEFAULTS,
+}
+
+# The row of ``COSMOS3_DEFAULTS`` and ``COSMOS3_OVERRIDES`` a checkpoint takes, by two
+# facts its files declare: the architecture recipe name of the transformer config, and
+# whether the transformer config carries a rollout block (a Sim checkpoint).
+COSMOS3_ROWS: dict[tuple[str, bool], str] = {
+    ("qwen3", False): "base",  # Nano, Super
+    ("nemotron_dense", False): "edge",  # Edge
+    ("qwen3", True): "sim",  # Nano Sim
+}
+
+
+def checkpoint_row(backbone: str, has_rollout: bool) -> str:
+    """The ``COSMOS3_DEFAULTS`` / ``COSMOS3_OVERRIDES`` row of a checkpoint whose
+    transformer is the ``backbone`` recipe and that does (``has_rollout``) or does not
+    declare a rollout block. Raises for a pair ``COSMOS3_ROWS`` does not list."""
+    row = COSMOS3_ROWS.get((backbone, bool(has_rollout)))
+    if row is None:
+        known = ", ".join(
+            f"{name!r} {'with' if rollout else 'without'} a rollout block"
+            for name, rollout in COSMOS3_ROWS
+        )
+        raise ValueError(
+            f"Cosmos3 has no defaults for a {backbone!r} checkpoint "
+            f"{'with' if has_rollout else 'without'} a rollout block; known: {known}."
+        )
+    return row
+
+
+# By checkpoint row (``COSMOS3_ROWS``), then by workflow. "video" and "image" are the
+# request's output type, never inferred from the checkpoint name: a task-specialized
+# checkpoint can still be asked to run either. A field "image" omits falls back to
+# the row's "video" table. "prompt" says which metadata sentences a video or image
+# request appends to its prompt when the request does not say. The "action", "policy"
+# and "transfer" tables are the same for every row.
+COSMOS3_DEFAULTS: dict[str, dict[str, Any]] = {
+    "base": _BASE_DEFAULTS,
     # Edge (Nemotron-dense backbone) is 480p-native. Video values follow the
     # model-card I2V command (T2V mirrors it; the model card documents I2V
     # only). Image values are the cosmos-framework t2i mode defaults at Edge's
     # native resolution (480p at 1:1 aspect), with full-range CFG.
-    "nemotron_dense": {
+    "edge": {
         "video": {
             "height": 480,
             "width": 832,
@@ -370,9 +405,16 @@ COSMOS3_DEFAULTS: dict[str, dict[str, Any]] = {
             "guidance_scale": 4.0,
             "guidance_interval": None,
         },
+        "prompt": {"use_duration_template": True, "use_resolution_template": True},
         "action": _ACTION_DEFAULTS,
         "policy": _POLICY_DEFAULTS,
         "transfer": _TRANSFER_DEFAULTS,
+    },
+    # Nano Sim is the base row, except that a request without an action stream takes
+    # its prompt as given: no metadata sentence is appended.
+    "sim": {
+        **_BASE_DEFAULTS,
+        "prompt": {"use_duration_template": False, "use_resolution_template": False},
     },
 }
 
@@ -708,13 +750,21 @@ COSMOS3_IMAGE_RESOLUTION_TEMPLATE = "This image is of {height}x{width} resolutio
 COSMOS3_EXTRA_SPECS: Dict[str, ExtraParamSchema] = {
     "use_duration_template": ExtraParamSchema(
         type="bool",
-        default=True,
-        description="Whether to use the duration template.",
+        default=None,
+        description=(
+            "Whether to append the duration sentence to the prompt. Unset means the "
+            "checkpoint's default: on for Nano, Super and Edge, off for Nano Sim and "
+            "for transfer requests. Action requests append no sentence."
+        ),
     ),
     "use_resolution_template": ExtraParamSchema(
         type="bool",
-        default=True,
-        description="Whether to use the resolution template.",
+        default=None,
+        description=(
+            "Whether to append the resolution sentence to the prompt. Unset means the "
+            "checkpoint's default: on for Nano, Super and Edge, off for Nano Sim and "
+            "for transfer requests. Action requests append no sentence."
+        ),
     ),
     "use_system_prompt": ExtraParamSchema(
         type="bool",

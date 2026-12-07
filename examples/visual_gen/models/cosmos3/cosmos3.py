@@ -431,12 +431,20 @@ def main():
     parser.add_argument(
         "--disable_duration_template",
         action="store_true",
-        help="Disable duration metadata template (enabled by default, matching cosmos-framework CLI)",
+        help=(
+            "Do not append the duration sentence to the prompt. When omitted, the "
+            "checkpoint's default applies: appended for Nano, Super and Edge (matching "
+            "the cosmos-framework CLI), not appended for Nano Sim and for transfer."
+        ),
     )
     parser.add_argument(
         "--disable_resolution_template",
         action="store_true",
-        help="Disable resolution metadata template (enabled by default, matching cosmos-framework CLI)",
+        help=(
+            "Do not append the resolution sentence to the prompt. When omitted, the "
+            "checkpoint's default applies: appended for Nano, Super and Edge (matching "
+            "the cosmos-framework CLI), not appended for Nano Sim and for transfer."
+        ),
     )
     parser.add_argument(
         "--use_system_prompt",

@@ -25,7 +25,15 @@ from typing import Any
 import pytest
 from cosmos3_fixtures import VAE_CONFIG, bare_config, bare_resolver, write_checkpoint_files
 
-from tensorrt_llm._torch.visual_gen.models.cosmos3.overrides import ParameterOverride
+from tensorrt_llm._torch.visual_gen.models.cosmos3.defaults import (
+    COSMOS3_DEFAULTS,
+    COSMOS3_ROWS,
+    checkpoint_row,
+)
+from tensorrt_llm._torch.visual_gen.models.cosmos3.overrides import (
+    COSMOS3_OVERRIDES,
+    ParameterOverride,
+)
 from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import (
     CHECKPOINT,
     CHECKPOINT_FILE,
@@ -593,7 +601,54 @@ def test_fixture_covers_every_expected_checkpoint():
 
 
 def _resolver(**facts: Any) -> ParameterResolver:
-    return bare_resolver(facts.pop("family", "qwen3"), **facts)
+    return bare_resolver(facts.pop("backbone", "qwen3"), **facts)
+
+
+def _sim_resolver(tmp_path: Path) -> ParameterResolver:
+    return ParameterResolver("qwen3", _resolve(tmp_path, _sim_files()), log=False)
+
+
+class TestCheckpointRow:
+    @pytest.mark.parametrize(
+        "backbone,has_rollout,row",
+        [("qwen3", False, "base"), ("nemotron_dense", False, "edge"), ("qwen3", True, "sim")],
+    )
+    def test_row_follows_the_backbone_and_the_rollout_block(
+        self, tmp_path, backbone, has_rollout, row
+    ):
+        config = _resolve(tmp_path, _sim_files()) if has_rollout else bare_config()
+        assert checkpoint_row(backbone, has_rollout) == row
+        assert ParameterResolver(backbone, config, log=False).row == row
+
+    def test_every_row_has_its_tables(self):
+        assert set(COSMOS3_ROWS.values()) == set(COSMOS3_DEFAULTS) == set(COSMOS3_OVERRIDES)
+
+    def test_a_checkpoint_without_a_row_is_refused(self, tmp_path):
+        """A backbone and rollout combination the table does not list has no defaults:
+        the resolver is not built, with no row substituted."""
+        with pytest.raises(
+            ValueError, match="no defaults for a 'nemotron_dense' checkpoint with a rollout block"
+        ):
+            ParameterResolver("nemotron_dense", _resolve(tmp_path, _sim_files()), log=False)
+        with pytest.raises(
+            ValueError, match="no defaults for a 'no-such-backbone' checkpoint without a rollout"
+        ):
+            _resolver(backbone="no-such-backbone")
+
+    def test_sim_row_is_the_base_row_but_for_the_prompt_sentences(self):
+        base, sim = COSMOS3_DEFAULTS["base"], COSMOS3_DEFAULTS["sim"]
+        differing = {
+            (workflow, key)
+            for workflow in base
+            for key in base[workflow]
+            if sim[workflow][key] != base[workflow][key]
+        }
+        assert set(sim) == set(base)
+        assert differing == {
+            ("prompt", "use_duration_template"),
+            ("prompt", "use_resolution_template"),
+        }
+        assert COSMOS3_OVERRIDES["sim"] == COSMOS3_OVERRIDES["base"]
 
 
 class TestRequest:
@@ -649,7 +704,7 @@ class TestRequest:
 
     def test_policy_block_needs_policy_mode(self):
         policy = {"domain_name": "droid_lerobot", "action_chunk_size": 32, "num_inference_steps": 4}
-        resolver = _resolver(family="nemotron_dense", policy=policy)
+        resolver = _resolver(backbone="nemotron_dense", policy=policy)
         in_policy = resolver.request(RequestParameters(action_mode="policy"))
         assert (
             in_policy.policy_active,
@@ -681,7 +736,7 @@ class TestRequest:
     def test_explicit_none_in_a_mode_table_is_a_value(self):
         """Edge text-to-image switches the guidance window off with an explicit ``None``;
         that must not fall through to the video table."""
-        resolver = _resolver(family="nemotron_dense")
+        resolver = _resolver(backbone="nemotron_dense")
         _, _, origins = resolver._resolve(RequestParameters(mode="image"))
         assert resolver.request(RequestParameters(mode="image")).guidance_interval is None
         assert origins["guidance_interval"] == UNSET
@@ -704,7 +759,7 @@ class TestRequest:
         assert nano.request(RequestParameters(is_v2v=True)).flow_shift == 10.0
         assert nano.request(RequestParameters(is_transfer=True)).flow_shift == 10.0
         assert nano.request(RequestParameters(is_v2v=True, flow_shift=4.0)).flow_shift == 4.0
-        edge = _resolver(family="nemotron_dense", flow_shift=1.0)
+        edge = _resolver(backbone="nemotron_dense", flow_shift=1.0)
         assert edge.request(RequestParameters()).flow_shift == 3.0
         assert edge.request(RequestParameters(mode="image")).flow_shift == 3.0
         assert edge.request(RequestParameters(is_v2v=True)).flow_shift == 10.0
@@ -737,9 +792,72 @@ class TestRequest:
             resolver.request(RequestParameters(use_system_prompt=False)).use_system_prompt is False
         )
 
-    def test_unresolvable_field_is_an_error(self):
+    def test_unresolvable_field_is_an_error(self, monkeypatch):
+        row = {**COSMOS3_DEFAULTS["base"], "video": {}}
+        monkeypatch.setitem(COSMOS3_DEFAULTS, "base", row)
         with pytest.raises(ValueError, match="cannot resolve num_inference_steps"):
-            _resolver(family="no-such-family").request(RequestParameters())
+            _resolver().request(RequestParameters())
+
+    @pytest.mark.parametrize("backbone", ["qwen3", "nemotron_dense"])
+    @pytest.mark.parametrize("mode", ["video", "image"])
+    def test_prompt_sentences_are_on_unless_the_request_says_otherwise(self, backbone, mode):
+        """Nano, Super and Edge append the duration and resolution sentences to a video
+        or image prompt by default; the request's own value wins either way."""
+        resolver = _resolver(backbone=backbone)
+        unset, _, origins = resolver._resolve(RequestParameters(mode=mode))
+        assert (unset.use_duration_template, unset.use_resolution_template) == (True, True)
+        assert origins["use_duration_template"] == origins["use_resolution_template"] == DEFAULT
+        off, _, origins = resolver._resolve(
+            RequestParameters(mode=mode, use_duration_template=False, use_resolution_template=False)
+        )
+        assert (off.use_duration_template, off.use_resolution_template) == (False, False)
+        assert origins["use_duration_template"] == origins["use_resolution_template"] == REQUEST
+        mixed = resolver.request(RequestParameters(mode=mode, use_resolution_template=False))
+        assert (mixed.use_duration_template, mixed.use_resolution_template) == (True, False)
+
+    @pytest.mark.parametrize("mode", ["video", "image"])
+    def test_sim_prompt_is_taken_as_given_unless_the_request_says_otherwise(self, tmp_path, mode):
+        """A Sim request without an action stream gets no sentence appended by default;
+        a request that asks for one gets it."""
+        resolver = _sim_resolver(tmp_path)
+        unset, _, origins = resolver._resolve(RequestParameters(mode=mode))
+        assert (unset.use_duration_template, unset.use_resolution_template) == (False, False)
+        assert origins["use_duration_template"] == origins["use_resolution_template"] == DEFAULT
+        on = resolver.request(
+            RequestParameters(mode=mode, use_duration_template=True, use_resolution_template=True)
+        )
+        assert (on.use_duration_template, on.use_resolution_template) == (True, True)
+
+    @pytest.mark.parametrize("backbone", ["qwen3", "nemotron_dense"])
+    def test_transfer_prompt_is_taken_as_given(self, backbone):
+        resolver = _resolver(backbone=backbone)
+        unset, _, origins = resolver._resolve(RequestParameters(is_transfer=True))
+        assert (unset.use_duration_template, unset.use_resolution_template) == (False, False)
+        assert origins["use_duration_template"] == DEFAULT
+        asked = resolver.request(RequestParameters(is_transfer=True, use_duration_template=True))
+        assert (asked.use_duration_template, asked.use_resolution_template) == (True, False)
+        # Every other field still comes from the video table.
+        plain = resolver.request(RequestParameters())
+        for name in ("height", "width", "num_frames", "frame_rate", "max_sequence_length"):
+            assert getattr(unset, name) == getattr(plain, name)
+
+    def test_action_request_resolves_no_prompt_sentence(self, tmp_path):
+        """An action request's prompt takes no metadata sentence on any row, so the two
+        fields stay unset there, whatever the request passes."""
+        request = RequestParameters(action_mode="forward_dynamics", domain_name="agibotworld")
+        for resolver in (
+            _resolver(),
+            _resolver(backbone="nemotron_dense"),
+            _sim_resolver(tmp_path),
+        ):
+            resolved, _, origins = resolver._resolve(request)
+            assert (resolved.use_duration_template, resolved.use_resolution_template) == (
+                None,
+                None,
+            )
+            assert origins["use_duration_template"] == UNSET
+            given = resolver.request(replace(request, use_duration_template=True))
+            assert given.use_duration_template is None
 
     def test_action_fps_follows_the_frame_rate(self):
         r = _resolver().request(RequestParameters(action_mode="forward_dynamics", domain_name="av"))

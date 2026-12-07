@@ -26,7 +26,7 @@ orders them, and every resolved value remembers which one it came from.
 * per request, ``request()`` turns a :class:`RequestParameters` (the caller's values,
   ``None`` = unset) into the same object with every field the mode uses filled: the
   caller's value, else an override, else the checkpoint (the distilled schedule, the
-  policy block), else the per-family tables and the embodiment presets.
+  policy block), else the tables of the checkpoint's row and the embodiment presets.
 
 A setting the mode needs and nothing provides is an error, not a guess; the optional
 ones (``OPTIONAL_FIELDS``) stay ``None``.
@@ -49,6 +49,7 @@ from .defaults import (
     COSMOS3_DEFAULTS,
     EMBODIMENT_TO_DOMAIN_ID,
     canonical_domain_preset_key,
+    checkpoint_row,
     normalize_action_resolution,
     normalize_domain_name,
     resolve_checkpoint_policy_defaults,
@@ -827,7 +828,7 @@ class RequestParameters:
     caller with the values the request set (``None`` = unset);
     :meth:`ParameterResolver.request` returns a copy with every field this mode uses
     filled. Fields another mode owns (the action fields outside action mode, the
-    canvas inside it) stay ``None``."""
+    canvas and the prompt sentences inside it) stay ``None``."""
 
     mode: OutputMode = "video"
     """``"video"`` or ``"image"``; the action table is used instead when ``action_mode`` is set."""
@@ -850,6 +851,10 @@ class RequestParameters:
     flow_shift: Optional[float] = None
     max_sequence_length: Optional[int] = None
     use_system_prompt: Optional[bool] = None
+    use_duration_template: Optional[bool] = None
+    """Whether the duration sentence is appended to the prompt."""
+    use_resolution_template: Optional[bool] = None
+    """Whether the resolution sentence is appended to the prompt."""
     raw_action_dim: Optional[int] = None
     action_chunk_size: Optional[int] = None
     action_resolution: Optional[int] = None
@@ -875,6 +880,10 @@ CANVAS_FIELDS = ("height", "width")
 """Fields only a video or image request resolves; an action request's canvas is the
 resolution bucket (``action_resolution``), so they stay ``None`` there."""
 
+PROMPT_TEMPLATE_FIELDS = ("use_duration_template", "use_resolution_template")
+"""Fields only a video or image request resolves; an action request's prompt takes no
+metadata sentence, so they stay ``None`` there."""
+
 OPTIONAL_FIELDS = ("guidance_interval", "flow_shift", "raw_action_dim")
 """Fields that may legitimately end up unset: a mode without a guidance window, a
 distilled checkpoint without a flow shift, an embodiment without a canonical action width."""
@@ -884,7 +893,7 @@ class Candidates(NamedTuple):
     """What one field may take, by origin. ``recommended`` and ``fallback`` are both
     defaults; a caller's value that differs from ``recommended`` (the domain preset,
     the embodiment width) is worth a warning, one that differs from ``fallback`` (the
-    family tables) is not."""
+    row's tables) is not."""
 
     request: Any = None
     checkpoint: Any = None
@@ -931,15 +940,20 @@ class ParameterResolver:
     them. Build it with :meth:`from_checkpoint`, or from a :class:`Cosmos3CheckpointSettings`.
 
     Args:
-        family: The transformer family, a key of ``COSMOS3_DEFAULTS``; it selects the
-            defaults and overrides tables.
+        backbone: The architecture recipe name of the checkpoint's transformer. With
+            whether ``config`` declares a rollout it selects the checkpoint's row of
+            the defaults and overrides tables (``defaults.COSMOS3_ROWS``); a
+            combination the table does not list raises ``ValueError``.
         config: The checkpoint's settings, as :func:`resolve_checkpoint` returns them.
         log: Whether to log the overrides that replace a checkpoint value and the
             warnings and origins of each resolved request.
     """
 
-    def __init__(self, family: str, config: Cosmos3CheckpointSettings, *, log: bool = True) -> None:
-        self.family = family
+    def __init__(
+        self, backbone: str, config: Cosmos3CheckpointSettings, *, log: bool = True
+    ) -> None:
+        self.row: str = checkpoint_row(backbone, config.rollout is not None)
+        """The checkpoint's row of ``COSMOS3_DEFAULTS`` and ``COSMOS3_OVERRIDES``."""
         self._config = config
         self._log = log
         sigmas = config.sampling.fixed_sigmas
@@ -952,11 +966,12 @@ class ParameterResolver:
 
     @classmethod
     def from_checkpoint(
-        cls, checkpoint_dir: str, family: str, *, log: bool = True
+        cls, checkpoint_dir: str, backbone: str, *, log: bool = True
     ) -> "ParameterResolver":
         """Read the checkpoint's files. Raises on a required setting nothing declares,
-        or on a disagreement between files that is an error."""
-        return cls(family, resolve_checkpoint(checkpoint_dir, log=log), log=log)
+        on a disagreement between files that is an error, or for a checkpoint the
+        defaults tables have no row for."""
+        return cls(backbone, resolve_checkpoint(checkpoint_dir, log=log), log=log)
 
     def config(self) -> Cosmos3CheckpointSettings:
         """The checkpoint-level settings, defaults filled where the files are silent."""
@@ -982,19 +997,19 @@ class ParameterResolver:
         is_v2v: bool = False,
         is_transfer: bool = False,
     ) -> tuple[Optional[ParameterOverride], str]:
-        """The override of ``name`` for this family and the request's workflow (transfer,
-        video-to-video, else ``mode``: ``"video"``, ``"image"`` or ``"action"``), else
-        the family's default one, with the table row it came from; ``(None, "")`` when
-        there is none. One that names
+        """The override of ``name`` for this checkpoint's row and the request's workflow
+        (transfer, video-to-video, else ``mode``: ``"video"``, ``"image"`` or
+        ``"action"``), else the row's default one, with the table it came from;
+        ``(None, "")`` when there is none. One that names
         another checkpoint value than ``checkpoint_value`` does not apply; that is
         logged once, since the checkpoint has moved off the value the override corrects."""
         workflow = "transfer" if is_transfer else ("video_to_video" if is_v2v else mode)
-        family = COSMOS3_OVERRIDES.get(self.family, {})
-        for row in (workflow, "default"):
-            found = family.get(row, {}).get(name)
+        overrides = COSMOS3_OVERRIDES.get(self.row, {})
+        for table in (workflow, "default"):
+            found = overrides.get(table, {}).get(name)
             if found is None:
                 continue
-            key = f"{self.family}.{row}"
+            key = f"{self.row}.{table}"
             if (
                 self._log
                 and checkpoint_value is not None
@@ -1019,7 +1034,7 @@ class ParameterResolver:
         is_transfer: bool = False,
     ) -> Optional[Resolved]:
         """The flow shift of a request: its own, else the override for this kind of
-        request or for this family and ``mode``, else the checkpoint scheduler's;
+        request or for this checkpoint's row and ``mode``, else the checkpoint scheduler's;
         ``None`` when the checkpoint declares none and no override applies."""
         checkpoint = self._config.sampling.flow_shift
         override, where = self.override(
@@ -1064,9 +1079,10 @@ class ParameterResolver:
         policy: Mapping[str, Any] = self.policy_defaults if policy_active else {}
 
         mode = "action" if in_action else p.mode
-        family = COSMOS3_DEFAULTS.get(self.family, {})
-        table = family.get("action", {}).get("common", {}) if in_action else family.get(mode, {})
-        video_table = family.get("video", {})
+        defaults = COSMOS3_DEFAULTS[self.row]
+        table = defaults["action"]["common"] if in_action else defaults.get(mode, {})
+        video_table = defaults["video"]
+        prompt_table = defaults["transfer"]["common"] if p.is_transfer else defaults["prompt"]
 
         def tables(key: str) -> Any:
             # An explicit ``None`` in the mode's table switches the field off for that
@@ -1074,9 +1090,7 @@ class ParameterResolver:
             return table[key] if key in table else video_table.get(key)
 
         preset_key = canonical_domain_preset_key(p.domain_name, p.domain_id) if in_action else None
-        preset: Mapping[str, Any] = (
-            family.get("action", {}).get(preset_key, {}) if preset_key else {}
-        )
+        preset: Mapping[str, Any] = defaults["action"].get(preset_key, {}) if preset_key else {}
         label = (
             repr(preset_key)
             if preset_key
@@ -1156,6 +1170,8 @@ class ParameterResolver:
             candidates["width"] = Candidates(p.width, fallback=tables("width"))
             candidates["frame_rate"] = Candidates(p.frame_rate, fallback=tables("frame_rate"))
             candidates["num_frames"] = Candidates(p.num_frames, fallback=tables("num_frames"))
+            for name in PROMPT_TEMPLATE_FIELDS:
+                candidates[name] = Candidates(getattr(p, name), fallback=prompt_table[name])
 
         picked: dict[str, Optional[Resolved]] = {name: c.pick() for name, c in candidates.items()}
         kind = {"mode": mode, "is_v2v": p.is_v2v, "is_transfer": p.is_transfer}
@@ -1165,7 +1181,7 @@ class ParameterResolver:
         picked["use_system_prompt"] = select(
             p.use_system_prompt, checkpoint_prompt, override=override, where=where
         )
-        unused = CANVAS_FIELDS if in_action else ACTION_FIELDS
+        unused = (*CANVAS_FIELDS, *PROMPT_TEMPLATE_FIELDS) if in_action else ACTION_FIELDS
         picked.update({name: None for name in unused})
 
         values: dict[str, Any] = {}

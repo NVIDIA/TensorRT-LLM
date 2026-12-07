@@ -91,9 +91,10 @@ def bare_config(
     )
 
 
-def bare_resolver(family: str, **facts: Any) -> ParameterResolver:
-    """A silent :class:`ParameterResolver` over :func:`bare_config`'s settings."""
-    return ParameterResolver(family, bare_config(**facts), log=False)
+def bare_resolver(backbone: str, **facts: Any) -> ParameterResolver:
+    """A silent :class:`ParameterResolver` of a ``backbone`` checkpoint without a
+    rollout block, over :func:`bare_config`'s settings."""
+    return ParameterResolver(backbone, bare_config(**facts), log=False)
 
 
 def rollout_config(

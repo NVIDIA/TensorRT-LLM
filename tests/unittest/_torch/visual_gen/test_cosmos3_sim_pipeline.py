@@ -743,8 +743,7 @@ def test_warmup_requests_are_served_requests(monkeypatch):
     assert not {"image", "action", "action_mode", "action_chunk_size"} & set(without_actions)
     size = (without_actions["height"], without_actions["width"], without_actions["num_frames"])
     assert size == (480, 832, 13)
-    assert without_actions["use_duration_template"] is False
-    assert without_actions["use_resolution_template"] is False
+    assert not {"use_duration_template", "use_resolution_template"} & set(without_actions)
 
 
 def test_every_warmup_request_ends_with_the_rank_status_exchange(monkeypatch):
@@ -1441,8 +1440,9 @@ def test_request_runs_through_the_sim_entry_point(monkeypatch):
     fields = by_name["resolution"][1]
     assert set(fields) == resolved_by_family
     assert fields["image"] == "first frame" and fields["action_mode"] == "forward_dynamics"
-    assert by_name["tokens"][0] == ("request", ["a prompt"])
-    assert by_name["tokens"][1]["use_duration_template"] is False
+    assert fields["use_duration_template"] is False
+    assert fields["use_resolution_template"] is None
+    assert by_name["tokens"] == (("request", ["a prompt"]), {})
     assert by_name["guardrail"][0] == (["a prompt"], "a negative prompt", True)
     assert by_name["inputs"][0] == ("request", (15, 16), "rows", 7)
     assert by_name["rollout"][0] == ("request", "inputs")
@@ -1592,9 +1592,7 @@ def test_prompt_is_tokenized_without_padding(monkeypatch):
     )
 
     def tokenize():
-        return pipe._prompt_ids(
-            request, ["a prompt"], use_duration_template=False, use_resolution_template=False
-        )
+        return pipe._prompt_ids(request, ["a prompt"])
 
     ids = tokenize()
     assert ids.tolist() == [[5, 6, 7, 151645]] and ids.dtype == torch.long
@@ -1607,6 +1605,39 @@ def test_prompt_is_tokenized_without_padding(monkeypatch):
         ValueError, match="prompt of 513 tokens exceeds the checkpoint's text cache of 512"
     ):
         tokenize()
+
+
+@pytest.mark.parametrize("sentences", [False, True])
+def test_prompt_takes_the_sentences_the_request_resolved(monkeypatch, sentences):
+    """A request without an action stream is tokenized with its prompt as given when
+    its resolved request has both metadata sentences off, which is what the Sim's row
+    of the defaults gives an unset request, and with both appended when they are on."""
+    tokenized = []
+
+    def token_ids(self, text, *args):
+        tokenized.append(text)
+        return [5, 6, 151645]
+
+    monkeypatch.setattr(Cosmos3OmniMoTPipeline, "_prompt_token_ids", token_ids)
+    pipe = _envelope_pipe()
+    pipe._device = torch.device("cpu")
+    request = SimpleNamespace(
+        do_action=False,
+        is_t2i=False,
+        height=480,
+        width=832,
+        num_frames=13,
+        frame_rate=24.0,
+        max_sequence_length=4096,
+        use_system_prompt=False,
+        use_duration_template=sentences,
+        use_resolution_template=sentences,
+    )
+    pipe._prompt_ids(request, ["a prompt"])
+    (text,) = tokenized
+    assert (text == "a prompt") is not sentences
+    assert text.startswith("a prompt")
+    assert ("resolution" in text and "seconds long" in text) is sentences
 
 
 def test_first_frame_is_encoded_alone(monkeypatch):
