@@ -41,6 +41,7 @@ jobs:
         run: node .github/scripts/cleanup_stale_prs.test.js
 
       - name: Test bot skip and reuse handling
+        if: github.event_name == 'pull_request' || hashFiles('.github/scripts/bot_commands.test.js') != ''
         run: node --test .github/scripts/bot_commands.test.js
 
       - uses: actions/setup-python@v6
