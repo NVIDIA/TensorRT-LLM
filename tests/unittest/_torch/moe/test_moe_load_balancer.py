@@ -1218,11 +1218,18 @@ def _load_moe_layer(monkeypatch,
         unbacked = counters.gpu - unbacked_before
         peak = torch.cuda.max_memory_allocated() - allocated + unbacked
         (layer, ) = balancer.single_layer_load_balancers
+        chunk = _vmm_granularity()
+        # The chunks of the unbacked slot tensors that have memory of their own.
+        backed = sum(-(-tensor.nbytes // chunk) * chunk -
+                     torch.ops.trtllm.moe_unbacked_slots_bytes_to_back(
+                         tensor, list(layer.spare_slots))
+                     for tensor in layer.unbacked_slot_tensors.values())
         return {
             "peak": peak,
             "after": torch.cuda.memory_allocated() - allocated + unbacked,
             "unbacked": sorted(layer.unbacked_slot_tensors),
-            "scratch": _scratch_bytes(layer),
+            "scratch": unbacked - backed,
+            "segment_scratch": _scratch_bytes(layer),
             "loaded": list(moe.backend.initial_local_expert_ids),
             "w2": moe.backend.w2_weight[:2].float().mean(dim=(1, 2)).tolist(),
         }
@@ -1257,18 +1264,20 @@ def test_spare_slots_unbacked_while_loading(monkeypatch, meta_init, moe_backend,
     assert {"w2_weight", "w3_w1_weight"} <= set(with_spares["unbacked"])
     assert without["unbacked"] == []
     tolerance = (len(with_spares["unbacked"]) + 1) * _vmm_granularity()
+    # The unbacked slot memory holds one scratch per segment size.
     scratch = with_spares["scratch"]
+    assert scratch == with_spares["segment_scratch"]
     if quant_algo is None:
         assert with_spares["w2"] == without["w2"] == [1.0, 2.0]
         assert with_spares["unbacked"] == ["w2_weight", "w3_w1_weight"]
         # Two spare slots of w3_w1 and w2 in bfloat16, which loading took
         # before, take more than the scratch their segments of one slot each map.
         assert scratch == 3 * _HIDDEN * _INTERMEDIATE * 2
-        assert 2 * 3 * _HIDDEN * _INTERMEDIATE * 2 > 3 * tolerance + scratch
+        assert 2 * 3 * _HIDDEN * _INTERMEDIATE * 2 - scratch > 3 * tolerance
     for key in ("peak", "after"):
-        assert abs(with_spares[key] -
-                   without[key]) <= tolerance + scratch, (key, with_spares[key],
-                                                          without[key], scratch)
+        assert abs(with_spares[key] - scratch -
+                   without[key]) <= tolerance, (key, with_spares[key],
+                                                without[key], scratch)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")

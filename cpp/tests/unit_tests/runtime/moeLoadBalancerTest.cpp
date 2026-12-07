@@ -1231,6 +1231,9 @@ Map driverMap()
 
 //! Count of cuMemMap calls since last reset.
 int sMapCount = 0;
+//! The number of upcoming cuMemMap calls to fail, after the next sMapsToSucceedBeforeFailing calls succeed.
+int sMapsToFail = 0;
+int sMapsToSucceedBeforeFailing = 0;
 
 //! The number of upcoming allocations on this thread that succeed before one fails; negative fails none.
 thread_local int tAllocationsBeforeFailure = -1;
@@ -1305,11 +1308,23 @@ extern "C" CUresult CUDAAPI cuMemUnmap(CUdeviceptr ptr, size_t size)
     return result;
 }
 
-// Defined in the test binary as cuMemSetAccess is, so a test can count the mappings a change makes.
+// Defined in the test binary as cuMemSetAccess is, so a test can count the mappings a change makes and fail one.
 extern "C" CUresult CUDAAPI cuMemMap(
     CUdeviceptr ptr, size_t size, size_t offset, CUmemGenericAllocationHandle handle, unsigned long long flags)
 {
     ++sMapCount;
+    if (sMapsToFail > 0)
+    {
+        if (sMapsToSucceedBeforeFailing > 0)
+        {
+            --sMapsToSucceedBeforeFailing;
+        }
+        else
+        {
+            --sMapsToFail;
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+    }
     Map const map = driverMap();
     return map != nullptr ? map(ptr, size, offset, handle, flags) : CUDA_ERROR_NOT_FOUND;
 }
@@ -1587,6 +1602,73 @@ TEST(UnbackedSlotMemoryTest, BackingASlotRemapsOnlyItsSegments)
     TLLM_CUDA_CHECK(cudaMemset(slots, 0x11, slotCount * slotBytes));
     EXPECT_EQ(memory.bytesToBack(ptr, spareSlots), 21 * granularity);
     EXPECT_EQ(counters.getGpu() - gpuBefore, (7 + 3 + 1) * granularity);
+
+    memory.free(ptr);
+    EXPECT_EQ(counters.getGpu(), gpuBefore);
+    EXPECT_EQ(eplbDeviceBytes(), before);
+}
+
+// A change that fails after mapping some of its segments unmaps them and maps the old state back, so every chunk stays
+// mapped with access, the slot keeps its state and no memory is held or leaked.
+TEST(UnbackedSlotMemoryTest, FailedSegmentMapKeepsSlotStateAndRetrySucceeds)
+{
+    ASSERT_NE(driverMap(), nullptr) << "dlsym(RTLD_NEXT, \"cuMemMap\") did not find the driver's function";
+    ASSERT_NE(driverSetAccess(), nullptr) << "dlsym(RTLD_NEXT, \"cuMemSetAccess\") did not find the driver's function";
+    TLLM_CUDA_CHECK(cudaSetDevice(0));
+    auto& memory = UnbackedSlotMemory::getInstance();
+    size_t const granularity = slotMemoryGranularity();
+    // As in BackingASlotRemapsOnlyItsSegments, slot 3 holds bytes of the one-chunk segment 10 and of segment 11-13.
+    size_t const slotBytes = 3 * granularity + granularity / 2;
+    int const slotCount = 8;
+    std::vector<int> const spareSlots = {2, 3, 4, 5, 6, 7};
+    auto& counters = MemoryCounters::getInstance();
+    size_t const gpuBefore = counters.getGpu();
+    int64_t const before = eplbDeviceBytes();
+    void* ptr = memory.allocate(slotBytes, slotCount, spareSlots);
+    auto* slots = static_cast<uint8_t*>(ptr);
+    size_t const unbackedGpu = (7 + 3 + 1) * granularity;
+    size_t const backedGpu = unbackedGpu + 4 * granularity;
+    // Write every chunk, which faults if a chunk is unmapped or not accessible.
+    auto const writeAll = [&]
+    {
+        TLLM_CUDA_CHECK(cudaMemset(slots, 0x11, slotCount * slotBytes));
+        TLLM_CUDA_CHECK(cudaDeviceSynchronize());
+    };
+
+    // Mapping slot 3's own memory fails, so its two segments map the scratch again.
+    sMapsToFail = 1;
+    EXPECT_THROW(memory.setBacked(ptr, {3}, true), tensorrt_llm::common::TllmException);
+    EXPECT_EQ(sMapsToFail, 0);
+    writeAll();
+    EXPECT_EQ(memory.bytesToBack(ptr, {3}), 4 * granularity);
+    EXPECT_EQ(counters.getGpu() - gpuBefore, unbackedGpu);
+    EXPECT_EQ(memory.setBacked(ptr, {3}, true), 4 * granularity);
+    EXPECT_EQ(counters.getGpu() - gpuBefore, backedGpu);
+
+    // Unbacking fails at the second segment's scratch mapping, then at the access grant after both segments are mapped.
+    for (bool const failGrant : {false, true})
+    {
+        if (failGrant)
+        {
+            sAccessGrantsToFail = 1;
+        }
+        else
+        {
+            sMapsToSucceedBeforeFailing = 1;
+            sMapsToFail = 1;
+        }
+        EXPECT_THROW(memory.setBacked(ptr, {3}, false), tensorrt_llm::common::TllmException);
+        EXPECT_EQ(sMapsToFail, 0);
+        EXPECT_EQ(sAccessGrantsToFail, 0);
+        writeAll();
+        EXPECT_EQ(memory.bytesToBack(ptr, {3}), size_t{0});
+        EXPECT_EQ(memory.bytesToBack(ptr, spareSlots), 17 * granularity);
+        EXPECT_EQ(counters.getGpu() - gpuBefore, backedGpu);
+    }
+    EXPECT_EQ(memory.setBacked(ptr, {3}, false), 4 * granularity);
+    writeAll();
+    EXPECT_EQ(memory.bytesToBack(ptr, spareSlots), 21 * granularity);
+    EXPECT_EQ(counters.getGpu() - gpuBefore, unbackedGpu);
 
     memory.free(ptr);
     EXPECT_EQ(counters.getGpu(), gpuBefore);
