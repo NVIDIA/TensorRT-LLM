@@ -97,7 +97,6 @@ class ShortcutInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyIn
         if isinstance(config, NemotronShortcutTextConfig):
             config = config.get_media_config()
         super().__init__(model_path, config, tokenizer, trust_remote_code, **kwargs)
-        self.multimodal_hashing_supported = True
         self.video_pruning_rate = video_pruning_rate or 0.0
         self._supports_video = getattr(config, "video_temporal_patch_size", None) == 1
         if self.video_pruning_rate and "video" not in self.supported_modalities:

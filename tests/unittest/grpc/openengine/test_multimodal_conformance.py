@@ -110,7 +110,6 @@ def test_image_capability_agrees_with_generate(vlm, input_kind):
         malformed.token_ids.CopyFrom(
             generation_pb2.TokenIds(ids=vlm.tokenizer.encode(malformed_prompt))
         )
-    hashing_supported = vlm.input_processor.multimodal_hashing_supported
     malformed_context = FakeServicerContext()
 
     async def reject_malformed():
@@ -119,7 +118,6 @@ def test_image_capability_agrees_with_generate(vlm, input_kind):
     with pytest.raises(AbortError):
         asyncio.run(reject_malformed())
     assert malformed_context.abort_code == grpc.StatusCode.INVALID_ARGUMENT
-    assert vlm.input_processor.multimodal_hashing_supported is hashing_supported
     assert inference.active_request_count() == 0
 
     async def collect():

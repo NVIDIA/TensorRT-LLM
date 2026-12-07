@@ -610,10 +610,6 @@ class WhisperInputProcessor(InputProcessor):
         self.model_path = model_path
         self.config = config
         self.tokenizer = tokenizer
-        # No decoder-side placeholder tokens exist to hash against; skip the
-        # multimodal-hashing probe (the registry then always uses this
-        # processor directly).
-        self.multimodal_hashing_supported = False
         # WhisperProcessor = feature extractor (the reference log-mel
         # implementation) + tokenizer. Also consumed by accuracy evaluators
         # via `llm.input_processor.processor`.

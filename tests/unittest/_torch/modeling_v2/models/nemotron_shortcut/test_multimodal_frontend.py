@@ -116,7 +116,6 @@ def test_image_grid_and_rgb_compositing(processor: ShortcutInputProcessor) -> No
             {"prompt": "<nemo:img>", "multi_modal_data": {"image": [transparent, opaque]}},
             SamplingParams(),
         )
-    assert processor.multimodal_hashing_supported is True
     assert process(
         {"prompt": "<end>", "multi_modal_data": {"image": []}},
         SamplingParams(add_special_tokens=False),
