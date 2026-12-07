@@ -528,6 +528,39 @@ def test_out_of_memory_while_cloning_runs_eagerly(enabled, gated, monkeypatch):
     assert f._eager.calls == 1
 
 
+@pytest.mark.cpu_only
+def test_out_of_memory_after_a_partial_clone_frees_it(enabled, gated, monkeypatch):
+    backend = gated()
+    backend.release.set()
+    f = _make(backend, _sum3)
+    x, y, z = torch.arange(3.0), torch.ones(3), torch.zeros(3)
+    clone_arg, release_clone_bytes, eager = nbc._clone_arg, nbc._release_clone_bytes, f._eager
+    first_clone = []
+    seen = []
+
+    def clone_then_out_of_memory(t):
+        if first_clone:
+            raise torch.OutOfMemoryError("injected out of memory")
+        clone = clone_arg(t)
+        first_clone.append(weakref.ref(clone))
+        return clone
+
+    def release_after_free(nbytes):
+        seen.append(("release", first_clone[0]() is None))
+        release_clone_bytes(nbytes)
+
+    def eager_after_release(*args, **kwargs):
+        seen.append(("eager", first_clone[0]() is None, nbc._queued_clone_bytes))
+        return eager(*args, **kwargs)
+
+    monkeypatch.setattr(nbc, "_clone_arg", clone_then_out_of_memory)
+    monkeypatch.setattr(nbc, "_release_clone_bytes", release_after_free)
+    monkeypatch.setattr(f, "_eager", eager_after_release)
+
+    torch.testing.assert_close(f(x, y, z), _sum3(x, y, z))
+    assert seen == [("release", True), ("eager", True, 0)]
+
+
 def _enable_fusion(monkeypatch, fusion):
     # The flag is read at import time; turn it on for this function only, with no compiles
     # recorded by earlier tests.
@@ -667,10 +700,12 @@ def test_sampled_tokens_do_not_depend_on_the_default_generators():
     def sample():
         return fused_sample_from_logits(logits, *params, seed=seed, offset=offset)
 
-    torch.manual_seed(0)
-    reference = sample()
-    torch.manual_seed(1)
-    torch.testing.assert_close(sample(), reference)
-    torch.rand(rows, device="cuda")
-    torch.rand(rows)
-    torch.testing.assert_close(sample(), reference)
+    # Restores the default CPU and CUDA generators that the checks below reseed and advance.
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+        torch.manual_seed(0)
+        reference = sample()
+        torch.manual_seed(1)
+        torch.testing.assert_close(sample(), reference)
+        torch.rand(rows, device="cuda")
+        torch.rand(rows)
+        torch.testing.assert_close(sample(), reference)
