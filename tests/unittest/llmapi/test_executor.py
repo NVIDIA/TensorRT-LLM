@@ -284,8 +284,9 @@ def test_context_result_preserves_multimodal_spans() -> None:
     assert params.multimodal_input_layout is not None
     assert params.multimodal_input_layout.multimodal_embedding_lengths == [1, 1]
     assert params.multimodal_input_layout.special_token_offsets == [1]
-    for specials in ([0, 3], [3, 0]):
-        # Each item has one framing token and one embedding in either order.
+    for specials in ([0, 3], [3, 0], [0, 3, 0]):
+        # Each item has one framing token and one embedding. The offsets are a
+        # set, so their order and repeats do not matter.
         framed = GenerationRequest(
             prompt_token_ids=[7, 20, 7, 24, 7],
             sampling_params=SamplingParams(max_tokens=1),
@@ -461,11 +462,17 @@ def test_decode_keeps_its_identity_without_context_hashes():
     with patch.object(RequestOutput, "_from_generation_result"), \
             patch.object(SharedTensorContainer, "release_dict",
                          wraps=SharedTensorContainer.release_dict) as release:
-        # A rejected handoff leaves the caller's exports whole.
+        # A rejected handoff or request leaves the caller's exports whole.
         with pytest.raises(ValueError, match="processed prompt"):
             llm.generate_async(PreprocessedInputs(ids, media),
                                sampling,
                                disaggregated_params=stale)
+        llm._check_arguments.side_effect = ValueError("routed experts")
+        with pytest.raises(ValueError, match="routed experts"):
+            llm.generate_async(PreprocessedInputs(ids, media),
+                               sampling,
+                               disaggregated_params=params)
+        llm._check_arguments.side_effect = None
         release.assert_not_called()
         llm.generate_async(PreprocessedInputs(ids, media),
                            sampling,

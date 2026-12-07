@@ -1061,6 +1061,10 @@ class BaseLLM:
         if is_ctx_only:
             sampling_params.max_tokens = 1
             self._configure_bart_decoder_prefix(sampling_params)
+        if is_gen_only:
+            # Preprocessing releases the prepared exports that decode drops,
+            # so check first. The prompt length check skips these requests.
+            self._check_arguments(0, sampling_params, is_gen_only=True)
 
         prompt_embeds = None
         if isinstance(inputs,
@@ -1122,9 +1126,10 @@ class BaseLLM:
         arrival_time = steady_clock_now(
         ) if self.args.return_perf_metrics else None
 
-        self._check_arguments(len(prompt_token_ids),
-                              sampling_params,
-                              is_gen_only=is_gen_only)
+        if not is_gen_only:
+            self._check_arguments(len(prompt_token_ids),
+                                  sampling_params,
+                                  is_gen_only=False)
         if _postproc_params:
             _postproc_params.postproc_args.num_prompt_tokens = len(
                 prompt_token_ids)

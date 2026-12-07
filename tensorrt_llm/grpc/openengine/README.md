@@ -111,11 +111,13 @@ Compatible token-ID processors reuse prompt-validation tokens. Other processors
 retain their text-prompt path. For media requests, the context worker records
 the expanded prompt and the item identities in `KvSessionRef.attributes_struct`.
 Qwen vision processors also record their decode positions. Other processors
-write the record only when the request has item identities. A matching decode
-worker uses this state without loading the media, including when its KV cache
-has block reuse enabled. The record is limited to 2 MiB. If the entire record is
-absent or uses an unknown version, the legacy raw-prompt path must load the
-media to reconstruct the prompt and any model-specific positions.
+write the record only when the request has item identities. A record without
+decode positions uses version 2, so an older decode worker loads the media
+instead. A matching decode worker uses this state without loading the media,
+including when its KV cache has block reuse enabled. The record is limited to
+2 MiB. If the entire record is absent or uses an unknown version, the legacy
+raw-prompt path must load the media to reconstruct the prompt and any
+model-specific positions.
 
 Both workers must use matching model/tokenizer revisions and processor settings.
 Input, model, and processor-setting fingerprints detect mismatches; they do not

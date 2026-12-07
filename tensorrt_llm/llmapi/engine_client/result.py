@@ -1458,7 +1458,7 @@ class GenerationResult(GenerationResultBase):
                     # The offsets mark a set of positions; count them in order.
                     ends = np.cumsum(lengths)
                     embedding_lengths = np.diff(
-                        ends - np.searchsorted(np.sort(specials), ends),
+                        ends - np.searchsorted(np.unique(specials), ends),
                         prepend=0).tolist()
                 layout = MultimodalInputLayout(
                     prompt_token_ids=list(generation_request.prompt_token_ids),

@@ -6,6 +6,7 @@
 import asyncio
 import base64
 import gc
+import json
 import re
 import sys
 import threading
@@ -449,6 +450,8 @@ async def test_decode_uses_context_prompt_without_loading_media(image_llm, monke
     # Non-Qwen processors record decode preparation only for media with an item identity.
     prepared = PreprocessedInputs([1, 2, 3], MultimodalParams(MultimodalInput([[1] * 8], [1], [1])))
     payload = _decode_preparation(request, llm, {}, prepared)
+    # Without decode positions, an older decode worker loads the media instead.
+    assert json.loads(payload)["version"] == 2
     request.kv.session.session_id = "42"
     request.kv.session.attributes_struct.update(
         {"ctx_info_endpoint": "tcp://localhost:1234", _DECODE_PREPARATION_KEY: payload}
