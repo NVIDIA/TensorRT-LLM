@@ -9716,7 +9716,7 @@ def per_request_reuse_manager() -> KVCacheManagerV2:
         manager.shutdown()
 
 
-def _claimed_context_run(manager: KVCacheManagerV2, request: _ContextRequest, *, claim: bool):
+def _claimed_context_run(manager: KVCacheManagerV2, request: LlmRequest, *, claim: bool):
     """Run `request` with its cache claimed ahead on the host helper (driven on this thread) or
     created by prepare_context; return its reused tokens and the page indices of those blocks."""
     helper = manager.enable_host_helper(
@@ -9756,16 +9756,12 @@ def test_a_claimed_cache_reuses_and_maps_like_an_inline_one(per_request_reuse_ma
     prefix and fills the page-index row exactly as a cache prepare_context creates."""
     manager = per_request_reuse_manager
     prompt = list(range(1, 14))
-    first = _ContextRequest(1, prompt, len(prompt), "c1")
+    first = _make_context_request(1, prompt, "c1")
     _run_context(manager, first)
     manager.free_resources(first)
 
-    inline = _claimed_context_run(
-        manager, _ContextRequest(2, prompt, len(prompt), "c2"), claim=False
-    )
-    claimed = _claimed_context_run(
-        manager, _ContextRequest(3, prompt, len(prompt), "c3"), claim=True
-    )
+    inline = _claimed_context_run(manager, _make_context_request(2, prompt, "c2"), claim=False)
+    claimed = _claimed_context_run(manager, _make_context_request(3, prompt, "c3"), claim=True)
 
     assert inline[0] > 0
     assert claimed == inline

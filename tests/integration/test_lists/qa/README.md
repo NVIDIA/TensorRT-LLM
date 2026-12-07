@@ -97,7 +97,9 @@ to `tests/integration/test_lists/`. Coordinate that consumer update with this
 layout change. Consumers of the former text list must also parse the YAML launch
 parameters and generate temporary single-case text lists before invoking the runner.
 Do not pass this case list to `trt-test-db`; multi-node performance cases are listed in
-`qa/llm_perf_multinode.txt`.
+`qa/llm_perf_multinode.yml`. That file is not a `trt-test-db` list either: it holds
+blocks of `tests`, each with an optional `condition` that trtllm-ci evaluates (format
+in the file header).
 
 ### Performance Test Files
 - `llm_perf_full.yml` - Main performance test configuration
