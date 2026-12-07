@@ -4718,17 +4718,33 @@ class KvCacheCreator:
             return draft_kv_cache_config
         # The pool's whole capacity: the upper bound is the largest the C++
         # clamp's 32-bit argument takes after the manager's extra tokens.
+        upper_bound = 1 << 30
         target_tokens = int(
             kv_cache_manager.get_num_available_tokens(
-                token_num_upper_bound=(1 << 30)))
-        needed = draft_cost.slope * target_tokens + draft_cost.intercept
+                token_num_upper_bound=upper_bound))
+        # Hitting upper_bound means no full-attention pool bounded a single
+        # sequence (e.g., an all-SWA target); do not turn that sentinel into
+        # an unbounded draft budget.
+        if target_tokens <= 0 or target_tokens >= upper_bound:
+            return draft_kv_cache_config
+        # Under Helix CP, get_num_available_tokens returns global ledger tokens
+        # while _get_draft_cache_cost scales slope by cp_size (per rank-local
+        # target token); divide by cp_size so it is not applied twice.
+        cp_scale = (self._mapping.cp_size
+                    if self._mapping.has_cp_helix() else 1)
+        slope_bytes = (draft_cost.slope * target_tokens + cp_scale -
+                       1) // cp_scale
+        needed = slope_bytes + draft_cost.intercept
         budget = int(draft_kv_cache_config.max_gpu_total_bytes)
         if needed <= budget:
             return draft_kv_cache_config
+        per_token_str = (str(draft_cost.slope //
+                             cp_scale) if draft_cost.slope % cp_scale == 0 else
+                         f"{draft_cost.slope / cp_scale:.2f}")
         logger.info(
             f"Raising the draft KV cache GPU budget from {budget / GB:.3f} "
             f"GiB to {needed / GB:.3f} GiB to hold the target pool's "
-            f"{target_tokens} tokens ({draft_cost.slope} bytes/token + "
+            f"{target_tokens} tokens ({per_token_str} bytes/token + "
             f"{draft_cost.intercept} bytes fixed cost).")
         return draft_kv_cache_config.model_copy(
             update={"max_gpu_total_bytes": int(needed)})

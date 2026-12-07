@@ -145,7 +145,7 @@ def _make_creator(
             disk_cache_size=disk_cache_size,
             disk_cache_path=disk_cache_path,
         ),
-        mapping=Mock(cp_config={}),
+        mapping=Mock(cp_config={}, cp_size=1, has_cp_helix=Mock(return_value=False)),
         max_num_tokens=0,
         max_seq_len=1024,
         manager_cls=KVCacheManager,
@@ -831,6 +831,79 @@ class TestDraftBudgetCoversTheTargetPool:
             self._target(tokens), c._kv_cache_config, draft
         )
         assert kept is draft
+
+    def test_helix_cp_does_not_double_scale_draft_slope(self) -> None:
+        cp = 4
+        c = _make_creator(max_gpu_total_bytes=10 * GB)
+        c._mapping = Mapping(
+            world_size=cp,
+            rank=0,
+            tp_size=1,
+            cp_size=cp,
+            cp_config={"cp_type": CpType.HELIX},
+        )
+        # _get_draft_cache_cost multiplies the drafter's per-global-token slope by cp_size.
+        c._get_draft_cache_cost = Mock(return_value=CacheCost(slope=cp * 2317, intercept=4745216))
+        draft = KvCacheConfig(max_gpu_total_bytes=2317 * 792_574 + 4745216)
+        # get_num_available_tokens returns global ledger tokens under Helix.
+        grown = c._cover_target_tokens_with_draft_budget(
+            self._target(804_446), c._kv_cache_config, draft
+        )
+        assert grown.max_gpu_total_bytes == 2317 * 804_446 + 4745216
+
+    @pytest.mark.parametrize("tokens", [0, 1 << 30], ids=["empty", "unbounded-swa"])
+    def test_unbounded_or_empty_target_capacity_keeps_draft_budget(self, tokens: int) -> None:
+        c = _make_creator(max_gpu_total_bytes=10 * GB)
+        c._get_draft_cache_cost = Mock(return_value=CacheCost(slope=2317, intercept=0))
+        draft = KvCacheConfig(max_gpu_total_bytes=2317 * 800_000)
+        kept = c._cover_target_tokens_with_draft_budget(
+            self._target(tokens), c._kv_cache_config, draft
+        )
+        assert kept is draft
+
+    @pytest.mark.parametrize(
+        "target, draft",
+        [
+            (Mock(spec=KVCacheManager), KvCacheConfig(max_gpu_total_bytes=GB)),
+            (None, None),
+            (None, KvCacheConfig(max_gpu_total_bytes=0)),
+        ],
+        ids=["v1-manager", "no-draft-config", "zero-draft-budget"],
+    )
+    def test_non_v2_or_unset_draft_budget_is_noop(self, target, draft) -> None:
+        c = _make_creator(max_gpu_total_bytes=10 * GB)
+        c._get_draft_cache_cost = Mock()
+        mgr = self._target(900_000) if target is None else target
+        assert c._cover_target_tokens_with_draft_budget(mgr, c._kv_cache_config, draft) is draft
+        c._get_draft_cache_cost.assert_not_called()
+
+    @pytest.mark.parametrize("estimating", [False, True], ids=["build", "estimation"])
+    def test_build_managers_applies_raised_draft_budget_only_on_real_build(
+        self, estimating: bool
+    ) -> None:
+        c = _make_creator(
+            max_gpu_total_bytes=10 * GB,
+            total_kv_per_token=100,
+            target_kv_per_token=80,
+        )
+        c._fp8_ctx_mla_kv_len_cap = None
+        c._model_engine.model.model_config.is_encoder_decoder = False
+        c._needs_gpu_kv_cache_budget_split = Mock(return_value=True)
+        # Split gives draft 20% of 10 GiB = 2 GiB (107,374,182 tokens at slope=20).
+        # Built target holds more tokens than the split predicted.
+        target_tokens = 120_000_000
+        c._create_kv_cache_manager = Mock(return_value=self._target(target_tokens))
+        c._create_one_model_draft_kv_cache_manager = Mock(return_value=Mock())
+
+        c.build_managers({}, estimating_kv_cache=estimating)
+
+        draft_cfg = c._create_one_model_draft_kv_cache_manager.call_args.kwargs[
+            "kv_cache_config_override"
+        ]
+        if estimating:
+            assert draft_cfg.max_gpu_total_bytes == 10 * GB
+        else:
+            assert draft_cfg.max_gpu_total_bytes == 20 * target_tokens
 
 
 class TestSplitHostCacheBudgetForDraft:
