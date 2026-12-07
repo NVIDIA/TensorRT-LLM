@@ -53,6 +53,7 @@ _bolt_stage_llvm() {
     esac
 
     local base="${GITHUB_MIRROR:-https://github.com}"
+    base="${base%/}"
     local tb="LLVM-${LLVM_BOLT_VERSION}-Linux-${arch}.tar.xz"
     local release="llvm/llvm-project/releases/download/llvmorg-${LLVM_BOLT_VERSION}/${tb}"
     # "<curl retries> <url>" per source, in order. A mirror gets a short retry
