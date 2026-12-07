@@ -199,6 +199,34 @@ def test_the_angle_table_is_the_rotary_entrys_table(grid):
 
 
 @pytest.mark.cpu_only
+def test_apply_vision_rope_2d_packed_qk_rotates_qk_in_place_and_leaves_v_untouched():
+    """`_apply_vision_rope_2d_packed_qk` rotates the q|k prefix in place in fp32 and leaves v
+    bitwise untouched."""
+    grid = [(1, 4, 6)]
+    rows, heads, head_dim = 24, 16, 72
+    half = head_dim // 2
+    cos, sin = V._rope_tables(grid, 2, V.VISION_ROPE_THETA, head_dim, "cpu")
+    g = torch.Generator().manual_seed(0)
+    qkv = torch.randn(rows, 3 * heads, head_dim, generator=g, dtype=torch.bfloat16)
+    v_before = qkv[:, 2 * heads :].clone()
+    qk_ref = qkv[:, : 2 * heads].to(torch.float64)
+    c64 = cos[:, None, :].to(torch.float64)
+    s64 = sin[:, None, :].to(torch.float64)
+    expected = torch.cat(
+        (
+            qk_ref[..., :half] * c64 - qk_ref[..., half:] * s64,
+            qk_ref[..., :half] * s64 + qk_ref[..., half:] * c64,
+        ),
+        dim=-1,
+    ).to(torch.bfloat16)
+
+    out = V._apply_vision_rope_2d_packed_qk(qkv[:, : 2 * heads], cos, sin)
+    assert out.data_ptr() == qkv.data_ptr()
+    assert torch.equal(qkv[:, 2 * heads :], v_before)
+    assert torch.allclose(qkv[:, : 2 * heads].float(), expected.float(), atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.cpu_only
 def test_calls_are_whole_frames_under_the_ceiling():
     assert V._frame_calls([(5, 4, 4)], 32) == [[(2, 4, 4)], [(2, 4, 4)], [(1, 4, 4)]]
     grid = [(1, 8, 4), (3, 4, 4), (1, 2, 2)]

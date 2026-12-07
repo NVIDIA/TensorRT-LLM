@@ -80,9 +80,8 @@ _SHORT = [
     'def fibonacci(n):\n    """Return the n-th Fibonacci number."""\n    if n < 2:\n',
     "Translate to German: The weather is nice today, so we are going to the park after lunch.",
     "List three prime numbers greater than one hundred and explain how you checked each one:",
-    "In 1969, Apollo 11 landed on the Moon. Neil Armstrong and Buzz Aldrin walked on the "
-    "surface while Michael Collins stayed in orbit. Describe what happened next in two "
-    "sentences.",
+    "Water boils at 100 degrees Celsius at sea level and freezes at 0 degrees Celsius. "
+    "Explain why the boiling point drops at high altitude in two sentences.",
 ]
 
 

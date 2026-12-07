@@ -32,9 +32,6 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.norm.layer_norm import
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.vision.patch_embed_conv3d import (
     patch_embed_conv3d,
 )
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen4_35b_a3b_bf16__sm_103__tp1.ops.attention.vision_rope_2d_packed_qk import (  # noqa: E501
-    vision_rope_2d_packed_qk,
-)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen4_35b_a3b_bf16__sm_103__tp1.ops.gemm.cublas_mm__r2 import (  # noqa: E501
     cublas_mm,
 )
@@ -89,7 +86,7 @@ _VISION_CALL_CONSTANTS = dict(
     beam_width=1,
     mask_type=_VISION_MASK_PADDING,
     q_scaling=1.0,
-    # Rotation is applied before the op (`vision_rope_2d_packed_qk`); rope_* inert.
+    # Rotation is applied before the op (`_apply_vision_rope_2d_packed_qk`); rope_* inert.
     position_embedding_type=0,
     rotary_inv_freq=None,
     rotary_cos_sin=None,
@@ -287,7 +284,7 @@ def _rope_tables(
     grid: list[tuple[int, int, int]], merge: int, theta: float, head_dim: int, device
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The 2-D rotary's per-row fp32 `cos` / `sin`, `[rows, head_dim // 2]` each and
-    contiguous: the height angles, then the width angles, as `vision_rope_2d_packed_qk`
+    contiguous: the height angles, then the width angles, as `_apply_vision_rope_2d_packed_qk`
     takes them. Built once per tower call and shared by every block.
 
     Each axis owns half of the `head_dim // 2` rotation pairs. The angles are formed in
@@ -298,6 +295,22 @@ def _rope_tables(
     pos = _merge_order_positions(grid, merge).to(torch.float64)
     angles = (pos[:, :, None] * inv_freq).flatten(1).to(device=device, dtype=torch.float32)
     return angles.cos().contiguous(), angles.sin().contiguous()
+
+
+def _apply_vision_rope_2d_packed_qk(
+    qk: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
+    """Apply NeoX half-split 2-D rotary in place to `qk` (`[rows, 2 * heads, head_dim]`),
+    a view over the q|k prefix of packed qkv; `cos` and `sin` are fp32 `[rows, head_dim // 2]`.
+    Computed in fp32 and rounded once on write back to `qk.dtype`."""
+    half = qk.shape[-1] // 2
+    x0 = qk[..., :half].to(torch.float32)
+    x1 = qk[..., half:].to(torch.float32)
+    c = cos[:, None, :]
+    s = sin[:, None, :]
+    qk[..., :half] = (x0 * c - x1 * s).to(qk.dtype)
+    qk[..., half:] = (x0 * s + x1 * c).to(qk.dtype)
+    return qk
 
 
 class VisionTower:
@@ -348,8 +361,8 @@ class VisionTower:
 
     def warm_up(self) -> None:
         """Run the tower once per `WARM_UP_GRIDS` grid on zero pixels, so every JIT kernel it
-        launches is compiled at load rather than on the first media request. The rope and
-        position-embedding kernels take the grid as unspecialized ints; the layer norm's row
+        launches is compiled at load rather than on the first media request. The
+        position-embedding kernel takes the grid as unspecialized ints; the layer norm's row
         count is specialized only on divisibility by 16, and the two grids cover both."""
         device = self._w.pos.device
         for grid in WARM_UP_GRIDS:
@@ -437,7 +450,7 @@ class VisionTower:
             qkv = cublas_mm(layer_norm(h, B.n1_w, B.n1_b, VISION_NORM_EPS), B.qkv, B.qkv_b)
             # The q|k prefix of each packed row, rotated in place; v is never addressed.
             qkv_heads = torch.reshape(qkv, [num_patches, 3 * self.heads, self.head_dim])
-            vision_rope_2d_packed_qk(qkv_heads[:, : 2 * self.heads], cos, sin)
+            _apply_vision_rope_2d_packed_qk(qkv_heads[:, : 2 * self.heads], cos, sin)
             attn_out = thop_attention(
                 q=qkv,
                 output=attn_out,
