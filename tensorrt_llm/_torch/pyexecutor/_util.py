@@ -4552,9 +4552,11 @@ class KvCacheCreator:
         model_codec = runtime_hooks_of(self._model_engine.model).cold_page_codec
         if config is None and model_codec is not None:
             # The model's own codec (RuntimeHooks.cold_page_codec), built once like the
-            # configured cold-page provider.
+            # configured cold-page provider against the unstripped config so estimation's
+            # stripped offload budgets do not suppress a tier-dependent codec factory.
             if not self._cold_page_codec_provider_built:
-                self._cold_page_codec_provider = model_codec(kv_cache_config)
+                self._cold_page_codec_provider = model_codec(
+                    self._kv_cache_config)
                 self._cold_page_codec_provider_built = True
             return self._cold_page_codec_provider
         if config is None or config.algorithm != "quantization_for_cold_page":
@@ -5111,6 +5113,8 @@ def _create_kv_cache_manager(
             config,
             spec_config=spec_config,
             quant_config=quant_config,
+            ssm_state_pool_geometry=getattr(_model_config,
+                                            "ssm_state_pool_geometry", None),
         )
         mamba_layer_mask, full_attention_layer_mask = (
             _get_mamba_cache_layer_masks(

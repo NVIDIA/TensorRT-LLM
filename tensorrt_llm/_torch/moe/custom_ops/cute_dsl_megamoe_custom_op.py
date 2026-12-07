@@ -33,6 +33,7 @@ touching the MoE backend.
 
 from __future__ import annotations
 
+import ast
 import copy
 import dataclasses
 import functools
@@ -287,6 +288,11 @@ def _megamoe_tuning_op_name(helper_expert_count: int) -> str:
         f"{base}:profile_v3:load_balance={int(load_balance)}:alpha={alpha!r}"
         f":ready={','.join(granularities)}"
     )
+
+
+@functools.lru_cache(maxsize=32)
+def _parse_precomputed_tactic(tactic: str) -> Tuple:
+    return ast.literal_eval(tactic)
 
 
 def _unpack_tactic(tactic: Tuple) -> Tuple:
@@ -4016,6 +4022,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
         # The forward's live-row word (int32[1], moe/live_rows.py) bounding the fused shared expert's rows; None keeps
         # every row of shared_num_tokens.
         shared_live_row_word: Optional[torch.Tensor] = None,
+        precomputed_tactic: Optional[str] = None,
     ) -> None:
         """Run the fused MegaMoE CuteDSL NVFP4 kernel.
 
@@ -4023,7 +4030,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
         backend in ``mega_moe_cute_dsl.py``). ``tactic_autotune=True``
         (``MEGAMOE_TACTIC_AUTOTUNE=1`` bench opt-in) picks the tactic via
         AutoTuner per call; the default selects an architecture- and
-        problem-specific tactic without profiling.
+        problem-specific tactic without profiling. Pass ``precomputed_tactic``
+        as ``repr(tactic)`` to use the same explicit tactic supplied when sizing
+        the workspace. An explicit tactic and autotuning are mutually exclusive.
 
         ``shared_workspace`` MUST be a symmetric-heap tensor for
         ``world_size > 1`` (use :class:`MegaMoeSymmMemProvider`); a
@@ -4054,6 +4063,11 @@ if IS_MEGAMOE_OP_AVAILABLE:
         generic kernel on the same allocation with the default tactic.
         Localized runs have no fallback tactic.
         """
+        if precomputed_tactic is not None and tactic_autotune:
+            raise ValueError(
+                "MegaMoE precomputed_tactic and tactic_autotune are mutually exclusive"
+            )
+
         sm_version = get_sm_version()
         if sm_version not in (100, 103, 107):
             raise RuntimeError(
@@ -4146,12 +4160,14 @@ if IS_MEGAMOE_OP_AVAILABLE:
             # Opt-OUT (default; serving never opts in): skip the AutoTuner.
             # ``choose_one`` is NOT a safe no-op -- in tuning mode a cache miss
             # materializes the multi-GiB scratch and MERGE-sweeps every
-            # candidates. tactic=-1 guarantees deterministic default selection
+            # candidates. Use the precomputed tactic or deterministic default
             # with no tuning collectives, even inside a global autotune().
             try:
                 runner(
                     inputs,
-                    tactic=-1,
+                    tactic=-1
+                    if precomputed_tactic is None
+                    else _parse_precomputed_tactic(precomputed_tactic),
                     peer_offsets=peer_offsets,
                     shared_workspace=shared_workspace,
                     shared_num_tokens=shared_num_tokens,
@@ -4300,5 +4316,6 @@ if IS_MEGAMOE_OP_AVAILABLE:
         ugpu_weight_layout: str = "none",
         hot_expert_weight_ready_generation_tensor: Optional[torch.Tensor] = None,
         shared_live_row_word: Optional[torch.Tensor] = None,
+        precomputed_tactic: Optional[str] = None,
     ) -> None:
         return None
