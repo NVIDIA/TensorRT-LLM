@@ -78,6 +78,7 @@ class DeviceMemory(NamedTuple):
 
     @classmethod
     def read(cls) -> DeviceMemory:
+        """Read the device memory without emptying the PyTorch caching allocator."""
         return cls(
             torch.cuda.memory_allocated(),
             torch.cuda.memory_reserved(),

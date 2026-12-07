@@ -870,10 +870,10 @@ class RankFailureRecovery:
         if self._record != record:
             raise _MembershipRestarted
         started_s = time.perf_counter()
-        memory_before = DeviceMemory.read()
         balancer = _moe_load_balancer_of(self._executor)
         # The plan, the KV cache shrink and the restore read and change the spare slots' memory.
         self._memory.wait_for_release()
+        memory_before = DeviceMemory.read()
         plan, loaded_experts = None, 0
         if balancer is not None:
             plan, loaded_experts = self._plan_expert_restore(record, own_slots, balancer)

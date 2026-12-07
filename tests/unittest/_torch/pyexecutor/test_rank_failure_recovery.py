@@ -99,8 +99,12 @@ TIMEOUT_S = 5.0
 
 
 @pytest.fixture(autouse=True)
-def _no_cuda_synchronize(monkeypatch):
+def _no_cuda_device(monkeypatch):
+    """Stand in for the device calls that every restore and release makes, so no GPU is needed."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (FREE_BYTES, 1 << 40))
 
 
 @pytest.fixture(autouse=True)
