@@ -1054,7 +1054,7 @@ def test_cold_page_codec_receives_unstripped_kv_cache_config(monkeypatch):
     unstripped = SimpleNamespace(host_cache_size=1 << 20)
     stripped = SimpleNamespace(host_cache_size=None)
     creator._kv_cache_config = unstripped
-    creator._kv_cache_compression_config = None
+    creator._llm_args = SimpleNamespace(kv_cache_compression_config=None)
     creator._cold_page_codec_provider = None
     creator._cold_page_codec_provider_built = False
     creator._model_engine = SimpleNamespace(
