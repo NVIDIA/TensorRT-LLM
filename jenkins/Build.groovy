@@ -99,11 +99,14 @@ BOLT_CONSUME_TRIPLES = ""
 // turns it on, for builds whose wheel reaches the tests only inside the tarball.
 STORED_WHEEL_ENABLED = false
 
-// The image's /bin/sh runs bash with the image's start-up scripts (BASH_ENV) unless
-// _CUDA_COMPAT_STATUS is set, and on build pods those scripts leave it unset, so each
-// of the thousands of commands ninja runs through /bin/sh would repeat them. A build
-// command that starts with this runs in a shell that has been through the scripts
-// once; its child shells start as dash and inherit the environment they prepared.
+// In the CUDA base image, /bin/sh is the image's sh-wrap: it execs dash when
+// _CUDA_COMPAT_STATUS is set, and otherwise bash with the start-up scripts in BASH_ENV
+// (/etc/bash.bashrc, which sources docker/common/sh_env_wrapper.sh). On build pods,
+// which have no GPU, those scripts leave the variable unset, so each of the thousands
+// of commands ninja runs through /bin/sh would repeat them. A build command that starts
+// with this runs in a shell that has been through the scripts once; its child shells
+// start as dash and inherit the environment they prepared. This can go once the
+// image's shell init exports the variable on hosts without a GPU as well.
 @Field
 def SKIP_CHILD_SHELL_INIT = "export _CUDA_COMPAT_STATUS='skipped on build pods'"
 

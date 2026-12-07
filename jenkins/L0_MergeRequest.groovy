@@ -427,14 +427,15 @@ globalVars[BOLT_CONSUME_BUILD] = resolveBoltConsume(
         gitlabParamsFromBot.get(BOLT_CONSUME, false).toString() == "true"),
     globalVars[TARGET_BRANCH],
     globalVars[BOLT_PUBLISH_VARIANT])
-// Pre-merge builds pack the wheel without compression. That wheel reaches the test
-// stages only inside the build tarball, which is compressed as a whole, so deflating
-// the wheel as well only slows the build. Wheels that leave the pipeline keep the
-// default: post-merge and nightly-release builds are consumed by later jobs, and an
-// image build installs the wheel into the image.
-globalVars[STORED_WHEEL_BUILD] = !imageBuildRequested && !GEN_POST_MERGE_BUILDS_ONLY &&
-    !(env.JOB_NAME ==~ /.*PostMerge.*/) && !(env.JOB_NAME ==~ /.*BuildDockerImageSanityTest.*/) &&
-    runMode != "nightly_release"
+// Builds for bot-triggered GitHub PR runs pack the wheel without compression. That
+// wheel reaches the test stages only inside the build tarball, which is compressed as
+// a whole, so deflating the wheel as well only slows the build. This is opt-in, so
+// every other run type -- post-merge, nightly release, image builds and any type added
+// later -- keeps the default for a wheel that may leave the pipeline. A PR run that
+// requests an image build keeps it too, because the image installs the wheel.
+globalVars[STORED_WHEEL_BUILD] = globalVars[GITHUB_PR_API_URL] ?
+    (!imageBuildRequested && !isBoltReleasePipeline() &&
+        !(env.JOB_NAME ==~ /.*BuildDockerImageSanityTest.*/)) : false
 if (runMode == "nightly_release") {
     globalVars[TRTLLM_VERSION_OVERRIDE] = params.version
 }
