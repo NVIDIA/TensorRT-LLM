@@ -15,11 +15,13 @@ from typing import Callable, Optional, Sequence
 
 import numpy as np
 import torch
+import triton  # pyrefly: ignore[missing-import]
+import triton.language as tl
 
-from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
+from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, prefer_pinned
 from tensorrt_llm.logger import logger
 
-#: Hot key bytes converted per launch group; bounds the transient GPU memory of a call (about 15x this).
+#: Hot key bytes converted per launch group; bounds the transient GPU memory of a call.
 CHUNK_MB_ENV = "TRTLLM_KV_CACHE_LEVELS_CODEC_CHUNK_MB"
 
 LATENT_DIM = 576
@@ -128,6 +130,116 @@ def encode_dsv4_records(rows: torch.Tensor) -> torch.Tensor:
     """FP8 compressed rows ``[rows, 512]`` uint8 -> NVFP4 records ``[rows, 288]`` uint8 (packed, then scales)."""
     packed, scales = quantize_fp8_rows(rows)
     return torch.cat([packed, scales], dim=1)
+
+
+@triton.jit
+def _copy_regions_parallel_kernel(
+    hot_bases_ptr,
+    hot_slot_bytes_ptr,
+    cold_offsets_ptr,
+    region_bytes_ptr,
+    cold_base_ptr,
+    cold_page_bytes,
+    cold_index_ptr,
+    hot_index_ptr,
+    ENCODE: tl.constexpr,
+    BLOCK_B: tl.constexpr,
+):
+    """Copy all regions across all pages in parallel: grid = (num_pages, num_regions, cdiv(max_bytes, BLOCK_B))."""
+    page_i = tl.program_id(0)
+    reg_i = tl.program_id(1)
+    tile_i = tl.program_id(2)
+
+    nbytes = tl.load(region_bytes_ptr + reg_i)
+    offs = tile_i * BLOCK_B + tl.arange(0, BLOCK_B)
+    mask = offs < nbytes
+    if tile_i * BLOCK_B < nbytes:
+        hot_base = tl.load(hot_bases_ptr + reg_i)
+        hot_slot_bytes = tl.load(hot_slot_bytes_ptr + reg_i)
+        cold_off = tl.load(cold_offsets_ptr + reg_i)
+        c_slot = tl.load(cold_index_ptr + page_i).to(tl.int64)
+        h_slot = tl.load(hot_index_ptr + page_i).to(tl.int64)
+        hot_ptr = (hot_base + h_slot * hot_slot_bytes).to(tl.pointer_type(tl.uint8))
+        cold_ptr = cold_base_ptr + c_slot * cold_page_bytes + cold_off
+        if ENCODE:
+            tl.store(cold_ptr + offs, tl.load(hot_ptr + offs, mask=mask), mask=mask)
+        else:
+            tl.store(hot_ptr + offs, tl.load(cold_ptr + offs, mask=mask), mask=mask)
+
+
+@triton.jit
+def _pack_records_to_cold_kernel(
+    packed_ptr,
+    scales_ptr,
+    hot_rows_ptr,
+    cold_base_ptr,
+    cold_index_ptr,
+    cold_page_bytes,
+    cold_region_offset,
+    rows_per_page,
+    NOPE_DIM_C: tl.constexpr,
+    ROPE_DIM_C: tl.constexpr,
+    RECORD_BYTES_C: tl.constexpr,
+    ROPE_OFFSET_C: tl.constexpr,
+    SCALE_OFFSET_C: tl.constexpr,
+    SWIZZLED_SCALES: tl.constexpr,
+):
+    """Fused post-fp4_quantize pack directly into cold pages: masks zero-scale packed nibbles, copies raw FP8 RoPE
+    (when ROPE_DIM_C > 0), and writes swizzled or linear E4M3 scales without intermediate record allocations."""
+    ROW_DIM_C: tl.constexpr = NOPE_DIM_C + ROPE_DIM_C
+    PACKED_BYTES: tl.constexpr = NOPE_DIM_C // 2
+    NUM_SCALES: tl.constexpr = NOPE_DIM_C // 16
+
+    row_i = tl.program_id(0)
+    page_i = row_i // rows_per_page
+    in_page_row = row_i - page_i * rows_per_page
+    c_slot = tl.load(cold_index_ptr + page_i).to(tl.int64)
+    dst_rec = (
+        cold_base_ptr
+        + c_slot * cold_page_bytes
+        + cold_region_offset
+        + in_page_row.to(tl.int64) * RECORD_BYTES_C
+    )
+
+    p_offs = tl.arange(0, PACKED_BYTES)
+    s_offs = tl.arange(0, NUM_SCALES)
+    scales = tl.load(scales_ptr + row_i.to(tl.int64) * NUM_SCALES + s_offs)
+    p_scales = tl.load(scales_ptr + row_i.to(tl.int64) * NUM_SCALES + (p_offs // 8))
+    packed = tl.load(packed_ptr + row_i.to(tl.int64) * PACKED_BYTES + p_offs)
+    packed = tl.where(p_scales == 0, packed & 0x88, packed)
+    tl.store(dst_rec + p_offs, packed)
+
+    if ROPE_DIM_C > 0:
+        r_offs = tl.arange(0, ROPE_DIM_C)
+        rope = tl.load(hot_rows_ptr + row_i.to(tl.int64) * ROW_DIM_C + NOPE_DIM_C + r_offs)
+        tl.store(dst_rec + ROPE_OFFSET_C + r_offs, rope)
+
+    if SWIZZLED_SCALES:
+        dst_s_offs = SCALE_OFFSET_C + 8 * (s_offs & 3) + (s_offs >> 2)
+    else:
+        dst_s_offs = SCALE_OFFSET_C + s_offs
+    tl.store(dst_rec + dst_s_offs, scales)
+
+
+@triton.jit
+def _zero_cold_tail_kernel(
+    cold_base_ptr,
+    cold_index_ptr,
+    cold_page_bytes,
+    used_bytes,
+    tail_bytes,
+    BLOCK_B: tl.constexpr,
+):
+    page_i = tl.program_id(0)
+    tile_i = tl.program_id(1)
+    offs = tile_i * BLOCK_B + tl.arange(0, BLOCK_B)
+    mask = offs < tail_bytes
+    c_slot = tl.load(cold_index_ptr + page_i).to(tl.int64)
+    tl.store(
+        cold_base_ptr + c_slot * cold_page_bytes + used_bytes + offs,
+        tl.zeros((BLOCK_B,), dtype=tl.uint8),
+        mask=mask,
+    )
 
 
 def decode_dsv4_records(record: torch.Tensor) -> torch.Tensor:
@@ -356,12 +468,74 @@ class ColdPageCodecProvider:
 
     def __init__(self, chunk_bytes: Optional[int] = None) -> None:
         if chunk_bytes is None:
-            chunk_bytes = int(os.environ.get(CHUNK_MB_ENV, "8")) << 20
+            chunk_bytes = int(os.environ.get(CHUNK_MB_ENV, "64")) << 20
         self.chunk_bytes = max(int(chunk_bytes), 1)
         #: One state per codec created, newest last; a reader finds its manager's page layouts here.
         self.states: list = []
         self._views: dict[tuple[int, int], torch.Tensor] = {}
         self._streams: dict[int, torch.cuda.Stream] = {}
+        self._pinned_indices: Optional[torch.Tensor] = None
+        self._region_descs: dict[tuple[int, torch.device], tuple] = {}
+
+    def _upload_indices(
+        self, cold_pages: np.ndarray, hot_slots: np.ndarray, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Upload (cold_pages, hot_slots) asynchronously through a reusable pinned host buffer."""
+        n = len(cold_pages)
+        buf = self._pinned_indices
+        if buf is None or buf.shape[1] < n:
+            buf = torch.empty((2, max(n, 256)), dtype=torch.int64, pin_memory=prefer_pinned())
+            self._pinned_indices = buf
+        view = buf[:, :n]
+        view[0].copy_(torch.from_numpy(cold_pages))
+        view[1].copy_(torch.from_numpy(hot_slots))
+        dev = view.to(device, non_blocking=True)
+        return dev[0], dev[1]
+
+    def _copy_regions_parallel(
+        self,
+        regions: Sequence[object],
+        cache_key: int,
+        cold_u8: torch.Tensor,
+        cold_page_bytes: int,
+        cold_index: torch.Tensor,
+        hot_index: torch.Tensor,
+        encode: bool,
+    ) -> None:
+        if not regions:
+            return
+        device = cold_u8.device
+        desc = self._region_descs.get((cache_key, device))
+        if desc is None:
+            hot_bases = torch.tensor([r.base for r in regions], dtype=torch.int64, device=device)
+            hot_slots = torch.tensor(
+                [r.slot_bytes for r in regions], dtype=torch.int64, device=device
+            )
+            cold_offs = torch.tensor(
+                [r.cold_offset for r in regions], dtype=torch.int64, device=device
+            )
+            nbytes_list = [int(getattr(r, "hot_bytes", getattr(r, "nbytes", 0))) for r in regions]
+            reg_bytes = torch.tensor(nbytes_list, dtype=torch.int64, device=device)
+            desc = (hot_bases, hot_slots, cold_offs, reg_bytes, max(nbytes_list))
+            self._region_descs[(cache_key, device)] = desc
+        hot_bases, hot_slots, cold_offs, reg_bytes, max_bytes = desc
+        if max_bytes <= 0:
+            return
+        block_b = 1024
+        grid = (int(cold_index.shape[0]), len(regions), triton.cdiv(max_bytes, block_b))
+        _copy_regions_parallel_kernel[grid](
+            hot_bases,
+            hot_slots,
+            cold_offs,
+            reg_bytes,
+            cold_u8,
+            cold_page_bytes,
+            cold_index,
+            hot_index,
+            ENCODE=encode,
+            BLOCK_B=block_b,
+            num_warps=4,
+        )
 
     def _create(self, state: object) -> object:
         from tensorrt_llm.bindings.internal import kv_cache_compression as native
@@ -529,27 +703,70 @@ class CacheLevelsRecordCodecProvider(ColdPageCodecProvider):
         cold = convert_to_torch_tensor(
             TensorWrapper(cold_base, torch.uint8, [num_cold, layout.cold_page_bytes])
         )
-        all_cold = torch.from_numpy(cold_pages).to(cold.device)
-        all_hot = torch.from_numpy(hot_slots).to(cold.device)
+        all_cold, all_hot = self._upload_indices(cold_pages, hot_slots, cold.device)
+        rope_dim = fmt.row_dim - NOPE_DIM
+        swizzled = fmt.name == "fp8rope"
+        rope_offset = RECORD_ROPE_OFFSET if swizzled else DSV4_SCALE_OFFSET
+        scale_offset = RECORD_SCALE_OFFSET if swizzled else DSV4_SCALE_OFFSET
         for start in range(0, len(cold_pages), chunk_pages):
             cold_index = all_cold[start : start + chunk_pages]
             hot_index = all_hot[start : start + chunk_pages]
-            count = cold_index.shape[0]
+            count = int(cold_index.shape[0])
             for region in layout.record_regions:
                 hot_run = self._view(region.base, region.slot_bytes, num_hot)[:, : region.hot_bytes]
-                cold_run = cold[:, region.cold_offset : region.cold_offset + region.cold_bytes]
                 if encode:
-                    records = fmt.encode(hot_run[hot_index].view(-1, fmt.row_dim))
-                    cold_run[cold_index] = records.view(count, -1)
+                    hot_rows = hot_run[hot_index].view(-1, fmt.row_dim)
+                    nope_rows = hot_rows[:, :NOPE_DIM].contiguous() if rope_dim > 0 else hot_rows
+                    clean = nope_rows.masked_fill(
+                        (nope_rows == 0x80) | ((nope_rows & 0x7F) == 0x7F), 0
+                    )
+                    packed, scales = torch.ops.trtllm.fp4_quantize(
+                        clean.view(torch.float8_e4m3fn).to(torch.bfloat16),
+                        _unit_scale(clean.device),
+                        16,
+                        False,
+                        False,
+                    )
+                    rows_per_page = region.hot_bytes // fmt.row_dim
+                    total_rows = count * rows_per_page
+                    _pack_records_to_cold_kernel[(total_rows,)](
+                        packed.view(torch.uint8),
+                        scales.view(torch.uint8),
+                        hot_rows,
+                        cold,
+                        cold_index,
+                        layout.cold_page_bytes,
+                        region.cold_offset,
+                        rows_per_page,
+                        NOPE_DIM_C=NOPE_DIM,
+                        ROPE_DIM_C=rope_dim,
+                        RECORD_BYTES_C=fmt.record_bytes,
+                        ROPE_OFFSET_C=rope_offset,
+                        SCALE_OFFSET_C=scale_offset,
+                        SWIZZLED_SCALES=swizzled,
+                        num_warps=4,
+                    )
                 else:
+                    cold_run = cold[:, region.cold_offset : region.cold_offset + region.cold_bytes]
                     rows = fmt.decode(cold_run[cold_index].view(-1, fmt.record_bytes))
                     hot_run[hot_index] = rows.view(count, -1)
-            for region in layout.other_regions:
-                hot_run = self._view(region.base, region.slot_bytes, num_hot)[:, : region.hot_bytes]
-                cold_run = cold[:, region.cold_offset : region.cold_offset + region.cold_bytes]
-                if encode:
-                    cold_run[cold_index] = hot_run[hot_index]
-                else:
-                    hot_run[hot_index] = cold_run[cold_index]
+            self._copy_regions_parallel(
+                layout.other_regions,
+                id(layout),
+                cold,
+                layout.cold_page_bytes,
+                cold_index,
+                hot_index,
+                encode,
+            )
             if encode and layout.used_bytes < layout.cold_page_bytes:
-                cold[:, layout.used_bytes :][cold_index] = 0
+                tail_bytes = layout.cold_page_bytes - layout.used_bytes
+                _zero_cold_tail_kernel[(count, triton.cdiv(tail_bytes, 1024))](
+                    cold,
+                    cold_index,
+                    layout.cold_page_bytes,
+                    layout.used_bytes,
+                    tail_bytes,
+                    BLOCK_B=1024,
+                    num_warps=2,
+                )
