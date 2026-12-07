@@ -57,7 +57,7 @@ def serve_env(tmp_path) -> Iterator[ServeTestEnv]:
 def _client(env: ServeTestEnv, enabled: bool = True):
     """Return (server, client) for a fake LLM server."""
     server = env.build_openai_server(AggConfig(enable_prompt_embeds=enabled, hidden_size=HIDDEN))
-    return server, env.client(server.app)
+    return server, env.client(server.app, lifespan=False)
 
 
 def _completion(client, **body: Any):
@@ -308,7 +308,7 @@ def test_chat_part_with_image_rejected(serve_env: ServeTestEnv) -> None:
     content = [_part(torch.zeros(2, HIDDEN)), image]
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        with serve_env.client(server.app) as client:
+        with serve_env.client(server.app, lifespan=False) as client:
             response = _chat(client, [{"role": "user", "content": content}])
         gc.collect()
     assert response.status_code == 400
@@ -365,7 +365,7 @@ def test_harmony_refuses_parts(serve_env: ServeTestEnv) -> None:
         AggConfig(model_type="gpt_oss", enable_prompt_embeds=True)
     )
     messages = [{"role": "user", "content": [_part(torch.zeros(2, 4))]}]
-    with serve_env.client(server.app) as client:
+    with serve_env.client(server.app, lifespan=False) as client:
         response = _chat(client, messages)
         assert response.status_code == 400
         assert "harmony" in response.json()["message"]
@@ -408,13 +408,31 @@ def test_harmony_refuses_parts_in_tool_messages(
         body = body.replace('"prompt_embeds"', '"prompt_\\u0065mbeds"')
         assert '"prompt_embeds"' not in body
     body = body.encode("utf-16" if encoding == "utf-16" else "utf-8")
-    with serve_env.client(server.app) as client:
+    with serve_env.client(server.app, lifespan=False) as client:
         response = client.post(
             "/v1/chat/completions", content=body, headers={"content-type": "application/json"}
         )
     assert response.status_code == 400
     assert "prompt_embeds" in response.json()["message"]
     assert server.generator.generate_calls == []
+
+
+def test_chat_part_in_tool_message(serve_env: ServeTestEnv) -> None:
+    """A tool message with tool_call_id validates lazily; its part is still accepted."""
+    server, client = _client(serve_env)
+    rows = torch.ones(2, HIDDEN)
+    call = {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+    messages = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "c1", "content": [_part(rows)]},
+    ]
+    with client:
+        response = _chat(client, messages)
+    assert response.status_code == 200, response.text
+    (call,) = server.generator.generate_calls
+    assert torch.equal(call.inputs["prompt_embeds"].embeds, rows)
+    assert len(call.inputs["prompt_embeds"].positions) == 2
 
 
 def _sentencepiece_tokenizer() -> Any:
