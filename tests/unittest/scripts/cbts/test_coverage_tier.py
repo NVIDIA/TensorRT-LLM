@@ -122,7 +122,7 @@ def test_main_does_not_force_dropped_multi_gpu_back_to_baseline(
     test_db = tmp_path / "test-db"
     test_db.mkdir()
     (test_db / "sample.yml").write_text("sample: []\n")
-    stage_config = tmp_path / "test_stage_configs.json"
+    stage_config = tmp_path / "stage_configs.json"
     stage_config.touch()
     input_path = tmp_path / "input.json"
     input_path.write_text(json.dumps({"changed_files": ["tensorrt_llm/example.py"]}))

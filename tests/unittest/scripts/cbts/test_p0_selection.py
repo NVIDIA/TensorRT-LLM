@@ -487,7 +487,9 @@ def test_h3_v2_quality_changes_select_only_importing_l0_tests(changed, expected)
 
 def _visualgen_selection(changed):
     index = YAMLIndex.load(REPO_ROOT / "tests/integration/test_lists/test-db")
-    stages = parse_stages(REPO_ROOT / "jenkins/scripts/test_stage_configs.json")
+    stages = parse_stages(
+        REPO_ROOT / "jenkins/scripts/test_stage_configs.json", include_post_merge=True
+    )
     rule = VisualGenRule(index, stages, REPO_ROOT)
     result = rule.apply(PRInputs([changed], {}))
     assert result is not None and result.scope == "visualgenonly"
@@ -634,7 +636,9 @@ def test_shared_llm_provider_adds_vg_tests_and_remains_in_coverage_residual(
 ):
     path = f"tensorrt_llm/_torch/{path}"
     index = YAMLIndex.load(REPO_ROOT / "tests/integration/test_lists/test-db")
-    stages = parse_stages(REPO_ROOT / "jenkins/scripts/test_stage_configs.json")
+    stages = parse_stages(
+        REPO_ROOT / "jenkins/scripts/test_stage_configs.json", include_post_merge=True
+    )
     selector = Selector(stages)
     pr = PRInputs([path], {})
     result = selector.run(pr, [VisualGenRule(index, stages, REPO_ROOT)])
