@@ -386,6 +386,8 @@ class _NonBlockingCompiledFunction:
             return _Submission.BUDGET_FULL
         # A tensor passed more than once gets one clone, so the repeat is kept.
         memo: dict[int, Any] = {}
+        clones: tuple = ()
+        kwarg_clones: dict[str, Any] = {}
         try:
 
             def clone(x: Any) -> Any:
@@ -421,6 +423,7 @@ class _NonBlockingCompiledFunction:
         except BaseException:
             # Free the clones made so far before their bytes go back to the budget.
             memo.clear()
+            del clones, kwarg_clones
             _release_clone_bytes(clone_bytes)
             raise
         return _Submission.QUEUED
