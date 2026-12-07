@@ -88,6 +88,8 @@ class _TrackedRequest:
     continues: bool
     # The results of the responses sent to the client, as the executor serialized them.
     streamed: list[Any] = field(default_factory=list)
+    # Whether the request was resubmitted under its own request id, so it is not resubmitted again.
+    kept_id: bool = False
 
 
 class RankFailureRequests:
@@ -100,7 +102,8 @@ class RankFailureRequests:
     only new tokens, appended to the ones it has. Any other request stops being tracked at its
     first response, and its RankFailureError reaches the client. A resubmitted request stays
     tracked under its new request id, so each later rank failure resubmits it again; one that keeps
-    its request id is resubmitted once. The
+    its request id is resubmitted once, and its next RankFailureError reaches the client and
+    cancels the resubmit. The
     RankFailureError of a request that already has its final response, or of a request id that a
     resubmit replaced, does not reach the client either.
     """
@@ -148,11 +151,26 @@ class RankFailureRequests:
         before its error, and a later rank failure may fail a request id again that a resubmit
         replaced. The worker handles a request's responses in order, so that final response has
         removed the request's result by the time the error arrives.
+
+        A request resubmitted under its own request id may be resubmitted between a later change's
+        request gather and its commit, which then counts it as lost although it waits in rank 0's
+        queue. So its next RankFailureError, which reaches the client, also cancels it, and the
+        worker drops the responses the resubmit still sends.
         """
+        if not isinstance(response.error_msg, RankFailureError):
+            return False
+        if self._withhold_rank_failure(response):
+            return True
+        tracked = self._tracked.pop(response.client_id, None)
+        if tracked is not None and tracked.kept_id:
+            self._worker._refused_client_ids.add(response.client_id)
+            self._worker.abort_request(response.client_id)
+        return False
+
+    def _withhold_rank_failure(self, response: "LlmResponse") -> bool:
+        """Withhold ``response``, a RankFailureError, and resubmit its request if it can run again."""
         client_id = response.client_id
         error = response.error_msg
-        if not isinstance(error, RankFailureError):
-            return False
         if client_id not in self._worker._results:
             return True
         request_id = self._worker._client_id_to_request_id.get(client_id)
@@ -161,7 +179,7 @@ class RankFailureRequests:
         if not error.resubmit:
             return False
         tracked = self._tracked.get(client_id)
-        if tracked is None:
+        if tracked is None or tracked.kept_id:
             return False
         if tracked.streamed:
             request = _continuation(tracked)
@@ -183,7 +201,7 @@ class RankFailureRequests:
         if self._worker._client_id_to_request_id[client_id] == response.request_id:
             # A request that keeps its request id (a disaggregated one) cannot be told apart from
             # the request it replaced, so it is resubmitted once.
-            self._tracked.pop(client_id, None)
+            tracked.kept_id = True
         else:
             # The resubmitted request's prompt holds the tokens sent so far.
             tracked.request = request

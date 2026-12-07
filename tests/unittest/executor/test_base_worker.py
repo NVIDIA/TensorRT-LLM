@@ -1077,6 +1077,8 @@ def _ipc_worker(monkeypatch, fault_tolerance=True):
     ))
     worker.doing_shutdown = True  # Nothing to shut down at exit.
     worker.rank = 0
+    worker.engine = SimpleNamespace(_can_enqueue_cancellation=lambda: True,
+                                    cancel_request=Mock())
     worker.start = Mock()
     worker._get_logprob_params = Mock(return_value=None)
     worker._handle_background_error = Mock()
@@ -1163,6 +1165,8 @@ def test_worker_reenqueues_unanswered_failed_request(monkeypatch):
     assert 9 not in _sent(worker)
     assert worker._enqueue_request.call_count == 6
     assert worker.outstanding_requests() == {105: 9}
+    # Every error that reached a client belongs to a request no rank holds.
+    worker.engine.cancel_request.assert_not_called()
 
 
 @pytest.mark.cpu_only
@@ -1170,7 +1174,9 @@ def test_worker_resubmits_request_keeping_its_id_once(monkeypatch):
     """Check that a request whose resubmit keeps its request id is resubmitted once.
 
     A disaggregated request keeps its request id, so a later failure of that id cannot be told
-    from a failure of the request it replaced; resubmitting again could run it twice.
+    from a failure of the request it replaced; resubmitting again could run it twice. That later
+    failure may have counted the resubmit as lost while it waited in rank 0's queue, so the error
+    that reaches the client cancels it and the worker drops what the resubmit still sends.
     """
     worker, helper = _ipc_worker(monkeypatch)
     worker._enqueue_request = Mock(return_value=100)
@@ -1180,6 +1186,10 @@ def test_worker_resubmits_request_keeping_its_id_once(monkeypatch):
     helper.handle_for_ipc_batched([_ended_by_rank_failure(7, 100)])
     assert worker._enqueue_request.call_count == 2
     assert _sent(worker) == {7: [("error", RankFailureError)]}
+    worker.engine.cancel_request.assert_called_once_with(100)
+    helper.handle_for_ipc_batched([_output(7), _output(7, final=True)])
+    assert _sent(worker) == {7: [("error", RankFailureError)]}
+    assert 7 not in worker._refused_client_ids
 
 
 @pytest.mark.cpu_only
