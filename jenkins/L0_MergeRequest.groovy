@@ -3486,10 +3486,11 @@ pipeline {
                                     git -C llm init
                                     git -C llm fetch --no-tags --depth=1 --no-recurse-submodules "$CBTS_COVERAGE_GIT_REPO" "$PROBE_HEAD"
                                     git -C llm checkout --detach FETCH_HEAD
-                                    cd llm
-                                    python3 -m pip install --break-system-packages --disable-pip-version-check -r jenkins/scripts/cbts/requirements.txt
-                                    PYTHONPATH=jenkins/scripts/cbts python3 jenkins/scripts/cbts/fetch_probe.py
                                 '''
+                                if (!_cbtsEnsureCliDependencies(this)) {
+                                    error "CBTS probe dependencies could not be installed"
+                                }
+                                sh 'cd llm && PYTHONPATH=jenkins/scripts/cbts python3 jenkins/scripts/cbts/fetch_probe.py'
                             }
                         }
                         archiveArtifacts artifacts: 'llm/cbts_fetch_probe.json', allowEmptyArchive: true
