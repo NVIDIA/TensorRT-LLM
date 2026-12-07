@@ -568,7 +568,12 @@ def build(run: RunSpec, ctx: Any) -> ModuleHandle:
     shared_weights = build_shared_expert_weights(
         geometry=geometry, seed=shared_seed, device=ctx.device
     )
-    shared = shared_cls(geometry.hidden_size, geometry.intermediate_size, geometry.swiglu_limit)
+    # ``SharedExpertFp8`` declares its parameters with no device, so they land on CPU;
+    # move them to the runner device before filling them, otherwise the DeepGEMM shared
+    # expert GEMMs receive CPU weights and fail their ``t.is_cuda()`` layout assert.
+    shared = shared_cls(geometry.hidden_size, geometry.intermediate_size, geometry.swiglu_limit).to(
+        ctx.device
+    )
     for name in ("w13", "s13", "w2", "s2"):
         getattr(shared, name).data.copy_(shared_weights[name])
     provenance = weight_provenance()

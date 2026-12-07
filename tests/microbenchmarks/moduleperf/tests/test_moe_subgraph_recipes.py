@@ -1443,6 +1443,11 @@ def _install_fake_deepseek_v41_ops(monkeypatch, events: list) -> None:
             self.w2 = SimpleNamespace(data=torch.empty(dim, inter, dtype=f8))
             self.s2 = SimpleNamespace(data=torch.empty(dim // 128, inter // 128, dtype=f32))
 
+        def to(self, device):
+            # Mirror ``nn.Module.to``: the real ``SharedExpertFp8`` declares CPU parameters,
+            # so the recipe must move them to the runner device before filling them.
+            return self
+
         def forward(self, x):
             events.append(("shared_forward", x))
             return torch.zeros(x.shape[0], x.shape[1], dtype=torch.bfloat16)
@@ -1574,3 +1579,47 @@ def test_deepseek_v41_fused_chain_and_stages_follow_production_order(monkeypatch
         "shared_forward_fp8",
     ]
     assert torch.equal(stage_out, out)
+
+
+def test_deepseek_v41_build_moves_shared_expert_to_the_runner_device(monkeypatch):
+    """The shared expert declares its parameters on CPU; the recipe must move them to the runner
+    device before filling them, otherwise the DeepGEMM shared-expert GEMMs fail their
+    ``t.is_cuda()`` layout assert on GPU (smoke pipeline 88739261)."""
+    geometry = _small_deepseek_v41(monkeypatch)
+    events: list = []
+    _install_fake_deepseek_v41_ops(monkeypatch, events)
+
+    moved: list = []
+
+    class RecordingSharedExpert:
+        def __init__(self, dim, inter, limit):
+            self.limit = limit
+            f8, f32 = torch.float8_e4m3fn, torch.float32
+            self.w13 = SimpleNamespace(data=torch.empty(2 * inter, dim, dtype=f8))
+            self.s13 = SimpleNamespace(data=torch.empty(2 * inter // 128, dim // 128, dtype=f32))
+            self.w2 = SimpleNamespace(data=torch.empty(dim, inter, dtype=f8))
+            self.s2 = SimpleNamespace(data=torch.empty(dim // 128, inter // 128, dtype=f32))
+
+        def to(self, device):
+            moved.append(device)
+            return self
+
+        def forward(self, x):
+            return torch.zeros(x.shape[0], x.shape[1], dtype=torch.bfloat16)
+
+        def forward_fp8(self, a, a_sf):
+            return torch.zeros(a.shape[0], a.shape[1], dtype=torch.bfloat16)
+
+    _install(monkeypatch, v2_deepseek_v41_moe._SHARED_MODULE, SharedExpertFp8=RecordingSharedExpert)
+    row = _row(
+        "deepseek_v41_router_experts_nvfp4",
+        model=geometry.key,
+        num_tokens="8",
+        world_size="1",
+        simulated_parallel="true",
+        moe_ep_size="2",
+        moe_tp_size="1",
+    )
+    adapter, _, run = _expand(row)
+    adapter.build(run, _ctx())
+    assert moved == ["cpu"]
