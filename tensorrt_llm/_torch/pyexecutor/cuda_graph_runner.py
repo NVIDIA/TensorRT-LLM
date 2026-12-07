@@ -178,6 +178,15 @@ def sampling_variant(spec_metadata: Optional[SpecMetadata]) -> str:
     return "advanced"
 
 
+def _capture_warmup_steps(runner: "CUDAGraphRunner") -> int:
+    """The eager forwards ``CUDAGraphRunner.capture`` runs of a shape: before capturing it, or
+    instead of capturing it in a warmup-only pass. A capture pass that skips them
+    (``skip_capture_warmup``) runs none."""
+    if runner.skip_capture_warmup and not runner.is_warmup_only:
+        return 0
+    return runner.WARMUP_STEPS
+
+
 def _decoder_graph_workflow_metadata(
         runner: "CUDAGraphRunner", key: KeyType, inputs: dict[str, Any],
         operation: str) -> dict[str, MetadataValue]:
@@ -198,7 +207,7 @@ def _decoder_graph_workflow_metadata(
         "workflow.graph.padding_enabled":
         runner.padding_enabled,
         "workflow.graph.warmup_steps":
-        runner.WARMUP_STEPS if operation != "replay" else 0,
+        _capture_warmup_steps(runner) if operation != "replay" else 0,
         "workflow.graph.batch_capacity":
         key.batch_size,
         "workflow.graph.token_capacity":
@@ -1433,9 +1442,7 @@ class CUDAGraphRunner:
                                                    saved_kv_lens_cuda)
                 return result
 
-            warmup_steps = (0 if self.skip_capture_warmup
-                            and not self.is_warmup_only else self.WARMUP_STEPS)
-            for _ in range(warmup_steps):
+            for _ in range(_capture_warmup_steps(self)):
                 if self.is_warmup_only:
                     output = run_warmup()
                 else:
