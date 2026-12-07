@@ -336,24 +336,27 @@ class GenerationRequest:
         return self._prompt_trimmed_prefix + (0 if buf is None else len(buf))
 
     def prompt_token_ids_int32(self) -> Optional[np.ndarray]:
-        """The flat prompt as an int32 array, converted from Python ints at most once.
+        """The flat prompt as a read-only int32 array, converted from Python ints at most once.
 
         A disaggregated context server relays the prompt to the generation
-        server as these bytes (``prompt_token_ids_b64``). This returns the int32
-        buffer the request holds, or the array the pickle path already encoded
-        for the worker, so the relay does not convert the prompt a second time.
-        Returns None when the prompt is not a flat token list.
+        server as these bytes (``prompt_token_ids_b64``). This returns a
+        read-only view of the int32 buffer the request holds, or of the array
+        the pickle path already encoded for the worker, so the relay does not
+        convert the prompt a second time and a caller cannot change the bytes it
+        sends. Returns None when the prompt is not a flat token list.
         """
         buf = self.__dict__.get("_prompt_token_ids_i32")
-        if buf is not None:
-            return buf
-        wire = self.__dict__.get("_prompt_token_ids_wire")
-        if wire is None:
-            wire = GenerationRequest._flat_int32(
-                self.__dict__.get("_prompt_token_ids"))
-            if wire is not None:
-                self._prompt_token_ids_wire = wire
-        return wire
+        if buf is None:
+            buf = self.__dict__.get("_prompt_token_ids_wire")
+            if buf is None:
+                buf = GenerationRequest._flat_int32(
+                    self.__dict__.get("_prompt_token_ids"))
+                if buf is None:
+                    return None
+                self._prompt_token_ids_wire = buf
+        view = buf.view()
+        view.flags.writeable = False
+        return view
 
     @staticmethod
     def _flat_int32(v) -> Optional[np.ndarray]:

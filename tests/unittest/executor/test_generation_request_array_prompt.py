@@ -212,7 +212,7 @@ def test_prompt_logprobs_read_the_relayed_ids():
     assert req.__dict__["_prompt_token_ids"] == ids.tolist()
 
 
-def test_context_relay_reuses_the_wire_encoding():
+def test_context_relay_reuses_the_wire_encoding(monkeypatch):
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
     from tensorrt_llm.executor.result import GenerationResult
     from tensorrt_llm.serve.openai_server import _encode_prompt_token_ids_b64
@@ -227,12 +227,47 @@ def test_context_relay_reuses_the_wire_encoding():
     wire = req.__dict__["_prompt_token_ids_wire"]
     assert wire.tobytes() == raw
     result = GenerationResult(req)
-    assert result.prompt_token_ids_int32() is wire
+    relayed = result.prompt_token_ids_int32()
+    # A read-only view of that array: a caller cannot change the bytes the relay sends.
+    assert np.shares_memory(relayed, wire)
+    assert not relayed.flags.writeable
     expected = base64.b64encode(np.asarray(ids, dtype=np.int32).tobytes()).decode("ascii")
+    conversions = []
+    asarray = np.asarray
+    monkeypatch.setattr(
+        np, "asarray", lambda *args, **kwargs: conversions.append(args) or asarray(*args, **kwargs)
+    )
     assert _encode_prompt_token_ids_b64(result, result.prompt_token_ids) == expected
-    assert "_prompt_token_ids_wire" not in req.__getstate__()
-    # Without a request to reuse, the relay encodes the response's own ids.
+    assert conversions == []  # the relay sends the cached array as it is
+    # Without a request to reuse, the relay converts the response's own ids once.
     assert _encode_prompt_token_ids_b64(SimpleNamespace(), ids) == expected
+    assert len(conversions) == 1
+    assert "_prompt_token_ids_wire" not in req.__getstate__()
+
+
+def test_postprocessed_response_counts_the_prompt_without_building_the_list():
+    from tensorrt_llm.executor.postproc_worker import PostprocWorker
+    from tensorrt_llm.executor.result import GenerationResult
+    from tensorrt_llm.metrics import MetricNames
+
+    ids = _ids()
+    req = GenerationRequest(
+        prompt_token_ids=_relay(ids), sampling_params=SamplingParams(max_tokens=1)
+    )
+    result = GenerationResult(req)
+    # The postprocess worker's final record has the cached-token count but no prompt.
+    result._handle_response(
+        PostprocWorker.Output(
+            client_id=1,
+            res="mock_sse_data",
+            is_final=True,
+            metrics={MetricNames.PROMPT_CACHE_CACHED_TOKENS: 256},
+            finish_reason="length",
+            num_generated_tokens=1,
+        )
+    )
+    assert result.metrics_dict[MetricNames.PROMPT_TOKENS] == len(ids)
+    assert req.__dict__["_prompt_token_ids"] is None
 
 
 def test_only_context_requests_keep_the_wire_encoding():
