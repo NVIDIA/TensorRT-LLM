@@ -33,7 +33,6 @@ from moduleperf.recipes import subgraph
 from moduleperf.recipes import v2_glm5_next_attention as glm
 from moduleperf.recipes import v2_inkling2_attention as inkling
 from moduleperf.recipes import v2_minimax_m3_attention as minimax
-from moduleperf.recipes import v2_mistral_large4_attention as mistral
 
 ROOT = Path(__file__).resolve().parents[1]
 CSV_PATH = ROOT / "cases" / "smoke_attention_subgraph.csv"
@@ -69,7 +68,6 @@ def test_every_recipe_is_registered_with_layout_and_semantics():
     assert inkling.RECIPE.stages == ("prologue", "attention")
     assert glm.RECIPE.stages == ("indexer", "attention")
     assert minimax.RECIPE.stages == ("indexer", "attention")
-    assert mistral.RECIPE.stages == ("indexer", "attention")
     assert {r["recipe"] for r in _rows()} == set(dispatch.recipe_names())
 
 
@@ -115,15 +113,6 @@ def test_rows_route_and_carry_e2e_and_provenance():
         ("minimax_m3_sparse_decode", {"num_cached_tokens": "40000"}, "32768"),
         ("minimax_m3_sparse_decode", {"kv_cache_dtype": "fp8"}, "NVFP4"),
         ("minimax_m3_sparse_decode", {"dtype": "float16"}, "bfloat16"),
-        ("mistral_large4_sparse_mla_decode", {"num_heads": "16"}, "num_heads=64"),
-        ("mistral_large4_sparse_mla_decode", {"index_topk": "1024"}, "index_topk=2048"),
-        ("mistral_large4_sparse_mla_decode", {"model": "custom"}, "model="),
-        ("mistral_large4_sparse_mla_decode", {"world_size": "4"}, "world_size=1"),
-        ("mistral_large4_sparse_mla_decode", {"phase": "context"}, "generation"),
-        ("mistral_large4_sparse_mla_decode", {"num_cached_tokens": "1000"}, "2048 <"),
-        ("mistral_large4_sparse_mla_decode", {"num_cached_tokens": "40000"}, "32768"),
-        ("mistral_large4_sparse_mla_decode", {"kv_cache_dtype": "bf16"}, "fp8_ds_mla"),
-        ("mistral_large4_sparse_mla_decode", {"dtype": "float16"}, "bfloat16"),
     ],
 )
 def test_non_production_geometry_is_rejected(recipe, overrides, match):
@@ -279,14 +268,6 @@ _OP_MODULES = {
         minimax._WRITER,
         "tensorrt_llm._torch.flashinfer_utils",
     ),
-    mistral.RECIPE.name: (
-        f"{mistral._OPS}.cute_dsl_fp8_paged_mqa_logits",
-        f"{mistral._OPS}.cute_dsl_radix_topk_decode",
-        f"{mistral._OPS}.convert_req_index_to_global",
-        f"{mistral._OPS}.flash_mla_sparse_decode",
-        "tensorrt_llm.deep_gemm",
-        "tensorrt_llm.flash_mla",
-    ),
 }
 
 #: Ops each chain launches, in order (stage callables included).
@@ -294,12 +275,6 @@ _CHAIN_OPS = {
     inkling.RECIPE.name: ["inkling2_attention_prologue", "inkling2_paged_attention"],
     glm.RECIPE.name: ["kpool_score", "kpool_select", "sparse_mla_decode"],
     minimax.RECIPE.name: ["m3_index_score", "long_select_blocks", "m3_sparse_decode"],
-    mistral.RECIPE.name: [
-        "cute_dsl_fp8_paged_mqa_logits",
-        "cute_dsl_radix_topk_decode",
-        "convert_req_index_to_global",
-        "flash_mla_sparse_decode",
-    ],
 }
 
 
@@ -386,16 +361,6 @@ def test_minimax_step_plan_and_cache_layout_match_op_tests():
     assert shapes["index_k"] == (8 * 64, 128, 128)
     assert shapes["max_score"] == (1, 257, 8)
     assert shapes["block_table"] == (8, 64)
-
-
-def test_mistral_large4_step_plan_matches_op_tests():
-    case = dispatch.AttentionSubgraphAdapter().validate_row(_row(mistral.RECIPE.name))
-    plan = mistral.step_plan(case)
-    # flash_mla_sparse_decode.py _DEP4_1M: 64 heads, topk 2048, page_size 32, owners 63.
-    assert plan["kv_len"] == 8192 and plan["pages_per_request"] == 256
-    assert plan["num_blocks"] == 8 * 256 and plan["table_width"] == 256
-    assert plan["stride_factor"] == 63 * 32 and plan["layer_id"] == 1
-    assert plan["softmax_scale"] == pytest.approx(128**-0.5)
 
 
 def test_build_import_failure_becomes_version_skip(monkeypatch):
