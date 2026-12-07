@@ -63,8 +63,8 @@ DYNAMO_IMPORTS = [
     ("tensorrt_llm.sampling_params", "GuidedDecodingParams"),
     ("tensorrt_llm.scheduling_params", "SchedulingParams"),
     # -- executor --
-    ("tensorrt_llm.llmapi.engine_client.result", "GenerationResult"),
-    ("tensorrt_llm.llmapi.engine_client.result", "Logprob"),
+    ("tensorrt_llm.executor.result", "GenerationResult"),
+    ("tensorrt_llm.executor.result", "Logprob"),
     ("tensorrt_llm.executor.utils", "RequestError"),
     # -- metrics --
     ("tensorrt_llm.metrics", "MetricsCollector"),

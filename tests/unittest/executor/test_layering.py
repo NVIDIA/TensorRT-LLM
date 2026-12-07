@@ -154,6 +154,45 @@ _ENGINE_USES_FRONTEND = frozenset(
 _SHIM_ALLOWANCES = frozenset(
     {
         (
+            "tensorrt_llm.executor.executor",
+            f"{_CLIENT}.executor",
+            "CppExecutorError",
+        ),
+        (
+            "tensorrt_llm.executor.executor",
+            f"{_CLIENT}.executor",
+            "GenerationExecutor",
+        ),
+        (
+            "tensorrt_llm.executor.postproc_worker",
+            f"{_CLIENT}.postproc_worker",
+            "PostprocWorker",
+        ),
+        (
+            "tensorrt_llm.executor.postproc_worker",
+            f"{_CLIENT}.postproc_worker",
+            "postproc_worker_main",
+        ),
+        *(
+            (
+                "tensorrt_llm.executor.postprocessor_hook",
+                f"{_CLIENT}.postprocessor_hook",
+                name,
+            )
+            for name in (
+                "PostProcessorHook",
+                "PostProcessorHookAction",
+                "PostProcessorHookChunk",
+                "PostProcessorHookVerdict",
+                "apply_post_processor_hook",
+                "emit",
+                "end_post_processor_hook",
+                "load_post_processor_hook",
+                "suppress",
+                "terminate",
+            )
+        ),
+        (
             "tensorrt_llm.executor.proxy",
             f"{_CLIENT}.proxy",
             "GenerationExecutorFrontendProxy",
@@ -162,6 +201,20 @@ _SHIM_ALLOWANCES = frozenset(
             "tensorrt_llm.executor.proxy",
             f"{_CLIENT}.proxy",
             "GenerationExecutorProxy",
+        ),
+        *(
+            (
+                "tensorrt_llm.executor.result",
+                f"{_CLIENT}.result",
+                name,
+            )
+            for name in (
+                "CompletionOutput",
+                "DetokenizedGenerationResultBase",
+                "GenerationResult",
+                "GenerationResultBase",
+                "IterationResult",
+            )
         ),
     }
 )
@@ -360,7 +413,7 @@ def test_relocated_executor_classes_serialization_round_trip() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Proxy compatibility shim (will be removed in the future)
+# Executor compatibility shims (will be removed in the future)
 # ---------------------------------------------------------------------------
 
 _PROXY_NEW = f"{_CLIENT}.proxy"
@@ -368,12 +421,70 @@ _PROXY_NAMES = (
     "GenerationExecutorFrontendProxy",
     "GenerationExecutorProxy",
 )
-_SHIM_ROWS = tuple(
-    ShimRow(old, name, _PROXY_NEW, retire_in="the future")
-    for old in ("tensorrt_llm.executor", "tensorrt_llm.executor.proxy")
-    for name in _PROXY_NAMES
+_PURE_SHIM_SPECS = (
+    (
+        "tensorrt_llm.executor.executor",
+        f"{_CLIENT}.executor",
+        ("GenerationExecutor", "CppExecutorError"),
+    ),
+    (
+        "tensorrt_llm.executor.postproc_worker",
+        f"{_CLIENT}.postproc_worker",
+        ("PostprocWorker", "PostprocWorkerConfig", "PostprocArgs", "postproc_worker_main"),
+    ),
+    (
+        "tensorrt_llm.executor.postprocessor_hook",
+        f"{_CLIENT}.postprocessor_hook",
+        (
+            "PostProcessorHookAction",
+            "PostProcessorHookChunk",
+            "PostProcessorHookVerdict",
+            "PostProcessorHook",
+            "emit",
+            "suppress",
+            "terminate",
+            "apply_post_processor_hook",
+            "end_post_processor_hook",
+            "load_post_processor_hook",
+        ),
+    ),
+    (
+        "tensorrt_llm.executor.proxy",
+        _PROXY_NEW,
+        _PROXY_NAMES,
+    ),
+    (
+        "tensorrt_llm.executor.result",
+        f"{_CLIENT}.result",
+        (
+            "CompletionOutput",
+            "GenerationResultBase",
+            "DetokenizedGenerationResultBase",
+            "GenerationResult",
+            "IterationResult",
+            "Logprob",
+            "LogProbsResult",
+            "SimpleTokenLogprobs",
+            "TokenLogprobs",
+            "compute_prompt_logprobs",
+            "prompt_logprobs_from_reduced",
+            "reduce_prompt_logprobs",
+            "get_metrics_dict",
+        ),
+    ),
 )
-_PROXY_SHIM_MODULES = ("tensorrt_llm.executor.proxy",)
+_SHIM_ROWS = (
+    *(
+        ShimRow("tensorrt_llm.executor", name, _PROXY_NEW, retire_in="the future")
+        for name in _PROXY_NAMES
+    ),
+    *(
+        ShimRow(old_module, name, new_module, retire_in="the future")
+        for old_module, new_module, names in _PURE_SHIM_SPECS
+        for name in names
+    ),
+)
+_SHIM_MODULES = tuple(old_module for old_module, _, _ in _PURE_SHIM_SPECS)
 
 
 def _find_pure_shim_module_imports(
@@ -457,44 +568,45 @@ def _find_pure_shim_module_imports(
     return problems
 
 
-def _check_proxy_shim_warnings() -> None:
-    """Verify each kept proxy shim emits its one-shot FutureWarning with the expected text."""
-    # Pure shim module: warns once on fresh import, never on attribute reads.
-    proxy_mod_name = "tensorrt_llm.executor.proxy"
-    saved_proxy_mod = sys.modules.pop(proxy_mod_name, None)
-    try:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            proxy_mod = importlib.import_module(proxy_mod_name)
-            import_msgs = [
-                str(r.message)
-                for r in caught
-                if issubclass(r.category, FutureWarning)
-                and str(r.message).startswith(f"{proxy_mod_name} has moved to ")
-            ]
-            assert import_msgs == [
-                f"{proxy_mod_name} has moved to {_PROXY_NEW} and will be removed in the future."
-            ]
-            for name in _PROXY_NAMES:
-                before = len(caught)
-                getattr(proxy_mod, name)
-                getattr(proxy_mod, name)
-                read_msgs = [
+def _check_executor_shim_warnings() -> None:
+    """Verify each kept executor shim emits its one-shot FutureWarning with the expected text."""
+    # Pure shim modules: warn once on fresh import, never on attribute reads.
+    for shim_mod_name, new_mod_name, names in _PURE_SHIM_SPECS:
+        attr_name = shim_mod_name.rsplit(".", 1)[-1]
+        saved_mod = sys.modules.pop(shim_mod_name, None)
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                shim_mod = importlib.import_module(shim_mod_name)
+                import_msgs = [
                     str(r.message)
-                    for r in caught[before:]
+                    for r in caught
                     if issubclass(r.category, FutureWarning)
-                    and str(r.message).startswith(f"{proxy_mod_name}.{name} has moved to ")
+                    and str(r.message).startswith(f"{shim_mod_name} has moved to ")
                 ]
-                assert read_msgs == []
-    finally:
-        if saved_proxy_mod is not None:
-            sys.modules[proxy_mod_name] = saved_proxy_mod
-            if "tensorrt_llm.executor" in sys.modules:
-                sys.modules["tensorrt_llm.executor"].proxy = saved_proxy_mod
-        else:
-            sys.modules.pop(proxy_mod_name, None)
-            if "tensorrt_llm.executor" in sys.modules:
-                vars(sys.modules["tensorrt_llm.executor"]).pop("proxy", None)
+                assert import_msgs == [
+                    f"{shim_mod_name} has moved to {new_mod_name} and will be removed in the future."
+                ]
+                for name in names:
+                    before = len(caught)
+                    getattr(shim_mod, name)
+                    getattr(shim_mod, name)
+                    read_msgs = [
+                        str(r.message)
+                        for r in caught[before:]
+                        if issubclass(r.category, FutureWarning)
+                        and str(r.message).startswith(f"{shim_mod_name}.{name} has moved to ")
+                    ]
+                    assert read_msgs == []
+        finally:
+            if saved_mod is not None:
+                sys.modules[shim_mod_name] = saved_mod
+                if "tensorrt_llm.executor" in sys.modules:
+                    setattr(sys.modules["tensorrt_llm.executor"], attr_name, saved_mod)
+            else:
+                sys.modules.pop(shim_mod_name, None)
+                if "tensorrt_llm.executor" in sys.modules:
+                    vars(sys.modules["tensorrt_llm.executor"]).pop(attr_name, None)
 
     # Package-root lazy names: warn never on package import, once on first read of each name.
     pkg_name = "tensorrt_llm.executor"
@@ -536,12 +648,52 @@ def _check_proxy_shim_warnings() -> None:
 
 def test_proxy_shim_identity_and_warnings() -> None:
     assert check_identity(_SHIM_ROWS) == []
-    _check_proxy_shim_warnings()
+    _check_executor_shim_warnings()
 
 
 def test_no_old_path_imports() -> None:
     assert find_old_path_imports(_SHIM_ROWS, REPO_ROOT) == []
-    assert _find_pure_shim_module_imports(_PROXY_SHIM_MODULES, REPO_ROOT) == []
+    assert _find_pure_shim_module_imports(_SHIM_MODULES, REPO_ROOT) == []
+
+
+def test_legacy_executor_submodule_attributes_in_fresh_interpreter(tmp_path) -> None:
+    """Fresh imports of tensorrt_llm.executor preserve legacy submodule attribute lookups."""
+    script = (
+        "import warnings\n"
+        "warnings.simplefilter('ignore', FutureWarning)\n"
+        "import tensorrt_llm.executor as ex\n"
+        "res_cls = ex.result.GenerationResult\n"
+        "exec_cls = ex.executor.GenerationExecutor\n"
+        "pw_cls = ex.postproc_worker.PostprocWorker\n"
+        "hook_cls = ex.postprocessor_hook.PostProcessorHookChunk\n"
+        "from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor\n"
+        "from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocWorker\n"
+        "from tensorrt_llm.llmapi.engine_client.postprocessor_hook import PostProcessorHookChunk\n"
+        "from tensorrt_llm.llmapi.engine_client.result import GenerationResult\n"
+        "assert res_cls is GenerationResult\n"
+        "assert exec_cls is GenerationExecutor\n"
+        "assert pw_cls is PostprocWorker\n"
+        "assert hook_cls is PostProcessorHookChunk\n"
+    )
+    existing_pythonpath = os.environ.get("PYTHONPATH")
+    pythonpath = (
+        f"{REPO_ROOT}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else str(REPO_ROOT)
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PYTHONPATH": pythonpath,
+            "MPI4PY_RC_INITIALIZE": "0",
+            "TRT_LLM_NO_LIB_INIT": "1",
+            "TLLM_DISABLE_MPI": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert result.returncode == 0, result.stderr[-4000:]
 
 
 def test_star_import_binds_moved_proxy() -> None:
@@ -566,7 +718,7 @@ def test_star_import_binds_moved_proxy() -> None:
             executor_pkg.__dict__.pop("GenerationExecutorProxy", None)
 
 
-@pytest.mark.parametrize("old_module", _PROXY_SHIM_MODULES)
+@pytest.mark.parametrize("old_module", _SHIM_MODULES)
 def test_forwarding_module_is_a_package_attribute(old_module: str) -> None:
     package_name, _, attribute = old_module.rpartition(".")
     package = importlib.import_module(package_name)

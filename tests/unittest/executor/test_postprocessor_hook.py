@@ -366,3 +366,60 @@ def test_end_hook_never_raises(caplog):
         "on_request_end" in record.getMessage() and "7" in record.getMessage()
         for record in caplog.records
     )
+
+
+def test_load_post_processor_hook_from_legacy_module_path(tmp_path, monkeypatch):
+    """User hooks importing from tensorrt_llm.executor.postprocessor_hook still load and run."""
+    import sys
+    import warnings
+
+    import tensorrt_llm.executor as executor_pkg
+
+    hook_mod_name = "_legacy_user_postprocessor_hook_test"
+    shim_mod_name = "tensorrt_llm.executor.postprocessor_hook"
+    hook_file = tmp_path / f"{hook_mod_name}.py"
+    hook_file.write_text(
+        "from tensorrt_llm.executor.postprocessor_hook import (\n"
+        "    PostProcessorHookChunk,\n"
+        "    PostProcessorHookVerdict,\n"
+        "    emit,\n"
+        "    suppress,\n"
+        "    terminate,\n"
+        ")\n"
+        "\n"
+        "class LegacyUpperHook:\n"
+        "    def __call__(self, chunk: PostProcessorHookChunk) -> PostProcessorHookVerdict:\n"
+        "        return emit(chunk.text_diff.upper())\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    had_shim_mod = shim_mod_name in sys.modules
+    saved_shim_mod = sys.modules.pop(shim_mod_name, None)
+    had_pkg_attr = "postprocessor_hook" in vars(executor_pkg)
+    saved_pkg_attr = vars(executor_pkg).pop("postprocessor_hook", None)
+    sys.modules.pop(hook_mod_name, None)
+
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            hook = load_post_processor_hook(f"{hook_mod_name}.LegacyUpperHook")
+
+        assert any(
+            issubclass(r.category, FutureWarning)
+            and "tensorrt_llm.executor.postprocessor_hook has moved to " in str(r.message)
+            for r in caught
+        )
+        out = _make_output("hello world", last_text_len=len("hello"))
+        result = _FakeResult([out])
+        apply_post_processor_hook(hook, result, streaming=True)
+        assert out.text == "hello WORLD"
+    finally:
+        sys.modules.pop(hook_mod_name, None)
+        if had_shim_mod:
+            sys.modules[shim_mod_name] = saved_shim_mod
+        else:
+            sys.modules.pop(shim_mod_name, None)
+        if had_pkg_attr:
+            vars(executor_pkg)["postprocessor_hook"] = saved_pkg_attr
+        else:
+            vars(executor_pkg).pop("postprocessor_hook", None)

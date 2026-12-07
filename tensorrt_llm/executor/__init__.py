@@ -78,8 +78,15 @@ _LAZY_NAMES = {
     "tensorrt_llm.llmapi.engine_client.proxy",
 }
 # Submodules that forward to moved modules, loaded on first attribute access so
-# ``tensorrt_llm.executor.proxy`` keeps working without importing it first.
-_FORWARDING_SUBMODULES = frozenset({"proxy"})
+# legacy submodule lookups (e.g. ``tensorrt_llm.executor.proxy`` or
+# ``tensorrt_llm.executor.result``) keep working without importing them first.
+_FORWARDING_SUBMODULES = frozenset({
+    "executor",
+    "postproc_worker",
+    "postprocessor_hook",
+    "proxy",
+    "result",
+})
 
 
 def _import_lazy_module(module_name: str,

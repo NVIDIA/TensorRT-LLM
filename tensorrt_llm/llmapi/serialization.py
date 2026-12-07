@@ -85,7 +85,7 @@ BASE_EXAMPLE_CLASSES = {
     "tensorrt_llm.inputs.multimodal": ["MultimodalInput"],
     # Retain the historical paths accepted by the restricted unpickler.
     "tensorrt_llm.executor.logprobs": ["Logprob", "LogProbsResult"],
-    "tensorrt_llm.executor.mpi_session": ["RemoteTask"],
+    "tensorrt_llm.executor.mpi_session": ["RemoteTask", "RemoteWorkerDeath"],
     "tensorrt_llm.executor.postproc_worker":
     ["PostprocWorker.Input", "PostprocWorker.Output"],
     "tensorrt_llm.executor.request": [
@@ -113,7 +113,7 @@ BASE_EXAMPLE_CLASSES = {
         "DynamicBatchConfig", "MoeLoadBalancerConfig",
         "MoePerLayerDynamicLoadBalancerConfig", "MoeWarmupPlacementConfig"
     ],
-    "tensorrt_llm.llmapi.mpi_session": ["RemoteTask"],
+    "tensorrt_llm.llmapi.mpi_session": ["RemoteTask", "RemoteWorkerDeath"],
     "tensorrt_llm.llmapi.tokenizer": ["TransformersTokenizer"],
     "tensorrt_llm._torch.peft.lora.config": ["LoraConfig"],
     "tensorrt_llm.mapping": ["Mapping"],
@@ -131,7 +131,9 @@ BASE_EXAMPLE_CLASSES = {
     "torch.storage": ["_load_from_bytes"],
 }
 
-# Resolve approved globals written before these modules moved.
+# Resolve approved globals written before these modules moved so the current
+# reader accepts both pre-move and current spellings (one-way reader
+# compatibility; live IPC peers must run the same TensorRT-LLM version).
 _LEGACY_MODULES = {
     "tensorrt_llm.executor.postproc_worker":
     "tensorrt_llm.llmapi.engine_client.postproc_worker",
