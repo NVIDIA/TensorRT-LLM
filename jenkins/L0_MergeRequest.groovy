@@ -3458,108 +3458,44 @@ pipeline {
         kubernetes createKubernetesPodConfig("", "agent")
     }
     options {
-        // Check the valid options at: https://www.jenkins.io/doc/book/pipeline/syntax/
-        // some step like results analysis stage, does not need to check out source code
         skipDefaultCheckout()
-        // to better analyze the time for each step/test
         timestamps()
-        timeout(time: 24, unit: 'HOURS')
-    }
-    environment {
-        // CBTS decision telemetry; auto-exposes _USR/_PSW that open_search_db.py reads.
-        OPEN_SEARCH_DB_BASE_URL=credentials("open_search_db_base_url")
-        OPEN_SEARCH_DB_CREDENTIALS=credentials("open_search_db_credentials")
-    }
-    post {
-        unsuccessful {
-            script {
-                if (!GEN_POST_MERGE_BUILDS_ONLY && !testFilter[INFRA_DRY_RUN]) {
-                    trtllm_utils.updateGitlabStatus(BUILD_STATUS_NAME, "failed", GITLAB_PROJECT_ID, env.gitlabCommit)
-                }
-            }
-        }
-        success {
-            script {
-                if (!testFilter[INFRA_DRY_RUN]) {
-                    if (enableUpdateGitlabStatus) {
-                        trtllm_utils.updateGitlabStatus(BUILD_STATUS_NAME, "success", GITLAB_PROJECT_ID, env.gitlabCommit)
-                    } else if (!GEN_POST_MERGE_BUILDS_ONLY) {
-                        trtllm_utils.updateGitlabStatus(BUILD_STATUS_NAME, "canceled", GITLAB_PROJECT_ID, env.gitlabCommit)
-                        trtllm_utils.updateGitlabStatus("Custom Jenkins build", "success", GITLAB_PROJECT_ID, env.gitlabCommit)
-                    }
-                }
-            }
-        }
-        aborted {
-            script {
-                if (!GEN_POST_MERGE_BUILDS_ONLY && !testFilter[INFRA_DRY_RUN]) {
-                    trtllm_utils.updateGitlabStatus(BUILD_STATUS_NAME, 'canceled', GITLAB_PROJECT_ID, env.gitlabCommit)
-                }
-            }
-        }
-        always {
-            script {
-                if (!isReleaseCheckMode &&
-                    !GEN_POST_MERGE_BUILDS_ONLY &&
-                    runMode != "nightly_release") {
-                    collectTestResults(this, testFilter, globalVars)
-                }
-            }
-        }
+        timeout(time: 15, unit: 'MINUTES')
     }
     stages {
-        stage("Preparation")
-        {
-            steps
-            {
-                script {
-                    globalVars = trtllm_utils.initializeCiBudget(this, globalVars, 24, 'HOURS', 'L0_MergeRequest')
-                    preparation(this, testFilter, globalVars)
-                    println globalVars
-                    globalVars[ACTION_INFO] = trtllm_utils.setupPipelineDescription(this, globalVars[ACTION_INFO])
-                    echo "enableFailFast is: ${enableFailFast}"
-                    echo "env.gitlabTriggerPhrase is: ${env.gitlabTriggerPhrase}"
-                    println testFilter
-                    echo "Check the passed GitLab bot testFilter parameters."
-                }
-            }
-        }
-        stage("Build And Test") {
+        stage("CBTS fetch probe only") {
             steps {
                 script {
-                    if (isReleaseCheckMode) {
-                        def releaseCheckStages = [
-                            "Release-Check": {
-                                stage("Release-Check") {
-                                    if (testFilter[INFRA_DRY_RUN]) {
-                                        echo "Skipping Release-Check for the infrastructure dry run."
-                                    } else {
-                                        launchReleaseCheck(this, globalVars)
-                                    }
-                                }
-                            },
-                            "Check-Test-List": {
-                                stage("Check-Test-List") {
-                                    if (testFilter[INFRA_DRY_RUN]) {
-                                        skipStage("[Check-Test-List] Run", "Skipping Check Test List for the infrastructure dry run.")
-                                    } else if (testFilter[(ONLY_ONE_GROUP_CHANGED)] == "Docs") {
-                                        skipStage("[Check-Test-List] Run", "Skipping Check Test List for Docs-only changes.")
-                                    } else {
-                                        launchTestListCheck(this, globalVars)
-                                    }
-                                }
-                            },
-                        ]
-                        releaseCheckStages.failFast = enableFailFast
-                        parallel releaseCheckStages
-                    } else {
-                        // globalVars[CACHED_CHANGED_FILE_LIST] is only used in setupPipelineEnvironment
-                        // Remove it to workaround the "Argument list too long" error
-                        globalVars.remove(CACHED_CHANGED_FILE_LIST)
-                        launchStages(this, reuseBuild, testFilter, enableFailFast, globalVars)
-                    }
+                    def image = "artifactory.pdx.nvidia.com/docker-remote/buildpack-deps:trixie-scm"
+                    def pod = createKubernetesPodConfig(image, "package", "amd64", "CBTS fetch probe")
+                    trtllm_utils.launchKubernetesPod(this, pod, "trt-llm", {
+                        withCredentials([
+                            gitUsernamePassword(credentialsId: 'svc_tensorrt_gitlab_api_token', gitToolName: 'Default'),
+                            usernamePassword(credentialsId: 'github-cred-trtllm-ci',
+                                usernameVariable: 'NOT_USED_YET', passwordVariable: 'GITHUB_API_TOKEN'),
+                        ]) {
+                            withEnv([
+                                "CBTS_COVERAGE_GIT_REPO=${LLM_REPO}",
+                                "PROBE_HEAD=${env.gitlabMergeRequestLastCommit}",
+                                "GIT_LFS_SKIP_SMUDGE=1",
+                                "GIT_TERMINAL_PROMPT=0",
+                            ]) {
+                                sh '''
+                                    set -eu
+                                    mkdir -p llm
+                                    git -C llm init
+                                    git -C llm fetch --no-tags --depth=1 --no-recurse-submodules "$CBTS_COVERAGE_GIT_REPO" "$PROBE_HEAD"
+                                    git -C llm checkout --detach FETCH_HEAD
+                                    cd llm
+                                    python3 -m pip install --break-system-packages --disable-pip-version-check -r jenkins/scripts/cbts/requirements.txt
+                                    PYTHONPATH=jenkins/scripts/cbts python3 jenkins/scripts/cbts/fetch_probe.py
+                                '''
+                            }
+                        }
+                        archiveArtifacts artifacts: 'llm/cbts_fetch_probe.json', allowEmptyArchive: true
+                    })
                 }
             }
         }
-    } // stages
-} // pipeline
+    }
+}
