@@ -637,19 +637,22 @@ def test_shutdown_does_not_block_on_dead_engine():
 
 
 def test_shutdown_keeps_blocking_semantics_when_engine_alive():
-    """Orderly shutdown is unchanged: futures reaped, session joined."""
+    """Orderly shutdown reaps futures, joins the dispatcher with a bounded timeout, and joins the session."""
     proxy = _teardown_proxy(engine_dead=False)
     done = _Future()
     done.set_result(None)
     proxy.mpi_futures = [done]
 
     dispatcher = _Mock()
-    dispatcher.is_alive.return_value = True
+    dispatcher.is_alive.side_effect = [True, False]
     proxy.dispatch_result_thread = dispatcher
 
     proxy.shutdown()
 
-    dispatcher.join.assert_called_once_with(timeout=None)
+    dispatcher.join.assert_called_once_with(
+        timeout=GenerationExecutorProxy._DISPATCH_SHUTDOWN_TIMEOUT_S
+    )
+    proxy.result_queue.close.assert_called_once_with()
     proxy.mpi_session.shutdown.assert_called_once_with()
     proxy.mpi_session.abandon.assert_not_called()
     assert proxy.workers_started is False

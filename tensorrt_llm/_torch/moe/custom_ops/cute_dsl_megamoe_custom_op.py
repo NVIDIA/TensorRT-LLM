@@ -33,6 +33,7 @@ touching the MoE backend.
 
 from __future__ import annotations
 
+import ast
 import copy
 import dataclasses
 import functools
@@ -287,6 +288,11 @@ def _megamoe_tuning_op_name(helper_expert_count: int) -> str:
         f"{base}:profile_v3:load_balance={int(load_balance)}:alpha={alpha!r}"
         f":ready={','.join(granularities)}"
     )
+
+
+@functools.lru_cache(maxsize=32)
+def _parse_precomputed_tactic(tactic: str) -> Tuple:
+    return ast.literal_eval(tactic)
 
 
 def _unpack_tactic(tactic: Tuple) -> Tuple:
@@ -927,9 +933,9 @@ def _sm107_tactic_bucket(max_tokens_per_rank: int) -> Optional[int]:
 
 # Generation-phase rows of single shapes, keyed by the full runner key with max_tokens_per_rank
 # normalized to its bucket; they replace the bucket entry above for that key only. Each row is the
-# tactic measured fastest for its key and bucket on VR200: GLM 5.2 (top-8, hidden 6144,
-# intermediate 2048, top-k weights at FC1) at EP4 and EP16, and DeepSeek-V4.1-Flash and Kimi K3.1
-# at EP16.
+# tactic selected for its key and bucket on VR200: GLM 5.2 (top-8, hidden 6144, intermediate 2048,
+# top-k weights at FC1) at EP4 and EP16, DeepSeek-V4.1-Flash at EP16, and Kimi K3.1 at EP16 and
+# EP32.
 def _sm107_glm52_problem_key(world_size: int, num_experts_per_rank: int, bucket: int) -> Tuple:
     return (
         107,
@@ -1024,6 +1030,10 @@ _SM107_GENPHASE_SHAPE_TACTICS: dict[Tuple, Tuple] = {
     _sm107_kimi_k3_problem_key(16, 256): _SM107_N128_LEAD27,
     _sm107_kimi_k3_problem_key(16, 384): _SM107_N256_LEAD14,
     _sm107_kimi_k3_problem_key(16, 512): _SM107_N256_LEAD14,
+    **{
+        _sm107_kimi_k3_problem_key(32, bucket): _SM107_N256_LEAD14
+        for bucket in (192, 256, 384, 512)
+    },
 }
 
 
@@ -4016,6 +4026,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
         # The forward's live-row word (int32[1], moe/live_rows.py) bounding the fused shared expert's rows; None keeps
         # every row of shared_num_tokens.
         shared_live_row_word: Optional[torch.Tensor] = None,
+        precomputed_tactic: Optional[str] = None,
     ) -> None:
         """Run the fused MegaMoE CuteDSL NVFP4 kernel.
 
@@ -4023,7 +4034,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
         backend in ``mega_moe_cute_dsl.py``). ``tactic_autotune=True``
         (``MEGAMOE_TACTIC_AUTOTUNE=1`` bench opt-in) picks the tactic via
         AutoTuner per call; the default selects an architecture- and
-        problem-specific tactic without profiling.
+        problem-specific tactic without profiling. Pass ``precomputed_tactic``
+        as ``repr(tactic)`` to use the same explicit tactic supplied when sizing
+        the workspace. An explicit tactic and autotuning are mutually exclusive.
 
         ``shared_workspace`` MUST be a symmetric-heap tensor for
         ``world_size > 1`` (use :class:`MegaMoeSymmMemProvider`); a
@@ -4054,6 +4067,11 @@ if IS_MEGAMOE_OP_AVAILABLE:
         generic kernel on the same allocation with the default tactic.
         Localized runs have no fallback tactic.
         """
+        if precomputed_tactic is not None and tactic_autotune:
+            raise ValueError(
+                "MegaMoE precomputed_tactic and tactic_autotune are mutually exclusive"
+            )
+
         sm_version = get_sm_version()
         if sm_version not in (100, 103, 107):
             raise RuntimeError(
@@ -4146,12 +4164,14 @@ if IS_MEGAMOE_OP_AVAILABLE:
             # Opt-OUT (default; serving never opts in): skip the AutoTuner.
             # ``choose_one`` is NOT a safe no-op -- in tuning mode a cache miss
             # materializes the multi-GiB scratch and MERGE-sweeps every
-            # candidates. tactic=-1 guarantees deterministic default selection
+            # candidates. Use the precomputed tactic or deterministic default
             # with no tuning collectives, even inside a global autotune().
             try:
                 runner(
                     inputs,
-                    tactic=-1,
+                    tactic=-1
+                    if precomputed_tactic is None
+                    else _parse_precomputed_tactic(precomputed_tactic),
                     peer_offsets=peer_offsets,
                     shared_workspace=shared_workspace,
                     shared_num_tokens=shared_num_tokens,
@@ -4300,5 +4320,6 @@ if IS_MEGAMOE_OP_AVAILABLE:
         ugpu_weight_layout: str = "none",
         hot_expert_weight_ready_generation_tensor: Optional[torch.Tensor] = None,
         shared_live_row_word: Optional[torch.Tensor] = None,
+        precomputed_tactic: Optional[str] = None,
     ) -> None:
         return None

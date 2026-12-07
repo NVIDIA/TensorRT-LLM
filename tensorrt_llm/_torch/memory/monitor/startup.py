@@ -77,6 +77,7 @@ __all__ = [
     "StartupReport",
     "advice_for_stage",
     "baseline",
+    "baseline_sites",
     "clear",
     "failed_stage",
     "memory_plan",
@@ -232,6 +233,9 @@ _plan: MemoryPlan | None = None
 #: Group totals recorded once startup (including warmup) completes. Later
 #: reports show each group's change against it.
 _baseline: dict[Group, int | None] | None = None
+#: Per-site untagged PyTorch bytes present when the warmup baseline was taken,
+#: so serving-time growth suggestions rank sites by post-warmup growth.
+_baseline_sites: dict[str, int] | None = None
 
 
 #: Nesting depth of :func:`recording_paused`; writers are no-ops while positive.
@@ -377,15 +381,21 @@ def record_failed_stage(
     _active_stage = None
 
 
-def record_baseline(sizes: dict[Group, int | None]) -> None:
-    """Keep the group totals of the report taken when startup completed."""
-    global _baseline
+def record_baseline(sizes: dict[Group, int | None], sites: dict[str, int] | None = None) -> None:
+    """Keep the group totals and per-site untagged sizes when startup completed."""
+    global _baseline, _baseline_sites
     _baseline = dict(sizes)
+    _baseline_sites = dict(sites) if sites else {}
 
 
 def baseline() -> dict[Group, int | None] | None:
     """Group totals when startup completed, or ``None`` before that."""
     return _baseline
+
+
+def baseline_sites() -> dict[str, int] | None:
+    """Per-site untagged bytes at the warmup baseline, or ``None`` before that."""
+    return _baseline_sites
 
 
 def record_memory_plan(
@@ -421,7 +431,7 @@ def advice_for_stage(stage: str) -> str | None:
 
 def clear() -> None:
     """Forget everything recorded, the baseline included; called as each executor's startup begins."""
-    global _sizing, _failed, _plan, _first, _active_stage, _baseline
+    global _sizing, _failed, _plan, _first, _active_stage, _baseline, _baseline_sites
     _stages.clear()
     _regions.clear()
     _open_regions.clear()
@@ -432,6 +442,7 @@ def clear() -> None:
     _names.clear()
     _advice.clear()
     _baseline = None
+    _baseline_sites = None
     _sizing = False
 
 

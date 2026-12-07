@@ -411,12 +411,21 @@ being replaced: do not add tests there. A test that needs no GPU carries the
 `cpu_only` mark, which is what the CPU stage collects; `tests/AGENTS.md` says
 which CI list runs a test.
 
+Choose pre-merge representatives for `test_moe_module.py` from non-CUTLASS
+cases using `NVFP4`, `W4A8_NVFP4_FP8`, `W4A8_MXFP4_MXFP8`, or
+`W4A8_MXFP4_FP8`. Schedule CUTLASS cases, other formats, and unquantized
+BF16/FP16 cases post-merge by default. Keep cases that cover a relevant NVBug
+from the past three months. Apply this rule to new `_PremergeCase` rows and
+the single-GPU `-k` filters in `l0_b200.yml` and `l0_b300.yml`.
+The B200 CUTLASS TTP NVFP4 case stays pre-merge because it exercises the same
+topology as NVBug 6843482 (the case uses BF16 and the bug involved FP16).
+The B300 single-GPU CuTeDSL filter selects the whole backend, including MXFP8.
+
 Before merge, the DGX stages run `test_moe_multi_gpu_premerge` instead of the
 per-backend `test_configurable_moe_multi_gpu` entries, which run post-merge. It reruns
 the matrix cases that `_MULTI_GPU_PREMERGE_CASES` in `test_moe_module.py` lists
-per SM: each communication method with each payload it dispatches differently,
-TTP with one case per quantization-method family, and MegaMoE. Each listed case
-therefore has two node IDs, `test_configurable_moe_multi_gpu[<id>]` and
+per SM for DEP communication, TTP sharding, and MegaMoE. Each listed case
+has two node IDs, `test_configurable_moe_multi_gpu[<id>]` and
 `test_moe_multi_gpu_premerge[tier=<tier>-<id>]`, and a waive must name both. A
 new backend or format runs before merge on the DGX stages only through a new
 `_PremergeCase` row. A listed case that the matrix stops generating fails as
@@ -1510,7 +1519,7 @@ set wrong has a test that catches it:
   the previous expert's values after a migration, with no error; extend
   `tests/unittest/_torch/moe/test_w4a16_nvfp4_eplb.py` for a new one.
 - `FUSED_COMM` backends call the EPLB statistic update with `ignore_allreduce=False`: the fused kernel has no side channel for an external statistics gather, so the load balancer runs its own EP-wide AllReduce, on its auxiliary stream under multi-stream (CUDA graph warm-up and capture) and inline otherwise. The fused kernel launch waits for it (`wait_for_statistic_allreduce`), in eager forwards and captured graphs alike, because the fused kernel fills the GPU and synchronizes across ranks inside the kernel: run alongside the AllReduce, which of the two kernels becomes resident first can differ between ranks and every rank hangs. For any backend `FusedCommMoEScheduler` waits right before `run_moe`, so routing overlaps the AllReduce, and so does quantization where the scheduler runs `quantize_input`. `MegaMoEDeepGemm` keeps that wait; under `supports_fused_prepare` its quantization moves into `run_moe` (`megamoe_prepare`, after the wait), so only routing overlaps. A backend that declares `takes_before_launch` (only `TrtllmCutedslMegaMoeNvfp4Impl`) gets the wait as `MoERunContext.before_launch` and issues it after its route and activation staging and before its first fused launch, bucket priming included: routing, the activation quantization (the scheduler's `quantize_input`, or the one-launch staging under `supports_fused_prepare`) and the staging all overlap the AllReduce.
-- Warmup expert placement (`MoeLoadBalancerConfig.warmup_placement`, standard mode only; `moe_warmup_placement.py`) learns the placement of the static balancer layers from the live rows of real requests: each round swaps at most `max_moved_fraction` of a layer's slots between heavy and light ranks and moves their per-slot tensors GPU to GPU in place (captured CUDA graphs stay valid); the placement freezes after `max_migrations` rounds. With extra slots (`num_slots > num_experts`) a layer keeps copies of experts, which hold the same bytes, so outputs are unchanged; each round also moves the copies towards hot experts (cold experts take the extra slots a layer does not need). A backend that `counts_routes` adds the picks in its routing launch; otherwise the schedulers issue a separate count launch. Only a backend that implements `on_expert_placement_changed` is re-placed: `TrtllmCutedslMegaMoeNvfp4Impl` applies a static placement itself (`maps_expert_slots`), so `FusedCommMoEScheduler` hands it expert ids and its route + quantize launch writes slots into the launch bucket. Layers on other backends keep their configured placement, and a model whose MoE layers all run other backends is rejected at load.
+- Warmup expert placement (`MoeLoadBalancerConfig.warmup_placement`, standard mode only; `moe_warmup_placement.py`) learns the placement of the static balancer layers from the live rows of real requests: each round swaps at most `max_moved_fraction` of a layer's slots between heavy and light ranks and moves their per-slot tensors GPU to GPU in place (captured CUDA graphs stay valid); opt-in `step_ema` and `drift_alpha` on `MoeWarmupPlacementConfig` (both `0.0` by default, forwarded via `OnlineDriftConfig`) enable rank-0 per-round increment EMA and round-to-round routing-distribution drift extrapolation before freezing after `max_migrations` rounds. With extra slots (`num_slots > num_experts`) a layer keeps copies of experts, which hold the same bytes, so outputs are unchanged; each round also moves the copies towards hot experts (cold experts take the extra slots a layer does not need). A backend that `counts_routes` adds the picks in its routing launch; otherwise the schedulers issue a separate count launch. Only a backend that implements `on_expert_placement_changed` is re-placed: `TrtllmCutedslMegaMoeNvfp4Impl` applies a static placement itself (`maps_expert_slots`), so `FusedCommMoEScheduler` hands it expert ids and its route + quantize launch writes slots into the launch bucket. Layers on other backends keep their configured placement, and a model whose MoE layers all run other backends is rejected at load.
 - A MegaMoE CuteDSL launch stages its routes under the forward's live-row word (see [Fused-comm execution flow](#fused-comm-execution-flow-megamoe-style)): a new launch over part of a forward (another split, a model fast path) must enter `live_rows.part_of_the_forward()`, or it drops real rows.
 - Per-layer dynamic EPLB uses `MoeConfig.load_balancer.mode=per_layer_dynamic` with
   `num_slots` greater than the model expert count. Backend resolution selects

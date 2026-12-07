@@ -447,8 +447,8 @@ def flashinfer_modules_prewarmed(request: pytest.FixtureRequest):
     rebuilt.
 
     pytest-xdist workers share the JIT cache, so one process at a time runs
-    the prewarm: the first builds the modules, and the others wait for it and
-    then find every module up to date.
+    the prewarm: the first downloads the artifacts and builds the modules, and
+    the others wait for it and then find everything up to date.
 
     On teardown, warns about any JIT module the tests loaded that this fixture
     did not build, so that _flashinfer_jit_specs keeps up with the tests.
@@ -467,11 +467,14 @@ def flashinfer_modules_prewarmed(request: pytest.FixtureRequest):
 
     registered_before = set(jit.jit_spec_registry.get_all_specs())
     try:
-        specs = _flashinfer_jit_specs()
-        jit_specs = [spec for spec in specs if not spec.is_aot]
-        if jit_specs:
-            prewarm_lock = get_tmpdir() / "test_attention_backends_prewarm.lock"
-            with FileLock(prewarm_lock, thread_local=False):
+        prewarm_lock = get_tmpdir() / "test_attention_backends_prewarm.lock"
+        # Creating the specs downloads FlashInfer artifacts, and FlashInfer
+        # waits only 30 s for another process's download of the same file, so
+        # the specs are created under the prewarm lock too.
+        with FileLock(prewarm_lock, thread_local=False):
+            specs = _flashinfer_jit_specs()
+            jit_specs = [spec for spec in specs if not spec.is_aot]
+            if jit_specs:
                 _build_flashinfer_modules(jit_specs, _flashinfer_prewarm_job_budget())
     except RuntimeError as error:
         # FlashInfer raises RuntimeError for a failed build and for an artifact

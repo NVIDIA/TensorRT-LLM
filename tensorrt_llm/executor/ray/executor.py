@@ -260,13 +260,13 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             if state:
                 # Report the group gate without queueing behind a blocking actor
                 # operation. Recovery checks must still query the actual worker.
-                return [
-                    ray.put({
-                        "state":
-                        state,
-                        "parked_tags": [] if state == "failed" else parked_tags
-                    }) for _ in workers
-                ]
+                status: dict[str, object] = {
+                    "state": state,
+                    "parked_tags": parked_tags,
+                }
+                if state == "failed":
+                    status.update(parked_tags=[], failure_reason="sleep_wakeup")
+                return [ray.put(status) for _ in workers]
 
         refs = []
         for w in workers:

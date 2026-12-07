@@ -11,6 +11,7 @@ fakes that record what the kernel reads at each launch. The cells of the EP entr
 
 from __future__ import annotations
 
+import ast
 import sys
 import types
 from typing import NamedTuple
@@ -20,6 +21,9 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_107__dep16.kernels.moe import (
     rubin_megamoe as K,
+)
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_107__dep16.ops.moe.rubin_megamoe import (
+    rubin_megamoe_workspace,
 )
 
 __extra_import_path__ = ["../../.."]
@@ -45,6 +49,7 @@ class _Engine:
 
     def __init__(self, direct=()):
         self.direct = set(direct)
+        self.queries = []
         self.providers = []
         self.launches = []
         self.tuning = False
@@ -52,13 +57,18 @@ class _Engine:
 
     def module(self):
         m = types.ModuleType("cute_dsl_megamoe_custom_op")
-        m.query_megamoe_kernel_properties = lambda **kw: types.SimpleNamespace(
-            shared_workspace_bytes=64,
-            supports_direct_inputs=kw["max_tokens_per_rank"] in self.direct,
-        )
+        m.query_megamoe_kernel_properties = self.query
         m.get_megamoe_symm_provider = self.provider
         m.megamoe_activation_sf_bytes_per_row = lambda hidden: hidden // 16
         return m
+
+    def query(self, **kw):
+        capacity = kw["max_tokens_per_rank"]
+        self.queries.append((capacity, kw.get("tactic")))
+        return types.SimpleNamespace(
+            shared_workspace_bytes=64,
+            supports_direct_inputs=capacity in self.direct,
+        )
 
     def provider(self, **kw):
         t, k = kw["max_tokens_per_rank"], kw["num_topk"]
@@ -85,6 +95,7 @@ class _Engine:
         self.launches.append(
             dict(
                 bucket=kw["max_tokens_per_rank"],
+                precomputed_tactic=kw.get("precomputed_tactic"),
                 n=n,
                 ids=kw["topk_idx"].clone(),
                 weights=kw["topk_weights"].clone(),
@@ -110,6 +121,11 @@ class _Engine:
 @pytest.fixture
 def engine(monkeypatch):
     e = _Engine(direct=(96,))
+
+    def gather_choices(choices: list[str], choice: str, *, group: object) -> None:
+        choices[:] = [choice] * len(choices)
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather_choices)
     monkeypatch.setitem(
         sys.modules, "tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op", e.module()
     )
@@ -161,6 +177,49 @@ def _rows(n, seed):
     ids = torch.randint(0, 4 * LOCAL, (n, TOP_K), dtype=torch.int32, generator=g)
     weights = torch.rand(n, TOP_K, generator=g)
     return x4, sf, ids, weights
+
+
+@pytest.mark.parametrize(
+    ("choice", "ep_size", "expected"),
+    [(None, 16, set()), ("stages2", 16, {4096, 8192}), ("stages2", 8, set())],
+)
+def test_large_tactic_matches_workspace_query_and_launch(
+    engine, monkeypatch, choice, ep_size, expected
+):
+    env = "TRTLLM_K31_MEGAMOE_LARGE_TACTIC"
+    if choice is None:
+        monkeypatch.delenv(env, raising=False)
+    else:
+        monkeypatch.setenv(env, choice)
+    ws = rubin_megamoe_workspace(
+        object(), 1, ep_size, LOCAL, H, INTER, 8192, 8192, torch.device("cpu"), rungs=(32, 4096)
+    )
+
+    # The bucket retains the launch choice even if the environment changes.
+    monkeypatch.setenv(env, "stages2" if choice is None else "")
+    experts = _experts()
+    for bucket in ws.buckets:
+        K.run_in_bucket(ws, bucket, experts, 0)
+    assert [cap for cap, _ in engine.queries] == [32, 4096, 8192]
+    assert {cap for cap, tactic in engine.queries if tactic is not None} == expected
+    for (cap, tactic), launch in zip(engine.queries, engine.launches, strict=True):
+        assert launch["bucket"] == cap
+        encoded = launch["precomputed_tactic"]
+        assert (ast.literal_eval(encoded) if encoded is not None else None) == tactic
+        if cap in expected:
+            assert tactic[1] == [4, 1, 1]
+            assert tactic[3:5] == (("phase_interleave", 3), "atomic_counter")
+            assert tactic[7] == 2
+
+
+def test_invalid_large_tactic_is_rejected_before_workspace_setup(engine, monkeypatch):
+    env = "TRTLLM_K31_MEGAMOE_LARGE_TACTIC"
+    monkeypatch.setenv(env, "stage2")
+    with pytest.raises(ValueError, match=env):
+        rubin_megamoe_workspace(
+            object(), 1, 16, LOCAL, H, INTER, 8192, 8192, torch.device("cpu"), rungs=(32, 4096)
+        )
+    assert not engine.queries
 
 
 @pytest.mark.parametrize("order", [(40, 96, 40, 96), (96, 40, 96, 40)])
