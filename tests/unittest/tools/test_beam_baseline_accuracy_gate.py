@@ -14,6 +14,7 @@ GATE = (
     / "integration/defs/accuracy/modeling_v2/beam/full_model_nvfp4__sm_103__tp4/test_accuracy.py"
 )
 spec = importlib.util.spec_from_file_location("beam_baseline_accuracy_gate", GATE)
+assert spec is not None and spec.loader is not None
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 

@@ -105,7 +105,7 @@ def _dummy_requests(monkeypatch, context_only: bool):
     # Stop as soon as the factory starts building a batch.
     monkeypatch.setattr(
         dummy_requests,
-        "get_draft_kv_cache_manager",
+        "get_draft_request_manager",
         Mock(side_effect=RuntimeError("warmup batch reached")),
     )
     return factory, resources

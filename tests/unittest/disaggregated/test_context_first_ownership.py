@@ -71,6 +71,7 @@ def _worker(
         rx_timeout_s=10,
         enforce_physical_ownership=legacy_ownership,
         context_first_ownership=context_first_ownership,
+        transfer_handoff_aux=False,
     )
     worker._sender, worker._receiver = sender, receiver
     worker._aux_buffer = None
@@ -187,7 +188,7 @@ def _native_pair(
         check_remote_descs=Mock(return_value=True),
         submit_transfer_requests=Mock(return_value=status),
     )
-    request = SimpleNamespace(op="WRITE", remote_name="gen")
+    request = SimpleNamespace(op="WRITE", remote_name="gen", dst_descs=None)
     monkeypatch.setattr(transfer_mod.Sender, "_make_agent_request", Mock(return_value=request))
     dealer = Mock()
     dealer.send.side_effect = lambda message: worker._receiver._process_kv_agent_result(
