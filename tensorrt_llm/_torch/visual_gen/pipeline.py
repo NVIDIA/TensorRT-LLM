@@ -1381,6 +1381,14 @@ class BasePipeline(nn.Module):
             "skipping warmup for this shape."
         )
 
+    def decodes_latents(self) -> bool:
+        """Whether this rank decodes in ``decode_latents``: a rank in ``vgm.vae_ranks``
+        when parallel-VAE mode is on, rank 0 otherwise."""
+        if not self._parallel_vae_enabled:
+            return self.rank == 0
+        vgm = self.pipeline_config.visual_gen_mapping
+        return vgm is not None and self.rank in vgm.vae_ranks
+
     def decode_latents(
         self,
         latents: torch.Tensor,
@@ -1408,13 +1416,7 @@ class BasePipeline(nn.Module):
             Single result if no ``extra_latents``, else a tuple of results.
             Non-decoding ranks return ``None`` (or a tuple of ``None``).
         """
-        if self._parallel_vae_enabled:
-            vgm = self.pipeline_config.visual_gen_mapping
-            decode_ranks = set(vgm.vae_ranks)
-        else:
-            decode_ranks = {0}
-
-        if self.rank in decode_ranks:
+        if self.decodes_latents():
             primary_result = decode_fn(latents)
             if extra_latents:
                 extra_results = [efn(elat) for _, (elat, efn) in extra_latents.items()]

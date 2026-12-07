@@ -15,6 +15,7 @@
 """Cosmos3 Nano Sim: checkpoint dispatch, the declared rollout settings, the serving
 config, the sizing of the K/V pool and the requests the rollout takes."""
 
+import inspect
 import json
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -39,10 +40,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import (
     Cosmos3RolloutSettings,
     ParameterResolver,
 )
-from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3 import (
-    Cosmos3OmniMoTPipeline,
-    _PreparedLatents,
-)
+from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3 import Cosmos3OmniMoTPipeline
 from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_sim import (
     KV_TOKENS_PER_PAGE,
     PIPELINE_CONFIG_DEFAULTS,
@@ -1039,9 +1037,9 @@ def test_request_is_checked_at_the_size_of_its_frames(monkeypatch):
     pipe = _envelope_pipe(pool_history=225)  # 225 frames of the 832x480 canvas
     request = dict(action_mode="forward_dynamics", domain_name=None, domain_id=None)
     with pytest.raises(ValueError, match="full history"):
-        pipe._resolve_request(raw_action_dim=None, **request)
+        pipe._resolve_sim_request(raw_action_dim=None, **request)
     resolved[0] = smaller
-    assert pipe._resolve_request(raw_action_dim=None, **request) is smaller
+    assert pipe._resolve_sim_request(raw_action_dim=None, **request)[0] is smaller
 
 
 def test_forward_dynamics_request_that_generates_no_frame_is_refused(monkeypatch):
@@ -1054,9 +1052,9 @@ def test_forward_dynamics_request_that_generates_no_frame_is_refused(monkeypatch
     pipe = _envelope_pipe()
     request = dict(action_mode="forward_dynamics", domain_name=None, domain_id=None)
     with pytest.raises(ValueError, match="action_chunk_size=3 generates none"):
-        pipe._resolve_request(raw_action_dim=None, **request)
+        pipe._resolve_sim_request(raw_action_dim=None, **request)
     resolved[0] = _GenericRequest(num_frames=5, action_chunk_size=4)
-    assert pipe._resolve_request(raw_action_dim=None, **request) is resolved[0]
+    assert pipe._resolve_sim_request(raw_action_dim=None, **request)[0] is resolved[0]
 
 
 def test_domain_runs_group_consecutive_rows():
@@ -1105,30 +1103,39 @@ def test_domain_parameters_take_one_value_or_one_per_row():
             validate(domain_name=domain_name)
 
 
-def test_output_takes_the_video_the_rollout_decoded():
-    """A video decoded during the rollout travels on the request's prepared record, and
-    output assembly returns it as is instead of decoding the latents again."""
-    pipe = Cosmos3OmniMoTPipeline.__new__(Cosmos3OmniMoTPipeline)
+def test_output_takes_the_video_the_rollout_decoded(monkeypatch):
+    """A video decoded during the rollout is returned as is, with the trajectory cut to
+    the width the request sent; the latents are decoded only when it was not."""
+    monkeypatch.setattr(Cosmos3SimPipeline, "rank", property(lambda self: 0))
+    pipe = Cosmos3SimPipeline.__new__(Cosmos3SimPipeline)
     torch.nn.Module.__init__(pipe)
-    pipe.decode_latents = Mock(side_effect=AssertionError("the latents were decoded again"))
     pipe.safety_checker = None
     video = torch.zeros(1, 5, 4, 4, 3, dtype=torch.uint8)
-    timer = CudaPhaseTimer()
-    timer.mark_pre_start()
-    timer.mark_denoise_start()
-    out = pipe._decode_request_output(
-        SimpleNamespace(is_t2i=False, frame_rate=24.0, do_action=False),
-        _PreparedLatents(decoded_video=video),
-        latents=torch.empty(0),
-        audio_latents=None,
-        action_latents=None,
-        do_audio=False,
-        use_guardrails=False,
-        pipeline_start=0.0,
-        timer=timer,
-    )
-    assert out.video is video
-    pipe.decode_latents.assert_not_called()
+    inputs = SimpleNamespace(actions=torch.ones(1, 4, 8), raw_action_dim=3, latents=object())
+
+    def output(video):
+        timer = CudaPhaseTimer()
+        timer.mark_pre_start()
+        timer.mark_denoise_start()
+        return pipe._rollout_output(
+            SimpleNamespace(frame_rate=24.0),
+            inputs,
+            video,
+            use_guardrails=False,
+            pipeline_start=0.0,
+            timer=timer,
+        )
+
+    pipe.decode_latents = Mock(side_effect=AssertionError("the latents were decoded again"))
+    out = output(video)
+    assert out.video is video and out.frame_rate == 24.0
+    assert out.action.shape == (1, 4, 3) and out.action.dtype == torch.float32
+
+    pipe.decode_latents = Mock(return_value=video)
+    inputs.actions = None
+    out = output(None)
+    assert out.video is video and out.action is None
+    assert pipe.decode_latents.call_args.args[0] is inputs.latents
 
 
 def test_chunk_noise_seeds_wrap_at_64_bits(monkeypatch):
@@ -1222,7 +1229,6 @@ class _GenericRequest:
     width: int = 832
     num_frames: int = 17
     action_chunk_size: Optional[int] = 4
-    action_row_domain_ids: Optional[tuple[int, ...]] = None
     action_content_height: Optional[int] = None
     action_content_width: Optional[int] = None
 
@@ -1242,22 +1248,23 @@ def test_request_resolves_the_embodiment_of_each_action_row(monkeypatch):
     pipe.sim = sim_settings(CHECKPOINT_BLOCK)
 
     def resolve(domain_name, domain_id):
-        return pipe._resolve_request(
+        """The embodiment id of each action row, as the request resolution returns it."""
+        return pipe._resolve_sim_request(
             action_mode="forward_dynamics",
             domain_name=domain_name,
             domain_id=domain_id,
             raw_action_dim=None,
-        )
+        )[1]
 
     names = ["agibotworld", "agibotworld", "abc_yam", "abc_yam"]
-    assert resolve(names, None).action_row_domain_ids == (15, 15, 16, 16)
+    assert resolve(names, None) == (15, 15, 16, 16)
     assert (seen["domain_name"], seen["domain_id"], seen["raw_action_dim"]) == (
         "agibotworld",
         15,
         59,
     )
-    assert resolve(None, [15, 15, 16, 16]).action_row_domain_ids == (15, 15, 16, 16)
-    assert resolve("abc_yam", None).action_row_domain_ids is None
+    assert resolve(None, [15, 15, 16, 16]) == (15, 15, 16, 16)
+    assert resolve("abc_yam", None) is None
     # A list in either field leaves the other one unset, whatever the order or the values.
     for name_and_id in (
         (names, [15, 15, 16, 16]),
@@ -1270,7 +1277,7 @@ def test_request_resolves_the_embodiment_of_each_action_row(monkeypatch):
     with pytest.raises(ValueError, match="got 2 domain ids for 4 action rows"):
         resolve(names[:2], None)
     # Every row's id must name one of the model's projections, checked before any input
-    # is decoded; the generic preparation checks only the first.
+    # is decoded.
     pipe.transformer.num_embodiment_domains = 20
     with pytest.raises(ValueError, match=r"domain_id must be in \[0, 20\), got \[999\]"):
         resolve(None, [15, 15, 999, 15])
@@ -1295,7 +1302,7 @@ def test_request_without_actions_takes_an_embodiment(monkeypatch):
     pipe = _envelope_pipe()
 
     def resolve(domain_name=None, domain_id=None):
-        pipe._resolve_request(
+        pipe._resolve_sim_request(
             action_mode=None, domain_name=domain_name, domain_id=domain_id, raw_action_dim=None
         )
         return seen["domain_name"], seen["domain_id"], seen["raw_action_dim"]
@@ -1314,37 +1321,35 @@ def test_request_without_actions_takes_an_embodiment(monkeypatch):
     with pytest.raises(ValueError, match=r"domain_id must be in \[0, 20\), got \[25\]"):
         resolve(domain_id=25)
 
-    prepared = SimpleNamespace(action_domain_id=None, video_latents=torch.empty(1, 16, 3, 4, 4))
-    monkeypatch.setattr(
-        Cosmos3OmniMoTPipeline, "_prepare_request_latents", lambda self, request, **kw: prepared
-    )
-    # The action rows are projected with the embodiment this test checks.
-    pipe._sim_action_hidden = lambda prepared, frames, rows: (prepared.action_domain_id, frames)
+    # The null action rows are projected with the embodiment this test checks, and the
+    # latents have the size the request resolved: 9 frames of 64x64 pixels.
+    pipe._device = torch.device("cpu")
+    pipe.pipeline_config = SimpleNamespace(torch_dtype=torch.float32)
+    pipe.transformer.latent_channel_size = 16
+    monkeypatch.setattr(Cosmos3SimPipeline, "_keeps_rollout_latents", lambda self: False)
+    pipe._sim_action_hidden = lambda given, domain_id, row_ids, frames: (given, domain_id, frames)
     request = SimpleNamespace(
-        do_action=False, action_row_domain_ids=None, domain_name="abc_yam", domain_id=16
+        do_action=False,
+        domain_name="abc_yam",
+        domain_id=16,
+        raw_action_dim=None,
+        num_frames=9,
+        height=64,
+        width=64,
     )
-    assert pipe._prepare_request_latents(request).action_hidden == (16, 3)
-    assert pipe._prepare_request_latents(request, action=None).action_domain_id == 16
+    inputs = pipe._prepare_rollout(request, None, None, seed=0)
+    assert inputs.action_hidden == (None, 16, 3)
+    assert inputs.latent_shape == (16, 3, 4, 4)
+    assert inputs.first_frame is None and inputs.actions is None and inputs.latents is None
     # Action rows without forward dynamics would not be used: refused, not dropped.
     with pytest.raises(ValueError, match="action rows without an action mode"):
-        pipe._prepare_request_latents(request, action=[[0.0] * 59] * 4)
-    # A forward-dynamics request keeps the id the generic preparation resolved for its
-    # action stream, and the rows are projected with it.
-    prepared = SimpleNamespace(
-        action_domain_id=2,
-        action_latents=torch.empty(1, 4, 8),
-        video_latents=torch.empty(1, 16, 3, 4, 4),
-    )
-    forward_dynamics = SimpleNamespace(
-        do_action=True, action_row_domain_ids=None, domain_name="abc_yam", domain_id=16
-    )
-    assert pipe._prepare_request_latents(forward_dynamics).action_hidden == (2, 3)
+        pipe._prepare_rollout(request, None, [[0.0] * 59] * 4, seed=0)
 
 
 def test_requests_the_rollout_does_not_run_are_refused(monkeypatch):
     """A prompt alone and forward dynamics reach the generic resolution. The other
-    action modes, transfer controls, a reference video and a first frame without an
-    action trajectory are refused before it."""
+    action modes, transfer controls, a reference video, audio and a first frame without
+    an action trajectory are refused before it."""
     resolved_modes = []
 
     def generic_resolution(self, **kwargs):
@@ -1355,7 +1360,7 @@ def test_requests_the_rollout_does_not_run_are_refused(monkeypatch):
     pipe = _envelope_pipe()
 
     def resolve(action_mode=None, **inputs):
-        return pipe._resolve_request(
+        return pipe._resolve_sim_request(
             action_mode=action_mode, domain_name=None, domain_id=None, raw_action_dim=None, **inputs
         )
 
@@ -1368,11 +1373,96 @@ def test_requests_the_rollout_does_not_run_are_refused(monkeypatch):
         resolve("forward_dynamics", image=object(), video=b"clip")
     with pytest.raises(ValueError, match="first frame together with an action trajectory"):
         resolve(image=object())
+    with pytest.raises(ValueError, match="does not generate audio"):
+        resolve(enable_audio=True)
     assert resolved_modes == []
 
     resolve()
     resolve("forward_dynamics", image=object())
     assert resolved_modes == [None, "forward_dynamics"]
+
+
+def test_request_runs_through_the_sim_entry_point(monkeypatch):
+    """``forward`` takes the family's arguments, hands the family's request resolution
+    every argument it takes, and runs a request in this order: resolution, the prompt's
+    tokens, the text guardrail, the inputs, the rollout, the output. A prompt the text
+    cache cannot hold stops the request before the guardrail and before any input is
+    decoded; a blocked prompt returns an empty output."""
+    family = inspect.signature(Cosmos3OmniMoTPipeline.forward).parameters
+    assert list(inspect.signature(Cosmos3SimPipeline.forward).parameters) == list(family)
+    resolved_by_family = set(
+        inspect.signature(Cosmos3OmniMoTPipeline._resolve_request).parameters
+    ) - {"self"}
+
+    monkeypatch.setattr(pipeline_sim.pipeline_cosmos3, "TRTLLM_DISABLE_COSMOS3_GUARDRAILS", False)
+    pipe = Cosmos3SimPipeline.__new__(Cosmos3SimPipeline)
+    torch.nn.Module.__init__(pipe)
+    calls = []
+    blocked, too_long = [False], [False]
+
+    def step(name, result=None):
+        def record(*args, **kwargs):
+            calls.append((name, args, kwargs))
+            if name == "tokens" and too_long[0]:
+                raise ValueError("prompt exceeds the checkpoint's text cache")
+            return blocked[0] if name == "guardrail" else result
+
+        return record
+
+    pipe._resolve_sim_request = step("resolution", ("request", (15, 16)))
+    pipe._prompt_ids = step("tokens", "ids")
+    pipe._is_text_blocked = step("guardrail")
+    pipe._prepare_rollout = step("inputs", "inputs")
+    pipe._rollout = step("rollout", "video")
+    pipe._rollout_output = step("output", "result")
+
+    def run(prompt="a prompt"):
+        calls.clear()
+        return pipe.forward(
+            prompt,
+            negative_prompt="a negative prompt",
+            image="first frame",
+            seed=7,
+            action="rows",
+            action_mode="forward_dynamics",
+            use_duration_template=False,
+        )
+
+    assert run() == "result"
+    assert [name for name, _, _ in calls] == [
+        "resolution",
+        "tokens",
+        "guardrail",
+        "inputs",
+        "rollout",
+        "output",
+    ]
+    by_name = {name: (args, kwargs) for name, args, kwargs in calls}
+    fields = by_name["resolution"][1]
+    assert set(fields) == resolved_by_family
+    assert fields["image"] == "first frame" and fields["action_mode"] == "forward_dynamics"
+    assert by_name["tokens"][0] == ("request", ["a prompt"])
+    assert by_name["tokens"][1]["use_duration_template"] is False
+    assert by_name["guardrail"][0] == (["a prompt"], "a negative prompt", True)
+    assert by_name["inputs"][0] == ("request", (15, 16), "rows", 7)
+    assert by_name["rollout"][0] == ("request", "inputs")
+    assert by_name["rollout"][1]["cond_ids"] == "ids" and by_name["rollout"][1]["seed"] == 7
+    assert by_name["output"][0] == ("request", "inputs", "video")
+    assert by_name["output"][1]["use_guardrails"] is True
+
+    too_long[0] = True
+    with pytest.raises(ValueError, match="exceeds the checkpoint's text cache"):
+        run()
+    assert [name for name, _, _ in calls] == ["resolution", "tokens"]
+    too_long[0] = False
+
+    blocked[0] = True
+    out = run()
+    assert out.video is None and out.action is None
+    assert [name for name, _, _ in calls] == ["resolution", "tokens", "guardrail"]
+
+    with pytest.raises(ValueError, match="one prompt per request"):
+        run(["one", "two"])
 
 
 def test_full_history_that_does_not_fit_is_refused_before_the_cache_opens():
@@ -1385,13 +1475,11 @@ def test_full_history_that_does_not_fit_is_refused_before_the_cache_opens():
     pipe.transformer.write_prompt_kv = Mock()
     pipe.offloader = SimpleNamespace(context_if_requested=None)
     pipe._steps = FixedStochasticSchedule((), (), ())
-    prepared = SimpleNamespace(
-        video_latents=torch.empty(1, 16, 20, 30, 52), velocity_mask=None, condition_latents=None
-    )
+    inputs = SimpleNamespace(latent_shape=(16, 20, 30, 52), first_frame=None, actions=None)
     with pytest.raises(ValueError, match="runs full history"):
         pipe._rollout_begin(
-            SimpleNamespace(enable_audio=False, schedule=SimpleNamespace(grid="fixed")),
-            prepared,
+            SimpleNamespace(schedule=SimpleNamespace(grid="fixed")),
+            inputs,
             cond_ids=SimpleNamespace(shape=(1, 16)),
             seed=0,
         )
@@ -1399,37 +1487,26 @@ def test_full_history_that_does_not_fit_is_refused_before_the_cache_opens():
     pipe.transformer.write_prompt_kv.assert_not_called()
 
 
-def test_rollout_refuses_audio_and_pins_the_prompt():
-    """Audio is refused before the K/V cache is opened. A prompt that fills the text
-    cache is pinned whole. Which frames the request gives and how long the prompt is
-    are decided without reading a tensor from the device."""
+def test_rollout_pins_the_prompt():
+    """A prompt that fills the text cache is pinned whole. Which frames the request
+    gives and how long the prompt is are decided without reading a tensor from the
+    device."""
     pipe = _envelope_pipe(pool_history=8)
     cache = Mock()
     pipe._kv_cache = cache
     pipe.transformer.write_prompt_kv = Mock()
     pipe.offloader = SimpleNamespace(context_if_requested=None)
     pipe._steps = FixedStochasticSchedule((), (), ())
-    prepared = SimpleNamespace(
-        video_latents=torch.empty(1, 16, 6, 30, 52),
-        velocity_mask=None,
-        condition_latents=None,
-        action_latents=None,
-    )
+    inputs = SimpleNamespace(latent_shape=(16, 6, 30, 52), first_frame=None, actions=None)
 
-    def begin(prompt_tokens, enable_audio=False, **request):
+    def begin(prompt_tokens, **request):
         return pipe._rollout_begin(
-            SimpleNamespace(
-                enable_audio=enable_audio, schedule=SimpleNamespace(grid="fixed"), **request
-            ),
-            prepared,
+            SimpleNamespace(schedule=SimpleNamespace(grid="fixed"), **request),
+            inputs,
             # The length is the tensor's: a stand-in no tensor read accepts.
             cond_ids=SimpleNamespace(shape=(1, prompt_tokens)),
             seed=0,
         )
-
-    with pytest.raises(ValueError, match="does not generate audio"):
-        begin(16, enable_audio=True)
-    cache.open.assert_not_called()
 
     rollout = begin(512)
     assert rollout.text_len == 512 and rollout.first_frame is None
@@ -1448,11 +1525,11 @@ def test_rollout_refuses_audio_and_pins_the_prompt():
     pipe._is_warmup = False
     assert pipe._warmed_specs == {rollout.spec}
 
-    # A first-frame request: the mask and the condition are stand-ins no tensor
+    # A first-frame request: the frame and the action rows are stand-ins no tensor
     # operation accepts, so reading either would fail.
-    prepared.velocity_mask = prepared.condition_latents = object()
-    first_frame = begin(16, action_mode="forward_dynamics", num_frames=21).first_frame
-    assert first_frame is prepared.condition_latents
+    inputs.first_frame = inputs.actions = object()
+    rollout = begin(16, action_mode="forward_dynamics", num_frames=21)
+    assert rollout.first_frame is inputs.first_frame and not rollout.null_actions
     assert pipe.transformer.write_prompt_kv.call_args.args[2:] == (16, 512)
 
 
@@ -1498,9 +1575,8 @@ def test_fixed_schedule_steps_as_the_scheduler_does(dtype):
 def test_prompt_is_tokenized_without_padding(monkeypatch):
     """The Sim pipeline hands the rollout the prompt's tokens and nothing else: the
     tensor's length is the prompt's length, which is how the rollout knows it without
-    reading the device. The model has no negative prompt, so a request's is not
-    tokenized, and no mask is built. A prompt longer than the checkpoint's text cache
-    is refused here, before the first frame is encoded."""
+    reading the device. The model has no negative prompt, so none is tokenized, and no
+    mask is built. A prompt longer than the checkpoint's text cache is refused here."""
     tokenized = []
     tokens = [5, 6, 7, 151645]
 
@@ -1514,24 +1590,18 @@ def test_prompt_is_tokenized_without_padding(monkeypatch):
     request = SimpleNamespace(
         do_action=True, is_t2i=False, max_sequence_length=4096, use_system_prompt=False
     )
-    ids, mask, negative_ids, negative_mask = pipe._tokenize_request_prompts(
-        request,
-        ["a prompt"],
-        "a negative prompt",
-        use_duration_template=False,
-        use_resolution_template=False,
-    )
-    assert ids.tolist() == [[5, 6, 7, 151645]] and ids.dtype == torch.long
-    assert mask is None and negative_ids is None and negative_mask is None
-    assert tokenized == ["a prompt"]
 
     def tokenize():
-        return pipe._tokenize_request_prompts(
-            request, ["a prompt"], None, use_duration_template=False, use_resolution_template=False
+        return pipe._prompt_ids(
+            request, ["a prompt"], use_duration_template=False, use_resolution_template=False
         )
 
+    ids = tokenize()
+    assert ids.tolist() == [[5, 6, 7, 151645]] and ids.dtype == torch.long
+    assert tokenized == ["a prompt"]
+
     tokens = [5] * 512
-    assert tokenize()[0].shape == (1, 512)
+    assert tokenize().shape == (1, 512)
     tokens = [5] * 513
     with pytest.raises(
         ValueError, match="prompt of 513 tokens exceeds the checkpoint's text cache of 512"
@@ -1541,8 +1611,9 @@ def test_prompt_is_tokenized_without_padding(monkeypatch):
 
 def test_first_frame_is_encoded_alone(monkeypatch):
     """A request's first frame goes to the VAE as a clip of one frame, not repeated to
-    the request's length. The rollout gets a buffer for every latent frame, the first
-    frame's latent cut to the picture's content, and a mask over that frame alone."""
+    the request's length. The rollout gets that frame's latent cut to the picture's
+    content, the shape of the request's latents and its action rows. Storage for the
+    latents exists only on a rank that decodes after the rollout."""
     monkeypatch.setattr(
         Cosmos3OmniMoTPipeline,
         "_preprocess_action_first_frame",
@@ -1559,41 +1630,48 @@ def test_first_frame_is_encoded_alone(monkeypatch):
     pipe = _envelope_pipe()
     pipe._device = torch.device("cpu")
     pipe.pipeline_config = SimpleNamespace(torch_dtype=torch.float32)
+    pipe.transformer.latent_channel_size = 16
+    rows = torch.zeros(1, 900, 64)
+    pipe._prepare_action_latents = lambda **kwargs: (rows, None, None, 59)
+    projected = []
+    pipe._sim_action_hidden = lambda *args: projected.append(args) or "action tokens"
 
     keeps = [False]
     monkeypatch.setattr(Cosmos3SimPipeline, "_keeps_rollout_latents", lambda self: keeps[0])
-
-    clip = pipe._preprocess_action_first_frame(object(), None, 480, 832)
-    assert clip.shape == (1, 3, 1, 480, 832)
-    latents, mask, condition = pipe._prepare_latents_action_video(
-        clip, "forward_dynamics", 901, None, content_h=468, content_w=832
+    request = SimpleNamespace(
+        do_action=True,
+        action_mode="forward_dynamics",
+        image=object(),
+        height=480,
+        width=832,
+        num_frames=901,
+        action_content_height=468,
+        action_content_width=832,
+        action_chunk_size=900,
+        raw_action_dim=None,
+        use_state=False,
+        domain_id=15,
+        domain_name=None,
     )
+    row_ids = (15,) * 900
+
+    inputs = pipe._prepare_rollout(request, row_ids, object(), seed=3)
     assert encoded == [(1, 3, 1, 480, 832)]
-    assert condition.shape == (1, 16, 1, 29, 52) and bool((condition == 1).all())
-    assert latents.shape == (1, 16, 226, 29, 52)
-    assert mask.shape == (1, 1, 1, 1, 1) and not bool(mask.any())
-    # A rank that decodes the chunks as they finish, or decodes nothing, never reads
-    # the request's latents: they have the clip's shape over one frame of storage.
-    frame_bytes = 16 * 29 * 52 * latents.element_size()
-    assert latents.untyped_storage().nbytes() == frame_bytes
+    assert inputs.first_frame.shape == (1, 16, 1, 29, 52) and bool((inputs.first_frame == 1).all())
+    assert inputs.latent_shape == (16, 226, 29, 52)
+    assert inputs.actions is rows and inputs.raw_action_dim == 59
+    assert inputs.action_hidden == "action tokens" and projected == [(rows, 15, row_ids, 226)]
+    # A rank that decodes the chunks as they finish, or decodes nothing, stores no latents.
+    assert inputs.latents is None
     # A rank that decodes after the rollout gets storage for every frame.
     keeps[0] = True
-    latents, _, _ = pipe._prepare_latents_action_video(
-        clip, "forward_dynamics", 901, None, content_h=468, content_w=832
+    assert pipe._prepare_rollout(request, row_ids, object(), seed=3).latents.shape == (
+        1,
+        16,
+        226,
+        29,
+        52,
     )
-    assert latents.shape == (1, 16, 226, 29, 52)
-    assert latents.untyped_storage().nbytes() == 226 * frame_bytes
-
-    # A request without a first frame gets the same buffer, and no noise is drawn for
-    # it: every chunk draws its own.
-    pipe.transformer.latent_channel_size = 16
-    generator = torch.Generator().manual_seed(3)
-    state = generator.get_state()
-    for keeps[0], frames_stored in ((False, 1), (True, 226)):
-        latents = pipe._prepare_latents(480, 832, 901, generator)
-        assert latents.shape == (1, 16, 226, 30, 52)
-        assert latents.untyped_storage().nbytes() == frames_stored * 16 * 30 * 52 * 4
-    assert torch.equal(generator.get_state(), state)
 
     monkeypatch.setattr(
         Cosmos3OmniMoTPipeline,
@@ -1601,9 +1679,7 @@ def test_first_frame_is_encoded_alone(monkeypatch):
         lambda self, video_tensor: torch.ones(1, 16, 2, 30, 52),
     )
     with pytest.raises(ValueError, match="first-frame latent has 2 frames"):
-        pipe._prepare_latents_action_video(
-            clip, "forward_dynamics", 901, None, content_h=480, content_w=832
-        )
+        pipe._prepare_rollout(request, row_ids, object(), seed=3)
 
 
 @pytest.mark.parametrize(
@@ -1612,8 +1688,9 @@ def test_first_frame_is_encoded_alone(monkeypatch):
         (0, False, True, False, False),  # rank 0 decodes the chunks as they finish
         (0, False, True, True, True),  # the VAE is an offload stage: decoded afterwards
         (0, False, False, False, True),  # no chunk decoder: decoded afterwards
-        (0, True, True, False, True),  # parallel VAE decodes afterwards, on every rank
+        (0, True, True, False, True),  # parallel VAE decodes afterwards, on its ranks
         (1, True, True, False, True),
+        (2, True, True, False, False),  # not a parallel-VAE rank: decodes nothing
         (1, False, True, False, False),  # a rank that decodes nothing
         (1, False, True, True, False),
     ],
@@ -1624,6 +1701,7 @@ def test_only_a_rank_that_decodes_afterwards_keeps_the_rollout_latents(
     monkeypatch.setattr(Cosmos3SimPipeline, "rank", property(lambda self: rank))
     pipe = Cosmos3SimPipeline.__new__(Cosmos3SimPipeline)
     pipe._parallel_vae_enabled = parallel_vae
+    pipe.pipeline_config = SimpleNamespace(visual_gen_mapping=SimpleNamespace(vae_ranks=[0, 1]))
     pipe.vae = SimpleNamespace(decode_stream_step=None) if streaming_vae else SimpleNamespace()
     pipe.offloader = SimpleNamespace(stages=lambda: ["vae"] if offloaded else [])
     assert pipe._keeps_rollout_latents() is keeps

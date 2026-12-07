@@ -46,8 +46,6 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.frame_packing import FramePac
 from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import SIM_CONFIG_KEY
 from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3 import (
     _COSMOS3_DEFAULT_OFFLOAD_STAGES,
-    Cosmos3OmniMoTPipeline,
-    _PreparedLatents,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_sim import (
     PIPELINE_CONFIG_DEFAULTS,
@@ -678,24 +676,17 @@ def chunk_noise(model, seed, f0, f1):
 
 def request_case(pipe, num_latent_frames, seed, conditioned_first_frame=False, action_stream=True):
     """A request as the Sim preparation receives it, without decoding inputs: the
-    resolved request, the generic preparation's result (the latents, the action rows
-    unless ``action_stream`` is off and, with ``conditioned_first_frame``, the given
-    frame) and the seeded generator. Also returns the latents the request arrives
-    with."""
+    resolved request and what its inputs decode to, ``(first_frame, actions,
+    raw_action_dim)``: the given frame's latent with ``conditioned_first_frame`` and
+    the action rows unless ``action_stream`` is off. Also returns the latents the
+    request arrives with."""
     model = pipe.transformer
-    generator, latents, actions = request_inputs(model, num_latent_frames, seed)
-    prepared = _PreparedLatents(
-        # A decode after the rollout reads this buffer, so the rollout must then have
-        # written every frame of it: NaN shows one it left out.
-        video_latents=torch.full_like(latents, float("nan")),
-        action_latents=actions if action_stream else None,
-        action_domain_id=REQUEST_DOMAIN if action_stream else None,
+    _, latents, actions = request_inputs(model, num_latent_frames, seed)
+    decoded = (
+        latents[:, :, :1].clone() if conditioned_first_frame else None,
+        actions if action_stream else None,
+        ACTION_DIM if action_stream else None,
     )
-    if conditioned_first_frame:
-        # As the Sim request preparation returns them: the given frame's latent and a
-        # mask over that frame alone.
-        prepared.velocity_mask = torch.zeros(1, 1, 1, 1, 1, device=DEVICE, dtype=DTYPE)
-        prepared.condition_latents = latents[:, :, :1].clone()
     # The schedule of a request that names no sigma grid: the checkpoint's fixed one.
     schedule = resolve_sampling_schedule(
         pipe.sampling,
@@ -707,18 +698,16 @@ def request_case(pipe, num_latent_frames, seed, conditioned_first_frame=False, a
     request = SimpleNamespace(
         frame_rate=24.0,
         action_fps=24.0,
-        enable_audio=False,
         schedule=schedule,
         action_mode="forward_dynamics" if conditioned_first_frame else None,
         num_frames=(num_latent_frames - 1) * VAE_TEMPORAL + 1,
         height=H * VAE_SPATIAL,
         width=W * VAE_SPATIAL,
         do_action=conditioned_first_frame,
-        action_row_domain_ids=None,
         domain_id=REQUEST_DOMAIN,
         domain_name=None,
     )
-    return request, prepared, generator, latents
+    return request, decoded, latents
 
 
 def run_request(
@@ -731,25 +720,25 @@ def run_request(
     action_stream=True,
 ):
     """One request through the Sim request preparation and the chunk loop of ``pipe``;
-    the K/V pool stays resident for the next one. The generic preparation is replaced
-    by ``request_case``'s result, handed over by ``generic_preparation(prepared)`` when
-    given. Returns the chunks the rollout produced, joined, the latents the request
-    arrived with and a record of the request: the noise its chunks started from, laid
-    out as the clip, the K/V cache's state after the rollout and the video the pipeline
-    decodes when it has a VAE."""
+    the K/V pool stays resident for the next one. Decoding the request's inputs is
+    replaced by ``request_case``'s result, handed over by
+    ``generic_preparation(decoded)`` when given. Returns the chunks the rollout
+    produced, joined, the latents the request arrived with and a record of the request:
+    the noise its chunks started from, laid out as the clip, the K/V cache's state
+    after the rollout and the video the pipeline decodes when it has a VAE."""
     model = pipe.transformer
-    request, built, generator, latents = request_case(
+    request, decoded, latents = request_case(
         pipe, num_latent_frames, seed, conditioned_first_frame, action_stream
     )
-    handover = generic_preparation or (lambda prepared: prepared)
-    with patch.object(
-        Cosmos3OmniMoTPipeline,
-        "_prepare_request_latents",
-        lambda self, request, **kwargs: handover(built),
-    ):
-        prepared = pipe._prepare_request_latents(request)
+    handover = generic_preparation or (lambda decoded: decoded)
+    with patch.object(pipe, "_request_inputs", lambda request, action, seed: handover(decoded)):
+        inputs = pipe._prepare_rollout(request, None, None, seed)
+    if inputs.latents is not None:
+        # A decode after the rollout reads this buffer, so the rollout must then have
+        # written every frame of it: NaN shows one it left out.
+        inputs.latents.fill_(float("nan"))
     # The Sim pipeline tokenizes without padding.
-    text_ids, text_mask = (t[:, :text_len] for t in prompt(text_len))
+    text_ids = prompt(text_len)[0][:, :text_len]
     # The chunks as the rollout produces them, whether or not the pipeline keeps them.
     chunks = []
 
@@ -758,30 +747,18 @@ def run_request(
         return chunks[-1]
 
     with patch.object(pipe, "_rollout_chunk", recording_chunk), torch.inference_mode():
-        returned, audio, actions_out, do_audio = pipe._denoise_request(
-            request,
-            prepared,
-            cond_ids=text_ids,
-            cond_mask=text_mask,
-            uncond_ids=text_ids,
-            uncond_mask=text_mask,
-            generator=generator,
-            timer=CudaPhaseTimer(),
-        )
-        streamed = prepared.decoded_video is not None
-        if streamed:
-            video = prepared.decoded_video
-        else:
-            video = None if pipe.vae is None else pipe._decode_latents(returned)
+        video = pipe._rollout(request, inputs, cond_ids=text_ids, seed=seed, timer=CudaPhaseTimer())
+        streamed = video is not None
+        if not streamed and pipe.vae is not None:
+            video = pipe._decode_latents(inputs.latents)
         out = torch.cat(chunks, dim=2)
     torch.cuda.synchronize()
-    assert audio is None and do_audio is False and actions_out is prepared.action_latents
-    # A decode after the rollout reads the returned latents. Chunks decoded as they
+    # A decode after the rollout reads the request's latents. Chunks decoded as they
     # finish are not copied there as well, and a rank that decodes nothing keeps none.
     if not streamed and pipe.rank == 0:
-        assert torch.equal(returned, out)
+        assert torch.equal(inputs.latents, out)
     else:
-        assert torch.isnan(returned).all()
+        assert inputs.latents is None
     cache = pipe._kv_cache
     assert cache.pool_tokens == pipe._pool_tokens
     chunks = pipe.sim.chunk_ranges(num_latent_frames)
@@ -1285,14 +1262,11 @@ def test_action_rows_are_projected_with_each_rows_embodiment(model):
     T, given_rows = 5, (5 - 1) * A
     given = torch.randn(1, given_rows, model.action_dim, device=DEVICE, dtype=DTYPE)
     ids = tuple([3] * (2 * A) + [1] * (2 * A))  # frames 1-2 embodiment 3, frames 3-4 embodiment 1
-    prepared = SimpleNamespace(
-        action_latents=given, action_state_rows=0, action_domain_id=3, action_row_domain_ids=ids
-    )
     project, embed = model.action_proj_in, model.action_modality_embed
     rows = torch.cat([torch.zeros_like(given[:, :A]), given], dim=1)
     domains = torch.tensor([3] * A + list(ids), device=DEVICE)
     with torch.inference_mode():
-        tokens = pipe._sim_action_hidden(prepared, T, A)
+        tokens = pipe._sim_action_hidden(given, 3, ids, T)
         assert tokens.shape == (1, T * A, model.hidden_size) and tokens.dtype == DTYPE
         reference = project(rows[0], domains).unsqueeze(0) + embed
         assert_same_model_output(tokens, reference, label="tokens against the per-row projection")
@@ -1308,12 +1282,10 @@ def test_action_rows_are_projected_with_each_rows_embodiment(model):
         assert torch.equal(tokens[0, :A], null.expand(A, -1)), "frame 0: the embodiment's bias"
 
         # one id for the whole request fills every row; no action stream: null rows
-        prepared.action_row_domain_ids = None
         assert_same_model_output(
-            pipe._sim_action_hidden(prepared, T, A), one_embodiment, label="one embodiment"
+            pipe._sim_action_hidden(given, 3, None, T), one_embodiment, label="one embodiment"
         )
-        prepared.action_latents = None
-        assert torch.equal(pipe._sim_action_hidden(prepared, T, A), null.expand(1, T * A, -1))
+        assert torch.equal(pipe._sim_action_hidden(None, 3, None, T), null.expand(1, T * A, -1))
 
         long_rows = torch.randn(1, 904, model.action_dim, device=DEVICE, dtype=DTYPE)
         whole = model.embed_action_rows(long_rows, [(904, 3)])
@@ -1337,14 +1309,8 @@ def test_too_few_action_rows_are_refused(model):
     pipe = make_sim_pipeline(model)
     T = 5
     given = torch.zeros(1, (T - 1) * A - 1, model.action_dim, device=DEVICE, dtype=DTYPE)
-    prepared = SimpleNamespace(
-        action_latents=given,
-        action_state_rows=0,
-        action_domain_id=3,
-        action_row_domain_ids=None,
-    )
     with pytest.raises(ValueError, match="15 action rows for 5 latent frames"):
-        pipe._sim_action_hidden(prepared, T, A)
+        pipe._sim_action_hidden(given, 3, None, T)
 
 
 # ----------------------------------------------------------------------- chunk decode

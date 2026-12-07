@@ -143,7 +143,7 @@ def test_sim_rollout_under_ulysses_matches_one_rank(action_stream):
 
 
 SETUP_FAILURES = [
-    "generic preparation",
+    "request inputs",
     "action rows",
     "pool sizing",
     "pool construction",
@@ -196,8 +196,8 @@ def _setup_failure_worker(rank, world_size, where):
 
     preparation = None
     with contextlib.ExitStack() as patches:
-        if where == "generic preparation":
-            preparation = fail_once_on_rank_1(lambda prepared: prepared)
+        if where == "request inputs":
+            preparation = fail_once_on_rank_1(lambda decoded: decoded)
         elif where == "action rows":
             patches.enter_context(
                 patch.object(

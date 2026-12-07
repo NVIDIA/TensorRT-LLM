@@ -359,8 +359,6 @@ class _ResolvedRequest:
     action_content_height: Optional[int]
     action_content_width: Optional[int]
     schedule: SamplingSchedule
-    action_row_domain_ids: Optional[tuple[int, ...]] = None
-    """One embodiment id per action row, for a trajectory that switches embodiment."""
 
 
 @dataclass
@@ -378,13 +376,6 @@ class _PreparedLatents:
     action_frame_offset: int = 1
     action_state_rows: int = 0
     raw_action_dim: Optional[int] = None
-    action_row_domain_ids: Optional[tuple[int, ...]] = None
-    action_hidden: Optional[torch.Tensor] = None
-    """Action tokens a pipeline projected while preparing the request, for its denoise
-    step to read."""
-    decoded_video: Optional[torch.Tensor] = None
-    """Pixel frames the denoise step already decoded, ``[B, T, H, W, C]`` uint8; output
-    assembly takes them in place of decoding the latents."""
 
 
 @register_pipeline(
@@ -2441,20 +2432,14 @@ class Cosmos3OmniMoTPipeline(BasePipeline):
             _assert_anchor_matches(prepared.image_latent, latents)
             latents[:, :, 0:1] = prepared.image_latent
 
-        if prepared.decoded_video is not None:
-            video = prepared.decoded_video
-        else:
-            video = self.decode_latents(latents, self._decode_latents)
+        video = self.decode_latents(latents, self._decode_latents)
         waveform = None
         if do_audio and audio_latents is not None:
             logger.info("Decoding audio...")
             waveform = self.decode_audio(audio_latents)
 
         if self.rank == 0:
-            if prepared.decoded_video is None:
-                logger.info(f"Video decoded in {time.time() - decode_start:.2f}s")
-            else:
-                logger.info("Video decoded while it was generated")
+            logger.info(f"Video decoded in {time.time() - decode_start:.2f}s")
             logger.info(f"Total pipeline time: {time.time() - pipeline_start:.2f}s")
             if use_guardrails and self.safety_checker is not None:
                 with self.offloader.context_if_requested(COSMOS3_VIDEO_GUARDRAIL_OFFLOAD_COMPONENT):
