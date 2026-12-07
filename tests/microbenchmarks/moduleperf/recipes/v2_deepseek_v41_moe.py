@@ -74,6 +74,11 @@ Weights are ``synthetic_random`` in the production bank layout:
 The per-tensor NVFP4 scalars are synthetic but follow the Beam NVFP4 recipe's
 magnitudes: ``(isc1, ws13) = (0.0123, 2**-9)`` for FC1 and
 ``(isc2, ws2) = (0.0625, 1.25e-3)`` for FC2.
+
+The on-disk target dir ``flash_nvfp4__sm_103__dep2`` drops the model-name
+prefix, so module-perf-sync cannot associate it with "DeepSeek v4.1 Flash";
+the recipe declares the canonical checkpoint name
+``deepseek_v4_1_flash_nvfp4__sm_103__dep2`` (``_CHECKPOINT``) for the scan.
 """
 
 from __future__ import annotations
@@ -102,6 +107,13 @@ FFN_QUANT_MIN_ROWS = 1024
 MOE_TILE256_MIN_ROWS = 12288
 _TARGET = "tensorrt_llm/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep2"
 _PKG = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41"
+
+# The on-disk target dir ``flash_nvfp4__sm_103__dep2`` drops the model-name
+# prefix (``flash`` instead of ``deepseek_v4_1_flash``), so module-perf-sync's
+# ``checkpoint_matches`` heuristic cannot associate it with "DeepSeek v4.1 Flash"
+# (it matches ``<model>__sm_<token>__<layout>``).  Declare the canonical
+# checkpoint name the scan can match; the imports below still use the real dir.
+_CHECKPOINT = "deepseek_v4_1_flash_nvfp4__sm_103__dep2"
 
 _CUBLAS_MODULE = "tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm"
 _ROUTE_MODULE = f"{_PKG}.ops.moe.dsv4_route_nvfp4_quant"
