@@ -56,6 +56,7 @@ MODEL_TYPE_TO_TOOL_PARSER: dict[str, str] = {
     # the Qwen3-Coder <tool_call><function=...><parameter=...> XML shape,
     # not JSON, so it shares that parser.
     "nemotron_h_omni": "qwen3_coder",
+    "qwen4_moe": "qwen4",
 }
 
 
@@ -76,6 +77,7 @@ class ToolParserFactory:
     parsers: dict[str, Type[BaseToolParser]] = {
         "qwen3": Qwen3ToolParser,
         "qwen3_coder": Qwen3CoderToolParser,
+        "qwen4": Qwen3CoderToolParser,
         "kimi_k2": KimiK2ToolParser,
         "kimi_k3": KimiK3ToolParser,
         "deepseek_v3": DeepSeekV3Parser,

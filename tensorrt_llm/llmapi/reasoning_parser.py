@@ -503,6 +503,11 @@ class GlmReasoningParser(BaseReasoningParser):
         return ReasoningParserResult(content=remaining)
 
 
+@register_reasoning_parser("qwen4", reasoning_at_start=True)
+class Qwen4ReasoningParser(GlmReasoningParser):
+    """Reasoning parser for Qwen4 (prefills ``<think>``, or ``<think></think>`` when off)."""
+
+
 @register_reasoning_parser("deepseek_v4")
 class DeepSeekV4ReasoningParser(BaseReasoningParser):
     """DeepSeek-V4 parser selected by thinking-mode chat template kwargs."""
@@ -739,6 +744,7 @@ MODEL_TYPE_TO_REASONING_PARSER: dict[str, str] = {
     "minimax_m3_vl": "minimax_m3",
     "mistral_large_4": "mistral_large_4",
     "muse_spark": "musespark",
+    "qwen4_moe": "qwen4",
 }
 
 _QWEN3_MODEL_TYPES = frozenset({

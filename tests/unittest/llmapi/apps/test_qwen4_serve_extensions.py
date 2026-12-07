@@ -1,0 +1,269 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""CPU-only unit tests for Qwen4 thinking controls, serving extension, and parsers."""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from tensorrt_llm.inputs.qwen4_thinking import (
+    normalize_qwen4_chat_template_kwargs,
+    normalize_qwen4_reasoning_effort,
+)
+from tensorrt_llm.inputs.utils import apply_chat_template
+from tensorrt_llm.llmapi.reasoning_parser import (
+    ReasoningParserFactory,
+    detect_auto_reasoning_parser,
+)
+from tensorrt_llm.serve.extensions.qwen4 import Qwen4ServingExtension
+from tensorrt_llm.serve.openai_protocol import (
+    ChatCompletionRequest,
+    ChatCompletionToolsParam,
+    FunctionDefinition,
+    KVCacheTruncateRequest,
+)
+from tensorrt_llm.serve.resource_governor import _chat_route_request
+from tensorrt_llm.serve.serving_extensions import get_serving_extension
+from tensorrt_llm.serve.tool_parser.qwen3_coder_parser import Qwen3CoderToolParser
+from tensorrt_llm.serve.tool_parser.tool_parser_factory import (
+    ToolParserFactory,
+    resolve_auto_tool_parser,
+)
+
+pytestmark = pytest.mark.cpu_only
+
+USER_MSG = {"role": "user", "content": "What is 17 * 23?"}
+_OFF = {"enable_thinking": False, "reasoning_effort": "off"}
+_UNSET = object()
+
+
+class Qwen4Tokenizer:
+    chat_template = None
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    def apply_chat_template(
+        self,
+        conversation,
+        tools=None,
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=None,
+        reasoning_effort=None,
+        preserve_thinking=True,
+    ):
+        self.calls.append(
+            {
+                "enable_thinking": enable_thinking,
+                "reasoning_effort": reasoning_effort,
+                "preserve_thinking": preserve_thinking,
+            }
+        )
+        return "rendered"
+
+
+class _OtherTokenizer:
+    chat_template = None
+
+    def apply_chat_template(self, conversation, **kwargs):
+        return kwargs
+
+
+def _resources(tokenizer=None, *, processor=None, default_chat_template=None):
+    return SimpleNamespace(
+        tokenizer=Qwen4Tokenizer() if tokenizer is None else tokenizer,
+        processor=processor,
+        default_chat_template=default_chat_template,
+    )
+
+
+def _extended(resources=_UNSET, **fields) -> ChatCompletionRequest:
+    request = ChatCompletionRequest(model="qwen4", messages=[USER_MSG], **fields)
+    Qwen4ServingExtension().apply_chat_extensions_with_resources(
+        request, _resources() if resources is _UNSET else resources
+    )
+    return request
+
+
+def test_thinking_control_normalization() -> None:
+    for effort, expected in [
+        ("none", "off"),
+        ("off", "off"),
+        ("minimal", "low"),
+        ("medium", "high"),
+        ("  MAX ", "xhigh"),
+        (SimpleNamespace(value="low"), "low"),
+    ]:
+        assert normalize_qwen4_reasoning_effort(effort) == expected
+    for bad in ("unknown", "", 0.5, True, None):
+        with pytest.raises(ValueError, match="Unsupported reasoning_effort"):
+            normalize_qwen4_reasoning_effort(bad)
+
+    assert normalize_qwen4_chat_template_kwargs({}) == {}
+    assert normalize_qwen4_chat_template_kwargs({"reasoning_effort": "none"}) == _OFF
+    assert normalize_qwen4_chat_template_kwargs({"reasoning_effort": "medium"}) == {
+        "enable_thinking": True,
+        "reasoning_effort": "high",
+    }
+    assert normalize_qwen4_chat_template_kwargs({"thinking": False}) == _OFF
+    assert (
+        normalize_qwen4_chat_template_kwargs({"enable_thinking": False, "reasoning_effort": "high"})
+        == _OFF
+    )
+    assert normalize_qwen4_chat_template_kwargs({"preserve_thinking": False, "unknown": 1}) == {
+        "preserve_thinking": False
+    }
+
+    for bad_kwargs, match in [
+        ({"enable_thinking": "yes"}, "Unsupported enable_thinking"),
+        ({"thinking": {"type": "enabled"}}, "Unsupported thinking"),
+        ({"preserve_thinking": "true"}, "Unsupported preserve_thinking"),
+        ({"enable_thinking": True, "reasoning_effort": "none"}, "contradicts"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            normalize_qwen4_chat_template_kwargs(bad_kwargs)
+
+
+def test_serving_extension_precedence_and_guards() -> None:
+    cases = [
+        ({}, {}),
+        (dict(reasoning_effort="minimal"), {"enable_thinking": True, "reasoning_effort": "low"}),
+        (dict(reasoning_effort="none"), _OFF),
+        (
+            dict(reasoning_effort="high", chat_template_kwargs={"reasoning_effort": "low"}),
+            {"enable_thinking": True, "reasoning_effort": "low"},
+        ),
+        (
+            dict(reasoning_effort="none", chat_template_kwargs={"enable_thinking": True}),
+            {"enable_thinking": True},
+        ),
+        (dict(reasoning_effort="high", chat_template_kwargs={"enable_thinking": False}), _OFF),
+        (dict(reasoning_effort="none", chat_template_kwargs={"enable_thinking": None}), _OFF),
+    ]
+    for fields, expected in cases:
+        req = _extended(**fields)
+        assert req.chat_template_kwargs == expected
+        client_keys = {
+            k for k, v in (fields.get("chat_template_kwargs") or {}).items() if v is not None
+        }
+        assert set(req.injected_chat_template_kwargs or ()) == set(expected) - client_keys
+
+    pruned = _extended(
+        chat_template_kwargs={"enable_thinking": True, "clear_thinking": False},
+        injected_chat_template_kwargs=["clear_thinking", "enable_thinking"],
+    )
+    assert pruned.chat_template_kwargs == {"enable_thinking": True}
+    assert pruned.injected_chat_template_kwargs == ["enable_thinking"]
+    with pytest.raises(ValueError, match="contradicts"):
+        _extended(chat_template_kwargs={"enable_thinking": True, "reasoning_effort": "off"})
+
+    for res, extra in [
+        (None, {}),
+        (_resources(_OtherTokenizer()), {}),
+        (_resources(default_chat_template="{{ messages }}"), {}),
+        (_resources(processor=SimpleNamespace(chat_template="{{ messages }}")), {}),
+        (_resources(), {"chat_template": "{{ messages }}"}),
+    ]:
+        req = _extended(
+            resources=res,
+            reasoning_effort="medium",
+            chat_template_kwargs={"custom_flag": 1},
+            **extra,
+        )
+        assert req.chat_template_kwargs == {"custom_flag": 1}
+        assert req.injected_chat_template_kwargs is None
+
+    wrapped = _extended(
+        resources=_resources(SimpleNamespace(tokenizer=Qwen4Tokenizer())),
+        reasoning_effort="max",
+    )
+    assert wrapped.chat_template_kwargs == {"enable_thinking": True, "reasoning_effort": "xhigh"}
+    for model_type in ("qwen4_exp", "qwen4_moe"):
+        assert isinstance(get_serving_extension(model_type), Qwen4ServingExtension)
+
+
+def test_governor_and_native_apply_chat_template() -> None:
+    trunc = KVCacheTruncateRequest(model="qwen4", messages=[USER_MSG], reasoning_effort="none")
+    chat_req = _chat_route_request(trunc, get_serving_extension("qwen4_exp"), _resources())
+    assert chat_req.chat_template_kwargs == _OFF
+
+    tok = Qwen4Tokenizer()
+    out = apply_chat_template(
+        model_type="qwen4_exp",
+        tokenizer=tok,
+        processor=None,
+        conversation=[USER_MSG],
+        add_generation_prompt=True,
+        mm_placeholder_counts=[{}],
+        chat_template_kwargs={"reasoning_effort": "max", "unknown_key": 1},
+    )
+    assert out == "rendered"
+    assert tok.calls == [
+        {"enable_thinking": True, "reasoning_effort": "xhigh", "preserve_thinking": True}
+    ]
+
+
+def test_qwen4_parsers(tmp_path) -> None:
+    for model_type, expected in [("qwen4_moe", "qwen4"), ("qwen4_exp", None)]:
+        (tmp_path / "config.json").write_text(f'{{"model_type": "{model_type}"}}')
+        assert detect_auto_reasoning_parser(str(tmp_path)).parser == expected
+        assert resolve_auto_tool_parser(str(tmp_path)) == expected
+    assert isinstance(ToolParserFactory.create_tool_parser("qwen4"), Qwen3CoderToolParser)
+
+    for tail, text, reasoning, content in [
+        (
+            "<think>",
+            "17*23 is 391.</think>The answer is 391.",
+            "17*23 is 391.",
+            "The answer is 391.",
+        ),
+        ("<think>", "</think>The answer is 391.", "", "The answer is 391."),
+        ("<think></think>", "The answer is 391.", "", "The answer is 391."),
+    ]:
+        prompt = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n" + tail
+        thinking = ReasoningParserFactory.resolve_prefilled_thinking("qwen4", prompt)
+        assert thinking is (tail == "<think>")
+        kwargs = {"enable_thinking": thinking}
+        whole = ReasoningParserFactory.create_reasoning_parser("qwen4", kwargs).parse(text)
+        streamed = ReasoningParserFactory.create_reasoning_parser("qwen4", kwargs)
+        parts = [streamed.parse_delta(ch) for ch in text] + [streamed.finish()]
+        assert (whole.reasoning_content.strip(), whole.content.strip()) == (reasoning, content)
+        assert "".join(p.reasoning_content for p in parts).strip() == reasoning
+        assert "".join(p.content for p in parts).strip() == content
+
+    weather_tool = ChatCompletionToolsParam(
+        type="function",
+        function=FunctionDefinition(
+            name="get_weather",
+            description="Weather of a city",
+            parameters={"type": "object", "properties": {"city": {"type": "string"}}},
+        ),
+    )
+    tool_call = (
+        "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+        "</function>\n</tool_call>"
+    )
+    result = ReasoningParserFactory.create_reasoning_parser("qwen4").parse(
+        "Look it up." + tool_call
+    )
+    assert result.reasoning_content.strip() == "Look it up."
+    parsed = ToolParserFactory.create_tool_parser("qwen4").detect_and_parse(
+        result.content, [weather_tool]
+    )
+    assert [(c.name, json.loads(c.parameters)) for c in parsed.calls] == [
+        ("get_weather", {"city": "Paris"})
+    ]
