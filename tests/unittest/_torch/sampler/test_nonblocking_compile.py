@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import sys
 import threading
 import time
 import weakref
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -286,6 +288,7 @@ def test_strided_view_reuses_background_graph(enabled, gated):
     x = torch.arange(3.0)
     torch.testing.assert_close(f(x), _affine(x))
     assert f._eager.calls == 2
+    assert f.wait_for_compiles(TIMEOUT_S)
 
 
 @pytest.mark.cpu_only
@@ -304,6 +307,26 @@ def test_repeated_tensor_argument_reuses_background_graph(enabled, gated):
     # Three distinct tensors are a different specialization.
     torch.testing.assert_close(f(x, y, y + 1), _sum3(x, y, y + 1))
     assert f._eager.calls == 2
+    assert f.wait_for_compiles(TIMEOUT_S)
+
+
+@pytest.mark.cpu_only
+def test_keyword_order_does_not_change_the_alias_pattern(enabled, gated):
+    backend = gated()
+    backend.release.set()
+    f = _make(backend, _sum3, dynamic=False)
+    x, y = torch.arange(4.0), torch.ones(4)
+
+    torch.testing.assert_close(f(a=x, b=x, c=y), _sum3(x, x, y))
+    assert f.wait_for_compiles(TIMEOUT_S)
+    # Same tensors bound to other names: a and c are now the same tensor, not a and b.
+    torch.testing.assert_close(f(c=x, a=x, b=y), _sum3(x, y, x))
+    assert f._eager.calls == 2
+    assert f.wait_for_compiles(TIMEOUT_S)
+    # The first binding with its keywords in another order is the first specialization.
+    torch.testing.assert_close(f(b=x, c=y, a=x), _sum3(x, x, y))
+    assert f._eager.calls == 2
+    assert threading.current_thread() not in backend.compile_threads
 
 
 @pytest.mark.cpu_only
@@ -386,6 +409,123 @@ def test_worker_frees_the_clones(enabled, gated, monkeypatch, fail):
     while any(ref() is not None for ref in clones) and time.monotonic() < deadline:
         time.sleep(0.01)
     assert all(ref() is None for ref in clones)
+
+
+@pytest.mark.cpu_only
+def test_failed_cuda_compile_synchronizes_its_stream_before_raising(monkeypatch):
+    events = []
+
+    class RecordingStream:
+        def __init__(self, device):
+            pass
+
+        def wait_event(self, event):
+            events.append("wait_event")
+
+        def synchronize(self):
+            events.append("synchronize")
+
+    def compiled(*args):
+        events.append("compiled")
+        raise RuntimeError("injected compile failure")
+
+    monkeypatch.setattr(torch.cuda, "Stream", RecordingStream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    worker = object.__new__(nbc._CompileWorker)
+    worker._streams = {}
+    job = nbc._CompileJob(
+        owner=SimpleNamespace(_compiled=compiled),
+        key=None,
+        args=(torch.ones(2),),
+        kwargs={},
+        grad_enabled=False,
+        inference_mode=True,
+        device=torch.device("cuda", 0),
+        inputs_ready=None,
+        clone_bytes=8,
+    )
+
+    with pytest.raises(RuntimeError, match="injected compile failure"):
+        worker._compile(job)
+    # Kernels the failed compile launched may still read the clones until the stream is done.
+    assert events == ["wait_event", "compiled", "synchronize"]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("view", ["contiguous", "gap", "permuted", "expanded", "empty"])
+def test_clone_bytes_match_the_clone(view):
+    base = torch.arange(24.0).reshape(4, 3, 2)
+    x = {
+        "contiguous": base,
+        "gap": base[1, :, 1],
+        "permuted": base.permute(2, 0, 1),
+        "expanded": base[:, :1, 1].expand(4, 5),
+        "empty": base[:, :0],
+    }[view]
+
+    assert nbc._clone_nbytes(x) == nbc._clone_arg(x).untyped_storage().nbytes()
+
+
+@pytest.mark.cpu_only
+def test_arguments_over_the_clone_budget_compile_on_the_caller(enabled, gated, monkeypatch):
+    monkeypatch.setenv(nbc.CLONE_BUDGET_ENV, "0")
+    backend = gated()
+    backend.release.set()
+    f = _make(backend, _affine)
+    x = torch.arange(3.0)
+
+    torch.testing.assert_close(f(x), _affine(x))
+    torch.testing.assert_close(f(x), _affine(x))
+    assert backend.compile_threads == [threading.current_thread()]
+    assert f._eager.calls == 0
+    assert not f._pending and len(f._ready) == 1
+
+
+@pytest.mark.cpu_only
+def test_full_clone_budget_runs_eagerly_and_retries(enabled, gated, monkeypatch):
+    monkeypatch.setenv(nbc.CLONE_BUDGET_ENV, "1")
+    backend = gated()
+    f = _make(backend, _affine, dynamic=False)
+    # 600 KB each, so the clones of both do not fit in 1 MiB at once.
+    a, b = torch.ones(150_000), torch.ones(150_001)
+
+    torch.testing.assert_close(f(a), _affine(a))
+    assert backend.compile_started.wait(TIMEOUT_S)
+    torch.testing.assert_close(f(b), _affine(b))
+    assert f._eager.calls == 2
+    assert len(f._pending) == 1  # only ``a`` was queued
+
+    backend.release.set()
+    assert f.wait_for_compiles(TIMEOUT_S)
+    assert nbc._queued_clone_bytes == 0
+    torch.testing.assert_close(f(b), _affine(b))  # queued now
+    assert f.wait_for_compiles(TIMEOUT_S)
+    torch.testing.assert_close(f(b), _affine(b))
+    assert f._eager.calls == 3
+    assert threading.current_thread() not in backend.compile_threads
+
+
+@pytest.mark.cpu_only
+def test_out_of_memory_while_cloning_runs_eagerly(enabled, gated, monkeypatch):
+    backend = gated()
+    backend.release.set()
+    f = _make(backend, _affine)
+    x = torch.arange(3.0)
+
+    def out_of_memory(_):
+        raise torch.OutOfMemoryError("injected out of memory")
+
+    with monkeypatch.context() as m:
+        m.setattr(nbc, "_clone_arg", out_of_memory)
+        torch.testing.assert_close(f(x), _affine(x))
+    assert f._eager.calls == 1
+    assert not backend.compile_threads
+    assert nbc._queued_clone_bytes == 0
+
+    # Without clones to allocate, the next call compiles on this thread.
+    torch.testing.assert_close(f(x), _affine(x))
+    assert backend.compile_threads == [threading.current_thread()]
+    assert f._eager.calls == 1
 
 
 def _enable_fusion(monkeypatch, fusion):
@@ -502,3 +642,35 @@ def test_strided_fusion_input_on_cuda_reuses_background_graph(monkeypatch):
         impl._eager(expected, *state, step_tokens, sampled_slots)
         torch.testing.assert_close(runtime_top_p, expected)
     assert impl._ready
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_sampled_tokens_do_not_depend_on_the_default_generators():
+    # A background compile can rewind the default CPU and CUDA generators, see the module
+    # docstring. TorchSampler draws from per-row Philox (seed, offset) pairs, so its tokens must
+    # not depend on those generators.
+    from tensorrt_llm._torch.pyexecutor.sampler.ops.custom import fused_sample_from_logits
+
+    rows, vocab = 64, 1024
+    logits = torch.randn(
+        rows, vocab, device="cuda", generator=torch.Generator(device="cuda").manual_seed(0)
+    )
+    params = (
+        torch.ones(rows, device="cuda"),  # temperature
+        torch.zeros(rows, dtype=torch.int32, device="cuda"),  # top_k, 0 keeps all
+        torch.ones(rows, device="cuda"),  # top_p
+        torch.zeros(rows, device="cuda"),  # min_p
+    )
+    seed = torch.full((rows,), 1234, dtype=torch.int64, device="cuda")
+    offset = torch.arange(rows, dtype=torch.int64, device="cuda")
+
+    def sample():
+        return fused_sample_from_logits(logits, *params, seed=seed, offset=offset)
+
+    torch.manual_seed(0)
+    reference = sample()
+    torch.manual_seed(1)
+    torch.testing.assert_close(sample(), reference)
+    torch.rand(rows, device="cuda")
+    torch.rand(rows)
+    torch.testing.assert_close(sample(), reference)
