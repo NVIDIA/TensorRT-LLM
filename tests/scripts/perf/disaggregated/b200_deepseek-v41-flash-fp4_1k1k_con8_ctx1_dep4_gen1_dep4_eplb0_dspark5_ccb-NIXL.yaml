@@ -1,0 +1,80 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# DeepSeek-V4.1-Flash NVFP4 on one 8-GPU node: DEP4 context + DEP4 generation,
+# DSpark k=5 on the generation worker only, 2 GiB host KV cache per worker.
+# Worker settings follow the V4.1 serving baseline (deepseek_v41_serving.py).
+# The accepted draft length is pinned to 2.51 of 5, as in the aggregated
+# DeepSeek-V4.1-Flash NVFP4 perf-sanity configs.
+metadata:
+  # Cache-transceiver precheck hint: selects the model class only when no checkpoint
+  # is staged (a staged checkpoint's own DeepseekV41ForCausalLM takes precedence).
+  # DeepseekV41ForCausalLM inherits the KV-cache-manager and transceiver preferences
+  # of this base class.
+  architecture: DeepseekV4ForCausalLM
+  model_name: deepseek_v41_flash_nvfp4_dspark
+  precision: fp4
+  supported_gpus:
+  - B200
+  - B300
+benchmark:
+  mode: e2e
+  use_nv_sa_benchmark: false
+  multi_round: 5
+  benchmark_ratio: 0.0
+  streaming: true
+  concurrency_list: '8'
+  input_length: 1024
+  output_length: 1024
+  dataset_file: <dataset_file>
+hardware:
+  gpus_per_node: 8
+  single_node: true
+  num_ctx_servers: 1
+  num_gen_servers: 1
+environment:
+  worker_env_var: TRTLLM_NIXL_KVCACHE_BACKEND=UCX TRTLLM_NIXL_NUM_THREADS=1
+  gen_worker_env_var: TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.51
+worker_config:
+  ctx: &v41_worker
+    tensor_parallel_size: 4
+    moe_expert_parallel_size: 4
+    pipeline_parallel_size: 1
+    enable_attention_dp: true
+    attn_backend: TRTLLM
+    moe_config:
+      tactic: cutlass
+      disable_finalize_fusion: true
+    allreduce_strategy: NCCL
+    max_batch_size: 8
+    max_num_tokens: 2048
+    max_seq_len: 8192
+    enable_chunked_prefill: true
+    trust_remote_code: true
+    custom_tokenizer: deepseek_v41
+    sparse_attention_config:
+      algorithm: csa2
+      use_fp8_staging: true
+    kv_cache_config:
+      dtype: fp8_ds_mla
+      tokens_per_block: 128
+      max_tokens: 131072
+      free_gpu_memory_fraction: 0.6
+      enable_block_reuse: false
+      enable_partial_reuse: false
+      enable_swa_scratch_reuse: false
+      host_cache_size: 2147483648
+    cache_transceiver_config:
+      backend: NIXL
+      transceiver_runtime: PYTHON
+    cuda_graph_config: null
+    disable_overlap_scheduler: true
+  gen:
+    <<: *v41_worker
+    cuda_graph_config:
+      enable_padding: true
+      batch_sizes: [1, 2, 4, 8]
+    disable_overlap_scheduler: false
+    speculative_config:
+      decoding_type: DSpark
+      max_draft_len: 5

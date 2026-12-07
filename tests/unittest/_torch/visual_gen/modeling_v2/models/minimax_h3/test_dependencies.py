@@ -31,6 +31,7 @@ _VISUAL_GEN_SERVICES = {
     "pipeline.RefSlotSpec",
     "pipeline.RoleSpec",
     "pipeline_registry.PipelineComponent",
+    "pipeline_registry.register_pipeline",
     "sleep.PipelineSleepManager",
     "sleep.SleepRestoreMode",
 }
@@ -60,7 +61,11 @@ _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     "tensorrt_llm.models.modeling_utils.QuantConfig",
     "tensorrt_llm.quantization.mode.QuantAlgo",
     "tensorrt_llm.visual_gen.args.AttentionConfig",
+    "tensorrt_llm.visual_gen.args.BaseQuantAttentionConfig",
+    "tensorrt_llm.visual_gen.args.DeCoQuantAttentionConfig",
     "tensorrt_llm.visual_gen.args.QuantAttentionConfig",
+    "tensorrt_llm.visual_gen.args.SageQuantAttentionConfig",
+    "tensorrt_llm.visual_gen.args.VCQuantAttentionConfig",
     "tensorrt_llm.visual_gen.params.VisualGenParams",
     "tensorrt_llm.visual_gen.sparse_attention.SkipSoftmaxAttentionConfig",
     "tensorrt_llm.visual_gen.sparse_attention.SolAttentionConfig",
@@ -92,6 +97,7 @@ _CATALOG_PROVIDERS = {
     "attention/trtllm_context_attention.py": {"tensorrt_llm.bindings.internal.thop.run_context"},
     "gemm/gate_up_swiglu_quack.py": {f"{_TORCH}.cute_dsl_utils.install_cutlass_dsl_compatibility"},
     "attention/sol_attention.py": {f"{_VG_CUTE}.blackwell.sol_attn.sol_attn"},
+    "attention/deco_attention.py": {f"{_VG_CUTE}.blackwell.deco_attention"},
     "attention/sol_predictor.py": {
         f"{_VG}.attention.backends.sparse.sol.kernels.visual_gen_sol_predictor"
     },
