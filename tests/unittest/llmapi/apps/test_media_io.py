@@ -34,6 +34,24 @@ def test_invalid_uploaded_media_has_sanitized_error(
         media.load_bytes(b"not valid media")
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://public.example\\@127.0.0.1/private",
+        "http://public.example/\\@127.0.0.1/private",
+    ],
+)
+def test_media_url_rejects_backslash_before_network_access(url):
+    with (
+        patch("tensorrt_llm.inputs.media_io.socket.getaddrinfo") as resolve,
+        patch("tensorrt_llm.inputs.media_io.requests.get") as fetch,
+    ):
+        with pytest.raises(RuntimeError, match="Backslashes"):
+            media_io_module._safe_request_get(url)
+    resolve.assert_not_called()
+    fetch.assert_not_called()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "media_cls, mime",
