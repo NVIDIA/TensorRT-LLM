@@ -1301,3 +1301,76 @@ def test_sm103_engram_fail_closed_fallback(monkeypatch: pytest.MonkeyPatch) -> N
     if torch.cuda.get_device_capability() in ((10, 3), (10, 7)):
         assert triton_spy.call_args_list[0].kwargs["PRECOMPUTED_WEIGHT"] is True
     torch.testing.assert_close(actual, expected, rtol=8e-3, atol=2e-6)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Compiled receive test requires CUDA")
+@torch.no_grad()
+def test_sm103_engram_adp_receive_wait_survives_compile_dce() -> None:
+    """Verify engram_adp_receive_wait is marked effectful so Backend.optimize()'s
+    graph.eliminate_dead_code() keeps it in compiled SM103 EngramAdpExchange.receive graphs."""
+    if not engram_functional.engram_sm103_supported():
+        pytest.skip("SM103 Engram kernels require SM103")
+
+    from tensorrt_llm._torch.compilation.backend import Backend
+    from tensorrt_llm._torch.modules.engram.adp_exchange import EngramAdpExchange, ExchangeRound
+
+    device = torch.device("cuda")
+    heads, dim, cap, local_count = 4, 128, 8, 3
+    row_bytes = heads * dim * 2
+    flags_byte_base = ((cap * row_bytes + 255) // 256) * 256
+    buf = torch.zeros(flags_byte_base + 256, dtype=torch.uint8, device=device)
+    payload = torch.randn((local_count, heads * dim), dtype=torch.bfloat16, device=device)
+    local_raw = buf[: cap * row_bytes].view(torch.bfloat16).view(cap, heads * dim)
+    local_raw[:local_count].copy_(payload)
+
+    # state[0] = 2 -> adpReceiveWaitKernel waits for epoch = state[0] - 1 = 1 at flags_byte_base.
+    state = torch.tensor([2], dtype=torch.int32, device=device)
+    peers = torch.tensor([int(buf.data_ptr())], dtype=torch.int64, device=device)
+    buf[flags_byte_base : flags_byte_base + 4].view(torch.int32).fill_(1)
+
+    ex = EngramAdpExchange.__new__(EngramAdpExchange)
+    ex._use_sm103_cuda = True
+    ex._local_raw_bf16 = [local_raw]
+    ex._fast_row_flags_byte_base = flags_byte_base
+    ex._state = state
+    ex._peers = peers
+    ex.rank = 0
+    ex.nranks = 1
+    ex.heads = heads
+    ex.dim = dim
+    round_ = ExchangeRound(
+        hashes=(),
+        gathered=torch.empty((0,), dtype=torch.int64, device=device),
+        counts=torch.tensor([local_count], dtype=torch.int32, device=device),
+        local_count=local_count,
+        max_count=local_count,
+    )
+
+    backend = Backend(enable_inductor=False)
+    captured_ops: list[object] = []
+    orig_optimize = backend.optimize
+
+    def _capture_optimize(gm, example_inputs):
+        out_gm = orig_optimize(gm, example_inputs)
+        for node in out_gm.graph.nodes:
+            if node.op != "call_function":
+                continue
+            if node.target is torch.ops.higher_order.with_effects and len(node.args) >= 2:
+                captured_ops.append(node.args[1])
+            else:
+                captured_ops.append(node.target)
+        return out_gm
+
+    backend.optimize = _capture_optimize  # type: ignore[method-assign]
+
+    @torch.compile(backend=backend, fullgraph=True)
+    def _compiled_receive(scale: torch.Tensor) -> torch.Tensor:
+        return ex.receive(round_, 0, zero_copy=True) * scale
+
+    scale = torch.ones((1,), dtype=torch.bfloat16, device=device)
+    out = _compiled_receive(scale)
+    torch.cuda.synchronize()
+    assert torch.ops.trtllm.engram_adp_receive_wait.default in captured_ops, (
+        f"engram_adp_receive_wait was eliminated by Backend.optimize() DCE: {captured_ops}"
+    )
+    assert torch.equal(out, payload)

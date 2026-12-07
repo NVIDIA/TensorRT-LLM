@@ -323,7 +323,18 @@ void ep2EngramLookupDirectP2p(at::Tensor const& weight, at::Tensor const& scale,
     TORCH_CHECK(localBasePtr != 0 && peerBasePtr != 0 && slotBytes > 0 && (slotBytes & 255) == 0,
         "ep2_engram_lookup_direct_p2p: invalid symmetric peer buffer pointers or alignment");
     TORCH_CHECK(myRank == 0 || myRank == 1, "ep2_engram_lookup_direct_p2p: my_rank must be 0 or 1");
-    TORCH_CHECK((packedRowBytes & 15) == 0, "ep2_engram_lookup_direct_p2p: packed_row_bytes must be 16-byte aligned");
+    TORCH_CHECK(packedRowBytes > 0 && (packedRowBytes & 15) == 0,
+        "ep2_engram_lookup_direct_p2p: packed_row_bytes must be >0 and 16-byte aligned");
+    TORCH_CHECK(totalTokens >= 0 && r0Tokens >= 0 && r0Tokens <= totalTokens,
+        "ep2_engram_lookup_direct_p2p: r0_tokens must satisfy 0 <= r0_tokens <= total_tokens");
+    int64_t const maxRankTokens = std::max(r0Tokens, totalTokens - r0Tokens);
+    TORCH_CHECK(maxRankTokens <= slotBytes / (2 * packedRowBytes),
+        "ep2_engram_lookup_direct_p2p: remote write exceeds channel slot capacity");
+    TORCH_CHECK(numHeads > 0 && headStart >= 0 && localHeads > 0 && headStart + localHeads <= numHeads,
+        "ep2_engram_lookup_direct_p2p: invalid head shard range");
+    TORCH_CHECK(ids.dim() == 2 && ids.size(0) >= totalTokens && ids.size(1) == numHeads,
+        "ep2_engram_lookup_direct_p2p: ids must be 2D [>=total_tokens, num_heads]");
+    TORCH_CHECK(offsets.numel() >= localHeads, "ep2_engram_lookup_direct_p2p: offsets length must be >= local_heads");
 
     c10::cuda::CUDAGuard const deviceGuard(ids.device());
     ek::Ep2EngramLookupDirectP2pParams params{};
@@ -369,7 +380,8 @@ void ep2P2pWait(int64_t localBasePtr, int64_t peerBasePtr, int64_t slotBytes, in
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void ep2P2pRelease(int64_t localBasePtr, int64_t peerBasePtr, int64_t slotBytes, int64_t deviceIdx)
+void ep2P2pRelease(
+    int64_t localBasePtr, int64_t peerBasePtr, int64_t slotBytes, int64_t deviceIdx, int64_t expectedEpoch)
 {
     TORCH_CHECK(localBasePtr != 0 && slotBytes > 0 && (slotBytes & 255) == 0,
         "ep2_p2p_release: invalid local buffer pointer or slot alignment");
@@ -378,6 +390,7 @@ void ep2P2pRelease(int64_t localBasePtr, int64_t peerBasePtr, int64_t slotBytes,
     params.localBase = reinterpret_cast<uint8_t*>(localBasePtr);
     params.peerBase = reinterpret_cast<uint8_t*>(peerBasePtr);
     params.slotBytes = slotBytes;
+    params.expectedEpoch = expectedEpoch;
 
     ek::runEp2P2pRelease(params, at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(deviceIdx)));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -466,7 +479,7 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         "int spin_ns=16, bool auto_ack=False, int device_idx=0, int expected_epoch=-1) -> ()");
     m.def(
         "ep2_p2p_release("
-        "int local_base_ptr, int peer_base_ptr, int slot_bytes, int device_idx=0) -> ()");
+        "int local_base_ptr, int peer_base_ptr, int slot_bytes, int device_idx=0, int expected_epoch=-1) -> ()");
     m.def(
         "ep2_p2p_exchange_v256("
         "int remote_src_ptr, int remote_bytes, int local_src_ptr, int local_dst_ptr, int local_bytes, "

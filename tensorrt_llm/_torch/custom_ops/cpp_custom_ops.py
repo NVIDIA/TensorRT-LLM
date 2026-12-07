@@ -4,6 +4,7 @@
 from typing import List, Optional, Tuple
 
 import torch
+from torch._higher_order_ops.effects import _EffectType, _register_effectful_op
 
 import tensorrt_llm.quantization.utils.fp4_utils as fp4_utils
 
@@ -12,6 +13,10 @@ from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 
 if IS_CUTLASS_DSL_AVAILABLE:
     from .cute_dsl_custom_ops import GroupedGemmInputsHelper
+
+# Keep module-level references to ordered-effect handles so FX/AOT dead-code
+# elimination never strips cross-GPU synchronization ops that have no tensor outputs.
+_ENGRAM_EFFECT_HANDLES: List[object] = []
 
 
 def _register_fake():
@@ -663,6 +668,17 @@ def _register_fake():
           spin_ns: int = 16,
           use_pdl: bool = True) -> None:
         return None
+
+    for op_name in (
+            "engram_adp_receive_wait",
+            "ep2_p2p_wait",
+            "ep2_p2p_release",
+    ):
+        op_overload = getattr(getattr(torch.ops.trtllm, op_name, None),
+                              "default", None)
+        if op_overload is not None:
+            _ENGRAM_EFFECT_HANDLES.append(
+                _register_effectful_op(op_overload, _EffectType.ORDERED))
 
     @torch.library.register_fake("trtllm::minimax_m3_fp8_indexer_qk_norm_rope")
     def minimax_m3_fp8_indexer_qk_norm_rope_fake(

@@ -213,6 +213,7 @@ class Ep2CtxP2pChannel:
         self.host_epoch = 0
         self.wait_host_epoch = 0
         self.rel_host_epoch = 0
+        self.poisoned = False
         self.push_ctas = _DEFAULT_PUSH_CTAS
         self.spin_ns = _DEFAULT_SPIN_NS
         self.use_pdl = get_env_enable_pdl()
@@ -282,6 +283,11 @@ def ep2_engram_direct_lookup_launch(
     channel = get_ep2_ctx_channel(mapping, "engram_direct_packed", slot_bytes)
     if channel is None:
         return None
+    if channel.poisoned:
+        raise RuntimeError(
+            f"EP=2 direct P2P channel '{channel.name}' (rank={channel.rank}) is unusable after a "
+            "prior indeterminate CUDA wait/release failure."
+        )
 
     weight, scale = table.storage()
     rank = int(mapping.tp_rank)
@@ -328,6 +334,11 @@ def ep2_engram_direct_wait(
     dropped before consumption), preventing stale-slot reads.
     """
     channel, slot, my_tokens, row_bytes, expected_epoch = info
+    if channel.poisoned:
+        raise RuntimeError(
+            f"EP=2 direct P2P channel '{channel.name}' (rank={channel.rank}) is unusable after a "
+            "prior indeterminate CUDA wait/release failure."
+        )
     next_wait_epoch = (channel.wait_host_epoch + 1) & 0xFFFFFFFF
     if expected_epoch != next_wait_epoch:
         raise RuntimeError(
@@ -336,15 +347,19 @@ def ep2_engram_direct_wait(
             "An earlier staged lookup was dropped before consumption; aborting to avoid reading stale rows."
         )
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    torch.ops.trtllm.ep2_p2p_wait(
-        channel.local_ptr,
-        channel.peer_ptr,
-        channel.slot_bytes,
-        channel.spin_ns,
-        auto_ack,
-        dev_idx,
-        expected_epoch,
-    )
+    try:
+        torch.ops.trtllm.ep2_p2p_wait(
+            channel.local_ptr,
+            channel.peer_ptr,
+            channel.slot_bytes,
+            channel.spin_ns,
+            auto_ack,
+            dev_idx,
+            expected_epoch,
+        )
+    except Exception:
+        channel.poisoned = True
+        raise
     channel.wait_host_epoch = next_wait_epoch
     if auto_ack:
         channel.rel_host_epoch = next_wait_epoch
@@ -364,6 +379,11 @@ def ep2_engram_direct_release(
 ) -> None:
     """Release a consumed direct-P2P slot on the current stream after ``kv_proj`` reads it."""
     channel, _, _, _, expected_epoch = info
+    if channel.poisoned:
+        raise RuntimeError(
+            f"EP=2 direct P2P channel '{channel.name}' (rank={channel.rank}) is unusable after a "
+            "prior indeterminate CUDA wait/release failure."
+        )
     next_rel_epoch = (channel.rel_host_epoch + 1) & 0xFFFFFFFF
     if expected_epoch != next_rel_epoch:
         raise RuntimeError(
@@ -374,12 +394,17 @@ def ep2_engram_direct_release(
     # CUDA error cannot cause an exception handler to enqueue a duplicate release.
     channel.rel_host_epoch = next_rel_epoch
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    torch.ops.trtllm.ep2_p2p_release(
-        channel.local_ptr,
-        channel.peer_ptr,
-        channel.slot_bytes,
-        dev_idx,
-    )
+    try:
+        torch.ops.trtllm.ep2_p2p_release(
+            channel.local_ptr,
+            channel.peer_ptr,
+            channel.slot_bytes,
+            dev_idx,
+            expected_epoch,
+        )
+    except Exception:
+        channel.poisoned = True
+        raise
 
 
 def ep2_engram_direct_retire(
@@ -389,6 +414,8 @@ def ep2_engram_direct_retire(
     """Retire an unconsumed or partially consumed direct-P2P handle on an aborted forward so host
     and device epoch/credit counters remain synchronized for subsequent forwards."""
     channel, _, _, _, expected_epoch = info
+    if channel.poisoned:
+        return
     if expected_epoch == ((channel.wait_host_epoch + 1) & 0xFFFFFFFF):
         ep2_engram_direct_wait(info, device, auto_ack=True)
     elif expected_epoch == ((channel.rel_host_epoch + 1) & 0xFFFFFFFF):

@@ -2354,22 +2354,101 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
         ep2_ctx_p2p.reset_ep2_p2p_state()
         assert not drop_errs, drop_errs
 
-        # 6e. Aborted-forward recovery regression: when DeepseekV41Model._precompute_engram stages
-        #     a direct-P2P lookup and the forward aborts before project_lookup, _retire_pending_direct_p2p_lookups()
-        #     retires the unconsumed epoch on both ranks so the very next forward succeeds without reset.
+        # 6d2. Bounds-check guard on ep2_engram_lookup_direct_p2p: oversized remote write, invalid
+        #      r0_tokens, and short ids tensor must fail fast on host before writing past slot_bytes.
+        bounds_ch = ep2_ctx_p2p.get_ep2_ctx_channel(mapping, "bounds_direct_test", wrap_slot_bytes)
+        assert bounds_ch is not None
+        bounds_checks = [
+            (
+                "r0_gt_total",
+                2 * wrap_t,
+                2 * wrap_t + 1,
+                wrap_ids_list[0],
+                "0 <= r0_tokens <= total_tokens",
+            ),
+            (
+                "slot_overflow",
+                2 * (wrap_t + 1),
+                wrap_t + 1,
+                torch.zeros((2 * (wrap_t + 1), num_heads), dtype=torch.int64, device=device),
+                "exceeds channel slot capacity",
+            ),
+            (
+                "short_ids",
+                2 * wrap_t,
+                wrap_t,
+                wrap_ids_list[0][:1],
+                "ids must be 2D",
+            ),
+        ]
+        bounds_err: str | None = None
+        for b_name, b_total, b_r0, b_ids, b_msg in bounds_checks:
+            try:
+                torch.ops.trtllm.ep2_engram_lookup_direct_p2p(
+                    wrap_w.view(torch.uint8),
+                    wrap_sc.view(torch.uint8),
+                    b_ids,
+                    wrap_tbl.offsets,
+                    bounds_ch.local_ptr,
+                    bounds_ch.peer_ptr,
+                    bounds_ch.slot_bytes,
+                    bounds_ch.state,
+                    b_total,
+                    b_r0,
+                    rank,
+                    num_heads,
+                    int(wrap_tbl.head_start),
+                    int(wrap_tbl.num_local_heads),
+                    wrap_row_bytes,
+                    32,
+                    bounds_ch.spin_ns,
+                    True,
+                    True,
+                )
+                bounds_err = f"rank {rank}: bounds check '{b_name}' did not raise RuntimeError"
+                break
+            except RuntimeError as exc:
+                if b_msg not in str(exc):
+                    bounds_err = f"rank {rank}: bounds check '{b_name}' unexpected error: {exc}"
+                    break
+        bounds_errs = [e for e in MPI.COMM_WORLD.allgather(bounds_err) if e is not None]
+        ep2_ctx_p2p.reset_ep2_p2p_state()
+        assert not bounds_errs, bounds_errs
+
+        # 6e. Aborted-forward recovery regression exercising real DeepseekV41Model.forward()
+        #     finally: hook — parent forward stages a real direct-P2P lookup and raises a sentinel
+        #     exception before projection, verifying propagation and seamless next-forward recovery.
+        from tensorrt_llm._torch.models.modeling_deepseekv4 import DeepseekV4Model
+
+        class _AbortForwardSentinel(RuntimeError):
+            pass
+
         MPI.COMM_WORLD.Barrier()
         abort_model = DeepseekV41Model.__new__(DeepseekV41Model)
         abort_model.model_config = SimpleNamespace(mapping=mapping)
+        abort_model.use_engram = True
+        abort_model.engram_layer_ids = [1]
+        abort_model.disagg_context_only = False
+        abort_model.encoder_replay_enabled = False
+        abort_model._prologue_event = None
+        abort_model._prologue_pending = False
+        abort_model._prologue_start = None
+        abort_model._engram_context_overlap = True
         abort_model._engram_ep2_p2p_ready = True
         abort_model._engram_ep2_p2p_active = True
         abort_model._engram_ep2_p2p_zero_quota_probes = 0
         abort_model._engram_lookup_ctas = {1: 32}
         abort_model._use_engram_context_overlap = lambda _meta: True
         abort_model.layers = {1: SimpleNamespace(engram=staged_engram)}
-        abort_meta = SimpleNamespace(all_rank_num_tokens=[0, 2049])
+        abort_meta = SimpleNamespace(
+            all_rank_num_tokens=[0, 2049],
+            begin_model_forward=lambda: None,
+            kv_cache_manager=None,
+            join_swa_refresh_fork=None,
+        )
 
-        # Forward 1: stage direct lookup then abort before project_lookup -> finally retires epoch 1.
-        abort_model._pending_direct_p2p_lookups = []
+        # Forward 1: real DeepseekV41Model.forward() stages direct lookup then raises sentinel;
+        # finally: must retire epoch 1 on both ranks while propagating the sentinel exception.
         g_ab0 = torch.Generator().manual_seed(5100)
         ab_h0 = (
             torch.cat(
@@ -2382,13 +2461,25 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
             if rank == 1
             else torch.empty((0, num_heads), dtype=torch.int64, device=device)
         )
-        staged_aborted = abort_model._precompute_engram(1, ab_h0, torch.bfloat16, abort_meta)
-        staged_ok = (
-            getattr(staged_aborted, "direct_p2p_info", None) is not None
-            and len(abort_model._pending_direct_p2p_lookups) == 1
-        )
-        # Simulate forward() finally: retiring the unconsumed direct-P2P lookup.
-        abort_model._retire_pending_direct_p2p_lookups()
+        staged_ok = False
+
+        def _fake_parent_forward(self_m, meta, *_args, **_kwargs):
+            nonlocal staged_ok
+            staged_aborted = self_m._precompute_engram(1, ab_h0, torch.bfloat16, meta)
+            staged_ok = (
+                getattr(staged_aborted, "direct_p2p_info", None) is not None
+                and self_m._pending_direct_p2p_lookups is not None
+                and len(self_m._pending_direct_p2p_lookups) == 1
+            )
+            raise _AbortForwardSentinel("simulated layer failure before projection")
+
+        sentinel_caught = False
+        with patch.object(DeepseekV4Model, "forward", _fake_parent_forward):
+            try:
+                abort_model.forward(abort_meta)
+            except _AbortForwardSentinel:
+                sentinel_caught = True
+        pending_cleared = abort_model._pending_direct_p2p_lookups is None
 
         # Forward 2 (NO reset_ep2_p2p_state): must succeed and match NCCL WKV 100% bitwise.
         abort_model._pending_direct_p2p_lookups = []
@@ -2417,6 +2508,10 @@ def _run_ep2_p2p_and_adp_v256_rank(_worker: int = 0) -> str | None:
         ab_err: str | None = None
         if not staged_ok:
             ab_err = f"rank {rank}: aborted forward did not track staged direct-P2P lookup"
+        elif not sentinel_caught:
+            ab_err = f"rank {rank}: aborted DeepseekV41Model.forward did not propagate sentinel"
+        elif not pending_cleared:
+            ab_err = f"rank {rank}: DeepseekV41Model.forward finally did not clear pending list"
         elif getattr(staged_rec, "direct_p2p_info", None) is None:
             ab_err = f"rank {rank}: post-abort forward did not use direct P2P"
         elif not torch.equal(rec_kv_ab, ref_kv_ab):
