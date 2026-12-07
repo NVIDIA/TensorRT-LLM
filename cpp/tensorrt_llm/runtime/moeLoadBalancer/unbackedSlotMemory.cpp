@@ -648,10 +648,9 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
                 }
                 auto const& spec = rep.oldSpecs[k];
                 // An unbacked run is one segment, so every old run maps back as one run.
-                chunk = std::move(
-                    mapRuns(*rep.allocation, spec.firstChunk, spec.firstChunk + spec.chunkCount, spec.backed)
-                        .front()
-                        .chunk);
+                auto runs = mapRuns(*rep.allocation, spec.firstChunk, spec.firstChunk + spec.chunkCount, spec.backed);
+                TLLM_CHECK(runs.size() == 1);
+                chunk = std::move(runs.front().chunk);
             }
         };
 
