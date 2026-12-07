@@ -71,6 +71,7 @@ from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
 from tensorrt_llm._torch.speculative.vocab_parallel import VocabShardedLogits
 from tensorrt_llm.functional import RopeEmbeddingUtils
 from tensorrt_llm.inputs.multimodal import select_multimodal_inputs
+from tensorrt_llm.inputs.multimodal_data import has_multimodal_input
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -5131,9 +5132,13 @@ class ModelingV2KimiK31ProNvfp4Sm107Dep16(
         return list(_VISION_DEVICE_PATHS)
 
     def validate_multimodal_request_data(self, mm_data: dict) -> None:
-        """Validate the image grids this worker will encode during prefill."""
+        """Validate the image grids this worker will encode during prefill. A checkpoint without
+        ``vision_config`` builds no tower: its media fail this request alone, where the forward
+        would fail the batch."""
         if self.model._vision is not None:
             vision_admit(self.model._vision, mm_data)
+        elif has_multimodal_input(mm_data):
+            raise ValueError(_VISION_NO_TOWER)
 
     def forward(
         self,

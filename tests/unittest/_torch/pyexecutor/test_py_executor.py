@@ -1586,6 +1586,36 @@ def test_generation_only_image_request_activated_without_local_tower(target, mon
     assert kwargs == {"requests": [context], "charge_budget": False}
 
 
+@pytest.mark.parametrize(
+    "target",
+    [
+        "kimi_k31_pro_nvfp4__sm_107__dep16.modeling:ModelingV2KimiK31ProNvfp4Sm107Dep16",
+        "kimi_k31_pro_nvfp4__sm_107__tep8.modeling:ModelingV2KimiK31ProNvfp4Sm107Tep8",
+    ],
+    ids=["dep16", "tep8"],
+)
+def test_k31_target_without_tower_fails_only_the_image_request(target):
+    cls = resolve_name(f"tensorrt_llm._torch.modeling_v2.models.kimi_k31.{target}")
+    model = cls.__new__(cls)
+    torch.nn.Module.__init__(model)
+    # A checkpoint without vision_config: no tower, and disable_mm_encoder stays off.
+    model.model_config = ModelConfig(modeling_v2_target=cls)
+    model.model = types.SimpleNamespace(_vision=None)
+    image, generation, text = requests = [_make_admission_request(i) for i in range(3)]
+    for request in requests:
+        request.py_prompt_token_bound = 1
+    image.py_multimodal_data = {"image": {"pixel_values": torch.zeros(1)}}
+    generation.is_generation_only_request = True
+    generation.py_multimodal_data = image.py_multimodal_data
+    executor = _make_admission_executor(model, requests)
+
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == [generation, text]
+    executor._handle_errors.assert_called_once()
+    (message,), kwargs = executor._handle_errors.call_args
+    assert "this server runs no vision tower" in message
+    assert kwargs == {"requests": [image], "charge_budget": False}
+
+
 def test_encoder_prefill_worker_serves_text_on_the_qwen_composite(monkeypatch):
     cls = resolve_name(
         "tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default"
