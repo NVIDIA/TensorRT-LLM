@@ -128,6 +128,80 @@ class FP8MQATopKWrapper:
             q, weights, k, k_scale=k_scale, out=out, q_scale=q_scale
         )
 
+    def plan_single_fast(self, num_q: int, kv_len: int) -> None:
+        """Prepare single-request causal bounds eagerly without pinned H2D transfers."""
+        return self._capacity_plan.plan_single_fast(num_q, kv_len)
+
+    def run_fast(
+        self,
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        k: torch.Tensor,
+        *,
+        k_scale: torch.Tensor,
+        out: torch.Tensor | None = None,
+        q_scale: torch.Tensor | None = None,
+        num_k: int | None = None,
+    ) -> torch.Tensor:
+        """Execute a prepared single-request layer using dynamic active extents."""
+        return self._capacity_plan.run_fast(
+            q,
+            weights,
+            k,
+            k_scale=k_scale,
+            out=out,
+            q_scale=q_scale,
+            num_k=num_k,
+        )
+
+    def run_batch_fast(
+        self,
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        q_scale: torch.Tensor,
+        kv_stage: torch.Tensor,
+        k_scale_stage: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        qb_meta: torch.Tensor,
+        num_qblocks: int,
+        m_pad: int,
+        n_pad: int,
+        kb_meta: torch.Tensor | None = None,
+        num_kblocks: int = 0,
+        k_src: torch.Tensor | None = None,
+        ksf_src: torch.Tensor | None = None,
+        direct_out: bool = False,
+        reset_status: bool = True,
+        k_val_range: tuple[int, int] | None = None,
+        max_k_range_len: int = 0,
+    ) -> torch.Tensor:
+        """Execute one packed multi-request sub-batch using dynamic active extents."""
+        return self._capacity_plan.run_batch_fast(
+            q,
+            weights,
+            q_scale,
+            kv_stage,
+            k_scale_stage,
+            out,
+            qb_meta=qb_meta,
+            num_qblocks=num_qblocks,
+            m_pad=m_pad,
+            n_pad=n_pad,
+            kb_meta=kb_meta,
+            num_kblocks=num_kblocks,
+            k_src=k_src,
+            ksf_src=ksf_src,
+            direct_out=direct_out,
+            reset_status=reset_status,
+            k_val_range=k_val_range,
+            max_k_range_len=max_k_range_len,
+        )
+
+    def overlaps_protected(self, out: torch.Tensor) -> bool:
+        """Return True if ``out`` overlaps any wrapper-owned staging or workspace tensor."""
+        return self._capacity_plan._out_overlaps_protected(out)
+
     def prepare_pool(self, k, *, k_scale):
         """Prepare a K/scale binding outside caller graph capture."""
         return self._capacity_plan.prepare_pool(k, k_scale=k_scale)
