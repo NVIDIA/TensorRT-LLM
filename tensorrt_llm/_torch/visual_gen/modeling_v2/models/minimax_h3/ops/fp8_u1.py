@@ -12,6 +12,7 @@ from ..kernels import fp8_u1_gate_up_swiglu as gate_up_swiglu
 from ..kernels import fp8_u1_projection_residual as projection_residual
 from ..kernels.fp8_u1_adaln import launch as adaln_launch
 from ..kernels.fused_adaln import h3_gate_res_norm_mod, h3_norm_mod
+from .adaln import gate_res_norm_mod, norm_mod
 from .fp8_u1_conversion import BLOCKS, THREADS, modules_for_device
 
 
@@ -451,7 +452,7 @@ class Fp8U1Norm(OpWrapper):
         return norm(hidden, weight, modulation, indices, reciprocal_scale, eps)
 
     def reference(self, hidden, weight, modulation, indices, reciprocal_scale, eps):
-        normed = h3_norm_mod(hidden, weight, modulation, indices, eps, 1, 0)
+        normed = norm_mod.reference(hidden, weight, modulation, indices, eps, 1, 0).bfloat16()
         return (normed.float() * reciprocal_scale).clamp(-448, 448).to(torch.float8_e4m3fn)
 
 
@@ -504,10 +505,12 @@ class Fp8U1AttentionProjection(OpWrapper):
         projected = _reference_gemm(activation, weight, input_scale, weight_scale).reshape_as(
             hidden
         )
-        residual, normed = h3_gate_res_norm_mod(
+        residual, normed = gate_res_norm_mod.reference(
             hidden, projected, norm_weight, modulation, indices, eps, 2, 4, 3
         )
-        codes = (normed.float() * reciprocal_scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+        codes = (
+            (normed.bfloat16().float() * reciprocal_scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+        )
         return residual, codes
 
 

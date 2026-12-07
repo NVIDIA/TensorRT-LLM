@@ -538,3 +538,15 @@ def test_qkv_wrapper_reference_and_compile(scenario, cell):
     torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.002)
     compiled = torch.compile(ops.fp8_u1_qkv, fullgraph=True)
     torch.testing.assert_close(compiled(*args), actual, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("cell", ops.fp8_u1_norm.CELLS, ids=lambda cell: cell.why)
+def test_norm_wrapper_against_plain_torch(scenario, cell):
+    rows = cell.spec["rows"]
+    x = _inputs(rows, rows=3)
+    _, factor = _scale(0.027)
+    args = (x["hidden"], x["norm_weight"], x["modulation"], x["indices"], factor, EPS)
+    actual = ops.fp8_u1_norm(*args)
+    expected = ops.fp8_u1_norm.reference(*args)
+    assert _same_fraction(actual, expected) > 0.97
+    assert _relative_l2(actual, expected) < 0.02
