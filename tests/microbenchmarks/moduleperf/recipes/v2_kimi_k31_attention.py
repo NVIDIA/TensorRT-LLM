@@ -34,7 +34,10 @@ hidden 7168, 32 index heads of 128, index_topk 2048, 64-token pages (routing.py 
 ``tests/unittest/_torch/modeling_v2/models/kimi_k31/ops/attention/_k31_dsa_inputs.py``: a
 ``[pages, 64, 1, 132]`` uint8 page view (64 rows of 128 E4M3 key bytes, then 64 fp32 scales per
 page).  The latent pool and the thop attention argument pack follow the MLA generation fixture
-of ``tests/microbenchmarks/moduleperf/recipes/v2_thop_attention.py``.
+of ``tests/microbenchmarks/moduleperf/recipes/v2_thop_attention.py``.  The ``thop_attention`` call
+passes the full generation-row argument set of ``K31MLAAttention.forward``, including the
+spec-decoding, helix, cross-attention and skip-softmax arguments at their off values
+(``skip_correction_threshold=0.0``).
 """
 
 from __future__ import annotations
@@ -262,6 +265,7 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
     mla_bmm1_scale = torch.tensor([x, x * 1.4426950408889634], dtype=torch.float32, device=device)
     mla_bmm2_scale = torch.tensor([1.0], dtype=torch.float32, device=device)
     workspace = torch.empty(0, dtype=torch.int8, device=device)
+    skip_softmax_stat = torch.zeros(2, dtype=torch.uint32, device=device)
 
     # Static thop attention batch metadata (staged: chain() only launches kernels).
     sequence_length = torch.full((batch,), kv_len, dtype=torch.int32, device=device)
@@ -301,6 +305,7 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
         "mla_bmm1_scale": mla_bmm1_scale,
         "mla_bmm2_scale": mla_bmm2_scale,
         "workspace": workspace,
+        "skip_softmax_stat": skip_softmax_stat,
         "sequence_length": sequence_length,
         "host_past_key_value_lengths": host_past_key_value_lengths,
         "host_total_kv_lens": host_total_kv_lens,
@@ -425,18 +430,56 @@ def _attention(handle: Any, inputs: Any, staged: Any) -> Any:
             qk_rope_head_dim=geo["qk_rope_head_dim"],
             v_head_dim=geo["v_head_dim"],
             rope_append=True,
+            mrope_rotary_cos_sin=None,
+            mrope_position_deltas=None,
+            helix_position_offsets=None,
+            helix_is_inactive_rank=None,
+            attention_chunk_size=None,
+            softmax_stats_tensor=None,
+            is_spec_decoding_enabled=False,
+            use_spec_decoding=False,
+            is_spec_dec_tree=False,
+            spec_decoding_generation_lengths=None,
+            spec_decoding_position_offsets=None,
+            spec_decoding_packed_mask=None,
+            spec_decoding_bl_tree_mask_offset=None,
+            spec_decoding_bl_tree_mask=None,
+            spec_bl_tree_first_sparse_mask_offset_kv=None,
+            sparse_kv_indices=None,
+            sparse_kv_offsets=None,
             sparse_attn_indices=sparse,
             sparse_attn_offsets=None,
             sparse_attn_indices_block_size=geo["indices_block_size"],
             num_sparse_topk=geo["index_topk"],
+            sparse_attn_kv_lens=None,
+            skip_softmax_threshold_scale_factor_prefill=0.0,
+            skip_softmax_threshold_scale_factor_decode=0.0,
+            skip_softmax_stat=x["skip_softmax_stat"],
             cu_q_seqlens=x["cu_q_seqlens"],
             cu_kv_seqlens=x["cu_kv_seqlens"],
             fmha_scheduler_counter=x["fmha_scheduler_counter"],
             mla_bmm1_scale=x["mla_bmm1_scale"],
             mla_bmm2_scale=x["mla_bmm2_scale"],
             quant_q_buffer=x["quant_q_buffer"],
+            flash_mla_tile_scheduler_metadata=None,
+            flash_mla_num_splits=None,
             num_contexts=0,
             num_ctx_tokens=0,
+            trtllm_gen_jit_warmup=False,
+            aux_kv_cache_pool_ptr=None,
+            is_cross=False,
+            cross_kv=None,
+            relative_attention_bias=None,
+            relative_attention_max_distance=0,
+            spec_decoding_target_max_draft_tokens=None,
+            quant_scale_qkv=None,
+            dsv4_inv_rope_cos_sin_cache=None,
+            enable_dsv4_epilogue_fusion=False,
+            max_num_sequences=plan["batch"],
+            force_prepare_spec_dec_tree_mask=False,
+            kv_norm_weight=None,
+            kv_norm_eps=1e-6,
+            skip_correction_threshold=0.0,
         )
 
     return call

@@ -253,6 +253,95 @@ class _Any:
 #: Ops whose result the recipes unpack, and its length.
 _TUPLE_RESULTS = {"tile_plan": 2, "inkling2_attention_prologue": 4, "kpool_select": 3}
 
+#: The required (no-default) parameters of catalog ``thop_attention.__call__``. The recipes must
+#: pass every one; the fakes accept any kwargs, so this is what catches a dropped argument at
+#: test time rather than a ``TypeError`` from the real op on the cluster.
+_THOP_REQUIRED = frozenset(
+    {
+        "q",
+        "k",
+        "v",
+        "output",
+        "output_sf",
+        "workspace",
+        "sequence_length",
+        "host_past_key_value_lengths",
+        "host_total_kv_lens",
+        "context_lengths",
+        "host_context_lengths",
+        "host_request_types",
+        "max_context_q_len_override",
+        "kv_cache_block_offsets",
+        "host_kv_cache_pool_pointers",
+        "host_kv_cache_pool_mapping",
+        "cache_indirection",
+        "kv_scale_orig_quant",
+        "kv_scale_quant_orig",
+        "out_scale",
+        "rotary_inv_freq",
+        "rotary_cos_sin",
+        "latent_cache",
+        "q_pe",
+        "block_ids_per_seq",
+        "attention_sinks",
+        "is_fused_qkv",
+        "update_kv_cache",
+        "predicted_tokens_per_seq",
+        "local_layer_idx",
+        "num_heads",
+        "num_kv_heads",
+        "head_size",
+        "tokens_per_block",
+        "max_num_requests",
+        "max_context_length",
+        "max_seq_len",
+        "attention_window_size",
+        "beam_width",
+        "mask_type",
+        "quant_mode",
+        "q_scaling",
+        "position_embedding_type",
+        "rope_dim",
+        "rope_base",
+        "rope_scale_type",
+        "rope_scale",
+        "rope_short_m_scale",
+        "rope_long_m_scale",
+        "rope_max_positions",
+        "rope_original_max_positions",
+        "use_paged_context_fmha",
+        "attention_input_type",
+        "is_mla_enable",
+        "chunked_prefill_buffer_batch_size",
+        "q_lora_rank",
+        "kv_lora_rank",
+        "qk_nope_head_dim",
+        "qk_rope_head_dim",
+        "v_head_dim",
+        "rope_append",
+        "mrope_rotary_cos_sin",
+        "mrope_position_deltas",
+        "helix_position_offsets",
+        "helix_is_inactive_rank",
+        "attention_chunk_size",
+        "softmax_stats_tensor",
+        "is_spec_decoding_enabled",
+        "use_spec_decoding",
+        "is_spec_dec_tree",
+        "spec_decoding_generation_lengths",
+        "spec_decoding_position_offsets",
+        "spec_decoding_packed_mask",
+        "spec_decoding_bl_tree_mask_offset",
+        "spec_decoding_bl_tree_mask",
+        "spec_bl_tree_first_sparse_mask_offset_kv",
+        "sparse_kv_indices",
+        "sparse_kv_offsets",
+        "sparse_attn_indices",
+        "sparse_attn_offsets",
+        "sparse_attn_indices_block_size",
+    }
+)
+
 
 class _FakeModule(types.ModuleType):
     def __init__(self, name, calls):
@@ -266,6 +355,11 @@ class _FakeModule(types.ModuleType):
 
         def op(*args, **kwargs):
             self._calls.append(attr)
+            if attr == "thop_attention":
+                missing = _THOP_REQUIRED - kwargs.keys()
+                assert not missing, (
+                    f"thop_attention missing required argument(s): {sorted(missing)}"
+                )
             return tuple(_Any() for _ in range(arity)) if arity else _Any()
 
         return op
