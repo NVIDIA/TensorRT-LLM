@@ -456,25 +456,50 @@ def pack_qkv(q, k, v, valid_rows: int, group) -> tuple[torch.Tensor, torch.Tenso
 class H3UlyssesFp8QkvPack(OpWrapper):
     """Pack BF16 Q/K/V into 4-rank Ulysses FP8 send buffer with valid-row global maxima."""
 
-    CELLS = (Cell(why="four head shards with padded trailing rows", spec=dict(rows=5, valid_rows=3)),)
+    CELLS = (
+        Cell(why="four head shards with padded trailing rows", spec=dict(rows=5, valid_rows=3)),
+    )
     note = "Device validation pending; no architecture certified yet."
 
     def __call__(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, valid_rows: int, group):
         return pack_qkv(q, k, v, valid_rows, group)
 
-    def reference(self, per_rank_qkv: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]], valid_rows: int, rank: int):
+    def reference(
+        self,
+        per_rank_qkv: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        valid_rows: int | list[int] | tuple[int, ...],
+        rank: int,
+    ):
+        lengths = (
+            [valid_rows] * len(per_rank_qkv)
+            if isinstance(valid_rows, int)
+            else list(valid_rows)
+        )
+        device = per_rank_qkv[rank][0].device
         maxima = []
         for idx in range(3):
-            vals = [qkv[idx][:, :valid_rows].float().abs().amax() for qkv in per_rank_qkv]
+            vals = [
+                qkv[idx][:, :n].float().abs().amax()
+                if n > 0
+                else torch.zeros((), dtype=torch.float32, device=device)
+                for qkv, n in zip(per_rank_qkv, lengths)
+            ]
             maxima.append(torch.stack(vals).amax())
-        descales = (torch.stack(maxima) / 448.0).clamp_min(1.0 / (448.0 * 512.0)).bfloat16().float()
+        descales = (
+            (torch.stack(maxima) / 448.0).clamp_min(1.0 / (448.0 * 512.0)).bfloat16().float()
+        )
         q, k, v = per_rank_qkv[rank]
         rows = q.shape[1]
         codes = [
             (t.float() * descales[i].reciprocal()).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
             for i, t in enumerate((q, k, v))
         ]
-        send = torch.stack(codes, dim=2).reshape(rows, 3, 4, 14, 128).permute(2, 0, 1, 3, 4).contiguous()
+        send = (
+            torch.stack(codes, dim=2)
+            .reshape(rows, 3, 4, 14, 128)
+            .permute(2, 0, 1, 3, 4)
+            .contiguous()
+        )
         return send, descales
 
 

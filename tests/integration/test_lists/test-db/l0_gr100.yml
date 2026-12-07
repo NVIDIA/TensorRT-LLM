@@ -319,3 +319,4 @@ l0_gr100:
   tests:
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_fp8_u1.py -k "not 37712 and not 38169"
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_fp8_u1_conversion.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_fp8_u4_block_ops.py::test_compiled_ffn_matches_stock_bits_and_checks_shape_fallback

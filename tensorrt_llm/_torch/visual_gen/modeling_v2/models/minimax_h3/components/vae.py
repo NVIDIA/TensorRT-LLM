@@ -91,7 +91,16 @@ class AudioDecodeGraph:
         stream = torch.cuda.current_stream(latent.device)
         if stream.cuda_stream == 0:
             return self._original(latent, return_dict=return_dict)
-        key = (tuple(latent.shape), latent.dtype, latent.device, stream.cuda_stream)
+        autocast_enabled = torch.is_autocast_enabled("cuda")
+        autocast_dtype = torch.get_autocast_dtype("cuda") if autocast_enabled else None
+        key = (
+            tuple(latent.shape),
+            latent.dtype,
+            latent.device,
+            stream.cuda_stream,
+            autocast_enabled,
+            autocast_dtype,
+        )
         entry = self._cache.get(key)
         if entry is None:
             if len(self._cache) >= self._max_shapes:

@@ -61,6 +61,20 @@ class Fp8UlyssesMlpMixin(MiniMaxH3TransformerBlock):
     _u4_packed_gate_up: torch.Tensor
     _u4_bf16_unit: torch.Tensor
 
+    def _stock_mlp_residual(
+        self,
+        hidden_states: torch.Tensor,
+        norm_hidden_states: torch.Tensor,
+        mod: torch.Tensor,
+        adaln_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        hidden_size = hidden_states.shape[-1]
+        ff_output = self.ff(
+            norm_hidden_states.reshape(-1, hidden_size)
+        ).reshape_as(norm_hidden_states)
+        gate_mlp = mod[:, 5 * hidden_size : 6 * hidden_size]
+        return hidden_states + gate_mlp.index_select(0, adaln_indices) * ff_output
+
     def _forward_mlp_residual(
         self,
         hidden_states: torch.Tensor,
@@ -75,7 +89,7 @@ class Fp8UlyssesMlpMixin(MiniMaxH3TransformerBlock):
             or torch.is_grad_enabled()
             or not _supported_shard(hidden_states, norm_hidden_states, mod, adaln_indices)
         ):
-            return super()._forward_mlp_residual(
+            return self._stock_mlp_residual(
                 hidden_states, norm_hidden_states, mod, adaln_indices
             )
 
@@ -102,13 +116,17 @@ class Fp8UlyssesMlpMixin(MiniMaxH3TransformerBlock):
             ff_input, gate.input_scale
         )
         activation = ops.gate_up(
-            codes, self._u4_packed_gate_up, gate.input_scale, gate.weight_scale, down.input_scale
+            codes,
+            self._u4_packed_gate_up,
+            gate.input_scale.reshape(1),
+            gate.weight_scale.reshape(1),
+            down.input_scale.reshape(1),
         )
         return ops.down(
             activation,
             down.weight,
-            down.input_scale,
-            down.weight_scale,
+            down.input_scale.reshape(1),
+            down.weight_scale.reshape(1),
             hidden_states,
             mod,
             indices,
@@ -152,6 +170,7 @@ def _eligible(block: Fp8UlyssesMlpMixin, dtype: torch.dtype, device: torch.devic
                 return False
         elif (
             not getattr(linear, "has_fp8_qdq", False)
+            or not getattr(linear, "has_static_input_scale", False)
             or getattr(linear, "force_dynamic_quantization", False)
             or any(
                 scale is None

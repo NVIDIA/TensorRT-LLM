@@ -346,3 +346,19 @@ l0_dgx_b200:
       orchestrator: mpi
   tests:
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_distributed_producers.py
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 4
+        lte: 4
+    wildcards:
+      gpu:
+      - '*b200*'
+      linux_distribution_name: ubuntu*
+      cpu: x86_64
+    terms:
+      stage: pre_merge
+      backend: pytorch
+      orchestrator: mpi
+  tests:
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_fp8_u4_transport.py::test_u4_fp8_qkv_pack_and_output_exchange

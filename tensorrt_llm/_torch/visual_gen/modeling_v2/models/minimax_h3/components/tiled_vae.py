@@ -185,18 +185,31 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
         cache would hold casts made outside the graph).
         """
         max_shapes = _decoder_graph_max_shapes(self)
-        if max_shapes <= 0 or latents.device.type != "cuda":
+        if (
+            max_shapes <= 0
+            or latents.device.type != "cuda"
+            or torch.is_grad_enabled()
+            or torch.cuda.is_current_stream_capturing()
+        ):
             return self.decoder(self.post_quant_conv(latents))
+        autocast_enabled = torch.is_autocast_enabled("cuda")
+        autocast_dtype = torch.get_autocast_dtype("cuda") if autocast_enabled else None
         autocast = torch.autocast(
             device_type="cuda",
-            dtype=torch.get_autocast_dtype("cuda"),
-            enabled=torch.is_autocast_enabled("cuda"),
+            dtype=autocast_dtype or torch.float16,
+            enabled=autocast_enabled,
             cache_enabled=False,
         )
         # Contiguous input: the non-uniform-tile fallback hands strided views, and the captured call
         # must see the same layout the eager warm call saw.
         latents = latents.contiguous()
-        key = (tuple(latents.shape), latents.dtype, torch.is_autocast_enabled("cuda"))
+        key = (
+            tuple(latents.shape),
+            latents.dtype,
+            latents.device,
+            autocast_enabled,
+            autocast_dtype,
+        )
         graphs = self.__dict__.setdefault("_vae_graphs", {})
         entry = graphs.get(key)
         if entry is None:

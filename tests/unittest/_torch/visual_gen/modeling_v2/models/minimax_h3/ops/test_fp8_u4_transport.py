@@ -5,28 +5,19 @@
 from __future__ import annotations
 
 import ast
+from datetime import timedelta
 import math
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
-pytestmark = pytest.mark.cpu_only
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 REPO = Path(__file__).resolve().parents[8]
 OPS_DIR = REPO / "tensorrt_llm/_torch/visual_gen/modeling_v2/models/minimax_h3/ops"
-
-
-class FP8QDQLinearMethod:
-    def get_static_input_scale(self, module):
-        if module.input_scale is not None and not module.force_dynamic_quantization:
-            return module.input_scale
-        return None
-
-
-class _FakeUnquantMethod:
-    pass
 
 
 class _FakeScale:
@@ -121,9 +112,8 @@ def _load_output_exchange_namespace():
 
 def _make_linear(
     *,
-    quant_method=None,
-    use_v2_linear: bool = False,
     has_fp8_qdq: bool = True,
+    has_static_input_scale: bool = True,
     dtype="bf16",
     all_reduce=None,
     weight_shape=(5376, 7168),
@@ -132,19 +122,9 @@ def _make_linear(
 ):
     if scale is None:
         scale = _FakeScale(0.25)
-    if use_v2_linear:
-        return SimpleNamespace(
-            has_fp8_qdq=has_fp8_qdq,
-            dtype=dtype,
-            all_reduce=all_reduce,
-            weight=_FakeTensor(weight_shape, dtype="fp8"),
-            input_scale=scale,
-            force_dynamic_quantization=force_dynamic,
-        )
-    if quant_method is None:
-        quant_method = FP8QDQLinearMethod()
     return SimpleNamespace(
-        quant_method=quant_method,
+        has_fp8_qdq=has_fp8_qdq,
+        has_static_input_scale=has_static_input_scale,
         dtype=dtype,
         all_reduce=all_reduce,
         weight=_FakeTensor(weight_shape, dtype="fp8"),
@@ -153,6 +133,7 @@ def _make_linear(
     )
 
 
+@pytest.mark.cpu_only
 class TestFp8U4OutputExchangeContracts(unittest.TestCase):
     def setUp(self):
         self.out_ns = _load_output_exchange_namespace()
@@ -160,20 +141,16 @@ class TestFp8U4OutputExchangeContracts(unittest.TestCase):
     def test_static_fp8_output_scale_accepts_valid_static_linear(self):
         linear = _make_linear()
         self.assertIs(self.out_ns["static_fp8_output_scale"](linear), linear.input_scale)
-        v2_linear = _make_linear(use_v2_linear=True)
-        self.assertIs(self.out_ns["static_fp8_output_scale"](v2_linear), v2_linear.input_scale)
 
     def test_static_fp8_output_scale_rejects_unqualified_linears(self):
         cases = {
-            "unquantized_method": _make_linear(quant_method=_FakeUnquantMethod()),
-            "subclass_method": _make_linear(quant_method=type("SubFP8", (FP8QDQLinearMethod,), {})()),
-            "v2_unquantized": _make_linear(use_v2_linear=True, has_fp8_qdq=False),
-            "v2_force_dynamic": _make_linear(use_v2_linear=True, force_dynamic=True),
+            "unquantized": _make_linear(has_fp8_qdq=False),
+            "dynamic_fp8_without_static_scale": _make_linear(has_static_input_scale=False),
+            "force_dynamic": _make_linear(force_dynamic=True),
             "wrong_dtype_none": _make_linear(dtype=None),
             "wrong_dtype_fp16": _make_linear(dtype="fp16"),
             "tp_all_reduce": _make_linear(all_reduce=object()),
             "wrong_in_features": _make_linear(weight_shape=(5376, 4096)),
-            "force_dynamic": _make_linear(force_dynamic=True),
             "non_fp32_scale": _make_linear(scale=_FakeScale(0.25, dtype="bf16")),
             "non_scalar_scale": _make_linear(scale=_FakeScale(0.25, numel=2)),
             "cpu_scale": _make_linear(scale=_FakeScale(0.25, is_cuda=False)),
@@ -272,6 +249,202 @@ class TestFp8U4OutputExchangeContracts(unittest.TestCase):
         q3 = ns["_get_qkstatic_scratch"](200, dev)
         self.assertEqual(len(ns["_QKSTATIC_SCRATCH"]), 2)
         self.assertIsNot(q2, q3)
+
+    def test_v2_linear_sets_has_static_input_scale_only_when_checkpoint_provides_one(self):
+        proj_path = (
+            REPO
+            / "tensorrt_llm/_torch/visual_gen/modeling_v2/models/minimax_h3/components/projection_weights.py"
+        )
+        src = proj_path.read_text()
+        self.assertIn("module.has_static_input_scale = bool(inputs)", src)
+        # Dynamic FP8 Linear without calibrated input_scale keeps has_static_input_scale=False:
+        dyn_linear = _make_linear(has_static_input_scale=False)
+        self.assertIsNone(self.out_ns["static_fp8_output_scale"](dyn_linear))
+        # Pre-quantized FP8 Linear with calibrated input_scale sets has_static_input_scale=True:
+        static_linear = _make_linear(has_static_input_scale=True)
+        self.assertIs(
+            self.out_ns["static_fp8_output_scale"](static_linear), static_linear.input_scale
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_quantize_static_fp8_and_unpack_u4_output_match_reference() -> None:
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.fp8_u4_output_exchange import (
+        quantize_static_fp8,
+        unpack_u4_output,
+    )
+
+    torch.manual_seed(19)
+    x = torch.randn((5, 1792), device="cuda", dtype=torch.bfloat16)
+    scale = torch.tensor([0.125], device="cuda", dtype=torch.float32)
+    actual = quantize_static_fp8(x, scale)
+    expected = (x.float() * scale.reciprocal()).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+    recv_bf16 = torch.arange(4 * 5 * 1792, device="cuda", dtype=torch.bfloat16).reshape(
+        4, 5, 1792
+    )
+    unpacked_bf16 = unpack_u4_output(recv_bf16)
+    expected_bf16 = recv_bf16.permute(1, 0, 2).contiguous().view(1, 5, 7168)
+    assert torch.equal(unpacked_bf16, expected_bf16)
+
+
+def _check_u4_transport_worker(rank: int, init_method: str) -> None:
+    torch.cuda.set_device(rank)
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.fp8_u4_output_exchange import (
+        exchange_bf16_output,
+        exchange_prequantized_fp8_output,
+        ulysses_fp8_output_exchange,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.fp8_u4_qkv_exchange import (
+        qk_norm_rope_pack_qkv,
+        ulysses_fp8_qkv_pack,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.rope import (
+        apply_minimax_h3_qk_norm_rope_bf16,
+    )
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.ulysses_packed_fp8 import (
+        ulysses_packed_fp8_all_to_all,
+    )
+
+    dist.init_process_group(
+        "nccl", rank=rank, world_size=4, init_method=init_method, timeout=timedelta(seconds=90)
+    )
+    try:
+        rows, valid_rows = 5, 3
+        per_rank_qkv = []
+        for source in range(4):
+            gen = torch.Generator(device="cuda").manual_seed(100 + source)
+            q = torch.randn((1, rows, 56, 128), device=rank, dtype=torch.bfloat16, generator=gen) * (
+                source + 1
+            )
+            k = torch.randn((1, rows, 56, 128), device=rank, dtype=torch.bfloat16, generator=gen) * (
+                source + 1
+            )
+            v = torch.randn((1, rows, 56, 128), device=rank, dtype=torch.bfloat16, generator=gen) * (
+                source + 1
+            )
+            # Padded rows carry large values that must not set the global amax.
+            q[:, valid_rows:] = 1000.0
+            k[:, valid_rows:] = 1000.0
+            v[:, valid_rows:] = 1000.0
+            per_rank_qkv.append((q, k, v))
+
+        q, k, v = per_rank_qkv[rank]
+        send, descales = ulysses_fp8_qkv_pack(q, k, v, valid_rows, dist.group.WORLD)
+        ref_send, ref_descales = ulysses_fp8_qkv_pack.reference(per_rank_qkv, valid_rows, rank)
+        assert send.shape == (4, rows, 3, 14, 128) and send.dtype == torch.float8_e4m3fn
+        assert torch.equal(descales, ref_descales)
+        assert torch.equal(
+            send[:, :valid_rows].view(torch.uint8), ref_send[:, :valid_rows].view(torch.uint8)
+        )
+        # Packed QKV send buffer feeds directly into ulysses_packed_fp8_all_to_all:
+        exchanged_qkv = ulysses_packed_fp8_all_to_all(send, dist.group.WORLD)
+        all_sends = [torch.empty_like(send) for _ in range(4)]
+        dist.all_gather(all_sends, send)
+        expected_qkv = ulysses_packed_fp8_all_to_all.reference(all_sends, rank)
+        for out_t, ref_t in zip(exchanged_qkv, expected_qkv):
+            assert torch.equal(out_t.view(torch.uint8), ref_t.view(torch.uint8))
+
+        # Uneven valid_rows across ranks (including valid_rows=0 on rank 3):
+        uneven_valid = [3, 2, 1, 0]
+        send_u, descales_u = ulysses_fp8_qkv_pack(
+            q, k, v, uneven_valid[rank], dist.group.WORLD
+        )
+        ref_send_u, ref_descales_u = ulysses_fp8_qkv_pack.reference(
+            per_rank_qkv, uneven_valid, rank
+        )
+        assert torch.equal(descales_u, ref_descales_u)
+        assert torch.equal(
+            send_u[:, : uneven_valid[rank]].view(torch.uint8),
+            ref_send_u[:, : uneven_valid[rank]].view(torch.uint8),
+        )
+
+        # All-zero valid_rows produces the scale floor:
+        _, descales_zero = ulysses_fp8_qkv_pack(q, k, v, 0, dist.group.WORLD)
+        _, ref_descales_zero = ulysses_fp8_qkv_pack.reference(per_rank_qkv, 0, rank)
+        assert torch.equal(descales_zero, ref_descales_zero)
+
+        # Fused QK-norm + RoPE + pack matches unfused reference + pack_qkv:
+        gen = torch.Generator(device="cuda").manual_seed(200)
+        wq = (1.0 + 0.1 * torch.randn(128, device=rank, generator=gen)).bfloat16()
+        wk = (1.0 + 0.1 * torch.randn(128, device=rank, generator=gen)).bfloat16()
+        theta = torch.randn((rows, 48), device=rank, generator=gen).repeat(1, 2)
+        cos, sin = theta.cos().bfloat16(), theta.sin().bfloat16()
+        per_rank_raw = []
+        per_rank_normed = []
+        for source in range(4):
+            sgen = torch.Generator(device="cuda").manual_seed(300 + source)
+            raw = (
+                torch.randn(
+                    (1, rows, 3 * 56 * 128), device=rank, dtype=torch.bfloat16, generator=sgen
+                )
+                * (source + 1)
+            )
+            raw[:, valid_rows:] = 500.0
+            per_rank_raw.append(raw)
+            qn, kn = apply_minimax_h3_qk_norm_rope_bf16.reference(
+                raw, wq, wk, cos, sin, 1e-6, 56, 128
+            )
+            vn = raw[..., 2 * 56 * 128 :]
+            per_rank_normed.append(
+                (qn.view(1, rows, 56, 128), kn.view(1, rows, 56, 128), vn.view(1, rows, 56, 128))
+            )
+        fused_send, fused_descales = qk_norm_rope_pack_qkv(
+            per_rank_raw[rank], wq, wk, cos, sin, 1e-6, valid_rows, dist.group.WORLD
+        )
+        expected_send, expected_descales = ulysses_fp8_qkv_pack.reference(
+            per_rank_normed, valid_rows, rank
+        )
+        torch.testing.assert_close(fused_descales, expected_descales, rtol=1e-2, atol=1e-4)
+        assert fused_send.shape == expected_send.shape == (4, rows, 3, 14, 128)
+
+        # Output exchange (static FP8, prequantized FP8, and BF16):
+        per_rank_out = []
+        for source in range(4):
+            ogen = torch.Generator(device="cuda").manual_seed(400 + source)
+            out = (
+                torch.randn(
+                    (1, 4 * rows, 14, 128), device=rank, dtype=torch.bfloat16, generator=ogen
+                )
+                * 0.5
+            )
+            per_rank_out.append(out)
+        scale = torch.tensor([0.25], device=rank, dtype=torch.float32)
+        actual_fp8 = ulysses_fp8_output_exchange(per_rank_out[rank], scale, dist.group.WORLD)
+        expected_fp8 = ulysses_fp8_output_exchange.reference(per_rank_out, scale, rank)
+        assert actual_fp8.shape == (1, rows, 7168) and actual_fp8.dtype == torch.float8_e4m3fn
+        assert torch.equal(actual_fp8.view(torch.uint8), expected_fp8.view(torch.uint8))
+
+        preq_in = (
+            (per_rank_out[rank].float() * scale.reciprocal())
+            .clamp(-448.0, 448.0)
+            .to(torch.float8_e4m3fn)
+        )
+        actual_preq = exchange_prequantized_fp8_output(preq_in, dist.group.WORLD)
+        assert torch.equal(actual_preq.view(torch.uint8), expected_fp8.view(torch.uint8))
+
+        actual_bf16 = exchange_bf16_output(per_rank_out[rank], dist.group.WORLD)
+        expected_bf16 = torch.cat(
+            [src.chunk(4, dim=1)[rank] for src in per_rank_out], dim=2
+        ).flatten(2)
+        assert torch.equal(actual_bf16, expected_bf16)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.no_xdist
+def test_u4_fp8_qkv_pack_and_output_exchange(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if torch.cuda.device_count() < 4:
+        pytest.skip("U4 FP8 transport requires 4 GPUs")
+    monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
+    mp.spawn(
+        _check_u4_transport_worker,
+        args=((tmp_path / "rendezvous").as_uri(),),
+        nprocs=4,
+    )
 
 
 if __name__ == "__main__":

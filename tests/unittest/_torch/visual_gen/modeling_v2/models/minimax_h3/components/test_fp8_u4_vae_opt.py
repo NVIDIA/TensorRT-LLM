@@ -24,6 +24,10 @@ VAE_PATH = (
     Path(__file__).resolve().parents[8]
     / "tensorrt_llm/_torch/visual_gen/modeling_v2/models/minimax_h3/components/vae.py"
 )
+TILED_VAE_PATH = (
+    Path(__file__).resolve().parents[8]
+    / "tensorrt_llm/_torch/visual_gen/modeling_v2/models/minimax_h3/components/tiled_vae.py"
+)
 
 
 def _load_vae_opt(capability: tuple[int, int]):
@@ -108,7 +112,15 @@ class TestFp8U4VaeOptContracts(unittest.TestCase):
             for node in tree.body
             if isinstance(node, ast.ClassDef) and node.name == "AudioDecodeGraph"
         ]
-        state = {"stream": 0, "capturing": False, "eager_calls": 0, "replays": 0}
+        state = {
+            "stream": 0,
+            "capturing": False,
+            "grad": False,
+            "autocast_enabled": False,
+            "autocast_dtype": "FP16",
+            "eager_calls": 0,
+            "replays": 0,
+        }
 
         class _FakeGraph:
             def replay(self):
@@ -137,7 +149,9 @@ class TestFp8U4VaeOptContracts(unittest.TestCase):
         ns = {
             "torch": SimpleNamespace(
                 Tensor=object,
-                is_grad_enabled=lambda: False,
+                is_grad_enabled=lambda: state["grad"],
+                is_autocast_enabled=lambda dev: state["autocast_enabled"],
+                get_autocast_dtype=lambda dev: state["autocast_dtype"],
                 cuda=SimpleNamespace(
                     CUDAGraph=_FakeGraph,
                     graph=lambda g, stream=None: _FakeCtx(),
@@ -152,7 +166,7 @@ class TestFp8U4VaeOptContracts(unittest.TestCase):
             state["eager_calls"] += 1
             return (x,)
 
-        wrapper = ns["AudioDecodeGraph"](eager, max_shapes=2)
+        wrapper = ns["AudioDecodeGraph"](eager, max_shapes=3)
         wrapper(_FakeTensor((1, 8)), return_dict=False)
         self.assertEqual(len(wrapper._cache), 0)
         state["stream"] = 99
@@ -161,9 +175,153 @@ class TestFp8U4VaeOptContracts(unittest.TestCase):
         self.assertEqual(len(wrapper._cache), 0)
         state["capturing"] = False
         wrapper(_FakeTensor((1, 8)), return_dict=False)
-        wrapper(_FakeTensor((1, 16)), return_dict=False)
-        wrapper(_FakeTensor((1, 24)), return_dict=False)
+        self.assertEqual(len(wrapper._cache), 1)
+        self.assertEqual(state["replays"], 1)
+        # Switching autocast state or dtype creates a separate cache key instead of reusing.
+        state["autocast_enabled"] = True
+        state["autocast_dtype"] = "FP16"
+        wrapper(_FakeTensor((1, 8)), return_dict=False)
         self.assertEqual(len(wrapper._cache), 2)
+        state["autocast_dtype"] = "BF16"
+        wrapper(_FakeTensor((1, 8)), return_dict=False)
+        self.assertEqual(len(wrapper._cache), 3)
+        # Fourth distinct key exceeds max_shapes=3 and runs eagerly without capturing.
+        wrapper(_FakeTensor((1, 16)), return_dict=False)
+        self.assertEqual(len(wrapper._cache), 3)
+        self.assertEqual(state["replays"], 3)
+
+    def test_video_run_decoder_guards_capture_grad_and_autocast_dtype(self):
+        tree = ast.parse(TILED_VAE_PATH.read_text())
+        fn_max = next(
+            n
+            for n in tree.body
+            if isinstance(n, ast.FunctionDef) and n.name == "_decoder_graph_max_shapes"
+        )
+        cls_node = next(
+            n
+            for n in tree.body
+            if isinstance(n, ast.ClassDef) and n.name == "TiledAutoencoderKLMiniMaxH3"
+        )
+        run_node = next(
+            n
+            for n in cls_node.body
+            if isinstance(n, ast.FunctionDef) and n.name == "_run_decoder"
+        )
+        state = {
+            "grad": False,
+            "capturing": False,
+            "autocast_enabled": True,
+            "autocast_dtype": "FP16",
+            "captures": 0,
+            "replays": 0,
+            "eager": 0,
+        }
+
+        class _FakeGraph:
+            def replay(self):
+                state["replays"] += 1
+
+        class _FakeCtx:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class _FakeGraphCtx(_FakeCtx):
+            def __enter__(self):
+                state["captures"] += 1
+                return self
+
+        class _FakeDev:
+            type = "cuda"
+
+        dev = _FakeDev()
+
+        class _FakeLatent:
+            def __init__(self, shape):
+                self.shape = shape
+                self.dtype = "FP16"
+                self.device = dev
+
+            def contiguous(self):
+                return self
+
+            def clone(self):
+                return _FakeLatent(self.shape)
+
+            def copy_(self, other):
+                return self
+
+        ns = {
+            "torch": SimpleNamespace(
+                Tensor=object,
+                float16="FP16",
+                is_grad_enabled=lambda: state["grad"],
+                is_autocast_enabled=lambda dev: state["autocast_enabled"],
+                get_autocast_dtype=lambda dev: state["autocast_dtype"],
+                autocast=lambda **kw: _FakeCtx(),
+                cuda=SimpleNamespace(
+                    is_current_stream_capturing=lambda: state["capturing"],
+                    CUDAGraph=_FakeGraph,
+                    synchronize=lambda dev: None,
+                    graph=lambda g: _FakeGraphCtx(),
+                ),
+            ),
+            "logger": SimpleNamespace(info=lambda msg: None),
+        }
+        exec(
+            compile(
+                ast.Module(body=[fn_max, run_node], type_ignores=[]),
+                str(TILED_VAE_PATH),
+                "exec",
+            ),
+            ns,
+        )
+
+        class _FakeVae:
+            decoder_graph_max_shapes = 4
+
+            def post_quant_conv(self, x):
+                return x
+
+            def decoder(self, x):
+                state["eager"] += 1
+                return x
+
+        vae = _FakeVae()
+        run_decoder = ns["_run_decoder"]
+        x = _FakeLatent((2, 4, 2, 8, 8))
+
+        # 1st call warms:
+        run_decoder(vae, x)
+        self.assertEqual(vae._vae_graphs[(x.shape, "FP16", x.device, True, "FP16")], "warm")
+        self.assertEqual(state["captures"], 0)
+
+        # Calling a warmed shape while outer stream is capturing or grad is enabled must bypass capture!
+        state["capturing"] = True
+        run_decoder(vae, x)
+        self.assertEqual(state["captures"], 0)
+        self.assertEqual(vae._vae_graphs[(x.shape, "FP16", x.device, True, "FP16")], "warm")
+        state["capturing"] = False
+
+        state["grad"] = True
+        run_decoder(vae, x)
+        self.assertEqual(state["captures"], 0)
+        state["grad"] = False
+
+        # 2nd normal call captures, 3rd replays:
+        run_decoder(vae, x)
+        self.assertEqual(state["captures"], 1)
+        self.assertEqual(state["replays"], 1)
+        run_decoder(vae, x)
+        self.assertEqual(state["captures"], 1)
+        self.assertEqual(state["replays"], 2)
+
+        # Switching autocast dtype to BF16 does not reuse the FP16 graph:
+        state["autocast_dtype"] = "BF16"
+        run_decoder(vae, x)
+        self.assertEqual(vae._vae_graphs[(x.shape, "FP16", x.device, True, "BF16")], "warm")
         self.assertEqual(state["replays"], 2)
 
     def test_tiled_vae_decoder_graph_max_shapes_defaults_to_zero(self):

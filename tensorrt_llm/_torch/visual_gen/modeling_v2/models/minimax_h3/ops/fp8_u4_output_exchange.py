@@ -72,17 +72,12 @@ def _unpack_u4_output_kernel(
 
 def static_fp8_output_scale(linear) -> torch.Tensor | None:
     """Return the validated static FP8 input scale if *linear* can consume prequantized E4M3."""
-    quant_method = getattr(linear, "quant_method", None)
-    if quant_method is not None:
-        if type(quant_method).__name__ != "FP8QDQLinearMethod" or type(quant_method).__bases__ and type(quant_method).__bases__[0].__name__ == "FP8QDQLinearMethod":
-            return None
-        scale = quant_method.get_static_input_scale(linear)
-    else:
-        if not getattr(linear, "has_fp8_qdq", False) or getattr(
-            linear, "force_dynamic_quantization", False
-        ):
-            return None
-        scale = getattr(linear, "input_scale", None)
+    if (
+        not getattr(linear, "has_fp8_qdq", False)
+        or not getattr(linear, "has_static_input_scale", False)
+        or getattr(linear, "force_dynamic_quantization", False)
+    ):
+        return None
     if getattr(linear, "dtype", None) != torch.bfloat16:
         return None
     if getattr(linear, "all_reduce", None) is not None:
@@ -90,9 +85,9 @@ def static_fp8_output_scale(linear) -> torch.Tensor | None:
     weight = getattr(linear, "weight", None)
     if weight is None or weight.ndim != 2 or weight.shape[1] != _FULL_WIDTH:
         return None
+    scale = getattr(linear, "input_scale", None)
     if (
         scale is None
-        or scale is not getattr(linear, "input_scale", None)
         or scale.dtype != torch.float32
         or scale.numel() != 1
         or not scale.is_cuda
@@ -218,7 +213,9 @@ class H3UlyssesFp8OutputExchange(OpWrapper):
     CELLS = (Cell(why="four head shards with odd token rows", spec=dict(rows=5)),)
     note = "Device validation pending; no architecture certified yet."
 
-    def __call__(self, attn_out: torch.Tensor, input_scale: torch.Tensor, group, *, block_r: int = 8):
+    def __call__(
+        self, attn_out: torch.Tensor, input_scale: torch.Tensor, group, *, block_r: int = 8
+    ):
         return exchange_fp8_output(attn_out, input_scale, group, block_r=block_r)
 
     def reference(self, per_rank_out: list[torch.Tensor], input_scale: torch.Tensor, rank: int):
