@@ -5,9 +5,9 @@
 from __future__ import annotations
 
 import ast
-from datetime import timedelta
 import math
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -297,6 +297,8 @@ def _check_u4_transport_worker(rank: int, init_method: str) -> None:
         ulysses_fp8_output_exchange,
     )
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops.fp8_u4_qkv_exchange import (
+        _QK_STATIC_DESCALE_128,
+        pack_qkstatic_u4,
         qk_norm_rope_pack_qkv,
         ulysses_fp8_qkv_pack,
     )
@@ -398,6 +400,29 @@ def _check_u4_transport_worker(rank: int, init_method: str) -> None:
         )
         torch.testing.assert_close(fused_descales, expected_descales, rtol=1e-2, atol=1e-4)
         assert fused_send.shape == expected_send.shape == (4, rows, 3, 14, 128)
+        for plane in range(3):
+            actual_plane = fused_send[:, :valid_rows, plane].float() * fused_descales[plane]
+            ref_plane = expected_send[:, :valid_rows, plane].float() * expected_descales[plane]
+            torch.testing.assert_close(actual_plane, ref_plane, rtol=0.05, atol=0.05)
+
+        # Static Q/K + dynamic V pack (pack_qkstatic_u4) matches reference:
+        static_send, static_descales = pack_qkstatic_u4(
+            per_rank_raw[rank], wq, wk, cos, sin, 1e-6, valid_rows, dist.group.WORLD
+        )
+        assert static_send.shape == (4, rows, 3, 14, 128) and static_send.dtype == torch.float8_e4m3fn
+        torch.testing.assert_close(
+            static_descales[:2],
+            torch.tensor([_QK_STATIC_DESCALE_128, _QK_STATIC_DESCALE_128], device=rank),
+        )
+        torch.testing.assert_close(static_descales[2], expected_descales[2], rtol=1e-2, atol=1e-4)
+        for plane in range(2):
+            actual_qk = static_send[:, :valid_rows, plane].float() * static_descales[plane]
+            ref_qk = expected_send[:, :valid_rows, plane].float() * expected_descales[plane]
+            torch.testing.assert_close(actual_qk, ref_qk, rtol=0.05, atol=0.05)
+        assert torch.equal(
+            static_send[:, :valid_rows, 2].view(torch.uint8),
+            expected_send[:, :valid_rows, 2].view(torch.uint8),
+        )
 
         # Output exchange (static FP8, prequantized FP8, and BF16):
         per_rank_out = []
