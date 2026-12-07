@@ -809,19 +809,6 @@ _MINIMAX_M31_ENGINE = (
 )
 
 
-def _module_constants(path: Path, names: set[str]) -> dict[str, object]:
-    namespace: dict = {}
-    tree = ast.parse(path.read_text())
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
-            if targets and targets[0] in names:
-                exec(
-                    compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace
-                )
-    return namespace
-
-
 def test_minimax_m3_1_flash_production_geometry_matches_constants():
     op = _module_constants(_MINIMAX_M31_OP, {"HIDDEN", "INTER", "NUM_EXPERTS", "TOP_K"})
     engine = _module_constants(
