@@ -43,6 +43,7 @@ class PhaseTimelinePlugin:
         self._collect_start_ms: int | None = None
         self._active: dict[str, dict[str, Any]] = {}
         self._attempts: dict[str, int] = {}
+        self._rerun_flushed: set[str] = set()
 
     def _enabled(self) -> bool:
         return os.environ.get("SLURM_PROCID", "0") == "0"
@@ -107,10 +108,18 @@ class PhaseTimelinePlugin:
 
     def pytest_runtest_logstart(self, nodeid: str, location: Any) -> None:
         if self._enabled():
+            self._rerun_flushed.discard(nodeid)
             self._start(nodeid, int(time.time() * 1000))
 
     def pytest_runtest_logreport(self, report: Any) -> None:
         if not self._enabled():
+            return
+        if (
+            report.when == "teardown"
+            and report.nodeid not in self._active
+            and report.nodeid in self._rerun_flushed
+        ):
+            self._rerun_flushed.discard(report.nodeid)
             return
         now_ms = int(time.time() * 1000)
         start_ms = _report_ms(report, "start", now_ms)
@@ -125,6 +134,7 @@ class PhaseTimelinePlugin:
                 entry["teardown_start_ms"] = stop_ms
                 self._emit_test(report.nodeid, entry, stop_ms, "rerun")
                 self._active.pop(report.nodeid, None)
+                self._rerun_flushed.add(report.nodeid)
             else:
                 entry["outcome"] = "error" if outcome == "failed" else outcome
                 entry["teardown_start_ms"] = stop_ms
@@ -134,6 +144,7 @@ class PhaseTimelinePlugin:
             if outcome == "rerun":
                 self._emit_test(report.nodeid, entry, stop_ms, "rerun")
                 self._active.pop(report.nodeid, None)
+                self._rerun_flushed.add(report.nodeid)
             else:
                 entry["outcome"] = outcome
         elif report.when == "teardown":
