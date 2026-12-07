@@ -393,6 +393,7 @@ _OP_MODULES = {
     kimi.RECIPE.name: (
         f"{kimi._OPS}.cute_dsl_fp8_paged_mqa_logits",
         f"{kimi._OPS}.indexer_topk_decode_gvr",
+        f"{kimi._OPS}.indexer_topk_decode",
         f"{kimi._OPS}.convert_req_index_to_global",
         f"{kimi._OPS}.get_paged_mqa_logits_metadata",
         f"{kimi._OPS}.dsa_indexer",

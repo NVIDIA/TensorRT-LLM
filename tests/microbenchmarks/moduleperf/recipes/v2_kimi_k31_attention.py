@@ -17,8 +17,9 @@
 
 Mirrors the generation rows of ``K31MLAAttention.forward`` in
 ``tensorrt_llm/_torch/modeling_v2/models/kimi_k31/ops/attention/dsa_attention.py``: the DSA
-indexer scores every cached key of each request (``cute_dsl_fp8_paged_mqa_logits``), the SM 10.3
-deterministic GVR selects the top 2048 keys per query (``indexer_topk_decode_gvr``), the
+indexer scores every cached key of each request (``cute_dsl_fp8_paged_mqa_logits``), the
+deterministic GVR selects the top 2048 keys per query on SM 10.3 (``indexer_topk_decode_gvr``;
+the CUDA radix ``indexer_topk_decode`` elsewhere, following ``K31Indexer.gvr_topk``), the
 request-local top-k is remapped to rows of the MLA latent pool (``convert_req_index_to_global``),
 and the catalog ``thop_attention`` attends those rows over the FP8 latent cache.  The QKV
 absorption projections (``q_a/kv_a/q_b/kv_b``), the generation latent append
@@ -53,6 +54,8 @@ _THOP = "tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention"
 
 #: block_kv the K3.1 DSA metadata passes to the paged-logits schedule (get_paged_mqa_logits_metadata.py).
 SCHEDULE_BLOCK_KV = 64
+#: Split-work blocks per row of the CUDA radix decode top-k (dsa_indexer_plan._MAX_RADIX_BLOCKS_PER_ROW).
+_MAX_RADIX_BLOCKS_PER_ROW = 10
 
 RECIPE = register(
     SubgraphRecipe(
@@ -159,7 +162,8 @@ def build(run: Any, ctx: Any) -> Any:
     from ..adapters.base import ModuleHandle
 
     logits = importlib.import_module(f"{_OPS}.cute_dsl_fp8_paged_mqa_logits")
-    topk = importlib.import_module(f"{_OPS}.indexer_topk_decode_gvr")
+    topk_gvr = importlib.import_module(f"{_OPS}.indexer_topk_decode_gvr")
+    topk_radix = importlib.import_module(f"{_OPS}.indexer_topk_decode")
     convert = importlib.import_module(f"{_OPS}.convert_req_index_to_global")
     schedule = importlib.import_module(f"{_OPS}.get_paged_mqa_logits_metadata")
     dsa_indexer = importlib.import_module(f"{_OPS}.dsa_indexer")
@@ -171,9 +175,11 @@ def build(run: Any, ctx: Any) -> Any:
             "recipe": RECIPE.name,
             "plan": plan,
             "cute_dsl": logits.cute_dsl_fp8_paged_mqa_logits,
-            "topk_gvr": topk.indexer_topk_decode_gvr,
+            "topk_gvr": topk_gvr.indexer_topk_decode_gvr,
+            "topk_radix": topk_radix.indexer_topk_decode,
             "convert": convert.convert_req_index_to_global,
             "schedule": schedule.get_paged_mqa_logits_metadata,
+            "gvr_topk_device": dsa_indexer.gvr_topk_device,
             "deterministic_topk_order": dsa_indexer.deterministic_topk_order,
             "thop": thop.thop_attention,
         },
@@ -217,13 +223,29 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
     # ---- indexer query / weights / schedule / logits
     q = torch.randn(batch, 1, ih, ihd, generator=g, device=device).to(fp8)
     weights = torch.randn(batch, ih, generator=g, device=device)
-    context_lens = torch.full((batch, 1), kv_len, dtype=torch.int32, device=device)
+    # The DSL logits kernel and the decode top-k take 1-D per-request key counts; the schedule
+    # builder takes them as [batch, 1] rows (one query token per request at next_n=1).
+    context_lens = torch.full((batch,), kv_len, dtype=torch.int32, device=device)
     schedule_meta = torch.zeros((sm_count + 1, 2), dtype=torch.int32, device=device)
-    s["schedule"](context_lens, SCHEDULE_BLOCK_KV, sm_count, schedule_meta)
+    s["schedule"](context_lens.view(-1, 1), SCHEDULE_BLOCK_KV, sm_count, schedule_meta)
     logits_out = torch.zeros(batch, plan["max_context_len"], dtype=torch.float32, device=device)
-    kv_lens = torch.full((batch,), kv_len, dtype=torch.int32, device=device)
+    kv_lens = context_lens
     topk_indices = torch.full((batch, topk), -1, dtype=torch.int32, device=device)
     req_idx = torch.arange(batch, dtype=torch.int32, device=device)
+    # The general target's decode Top-K is the deterministic GVR on SM 10.3 and the CUDA radix
+    # elsewhere (dsa_indexer.gvr_topk_device, K31Indexer.gvr_topk); the radix needs split-work
+    # scratch when the logits row is >= 4096 wide.
+    use_gvr = s["gvr_topk_device"](device.index)
+    radix_aux_indices = None
+    radix_aux_logits = None
+    if not use_gvr:
+        radix_aux_indices = torch.empty(
+            batch, _MAX_RADIX_BLOCKS_PER_ROW, topk, dtype=torch.int32, device=device
+        )
+        radix_aux_logits = torch.empty(
+            batch, _MAX_RADIX_BLOCKS_PER_ROW, topk, dtype=torch.float32, device=device
+        )
+    handle.state["use_gvr"] = use_gvr
 
     # ---- MLA latent pool and thop attention state (v2_thop_attention MLA generation fixture)
     num_blocks = plan["num_pages"]
@@ -286,6 +308,8 @@ def make_inputs(run: Any, handle: Any, ctx: Any) -> Any:
         "kv_lens": kv_lens,
         "topk_indices": topk_indices,
         "req_idx": req_idx,
+        "radix_aux_indices": radix_aux_indices,
+        "radix_aux_logits": radix_aux_logits,
         "kv_pool": kv_pool,
         "pool_pointers": pool_pointers,
         "pool_mapping": pool_mapping,
@@ -337,13 +361,26 @@ def _indexer(handle: Any, inputs: Any) -> Any:
             None,
             x["logits_out"],
         )
-        s["topk_gvr"](
-            x["logits_out"],
-            x["kv_lens"],
-            x["topk_indices"],
-            1,
-            plan["max_seq_len"],
-        )
+        if s["use_gvr"]:
+            s["topk_gvr"](
+                x["logits_out"],
+                x["kv_lens"],
+                x["topk_indices"],
+                1,
+                plan["max_seq_len"],
+            )
+        else:
+            s["topk_radix"](
+                x["logits_out"],
+                x["kv_lens"],
+                x["topk_indices"],
+                1,
+                GEOMETRY["index_topk"],
+                1,
+                x["radix_aux_indices"],
+                x["radix_aux_logits"],
+                None,
+            )
         ordered = s["deterministic_topk_order"](x["topk_indices"])
         return s["convert"](
             x["req_idx"],
