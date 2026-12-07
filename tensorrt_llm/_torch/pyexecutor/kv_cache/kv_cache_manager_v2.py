@@ -7319,6 +7319,9 @@ class KVCacheManagerV2(BaseResourceManager):
             pre_cap = req.py_draft_ctx_pre_resize_cap
             req.py_draft_ctx_pre_resize_cap = None
         else:
+            # An unconsumed first chunk must not hold completion headroom while
+            # it waits for a retry; the retry reserves again.
+            self._release_unconsumed_context_reservation(req)
             pre_cap = req.py_ctx_pre_resize_cap
             req.py_ctx_pre_resize_cap = None
         kv_cache = self.kv_cache_map.get(req.py_request_id)
@@ -7951,15 +7954,16 @@ class KVCacheManagerV2(BaseResourceManager):
             return "requires max_beam_width=1"
         if self.mapping.pp_size != 1:
             return "requires pipeline parallelism size 1"
-        if any(
-            not isinstance(layer, AttentionLayerConfig)
-            for layer in self.kv_cache_manager_py_config.layers
-        ):
-            return "recurrent layers are unsupported"
-        if any(
-            layer.sliding_window_size is not None and layer.sliding_window_size < self.max_seq_len
-            for layer in self.kv_cache_manager_py_config.layers
-        ):
+        windowed = False
+        for layer in self.kv_cache_manager_py_config.layers:
+            if not isinstance(layer, AttentionLayerConfig):
+                return "recurrent layers are unsupported"
+            if (
+                layer.sliding_window_size is not None
+                and layer.sliding_window_size < self.max_seq_len
+            ):
+                windowed = True
+        if windowed:
             return "windowed layers, including mixed-precision tail layers, are unsupported"
         return None
 
@@ -8017,11 +8021,15 @@ class KVCacheManagerV2(BaseResourceManager):
         return True
 
     def _release_unconsumed_context_reservation(self, req: LlmRequest) -> None:
-        """Drop the bound of a first chunk that neither a load nor a forward consumed."""
+        """Drop the bound of a first chunk or generation-init request nothing consumed.
+
+        A generation-init request reusing a cached prefix has a nonzero cursor, so
+        `is_first_context_chunk` alone would keep its bound after a revert.
+        """
         if (
             self._reserves_disagg_completion
             and req.py_request_id in self._disagg_completion_limits
-            and req.is_first_context_chunk
+            and (req.is_first_context_chunk or req.is_disagg_generation_init_state)
             and not req.py_connector_allocation_reported
         ):
             del self._disagg_completion_limits[req.py_request_id]
@@ -8076,9 +8084,11 @@ class KVCacheManagerV2(BaseResourceManager):
         """Ledger blocks `req` needs to complete, excluding headroom and tail-copy extras.
 
         A generation request also needs its generation-init resize to fit: the
-        prompt plus draft and extra KV tokens, which a short output can exceed.
-        Checking less would admit a request whose resize can never succeed, so
-        it would retry instead of being rejected.
+        prompt plus the request's own draft tokens and the extra KV tokens, which a
+        short output can exceed. Checking less would admit a request whose resize
+        can never succeed, so it would retry instead of being rejected. Only the
+        draft tokens the request carries count: with speculation disabled, or above
+        a drafter's concurrency cutoff, the resize allocates no draft slots.
         """
         prompt_len = self._completion_prompt_len(req)
         if req.is_context_only_request:
@@ -8086,7 +8096,9 @@ class KVCacheManagerV2(BaseResourceManager):
         else:
             end = max(
                 self._generation_completion_end(req, prompt_len),
-                prompt_len + self.max_total_draft_tokens + self._kv_alloc_extra_tokens,
+                prompt_len
+                + len(getattr(req, "py_draft_tokens", None) or ())
+                + self._kv_alloc_extra_tokens,
             )
         return ceil_div(end, self._ledger_tokens_per_block)
 
@@ -8265,7 +8277,11 @@ class KVCacheManagerV2(BaseResourceManager):
 
         success = kv_cache.resize(capacity, history_len)
         if not success:
-            if req.is_first_context_chunk:
+            if self._reserves_disagg_completion:
+                # As above: without a lower tier, suspension cannot reclaim the
+                # matched prefix, so free it before the request retries.
+                self.free_resources(req)
+            elif req.is_first_context_chunk:
                 kv_cache.suspend()
             return False
         self._fill_fresh_kv_pages(req.py_request_id)

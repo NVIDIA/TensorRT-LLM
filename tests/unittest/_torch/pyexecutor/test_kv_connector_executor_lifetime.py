@@ -18,7 +18,7 @@ from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     RequestQueueItem,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor, _failed_kv_connector_executors
 from tensorrt_llm._torch.pyexecutor.request_utils import RequestBroadcaster
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.bindings import LlmRequestState
@@ -831,6 +831,59 @@ def test_shutdown_drains_the_connector_before_the_pools_it_reads_are_freed() -> 
     # The worker thread first: it is the one still handing the connector work.
     executor.worker_thread.join.assert_called_once_with()
     assert order == ["connector", "kv pools"]
+
+
+@pytest.mark.parametrize("drained", [True, False])
+def test_an_undrained_connector_keeps_the_pools_and_votes_unsafe(drained: bool) -> None:
+    """A connector that did not drain may still write the KV pools and graph memory.
+
+    The executor must keep its pools and register for retention, and its
+    collective cleanup vote must be unsafe so no rank prepares graphs or frees
+    model state while a transfer can still land.
+    """
+    executor = _executor()
+    executor.kv_connector_manager.shutdown.return_value = None if drained else False
+    pools = Mock()
+    executor.executor_request_queue = Mock()
+    executor.shutdown_event = Mock()
+    executor._profile_manager = Mock()
+    executor.hang_detector = Mock()
+    executor.hang_detector.detected.return_value = False
+    executor.worker_thread = Mock()
+    executor.dist = SimpleNamespace(rank=0, pp_size=1)
+    executor._shutdown_sleep_wakeup_listeners = Mock()
+    executor.worker_started = True
+    executor.model_engine = None
+    executor.draft_model_engine = None
+    executor.resource_manager = SimpleNamespace(resource_managers={"kv_cache": pools})
+    executor.virtual_memory_pools = None
+    executor.sampler = Mock()
+    executor.dwdp_manager = None
+    executor.dense_dwdp_manager = None
+    engine = Mock()
+    engine.shutdown_moe_load_balancer.side_effect = lambda *, local_safe: local_safe
+    executor.release_rank_local_caches = Mock()
+    saved_registry = dict(_failed_kv_connector_executors)
+    try:
+        executor.shutdown()
+        executor._terminal_model_engines = (engine,)
+
+        if drained:
+            executor.terminal_cleanup(local_safe=True)
+        else:
+            with pytest.raises(RuntimeError, match="not safe on every rank"):
+                executor.terminal_cleanup(local_safe=True)
+
+        assert (id(executor) in _failed_kv_connector_executors) is not drained
+    finally:
+        _failed_kv_connector_executors.clear()
+        _failed_kv_connector_executors.update(saved_registry)
+
+    assert executor._kv_connector_failed is not drained
+    assert pools.shutdown.called is drained
+    engine.shutdown_moe_load_balancer.assert_called_once_with(local_safe=drained)
+    assert engine.prepare_cleanup.called is drained
+    assert engine.finish_cleanup.called is drained
 
 
 def test_single_rank_connector_does_not_poll_native_sends() -> None:

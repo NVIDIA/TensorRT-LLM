@@ -269,17 +269,41 @@ def test_completion_bound_covers_a_prompt_longer_than_max_seq_len() -> None:
 
 
 @pytest.mark.cpu_only
-def test_gen_init_completion_covers_its_initial_resize() -> None:
-    """Draft and extra KV tokens the first resize allocates count, so it is rejected, not retried."""
+@pytest.mark.parametrize(
+    "draft_tokens, required",
+    [
+        # 13 prompt + 1 output tokens fit 4 blocks, but the resize asks for 13 + 3 + 1 = 17.
+        ([1, 2, 3], 5),
+        # Speculation disabled or above the drafter's cutoff: the resize asks for 14 only.
+        ([], 4),
+        (None, 4),
+    ],
+    ids=["full_width", "no_drafts", "drafts_unset"],
+)
+def test_gen_init_completion_covers_its_initial_resize(
+    draft_tokens: list[int] | None, required: int
+) -> None:
+    """The draft and extra KV tokens the first resize allocates count, and nothing more.
+
+    Charging the configured draft width for a request that carries no drafts would
+    reject a request whose resize and completion both fit.
+    """
     manager = _context_reservation_manager(available=100)
     manager._disagg_completion_capacity = 4
     manager._completion_dummy_ids = set()
     manager.max_total_draft_tokens = 3
     manager.num_extra_kv_tokens = 1
-    # 13 prompt + 1 output tokens fit 4 blocks, but the resize asks for 13 + 3 + 1 = 17.
-    request = _first_chunk(is_context_only_request=False, prompt_len=13, max_new_tokens=1)
-    assert manager._completion_blocks_required(request) == 5
-    with pytest.raises(ValueError, match="after retained padding allocations"):
+    request = _first_chunk(
+        is_context_only_request=False,
+        prompt_len=13,
+        max_new_tokens=1,
+        py_draft_tokens=draft_tokens,
+    )
+    assert manager._completion_blocks_required(request) == required
+    if required > 4:
+        with pytest.raises(ValueError, match="after retained padding allocations"):
+            manager.validate_completion_capacity(request)
+    else:
         manager.validate_completion_capacity(request)
 
 
@@ -429,8 +453,10 @@ def test_gen_init_revalidates_capacity_that_shrank_after_arrival() -> None:
         (dict(is_first_context_chunk=False), False),
         # A reverted disaggregated generation-init admission, before its transfer.
         (dict(is_disagg_generation_init_state=True), True),
+        # A generation-init request that reused a prefix has a nonzero cursor.
+        (dict(is_disagg_generation_init_state=True, is_first_context_chunk=False), True),
     ],
-    ids=["unconsumed", "reported", "later_chunk", "gen_init"],
+    ids=["unconsumed", "reported", "later_chunk", "gen_init", "gen_init_reused"],
 )
 def test_unconsumed_context_reservation_is_returned(
     request_overrides: dict, released: bool
@@ -505,6 +531,59 @@ def test_revert_without_capacity_growth_returns_an_unconsumed_bound(reported: bo
     assert manager.revert_allocate_context(request)
 
     assert (7 in manager._disagg_completion_limits) is reported
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "is_draft, reported, released",
+    [(False, False, True), (False, True, False), (True, False, False)],
+    ids=["unconsumed", "reported", "draft_manager"],
+)
+def test_unexecuted_first_chunk_returns_its_bound(
+    is_draft: bool, reported: bool, released: bool
+) -> None:
+    """A scheduled first chunk whose forward did not run must not hold headroom while it waits."""
+    manager = object.__new__(KVCacheManagerV2)
+    manager._reserves_disagg_completion = True
+    manager._disagg_completion_limits = {7: 5}
+    manager.is_draft = is_draft
+    manager.kv_cache_map = {}
+    request = _first_chunk(
+        py_connector_allocation_reported=reported,
+        py_ctx_pre_resize_cap=None,
+        py_draft_ctx_pre_resize_cap=None,
+    )
+
+    manager.revert_unexecuted_context_chunk(request)
+
+    assert (7 not in manager._disagg_completion_limits) is released
+
+
+@pytest.mark.cpu_only
+def test_gen_init_resize_failure_frees_the_matched_prefix() -> None:
+    """Suspension cannot reclaim a matched prefix without a lower tier, so free it."""
+    manager = _context_reservation_manager(available=100)
+    manager._disagg_completion_capacity = 100
+    manager._completion_dummy_ids = set()
+    manager._completion_waiter = None
+    manager.prepare_context_cache = Mock(return_value=0)
+    manager.free_resources = Mock()
+    kv_cache = Mock(num_blocks=0, capacity=0, resize=Mock(return_value=False))
+    manager.kv_cache_map = {7: kv_cache}
+    request = _first_chunk(
+        is_context_only_request=False,
+        prompt_len=8,
+        max_new_tokens=4,
+        is_disagg_generation_init_state=True,
+        is_first_context_chunk=False,
+        py_draft_tokens=None,
+    )
+
+    assert manager._prepare_disagg_gen_init_cache(request) is False
+
+    manager.free_resources.assert_called_once_with(request)
+    kv_cache.suspend.assert_not_called()
+    assert manager._disagg_completion_limits == {}
 
 
 def _attention_layer(sliding_window_size: int | None) -> AttentionLayerConfig:

@@ -3429,6 +3429,11 @@ class PyExecutor:
         engines = getattr(self, "_terminal_model_engines", ())
         if not engines:
             return
+        # A failed or undrained KV connector may still DMA into memory the
+        # graphs and pools use: vote unsafe, but still join the collectives so
+        # peer ranks do not hang.
+        local_safe = bool(local_safe) and not getattr(
+            self, "_kv_connector_failed", False)
 
         prepare_errors = []
         if local_safe:
