@@ -6,7 +6,6 @@
 import json
 import math
 import time
-from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -140,12 +139,8 @@ def evaluate_gsm8k_server(
     output_dir: Path,
     *,
     timeout: float | None = None,
-    evaluate: Callable[[SimpleNamespace, Path], None] | None = None,
-    min_acceptance_length: float | None = 3.0,
-    add_special_tokens: bool = False,
-    health_check: Callable[[], None] | None = None,
 ) -> None:
-    """Check GSM8K over non-retrying HTTP completions with a model's evaluation recipe.
+    """Check GSM8K accuracy and DSpark AL over non-retrying HTTP completions.
 
     Args:
         server_url: Running OpenAI-compatible server URL.
@@ -154,10 +149,6 @@ def evaluate_gsm8k_server(
         output_dir: Directory for evaluation evidence.
         timeout: Optional overall evaluation budget in seconds. Each request
             also has a 600-second limit, capped by the remaining overall budget.
-        evaluate: Evaluation recipe and reference gate. Defaults to the DS-V4.1 recipe.
-        min_acceptance_length: Optional speculative-decoding acceptance-length floor.
-        add_special_tokens: Whether the serving tokenizer adds special tokens to prompts.
-        health_check: Optional worker/peer health check before each request.
     """
     if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
         raise ValueError("GSM8K evaluation timeout must be finite and positive")
@@ -171,8 +162,6 @@ def evaluate_gsm8k_server(
         generation_stats: list[tuple[int, int]] = []
 
         def complete(prompt: str, sampling_params: "SamplingParams") -> SimpleNamespace:
-            if health_check is not None:
-                health_check()
             request_options = {}
             if deadline is not None:
                 remaining = deadline - time.monotonic()
@@ -189,7 +178,7 @@ def evaluate_gsm8k_server(
                 stop=sampling_params.stop,
                 n=1,
                 stream=False,
-                extra_body={"add_special_tokens": add_special_tokens},
+                extra_body={"add_special_tokens": False},
                 **request_options,
             )
             assert len(response.choices) == 1
@@ -197,20 +186,19 @@ def evaluate_gsm8k_server(
             assert choice.finish_reason in ("stop", "length"), choice
             assert response.usage is not None
             assert response.usage.prompt_tokens == len(
-                tokenizer.encode(prompt, add_special_tokens=add_special_tokens)
+                tokenizer.encode(prompt, add_special_tokens=False)
             )
             tokens = response.usage.completion_tokens
-            assert 0 < tokens <= sampling_params.max_tokens
-            if min_acceptance_length is not None:
-                acceptance_length = getattr(choice, "avg_decoded_tokens_per_iter", None)
-                assert acceptance_length is not None, "Missing speculative acceptance length"
-                assert math.isfinite(acceptance_length) and acceptance_length > 0
-                # With no stop strings, usage and AL count the same tokens, including EOS.
-                iterations = round(tokens / acceptance_length)
-                assert iterations > 0 and math.isclose(
-                    tokens / iterations, acceptance_length, rel_tol=1e-6
-                ), (tokens, acceptance_length, iterations)
-                generation_stats.append((tokens, iterations))
+            assert 0 < tokens <= GSM8K_MAX_OUTPUT_TOKENS
+            acceptance_length = getattr(choice, "avg_decoded_tokens_per_iter", None)
+            assert acceptance_length is not None, "Missing DSpark acceptance length"
+            assert math.isfinite(acceptance_length) and acceptance_length > 0
+            # With no stop strings, usage and AL count the same tokens, including EOS.
+            iterations = round(tokens / acceptance_length)
+            assert iterations > 0 and math.isclose(
+                tokens / iterations, acceptance_length, rel_tol=1e-6
+            ), (tokens, acceptance_length, iterations)
+            generation_stats.append((tokens, iterations))
             return SimpleNamespace(outputs=[SimpleNamespace(text=choice.text)])
 
         def generate_async(
@@ -220,19 +208,18 @@ def evaluate_gsm8k_server(
             return pool.submit(complete, prompt, sampling_params)
 
         try:
-            (evaluate or evaluate_gsm8k)(
+            evaluate_gsm8k(
                 SimpleNamespace(tokenizer=tokenizer, generate_async=generate_async), output_dir
             )
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("GSM8K evaluation exceeded its configured timeout")
-            if min_acceptance_length is not None:
-                assert generation_stats
-                acceptance_length = sum(tokens for tokens, _ in generation_stats) / sum(
-                    iterations for _, iterations in generation_stats
-                )
-                print(f"[AL] disagg acceptance_length = {acceptance_length:.3f}")
-                assert acceptance_length >= min_acceptance_length, (
-                    f"Acceptance length {acceptance_length:.3f} < {min_acceptance_length}"
-                )
+            assert generation_stats
+            acceptance_length = sum(tokens for tokens, _ in generation_stats) / sum(
+                iterations for _, iterations in generation_stats
+            )
+            print(f"[AL] DS-V4.1 disagg acceptance_length = {acceptance_length:.3f}")
+            assert acceptance_length >= 3.0, (
+                f"DSpark acceptance length {acceptance_length:.3f} < 3.0"
+            )
         finally:
             pool.shutdown(wait=False, cancel_futures=True)

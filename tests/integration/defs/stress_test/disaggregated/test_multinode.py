@@ -20,12 +20,14 @@ filesystem for collecting all process logs.
 """
 
 import json
+import math
 import os
 import re
 import socket
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,7 +38,7 @@ import pytest
 import yaml
 from defs.common import enforce_aiperf_error_rate
 from defs.conftest import get_sm_version, skip_pre_blackwell, skip_x86
-from defs.deepseek_v41_gsm8k import evaluate_gsm8k_server
+from defs.deepseek_v41_gsm8k import GSM8K_CONCURRENCY, evaluate_gsm8k
 from defs.deepseek_v41_serving import baseline_env, model_kwargs
 from multinode_utils import (
     check_peer,
@@ -48,7 +50,11 @@ from multinode_utils import (
 )
 
 if TYPE_CHECKING:
+    from concurrent.futures import Future
+
     from openai_server import RemoteDisaggOpenAIServer, RemoteOpenAIServer
+
+    from tensorrt_llm.llmapi import SamplingParams
 
 __extra_import_path__ = ["~/tests/unittest/llmapi/apps"]
 
@@ -296,9 +302,11 @@ class _Cluster:
 
 
 def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
+    from openai import OpenAI
+
     from tensorrt_llm.tokenizer import load_custom_tokenizer, load_hf_tokenizer
 
-    recipe: Callable[[SimpleNamespace, Path], None] | None = None
+    recipe: Callable[[SimpleNamespace, Path], None] = evaluate_gsm8k
     min_acceptance_length = None
     add_special_tokens = True
     if cluster.config.model_family == "deepseek_v41":
@@ -322,20 +330,79 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
 
         recipe = kimi_recipe
     assert tokenizer is not None
-    with pytest.MonkeyPatch.context() as monkeypatch:
+    deadline = time.monotonic() + cluster.budget.timeout("accuracy")
+    with (
+        pytest.MonkeyPatch.context() as monkeypatch,
+        OpenAI(api_key="unused", base_url=f"{server_url}/v1", timeout=600, max_retries=0) as client,
+    ):
         monkeypatch.setenv("INTEGRATION_TEST", "0")
         monkeypatch.delenv("TRTLLM_ACCURACY_NO_REFERENCE", raising=False)
-        evaluate_gsm8k_server(
-            server_url,
-            cluster.model_path,
-            tokenizer,
-            cluster.artifacts / "gsm8k",
-            timeout=cluster.budget.timeout("accuracy"),
-            evaluate=recipe,
-            min_acceptance_length=min_acceptance_length,
-            add_special_tokens=add_special_tokens,
-            health_check=cluster.check,
-        )
+        pool = ThreadPoolExecutor(max_workers=GSM8K_CONCURRENCY)
+        generation_stats: list[tuple[int, int]] = []
+
+        def complete(prompt: str, sampling_params: "SamplingParams") -> SimpleNamespace:
+            cluster.check()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("GSM8K evaluation exceeded its configured timeout")
+            response = client.completions.create(
+                model=cluster.model_path,
+                prompt=prompt,
+                max_tokens=sampling_params.max_tokens,
+                temperature=sampling_params.temperature,
+                top_p=sampling_params.top_p,
+                seed=sampling_params.seed,
+                stop=sampling_params.stop,
+                n=1,
+                stream=False,
+                extra_body={"add_special_tokens": add_special_tokens},
+                timeout=min(600, remaining),
+            )
+            assert len(response.choices) == 1
+            choice = response.choices[0]
+            assert choice.finish_reason in ("stop", "length"), choice
+            assert response.usage is not None
+            assert response.usage.prompt_tokens == len(
+                tokenizer.encode(prompt, add_special_tokens=add_special_tokens)
+            )
+            tokens = response.usage.completion_tokens
+            assert 0 < tokens <= sampling_params.max_tokens
+            if min_acceptance_length is not None:
+                acceptance_length = getattr(choice, "avg_decoded_tokens_per_iter", None)
+                assert acceptance_length is not None, "Missing speculative acceptance length"
+                assert math.isfinite(acceptance_length) and acceptance_length > 0
+                # With no stop strings, usage and AL count the same tokens, including EOS.
+                iterations = round(tokens / acceptance_length)
+                assert iterations > 0 and math.isclose(
+                    tokens / iterations, acceptance_length, rel_tol=1e-6
+                ), (tokens, acceptance_length, iterations)
+                generation_stats.append((tokens, iterations))
+            return SimpleNamespace(outputs=[SimpleNamespace(text=choice.text)])
+
+        def generate_async(
+            prompt: str, sampling_params: "SamplingParams", streaming: bool = False
+        ) -> "Future[SimpleNamespace]":
+            assert not streaming
+            return pool.submit(complete, prompt, sampling_params)
+
+        try:
+            recipe(
+                SimpleNamespace(tokenizer=tokenizer, generate_async=generate_async),
+                cluster.artifacts / "gsm8k",
+            )
+            if time.monotonic() >= deadline:
+                raise TimeoutError("GSM8K evaluation exceeded its configured timeout")
+            if min_acceptance_length is not None:
+                assert generation_stats
+                acceptance_length = sum(tokens for tokens, _ in generation_stats) / sum(
+                    iterations for _, iterations in generation_stats
+                )
+                print(f"[AL] disagg acceptance_length = {acceptance_length:.3f}")
+                assert acceptance_length >= min_acceptance_length, (
+                    f"Acceptance length {acceptance_length:.3f} < {min_acceptance_length}"
+                )
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
 
 @pytest.fixture
