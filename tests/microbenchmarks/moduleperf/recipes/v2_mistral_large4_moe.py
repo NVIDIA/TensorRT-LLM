@@ -1,11 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Mistral Large 4 (mistral-large-4-1T-A52B-NVFP4) MoE, ``mistral_large_4_nvfp4__sm_10x__*``.
+"""Mistral Large 4 (mistral-large-4-1T-A52B-NVFP4) MoE, ``mistral_large_4_nvfp4__sm_103__*``.
 
 Measured boundary: one MoE layer's ``_mlp`` minus its TP all-reduce
-(``mistral_large_4_nvfp4__sm_103__tp/modeling.py:820-842``, identical in the sm_107 and
-tep targets; dep routes MoE through a separate allgather/reduce-scatter ``_moe`` path and is
-rejected by the shared MoE adapter):
+(``mistral_large_4_nvfp4__sm_103__tp/modeling.py:820-842``). The ``tep`` target shares this
+exact ``_mlp`` (``sm_103__tep/modeling.py:815-842``) with only the parallel layout differing.
+The ``sm_107`` targets are a different kernel path and are not measured here: their router is
+``low_m_cublas_mm`` (``sm_107__tp/modeling.py:179-181``) and their shared expert is
+``cute_dsl_fp8_block_scale_linear`` with ``prepare_weight_scale`` scales
+(``sm_107__tp/modeling.py:628-630``, ``:294-297``), run on a side stream under CUDA-graph
+capture (``:1194-1196``). ``dep`` routes MoE through a separate allgather/reduce-scatter
+``_moe`` path and is rejected by the shared MoE adapter):
 
 * ``router``: ``cublas_mm(o, router.t(), None, torch.float32)`` then
   ``renorm_moe_routing_op(logits, top_k=4, torch.bfloat16)`` (softmax top-4 renormalised,
