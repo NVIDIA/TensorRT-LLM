@@ -128,12 +128,21 @@ _LAZY_EXPORTS = {
 }
 
 _LAZY_SUBMODULES = frozenset({"llm", "llm_args", "llm_utils", "mm_encoder"})
+_FORWARDING_SUBMODULES = frozenset({"mpi_session"})
 
 
 def __getattr__(name: str) -> Any:
     if name in _LAZY_SUBMODULES:
         try:
             return import_module(f".{name}", __name__)
+        except AttributeError as exc:
+            raise ImportError(
+                f"cannot import name {name!r} from {__name__!r}: {exc}",
+                name=__name__,
+            ) from exc
+    if name in _FORWARDING_SUBMODULES:
+        try:
+            return import_module(f"{__name__}.{name}")
         except AttributeError as exc:
             raise ImportError(
                 f"cannot import name {name!r} from {__name__!r}: {exc}",
@@ -155,7 +164,9 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | _LAZY_EXPORTS.keys() | _LAZY_SUBMODULES)
+    return sorted(
+        set(globals()) | _LAZY_EXPORTS.keys() | _LAZY_SUBMODULES
+        | _FORWARDING_SUBMODULES)
 
 
 __all__ = [

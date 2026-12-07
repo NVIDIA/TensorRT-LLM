@@ -83,9 +83,9 @@ BASE_EXAMPLE_CLASSES = {
     "tensorrt_llm.checkpoint_format": ["CheckpointFormat"],
     "tensorrt_llm.disaggregated_params": ["DisaggregatedParams"],
     "tensorrt_llm.inputs.multimodal": ["MultimodalInput"],
-    # Retain the historical paths accepted by the restricted unpickler.
     "tensorrt_llm.executor.logprobs": ["Logprob", "LogProbsResult"],
     "tensorrt_llm.executor.mpi_session": ["RemoteTask", "RemoteWorkerDeath"],
+    # Historical paths retained for backward-compatible restricted unpickling.
     "tensorrt_llm.executor.postproc_worker":
     ["PostprocWorker.Input", "PostprocWorker.Output"],
     "tensorrt_llm.executor.request": [

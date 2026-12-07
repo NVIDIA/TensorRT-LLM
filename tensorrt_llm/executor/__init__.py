@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import importlib
+import importlib.util
 import types
 import warnings
 from typing import TYPE_CHECKING, Any
@@ -95,7 +96,8 @@ def _import_lazy_module(module_name: str,
     try:
         return importlib.import_module(module_name, package)
     except AttributeError as e:
-        target = f"{package}{module_name}" if package else module_name
+        target = (importlib.util.resolve_name(module_name, package)
+                  if module_name.startswith(".") else module_name)
         raise ImportError(
             f"cannot import {attr_name!r} from {__name__!r}: importing "
             f"{target} raised {e!r}",

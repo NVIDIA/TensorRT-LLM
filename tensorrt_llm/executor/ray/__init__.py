@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Ray executor integration.
+"""Engine-side Ray worker integration (``gpu_worker``, ``stub``, and ``utils``).
 
 This package deliberately re-exports nothing.  ``gpu_worker``
 imports ``ray`` at module scope, while ``stub`` is the stand-in used when Ray is

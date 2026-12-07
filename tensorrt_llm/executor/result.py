@@ -31,13 +31,14 @@ from tensorrt_llm.executor.logprobs import (
     prompt_logprobs_from_reduced,
     reduce_prompt_logprobs,
 )
-from tensorrt_llm.executor.utils import get_metrics_dict
+from tensorrt_llm.executor.utils import EngineDeadError, ResponseWrapper, get_metrics_dict
 from tensorrt_llm.llmapi.engine_client.result import (
     CompletionOutput,
     DetokenizedGenerationResultBase,
     GenerationResult,
     GenerationResultBase,
     IterationResult,
+    PostprocWorker,
 )
 
 warnings.warn(
@@ -53,6 +54,7 @@ __all__ = [
     "DetokenizedGenerationResultBase",
     "GenerationResult",
     "IterationResult",
+    "PostprocWorker",
     "Logprob",
     "LogProbsResult",
     "SimpleTokenLogprobs",
@@ -61,4 +63,6 @@ __all__ = [
     "prompt_logprobs_from_reduced",
     "reduce_prompt_logprobs",
     "get_metrics_dict",
+    "EngineDeadError",
+    "ResponseWrapper",
 ]

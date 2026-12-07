@@ -154,6 +154,11 @@ _ENGINE_USES_FRONTEND = frozenset(
 _SHIM_ALLOWANCES = frozenset(
     {
         (
+            "tensorrt_llm._torch.async_llm",
+            "tensorrt_llm.llmapi.async_llm",
+            "AsyncLLM",
+        ),
+        (
             "tensorrt_llm.executor.executor",
             f"{_CLIENT}.executor",
             "CppExecutorError",
@@ -202,6 +207,11 @@ _SHIM_ALLOWANCES = frozenset(
             f"{_CLIENT}.proxy",
             "GenerationExecutorProxy",
         ),
+        (
+            "tensorrt_llm.executor.ray.executor",
+            f"{_CLIENT}.ray_executor",
+            "RayExecutor",
+        ),
         *(
             (
                 "tensorrt_llm.executor.result",
@@ -214,6 +224,7 @@ _SHIM_ALLOWANCES = frozenset(
                 "GenerationResult",
                 "GenerationResultBase",
                 "IterationResult",
+                "PostprocWorker",
             )
         ),
     }
@@ -278,10 +289,13 @@ def test_no_stale_allowances(edges):
     [
         "tensorrt_llm.executor.logprobs",
         "tensorrt_llm.executor.mpi_session",
+        "tensorrt_llm.executor.base_worker",
         "tensorrt_llm.llmapi",
         "tensorrt_llm.llmapi.async_llm",
+        "tensorrt_llm.models",
         "tensorrt_llm.models.modeling_utils",
         "tensorrt_llm._torch.peft.lora.config",
+        "tensorrt_llm.watermark.config",
         "tensorrt_llm.inputs",
         "tensorrt_llm.commands.serve",
     ],
@@ -425,6 +439,11 @@ _PROXY_NAMES = (
 )
 _PURE_SHIM_SPECS = (
     (
+        "tensorrt_llm._torch.async_llm",
+        "tensorrt_llm.llmapi.async_llm",
+        ("AsyncLLM",),
+    ),
+    (
         "tensorrt_llm.executor.executor",
         f"{_CLIENT}.executor",
         ("GenerationExecutor", "CppExecutorError"),
@@ -470,6 +489,7 @@ _PURE_SHIM_SPECS = (
             "DetokenizedGenerationResultBase",
             "GenerationResult",
             "IterationResult",
+            "PostprocWorker",
             "Logprob",
             "LogProbsResult",
             "SimpleTokenLogprobs",
@@ -478,9 +498,36 @@ _PURE_SHIM_SPECS = (
             "prompt_logprobs_from_reduced",
             "reduce_prompt_logprobs",
             "get_metrics_dict",
+            "EngineDeadError",
+            "ResponseWrapper",
+        ),
+    ),
+    (
+        "tensorrt_llm.llmapi.mpi_session",
+        "tensorrt_llm.executor.mpi_session",
+        (
+            "MPINodeState",
+            "external_mpi_comm_available",
+            "need_spawn_mpi_workers",
+            "set_mpi_session_cpp",
+            "validate_session_world_size",
+            "MpiSession",
+            "MpiPoolSession",
+            "MpiCommSession",
+            "RemoteTask",
+            "RemoteWorkerDeath",
+            "RemoteMpiCommSessionClient",
+            "RemoteMpiCommSessionServer",
+            "find_free_port",
+            "find_free_ipc_addr",
+            "get_mpi_world_size",
+            "split_mpi_env",
         ),
     ),
 )
+# Shims requiring optional dependencies (e.g. ray) that are absent in CPU stages:
+# guarded by AST-only old-path scans here and runtime-checked in their own stage.
+_AST_ONLY_SHIM_MODULES = ("tensorrt_llm.executor.ray.executor",)
 _SHIM_ROWS = (
     *(
         ShimRow("tensorrt_llm.executor", name, _PROXY_NEW, retire_in="the future")
@@ -580,7 +627,7 @@ def _check_executor_shim_warnings() -> None:
     """Verify each kept executor shim emits its one-shot FutureWarning with the expected text."""
     # Pure shim modules: warn once on fresh import, never on attribute reads.
     for shim_mod_name, new_mod_name, names in _PURE_SHIM_SPECS:
-        attr_name = shim_mod_name.rsplit(".", 1)[-1]
+        parent_pkg_name, _, attr_name = shim_mod_name.rpartition(".")
         saved_mod = sys.modules.pop(shim_mod_name, None)
         try:
             with warnings.catch_warnings(record=True) as caught:
@@ -609,12 +656,12 @@ def _check_executor_shim_warnings() -> None:
         finally:
             if saved_mod is not None:
                 sys.modules[shim_mod_name] = saved_mod
-                if "tensorrt_llm.executor" in sys.modules:
-                    setattr(sys.modules["tensorrt_llm.executor"], attr_name, saved_mod)
+                if parent_pkg_name in sys.modules:
+                    setattr(sys.modules[parent_pkg_name], attr_name, saved_mod)
             else:
                 sys.modules.pop(shim_mod_name, None)
-                if "tensorrt_llm.executor" in sys.modules:
-                    vars(sys.modules["tensorrt_llm.executor"]).pop(attr_name, None)
+                if parent_pkg_name in sys.modules:
+                    vars(sys.modules[parent_pkg_name]).pop(attr_name, None)
 
     # Package-root lazy names: warn never on package import, once on first read of each name.
     pkg_name = "tensorrt_llm.executor"
@@ -661,28 +708,33 @@ def test_proxy_shim_identity_and_warnings() -> None:
 
 def test_no_old_path_imports() -> None:
     assert find_old_path_imports(_SHIM_ROWS, REPO_ROOT) == []
-    assert _find_pure_shim_module_imports(_SHIM_MODULES, REPO_ROOT) == []
+    assert _find_pure_shim_module_imports(_SHIM_MODULES + _AST_ONLY_SHIM_MODULES, REPO_ROOT) == []
 
 
 def test_legacy_executor_submodule_attributes_in_fresh_interpreter(tmp_path) -> None:
-    """Fresh imports preserve legacy submodule attribute lookups on executor, llmapi, and _torch."""
+    """Fresh imports preserve legacy submodule attribute lookups and _torch->models import order."""
     script = (
         "import importlib, warnings\n"
         "warnings.simplefilter('ignore', FutureWarning)\n"
+        "import tensorrt_llm._torch as torch_pkg\n"
+        "import tensorrt_llm.models\n"
         "import tensorrt_llm.executor as ex\n"
         "import tensorrt_llm.llmapi as llmapi\n"
-        "import tensorrt_llm._torch as torch_pkg\n"
-        "assert {'llm', 'llm_args', 'llm_utils', 'mm_encoder'}.issubset(set(dir(llmapi)))\n"
-        "assert 'llm' in dir(torch_pkg)\n"
+        "assert {'llm', 'llm_args', 'llm_utils', 'mm_encoder', 'mpi_session'}.issubset(set(dir(llmapi)))\n"
+        "assert {'async_llm', 'llm'}.issubset(set(dir(torch_pkg)))\n"
         "res_cls = ex.result.GenerationResult\n"
         "exec_cls = ex.executor.GenerationExecutor\n"
         "pw_cls = ex.postproc_worker.PostprocWorker\n"
         "hook_cls = ex.postprocessor_hook.PostProcessorHookChunk\n"
+        "mpi_cls = llmapi.mpi_session.MpiSession\n"
+        "async_cls = torch_pkg.async_llm.AsyncLLM\n"
         "llmapi_llm_mod = llmapi.llm\n"
         "llmapi_args_mod = llmapi.llm_args\n"
         "llmapi_utils_mod = llmapi.llm_utils\n"
         "llmapi_mm_mod = llmapi.mm_encoder\n"
         "torch_llm_mod = torch_pkg.llm\n"
+        "from tensorrt_llm.executor.mpi_session import MpiSession\n"
+        "from tensorrt_llm.llmapi.async_llm import AsyncLLM\n"
         "from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor\n"
         "from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocWorker\n"
         "from tensorrt_llm.llmapi.engine_client.postprocessor_hook import PostProcessorHookChunk\n"
@@ -691,6 +743,8 @@ def test_legacy_executor_submodule_attributes_in_fresh_interpreter(tmp_path) -> 
         "assert exec_cls is GenerationExecutor\n"
         "assert pw_cls is PostprocWorker\n"
         "assert hook_cls is PostProcessorHookChunk\n"
+        "assert mpi_cls is MpiSession\n"
+        "assert async_cls is AsyncLLM\n"
         "assert llmapi_llm_mod is importlib.import_module('tensorrt_llm.llmapi.llm')\n"
         "assert llmapi_args_mod is importlib.import_module('tensorrt_llm.llmapi.llm_args')\n"
         "assert llmapi_utils_mod is importlib.import_module('tensorrt_llm.llmapi.llm_utils')\n"

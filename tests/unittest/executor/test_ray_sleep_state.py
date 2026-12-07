@@ -1356,3 +1356,40 @@ def test_v2_gpu_pool_bytes_requires_one_reply_per_rank(replies: list[tuple[int, 
 
 def test_v2_gpu_pool_bytes_accepts_reordered_replies() -> None:
     assert_v2_gpu_pool_bytes([(1, 2048), (0, 1024)], {0: 1024, 1: 2048})
+
+
+def test_ray_executor_legacy_shim_identity_and_warning() -> None:
+    import importlib
+    import sys
+    import warnings
+
+    shim_name = "tensorrt_llm.executor.ray.executor"
+    ray_pkg = importlib.import_module("tensorrt_llm.executor.ray")
+    had_mod = shim_name in sys.modules
+    saved_mod = sys.modules.pop(shim_name, None)
+    had_attr = "executor" in vars(ray_pkg)
+    saved_attr = vars(ray_pkg).pop("executor", None)
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            shim = importlib.import_module(shim_name)
+        assert shim.RayExecutor is RayExecutor
+        msgs = [
+            str(r.message)
+            for r in caught
+            if issubclass(r.category, FutureWarning)
+            and str(r.message).startswith(f"{shim_name} has moved to ")
+        ]
+        assert msgs == [
+            f"{shim_name} has moved to tensorrt_llm.llmapi.engine_client.ray_executor "
+            "and will be removed in the future."
+        ]
+    finally:
+        if had_mod:
+            sys.modules[shim_name] = saved_mod
+        else:
+            sys.modules.pop(shim_name, None)
+        if had_attr:
+            vars(ray_pkg)["executor"] = saved_attr
+        else:
+            vars(ray_pkg).pop("executor", None)

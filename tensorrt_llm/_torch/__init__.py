@@ -11,6 +11,14 @@ __all__ = ["LLM"]
 
 
 def __getattr__(name: str) -> Any:
+    if name == "async_llm":
+        try:
+            return import_module(f"{__name__}.{name}")
+        except AttributeError as exc:
+            raise ImportError(
+                f"cannot import name {name!r} from {__name__!r}: {exc}",
+                name=__name__,
+            ) from exc
     if name == "llm":
         try:
             return import_module(".llm", __name__)
@@ -36,4 +44,4 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(__all__) | {"llm"})
+    return sorted(set(globals()) | set(__all__) | {"async_llm", "llm"})

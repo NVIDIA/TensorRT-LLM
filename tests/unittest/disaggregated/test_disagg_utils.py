@@ -435,7 +435,7 @@ def test_get_server_configs_dict():
     assert ("host2", 8002) in server_dict
 
 
-def test_request_id_helpers_are_reexported():
+def test_request_id_helpers_are_reexported() -> None:
     assert disagg_utils.get_global_disagg_request_id is get_global_disagg_request_id
     assert disagg_utils.get_local_request_id is get_local_request_id
 
