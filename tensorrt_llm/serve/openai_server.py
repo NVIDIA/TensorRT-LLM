@@ -1831,6 +1831,10 @@ class OpenAIServer(_VideoRoutesMixin):
                         sampling_params)
                 else:
                     token_ids = item
+                if not token_ids:
+                    return self.create_error_response(
+                        "Embedding input must contain at least one token.",
+                        status_code=HTTPStatus.BAD_REQUEST)
                 token_ids_list.append(token_ids)
 
             try:

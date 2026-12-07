@@ -148,6 +148,15 @@ def test_empty_input_returns_400(server: RemoteEmbeddingServer):
     assert resp.status_code == 400
 
 
+@pytest.mark.parametrize("input_value", [[[]], ["hello", ""]])
+def test_zero_token_item_returns_400(server: RemoteEmbeddingServer, input_value):
+    resp = requests.post(
+        server.url_for("v1", "embeddings"),
+        json={"model": BERT_MODEL, "input": input_value, "add_special_tokens": False},
+    )
+    assert resp.status_code == 400
+
+
 def test_oversized_input_returns_400(server: RemoteEmbeddingServer):
     # A pre-tokenized input far longer than any encoder's max_seq_len must be
     # rejected with 400 (InputTooLongError) rather than crashing the forward.
