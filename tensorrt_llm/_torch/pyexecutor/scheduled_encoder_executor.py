@@ -433,7 +433,8 @@ class ScheduledEncoderExecutor:
             request_id,
             timeout,
             is_shutdown=lambda: self.is_shutdown,
-            read_error=lambda: self._event_loop_error,
+            # The shutdown wake can reach a waiter before the loop records its error.
+            read_error=lambda: self.execution_error,
             mark_error_delivered=self._event_loop_error_delivered.set,
         )
 

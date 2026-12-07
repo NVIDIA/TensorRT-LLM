@@ -15,6 +15,12 @@ from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 pytestmark = pytest.mark.cpu_only
 
 
+class _PyExecutorStandIn(SimpleNamespace):
+    """The attributes the bound PyExecutor methods read, plus PyExecutor's own execution_error."""
+
+    execution_error = PyExecutor.execution_error
+
+
 class _CountingCondition:
     """The response channel's condition, counting the wake-ups it sends."""
 
@@ -46,7 +52,7 @@ def _executor(attention_dp=False, gathered=None, stage=False, rank=0, gather_all
         gathers.append(responses)
         return gathered
 
-    executor = SimpleNamespace(
+    executor = _PyExecutorStandIn(
         dist=SimpleNamespace(
             rank=rank,
             world_size=4,
@@ -67,6 +73,9 @@ def _executor(attention_dp=False, gathered=None, stage=False, rank=0, gather_all
         phases=phases,
         terminated=[],
         is_shutdown=False,
+        _event_loop_error=None,
+        _fatal_error=None,
+        _event_loop_error_delivered=threading.Event(),
     )
     executor._terminate_request = executor.terminated.append
     for name in (
@@ -74,6 +83,7 @@ def _executor(attention_dp=False, gathered=None, stage=False, rank=0, gather_all
         "_gather_and_publish_responses",
         "_flush_staged_responses",
         "_handle_special_queue_items",
+        "_await_single_response",
     ):
         setattr(executor, name, MethodType(getattr(PyExecutor, name), executor))
     return executor
@@ -225,11 +235,14 @@ def test_a_shutdown_request_wakes_a_waiter_while_the_loop_keeps_running():
 
 
 def _encoder(rank=0):
-    """A scheduled encoder executor as its _receive and _fail read it, with a real response channel."""
+    """A scheduled encoder executor as its _receive, _fail and _await_single read it, with a real response channel."""
     from tensorrt_llm._torch.pyexecutor.scheduled_encoder_executor import ScheduledEncoderExecutor
 
+    class _EncoderStandIn(SimpleNamespace):
+        execution_error = ScheduledEncoderExecutor.execution_error
+
     fetched = []
-    executor = SimpleNamespace(
+    executor = _EncoderStandIn(
         dist=SimpleNamespace(rank=rank, world_size=1),
         is_shutdown=False,
         _response_channel=ResponseChannel(),
@@ -244,8 +257,12 @@ def _encoder(rank=0):
         _error_budget=SimpleNamespace(consume=lambda message: True),
         _publish=lambda responses, released: None,
         fetched=fetched,
+        _event_loop_error=None,
+        _completion_error=None,
+        _fatal_error=None,
+        _event_loop_error_delivered=threading.Event(),
     )
-    for name in ("_receive", "_fail"):
+    for name in ("_receive", "_fail", "_await_single"):
         setattr(executor, name, MethodType(getattr(ScheduledEncoderExecutor, name), executor))
     return executor
 
@@ -308,3 +325,78 @@ def test_a_fatal_error_wakes_an_encoder_waiter_before_the_loops_cleanup(monkeypa
     thread.join(timeout=5)
     assert executor.is_shutdown
     assert raised and raised[0] - start < 1.0
+
+
+def _sleeping_executor_waiter(executor, wait):
+    """A waiter in the executor's own wait for request 7, asleep on the condition; returns it and what it raised."""
+    channel = executor._response_channel
+    checked = threading.Event()
+    raised = []
+    await_single = channel.await_single
+
+    def probing_await_single(*args, is_shutdown, **kwargs):
+        def probe():
+            checked.set()
+            return is_shutdown()
+
+        return await_single(*args, is_shutdown=probe, **kwargs)
+
+    channel.await_single = probing_await_single
+
+    def waiter():
+        try:
+            wait(7, 3.0)
+        except RuntimeError as error:
+            raised.append(str(error))
+
+    thread = threading.Thread(target=waiter)
+    thread.start()
+    assert checked.wait(timeout=5)
+    with channel.response_cv:  # the waiter released the condition: it sleeps in wait()
+        pass
+    return thread, raised
+
+
+def test_a_device_failure_reaches_an_encoder_waiter_that_the_shutdown_wakes_first():
+    """The completion thread records a device error and queues a shutdown request. The loop's wake
+    reaches a waiter before the loop records that error; the waiter raises it, not a generic shutdown.
+    Fail-before: the waiter read only the loop's recorded error, which was not set yet."""
+    executor = _encoder()
+    executor._completion_error = RuntimeError("the device was lost")
+    thread, raised = _sleeping_executor_waiter(executor, executor._await_single)
+    executor.fetched.append([SimpleNamespace(is_shutdown_request=True)])
+    executor._receive()
+    thread.join(timeout=5)
+    assert raised == ["Event loop terminated with error: the device was lost"]
+    assert executor._event_loop_error_delivered.is_set()
+
+
+def test_a_fatal_error_reaches_an_encoder_waiter_that_the_shutdown_wakes_first(monkeypatch):
+    """A fatal error wakes the encoder executor's waiters before its error responses are published. A
+    waiter whose response is not stored yet raises the fatal error, not a generic shutdown.
+    Fail-before: the waiter read only the loop's recorded error, which a fatal error does not set."""
+    from tensorrt_llm._torch.pyexecutor import scheduled_encoder_executor
+
+    monkeypatch.setattr(scheduled_encoder_executor, "drain_queued_items", lambda *queues: [])
+    executor = _encoder()
+    thread, raised = _sleeping_executor_waiter(executor, executor._await_single)
+    executor._fail([], RuntimeError("the device was lost"))
+    thread.join(timeout=5)
+    assert raised == ["Event loop terminated with error: the device was lost"]
+    assert executor._event_loop_error_delivered.is_set()
+
+
+def test_a_fatal_error_reaches_a_waiter_that_the_shutdown_wakes_first():
+    """A fatal error wakes the response waiters before its error responses are published. A waiter
+    whose response is not stored yet raises the fatal error, not a generic shutdown.
+    Fail-before: the waiter read only the loop's recorded error, which a fatal error does not set."""
+    executor = _executor()
+    thread, raised = _sleeping_executor_waiter(executor, executor._await_single_response)
+    executor._fatal_error = RuntimeError("Fatal error: the device was lost")
+    # The wake _handle_errors makes on a fatal error, before it publishes the error responses.
+    with executor._response_channel.response_cv:
+        executor.is_shutdown = True
+        executor._response_channel.response_cv.notify_all()
+    thread.join(timeout=5)
+    assert raised == ["Event loop terminated with error: Fatal error: the device was lost"]
+    assert executor._event_loop_error_delivered.is_set()

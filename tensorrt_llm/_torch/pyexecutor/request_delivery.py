@@ -136,7 +136,8 @@ class ResponseChannel:
             request_id: The request.
             timeout: Seconds to wait; None waits until a response arrives or shutdown.
             is_shutdown: Whether the executor has shut down, which ends the wait early.
-            read_error: The error that ended the executor loop, if any.
+            read_error: The executor's terminal error, if any. It can be known
+                before the loop ends.
             mark_error_delivered: Called once that error is raised to this caller.
 
         Returns:

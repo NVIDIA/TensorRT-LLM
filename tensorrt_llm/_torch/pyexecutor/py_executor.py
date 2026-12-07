@@ -15146,7 +15146,9 @@ class PyExecutor:
             id,
             timeout,
             is_shutdown=lambda: self.is_shutdown,
-            read_error=lambda: self._event_loop_error,
+            # The shutdown wake can reach a waiter before the loop records its
+            # error, or before a fatal error's responses are published.
+            read_error=lambda: self.execution_error,
             mark_error_delivered=self._event_loop_error_delivered.set)
 
     def _terminate_requests(
