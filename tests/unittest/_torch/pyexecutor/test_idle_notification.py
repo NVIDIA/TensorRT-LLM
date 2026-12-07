@@ -2170,10 +2170,25 @@ class _SignalledNodeGroup:
 
     def wait(self, last: int, timeout: float | None = None) -> int:
         self._waiting.set()
-        return self._group.wait(last, timeout)
+        # The runtime waits without a limit. The test gives one, so that a wake
+        # regression fails the follower with TimeoutError instead of hanging it.
+        return self._group.wait(last, 10.0 if timeout is None else timeout)
 
     def __getattr__(self, name):
         return getattr(self._group, name)
+
+
+def _wait_parked(group, seconds: float = 5.0) -> None:
+    """Return once the native node wake group counts a parked waiter, within ``seconds``.
+
+    A native waiter counts itself before it re-reads the word, and the publish
+    makes its wake call only for a counted waiter, so a publish after this
+    returns must wake the waiter.
+    """
+    until = time.monotonic() + seconds
+    while group._waiters.value == 0:
+        assert time.monotonic() < until, "the follower did not park on the word"
+        time.sleep(0.0005)
 
 
 @pytest.mark.parametrize("overflow", [False, True])
@@ -2260,9 +2275,13 @@ def test_a_full_notice_cycle_wakes_a_real_node_follower_into_each_payload_broadc
 
                     def fetch(requests=requests, kind=kind):
                         if kind == "notice":
-                            # Work arrives once the follower waits on the word.
+                            # Work arrives once the follower waits on the word,
+                            # and with the native group once it is parked there:
+                            # each notice must then wake it.
                             assert waiting.wait(5)
                             waiting.clear()
+                            if impl == "native":
+                                _wait_parked(leader_group)
                         return requests
 
                     received.append(
@@ -3768,22 +3787,74 @@ def test_a_leader_that_cannot_confirm_its_last_notices_fails_only_if_a_rank_is_m
     )
 
 
-@pytest.mark.parametrize("unconfirmed", [True, False])
-def test_the_executor_contains_the_job_only_for_unconfirmed_last_notices(
-    monkeypatch, unconfirmed
-) -> None:
+def test_a_last_notice_that_lands_during_the_meeting_does_not_fail_the_leader(monkeypatch) -> None:
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+    from tensorrt_llm.logger import logger
+
+    # The leader's last flush times out, the NIC finishes that send while the
+    # ranks meet, and a rank still misses the meeting. The notice arrived, so
+    # the leader warns and closes without failing.
+    fabric = _FakeNiql(hold=True)
+    _use_fake_niql(monkeypatch, fabric)
+    monkeypatch.setattr(runtime, "_REMOTE_MEET_S", 0.05)
+    monkeypatch.setattr(runtime, "_UNMET_MEETINGS", [])
+    warning = Mock()
+    monkeypatch.setattr(logger, "warning", warning)
+    follower = fabric.channel(fabric.domain(None, receiver=True), receive=True)
+    key = remote_wake.new_key()
+
+    def lands() -> bool:
+        fabric.undelivered = False  # the send completes; the missing rank stays missing
+        return False
+
+    comm = SimpleNamespace(
+        gather=Mock(return_value=[None, (follower.blob(), key, "mlx5_0", "roce", "", 1)]),
+        scatter=Mock(return_value=None),
+        allgather=Mock(return_value=[(None, {}), (None, {})]),
+        Ibarrier=Mock(return_value=SimpleNamespace(Test=lands)),
+        Free=Mock(),
+    )
+    executor = _remote_executor(0, completed=False)
+    tiers = [runtime.WakeTier.REMOTE] * 2
+
+    with IdleNotificationRuntime(comm, None, tiers, None, remote=("rdma",)).worker(executor):
+        notification = executor.request_broadcaster.idle_notification
+        notification.count(0, [], Mock(side_effect=[-1]), lambda: ["shutdown"])
+        fabric.undelivered = True
+        executor._event_loop_completed = True
+
+    # The hello's flush at setup, the last flush, and the look after the meeting.
+    leader = fabric.channels[1]
+    assert leader.closed and leader.flushes == 3
+    delivered = []
+    while not follower.box.empty():
+        delivered.append(follower.box.get())
+    remote_wake.open_hello(key, delivered.pop(0))
+    assert [remote_wake.open_notice(key, data, 0) for data in delivered] == [(0, True, 1)]
+    assert comm.Free.call_count == 0 and len(runtime._UNMET_MEETINGS) == 1
+    assert [call.args[0] for call in warning.call_args_list if "teardown" in call.args[0]] == [
+        "MPI idle notification: not every rank reached teardown within 0.05 s; "
+        "closing without waiting further"
+    ]
+
+
+@pytest.mark.parametrize("case", ["unconfirmed", "teardown", "crash"])
+def test_the_executor_contains_the_job_only_for_unconfirmed_last_notices(monkeypatch, case) -> None:
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm._torch.pyexecutor import py_executor as pe
 
-    # Idle notification's teardown raises after the loop completed: the error
-    # for unconfirmed last notices, or another teardown error, which the
-    # wrapper logs without escalating.
-    error = (
-        runtime.IdleNotificationUndelivered("not confirmed")
-        if unconfirmed
-        else OSError(errno.EIO, "close failed")
-    )
+    # unconfirmed: idle notification's teardown raises after the loop completed,
+    # for unconfirmed last notices. teardown: another teardown error after the
+    # loop completed, which the wrapper logs without escalating. crash: the loop
+    # raises before it completes.
+    error = {
+        "unconfirmed": runtime.IdleNotificationUndelivered("not confirmed"),
+        "teardown": OSError(errno.EIO, "close failed"),
+        "crash": ValueError("the loop failed"),
+    }[case]
     events = []
+    gates = []
 
     class Notification:
         @contextmanager
@@ -3791,17 +3862,25 @@ def test_the_executor_contains_the_job_only_for_unconfirmed_last_notices(
             yield
             raise error
 
+    def watchdog(world_size, *, error_delivered):
+        events.append("watchdog")
+        gates.append(error_delivered)
+
+    def kill(world_size, deadline=None, *, error_delivered):
+        events.append("kill")
+        gates.append(error_delivered)
+
     monkeypatch.setattr(pe, "host_profiler_context", lambda enable: nullcontext())
     monkeypatch.setattr(pe, "customized_gc_thresholds", lambda threshold: nullcontext())
     monkeypatch.setattr(
         pe,
         "start_rank_crash_kill_watchdog",
-        lambda world_size, *, error_delivered: events.append("watchdog"),
+        watchdog,
     )
     monkeypatch.setattr(
         pe,
         "hard_kill_on_rank_crash",
-        lambda world_size, deadline=None, *, error_delivered: events.append("kill"),
+        kill,
     )
     executor = pe.PyExecutor.__new__(pe.PyExecutor)
     executor.dist = SimpleNamespace(world_size=2)
@@ -3810,17 +3889,33 @@ def test_the_executor_contains_the_job_only_for_unconfirmed_last_notices(
     executor.enable_batch_waiting = False
     executor._event_loop_error_delivered = threading.Event()
     executor._idle_notification_runtime = Notification()
-    executor._executor_loop_cleanup = lambda: events.append("cleanup")
     executor._release_memory_monitor = lambda: events.append("release")
 
+    def cleanup() -> None:
+        # A client takes the stashed error while cleanup wakes it (the
+        # worker's broadcast, or a waiter on one request), marking it delivered.
+        events.append("cleanup")
+        executor._event_loop_error_delivered.set()
+
     def event_loop() -> None:
+        if case == "crash":
+            raise error
         executor._event_loop_completed = True
 
+    executor._executor_loop_cleanup = cleanup
     executor.event_loop = event_loop
     with pytest.raises(type(error)):
         executor._event_loop_wrapper()
     assert executor._event_loop_error is error
-    assert events == (["watchdog", "cleanup", "kill"] if unconfirmed else ["cleanup", "release"])
+    if case == "teardown":
+        assert events == ["cleanup", "release"] and gates == []
+    else:
+        assert events == ["watchdog", "cleanup", "kill"]
+        # A crash's kill paths stand down once the error is delivered. For
+        # unconfirmed last notices they get no gate: the parked follower never
+        # sees that error.
+        gate = None if case == "unconfirmed" else executor._event_loop_error_delivered
+        assert gates == [gate, gate]
 
 
 def _run_rdma_world(monkeypatch, fabric: _FakeNiql, size: int):
