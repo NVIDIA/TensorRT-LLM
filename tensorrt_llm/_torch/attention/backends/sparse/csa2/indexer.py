@@ -55,7 +55,14 @@ from .kernel import (
     paged_finalize_sorts,
     prefetch_candidate_blocks_,
 )
-from .metadata import CSA2IndexerGroup, CSA2TrtllmMetadata, block_select_batch, csa2_side_stream
+from .metadata import (
+    CSA2IndexerGroup,
+    CSA2OffloadPart,
+    CSA2PeerOffload,
+    CSA2TrtllmMetadata,
+    block_select_batch,
+    csa2_side_stream,
+)
 from .params import CSA2ForwardState, CSA2Layout, CSA2Mode, CSA2Params
 from .quantization import (
     INDEX_DATA_BYTES,
@@ -543,6 +550,210 @@ class CSA2Indexer(Indexer):
                 publish.before(first, last - first)
             for tensor, value in zip(tensors, gathered):
                 tensor[first:last] = value
+
+    def _score_prefill_rows(
+        self, q, qs, w, k, ks, kv, bounds, out, width: int, sched: bool
+    ) -> None:
+        rs, re, rl, _, zeros = bounds.unbind(0)
+        ok = (
+            sched
+            and _HAS_SPARSE_MQA_LOGITS
+            and self.head_dim == 128
+            and q.shape[1] in (8, 16, 32, 64)
+            and get_sm_version() in (100, 103, 107)
+        )
+        meta = get_mqa_logits_metadata(rs, re, int(k.shape[0]), q.shape[1]) if ok else None
+        max_k = -(-width // 8) * 8
+        logits = self._call_mqa_logits(
+            q, k, ks, w, rs, re, qs, clean_logits=False, max_seqlen_k=max_k, schedule_meta=meta
+        )
+        mask_packed_logits_(logits, kv, rs, rl)
+        self.select_prepared_scores(logits, out, zeros, rl)
+        finalize_selection_(out, logits.shape[1], valid=kv, row_starts=rs, row_lengths=rl)
+
+    def _peer_offload(
+        self, metadata: CSA2TrtllmMetadata, layer, publish, graph_mode: bool
+    ) -> CSA2PeerOffload | None:
+        plan = getattr(metadata, "csa2_indexer_offload", None)
+        m = getattr(metadata, "mapping", None)
+        if (
+            plan is None
+            or m is None
+            or int(m.tp_size) != 2
+            or graph_mode
+            or torch.cuda.is_current_stream_capturing()
+            or publish is not None
+            or layer.mode != CSA2Mode.FULL
+            or layer.candidate_source is not None
+            or self.layout.compress_ratios[layer.kv_source] != 2
+            or plan.role(m.tp_rank) is None
+        ):
+            return None
+        return plan
+
+    @staticmethod
+    def _offload_segments(rows: int, keys: int, heads: int) -> list[tuple[int, int]]:
+        rh = rows * heads
+        sizes = (
+            rh * INDEX_DATA_BYTES,
+            rh * INDEX_SCALE_BYTES,
+            rh * 4,
+            5 * rows * 4,
+            keys * INDEX_DATA_BYTES,
+            keys * INDEX_SCALE_BYTES,
+            keys,
+        )
+        segs, off = [], 0
+        for sz in sizes:
+            segs.append((off, sz))
+            off += -(-sz // 256) * 256
+        return segs
+
+    def _offload_part_bytes(self, part: CSA2OffloadPart, heads: int) -> int:
+        o, s = self._offload_segments(part.rows, part.keys, heads)[-1]
+        return -(-(o + s) // 256) * 256
+
+    def _score_offload_parts(
+        self, recv: torch.Tensor, plan: CSA2PeerOffload, pbytes: list[int], heads: int
+    ) -> torch.Tensor:
+        sels = torch.empty((plan.rows, self.index_topk), dtype=torch.int32, device=recv.device)
+        off = row = 0
+        for part, sz in zip(plan.parts, pbytes):
+            c = recv[off : off + sz]
+            vs = [c[o : o + s] for o, s in self._offload_segments(part.rows, part.keys, heads)]
+            r, k = part.rows, part.keys
+            self._score_prefill_rows(
+                vs[0].view(torch.int8).view(r, heads, INDEX_DATA_BYTES),
+                vs[1].view(torch.int32).view(r, heads),
+                vs[2].view(torch.float32).view(r, heads),
+                vs[4].view(torch.int8).view(k, INDEX_DATA_BYTES),
+                vs[5].view(torch.int32).view(k),
+                vs[6].view(torch.bool),
+                vs[3].view(torch.int32).view(5, r),
+                sels[row : row + r],
+                part.width,
+                part.schedule_logits,
+            )
+            off, row = off + sz, row + r
+        return sels
+
+    def _run_groups_with_peer_offload(
+        self, metadata, kv_source, groups, plan, q_data, weights, q_scale, visible, output
+    ) -> None:
+        if weights.dtype != torch.float32:
+            raise ValueError("CSA2 peer offload ships FP32 index weights")
+        from tensorrt_llm._torch.distributed.peer_offload_v2 import (
+            peer_offload_v2_channels,
+            peer_offload_v2_own_first,
+        )
+
+        m, heads, dev = metadata.mapping, q_data.shape[1], q_data.device
+        pbytes = [self._offload_part_bytes(p, heads) for p in plan.parts]
+        total_pay, res_b = sum(pbytes), plan.rows * int(output.shape[1]) * 4
+        chs = (
+            peer_offload_v2_channels(m)
+            if plan.use_v2 and plan.parts and total_pay > 0 and res_b > 0
+            else None
+        )
+        use_v2 = (
+            chs is not None
+            and not chs[0].faulted
+            and not chs[1].faulted
+            and total_pay <= chs[0].slot_bytes
+            and res_b <= chs[1].slot_bytes
+        )
+
+        def _own(skip: set[int]) -> None:
+            for idx, grp in enumerate(groups):
+                if idx not in skip and grp.is_prefill:
+                    args = (metadata, kv_source, grp, q_data, weights, q_scale, visible, output)
+                    self._run_packed_group(*args, None, (), None, None, 0)
+
+        if plan.role(m.tp_rank) == "send":
+            gathered, payloads, off, np_ = {}, [], 0, len(plan.parts)
+            for i, (part, sz) in enumerate(zip(plan.parts, pbytes)):
+                g = groups[part.group]
+                gathered[part.group] = self._gather_prefix(
+                    metadata, kv_source, g.descriptors, g.keys, g.hi - g.lo, visible
+                )
+                kg, ksg, kvg, bg = gathered[part.group]
+                f, ko, ek = g.lo + part.split, part.key_offset, part.key_offset + part.keys
+                segs = self._offload_segments(part.rows, part.keys, heads)
+                q_sl = (q_data[f : g.hi], q_scale[f : g.hi], weights[f : g.hi])
+                k_sl = (kg[ko:ek], ksg[ko:ek], kvg[ko:ek])
+                if use_v2 and chs is not None:
+                    pf = (1 if i == 0 else 0) | (2 if i == np_ - 1 else 0)
+                    chs[0].pack_push_part(segs, off, pf, q_sl, k_sl, bg, part.split, part.rows, ko)
+                    off += sz
+                else:
+                    sb = bg[:, part.split :].clone()
+                    sb[:2] -= ko
+                    buf = torch.zeros(sz, dtype=torch.uint8, device=dev)
+                    for (o, sl), t in zip(segs, (*q_sl, sb, *k_sl)):
+                        buf[o : o + sl].copy_(t.contiguous().view(torch.uint8).view(-1))
+                    payloads.append(buf)
+            if not use_v2:
+                szs = [0] * m.tp_size
+                szs[plan.sender] = total_pay
+                allgather(torch.cat(payloads), m, dim=0, sizes=szs)
+            for part in plan.parts:
+                if part.split > 0:
+                    g, (kg, ksg, kvg, bg) = groups[part.group], gathered[part.group]
+                    f = g.lo + part.split
+                    self._score_prefill_rows(
+                        q_data[g.lo : f],
+                        q_scale[g.lo : f],
+                        weights[g.lo : f],
+                        kg,
+                        ksg,
+                        kvg,
+                        bg[:, : part.split],
+                        output[g.lo : f],
+                        g.width,
+                        part.kept_schedule_logits,
+                    )
+            _own({p.group for p in plan.parts})
+            if use_v2 and chs is not None:
+                sel = chs[1].wait_results(plan.rows, int(output.shape[1]), dev)
+            else:
+                rs = [0] * m.tp_size
+                rs[plan.receiver] = plan.rows
+                sel = allgather(
+                    torch.empty((0, output.shape[1]), dtype=torch.int32, device=dev),
+                    m,
+                    dim=0,
+                    sizes=rs,
+                )
+            row = 0
+            for part in plan.parts:
+                g = groups[part.group]
+                output[g.lo + part.split : g.hi].copy_(sel[row : row + part.rows])
+                row += part.rows
+            if use_v2 and chs is not None:
+                chs[1].ack_results()
+            return
+
+        if use_v2 and chs is not None:
+            own_first = peer_offload_v2_own_first()
+            if own_first:
+                _own(set())
+            sels = self._score_offload_parts(
+                chs[0].wait_payload(total_pay, dev), plan, pbytes, heads
+            )
+            if not own_first:
+                _own(set())
+            chs[1].push_results_and_ack(sels, ack_channel=chs[0])
+            return
+        szs, rs = [0] * m.tp_size, [0] * m.tp_size
+        szs[plan.sender], rs[plan.receiver] = total_pay, plan.rows
+        sels = self._score_offload_parts(
+            allgather(torch.empty(0, dtype=torch.uint8, device=dev), m, dim=0, sizes=szs),
+            plan,
+            pbytes,
+            heads,
+        )
+        _own(set())
+        allgather(sels, m, dim=0, sizes=rs)
 
     def _publish_block_candidates(
         self,
@@ -1471,8 +1682,22 @@ class CSA2Indexer(Indexer):
                     (count, 10, self.index_topk), dtype=torch.int32, device=device
                 )
                 radix = (radix_indices, torch.empty_like(radix_indices, dtype=torch.float32))
-            for group in metadata.csa2_indexer_groups[layer.kv_source]:
-                if group.is_prefill or paged is None:
+            groups = metadata.csa2_indexer_groups[layer.kv_source]
+            plan = self._peer_offload(metadata, layer, publish, graph_mode)
+            if plan is not None:
+                self._run_groups_with_peer_offload(
+                    metadata,
+                    layer.kv_source,
+                    groups,
+                    plan,
+                    q_fp8,
+                    weights,
+                    q_scale,
+                    visible,
+                    logical,
+                )
+            for group in groups:
+                if (plan is None and group.is_prefill) or (not group.is_prefill and paged is None):
                     self._run_packed_group(
                         metadata,
                         layer.kv_source,

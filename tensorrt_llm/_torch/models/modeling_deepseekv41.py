@@ -3841,10 +3841,25 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
     @property
     def runtime_hooks(self) -> RuntimeHooks:
         """Enable steady staging on SM100/SM103 and share tuned tactics across ranks."""
+        base_hooks = super().runtime_hooks
+        safety_margin = base_hooks.torch_mem_safety_margin
+        from ..distributed.peer_offload_v2 import (
+            peer_offload_v2_is_ready,
+            peer_offload_v2_reserved_bytes,
+            peer_offload_v2_safety_headroom_bytes,
+        )
+
+        mapping = self.model_config.mapping
+        if not peer_offload_v2_is_ready(mapping):
+            extra = peer_offload_v2_reserved_bytes(mapping)
+            if extra > 0:
+                base_margin = safety_margin if safety_margin is not None else 1024**3
+                safety_margin = base_margin + extra + peer_offload_v2_safety_headroom_bytes()
         return replace(
-            super().runtime_hooks,
+            base_hooks,
             steady_decode_prepare=is_blackwell_datacenter(),
             merge_tuned_tactics_across_ranks=True,
+            torch_mem_safety_margin=safety_margin,
         )
 
     def __pp_init__(self) -> None:

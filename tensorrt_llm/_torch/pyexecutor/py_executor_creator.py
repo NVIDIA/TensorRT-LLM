@@ -1773,6 +1773,12 @@ def _create_py_executor(
     )
     startup_cleanup.callback(kv_cache_creator.release_encoder_profile_output)
 
+    if getattr(sparse_attention_config, "algorithm", None) == "csa2":
+        from tensorrt_llm._torch.distributed.peer_offload_v2 import \
+            peer_offload_v2_prealloc
+
+        peer_offload_v2_prealloc(mapping)
+
     if not skip_est:
         log_memory_usage("after loading weights")
 

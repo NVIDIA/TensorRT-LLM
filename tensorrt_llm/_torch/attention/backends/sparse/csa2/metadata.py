@@ -47,6 +47,202 @@ _TMA_MIN_BACKING_BYTES = 128 << 10
 # Decode tokens per request that DeepGEMM paged MQA logits score per request.
 _BATCHED_DECODE_NEXT_N = range(2, 9)
 
+_OFFLOAD_MAX_PIECES, _OFFLOAD_MAX_PARTS = 24, 8
+_PEER_OFFLOAD_FIELDS = 2 + 4 * _OFFLOAD_MAX_PIECES
+_OFFLOAD_GROUP_FIXED_US = 90.4
+_OFFLOAD_NUM_SMS: list[int] = []
+
+
+def _logits_num_sms() -> int:
+    if not _OFFLOAD_NUM_SMS:
+        try:
+            from tensorrt_llm.deep_gemm import get_num_sms
+
+            _OFFLOAD_NUM_SMS.append(int(get_num_sms()))
+        except ImportError:
+            n = (
+                torch.cuda.get_device_properties(0).multi_processor_count
+                if torch.cuda.is_available()
+                else 132
+            )
+            _OFFLOAD_NUM_SMS.append(n)
+    return _OFFLOAD_NUM_SMS[0]
+
+
+def _offload_splits(
+    pieces: list[tuple[int, int, int]], ratio: int, num_sms: int
+) -> tuple[float, float, int, int]:
+    count = sum(p[0] for p in pieces)
+    if count <= 0 or num_sms <= 0:
+        return 0.0, 0.0, 0, 0
+    vis = sum(
+        (pos + r) ** 2 // 4 - pos**2 // 4
+        if ratio == 2 and w >= (pos + r) // 2
+        else int(np.minimum(w, (pos + np.arange(r, dtype=np.int64) + 1) // ratio).sum())
+        for r, pos, w in pieces
+        if r > 0
+    )
+    nblocks = -(-count // 4)
+    even = (vis / 1024 + nblocks / 2) / num_sms
+    bound = sum(-(-p[2] // 256) for p in pieces)
+    if nblocks > 3040 and 0.476 * bound <= 25.0 + 0.015 * 0.476 * even:
+        return even + bound / 2, even, count, vis
+    rows, pos, wid = (np.array([p[i] for p in pieces], dtype=np.int64) for i in range(3))
+    r0 = np.concatenate(([0], np.cumsum(rows)[:-1]))
+    k0 = np.concatenate(([0], np.cumsum(wid)[:-1]))
+    first = np.arange(nblocks, dtype=np.int64) * 4
+    last = np.minimum(first + 3, count - 1)
+    fp, lp = (
+        np.searchsorted(r0, first, side="right") - 1,
+        np.searchsorted(r0, last, side="right") - 1,
+    )
+    end = k0[lp] + np.minimum(wid[lp], (pos[lp] + (last - r0[lp]) + 1) // ratio)
+    splits = np.where(end > k0[fp] // 4 * 4, -(-(end - k0[fp] // 4 * 4) // 256), 0)
+    per_sm = np.pad(splits, (0, -nblocks % num_sms)).reshape(-1, num_sms).sum(axis=0)
+    return float(per_sm.max()), float(splits.sum()) / num_sms, count, vis
+
+
+def _group_cost_us(
+    pieces: list[tuple[int, int, int]], ratio: int, num_sms: int, even_only: bool = False
+) -> float:
+    busiest, even, count, vis = _offload_splits(pieces, ratio, num_sms)
+    if count <= 0:
+        return 0.0
+    lg = 0.476 * even if even_only else min(0.476 * busiest, 25.0 + 0.476 * even * 1.015)
+    k = sum(p[2] for p in pieces)
+    return _OFFLOAD_GROUP_FIXED_US + lg + 0.598e-6 * vis + 14.77e-3 * count + 0.144e-3 * k
+
+
+@dataclass(frozen=True)
+class CSA2OffloadPart:
+    group: int
+    split: int
+    rows: int
+    key_offset: int
+    keys: int
+    width: int
+    schedule_logits: bool
+    kept_schedule_logits: bool
+
+
+@dataclass(frozen=True)
+class CSA2PeerOffload:
+    sender: int
+    receiver: int
+    parts: tuple[CSA2OffloadPart, ...]
+    gap_us: float
+    shipped_us: float
+    use_v2: bool = False
+
+    @property
+    def rows(self) -> int:
+        return sum(part.rows for part in self.parts)
+
+    def role(self, rank: int) -> str | None:
+        return "send" if rank == self.sender else "recv" if rank == self.receiver else None
+
+
+def _split_pieces(
+    pieces: list[tuple[int, int, int]], split: int
+) -> tuple[list[tuple[int, int, int]], list[tuple[int, int, int]], int]:
+    kept, shipped, row, key, koff = [], [], 0, 0, None
+    for r, p, w in pieces:
+        if row + r <= split:
+            kept.append((r, p, w))
+        elif row >= split:
+            shipped.append((r, p, w))
+            koff = key if koff is None else koff
+        else:
+            head = split - row
+            kept.append((head, p, w))
+            shipped.append((r - head, p + head, w))
+            koff = key
+        row, key = row + r, key + w
+    return kept, shipped, (key if koff is None else koff)
+
+
+def plan_peer_offload(
+    blocks: list[list[int]], min_gap_us: float, ratio: int, num_sms: int
+) -> CSA2PeerOffload | None:
+    """Deterministically plan TP=2 CSA2 indexer peer offload from exchanged rank descriptors."""
+    if min_gap_us <= 0 or len(blocks) != 2:
+        return None
+    ranks: list[dict[int, list[tuple[int, int, int]]]] = []
+    use_v2 = True
+    for block in blocks:
+        if (
+            len(block) != _PEER_OFFLOAD_FIELDS
+            or block[0] not in (1, 2)
+            or not 0 <= block[1] <= _OFFLOAD_MAX_PIECES
+        ):
+            return None
+        use_v2 = use_v2 and (block[0] == 2)
+        groups: dict[int, list[tuple[int, int, int]]] = {}
+        for i in range(block[1]):
+            g, r, p, w = block[2 + 4 * i : 6 + 4 * i]
+            groups.setdefault(g, []).append((r, p, w))
+        ranks.append(groups)
+    costs = [{g: _group_cost_us(p, ratio, num_sms) for g, p in grp.items()} for grp in ranks]
+    totals = [sum(c.values()) for c in costs]
+    sender = 0 if totals[0] >= totals[1] else 1
+    receiver, heavy, light = 1 - sender, totals[sender], totals[1 - sender]
+    gap = heavy - light
+    if gap <= min_gap_us or not costs[sender]:
+        return None
+    order = sorted(costs[sender], key=lambda g: (-costs[sender][g], g))
+    send, recv, shipped_us, parts, fx = heavy, light, 0.0, [], _OFFLOAD_GROUP_FIXED_US
+    for g in order:
+        c = costs[sender][g]
+        whole, marg = max(send - c, recv + c), (send - recv - fx) / 2
+        ev = _group_cost_us(ranks[sender][g], ratio, num_sms, True) - fx
+        bal = (send + recv + fx) / 2 if marg > 0 and ev > marg else float("inf")
+        if len(parts) >= _OFFLOAD_MAX_PARTS or whole >= max(send, recv) or whole > bal:
+            break
+        send, recv, shipped_us = send - c, recv + c, shipped_us + c
+        parts.append((g, 0))
+    whole_set, marg = {g for g, _ in parts}, (send - recv - fx) / 2
+    for g in order:
+        if len(parts) >= _OFFLOAD_MAX_PARTS or marg <= 0 or g in whole_set:
+            continue
+        pcs = ranks[sender][g]
+        if _group_cost_us(pcs, ratio, num_sms, True) - fx <= marg:
+            continue
+        lo, hi = 0, sum(p[0] for p in pcs) // 4
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            t_ev = _group_cost_us(_split_pieces(pcs, mid * 4)[1], ratio, num_sms, True) - fx
+            lo, hi = (mid, hi) if t_ev >= marg else (lo, mid - 1)
+        if lo > 0:
+            t_us = _group_cost_us(_split_pieces(pcs, lo * 4)[1], ratio, num_sms, True)
+            if max(send - (t_us - fx), recv + t_us) < max(send, recv):
+                send, recv, shipped_us = send - (t_us - fx), recv + t_us, shipped_us + t_us
+                parts.append((g, lo * 4))
+        break
+    if not parts or heavy - max(send, recv) <= 250.0:
+        return None
+
+    def _sched(sub: list[tuple[int, int, int]]) -> bool:
+        b, ev, cnt, _ = _offload_splits(sub, ratio, num_sms)
+        return cnt > 0 and 0.476 * (b - ev) > 25.0 + 0.015 * 0.476 * ev
+
+    built = []
+    for g, sp in sorted(parts):
+        kp, sh, ko = _split_pieces(ranks[sender][g], sp)
+        k_tot = sum(p[2] for p in ranks[sender][g]) - ko
+        built.append(
+            CSA2OffloadPart(
+                g,
+                sp,
+                sum(p[0] for p in sh),
+                ko,
+                k_tot,
+                max(p[2] for p in sh),
+                _sched(sh),
+                _sched(kp),
+            )
+        )
+    return CSA2PeerOffload(sender, receiver, tuple(built), gap, shipped_us, use_v2)
+
 
 # Below this many decode requests DeepGEMM's two 3-row passes cost less than one split-row pass.
 _SPLIT_ROW_MIN_REQUESTS = 4
@@ -320,6 +516,9 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     # Unlike prompt_lens, these are not the current context chunk lengths.
     decoder_context_ends: tuple[int, ...] | None = None
     csa2_decoder_capture_lens: tuple[int, ...] | None = None
+    csa2_indexer_offload: CSA2PeerOffload | None = None
+    _csa2_offload_pieces: list[tuple[int, int, int, int]] | None = None
+    _csa2_offload_decoded: bool = False
 
     def prepare_context_mla_with_cached_kv(
         self, cached_token_lens: torch.Tensor, kv_lens: torch.Tensor
@@ -347,13 +546,45 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         SWA floors or a private decoder cache), so this rank enters the decoder
         replay whatever its peers' counts are.
         """
+        from tensorrt_llm._torch.distributed.peer_offload_v2 import peer_offload_v2_min_gap_us
+
         plan = self.decoder_replay_plan
         input_tokens = self.padded_num_tokens or self.num_tokens
         decoder_tokens = (
             plan.num_replay_tokens if plan and plan.replays_local_tokens else input_tokens
         )
         required = int(plan is not None and plan.updates_local_metadata)
-        return [input_tokens, decoder_tokens, required]
+        counts = [input_tokens, decoder_tokens, required]
+        if peer_offload_v2_min_gap_us() > 0:
+            if getattr(self, "_csa2_pending_prepare", None) is not None:
+                self._prepare_deferred()
+            if getattr(self, "_csa2_pending_owner_tables", None) is not None:
+                self._prepare_pending_owner_tables()
+            counts += self._peer_offload_block()
+        return counts
+
+    def _peer_offload_block(self) -> list[int]:
+        from tensorrt_llm._torch.distributed.peer_offload_v2 import peer_offload_v2_available
+
+        block = [0] * _PEER_OFFLOAD_FIELDS
+        pcs, m = getattr(self, "_csa2_offload_pieces", None), getattr(self, "mapping", None)
+        cap = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        if (
+            pcs is None
+            or len(pcs) > _OFFLOAD_MAX_PIECES
+            or m is None
+            or not getattr(m, "enable_attention_dp", False)
+            or getattr(m, "tp_size", 1) != 2
+            or self.is_cuda_graph
+            or cap
+            or getattr(self, "num_tokens", 0) <= 0
+            or getattr(self, "_csa2_offload_decoded", False)
+        ):
+            return block
+        block[0], block[1] = (2 if peer_offload_v2_available(m) else 1), len(pcs)
+        for i, piece in enumerate(pcs):
+            block[2 + 4 * i : 6 + 4 * i] = list(piece)
+        return block
 
     def set_adp_token_counts(self, counts: list[list[int]]) -> list[int]:
         """Keep or drop the replay plan by one decision that every attention-DP rank shares.
@@ -363,7 +594,19 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         dummy step included -- must replay alongside it. An identity plan is dropped
         only when no rank requires its plan and no rank compacts rows.
         """
-        input_counts, decoder_counts, required = counts
+        from tensorrt_llm._torch.distributed.peer_offload_v2 import peer_offload_v2_min_gap_us
+
+        input_counts, decoder_counts, required = counts[:3]
+        self.csa2_indexer_offload = None
+        min_gap = peer_offload_v2_min_gap_us()
+        if (
+            min_gap > 0
+            and len(counts) == 3 + _PEER_OFFLOAD_FIELDS
+            and len(input_counts) == 2
+            and min(input_counts) >= 1
+        ):
+            blocks = [[int(field[r]) for field in counts[3:]] for r in range(2)]
+            self.csa2_indexer_offload = plan_peer_offload(blocks, min_gap, 2, _logits_num_sms())
         plan = self.decoder_replay_plan
         if plan is None:
             if any(required):
@@ -386,6 +629,9 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         self._csa2_steady_snapshot = None
         self.decoder_replay_plan = None
         self.decoder_context_ends = None
+        self.csa2_indexer_offload = None
+        self._csa2_offload_pieces = None
+        self._csa2_offload_decoded = False
         params = self.sparse_metadata_params
         if isinstance(params, CSA2MetadataParams):
             self.indexer_max_chunk_size = params.indexer_max_chunk_size
@@ -626,9 +872,20 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             # DeepGEMM pads each compressed logits row to 256 columns
             return -(-width // 256) * 256
 
+        from tensorrt_llm._torch.distributed.peer_offload_v2 import peer_offload_v2_min_gap_us
+
         rows, slices = [], []
         modes = [layout.layer(index) for index in layout.index_source_layer_ids]
-        self.csa2_indexer_groups = {}
+        self.csa2_indexer_groups, self.csa2_indexer_offload, self._csa2_offload_decoded = (
+            {},
+            None,
+            decoded,
+        )
+        offload_pieces: dict[int, list[tuple[int, int, int, int]]] = {}
+        offload_ok = peer_offload_v2_min_gap_us() > 0 and not decoded
+        cand_sources = {
+            i for i in layout.index_source_layer_ids if layout.layer(i).candidate_source == i
+        }
         for owner in sorted({layer.kv_source for layer in modes if layer.mode == CSA2Mode.FULL}):
             ratio = layout.compress_ratios[owner]
             max_positions = self.csa2_global_max_positions[owner]
@@ -672,16 +929,36 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     last - first, self.mapping, self.indexer_q_split_threshold if is_prefill else -1
                 )
                 lo, hi = first + local_start, first + local_end
-                offset, keys, width = len(rows), 0, 0
+                offset, keys, width, shape = len(rows), 0, 0, []
                 for start, stop, piece_width, request in pieces:
                     start, stop = max(start, lo), min(stop, hi)
                     if start < stop:
                         rows.append((request, piece_width, keys, start, start - lo))
                         keys += piece_width
                         width = max(width, piece_width)
+                        shape.append(
+                            (
+                                stop - start,
+                                starts[request] + start - ranges[request][0],
+                                piece_width,
+                            )
+                        )
                 group = CSA2IndexerGroup(is_prefill, first, last, lo, hi, sizes, width, keys, None)
+                if offload_ok and ratio == 2 and owner not in cand_sources:
+                    if not is_prefill or sizes is not None:
+                        offload_ok = False
+                    elif shape:
+                        offload_pieces.setdefault(owner, []).extend(
+                            (len(groups), *p) for p in shape
+                        )
                 groups.append(group)
                 slices.append((group, offset, len(rows)))
+        shared = list(offload_pieces.values())
+        self._csa2_offload_pieces = (
+            (shared[0] if shared else [])
+            if offload_ok and (not shared or all(p == shared[0] for p in shared))
+            else None
+        )
         self.csa2_indexer_decode_planned = not native_decode
         self.csa2_indexer_prefixes = {}
         for owner in sorted({layer.kv_source for layer in modes if layer.mode == CSA2Mode.REINDEX}):

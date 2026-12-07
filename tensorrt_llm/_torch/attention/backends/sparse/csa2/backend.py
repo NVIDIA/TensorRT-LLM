@@ -203,6 +203,13 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 reserve += (
                     4 * max_num_tokens * (width + layout.candidate_topk_blocks + sparse_words)
                 )
+        from tensorrt_llm._torch.distributed.peer_offload_v2 import (
+            peer_offload_v2_is_ready,
+            peer_offload_v2_reserved_bytes,
+        )
+
+        if not peer_offload_v2_is_ready(mapping):
+            reserve += peer_offload_v2_reserved_bytes(mapping)
         return reserve
 
     def __init__(
