@@ -46,7 +46,7 @@ from ..sampling_params import SamplingParams
 from . import multimodal
 from .content_format import ContentFormat
 from .data import TextPrompt
-from .media_io import _INPUT_MEDIA_IO, _VideoDecoder, read_media_bytes
+from .media_io import MEDIA_IO_REGISTRY, VideoMediaIO, read_media_bytes
 from .model_config import resolve_top_level_model_type
 # yapf: disable
 from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
@@ -54,7 +54,7 @@ from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
                          _compute_mm_masks, get_multimodal_item_metadata)
 # yapf: enable
 from .multimodal_data import (MEDIA_MODALITIES, MultimodalHasher, VideoData,
-                              _DecodedMedia, _mm_data_to_counts)
+                              _mm_data_to_counts)
 from .prefix_token_cache import (OffsetTokenizer, PrefixTokenCache,
                                  create_prefix_token_cache)
 from .tokenization import tokenize_prompt
@@ -827,7 +827,7 @@ class BaseMultimodalInputProcessor(ABC):
         videos = media.get("video")
         video_items = videos if isinstance(videos, list) else [videos]
         if any(isinstance(video, bytes) for video in video_items):
-            loader = _VideoDecoder(
+            loader = VideoMediaIO(
                 **(self.get_preferred_media_io_kwargs().get("video") or {}))
             decoded = [
                 loader.load_bytes(video) if isinstance(video, bytes) else video
@@ -1738,8 +1738,6 @@ def _validate_media_representations(modality: str, items: list | tuple) -> None:
     float_kind = None
     byte_kind = None
     for item in items:
-        if isinstance(item, _DecodedMedia):
-            item = item.value
         if modality == "video":
             if isinstance(item, VideoData):
                 item = item.frames
@@ -1801,34 +1799,28 @@ def create_input_processor_with_hash(
         item_counts = _mm_data_to_counts(media)
         if uuids := inputs.get("multi_modal_uuids"):
             MultimodalHasher.validate_mm_uuids(item_counts, uuids)
-        encoded_videos = {}
+        encoded_videos = []
         for modality, payload in media.items():
             items = payload if isinstance(payload, list) else [payload]
-            if not any(
-                    isinstance(item, (bytes, str, Path, _DecodedMedia))
-                    for item in items):
+            if not any(isinstance(item, (bytes, str, Path)) for item in items):
                 continue
             loader = None
-            if modality in ("image", "audio") and any(
-                    isinstance(item, (bytes, str, Path)) for item in items):
+            if modality in ("image", "audio"):
                 get_preferences = getattr(input_processor,
                                           "get_preferred_media_io_kwargs", None)
                 preferences = get_preferences() if get_preferences else {}
-                loader = _INPUT_MEDIA_IO[modality].create(
+                loader = MEDIA_IO_REGISTRY[modality].create(
                     preferences.get(modality), None)
-            sources, values = [], []
+            values = []
             for item in items:
-                source = item
                 if isinstance(item, (bytes, str, Path)):
-                    source = read_media_bytes(item)
+                    item = read_media_bytes(item)
                     if loader:
-                        source = loader.load_bytes(source)
+                        item = loader.load_bytes(item)
                     else:
-                        encoded_videos[len(values)] = source
-                sources.append(source)
-                values.append(source.value if isinstance(source, _DecodedMedia
-                                                         ) else source)
-            media[modality] = sources
+                        encoded_videos.append(len(values))
+                values.append(item)
+            media[modality] = values
             decoded[modality] = values if isinstance(payload,
                                                      list) else values[0]
         # Check decoded images too; encoded videos are checked once decoded.
@@ -1912,12 +1904,11 @@ def create_input_processor_with_hash(
             item_scopes = MultimodalHasher.item_scopes(input_processor, inputs,
                                                        processed, refs,
                                                        settings)
-            for index, source in encoded_videos.items():
+            for index in encoded_videos:
                 videos = settings.media["video"]
                 video = videos[index] if isinstance(videos, list) else videos
                 if isinstance(video, VideoData):
-                    media["video"][index] = _DecodedMedia.from_bytes(
-                        video, source)
+                    media["video"][index] = video
             hashes, uuids = MultimodalHasher.apply_mm_hashes(
                 media,
                 inputs.get("multi_modal_uuids"),

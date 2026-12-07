@@ -13,12 +13,7 @@ import pytest
 import torch
 from PIL import Image
 
-from tensorrt_llm.inputs.media_io import (
-    MEDIA_IO_REGISTRY,
-    BaseMediaIO,
-    MediaModality,
-    _InputImageMediaIO,
-)
+from tensorrt_llm.inputs.media_io import MEDIA_IO_REGISTRY, BaseMediaIO, ImageMediaIO, MediaModality
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalInput,
@@ -296,8 +291,6 @@ def test_whisper_request_returns_encoder_features_without_decoder_identity(mocke
 
 @pytest.mark.parametrize("filename", ["oriented.jpg", "transparent.png"])
 def test_raw_image_locator_matches_server_pixels_and_identity(tmp_path, filename, mocker):
-    from blake3 import blake3
-
     from tensorrt_llm.inputs import media_io
 
     path = tmp_path / filename
@@ -307,17 +300,15 @@ def test_raw_image_locator_matches_server_pixels_and_identity(tmp_path, filename
         Image.new("RGB", (4, 2), (15, 50, 90)).save(path, exif=exif)
     else:
         Image.new("RGBA", (4, 2), (10, 30, 50, 0)).save(path)
-    source_digest = blake3(path.read_bytes()).digest()
     fetch = mocker.spy(media_io, "_safe_read_local_file")
-    server_image = _InputImageMediaIO().load_file(str(path))
+    server_image = ImageMediaIO().load_file(str(path))
     assert fetch.call_count == 1
-    assert server_image.source_digest == source_digest
 
     class Processor(_ItemMetadataFakeProcessor):
         def __call__(self, inputs, sampling_params):
             (image,) = inputs["multi_modal_data"]["image"]
             assert image.mode == "RGB" and image.size == (4, 2)
-            np.testing.assert_array_equal(np.asarray(image), np.asarray(server_image.value))
+            np.testing.assert_array_equal(np.asarray(image), np.asarray(server_image))
             return super().__call__(inputs, sampling_params)
 
     process = create_input_processor_with_hash(Processor([2]))
@@ -808,7 +799,7 @@ def test_media_scales_are_checked_per_modality_with_reuse_disabled(mocker, tmp_p
         BaseLLM._preprocess(llm, inputs, SamplingParams())
 
     # An encoded clip is checked as the frames it decodes to.
-    mocker.patch.object(registry._VideoDecoder, "load_bytes", return_value=VideoData([frame], {}))
+    mocker.patch.object(registry.VideoMediaIO, "load_bytes", return_value=VideoData([frame], {}))
     media["image"] = [image]
     media["video"] = [VideoData([image], {}), b"clip"]
     with pytest.raises(ValueError, match="video inputs in one request must use one"):
@@ -1091,8 +1082,7 @@ def test_processor_settings_scope_item_identity(monkeypatch, tmp_path):
     }
 
     def decode_video(source, *args, raw_bytes_hash, **kwargs):
-        # Input preparation records the source digest after model-specific decoding.
-        assert raw_bytes_hash is None
+        clips[source].raw_bytes_hash = raw_bytes_hash
         return clips[source]
 
     monkeypatch.setattr(media_io, "_select_cv2_stream_buffered_backend", lambda: 1)
@@ -1101,7 +1091,7 @@ def test_processor_settings_scope_item_identity(monkeypatch, tmp_path):
     path.write_bytes(b"target")
     request["multi_modal_data"] = {"video": [path]}
     raw_key = identity({})
-    request["multi_modal_data"] = {"video": [media_io._InputVideoMediaIO().load_file(str(path))]}
+    request["multi_modal_data"] = {"video": [media_io.VideoMediaIO().load_file(str(path))]}
     assert identity({}) == raw_key
     clips[b"target"].metadata["frames_indices"] = [0, 1]
     request["multi_modal_data"] = {"video": [path]}
