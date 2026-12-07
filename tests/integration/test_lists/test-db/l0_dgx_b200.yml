@@ -47,6 +47,8 @@ l0_dgx_b200:
   - unittest/_torch/visual_gen/multi_gpu/test_ltx2_parallel_vae.py
   - unittest/_torch/visual_gen/multi_gpu/test_flux3_pipeline_parallel.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_ulysses_qkv.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_ulysses_packed_fp8.py::test_ulysses_packed_fp8_exchange[0]
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_ulysses_packed_fp8.py::test_ulysses_packed_fp8_exchange[1]
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[VANILLA-2-1]
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[FA4-2-1]
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[TRTLLM-2-1]
@@ -83,6 +85,7 @@ l0_dgx_b200:
   # Both late-KV cancellation profiles run on two B200s; their TP2 cases remain available by node ID.
   - unittest/disaggregated/test_transfer_lifecycle_gpu.py -k "test_transfer_lifecycle_gpu and not [cancel_late_kv]"
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[VANILLA-4-1]
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_ulysses_packed_fp8.py::test_ulysses_packed_fp8_exchange[2]
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[FA4-4-1]
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[TRTLLM-4-1]
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_tensor_parallel[FLASHINFER-4-1]
