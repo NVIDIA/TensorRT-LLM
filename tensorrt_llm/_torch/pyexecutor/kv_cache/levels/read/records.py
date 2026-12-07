@@ -168,14 +168,59 @@ def _copy_regions_parallel_kernel(
 
 
 @triton.jit
+def _gather_clean_bf16_regions_kernel(
+    hot_bases_ptr,
+    hot_slot_bytes_ptr,
+    reg_row_starts_ptr,
+    num_regions,
+    hot_index_ptr,
+    bf16_out_ptr,
+    rows_per_page,
+    NOPE_DIM_C: tl.constexpr,
+    ROW_DIM_C: tl.constexpr,
+):
+    """Gather all record regions across pages, sanitize FP8 -0/NaN, and convert NoPE to contiguous BF16."""
+    row_i = tl.program_id(0)
+    page_i = row_i // rows_per_page
+    in_page_row = row_i - page_i * rows_per_page
+
+    lo = 0
+    hi = num_regions
+    while lo + 1 < hi:
+        mid = (lo + hi) >> 1
+        if tl.load(reg_row_starts_ptr + mid) <= in_page_row:
+            lo = mid
+        else:
+            hi = mid
+    reg_i = lo
+    local_row = in_page_row - tl.load(reg_row_starts_ptr + reg_i)
+    hot_base = tl.load(hot_bases_ptr + reg_i)
+    hot_slot_bytes = tl.load(hot_slot_bytes_ptr + reg_i)
+    h_slot = tl.load(hot_index_ptr + page_i).to(tl.int64)
+
+    offs = tl.arange(0, NOPE_DIM_C)
+    src_ptr = (hot_base + h_slot * hot_slot_bytes + local_row.to(tl.int64) * ROW_DIM_C).to(
+        tl.pointer_type(tl.uint8)
+    )
+    raw_u8 = tl.load(src_ptr + offs)
+    clean_u8 = tl.where((raw_u8 == 0x80) | ((raw_u8 & 0x7F) == 0x7F), tl.zeros_like(raw_u8), raw_u8)
+    bf16_val = clean_u8.to(tl.float8e4nv, bitcast=True).to(tl.bfloat16)
+    tl.store(bf16_out_ptr + row_i.to(tl.int64) * NOPE_DIM_C + offs, bf16_val)
+
+
+@triton.jit
 def _pack_records_to_cold_kernel(
     packed_ptr,
     scales_ptr,
-    hot_rows_ptr,
+    hot_bases_ptr,
+    hot_slot_bytes_ptr,
+    reg_cold_offsets_ptr,
+    reg_row_starts_ptr,
+    num_regions,
     cold_base_ptr,
     cold_index_ptr,
+    hot_index_ptr,
     cold_page_bytes,
-    cold_region_offset,
     rows_per_page,
     NOPE_DIM_C: tl.constexpr,
     ROPE_DIM_C: tl.constexpr,
@@ -184,8 +229,9 @@ def _pack_records_to_cold_kernel(
     SCALE_OFFSET_C: tl.constexpr,
     SWIZZLED_SCALES: tl.constexpr,
 ):
-    """Fused post-fp4_quantize pack directly into cold pages: masks zero-scale packed nibbles, copies raw FP8 RoPE
-    (when ROPE_DIM_C > 0), and writes swizzled or linear E4M3 scales without intermediate record allocations."""
+    """Fused post-fp4_quantize scatter-pack across all record regions directly into cold pages: masks zero-scale
+    packed nibbles, copies raw FP8 RoPE straight from hot slots (when ROPE_DIM_C > 0), and writes swizzled or
+    linear E4M3 scales in one parallel launch."""
     ROW_DIM_C: tl.constexpr = NOPE_DIM_C + ROPE_DIM_C
     PACKED_BYTES: tl.constexpr = NOPE_DIM_C // 2
     NUM_SCALES: tl.constexpr = NOPE_DIM_C // 16
@@ -193,12 +239,24 @@ def _pack_records_to_cold_kernel(
     row_i = tl.program_id(0)
     page_i = row_i // rows_per_page
     in_page_row = row_i - page_i * rows_per_page
+
+    lo = 0
+    hi = num_regions
+    while lo + 1 < hi:
+        mid = (lo + hi) >> 1
+        if tl.load(reg_row_starts_ptr + mid) <= in_page_row:
+            lo = mid
+        else:
+            hi = mid
+    reg_i = lo
+    local_row = in_page_row - tl.load(reg_row_starts_ptr + reg_i)
+    cold_reg_off = tl.load(reg_cold_offsets_ptr + reg_i)
     c_slot = tl.load(cold_index_ptr + page_i).to(tl.int64)
     dst_rec = (
         cold_base_ptr
         + c_slot * cold_page_bytes
-        + cold_region_offset
-        + in_page_row.to(tl.int64) * RECORD_BYTES_C
+        + cold_reg_off
+        + local_row.to(tl.int64) * RECORD_BYTES_C
     )
 
     p_offs = tl.arange(0, PACKED_BYTES)
@@ -210,9 +268,14 @@ def _pack_records_to_cold_kernel(
     tl.store(dst_rec + p_offs, packed)
 
     if ROPE_DIM_C > 0:
+        hot_base = tl.load(hot_bases_ptr + reg_i)
+        hot_slot_bytes = tl.load(hot_slot_bytes_ptr + reg_i)
+        h_slot = tl.load(hot_index_ptr + page_i).to(tl.int64)
+        rope_src = (
+            hot_base + h_slot * hot_slot_bytes + local_row.to(tl.int64) * ROW_DIM_C + NOPE_DIM_C
+        ).to(tl.pointer_type(tl.uint8))
         r_offs = tl.arange(0, ROPE_DIM_C)
-        rope = tl.load(hot_rows_ptr + row_i.to(tl.int64) * ROW_DIM_C + NOPE_DIM_C + r_offs)
-        tl.store(dst_rec + ROPE_OFFSET_C + r_offs, rope)
+        tl.store(dst_rec + ROPE_OFFSET_C + r_offs, tl.load(rope_src + r_offs))
 
     if SWIZZLED_SCALES:
         dst_s_offs = SCALE_OFFSET_C + 8 * (s_offs & 3) + (s_offs >> 2)
@@ -476,6 +539,33 @@ class ColdPageCodecProvider:
         self._streams: dict[int, torch.cuda.Stream] = {}
         self._pinned_pool: list[tuple[torch.Tensor, torch.cuda.Event]] = []
         self._region_descs: dict[tuple[int, torch.device], tuple] = {}
+        self._record_descs: dict[tuple[int, torch.device], tuple] = {}
+
+    def _record_region_desc(
+        self, layout: RecordPageLayout, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
+        key = (id(layout), device)
+        desc = self._record_descs.get(key)
+        if desc is None:
+            row_dim = layout.format.row_dim
+            starts: list[int] = []
+            cur = 0
+            for region in layout.record_regions:
+                starts.append(cur)
+                cur += region.hot_bytes // row_dim
+            hot_bases = torch.tensor(
+                [r.base for r in layout.record_regions], dtype=torch.int64, device=device
+            )
+            hot_slots = torch.tensor(
+                [r.slot_bytes for r in layout.record_regions], dtype=torch.int64, device=device
+            )
+            cold_offs = torch.tensor(
+                [r.cold_offset for r in layout.record_regions], dtype=torch.int64, device=device
+            )
+            row_starts = torch.tensor(starts, dtype=torch.int32, device=device)
+            desc = (hot_bases, hot_slots, cold_offs, row_starts, len(layout.record_regions), cur)
+            self._record_descs[key] = desc
+        return desc
 
     def _upload_indices(
         self, cold_pages: np.ndarray, hot_slots: np.ndarray, device: torch.device
@@ -722,41 +812,64 @@ class CacheLevelsRecordCodecProvider(ColdPageCodecProvider):
             cold_index = all_cold[start : start + chunk_pages]
             hot_index = all_hot[start : start + chunk_pages]
             count = int(cold_index.shape[0])
-            for region in layout.record_regions:
-                hot_run = self._view(region.base, region.slot_bytes, num_hot)[:, : region.hot_bytes]
-                if encode:
-                    hot_rows = hot_run[hot_index].view(-1, fmt.row_dim)
-                    nope_rows = hot_rows[:, :NOPE_DIM].contiguous() if rope_dim > 0 else hot_rows
-                    clean = nope_rows.masked_fill(
-                        (nope_rows == 0x80) | ((nope_rows & 0x7F) == 0x7F), 0
-                    )
-                    packed, scales = torch.ops.trtllm.fp4_quantize(
-                        clean.view(torch.float8_e4m3fn).to(torch.bfloat16),
-                        _unit_scale(clean.device),
-                        16,
-                        False,
-                        False,
-                    )
-                    rows_per_page = region.hot_bytes // fmt.row_dim
-                    total_rows = count * rows_per_page
-                    _pack_records_to_cold_kernel[(total_rows,)](
-                        packed.view(torch.uint8),
-                        scales.view(torch.uint8),
-                        hot_rows,
-                        cold,
-                        cold_index,
-                        layout.cold_page_bytes,
-                        region.cold_offset,
-                        rows_per_page,
-                        NOPE_DIM_C=NOPE_DIM,
-                        ROPE_DIM_C=rope_dim,
-                        RECORD_BYTES_C=fmt.record_bytes,
-                        ROPE_OFFSET_C=rope_offset,
-                        SCALE_OFFSET_C=scale_offset,
-                        SWIZZLED_SCALES=swizzled,
-                        num_warps=4,
-                    )
-                else:
+            if encode and layout.record_regions:
+                (
+                    hot_bases,
+                    hot_slots_t,
+                    cold_offs,
+                    row_starts,
+                    num_regions,
+                    rows_per_page,
+                ) = self._record_region_desc(layout, cold.device)
+                total_rows = count * rows_per_page
+                bf16_nope = torch.empty(
+                    (total_rows, NOPE_DIM), dtype=torch.bfloat16, device=cold.device
+                )
+                _gather_clean_bf16_regions_kernel[(total_rows,)](
+                    hot_bases,
+                    hot_slots_t,
+                    row_starts,
+                    num_regions,
+                    hot_index,
+                    bf16_nope,
+                    rows_per_page,
+                    NOPE_DIM_C=NOPE_DIM,
+                    ROW_DIM_C=fmt.row_dim,
+                    num_warps=4,
+                )
+                packed, scales = torch.ops.trtllm.fp4_quantize(
+                    bf16_nope,
+                    _unit_scale(cold.device),
+                    16,
+                    False,
+                    False,
+                )
+                _pack_records_to_cold_kernel[(total_rows,)](
+                    packed.view(torch.uint8),
+                    scales.view(torch.uint8),
+                    hot_bases,
+                    hot_slots_t,
+                    cold_offs,
+                    row_starts,
+                    num_regions,
+                    cold,
+                    cold_index,
+                    hot_index,
+                    layout.cold_page_bytes,
+                    rows_per_page,
+                    NOPE_DIM_C=NOPE_DIM,
+                    ROPE_DIM_C=rope_dim,
+                    RECORD_BYTES_C=fmt.record_bytes,
+                    ROPE_OFFSET_C=rope_offset,
+                    SCALE_OFFSET_C=scale_offset,
+                    SWIZZLED_SCALES=swizzled,
+                    num_warps=4,
+                )
+            elif not encode:
+                for region in layout.record_regions:
+                    hot_run = self._view(region.base, region.slot_bytes, num_hot)[
+                        :, : region.hot_bytes
+                    ]
                     cold_run = cold[:, region.cold_offset : region.cold_offset + region.cold_bytes]
                     rows = fmt.decode(cold_run[cold_index].view(-1, fmt.record_bytes))
                     hot_run[hot_index] = rows.view(count, -1)

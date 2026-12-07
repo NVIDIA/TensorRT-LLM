@@ -305,44 +305,47 @@ class CacheLevelsRowCodecProvider(ColdPageCodecProvider):
         )
         cold = cold_bytes.view(num_cold, page_bytes)
         device = cold.device
-        all_cold = torch.from_numpy(cold_pages).to(device)
-        all_hot = torch.from_numpy(hot_slots).to(device)
+        all_cold, all_hot = self._upload_indices(cold_pages, hot_slots, device)
         for layer, buffers in converted:
             hot_bytes = layer.rows * layer.head_dim * layer.element_bytes
-            chunk = max(1, min(self.chunk_bytes // hot_bytes, _MAX_PAGES_PER_LAUNCH))
-            for buffer in buffers:
-                hot_run = self._view(buffer.base, buffer.slot_bytes, num_hot)[:, :hot_bytes]
-                # The buffer's rows in every cold page: [page, 1, row, 1, row bytes], strided by the page.
+            cold_buf_bytes = layer.rows * layer.row_bytes
+            paired = len(buffers) == 2 and buffers[1].offset == buffers[0].offset + cold_buf_bytes
+            groups = [(buffers, 2)] if paired else [([buf], 1) for buf in buffers]
+            for buf_group, kv_n in groups:
+                chunk = max(1, min(self.chunk_bytes // (hot_bytes * kv_n), _MAX_PAGES_PER_LAUNCH))
+                hot_runs = [
+                    self._view(buf.base, buf.slot_bytes, num_hot)[:, :hot_bytes]
+                    for buf in buf_group
+                ]
                 low = torch.as_strided(
                     cold_bytes,
-                    (num_cold, 1, layer.rows, 1, layer.row_bytes),
+                    (num_cold, kv_n, layer.rows, 1, layer.row_bytes),
                     (
                         page_bytes,
-                        layer.rows * layer.row_bytes,
+                        cold_buf_bytes,
                         layer.row_bytes,
                         layer.row_bytes,
                         1,
                     ),
-                    buffer.offset,
+                    buf_group[0].offset,
                 )
                 for start in range(0, num_pages, chunk):
                     cold_index = all_cold[start : start + chunk]
                     hot_index = all_hot[start : start + chunk]
                     count = int(cold_index.shape[0])
-                    # One "request" of one page per pair: the kernel's page tables name the cold page, its
-                    # staging side is a contiguous copy of the level-0 rows.
                     tables = torch.full((2, count, 1), -1, dtype=torch.int32, device=device)
                     tables[0, :, 0] = cold_index
                     lengths = torch.zeros((2, count), dtype=torch.int32, device=device)
                     rows = torch.empty(
-                        (count, 1, layer.rows, 1, layer.head_dim),
+                        (count, kv_n, layer.rows, 1, layer.head_dim),
                         dtype=codec_state.dtype,
                         device=device,
                     )
                     if encode:
-                        rows.view(torch.uint8).view(count, hot_bytes).copy_(hot_run[hot_index])
+                        rows_u8 = rows.view(torch.uint8).view(count, kv_n, hot_bytes)
+                        for idx, hot_run in enumerate(hot_runs):
+                            rows_u8[:, idx].copy_(hot_run[hot_index])
                         if layer.row_bytes * 16 != layer.head_dim * 9:
-                            # The record's padding bytes are not written by the kernel.
                             low[cold_index] = 0
                         lengths[1].fill_(layer.rows)
                     else:
@@ -352,21 +355,17 @@ class CacheLevelsRowCodecProvider(ColdPageCodecProvider):
                         layer.rows,
                         rows,
                         low,
-                        rows,  # the high pool: no block has a page there (table row 1 is -1)
+                        rows,
                         tables,
                         lengths,
                         "NHD",
                         low_dtype=DataType.NVFP4,
                     )
                     if not encode:
-                        hot_run[hot_index] = rows.view(torch.uint8).view(count, hot_bytes)
-        for run in runs:
-            hot_run = self._view(run.base, run.slot_bytes, num_hot)[:, : run.nbytes]
-            cold_run = cold[:, run.cold_offset : run.cold_offset + run.nbytes]
-            if encode:
-                cold_run[all_cold] = hot_run[all_hot]
-            else:
-                hot_run[all_hot] = cold_run[all_cold]
+                        rows_u8 = rows.view(torch.uint8).view(count, kv_n, hot_bytes)
+                        for idx, hot_run in enumerate(hot_runs):
+                            hot_run[hot_index] = rows_u8[:, idx]
+        self._copy_regions_parallel(runs, id(layout), cold, page_bytes, all_cold, all_hot, encode)
 
 
 # ---- what a reader needs ----------------------------------------------------------------------------------------

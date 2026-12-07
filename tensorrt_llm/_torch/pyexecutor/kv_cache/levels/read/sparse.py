@@ -741,8 +741,11 @@ class CacheLevelsBatch:
                 decode_cache[cache_key] = (kernel_table1, None)
         else:
             kernel_table1 = cached[0]
-        # The kernel may return the same buffer from both passes: keep a copy of the first.
-        level1_logits = run_logits(self.indexer_key_view(indexer, metadata), kernel_table1).clone()
+        # CuTe DSL scorers write into a shared named arena and require cloning the first pass;
+        # DeepGEMM allocates a fresh output tensor per call and can skip the clone.
+        level1_logits = run_logits(self.indexer_key_view(indexer, metadata), kernel_table1)
+        if getattr(indexer, "use_cute_dsl_paged_mqa_logits", True):
+            level1_logits = level1_logits.clone()
         logits = run_logits(k_cache, block_table)
         rows, columns = logits.shape
         mask_key = (cache_key, rows, columns)
