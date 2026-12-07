@@ -212,6 +212,16 @@ def _renders_chat_token_ids(tokenizer) -> bool:
 _NATIVE_CHAT_TOKENS_PREFIX = "__trtllm_native_chat_tokens_v1__:"
 
 
+def _continue_final_message_kwargs(add_generation_prompt: bool) -> dict:
+    """``continue_final_message`` only when a chat ends with the turn to continue.
+
+    False is every renderer's default, and a renderer that is not a Jinja
+    template (a tokenizer's own ``apply_chat_template``) may reject the
+    argument, so it is passed only when true.
+    """
+    return {} if add_generation_prompt else {"continue_final_message": True}
+
+
 class LmEvalWrapper(TemplateLM):
 
     def __init__(self,
@@ -286,7 +296,7 @@ class LmEvalWrapper(TemplateLM):
                 tokenize=True,
                 return_dict=False,
                 add_generation_prompt=add_generation_prompt,
-                continue_final_message=not add_generation_prompt,
+                **_continue_final_message_kwargs(add_generation_prompt),
                 **chat_template_kwargs,
             )
             return _NATIVE_CHAT_TOKENS_PREFIX + json.dumps(token_ids)
@@ -294,7 +304,7 @@ class LmEvalWrapper(TemplateLM):
             chat_history,
             tokenize=False,
             add_generation_prompt=add_generation_prompt,
-            continue_final_message=not add_generation_prompt,
+            **_continue_final_message_kwargs(add_generation_prompt),
             **chat_template_kwargs,
         )
 
@@ -821,8 +831,7 @@ class MultimodalLmEvalWrapper(LmEvalWrapper):
                 getattr(self.llm.input_processor, 'processor', None)
                 or self.llm.tokenizer, {
                     **(self.chat_template_kwargs or {}),
-                    "continue_final_message":
-                    not add_generation_prompt,
+                    **_continue_final_message_kwargs(add_generation_prompt),
                 }))
         return output
 
@@ -880,8 +889,7 @@ class MultimodalLmEvalWrapper(LmEvalWrapper):
             chat_template_kwargs={
                 **(self.chat_template_kwargs or {}),
                 # A gen_prefix ends the chat with the assistant turn to continue.
-                "continue_final_message":
-                not deferred["add_generation_prompt"],
+                **_continue_final_message_kwargs(deferred["add_generation_prompt"]),
             })
 
     def generate_until(self, requests, disable_tqdm: bool = False) -> List[str]:
