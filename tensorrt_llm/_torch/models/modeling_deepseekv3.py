@@ -352,8 +352,15 @@ class DeepseekV3WeightLoader:
             block_size = 128
             first_block, leading_rows = divmod(first_row, block_size)
             end_block = triton.cdiv(end_row, block_size)
-            weight = weights[f"{module_name}.weight"][first_block *
-                                                      block_size:end_row]
+            weight = weights[f"{module_name}.weight"]
+            shape = weight.shape if hasattr(weight,
+                                            "shape") else weight.get_shape()
+            expected_rows = num_heads * rows_per_head
+            if shape[0] != expected_rows:
+                raise RuntimeError(
+                    f"{module_name}.weight: expected {expected_rows} rows, got {shape[0]}"
+                )
+            weight = weight[first_block * block_size:end_row]
             scales = weights[f"{module_name}.weight_scale_inv"][
                 first_block:end_block]
             kv_b_proj = weight_dequant(weight.cuda(), scales.cuda(), block_size)

@@ -15,11 +15,14 @@
 """MX post-transform qualification tests for the DeepSeek-V3 MLA + CUTLASS MoE root."""
 
 from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
 from torch import nn
 from transformers import PretrainedConfig
 from utils.post_transform_qualification import (
@@ -265,12 +268,7 @@ def _hf_checkpoint_loader(state_dict: dict[str, torch.Tensor]):
     return _load
 
 
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("attention_dp", [False, True], ids=["unaligned-tp", "replicated-adp"])
-def test_fp8_kv_b_proj_dequant_uses_global_scale_rows(
-    monkeypatch: pytest.MonkeyPatch, attention_dp: bool
-) -> None:
-    # At TP2 rank 1, head 4 starts at row 192, halfway through a 128-row scale block.
+def _fp8_kv_b_proj_model(attention_dp: bool) -> nn.Module:
     config = _hf_config(num_attention_heads=8, qk_nope_head_dim=32, v_head_dim=16, kv_lora_rank=16)
     local_heads = 8 if attention_dp else 4
     model = nn.Module()
@@ -286,6 +284,17 @@ def test_fp8_kv_b_proj_dequant_uses_global_scale_rows(
     attention.kv_b_proj = nn.Linear(16, local_heads * 48, bias=False, dtype=torch.bfloat16)
     attention.k_b_proj_trans = torch.empty(local_heads, 16, 32, dtype=torch.bfloat16)
     attention._bind_v_b_proj_weight = MagicMock()
+    return model
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("attention_dp", [False, True], ids=["unaligned-tp", "replicated-adp"])
+def test_fp8_kv_b_proj_dequant_uses_global_scale_rows(
+    monkeypatch: pytest.MonkeyPatch, attention_dp: bool
+) -> None:
+    # At TP2 rank 1, head 4 starts at row 192, halfway through a 128-row scale block.
+    model = _fp8_kv_b_proj_model(attention_dp)
+    attention = model.self_attn
 
     # Use CPU block scaling in place of the CUDA kernel. The loader still selects
     # the weight and scale rows and rearranges the three destination projections.
@@ -320,6 +329,19 @@ def test_fp8_kv_b_proj_dequant_uses_global_scale_rows(
     assert transfer_shapes == expected_shapes
     dequantize.assert_called_once()
     assert [arg.shape for arg in dequantize.call_args.args[:2]] == expected_shapes
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("attention_dp", [False, True], ids=["tp", "replicated-adp"])
+def test_fp8_kv_b_proj_rejects_extra_checkpoint_rows(tmp_path: Path, attention_dp: bool) -> None:
+    model = _fp8_kv_b_proj_model(attention_dp)
+    path = tmp_path / "checkpoint.safetensors"
+    key = "self_attn.kv_b_proj.weight"
+    save_file({key: torch.zeros(385, 16, dtype=torch.float8_e4m3fn)}, path)
+    with safe_open(path, framework="pt") as checkpoint:
+        weights = {key: checkpoint.get_slice(key), key + "_scale_inv": torch.ones(4, 1)}
+        with pytest.raises(RuntimeError, match="expected 384 rows, got 385"):
+            modeling_deepseekv3_mod.DeepseekV3WeightLoader(model).load_weights(weights)
 
 
 def _qualify(model: nn.Module) -> PostTransformQualificationDecision:
