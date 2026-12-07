@@ -616,41 +616,46 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             }
         }
         size_t const wholeAligned = roundDown(whole.quota, gpuGranularity);
-        size_t const nonReadBytes
-            = hasNonReadPoolGroup ? minQuotaForLevel(slotSizeLists, gpuGranularity, nonReadSlots, hotSecondBudget) : 0;
-        if (hasNonReadPoolGroup && nonReadBytes > 0 && whole.quota > 0 && wholeAligned > nonReadBytes)
-        {
-            size_t const compressibleBudget = wholeAligned - nonReadBytes;
-            double const lowShare = static_cast<double>(readQuota) / static_cast<double>(whole.quota);
-            size_t targetReadQuota = roundDown(static_cast<size_t>(compressibleBudget * lowShare), gpuGranularity);
-            if (targetReadQuota == 0 && readQuota > 0 && compressibleBudget >= 2 * gpuGranularity)
-            {
-                targetReadQuota = gpuGranularity;
-            }
-            size_t const newReadQuota = std::min(compressibleBudget, targetReadQuota);
-            size_t const newHotQuota = wholeAligned - newReadQuota;
-            if (newHotQuota > hotQuota)
-            {
-                std::get<GpuCacheTierConfig>(hotTierConfig).quota = newHotQuota;
-                readInPlaceQuota = newReadQuota;
-                TLLM_LOG_INFO(
-                    "KVCacheManagerV2: level 0 reserves %zu bytes for layer groups never read in place at cache "
-                    "level %d; remaining %zu compressible bytes split gpu.hi=%zu / gpu.lo=%zu",
-                    nonReadBytes, readLevel.value(), compressibleBudget, newHotQuota, newReadQuota);
-            }
-        }
         size_t const needed = minQuotaForLevel(slotSizeLists, gpuGranularity, mHotMinSlots, hotSecondBudget);
-        size_t const curHot = roundUp(cacheTierQuota(hotTierConfig), gpuGranularity);
-        if (needed > curHot)
+        size_t const held = roundUp(hotQuota, gpuGranularity);
+        if (needed > held)
         {
-            size_t const curRead = readInPlaceQuota.value_or(readQuota);
-            size_t const moved = std::min(needed - curHot, curRead);
-            std::get<GpuCacheTierConfig>(hotTierConfig).quota = curHot + moved;
-            readInPlaceQuota = curRead - moved;
-            TLLM_LOG_INFO(
-                "KVCacheManagerV2: level 0 keeps the slots of the layer groups never read in place at cache level %d: "
-                "%zu bytes of that level's quota of %zu move to level 0",
-                readLevel.value(), moved, curRead);
+            size_t const nonReadBytes = hasNonReadPoolGroup
+                ? minQuotaForLevel(slotSizeLists, gpuGranularity, nonReadSlots, hotSecondBudget)
+                : 0;
+            if (hasNonReadPoolGroup && nonReadBytes > 0 && whole.quota > 0 && wholeAligned > nonReadBytes)
+            {
+                size_t const compressibleBudget = wholeAligned - nonReadBytes;
+                double const lowShare = static_cast<double>(readQuota) / static_cast<double>(whole.quota);
+                size_t targetReadQuota = roundDown(static_cast<size_t>(compressibleBudget * lowShare), gpuGranularity);
+                if (targetReadQuota == 0 && readQuota > 0 && compressibleBudget >= 2 * gpuGranularity)
+                {
+                    targetReadQuota = gpuGranularity;
+                }
+                size_t const newReadQuota = std::min(compressibleBudget, targetReadQuota);
+                size_t const newHotQuota = wholeAligned - newReadQuota;
+                if (newHotQuota > hotQuota)
+                {
+                    std::get<GpuCacheTierConfig>(hotTierConfig).quota = newHotQuota;
+                    readInPlaceQuota = newReadQuota;
+                    TLLM_LOG_INFO(
+                        "KVCacheManagerV2: level 0 reserves %zu bytes for layer groups never read in place at cache "
+                        "level %d; remaining %zu compressible bytes split gpu.hi=%zu / gpu.lo=%zu",
+                        nonReadBytes, readLevel.value(), compressibleBudget, newHotQuota, newReadQuota);
+                }
+            }
+            size_t const curHot = roundUp(cacheTierQuota(hotTierConfig), gpuGranularity);
+            if (needed > curHot)
+            {
+                size_t const curRead = readInPlaceQuota.value_or(readQuota);
+                size_t const moved = std::min(needed - curHot, curRead);
+                std::get<GpuCacheTierConfig>(hotTierConfig).quota = curHot + moved;
+                readInPlaceQuota = curRead - moved;
+                TLLM_LOG_INFO(
+                    "KVCacheManagerV2: level 0 keeps the slots of the layer groups never read in place at cache "
+                    "level %d: %zu bytes of that level's quota of %zu move to level 0",
+                    readLevel.value(), moved, curRead);
+            }
         }
     }
     // From the descriptors: the level's storage does not exist yet.

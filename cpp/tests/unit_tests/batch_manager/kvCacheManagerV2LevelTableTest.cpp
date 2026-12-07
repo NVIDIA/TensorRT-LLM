@@ -1568,11 +1568,11 @@ TEST(KvCacheManagerV2LevelTableTest, NonReadInPlaceLayerGroupPreservesCompressib
     // exceeds the initial hotQuota, while layer group 1 (full-attention read in gpu.lo) shares the GPU budget.
     // StorageManager must reserve group 0 in gpu.hi AND split only the remaining compressible budget between
     // gpu.hi and gpu.lo without starving group 1 down to its structural floor.
-    constexpr size_t kLargeBytes = 4ULL << 20;
+    constexpr size_t kLargeBytes = 16ULL << 20;
     constexpr size_t kSmallBytes = 1ULL << 20;
     Cells const routes{
-        {0, 1, TransitionKind::kAlgorithm},
-        {0, 2, TransitionKind::kPressure},
+        {0, 1, TransitionKind::kBoth},
+        {0, 2, TransitionKind::kPagePressure},
         {1, 3, TransitionKind::kPressure},
         {2, 0, TransitionKind::kReturn},
         {3, 1, TransitionKind::kReturn},
