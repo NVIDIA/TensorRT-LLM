@@ -307,6 +307,14 @@ def _set_mm_encoder_capacity(model: nn.Module, max_num_tokens: int, batch_size: 
             attrs.update(encoder_max_num_tokens=max_num_tokens, encoder_batch_size=batch_size)
 
 
+def _mm_max_call_tokens(model: nn.Module) -> int:
+    """The largest single call that a Modeling V2 tower declares, or 0."""
+    towers = getattr(model, "mm_encoders", None)
+    if not isinstance(towers, nn.ModuleDict):
+        return 0
+    return max((getattr(tower, "max_call_tokens", 0) for tower in towers.values()), default=0)
+
+
 def _mm_max_tokens_per_item(
     model: nn.Module, input_processor: BaseMultimodalDummyInputsBuilder, **budget: int | None
 ) -> dict[str, int]:

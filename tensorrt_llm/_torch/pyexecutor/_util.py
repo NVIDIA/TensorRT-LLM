@@ -96,7 +96,8 @@ from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .disagg_gen_prefetch import disagg_gen_prefetch_leases
 from .dwdp import DwdpManager
 from .engine.lora import make_lora_model_config
-from .engine.multimodal import (_mm_dummy_data, _mm_max_tokens_per_item,
+from .engine.multimodal import (_mm_dummy_data, _mm_max_call_tokens,
+                                _mm_max_tokens_per_item,
                                 _set_mm_encoder_capacity, is_multimodal,
                                 mm_encoder_disabled, use_mrope)
 from .engine.runners.common import get_speculative_model
@@ -1985,6 +1986,11 @@ class KvCacheCreator:
         encoder_max_num_tokens = self._model_engine.encoder_max_num_tokens
         if encoder_max_num_tokens is None or encoder_max_num_tokens <= 0:
             return None
+        if getattr(self._llm_args, "encoder_max_num_tokens", None) is None:
+            # A Modeling V2 tower can run one call larger than the default
+            # budget. Profile that call unless the user set the budget.
+            encoder_max_num_tokens = max(encoder_max_num_tokens,
+                                         _mm_max_call_tokens(model))
 
         try:
             max_tokens_per_item = _mm_max_tokens_per_item(
