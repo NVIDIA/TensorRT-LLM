@@ -9533,7 +9533,12 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
             # rank constructs the model in step); None at one rank, under attention DP, without
             # peer memory or with `TLLM_SPEC_VOCAB_PARALLEL_ARGMAX=0`.
             key_exchange = None
-            if not self.one_rank and vocab_parallel_argmax_enabled():
+            if (
+                not self.one_rank
+                and not model_config.mapping.enable_attention_dp
+                and torch.cuda.is_available()
+                and vocab_parallel_argmax_enabled()
+            ):
                 from tensorrt_llm._torch.distributed import ll_exchange
 
                 key_exchange = ll_exchange.create_tp_key_exchange(
