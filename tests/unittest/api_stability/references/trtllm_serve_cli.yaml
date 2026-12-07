@@ -175,6 +175,33 @@ commands:
         is_flag: true
         flags:
         - "--enable_visual_gen"
+      engine_control_timeout:
+        type: float
+        default: null
+        status: prototype
+        required: false
+        multiple: false
+        is_flag: false
+        flags:
+        - "--engine-control-timeout"
+      engine_endpoint:
+        type: str
+        default: null
+        status: prototype
+        required: false
+        multiple: false
+        is_flag: false
+        flags:
+        - "--engine-endpoint"
+      engine_ready_timeout:
+        type: float
+        default: null
+        status: prototype
+        required: false
+        multiple: false
+        is_flag: false
+        flags:
+        - "--engine-ready-timeout"
       extra_llm_api_options:
         type: str
         default: null

@@ -226,3 +226,36 @@ rollout validation is in progress.
 |---|---|---|
 | `TLLM_ENGINE_PROTO_MODE` | `off` | Selects the engine wire mode: `off` / `0` uses the legacy pickle transport; `auto` / `1` sends `trtllm.engine.v1` protobuf frames whenever the contract carries all fields and falls back to pickle otherwise; `strict` forbids pickle fallback and fails unsupported requests/responses explicitly. |
 | `TLLM_ENGINE_PROTO_STATS_PATH` | *(unset)* | Optional path to a JSONL file. When set, each process appends one line of per-process wire counters (`proto_frames_sent`, `proto_frames_recv`, `control_frames_sent`, `control_frames_recv`, `pickle_fallbacks`, `pid`, `mode`) on exit. |
+
+### gRPC Engine Server Configuration
+
+When hosting the `trtllm.engine.v1` gRPC engine server programmatically via
+`EngineGrpcServer`, the following environment variables control server and
+frontend diagnostics behavior:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TLLM_ENGINE_GRPC_SERVER_IMPL` | `auto` | Selects the gRPC server implementation: `auto` prefers the native C++ nanobind Callback server and falls back to Python `grpc.aio` if unavailable; `cpp` requires the native C++ server; `python` forces Python `grpc.aio`. |
+| `TLLM_ENGINE_GRPC_CORES` | *(unset)* | Optional CPU core list/ranges (e.g., `0-3,8`) for pinning native C++ gRPC callback threads, isolating them from `TLLM_NUMA_AWARE_WORKER_AFFINITY` worker cores. |
+| `TLLM_ENGINE_GRPC_ADMIN_CAPABILITIES` | *(unset)* | Comma-separated allowlist of CAP-19 admin control RPCs to enable (`profile`, `sleep_wakeup`, `update_weights`, `reset_prefix_cache`, `truncate_kv`, `memory_status`, `memory_report`, or `all`). Disabled by default. |
+| `TLLM_ENGINE_GRPC_ALLOWED_PROFILE_DIR` | *(unset)* | Restricts profiling output paths accepted by admin profile RPCs to the specified directory prefix (fail-closed: profile output paths are rejected unless this variable is set). |
+| `TLLM_ENGINE_GRPC_ALLOWED_LORA_DIR` | *(unset)* | Optional directory prefix restricting LoRA adapter filesystem paths accepted by LoRA management and request loading. When unset, arbitrary local paths are permitted to stay compatible with native `trtllm-serve`; set this variable in multi-tenant deployments to enforce containment. |
+| `TLLM_ENGINE_GRPC_ENABLE_SHM` | *(unset)* | Optional boolean (`0`/`1`/`true`/`false`) overriding POSIX shared-memory blob transfer support. Defaults to enabled for loopback/UDS bindings and disabled for non-loopback bindings. |
+| `TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG` | `0` | Optional boolean (`1`/`true`/`yes`/`on`). When disabled (default), `GET /server_info` redacts the raw backend `engine.endpoint` and omits `engine.session_id` (exposing `engine.transport` and `engine.connected` instead). Enable only for trusted local diagnostics. |
+
+### Separated Deployment and External Custom Engines
+
+You can decouple the OpenAI-compatible HTTP serving frontend from the engine
+process by pointing `trtllm-serve` at any `trtllm.engine.v1` gRPC endpoint
+(`contracts/engine/v1/*.proto`):
+
+```bash
+# Attach the OpenAI-compatible HTTP frontend to an external trtllm.engine.v1 engine endpoint
+trtllm-serve <model> --engine-endpoint 127.0.0.1:8001 --port 8000
+```
+
+`trtllm-serve <model> --engine-endpoint <host:port>` connects to any external
+custom inference engine implementing the `trtllm.engine.v1` contract, or to a
+`trtllm-engine` instance exposed programmatically via `EngineGrpcServer`. A
+dedicated CLI entrypoint to launch native TRT-LLM engines over
+`trtllm.engine.v1` will follow in a separate PR.

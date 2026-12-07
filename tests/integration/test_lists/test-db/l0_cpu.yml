@@ -440,6 +440,11 @@ l0_cpu:
   - unittest/executor/test_postproc_worker_request_end.py
   - unittest/executor/test_llm_result_unpickle.py
   - unittest/executor/test_undelivered_exports.py
+  - unittest/executor/grpc/test_blob_service.py
+  - unittest/executor/grpc/test_capabilities_and_mapper.py
+  - unittest/executor/grpc/test_control_and_health.py
+  - unittest/executor/grpc/test_native_server.py
+  - unittest/executor/grpc/test_session_service.py
   - unittest/grpc/openengine/test_coordinator.py
   - unittest/_torch/test_shared_tensor_cpu.py
   - unittest/grpc/openengine/test_frontend_lifecycle.py
@@ -517,11 +522,15 @@ l0_cpu:
   - unittest/llmapi/apps/test_responses_streaming_events.py
   - unittest/llmapi/apps/test_responses_streaming_tool_calls.py
   - unittest/llmapi/apps/test_responses_usage.py
+  - unittest/llmapi/apps/test_serve_detokenize.py
   - unittest/llmapi/apps/test_serve_lazy_import.py
   - unittest/llmapi/apps/test_serving_extensions.py
   - unittest/llmapi/apps/test_single_tool_call_stop.py
   - unittest/llmapi/apps/test_tool_parsers.py
   - unittest/llmapi/apps/test_web_search_shared.py
+  - unittest/llmapi/engine_client/grpc/test_mapping_handoff_capabilities.py
+  - unittest/llmapi/engine_client/grpc/test_session_control_blobs.py
+  - unittest/llmapi/engine_client/grpc/test_thinking_budget_client.py
   - unittest/llmapi/test_iteration_logging.py
   - unittest/llmapi/test_bench_async.py
   - unittest/llmapi/test_config_overrides.py
@@ -588,9 +597,11 @@ l0_cpu:
   - unittest/quantization/test_nvfp4_plus_format.py
   - unittest/scaffolding
   - unittest/scripts
-  - unittest/serve --ignore=unittest/serve/api/visual_gen
+  - unittest/serve --ignore=unittest/serve/api/visual_gen --ignore=unittest/serve/grpc_frontend
   # Keep VisualGen serve tests separate for VisualGen-only CBTS selection.
   - unittest/serve/api/visual_gen/
+  - unittest/serve/grpc_frontend/test_facade_and_postproc_pool.py
+  - unittest/serve/grpc_frontend/test_serve_cli_and_external_engine.py
   - unittest/tools
   - unittest/usage
   - unittest/utils/test_logger.py

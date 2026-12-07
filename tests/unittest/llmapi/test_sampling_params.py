@@ -691,3 +691,45 @@ def test_prepare_sampling_params_generation_config_eos_only_for_default_end_id(e
     else:
         assert sampling_params.end_id == -1
         assert sampling_params.stop_token_ids is None
+
+
+def test_reused_sampling_params_clears_string_stop_and_bad_words_when_reset_to_none():
+    """Resetting stop/bad to None must not leak cached string-derived token sequences."""
+    sp = _prepare_sampling_params(
+        SamplingParams(end_id=7, stop=["Hello world", "STOP"], bad="BAD"),
+        _WordTokenizer(),
+    )
+    assert sp._get_stop_words() == [[1, 2], [3]]
+    assert sp._get_bad_words() == [[4]]
+    assert sp._stop_word_ids == [[1, 2], [3]]
+    assert sp._bad_word_ids == [[4]]
+
+    # Reuse the same SamplingParams object with string stop/bad cleared to None.
+    sp.stop = None
+    sp.bad = None
+    sp = _prepare_sampling_params(sp, _WordTokenizer())
+    assert sp._get_stop_words() == []
+    assert sp._get_bad_words() == []
+    assert sp._get_stop_reasons_and_words() == []
+
+    # Explicit token sequences stay active independently of stop/bad string fields.
+    sp._explicit_stop_word_ids = [[10, 11]]
+    sp._explicit_bad_word_ids = [[20, 21]]
+    assert sp._get_stop_words() == [[10, 11]]
+    assert sp._get_bad_words() == [[20, 21]]
+    assert sp._get_stop_reasons_and_words() == [(None, [10, 11])]
+
+    # Setting new string stop/bad combines with explicit token sequences and clearing
+    # the string fields again drops only the string-derived caches.
+    sp.stop = "STOP"
+    sp.bad = "BAD"
+    sp = _prepare_sampling_params(sp, _WordTokenizer())
+    assert sp._get_stop_words() == [[3], [10, 11]]
+    assert sp._get_bad_words() == [[4], [20, 21]]
+    assert sp._get_stop_reasons_and_words() == [("STOP", [3]), (None, [10, 11])]
+
+    sp.stop = None
+    sp.bad = None
+    assert sp._get_stop_words() == [[10, 11]]
+    assert sp._get_bad_words() == [[20, 21]]
+    assert sp._get_stop_reasons_and_words() == [(None, [10, 11])]

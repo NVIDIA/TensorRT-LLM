@@ -15,6 +15,7 @@ l0_a100:
   tests:
     - unittest/llmapi/test_llm_pytorch.py
     - unittest/llmapi/test_llm_pytorch_proto_wire.py
+    - unittest/serve/test_serve_engine_grpc_e2e.py
     - unittest/llmapi/test_llm_metrics.py::test_llm_get_stats
     - unittest/llmapi/test_llm_metrics.py::test_llm_get_stats_async
     - unittest/llmapi/test_llm_metrics.py::test_llm_get_stats_with_interval

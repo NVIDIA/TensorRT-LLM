@@ -1,0 +1,5 @@
+name: cares
+description: c-ares asynchronous DNS resolver library bundled with gRPC
+source: fetched
+directory_matches:
+- _deps/grpc-src/third_party/cares/cares

@@ -63,6 +63,7 @@ from tensorrt_llm.inputs.chat_template_guard import \
     unreferenced_chat_template_kwargs
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.utils import (rendered_hf_chat_template_source,
+                                       renders_from_loaded_media,
                                        resolve_hf_chat_template)
 from tensorrt_llm.llmapi import SamplingParams
 from tensorrt_llm.llmapi.disagg_utils import get_usage_tokens_from_ctx
@@ -1580,6 +1581,7 @@ async def _create_input_tokens(
     processor: AutoProcessor,
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     chat_template: Optional[str] = None,
+    media_references: Optional[Callable[[list], Optional[dict]]] = None,
 ) -> PromptInputs:
     """Create the model input for a Responses request.
 
@@ -1588,6 +1590,12 @@ async def _create_input_tokens(
     multimodal data, the form the chat completions route submits: the model's
     input processor expands each media placeholder into the tokens the media
     occupies, which pre-tokenized input would skip.
+
+    ``media_references`` (a remote serving engine facade's) returns the media's
+    references for its engine to fetch, or None; when it returns references the
+    media are not loaded here and the references stand in for the multimodal
+    data. Models whose renderer requires loaded media (see
+    ``renders_from_loaded_media``) always load media locally instead.
 
     Returns:
         PromptInputs: The token ids, or a prompt dict with the multimodal data.
@@ -1616,8 +1624,12 @@ async def _create_input_tokens(
     ]
     messages = _render_developer_as_system(messages, tokenizer, processor,
                                            flat_tool_dicts, chat_template)
+    mm_references = (media_references(messages) if media_references is not None
+                     and not renders_from_loaded_media(model_type) else None)
+    # With references the media are not loaded here.
+    parse_kwargs = {} if mm_references is None else {"resolve_media": False}
     conversation, mm_coroutines, mm_placeholder_counts, mm_item_order = parse_chat_messages_coroutines(
-        messages, model_config, multimodal_server_config)
+        messages, model_config, multimodal_server_config, **parse_kwargs)
     has_media = any(message.get("media") for message in conversation)
     # Resolved before the tool-form decision: the same source drives both
     # the native-vs-flattened choice and the reasoning-kwargs injection.
@@ -1675,6 +1687,8 @@ async def _create_input_tokens(
     )
     if not has_media:
         return rendered.token_ids
+    if mm_references:
+        mm_data = mm_references
 
     if mm_data and mm_embeddings:
         raise ValueError(
@@ -1724,8 +1738,15 @@ async def request_preprocess(
     reasoning_parser: Optional[str] = None,
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     chat_template: Optional[str] = None,
+    thinking_budget_processor: bool = True,
+    media_references: Optional[Callable[[list], Optional[dict]]] = None,
 ) -> tuple[PromptInputs, SamplingParams]:
+    """Render the request and build its sampling parameters.
 
+    With ``thinking_budget_processor=False`` a thinking budget stays as data in
+    the sampling parameters instead of becoming a logits processor, for a
+    generator that takes it as data.
+    """
     sampling_params = request.to_sampling_params(
         default_sampling_params={
             "stop_token_ids":
@@ -1775,7 +1796,13 @@ async def request_preprocess(
             processor=processor,
             multimodal_server_config=multimodal_server_config,
             chat_template=chat_template,
+            media_references=media_references,
         )
+        if (media_references is not None and isinstance(input_tokens, dict)
+                and input_tokens.get("prompt") is not None):
+            # The prompt text is the rendered chat template, which already has
+            # its special tokens; a text-only prompt is tokenized without adding them.
+            sampling_params.add_special_tokens = False
 
     if ENABLE_RESPONSES_DEBUG_MSG:  # decoding is not free; skip it otherwise
         # A multimodal prompt is submitted as text; token ids are decoded.
@@ -1784,11 +1811,12 @@ async def request_preprocess(
         _responses_debug_log("======= Complete Inputs to model =======")
         _responses_debug_log(prompt_text)
         _responses_debug_log("========================================")
-    add_thinking_budget_logits_processor(
-        sampling_params,
-        reasoning_parser=reasoning_parser,
-        tokenizer=tokenizer,
-    )
+    if thinking_budget_processor:
+        add_thinking_budget_logits_processor(
+            sampling_params,
+            reasoning_parser=reasoning_parser,
+            tokenizer=tokenizer,
+        )
     return input_tokens, sampling_params
 
 

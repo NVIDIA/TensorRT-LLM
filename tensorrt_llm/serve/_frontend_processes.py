@@ -14,7 +14,7 @@ import subprocess  # nosec B404
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 from tensorrt_llm.llmapi.mpi_session import split_mpi_env
@@ -36,17 +36,18 @@ class MultiFrontendMode(NamedTuple):
 
     @property
     def is_launcher(self) -> bool:
-        """Owns the engine and spawns/cleans the attached frontends."""
+        """Frontend 0: spawns and cleans up the attached frontends (and, on the classic
+        IPC executor path, owns the engine)."""
         return self.num_frontends > 1 and not self.is_attached_frontend
 
 
 def _init_multi_frontend_mode(llm_args: dict, enabled: bool) -> MultiFrontendMode:
     """Resolve this process's multi-frontend serving role.
 
-    num_serve_frontends=K runs K serving frontend processes against ONE
-    executor: the launcher (frontend 0) owns the engine and spawns K-1
-    attached frontends (classic IPC executor path only). enabled=False
-    entry points (e.g. disaggregated MPI workers) never honor the knob.
+    On the classic IPC executor path, num_serve_frontends=K runs K serving
+    frontend processes against ONE executor: the launcher (frontend 0) owns
+    the engine and spawns K-1 attached frontends. enabled=False entry points
+    (e.g. disaggregated MPI workers) never honor the knob.
 
     Never modifies ``llm_args``; a caller that disables multi-frontend mode
     drops ``num_serve_frontends`` itself.
@@ -90,6 +91,7 @@ def _spawn_attached_frontends(
     cancelled: threading.Event | None = None,
     report_failure: Callable[[int, str, str], None] | None = None,
     affinity_sockets: dict[int, socket.socket] | None = None,
+    command: Sequence[str] | None = None,
 ) -> list:
     """Spawn num_frontends - 1 attached serving frontend processes.
 
@@ -109,6 +111,9 @@ def _spawn_attached_frontends(
     bound for it (_frontend_affinity_sockets). Each child inherits its own
     socket; the launcher closes its copy and removes it from the dict.
 
+    command is each child's argument vector; by default the children re-exec
+    this command line. A different program attaches through the same
+    environment and READY pipe.
     """
     from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 
@@ -123,13 +128,47 @@ def _spawn_attached_frontends(
         )
     # Carries the executor HMAC keys; the child deletes it from its env
     # once consumed (GenerationExecutor.create).
-    attach_env = json.dumps(attach_info)
+    child_env = dict(extra_env or {})
+    child_env["TLLM_EXECUTOR_ATTACH_INFO"] = json.dumps(attach_info)
     hide_gpus = _input_processor_runs_without_gpu(llm)
-    child_argv = [sys.executable, *sys.argv]
     if hide_gpus:
-        # The frontend takes the launcher's GPU count instead of counting its own.
-        child_argv += ["--gpus_per_node", str(llm.args.gpus_per_node)]
+        # No CUDA context on top of the sized KV cache.
+        child_env["CUDA_VISIBLE_DEVICES"] = ""
+    if command is None:
+        child_argv = [sys.executable, *sys.argv]
+        if hide_gpus:
+            # The frontend takes the launcher's GPU count instead of counting its own.
+            child_argv += ["--gpus_per_node", str(llm.args.gpus_per_node)]
+    else:
+        child_argv = list(command)
+    return _spawn_frontend_group(
+        num_frontends,
+        extra_env=child_env,
+        cancelled=cancelled,
+        report_failure=report_failure,
+        affinity_sockets=affinity_sockets,
+        command=child_argv,
+    )
 
+
+def _spawn_frontend_group(
+    num_frontends: int,
+    *,
+    extra_env: dict[str, str] | None = None,
+    cancelled: threading.Event | None = None,
+    report_failure: Callable[[int, str, str], None] | None = None,
+    affinity_sockets: dict[int, socket.socket] | None = None,
+    command: Sequence[str] | None = None,
+) -> list:
+    """Spawn num_frontends - 1 frontend processes and wait until each is READY.
+
+    Each child runs ``command`` (by default it re-execs this trtllm-serve
+    command line) with ``extra_env`` and its frontend id
+    (TLLM_EXECUTOR_FRONTEND_ID); what makes it an attached frontend is up to
+    ``extra_env``. Readiness, failure handling and affinity_sockets work as
+    described in _spawn_attached_frontends.
+    """
+    argv = [sys.executable, *sys.argv] if command is None else list(command)
     children, ready_fds = [], []
     try:
         for frontend_id in range(1, num_frontends):
@@ -137,12 +176,8 @@ def _spawn_attached_frontends(
             # make the child's mpi4py try to (re-)join the launcher's job.
             env, _ = split_mpi_env()
             env.update(extra_env or {})
-            env["TLLM_EXECUTOR_ATTACH_INFO"] = attach_env
             env["TLLM_EXECUTOR_FRONTEND_ID"] = str(frontend_id)
             env["TLLM_DISABLE_MPI"] = "1"
-            if hide_gpus:
-                # No CUDA context on top of the sized KV cache.
-                env["CUDA_VISIBLE_DEVICES"] = ""
             read_fd, write_fd = os.pipe()
             ready_fds.append(read_fd)
             env["TLLM_FRONTEND_READY_FD"] = str(write_fd)
@@ -152,7 +187,7 @@ def _spawn_attached_frontends(
                 env["TLLM_FRONTEND_AFFINITY_FD"] = str(affinity_sock.fileno())
                 pass_fds.append(affinity_sock.fileno())
             try:
-                child = subprocess.Popen(child_argv, env=env, pass_fds=pass_fds)  # nosec B603
+                child = subprocess.Popen(argv, env=env, pass_fds=pass_fds)  # nosec B603
             finally:
                 # The child now holds the only write end; its exit before
                 # READY surfaces as EOF on read_fd.
