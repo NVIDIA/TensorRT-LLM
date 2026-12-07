@@ -26,6 +26,7 @@ from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.distributed import AllReduceParams
 from tensorrt_llm._torch.models.modeling_qwen3 import Qwen3Model
 from tensorrt_llm._torch.speculative import SpecMetadata
+from tensorrt_llm.llmapi import EncodeCudaGraphConfig
 from tensorrt_llm.llmapi.llm import EncoderOutput, PromptInputs
 
 from .model_paths import get_model_path
@@ -316,6 +317,57 @@ def test_multi_item_and_single_item_agreement(
                 rtol=1e-2,
                 atol=1e-3,
             )
+
+
+def test_multi_item_cuda_graph_replays_and_falls_back(llm: LLM, monkeypatch: pytest.MonkeyPatch):
+    inputs: list[PromptInputs] = [
+        {"prompt_token_ids": list(range(100, 119)), "multi_item_part_lens": [3, 5, 8]},
+        {"prompt_token_ids": list(range(200, 220)), "multi_item_part_lens": [6, 12]},
+    ]
+    padded_inputs: list[PromptInputs] = [
+        {"prompt_token_ids": list(range(300, 318)), "multi_item_part_lens": [4, 6, 5]},
+        inputs[1],
+    ]
+    config = EncodeCudaGraphConfig(multi_item_sequence_lengths=[[19, 20]], enable_padding=True)
+    with LLM(
+        model=_QWEN3_PATH,
+        encode_only=True,
+        attn_backend="FLASHINFER",
+        max_batch_size=2,
+        max_num_tokens=39,
+        cuda_graph_config=config,
+    ) as graph_llm:
+        replay = torch.cuda.CUDAGraph.replay
+        replays = 0
+
+        def count_replay(graph: torch.cuda.CUDAGraph) -> None:
+            nonlocal replays
+            replays += 1
+            replay(graph)
+
+        monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", count_replay)
+        results = []
+        for prompts, expected_replays in ((inputs, 1), (padded_inputs, 2), (inputs[::-1], 2)):
+            expected = cast(
+                torch.Tensor,
+                llm.encode(prompts, batch_indexed_model_output=False, return_raw_logits=True),
+            )
+            actual = cast(
+                torch.Tensor,
+                graph_llm.encode(
+                    prompts,
+                    batch_indexed_model_output=False,
+                    copy_logits_to_host=False,
+                    return_raw_logits=True,
+                ),
+            )
+            assert replays == expected_replays
+            assert actual.is_cuda
+            results.append((actual, expected))
+
+        # Retain the exact replay's device logits across the next replay of its graph.
+        for actual, expected in results:
+            torch.testing.assert_close(actual.cpu(), expected, rtol=2e-2, atol=0.125)
 
 
 @pytest.mark.parametrize("batch_size", [1])
