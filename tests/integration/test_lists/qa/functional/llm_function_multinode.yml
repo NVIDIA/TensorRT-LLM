@@ -8,7 +8,7 @@ defaults:
     world_size: 16
 
 tests:
-  - case: stress_test/disaggregated/test_multinode.py::test_kimi_k31_pro_1p1d_tep4
+  - case: stress_test/disaggregated/test_multinode.py::test_kimi_k31_pro_1p1d_dep4
     launch:
       mode: per_node
       tasks_per_node: 1

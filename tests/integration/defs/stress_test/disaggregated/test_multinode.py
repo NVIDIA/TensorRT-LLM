@@ -191,7 +191,7 @@ def _worker_config(config: _StressConfig, generation: bool) -> dict[str, object]
         from defs.accuracy.modeling_v2.kimi_k31._common import _K31Target
         from pydantic import BaseModel
 
-        baseline = _K31Target()._llm_kwargs("tep8", 10240, {})
+        baseline = _K31Target()._llm_kwargs("dep16", 10240, {})
         baseline = {
             key: value.model_dump(mode="json", exclude_none=True, exclude_unset=True)
             if isinstance(value, BaseModel)
@@ -204,7 +204,7 @@ def _worker_config(config: _StressConfig, generation: bool) -> dict[str, object]
         raise ValueError(f"Unsupported stress model: {config.model}")
     common = deepcopy(config.worker_config)
     common["kv_cache_config"] = {**baseline["kv_cache_config"], **common["kv_cache_config"]}
-    return deepcopy({**baseline, **common, **overrides})
+    return deepcopy({**baseline, **common, **overrides, "enable_attention_dp": True})
 
 
 def _worker_env(config: _StressConfig) -> dict[str, str]:
@@ -655,10 +655,10 @@ def test_deepseek_v41_flash_1p1d_dep4(disagg_cluster: _Cluster) -> None:
     disagg_cluster.succeeded = True
 
 
-@pytest.mark.timeout(_load_stress_config("test_kimi_k31_pro_1p1d_tep4").test_timeout)
+@pytest.mark.timeout(_load_stress_config("test_kimi_k31_pro_1p1d_dep4").test_timeout)
 @pytest.mark.skip_less_device(4)
 @pytest.mark.skip_less_device_memory(250000)
-def test_kimi_k31_pro_1p1d_tep4(disagg_cluster: _Cluster) -> None:
+def test_kimi_k31_pro_1p1d_dep4(disagg_cluster: _Cluster) -> None:
     """Stress Kimi context and generation workers on separate four-GPU nodes."""
     _run_stress_test(disagg_cluster)
     disagg_cluster.succeeded = True
