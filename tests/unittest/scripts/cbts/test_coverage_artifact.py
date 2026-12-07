@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shlex
 import sqlite3
 import subprocess
@@ -98,11 +99,22 @@ class CoverageArtifactTest(unittest.TestCase):
             irrelevant_conflict_db = _git(repo, "rev-parse", "HEAD")
             _git(repo, "checkout", "pr")
 
+            checkout = Path(temp_dir) / "checkout"
+            _git(repo, "clone", "--depth=1", repo.as_uri(), str(checkout))
+            with (
+                mock.patch.dict(os.environ, {artifact.COVERAGE_GIT_REPO_ENV: repo.as_uri()}),
+                mock.patch.object(artifact, "_run_git", wraps=artifact._run_git) as run_git,
+            ):
+                self.assertEqual(
+                    artifact._patch_apply_status(base, head, clean_db, checkout), "clean"
+                )
+                fetches = [
+                    call.args[0] for call in run_git.call_args_list if call.args[0][0] == "fetch"
+                ]
+                self.assertIn("HEAD:refs/heads/cbts-pr-head", fetches[0])
+                self.assertEqual(fetches[1][-3:], [repo.as_uri(), base, clean_db])
             self.assertEqual(
-                artifact._patch_apply_status(base, head, clean_db, repo, str(repo)), "clean"
-            )
-            self.assertEqual(
-                artifact._patch_apply_status(base, head, conflicting_db, repo, str(repo)),
+                artifact._patch_apply_status(base, head, conflicting_db, checkout, str(repo)),
                 "conflict",
             )
             self.assertEqual(
@@ -110,7 +122,7 @@ class CoverageArtifactTest(unittest.TestCase):
                     base,
                     head,
                     irrelevant_conflict_db,
-                    repo,
+                    checkout,
                     str(repo),
                     ["source.py"],
                 ),
@@ -121,12 +133,17 @@ class CoverageArtifactTest(unittest.TestCase):
                     base,
                     head,
                     irrelevant_conflict_db,
-                    repo,
+                    checkout,
                     str(repo),
                     ["waives.txt"],
                 ),
                 "conflict",
             )
+            with mock.patch.object(artifact, "_fetch_git", side_effect=[True, False]):
+                self.assertEqual(
+                    artifact._patch_apply_status(base, head, clean_db, checkout, str(repo)),
+                    "unknown",
+                )
 
     def test_resolve_pin_cli_prints_upload_plan(self) -> None:
         plan = {
@@ -1471,6 +1488,36 @@ def test_prepare_reads_the_archive_with_the_real_helper(
     assert f"fetch_build_artifact: served-by=aws path={_LAYOUT_PATH}" in captured.err
     assert f"fetch_build_artifact: served-by=aws path={final_layout}" in captured.err
     assert "reader-token-value" not in captured.err
+
+
+@pytest.mark.parametrize("failure", ["timeout", "exit"])
+def test_fetch_failure_reports_progress_without_url_credentials(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], failure: str
+) -> None:
+    source = "https://reader:secret-token@mirror.example/repo.git?token=query-secret"
+    stderr = f"fatal: unable to access '{source}': connection reset".encode()
+    if failure == "timeout":
+        response = mock.patch.object(
+            artifact.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired("git", 120, stderr=stderr),
+        )
+    else:
+        response = mock.patch.object(
+            artifact.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["git"], 128, b"", stderr),
+        )
+    with response as run:
+        assert not artifact._fetch_git(tmp_path, source, ["a" * 40], "base/coverage revisions")
+    assert run.call_args.kwargs["env"]["GIT_TERMINAL_PROMPT"] == "0"
+    log = capsys.readouterr().err
+    assert "base/coverage revisions from mirror.example" in log
+    assert "connection reset" in log
+    assert "fetch base/coverage revisions failed after" in log
+    assert ("timed out after 120s" if failure == "timeout" else "exited 128") in log
+    assert "secret-token" not in log
+    assert "query-secret" not in log
 
 
 if __name__ == "__main__":

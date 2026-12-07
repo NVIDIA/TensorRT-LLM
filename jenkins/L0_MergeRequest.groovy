@@ -1663,12 +1663,13 @@ def _cbtsCoverageAudit(pipeline, globalVars, String residualPath)
         }
 
         withCredentials([
+            gitUsernamePassword(credentialsId: 'svc_tensorrt_gitlab_api_token', gitToolName: 'Default'),
             usernamePassword(
                 credentialsId: 'github-cred-trtllm-ci',
                 usernameVariable: 'NOT_USED_YET',
                 passwordVariable: 'GITHUB_API_TOKEN'),
         ]) {
-            withEnv(artifactEnv) {
+            withEnv(artifactEnv + ["CBTS_COVERAGE_GIT_REPO=${LLM_REPO}"]) {
                 readyJson = sh(
                     script: "cd ${LLM_ROOT} && PYTHONPATH=jenkins/scripts/cbts " +
                             "python3 -m cbts.command coverage selection artifact " +

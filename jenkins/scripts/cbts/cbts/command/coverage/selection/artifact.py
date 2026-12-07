@@ -40,7 +40,9 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from functools import lru_cache
 from pathlib import Path
@@ -71,6 +73,7 @@ COVERAGE_BRANCH = "main"
 GITHUB_TOKEN_ENV = "GITHUB_API_TOKEN"
 # Authoritative source of the main-branch revisions represented by coverage DBs.
 COVERAGE_GIT_REPO = "https://github.com/NVIDIA/TensorRT-LLM.git"
+COVERAGE_GIT_REPO_ENV = "CBTS_COVERAGE_GIT_REPO"
 
 _GITHUB_COMPARE = "https://api.github.com/repos/NVIDIA/TensorRT-LLM/compare"
 _JENKINS_BASE = "https://prod.blsm.nvidia.com/sw-tensorrt-top-1/job/LLM/job/main/job/L0_PostMerge"
@@ -470,6 +473,13 @@ def drift(db_commit: str, base_commit: str) -> tuple[Optional[int], str]:
         return None, "unknown"
 
 
+def _git_stderr_tail(stderr: Optional[bytes]) -> str:
+    """Return bounded Git diagnostics without credentials or query strings in URLs."""
+    detail = (stderr or b"").decode("utf-8", "replace")
+    detail = re.sub(r"https?://[^\s\"'<>]+", "<redacted-url>", detail)
+    return detail[-2048:].strip()
+
+
 def _run_git(
     args: list[str],
     *,
@@ -479,7 +489,7 @@ def _run_git(
     timeout: int = _GIT_TIMEOUT,
 ) -> Optional[subprocess.CompletedProcess[bytes]]:
     try:
-        return subprocess.run(
+        result = subprocess.run(
             ["git", *args],
             cwd=cwd,
             input=input_data,
@@ -489,10 +499,45 @@ def _run_git(
             check=False,
             timeout=timeout,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as error:
         command = args[0] if args else "command"
         print(f"[artifact] git {command} timed out after {timeout}s", file=sys.stderr)
+        if command == "fetch":
+            print(f"[artifact] git fetch stderr: {_git_stderr_tail(error.stderr)}", file=sys.stderr)
         return None
+    if args and args[0] == "fetch" and result.returncode != 0:
+        print(
+            f"[artifact] git fetch exited {result.returncode}: {_git_stderr_tail(result.stderr)}",
+            file=sys.stderr,
+        )
+    return result
+
+
+def _fetch_git(repo: Path, source: str, refspecs: list[str], stage: str) -> bool:
+    """Fetch exact revisions, reporting the source host and elapsed time."""
+    host = urllib.parse.urlsplit(source).hostname or "local"
+    print(f"[artifact] fetching {stage} from {host}: {', '.join(refspecs)}", file=sys.stderr)
+    started = time.monotonic()
+    result = _run_git(
+        [
+            "fetch",
+            "--no-tags",
+            "--depth=1",
+            "--no-recurse-submodules",
+            "--progress",
+            source,
+            *refspecs,
+        ],
+        cwd=repo,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+    )
+    ok = result is not None and result.returncode == 0
+    print(
+        f"[artifact] fetch {stage} {'succeeded' if ok else 'failed'} "
+        f"after {time.monotonic() - started:.1f}s",
+        file=sys.stderr,
+    )
+    return ok
 
 
 def _patch_apply_status(
@@ -505,7 +550,7 @@ def _patch_apply_status(
 ) -> _PatchApplyStatus:
     """Check the relevant paths of a squashed PR commit against the DB revision."""
     repo_source = repo_root.resolve()
-    main_repo = upstream_url or COVERAGE_GIT_REPO
+    main_repo = upstream_url or os.getenv(COVERAGE_GIT_REPO_ENV) or COVERAGE_GIT_REPO
     checked_out_head = _run_git(["rev-parse", "HEAD"], cwd=repo_source)
     if (
         checked_out_head is None
@@ -522,12 +567,8 @@ def _patch_apply_status(
             print("[artifact] could not initialize the patch-check repository", file=sys.stderr)
             return "unknown"
 
-        # The PR head is guaranteed to be the checked-out revision. The base and coverage
-        # commits come from the authoritative upstream repository.
-        fetched_head = _run_git(
-            ["fetch", "--no-tags", "--depth=1", str(repo_source), "HEAD"], cwd=repo
-        )
-        if fetched_head is None or fetched_head.returncode != 0:
+        # Keep a ref to the checked-out PR head for negotiation with the configured mirror.
+        if not _fetch_git(repo, str(repo_source), ["HEAD:refs/heads/cbts-pr-head"], "PR head"):
             print(
                 f"[artifact] could not load PR head {pr_head[:10]} for patch check",
                 file=sys.stderr,
@@ -535,10 +576,7 @@ def _patch_apply_status(
             return "unknown"
 
         revisions = list(dict.fromkeys((pr_base_commit, db_commit)))
-        fetched_revisions = _run_git(
-            ["fetch", "--no-tags", "--depth=1", main_repo, *revisions], cwd=repo
-        )
-        if fetched_revisions is None or fetched_revisions.returncode != 0:
+        if not _fetch_git(repo, main_repo, revisions, "base/coverage revisions"):
             print(
                 "[artifact] could not load the base/coverage revisions for patch check",
                 file=sys.stderr,

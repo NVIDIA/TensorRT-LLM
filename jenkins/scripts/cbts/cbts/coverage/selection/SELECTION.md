@@ -381,6 +381,14 @@ Tier-1-owned files are ignored. This check is independent of whether the DB is o
 to, or newer than the PR base. A residual conflict or an unmeasurable check declines before the
 large DB artifacts are downloaded. If it passes, Tier 2 uses the original forge PR payload.
 
+The temporary check repository retains the locally fetched PR head as a ref so that the
+base/DB fetch can negotiate against it. In CI, `CBTS_COVERAGE_GIT_REPO` names the checkout's
+Git mirror, with the checkout's Git credential bound for the fetch. Outside CI it defaults
+to the public upstream repository. Both revisions are requested by exact SHA. Each fetch
+reports its stage, source host, revisions, and elapsed time; failures include a bounded stderr
+tail with URL credentials and query strings removed. A failed or timed-out fetch remains
+`unknown` and declines Tier 2.
+
 
 ### 8.3 What happens with the result
 
