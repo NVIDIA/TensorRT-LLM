@@ -1353,6 +1353,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         graph binding so the set of runtime views stays in sync across paths.
         """
         self.context_plan = None
+        self.fmha_step_caches.pop("phased.host_max", None)
         self.kv_lens_cuda_runtime = kv_lens_cuda
         self.kv_lens_runtime: torch.Tensor = kv_lens
         self.prompt_lens_cuda_runtime: torch.Tensor = prompt_lens_cuda
@@ -1903,6 +1904,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             self.kv_lens_cuda_runtime = view.sequence_length
             self.kv_lens_runtime = view.host_past_key_value_lengths
             self.prompt_lens_cpu_runtime = view.host_context_lengths
+            self.fmha_step_caches.pop("phased.host_max", None)
             self.kv_cache_block_offsets = view.kv_cache_block_offsets
             # The multi-CTA-KV counter and generation workspace must cover
             # token rows, which can outnumber requests. Use the static row
@@ -1924,6 +1926,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
              self.max_num_requests, self.prompt_lens_cuda_runtime,
              self.host_request_types_runtime, self._num_generations,
              self.max_num_sequences) = saved
+            self.fmha_step_caches.pop("phased.host_max", None)
 
     def _upload_to_device(self, key: str, destination: torch.Tensor,
                           value: torch.Tensor, engine_staging: bool) -> bool:
@@ -2586,6 +2589,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         # of its own without the extra kv tokens, not to self.kv_lens: move it
         # with the others or eager attention launches keep the stale bound.
         self.kv_lens_runtime[:num_real].add_(1)
+        self.fmha_step_caches.pop("phased.host_max", None)
         self.host_total_kv_lens[1] += num_real
 
         if refresh_block_offsets:
@@ -3643,6 +3647,7 @@ def _locality_domain_metadata(metadata, ld_slice, locality_domain_id):
         # Indexed by sequence over the whole batch, so it cannot describe a
         # single domain's rows.
         "block_ids_per_seq": None,
+        "fmha_step_caches": {},
     }
     if metadata.use_spec_decoding:
         # The generation kernels index these by the local generation batch

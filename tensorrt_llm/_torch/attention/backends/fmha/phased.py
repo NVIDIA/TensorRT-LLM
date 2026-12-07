@@ -130,6 +130,34 @@ def _host_max(t: torch.Tensor, start: int, end: int) -> int:
     return int(t[start:end].max())
 
 
+_HOST_MAX_CACHE_KEY = "phased.host_max"
+
+
+def _cached_host_max(
+    metadata: "TrtllmAttentionMetadata", t: torch.Tensor, start: int, end: int
+) -> int:
+    """Per-step cached ``_host_max`` stored in ``metadata.fmha_step_caches``."""
+    if not t.is_cpu:
+        return int(t[start:end].max())
+    step_caches = getattr(metadata, "fmha_step_caches", None)
+    if not isinstance(step_caches, dict):
+        return _host_max(t, start, end)
+    cache = step_caches.get(_HOST_MAX_CACHE_KEY)
+    key = (id(t), start, end)
+    if cache is not None:
+        hit = cache.get(key)
+        if hit is not None and hit[0] is t:
+            return hit[1]
+        if len(cache) >= 8:
+            cache.clear()
+    else:
+        cache = {}
+        step_caches[_HOST_MAX_CACHE_KEY] = cache
+    val = int(t.numpy()[start:end].max())
+    cache[key] = (t, val)
+    return val
+
+
 def _host_sum(t: torch.Tensor, start: int, end: int) -> int:
     """``int(t[start:end].sum())``, read through NumPy for a CPU tensor."""
     if t.is_cpu:
@@ -414,7 +442,9 @@ class PhasedFmha(Fmha):
         token_offset = 0 if is_gen_only else metadata.num_ctx_tokens
         num_seqs = metadata.num_generations
 
-        max_past_kv_len = _host_max(metadata.kv_lens_runtime, seq_offset, seq_offset + num_seqs)
+        max_past_kv_len = _cached_host_max(
+            metadata, metadata.kv_lens_runtime, seq_offset, seq_offset + num_seqs
+        )
         input_seq_length = num_gen_tokens // num_seqs if num_seqs > 0 else 1
 
         params.use_spec_decoding = metadata.is_spec_decoding_enabled and metadata.use_spec_decoding
@@ -517,8 +547,8 @@ class PhasedFmha(Fmha):
                 forward_args,
                 workspace,
                 total_num_blocks,
-                max_q_len=_host_max(host_context_lengths, 0, num_contexts),
-                max_kv_len=_host_max(host_past_key_value_lengths, 0, num_contexts),
+                max_q_len=_cached_host_max(metadata, host_context_lengths, 0, num_contexts),
+                max_kv_len=_cached_host_max(metadata, host_past_key_value_lengths, 0, num_contexts),
                 num_gen_tokens=phase_num_gen_tokens,
             )
             if attn.is_mla_enable:
