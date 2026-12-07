@@ -579,7 +579,10 @@ def test_unsupported_disagg_state_is_reported() -> None:
         types.SimpleNamespace(request_type="context_only", mrope_position_ids_handle={"h": 1}),
     )
     unknown = _request([1], types.SimpleNamespace(request_type="encode_only"))
-    for req in (tail, handles, unknown):
+    embeds = _request(
+        [1, 2], types.SimpleNamespace(request_type="context_only", prompt_embeds=object())
+    )
+    for req in (tail, handles, unknown, embeds):
         assert unsupported_request_reason(req) is not None
         with pytest.raises(DisaggNotSupportedError):
             encode_generation_requests([req])
@@ -3336,6 +3339,28 @@ def test_context_only_handoff_first_gen_logits_populated_in_handle_response() ->
     assert dp.first_gen_logits is not None
     assert len(dp.first_gen_logits) == 1
     assert _flat(dp.first_gen_logits[0]) == pytest.approx([0.25, -0.5, 1.25, 2.0])
+
+
+def test_context_result_takes_prompt_embeds_identity_from_the_request() -> None:
+    """A context-only result decoded from a frame gets its prompt_embeds identity client-side."""
+    import torch
+
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.executor.result import GenerationResultBase
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    _, embeds = build_prompt_embeds([1, 0, 2], torch.ones(1, 4), [False, True, False])
+    identity = embeds.identity_only()
+    smsg = encode_step_responses(
+        [ZmqStepResponse(1061, 1061, result=_context_result())], frame_seq=1
+    )
+    (dec,) = decode_step_frame(smsg, prefer_torch=False)
+    gen_res = GenerationResultBase(1061, SamplingParams(max_tokens=1))
+    gen_res._generation_request = types.SimpleNamespace(prompt_embeds=identity)
+    gen_res._disaggregated_params = DisaggregatedParams(request_type="context_only")
+    gen_res._handle_response(dec)
+    assert gen_res.disaggregated_params.prompt_embeds is identity
 
 
 def test_unranked_single_entry_logprob_dict_preserves_none_rank() -> None:
