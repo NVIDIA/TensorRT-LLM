@@ -35,16 +35,27 @@ def _sparse_topk(result: Any) -> int | None:
     return None
 
 
+def _attended_tokens(length: Any) -> int:
+    """Maximum KV length seen by a forward pass for one completed request.
+
+    A request with ``prompt`` prompt tokens and ``g`` generated tokens processes
+    ``prompt`` tokens during prefill and ``prompt + g - 1`` tokens on its final
+    decode step (the final sampled token is never fed back into attention).
+    When ``g == 0``, prefill still attends over all ``prompt`` tokens.
+    """
+    return max(length.prompt, length.total - 1)
+
+
 def sparse_topk_exceeded(result: Any) -> str:
     """Some request outgrew the TopK budget of top-k sparse attention, so its selection ran.
 
     While every request of a batch is within the budget, the engine skips the indexer and
     selects every key: the dense path. A score measured that way says nothing of the
-    sparse one; one request longer than the budget, its prompt and its output together,
-    shows the selection ran.
+    sparse one; one request whose processed sequence length exceeds the budget (prompt
+    plus generated tokens excluding the final sampled token) shows the selection ran.
 
     Returns:
-        The longest request against the budget, and how many requests were seen.
+        The longest processed request against the budget, and how many requests were seen.
     """
     topk = _sparse_topk(result)
     assert topk is not None, (
@@ -55,12 +66,13 @@ def sparse_topk_exceeded(result: Any) -> str:
     assert lengths, (
         f"no request's length was seen, so whether one outgrew the TopK budget {topk} is unknown"
     )
-    longest = max(lengths, key=lambda n: n.total)
-    assert longest.total > topk, (
-        f"no request outgrew the TopK budget {topk}: the longest was {longest.total} tokens "
-        f"(prompt {longest.prompt}) of {len(lengths)}"
+    longest = max(lengths, key=_attended_tokens)
+    attended = _attended_tokens(longest)
+    assert attended > topk, (
+        f"no request outgrew the TopK budget {topk}: the longest processed length was "
+        f"{attended} tokens (prompt {longest.prompt}, total {longest.total}) of {len(lengths)}"
     )
     return (
-        f"the longest request {longest.total} tokens (prompt {longest.prompt}) > TopK {topk}, "
-        f"of {len(lengths)}"
+        f"the longest request processed {attended} tokens "
+        f"(prompt {longest.prompt}, total {longest.total}) > TopK {topk}, of {len(lengths)}"
     )

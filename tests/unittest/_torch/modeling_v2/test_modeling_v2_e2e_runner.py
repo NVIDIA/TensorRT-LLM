@@ -861,11 +861,31 @@ def test_sparse_topk_exceeded_holds_the_run_to_the_engines_own_budget(tmp_path):
     # The engine's options set the budget.
     options = {"sparse_attention_config": {"algorithm": "dsa", "index_topk": 2048}}
     said = checks.sparse_topk_exceeded(_case_result(*sent, options=options))
-    assert said == "the longest request 9040 tokens (prompt 9000) > TopK 2048, of 3"
+    assert (
+        said
+        == "the longest request processed 9039 tokens (prompt 9000, total 9040) > TopK 2048, of 3"
+    )
     # Else the checkpoint does, at its top level or in its text config.
     (tmp_path / "config.json").write_text('{"text_config": {"index_topk": 16384}}')
     with pytest.raises(AssertionError, match="no request outgrew the TopK budget 16384"):
         checks.sparse_topk_exceeded(_case_result(*sent, model_dir=str(tmp_path)))
+    # The final sampled token is never fed back into attention: 2048 prompt + 1 generated
+    # only prefills 2048 tokens (<= index_topk=2048) and must fail; 2048 + 2 processes 2049
+    # on its second step and 2049 + 0 prefills 2049, so both pass.
+    with pytest.raises(
+        AssertionError,
+        match=r"no request outgrew the TopK budget 2048: the longest processed length was 2048 "
+        r"tokens \(prompt 2048, total 2049\) of 1",
+    ):
+        checks.sparse_topk_exceeded(_case_result(("longbench_v2", [(2048, 1)]), options=options))
+    assert (
+        checks.sparse_topk_exceeded(_case_result(("longbench_v2", [(2048, 2)]), options=options))
+        == "the longest request processed 2049 tokens (prompt 2048, total 2050) > TopK 2048, of 1"
+    )
+    assert (
+        checks.sparse_topk_exceeded(_case_result(("longbench_v2", [(2049, 0)]), options=options))
+        == "the longest request processed 2049 tokens (prompt 2049, total 2049) > TopK 2048, of 1"
+    )
     # With no budget, or no length seen, nothing is shown.
     with pytest.raises(AssertionError, match="no TopK budget"):
         checks.sparse_topk_exceeded(_case_result(*sent))
