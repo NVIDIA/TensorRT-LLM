@@ -1,0 +1,174 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# GLM-5.3-Flash NVFP4 (Glm5NextForConditionalGeneration) on one 4xGB300 tray,
+# served by the sm_10x tp4 ModelingV2 target (`glm_5_3_flash_nvfp4__sm_10x__tp4`,
+# `modeling_v2: require`), on the AgentX agentic trace-replay benchmark.
+#
+# Three Pareto-curve concurrency points on 4xGB300, one server each:
+#   - con1  (low concurrency):    TP4 with MoE TP4 (`moe_tensor_parallel_size: 4`,
+#     `moe_expert_parallel_size: 1`), highest single-user interactivity.
+#   - con16 (medium concurrency): TP4 with MoE EP4 (`moe_tensor_parallel_size: 1`,
+#     `moe_expert_parallel_size: 4`), Pareto knee.
+#   - con32 (high concurrency):   TP4 with MoE EP4 (`moe_tensor_parallel_size: 1`,
+#     `moe_expert_parallel_size: 4`), peak aggregated throughput on the tp4 target.
+#
+# Target-required settings: BF16 latent KV cache (`kv_cache_config.dtype: auto`),
+# 128-token KV blocks, KV pool rebalance disabled, one-model MTP-3 with forced
+# accepted draft tokens pinned to 2.384 (acceptance length 3.384). Per-conversation
+# block reuse (3 turns, KDA snapshot at prompt end) with a 128 GiB/rank host tier
+# and 8 serving front ends with prefix tokenization cache; iteration perf stats are
+# disabled to avoid per-step `cudaMemGetInfo` host stalls.
+metadata:
+  architecture: Glm5NextForConditionalGeneration
+  model_name: glm_5.3_flash_nvfp4
+  precision: fp4
+  model_dir_name: GLM-5.3-Flash-NVFP4
+  supported_gpus:
+  - GB300
+  benchmark_type: agentx
+hardware:
+  gpus_per_node: 4
+server_configs:
+- name: glm53_flash_nvfp4_mv2_tp4_mtp3_con1_agentx
+  model_name: glm_5.3_flash_nvfp4
+  gpus: 4
+  server_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1
+    NCCL_GRAPH_MIXING_SUPPORT=0 OMP_NUM_THREADS=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+    TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.384
+  modeling_v2: require
+  tensor_parallel_size: 4
+  moe_tensor_parallel_size: 4
+  moe_expert_parallel_size: 1
+  pipeline_parallel_size: 1
+  max_batch_size: 32
+  max_num_tokens: 8192
+  max_seq_len: 996595
+  trust_remote_code: true
+  enable_attention_dp: false
+  enable_chunked_prefill: true
+  disable_overlap_scheduler: false
+  disable_mm_encoder: true
+  print_iter_log: false
+  enable_iter_perf_stats: false
+  stream_interval: 20
+  num_postprocess_workers: 4
+  num_serve_frontends: 8
+  enable_tokenization_cache: true
+  scheduler_config:
+    capacity_scheduler_policy: MAX_UTILIZATION
+  cuda_graph_config:
+    enable_padding: true
+    batch_sizes: &id001 [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+      18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
+  kv_cache_config: &id002
+    use_kv_cache_manager_v2: true
+    dtype: auto
+    tokens_per_block: 128
+    enable_kv_pool_rebalance: false
+    enable_block_reuse: true
+    free_gpu_memory_fraction: 0.9
+    avg_seq_len: 200000
+    event_buffer_max_size: 0
+    block_reuse_config:
+      policy: per_conversation
+      max_num_turns: 3
+    mamba_state_config:
+      additional_snapshot_offsets_from_end: [0]
+    host_cache_size: 137438953472
+  speculative_config: &id003
+    decoding_type: MTP
+    max_draft_len: 3
+  client_configs:
+  - name: con1_agentx
+    concurrency: 1
+    iterations: 1
+    backend: openai
+    streaming: true
+    benchmark_client: agentx
+    dataset_file: semianalysis_cc_traces_weka_062126
+    client_env_var: AGENTX_MAX_CTX=996579 AGENTX_DURATION=3600 AGENTX_WARMUP_PER_LANE=3 AGENTX_TIMEOUT_GRACE=5400
+
+- name: glm53_flash_nvfp4_mv2_tep4_mtp3_con16_agentx
+  model_name: glm_5.3_flash_nvfp4
+  gpus: 4
+  server_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1
+    NCCL_GRAPH_MIXING_SUPPORT=0 OMP_NUM_THREADS=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+    TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.384
+  modeling_v2: require
+  tensor_parallel_size: 4
+  moe_tensor_parallel_size: 1
+  moe_expert_parallel_size: 4
+  pipeline_parallel_size: 1
+  max_batch_size: 32
+  max_num_tokens: 8192
+  max_seq_len: 996595
+  trust_remote_code: true
+  enable_attention_dp: false
+  enable_chunked_prefill: true
+  disable_overlap_scheduler: false
+  disable_mm_encoder: true
+  print_iter_log: false
+  enable_iter_perf_stats: false
+  stream_interval: 20
+  num_postprocess_workers: 4
+  num_serve_frontends: 8
+  enable_tokenization_cache: true
+  scheduler_config:
+    capacity_scheduler_policy: MAX_UTILIZATION
+  cuda_graph_config:
+    enable_padding: true
+    batch_sizes: *id001
+  kv_cache_config: *id002
+  speculative_config: *id003
+  client_configs:
+  - name: con16_agentx
+    concurrency: 16
+    iterations: 1
+    backend: openai
+    streaming: true
+    benchmark_client: agentx
+    dataset_file: semianalysis_cc_traces_weka_062126
+    client_env_var: AGENTX_MAX_CTX=996579 AGENTX_DURATION=3600 AGENTX_WARMUP_PER_LANE=3 AGENTX_TIMEOUT_GRACE=5400
+
+- name: glm53_flash_nvfp4_mv2_tep4_mtp3_con32_agentx
+  model_name: glm_5.3_flash_nvfp4
+  gpus: 4
+  server_env_var: TLLM_LOG_LEVEL=INFO TRTLLM_SERVER_DISABLE_GC=1 TRTLLM_WORKER_DISABLE_GC=1
+    NCCL_GRAPH_MIXING_SUPPORT=0 OMP_NUM_THREADS=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+    TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=2.384
+  modeling_v2: require
+  tensor_parallel_size: 4
+  moe_tensor_parallel_size: 1
+  moe_expert_parallel_size: 4
+  pipeline_parallel_size: 1
+  max_batch_size: 32
+  max_num_tokens: 8192
+  max_seq_len: 996595
+  trust_remote_code: true
+  enable_attention_dp: false
+  enable_chunked_prefill: true
+  disable_overlap_scheduler: false
+  disable_mm_encoder: true
+  print_iter_log: false
+  enable_iter_perf_stats: false
+  stream_interval: 20
+  num_postprocess_workers: 4
+  num_serve_frontends: 8
+  enable_tokenization_cache: true
+  scheduler_config:
+    capacity_scheduler_policy: MAX_UTILIZATION
+  cuda_graph_config:
+    enable_padding: true
+    batch_sizes: *id001
+  kv_cache_config: *id002
+  speculative_config: *id003
+  client_configs:
+  - name: con32_agentx
+    concurrency: 32
+    iterations: 1
+    backend: openai
+    streaming: true
+    benchmark_client: agentx
+    dataset_file: semianalysis_cc_traces_weka_062126
+    client_env_var: AGENTX_MAX_CTX=996579 AGENTX_DURATION=3600 AGENTX_WARMUP_PER_LANE=3 AGENTX_TIMEOUT_GRACE=5400

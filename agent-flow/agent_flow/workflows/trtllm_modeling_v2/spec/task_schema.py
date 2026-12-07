@@ -638,10 +638,6 @@ def _text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def _strings(value: Any) -> bool:
-    return isinstance(value, list) and all(isinstance(v, str) for v in value)
-
-
 def _nonempty_strings(value: Any) -> bool:
     return isinstance(value, list) and all(_text(v) for v in value)
 
@@ -649,7 +645,6 @@ def _nonempty_strings(value: Any) -> bool:
 _FLAG = (lambda v: isinstance(v, bool), "must be true or false")
 _TEXT = (_text, "must be a non-empty string")
 _POS_INT = (_positive_int, "must be an integer >= 1")
-_STRINGS = (_strings, "must be a list of strings")
 _NONEMPTY_STRINGS = (_nonempty_strings, "must be a list of non-empty strings")
 
 
