@@ -2739,8 +2739,10 @@ if IS_MEGAMOE_OP_AVAILABLE:
         shared_live_row_word: Optional[torch.Tensor] = None
         shared_live_rows: Optional[int] = None
 
-    # Monotonic per-workspace launch counter so borrowed combine-plane views fail loud if a newer
-    # MegaMoE launch overwrites the workspace before the consumer folds or finalizes them.
+    # Monotonic launch sequence and active-borrowed workspace map so borrowed combine-plane views
+    # fail loud if a newer MegaMoE launch overwrites either workspace, with zero dict traffic on
+    # regular launches when no borrowed plane is live.
+    _MEGAMOE_LAUNCH_SEQ: int = 0
     _MEGAMOE_LAUNCH_EPOCH: dict[int, int] = {}
     # Initialized lazily so CPU-only AST-sliced unit tests can exec host definitions without
     # injecting ``contextvars`` / ``contextlib`` into their stub module globals.
@@ -3949,13 +3951,13 @@ if IS_MEGAMOE_OP_AVAILABLE:
             ):
                 compiled = self._eager_compiled(launch_cache_key, launch_kernel, runtime_kwargs)
             compiled(**runtime_kwargs)
-            shared_ws_ptr = int(shared_workspace.data_ptr())
-            local_ws_ptr = int(local_workspace.data_ptr())
-            shared_epoch = _MEGAMOE_LAUNCH_EPOCH.get(shared_ws_ptr, 0) + 1
-            local_epoch = _MEGAMOE_LAUNCH_EPOCH.get(local_ws_ptr, 0) + 1
-            _MEGAMOE_LAUNCH_EPOCH[shared_ws_ptr] = shared_epoch
-            _MEGAMOE_LAUNCH_EPOCH[local_ws_ptr] = local_epoch
             if skip_reduce and unreduced_slot is not None:
+                global _MEGAMOE_LAUNCH_SEQ
+                _MEGAMOE_LAUNCH_SEQ += 1
+                epoch = _MEGAMOE_LAUNCH_SEQ
+                local_ws_ptr, shared_ws_ptr = _fkey[0], _fkey[1]
+                _MEGAMOE_LAUNCH_EPOCH[shared_ws_ptr] = epoch
+                _MEGAMOE_LAUNCH_EPOCH[local_ws_ptr] = epoch
                 region = launch_kernel.topk_reduce_input_region()
                 rows = int(combine_output.shape[0])
                 off = int(region["byte_offset"])
@@ -4004,17 +4006,17 @@ if IS_MEGAMOE_OP_AVAILABLE:
                     topk_score=scores_view,
                     shared_output=shared_out,
                     is_live=(
-                        lambda _sp=shared_ws_ptr,
-                        _se=shared_epoch,
-                        _lp=local_ws_ptr,
-                        _le=local_epoch: (
-                            _MEGAMOE_LAUNCH_EPOCH.get(_sp, 0) == _se
-                            and _MEGAMOE_LAUNCH_EPOCH.get(_lp, 0) == _le
+                        lambda _sp=shared_ws_ptr, _lp=local_ws_ptr, _ep=epoch: (
+                            _MEGAMOE_LAUNCH_EPOCH.get(_sp) == _ep
+                            and _MEGAMOE_LAUNCH_EPOCH.get(_lp) == _ep
                         )
                     ),
                     shared_live_row_word=shared_live_word,
                     shared_live_rows=shared_live_rows,
                 )
+            elif _MEGAMOE_LAUNCH_EPOCH:
+                _MEGAMOE_LAUNCH_EPOCH.pop(_fkey[0], None)
+                _MEGAMOE_LAUNCH_EPOCH.pop(_fkey[1], None)
             return combine_output
 
         def _eager_compiled(self, cache_key: Tuple, kernel: Any, runtime_kwargs: dict) -> Any:

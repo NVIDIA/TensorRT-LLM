@@ -307,9 +307,7 @@ class MoeSharedAdd:
         return self.shared.shape
 
     def finalize(self) -> torch.Tensor:
-        return (self.shared.float() + self.routed.reshape_as(self.shared).float()).to(
-            self.shared.dtype
-        )
+        return self.shared + self.routed.reshape_as(self.shared)
 
 
 @dataclass
