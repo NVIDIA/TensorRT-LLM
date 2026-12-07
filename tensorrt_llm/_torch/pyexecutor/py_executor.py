@@ -15149,7 +15149,12 @@ class PyExecutor:
             # The shutdown wake can reach a waiter before the loop records its
             # error, or before a fatal error's responses are published.
             read_error=lambda: self.execution_error,
-            mark_error_delivered=self._event_loop_error_delivered.set)
+            mark_error_delivered=self._mark_loop_error_delivered)
+
+    def _mark_loop_error_delivered(self) -> None:
+        # The mark lets the rank-crash kill stand down, so only the loop's recorded error may set it.
+        if self._event_loop_error is not None:
+            self._event_loop_error_delivered.set()
 
     def _terminate_requests(
             self, requests_to_terminate: Iterable[LlmRequest]) -> None:

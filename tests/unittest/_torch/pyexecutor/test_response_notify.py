@@ -84,6 +84,7 @@ def _executor(attention_dp=False, gathered=None, stage=False, rank=0, gather_all
         "_flush_staged_responses",
         "_handle_special_queue_items",
         "_await_single_response",
+        "_mark_loop_error_delivered",
     ):
         setattr(executor, name, MethodType(getattr(PyExecutor, name), executor))
     return executor
@@ -262,7 +263,7 @@ def _encoder(rank=0):
         _fatal_error=None,
         _event_loop_error_delivered=threading.Event(),
     )
-    for name in ("_receive", "_fail", "_await_single"):
+    for name in ("_receive", "_fail", "_await_single", "_mark_loop_error_delivered"):
         setattr(executor, name, MethodType(getattr(ScheduledEncoderExecutor, name), executor))
     return executor
 
@@ -359,8 +360,10 @@ def _sleeping_executor_waiter(executor, wait):
 
 def test_a_device_failure_reaches_an_encoder_waiter_that_the_shutdown_wakes_first():
     """The completion thread records a device error and queues a shutdown request. The loop's wake
-    reaches a waiter before the loop records that error; the waiter raises it, not a generic shutdown.
-    Fail-before: the waiter read only the loop's recorded error, which was not set yet."""
+    reaches a waiter before the loop records that error; the waiter raises it, not a generic shutdown,
+    and leaves the delivery mark clear, since the loop's crash has not been recorded yet.
+    Fail-before: the waiter raised a generic shutdown, as it read only the loop's recorded error; once it
+    read the device error, it also marked it delivered."""
     executor = _encoder()
     executor._completion_error = RuntimeError("the device was lost")
     thread, raised = _sleeping_executor_waiter(executor, executor._await_single)
@@ -368,13 +371,15 @@ def test_a_device_failure_reaches_an_encoder_waiter_that_the_shutdown_wakes_firs
     executor._receive()
     thread.join(timeout=5)
     assert raised == ["Event loop terminated with error: the device was lost"]
-    assert executor._event_loop_error_delivered.is_set()
+    assert not executor._event_loop_error_delivered.is_set()
 
 
 def test_a_fatal_error_reaches_an_encoder_waiter_that_the_shutdown_wakes_first(monkeypatch):
     """A fatal error wakes the encoder executor's waiters before its error responses are published. A
-    waiter whose response is not stored yet raises the fatal error, not a generic shutdown.
-    Fail-before: the waiter read only the loop's recorded error, which a fatal error does not set."""
+    waiter whose response is not stored yet raises the fatal error, not a generic shutdown, and leaves
+    the delivery mark clear: with several ranks the loop raises next, and its rank-crash kill must fire.
+    Fail-before: the waiter raised a generic shutdown, as it read only the loop's recorded error; once it
+    read the fatal error, it also marked it delivered."""
     from tensorrt_llm._torch.pyexecutor import scheduled_encoder_executor
 
     monkeypatch.setattr(scheduled_encoder_executor, "drain_queued_items", lambda *queues: [])
@@ -383,13 +388,33 @@ def test_a_fatal_error_reaches_an_encoder_waiter_that_the_shutdown_wakes_first(m
     executor._fail([], RuntimeError("the device was lost"))
     thread.join(timeout=5)
     assert raised == ["Event loop terminated with error: the device was lost"]
+    assert not executor._event_loop_error_delivered.is_set()
+
+
+def test_an_encoder_waiter_marks_the_loops_recorded_error_delivered():
+    """The loop recorded its crash before the wake. The waiter raises that error and marks it
+    delivered, which lets the rank-crash kill stand down."""
+    executor = _encoder()
+    executor._completion_error = RuntimeError("the device was lost")
+    executor._event_loop_error = RuntimeError("A forward failed on the device: the device was lost")
+    thread, raised = _sleeping_executor_waiter(executor, executor._await_single)
+    # The wake the loop's cleanup makes after it records the crash.
+    with executor._response_channel.response_cv:
+        executor.is_shutdown = True
+        executor._response_channel.response_cv.notify_all()
+    thread.join(timeout=5)
+    assert raised == [
+        "Event loop terminated with error: A forward failed on the device: the device was lost"
+    ]
     assert executor._event_loop_error_delivered.is_set()
 
 
 def test_a_fatal_error_reaches_a_waiter_that_the_shutdown_wakes_first():
     """A fatal error wakes the response waiters before its error responses are published. A waiter
-    whose response is not stored yet raises the fatal error, not a generic shutdown.
-    Fail-before: the waiter read only the loop's recorded error, which a fatal error does not set."""
+    whose response is not stored yet raises the fatal error, not a generic shutdown, and leaves the
+    delivery mark clear: a crash after a fatal error is what the rank-crash kill exists for.
+    Fail-before: the waiter raised a generic shutdown, as it read only the loop's recorded error; once it
+    read the fatal error, it also marked it delivered."""
     executor = _executor()
     thread, raised = _sleeping_executor_waiter(executor, executor._await_single_response)
     executor._fatal_error = RuntimeError("Fatal error: the device was lost")
@@ -399,4 +424,20 @@ def test_a_fatal_error_reaches_a_waiter_that_the_shutdown_wakes_first():
         executor._response_channel.response_cv.notify_all()
     thread.join(timeout=5)
     assert raised == ["Event loop terminated with error: Fatal error: the device was lost"]
+    assert not executor._event_loop_error_delivered.is_set()
+
+
+def test_a_waiter_marks_the_loops_recorded_error_delivered():
+    """The loop recorded its crash, after a fatal error, before the wake. The waiter raises the
+    loop's error and marks it delivered, which lets the rank-crash kill stand down."""
+    executor = _executor()
+    thread, raised = _sleeping_executor_waiter(executor, executor._await_single_response)
+    executor._fatal_error = RuntimeError("Fatal error: the device was lost")
+    executor._event_loop_error = RuntimeError("the loop crashed")
+    # The wake the loop's cleanup makes after it records the crash.
+    with executor._response_channel.response_cv:
+        executor.is_shutdown = True
+        executor._response_channel.response_cv.notify_all()
+    thread.join(timeout=5)
+    assert raised == ["Event loop terminated with error: the loop crashed"]
     assert executor._event_loop_error_delivered.is_set()
