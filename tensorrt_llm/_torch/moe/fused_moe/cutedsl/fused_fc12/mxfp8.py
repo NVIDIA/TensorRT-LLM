@@ -156,6 +156,7 @@ class TrtllmCutedslFusedFc12Mxfp8Impl(CuteDslLocalityDomainMixin, MoEImplBase):
         identity=MoEImplId(PROVIDER_TRTLLM, TECHNIQUE_CUTEDSL, KERNEL_FUSED_FC12, "mxfp8"),
         scheduler_kind=MoESchedulerKind.EXTERNAL_COMM,
         capabilities=MoEStaticCapability(
+            supports_graph_padding_trim=True,
             supports_apply_router_weight_on_input=True,
         ),
         # The persistent FC2 tiles wait on FC1 tiles of the same grid.

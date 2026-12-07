@@ -74,7 +74,7 @@ def _admission_executor(
     for name in (
         "_get_request_admission_capacity",
         "_pop_from_waiting_queue",
-        "_cancel_queued_context_requests",
+        "_cancel_queued_requests",
     ):
         setattr(executor, name, MethodType(getattr(PyExecutor, name), executor))
     return executor
