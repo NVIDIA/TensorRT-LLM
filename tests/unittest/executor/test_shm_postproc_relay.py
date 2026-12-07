@@ -39,7 +39,12 @@ from tensorrt_llm.executor.shm_postproc_relay import (
     is_shm_postproc_relay_enabled,
     load_shm_ring,
 )
-from tensorrt_llm.executor.utils import ErrorResponse, PostprocWorkerConfig, WorkerCommIpcAddrs
+from tensorrt_llm.executor.utils import (
+    ErrorResponse,
+    PostprocWorkerConfig,
+    WorkerCommIpcAddrs,
+    namespace_client_id,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -59,8 +64,8 @@ def _recv(q: ZeroMqQueue, stop) -> list[object]:
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="POSIX SHM ring is Linux-only")
-def test_shm_ring_wrap_timeout_and_gc_unlink() -> None:
-    """Verify ring wrap-around, single-deadline timeout, non-blocking push, and GC unlink."""
+def test_shm_ring_wrap_timeout_eexist_and_gc_unlink() -> None:
+    """Verify wrap-around, EEXIST safety, oversized check, timeout, max_bytes, GC unlink."""
     ext = load_shm_ring()
     assert ext is not None, "bindings.internal.shm_ring must be compiled into bindings"
     cap, pid = 1024 * 1024, os.getpid()
@@ -69,10 +74,17 @@ def test_shm_ring_wrap_timeout_and_gc_unlink() -> None:
             ext.ShmRing(*bad)
 
     shm = f"/trtllm_wrap_{pid}_{secrets.token_hex(4)}"
-    w, r = ext.ShmRing(shm, cap), ext.ShmRing(shm, 0)
-    assert (Path("/dev/shm") / shm.lstrip("/")).exists()
+    w = ext.ShmRing(shm, cap)
+    shm_p = Path("/dev/shm") / shm.lstrip("/")
+    with pytest.raises(RuntimeError):
+        ext.ShmRing(shm, cap)
+    assert shm_p.exists()
+    r = ext.ShmRing(shm, 0)
     r.unlink_shm()
-    assert not (Path("/dev/shm") / shm.lstrip("/")).exists()
+    assert not shm_p.exists()
+    with pytest.raises(ValueError):
+        w.push_frame(0, 1, b"x" * cap, 1, 100)
+
     payloads = [bytes([(i * 37 + j) & 0xFF for j in range(600 * 1024)]) for i in range(5)]
     rx: list[tuple[int, int, int, bytes]] = []
     stop, done = threading.Event(), threading.Event()
@@ -80,7 +92,7 @@ def test_shm_ring_wrap_timeout_and_gc_unlink() -> None:
     def _drain() -> None:
         try:
             while len(rx) < len(payloads) and not stop.is_set():
-                rx.extend(r.pop_batch(8, 50))
+                rx.extend(r.pop_batch(8, 50, 2 * 1024 * 1024))
         finally:
             done.set()
 
@@ -98,59 +110,76 @@ def test_shm_ring_wrap_timeout_and_gc_unlink() -> None:
         assert not t.is_alive() and w.is_reader_closed() and not w.push_frame(0, 1, b"x", 0, 200)
         w.close(True)
 
-    exp, gc_name = (
-        f"/trtllm_e_{pid}_{secrets.token_hex(4)}",
-        f"/trtllm_g_{pid}_{secrets.token_hex(4)}",
-    )
+    exp, gc_n = f"/trtllm_e_{pid}_{secrets.token_hex(4)}", f"/trtllm_g_{pid}_{secrets.token_hex(4)}"
     ew, er = ext.ShmRing(exp, cap), ext.ShmRing(exp, 0)
     ew.unlink_shm()
     try:
-        assert ew.push_frame(0, 1, b"a" * (700 * 1024), 1, 200)
-        for timeout_ms, limit_s in ((0, 0.5), (60, 2.0)):
+        for i in range(3):
+            assert ew.push_frame(0, 1, b"a" * (250 * 1024), i + 1, 200)
+        assert len(er.pop_batch(8, 50, 300 * 1024)) == 2 and len(er.pop_batch(8, 50)) == 1
+        assert ew.push_frame(0, 1, b"a" * (700 * 1024), 4, 200)
+        for timeout_ms, lo_s, hi_s in ((0, 0.0, 0.5), (60, 0.04, 2.0)):
             t0 = time.monotonic()
-            assert not ew.push_frame(0, 1, b"b" * (600 * 1024), 2, timeout_ms)
-            assert time.monotonic() - t0 < limit_s
+            assert not ew.push_frame(0, 1, b"b" * (600 * 1024), 5, timeout_ms)
+            assert lo_s <= time.monotonic() - t0 < hi_s
+        # Concurrent close() must wake a blocked push_frame immediately without crashing
+        out_p: list[object] = []
+        th = threading.Thread(
+            target=lambda: out_p.append(ew.push_frame(0, 1, b"b" * (600 * 1024), 6, 5000))
+        )
+        th.start()
+        time.sleep(0.05)
+        ew.close(True)
+        th.join(timeout=2.0)
+        assert not th.is_alive() and out_p == [False]
     finally:
         er.close(False)
         ew.close(True)
 
-    orphan = ext.ShmRing(gc_name, cap)
-    assert (Path("/dev/shm") / gc_name.lstrip("/")).exists()
+    orphan = ext.ShmRing(gc_n, cap)
+    gc_p = Path("/dev/shm") / gc_n.lstrip("/")
+    assert gc_p.exists()
     del orphan
     gc.collect()
-    assert not (Path("/dev/shm") / gc_name.lstrip("/")).exists()
+    assert not gc_p.exists()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="POSIX SHM relay is Linux-only")
 def test_shm_relay_e2e_sigkill_and_fault_isolation() -> None:
-    """Verify E2E delivery, SIGKILL cleanup, slow-lane recovery, and single-lane fault isolation."""
+    """Verify E2E, refcounted close, lagged-ack fault isolation, multi-frontend errors, SIGKILL."""
     r1 = ShmPostprocRelay(2, 4, socket_sndhwm=1, lane_stall_timeout_s=3.0)
     c0, c1 = _open_rx(r1.proxy_queues[0].address, "s0"), _open_rx(r1.proxy_queues[1].address, "s1")
     try:
-        assert (
-            not (Path("/dev/shm") / r1.shm_name.lstrip("/")).exists() and r1.child_pid is not None
-        )
+        assert not (Path("/dev/shm") / r1.shm_name.lstrip("/")).exists() and r1.child_pid
         burst = [f"slow_{i}_" + ("x" * 16384) for i in range(40)]
         for i, item in enumerate(burst):
             r1.proxy_queues[0].put([item])
             if i < 10:
                 r1.proxy_queues[1].put([f"fast_{i}"])
-        for q in r1.proxy_queues:
-            q.put(None)
+        r1.proxy_queues[0].put(None)
+        r1.proxy_queues[0].close()
+        r1.proxy_queues[1].put(None)
         assert _recv(c1, lambda xs: None in xs) == [f"fast_{i}" for i in range(10)] + [None]
         assert _recv(c0, lambda xs: None in xs) == burst + [None] and not r1.faulted_lanes
     finally:
         for obj in (c0, c1, r1):
             obj.close()
 
-    pull = ZeroMqQueue(is_server=True, socket_type=zmq.PULL, name="fault_proxy_pull")
-    pull.setup_lazily()
-    r2 = ShmPostprocRelay(
-        2, 4, proxy_result_addrs=[pull.address], socket_sndhwm=1, lane_stall_timeout_s=0.2
-    )
+    pulls = [ZeroMqQueue(is_server=True, socket_type=zmq.PULL, name=f"fp_{i}") for i in range(2)]
+    for p in pulls:
+        p.setup_lazily()
+    addrs = [p.address for p in pulls]
+    r2 = ShmPostprocRelay(2, 4, proxy_result_addrs=addrs, socket_sndhwm=2, lane_stall_timeout_s=0.2)
     rx1 = _open_rx(r2.proxy_queues[1].address, "healthy_1")
     try:
-        aborted, res, id_map = [], {2: object(), 1: object()}, {2: 102, 1: 101}
+        cid_f1, z32 = namespace_client_id(1, 8), b"z" * 32768
+        aborted: list[int] = []
+        res = {
+            2: object(),
+            1: object(),
+            cid_f1: SimpleNamespace(_params_transmitted=True, _streaming=False),
+        }
+        id_map = {2: 102, 1: 101, cid_f1: 108}
         w = SimpleNamespace(
             enable_postprocess_parallel=True,
             postproc_config=SimpleNamespace(num_postprocess_workers=2),
@@ -164,19 +193,23 @@ def test_shm_relay_e2e_sigkill_and_fault_isolation() -> None:
             abort_request=aborted.append,
             _pop_result=lambda c: (res.pop(c, None), id_map.pop(c, None)),
         )
+        r2.proxy_queues[0].put(
+            [SimpleNamespace(rsp=SimpleNamespace(client_id=6, request_id=106), d=z32)]
+        )
         for i in range(25):
             c = 2 if i % 2 == 0 else 4
-            rsp = SimpleNamespace(client_id=c, request_id=100 + c)
-            r2.proxy_queues[0].put([SimpleNamespace(rsp=rsp, d=b"z" * 32768)])
+            r2.proxy_queues[0].put(
+                [SimpleNamespace(rsp=SimpleNamespace(client_id=c, request_id=100 + c), d=z32)]
+            )
             r2.proxy_queues[1].put([f"ok_{i}"])
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and 0 not in r2.faulted_lanes:
+        dl = time.monotonic() + 5.0
+        while time.monotonic() < dl and 0 not in r2.faulted_lanes:
             time.sleep(0.01)
         assert 0 in r2.faulted_lanes and 1 not in r2.faulted_lanes and r2._res.proc.poll() is None
-        AwaitResponseHelper(w).handle_for_ipc_batched([])
-        errs = pull.get(timeout=5.0)
-        assert {e.client_id for e in errs} == {2, 4} and all(type(e) is ErrorResponse for e in errs)
-        assert aborted == [2] and 1 in res
+        AwaitResponseHelper(w).handle_for_ipc_batched([ErrorResponse(cid_f1, "x", 108)])
+        e0, e1 = pulls[0].get(timeout=5.0), pulls[1].get(timeout=5.0)
+        assert {e.client_id for e in e0} == {2, 4, 6} and {e.client_id for e in e1} == {cid_f1}
+        assert all(type(e) is ErrorResponse for e in (*e0, *e1)) and aborted == [2] and 1 in res
         with pytest.raises(RelayLaneFaultError, match="lane 0"):
             r2.send_generic(0, "more")
         r2.proxy_queues[1].put(["after_fault"])
@@ -188,13 +221,13 @@ def test_shm_relay_e2e_sigkill_and_fault_isolation() -> None:
         with pytest.raises(RuntimeError, match="exited unexpectedly"):
             r2.send_generic(1, "after-kill")
     finally:
-        for obj in (rx1, r2, pull):
+        for obj in (rx1, r2, *pulls):
             obj.close()
         assert not (Path("/dev/shm") / r2.shm_name.lstrip("/")).exists()
 
 
-def test_opt_in_default_off_and_worker_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Relay is default-OFF; when opted in, worker_main cleans up pool and relay on init error."""
+def test_opt_in_default_off_fallback_and_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Relay is default-OFF, falls back on init error, and cleans up pool/relay on failure."""
     from tensorrt_llm.executor import worker as wm
 
     for k in ("TRTLLM_SHM_POSTPROC_RELAY", "TRTLLM_SHM_POSTPROC_RELAY_CAPACITY_MB"):
@@ -210,7 +243,8 @@ def test_opt_in_default_off_and_worker_cleanup(monkeypatch: pytest.MonkeyPatch) 
     addr = ("ipc:///tmp/fake", b"k" * 32)
     comm = SimpleNamespace(barrier=lambda: None, allgather=lambda x: [x])
     ipc = SimpleNamespace(address=addr, notify_with_retry=lambda _: True)
-    for on, exp_r, exp_f, exp_q in ((False, 0, 2, []), (True, 1, 0, [0, 1])):
+    cases = ((False, False, 0, 2, []), (True, True, 1, 2, []), (True, False, 1, 0, [0, 1]))
+    for on, fail_init, exp_r, exp_f, exp_q in cases:
         pool_m, relay_m, fused_m, term = MagicMock(), MagicMock(), MagicMock(), MagicMock()
         pool_m.return_value._processes = {i: SimpleNamespace(terminate=term) for i in range(2)}
         quits: list[int] = []
@@ -219,8 +253,12 @@ def test_opt_in_default_off_and_worker_cleanup(monkeypatch: pytest.MonkeyPatch) 
             proxy_queues=[SimpleNamespace(address=addr)] * 2,
             send_quit=lambda w, q=quits: (q.append(w), w == 0)[1],
             close=MagicMock(),
+            mark_lane_faulted=MagicMock(),
         )
-        relay_m.return_value = r_inst
+        if fail_init:
+            relay_m.side_effect = RuntimeError("no shm")
+        else:
+            relay_m.return_value = r_inst
         fused_m.return_value = SimpleNamespace(address=addr, put=MagicMock())
         with monkeypatch.context() as mp:
             if on:
@@ -242,5 +280,5 @@ def test_opt_in_default_off_and_worker_cleanup(monkeypatch: pytest.MonkeyPatch) 
                 worker_cls=lambda **_: (_ for _ in ()).throw(RuntimeError("init fail")),
             )
         assert relay_m.call_count == exp_r and fused_m.call_count == exp_f and quits == exp_q
-        assert r_inst.close.call_count == exp_r and term.call_count == 2
+        assert r_inst.close.call_count == (0 if fail_init else exp_r) and term.call_count == 2
         pool_m.return_value.shutdown.assert_called_once_with(wait=False, cancel_futures=True)

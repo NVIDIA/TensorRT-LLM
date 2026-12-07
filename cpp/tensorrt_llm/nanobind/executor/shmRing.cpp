@@ -32,9 +32,10 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
+#include <optional>
 #include <stdexcept>
 #include <string>
-#include <vector>
 
 #if defined(__linux__)
 #include <fcntl.h>
@@ -58,12 +59,15 @@ constexpr auto kAcq = std::memory_order_acquire, kRel = std::memory_order_releas
 
 struct alignas(64) ShmHeader
 {
-    uint32_t magic, version;
-    uint64_t dataCap;
-    alignas(64) std::atomic<uint64_t> writePos, readPos;
-    alignas(64) std::atomic<uint32_t> notifySeq, spaceSeq, writerWaiting, closed, readerClosed;
-    alignas(64) std::atomic<uint64_t> faultedMask;
-    alignas(64) std::atomic<uint64_t> laneAckSeq[kMaxLanes];
+    std::atomic<uint32_t> magic{0U};
+    uint32_t version{0U};
+    uint64_t dataCap{0U};
+    alignas(64) std::atomic<uint64_t> writePos{0U};
+    alignas(64) std::atomic<uint64_t> readPos{0U};
+    alignas(64) std::atomic<uint32_t> notifySeq{0U}, readerWaiting{0U}, closed{0U};
+    alignas(64) std::atomic<uint32_t> spaceSeq{0U}, writerWaiting{0U}, readerClosed{0U};
+    alignas(64) std::atomic<uint64_t> faultedMask{0U};
+    alignas(64) std::atomic<uint64_t> laneAckSeq[kMaxLanes]{};
 };
 
 static_assert(sizeof(ShmHeader) <= kHeaderBytes, "ShmHeader must fit in kHeaderBytes");
@@ -80,14 +84,28 @@ static_assert(sizeof(RecordHdr) == 24U, "RecordHdr must remain 24 bytes");
 
 #if defined(__linux__)
 
-inline void futexOp(std::atomic<uint32_t>* addr, int op, uint32_t val, int ms = 0) noexcept
+inline void futexOp(std::atomic<uint32_t>& seq, int op, uint32_t val, int ms = 0) noexcept
 {
+    if (op == FUTEX_WAKE)
+    {
+        seq.fetch_add(1U, kRel);
+    }
+
     struct timespec ts
     {
         ms / 1000, static_cast<long>(ms % 1000) * 1'000'000L
     };
 
-    syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), op, val, op == FUTEX_WAIT ? &ts : nullptr, nullptr, 0);
+    syscall(SYS_futex, reinterpret_cast<uint32_t*>(&seq), op, val, op == FUTEX_WAIT ? &ts : nullptr, nullptr, 0);
+}
+
+inline void cpuRelax() noexcept
+{
+#if defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    asm volatile("pause" ::: "memory");
+#endif
 }
 
 class ShmRing
@@ -96,59 +114,61 @@ public:
     ShmRing(std::string const& name, size_t capacityBytes)
         : mName(name)
         , mIsWriter(capacityBytes > 0U)
+        , mOwnerPid(::getpid())
     {
-        if (name.size() < 2U || name[0] != '/' || name.find('/', 1U) != std::string::npos)
+        if (name.size() < 2U || name[0] != '/' || name.find('/', 1U) != std::string::npos
+            || (mIsWriter && (capacityBytes < kMinCap || capacityBytes > kMaxCap)))
         {
-            throw std::invalid_argument("ShmRing name must start with '/' and contain no extra '/'");
+            throw std::invalid_argument("Invalid ShmRing name or capacity");
         }
-        if (mIsWriter && (capacityBytes < kMinCap || capacityBytes > kMaxCap))
-        {
-            throw std::invalid_argument("ShmRing capacity must be between 1 MiB and 2 GiB");
-        }
-        auto fail = [this](std::string const& msg)
-        {
-            closeRing(mIsWriter);
-            throw std::runtime_error(msg);
-        };
         mFd = shm_open(mName.c_str(), mIsWriter ? (O_CREAT | O_EXCL | O_RDWR) : O_RDWR, 0600);
         if (mFd < 0)
         {
-            fail("shm_open failed: " + std::string(std::strerror(errno)));
+            throw std::runtime_error("shm_open failed: " + std::string(std::strerror(errno)));
         }
+        mCreated = mIsWriter;
+        auto fail = [this](char const* msg)
+        {
+            closeRing(mCreated);
+            throw std::runtime_error(msg);
+        };
+        struct stat st;
         if (mIsWriter)
         {
             mTotalSize = kHeaderBytes + ((capacityBytes + 7U) & ~size_t{7U});
-            if (ftruncate(mFd, static_cast<off_t>(mTotalSize)) != 0)
+            int rc = 0;
+            while ((rc = ftruncate(mFd, static_cast<off_t>(mTotalSize))) != 0 && errno == EINTR)
             {
-                fail("ftruncate failed: " + std::string(std::strerror(errno)));
             }
+            if (rc != 0)
+            {
+                fail("ShmRing: ftruncate failed");
+            }
+        }
+        else if (fstat(mFd, &st) != 0 || st.st_size < static_cast<off_t>(kHeaderBytes + kMinCap))
+        {
+            fail("ShmRing: invalid SHM segment");
         }
         else
         {
-            struct stat st;
-            if (fstat(mFd, &st) != 0 || st.st_size < static_cast<off_t>(kHeaderBytes + kMinCap))
-            {
-                fail("ShmRing: invalid or undersized SHM segment");
-            }
             mTotalSize = static_cast<size_t>(st.st_size);
         }
         void* const mapped = mmap(nullptr, mTotalSize, PROT_READ | PROT_WRITE, MAP_SHARED, mFd, 0);
         if (mapped == MAP_FAILED)
         {
-            fail("mmap failed: " + std::string(std::strerror(errno)));
+            fail("ShmRing: mmap failed");
         }
         mBase = static_cast<uint8_t*>(mapped);
-        mHdr = reinterpret_cast<ShmHeader*>(mBase);
         mData = mBase + kHeaderBytes;
+        mHdr = mIsWriter ? new (mBase) ShmHeader{} : reinterpret_cast<ShmHeader*>(mBase);
         mCap = mIsWriter ? (mTotalSize - kHeaderBytes) : static_cast<size_t>(mHdr->dataCap);
         if (mIsWriter)
         {
-            mHdr->magic = kShmMagic;
             mHdr->version = kShmVersion;
             mHdr->dataCap = mCap;
-            mHdr->closed.store(0U, kRel);
+            mHdr->magic.store(kShmMagic, kRel);
         }
-        else if (mHdr->magic != kShmMagic || mHdr->version != kShmVersion || mCap < kMinCap
+        else if (mHdr->magic.load(kAcq) != kShmMagic || mHdr->version != kShmVersion || mCap < kMinCap
             || mCap > mTotalSize - kHeaderBytes || (mCap & 7U) != 0U)
         {
             fail("ShmRing: invalid ring header");
@@ -157,7 +177,7 @@ public:
 
     ~ShmRing()
     {
-        closeRing(mIsWriter);
+        closeRing(mCreated);
     }
 
     ShmRing(ShmRing const&) = delete;
@@ -165,7 +185,7 @@ public:
 
     void unlinkShm() noexcept
     {
-        if (!mUnlinked && !mName.empty())
+        if (!mUnlinked && !mName.empty() && ::getpid() == mOwnerPid)
         {
             shm_unlink(mName.c_str());
             mUnlinked = true;
@@ -174,15 +194,31 @@ public:
 
     void closeRing(bool unlinkFlag) noexcept
     {
-        if (mHdr != nullptr)
+        mClosing.store(true, kRel);
+        bool const isOwner = (::getpid() == mOwnerPid);
+        if (mHdr != nullptr && isOwner)
         {
-            auto& flag = mIsWriter ? mHdr->closed : mHdr->readerClosed;
-            auto& seq = mIsWriter ? mHdr->notifySeq : mHdr->spaceSeq;
-            flag.store(1U, kRel);
-            seq.fetch_add(1U, kRel);
-            futexOp(&seq, FUTEX_WAKE, 1U);
+            (mIsWriter ? mHdr->closed : mHdr->readerClosed).store(1U, kSeq);
+            futexOp(mHdr->notifySeq, FUTEX_WAKE, 1U);
+            futexOp(mHdr->spaceSeq, FUTEX_WAKE, 1U);
+        }
+        if (mActiveOps.load(kAcq) > 0)
+        {
+            std::optional<nb::gil_scoped_release> nogil;
+            if (PyGILState_Check() != 0)
+            {
+                nogil.emplace();
+            }
+            while (mActiveOps.load(kAcq) > 0)
+            {
+                cpuRelax();
+            }
+        }
+        if (mBase != nullptr)
+        {
             munmap(mBase, mTotalSize);
-            mBase = mData = nullptr;
+            mBase = nullptr;
+            mData = nullptr;
             mHdr = nullptr;
         }
         if (mFd >= 0)
@@ -190,7 +226,7 @@ public:
             ::close(mFd);
             mFd = -1;
         }
-        if (unlinkFlag)
+        if (unlinkFlag && isOwner)
         {
             unlinkShm();
         }
@@ -206,68 +242,73 @@ public:
         std::unique_ptr<Py_buffer, decltype(&PyBuffer_Release)> guard(&view, &PyBuffer_Release);
         size_t const len = static_cast<size_t>(view.len);
         size_t const recBytes = (sizeof(RecordHdr) + len + 7U) & ~size_t{7U};
-        if (!mIsWriter || !mHdr || len > std::numeric_limits<uint32_t>::max() || recBytes + sizeof(RecordHdr) >= mCap)
+        if (len > std::numeric_limits<uint32_t>::max() || recBytes + sizeof(RecordHdr) >= mCap)
+        {
+            throw std::invalid_argument("ShmRing frame exceeds ring capacity");
+        }
+        auto opGuard = enterOp();
+        if (!mIsWriter || mClosing.load(kAcq) || mHdr == nullptr)
         {
             return false;
         }
         nb::gil_scoped_release nogil;
-        auto closed
-            = [this]() noexcept { return mHdr->closed.load(kAcq) != 0U || mHdr->readerClosed.load(kAcq) != 0U; };
+        auto closed = [this]() noexcept
+        { return mClosing.load(kAcq) || mHdr->closed.load(kAcq) != 0U || mHdr->readerClosed.load(kAcq) != 0U; };
         uint64_t wp = mHdr->writePos.load(std::memory_order_relaxed);
         size_t off = static_cast<size_t>(wp % mCap), tailRem = mCap - off;
-        bool const hasDeadline = timeoutMs >= 0;
-        auto const deadline = hasDeadline ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs)
-                                          : std::chrono::steady_clock::time_point::max();
+        auto const dl = timeoutMs >= 0 ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs)
+                                       : std::chrono::steady_clock::time_point::max();
         auto waitSpace = [&](size_t need) noexcept
         {
+            bool waiting = false, ok = false;
             for (int spins = 0; !closed(); ++spins)
             {
-                if (mCap - (wp - mHdr->readPos.load(kSeq)) >= need)
+                if ((ok = (mCap - (wp - mHdr->readPos.load(kAcq)) >= need)))
                 {
-                    mHdr->writerWaiting.store(0U, kRel);
-                    return true;
+                    break;
                 }
                 int waitMs = 50;
-                if (hasDeadline)
+                if (timeoutMs >= 0)
                 {
-                    auto const rem = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        deadline - std::chrono::steady_clock::now())
-                                         .count();
-                    if (rem <= 0)
+                    auto const remUs
+                        = std::chrono::duration_cast<std::chrono::microseconds>(dl - std::chrono::steady_clock::now())
+                              .count();
+                    if (remUs <= 0)
                     {
                         break;
                     }
-                    waitMs = static_cast<int>(std::min<int64_t>(rem, 50));
+                    waitMs = static_cast<int>(std::min<int64_t>((remUs + 999) / 1000, 50));
                 }
                 if (spins <= 200)
                 {
-#if defined(__aarch64__)
-                    asm volatile("yield" ::: "memory");
-#elif defined(__x86_64__) || defined(__i386__)
-                    asm volatile("pause" ::: "memory");
-#endif
+                    cpuRelax();
                     continue;
                 }
-                if (spins == 201)
+                if (!waiting)
                 {
                     mHdr->writerWaiting.store(1U, kSeq);
+                    waiting = true;
                 }
                 uint32_t const s = mHdr->spaceSeq.load(kAcq);
-                if (mCap - (wp - mHdr->readPos.load(kSeq)) >= need)
+                if (closed() || (ok = (mCap - (wp - mHdr->readPos.load(kSeq)) >= need)))
                 {
-                    mHdr->writerWaiting.store(0U, kRel);
-                    return true;
+                    break;
                 }
-                futexOp(&mHdr->spaceSeq, FUTEX_WAIT, s, waitMs);
+                futexOp(mHdr->spaceSeq, FUTEX_WAIT, s, waitMs);
             }
-            mHdr->writerWaiting.store(0U, kRel);
-            return false;
+            if (waiting)
+            {
+                mHdr->writerWaiting.store(0U, kRel);
+            }
+            return ok;
         };
         auto publish = [this](uint64_t nextWp) noexcept
         {
-            mHdr->writePos.store(nextWp, kRel);
-            mHdr->notifySeq.fetch_add(1U, kRel);
-            futexOp(&mHdr->notifySeq, FUTEX_WAKE, 1U);
+            mHdr->writePos.store(nextWp, kSeq);
+            if (mHdr->readerWaiting.load(kSeq) != 0U)
+            {
+                futexOp(mHdr->notifySeq, FUTEX_WAKE, 1U);
+            }
         };
         if (tailRem < recBytes + sizeof(RecordHdr))
         {
@@ -295,93 +336,98 @@ public:
         return true;
     }
 
-    nb::list popBatch(int maxItems, int timeoutMs)
+    nb::list popBatch(int maxItems, int timeoutMs, size_t maxBytes)
     {
-        if (mIsWriter || !mHdr || maxItems <= 0)
+        nb::list res;
+        auto opGuard = enterOp();
+        if (mIsWriter || mClosing.load(kAcq) || mHdr == nullptr || maxItems <= 0)
         {
-            return nb::list();
+            return res;
         }
-
-        struct Rec
-        {
-            uint32_t w, k;
-            uint64_t s;
-            std::string d;
-        };
-
-        std::vector<Rec> out;
-        out.reserve(static_cast<size_t>(maxItems));
-        bool corrupt = false;
+        uint64_t rp = mHdr->readPos.load(std::memory_order_relaxed), wp = mHdr->writePos.load(kAcq);
+        if (rp == wp && !mClosing.load(kAcq) && mHdr->closed.load(kAcq) == 0U && timeoutMs > 0)
         {
             nb::gil_scoped_release nogil;
-            uint64_t rp = mHdr->readPos.load(std::memory_order_relaxed), wp = mHdr->writePos.load(kAcq);
-            if (rp == wp && mHdr->closed.load(kAcq) == 0U && timeoutMs > 0)
+            mHdr->readerWaiting.store(1U, kSeq);
+            uint32_t const seq = mHdr->notifySeq.load(kAcq);
+            wp = mHdr->writePos.load(kSeq);
+            if (rp == wp && !mClosing.load(kAcq) && mHdr->closed.load(kAcq) == 0U)
             {
-                uint32_t const seq = mHdr->notifySeq.load(kAcq);
-                wp = mHdr->writePos.load(kAcq);
-                if (rp == wp && mHdr->closed.load(kAcq) == 0U)
-                {
-                    futexOp(&mHdr->notifySeq, FUTEX_WAIT, seq, timeoutMs);
-                }
-                wp = mHdr->writePos.load(kAcq);
+                futexOp(mHdr->notifySeq, FUTEX_WAIT, seq, timeoutMs);
             }
-            uint64_t const startRp = rp;
-            while (rp < wp && static_cast<int>(out.size()) < maxItems)
+            mHdr->readerWaiting.store(0U, kRel);
+            wp = mHdr->writePos.load(kAcq);
+        }
+        uint64_t const startRp = rp;
+        size_t poppedBytes = 0U;
+        int popped = 0;
+        bool corrupt = false;
+        while (rp < wp && popped < maxItems && (popped == 0 || maxBytes == 0U || poppedBytes < maxBytes))
+        {
+            size_t const off = static_cast<size_t>(rp % mCap);
+            uint64_t const maxAvail = std::min<uint64_t>(mCap - off, wp - rp);
+            RecordHdr rh{};
+            if (maxAvail < sizeof(RecordHdr))
             {
-                size_t const off = static_cast<size_t>(rp % mCap);
-                uint64_t const maxAvail = std::min<uint64_t>(mCap - off, wp - rp);
-                RecordHdr rh{};
-                if (maxAvail < sizeof(RecordHdr))
-                {
-                    corrupt = true;
-                    break;
-                }
-                std::memcpy(&rh, mData + off, sizeof(RecordHdr));
-                size_t const step = (rh.kind == kRecPadKind)
-                    ? size_t{rh.len}
-                    : ((sizeof(RecordHdr) + size_t{rh.len} + 7U) & ~size_t{7U});
-                if (step == 0U || step > maxAvail)
-                {
-                    corrupt = true;
-                    break;
-                }
-                if (rh.kind != kRecPadKind)
-                {
-                    out.push_back(Rec{rh.wid, rh.kind, rh.seq,
-                        std::string(reinterpret_cast<char const*>(mData + off + sizeof(RecordHdr)), rh.len)});
-                }
-                rp += step;
+                corrupt = true;
+                break;
             }
-            if (rp != startRp)
+            std::memcpy(&rh, mData + off, sizeof(RecordHdr));
+            size_t const step
+                = (rh.kind == kRecPadKind) ? size_t{rh.len} : ((sizeof(RecordHdr) + size_t{rh.len} + 7U) & ~size_t{7U});
+            if (step == 0U || step > maxAvail)
             {
-                mHdr->readPos.store(rp, kSeq);
-                if (mHdr->writerWaiting.load(kSeq) != 0U)
-                {
-                    mHdr->spaceSeq.fetch_add(1U, kRel);
-                    futexOp(&mHdr->spaceSeq, FUTEX_WAKE, 1U);
-                }
+                corrupt = true;
+                break;
+            }
+            if (rh.kind != kRecPadKind)
+            {
+                res.append(nb::make_tuple(rh.wid, rh.kind, rh.seq,
+                    nb::bytes(reinterpret_cast<char const*>(mData + off + sizeof(RecordHdr)), rh.len)));
+                poppedBytes += rh.len;
+                ++popped;
+            }
+            rp += step;
+        }
+        if (rp != startRp)
+        {
+            mHdr->readPos.store(rp, kSeq);
+            if (mHdr->writerWaiting.load(kSeq) != 0U)
+            {
+                futexOp(mHdr->spaceSeq, FUTEX_WAKE, 1U);
             }
         }
         if (corrupt)
         {
-            throw std::runtime_error("ShmRing: encountered corrupt record header");
-        }
-        nb::list res;
-        for (auto const& r : out)
-        {
-            res.append(nb::make_tuple(r.w, r.k, r.s, nb::bytes(r.d.data(), r.d.size())));
+            throw std::runtime_error("ShmRing: corrupt record header");
         }
         return res;
     }
 
-    ShmHeader* mHdr{nullptr};
+    ShmHeader* hdr() const noexcept
+    {
+        return mHdr;
+    }
 
 private:
+    using OpGuard = std::unique_ptr<std::atomic<int>, void (*)(std::atomic<int>*)>;
+
+    OpGuard enterOp() noexcept
+    {
+        mActiveOps.fetch_add(1, kSeq);
+        return OpGuard(&mActiveOps, [](std::atomic<int>* c) { c->fetch_sub(1, kRel); });
+    }
+
     std::string mName;
-    bool mIsWriter{false}, mUnlinked{false};
+    bool mIsWriter{false}, mCreated{false}, mUnlinked{false};
+    pid_t mOwnerPid{0};
     size_t mTotalSize{0U}, mCap{0U};
     int mFd{-1};
-    uint8_t *mBase{nullptr}, *mData{nullptr};
+    uint8_t* mBase{nullptr};
+    uint8_t* mData{nullptr};
+    ShmHeader* mHdr{nullptr};
+    std::atomic<bool> mClosing{false};
+    std::atomic<int> mActiveOps{0};
 };
 
 #endif // defined(__linux__)
@@ -396,25 +442,38 @@ void initBindings(nb::module_& m)
         .def(nb::init<std::string const&, size_t>(), nb::arg("name"), nb::arg("capacity_bytes") = size_t{0U})
         .def("push_frame", &ShmRing::pushFrame, nb::arg("wid"), nb::arg("kind"), nb::arg("data"),
             nb::arg("seq") = uint64_t{0U}, nb::arg("timeout_ms") = 5000)
-        .def("pop_batch", &ShmRing::popBatch, nb::arg("max_items") = 64, nb::arg("timeout_ms") = 5)
+        .def("pop_batch", &ShmRing::popBatch, nb::arg("max_items") = 64, nb::arg("timeout_ms") = 5,
+            nb::arg("max_bytes") = size_t{2U * 1024U * 1024U})
         .def("unlink_shm", &ShmRing::unlinkShm)
         .def("close", &ShmRing::closeRing, nb::arg("unlink_shm") = false)
-        .def("is_reader_closed", [](ShmRing const& s) { return !s.mHdr || s.mHdr->readerClosed.load(kAcq) != 0U; })
+        .def("is_reader_closed", [](ShmRing const& s) { return !s.hdr() || s.hdr()->readerClosed.load(kAcq) != 0U; })
         .def("is_closed_and_empty",
-            [](ShmRing const& s) {
-                return !s.mHdr
-                    || (s.mHdr->closed.load(kAcq) != 0U && s.mHdr->readPos.load(kAcq) == s.mHdr->writePos.load(kAcq));
+            [](ShmRing const& s)
+            {
+                return !s.hdr()
+                    || (s.hdr()->closed.load(kAcq) != 0U
+                        && s.hdr()->readPos.load(kAcq) == s.hdr()->writePos.load(kAcq));
             })
-        .def("faulted_mask", [](ShmRing const& s) { return s.mHdr ? s.mHdr->faultedMask.load(kAcq) : 0ULL; })
+        .def("faulted_mask", [](ShmRing const& s) { return s.hdr() ? s.hdr()->faultedMask.load(kAcq) : 0ULL; })
         .def("mark_lane_faulted",
             [](ShmRing& s, uint32_t w)
-            { (s.mHdr && w < kMaxLanes) ? s.mHdr->faultedMask.fetch_or(1ULL << w, kRel) : 0ULL; })
+            {
+                if (s.hdr() && w < kMaxLanes)
+                {
+                    s.hdr()->faultedMask.fetch_or(1ULL << w, kRel);
+                }
+            })
         .def("ack_lane",
-            [](ShmRing& s, uint32_t w, uint64_t seq)
-            { (s.mHdr && w < kMaxLanes) ? (s.mHdr->laneAckSeq[w].store(seq, kRel), 0) : 0; })
+            [](ShmRing& s, uint32_t w, uint64_t q)
+            {
+                if (s.hdr() && w < kMaxLanes)
+                {
+                    s.hdr()->laneAckSeq[w].store(q, kRel);
+                }
+            })
         .def("lane_ack_seq",
             [](ShmRing const& s, uint32_t w)
-            { return (s.mHdr && w < kMaxLanes) ? s.mHdr->laneAckSeq[w].load(kAcq) : 0ULL; });
+            { return (s.hdr() && w < kMaxLanes) ? s.hdr()->laneAckSeq[w].load(kAcq) : 0ULL; });
 #else
     m.def(
         "ShmRing", [](std::string const&, size_t) { throw std::runtime_error("ShmRing is only supported on Linux"); });

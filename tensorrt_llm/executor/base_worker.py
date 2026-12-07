@@ -61,7 +61,8 @@ from .ipc import IpcQueue
 from .logprobs import (LogProbsResult, compute_prompt_logprobs,
                        prompt_logprobs_from_reduced, reduce_prompt_logprobs)
 from .request import GenerationRequest, LoRARequest, PostprocParams
-from .shm_postproc_relay import RelayLaneFaultError, handle_relay_lane_fault
+from .shm_postproc_relay import (RelayLaneFaultError, ShmProxyQueue,
+                                 handle_relay_lane_fault)
 from .startup_checks import no_visible_gpu_error
 from .utils import (ErrorResponse, PackedResponses, PostprocWorkerConfig,
                     RequestError, ResponseWrapper, bucket_responses_by_frontend,
@@ -2084,7 +2085,8 @@ class AwaitResponseHelper:
 
         if postproc_batches:
             pp_queues = self.worker.postproc_queues
-            relay = getattr(pp_queues[0], "relay", None) if pp_queues else None
+            relay = (pp_queues[0].relay if pp_queues
+                     and isinstance(pp_queues[0], ShmProxyQueue) else None)
             for wid, batch in enumerate(postproc_batches):
                 if not batch:
                     continue
