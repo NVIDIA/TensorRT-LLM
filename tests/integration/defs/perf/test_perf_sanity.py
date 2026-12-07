@@ -4211,7 +4211,10 @@ class DisaggTestCmds(NamedTuple):
         # Opt DWDP context instances out of the page-cache release default:
         # each instance is a server of its own, so it would drop the checkpoint
         # files that the other instances on its node are still reading.
-        ctx_args = yaml.safe_load(ctx_cfg.generate_extra_llm_api_config("0")) or {}
+        dwdp_page_cache_default = os.environ.get(RELEASE_CHECKPOINT_PAGE_CACHE_ENV, "0")
+        ctx_args = (
+            yaml.safe_load(ctx_cfg.generate_extra_llm_api_config(dwdp_page_cache_default)) or {}
+        )
         ctx_args["backend"] = ctx_cfg.backend
         worker_config = {
             "model": ctx_cfg.model_path,
@@ -5822,7 +5825,11 @@ class PerfSanityTestConfig:
             # Opt single-node co-located CTX and GEN servers out of page-cache
             # release: both processes run on the same host and read the same
             # checkpoint files.
-            disagg_page_cache_default = "0" if local_launch else self.page_cache_release_default
+            disagg_page_cache_default = (
+                os.environ.get(RELEASE_CHECKPOINT_PAGE_CACHE_ENV, "0")
+                if local_launch
+                else self.page_cache_release_default
+            )
 
             # Generate ctx server command
             ctx_cmd = ctx_config.to_cmd(test_output_dir, numa_bind, "CTX")

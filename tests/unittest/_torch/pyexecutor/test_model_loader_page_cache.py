@@ -79,7 +79,7 @@ def _configure_lustre_env(
     mounts = tmp_path / "proc_mounts"
     lines = ["dev / ext4 rw 0 0\n"]
     if lustre_root is not None:
-        lines.append(f"lustre-src {lustre_root} lustre rw 0 0\n")
+        lines.append(f"lustre-src {lustre_root.resolve()} lustre rw 0 0\n")
     mounts.write_text("".join(lines))
     monkeypatch.setattr(mmap_utils, "_MOUNTS_PATH", str(mounts))
 
@@ -91,9 +91,12 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     monkeypatch.setenv(_ENV, "1")
     monkeypatch.setattr(model_loader, "ENABLE_MULTI_DEVICE", True)
     monkeypatch.setattr(model_loader, "mpi_disabled", lambda: False)
-    monkeypatch.setattr(
-        model_loader, "_drop_page_cache_of_dirs", lambda dirs: recorded.append(f"drop {dirs}")
-    )
+
+    def _record_drop(dirs: list[str]) -> bool:
+        recorded.append(f"drop {dirs}")
+        return True
+
+    monkeypatch.setattr(model_loader, "_drop_page_cache_of_dirs", _record_drop)
     return recorded
 
 
@@ -415,3 +418,38 @@ def test_the_drop_is_skipped_on_filesystem_errors(
 
     assert released["files"] is None
     assert not released["waited"]
+
+
+def test_auto_mode_normalizes_whitespace_and_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[str]
+) -> None:
+    monkeypatch.setenv(_ENV, " AUTO ")
+    lustre_root = tmp_path / "shared_fs"
+    ckpt_dir = lustre_root / "ckpt"
+    ckpt_dir.mkdir(parents=True)
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_root=lustre_root)
+
+    comm = _FakeNodeComm(0, [], calls)
+    monkeypatch.setattr(model_loader, "local_mpi_comm", lambda: comm)
+
+    seconds = model_loader._release_checkpoint_page_cache([str(ckpt_dir)])
+
+    assert calls == ["allgather", f"drop {[str(ckpt_dir)]}", "barrier", "bcast"]
+    assert seconds is not None and seconds >= 0
+
+
+def test_auto_mode_returns_none_when_drop_skips_on_os_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[str]
+) -> None:
+    monkeypatch.setenv(_ENV, "auto")
+    lustre_root = tmp_path / "shared_fs"
+    ckpt_dir = lustre_root / "ckpt"
+    ckpt_dir.mkdir(parents=True)
+    _configure_lustre_env(tmp_path, monkeypatch, lru_max_age_ms=600_000, lustre_root=lustre_root)
+
+    comm = _FakeNodeComm(0, [], calls)
+    monkeypatch.setattr(model_loader, "local_mpi_comm", lambda: comm)
+    monkeypatch.setattr(model_loader, "_drop_page_cache_of_dirs", lambda _dirs: False)
+
+    assert model_loader._release_checkpoint_page_cache([str(ckpt_dir)]) is None
+    assert calls == ["allgather", "barrier", "bcast"]

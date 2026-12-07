@@ -436,6 +436,7 @@ def test_launch_disaggregated_server_sets_worker_role(
     expected_role,
 ) -> None:
     """Worker launch maps disagg server type to telemetry role env."""
+    monkeypatch.setenv("TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE", "0")
     monkeypatch.setenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX, "0")
     monkeypatch.delenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_ROLE, raising=False)
 

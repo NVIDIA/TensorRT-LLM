@@ -43,6 +43,8 @@ from torch.cuda import device_count
 from tensorrt_llm import LLM as PyTorchLLM
 from tensorrt_llm import MultimodalEncoder
 from tensorrt_llm._errors import ConfigInputError
+from tensorrt_llm._torch.mmap_utils import \
+    RELEASE_CHECKPOINT_PAGE_CACHE_ENV as _RELEASE_CHECKPOINT_PAGE_CACHE_ENV
 from tensorrt_llm._utils import mpi_rank
 from tensorrt_llm._utils import normalize_disagg_role as _serving_role
 from tensorrt_llm._utils import set_prometheus_multiproc_dir
@@ -102,6 +104,8 @@ from tensorrt_llm.usage import (get_observed_signal,
 from tensorrt_llm.usage.usage_lib import _mark_visual_gen
 
 if TYPE_CHECKING:
+    from mpi4py import MPI
+
     # Type-only: the visual_gen tree is imported lazily inside the VisualGen
     # code paths so plain LLM serving never pays its import cost.
     from tensorrt_llm.visual_gen.args import VisualGenArgs
@@ -659,19 +663,14 @@ def _set_rank_info_auth_key(llm_args: dict, key: bytes) -> None:
     llm_args["cache_transceiver_config"] = config
 
 
-_RELEASE_CHECKPOINT_PAGE_CACHE_ENV = "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"
-
-
 def _apply_default_checkpoint_page_cache_release(llm_args: dict,
                                                  default_value: str = "auto"
                                                  ) -> None:
     """Default TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE for PyTorch trtllm-serve.
 
     Explicit values in ``llm_args["env_overrides"]`` or ``os.environ`` take
-    precedence. Non-PyTorch backends are left untouched.
+    precedence.
     """
-    if llm_args.get("backend", "pytorch") != "pytorch":
-        return
     if _RELEASE_CHECKPOINT_PAGE_CACHE_ENV in os.environ:
         return
     overrides = llm_args.get("env_overrides")
@@ -683,9 +682,14 @@ def _apply_default_checkpoint_page_cache_release(llm_args: dict,
     }
 
 
-def _has_colocated_disagg_instances(world_comm, sub_comm,
+def _has_colocated_disagg_instances(world_comm: "MPI.Intracomm",
+                                    sub_comm: "MPI.Intracomm",
                                     instance_idx: int) -> bool:
-    """Return whether any host running ``sub_comm`` also hosts another instance."""
+    """Return whether any host running ``sub_comm`` also hosts another instance.
+
+    Collective over ``world_comm`` and ``sub_comm``: every rank must call this
+    before branching on leader vs. worker roles.
+    """
     from mpi4py import MPI
 
     host_comm = world_comm.Split_type(MPI.COMM_TYPE_SHARED)

@@ -29,6 +29,7 @@ import errno as errno_codes
 import glob
 import mmap
 import os
+import sys
 import time
 from collections.abc import Callable, Iterable
 
@@ -40,6 +41,8 @@ __all__ = [
     "release_file_page_cache",
     "page_cache_bytes",
     "wait_for_page_migration_to_settle",
+    "RELEASE_CHECKPOINT_PAGE_CACHE_ENV",
+    "AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS",
     "has_lustre_client",
     "lustre_lock_max_age_ms",
     "is_lustre_path",
@@ -283,6 +286,9 @@ def advise_tensor_pageout(tensor, mode: str = "dontneed"):
 
 _MEMINFO_PATH = "/proc/meminfo"
 _VMSTAT_PATH = "/proc/vmstat"
+RELEASE_CHECKPOINT_PAGE_CACHE_ENV = "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"
+# Lustre 2.16+ defaults LDLM lru_max_age to 600 s (600000 ms).
+AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS = 10 * 60 * 1000
 _MOUNTS_PATH = "/proc/mounts"
 _LUSTRE_LDLM_NAMESPACES_DIR = "/sys/fs/lustre/ldlm/namespaces"
 
@@ -407,7 +413,9 @@ def is_lustre_path(path: str) -> bool:
     """Return whether ``path`` resolves to a Lustre mount according to ``/proc/mounts``."""
     try:
         resolved = os.path.realpath(path)
-        with open(_MOUNTS_PATH) as mounts_file:
+        with open(
+            _MOUNTS_PATH, encoding=sys.getfilesystemencoding(), errors="surrogateescape"
+        ) as mounts_file:
             mount_lines = mounts_file.readlines()
     except OSError:
         return False

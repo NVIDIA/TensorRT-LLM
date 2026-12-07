@@ -288,11 +288,18 @@ def test_lustre_lock_max_age_ms_returns_none_without_valid_entries(
     monkeypatch.setattr(mmap_utils, "_LUSTRE_LDLM_NAMESPACES_DIR", str(tmp_path / "absent"))
     assert lustre_lock_max_age_ms() is None
 
+    invalid_dir = tmp_path / "invalid_namespaces"
+    (invalid_dir / "ns-bad").mkdir(parents=True)
+    (invalid_dir / "ns-bad" / "lru_max_age").write_text("not-an-int\n")
+    monkeypatch.setattr(mmap_utils, "_LUSTRE_LDLM_NAMESPACES_DIR", str(invalid_dir))
+    assert lustre_lock_max_age_ms() is None
+
 
 def test_is_lustre_path_uses_longest_mount_and_resolves_symlinks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    scratch_root = tmp_path / "scratch"
+    resolved_tmp = tmp_path.resolve()
+    scratch_root = resolved_tmp / "scratch"
     model_dir = scratch_root / "models" / "ckpt"
     submount_dir = scratch_root / "models" / "ro_image"
     local_dir = tmp_path / "local"
@@ -319,7 +326,7 @@ def test_is_lustre_path_uses_longest_mount_and_resolves_symlinks(
 def test_is_lustre_path_prefers_later_overmount_entry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    shared_root = tmp_path / "shared"
+    shared_root = tmp_path.resolve() / "shared"
     model_dir = shared_root / "ckpt"
     model_dir.mkdir(parents=True)
 
@@ -332,3 +339,22 @@ def test_is_lustre_path_prefers_later_overmount_entry(
     monkeypatch.setattr(mmap_utils, "_MOUNTS_PATH", str(mounts))
 
     assert is_lustre_path(str(model_dir)) is True
+
+
+def test_is_lustre_path_handles_non_utf8_mount_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_bytes = os.fsencode(tmp_path.resolve())
+    lustre_dir_bytes = base_bytes + b"/lus\xe9"
+    ckpt_dir_bytes = lustre_dir_bytes + b"/ckpt"
+    os.makedirs(ckpt_dir_bytes)
+
+    mounts = tmp_path / "mounts_non_utf8"
+    mounts.write_bytes(
+        b"dev / ext4 rw 0 0\n"
+        b"tmpfs " + base_bytes + b"/mnt_\xe9 tmpfs rw 0 0\n"
+        b"lustre-src " + lustre_dir_bytes + b" lustre rw 0 0\n"
+    )
+    monkeypatch.setattr(mmap_utils, "_MOUNTS_PATH", str(mounts))
+
+    assert is_lustre_path(os.fsdecode(ckpt_dir_bytes)) is True

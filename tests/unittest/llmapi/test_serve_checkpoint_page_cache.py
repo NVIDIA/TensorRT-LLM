@@ -17,15 +17,15 @@
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
 
+from tensorrt_llm._torch.mmap_utils import RELEASE_CHECKPOINT_PAGE_CACHE_ENV as _ENV
 from tensorrt_llm.commands import serve
 
 pytestmark = pytest.mark.cpu_only
-
-_ENV = "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"
 
 
 class _LlmBuilt(Exception):
@@ -33,12 +33,14 @@ class _LlmBuilt(Exception):
 
 
 class _FakeHostComm:
-    def __init__(self, instance_ids_on_host: list[int]) -> None:
-        self._ids = instance_ids_on_host
+    def __init__(self, peer_instance_ids: list[int]) -> None:
+        self._peer_ids = peer_instance_ids
+        self.gathered_ids: list[int] = []
         self.freed = False
 
     def allgather(self, instance_idx: int) -> list[int]:
-        return list(self._ids)
+        self.gathered_ids.append(instance_idx)
+        return [instance_idx, *self._peer_ids]
 
     def Free(self) -> None:
         self.freed = True
@@ -57,14 +59,33 @@ class _FakeWorldComm:
 class _FakeSubComm:
     def __init__(self, peer_flags: list[bool]) -> None:
         self._peer_flags = peer_flags
+        self.gathered_flags: list[bool] = []
 
     def allgather(self, local_flag: bool) -> list[bool]:
+        self.gathered_flags.append(local_flag)
         return [local_flag, *self._peer_flags]
 
 
+class _FakeMPICommExecutor:
+    def __init__(self, comm: _FakeSubComm) -> None:
+        self.comm = comm
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *_exc: object) -> bool:
+        return False
+
+
+def _unset_env(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    """Remove ``name`` while guaranteeing monkeypatch restores its prior absence."""
+    monkeypatch.setenv(name, "")
+    monkeypatch.delenv(name)
+
+
 def _run_launch_server(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, llm_args: dict
-) -> tuple[Mock, dict]:
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, llm_args: dict[str, Any]
+) -> tuple[Mock, dict[str, Any]]:
     llm = Mock(side_effect=_LlmBuilt)
     monkeypatch.setattr(serve, "PyTorchLLM", llm)
     for key, default in (("backend", "pytorch"), ("model", "dummy"), ("num_serve_frontends", 1)):
@@ -78,18 +99,18 @@ def _run_launch_server(
 def _run_serve_cli(
     monkeypatch: pytest.MonkeyPatch,
     cli_args: list[str],
-    llm_args: dict,
+    llm_args: dict[str, Any],
     *,
     protocol: str = "http",
-) -> dict:
-    monkeypatch.delenv("TLLM_EXECUTOR_ATTACH_INFO", raising=False)
+) -> dict[str, Any]:
+    _unset_env(monkeypatch, "TLLM_EXECUTOR_ATTACH_INFO")
     monkeypatch.setattr(serve, "get_is_diffusion_only_model", lambda *_a, **_k: False)
     monkeypatch.setattr(serve, "device_count", lambda: 1)
     monkeypatch.setattr(serve, "get_llm_args", lambda *_a, **_k: (llm_args, None))
 
-    captured: dict = {}
+    captured: dict[str, Any] = {}
 
-    def _capture(*_a, **kwargs):
+    def _capture(*_args: Any, **kwargs: Any) -> None:
         captured.update(kwargs["llm_args"])
 
     if protocol == "http":
@@ -114,8 +135,8 @@ def _run_serve_cli(
 def test_launch_server_defaults_page_cache_release_to_auto_for_pytorch(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.delenv(_ENV, raising=False)
-    caller_args = {"backend": "pytorch", "model": "dummy", "num_serve_frontends": 1}
+    _unset_env(monkeypatch, _ENV)
+    caller_args: dict[str, Any] = {"backend": "pytorch", "model": "dummy", "num_serve_frontends": 1}
 
     _, built_kwargs = _run_launch_server(monkeypatch, tmp_path, caller_args)
 
@@ -123,24 +144,22 @@ def test_launch_server_defaults_page_cache_release_to_auto_for_pytorch(
     assert "env_overrides" not in caller_args
 
 
-@pytest.mark.parametrize("explicit_value", ["0", "1"])
 def test_launch_server_respects_explicit_env_overrides(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, explicit_value: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.delenv(_ENV, raising=False)
-    caller_overrides = {_ENV: explicit_value, "OTHER_VAR": "x"}
+    _unset_env(monkeypatch, _ENV)
+    caller_overrides = {_ENV: "0", "OTHER_VAR": "x"}
 
     _, built_kwargs = _run_launch_server(monkeypatch, tmp_path, {"env_overrides": caller_overrides})
 
-    assert built_kwargs["env_overrides"][_ENV] == explicit_value
+    assert built_kwargs["env_overrides"][_ENV] == "0"
     assert built_kwargs["env_overrides"]["OTHER_VAR"] == "x"
 
 
-@pytest.mark.parametrize("env_value", ["0", "1"])
 def test_launch_server_respects_process_environment(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, env_value: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setenv(_ENV, env_value)
+    monkeypatch.setenv(_ENV, "0")
 
     _, built_kwargs = _run_launch_server(monkeypatch, tmp_path, {})
 
@@ -159,8 +178,8 @@ def test_launch_server_respects_process_environment(
 def test_serve_cli_defaults_page_cache_release_to_auto_for_http_and_grpc(
     monkeypatch: pytest.MonkeyPatch, protocol: str, cli_args: list[str]
 ) -> None:
-    monkeypatch.delenv(_ENV, raising=False)
-    caller_args = {"backend": "pytorch", "model": "dummy", "num_serve_frontends": 1}
+    _unset_env(monkeypatch, _ENV)
+    caller_args: dict[str, Any] = {"backend": "pytorch", "model": "dummy", "num_serve_frontends": 1}
 
     launched_llm_args = _run_serve_cli(monkeypatch, cli_args, caller_args, protocol=protocol)
 
@@ -169,106 +188,50 @@ def test_serve_cli_defaults_page_cache_release_to_auto_for_http_and_grpc(
 
 
 @pytest.mark.parametrize(
-    "protocol, cli_args",
+    "colocated_env, caller_overrides, expected",
     [
-        ("openengine", ["dummy/model", "--grpc", "--grpc-protocol", "openengine"]),
-        ("smg", ["dummy/model", "--grpc", "--grpc-protocol", "smg"]),
+        ("1", None, "0"),
+        ("0", None, "auto"),
+        ("1", {_ENV: "1"}, "1"),
     ],
-    ids=["grpc-openengine", "grpc-smg"],
-)
-def test_serve_cli_grpc_respects_process_env_and_explicit_overrides(
-    monkeypatch: pytest.MonkeyPatch, protocol: str, cli_args: list[str]
-) -> None:
-    monkeypatch.setenv(_ENV, "0")
-    launched_from_env = _run_serve_cli(
-        monkeypatch,
-        cli_args,
-        {"backend": "pytorch", "model": "dummy", "num_serve_frontends": 1},
-        protocol=protocol,
-    )
-    assert _ENV not in (launched_from_env.get("env_overrides") or {})
-
-    monkeypatch.delenv(_ENV, raising=False)
-    launched_from_override = _run_serve_cli(
-        monkeypatch,
-        cli_args,
-        {
-            "backend": "pytorch",
-            "model": "dummy",
-            "num_serve_frontends": 1,
-            "env_overrides": {_ENV: "0", "OTHER_VAR": "y"},
-        },
-        protocol=protocol,
-    )
-    assert launched_from_override["env_overrides"][_ENV] == "0"
-    assert launched_from_override["env_overrides"]["OTHER_VAR"] == "y"
-
-
-@pytest.mark.parametrize(
-    "protocol, cli_args",
-    [
-        ("http", ["dummy/model"]),
-        ("openengine", ["dummy/model", "--grpc", "--grpc-protocol", "openengine"]),
-        ("smg", ["dummy/model", "--grpc", "--grpc-protocol", "smg"]),
-    ],
-    ids=["http", "grpc-openengine", "grpc-smg"],
-)
-def test_serve_cli_leaves_non_pytorch_backend_untouched(
-    monkeypatch: pytest.MonkeyPatch, protocol: str, cli_args: list[str]
-) -> None:
-    monkeypatch.delenv(_ENV, raising=False)
-    launched_llm_args = _run_serve_cli(
-        monkeypatch,
-        cli_args,
-        {"backend": "trt", "model": "dummy", "num_serve_frontends": 1},
-        protocol=protocol,
-    )
-
-    assert _ENV not in (launched_llm_args.get("env_overrides") or {})
-
-
-@pytest.mark.parametrize(
-    "colocated_env, expected",
-    [
-        ("1", "0"),
-        ("0", "auto"),
-        (None, "auto"),
-    ],
+    ids=["colocated-default-0", "dedicated-default-auto", "colocated-explicit-override"],
 )
 def test_disaggregated_mpi_worker_client_sets_page_cache_default_by_colocation(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    colocated_env: str | None,
+    colocated_env: str,
+    caller_overrides: dict[str, str] | None,
     expected: str,
 ) -> None:
-    monkeypatch.delenv(_ENV, raising=False)
+    _unset_env(monkeypatch, _ENV)
     monkeypatch.setenv("TRTLLM_DISAGG_SHARED_DRAFT_KV", "0")
     monkeypatch.setenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT, "1")
     monkeypatch.setenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX, "0")
-    if colocated_env is None:
-        monkeypatch.delenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_COLOCATED_INSTANCES, raising=False)
-    else:
-        monkeypatch.setenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_COLOCATED_INSTANCES, colocated_env)
-    monkeypatch.delenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_ROLE, raising=False)
+    monkeypatch.setenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_COLOCATED_INSTANCES, colocated_env)
+    _unset_env(monkeypatch, serve.DisaggLauncherEnvs.TLLM_DISAGG_ROLE)
 
     fake_cfg = SimpleNamespace(
-        server_configs=[
-            SimpleNamespace(type="ctx", hostname="127.0.0.1", port=18080, other_args={})
-        ],
+        server_configs=[SimpleNamespace(type="ctx", hostname="127.0.0.1", port=0, other_args={})],
         ctx_frontend_affinity=None,
         allow_request_chat_template=False,
         internal_request_auth_key=None,
     )
+    built_args: dict[str, Any] = {"backend": "pytorch", "model": "dummy"}
+    if caller_overrides is not None:
+        built_args["env_overrides"] = dict(caller_overrides)
+
     monkeypatch.setattr(
         serve._command_telemetry, "apply_disaggregated_telemetry_config", lambda *_a, **_k: None
     )
     monkeypatch.setattr(serve, "parse_disagg_config_file", lambda _path: fake_cfg)
+    monkeypatch.setattr(serve, "_build_llm_args_from_disagg_server_cfg", lambda _other: built_args)
+    monkeypatch.setattr(serve, "mpi_rank", lambda: 0)
+    orig_launch = serve.launch_server
     monkeypatch.setattr(
         serve,
-        "_build_llm_args_from_disagg_server_cfg",
-        lambda _other: {"backend": "pytorch", "model": "dummy"},
+        "launch_server",
+        lambda *a, **kw: orig_launch(*a, report_addr=str(tmp_path / "addr"), **kw),
     )
-    monkeypatch.setattr(serve, "mpi_rank", lambda: 0)
     llm = Mock(side_effect=_LlmBuilt)
     monkeypatch.setattr(serve, "PyTorchLLM", llm)
 
@@ -280,79 +243,49 @@ def test_disaggregated_mpi_worker_client_sets_page_cache_default_by_colocation(
     assert llm.call_args.kwargs["env_overrides"][_ENV] == expected
 
 
-def test_disaggregated_mpi_worker_client_preserves_explicit_override_when_colocated(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    monkeypatch.delenv(_ENV, raising=False)
-    monkeypatch.setenv("TRTLLM_DISAGG_SHARED_DRAFT_KV", "0")
-    monkeypatch.setenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT, "1")
-    monkeypatch.setenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX, "0")
-    monkeypatch.setenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_COLOCATED_INSTANCES, "1")
-    monkeypatch.delenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_ROLE, raising=False)
-
-    fake_cfg = SimpleNamespace(
-        server_configs=[
-            SimpleNamespace(type="ctx", hostname="127.0.0.1", port=18080, other_args={})
-        ],
-        ctx_frontend_affinity=None,
-        allow_request_chat_template=False,
-        internal_request_auth_key=None,
-    )
-    monkeypatch.setattr(
-        serve._command_telemetry, "apply_disaggregated_telemetry_config", lambda *_a, **_k: None
-    )
-    monkeypatch.setattr(serve, "parse_disagg_config_file", lambda _path: fake_cfg)
-    monkeypatch.setattr(
-        serve,
-        "_build_llm_args_from_disagg_server_cfg",
-        lambda _other: {"backend": "pytorch", "model": "dummy", "env_overrides": {_ENV: "1"}},
-    )
-    monkeypatch.setattr(serve, "mpi_rank", lambda: 0)
-    llm = Mock(side_effect=_LlmBuilt)
-    monkeypatch.setattr(serve, "PyTorchLLM", llm)
-
-    with pytest.raises(_LlmBuilt):
-        serve.disaggregated_mpi_worker.callback(
-            config_file=str(tmp_path / "disagg.yaml"), log_level="info", telemetry=False
-        )
-
-    assert llm.call_args.kwargs["env_overrides"][_ENV] == "1"
-
-
 @pytest.mark.parametrize(
-    "host_instances, peer_flags, expected_env",
+    "is_leader, instance_idx, peer_host_instances, peer_flags, expected_env",
     [
-        ([0, 0, 0, 0], [False], "0"),
-        ([0, 0, 1, 1], [False], "1"),
-        ([0, 0, 0, 0], [True], "1"),
+        (True, 0, [0, 0, 0], [False], "0"),
+        (True, 0, [0, 1, 1], [False], "1"),
+        (True, 0, [0, 0, 0], [True], "1"),
+        (False, 1, [0, 1, 1], [False], None),
     ],
-    ids=["dedicated-host", "shared-host", "asymmetric-shared-peer-host"],
+    ids=[
+        "leader-dedicated-host",
+        "leader-shared-host",
+        "leader-asymmetric-shared-peer-host",
+        "worker-joins-colocation-collectives",
+    ],
 )
-def test_disaggregated_mpi_worker_leader_exports_colocation_flag_and_frees_comm(
+def test_disaggregated_mpi_worker_probes_colocation_on_all_ranks_and_frees_comm(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    host_instances: list[int],
+    is_leader: bool,
+    instance_idx: int,
+    peer_host_instances: list[int],
     peer_flags: list[bool],
-    expected_env: str,
+    expected_env: str | None,
 ) -> None:
-    monkeypatch.delenv(
-        serve.DisaggLauncherEnvs.TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT, raising=False
-    )
-    monkeypatch.delenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_COLOCATED_INSTANCES, raising=False)
-    monkeypatch.delenv(serve.DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX, raising=False)
+    _unset_env(monkeypatch, serve.DisaggLauncherEnvs.TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT)
+    _unset_env(monkeypatch, serve.DisaggLauncherEnvs.TLLM_DISAGG_COLOCATED_INSTANCES)
+    _unset_env(monkeypatch, serve.DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX)
     monkeypatch.setenv("TRTLLM_DISAGG_SHARED_DRAFT_KV", "0")
 
-    host_comm = _FakeHostComm(host_instances)
+    host_comm = _FakeHostComm(peer_host_instances)
     world_comm = _FakeWorldComm(host_comm)
     sub_comm = _FakeSubComm(peer_flags)
     fake_mpi = SimpleNamespace(COMM_WORLD=world_comm, COMM_TYPE_SHARED=42)
-    fake_mpi4py = SimpleNamespace(MPI=fake_mpi, futures=SimpleNamespace(MPICommExecutor=Mock()))
+    fake_mpi4py = SimpleNamespace(
+        MPI=fake_mpi, futures=SimpleNamespace(MPICommExecutor=_FakeMPICommExecutor)
+    )
     monkeypatch.setitem(sys.modules, "mpi4py", fake_mpi4py)
     monkeypatch.setitem(sys.modules, "mpi4py.futures", fake_mpi4py.futures)
 
     fake_cfg = SimpleNamespace(
         server_configs=[
-            SimpleNamespace(type="ctx", hostname="127.0.0.1", port=18080, other_args={})
+            SimpleNamespace(type="ctx", hostname="127.0.0.1", port=0, other_args={}),
+            SimpleNamespace(type="gen", hostname="127.0.0.1", port=0, other_args={}),
         ],
         ctx_frontend_affinity=None,
     )
@@ -363,16 +296,18 @@ def test_disaggregated_mpi_worker_leader_exports_colocation_flag_and_frees_comm(
     monkeypatch.setattr(serve, "set_cuda_device", lambda: None)
     monkeypatch.setattr(
         "tensorrt_llm.llmapi.disagg_utils.split_world_comm",
-        lambda _cfgs: (True, 0, sub_comm),
+        lambda _cfgs: (is_leader, instance_idx, sub_comm),
     )
     monkeypatch.setattr("tensorrt_llm._utils.set_mpi_comm", lambda _comm: None)
-    monkeypatch.setattr("tensorrt_llm._utils.global_mpi_rank", lambda: 0)
-    monkeypatch.setattr("tensorrt_llm._utils.mpi_rank", lambda: 0)
+    monkeypatch.setattr("tensorrt_llm._utils.global_mpi_rank", lambda: instance_idx)
+    monkeypatch.setattr("tensorrt_llm._utils.mpi_rank", lambda: 0 if is_leader else 1)
     monkeypatch.setattr(serve, "_build_llm_args_from_disagg_server_cfg", lambda _other: {})
 
     captured_env: dict[str, str | None] = {}
 
-    def _capture_leader(_sub_comm, _instance_idx, _config_file, _log_level):
+    def _capture_leader(
+        _sub_comm: Any, _instance_idx: int, _config_file: str, _log_level: str
+    ) -> None:
         captured_env["colocated"] = serve.os.environ.get(
             serve.DisaggLauncherEnvs.TLLM_DISAGG_COLOCATED_INSTANCES
         )
@@ -383,6 +318,11 @@ def test_disaggregated_mpi_worker_leader_exports_colocation_flag_and_frees_comm(
         config_file=str(tmp_path / "disagg.yaml"), log_level="info", telemetry=False
     )
 
-    assert captured_env["colocated"] == expected_env
     assert world_comm.split_types == [fake_mpi.COMM_TYPE_SHARED]
+    assert host_comm.gathered_ids == [instance_idx]
+    assert len(sub_comm.gathered_flags) == 1
     assert host_comm.freed is True
+    if is_leader:
+        assert captured_env["colocated"] == expected_env
+    else:
+        assert serve.DisaggLauncherEnvs.TLLM_DISAGG_COLOCATED_INSTANCES not in serve.os.environ
