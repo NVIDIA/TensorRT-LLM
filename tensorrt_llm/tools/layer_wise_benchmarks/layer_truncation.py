@@ -24,18 +24,12 @@ import os
 import re
 from typing import Any, List, Optional, Tuple
 
-ORIGINAL_NUM_LAYERS_ATTR = "_lwb_original_num_hidden_layers"
 _ORIGINAL_FIELDS_ATTR = "_lwb_original_fields"
 # Decoder layers sit under ``model.``, ``language_model.model.`` or ``model.language_model.``;
 # other towers (``vision_tower.encoder.layers.``) are left alone.
 _LAYER_KEY = re.compile(r"^((?:.*\b(?:language_)?model\.)?layers\.)(\d+)(\..*)$")
 _LAYER_IN_PATTERN = re.compile(r"(\blayers\.)(\d+)\b")
 _NESTED = ("text_config", "llm_config", "language_config")
-
-
-def original_num_hidden_layers(config: Any) -> Optional[int]:
-    """``num_hidden_layers`` before truncation, for checks that pin a model's layer count."""
-    return getattr(config, ORIGINAL_NUM_LAYERS_ATTR, getattr(config, "num_hidden_layers", None))
 
 
 def _cut(value: Any, n: int, total: int) -> Any:
@@ -61,7 +55,6 @@ def _truncate_one(config: Any, n: int) -> List[str]:
             original[name] = value
             setattr(config, name, cut)
     config.num_hidden_layers = n
-    setattr(config, ORIGINAL_NUM_LAYERS_ATTR, total)
     setattr(config, _ORIGINAL_FIELDS_ATTR, original)
     return list(original)
 

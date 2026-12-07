@@ -30,14 +30,13 @@ def test_truncates_top_level_and_text_config():
     # Index lists and lists of another length stay; models filter indices themselves.
     assert text.full_attn_layers == [4, 8] and text.sizes == [1, 2]
     assert cfg.architectures == ["X"] * 10
-    assert lt.original_num_hidden_layers(text) == 10
 
 
 def test_text_config_only():
     text = _config(10)
     cfg = types.SimpleNamespace(text_config=text)
     assert lt.truncate_config(cfg, 3)
-    assert text.num_hidden_layers == 3 and lt.original_num_hidden_layers(text) == 10
+    assert text.num_hidden_layers == 3
 
 
 def test_cuts_per_layer_lists_inside_dicts_and_restores():
@@ -70,7 +69,7 @@ def test_renumber_layer_patterns():
 def test_smaller_model_untouched():
     cfg = _config(5, layer_types=["a"] * 5)
     assert not lt.truncate_config(cfg, 8)
-    assert cfg.num_hidden_layers == 5 and lt.original_num_hidden_layers(cfg) == 5
+    assert cfg.num_hidden_layers == 5
 
 
 def test_filter_keeps_moves_and_drops():
