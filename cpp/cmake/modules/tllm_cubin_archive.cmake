@@ -178,8 +178,10 @@ function(tllm_add_cubin_archive_sources TARGET ARCHIVE_DIR)
     set(_ARCHIVE_LIST
         "${CMAKE_CURRENT_BINARY_DIR}/${TARGET}_cubin_archives.txt")
     list(JOIN _ARCHIVE_PATHS "\n" _ARCHIVE_LIST_CONTENT)
+    # The paths go in through a single @-reference. file(CONFIGURE) expands it
+    # in one pass, so an `@` in a checkout path stays literal.
     file(CONFIGURE OUTPUT "${_ARCHIVE_LIST}" CONTENT
-         "${_ARCHIVE_LIST_CONTENT}\n" @ONLY)
+         "@_ARCHIVE_LIST_CONTENT@\n" @ONLY)
     list(LENGTH _ARCHIVE_PATHS _NUM_ARCHIVES)
     add_custom_command(
       OUTPUT ${_EXTRACTED_CUBINS}

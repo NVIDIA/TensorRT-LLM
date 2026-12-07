@@ -19,11 +19,14 @@ endif()
 # path with non-ASCII characters into pieces.
 file(STRINGS "${LIST_FILE}" _archives ENCODING UTF-8)
 foreach(_archive IN LISTS _archives)
-  file(ARCHIVE_EXTRACT INPUT "${_archive}" DESTINATION "${DEST}" TOUCH)
-  # Each archive holds exactly one `<stem>.cubin`. A missing file would leave
-  # the build edge permanently dirty, so stop here instead.
+  # Each archive holds exactly one `<stem>.cubin`. DEST persists between builds,
+  # so remove the previous copy first: an archive that no longer contains its
+  # cubin must fail here rather than leave the stale copy to be linked and the
+  # build edge permanently dirty.
   get_filename_component(_name "${_archive}" NAME)
   string(REGEX REPLACE "\\.tar\\.zst$" "" _cubin "${_name}")
+  file(REMOVE "${DEST}/${_cubin}")
+  file(ARCHIVE_EXTRACT INPUT "${_archive}" DESTINATION "${DEST}" TOUCH)
   if(NOT EXISTS "${DEST}/${_cubin}")
     message(
       FATAL_ERROR "tllm_extract_cubins: ${_archive} did not contain ${_cubin}")
