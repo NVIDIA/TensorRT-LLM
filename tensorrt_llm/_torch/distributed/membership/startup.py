@@ -49,7 +49,6 @@ from tensorrt_llm._wide_ep_fault_tolerance import (
 )
 from tensorrt_llm.executor.utils import WorkerCommIpcAddrs, get_spawn_proxy_process_env
 from tensorrt_llm.executor.worker import worker_main
-from tensorrt_llm.llmapi.llm_args import CheckpointIOPolicy
 from tensorrt_llm.logger import logger
 from tensorrt_llm.version import __version__
 
@@ -429,12 +428,13 @@ def _start_alone(worker_main_args: dict) -> None:
     It takes the KV cache capacity from the startup record and the tuned tactics from its
     predecessor instead. So it neither loads nor saves the autotuner cache file of the original
     ranks: loading the file would replace the tactics it took. ``env_overrides`` set neither
-    variable again, because ``worker_main`` applies them over the environment.
+    variable again, because ``worker_main`` applies them over the environment. Its checkpoint
+    read-ahead reads alone, as ``Distributed.starts_alone`` tells the weight loader.
     """
     os.environ["TRTLLM_SKIP_KV_CACHE_ESTIMATION"] = "1"
     os.environ.pop("TLLM_AUTOTUNER_CACHE_PATH", None)
     llm_args = worker_main_args["llm_args"]
-    update = {"checkpoint_io_policy": CheckpointIOPolicy.NATIVE}
+    update = {}
     startup_variables = {"TRTLLM_SKIP_KV_CACHE_ESTIMATION", "TLLM_AUTOTUNER_CACHE_PATH"}
     if llm_args.env_overrides and startup_variables & llm_args.env_overrides.keys():
         update["env_overrides"] = {
@@ -442,20 +442,6 @@ def _start_alone(worker_main_args: dict) -> None:
             for name, value in llm_args.env_overrides.items()
             if name not in startup_variables
         }
-    requested = llm_args.checkpoint_io_policy
-    if requested != CheckpointIOPolicy.NATIVE:
-        log = (
-            logger.warning
-            if requested == CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD
-            else logger.info
-        )
-        log(
-            "Checkpoint I/O policy resolved before loading: "
-            f"requested={requested}, "
-            f"selected={CheckpointIOPolicy.NATIVE}, "
-            "reason=a replacement rank loads its checkpoint alone, and rank-striped read-ahead "
-            "splits the checkpoint reads among the ranks of a node."
-        )
     worker_main_args["llm_args"] = llm_args.model_copy(update=update)
 
 

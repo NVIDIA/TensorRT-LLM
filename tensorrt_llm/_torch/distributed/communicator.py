@@ -402,6 +402,16 @@ class Distributed(ABC):
     # These hooks change nothing unless startup_record is set.
 
     @staticmethod
+    def starts_alone() -> bool:
+        """Return whether this rank replays its startup as a replacement rank.
+
+        Its startup group then holds only itself, so a collective on
+        ``mpi_comm()`` cannot gather the original ranks' values, and no other
+        rank of its node loads the checkpoint with it."""
+        record = Distributed.startup_record
+        return record is not None and record.replaying
+
+    @staticmethod
     def rank_varying(name: str) -> ContextManager[None]:
         """Mark the host collectives in the block as gathering values, such as
         measurements or process identities, that differ between a rank and its

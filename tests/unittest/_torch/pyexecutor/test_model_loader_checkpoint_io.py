@@ -757,6 +757,7 @@ def test_read_ahead_copies_inside_weight_session_and_reports_its_timings(
     call_load_weights = _record_weight_copies(monkeypatch, events)
     model = SimpleNamespace(load_weights=object())
     mapping = object()
+    weight_mapper = object()
     metrics = {}
 
     _load_checkpoint_into_model(
@@ -765,7 +766,7 @@ def test_read_ahead_copies_inside_weight_session_and_reports_its_timings(
         model=model,
         is_draft_model=False,
         mapping=mapping,
-        weight_mapper=None,
+        weight_mapper=weight_mapper,
         extra_load_weights_kwargs={"source_identity": None},
         metrics=metrics,
     )
@@ -773,8 +774,14 @@ def test_read_ahead_copies_inside_weight_session_and_reports_its_timings(
     # The weights are copied before the session finishes read-ahead.
     assert events == ["session_enter", "materialize", "session_exit"]
     assert call_load_weights.call_args.args[1] is weights
+    # The session gets the weight mapper, whose load plan a rank that starts alone reads.
     assert session_kwargs == {
-        "/checkpoint": {"mapping": mapping, "model": model, "source_identity": None}
+        "/checkpoint": {
+            "weight_mapper": weight_mapper,
+            "mapping": mapping,
+            "model": model,
+            "source_identity": None,
+        }
     }
     # The model loader reports the timings the session recorded.
     assert metrics["checkpoint_preparation_seconds"] == 2.0
