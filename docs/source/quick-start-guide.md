@@ -20,14 +20,11 @@ trtllm-serve "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
 ```
 
 If the model is not already in the Hugging Face cache, it will be downloaded
-before generation. You can download it into the cache from a CPU-only job
-before launching the GPU job:
+before generation. To perform the download in a CPU-only job, run:
 
 ```bash
 hf download TinyLlama/TinyLlama-1.1B-Chat-v1.0 --revision main
 ```
-
-Otherwise, the GPU job downloads the model the first time it runs.
 
 You may also deploy pre-quantized models to improve performance.
 Ensure your GPU supports FP8 quantization before running the following:

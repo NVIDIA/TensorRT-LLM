@@ -271,10 +271,12 @@ def download_hf_model(model: str, revision: Optional[str] = None) -> Path:
                 logger.warning(
                     f"Hugging Face cache miss for {model}{revision_note} "
                     f"(cache: {huggingface_hub.constants.HF_HUB_CACHE}). "
-                    "The model will be downloaded before generation, which "
-                    "may keep GPUs allocated while the download completes. "
-                    "To avoid downloading on GPU nodes, download the model "
-                    "into this cache from a CPU-only job first.")
+                    "The model will be downloaded before generation. If "
+                    "this process is running in a GPU allocation, those GPUs "
+                    "will remain allocated while the download completes. "
+                    "You can download the model into this cache from a "
+                    "CPU-only job beforehand to perform the download outside "
+                    "the GPU allocation.")
         hf_folder = snapshot_download(
             repo_id,
             local_files_only=offline,
