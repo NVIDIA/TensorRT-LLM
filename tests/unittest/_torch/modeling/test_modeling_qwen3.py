@@ -108,7 +108,7 @@ def test_qwen3_for_causal_lm_forward():
 def test_decoder_layer_caches_context_plans_without_attention_dp(
     monkeypatch: pytest.MonkeyPatch, enable_attention_dp: bool
 ) -> None:
-    """With attention DP each rank's step differs, so its layers do not share a context plan."""
+    """Qwen3 decoder layers request context plans, except with attention DP."""
     built = {}
 
     def record_init(self, *args, **kwargs) -> None:

@@ -739,6 +739,29 @@ paged-context call so custom library orders can still reach a later fused
 library, and `TrtllmAttention.forward` raises an actionable error when no fused
 paged-context kernel serves the call instead of corrupting the cached prefix.
 
+A layer that a model builds with `cache_context_plan` runs its context-only
+calls on a context plan that the layers of one forward share through
+`TrtllmAttentionMetadata.context_plan`. The plan is on only while the layer's
+FMHA manager holds a library that declares `serves_context_plan`
+(`TrtllmGenFmha`, `FlashInferTrtllmGenFmha` and its subclasses): its
+`prepare_workspace`, `context_params` and `run_context` describe its whole
+context launch. The first layer of a step selects with its own manager and
+records the library class; later layers whose key matches skip selection and
+run their own instance of that class. The key is the layer part
+(`_context_plan_layer_key`: the manager's library classes and the layer's
+fixed selection inputs), the call part (`_context_plan_sig`) and the identity
+of the step's length, block-offset, workspace and pool tensors; a library with
+`NEEDS_BLOCK_EXTENT` also rechecks the layer's KV-pool bound and selects again
+when it differs. Only fused-QKV causal context-only calls without the optional
+inputs `_is_plain_context_call` lists, without variable-window bounds and not
+split across locality domains qualify; for one without an output that does not
+quantize it, the plan allocates the output, which the regular path keeps when
+the plan declines the call. `prepare()`, KV-length and spec-dec
+updates, draft swaps and the eager workspace reclaimer drop the plan. A
+selection input of a library that serves the plan must therefore appear in
+`_is_plain_context_call`, in the layer key or in `_context_plan_sig`, besides
+`FmhaManager._make_cache_key`.
+
 ##### 3.2.2.3 Mixed batches and phased libraries
 
 For mixed non-MLA batches, the manager checks each active phase

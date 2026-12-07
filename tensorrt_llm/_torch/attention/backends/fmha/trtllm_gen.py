@@ -35,6 +35,7 @@ class TrtllmGenFmha(NativeFmha):
 
     supports_variable_window = True
     op_is_supported = staticmethod(thop.trtllm_gen_is_supported)
+    serves_context_plan = True
 
     @classmethod
     def _is_available(cls, attn: "TrtllmAttention") -> bool:

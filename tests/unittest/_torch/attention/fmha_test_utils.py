@@ -181,17 +181,20 @@ def native_batch(
     chunked_prefill: bool = False,
     tokens_per_block: int = 32,
     extra_page_sizes: frozenset[int] = frozenset(),
+    num_layers: int = 1,
+    cached_tokens: int = 0,
 ) -> Iterator[tuple[TrtllmAttention, TrtllmAttentionMetadata, torch.Tensor]]:
-    """A TrtllmAttention layer and one prepared batch over a real KV cache.
+    """A TrtllmAttention layer and one prepared batch over a real KV cache of ``num_layers`` layers.
 
-    Yields the layer, the metadata and the batch's fused QKV rows: ``num_contexts`` fresh
-    8-token contexts, then ``num_generations`` one-token steps over an 8-token past.
+    Yields layer 0, the metadata and the batch's fused QKV rows: ``num_contexts`` 8-token
+    contexts, each after a cached prefix of ``cached_tokens`` tokens, then ``num_generations``
+    one-token steps over an 8-token past.
     """
     num_heads, num_kv_heads, head_dim, length = 4, 1, 64, 8
     manager = KVCacheManager(
         KvCacheConfig(max_tokens=1024, enable_block_reuse=False),
         tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF,
-        num_layers=1,
+        num_layers=num_layers,
         num_kv_heads=num_kv_heads,
         head_dim=head_dim,
         tokens_per_block=tokens_per_block,
@@ -205,8 +208,9 @@ def native_batch(
     try:
         num_seqs = num_contexts + num_generations
         is_gen = [i >= num_contexts for i in range(num_seqs)]
-        manager.add_dummy_requests(list(range(num_seqs)), [length + g for g in is_gen])
+        past = [length if g else cached_tokens for g in is_gen]
         seq_lens = [1 if g else length for g in is_gen]
+        manager.add_dummy_requests(list(range(num_seqs)), [p + n for p, n in zip(past, seq_lens)])
         metadata = TrtllmAttentionMetadata(
             max_num_requests=8,
             max_num_tokens=1024,
@@ -215,10 +219,9 @@ def native_batch(
             num_contexts=num_contexts,
             seq_lens=torch.tensor(seq_lens, dtype=torch.int),
             request_ids=list(range(num_seqs)),
+            # A context chunk's prompt length is its own token count, as the executor sets it.
             prompt_lens=[length] * num_seqs,
-            kv_cache_params=KVCacheParams(
-                use_cache=True, num_cached_tokens_per_seq=[length if g else 0 for g in is_gen]
-            ),
+            kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=past),
         )
         metadata.prepare()
         attn = TrtllmAttention(

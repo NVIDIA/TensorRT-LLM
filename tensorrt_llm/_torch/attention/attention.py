@@ -894,7 +894,7 @@ class Attention(nn.Module):
             fmha_libs=fmha_libs,
         )
         self.cache_context_plan = cache_context_plan
-        # (_use_quantize_output(), FP4 KV cache) once the weights are loaded, with cache_context_plan.
+        # (_use_quantize_output(), FP4 KV cache) with cache_context_plan; every (re)load of the weights drops it.
         self._output_quant_flags: Optional[Tuple[bool, bool]] = None
 
         self.support_fused_qkv = self.attn.support_fused_qkv()
@@ -1010,6 +1010,13 @@ class Attention(nn.Module):
             if self.cache_context_plan:
                 self._output_quant_flags = flags
         return flags
+
+    def cache_derived_state(self) -> None:
+        """Drop the output-quantization flags derived from the loaded weights; the next forward recomputes them."""
+        self._output_quant_flags = None
+
+    def post_load_weights(self) -> None:
+        self.cache_derived_state()
 
     def create_output(self, q: torch.Tensor, attn_metadata: AttentionMetadata,
                       mask_type: str):

@@ -163,6 +163,13 @@ class PhasedFmha(Fmha):
     # Whether the library serves only generation rows that all carry the same number of query
     # tokens; FmhaManager then keys its selection cache on that (``generation_rows_uniform``).
     requires_uniform_generation_rows: ClassVar[bool] = False
+    # Whether TrtllmAttention's per-forward context plan may serve this library's context-only
+    # calls: prepare_workspace, context_params and run_context, called with the forward() inputs
+    # of a context-only step, describe its whole context launch, and its context support depends
+    # only on what the plan checks: the layer, the plan's key (TrtllmAttention._context_plan_sig
+    # and the step tensors) and, with NEEDS_BLOCK_EXTENT, the layer's KV-pool bound. Subclasses
+    # inherit it.
+    serves_context_plan: ClassVar[bool] = False
 
     def serves_mixed_generation_rows(self, metadata: "TrtllmAttentionMetadata") -> bool:
         """Per-step choice of a library paired with a whole-batch context library: whether it
@@ -176,6 +183,10 @@ class PhasedFmha(Fmha):
         self.generation_out_head_size = attn.out_head_size(is_gen_only=True)
         self.context_out_head_size = attn.out_head_size(is_gen_only=False)
         self._v1_total_num_blocks_cache: Optional[tuple[object, int, int]] = None
+
+    def context_block_extent(self, metadata: "TrtllmAttentionMetadata") -> int:
+        """The ``total_num_blocks`` of a context launch: the layer's KV-pool bound, or 0 without NEEDS_BLOCK_EXTENT."""
+        return self._get_total_num_blocks(metadata) if self.NEEDS_BLOCK_EXTENT else 0
 
     def _get_total_num_blocks(
         self,
@@ -502,7 +513,7 @@ class PhasedFmha(Fmha):
             workspace,
         )
 
-        total_num_blocks = self._get_total_num_blocks(metadata) if self.NEEDS_BLOCK_EXTENT else 0
+        total_num_blocks = self.context_block_extent(metadata)
         phase_num_gen_tokens = num_gen_tokens if has_generation else 0
         host_past_key_value_lengths = metadata.kv_lens_runtime
 

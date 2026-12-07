@@ -432,6 +432,7 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
     # Keep shared paged indices disabled to match the current TensorRT-LLM
     # block-table layout used by the fused preprocessing path.
     USE_SHARED_PAGED_KV_IDX = False
+    serves_context_plan = True
 
     # Supported data types
     SUPPORTED_INPUT_DTYPES = {torch.float16, torch.bfloat16, torch.float8_e4m3fn}
