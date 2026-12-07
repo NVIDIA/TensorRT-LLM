@@ -76,7 +76,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -135,6 +135,9 @@ from .ugpu_weights import (
     LocalizedMegaMoEWeights,
     localize_megamoe_weights,
 )
+
+if TYPE_CHECKING:
+    from ....custom_ops.router_logit_partials import RouterLogitPartials
 
 if IS_CUTLASS_DSL_AVAILABLE:
     from ....moe.kernels.blackwell.dsv4_route_quant import dsv4_route_nvfp4_quant
@@ -1680,12 +1683,14 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
     def try_fused_route_quant(
         self,
         x: torch.Tensor,
-        router_logits: torch.Tensor,
+        router_logits: Union[torch.Tensor, RouterLogitPartials],
         route_counters: Optional[RouteCounters] = None,
     ) -> Optional[MoEFusedRouteQuant]:
         """Sqrt-softplus routing and NVFP4 input quantization in one launch, written straight into
         the launch bucket's kernel inputs once the scheduler has chosen the bucket; a static
-        placement's slots go into the bucket and ``route_counters`` get the picks."""
+        placement's slots go into the bucket and ``route_counters`` get the picks. When
+        ``router_logits`` is a ``DeferredRouterGemm``, SM103 fuses the router GEMM into the same
+        launch."""
         if not self._route_quant_fuses():
             return None
         bucket = self._route_quant_bucket(x.shape[0], self.routing_method.top_k, x.device, x.dtype)
