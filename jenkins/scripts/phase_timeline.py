@@ -132,6 +132,7 @@ def build_opensearch_docs(
     login_node: str = "",
     job_name: str = "",
     build_id: str = "",
+    build_url: str = "",
     stage_name: str = "",
     execution_mode: str = "",
     attempt_tag: str = "",
@@ -144,6 +145,7 @@ def build_opensearch_docs(
         "s_login_node": str(login_node or "").strip(),
         "s_job_name": str(job_name or "").strip(),
         "s_build_id": str(build_id or "").strip(),
+        "s_build_url": str(build_url or "").strip(),
         "s_stage_name": str(stage_name or "").strip(),
         "s_execution_mode": str(execution_mode or "").strip(),
         "s_attempt_tag": str(attempt_tag or "").strip(),
@@ -226,6 +228,7 @@ def upload_phase_timeline(
     login_node: str = "",
     job_name: str = "",
     build_id: str = "",
+    build_url: str = "",
     stage_name: str = "",
     execution_mode: str = "",
     attempt_tag: str = "",
@@ -233,7 +236,11 @@ def upload_phase_timeline(
     batch_size: int = DEFAULT_BATCH_SIZE,
     max_duration_sec: float = DEFAULT_MAX_UPLOAD_SECONDS,
 ) -> int:
-    """Post timeline records from ``timeline_path`` in batches. Never raises."""
+    """Post timeline records from ``timeline_path`` in batches. Never raises.
+
+    ``max_duration_sec`` is checked between batches (an in-flight batch is
+    bounded by the caller's shell timeout).
+    """
     try:
         docs = build_opensearch_docs(
             load_timeline_events(timeline_path),
@@ -242,6 +249,7 @@ def upload_phase_timeline(
             login_node=login_node,
             job_name=job_name,
             build_id=build_id,
+            build_url=build_url,
             stage_name=stage_name,
             execution_mode=execution_mode,
             attempt_tag=attempt_tag,
@@ -305,6 +313,7 @@ def main(argv: list[str] | None = None) -> int:
     up.add_argument("--slurm-job-id", default=os.getenv("PHASE_TIMELINE_SLURM_JOB_ID", ""))
     up.add_argument("--job-name", default=os.getenv("JOB_NAME", ""))
     up.add_argument("--build-id", default=os.getenv("BUILD_ID", ""))
+    up.add_argument("--build-url", default=os.getenv("BUILD_URL", ""))
     up.add_argument("--stage-name", default=os.getenv("PHASE_TIMELINE_STAGE_NAME", ""))
     up.add_argument("--execution-mode", default=os.getenv("PHASE_TIMELINE_EXECUTION_MODE", ""))
     up.add_argument("--attempt-tag", default=os.getenv("PHASE_TIMELINE_ATTEMPT_TAG", ""))
@@ -323,6 +332,7 @@ def main(argv: list[str] | None = None) -> int:
             login_node=args.login_host,
             job_name=args.job_name,
             build_id=args.build_id,
+            build_url=args.build_url,
             stage_name=args.stage_name,
             execution_mode=args.execution_mode,
             attempt_tag=args.attempt_tag,

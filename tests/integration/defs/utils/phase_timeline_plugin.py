@@ -17,9 +17,22 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from typing import Any
+
+
+def _report_ms(report: Any, attr: str, fallback_ms: int) -> int:
+    raw = getattr(report, attr, None)
+    if (
+        isinstance(raw, (int, float))
+        and not isinstance(raw, bool)
+        and math.isfinite(raw)
+        and raw > 0
+    ):
+        return int(raw * 1000)
+    return fallback_ms
 
 
 class PhaseTimelinePlugin:
@@ -100,24 +113,38 @@ class PhaseTimelinePlugin:
         if not self._enabled():
             return
         now_ms = int(time.time() * 1000)
-        entry = self._active.get(report.nodeid) or self._start(report.nodeid, now_ms)
+        start_ms = _report_ms(report, "start", now_ms)
+        stop_ms = _report_ms(report, "stop", now_ms)
+        entry = self._active.get(report.nodeid) or self._start(report.nodeid, start_ms)
         outcome = getattr(report, "outcome", "unknown")
         if report.when == "setup":
+            entry["setup_start_ms"] = start_ms
             if outcome == "passed":
-                entry["call_start_ms"] = now_ms
+                entry["call_start_ms"] = stop_ms
+            elif outcome == "rerun":
+                entry["teardown_start_ms"] = stop_ms
+                self._emit_test(report.nodeid, entry, stop_ms, "rerun")
+                self._active.pop(report.nodeid, None)
             else:
                 entry["outcome"] = "error" if outcome == "failed" else outcome
-                entry["teardown_start_ms"] = now_ms
+                entry["teardown_start_ms"] = stop_ms
         elif report.when == "call":
-            entry["teardown_start_ms"] = now_ms
-            entry["outcome"] = outcome
+            entry["call_start_ms"] = start_ms
+            entry["teardown_start_ms"] = stop_ms
+            if outcome == "rerun":
+                self._emit_test(report.nodeid, entry, stop_ms, "rerun")
+                self._active.pop(report.nodeid, None)
+            else:
+                entry["outcome"] = outcome
         elif report.when == "teardown":
             final_outcome = entry["outcome"]
-            if outcome == "failed" and final_outcome in ("passed", "skipped", "unknown"):
+            if outcome == "rerun":
+                final_outcome = "rerun"
+            elif outcome == "failed" and final_outcome in ("passed", "skipped", "unknown"):
                 final_outcome = "error"
             elif final_outcome == "unknown":
                 final_outcome = outcome
-            self._emit_test(report.nodeid, entry, now_ms, final_outcome)
+            self._emit_test(report.nodeid, entry, stop_ms, final_outcome)
             self._active.pop(report.nodeid, None)
 
     def pytest_sessionfinish(self, session: Any) -> None:
