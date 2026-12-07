@@ -110,6 +110,17 @@ def test_moe_backend_selection(
     )
 
 
+def test_top16_single_group_presets_use_fp32_router() -> None:
+    for name, spec in BUILT_IN_MODELS.items():
+        if (
+            spec.routing_method == "DEEPSEEK_V3"
+            and spec.top_k == 16
+            and (spec.n_group or 1) == 1
+            and (spec.topk_group or 1) == 1
+        ):
+            assert spec.router_fp32, name
+
+
 def test_swiglu_clamp_rejects_relu2_override() -> None:
     with pytest.raises(ValueError, match="swiglu_clamp requires activation_type=SWIGLU"):
         replace(BUILT_IN_MODELS["glm_5_3_flash"], activation_type="RELU2")

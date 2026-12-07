@@ -50,6 +50,22 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
             spec=dict(shape=(16, 256), dtype=torch.bfloat16, vec=16, swizzled=True),
         ),
     ),
+    # qwen3_5 (Qwen3.8-27B) quantizes its hidden-5120 activations for the W4A4
+    # projections, the MLP and lm_head, swizzled, at every step size.
+    "qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1": (
+        Cell(
+            why="qwen3.8-27b decode: 1 token, hidden 5120, swizzled",
+            spec=dict(shape=(1, 5120), dtype=torch.bfloat16, vec=16, swizzled=True),
+        ),
+        Cell(
+            why="qwen3.8-27b, 41 rows at hidden 5120: a partial 128-row swizzle tile",
+            spec=dict(shape=(41, 5120), dtype=torch.bfloat16, vec=16, swizzled=True),
+        ),
+        Cell(
+            why="qwen3.8-27b prefill at max_num_tokens 8192, hidden 5120, swizzled",
+            spec=dict(shape=(8192, 5120), dtype=torch.bfloat16, vec=16, swizzled=True),
+        ),
+    ),
     "qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default": (
         Cell(
             why="qwen3.8 decode: 1 token, hidden 2560, linear -- its routed-expert input",
@@ -98,6 +114,12 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
         Cell(
             why="k31 nvfp4 default prefill, 8192 rows at 3584, linear",
             spec=dict(shape=(8192, 3584), dtype=torch.bfloat16, vec=16, swizzled=False),
+        ),
+    ),
+    "mistral_large4/mistral_large_4_nvfp4__sm_103__tep": (
+        Cell(
+            why="ML4 decode: 16 tokens, hidden 6144, linear",
+            spec=dict(shape=(16, 6144), dtype=torch.bfloat16, vec=16, swizzled=False),
         ),
     ),
 }
