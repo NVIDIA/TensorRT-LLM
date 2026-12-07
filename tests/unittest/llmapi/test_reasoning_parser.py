@@ -1486,9 +1486,10 @@ def test_auto_detect_nemotron_h(tmp_path, model_type):
     assert result == "nemotron-v3"
 
 
-def test_auto_detect_nemotron_shortcut(tmp_path):
-    """The `nemotron4` model type has its own row for the same parser."""
-    _write_config(str(tmp_path), "nemotron4")
+@pytest.mark.parametrize("model_type", ["nemotron4", "nemotron4_text"])
+def test_auto_detect_nemotron_shortcut(tmp_path, model_type):
+    """Both Shortcut checkpoint types select the same parser."""
+    _write_config(str(tmp_path), model_type)
 
     assert resolve_auto_reasoning_parser(str(tmp_path)) == "nemotron-v3"
 

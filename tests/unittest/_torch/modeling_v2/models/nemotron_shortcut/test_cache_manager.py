@@ -234,3 +234,23 @@ def test_disagg_rejects_cpp_transport():
     transceiver = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="CPP")
     with pytest.raises(ValueError, match="transceiver_runtime='PYTHON'"):
         get_kv_cache_manager_cls(model, cache, is_disagg=True, cache_transceiver_config=transceiver)
+
+
+@pytest.mark.cpu_only
+def test_direct_selection_rejects_block_reuse_with_pool_rebalance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct selection enforces shared V2 constraints without relying on model routing."""
+    monkeypatch.delenv("TRTLLM_USE_PY_MAMBA", raising=False)
+    monkeypatch.delenv("TLLM_MAMBA_MANAGER_PREFERENCE", raising=False)
+    model = ModelConfig(pretrained_config=_config(), mapping=Mapping())
+    cache = KvCacheConfig(
+        use_kv_cache_manager_v2=True,
+        enable_block_reuse=True,
+        enable_kv_pool_rebalance=True,
+    )
+    with pytest.raises(ValueError, match="V2 Mamba block reuse.*enable_kv_pool_rebalance"):
+        get_kv_cache_manager_cls(model, cache)
+
+    cache.enable_kv_pool_rebalance = False
+    assert get_kv_cache_manager_cls(model, cache) is NemotronShortcutCacheManager

@@ -474,20 +474,14 @@ def get_kv_cache_manager_cls(
                     "TRTLLM_USE_PY_MAMBA / TLLM_MAMBA_MANAGER_PREFERENCE.")
             if is_disagg:
                 # Only the Python NIXL transceiver moves the V2 state.
-                backend, runtime = _resolve_disagg_transceiver_route(
-                    cache_transceiver_config)
-                if runtime != "PYTHON" or backend != "NIXL":
-                    raise ValueError(
-                        f"{model_name} supports only KV cache manager V2, "
-                        "which disaggregated serving keeps only on "
-                        "backend='NIXL' with transceiver_runtime='PYTHON' (got "
-                        f"backend={backend!r}, transceiver_runtime={runtime!r})."
-                    )
+                _require_python_nixl(model_name, cache_transceiver_config)
             if not use_v2:
                 raise ValueError(
                     f"{model_name} requires KV cache manager V2. Leave "
                     "kv_cache_config.use_kv_cache_manager_v2='auto' or set it "
                     "to True.")
+            # V2-only families also enforce the shared hybrid cache constraints.
+            _validate_v2_mamba_block_reuse_without_rebalance(kv_cache_config)
             return family_cls
 
         # Helix x speculation bookkeeping (per-token verify groups on the

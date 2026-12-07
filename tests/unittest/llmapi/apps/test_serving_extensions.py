@@ -39,6 +39,7 @@ pytestmark = pytest.mark.cpu_only
         ("nemotron_h_omni", "grammar"),
         ("nemotron_h", "grammar"),
         ("nemotron4", "grammar"),
+        ("nemotron4_text", "grammar"),
         ("qwen3", None),
         ("qwen3_next", None),
         ("unknown", None),
