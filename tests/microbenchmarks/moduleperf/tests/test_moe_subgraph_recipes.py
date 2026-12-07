@@ -14,8 +14,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from moduleperf.adapters.base import InputPack, ModuleHandle
 from moduleperf.adapters.moe_subgraph import MoeV2SubgraphAdapter, _impl
-from moduleperf.recipes import v2_beam_moe, v2_glm5_next_moe
+from moduleperf.recipes import v2_beam_moe, v2_glm5_next_moe, v2_minimax_m3_1_flash_moe
 from moduleperf.recipes.subgraph import ChainStage, get_recipe, recipes
 
 torch = pytest.importorskip("torch", reason="moduleperf recipe construction requires CPU torch")
@@ -560,3 +561,131 @@ def test_every_recipe_weight_provenance_passes_raw_row_contract(name):
     errors = report.success_reproducibility_errors(row)
     assert not [e for e in errors if e.startswith("weight_provenance")]
     assert "checkpoint" in provenance
+
+
+# --------------------------------------------------------------------------- MiniMax M3.1 Flash
+
+_MINIMAX_M31_OP = (
+    _REPO / "tensorrt_llm/_torch/modeling_v2/models/minimax_m3/"
+    "minimax_m3_1_flash_nvfp4__sm_107__tp4/kernels/m3_moe/op.py"
+)
+_MINIMAX_M31_ENGINE = (
+    _REPO / "tensorrt_llm/_torch/modeling_v2/models/minimax_m3/ops/moe/m3_moe_engine.py"
+)
+
+
+def _module_constants(path: Path, names: set[str]) -> dict[str, object]:
+    namespace: dict = {}
+    tree = ast.parse(path.read_text())
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            if targets and targets[0] in names:
+                exec(
+                    compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace
+                )
+    return namespace
+
+
+def test_minimax_m3_1_flash_production_geometry_matches_constants():
+    op = _module_constants(_MINIMAX_M31_OP, {"HIDDEN", "INTER", "NUM_EXPERTS", "TOP_K"})
+    engine = _module_constants(
+        _MINIMAX_M31_ENGINE, {"HIDDEN", "TOP_K", "ROUTED_SCALING", "SHARED_ALPHA", "SHARED_LIMIT"}
+    )
+    geometry = v2_minimax_m3_1_flash_moe.get_geometry("minimax_m3_1_flash")
+    assert geometry.hidden_size == op["HIDDEN"] == engine["HIDDEN"] == 6144
+    assert geometry.intermediate_size == op["INTER"] * 4 == 3072
+    assert geometry.num_experts == op["NUM_EXPERTS"] == 128
+    assert geometry.top_k == op["TOP_K"] == engine["TOP_K"] == 4
+    assert geometry.routed_scaling_factor == engine["ROUTED_SCALING"]
+    assert geometry.swiglu_alpha == engine["SHARED_ALPHA"]
+    assert geometry.swiglu_limit == engine["SHARED_LIMIT"]
+
+
+def test_minimax_m3_1_flash_weights_match_production_layout():
+    geometry = v2_minimax_m3_1_flash_moe.get_geometry("minimax_m3_1_flash")
+    t = v2_minimax_m3_1_flash_moe.build_moe_weights(geometry=geometry, seed=1, device="cpu")
+    # Routed NVFP4 experts: packed E2M1 bytes + swizzled E4M3 block scales (M3MoeLayer, op.py:909-986).
+    assert t["w3_w1_weight"].shape == (128, 1536, 3072) and t["w3_w1_weight"].dtype == torch.uint8
+    assert (
+        t["w3_w1_weight_scale"].shape == (128, 1536, 384)
+        and t["w3_w1_weight_scale"].dtype == torch.float8_e4m3fn
+    )
+    assert t["w2_weight"].shape == (128, 6144, 384) and t["w2_weight"].dtype == torch.uint8
+    assert (
+        t["w2_weight_scale"].shape == (128, 6144, 48)
+        and t["w2_weight_scale"].dtype == torch.float8_e4m3fn
+    )
+    # Router and per-expert scalars (fp32).
+    assert t["router_weight"].shape == (128, 6144) and t["router_weight"].dtype == torch.float32
+    assert t["bias"].shape == (128,) and t["bias"].dtype == torch.float32
+    assert t["fc31_input_scale"].shape == (1,) and t["fc31_input_scale"].dtype == torch.float32
+    for key in ("fc31_alpha", "fc31_scale_c", "act_alpha", "act_beta", "act_clamp", "fc2_alpha"):
+        assert t[key].shape == (128,) and t[key].dtype == torch.float32, key
+    # Shared expert: MXFP8 gate_up/down with UE8M0 swizzled scales (_shared_views, op.py).
+    assert (
+        t["shared_gate_up"].shape == (1536, 6144)
+        and t["shared_gate_up"].dtype == torch.float8_e4m3fn
+    )
+    assert t["shared_gate_up_scale"].shape == (294912,)
+    assert t["shared_down"].shape == (6144, 768) and t["shared_down"].dtype == torch.float8_e4m3fn
+    assert t["shared_down_scale"].shape == (147456,)
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"moe_tp_size": "2"}, "moe_tp_size must be 4"),
+        ({"moe_ep_size": "2", "moe_tp_size": "1"}, "moe_ep_size must be 1"),
+        ({"num_tokens": "9"}, "1..8"),
+        ({"num_tokens": "16"}, "1..8"),
+    ],
+)
+def test_minimax_m3_1_flash_rejects_unsupported_rows(overrides, match):
+    with pytest.raises(ValueError, match=match):
+        MoeV2SubgraphAdapter().validate_row(
+            _row("minimax_m3_1_flash_router_experts_nvfp4", **overrides)
+        )
+
+
+def test_minimax_m3_1_flash_chain_and_stages_follow_production_order():
+    events: list = []
+    x = torch.zeros(4, 6144, dtype=torch.bfloat16)
+    router_weight = torch.zeros(128, 6144)
+    bias = torch.zeros(128)
+
+    def moe_route(xx, w, b):
+        events.append("router")
+        assert xx is x and w is router_weight and b is bias
+        return torch.zeros(4, 4, dtype=torch.int64), torch.zeros(4, 4)
+
+    def m3_moe_engine(xx, layer):
+        events.append("experts")
+        assert xx is x and layer is module.layer
+        return torch.zeros(4, 6144, dtype=torch.bfloat16)
+
+    layer = SimpleNamespace(router_weight=router_weight, bias=bias)
+    module = SimpleNamespace(
+        state=None, layer=layer, m3_moe_engine=m3_moe_engine, moe_route=moe_route
+    )
+    handle = ModuleHandle(
+        module=module,
+        state={},
+        introspection={"op_name": "minimax_m3_1_flash_router_experts_nvfp4"},
+    )
+    inputs = InputPack(tensors={"x": x}, metadata={}, seed=0)
+
+    out = v2_minimax_m3_1_flash_moe.chain(handle, inputs)()
+    assert events == ["experts"], "the chain is the fused kernel (router is inside it)"
+    assert torch.equal(out, torch.zeros(4, 6144, dtype=torch.bfloat16))
+    events.clear()
+
+    stages = v2_minimax_m3_1_flash_moe.stages(handle, inputs)
+    assert [s.name for s in stages] == ["router", "experts"]
+    assert all(isinstance(s, ChainStage) for s in stages)
+    assert events == [], "stages() must not run the kernel while splitting the chain"
+    stages[0].call()
+    assert events == ["router"]
+    events.clear()
+    stages[1].call()
+    assert events == ["experts"]
