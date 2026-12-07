@@ -2328,8 +2328,13 @@ def test_chat_rendering_passes_continue_final_message_only_when_true(add_generat
 
     mm_wrapper = _make_multimodal_wrapper()
     with (
-        patch("tensorrt_llm.evaluate.lm_eval.resolve_hf_chat_template", return_value="<stub-template>"),
-        patch("tensorrt_llm.evaluate.lm_eval._resolve_content_format", return_value=ContentFormat.STRING),
+        patch(
+            "tensorrt_llm.evaluate.lm_eval.resolve_hf_chat_template", return_value="<stub-template>"
+        ),
+        patch(
+            "tensorrt_llm.evaluate.lm_eval._resolve_content_format",
+            return_value=ContentFormat.STRING,
+        ),
         patch("tensorrt_llm.evaluate.lm_eval.trtllm_apply_chat_template", _fake_trtllm_apply),
     ):
         mm_wrapper.apply_chat_template(history, add_generation_prompt=add_generation_prompt)
