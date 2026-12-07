@@ -274,8 +274,7 @@ def download_hf_model(model: str, revision: Optional[str] = None) -> Path:
                     "The model will be downloaded before generation, which "
                     "may keep GPUs allocated while the download completes. "
                     "To avoid downloading on GPU nodes, download the model "
-                    "into this cache from a CPU-only job first; otherwise, "
-                    "the GPU job will download it now.")
+                    "into this cache from a CPU-only job first.")
         hf_folder = snapshot_download(
             repo_id,
             local_files_only=offline,
