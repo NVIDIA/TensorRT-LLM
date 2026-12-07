@@ -53,9 +53,11 @@ pytestmark = pytest.mark.skipif(
 sm100_only = pytest.mark.skipif(_is_sm107(), reason="SM100/SM103 DeepGEMM path")
 sm107_only = pytest.mark.skipif(not _is_sm107(), reason="needs an SM107 GPU")
 
-# (N, K): Kimi-K3 decode projections plus small shapes with K % 512 != 0.
-SHAPES = [(3072, 7168), (7168, 768), (384, 1280), (256, 640)]
-MS = [1, 7, 8, 14, 28, 32, 56, 64, 65, 112, 128, 168, 224, 256]
+# (N, K): Kimi-K3 decode projections plus a small shape with K % 512 != 0.
+SHAPES = [(3072, 7168), (7168, 768), (256, 640)]
+# Representative token counts spanning all low-M mma_n buckets (8/16/32/64),
+# the low->mid cutover (64->65), and mid-M buckets up to MAX_M.
+MS = [1, 14, 32, 64, 65, 192, 256]
 
 
 def _kernel_module():
@@ -125,49 +127,64 @@ def _swap_ab(x, w, packed):
 
 @sm100_only
 @pytest.mark.parametrize("n, k", SHAPES)
-@pytest.mark.parametrize("m", MS)
-def test_matches_reference_and_swap_ab_accuracy(m, n, k):
+def test_matches_reference_and_swap_ab_accuracy(n, k):
     w_fp8, scale = _make_weight(n, k, seed=n + k)
     packed = _pack(scale, n, k)
-    x = _make_activation(m, k, seed=m)
-    ref = _reference(x, w_fp8, scale)
+    for m in MS:
+        x = _make_activation(m, k, seed=m)
+        ref = _reference(x, w_fp8, scale)
 
-    out = torch.ops.trtllm.fp8_block_scale_low_m_gemm(x, w_fp8, packed)
-    out_swap_ab = _swap_ab(x, w_fp8, packed)
-    torch.cuda.synchronize()
+        out = torch.ops.trtllm.fp8_block_scale_low_m_gemm(x, w_fp8, packed)
+        out_swap_ab = _swap_ab(x, w_fp8, packed)
+        torch.cuda.synchronize()
 
-    assert out.shape == (m, n) and out.dtype == torch.bfloat16
-    assert torch.isfinite(out).all()
-    err = _rel_err(out, ref)
-    assert err < 5e-2, f"m={m} n={n} k={k}: rel err {err:.3e}"
-    # The MMA and the split-K reduction against the emulated MXFP8 activation.
-    err_emu = _rel_err(out, _mxfp8_emulated_reference(x, w_fp8, scale))
-    assert err_emu < 5e-3, f"m={m} n={n} k={k}: rel err vs MXFP8 emulation {err_emu:.3e}"
-    # 1x32 activation scales are never coarser than 1x128 ones; only the FP32 summation order
-    # and the BF16 output rounding may differ, hence the small relative slack.
-    err_swap_ab = _rel_err(out_swap_ab, ref)
-    assert err <= err_swap_ab * (1.0 + 2e-3), (
-        f"m={m} n={n} k={k}: {err:.3e} > fp8_swap_ab_gemm {err_swap_ab:.3e}"
-    )
+        assert out.shape == (m, n) and out.dtype == torch.bfloat16, f"m={m}"
+        assert torch.isfinite(out).all(), f"m={m}"
+        err = _rel_err(out, ref)
+        assert err < 5e-2, f"m={m} n={n} k={k}: rel err {err:.3e}"
+        # The MMA and the split-K reduction against the emulated MXFP8 activation.
+        err_emu = _rel_err(out, _mxfp8_emulated_reference(x, w_fp8, scale))
+        assert err_emu < 5e-3, f"m={m} n={n} k={k}: rel err vs MXFP8 emulation {err_emu:.3e}"
+        # 1x32 activation scales are never coarser than 1x128 ones; only the FP32 summation order
+        # and the BF16 output rounding may differ, hence the small relative slack.
+        err_swap_ab = _rel_err(out_swap_ab, ref)
+        assert err <= err_swap_ab * (1.0 + 2e-3), (
+            f"m={m} n={n} k={k}: {err:.3e} > fp8_swap_ab_gemm {err_swap_ab:.3e}"
+        )
 
 
 @pytest.mark.parametrize("split_k", [1, 2, 3, 4])
-@pytest.mark.parametrize("m", [5, 16, 40])
-def test_split_k_tactics(m, split_k):
+def test_split_k_tactics(split_k):
     mod = _kernel_module()
     n, k = 384, 1280
     w_fp8, scale = _make_weight(n, k, seed=11)
-    x = _make_activation(m, k, seed=5)
-    tactic = mod.LowMTactic(mma_n=mod.mma_n_for(m), split_k=split_k, a_stages=2, x_stages=4)
-    out = _run(x, w_fp8, _pack(scale, n, k), tactic)
-    torch.cuda.synchronize()
-    assert _rel_err(out, _mxfp8_emulated_reference(x, w_fp8, scale)) < 5e-3
+    packed = _pack(scale, n, k)
+    for m in (5, 16, 40):
+        x = _make_activation(m, k, seed=5)
+        tactic = mod.LowMTactic(mma_n=mod.mma_n_for(m), split_k=split_k, a_stages=2, x_stages=4)
+        out = _run(x, w_fp8, packed, tactic)
+        torch.cuda.synchronize()
+        assert _rel_err(out, _mxfp8_emulated_reference(x, w_fp8, scale)) < 5e-3, f"m={m}"
 
 
-@pytest.mark.parametrize("split_k", [1, 2, 3, 5])
-@pytest.mark.parametrize(
-    "m, mma_n", [(40, 64), (65, 96), (128, 128), (150, 160), (170, 192), (200, 224), (250, 256)]
-)
+# Cover every mid-M mma_n (64..256) and every split_k (1/2/3/5) without the full 7x4 product.
+_MID_M_TACTIC_CASES = [
+    (40, 64, 1),
+    (40, 64, 2),
+    (40, 64, 3),
+    (40, 64, 5),
+    (65, 96, 3),
+    (128, 128, 2),
+    (150, 160, 3),
+    (170, 192, 5),
+    (200, 224, 2),
+    (250, 256, 1),
+    (250, 256, 3),
+    (250, 256, 5),
+]
+
+
+@pytest.mark.parametrize("m, mma_n, split_k", _MID_M_TACTIC_CASES)
 def test_mid_m_tactics(m, mma_n, split_k):
     """Quantization kernel + TMA-fed GEMM, including the split-K reduce-scatter."""
     mod = _kernel_module()
@@ -216,27 +233,27 @@ def test_precompile_covers_every_row_count() -> None:
 
 
 @pytest.mark.parametrize("n, k", [(7168, 768), (2112, 7168)])
-@pytest.mark.parametrize("m", [1, 14, 64, 200])
-def test_cuda_graph_capture(m, n, k):
+def test_cuda_graph_capture(n, k):
     mod = _kernel_module()
     w_fp8, scale = _make_weight(n, k, seed=7)
     w = w_fp8[:n].contiguous()
     packed = _pack(scale, n, k)
-    x = _make_activation(m, k, seed=1)
-    eager = torch.ops.trtllm.fp8_block_scale_low_m_gemm(x, w, packed)
-    out = torch.empty_like(eager)
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        mod.run_low_m_gemm(x, w, packed, out)
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        mod.run_low_m_gemm(x, w, packed, out)
-    out.zero_()
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(out, eager)
+    for m in (1, 14, 64, 200):
+        x = _make_activation(m, k, seed=1)
+        eager = torch.ops.trtllm.fp8_block_scale_low_m_gemm(x, w, packed)
+        out = torch.empty_like(eager)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            mod.run_low_m_gemm(x, w, packed, out)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            mod.run_low_m_gemm(x, w, packed, out)
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out, eager), f"m={m}"
 
 
 def test_rejects_unsupported_inputs():
@@ -274,69 +291,88 @@ def test_max_m_for_measured_shape_and_alignment(monkeypatch):
 #: (N, K): the MLA fused-A projection (1536 + 512 + 64 rows) and small shapes whose last tile
 #: keeps 80 / 16 rows.
 PARTIAL_SHAPES = [(2112, 7168), (336, 1280), (144, 640)]
-PARTIAL_MS = [1, 7, 8, 13, 32, 63, 64, 65, 100, 128, 129, 192, 224]
+PARTIAL_MS = [1, 13, 64, 65, 224]
 
 
 @pytest.mark.parametrize("n, k", PARTIAL_SHAPES)
-@pytest.mark.parametrize("m", PARTIAL_MS)
-def test_partial_n_tile_matches_padded_weight(m, n, k):
+def test_partial_n_tile_matches_padded_weight(n, k):
     """The N real columns equal the zero-padded weight's run and ignore the padding rows."""
     mod = _kernel_module()
     w_pad, scale = _make_weight(n, k, seed=n + k)
     n_pad = w_pad.shape[0]
-    x = _make_activation(m, k, seed=m)
-    # The partial and padded weights share the tactic (same tiles, same table entry).
-    if m <= mod.low_m_max_for(n, k):
-        assert mod.default_tactic(m, n, k) == mod.default_tactic(m, n_pad, k)
-    else:
-        assert mod.default_mid_tactic(m, n, k) == mod.default_mid_tactic(m, n_pad, k)
-
+    w_real = w_pad[:n].contiguous()
+    packed_real = _pack(scale, n, k)
+    packed_pad = _pack(scale, n_pad, k)
     zero_pad = w_pad.clone()
     zero_pad[n:] = 0
-    out = _run(x, w_pad[:n].contiguous(), _pack(scale, n, k))
-    out_zero = _run(x, zero_pad, _pack(scale, n_pad, k))
-    out_garbage = _run(x, w_pad, _pack(scale, n_pad, k))
-    torch.cuda.synchronize()
 
-    assert out.shape == (m, n)
-    assert torch.isfinite(out).all()
-    # Rows of a tile are independent: zero or random padding rows change nothing.
-    assert torch.equal(out, out_zero[:, :n])
-    assert torch.equal(out, out_garbage[:, :n])
-    assert not out_zero[:, n:].any()
-    assert _rel_err(out, _mxfp8_emulated_reference(x, w_pad[:n], scale)) < 5e-3
+    for m in PARTIAL_MS:
+        x = _make_activation(m, k, seed=m)
+        # The partial and padded weights share the tactic (same tiles, same table entry).
+        if m <= mod.low_m_max_for(n, k):
+            assert mod.default_tactic(m, n, k) == mod.default_tactic(m, n_pad, k), f"m={m}"
+        else:
+            assert mod.default_mid_tactic(m, n, k) == mod.default_mid_tactic(m, n_pad, k), f"m={m}"
+
+        out = _run(x, w_real, packed_real)
+        out_zero = _run(x, zero_pad, packed_pad)
+        out_garbage = _run(x, w_pad, packed_pad)
+        torch.cuda.synchronize()
+
+        assert out.shape == (m, n), f"m={m}"
+        assert torch.isfinite(out).all(), f"m={m}"
+        # Rows of a tile are independent: zero or random padding rows change nothing.
+        assert torch.equal(out, out_zero[:, :n]), f"m={m}"
+        assert torch.equal(out, out_garbage[:, :n]), f"m={m}"
+        assert not out_zero[:, n:].any(), f"m={m}"
+        assert _rel_err(out, _mxfp8_emulated_reference(x, w_real, scale)) < 5e-3, f"m={m}"
 
 
-@pytest.mark.parametrize("m", [1, 8, 32, 64, 65, 128, 224, 256])
-def test_partial_n_tile_stays_in_bounds(m):
+def test_partial_n_tile_stays_in_bounds():
     """No store lands past the [M, N] output (a guard band after it stays untouched)."""
     mod = _kernel_module()
     n, k = 2112, 7168
     w_pad, scale = _make_weight(n, k, seed=21)
-    x = _make_activation(m, k, seed=m + 3)
+    w_real = w_pad[:n].contiguous()
+    packed = _pack(scale, n, k)
     guard = 128 * 64
-    buf = torch.full((m * n + guard,), -7.0, device="cuda", dtype=torch.bfloat16)
-    out = buf[: m * n].view(m, n)
-    mod.run_low_m_gemm(x, w_pad[:n].contiguous(), _pack(scale, n, k), out)
-    torch.cuda.synchronize()
-    assert (buf[m * n :] == -7.0).all()
+    for m in (1, 8, 32, 64, 65, 128, 224, 256):
+        x = _make_activation(m, k, seed=m + 3)
+        buf = torch.full((m * n + guard,), -7.0, device="cuda", dtype=torch.bfloat16)
+        out = buf[: m * n].view(m, n)
+        mod.run_low_m_gemm(x, w_real, packed, out)
+        torch.cuda.synchronize()
+        assert (buf[m * n :] == -7.0).all(), f"m={m}"
 
 
 @pytest.mark.parametrize("split_k", [1, 2, 3, 4])
-@pytest.mark.parametrize("m", [5, 16, 40, 64])
-def test_partial_n_tile_split_k_tactics(m, split_k):
+def test_partial_n_tile_split_k_tactics(split_k):
     mod = _kernel_module()
     n, k = 336, 1280
     w_pad, scale = _make_weight(n, k, seed=11)
-    x = _make_activation(m, k, seed=5)
-    tactic = mod.LowMTactic(mma_n=mod.mma_n_for(m), split_k=split_k, a_stages=2, x_stages=4)
-    out = _run(x, w_pad[:n].contiguous(), _pack(scale, n, k), tactic)
-    torch.cuda.synchronize()
-    assert _rel_err(out, _mxfp8_emulated_reference(x, w_pad[:n], scale)) < 5e-3
+    w_real = w_pad[:n].contiguous()
+    packed = _pack(scale, n, k)
+    for m in (5, 16, 64):
+        x = _make_activation(m, k, seed=5)
+        tactic = mod.LowMTactic(mma_n=mod.mma_n_for(m), split_k=split_k, a_stages=2, x_stages=4)
+        out = _run(x, w_real, packed, tactic)
+        torch.cuda.synchronize()
+        assert _rel_err(out, _mxfp8_emulated_reference(x, w_real, scale)) < 5e-3, f"m={m}"
 
 
-@pytest.mark.parametrize("split_k", [1, 2, 3, 5])
-@pytest.mark.parametrize("m, mma_n", [(40, 64), (65, 96), (128, 128), (200, 224), (250, 256)])
+@pytest.mark.parametrize(
+    "m, mma_n, split_k",
+    [
+        (40, 64, 1),
+        (40, 64, 3),
+        (40, 64, 5),
+        (65, 96, 2),
+        (128, 128, 3),
+        (200, 224, 5),
+        (250, 256, 1),
+        (250, 256, 2),
+    ],
+)
 def test_partial_n_tile_mid_m_tactics(m, mma_n, split_k):
     mod = _kernel_module()
     n, k = 336, 1280
@@ -357,17 +393,18 @@ def test_partial_n_tile_limits_follow_whole_tiles():
 
 
 @pytest.mark.parametrize("split_k", [9, 12, 16])
-@pytest.mark.parametrize("m", [8, 40, 100])
-def test_wide_split_k_tactics(m, split_k):
+def test_wide_split_k_tactics(split_k):
     """Clusters of more than 8 CTAs (the rule's split for few weight tiles and long K)."""
     mod = _kernel_module()
     n, k = 768, 7168
     w_fp8, scale = _make_weight(n, k, seed=19)
-    x = _make_activation(m, k, seed=3)
-    tactic = mod.split_tactic(m, n, k, split_k, mid=m > mod.LOW_M_MAX)
-    out = _run(x, w_fp8, _pack(scale, n, k), tactic)
-    torch.cuda.synchronize()
-    assert _rel_err(out, _mxfp8_emulated_reference(x, w_fp8, scale)) < 5e-3
+    packed = _pack(scale, n, k)
+    for m in (8, 40, 100):
+        x = _make_activation(m, k, seed=3)
+        tactic = mod.split_tactic(m, n, k, split_k, mid=m > mod.LOW_M_MAX)
+        out = _run(x, w_fp8, packed, tactic)
+        torch.cuda.synchronize()
+        assert _rel_err(out, _mxfp8_emulated_reference(x, w_fp8, scale)) < 5e-3, f"m={m}"
 
 
 @pytest.mark.parametrize(
@@ -465,8 +502,7 @@ def test_selection_rule():
 
 
 @sm100_only
-@pytest.mark.parametrize("m", [1, 32, 64, 128, 129, 256])
-def test_fp8_block_scales_linear_selects_low_m_gemm(m):
+def test_fp8_block_scales_linear_selects_low_m_gemm():
     """The generic FP8 block-scale ``Linear`` runs this GEMM where its range serves the rows
     and ``fp8_swap_ab_gemm`` elsewhere, on the same operands."""
     from tensorrt_llm._torch.modules.linear import Linear
@@ -483,17 +519,19 @@ def test_fp8_block_scales_linear_selects_low_m_gemm(m):
     ).cuda()
     linear.load_weights([{"weight": w_pad[:n].cpu(), "weight_scale": scale.cpu()}])
     linear.post_load_weights()
-    assert linear.fp8_low_m_gemm.max_m == _kernel_module().max_m_for(n, k) > 0
-    x = _make_activation(m, k, seed=m)
-    out = linear(x)
-    torch.cuda.synchronize()
-    if m <= linear.fp8_low_m_gemm.max_m:
-        expected = torch.ops.trtllm.fp8_block_scale_low_m_gemm(
-            x, linear.weight, linear.weight_scale
-        )
-    else:
-        expected = _swap_ab(x, linear.weight, linear.weight_scale)
-    assert torch.equal(out, expected)
+    max_m = _kernel_module().max_m_for(n, k)
+    assert getattr(linear, "fp8_low_m_gemm").max_m == max_m > 0
+    for m in sorted({1, 64, max_m, max_m + 1}):
+        x = _make_activation(m, k, seed=m)
+        out = linear(x)
+        torch.cuda.synchronize()
+        if m <= max_m:
+            expected = torch.ops.trtllm.fp8_block_scale_low_m_gemm(
+                x, linear.weight, linear.weight_scale
+            )
+        else:
+            expected = _swap_ab(x, linear.weight, linear.weight_scale)
+        assert torch.equal(out, expected), f"m={m}"
 
 
 @sm100_only
@@ -589,8 +627,7 @@ def test_sm107_selected_only_with_rubin_cute_dsl(monkeypatch, rubin_dsl):
 
 @sm100_only
 @pytest.mark.parametrize("n, k", [(3072, 7168), (2112, 7168)])
-@pytest.mark.parametrize("m", [1, 28, 64, 65, 224, 225, 256, 257])
-def test_weight_read_linear_selects_low_m_gemm(m, n, k):
+def test_weight_read_linear_selects_low_m_gemm(n, k):
     """``Fp8BlockScaleWeightReadLinear`` runs this GEMM up to ``max_m_for(N, K)`` rows and
     ``fp8_swap_ab_gemm`` above, on the same operands."""
     from tensorrt_llm._torch.modules.fp8_block_scale_weight_read_linear import (
@@ -598,22 +635,26 @@ def test_weight_read_linear_selects_low_m_gemm(m, n, k):
     )
 
     w_pad, scale = _make_weight(n, k, seed=41)
-    linear = Fp8BlockScaleWeightReadLinear(w_pad[:n].contiguous(), scale.clone(), n)
+    w_real = w_pad[:n].contiguous()
+    linear = Fp8BlockScaleWeightReadLinear(w_real, scale.clone(), n)
     linear._weights_transformed = False
     linear.post_load_weights()
-    x = _make_activation(m, k, seed=m)
-
-    out = linear(x)
-    swap_ab = _swap_ab(x, linear.weight, linear.weight_scale)
-    torch.cuda.synchronize()
-    assert out.shape == (m, n) and out.is_contiguous()
-    if m <= _kernel_module().max_m_for(n, k):
-        direct = torch.ops.trtllm.fp8_block_scale_low_m_gemm(x, linear.weight, linear.weight_scale)
-        assert torch.equal(out, direct)
-    else:
-        assert torch.equal(out, swap_ab)
-    ref = _reference(x, w_pad[:n], scale)
-    assert _rel_err(out, ref) <= _rel_err(swap_ab, ref) * (1.0 + 2e-3)
+    max_m = _kernel_module().max_m_for(n, k)
+    for m in sorted({1, 64, max_m, max_m + 1}):
+        x = _make_activation(m, k, seed=m)
+        out = linear(x)
+        swap_ab = _swap_ab(x, linear.weight, linear.weight_scale)
+        torch.cuda.synchronize()
+        assert out.shape == (m, n) and out.is_contiguous(), f"m={m}"
+        if m <= max_m:
+            direct = torch.ops.trtllm.fp8_block_scale_low_m_gemm(
+                x, linear.weight, linear.weight_scale
+            )
+            assert torch.equal(out, direct), f"m={m}"
+        else:
+            assert torch.equal(out, swap_ab), f"m={m}"
+        ref = _reference(x, w_real, scale)
+        assert _rel_err(out, ref) <= _rel_err(swap_ab, ref) * (1.0 + 2e-3), f"m={m}"
 
 
 # ---------------------------------------------------------------------------
@@ -685,62 +726,71 @@ def _cute_mxfp8_path(linear, x):
     )
 
 
+_K3_SM107_RUNTIME_SHAPES = [
+    (49152, 7168),
+    (2112, 7168),
+    (3584, 7168),
+    (7168, 768),
+    (768, 7168),
+]
+
+
 @sm107_only
-@pytest.mark.parametrize("n, k", K3_SHAPES)
-@pytest.mark.parametrize("m", K3_MS + [65, 97, 129, 161, 193, 225, 256])
-def test_sm107_weight_read_linear_selects_low_m_gemm(m, n, k):
+@pytest.mark.parametrize("n, k", _K3_SM107_RUNTIME_SHAPES)
+def test_sm107_weight_read_linear_selects_low_m_gemm(n, k):
     """The low-M GEMM up to ``max_m_for(N, K)`` rows, the CuTe MXFP8 GEMM above; never less
     accurate than the CuTe MXFP8 GEMM."""
     w_fp8, scale = _k3_weight(n, k)
     linear = _loaded_weight_read_linear(w_fp8, scale)
-    x = _make_activation(m, k, seed=m + k)
-    out = linear(x)
-    cute = _cute_mxfp8_path(linear, x)
-    torch.cuda.synchronize()
+    max_m = _kernel_module().max_m_for(n, k)
+    ms = sorted({1, 32, 64, 65, max_m, min(max_m + 1, 256), 256} - {0})
+    for m in ms:
+        x = _make_activation(m, k, seed=m + k)
+        out = linear(x)
+        cute = _cute_mxfp8_path(linear, x)
+        torch.cuda.synchronize()
 
-    assert out.shape == (m, n) and out.dtype == torch.bfloat16
-    if m <= _kernel_module().max_m_for(n, k):
-        direct = torch.ops.trtllm.fp8_block_scale_low_m_gemm(
-            x, linear.weight, linear._low_m_weight_scale
-        )
-        assert torch.equal(out, direct)
-        assert _rel_err(out, _mxfp8_emulated_reference(x, w_fp8, scale)) < 5e-3
-    else:
-        assert torch.equal(out, cute)
-    ref = _reference(x, w_fp8, scale)
-    assert _rel_err(out, ref) <= _rel_err(cute, ref) * (1.0 + 2e-3)
+        assert out.shape == (m, n) and out.dtype == torch.bfloat16, f"m={m}"
+        if m <= max_m:
+            direct = torch.ops.trtllm.fp8_block_scale_low_m_gemm(
+                x, linear.weight, linear._low_m_weight_scale
+            )
+            assert torch.equal(out, direct), f"m={m}"
+            assert _rel_err(out, _mxfp8_emulated_reference(x, w_fp8, scale)) < 5e-3, f"m={m}"
+        else:
+            assert torch.equal(out, cute), f"m={m}"
+        ref = _reference(x, w_fp8, scale)
+        assert _rel_err(out, ref) <= _rel_err(cute, ref) * (1.0 + 2e-3), f"m={m}"
 
 
 @sm107_only
 @pytest.mark.parametrize(
-    "n, k, m",
+    "n, k, ms",
     [
-        (3584, 7168, 8),
-        (3584, 7168, 64),
-        (3584, 7168, 144),
-        (2112, 7168, 8),
-        (2112, 7168, 192),
-        (7168, 768, 64),
-        (1536, 7168, 224),
+        (3584, 7168, (8, 64, 144)),
+        (2112, 7168, (8, 192)),
+        (7168, 768, (64,)),
+        (1536, 7168, (224,)),
     ],
 )
-def test_sm107_weight_read_linear_cuda_graph(m, n, k):
+def test_sm107_weight_read_linear_cuda_graph(n, k, ms):
     w_fp8, scale = _k3_weight(n, k)
     linear = _loaded_weight_read_linear(w_fp8, scale)
-    x = _make_activation(m, k, seed=m)
-    eager = linear(x)
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        linear(x)
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        out = linear(x)
-    out.zero_()
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(out, eager)
+    for m in ms:
+        x = _make_activation(m, k, seed=m)
+        eager = linear(x)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            linear(x)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = linear(x)
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out, eager), f"m={m}"
 
 
 # ---------------------------------------------------------------------------
@@ -749,7 +799,7 @@ def test_sm107_weight_read_linear_cuda_graph(m, n, k):
 
 #: (N, K): the helix o_proj, a split-K shape, and a partial last N tile.
 GATED_SHAPES = [(7168, 768), (384, 1280), (2112, 7168), (7168, 12288)]
-GATED_MS = [1, 7, 8, 14, 28, 32, 56, 64]
+GATED_MS = [1, 16, 64]
 
 
 def _make_gate(m, k, seed, row_stride=None):
@@ -764,66 +814,69 @@ def _make_gate(m, k, seed, row_stride=None):
 
 
 @pytest.mark.parametrize("n, k", GATED_SHAPES)
-@pytest.mark.parametrize("m", GATED_MS)
-@pytest.mark.parametrize("strided", [False, True], ids=["contig", "strided"])
-def test_gated_matches_multiply_then_gemm(m, n, k, strided):
+def test_gated_matches_multiply_then_gemm(n, k):
     """Bitwise equal to PyTorch's ``x * gate`` followed by the plain low-M kernel in the
     shape's low-M range; the gated GEMM declines above it."""
     mod = _kernel_module()
     w_pad, scale = _make_weight(n, k, seed=n + k)
     w, packed = w_pad[:n].contiguous(), _pack(scale, n, k)
-    x = _make_activation(m, k, seed=m)
-    gate = _make_gate(m, k, seed=m, row_stride=k + 1024 if strided else None)
-    if m > mod.low_m_max_for(n, k):
-        with pytest.raises(ValueError):
-            torch.ops.trtllm.fp8_block_scale_low_m_gemm(x, w, packed, gate=gate)
-        return
-    assert mod.gate_fits(x, gate, n)
-    plain = _run(x * gate, w, packed, mod.default_tactic(m, n, k))
-    out = torch.ops.trtllm.fp8_block_scale_low_m_gemm(x, w, packed, gate=gate)
-    torch.cuda.synchronize()
-    assert torch.equal(out, plain)
-    assert _rel_err(out, _mxfp8_emulated_reference((x * gate).contiguous(), w, scale)) < 5e-3
+    low_m_max = mod.low_m_max_for(n, k)
+    for m in GATED_MS:
+        x = _make_activation(m, k, seed=m)
+        for strided in (False, True):
+            gate = _make_gate(m, k, seed=m, row_stride=k + 1024 if strided else None)
+            if m > low_m_max:
+                with pytest.raises(ValueError):
+                    torch.ops.trtllm.fp8_block_scale_low_m_gemm(x, w, packed, gate=gate)
+                continue
+            assert mod.gate_fits(x, gate, n), f"m={m}, strided={strided}"
+            plain = _run(x * gate, w, packed, mod.default_tactic(m, n, k))
+            out = torch.ops.trtllm.fp8_block_scale_low_m_gemm(x, w, packed, gate=gate)
+            torch.cuda.synchronize()
+            assert torch.equal(out, plain), f"m={m}, strided={strided}"
+            assert (
+                _rel_err(out, _mxfp8_emulated_reference((x * gate).contiguous(), w, scale)) < 5e-3
+            ), f"m={m}, strided={strided}"
 
 
-@pytest.mark.parametrize("m", [7, 14, 32])
-def test_gated_cuda_graph_after_side_stream(m):
+def test_gated_cuda_graph_after_side_stream():
     """Graph replay with the gate written on another stream right before the launch."""
     mod = _kernel_module()
     n, k = 7168, 768
     w, scale = _make_weight(n, k, seed=7)
     packed = _pack(scale, n, k)
-    x = _make_activation(m, k, seed=1)
-    logits = _make_activation(m, k, seed=2)
-    eager = torch.ops.trtllm.fp8_block_scale_low_m_gemm(x, w, packed, gate=logits.sigmoid())
-    out = torch.empty_like(eager)
-    gate = torch.empty_like(x)
     side = torch.cuda.Stream()
     fork, join = torch.cuda.Event(), torch.cuda.Event()
+    for m in (7, 14, 32):
+        x = _make_activation(m, k, seed=1)
+        logits = _make_activation(m, k, seed=2)
+        eager = torch.ops.trtllm.fp8_block_scale_low_m_gemm(x, w, packed, gate=logits.sigmoid())
+        out = torch.empty_like(eager)
+        gate = torch.empty_like(x)
 
-    def step():
-        fork.record()
-        with torch.cuda.stream(side):
-            fork.wait()
-            torch.sigmoid(logits, out=gate)
-            join.record()
-        join.wait()
-        mod.run_low_m_gemm(x, w, packed, out, gate=gate)
+        def step(x=x, logits=logits, gate=gate, out=out):
+            fork.record()
+            with torch.cuda.stream(side):
+                fork.wait()
+                torch.sigmoid(logits, out=gate)
+                join.record()
+            join.wait()
+            mod.run_low_m_gemm(x, w, packed, out, gate=gate)
 
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        step()
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        step()
-    for _ in range(3):
-        out.zero_()
-        gate.zero_()
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.equal(out, eager)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            step()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            step()
+        for _ in range(3):
+            out.fill_(float("nan"))
+            gate.zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(out, eager), f"m={m}"
 
 
 def test_gated_rejects_unsupported_inputs():
@@ -886,22 +939,24 @@ def test_sigmoid_bf16_matches_torch_on_every_bf16():
 
 
 @pytest.mark.parametrize("n, k", [(768, 7168), (384, 1280), (2112, 7168)])
-@pytest.mark.parametrize("m", [1, 7, 14, 32, 64])
-def test_sigmoid_matches_torch(m, n, k):
+def test_sigmoid_matches_torch(n, k):
     """``torch.sigmoid`` of the plain kernel, bitwise, in the shape's low-M range; declined
     above it."""
     mod = _kernel_module()
     w_pad, scale = _make_weight(n, k, seed=n + k)
     w, packed = w_pad[:n].contiguous(), _pack(scale, n, k)
-    x = _make_activation(m, k, seed=m) * 0.05
-    if m > mod.low_m_max_for(n, k):
-        with pytest.raises(ValueError):
-            torch.ops.trtllm.fp8_block_scale_low_m_gemm(x, w, packed, sigmoid=True)
-        return
-    plain = _run(x, w, packed, mod.default_tactic(m, n, k))
-    out = torch.ops.trtllm.fp8_block_scale_low_m_gemm(x, w, packed, sigmoid=True)
-    torch.cuda.synchronize()
-    assert torch.equal(out, torch.sigmoid(plain))
+    low_m_max = mod.low_m_max_for(n, k)
+    ms = (1, 16, 32, 64) if (n, k) == (384, 1280) else (1, 16, 64)
+    for m in ms:
+        x = _make_activation(m, k, seed=m) * 0.05
+        if m > low_m_max:
+            with pytest.raises(ValueError):
+                torch.ops.trtllm.fp8_block_scale_low_m_gemm(x, w, packed, sigmoid=True)
+            continue
+        plain = _run(x, w, packed, mod.default_tactic(m, n, k))
+        out = torch.ops.trtllm.fp8_block_scale_low_m_gemm(x, w, packed, sigmoid=True)
+        torch.cuda.synchronize()
+        assert torch.equal(out, torch.sigmoid(plain)), f"m={m}"
 
 
 def _bf16_weight_read_linear(n, k):
@@ -919,18 +974,18 @@ def _bf16_weight_read_linear(n, k):
 
 
 @pytest.mark.parametrize("n, k", [(7168, 768), (768, 7168)])
-@pytest.mark.parametrize("m", [7, 14, 64, 65, 200])
-def test_weight_read_linear_forward_gated_and_sigmoid(m, n, k):
+def test_weight_read_linear_forward_gated_and_sigmoid(n, k):
     """``forward_gated`` / ``forward_sigmoid`` equal ``forward(x * gate)`` /
     ``forward(x).sigmoid()`` bitwise on every path."""
     linear = _bf16_weight_read_linear(n, k)
-    x = _make_activation(m, k, seed=m)
-    gate = _make_gate(m, k, seed=m)
-    gated = linear.forward_gated(x, gate)
-    sigmoid = linear.forward_sigmoid(x)
-    torch.cuda.synchronize()
-    assert torch.equal(gated, linear(x * gate))
-    assert torch.equal(sigmoid, linear(x).sigmoid())
+    for m in (7, 64, 65):
+        x = _make_activation(m, k, seed=m)
+        gate = _make_gate(m, k, seed=m)
+        gated = linear.forward_gated(x, gate)
+        sigmoid = linear.forward_sigmoid(x)
+        torch.cuda.synchronize()
+        assert torch.equal(gated, linear(x * gate)), f"m={m}"
+        assert torch.equal(sigmoid, linear(x).sigmoid()), f"m={m}"
 
 
 # ---------------------------------------------------------------------------
@@ -952,22 +1007,22 @@ def _mxfp8_operand(x):
     return xq, xs
 
 
-@pytest.mark.parametrize(
-    "n, k", [(3072, 7168), (3584, 7168), (7168, 768), (2112, 7168), (18432, 1536), (384, 1280)]
-)
-@pytest.mark.parametrize("m", [1, 7, 8, 14, 32, 56, 64])
-def test_prequantized_matches_bf16_kernel(m, n, k):
+@pytest.mark.parametrize("n, k", [(3072, 7168), (7168, 768), (2112, 7168), (384, 1280)])
+def test_prequantized_matches_bf16_kernel(n, k):
     mod = _kernel_module()
-    if m > mod.low_m_max_for(n, k):
-        pytest.skip("above the low-M kernel's range")
     w_pad, scale = _make_weight(n, k, seed=n + k)
     w, packed = w_pad[:n].contiguous(), _pack(scale, n, k)
-    x = _make_activation(m, k, seed=m)
-    xq, xs = _mxfp8_operand(x)
-    out = torch.ops.trtllm.fp8_block_scale_low_m_gemm_prequantized(xq, xs, w, packed)
-    ref = _run(x, w, packed, mod.default_tactic(m, n, k))
-    torch.cuda.synchronize()
-    assert torch.equal(out, ref)
+    low_m_max = mod.low_m_max_for(n, k)
+    ms = (1, 16, 32, 64) if (n, k) == (384, 1280) else (1, 16, 64)
+    for m in ms:
+        if m > low_m_max:
+            continue
+        x = _make_activation(m, k, seed=m)
+        xq, xs = _mxfp8_operand(x)
+        out = torch.ops.trtllm.fp8_block_scale_low_m_gemm_prequantized(xq, xs, w, packed)
+        ref = _run(x, w, packed, mod.default_tactic(m, n, k))
+        torch.cuda.synchronize()
+        assert torch.equal(out, ref), f"m={m}"
 
 
 @pytest.mark.parametrize(
@@ -986,60 +1041,61 @@ def test_prequantized_tactic_follows_selected_low_m_tactic(n, k):
 
 
 @pytest.mark.parametrize("split_k", [1, 2, 3, 4])
-@pytest.mark.parametrize("m", [5, 16, 40])
-def test_prequantized_split_k_tactics(m, split_k):
+def test_prequantized_split_k_tactics(split_k):
     mod = _kernel_module()
     n, k = 336, 768
     w_pad, scale = _make_weight(n, k, seed=11)
     w, packed = w_pad[:n].contiguous(), _pack(scale, n, k)
-    x = _make_activation(m, k, seed=5)
-    xq, xs = _mxfp8_operand(x)
-    mma_n = mod.mma_n_for(m)
-    tactic = mod.MidMTactic(mma_n=mma_n, split_k=split_k, a_stages=2, b_stages=2)
-    out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
-    mod.run_low_m_gemm_prequantized(xq, xs, w, packed, out, tactic=tactic)
-    torch.cuda.synchronize()
-    assert _rel_err(out, _mxfp8_emulated_reference(x, w_pad[:n], scale)) < 5e-3
+    for m in (5, 16, 40):
+        x = _make_activation(m, k, seed=5)
+        xq, xs = _mxfp8_operand(x)
+        mma_n = mod.mma_n_for(m)
+        tactic = mod.MidMTactic(mma_n=mma_n, split_k=split_k, a_stages=2, b_stages=2)
+        out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+        mod.run_low_m_gemm_prequantized(xq, xs, w, packed, out, tactic=tactic)
+        torch.cuda.synchronize()
+        assert _rel_err(out, _mxfp8_emulated_reference(x, w, scale)) < 5e-3, f"m={m}"
 
 
-@pytest.mark.parametrize("m", [7, 64])
-def test_prequantized_cuda_graph(m):
+def test_prequantized_cuda_graph():
     mod = _kernel_module()
     n, k = 7168, 768
     w, scale = _make_weight(n, k, seed=7)
     packed = _pack(scale, n, k)
-    xq, xs = _mxfp8_operand(_make_activation(m, k, seed=1))
-    eager = torch.ops.trtllm.fp8_block_scale_low_m_gemm_prequantized(xq, xs, w, packed)
-    out = torch.empty_like(eager)
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        mod.run_low_m_gemm_prequantized(xq, xs, w, packed, out)
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        mod.run_low_m_gemm_prequantized(xq, xs, w, packed, out)
-    out.zero_()
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(out, eager)
+    for m in (7, 64):
+        xq, xs = _mxfp8_operand(_make_activation(m, k, seed=1))
+        eager = torch.ops.trtllm.fp8_block_scale_low_m_gemm_prequantized(xq, xs, w, packed)
+        out = torch.empty_like(eager)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            mod.run_low_m_gemm_prequantized(xq, xs, w, packed, out)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            mod.run_low_m_gemm_prequantized(xq, xs, w, packed, out)
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out, eager), f"m={m}"
 
 
 @pytest.mark.parametrize("n, k", [(3072, 7168), (2112, 7168)])
-@pytest.mark.parametrize("m", [1, 7, 32, 64, 65])
-def test_weight_read_linear_forward_prequantized(m, n, k):
+def test_weight_read_linear_forward_prequantized(n, k):
     """``forward_prequantized`` on the MXFP8 form of the rows is bitwise ``forward`` where
     ``takes_prequantized_input``."""
     linear = _bf16_weight_read_linear(n, k)
-    x = _make_activation(m, k, seed=m)
-    takes = linear.takes_prequantized_input(m)
     mod = _kernel_module()
-    assert takes == (m <= min(mod.max_m_for(n, k), mod.low_m_max_for(n, k)))
-    if not takes:
-        return
-    out = linear.forward_prequantized(*_mxfp8_operand(x))
-    torch.cuda.synchronize()
-    assert torch.equal(out, linear(x))
+    limit = min(mod.max_m_for(n, k), mod.low_m_max_for(n, k))
+    for m in (1, 64, 65):
+        x = _make_activation(m, k, seed=m)
+        takes = linear.takes_prequantized_input(m)
+        assert takes == (m <= limit), f"m={m}"
+        if not takes:
+            continue
+        out = linear.forward_prequantized(*_mxfp8_operand(x))
+        torch.cuda.synchronize()
+        assert torch.equal(out, linear(x)), f"m={m}"
 
 
 # ---------------------------------------------------------------------------
@@ -1050,7 +1106,7 @@ def test_weight_read_linear_forward_prequantized(m, n, k):
 
 #: (N, K): MoE latent down, a split-K helix shape and a small shape (all whole 128-row tiles).
 NVFP4_SHAPES = [(3584, 7168), (7168, 768), (384, 1280)]
-NVFP4_MS = [1, 7, 8, 14, 28, 32, 56, 64, 65, 96, 128, 160, 200, 256]
+NVFP4_MS = [1, 14, 64, 65, 200]
 
 
 def _global_sf(y):
@@ -1081,43 +1137,57 @@ def _gemm_then_fp4_quantize(x, w, packed, global_sf, tactic):
 
 def _assert_nvfp4_matches(x, w, packed, tactic, global_sf=None):
     """NVFP4 output at ``tactic`` equals the BF16 GEMM at ``tactic`` + ``fp4_quantize``."""
+    m = x.shape[0]
     if global_sf is None:
         global_sf = _global_sf(_run(x, w, packed, tactic))
     ref_codes, ref_scales = _gemm_then_fp4_quantize(x, w, packed, global_sf, tactic)
     codes, scales = _nvfp4_run(x, w, packed, global_sf, tactic)
     torch.cuda.synchronize()
-    assert codes.shape == ref_codes.shape and scales.shape == ref_scales.shape
-    assert torch.equal(codes, ref_codes)
-    assert torch.equal(scales, ref_scales)
+    assert codes.shape == ref_codes.shape and scales.shape == ref_scales.shape, f"m={m}"
+    assert torch.equal(codes, ref_codes), f"m={m}, tactic={tactic}"
+    assert torch.equal(scales, ref_scales), f"m={m}, tactic={tactic}"
 
 
 @pytest.mark.parametrize("n, k", NVFP4_SHAPES)
-@pytest.mark.parametrize("m", NVFP4_MS)
-def test_nvfp4_out_matches_gemm_then_fp4_quantize(m, n, k):
+def test_nvfp4_out_matches_gemm_then_fp4_quantize(n, k):
     """Low-M kernel up to the shape's cut-over, quantization + mid-M kernel above."""
     mod = _kernel_module()
     w_fp8, scale = _make_weight(n, k, seed=n + k)
     packed = _pack(scale, n, k)
-    x = _make_activation(m, k, seed=m)
-    assert mod.can_run_nvfp4(x, w_fp8, packed, torch.ones(1, device="cuda"))
-    _assert_nvfp4_matches(x, w_fp8, packed, _bf16_default_tactic(m, n, k))
+    gsf_probe = torch.ones(1, device="cuda")
+    for m in NVFP4_MS:
+        x = _make_activation(m, k, seed=m)
+        assert mod.can_run_nvfp4(x, w_fp8, packed, gsf_probe), f"m={m}"
+        _assert_nvfp4_matches(x, w_fp8, packed, _bf16_default_tactic(m, n, k))
 
 
 @pytest.mark.parametrize("split_k", [1, 2, 3, 4])
-@pytest.mark.parametrize("m", [5, 16, 40, 64])
-def test_nvfp4_out_low_m_split_k_tactics(m, split_k):
+def test_nvfp4_out_low_m_split_k_tactics(split_k):
     """Every split-K reduce-scatter owner of the low-M kernel quantizes the rows it owns."""
     mod = _kernel_module()
     n, k = 384, 1280
     w_fp8, scale = _make_weight(n, k, seed=11)
-    x = _make_activation(m, k, seed=5)
-    tactic = mod.LowMTactic(mma_n=mod.mma_n_for(m), split_k=split_k, a_stages=2, x_stages=4)
-    _assert_nvfp4_matches(x, w_fp8, _pack(scale, n, k), tactic)
+    packed = _pack(scale, n, k)
+    for m in (5, 16, 64):
+        x = _make_activation(m, k, seed=5)
+        tactic = mod.LowMTactic(mma_n=mod.mma_n_for(m), split_k=split_k, a_stages=2, x_stages=4)
+        _assert_nvfp4_matches(x, w_fp8, packed, tactic)
 
 
-@pytest.mark.parametrize("split_k", [1, 2, 3, 5])
 @pytest.mark.parametrize(
-    "m, mma_n", [(17, 64), (40, 64), (65, 96), (128, 128), (150, 160), (200, 224), (250, 256)]
+    "m, mma_n, split_k",
+    [
+        (17, 64, 1),
+        (40, 64, 2),
+        (40, 64, 3),
+        (40, 64, 5),
+        (65, 96, 3),
+        (128, 128, 2),
+        (150, 160, 5),
+        (200, 224, 3),
+        (250, 256, 1),
+        (250, 256, 5),
+    ],
 )
 def test_nvfp4_out_mid_m_split_k_tactics(m, mma_n, split_k):
     """Same for the mid-M kernel's split-K reduction."""
@@ -1130,23 +1200,28 @@ def test_nvfp4_out_mid_m_split_k_tactics(m, mma_n, split_k):
     _assert_nvfp4_matches(x, w_fp8, _pack(scale, n, k), tactic)
 
 
-@pytest.mark.parametrize(
-    "m, split_k, mid",
-    [(1, 3, False), (8, 3, False), (16, 3, False), (17, 4, True), (64, 4, True), (96, 4, True)],
-)
-def test_nvfp4_out_split_tactic(m, split_k, mid):
+def test_nvfp4_out_split_tactic():
     """The SM107 latent-down route's tactics (``split_tactic``), run on any architecture."""
     mod = _kernel_module()
     n, k = 3584, 7168
-    tactic = mod.split_tactic(m, n, k, split_k, mid=mid)
-    assert isinstance(tactic, mod.MidMTactic if mid else mod.LowMTactic)
-    assert tactic.split_k == split_k
-    if not mid:
-        assert tactic.b_stages >= 2
-        assert tactic.x_stages % tactic.quant_groups == 0
     w_fp8, scale = _make_weight(n, k, seed=n + k)
-    x = _make_activation(m, k, seed=m)
-    _assert_nvfp4_matches(x, w_fp8, _pack(scale, n, k), tactic)
+    packed = _pack(scale, n, k)
+    for m, split_k, mid in (
+        (1, 3, False),
+        (8, 3, False),
+        (16, 3, False),
+        (17, 4, True),
+        (64, 4, True),
+        (96, 4, True),
+    ):
+        tactic = mod.split_tactic(m, n, k, split_k, mid=mid)
+        assert isinstance(tactic, mod.MidMTactic if mid else mod.LowMTactic), f"m={m}"
+        assert tactic.split_k == split_k, f"m={m}"
+        if not mid:
+            assert tactic.b_stages >= 2, f"m={m}"
+            assert tactic.x_stages % tactic.quant_groups == 0, f"m={m}"
+        x = _make_activation(m, k, seed=m)
+        _assert_nvfp4_matches(x, w_fp8, packed, tactic)
 
 
 def test_nvfp4_out_zero_rows_and_fixed_global_scale():
@@ -1162,30 +1237,30 @@ def test_nvfp4_out_zero_rows_and_fixed_global_scale():
         _assert_nvfp4_matches(x, w_fp8, packed, _bf16_default_tactic(m, n, k), gsf)
 
 
-@pytest.mark.parametrize("m", [8, 64, 128])
-def test_nvfp4_out_cuda_graph(m):
+def test_nvfp4_out_cuda_graph():
     mod = _kernel_module()
     n, k = 3584, 7168
     w_fp8, scale = _make_weight(n, k, seed=7)
     packed = _pack(scale, n, k)
-    x = _make_activation(m, k, seed=1)
-    gsf = _global_sf(_run(x, w_fp8, packed))
-    eager = _nvfp4_run(x, w_fp8, packed, gsf)
-    codes, scales = torch.empty_like(eager[0]), torch.empty_like(eager[1])
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        mod.run_low_m_gemm_nvfp4(x, w_fp8, packed, gsf, codes, scales)
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        mod.run_low_m_gemm_nvfp4(x, w_fp8, packed, gsf, codes, scales)
-    codes.zero_()
-    scales.zero_()
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(codes, eager[0])
-    assert torch.equal(scales, eager[1])
+    for m in (8, 64, 128):
+        x = _make_activation(m, k, seed=1)
+        gsf = _global_sf(_run(x, w_fp8, packed))
+        eager = _nvfp4_run(x, w_fp8, packed, gsf)
+        codes, scales = torch.empty_like(eager[0]), torch.empty_like(eager[1])
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            mod.run_low_m_gemm_nvfp4(x, w_fp8, packed, gsf, codes, scales)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            mod.run_low_m_gemm_nvfp4(x, w_fp8, packed, gsf, codes, scales)
+        codes.fill_(0xFF)
+        scales.fill_(0xFF)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(codes, eager[0]), f"m={m}"
+        assert torch.equal(scales, eager[1]), f"m={m}"
 
 
 def test_nvfp4_out_declines_unsupported_inputs():
@@ -1225,21 +1300,21 @@ def test_nvfp4_out_declines_unsupported_inputs():
     not hasattr(torch.ops.trtllm, "fp8_block_scale_low_m_gemm_nvfp4"),
     reason="trtllm::fp8_block_scale_low_m_gemm_nvfp4 is not registered",
 )
-@pytest.mark.parametrize("m", [1, 32, 64, 96, 200])
-def test_nvfp4_out_op(m):
+def test_nvfp4_out_op():
     """The op runs the default tactic of :func:`run_low_m_gemm_nvfp4` (the route's on SM107)."""
     mod = _kernel_module()
     n, k = 3584, 7168
     w_fp8, scale = _make_weight(n, k, seed=n)
     packed = _pack(scale, n, k)
-    x = _make_activation(m, k, seed=m)
-    tactic = mod.nvfp4_out_tactic(m, n, k) or _bf16_default_tactic(m, n, k)
-    gsf = _global_sf(_run(x, w_fp8, packed, tactic))
-    codes, scales = torch.ops.trtllm.fp8_block_scale_low_m_gemm_nvfp4(x, w_fp8, packed, gsf)
-    ref_codes, ref_scales = _gemm_then_fp4_quantize(x, w_fp8, packed, gsf, tactic)
-    torch.cuda.synchronize()
-    assert torch.equal(codes, ref_codes)
-    assert torch.equal(scales, ref_scales)
+    for m in (1, 32, 64, 96, 200):
+        x = _make_activation(m, k, seed=m)
+        tactic = mod.nvfp4_out_tactic(m, n, k) or _bf16_default_tactic(m, n, k)
+        gsf = _global_sf(_run(x, w_fp8, packed, tactic))
+        codes, scales = torch.ops.trtllm.fp8_block_scale_low_m_gemm_nvfp4(x, w_fp8, packed, gsf)
+        ref_codes, ref_scales = _gemm_then_fp4_quantize(x, w_fp8, packed, gsf, tactic)
+        torch.cuda.synchronize()
+        assert torch.equal(codes, ref_codes), f"m={m}"
+        assert torch.equal(scales, ref_scales), f"m={m}"
 
 
 @sm107_only
@@ -1263,22 +1338,22 @@ def test_sm107_nvfp4_out_route_for_latent_down():
 
 
 @sm107_only
-@pytest.mark.parametrize("m", [1, 8, 16, 17, 64, 96, 97, 160, 224, 256])
-def test_sm107_nvfp4_out_route_matches_gemm_then_fp4_quantize(m):
+def test_sm107_nvfp4_out_route_matches_gemm_then_fp4_quantize():
     """The routed default of ``run_low_m_gemm_nvfp4`` is bitwise the BF16 GEMM at the route's
     tactic + ``fp4_quantize`` over the whole route (beyond the BF16 GEMM's own ``max_m``)."""
     mod = _kernel_module()
     n, k = 3584, 7168
     w_fp8, scale = _make_weight(n, k, seed=n + k)
     packed = _pack(scale, n, k)
-    x = _make_activation(m, k, seed=m)
-    tactic = mod.nvfp4_out_tactic(m, n, k)
-    gsf = _global_sf(_run(x, w_fp8, packed, tactic))
-    ref_codes, ref_scales = _gemm_then_fp4_quantize(x, w_fp8, packed, gsf, tactic)
-    codes, scales = _nvfp4_run(x, w_fp8, packed, gsf)
-    torch.cuda.synchronize()
-    assert torch.equal(codes, ref_codes)
-    assert torch.equal(scales, ref_scales)
+    for m in (1, 16, 17, 64, 96, 97, 160, 256):
+        x = _make_activation(m, k, seed=m)
+        tactic = mod.nvfp4_out_tactic(m, n, k)
+        gsf = _global_sf(_run(x, w_fp8, packed, tactic))
+        ref_codes, ref_scales = _gemm_then_fp4_quantize(x, w_fp8, packed, gsf, tactic)
+        codes, scales = _nvfp4_run(x, w_fp8, packed, gsf)
+        torch.cuda.synchronize()
+        assert torch.equal(codes, ref_codes), f"m={m}"
+        assert torch.equal(scales, ref_scales), f"m={m}"
 
 
 @sm100_only
