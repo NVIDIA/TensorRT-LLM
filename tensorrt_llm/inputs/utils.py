@@ -1077,6 +1077,10 @@ class MultimodalDataTracker:
         """
         return self._in_prompt_order(self._placeholder_order[start:])
 
+    def num_items(self) -> int:
+        """Number of items added so far, embeddings included."""
+        return len(self._placeholder_order)
+
     def _in_prompt_order(
         self, entries: List[Dict[str, Union[str, int]]]
     ) -> List[Dict[str, Union[str, int]]]:

@@ -660,9 +660,8 @@ def parse_chat_messages_coroutines(
 
             # Track placeholders added for this message only.
             msg_placeholder_counts = {}
-            # Snapshot the tracker's placeholder_order length so we can slice
-            # off just the entries this message contributed.
-            placeholder_order_start = len(mm_data_tracker.placeholder_order())
+            # Items added from here on are this message's.
+            placeholder_order_start = mm_data_tracker.num_items()
             if parsed_msg["media"]:
                 for mdata in parsed_msg["media"]:
                     placeholder = mm_data_tracker.add_data(
