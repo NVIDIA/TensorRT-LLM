@@ -333,6 +333,8 @@ _INVALID_QWEN2_5 = [
     ({"video": [_video(2, 2, 2)]}, "<|video_pad|>", "requires 'second_per_grid_ts'"),
     # VideoData's fps is the source rate; Qwen2.5 needs the sampled one.
     ({"video": [_video(2, 2, 2, fps=24.0)]}, "<|video_pad|>", r"unknown keys \['fps'\]"),
+    # Zero seconds per grid is valid (one source instant); a negative scale is not.
+    ({"video": [_video(2, 2, 2, second_per_grid_ts=-1.0)]}, _FRAMED_VIDEO, "nonnegative"),
     ({"video": [_video(8, 2, 2, second_per_grid_ts=1e9)]}, _FRAMED_VIDEO, "do not fit int32"),
     ({"video": [_video(8, 2, 2, second_per_grid_ts=1e300)]}, _FRAMED_VIDEO, "overflows float32"),
     ({"video": [_video(2, 2, 2, second_per_grid_ts=1.0)]}, "<|video_pad|>", "framed"),
