@@ -384,7 +384,9 @@ than disabling model features or forcing an incompatible notification path:
 * executor sleep/wakeup, which has a separate wake/control lifecycle;
 * Gen-admission timing/clock synchronization, which requires executor-loop ticks;
 * resident checkpoint mode, whose process capture and restore do not carry this
-  policy's channels.
+  policy's channels;
+* a staged benchmark request schedule without attention DP, where one rank can
+  reach the idle fetch before the others.
 
 Synchronous multimodal item scheduling is retained only when the executor and
 model engine agree on its enabled state and scheduler ownership. On MPI rank zero,

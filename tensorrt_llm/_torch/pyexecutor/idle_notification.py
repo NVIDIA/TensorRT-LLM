@@ -134,5 +134,7 @@ class IdleRequestNotification:
                     raise ValueError("Invalid post-notification request count")
             else:
                 count = notice_count
-        self._epoch += 1
+            # One epoch per notice: every rank takes this branch together, so
+            # consecutive notices carry consecutive epochs on every rank.
+            self._epoch += 1
         return requests, count
