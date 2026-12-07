@@ -294,7 +294,9 @@ def test_context_only_response_carries_the_first_token_logprobs_and_logits():
     assert params.first_gen_tokens == [7]
     assert params.first_gen_log_probs == [first_token_logprob]
     assert params.multimodal_embedding_handles is None
-    assert params.multimodal_input_layout is None
+    # Any handoff digest, including the hashless fallback, keeps the layout for decode.
+    assert params.multimodal_hashes is not None
+    assert params.multimodal_input_layout is not None
     assert params.mrope_position_ids_handle == {"tensor_size": [3, 1, 3]}
     assert params.mrope_position_deltas_handle == {"tensor_size": [1, 1]}
     (logits,) = params.first_gen_logits
