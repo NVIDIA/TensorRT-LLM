@@ -32,9 +32,8 @@ from tensorrt_llm.mapping import Mapping
 from ..attention.backends import AttentionMetadata
 from ..modules.logits_processor import LogitsProcessor
 from ..pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
-from ..pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
 from ..pyexecutor.llm_request import ATTENTION_DP_DUMMY_REQUEST_ID
-from ..pyexecutor.resource_manager import BaseResourceManager
+from ..pyexecutor.resource_manager import BaseResourceManager, SpeculativeAcceptance
 from .accept_stats import maybe_create_recorder
 from .dflash_attention import (
     DFLASH_FOLDED_DECODE_LOWERING,
@@ -1001,9 +1000,9 @@ class DFlashWorker(SpecWorkerBase):
                 f"DFlash: acceptance-statistics recording enabled -> {self._accept_stats.path}"
             )
 
-        # type(self), not a literal: DSparkWorker does not override
-        # __init__, so a hardcoded name reports the base class and the log
-        # cannot evidence which worker a run actually used.
+        # type(self), not a literal: a subclass reaches this through super(),
+        # so a hardcoded name reports the base class and the log cannot
+        # evidence which worker a run actually used.
         logger.info(
             f"{type(self).__name__} initialized with "
             f"use_separate_draft_kv_cache={use_separate_draft_kv_cache}"
@@ -1448,6 +1447,17 @@ class DFlashWorker(SpecWorkerBase):
             attn_metadata, "kv_cache_manager", None
         )
 
+    def _uses_fused_paged_latent_prepare(self, draft_model, kv_factor: int) -> bool:
+        """Whether the fused paged-latent preparation prepares this drafter's steps.
+
+        It stores single-latent context entries projected from the captured target
+        features through ``fc`` and ``hidden_norm`` (which every loaded DFlash drafter
+        owns), as the eager path does, and embeds the block from the drafter's token
+        embedding. LiLiCorr drafters keep the eager path, as does a subclass whose
+        drafter projects or embeds otherwise.
+        """
+        return kv_factor == 1 and not draft_model._uses_lilicorr
+
     def _lazy_init_ctx_buffers(
         self, draft_model, spec_metadata, attn_metadata, draft_kv_cache_manager=None
     ):
@@ -1557,11 +1567,14 @@ class DFlashWorker(SpecWorkerBase):
         self._dummy_slot = num_req_slots
         num_slots = num_req_slots + 1
         # CUDA-graph padding uses ids counting down from
-        # CUDA_GRAPH_DUMMY_REQUEST_ID; a floor of one draft block separates them
-        # from real ids. Imported lazily to avoid an import cycle.
-        from ..pyexecutor.cuda_graph_runner import CUDA_GRAPH_DUMMY_REQUEST_ID
+        # CUDA_GRAPH_DUMMY_REQUEST_ID, one per runtime draft length and padding
+        # variant; the lowest of them separates the dummies from real ids.
+        # Imported lazily to avoid an import cycle.
+        from ..pyexecutor.cuda_graph_runner import cuda_graph_dummy_request_id
 
-        self._graph_dummy_id_floor = CUDA_GRAPH_DUMMY_REQUEST_ID - self.max_draft_len
+        self._graph_dummy_id_floor = cuda_graph_dummy_request_id(
+            self.max_draft_len, variant=1, max_draft_len=self.max_draft_len
+        )
 
         self._ctx_len = torch.zeros(num_slots, dtype=torch.long, device="cuda")
         self._ctx_len_host = [0] * num_slots
@@ -1675,11 +1688,9 @@ class DFlashWorker(SpecWorkerBase):
                 self._ctx_kv_ptrs = torch.tensor(
                     [layer.data_ptr() for layer in pool], dtype=torch.int64, device="cuda"
                 )
-                # The fused preparation stores single-latent context entries
-                # projected from the captured target features through fc and
-                # hidden_norm (which every loaded DFlash drafter owns), as the
-                # eager path does; LiLiCorr drafters keep the eager path.
-                self._paged_latent_prepare = kv_factor == 1 and not draft_model._uses_lilicorr
+                self._paged_latent_prepare = self._uses_fused_paged_latent_prepare(
+                    draft_model, kv_factor
+                )
                 # Only a manager that publishes and matches its own blocks can
                 # hand back a reused prefix's drafter K/V; the private arena and
                 # an unpaired draft pool both start every request at 0.
@@ -2157,7 +2168,7 @@ class DFlashWorker(SpecWorkerBase):
         and store them per-request so the draft model can use the full prompt
         as cross-attention context on subsequent gen steps.
         """
-        if not hasattr(draft_model, "fc") or not hasattr(draft_model, "hidden_norm"):
+        if not callable(getattr(draft_model, "project_target_hidden", None)):
             return
 
         num_ctx_tokens = attn_metadata.num_ctx_tokens
@@ -2427,6 +2438,8 @@ class DFlashWorker(SpecWorkerBase):
             self._saved_ctx_base_host = list(self._ctx_base_host)
             self._saved_req_ctx_pos = dict(self._req_ctx_pos)
             self._ctx_len_restore_pending = True
+        if is_warmup:
+            self._save_warmup_state()
 
         self._execute_guided_decoder_if_present(logits)
 
@@ -2450,12 +2463,14 @@ class DFlashWorker(SpecWorkerBase):
             )
 
         # Update GDN/Mamba recurrent states to the accepted token's state.
-        if num_gens > 0 and isinstance(attn_metadata.kv_cache_manager, MambaHybridCacheManager):
-            attn_metadata.kv_cache_manager.update_mamba_states(
+        self._commit_accepted_base_state(
+            SpeculativeAcceptance(
                 attn_metadata=attn_metadata,
                 num_accepted_tokens=num_accepted_tokens,
-                state_indices=attn_metadata.mamba_metadata.state_indices,
+                num_contexts=num_contexts,
+                num_gens=num_gens,
             )
+        )
 
         self._prepare_attn_metadata_for_dflash(attn_metadata, spec_metadata)
         self._prepare_kv_for_draft_forward(
@@ -2496,7 +2511,9 @@ class DFlashWorker(SpecWorkerBase):
 
         if num_gens > 0:
             with self.draft_kv_cache_context(attn_metadata, draft_kv_cache_manager):
-                hidden_states_out = draft_model.dflash_forward(
+                hidden_states_out = self._draft_block_forward(
+                    draft_model,
+                    attn_metadata,
                     noise_embedding=inputs["noise_embedding"],
                     query_positions=inputs["query_positions"],
                     num_ctx_per_req=inputs["num_ctx_per_req"],
@@ -2578,6 +2595,14 @@ class DFlashWorker(SpecWorkerBase):
                         gen_draft_tokens,
                     )
 
+                self._on_block_drafted(
+                    draft_model,
+                    num_contexts,
+                    gen_hidden_states.reshape(num_gens, K, -1),
+                    inputs["first_prev_tokens"],
+                    gen_draft_tokens,
+                )
+
         else:
             gen_draft_tokens = torch.empty((0, K), dtype=torch.int32, device="cuda")
 
@@ -2612,6 +2637,7 @@ class DFlashWorker(SpecWorkerBase):
         if is_warmup:
             self._restore_ctx_len_device()
             self._restore_ctx_len_host()
+            self._restore_warmup_state()
         self._ctx_len_restore_pending = False
 
         return {
@@ -2624,6 +2650,54 @@ class DFlashWorker(SpecWorkerBase):
             "next_draft_tokens": next_draft_tokens,
             "next_new_tokens": next_new_tokens,
         }
+
+    def _save_warmup_state(self) -> None:
+        """Hook run before a warmup forward drafts.
+
+        The context lengths are saved by the caller; a subclass saves any other
+        state the forward writes. A no-op here.
+        """
+
+    def _restore_warmup_state(self) -> None:
+        """Hook run after a warmup forward: undo what :meth:`_save_warmup_state` saved."""
+
+    def _on_block_drafted(
+        self,
+        draft_model,
+        num_contexts: int,
+        block_hidden: torch.Tensor,
+        first_prev_tokens: torch.Tensor,
+        draft_tokens: torch.Tensor,
+    ) -> None:
+        """Hook run once the generation requests' next block is drafted.
+
+        ``block_hidden`` is the block output at the K draft slots
+        (``[num_gens, K, hidden]``), ``first_prev_tokens`` each request's
+        anchor and ``draft_tokens`` the ``[num_gens, K]`` proposals. A no-op
+        here; a drafter family with a confidence head scores the block.
+        """
+
+    def _gen_target_rows(
+        self,
+        captured_hs: torch.Tensor,
+        spec_metadata: SpecMetadata,
+        gen_start: int,
+        num_gens: int,
+    ) -> torch.Tensor:
+        """The ``K + 1`` captured target rows of every generation request, request-major.
+
+        A ragged verify step packs fewer rows per request; a request's rows
+        past its window then repeat its last one. Their context K/V is never
+        stored, since no more tokens are accepted than were verified.
+        """
+        width = self._draft_tokens_per_req
+        if not getattr(spec_metadata, "is_ragged_verify", False):
+            return captured_hs[gen_start : gen_start + num_gens * width]
+        first = gen_start + spec_metadata.qo_indptr[:num_gens].long()
+        last = spec_metadata.verify_lens[:num_gens].long() - 1
+        offsets = torch.arange(width, dtype=torch.long, device=first.device)
+        rows = first.unsqueeze(1) + torch.minimum(offsets.unsqueeze(0), last.unsqueeze(1))
+        return captured_hs.index_select(0, rows.reshape(-1))
 
     def _draft_block_width(self, draft_model) -> int:
         """Block slots the draft forward must compute for K draft tokens.
@@ -2651,6 +2725,36 @@ class DFlashWorker(SpecWorkerBase):
         variant, which reads slots 0..K-1 instead.
         """
         return dflash_draft_slot_ids(num_gens, block_size, num_draft_tokens, False, device="cuda")
+
+    def _draft_block_embedding(
+        self,
+        draft_model,
+        bonus: torch.Tensor,
+        mask_token_id: int,
+        block_size: int,
+        trained_mask_embedding: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """The drafter's input block per request, ``[len(bonus), block_size, hidden]``.
+
+        The accepted anchor token, then mask tokens, through the drafter's token
+        embedding (:func:`dflash_noise_block_embedding`). A subclass whose drafter
+        embeds its block otherwise overrides this.
+        """
+        return dflash_noise_block_embedding(
+            draft_model.draft_model_full.model.embed_tokens,
+            bonus,
+            mask_token_id,
+            block_size,
+            trained_mask_embedding,
+        )
+
+    def _draft_block_forward(self, draft_model, attn_metadata, **block_inputs) -> torch.Tensor:
+        """Run the drafter's block forward over this step's generation requests.
+
+        A subclass whose drafter's forward depends on the step's attention metadata
+        overrides this.
+        """
+        return draft_model.dflash_forward(**block_inputs)
 
     def _refine_block_logits(
         self,
@@ -2871,8 +2975,6 @@ class DFlashWorker(SpecWorkerBase):
                 )
         mask_token_id = self._resolved_mask_token_id
 
-        # Get the embed_tokens layer from the draft model
-        embed_tokens = draft_model.draft_model_full.model.embed_tokens
         hidden_dim = (
             spec_metadata.hidden_size if spec_metadata.hidden_size > 0 else hidden_states.shape[-1]
         )
@@ -2905,10 +3007,8 @@ class DFlashWorker(SpecWorkerBase):
 
             # Get captured multi-layer hidden states from spec_metadata
             captured_hs = spec_metadata.get_hidden_states(total_target_tokens)
-            has_target_features = (
-                captured_hs is not None
-                and hasattr(draft_model, "fc")
-                and hasattr(draft_model, "hidden_norm")
+            has_target_features = captured_hs is not None and callable(
+                getattr(draft_model, "project_target_hidden", None)
             )
 
             # Use cached block_size (resolved once on first call)
@@ -2939,16 +3039,15 @@ class DFlashWorker(SpecWorkerBase):
             query_position_ids = ctx_len_now.unsqueeze(1) + j_block.unsqueeze(0)
             ctx_position_ids = ctx_len_gen.unsqueeze(1) + offsets_kp1.unsqueeze(0)
 
-            noise_embed_2d = dflash_noise_block_embedding(
-                embed_tokens, bonus, mask_token_id, query_tokens_per_req, trained_mask_embedding
+            noise_embed_2d = self._draft_block_embedding(
+                draft_model, bonus, mask_token_id, query_tokens_per_req, trained_mask_embedding
             )
 
             # Accumulate new accepted features into context buffers
             if has_target_features:
                 gen_start = attn_metadata.num_ctx_tokens
-                # Target now processes exactly K+1 tokens per gen req, so the
-                # captured slice is already the full set we need to project.
-                gen_hs = captured_hs[gen_start : gen_start + num_gens * total_tokens_per_req]
+                # The K+1 target rows per gen req are the full set we need to project.
+                gen_hs = self._gen_target_rows(captured_hs, spec_metadata, gen_start, num_gens)
                 gen_hs_to_project = gen_hs.reshape(-1, gen_hs.shape[-1])
                 projected_to_store = draft_model.project_target_hidden(gen_hs_to_project)
                 if getattr(draft_model, "lilicorr", None) is not None:
@@ -3139,7 +3238,7 @@ class DFlashWorker(SpecWorkerBase):
         )
         gen_start = attn_metadata.num_ctx_tokens
         captured_hs = spec_metadata.get_hidden_states(total_target_tokens)
-        gen_hs = captured_hs[gen_start : gen_start + num_gens * width]
+        gen_hs = self._gen_target_rows(captured_hs, spec_metadata, gen_start, num_gens)
         projected = draft_model.project_target_hidden(gen_hs.reshape(-1, gen_hs.shape[-1]))
         latent, _ = draft_model.precompute_context_kv(
             projected.to(self._ctx_kv_buf[0].dtype), prep.ctx_positions

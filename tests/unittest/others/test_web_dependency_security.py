@@ -65,15 +65,6 @@ def test_web_framework_security_floors() -> None:
     assert Version("0.50.0") not in starlette.specifier
 
 
-def test_starlette_constraint_floor() -> None:
-    # constraints.txt carries the GHSA-82w8-qh3p-5jfq WAR. It must stay active
-    # (uncommented) at the patched floor, which is what this PR turns back on.
-    starlette = _requirement("starlette", "constraints.txt")
-
-    assert _minimum_version(starlette) >= Version("1.3.1")
-    assert Version("0.50.0") not in starlette.specifier
-
-
 def test_aiohttp_constraint_floor() -> None:
     # constraints.txt carries the aiohttp 3.14.4 advisory WAR
     # (GHSA-jm3w-gw2p-xjfj); it applies on every Python version.

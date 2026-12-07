@@ -554,6 +554,7 @@ BUILT_IN_MODELS: Dict[str, ModelSpec] = {
         routing_method="DEEPSEEK_V3",
         n_group=1,
         topk_group=1,
+        router_fp32=True,
         situ_beta=4.0,  # text_config.activation_situ_beta
         situ_linear_beta=25.0,  # text_config.activation_situ_linear_beta
     ),
@@ -584,6 +585,7 @@ BUILT_IN_MODELS: Dict[str, ModelSpec] = {
         routing_method="DEEPSEEK_V3",
         n_group=1,
         topk_group=1,
+        router_fp32=True,
         situ_beta=4.0,
         situ_linear_beta=25.0,
     ),

@@ -13,10 +13,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
+from pathlib import Path
+
 import pytest
 
 from tensorrt_llm._torch.attention.backends.fmha import registry
 from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha
+
+_ROOT = Path(__file__).resolve().parents[4]
+_NATIVE_MEMBERS = {
+    "mTrtllmGen": "trtllm_gen",
+    "mFlashMla": "flash_mla",
+    "mXqa": "xqa",
+    "mFmhaV2": "fmha_v2",
+    "mMmha": "mmha",
+    "mUnfused": "unfused",
+}
 
 PRIMS_TS = "prims_ts"
 PRIMS_TS_BLOCK_SPARSE = "prims_ts_block_sparse"
@@ -40,7 +53,7 @@ def test_prims_ts_precedes_trtllm_gen_in_canonical_order() -> None:
     assert names.index(PRIMS_TS) < names.index("cute_dsl_mla")
     assert names.index(PRIMS_TS) < names.index("flashinfer_trtllm_gen")
     assert names.index(PRIMS_TS_SPARSE_MLA) < names.index("flashinfer_trtllm_gen")
-    assert names.index(PRIMS_TS_SPARSE_MLA) < names.index("fallback")
+    assert names.index(PRIMS_TS_SPARSE_MLA) < names.index("trtllm_gen")
 
 
 def test_default_fmha_libs_include_prims_ts(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -53,7 +66,7 @@ def test_default_fmha_libs_include_prims_ts(monkeypatch: pytest.MonkeyPatch) -> 
     assert _enabled_names() == registry.DEFAULT_FMHA_LIBS
 
 
-def test_sampling_shared_prefix_is_opt_in_and_precedes_fallback(
+def test_sampling_shared_prefix_is_opt_in_and_precedes_the_native_libraries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
@@ -61,13 +74,13 @@ def test_sampling_shared_prefix_is_opt_in_and_precedes_fallback(
     assert not registry.is_fmha_lib_enabled(SAMPLING_SHARED_PREFIX)
 
     names = _canonical_names()
-    assert names.index(SAMPLING_SHARED_PREFIX) < names.index("fallback")
+    assert names.index(SAMPLING_SHARED_PREFIX) < names.index("trtllm_gen")
 
     monkeypatch.setenv("TLLM_FMHA_LIBS", f"+{SAMPLING_SHARED_PREFIX}")
     assert registry.is_fmha_lib_enabled(SAMPLING_SHARED_PREFIX)
     enabled = _enabled_names()
     assert SAMPLING_SHARED_PREFIX in enabled
-    assert enabled.index(SAMPLING_SHARED_PREFIX) < enabled.index("fallback")
+    assert enabled.index(SAMPLING_SHARED_PREFIX) < enabled.index("trtllm_gen")
 
 
 def test_only_the_block_sparse_fmha_declares_block_sparse_support() -> None:
@@ -136,7 +149,42 @@ def test_empty_delta_fmha_lib_env_is_rejected(monkeypatch: pytest.MonkeyPatch) -
         registry.get_enabled_fmha_lib_classes()
 
 
-def test_beam_shared_prefix_is_opt_in_and_precedes_fallback(
+def test_fallback_group_names_the_native_libraries(monkeypatch: pytest.MonkeyPatch) -> None:
+    native = registry.FMHA_LIB_GROUPS["fallback"]
+    monkeypatch.setenv("TLLM_FMHA_LIBS", f"{PRIMS_TS},fallback")
+    assert _enabled_names() == (PRIMS_TS, *native)
+
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "-fallback")
+    assert not set(_enabled_names()) & set(native)
+
+
+@pytest.mark.parametrize("is_mla", [False, True], ids=["mha", "mla"])
+@pytest.mark.parametrize("is_gen", [False, True], ids=["context", "generation"])
+def test_registry_order_matches_native_priority(is_mla: bool, is_gen: bool) -> None:
+    from tensorrt_llm._torch.attention.backends.fmha.fmha_v2 import FmhaV2Fmha
+
+    def serving(libraries):
+        # fmha_v2 serves no MHA generation, so its position there is free.
+        return [
+            lib
+            for lib in libraries
+            if lib.serves(is_mla, is_gen) and not (lib is FmhaV2Fmha and is_gen and not is_mla)
+        ]
+
+    variant = "MLA" if is_mla else "MHA"
+    source = (_ROOT / "cpp/tensorrt_llm/thop/attentionVariant.h").read_text()
+    match = re.search(
+        rf"std::array<PhasedFmha<{variant}>\*, \d+> fmhas\(\) const\s*\{{\s*return \{{([^}}]*)\}};",
+        source,
+    )
+    assert match, f"No {variant} fmhas() in attentionVariant.h"
+    members = re.findall(r"(m\w+)\.get\(\)", match.group(1))
+    native_priority = [registry.FMHA_LIBS[_NATIVE_MEMBERS[member]] for member in members]
+    registry_order = [registry.FMHA_LIBS[name] for name in registry.FMHA_LIB_GROUPS["fallback"]]
+    assert serving(registry_order) == serving(native_priority)
+
+
+def test_beam_shared_prefix_is_opt_in_and_precedes_the_native_libraries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     beam = "beam_shared_prefix"
@@ -145,12 +193,12 @@ def test_beam_shared_prefix_is_opt_in_and_precedes_fallback(
     assert beam not in _enabled_names()
 
     names = _canonical_names()
-    assert names.index(beam) < names.index("fallback")
+    assert names.index(beam) < names.index("trtllm_gen")
 
     monkeypatch.setenv("TLLM_FMHA_LIBS", f"+{beam}")
     enabled = _enabled_names()
     assert beam in enabled
-    assert enabled.index(beam) < enabled.index("fallback")
+    assert enabled.index(beam) < enabled.index("trtllm_gen")
 
 
 def test_only_enabled_libraries_that_plan_steps_are_planned_and_report_counters(
