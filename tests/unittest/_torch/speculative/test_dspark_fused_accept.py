@@ -438,8 +438,33 @@ def test_dspark_replicated_bf16_fused_target_head_e2e(temperature_only):
 
             k1_wrapper = _make_dspark_wrapper(block_size=1)
             worker.set_draft_model(k1_wrapper)
-            unopted_lp = type("CustomLogitsProcessor", (), {})()
-            opted_lp = type("OptedLogitsProcessor", (), {"supports_fused_target_head": True})()
+
+            class _TransformingLogitsProcessor(LogitsProcessor):
+                def forward(
+                    self,
+                    hidden_states,
+                    lm_head,
+                    attn_metadata,
+                    return_context_logits=False,
+                    *,
+                    keep_lm_head_dtype=False,
+                ):
+                    logits = super().forward(
+                        hidden_states,
+                        lm_head,
+                        attn_metadata,
+                        return_context_logits,
+                        keep_lm_head_dtype=keep_lm_head_dtype,
+                    )
+                    logits = logits.clone()
+                    logits[:, 0] = logits.max(dim=-1, keepdim=True).values.squeeze(-1) + 10.0
+                    return logits
+
+            class _OptedLogitsProcessor(LogitsProcessor):
+                supports_fused_target_head = True
+
+            unopted_lp = _TransformingLogitsProcessor()
+            opted_lp = _OptedLogitsProcessor()
             unopted_model = SimpleNamespace(
                 spec_worker=worker,
                 lm_head=lm_head,
@@ -458,6 +483,27 @@ def test_dspark_replicated_bf16_fused_target_head_e2e(temperature_only):
                 model_config=SimpleNamespace(mapping=mapping, max_batch_size=160),
             )
             assert SpecDecOneEngineForCausalLM.spec_samples_sharded_temperature.fget(prewarm_model)
+            # Exercise _verify_logits dispatch directly: an unopted transforming processor must
+            # bypass fusion and return full-width transformed logits; an opted-in control fuses.
+            lp_hidden = torch.zeros((rows, hidden), dtype=torch.bfloat16, device=device)
+            lp_hidden[:, 0] = 1.0
+            with torch.no_grad():
+                orig_col0 = lm_head.weight.data[:, 0].clone()
+                lm_head.weight.data[:, 0] = 0.0
+                lm_head.weight.data[7, 0] = 5.0
+                try:
+                    unopted_logits, unopted_sharded = SpecDecOneEngineForCausalLM._verify_logits(
+                        unopted_model, lp_hidden, attn, spec
+                    )
+                    assert not unopted_sharded and unopted_logits.shape == (rows, vocab)
+                    assert torch.all(unopted_logits.argmax(dim=-1) == 0)
+                    opted_logits, opted_sharded = SpecDecOneEngineForCausalLM._verify_logits(
+                        prewarm_model, lp_hidden, attn, spec
+                    )
+                    assert not opted_sharded and opted_logits.shape == (rows, 0)
+                    worker._fused_target_tokens = None
+                finally:
+                    lm_head.weight.data[:, 0] = orig_col0
             k1_calls: list[int] = []
             orig_k1 = k1_wrapper.dspark_model._compact_tp_argmax.prewarm_fused_k1
 

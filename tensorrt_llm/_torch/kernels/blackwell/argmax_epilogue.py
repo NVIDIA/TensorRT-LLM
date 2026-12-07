@@ -547,6 +547,31 @@ def _f32_to_ordered_key(val: cutlass.Float32, *, loc=None, ip=None) -> cutlass.U
 
 
 @dsl_user_op
+def _extreme_bf16_ordered_key(max_z: cutlass.Float32, *, loc=None, ip=None) -> cutlass.Uint32:
+    """Map an extreme finite nonzero BF16 ``max_z`` (whose scaled score has ``|m_b| >= 3.39e38``)
+    into the reserved finite sub-ranges ``[0xFF7F8001, 0xFF7FFF7F]`` (positive) or
+    ``[0x00800080, 0x00807FFE]`` (negative) so distinct finite extreme blocks stay strictly
+    ordered against each other, normal blocks (``[0x00808000, 0xFF7F7FFF]``), and true ``+-inf``."""
+    return cutlass.Uint32(
+        _ptx(
+            cutlass.Uint32.mlir_type,
+            [cutlass.Float32(max_z).ir_value(loc=loc, ip=ip)],
+            "{ .reg .pred pneg; .reg .b32 bits, hi16, key; "
+            "mov.b32 bits, $1; "
+            "setp.lt.s32 pneg, bits, 0; "
+            "shr.u32 hi16, bits, 16; "
+            "@pneg not.b32 hi16, hi16; "
+            "@pneg and.b32 hi16, hi16, 0x0000FFFF; "
+            "selp.b32 key, 0x00800000, 0xFF7F8000, pneg; "
+            "or.b32 $0, key, hi16; }",
+            "=r,f",
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _make_key_max_offset(
     hi_key: cutlass.Uint32,
     col_local: cutlass.Int32,
@@ -896,9 +921,11 @@ def argmax_fold_gumbel_row(
     elif max_z > cutlass.Float32(-float("inf")):
         # max_z is finite here, so max_z * 0.0 is exact 0.0 when T = +inf (inv_temp_log2 == 0.0).
         m_b = max_z * inv_temp_log2
-        if (m_b == cutlass.Float32(float("inf"))) | (m_b == cutlass.Float32(-float("inf"))):
-            # Finite max_z overflowed FP32 scaling (|max_z|/T > ~2.35e38): non-maximal BF16 lanes
-            # differ by >= 2^120 so probability mass concentrates on max_z without inf-inf NaN.
+        if (m_b >= cutlass.Float32(3.39e38)) | (m_b <= cutlass.Float32(-3.39e38)):
+            # Finite max_z overflowed (or approached) FP32 limits (|m_b| >= 3.39e38): non-maximal
+            # BF16 lanes differ by >= 2^107 so probability mass concentrates on max_z without
+            # inf-inf NaN. Encode max_z into the reserved extreme finite key bands so distinct
+            # extreme blocks stay strictly ordered against each other, normal blocks, and +-inf.
             idx = cutlass.Int32(0)
             for ii in cutlass.range_constexpr(half):
                 i = half - 1 - ii
@@ -906,7 +933,9 @@ def argmax_fold_gumbel_row(
                 lo_v = _bf16x2_unpack_lo_f32(pairs[i])
                 idx = _pick_eq_or_nan(hi_v, max_z, cutlass.Int32(2 * i + 1), idx)
                 idx = _pick_eq_or_nan(lo_v, max_z, cutlass.Int32(2 * i), idx)
-            best[0] = _fold_f32_col_offset(m_b, col0 + idx, vocab_offset, best[0], n)
+            best[0] = _make_key_max_offset(
+                _extreme_bf16_ordered_key(max_z), col0 + idx, vocab_offset, best[0], n
+            )
         else:
             cur_f32 = _key_to_best_f32(best[0])
             if not (m_b + cutlass.Float32(ub_total) < cur_f32):
@@ -1001,11 +1030,20 @@ def argmax_add_base_fold_fast_row(
 # Cached persistent-GEMM fused head launchers (zero logits writeback)
 # ------------------------------------------------------------------------------
 
+
+class _StreamKeySlot:
+    __slots__ = ("lock", "active")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.active = 0
+
+
 _COMPILED_HEADS: dict = {}
-# Per-(device_index, stream_ptr) eager key workspaces and locks so concurrent host threads on one
-# stream serialize their (GEMM, decode) pair while distinct streams execute in parallel.
+# Per-(device_index, stream_ptr) eager key workspaces and pinned locks so concurrent host threads
+# on one stream serialize their (GEMM, decode) pair while distinct streams execute in parallel.
 _KEY_SCRATCH: dict[tuple[int, int], torch.Tensor] = {}
-_KEY_SCRATCH_LOCKS: dict[tuple[int, int], threading.Lock] = {}
+_KEY_SCRATCH_SLOTS: dict[tuple[int, int], _StreamKeySlot] = {}
 _KEY_SCRATCH_META_LOCK = threading.Lock()
 _MAX_STREAM_SCRATCH_ENTRIES = 32
 
@@ -1016,6 +1054,22 @@ def _pad(x: int, align: int) -> int:
 
 def _device_index(device: torch.device) -> int:
     return device.index if device.index is not None else torch.cuda.current_device()
+
+
+def _evict_inactive_key_scratch_locked(keep_key: Optional[tuple[int, int]] = None) -> None:
+    """Evict oldest inactive stream scratch entries while over capacity (caller holds META_LOCK)."""
+    if len(_KEY_SCRATCH) <= _MAX_STREAM_SCRATCH_ENTRIES:
+        return
+    for evicted in list(_KEY_SCRATCH):
+        if len(_KEY_SCRATCH) <= _MAX_STREAM_SCRATCH_ENTRIES:
+            break
+        if evicted == keep_key:
+            continue
+        slot = _KEY_SCRATCH_SLOTS.get(evicted)
+        if slot is not None and slot.active > 0:
+            continue
+        _KEY_SCRATCH.pop(evicted, None)
+        _KEY_SCRATCH_SLOTS.pop(evicted, None)
 
 
 def _key_scratch(rows: int, device: torch.device) -> torch.Tensor:
@@ -1032,11 +1086,9 @@ def _key_scratch(rows: int, device: torch.device) -> torch.Tensor:
                 prev = keys.numel() if keys is not None else 0
                 cap = max(rows, prev * 2, 4096)
                 keys = torch.zeros((cap,), dtype=torch.int64, device=device)
+                _KEY_SCRATCH.pop(cache_key, None)
                 _KEY_SCRATCH[cache_key] = keys
-                while len(_KEY_SCRATCH) > _MAX_STREAM_SCRATCH_ENTRIES:
-                    evicted = next(iter(_KEY_SCRATCH))
-                    _KEY_SCRATCH.pop(evicted, None)
-                    _KEY_SCRATCH_LOCKS.pop(evicted, None)
+                _evict_inactive_key_scratch_locked(keep_key=cache_key)
             return keys
 
 
@@ -1053,11 +1105,20 @@ def _key_workspace(
             return
         cache_key = (_device_index(device), torch.cuda.current_stream(device).cuda_stream)
         with _KEY_SCRATCH_META_LOCK:
-            lock = _KEY_SCRATCH_LOCKS.get(cache_key)
-            if lock is None:
-                lock = _KEY_SCRATCH_LOCKS[cache_key] = threading.Lock()
-    with lock:
-        yield _key_scratch(rows, device)
+            slot = _KEY_SCRATCH_SLOTS.get(cache_key)
+            if slot is None:
+                slot = _KEY_SCRATCH_SLOTS[cache_key] = _StreamKeySlot()
+            slot.active += 1
+    try:
+        with slot.lock:
+            yield _key_scratch(rows, device)
+    finally:
+        with _KEY_SCRATCH_META_LOCK:
+            slot.active -= 1
+            if slot.active == 0:
+                if cache_key not in _KEY_SCRATCH:
+                    _KEY_SCRATCH_SLOTS.pop(cache_key, None)
+                _evict_inactive_key_scratch_locked()
 
 
 def supports_blackwell_fused_argmax(device: torch.device) -> bool:

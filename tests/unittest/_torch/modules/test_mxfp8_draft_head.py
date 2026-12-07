@@ -345,3 +345,120 @@ def test_persistent_gemm_path_handles_large_batches_and_graph_replay():
     torch.cuda.synchronize()
     assert torch.all(only0 == 11)
     assert torch.all(merged == shard_vocab + (shard_vocab - 1))
+
+    # Rank-uniform GEMM eligibility under TP: empty final shard and peer veto must disable
+    # supports(MAX_ROWS + 1), while an all-eligible TP group keeps it enabled.
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modules.linear import TensorParallelMode
+
+    tp2 = SimpleNamespace(tp_size=2, tp_rank=0, enable_attention_dp=False)
+
+    class _ShardedLMHeadStub:
+        def __init__(self, w: torch.Tensor, global_vocab: int):
+            self.weight = torch.nn.Parameter(w)
+            self.out_features = w.shape[0]
+            self.num_embeddings = global_vocab
+            self.tp_size = 2
+            self.tp_rank = 0
+            self.tp_mode = TensorParallelMode.COLUMN
+
+    def _veto_all_reduce(tensor, op=None):
+        tensor.zero_()
+
+    def _pass_all_reduce(tensor, op=None):
+        return None
+
+    # Empty final shard: global vocab == local_vocab leaves rank 1 with 0 valid rows.
+    empty_tail_head = _ShardedLMHeadStub(
+        torch.randn((128, hidden), dtype=torch.bfloat16, device="cuda"), global_vocab=128
+    )
+    with (
+        patch("torch.distributed.is_initialized", return_value=True),
+        patch("torch.distributed.all_reduce", side_effect=_pass_all_reduce),
+    ):
+        dh_empty_tail = mod.build_mxfp8_draft_head(empty_tail_head, mapping=tp2)
+    assert dh_empty_tail is not None
+    assert not dh_empty_tail.supports(mod.MAX_ROWS + 1)
+
+    # Locally eligible shard (rank 0 of 2, global vocab=256, local_vocab=128) with peer veto vs ok.
+    sharded_head = _ShardedLMHeadStub(
+        torch.randn((128, hidden), dtype=torch.bfloat16, device="cuda"), global_vocab=256
+    )
+
+    with (
+        patch("torch.distributed.is_initialized", return_value=True),
+        patch("torch.distributed.all_reduce", side_effect=_veto_all_reduce),
+    ):
+        dh_vetoed = mod.build_mxfp8_draft_head(sharded_head, mapping=tp2)
+    assert dh_vetoed is not None
+    assert not dh_vetoed.supports(mod.MAX_ROWS + 1)
+
+    with (
+        patch("torch.distributed.is_initialized", return_value=True),
+        patch("torch.distributed.all_reduce", side_effect=_pass_all_reduce),
+    ):
+        dh_eligible = mod.build_mxfp8_draft_head(sharded_head, mapping=tp2)
+    assert dh_eligible is not None
+    assert dh_eligible.supports(mod.MAX_ROWS + 1)
+
+
+def test_cache_derived_state_mxfp8_shared_head_exclusion():
+    """SpecDecOneEngineForCausalLM.cache_derived_state skips MXFP8DraftHead when any MTP layer's
+    shared_head requires preprocessing (non-plain), and builds it when all layers are plain."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
+    from tensorrt_llm._torch.modules.bf16_draft_head import is_plain_mtp_shared_head
+
+    class _PlainSharedHead(torch.nn.Module):
+        plain_lm_head_projection = True
+
+    class _PreprocSharedHead(torch.nn.Module):
+        plain_lm_head_projection = False
+
+    plain_shared_head = _PlainSharedHead()
+    preproc_shared_head = _PreprocSharedHead()
+    assert is_plain_mtp_shared_head(plain_shared_head)
+    assert not is_plain_mtp_shared_head(preproc_shared_head)
+
+    def _make_fake_model(shared_heads):
+        m = SpecDecOneEngineForCausalLM.__new__(SpecDecOneEngineForCausalLM)
+        m.spec_config = SimpleNamespace(
+            spec_dec_mode=SimpleNamespace(is_mtp_eagle_one_model=lambda: True),
+            draft_lm_head_dtype="mxfp8",
+        )
+        m.spec_worker = SimpleNamespace(
+            draft_head="stale",
+            key_exchange="kx",
+            build_fused_draft_head=lambda _dm: None,
+        )
+        m.draft_model = SimpleNamespace(
+            mtp_layers=[SimpleNamespace(shared_head=sh) for sh in shared_heads],
+            lm_head="draft_lm",
+        )
+        m.lm_head = "target_lm"
+        m.model_config = SimpleNamespace(mapping="map")
+        return m
+
+    # Bypass DecoderModelForCausalLM.cache_derived_state super() call on this lightweight stub.
+    sentinel_head = object()
+    with (
+        patch(
+            "tensorrt_llm._torch.models.modeling_utils.DecoderModelForCausalLM.cache_derived_state"
+        ),
+        patch(
+            "tensorrt_llm._torch.modules.mxfp8_draft_head.build_mxfp8_draft_head",
+            return_value=sentinel_head,
+        ) as mock_build,
+    ):
+        mixed = _make_fake_model([plain_shared_head, preproc_shared_head])
+        mixed.cache_derived_state()
+        assert mixed.spec_worker.draft_head is None
+        assert mock_build.call_count == 0
+
+        all_plain = _make_fake_model([plain_shared_head, plain_shared_head])
+        all_plain.cache_derived_state()
+        assert all_plain.spec_worker.draft_head is sentinel_head
+        assert mock_build.call_count == 1

@@ -345,6 +345,16 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
     b_bf16[32:, 6] = -max_bf16
     # Row 2: largest finite BF16 at col 1 and 0 elsewhere at T=1 (max_z * LOG2_E overflows to +inf).
     b_bf16[1, 7] = max_bf16
+    # Row 68: masked -inf cols 0..31 & 33..255, finite -max_bf16 at col 32 at T=1 (-inf scaling overflow).
+    b_bf16[:, 8] = -max_bf16
+    b_bf16[32, 8] = -max_bf16 / 2.0
+    # Row 69: distinct negative-overflow blocks (-max_bf16 at col 0 vs -2.5e38 at col 32, rest -inf) at T=1.
+    b_bf16[:, 9] = -max_bf16
+    b_bf16[0, 9] = -max_bf16 / 2.0
+    b_bf16[32, 9] = -1.25e38
+    # Row 70: distinct positive-overflow blocks (+2.5e38 at col 0 vs +max_bf16 at col 32) at T=1.
+    b_bf16[0, 10] = 2.5e38
+    b_bf16[32, 10] = max_bf16
     a_bf16[:, 0] = 1.0
     a_bf16[0, 0] = float("-inf")  # row 0: all logits -inf -> must resolve to vocab_offset
     a_bf16[1, 0] = 0.0
@@ -359,10 +369,15 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
     a_bf16[4:68, 0] = 0.0
     a_bf16[4:68, 3] = 2.0
     a_bf16[4:68, 4] = 2.0
-    # Rows 68..127: 32 equal huge finite logits (3 * 2**31) at T=1.0 with cols >= 32 at -inf.
-    a_bf16[68:128, 0] = 0.0
-    a_bf16[68:128, 5] = 1.0
-    a_bf16[68:128, 6] = 2.0
+    # Rows 68..70: extreme finite scaling-overflow ordering checks at T=1.0.
+    a_bf16[68:71, 0] = 0.0
+    a_bf16[68, 8] = 2.0
+    a_bf16[69, 9] = 2.0
+    a_bf16[70, 10] = 1.0
+    # Rows 71..127: 32 equal huge finite logits (3 * 2**31) at T=1.0 with cols >= 32 at -inf.
+    a_bf16[71:128, 0] = 0.0
+    a_bf16[71:128, 5] = 1.0
+    a_bf16[71:128, 6] = 2.0
 
     keys_bf16 = torch.zeros((bm,), dtype=torch.int64, device=device)
     temps_bf16 = torch.ones((bm,), dtype=torch.float32, device=device)
@@ -370,7 +385,7 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
     seeds_bf16 = torch.full((bm,), -1, dtype=torch.int64, device=device)
     offsets_bf16 = torch.full((bm,), (1 << 32) - 1, dtype=torch.int64, device=device)
     offsets_bf16[4:68] = torch.arange(64, dtype=torch.int64, device=device) + ((1 << 32) - 32)
-    offsets_bf16[68:128] = torch.arange(60, dtype=torch.int64, device=device) + 1000
+    offsets_bf16[71:128] = torch.arange(57, dtype=torch.int64, device=device) + 1000
 
     gemm_bf16 = PersistentDenseGemmKernel(
         cutlass.Float32, False, (128, 128), (1, 1), argmax_gumbel=True
@@ -401,10 +416,13 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
     assert out_bf16[1].item() == vocab_offset + 73
     assert out_bf16[2].item() == vocab_offset + 1
     assert out_bf16[3].item() == vocab_offset + 99
+    assert out_bf16[68].item() == vocab_offset + 32
+    assert out_bf16[69].item() == vocab_offset + 32
+    assert out_bf16[70].item() == vocab_offset + 32
     inf_local = out_bf16[4:68] - vocab_offset
     assert torch.all((inf_local >= 0) & (inf_local < 64))
     assert bool((inf_local < 32).any()) and bool((inf_local >= 32).any())
-    huge_local = out_bf16[68:128] - vocab_offset
+    huge_local = out_bf16[71:128] - vocab_offset
     assert torch.all((huge_local >= 0) & (huge_local < 32))
     assert len(set(huge_local.tolist())) > 4
 
@@ -466,6 +484,64 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
     torch.cuda.synchronize()
     assert len(seen_ptrs) == 2 and seen_ptrs[0] != seen_ptrs[1]
     assert torch.all(out_a == 9) and torch.all(out_b == 3)
+
+    # Same-stream lock-pinning regression: pause caller A after it acquires stream s_a's lock
+    # (before _key_scratch), force cache eviction from another stream, then launch caller B on
+    # s_a with a different winner. B must wait on the pinned lock and both must decode cleanly.
+    import threading
+
+    a_at_scratch = threading.Event()
+    release_a = threading.Event()
+    b_done = threading.Event()
+    s_evict = torch.cuda.Stream()
+    out_race_a = torch.empty((4,), dtype=torch.int64, device=device)
+    out_race_b = torch.empty((4,), dtype=torch.int64, device=device)
+    out_evict = torch.empty((4,), dtype=torch.int64, device=device)
+    a_tid = [0]
+    race_errors: list[BaseException] = []
+
+    def _pausing_key_scratch(rows_arg, dev_arg):
+        if threading.get_ident() == a_tid[0] and not a_at_scratch.is_set():
+            a_at_scratch.set()
+            assert release_a.wait(timeout=10.0)
+        return orig_key_scratch(rows_arg, dev_arg)
+
+    def _run_a():
+        try:
+            a_tid[0] = threading.get_ident()
+            with torch.cuda.stream(s_a):
+                bf16_head_argmax(x_hi, w_hi, tokens=out_race_a)
+        except BaseException as exc:  # pragma: no cover
+            race_errors.append(exc)
+
+    def _run_b():
+        try:
+            with torch.cuda.stream(s_a):
+                bf16_head_argmax(x_lo, w_lo, tokens=out_race_b)
+        except BaseException as exc:  # pragma: no cover
+            race_errors.append(exc)
+        finally:
+            b_done.set()
+
+    with (
+        patch.object(ae_mod, "_MAX_STREAM_SCRATCH_ENTRIES", 1),
+        patch.object(ae_mod, "_key_scratch", side_effect=_pausing_key_scratch),
+    ):
+        t_a = threading.Thread(target=_run_a)
+        t_a.start()
+        assert a_at_scratch.wait(timeout=10.0)
+        with torch.cuda.stream(s_evict):
+            bf16_head_argmax(x_lo, w_lo, tokens=out_evict)
+        t_b = threading.Thread(target=_run_b)
+        t_b.start()
+        # B must remain blocked on s_a's pinned lock while A is still inside its workspace context.
+        assert not b_done.wait(timeout=0.1)
+        release_a.set()
+        t_a.join(timeout=10.0)
+        t_b.join(timeout=10.0)
+    assert not t_a.is_alive() and not t_b.is_alive() and not race_errors
+    torch.cuda.synchronize()
+    assert torch.all(out_race_a == 9) and torch.all(out_race_b == 3) and torch.all(out_evict == 3)
 
     seen_ptrs.clear()
     g_a, g_b = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
@@ -666,6 +742,26 @@ def test_persistent_gemm_gumbel_greedy_and_boundaries():
         ptr(base_nv_r, cutlass.BFloat16, 2),
         ptr(keys_nv, cutlass.Int64, 8),
     )
+    compiled_nv_ab(
+        nv_m,
+        nv_n,
+        nv_k,
+        sf_m_nv,
+        sf_n_nv,
+        sf_k_nv,
+        cutlass.Int64(base_nv_r.stride(0)),
+        cutlass.Int32(0),
+        *ptrs_nv_r,
+        alpha_nv_cute,
+        stream,
+    )
+    assert torch.all(argmax_tokens_from_keys(keys_nv) == 0)
+    # Companion NVFP4 case where base-only scoring would pick col 1, proving the GEMM term
+    # contributes: col 0 gets bf16(1.5) * bf16(1.003) + (-1.5) = 0, col 1 gets 0 + 0 = 0 -> col 0.
+    b_nv_r.zero_()
+    b_nv_r[0, 0] = 0x03  # col 0 dot = +1.5, col 1 dot = 0.0
+    base_nv_r.zero_()
+    base_nv_r[:, 0] = -1.5  # base-only winner is col 1 (0.0 > -1.5)
     compiled_nv_ab(
         nv_m,
         nv_n,
@@ -912,6 +1008,10 @@ def test_blockscaled_gemm_gumbel_unbiased_sampling():
     active_cols = torch.linspace(0, valid_n - 1, 32, device=device).long()
     base_logits.fill_(-8.0)
     base_logits[active_cols] = torch.linspace(0.0, 2.5, 32, device=device)
+    # Give the 6 rare lanes inside the partial final Block-64 tile (cols 193..198, excluding
+    # high-weight cols 192 & 199) exact FP8 logits (-2.5 = 4 * -0.625) so each stays below the
+    # per-token cutoff (< 20) while their combined expected count (~60) catches dropped tail lanes.
+    base_logits[193:199] = -2.5
 
     # Encode exact logits via rank-1 dot product: a[:, 0..3] = 1.0, b[j, 0..3] = logit[j] / 4.
     a_fp8 = torch.zeros((m, k), dtype=torch.float8_e4m3fn, device=device)
@@ -991,12 +1091,13 @@ def test_blockscaled_gemm_gumbel_unbiased_sampling():
         float((((counts[mask] - expected[mask]) ** 2) / expected[mask]).sum().item()) / dof
     )
     assert chi2_per_dof < 2.2, f"Gumbel-Max sampling biased: chi2/dof={chi2_per_dof:.3f}"
-    # Also check pooled rare lanes in the partial final Block-64 tile (cols 192..199).
-    tail_mask = torch.zeros_like(mask)
-    tail_mask[192:valid_n] = True
-    tail_exp = float(expected[tail_mask].sum().item())
-    tail_obs = float(counts[tail_mask].sum().item())
-    assert tail_exp >= 20.0 and abs(tail_obs - tail_exp) <= 5.0 * (tail_exp**0.5)
+    # Pool only the 6 rare tail lanes (cols 193..198, excluding high-weight cols 192 & 199).
+    rare_tail_mask = torch.zeros_like(mask)
+    rare_tail_mask[193:199] = True
+    assert not bool(mask[rare_tail_mask].any())
+    tail_exp = float(expected[rare_tail_mask].sum().item())
+    tail_obs = float(counts[rare_tail_mask].sum().item())
+    assert tail_exp >= 40.0 and abs(tail_obs - tail_exp) <= 5.0 * (tail_exp**0.5)
 
 
 @pytest.mark.skipif(
