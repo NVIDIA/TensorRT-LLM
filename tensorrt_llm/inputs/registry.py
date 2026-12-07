@@ -1308,7 +1308,12 @@ class InputProcessorRegistry:
         component = getattr(input_processor.processor, "video_processor", None)
         if component is None:
             return None
-        options = video_sampling_options(mm_processor_kwargs or {})
+        kwargs = dict(mm_processor_kwargs or {})
+        if kwargs.get("videos_kwargs", {}) is None:
+            # Read a null videos_kwargs as omitted, as processors that accept
+            # it do. Each processor still checks its own kwargs.
+            del kwargs["videos_kwargs"]
+        options = video_sampling_options(kwargs)
         if options.get("do_sample_frames") is False:
             return None
         # Encoded media use the clock and frame count probed from the container.
