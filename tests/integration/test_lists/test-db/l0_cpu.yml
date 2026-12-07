@@ -154,6 +154,17 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_state_pool.py
   - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_cache_manager.py
   - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_validate_request.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_routing.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_image_input.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_prefill_cuda_graph.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_engram_hash.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_swa_tables.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_launch.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_step_hooks.py
+  # DeepSeek-V4.1-Flash dep (8 and 32 ranks) MegaMoE build-time decisions (slots, ladder, placement, refusals): synthetic engine configs.
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_config.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram/engram_table/test_modeling_v2_engram_node_share.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_nvfp4_fc1_scale_fold.py
   - unittest/_torch/pyexecutor
   - unittest/_torch/modules/kimi_kda/test_kimi_kda_bcg_init.py
   - unittest/_torch/moe/test_moe_graph_padding.py
