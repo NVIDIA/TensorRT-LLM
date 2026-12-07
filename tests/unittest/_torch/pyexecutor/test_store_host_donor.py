@@ -348,17 +348,10 @@ def test_rank_without_share_does_nothing():
     assert FakeStore.instances == [] and donor.close()
 
 
-@pytest.mark.parametrize(
-    "node, devices", [(1, "mlx5_2,mlx5_3"), (2, "mlx5_0,mlx5_1")], ids=["own", "none_local"]
-)
-def test_new_client_gets_devices_of_one_numa_node(node, devices):
-    # Devices on two nodes would make Mooncake split the segment over both.
-    numa = {"mlx5_0": 0, "mlx5_1": 0, "mlx5_2": 1, "mlx5_3": 1}
-    donor = make_donor(
-        [shd.DonorShare(node, GIB, 0)],
-        device_name="mlx5_0,mlx5_1,mlx5_2,mlx5_3",
-        device_numa_node=numa.get,
-    )
+@pytest.mark.parametrize("node", [0, 1])
+def test_new_client_gets_the_full_device_list(node):
+    devices = "mlx5_0,mlx5_1,mlx5_2,mlx5_3"
+    donor = make_donor([shd.DonorShare(node, GIB, 0)], device_name=devices)
     donor.start_startup()
     donor.wait_startup()
     assert FakeStore.instances[0].setup_args[5] == devices
@@ -388,6 +381,33 @@ def test_stalled_startup_times_out_and_stays_open():
         release.set()
         donor.wait_startup(30)
         assert donor.close() and FakeStore.instances[0].closed
+
+
+def test_stalled_late_registration_times_out_and_stays_open(monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+
+    class Stalled(FakeStore):
+        def allocate_and_mount_segment(self, *args):
+            entered.set()
+            release.wait(30)
+            return super().allocate_and_mount_segment(*args)
+
+    donor = make_donor([shd.DonorShare(0, GIB, GIB)], factory=Stalled)
+    donor.start_startup()
+    donor.wait_startup()
+    monkeypatch.setattr(shd, "STARTUP_TIMEOUT_S", 0.05)
+    try:
+        with pytest.raises(TimeoutError, match="late registration still running"):
+            donor.register_late()
+        assert entered.wait(30) and not donor._closed
+        # The stalled thread is never replaced, so close() still joins it.
+        with pytest.raises(RuntimeError, match="a late registration is still running"):
+            donor.register_late()
+    finally:
+        release.set()
+        assert donor.close()
+    (store,) = FakeStore.instances
+    assert any(call[0] == "unmount" for call in store.calls) and store.closed
 
 
 def test_setup_failure_surfaces_at_wait(logs):

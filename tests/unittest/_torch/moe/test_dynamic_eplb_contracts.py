@@ -923,6 +923,7 @@ def test_pyexecutor_shutdown_tail_failure_is_retryable():
             "_release_execution_resources",
             "_release_execution_pools",
             "_shutdown_resource_managers",
+            "_retire_store_host_donor",
         },
         {
             "AsyncWorkerMixin": AsyncWorkerMixin,
