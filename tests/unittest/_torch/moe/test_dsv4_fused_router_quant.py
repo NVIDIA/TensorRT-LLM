@@ -6,14 +6,6 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
-from tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert import shared_activation_buffers
-from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_fused_router_quant as frq
-from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_route_quant as rq
-from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import (
-    ROUTING_TABLE_TILES,
-    dsv4_route,
-    dsv4_route_nvfp4_quant,
-)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -22,8 +14,9 @@ pytestmark = pytest.mark.skipif(
     reason="Requires SM103 (GB300) and CuTe DSL",
 )
 
-NUM_EXPERTS = frq.FUSED_ROUTER_NUM_EXPERTS
-HIDDEN_SIZE = frq.FUSED_ROUTER_HIDDEN_SIZE
+# DeepSeek-V4.1 shape: 384 experts, hidden 5120, top-6, routed scaling 2.5.
+NUM_EXPERTS = 384
+HIDDEN_SIZE = 5120
 TOP_K = 6
 ROUTED_SCALING_FACTOR = 2.5
 
@@ -91,6 +84,9 @@ def test_fused_router_quant_parity_with_stock(
     with_staged_mxfp8_count: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_fused_router_quant as frq
+    from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import dsv4_route_nvfp4_quant
+
     x, weight, bias, global_scale = _make_inputs(num_tokens, seed=num_tokens)
     stock_logits = _stock_logits(x, weight)
 
@@ -224,6 +220,8 @@ def test_fused_router_quant_parity_with_stock(
 def test_fused_router_quant_shared_sf_replicas_and_unrouted() -> None:
     """Verify shared_nvfp4_sf 128x4 swizzle (incl. partial final atom), replica hashing, and
     unrouted-row masking in one direct V4 launch."""
+    from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_fused_router_quant as frq
+
     num_tokens, bucket_rows = 8300, 8704  # 8300 % 128 = 108 live + 20 padded rows in last atom
     x, weight, bias, global_scale = _make_inputs(num_tokens, seed=31)
     # Give each of the four 32-row quarters distinct scale magnitudes to catch quarter swaps.
@@ -337,6 +335,14 @@ def test_fused_router_quant_cuda_graph_replay_pdl_no_deadlock(
     by a PDL-enabled ``dsv4_route`` consumer in one CUDA Graph, directly exercising the hardware
     programmatic dependency handoff under back-to-back replays and mutated inputs.
     """
+    from tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert import shared_activation_buffers
+    from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_fused_router_quant as frq
+    from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_route_quant as rq
+    from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import (
+        dsv4_route,
+        dsv4_route_nvfp4_quant,
+    )
+
     monkeypatch.setattr(rq, "TRTLLM_ENABLE_PDL", True)
     num_tokens = 20480  # 80 clusters > 74 SM103 single-wave cap (persistent loop).
     x, weight, bias, global_scale = _make_inputs(num_tokens, seed=42)
@@ -463,6 +469,8 @@ def _assert_same_routing_tables(
     got: torch.Tensor, want: torch.Tensor, ids: torch.Tensor, top_k: int
 ) -> None:
     """Verify live routing-table entries match ``want`` up to row order inside each expert."""
+    from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import ROUTING_TABLE_TILES
+
     flat = ids.flatten().long()
     n = flat.numel()
     assert got.shape == want.shape
@@ -486,6 +494,10 @@ def _assert_same_routing_tables(
 @torch.inference_mode()
 def test_fused_router_quant_fail_closed_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fail-closed fallback to dsv3_router_gemm_op + DSv4RouteNvfp4QuantKernel and guard checks."""
+    from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_fused_router_quant as frq
+    from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_route_quant as rq
+    from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import dsv4_route_nvfp4_quant
+
     # 1. Small M (< FUSED_ROUTER_MIN_ROWS) falls back cleanly.
     x_sm, weight, bias, global_scale = _make_inputs(128, seed=7)
     got = dsv4_route_nvfp4_quant(
@@ -967,6 +979,8 @@ def test_deepseek_v4_gate_defers_to_fused_router_quant(monkeypatch: pytest.Monke
     """DeepseekV4Gate.forward emits DeferredRouterGemm for eligible SM103 batches and runs V4."""
     from tensorrt_llm._torch.autotuner import AutoTuner
     from tensorrt_llm._torch.models.modeling_deepseekv4 import DeepseekV4Gate
+    from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_fused_router_quant as frq
+    from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import dsv4_route_nvfp4_quant
 
     num_tokens = frq.FUSED_ROUTER_MIN_ROWS
     x, weight, bias, global_scale = _make_inputs(num_tokens, seed=53)
@@ -1072,6 +1086,11 @@ def test_stock_route_quant_cuda_graph_replay_pdl_live_row_word(
     staged + MXFP8, and cuStreamWriteValue32 live_row_word mutations across replays."""
     from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
     from tensorrt_llm._torch.moe import live_rows
+    from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_route_quant as rq
+    from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import (
+        dsv4_route,
+        dsv4_route_nvfp4_quant,
+    )
 
     monkeypatch.setattr(rq, "TRTLLM_ENABLE_PDL", True)
     num_tokens, bucket_rows = 512, 640
