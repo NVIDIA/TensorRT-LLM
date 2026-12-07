@@ -270,7 +270,6 @@ def _make_keyed_image_param(
                 [("image", i) for i in range(len(embedding_lengths))],
                 output_embedding_lengths=embedding_lengths,
             ),
-            "mm_processor_kwargs_hash": "kwargs-a",
         },
         multimodal_runtime=MultimodalRuntimeData(
             embed_mask_cumsum=torch.arange(1, sum(embedding_lengths) + 1, dtype=torch.int64),
@@ -292,7 +291,6 @@ def _make_keyed_video_param(
             "image_seq_lens": [18] * len(pixels),
             "num_frames": [len(frames) for frames in videos],
         },
-        "mm_processor_kwargs_hash": "kwargs-a",
     }
     data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = processor.get_mm_item_metadata([], data)
     return MultimodalParams(
@@ -328,7 +326,6 @@ def _make_keyed_audio_param(item_hashes: list[list[int]]) -> MultimodalParams:
                 [("audio", i) for i in range(len(embedding_lengths))],
                 output_embedding_lengths=embedding_lengths,
             ),
-            "mm_processor_kwargs_hash": "kwargs-a",
         },
         multimodal_runtime=MultimodalRuntimeData(
             embed_mask_cumsum=torch.arange(1, sum(embedding_lengths) + 1, dtype=torch.int64),
@@ -2068,6 +2065,20 @@ class TestGemma4EncoderItems(unittest.TestCase):
         self.assertIsNone(
             unified.get_mm_item_metadata([], {"image": {"pixel_values": torch.zeros(1)}})
         )
+        data = {
+            "video": {
+                "pixel_values": torch.zeros(3, 8, 2),
+                "image_seq_lens": [3, 2, 7],
+                "num_frames": [2, 1],
+            },
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+                [("video", 0), ("video", 1)]
+            ),
+        }
+        metadata = unified.get_mm_item_metadata([], data)
+        assert metadata is not None
+        self.assertEqual(metadata.output_embedding_lengths, (5, 7))
+        self.assertIsNone(metadata.encoder_token_lengths)
         image = {"pixel_values": torch.zeros(2, 4, 6), "image_seq_lens": [2, 4]}
         metadata = unified.get_mm_item_metadata([], {"image": image})
         self.assertEqual(metadata.output_embedding_lengths, (2, 4))
@@ -2286,10 +2297,14 @@ class TestGemma4InputProcessor(unittest.TestCase):
 
         metadata = proc.get_mm_item_metadata(input_ids, mm_data["multimodal_data"])
 
-        self.assertEqual(
-            list(metadata.output_embedding_lengths),
-            [proc.get_num_tokens_per_image(image=image) for image in images],
-        )
+        from itertools import groupby
+
+        runs = [
+            sum(1 for _ in group)
+            for token, group in groupby(input_ids)
+            if token == self.config.image_token_id
+        ]
+        self.assertEqual(list(metadata.output_embedding_lengths), runs)
         self.assertEqual(
             sum(metadata.output_embedding_lengths),
             sum(1 for token in input_ids if token == self.config.image_token_id),
@@ -2476,7 +2491,6 @@ class TestGemma4InputProcessor(unittest.TestCase):
             "multi_modal_data": {"video": [vd]},
         }
         sp = SamplingParams(max_tokens=10)
-        predicted_video_tokens = proc.get_num_tokens_per_video(video=frames)
         input_ids, mm_data = proc(inputs, sp)
 
         self.assertIsNotNone(mm_data)
@@ -2487,7 +2501,7 @@ class TestGemma4InputProcessor(unittest.TestCase):
         self.assertEqual(video_data["pixel_values"].shape[0], len(frames))
         self.assertEqual(video_data["num_frames"], [len(frames)])
         metadata = proc.get_mm_item_metadata(input_ids, mm_data["multimodal_data"])
-        self.assertEqual(list(metadata.output_embedding_lengths), [predicted_video_tokens])
+        self.assertEqual(len(metadata.output_embedding_lengths), 1)
 
         video_token_id = self._video_token_id()
         if video_token_id is not None:
@@ -2498,13 +2512,13 @@ class TestGemma4InputProcessor(unittest.TestCase):
                 "Expected video soft tokens in expanded input_ids",
             )
             self.assertEqual(
-                predicted_video_tokens,
+                metadata.output_embedding_lengths[0],
                 actual_video_tokens,
                 "Expected one timestamp and soft-token block per supplied frame",
             )
 
-    def test_video_token_prediction_for_non_square_pil_frames(self):
-        """Video token prediction pools non-square PIL patch grids per dimension."""
+    def test_non_square_video_requires_pooling_aligned_patches(self):
+        """Resized frames have matching soft tokens and encoder item lengths."""
         from PIL import Image
 
         proc = self._make_processor()
@@ -2520,15 +2534,20 @@ class TestGemma4InputProcessor(unittest.TestCase):
         width = patch_grid_width * patch_size
         frames = [Image.new("RGB", (width, height)) for _ in range(2)]
 
-        expected_tokens_per_frame = (patch_grid_height // pooling_kernel_size) * (
-            patch_grid_width // pooling_kernel_size
+        prompt = proc._processor.apply_chat_template(
+            [{"role": "user", "content": [{"type": "video"}]}], add_generation_prompt=True
         )
-        # Use the real video processor, but disable resizing temporarily: its resize path produces
-        # pooling-aligned dimensions, while the regression requires a non-divisible patch grid.
-        with mock.patch.object(video_processor, "do_resize", False):
-            predicted_video_tokens = proc.get_num_tokens_per_video(video=frames)
+        inputs = {"prompt": prompt, "multi_modal_data": {"video": [frames]}}
+        ids, extra = proc(inputs, None)
+        metadata = proc.get_mm_item_metadata(ids, extra["multimodal_data"])
+        video_tokens = ids.count(self._video_token_id())
+        self.assertGreater(video_tokens, 0)
+        self.assertEqual(metadata.output_embedding_lengths, (video_tokens,))
 
-        self.assertEqual(predicted_video_tokens, len(frames) * expected_tokens_per_frame)
+        with mock.patch.object(video_processor, "do_resize", False):
+            ids, extra = proc(inputs, None)
+            with self.assertRaisesRegex(ValueError, "valid patches"):
+                proc.get_mm_item_metadata(ids, extra["multimodal_data"])
 
     def _video_token_id(self):
         return getattr(self.config, "video_token_id", None)

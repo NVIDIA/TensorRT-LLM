@@ -15,7 +15,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 import triton
 import triton.language as tl
-from PIL import Image
 from transformers import AutoTokenizer, PretrainedConfig, PreTrainedModel
 from transformers.activations import ACT2FN as HF_ACT2FN
 from transformers.models.qwen3_vl.modeling_qwen3_vl import (
@@ -46,8 +45,6 @@ from ...inputs.multimodal import (
     MultimodalItemPartition,
     MultimodalParams,
     _compute_mm_masks,
-    _find_mm_token_runs_from_mask,
-    _find_mm_token_start_pos_from_masks,
 )
 from ...logger import logger
 from ..attention.backends import AttentionMetadata
@@ -146,9 +143,6 @@ def _expand_prompt_token_ids_for_mm_handoff(
     mm_token_offsets: List[int] = []
     item_refs: list[tuple[str, int]] = []
     local_counts = {"image": 0, "video": 0}
-    item_run_cu_offsets: List[int] = [0]
-    run_positions: List[int] = []
-    run_lengths: List[int] = []
     multimodal_embedding_lengths: List[int] = []
     special_token_offsets: List[int] = []
 
@@ -175,9 +169,6 @@ def _expand_prompt_token_ids_for_mm_handoff(
         modality = "image" if token_id == image_token_id else "video"
         item_refs.append((modality, local_counts[modality]))
         local_counts[modality] += 1
-        run_positions.append(run_start)
-        run_lengths.append(prompt_mm_length)
-        item_run_cu_offsets.append(len(run_positions))
 
         if has_leading_special:
             special_token_offsets.append(flat_mm_offset)
@@ -195,9 +186,6 @@ def _expand_prompt_token_ids_for_mm_handoff(
         multimodal_hashes=mm_hashes,
         multimodal_lengths=mm_token_lengths,
         multimodal_positions=mm_token_offsets,
-        multimodal_item_run_cu_offsets=item_run_cu_offsets,
-        multimodal_run_positions=run_positions,
-        multimodal_run_lengths=run_lengths,
         special_token_offsets=special_token_offsets,
     )
     return expanded_ids.to(torch.int32).tolist(), params
@@ -518,7 +506,7 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
                 m["total_num_frames"] = len(vd.frames)
                 video_metadata.append(m)
 
-        processor = _qwen_processor_for_media(self.processor, proc_kwargs, images, videos)
+        processor = _qwen_processor_for_media(self, proc_kwargs, images, videos)
         normalization = self._get_vision_normalization(mm_data, mm_processor_kwargs)
         processor_kwargs = dict(
             images=images,
@@ -575,46 +563,6 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             normalization[modality] = params
         return normalization
 
-    def get_num_tokens_per_video(
-        self,
-        *,
-        video: List[Image.Image],
-        video_grid_thw: Optional[torch.Tensor] = None,
-        **kwargs,
-    ) -> int:
-        merge = self.config.vision_config.spatial_merge_size
-        if video_grid_thw is not None:
-            if video_grid_thw.dim() == 1:
-                t, h, w = (int(x) for x in video_grid_thw)
-                return t * (h // merge) * (w // merge)
-            token_counts = (
-                video_grid_thw[:, 0]
-                * (video_grid_thw[:, 1] // merge)
-                * (video_grid_thw[:, 2] // merge)
-            )
-            return int(token_counts.sum().item())
-
-        # HF's ``Qwen3VLProcessor._get_num_multimodal_tokens`` (what the base
-        # class default delegates to) raises on video-only calls and returns a
-        # wrong-formula fallback that would break chunked prefill, so we must
-        # run the full processor here.
-        do_rescale = not (len(video) and isinstance(video[0], torch.Tensor))
-        processed = self._processor(
-            text=["<|vision_start|><|video_pad|><|vision_end|>"],
-            videos=[video],
-            padding=True,
-            do_rescale=do_rescale,
-            return_tensors="pt",
-            **kwargs,
-        )
-        vgt = processed.get("video_grid_thw")
-        if vgt is None or len(vgt) == 0:
-            raise RuntimeError(
-                "get_num_tokens_per_video: HF processor returned no "
-                "video_grid_thw for the provided video."
-            )
-        return self.get_num_tokens_per_video(video=video, video_grid_thw=vgt)
-
     def get_disagg_prefill_inputs(
         self, prompt_token_ids: List[int], multimodal_params: MultimodalParams
     ) -> Optional[MultimodalInputLayout]:
@@ -632,16 +580,14 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
         """
         mm_data = multimodal_params.multimodal_data or {}
         item_metadata = multimodal_params.item_metadata
-        embedding_lengths = (
-            item_metadata.output_embedding_lengths if item_metadata is not None else None
-        )
-        if not embedding_lengths:
+        if item_metadata is None or not item_metadata.output_embedding_lengths:
             return None
+        embedding_lengths = item_metadata.output_embedding_lengths
         if any(length <= 0 for length in embedding_lengths):
             raise ValueError("Encoder embedding lengths must be positive")
 
         mm_input = multimodal_params.multimodal_input
-        if mm_input is not None and item_metadata is not None:
+        if mm_input is not None:
             return MultimodalInputLayout(
                 prompt_token_ids=list(prompt_token_ids),
                 multimodal_lengths=list(mm_input.multimodal_lengths),
@@ -654,36 +600,30 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
                 ],
             )
 
-        # Layout is still required when content hashing is unavailable.
-        input_ids = torch.tensor(prompt_token_ids, dtype=torch.int32)
-        mm_mask, embed_mask, special_mask = _compute_mm_masks(
-            input_ids,
-            self.get_vocab_size(),
-            self.get_mm_token_ids(),
-            self.get_mm_special_token_ids(),
+        spans = self.find_mm_item_positions(
+            prompt_token_ids, item_metadata.item_refs, item_metadata
         )
-        if int(embed_mask.sum().item()) != sum(embedding_lengths):
-            raise ValueError("Encoder prompt embedding slots do not match embedding lengths")
-        mm_positions = torch.where(mm_mask)[0]
-        embedding_ends = torch.tensor(embedding_lengths).cumsum(0)
-        mm_ends = torch.searchsorted(embed_mask[mm_positions].cumsum(0), embedding_ends) + 1
-        lengths = torch.diff(mm_ends, prepend=mm_ends.new_zeros(1)).tolist()
-        positions, special_offsets = _find_mm_token_start_pos_from_masks(
-            mm_mask, special_mask, lengths
-        )
-        run_offsets, run_positions, run_lengths = _find_mm_token_runs_from_mask(mm_mask, lengths)
-        embedding_starts = torch.cat((embedding_ends.new_zeros(1), embedding_ends[:-1]))
-        first_tokens = input_ids[torch.where(embed_mask)[0][embedding_starts]].tolist()
+        if spans is None:
+            cumsum = mm_data.get("multimodal_embed_mask_cumsum")
+            if not isinstance(cumsum, torch.Tensor):
+                _, mask, _ = _compute_mm_masks(
+                    torch.as_tensor(prompt_token_ids),
+                    self.get_vocab_size(),
+                    self.get_mm_token_ids(),
+                    self.get_mm_special_token_ids(),
+                )
+                slots = int(mask.sum())
+            else:
+                slots = int(cumsum[-1]) if len(cumsum) else 0
+            raise ValueError(
+                f"Cannot match {slots} encoder prompt embedding slots to "
+                f"per-item embedding lengths {list(embedding_lengths)}"
+            )
+        refs, item_spans = spans
         return MultimodalInputLayout(
-            prompt_token_ids=list(prompt_token_ids),
-            multimodal_lengths=lengths,
-            multimodal_positions=positions,
-            multimodal_embedding_lengths=list(embedding_lengths),
-            multimodal_item_run_cu_offsets=run_offsets,
-            multimodal_run_positions=run_positions,
-            multimodal_run_lengths=run_lengths,
-            special_token_offsets=special_offsets or None,
-            item_types=[0 if token == self.config.image_token_id else 1 for token in first_tokens],
+            prompt_token_ids=torch.as_tensor(prompt_token_ids).tolist(),
+            **item_spans._asdict(),
+            item_types=[0 if modality == "image" else 1 for modality, _ in refs],
         )
 
     def build_disagg_prefill_multimodal_inputs(

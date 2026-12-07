@@ -13,7 +13,13 @@ from PIL import Image
 
 import tensorrt_llm.inputs.media_io as media_io_module
 from tensorrt_llm.inputs import MultimodalDataTracker
-from tensorrt_llm.inputs.media_io import AudioMediaIO, BaseMediaIO, ImageMediaIO, VideoMediaIO
+from tensorrt_llm.inputs.media_io import (
+    _INPUT_MEDIA_IO,
+    AudioMediaIO,
+    BaseMediaIO,
+    ImageMediaIO,
+    VideoMediaIO,
+)
 from tensorrt_llm.metrics.perf_utils import _input_processing_observer
 from tensorrt_llm.serve.chat_utils import parse_chat_message_content_part
 
@@ -130,26 +136,28 @@ class TestMultimodalLoadErrorPropagation:
         return MultimodalDataTracker(model_type="dummy")
 
     @pytest.mark.parametrize(
-        "part, patch_target",
+        "part, modality",
         [
             (
                 {"type": "image_url", "image_url": {"url": "http://bad-url/img.png"}},
-                "tensorrt_llm.inputs.media_io.ImageMediaIO.async_load",
+                "image",
             ),
             (
                 {"type": "video_url", "video_url": {"url": "http://bad-url/vid.mp4"}},
-                "tensorrt_llm.inputs.media_io.VideoMediaIO.async_load",
+                "video",
             ),
             (
                 {"type": "audio_url", "audio_url": {"url": "http://bad-url/aud.wav"}},
-                "tensorrt_llm.inputs.media_io.AudioMediaIO.async_load",
+                "audio",
             ),
         ],
     )
     @pytest.mark.asyncio
-    async def test_loader_exception_propagates(self, mm_tracker, part, patch_target):
+    async def test_loader_exception_propagates(self, mm_tracker, part, modality):
         """Exceptions from async loaders must propagate, not be swallowed."""
-        with patch(patch_target, new_callable=AsyncMock, side_effect=CustomError):
+        with patch.object(
+            _INPUT_MEDIA_IO[modality], "async_load", new_callable=AsyncMock, side_effect=CustomError
+        ):
             result = parse_chat_message_content_part(part, mm_tracker)
             assert result is not None
             with pytest.raises(CustomError):

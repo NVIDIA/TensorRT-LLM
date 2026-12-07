@@ -21,7 +21,7 @@ from transformers import PretrainedConfig, Qwen3VLConfig
 from transformers import Qwen3VLForConditionalGeneration as HFQwen3VLForConditionalLM
 from utils.llm_data import llm_models_root
 
-from tensorrt_llm import mpi_rank
+from tensorrt_llm import MultimodalEncoder, mpi_rank
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models import modeling_multimodal_utils, modeling_qwen2vl, modeling_qwen3vl
 from tensorrt_llm._torch.models.checkpoints.hf.qwen3vl_weight_mapper import Qwen3VLHfWeightMapper
@@ -44,7 +44,9 @@ from tensorrt_llm._torch.models.modeling_qwen3vl_moe import Qwen3MoeVLModel
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import setup_mm_encoder_attn_metadata
 from tensorrt_llm._torch.pyexecutor.model_loader import _validate_encoder_attention_backend_support
+from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.inputs import default_multimodal_input_loader
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalInput,
@@ -1615,34 +1617,65 @@ def test_qwen_mixed_media_rescale(model, image_kind, video_kind):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("dark_image_first", [True, False])
 def test_qwen_raw_float_array_batch_rescale(dark_image_first):
-    from tensorrt_llm.inputs.multimodal_data import VideoData
-
     processor = _make_qwen_media_processor("qwen2.5")
-    dark = np.zeros((4, 64, 64, 3), dtype=np.float32)
-    bright = np.full_like(dark, 255)
-    clips = [bright, dark] if dark_image_first else [dark, bright]
-    images = [clip[0] for clip in reversed(clips)]
-    prompt = "<|vision_start|><|image_pad|><|vision_end|>" * 2
-    prompt += "<|vision_start|><|video_pad|><|vision_end|>" * 2
-    actual = processor._preprocess(
-        prompt, {"image": images, "video": [VideoData(clip, {}) for clip in clips]}, {}
-    )
-    expected = processor.processor(
-        text=[prompt],
-        images=images,
-        videos=clips,
-        padding=True,
-        return_tensors="pt",
-        do_rescale=True,
-    )
-    for key in (
-        "pixel_values",
-        "pixel_values_videos",
-        "image_grid_thw",
-        "video_grid_thw",
-        "input_ids",
+    dark = np.full((64, 64, 3), 0.5, dtype=np.float32)
+    bright = np.full_like(dark, 128)
+    images = [dark, bright] if dark_image_first else [bright, dark]
+    marker = "<|vision_start|><|image_pad|><|vision_end|>"
+    batch = processor._preprocess(marker * 2, {"image": images}, {})
+    singles = [processor._preprocess(marker, {"image": [image]}, {}) for image in images]
+    for key in ("pixel_values", "image_grid_thw"):
+        assert torch.equal(batch[key], torch.cat([single[key] for single in singles]))
+
+
+@pytest.mark.cpu_only
+def test_qwen3vl_video_digest_includes_resolved_rescale() -> None:
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+    from tensorrt_llm.inputs.registry import create_input_processor_with_hash
+
+    processor = _make_qwen_media_processor("qwen3")
+    processor._dtype = torch.bfloat16
+    for field, token in (
+        ("video_token_id", "<|video_pad|>"),
+        ("vision_start_token_id", "<|vision_start|>"),
+        ("vision_end_token_id", "<|vision_end|>"),
     ):
-        assert torch.equal(actual[key], expected[key])
+        setattr(processor.config, field, processor.processor.tokenizer.convert_tokens_to_ids(token))
+    processor.processor.video_processor.image_mean = [0.5] * 3
+    processor.processor.video_processor.image_std = [0.5] * 3
+    processor.processor.video_processor.size = {"shortest_edge": 4096, "longest_edge": 25165824}
+    process = create_input_processor_with_hash(processor)
+    rng = np.random.default_rng(1201)
+    normalized = rng.random((64, 64, 3), dtype=np.float32)
+    raw = rng.integers(0, 255, (96, 64, 3), dtype=np.uint8).astype(np.float32)
+    metadata = {"fps": 2, "duration": 2, "total_num_frames": 4, "frames_indices": list(range(4))}
+    videos = [
+        VideoData(np.stack([np.roll(image, f, axis=0) for f in range(4)]), metadata)
+        for image in (normalized, raw)
+    ]
+
+    def first_clip(clips):
+        _, extra = process(
+            {
+                "prompt": "<|vision_start|><|video_pad|><|vision_end|>" * len(clips),
+                "multi_modal_data": {"video": clips},
+                "mm_processor_kwargs": {"do_sample_frames": False},
+            },
+            SamplingParams(),
+        )
+        data = extra["multimodal_data"]["video"]
+        grid = data["video_grid_thw"][0]
+        return (
+            grid,
+            data["pixel_values_videos"][: grid.prod()],
+            extra["multimodal_input"].multimodal_hashes[0],
+        )
+
+    solo_grid, solo_pixels, solo_digest = first_clip(videos[:1])
+    paired_grid, paired_pixels, paired_digest = first_clip(videos)
+    assert torch.equal(solo_grid, paired_grid)
+    assert torch.count_nonzero(solo_pixels != paired_pixels) == 49_120
+    assert solo_digest != paired_digest
 
 
 @pytest.mark.cpu_only
@@ -1728,6 +1761,10 @@ def test_qwen_vl_embeddings_with_image_grid_match_processor_path(model, sizes):
     ids, extra = attach(grids)
 
     assert ids == ref_ids
+    assert sum(extra["multimodal_input"].multimodal_lengths) == ids.count(
+        processor.config.image_token_id
+    )
+    assert not extra["multimodal_data"].get("special_token_offsets")
     ref_mrope = ref["multimodal_data"]["mrope_config"]
     mrope = extra["multimodal_data"]["mrope_config"]
     torch.testing.assert_close(mrope["mrope_position_ids"], ref_mrope["mrope_position_ids"])
@@ -4121,3 +4158,46 @@ def test_replicated_encoder_rows_match_default(tower, attention_dp, monkeypatch)
             tuple(model._encoder_parallel_layout.mapping.tp_group),
         }
         torch.testing.assert_close(actual, expected)
+
+
+def test_qwen3vl_encoder_handoff_matches_image_and_video_outputs():
+    root = llm_models_root()
+    model = root / "Qwen3" / "Qwen3-VL-2B-Instruct"
+    media_dir = root / "multimodals" / "test_data"
+    with MultimodalEncoder(model=model, max_batch_size=3) as encoder:
+        for modality, filenames in (
+            ("image", ["seashore.png", "inpaint.png", "61.jpg"]),
+            ("video", ["OAI-sora-tokyo-walk.mp4", "world.mp4"]),
+        ):
+            inputs = default_multimodal_input_loader(
+                tokenizer=encoder.tokenizer,
+                model_dir=str(model),
+                model_type="qwen3_vl",
+                modality=modality,
+                prompts=["dummy"] * len(filenames),
+                media=[str(media_dir / name) for name in filenames],
+            )
+            outputs = encoder.generate(inputs)
+            assert len(outputs) == len(inputs)
+            for output in outputs:
+                params = output.disaggregated_params
+                layout = params.multimodal_input_layout
+                (handle,) = params.multimodal_embedding_handles
+                embedding = SharedTensorContainer.from_dict(handle).get_local_view()
+                assert embedding.ndim == 2 and embedding.shape[0] > 0
+                assert layout.multimodal_embedding_lengths == [embedding.shape[0]]
+                marker = getattr(encoder.input_processor.config, f"{modality}_token_id")
+                positions = [
+                    i for i, token in enumerate(layout.prompt_token_ids) if token == marker
+                ]
+                covered = [
+                    i
+                    for start, length in zip(
+                        layout.multimodal_run_positions, layout.multimodal_run_lengths
+                    )
+                    for i in range(start, start + length)
+                ]
+                assert covered == positions
+                assert len(covered) == embedding.shape[0]
+                (digest,) = params.multimodal_hashes
+                assert len(digest) == 8

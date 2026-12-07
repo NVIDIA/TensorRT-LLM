@@ -473,7 +473,6 @@ class TestCosmos3Edge(Cosmos3MropeTestBase):
                         MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
                             item_refs=[("image", 0)], output_embedding_lengths=[rows]
                         ),
-                        "mm_processor_kwargs_hash": "edge-review",
                     },
                     multimodal_runtime=MultimodalRuntimeData(
                         embed_mask_cumsum=torch.arange(1, rows + 1, dtype=torch.int64),

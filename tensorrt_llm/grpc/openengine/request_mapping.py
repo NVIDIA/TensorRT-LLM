@@ -16,14 +16,14 @@ import grpc
 
 from tensorrt_llm.conversation_params import ConversationParams
 from tensorrt_llm.inputs.media_io import (
-    AudioMediaIO,
-    ImageMediaIO,
     MediaFetchError,
-    VideoMediaIO,
     _decoded_video_bytes,
+    _InputAudioMediaIO,
+    _InputImageMediaIO,
+    _InputVideoMediaIO,
 )
 from tensorrt_llm.inputs.multimodal import _validate_media_io_kwargs
-from tensorrt_llm.inputs.multimodal_data import AudioData
+from tensorrt_llm.inputs.multimodal_data import AudioData, _DecodedMedia
 from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 
@@ -503,7 +503,7 @@ async def _load_media_item(
 
 
 def _image_loader_factory(llm: Any, _budget: _DecodedMediaBudget) -> _MediaLoader:
-    image_io = _media_io_for_model(llm, "image", ImageMediaIO)
+    image_io = _media_io_for_model(llm, "image", _InputImageMediaIO)
 
     async def load(item: generation_pb2.MediaItem, index: int) -> Any:
         return await _load_media_item(item, image_io, index, "image")
@@ -515,7 +515,7 @@ def _video_loader_factory(llm: Any, budget: _DecodedMediaBudget) -> _MediaLoader
     video_io = _media_io_for_model(
         llm,
         "video",
-        VideoMediaIO,
+        _InputVideoMediaIO,
         {"decoded_memory_reserver": budget.reserve},
     )
 
@@ -527,7 +527,7 @@ def _video_loader_factory(llm: Any, budget: _DecodedMediaBudget) -> _MediaLoader
 
 def _audio_loader_factory(llm: Any, budget: _DecodedMediaBudget) -> _MediaLoader:
     audio_io = _media_io_for_model(
-        llm, "audio", AudioMediaIO, {"decoded_memory_reserver": budget.reserve}
+        llm, "audio", _InputAudioMediaIO, {"decoded_memory_reserver": budget.reserve}
     )
 
     async def load(item: generation_pb2.MediaItem, index: int) -> Any:
@@ -686,7 +686,7 @@ def _count_token_sequences(
 def _validate_media_placeholders(
     prepared: _PreparedInput, llm: Any, *, add_special_tokens: bool = False
 ) -> list[int] | None:
-    """Reject placeholder mismatches before probing the stateful MM processor."""
+    """Reject placeholder mismatches before fetching media or invoking the processor."""
     if not prepared.media or prepared.capabilities is None:
         return
     processor = llm.input_processor
@@ -783,7 +783,11 @@ async def _load_prepared_input(prepared: _PreparedInput, llm: Any) -> str | dict
         async with semaphore:
             decoded = await loaders[handler.name](item, index)
             if not handler.reserves_decoded_bytes:
-                budget.charge(handler.decoded_bytes(decoded))
+                budget.charge(
+                    handler.decoded_bytes(
+                        decoded.value if isinstance(decoded, _DecodedMedia) else decoded
+                    )
+                )
             return decoded
 
     tasks = [

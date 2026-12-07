@@ -2438,7 +2438,7 @@ def test_fast_path_expand_timed_video_writes_timestamps():
     text outside the multimodal mask, so each video still counts 8 tokens and
     the timed one splits into one run per bracket.
     """
-    from tensorrt_llm.inputs.multimodal import _compute_mm_masks, _find_mm_token_runs_from_mask
+    from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata
 
     proc = _make_minimax_m3_vl_fast_path_processor()
     proc._tokenizer = _CharTokenizer()
@@ -2465,39 +2465,16 @@ def test_fast_path_expand_timed_video_writes_timestamps():
         *bracket,
         300,
     ]
-    mm_mask, _, _ = _compute_mm_masks(
-        torch.tensor(expanded), None, proc.get_mm_token_ids(), proc.get_mm_special_token_ids()
-    )
-    item_run_cu_offsets, _, run_lengths = _find_mm_token_runs_from_mask(mm_mask, [8, 8])
-    assert item_run_cu_offsets == [0, 2, 3]
-    assert run_lengths == [4, 4, 8]
-
-
-@pytest.mark.cpu_only
-def test_video_token_count_is_one_bracket_per_temporal_patch():
-    """``grid_t * (grid_h*grid_w/merge^2 + 2)`` for the processor's grid.
-
-    ``find_mm_token_lengths`` passes the grid as a ``[1, 3]`` row; a 1-D
-    tensor and a plain triple are accepted too. 10 frames at 224x224 give
-    grid [5, 16, 16]: 5 brackets of 64 video tokens plus framing, 330.
-    """
-    proc = _make_minimax_m3_vl_fast_path_processor()
-    assert (
-        proc.get_num_tokens_per_video(video=[], video_grid_thw=torch.tensor([[5, 16, 16]])) == 330
-    )
-    assert proc.get_num_tokens_per_video(video=[], video_grid_thw=torch.tensor([5, 16, 16])) == 330
-    assert proc.get_num_tokens_per_video(video=[], video_grid_thw=(5, 16, 16)) == 330
-    assert proc.get_num_tokens_per_video(video=[], video_grid_thw=[[1, 4, 6]]) == 8
-    with pytest.raises(RuntimeError, match="requires precomputed video_grid_thw"):
-        proc.get_num_tokens_per_video(video=[])
+    refs = [("video", 0), ("video", 1)]
+    metadata = MultimodalItemMetadata(refs, output_embedding_lengths=[4, 4])
+    _, layout = proc.find_mm_item_positions(expanded, refs, metadata)
+    assert layout.multimodal_item_run_cu_offsets == [0, 2, 3]
+    assert layout.multimodal_run_lengths == [4, 4, 8]
 
 
 @pytest.mark.cpu_only
 def test_fast_path_expand_rejects_mixed_image_and_video():
-    """Single-modality only: the registry's ``_get_single_mm_token_lengths``
-    returns only one modality's counts, so mixing image + video in one
-    request must fail loudly rather than silently corrupting the prompt.
-    """
+    """The model fast path requires a single modality."""
     proc = _make_minimax_m3_vl_fast_path_processor()
     with pytest.raises(ValueError, match="mixed image \\+ video"):
         proc.expand_prompt_token_ids_for_mm(
@@ -2561,11 +2538,12 @@ def test_token_id_request_takes_the_fast_path_without_detokenizing():
 
     def fake_call_with_text_prompt(inputs, sampling_params=None):
         text_calls.append(dict(inputs))
-        return [], {"multimodal_data": {"image": {"image_grid_thw": grid}}}
+        return [_VS_TOK, *([_IMG_TOK] * 4), _VE_TOK], {
+            "multimodal_data": {"image": {"image_grid_thw": grid}}
+        }
 
     proc.call_with_text_prompt = fake_call_with_text_prompt
     # grid [1, 4, 4] at merge 2 -> 4 placeholders + the two framing tokens.
-    proc.get_num_tokens_per_image = lambda *, image, **kwargs: 6
 
     ids, extra = proc(
         {"prompt_token_ids": [1, _IMG_TOK, 2], "multi_modal_data": {"image": [image]}},
@@ -2848,21 +2826,6 @@ def test_marker_and_media_count_mismatch_is_rejected(monkeypatch):
         )
     assert proc.tokenizer.template_calls == 1
     assert valid.calls == []
-
-
-@pytest.mark.cpu_only
-def test_image_token_count_accepts_every_media_io_format(monkeypatch):
-    """``get_num_tokens_per_image`` reads the size of PIL, CHW tensor and HWC array input.
-
-    The hashing path (``find_mm_token_lengths``) accepts the default PIL image
-    and explicit tensor or array input. A 56x84 image has a 4x6 patch grid
-    and produces 24 patches / 4 + 2 framing = 8 tokens.
-    """
-    proc, _ = _tokenizer_only_processor(monkeypatch, _ValidImageProcessor())
-    pil = Image.new("RGB", (84, 56))
-    tensor = torch.zeros(3, 56, 84)
-    array = np.zeros((56, 84, 3), dtype=np.uint8)
-    assert [proc.get_num_tokens_per_image(image=m) for m in (pil, tensor, array)] == [8, 8, 8]
 
 
 @pytest.mark.cpu_only

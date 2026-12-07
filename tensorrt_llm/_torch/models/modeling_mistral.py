@@ -319,18 +319,6 @@ class MistralCommonImageProcessor:
     def patch_size(self) -> int:
         return self.image_processor.mm_config.image_patch_size
 
-    def _get_num_multimodal_tokens(self, image_sizes):
-        return {
-            "num_image_tokens":
-            [self.get_num_tokens_per_image(size) for size in image_sizes]
-        }
-
-    def get_num_tokens_per_image(self, image_size):
-        h, w = image_size
-        ncols, nrows = self.image_processor._image_to_num_tokens(
-            Image.new("RGB", (w, h)))
-        return ncols * nrows + nrows
-
     @staticmethod
     def to_pil_image(image) -> Image.Image:
         """An image as the media loaders hand it over -- a PIL image, a ``(C, H, W)``
@@ -462,16 +450,7 @@ class MistralPixtralEncoderContract:
         return getattr(self.config, "vision_config", None) is not None
 
     # ------------------------------------------------------------------
-    # Deterministic dummy sizing for KV-cache encoder profiling.
-    #
-    # These power the modality-agnostic dummy contract
-    # (``get_mm_max_tokens_per_item`` / ``get_dummy_mm_data``) and
-    # are deliberately kept separate from the hashing path: the hashing path
-    # (``get_num_tokens_per_image``) keeps using the processor's LLM-side
-    # token count (Pixtral grid + ``[IMG_BREAK]``/``[IMG_END]`` framing), while
-    # encoder profiling needs the ViT attention-sequence length (pre-merge patch
-    # count). Different units, so the dummy path uses the private ``_vit_*``
-    # helpers below.
+    # Encoder profiling sizes the ViT attention sequence in pre-merge patches.
     # ------------------------------------------------------------------
     def _vision_geometry(self) -> Tuple[int, int, int, int]:
         """``(patch_size, spatial_merge_size, num_channels, max_image_size)``,

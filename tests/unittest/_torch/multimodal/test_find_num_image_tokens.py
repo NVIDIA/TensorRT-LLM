@@ -45,10 +45,10 @@ def multimodal_model_configs():
     "qwen3-vl",
 ])
 def test_get_num_tokens_per_image(model_key, multimodal_model_configs):
-    """Test that get_num_tokens_per_image predicts the correct number of tokens.
+    """Test that the item metadata predicts the correct number of image tokens.
 
-    This test verifies that the get_num_tokens_per_image method correctly predicts
-    the number of image tokens by comparing against actual encoder output shapes.
+    This test verifies that get_mm_item_metadata correctly predicts the number
+    of image tokens by comparing against actual encoder output shapes.
     Tests all example images in a single test run.
     """
     # Get model configuration
@@ -121,10 +121,11 @@ def test_get_num_tokens_per_image(model_key, multimodal_model_configs):
             # The first dimension should be the number of image tokens
             actual_num_tokens = actual_embedding.shape[0]
 
-            # Get predicted number of tokens using get_num_tokens_per_image
+            # Get predicted number of tokens from the item metadata
             if model_type == 'qwen3_vl':
-                predicted_num_tokens = input_processor.get_num_tokens_per_image(
-                    image=test_image)
+                ids, extra = input_processor(inputs[image_idx], None)
+                predicted_num_tokens = input_processor.get_mm_item_metadata(
+                    ids, extra["multimodal_data"]).output_embedding_lengths[0]
             else:
                 raise ValueError(f"Unsupported model type: {model_type}")
 
@@ -147,10 +148,10 @@ def test_get_num_tokens_per_image(model_key, multimodal_model_configs):
     "qwen3-vl",
 ])
 def test_get_num_tokens_per_video(model_key, multimodal_model_configs):
-    """Test that get_num_tokens_per_video predicts the correct number of tokens.
+    """Test that the item metadata predicts the correct number of video tokens.
 
-    This test verifies that the get_num_tokens_per_video method correctly predicts
-    the number of video tokens by comparing against actual encoder output shapes.
+    This test verifies that get_mm_item_metadata correctly predicts the number
+    of video tokens by comparing against actual encoder output shapes.
     Tests all example videos in a single test run.
     """
     # Get model configuration
@@ -224,13 +225,11 @@ def test_get_num_tokens_per_video(model_key, multimodal_model_configs):
             # The first dimension should be the number of image tokens
             actual_num_tokens = actual_embedding.shape[0]
 
-            # Get predicted number of tokens using get_num_tokens_per_video
+            # Get predicted number of tokens from the item metadata
             if model_type == 'qwen3_vl':
-                processed_inputs = input_processor._preprocess(
-                    "dummy", {"video": [video_data]}, {})
-                predicted_num_tokens = input_processor.get_num_tokens_per_video(
-                    video=video_data.frames,
-                    video_grid_thw=processed_inputs["video_grid_thw"])
+                ids, extra = input_processor(inputs[video_idx], None)
+                predicted_num_tokens = input_processor.get_mm_item_metadata(
+                    ids, extra["multimodal_data"]).output_embedding_lengths[0]
             else:
                 raise ValueError(f"Unsupported model type: {model_type}")
 

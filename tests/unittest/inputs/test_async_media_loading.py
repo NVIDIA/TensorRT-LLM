@@ -74,6 +74,15 @@ class TestAsyncLoadImage:
         assert image.mode == "RGB"
 
     @pytest.mark.asyncio
+    async def test_load_image_from_octet_stream_data_url(self) -> None:
+        image_url = _make_image_data_url()
+        generic_url = image_url.replace("image/jpeg", "application/octet-stream")
+        expected = utils_module.load_image(image_url)
+
+        np.testing.assert_array_equal(utils_module.load_image(generic_url), expected)
+        np.testing.assert_array_equal(await async_load_image(generic_url), expected)
+
+    @pytest.mark.asyncio
     async def test_load_image_from_data_url_pt(self):
         url = _make_image_data_url()
         image_tensor = await async_load_image(url, format="pt")
@@ -174,6 +183,32 @@ class TestLoadImageLocalFile:
 # ──────────────────────────────────────────────────────────────
 # async_load_audio
 # ──────────────────────────────────────────────────────────────
+
+
+def test_offline_image_audio_fetches_audio_once(monkeypatch):
+    source = BytesIO()
+    samples = np.zeros(16)
+    soundfile.write(source, samples, 16000, format="WAV")
+    fetch = Mock(return_value=Mock(content=source.getvalue()))
+    monkeypatch.setattr(media_io_module, "_safe_request_get", fetch)
+    monkeypatch.setattr(
+        utils_module.MULTIMODAL_PLACEHOLDER_REGISTRY,
+        "get_content_format",
+        lambda model_type: utils_module.ContentFormat.PASSTHROUGH,
+    )
+    url = "https://example.test/clip"
+    (request,) = utils_module.default_multimodal_input_loader(
+        tokenizer=None,
+        model_dir="",
+        model_type="NemotronH_Nano_Omni_Reasoning_V3",
+        prompts=["Listen"],
+        modality="image_audio",
+        media=[url],
+    )
+    fetch.assert_called_once_with(url)
+    (audio,) = request["multi_modal_data"]["audio"]
+    assert audio[1] == 16000
+    np.testing.assert_array_equal(audio[0], samples)
 
 
 class TestAsyncLoadAudio:
