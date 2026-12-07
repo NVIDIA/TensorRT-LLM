@@ -1179,21 +1179,29 @@ def test_run_warmup_tunes_prims_ts_on_rank_0_and_loads_afterwards(
     from tensorrt_llm._torch.visual_gen.models.flux3 import pipeline_flux3
 
     pipeline = cpu_pipeline()
-    pipeline.forward = MagicMock()
     monkeypatch.setattr(type(pipeline), "rank", property(lambda self: rank))
     get_tuner = MagicMock(return_value=SimpleNamespace(is_tuning_mode=tuning))
     monkeypatch.setattr(pipeline_flux3, "AutoTuner", SimpleNamespace(get=get_tuner))
     monkeypatch.setattr(prims_ts, "autotune_enabled", lambda: enabled)
-    contexts = []
+    contexts, inside = [], []
+    active = False
 
+    @contextlib.contextmanager
     def autotune_context(device, **kwargs):
+        nonlocal active
         contexts.append(kwargs)
-        return contextlib.nullcontext()
+        active = True
+        try:
+            yield
+        finally:
+            active = False
 
     monkeypatch.setattr(prims_ts, "autotune_context", autotune_context)
+    # Each warmup forward records whether it ran inside the context.
+    pipeline.forward = MagicMock(side_effect=lambda *args, **kwargs: inside.append(active))
     pipeline._run_warmup(64, 80, 1, 2)
     assert contexts == [expected]
-    assert pipeline.forward.called
+    assert inside and all(inside) and not active
     # With autotuning off the AutoTuner is never built; it needs a GPU.
     assert get_tuner.called == enabled
 
