@@ -899,3 +899,69 @@ def test_image_request_reaches_the_chat_messages(image_part):
             ],
         }
     ]
+
+
+def _video_embeds_request(embedding):
+    import base64
+    import io
+
+    import torch
+
+    buffer = io.BytesIO()
+    torch.save(embedding, buffer)
+    video = {
+        "type": "video_embeds",
+        "video_embeds": {
+            "data": base64.b64encode(buffer.getvalue()).decode(),
+            "video_grid_thw": [1, 4, 4],
+            "fps": 2.0,
+        },
+    }
+    describe = {"type": "text", "text": "Describe it."}
+    return ResponsesRequest(model="m", input=[_user_item(describe, video, typed=False)])
+
+
+async def _responses_inputs(monkeypatch, request):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from tensorrt_llm.serve import responses_utils
+    from tensorrt_llm.serve.render import chat as render_chat
+
+    async def render(**kwargs):
+        return "rendered prompt"
+
+    monkeypatch.setattr(render_chat, "async_apply_chat_template", render)
+    monkeypatch.setattr(responses_utils, "rendered_hf_chat_template_source", lambda **_: None)
+    return await responses_utils._create_input_tokens(
+        request=request,
+        prev_response=None,
+        prev_msgs=[],
+        conversation_store=None,
+        enable_store=False,
+        tokenizer=Mock(),
+        model_config=SimpleNamespace(model_type="qwen3_vl"),
+        processor=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_video_embeds_reach_the_model_inputs(monkeypatch):
+    import torch
+
+    embedding = torch.randn(4, 8)
+    inputs = await _responses_inputs(monkeypatch, _video_embeds_request(embedding))
+    (item,) = inputs["multi_modal_embeddings"]["video"]
+    assert torch.equal(item.pop("mm_embeddings"), embedding)
+    assert item == {"video_grid_thw": [1, 4, 4], "fps": 2.0}
+
+
+@pytest.mark.asyncio
+async def test_video_embeds_over_the_byte_limit_are_rejected(monkeypatch):
+    import torch
+
+    from tensorrt_llm.serve.chat_utils import MM_EMBEDS_MAX_BYTES_ENV
+
+    monkeypatch.setenv(MM_EMBEDS_MAX_BYTES_ENV, "16")
+    with pytest.raises(ValueError, match="exceed the"):
+        await _responses_inputs(monkeypatch, _video_embeds_request(torch.randn(4, 8)))
