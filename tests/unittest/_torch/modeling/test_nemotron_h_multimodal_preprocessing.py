@@ -2549,9 +2549,8 @@ def test_tokenized_image_and_video_preserve_prompt_order():
     model_path = get_checkpoint("NVIDIA-Nemotron-Nano-12B-v2-VL-BF16")
     tokenizer = transformers.AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
     assert tokenizer is not None
-    process = create_input_processor_with_hash(
-        create_input_processor(model_path, tokenizer=tokenizer)
-    )
+    processor = create_input_processor(model_path, tokenizer=tokenizer)
+    process = create_input_processor_with_hash(processor)
     prompt = "First <video> then <image>."
     frame = Image.new("RGB", (64, 64))
     inputs = {
@@ -2569,5 +2568,14 @@ def test_tokenized_image_and_video_preserve_prompt_order():
     assert identity == extra["multimodal_input"]
     assert len(identity.multimodal_hashes) == 2
     assert identity.multimodal_hashes[0] != identity.multimodal_hashes[1]
+    # The digests follow the prompt, not the order of the media mapping.
+    media = dict(reversed(inputs["multi_modal_data"].items()))
+    reordered = process({"prompt_token_ids": tokens, "multi_modal_data": media}, None)[1]
+    assert reordered["multimodal_input"] == identity
     with pytest.raises(ValueError, match="prompt item order"):
         process({"prompt_token_ids": tokens, "mm_item_order": order[::-1], **inputs}, None)
+    # EVS cannot prune a mixed request, so it is rejected before encoding.
+    processor.video_pruning_rate = 0.5
+    for request in ({"prompt": prompt, "mm_item_order": order}, {"prompt_token_ids": tokens}):
+        with pytest.raises(ValueError, match="EVS video pruning"):
+            process({**request, **inputs}, None)

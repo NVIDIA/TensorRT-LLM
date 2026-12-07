@@ -2330,6 +2330,15 @@ class NemotronHMultimodalInputProcessor(
         # at the end. Single-modality requests take the same path (one
         # expansion → tokenize), so single-modality behavior is unchanged.
         text_prompt, mm_data = inputs.get("prompt"), inputs.get("multi_modal_data", {})
+        if (
+            self.video_pruning_rate > 0
+            and sum(mm_data.get(m) is not None for m in ("image", "video", "audio")) > 1
+        ):
+            # Reject before encoding; forward would fail the whole batch.
+            raise ValueError(
+                "EVS video pruning is not supported for mixed-modality "
+                "requests (image/video/audio in the same prompt)."
+            )
         images = mm_data.get("image", None)
         videos = mm_data.get("video", None)
         audios = mm_data.get("audio", None)

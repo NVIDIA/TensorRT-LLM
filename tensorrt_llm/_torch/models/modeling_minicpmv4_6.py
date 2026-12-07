@@ -888,19 +888,19 @@ class MiniCPMV4_6InputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDumm
             if replacements:
                 lengths = [part["replacement"].count(part["text"]) for part in replacements[0]]
             else:
-                # Older processors expose one start marker per image or a local ID per video.
-                marker = getattr(
-                    processor, "image_start_token" if images else "image_id_start_token", None
-                )
+                # Older processors open each image and each video frame with one start marker.
+                marker = getattr(processor, "image_start_token", None)
+                frames = [1] * len(items) if images else [len(video.frames) for video in items]
                 lengths = []
                 if isinstance(marker, str) and marker not in text_prompt:
                     marker_id = self.tokenizer.convert_tokens_to_ids(marker)
                     starts = torch.where(input_ids == marker_id)[0]
-                    if len(starts) == len(items):
+                    if all(frames) and len(starts) == sum(frames):
                         token_id = (
                             self.config.image_token_id if images else self.config.video_token_id
                         )
                         counts = (input_ids == token_id).cumsum(0)
+                        starts = starts[torch.tensor([0, *frames[:-1]]).cumsum(0)]
                         lengths = torch.diff(counts[starts], append=counts[-1:]).tolist()
             if len(lengths) == len(items):
                 multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(

@@ -33,6 +33,8 @@ once the pin is bumped (at which point the local shim can be removed).
 
 import copy
 import json
+from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
@@ -252,6 +254,46 @@ class TestTransformersGuard:
 
         monkeypatch.setattr(transformers, "__version__", version)
         mod._ensure_transformers_supports_minicpmv4_6()
+
+
+# ---------------------------------------------------------------------------
+# Per-video token counts without the processor's replacement offsets
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("use_image_id", [True, False])
+def test_video_token_counts_do_not_need_local_ids(use_image_id):
+    from tensorrt_llm._torch.models.modeling_minicpmv4_6 import MiniCPMV4_6InputProcessor
+    from tensorrt_llm.inputs.multimodal import MultimodalParams
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+
+    # Each frame is <image> video tokens </image>; an ID prefix may open each video.
+    start, end, video, id_start, id_end = 10, 11, 7, 12, 13
+    ids = []
+    for index, frame_tokens in enumerate(([2, 3], [4])):
+        ids += [id_start, 20 + index, id_end] if use_image_id else []
+        for count in frame_tokens:
+            ids += [start, *[video] * count, end]
+        ids.append(1)
+    processor = MiniCPMV4_6InputProcessor.__new__(MiniCPMV4_6InputProcessor)
+    processor._config = SimpleNamespace(image_token_id=6, video_token_id=video)
+    processor._dtype = torch.bfloat16
+    processor.tllm_multimodal_token_id = 99
+    processor._tokenizer = mock.Mock()
+    processor._tokenizer.convert_tokens_to_ids = {"<image>": start, "<image_id>": id_start}.get
+    processor._processor = mock.Mock(
+        spec=["__call__", "image_start_token", "image_id_start_token"],
+        image_start_token="<image>",
+        image_id_start_token="<image_id>",
+        return_value={"input_ids": torch.tensor([ids])},
+    )
+    clips = [VideoData([torch.zeros(3, 4, 4)] * frames, {}) for frames in (2, 1)]
+
+    _, extra = processor.call_with_text_prompt(
+        {"prompt": "(<video>)(<video>)", "multi_modal_data": {"video": clips}}, None
+    )
+
+    metadata = MultimodalParams(multimodal_data=extra["multimodal_data"]).item_metadata
+    assert metadata is not None
+    assert metadata.output_embedding_lengths == (5, 4)
 
 
 # ---------------------------------------------------------------------------
