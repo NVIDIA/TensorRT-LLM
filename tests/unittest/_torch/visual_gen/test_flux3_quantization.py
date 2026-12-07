@@ -1239,6 +1239,7 @@ def test_swiglu_repack_pairs_rows_and_block_scales() -> None:
     assert torch.equal(unswizzle_sf(layer.weight_scale, rows, reduction)[:rows], expected_scales)
     repack_swiglu_rows(layer)  # idempotent
     assert torch.equal(layer.weight, expected_rows)
+    assert torch.equal(unswizzle_sf(layer.weight_scale, rows, reduction)[:rows], expected_scales)
 
 
 @requires_sm120
