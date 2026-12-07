@@ -162,22 +162,24 @@ def build_read_layout(
 def fill_page_tables(
     kv_caches: Sequence[object],
     layer_group_id: int,
-    level0: np.ndarray,
+    level0: Optional[np.ndarray],
     level1: np.ndarray,
 ) -> None:
-    """Write the two page tables of a batch: the slot of each block in its level, :data:`NO_PAGE` elsewhere."""
-    level0.fill(NO_PAGE)
+    """Write the level-1 (and optional level-0) page tables of a batch, :data:`NO_PAGE` elsewhere."""
+    if level0 is not None:
+        level0.fill(NO_PAGE)
     level1.fill(NO_PAGE)
-    width = level0.shape[1]
+    width = level1.shape[1]
     for row, kv_cache in enumerate(kv_caches):
         if kv_cache is None:
             continue
         count = min(int(kv_cache.num_blocks), width)
         if count == 0:
             continue
-        level0[row, :count] = np.frombuffer(
-            kv_cache.get_base_page_indices(layer_group_id), dtype=np.int32, count=count
-        )
+        if level0 is not None:
+            level0[row, :count] = np.frombuffer(
+                kv_cache.get_base_page_indices(layer_group_id), dtype=np.int32, count=count
+            )
         level1[row, :count] = kv_cache.get_in_place_page_indices(layer_group_id)[:count]
 
 
@@ -312,13 +314,13 @@ class CacheLevelsReader:
         self, request_ids: Sequence[int], num_blocks: int, layer_group_id: Optional[int] = None
     ) -> np.ndarray:
         """The gpu.lo page table of a batch, ``(len(request_ids), num_blocks)`` int32, :data:`NO_PAGE` elsewhere."""
-        group = self._group(layer_group_id)
-        level1 = np.full((len(request_ids), num_blocks), NO_PAGE, dtype=np.int32)
-        for row, request_id in enumerate(request_ids):
-            kv_cache = self.kv_cache_of(request_id)
-            count = 0 if kv_cache is None else min(int(kv_cache.num_blocks), num_blocks)
-            if count:
-                level1[row, :count] = kv_cache.get_in_place_page_indices(group)[:count]
+        level1 = np.empty((len(request_ids), num_blocks), dtype=np.int32)
+        fill_page_tables(
+            [self.kv_cache_of(request_id) for request_id in request_ids],
+            self._group(layer_group_id),
+            None,
+            level1,
+        )
         return level1
 
     def page_tables(

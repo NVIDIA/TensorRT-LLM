@@ -22,15 +22,17 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.base import (
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.read.records import (
     DSV4_RECORD_BYTES,
+    DSV4_RECORDS,
     DSV4_ROW_DIM,
     DSV4_SCALE_OFFSET,
+    FP8ROPE,
     INDEXER_ROLE,
     NOPE_DIM,
-    RECORD_BYTES,
     RECORD_RESIDUAL_DIM,
     RECORD_ROPE_OFFSET,
     RECORD_SCALE_OFFSET,
     ROPE_DIM,
+    RecordFormat,
 )
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.runtime.kv_cache_manager_v2 import NDEBUG
@@ -325,20 +327,20 @@ def fused_gather_two_level_gen(
     compact: torch.Tensor,
     compact_col_offset: int,
     has_level1: bool,
-    *,
-    nope_dim: int,
-    rope_dim: int,
-    record_bytes: int,
-    rope_offset: int,
-    scale_offset: int,
-    swizzled_scales: bool,
+    fmt: RecordFormat,
 ) -> None:
     """Single-kernel generation gather over level 0 (FP8) and level 1 (NVFP4 records)."""
     num_rows, width = indices.shape
     num_pairs = num_rows * width
     if num_pairs == 0:
         return
-    row_dim = nope_dim + rope_dim
+    if fmt is FP8ROPE:
+        nope_dim, rope_dim = NOPE_DIM, ROPE_DIM
+        rope_offset, scale_offset, swizzled_scales = RECORD_ROPE_OFFSET, RECORD_SCALE_OFFSET, True
+    else:
+        nope_dim, rope_dim = DSV4_ROW_DIM, 0
+        rope_offset, scale_offset, swizzled_scales = DSV4_SCALE_OFFSET, DSV4_SCALE_OFFSET, False
+    record_bytes, row_dim = fmt.record_bytes, fmt.row_dim
     level0_u8 = level0.view(torch.uint8)
     pool1_u8 = pool1.view(torch.uint8)
     scratch_u8 = scratch.view(torch.uint8)
@@ -472,6 +474,10 @@ class CacheLevelsBatch:
         # A captured graph replays the same kernels for every later batch: always read both levels there.
         return has_level1 or torch.cuda.is_current_stream_capturing()
 
+    def needs_gather(self, is_generation: bool) -> bool:
+        """Whether this step needs the two-level gather path (False on all-hot eager batches)."""
+        return self._reads_level1(self.gen_has_level1 if is_generation else self.ctx_has_level1)
+
     # ---- attention: the selected rows ---------------------------------------------------------------------------
 
     def gather_rows(
@@ -527,12 +533,7 @@ class CacheLevelsBatch:
                 compact,
                 0,
                 self._reads_level1(has_level1),
-                nope_dim=NOPE_DIM,
-                rope_dim=ROPE_DIM,
-                record_bytes=RECORD_BYTES,
-                rope_offset=RECORD_ROPE_OFFSET,
-                scale_offset=RECORD_SCALE_OFFSET,
-                swizzled_scales=True,
+                FP8ROPE,
             )
         else:
             requests, table0 = metadata._cached_req_idx_ctx, metadata._cached_block_table_ctx
@@ -865,6 +866,8 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
         has_level1 = (self.gen_has_level1 and input_type != AttentionInputType.context_only) or (
             self.ctx_has_level1 and not is_generation
         )
+        if not self._reads_level1(has_level1):
+            return global_indices
         # Drop the layer before's scratch first, so the allocator can reuse it (see the NVFP4 path).
         metadata.nvfp4_compress_fp8_scratch = None
         if is_generation:
@@ -885,13 +888,8 @@ class Dsv4CacheLevelsBatch(CacheLevelsBatch):
                 scratch,
                 global_indices,
                 global_indices.shape[1] - width,
-                self._reads_level1(has_level1),
-                nope_dim=DSV4_ROW_DIM,
-                rope_dim=0,
-                record_bytes=DSV4_RECORD_BYTES,
-                rope_offset=DSV4_SCALE_OFFSET,
-                scale_offset=DSV4_SCALE_OFFSET,
-                swizzled_scales=False,
+                True,
+                DSV4_RECORDS,
             )
         else:
             rows0, rows1 = self._source_rows(

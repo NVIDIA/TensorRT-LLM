@@ -212,7 +212,7 @@ class DSATrtllmAttention(TrtllmAttention):
             return self._sparse_offload_arena_indices(topk_indices, metadata, forward_args), None
 
         cache_levels = cache_levels_of(metadata)
-        if cache_levels is not None:
+        if cache_levels is not None and cache_levels.needs_gather(is_generation):
             return (
                 cache_levels.gather_rows(self, metadata, topk_indices, forward_args, is_generation),
                 None,

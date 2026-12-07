@@ -300,7 +300,6 @@ def attach_cache_levels_staging_reader(
     manager: object, codec_provider: object, *, num_kv_shared_layers: int = 0
 ) -> Optional[CacheLevelsStagingReader]:
     """Give a KV cache manager V2 its :class:`CacheLevelsStagingReader`, when it has a read-in-place level."""
-    from tensorrt_llm._utils import binding_to_torch_dtype
     from tensorrt_llm.bindings import DataType
     from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel
 
@@ -320,7 +319,6 @@ def attach_cache_levels_staging_reader(
             f"Cache levels staging: the KV cache dtype {manager.dtype} has no lower-precision page format; a "
             "low-precision GPU level needs FP8, BF16 or FP16 at level 0"
         )
-    element_bytes = torch.empty(0, dtype=binding_to_torch_dtype(manager.dtype)).element_size()
     tokens_per_block = int(manager.tokens_per_block)
     # Every attention layer of a layer group the native manager reads in place.
     candidates: dict[int, tuple[int, int]] = {}  # model layer id -> (local layer id, layer group)
@@ -328,7 +326,7 @@ def attach_cache_levels_staging_reader(
         group = int(native.get_layer_group_id(local))
         if native.is_read_in_place_layer_group(group):
             candidates[int(layer_idx)] = (int(local), group)
-    geometry: dict[int, tuple[int, int, int, int]] = {}
+    geometry: dict[int, tuple[int, int, int]] = {}
     for layer_idx, (local, group) in candidates.items():
         kv_factor = int(manager.get_layer_kv_factor(layer_idx))
         heads = int(manager.num_kv_heads_per_layer[local] or 0)
@@ -346,14 +344,12 @@ def attach_cache_levels_staging_reader(
             reasons.append(
                 f"layer {layer_idx} has a head dimension of {head_dim}, not a multiple of 16"
             )
-        geometry[local] = (kv_factor, heads, head_dim, element_bytes)
+        geometry[local] = (kv_factor, heads, head_dim)
     if not candidates:
         reasons.append(
             "no attention layer is in a layer group that is read in the low-precision GPU level"
         )
-    pages = (
-        row_page_layouts(native, codec_provider, tokens_per_block, geometry) if not reasons else {}
-    )
+    pages = row_page_layouts(native, codec_provider) if not reasons else {}
     groups: dict[int, LayerGroupPages] = {}
     layers: dict[int, StagedLayer] = {}
     for layer_idx, (local, group) in candidates.items() if not reasons else ():
@@ -368,7 +364,7 @@ def attach_cache_levels_staging_reader(
                 f"low-precision page"
             )
             continue
-        kv_factor, heads, head_dim, _ = geometry[local]
+        kv_factor, heads, head_dim = geometry[local]
         if group not in groups:
             page_bytes = int(native.get_in_place_page_bytes(group))
             pool_base = int(native.get_in_place_pool_base_address(group))
