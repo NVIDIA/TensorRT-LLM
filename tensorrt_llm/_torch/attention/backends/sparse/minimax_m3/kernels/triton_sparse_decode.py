@@ -1432,6 +1432,7 @@ def minimax_m3_sparse_attn_decode(
     nvfp4_args = (k_block_scale, v_block_scale, k_global_scale, v_global_scale)
     kv_nvfp4 = any(arg is not None for arg in nvfp4_args)
     scale_cols = head_dim // NVFP4_SF_VEC_SIZE
+    capability: Optional[tuple[int, int]] = None
     if kv_nvfp4:
         capability = torch.cuda.get_device_capability(q.device)
         if capability not in _SM100F_CAPABILITIES:
@@ -1486,7 +1487,7 @@ def minimax_m3_sparse_attn_decode(
         use_pdl=_pdl_enabled(),
         kv_nvfp4=kv_nvfp4,
         scale_cols=scale_cols,
-        capability=capability if kv_nvfp4 else None,
+        capability=capability,
         q=operand(q),
         k=operand(k_paged),
         v=operand(v_paged),

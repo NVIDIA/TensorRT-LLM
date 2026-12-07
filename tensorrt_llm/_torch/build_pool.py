@@ -447,6 +447,7 @@ class _Admission:
                     measured = need is not None
                 else:
                     measured = True
+                reserve = (need or 0) + (_WORKER_CONTEXT_BYTES if cold else 0)
                 if (
                     not measured
                     and family is not None
@@ -454,7 +455,6 @@ class _Admission:
                 ):
                     fits = False  # A kind of build not measured yet builds one at a time.
                 else:
-                    reserve = (need or 0) + (_WORKER_CONTEXT_BYTES if cold else 0)
                     taken = sum(nbytes for _, nbytes in self._running.values())
                     fits = free - taken - reserve >= _MIN_FREE_GPU_BYTES
                 if fits:

@@ -317,6 +317,57 @@ def test_a_modeling_v2_target_rehearses_where_its_own_class_declares_it():
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("deferred", [False, True], ids=["direct", "deferred"])
+def test_the_weight_loading_phase_completes_when_the_checkpoint_loads(
+    monkeypatch, tmp_path, deferred
+):
+    """The ``model_weight_loading`` completion event (``TRTLLM_STARTUP_EVENT_DIR``) of a
+    deferred load waits for its checkpoint, not for the dummy weights."""
+    from tensorrt_llm._startup import _StartupTimer
+    from tensorrt_llm._torch.pyexecutor import model_engine
+
+    class Loader:
+        has_deferred_checkpoint = False
+
+        def load(self, *, checkpoint_dir, checkpoint_loader, defer_checkpoint):
+            self.has_deferred_checkpoint = defer_checkpoint
+            return torch.nn.Linear(1, 1), None
+
+        def load_deferred_checkpoint(self, model):
+            self.has_deferred_checkpoint = False
+
+    monkeypatch.setenv("TRTLLM_STARTUP_EVENT_DIR", str(tmp_path))
+    monkeypatch.setattr(model_engine, "create_model_loader", lambda *args, **kwargs: Loader())
+    engine = model_engine.ModelEngine.__new__(model_engine.ModelEngine)
+    engine._cleanup_done = True  # Nothing for the finalizer to release.
+    engine.llm_args = engine.spec_config = None
+    engine.mapping = Mapping()
+    engine.max_num_tokens = engine.max_seq_len = 128
+    event = tmp_path / "model_weight_loading.rank-0.done"
+    with _StartupTimer("executor_creation") as timer:
+        engine._load_model(
+            model_path="model",
+            model=None,
+            checkpoint_loader=None,
+            model_weights_memory_tag=None,
+            model_weights_restore_mode=None,
+            startup_timer=timer,
+            defer_checkpoint=deferred,
+        )
+        assert engine.has_deferred_checkpoint == deferred
+        assert event.exists() != deferred
+        if deferred:
+            for refit_step in (
+                "unwrap_compiled_model_for_refit",
+                "restore_compiled_model_after_refit",
+                "invalidate_multimodal_encoder_cache",
+            ):
+                monkeypatch.setattr(engine, refit_step, lambda *args: None)
+            engine.load_deferred_checkpoint()
+            assert event.exists()
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("modules", [("sampling", "trtllm_utils"), ()], ids=["listed", "none"])
 def test_a_rehearsal_queues_the_listed_flashinfer_modules_before_its_forwards(monkeypatch, modules):
     from types import SimpleNamespace

@@ -4392,6 +4392,9 @@ class _DSparkHeadMixin:
     them (:meth:`draft_confidence_logits`) for the verification scheduler.
     """
 
+    # The drafter's pretrained config, which the drafter class sets.
+    config: PretrainedConfig
+
     def _init_dspark_heads(
         self,
         cfg,
