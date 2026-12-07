@@ -433,13 +433,15 @@ class ValueBatch:
             token_offset += count
             address += count * values_per_head * ctypes.sizeof(Value)
 
-    def launch(self, stream: CudaStream, *, check: bool) -> None:
-        """Enqueue and consume all pending tasks.
+    def launch(self, stream: CudaStream, *, check: bool, consume: bool = True) -> None:
+        """Enqueue all pending tasks, clearing them afterwards when `consume` is true.
 
         Args:
             stream: CUDA stream that orders the tasks with the caller's other work.
             check: Compare existing values when true, or fill them when false.
                 A mismatch raises a device assertion and leaves the CUDA context unusable.
+            consume: Clear the queued chunks after launching. Set false to launch the same
+                batch again (for example, pre- and post-write verification).
         """
         self._finish_chunk()
         if not self._chunks:
@@ -471,7 +473,8 @@ class ValueBatch:
                     0,
                 )
             )
-        self._chunks.clear()
+        if consume:
+            self._chunks.clear()
 
 
 def delay_value_batches(task_count: int, stream: CudaStream) -> None:

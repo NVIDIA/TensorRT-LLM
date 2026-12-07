@@ -227,7 +227,7 @@ class FakeEngine:
         check_tokens = array.array("I")
         fill_tokens = array.array("I")
         ssm_checks = ValueBatch(check_tokens)
-        attention_checks = ValueBatch(check_tokens)
+        stable_checks = ValueBatch(check_tokens)
         fills = ValueBatch(fill_tokens)
         bad = BAD_PAGE_INDEX
 
@@ -284,7 +284,8 @@ class FakeEngine:
                         )
                         # The SSM slot stores only the state after the last token.
                         if history_len and page != bad:
-                            buffer.add_task(ssm_checks, page, hist_base + history_len - 1, 1)
+                            target = ssm_checks if input_len else stable_checks
+                            buffer.add_task(target, page, hist_base + history_len - 1, 1)
                         if input_len:
                             assert page != bad
                             buffer.add_task(fills, page, inp_base + input_len - 1, 1)
@@ -307,14 +308,16 @@ class FakeEngine:
                         input_len,
                         hist_base,
                         inp_base,
-                        attention_checks,
+                        stable_checks,
                         fills,
                     )
 
-        # SSM overwrites its history slot. Attention writes should leave every history intact.
+        # Verify all history before writing, then re-verify non-overwritten history
+        # (attention pages and history-only SSM slots) after fills to catch aliasing.
         delay_value_batches(
-            ssm_checks.task_count + fills.task_count + attention_checks.task_count, stream
+            ssm_checks.task_count + fills.task_count + stable_checks.task_count, stream
         )
         ssm_checks.launch(stream, check=True)
+        stable_checks.launch(stream, check=True, consume=False)
         fills.launch(stream, check=False)
-        attention_checks.launch(stream, check=True)
+        stable_checks.launch(stream, check=True)

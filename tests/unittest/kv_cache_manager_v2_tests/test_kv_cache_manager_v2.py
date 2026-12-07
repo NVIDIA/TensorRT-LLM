@@ -10822,8 +10822,8 @@ class TestScratchReuse(TestKVCacheManagerV2):
             assert scratch_desc is not None
             self.assertIsNotNone(scratch_desc)
 
-            num_scratch_blocks = scratch_desc.range.end - scratch_desc.range.beg
-            self.assertEqual(num_scratch_blocks, expected_scratch_blocks)
+            self.assertEqual(scratch_desc.range.beg, 0)
+            self.assertEqual(scratch_desc.range.end, expected_scratch_blocks)
 
             expected_scratch_slots = div_up(expected_scratch_blocks, 8)
             self.assertEqual(len(scratch_desc.slot_ids), expected_scratch_slots)
@@ -10837,10 +10837,13 @@ class TestScratchReuse(TestKVCacheManagerV2):
                     f"Scratch block {i} should have BAD_PAGE_INDEX in base_page_indices",
                 )
 
-            # Verify normal block (block 7) has a valid slot_id
-            self.assertNotEqual(
-                indices[7], BAD_PAGE_INDEX, "Normal block should have valid slot_id"
-            )
+            # Verify all protected rewind-tail blocks (blocks 5-7) have valid slot_ids
+            for i in range(expected_scratch_blocks, 8):
+                self.assertNotEqual(
+                    indices[i],
+                    BAD_PAGE_INDEX,
+                    f"Protected block {i} should have valid slot_id",
+                )
 
             # Verify PageIndexConverter.convert_all produces correct per-layer indices
             layer_id = LayerId(0)
