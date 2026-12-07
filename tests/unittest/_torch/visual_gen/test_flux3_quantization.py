@@ -1017,6 +1017,7 @@ FUSED_AT_TP_SIZE = {
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("pdl", [True, False], ids=["pdl", "no_pdl"])
 @pytest.mark.parametrize("tp_size", list(FUSED_AT_TP_SIZE))
 @pytest.mark.parametrize(
     "variant, sm100",
@@ -1027,12 +1028,14 @@ FUSED_AT_TP_SIZE = {
     ],
 )
 def test_fused_gemms_follow_local_shards_under_tensor_parallelism(
-    no_cuda, monkeypatch, variant, sm100, tp_size
+    no_cuda, monkeypatch, variant, sm100, tp_size, pdl
 ):
     """Each rank fuses a block whose column shards fit the kernels; the rest keep TRT-LLM's GEMMs.
 
-    So does a block whose Q/K/V forward gathers its output.
+    So does a block whose Q/K/V forward gathers its output. The Prims-TS GEMMs launch with PDL,
+    so ``TRTLLM_ENABLE_PDL=0`` keeps TRT-LLM's; the SM120 kernels don't use PDL.
     """
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1" if pdl else "0")
     # An SM100 or an SM120 GPU with the kernels installed; the adapters only mark their blocks.
     monkeypatch.setattr(prims_ts, "device_supported", lambda device: sm100)
     monkeypatch.setattr(prims_ts.fp8, "device_supported", lambda device: sm100)
@@ -1080,8 +1083,8 @@ def test_fused_gemms_follow_local_shards_under_tensor_parallelism(
 
     fp8, qkv, sm120 = FUSED_AT_TP_SIZE[tp_size]
     expected = (
-        variant == "fp8r" and sm100 and fp8,
-        variant == "nvfp4" and sm100 and qkv,
+        variant == "fp8r" and sm100 and fp8 and pdl,
+        variant == "nvfp4" and sm100 and qkv and pdl,
         variant == "nvfp4" and not sm100 and sm120,
     )
     for block in blocks:

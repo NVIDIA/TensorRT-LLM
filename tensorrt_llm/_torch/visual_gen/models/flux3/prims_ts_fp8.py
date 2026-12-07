@@ -24,6 +24,7 @@ from typing import Optional, Tuple
 import torch
 from torch import Tensor, nn
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modules.linear import FP8RowwiseLinearMethod
 from tensorrt_llm._torch.visual_gen import prims_ts
 from tensorrt_llm._torch.visual_gen.models.flux3.fused_gemm_common import (
@@ -119,6 +120,10 @@ def prepare_prims_ts_fp8(block: nn.Module, enabled: bool) -> Optional[PrimsTsFP8
     if not qk_norm_epilogue_eligible(attn) or not plain_swiglu(ff):
         return None
     if not prims_ts.fp8_gemm_available():
+        return None
+    if not get_env_enable_pdl():
+        # FlashInfer launches these GEMMs with PDL and takes no switch, so the block keeps
+        # TRT-LLM's GEMMs, which honor TRTLLM_ENABLE_PDL=0.
         return None
     block.prims_ts_fp8 = PrimsTsFP8Block(block)
     return block.prims_ts_fp8

@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Optional, Tuple
 import torch
 from torch import Tensor, nn
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._torch.utils import Fp4QuantizedTensor
 from tensorrt_llm._torch.visual_gen import prims_ts
@@ -212,6 +213,10 @@ def prepare_prims_ts_qkv(attn: nn.Module, enabled: bool) -> Optional[PrimsTsQKV]
         # One activation quantize feeds all three planes.
         return None
     if not prims_ts.nvfp4_qkv_available():
+        return None
+    if not get_env_enable_pdl():
+        # FlashInfer launches this GEMM with PDL and takes no switch, so the projection keeps
+        # TRT-LLM's GEMMs, which honor TRTLLM_ENABLE_PDL=0.
         return None
     attn.prims_ts_qkv = PrimsTsQKV(attn, projections)
     return attn.prims_ts_qkv

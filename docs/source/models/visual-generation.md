@@ -232,6 +232,7 @@ are not supported. See the
   `variants/<variant>/*`, then pass the local directory.
 - `nvfp4` and `fp8r` checkpoints run fused GEMM kernels automatically on SM100/SM103/SM107
   (and `nvfp4` on SM120/SM121 at `tp_size` 1); blocks that don't fit keep TRT-LLM's GEMMs.
+  The SM100/SM103/SM107 kernels launch with PDL, so `TRTLLM_ENABLE_PDL=0` keeps TRT-LLM's GEMMs there.
   At `TLLM_LOG_LEVEL=info` the load log reports how many blocks fused. Set
   `TRTLLM_FLUX3_PRIMS_TS_AUTOTUNE=1` to autotune the fused `fp8r` GEMMs during warmup (needs
   `torch_compile_config.enable_autotune`, on by default); tactics are cached under

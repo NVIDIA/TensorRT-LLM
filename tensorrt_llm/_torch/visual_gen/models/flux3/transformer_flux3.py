@@ -1383,7 +1383,8 @@ class Flux3Transformer2DModel(BaseDiffusionModel):
 
         Prims-TS (SM100/103/107): the FP8-rowwise QKV + QK-norm + RoPE and gate/up + SwiGLU,
         and the static-NVFP4 Q/K/V + QK-norm + RoPE; attention-out and down keep TRT-LLM's
-        GEMMs, which match or beat the alternatives at FLUX 3 shapes. SM120/SM121: the
+        GEMMs, which match or beat the alternatives at FLUX 3 shapes. The Prims-TS GEMMs
+        launch with PDL, so they run only with ``TRTLLM_ENABLE_PDL=1``. SM120/SM121: the
         static-NVFP4 Q/K/V and gate/up GEMMs on CuTe DSL kernels, and attention-out and down
         on the same kernel through ``Sm120NVFP4LinearMethod``. Blocks left on TRT-LLM's
         FP8-rowwise Q/K/V and gate/up GEMMs quantize their shared input once. Under tensor
@@ -1410,6 +1411,7 @@ class Flux3Transformer2DModel(BaseDiffusionModel):
                 "FLUX 3: no quantized block GEMM runs on a fused kernel. Fused GEMMs need "
                 "an nvfp4 or fp8r checkpoint (static scales, plain SwiGLU) whose per-rank "
                 "projection shapes fit the kernels, and SM100/SM103/SM107 with "
-                "flashinfer.prims_ts.gemm, or SM120/SM121 for nvfp4. TRT-LLM's GEMMs run instead.",
+                "flashinfer.prims_ts.gemm and TRTLLM_ENABLE_PDL=1, or SM120/SM121 for nvfp4. "
+                "TRT-LLM's GEMMs run instead.",
                 key="flux3_no_fused_gemm",
             )
