@@ -7399,7 +7399,7 @@ def launchTestJobs(pipeline, testFilter, globalVars)
     ]
     // PerfSanity post-merge stages end in -k_of_N and run on the official post-merge builds whose
     // BUILD_NUMBER % N == k % N: key models (DeepSeek-V4.1-Flash, Mistral Large 4, and the
-    // modeling_v2 cases of Kimi-K3 and MiniMax-M3) every 2 builds, the other cases (including the
+    // modeling_v2 cases of Kimi-K3, MiniMax-M3, and GLM-5.3-Flash) every 2 builds, the other cases (including the
     // modeling V1 cases of MiniMax-M3, Kimi-K3, and GLM-5.3-Flash) every 4. buildStageConfigs gives
     // split k slot k, so a list whose split count is not a multiple of N runs more splits on some
     // builds. A stage with a single split names its slot, chosen to offset this and keep each GPU
@@ -7427,6 +7427,16 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "auto:gb300-x4",
         "l0_gb300_multi_gpus_perf_sanity_warmup",
         4,
+        4,
+        1, true
+    )
+    // GLM-5.3-Flash NVFP4 modeling_v2 AgentX Pareto points (con1/con16/con32): one case per split,
+    // each case every 4 post-merge builds.
+    SBSASlurmTestConfigs += buildStageConfigs(
+        "GB300-4_GPUs-PyTorch-PerfSanity-AgentX-GLM53-Post-Merge-{split}_of_4",
+        "auto:gb300-x4",
+        "l0_gb300_multi_gpus_perf_sanity_glm53_agentx",
+        3,
         4,
         1, true
     )
