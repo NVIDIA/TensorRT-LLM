@@ -508,13 +508,8 @@ def test_k3_ci_runs_once_on_b300_or_gb300_by_topology():
     )
     # The unit tests mirror the family's source tree (and its targets), so they sit in subdirectories.
     # Tests whose GPU stage is the single-GPU GR100 stage (SM107) are not part of this check; their
-    # cpu_only cases may also run in l0_cpu. Tests exempt in test_modeling_v2_ci_selection._NO_CI_STAGE
-    # have no matching CI stage yet.
-    no_ci_stage = {
-        "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1/test_k3_ull_small_model_graph.py",
-    }
-    assert no_ci_stage <= files(""), no_ci_stage - files("")
-    expected = files("") - (gr100 - other_gpu) - no_ci_stage
+    # cpu_only cases may also run in l0_cpu.
+    expected = files("") - (gr100 - other_gpu)
     # The 4-GPU MNNVL tests, by path under the family's unit directory: they run on GB300. Every other GPU test runs on
     # B300, except the two sets below.
     collective_tests = {

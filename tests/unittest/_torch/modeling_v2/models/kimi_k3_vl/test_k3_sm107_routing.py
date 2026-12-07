@@ -44,10 +44,6 @@ _ULL_RECIPE = (
     "vr200_kimi-k3-nvfp4-dspark_8k1k_con4_ctx12_dwdp12_"
     "gen1_helix16_moetp16ep1_eplb0_dspark7_ccb-NIXL"
 )
-_ULL_ACCURACY_RECIPE = (
-    "vr200_kimi-k3-nvfp4-dspark_accuracy_gsm8k_ctx12_dwdp12_"
-    "gen1_helix16_moetp16ep1_eplb0_dspark7_ccb-NIXL"
-)
 
 # Recipe file stem -> (context target, generation target).
 _RECIPE_TARGETS = {
@@ -64,10 +60,6 @@ _RECIPE_TARGETS = {
         "kimi_k3_nvfp4__sm_107__helix8_moeep8",
     ),
     _ULL_RECIPE: (
-        "kimi_k3_nvfp4__sm_107__tp1",
-        "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1",
-    ),
-    _ULL_ACCURACY_RECIPE: (
         "kimi_k3_nvfp4__sm_107__tp1",
         "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1",
     ),

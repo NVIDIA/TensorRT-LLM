@@ -108,10 +108,6 @@ Kimi K3 SM107 constants: kimi_k3_nvfp4__sm_107__<layout> (<n>): <field>=<value>,
   `tests/scripts/perf/disaggregated/vr200_kimi-k3-nvfp4-dspark_8k1k_*.yaml` (context servers on
   `tp1`, generation on `dep16`, `helix8_moetp2ep4`, `helix8_moeep8`, or `helix16_moetp16ep1`),
   listed in `tests/integration/test_lists/qa/llm_perf_multinode.yml`. These perf deployments set
-  `TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS`, so their output is not an accuracy signal.
-  GSM8K accuracy of the DEP16 and Helix16 ULL deployments is covered by
-  `vr200_kimi-k3-nvfp4-dspark_accuracy_gsm8k_*.yaml` in the same list: they drop that variable,
-  run only lm_eval (`only_run_accuracy: true`), and QA grades the score against
-  `metadata.accuracy.datasets`. The five SM107 targets stay in `_WAIVED_ACCURACY_TARGETS` in
-  `test_modeling_v2_ci_selection.py` because no CI stage runs their standalone ModelingV2
-  accuracy tests.
+  `TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS`, so their output is not an accuracy signal. The five
+  SM107 targets stay in `_WAIVED_ACCURACY_TARGETS` in `test_modeling_v2_ci_selection.py` because no
+  CI stage runs their standalone ModelingV2 accuracy tests.
