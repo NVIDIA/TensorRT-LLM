@@ -475,7 +475,8 @@ void initHostExchangeBindings(nb::module_& m)
         nb::arg("header_packets"), nb::arg("waiting_for").noconvert(), nb::arg("wake").noconvert(), nb::arg("spin_s"),
         nb::arg("host_accessible") = false,
         "Enqueue the sends of one host exchange round and poll until the packets this rank reads arrive. Runs without "
-        "the GIL. Returns false if the wake word is set first.",
+        "the GIL. With host_accessible, polls the slots directly with CPU atomic loads, without copy-engine reads or "
+        "stream synchronizations. Returns false if the wake word is set first.",
         nb::call_guard<nb::gil_scoped_release>());
     m.def("set_wake_word", &setWakeWord, nb::arg("wake").noconvert(), nb::arg("value"),
         "Set the wake word of wait_for_slots atomically, so that a wait running on another thread sees the new value.");

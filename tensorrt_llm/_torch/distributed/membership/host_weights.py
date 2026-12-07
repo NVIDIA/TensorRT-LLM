@@ -64,11 +64,14 @@ def hold_host_weights(node: int, pause_word_paths: Iterable[str]) -> int:
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_SH)
-            with contextlib.suppress(FileNotFoundError):
-                if os.stat(path, follow_symlinks=False).st_ino == os.fstat(fd).st_ino:
-                    os.ftruncate(fd, len(listed))
-                    os.pwrite(fd, listed, 0)
-                    return fd
+            try:
+                held = os.stat(path, follow_symlinks=False).st_ino == os.fstat(fd).st_ino
+            except FileNotFoundError:
+                held = False
+            if held:
+                os.ftruncate(fd, len(listed))
+                os.pwrite(fd, listed, 0)
+                return fd
         except BaseException:
             os.close(fd)
             raise

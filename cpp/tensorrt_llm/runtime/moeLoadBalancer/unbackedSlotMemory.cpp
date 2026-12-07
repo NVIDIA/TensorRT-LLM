@@ -115,7 +115,8 @@ struct ScratchTileMapping
     std::shared_ptr<void const> owner;
 };
 
-// Maps an unbacked range with greedy power-of-two shared scratch tiles, then grants access in one cuMemSetAccess call.
+// Maps an unbacked range with the largest shared scratch tiles of kScratchTileChunks that fit, then grants access in
+// one cuMemSetAccess call.
 struct TiledScratchConfigurator : CUDAVirtualMemoryChunk::Configurator
 {
     TiledScratchConfigurator(
@@ -553,12 +554,12 @@ size_t UnbackedSlotMemory::setBacked(std::vector<SlotRange> const& ranges, bool 
         bool backed;
     };
 
-    // Each Replacement replaces the contiguous run range [runBegin, runEnd) of allocation->runs with targetRuns.
-    // On backed==true, only unbacked runs with at least one newly backed chunk are replaced (already-backed runs stay
-    // untouched). On backed==false, a backed run is replaced only once none of its chunks needs backing: unbacking may
-    // run while forwards read the slots that stay backed, so a mapping that holds a live slot is never unmapped. The
-    // replaced runs plus any immediately adjacent unbacked runs are merged so unbacked scratch regions coalesce back
-    // into one run across repeated failover/rejoin cycles.
+    // Each Replacement replaces the contiguous run range [runBegin, runEnd) of allocation->runs with the runs of
+    // newSpecs. On backed==true, only unbacked runs with at least one newly backed chunk are replaced (already-backed
+    // runs stay untouched). On backed==false, a backed run is replaced only once none of its chunks needs backing:
+    // unbacking may run while forwards read the slots that stay backed, so a mapping that holds a live slot is never
+    // unmapped. The replaced runs plus any immediately adjacent unbacked runs are merged so unbacked scratch regions
+    // coalesce back into one run across repeated failover/rejoin cycles.
     struct Replacement
     {
         Allocation* allocation;
