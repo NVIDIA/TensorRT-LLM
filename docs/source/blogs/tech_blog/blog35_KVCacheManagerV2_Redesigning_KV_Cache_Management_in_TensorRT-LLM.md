@@ -45,11 +45,8 @@ All of it follows from one decision — grouping buffers by how long they live �
 
 Why a new manager rather than an extension of the existing one? We tried the extension first: adding a single feature — letting a sliding-window model stop retaining out-of-window blocks — took months, produced two production bugs and left workarounds still being cleaned up the better part of a year later. The obstacles turned out to be structural. A cache block is one indivisible slot spanning every layer, so everything inside it must agree on its geometry; each window size gets its own manager, pool and eviction policy, with the memory split fixed at startup; recurrent state lives outside the cache altogether, which forces prefix caching off for an entire hybrid model; out-of-window blocks are released only during generation, so a 256-token window on a 128K prompt still pays 128K of allocations to prefill; and pool pointers, block IDs and offset tables are part of the interface that kernels and schedulers use, so none of it could be repaired behind the API. Each of those reappears below as something KVCM2 does differently.
 
-<div align="center">
-<figure>
-  <img src="../media/tech_blog35_v1_vs_v2_architecture.png" alt="V1 splits cache management by window size with separate recurrent state; V2 shares lifecycle, tree and storage services across per-request caches that supply page indices." width="900">
-</figure>
-</div>
+![V1 splits cache management by window size with separate recurrent state; V2 shares lifecycle, tree and storage services across per-request caches that supply page indices.](../media/tech_blog35_v1_vs_v2_architecture.png)
+
 <p align="center"><sub><em>Figure 1: V1 and V2 KV cache manager architectures.</em></sub></p>
 
 ## KVCacheManagerV2 Design
@@ -106,11 +103,8 @@ Each is a handful of lines of integer arithmetic over block ordinals, and that i
 
 V1 coalesces across layers too, but on a proxy: every layer sharing a window size, which breaks whenever layers differ in head count, head dimension, dtype or buffer count, and which cannot express a recurrent state at all. Grouping on the real relation is what makes aggressive coalescing safe, and adding a new retention behavior means adding one function.
 
-<div align="center">
-<figure>
-  <img src="../media/tech_blog35_lifecycle_coalescing.png" alt="Buffers group by lifecycle and size: full attention retains all blocks, sliding-window attention retains sinks and its live window, and SSM retains the latest checkpoint." width="900">
-</figure>
-</div>
+![Buffers group by lifecycle and size: full attention retains all blocks, sliding-window attention retains sinks and its live window, and SSM retains the latest checkpoint.](../media/tech_blog35_lifecycle_coalescing.png)
+
 <p align="center"><sub><em>Figure 2: Lifecycles group buffers into big pages, and why the grouping must be by lifecycle.</em></sub></p>
 
 ### One Tree, Multiple Lifecycles
@@ -123,11 +117,8 @@ Matching is therefore two-phase: find the longest token prefix by walking the tr
 
 Multi-turn conversations show what this buys. Under the `per_conversation` reuse policy, a conversation's full-attention pages are committed as usual, but its sliding-window blocks and SSM state are kept only at the ends of the last `max_num_turns` turns. Older turns lose those copies while their full-attention pages stay in the tree, so the next turn — or an agent's next tool call — still matches its whole history for a fraction of the memory.
 
-<div align="center">
-<figure>
-  <img src="../media/tech_blog35_one_tree_many_lifecycles.png" alt="One radix-tree block has independent lifecycle slots: a full-attention page on GPU, a stale sliding-window slot, and an SSM checkpoint on host." width="800">
-</figure>
-</div>
+![One radix-tree block has independent lifecycle slots: a full-attention page on GPU, a stale sliding-window slot, and an SSM checkpoint on host.](../media/tech_blog35_one_tree_many_lifecycles.png)
+
 <p align="center"><sub><em>Figure 3: A radix-tree block holds one page slot per lifecycle.</em></sub></p>
 
 ### Pages, Locks, and Tiers
@@ -138,11 +129,8 @@ Storage is a stack of cache levels: GPU, host and disk, where disk is a real tie
 
 A page need not keep the same representation on every tier. A pluggable **cold-page codec** re-encodes pages once they leave the GPU, which is buffer opacity paying off again: because the core never interprets a page's contents, a codec may represent them however it likes. KV cache compression is the first use.
 
-<div align="center">
-<figure>
-  <img src="../media/tech_blog35_page_states_and_tiers.png" alt="Locks pin pages, holders permit migration, and unreferenced pages may be dropped; transfers between GPU, host and disk wait on page readiness events." width="800">
-</figure>
-</div>
+![Locks pin pages, holders permit migration, and unreferenced pages may be dropped; transfers between GPU, host and disk wait on page readiness events.](../media/tech_blog35_page_states_and_tiers.png)
+
 <p align="center"><sub><em>Figure 4: Page status and tier migration.</em></sub></p>
 
 ### Tracking Data Dependencies
@@ -159,11 +147,8 @@ Within each level, lifecycles map to pool groups with a per-group quota and prio
 
 **Ratio-driven rebalancing.** Pool ratios are derived during warmup and, by default, stay there. Setting `enable_kv_pool_rebalance` turns on an auto-tuner that retargets them between iterations from observed traffic — clamped by a floor that keeps a configured set of batches runnable, so it can never tune the system into being unable to serve its guaranteed workload. For a hybrid Mamba model it is what lets the attention KV pool and the Mamba state pool find their own balance for the workload actually being served, rather than the one guessed at startup.
 
-<div align="center">
-<figure>
-  <img src="../media/tech_blog35_elastic_pools_vmm.png" alt="Rebalancing moves two physical chunks from the full-attention pool to the sliding-window pool while both virtual base addresses stay fixed, preserving captured CUDA graphs." width="800">
-</figure>
-</div>
+![Rebalancing moves two physical chunks from the full-attention pool to the sliding-window pool while both virtual base addresses stay fixed, preserving captured CUDA graphs.](../media/tech_blog35_elastic_pools_vmm.png)
+
 <p align="center"><sub><em>Figure 5: Elastic pools over CUDA virtual memory.</em></sub></p>
 
 ### Suspend, Resume, and Scratch Slots
