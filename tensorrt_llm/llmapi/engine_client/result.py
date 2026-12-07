@@ -810,7 +810,8 @@ class GenerationResultBase:
             if context_phase_params is not None:
                 existing_disagg_params = self.disaggregated_params or DisaggregatedParams(
                 )
-                hashes = existing_disagg_params.multimodal_hashes
+                unkeyed = getattr(response_result, "unkeyed_request", False)
+                hashes = None if unkeyed else existing_disagg_params.multimodal_hashes
                 remote_tail_start = getattr(response_result,
                                             "remote_tail_start", None)
                 # Use `replace` to preserve things like `mrope_position_ids_handle` and
@@ -829,6 +830,12 @@ class GenerationResultBase:
                     ctx_info_endpoint=context_phase_params.disagg_info_endpoint,
                     remote_tail_start=remote_tail_start,
                     multimodal_embedding_handles=None,
+                    # Empty spans distinguish unkeyed media from a text-only handoff.
+                    multimodal_positions=[]
+                    if unkeyed else existing_disagg_params.multimodal_positions,
+                    multimodal_lengths=[]
+                    if unkeyed else existing_disagg_params.multimodal_lengths,
+                    multimodal_hashes=hashes,
                     multimodal_input_layout=(
                         existing_disagg_params.multimodal_input_layout
                         if hashes else None),

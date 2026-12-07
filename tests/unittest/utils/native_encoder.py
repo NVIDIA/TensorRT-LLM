@@ -91,12 +91,13 @@ def _check_handoff_hash_initialization(producer, consumer, supplied):
         assert incoming.multimodal_embedding_handles is None
         assert torch.equal(seen["tensors"][0], tensors[0])
         hashes = seen["hashes"]
-        assert isinstance(hashes, list) and len(hashes) == 1
-        assert len(hashes[0]) == 8 and all(isinstance(value, int) for value in hashes[0])
-        if supplied:
-            assert hashes == expected
+        if not supplied:
+            # Without encoder hashes, prefill runs the request in a private cache scope.
+            assert hashes is None
+            continue
+        assert hashes == expected
         identities.append(hashes)
-    assert identities[0] != identities[1]
+    assert not supplied or identities[0] != identities[1]
 
 
 def _check_malformed_handoff_hashes(producer, consumer, hashes, monkeypatch):

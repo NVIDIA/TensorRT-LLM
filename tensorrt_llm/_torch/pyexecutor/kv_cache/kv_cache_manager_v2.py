@@ -152,6 +152,7 @@ from ..llm_request import (
     LlmRequest,
     LlmRequestState,
     get_draft_token_length,
+    is_unkeyed_request,
     rewind_context_after_cache_drop,
 )
 from ..resource_manager import (
@@ -1576,7 +1577,7 @@ def _ensure_int64_cpu_tensor(values: Sequence[int] | torch.Tensor) -> torch.Tens
 _MM_RUN_METADATA_UNSET = object()
 
 
-def _resolve_multimodal_run_metadata(req: LlmRequest) -> Optional[_MmRunMetadata]:
+def _resolve_multimodal_run_metadata(req: LlmRequest) -> _MmRunMetadata:
     # Memoize on the request. Block reuse resolves this on the first context
     # chunk, again on every commit during chunked prefill, and on prefetch, yet
     # the result is a pure function of the request's immutable multimodal run
@@ -1616,10 +1617,6 @@ def _resolve_multimodal_run_metadata(req: LlmRequest) -> Optional[_MmRunMetadata
     run_positions = req.multimodal_run_positions
     # Shape [num_runs]; token count for each flat run.
     run_lengths = req.multimodal_run_lengths
-
-    if all(field is None for field in (item_run_cu_offsets, run_positions, run_lengths)):
-        req.py_mm_run_metadata = None
-        return None
 
     if item_run_cu_offsets is None or run_positions is None or run_lengths is None:
         raise ValueError(
@@ -1744,14 +1741,14 @@ def _augment_multimodal_tokens(
     is_sliced = chunk_start != 0 or chunk_end != len(tokens)
 
     if (
-        req.multimodal_hashes is None
+        not req.multimodal_hashes
         or req.multimodal_positions is None
         or req.multimodal_lengths is None
     ):
         return tokens[chunk_start:chunk_end] if is_sliced else tokens
 
     # Reached only with block reuse on, since every caller gates on it, and
-    # only for a multimodal request. Both augment helpers below mint synthetic
+    # only for a multimodal request. The key generator below mints synthetic
     # ids above vocab_size, so a None here becomes a TypeError inside the key
     # generator; name the fix instead.
     if vocab_size is None:
@@ -1769,24 +1766,12 @@ def _augment_multimodal_tokens(
     chunk = tokens[chunk_start:chunk_end]
     result: list[TokenIdExt] = chunk.tolist() if hasattr(chunk, "tolist") else list(chunk)
     run_metadata = _resolve_multimodal_run_metadata(req)
-    if run_metadata is not None:
-        return _augment_tokens_with_mm_run_metadata(
-            vocab_size,
-            result,
-            req.multimodal_hashes,
-            req.multimodal_uuids,
-            run_metadata,
-            chunk_start,
-            chunk_end,
-        )
-
-    return _augment_tokens_with_contiguous_mm_metadata(
+    return _augment_tokens_with_mm_run_metadata(
         vocab_size,
         result,
         req.multimodal_hashes,
         req.multimodal_uuids,
-        req.multimodal_positions,
-        req.multimodal_lengths,
+        run_metadata,
         chunk_start,
         chunk_end,
     )
@@ -1820,48 +1805,6 @@ def _augment_tokens_with_prompt_embeds(
                 prompt_embed=True,
             )
         result[offset] = key
-    return result
-
-
-def _augment_tokens_with_contiguous_mm_metadata(
-    vocab_size: int,
-    result: list[TokenIdExt],
-    multimodal_hashes: Sequence[Sequence[int]],
-    multimodal_uuids: Sequence[str | None] | None,
-    multimodal_positions: Sequence[int] | torch.Tensor,
-    multimodal_lengths: Sequence[int] | torch.Tensor,
-    chunk_start: int,
-    chunk_end: int,
-) -> list[TokenIdExt]:
-    # Legacy metadata assumes every item is one contiguous prompt span. Exact
-    # run metadata is preferred for video layouts that interleave text tokens.
-    positions = _ensure_int64_cpu_tensor(multimodal_positions)
-    lengths = _ensure_int64_cpu_tensor(multimodal_lengths)
-
-    item_ends = positions + lengths
-    overlap_mask = (item_ends > chunk_start) & (positions < chunk_end)
-    overlap_item_indices = torch.nonzero(overlap_mask).flatten()
-    for item_idx_tensor in overlap_item_indices:
-        item_idx = int(item_idx_tensor)
-        pos = positions[item_idx].item()
-        length = lengths[item_idx].item()
-        overlap_start = max(pos, chunk_start)
-        overlap_end = min(pos + length, chunk_end)
-        source_offset = overlap_start - pos
-        result_offset = overlap_start - chunk_start
-        overlap_length = overlap_end - overlap_start
-        result[result_offset : result_offset + overlap_length] = gen_multimodal_cache_key_tokens(
-            vocab_size,
-            _hash_to_digest(multimodal_hashes[item_idx]),
-            overlap_length,
-            token_offset=source_offset,
-            uuid=(
-                multimodal_uuids[item_idx]
-                if multimodal_uuids is not None and item_idx < len(multimodal_uuids)
-                else None
-            ),
-        )
-
     return result
 
 
@@ -8044,6 +7987,9 @@ class KVCacheManagerV2(BaseResourceManager):
         """Page priority callback for a context request's new cache; None keeps the default."""
         return None
 
+    def _reuse_enabled_for(self, req: LlmRequest) -> bool:
+        return self.enable_block_reuse and not is_unkeyed_request(req)
+
     def probe_context_reuse(self, req: LlmRequest) -> int | None:
         """Reusable prefix depth for this pool, without claiming pages.
 
@@ -8052,7 +7998,7 @@ class KVCacheManagerV2(BaseResourceManager):
         the common usable depth. ``None``: nothing to probe -- reuse is off, or the
         request already holds a settled cache claim.
         """
-        if not self.enable_block_reuse or req.py_request_id in self.kv_cache_map:
+        if not self._reuse_enabled_for(req) or req.py_request_id in self.kv_cache_map:
             return None
         return self.impl.probe_reuse(
             ReuseScope(lora_id=req.lora_task_id, salt=self._derive_reuse_salt(req.cache_salt)),
@@ -8135,7 +8081,8 @@ class KVCacheManagerV2(BaseResourceManager):
         match lets the scheduler check both pools agree.
         """
         if req.is_first_context_chunk:
-            if self.conversation_manager is not None:
+            reuse = self._reuse_enabled_for(req)
+            if reuse and self.conversation_manager is not None:
                 self.conversation_manager.prepare_request(req)
             kv_cache = self.kv_cache_map.get(req.py_request_id)
             self._place_on_allocation_stream(req, kv_cache)
@@ -8143,7 +8090,7 @@ class KVCacheManagerV2(BaseResourceManager):
             # matched, which is also the case where no branch point applies.
             num_lookup_tokens = None
             if kv_cache is None:
-                if self.enable_block_reuse:
+                if reuse:
                     # Empty (not None) for a zero limit: lookup is off, but
                     # newly computed blocks may still be committed.
                     tokens = self._context_reuse_tokens(req, reuse_limit)
@@ -8197,7 +8144,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     assert getattr(kv_cache, "locality_domain_id", None) == locality_domain_id
                 kv_cache.cuda_stream = self._cache_stream(req.py_request_id)
 
-            if not self.enable_block_reuse:
+            if not reuse:
                 kv_cache.stop_committing()
             else:
                 self._record_branch_snapshot_point(req, kv_cache, num_lookup_tokens)
@@ -9635,12 +9582,9 @@ class KVCacheManagerV2(BaseResourceManager):
     ) -> Sequence[TokenIdExt]:
         """Augment token sequence with multimodal content digests for block reuse.
 
-        Multimodal placeholder tokens (e.g. image_token_id) share the same ID
-        regardless of the underlying content. This method replaces each
-        multimodal token region with TokenIdExt values produced by
-        gen_multimodal_cache_key_tokens(), embedding the content digest
-        (Blake3 hash) into the token sequence so that the radix tree can
-        distinguish blocks belonging to different images/videos.
+        Each exact multimodal run contributes its item's digest and token
+        offsets to the cache key. Requests with incomplete media identity
+        skip shared block reuse.
 
         When *start*/*end* are given, they define the chunk bounds; only
         `tokens[start:end]` is materialized and returned. This avoids
@@ -10878,7 +10822,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def try_commit_blocks(self, request: LlmRequest) -> None:
         should_block_reuse = (
-            self.enable_block_reuse
+            self._reuse_enabled_for(request)
             and self._can_publish_block_reuse
             and not request.is_dummy_request
         )
@@ -10907,7 +10851,7 @@ class KVCacheManagerV2(BaseResourceManager):
     def _can_commit_generation_blocks(self, request: LlmRequest) -> bool:
         """Whether decode KV remains a valid reusable logical prefix."""
         return (
-            self.enable_block_reuse
+            self._reuse_enabled_for(request)
             and self.block_reuse_policy == BlockReusePolicy.ALL_REUSABLE
             and not self.kv_compression_manages_history
             # The overlap loop can hand page IDs to an async connector save
@@ -12187,7 +12131,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 kv_cache.enable_swa_scratch_reuse = False
                 continue
             should_block_reuse = (
-                self.enable_block_reuse
+                self._reuse_enabled_for(req)
                 and self._can_publish_block_reuse
                 and not req.is_dummy_request
             )
@@ -12785,7 +12729,7 @@ class KVCacheManagerV2(BaseResourceManager):
         when the first contributed block is not full -- there is no committed
         block to key on yet.
         """
-        if not self.enable_block_reuse:
+        if not self._reuse_enabled_for(req):
             return None
         tokens = self._context_reuse_tokens(req)
         # Length test rather than truthiness: on the C++ backend this is the
@@ -12809,6 +12753,8 @@ class KVCacheManagerV2(BaseResourceManager):
         # Prefetch holds storage without claiming a request's retention interval.
         success = True
         for req in requests:
+            if is_unkeyed_request(req):
+                continue
             tokens = self._context_reuse_tokens(req)
             # Use the same salt derivation as _create_kv_cache so the transient
             # cache hits the same radix-tree blocks.

@@ -307,8 +307,10 @@ def test_native_image_encoder_without_hf_configuration_can_export_decode_state()
     restored.multimodal_params.release_handles()
 
 
-@pytest.mark.parametrize("field", ["hash_width", "hash_type", "run_bounds", "position_bounds"])
-def test_prepared_decode_rejects_invalid_multimodal_layout(field):
+@pytest.mark.parametrize(
+    "field", ["hash_width", "no_hash", "hash_type", "run_bounds", "position_bounds"]
+)
+def test_prepared_decode_checks_multimodal_layout(field):
     llm, request, capture, _ = _fixture()
     payload = json.loads(_decode_preparation(request, llm, capture))
     identity = {
@@ -318,6 +320,8 @@ def test_prepared_decode_rejects_invalid_multimodal_layout(field):
     }
     if field == "hash_width":
         identity["multimodal_hashes"] = [[1] * 7]
+    elif field == "no_hash":
+        del identity["multimodal_hashes"]
     elif field == "hash_type":
         identity["multimodal_hashes"] = [["invalid"] * 8]
     elif field == "position_bounds":
@@ -330,6 +334,18 @@ def test_prepared_decode_rejects_invalid_multimodal_layout(field):
         )
     payload["multimodal_input"] = identity
     _handoff(request, payload)
+    if field in ("hash_width", "no_hash"):
+        restored = _prepared_decode_from_request(request, llm)
+        assert restored is not None and restored.multimodal_params is not None
+        try:
+            occurrence = restored.multimodal_params.multimodal_input
+            assert occurrence is not None
+            assert occurrence.multimodal_hashes == identity.get("multimodal_hashes", [])
+            assert occurrence.multimodal_positions == [1] and occurrence.multimodal_lengths == [2]
+            assert occurrence.multimodal_item_run_cu_offsets is None
+        finally:
+            restored.multimodal_params.release_handles()
+        return
     with pytest.raises(ValueError):
         _prepared_decode_from_request(request, llm)
 

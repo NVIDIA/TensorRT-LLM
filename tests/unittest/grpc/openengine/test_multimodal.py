@@ -44,7 +44,7 @@ from tensorrt_llm.grpc.openengine.errors import UnsupportedFeatureError  # noqa:
 from tensorrt_llm.grpc.openengine.servicer import OpenEngineInferenceServicer  # noqa: E402
 from tensorrt_llm.inputs import media_io  # noqa: E402
 from tensorrt_llm.inputs.media_io import MediaFetchError  # noqa: E402
-from tensorrt_llm.inputs.multimodal import MultimodalInput, MultimodalParams  # noqa: E402
+from tensorrt_llm.inputs.multimodal import MultimodalParams  # noqa: E402
 from tensorrt_llm.inputs.multimodal_data import AudioData, ImageData, VideoData  # noqa: E402
 from tensorrt_llm.inputs.registry import (  # noqa: E402
     MULTIMODAL_PLACEHOLDER_REGISTRY,
@@ -455,8 +455,7 @@ async def test_decode_uses_context_prompt_without_loading_media(image_llm, monke
         model="image-model", request_id="decode", prompt="<image_1>"
     )
     request.media.add(modality=generation_pb2.MODALITY_IMAGE, url="https://example.invalid/expired")
-    # Non-Qwen processors record decode preparation only for media with an item identity.
-    prepared = PreprocessedInputs([1, 2, 3], MultimodalParams(MultimodalInput([[1] * 8], [1], [1])))
+    prepared = PreprocessedInputs([1, 2, 3], MultimodalParams())
     payload = _decode_preparation(request, llm, {}, prepared)
     # Without decode positions, an older decode worker loads the media instead.
     assert json.loads(payload)["version"] == 2
@@ -475,9 +474,7 @@ async def test_decode_uses_context_prompt_without_loading_media(image_llm, monke
     assert responses[-1].HasField("finished")
     restored = llm.generate_kwargs["inputs"]
     assert restored.prompt_token_ids == prepared.prompt_token_ids
-    assert (
-        restored.multimodal_params.multimodal_input == prepared.multimodal_params.multimodal_input
-    )
+    assert restored.multimodal_params.multimodal_input is None
 
 
 @pytest.mark.asyncio

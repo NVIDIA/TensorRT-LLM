@@ -51,8 +51,7 @@ from .._startup_errors import (classify_startup_error, log_startup_error,
 from .._utils import nvtx_range_debug
 from ..bindings import steady_clock_now
 from ..conversation_params import ConversationParams
-from ..disaggregated_params import (DisaggregatedParams,
-                                    unshared_multimodal_hashes)
+from ..disaggregated_params import DisaggregatedParams
 from ..executor import (DetokenizedGenerationResultBase, GenerationExecutor,
                         GenerationResult, IterationResult, LoRARequest,
                         PostprocWorkerConfig, PromptAdapterRequest)
@@ -354,30 +353,25 @@ def _bind_context_hashes(
 
     An earlier context worker sends its item hashes with, at most, the item
     positions and lengths. They key the spans and runs decode found when both
-    workers count the same items at the same spans. Otherwise a random digest
-    keeps the media out of shared KV reuse: on decode's spans when the context
-    sent none to compare or another number of hashes, and on the handoff's
-    spans when decode found none, since a span without its runs can cover
-    text between them. Without spans on either side nothing is keyed. Spans
-    that differ are rejected, as for a layout.
+    workers count the same items at the same spans. Spans that differ are
+    rejected, as for a layout. Nothing is bound, and the request runs in a
+    private cache scope, when the context sent no spans to compare or another
+    number of hashes, or when decode found no runs: an item span without its
+    runs can cover text between them.
     """
-    spans = handoff if local is None else local
-    if not spans.multimodal_positions:
+    if local is None or not local.multimodal_positions:
         return None
-    if local is not None and _conflicting_mm_field(local, handoff,
-                                                   _MM_SPAN_FIELDS):
+    if _conflicting_mm_field(local, handoff, _MM_SPAN_FIELDS):
         raise ValueError(
             "Multimodal handoff differs from the processed prompt or item runs")
     hashes = handoff.multimodal_hashes
-    num_items = len(spans.multimodal_positions)
-    if (local is None or handoff.multimodal_positions is None
-            or len(hashes) != num_items):
-        hashes = unshared_multimodal_hashes(num_items)
-    return MultimodalInput(multimodal_hashes=copy.deepcopy(hashes),
-                           **{
-                               name: getattr(spans, name, None)
-                               for name in _MM_TOKEN_LAYOUT_FIELDS
-                           })
+    if (handoff.multimodal_positions is None
+            or len(hashes) != len(local.multimodal_positions)):
+        return None
+    return MultimodalInput(
+        multimodal_hashes=copy.deepcopy(hashes),
+        **{name: getattr(local, name)
+           for name in _MM_TOKEN_LAYOUT_FIELDS})
 
 
 TORCH_LLM_DOCSTRING = TORCH_LLMARGS_EXPLICIT_DOCSTRING + """
@@ -968,7 +962,8 @@ class BaseLLM:
                 Scheduling parameters. Defaults to None.
             conversation_params (tensorrt_llm.conversation_params.ConversationParams, List[tensorrt_llm.conversation_params.ConversationParams], optional):
                 Conversation parameters. Defaults to None.
-            cache_salt (str, Sequence[str], optional): If specified, KV cache will be salted with the provided string to limit the kv cache reuse to the requests with the same string. Defaults to None.
+            cache_salt (str, Sequence[str], optional): Limits shared KV block reuse to requests with the same salt. Defaults to None.
+                If any media item lacks a digest or exact prompt token runs, the submission uses a private salt even when a salt is supplied.
             priority (float, List[float]): The scheduling priority for the request(s), in the range [0, 1]. Higher values indicate higher priority. Defaults to 0.5.
             kv_hints (tensorrt_llm.kv_hints.protocol.KvHintsInput, List[Optional[tensorrt_llm.kv_hints.protocol.KvHintsInput]], optional): Prototype typed or raw JSON KV hint metadata. A scalar repeats the same envelope and message_id for every prompt; an aligned list supplies per-prompt hints. Unknown versions, oversized envelopes and malformed hints are ignored at admission. Transporting hints does not execute actions. Defaults to None.
 
@@ -1070,7 +1065,8 @@ class BaseLLM:
             trace_headers (Mapping[str, str], optional): Trace headers. Defaults to None.
             scheduling_params (tensorrt_llm.scheduling_params.SchedulingParams, optional): Scheduling parameters. Defaults to None.
             conversation_params (tensorrt_llm.conversation_params.ConversationParams, optional): Conversation parameters. Defaults to None.
-            cache_salt (str, optional): If specified, KV cache will be salted with the provided string to limit the kv cache reuse to the requests with the same string. Defaults to None.
+            cache_salt (str, optional): Limits shared KV block reuse to requests with the same salt. Defaults to None.
+                If any media item lacks a digest or exact prompt token runs, the submission uses a private salt even when a salt is supplied.
             priority (float): The scheduling priority for the request, in the range [0, 1]. Higher values indicate higher priority. Defaults to 0.5.
             kv_hints (tensorrt_llm.kv_hints.protocol.KvHintsInput, optional): Prototype typed or raw JSON KV hint metadata from a trusted caller. Unknown versions, oversized envelopes and malformed hints are ignored at admission. Payloads are transported without executing actions or selecting a source. Defaults to None.
 
@@ -1141,6 +1137,19 @@ class BaseLLM:
                 "prompt_embeds of a generation-only request must match "
                 "the context request's.")
 
+        if (disaggregated_params is not None and is_gen_only
+                and disaggregated_params.multimodal_positions is None
+                and disaggregated_params.multimodal_input_layout is None
+                and multimodal_params is not None
+                and multimodal_params.multimodal_input is None and
+                not _multimodal_params_have_encoder_features(multimodal_params)
+            ):
+            # A decode handoff can retain only expanded tokens after dropping local media.
+            # A handoff with a layout is marked below.
+            disaggregated_params = replace(disaggregated_params,
+                                           multimodal_positions=[],
+                                           multimodal_lengths=[])
+
         if (is_gen_only and disaggregated_params is not None
                 and disaggregated_params.multimodal_embedding_handles is None
                 and
@@ -1148,6 +1157,16 @@ class BaseLLM:
              or disaggregated_params.multimodal_input_layout is not None)):
             # Preprocessing checked the context handoff and bound what decode
             # needs into multimodal_params, so the worker gets neither field.
+            # When it bound no identity, empty spans keep the media marked.
+            layout = disaggregated_params.multimodal_input_layout
+            if (disaggregated_params.multimodal_positions is None
+                    and (multimodal_params is None
+                         or multimodal_params.multimodal_input is None) and
+                (disaggregated_params.multimodal_hashes
+                 or layout is not None and layout.multimodal_positions)):
+                disaggregated_params = replace(disaggregated_params,
+                                               multimodal_positions=[],
+                                               multimodal_lengths=[])
             disaggregated_params = replace(disaggregated_params,
                                            multimodal_hashes=None,
                                            multimodal_input_layout=None)
@@ -1509,8 +1528,8 @@ class BaseLLM:
                 f"Context mRoPE shape {decode_mrope_shape} does not match "
                 f"decode prompt length {len(prompt_token_ids)}")
         if raw_media and layout is None and restore_mrope:
-            # The context handles already describe the transferred KV, so
-            # decode keeps only the item identity it computed.
+            # The context handles already describe the transferred KV. Decode
+            # keeps the item spans it computed to check the context's against.
             local_input = (multimodal_params.multimodal_input
                            if multimodal_params is not None else None)
             multimodal_params = (MultimodalParams(
@@ -1543,8 +1562,8 @@ class BaseLLM:
         local_input = None
         if rebinds and multimodal_params is not None:
             # Only the context worker can identify the media represented by
-            # transferred KV. Without context hashes, decode keeps the item
-            # identity it computed or received.
+            # transferred KV. The identity decode computed or received only
+            # checks the spans of the context's hashes.
             local_input = multimodal_params.multimodal_input
             assert multimodal_params.multimodal_data is not None
             mrope = multimodal_params.multimodal_data.get("mrope_config")
@@ -1558,7 +1577,6 @@ class BaseLLM:
                         if key != "mrope_config" or value != mrope
                     })
             multimodal_params = MultimodalParams(
-                multimodal_input=None if context_hashes else local_input,
                 multimodal_data={"mrope_config": mrope} if mrope else {})
         if disaggregated_params is not None and layout is not None:
             mm_input = multimodal_params.multimodal_input if multimodal_params else None

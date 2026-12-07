@@ -157,7 +157,7 @@ def _stub_response() -> ChatCompletionResponse:
 
 
 @pytest.fixture
-def route_client(tmp_path):
+def route_client(tmp_path, request):
     """`openai_chat` on a bare app, with everything past prompt-building cut.
 
     The engine is a stub behind the real server constructor, so the handler
@@ -167,10 +167,15 @@ def route_client(tmp_path):
 
     def generate_async(*, inputs, **kwargs):
         captured["inputs"] = inputs
+        captured["cache_salt"] = kwargs.get("cache_salt")
+        captured["disaggregated_params"] = kwargs.get("disaggregated_params")
         return SimpleNamespace(request_id=1, prompt_token_ids=RELAYED_TOKEN_IDS, finished=True)
 
     server = make_stub_openai_server(tmp_path, MODEL, _StubModelConfig(), generate_async)
     server.generator.args.cache_transceiver_config = CacheTransceiverConfig(backend="DEFAULT")
+    args = server.generator.args
+    assert isinstance(args, SimpleNamespace)
+    args.kv_cache_config = SimpleNamespace(enable_block_reuse=getattr(request, "param", False))
     server.await_disconnected = AsyncMock()
     server._create_chat_response = AsyncMock(return_value=_stub_response())
 
@@ -202,6 +207,27 @@ def test_generation_only_drops_relayed_media(route_client, media_kind):
     assert "multi_modal_data" not in prompt
     assert "multi_modal_embeddings" not in prompt
     assert "mm_item_order" not in prompt
+
+
+@pytest.mark.parametrize("route_client", [True], indirect=True)
+def test_generation_only_isolates_relayed_media_without_a_context_identity(route_client):
+    client, captured = route_client
+    body = _chat_body("image_url", {"request_type": "generation_only"})
+    body["messages"][0]["content"][1] = _unreadable_image_part()
+    body["cache_salt"] = "tenant"
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 200, response.text
+    assert captured["inputs"]["prompt_token_ids"] == RELAYED_TOKEN_IDS
+    assert "multi_modal_data" not in captured["inputs"]
+    assert captured["cache_salt"] == "tenant"
+    assert captured["disaggregated_params"].multimodal_positions == []
+    assert captured["disaggregated_params"].multimodal_lengths == []
+
+    body["messages"][0]["content"] = "Continue."
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 200, response.text
+    assert captured["cache_salt"] == "tenant"
+    assert captured["disaggregated_params"].multimodal_positions is None
 
 
 def test_generation_only_never_loads_relayed_media(route_client):

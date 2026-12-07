@@ -273,8 +273,12 @@ def _encoder_output_params(
     hashes: list[list[int]] | None,
     mrope: dict[str, dict],
 ) -> DisaggregatedParams:
-    """Apply native hash validation and the missing-hash fallback to a handoff."""
+    """Apply native hash validation to a handoff."""
     try:
+        # Native block keys use eight int32 words per item.
+        assert hashes is None or all(len(digest) == 8 for digest in hashes), (
+            "mm_hash must be a list of 8 integers"
+        )
         return replace(
             params,
             multimodal_embedding_handles=handles,
@@ -299,7 +303,7 @@ def _validate_handoff_metadata(metadata: Any) -> int:
         raise ValueError("invalid encoder embedding layout")
     if "hashes" not in metadata:
         raise ValueError("missing encoder handoff hashes")
-    # Reuse the native hash contract, retaining None's missing-hash fallback.
+    # Reuse the native hash contract. Without hashes, prefill uses a private cache scope.
     if metadata["hashes"] is not None:
         _encoder_output_params(DisaggregatedParams(), [{}] * len(layouts), metadata["hashes"], {})
     return len(layouts)

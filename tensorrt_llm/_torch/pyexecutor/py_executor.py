@@ -10678,7 +10678,8 @@ class PyExecutor:
 
         _validate_connector_admission(
             getattr(self, "kv_connector_manager", None), request)
-        if getattr(request, "multimodal_hashes", None) is not None:
+        if (getattr(request, "multimodal_hashes", None) is not None
+                or llm_request.is_unkeyed_request(request)):
             # A Helix generation rank holds a prompt slice; runs use full-prompt positions.
             llm_request._check_mm_identity(request, request.total_input_len_cp)
         if getattr(self.model_engine, "_dspark_confidence_enabled", False):

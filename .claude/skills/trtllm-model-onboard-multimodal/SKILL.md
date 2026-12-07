@@ -62,8 +62,8 @@ the implementation steps below.
 [3] Worker fan-out  (TP / PP / CP)
     Each worker rebuilds local tensor views via to_tensor("multimodal_data").
     multimodal_input (hashes / positions / lengths) is forwarded to the C++
-    executor to drive KV-cache hash matching, then cleared from the request's
-    Params. Persistent encoder caching reconstructs it lazily when needed.
+    executor to drive KV-cache hash matching. The request's Params keep it
+    until the request ends, and the encoder cache keys items by its digests.
     Live encoder_state cache references and CUDA events stay in the executor.
 
 [4] Per-iteration staging  (model engine)

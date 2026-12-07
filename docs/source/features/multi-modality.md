@@ -80,6 +80,9 @@ a digest of its source file in `raw_bytes_hash`, and its cache key uses
 that digest and the sampling metadata instead of the frames. Set
 `raw_bytes_hash` to `None` after editing the frames.
 
+See [multimodal KV cache identity](kvcache.md#multimodal-uuid-support-for-cache-identification)
+for the cache behavior when item hashes or token runs are unavailable.
+
 ## Optimizations
 
 TensorRT LLM incorporates some key optimizations to enhance the performance of multimodal inference:

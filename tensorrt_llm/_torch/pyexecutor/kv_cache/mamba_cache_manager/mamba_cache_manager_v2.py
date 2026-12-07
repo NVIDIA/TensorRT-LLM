@@ -50,7 +50,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import ByHead, PageTableSpec, Sectioned
 from tensorrt_llm._torch.pyexecutor.kv_cache_stats import KVCacheV2IterationStatsReport
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, is_unkeyed_request
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     BaseResourceManager,
     CacheTypeCpp,
@@ -1718,7 +1718,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             # geometry. Commit on the base class's block cadence instead.
             return super().try_commit_blocks(request)
         should_block_reuse = (
-            self.enable_block_reuse and not self.is_draft and not request.is_dummy_request
+            self._reuse_enabled_for(request) and not self.is_draft and not request.is_dummy_request
         )
         if not should_block_reuse:
             return
@@ -1782,7 +1782,9 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 continue
 
             should_block_reuse = (
-                self.enable_block_reuse and not self.is_draft and not request.is_dummy_request
+                self._reuse_enabled_for(request)
+                and not self.is_draft
+                and not request.is_dummy_request
             )
             is_all_reusable = self.block_reuse_policy == BlockReusePolicy.ALL_REUSABLE
             is_snapshot_boundary = (
@@ -1840,14 +1842,15 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     @override
     def prepare_expect_snapshot_points(self, requests: List[LlmRequest]) -> None:
         super().prepare_expect_snapshot_points(requests)
-        for request in requests:
-            self._align_snapshot_points(request)
         block_reuse_config = self.kv_cache_config.block_reuse_config
-        if self.enable_block_reuse and block_reuse_config.enable_branch_snapshot:
-            for request in requests:
+        for request in requests:
+            if is_unkeyed_request(request):
+                request.expect_snapshot_points = []
+                continue
+            self._align_snapshot_points(request)
+            if self.enable_block_reuse and block_reuse_config.enable_branch_snapshot:
                 self._apply_branch_snapshot_point(request)
-        if self.enable_block_reuse and self._waiter_snapshot_points:
-            for request in requests:
+            if self.enable_block_reuse and self._waiter_snapshot_points:
                 self._merge_waiter_snapshot_points(request)
 
     @override

@@ -1018,10 +1018,10 @@ def test_embedding_bias_rejection_is_per_request(bad_id: int) -> None:
 
 def test_admission_checks_media_identity_of_each_request() -> None:
     from tensorrt_llm._torch.pyexecutor.llm_request import executor_request_to_llm_request
-    from tensorrt_llm.bindings.executor import MultimodalInput, Request
+    from tensorrt_llm.bindings.executor import Request
     from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
 
-    def decode(request_id, identity=None, **handoff):
+    def decode(request_id, **handoff):
         params = DisaggregatedParams(
             request_type="generation_only",
             ctx_request_id=request_id,
@@ -1034,8 +1034,6 @@ def test_admission_checks_media_identity_of_each_request() -> None:
             type=params.get_request_type(),
             context_phase_params=params.get_context_phase_params(),
         )
-        if identity is not None:
-            native.multimodal_input = identity
         envelope = ExecutorRequest.adapt(native)
         envelope.inputs.disaggregated_params = params
         envelope.inputs.multimodal_data = {}
@@ -1064,18 +1062,20 @@ def test_admission_checks_media_identity_of_each_request() -> None:
     missing = request(2, py_multimodal_data={"multimodal_embedding": [{"tensor_size": (2, 4)}]})
     generation_only = LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
     gen = decode(3, multimodal_positions=[1], multimodal_lengths=[2])
-    # Without digests the empty payload still marks media for KV sharing.
-    assert gen.py_multimodal_data == {}
-    assert decode(11, MultimodalInput([[1] * 8], [1], [2])).py_multimodal_data is None
+    assert gen.py_multimodal_data is None
     wrong_runs = request(
         4,
         py_multimodal_data={"multimodal_embed_mask_cumsum": mask},
         **{**record, "multimodal_run_positions": [1, 2]},
     )
+    mrope = decode(5, mrope_position_ids_handle={"tensor_size": (3, 5)})
     prepared = request(6, py_multimodal_data={"image": {"pixel_values": torch.zeros(1)}}, **record)
-    keyed_conflict = request(13, **record)
-    keyed_conflict.py_disaggregated_params = DisaggregatedParams(
+    conflicting = request(7, **{**record, "multimodal_run_lengths": None})
+    conflicting.py_disaggregated_params = DisaggregatedParams(
         request_type="generation_only", multimodal_hashes=[[2] * 8]
+    )
+    keyed_conflict = request(
+        13, py_disaggregated_params=conflicting.py_disaggregated_params, **record
     )
     framing = {
         "special_token_offsets": [0],
@@ -1091,6 +1091,28 @@ def test_admission_checks_media_identity_of_each_request() -> None:
         },
     )
     missing_runs = request(10, **{**record, "multimodal_run_lengths": None})
+    positions_only = request(11, llm_request_type=generation_only, multimodal_positions=[0])
+    mask_only = request(
+        12,
+        llm_request_type=generation_only,
+        py_multimodal_data={"multimodal_embed_mask_cumsum": mask},
+    )
+    # Native requests keep only eight-word digests; admission checks the short ones set aside.
+    short = {**record, "multimodal_hashes": [[1, 2, 3, 4]]}
+    short_match = request(
+        14,
+        py_disaggregated_params=DisaggregatedParams(
+            request_type="generation_only", multimodal_hashes=[[1, 2, 3, 4]]
+        ),
+        **short,
+    )
+    short_conflict = request(
+        15,
+        py_disaggregated_params=DisaggregatedParams(
+            request_type="generation_only", multimodal_hashes=[[9] * 4]
+        ),
+        **short,
+    )
     # One item that ends past the 5-token prompt, with and without runs.
     one_run = {"multimodal_item_run_cu_offsets": [0, 1], "multimodal_run_lengths": [2]}
     past_prompt = request(
@@ -1138,11 +1160,17 @@ def test_admission_checks_media_identity_of_each_request() -> None:
         missing,
         gen,
         wrong_runs,
+        mrope,
         prepared,
+        conflicting,
         keyed_conflict,
         framed,
         text,
         missing_runs,
+        positions_only,
+        mask_only,
+        short_match,
+        short_conflict,
         past_prompt,
         in_prompt,
         legacy,
@@ -1159,8 +1187,10 @@ def test_admission_checks_media_identity_of_each_request() -> None:
     errors = {call.kwargs["requests"][0].request_id: call.args[0] for call in calls}
     rejected = [
         wrong_runs,
+        conflicting,
         keyed_conflict,
         missing_runs,
+        short_conflict,
         past_prompt,
         legacy,
         span_gap,
@@ -1172,18 +1202,24 @@ def test_admission_checks_media_identity_of_each_request() -> None:
         {"requests": [req], "charge_budget": False} for req in rejected
     ]
     assert all("embedding slots" in errors[req.request_id] for req in (wrong_runs, span_gap))
-    assert "multimodal_hashes" in errors[keyed_conflict.request_id]
+    for req in (conflicting, keyed_conflict, short_conflict):
+        assert "multimodal_hashes" in errors[req.request_id]
     assert all(
         "multimodal_item_run_cu_offsets" in errors[req.request_id]
         for req in (span_sparse_layout, sparse_span_layout)
     )
     assert "provided together" in errors[missing_runs.request_id]
     assert all("within the prompt" in errors[req.request_id] for req in (past_prompt, legacy))
+    private = [missing, gen, mrope, positions_only, mask_only, short_match, span_ok]
+    salts = {req.cache_salt for req in private}
+    assert len(salts) == len(private) and None not in salts
+    assert all(req.cache_salt is None for req in (sparse, prepared, framed, text, in_prompt))
 
 
 def test_helix_generation_ranks_admit_full_prompt_media_runs() -> None:
+    from tensorrt_llm._torch.pyexecutor.llm_request import is_unkeyed_request
     from tensorrt_llm._torch.pyexecutor.request_utils import merge_helix_requests
-    from tensorrt_llm.bindings.executor import MultimodalInput, Request
+    from tensorrt_llm.bindings.executor import Request
     from tensorrt_llm.bindings.executor import SamplingConfig as NativeSamplingConfig
     from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
 
@@ -1209,8 +1245,6 @@ def test_helix_generation_ranks_admit_full_prompt_media_runs() -> None:
         type=params.get_request_type(),
         context_phase_params=params.get_context_phase_params(),
     )
-    # Decode binds the context's item identity to the full prompt.
-    native.multimodal_input = MultimodalInput([[1] * 8], [10], [4], None, [0, 1], [10], [4])
     envelope = ExecutorRequest.adapt(native)
     envelope.inputs.disaggregated_params = params
     item = RequestQueueItem(1, envelope, child_req_ids=[2])
@@ -1225,11 +1259,7 @@ def test_helix_generation_ranks_admit_full_prompt_media_runs() -> None:
             exclude_last_generation_logits=False,
         )
         assert len(requests) == 2
-        assert all(req.multimodal_hashes == [[1] * 8] for req in requests)
-        assert all(
-            req.multimodal_run_positions == [10] and req.multimodal_run_lengths == [4]
-            for req in requests
-        )
+        assert all(is_unkeyed_request(req) for req in requests)
         assert all(req.total_input_len_cp == len(tokens) for req in requests)
         executor = _make_admission_executor(None, requests)
         assert PyExecutor._fetch_and_activate_new_requests(executor) == requests

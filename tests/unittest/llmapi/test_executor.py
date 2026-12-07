@@ -413,15 +413,17 @@ def test_decode_checks_expanded_prompt_against_context_mrope(prompt):
             llm._preprocess(raw, SamplingParams(), handoff)
 
 
-def test_decode_keeps_its_identity_without_context_hashes():
+def test_decode_cannot_bind_a_local_identity_to_an_unkeyed_handoff():
     from dataclasses import replace
 
     import torch
 
     from tensorrt_llm._torch.pyexecutor.llm_request import (LlmResponse,
-                                                            LlmResult)
+                                                            LlmResult,
+                                                            _check_mm_identity)
     from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
-    from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
+    from tensorrt_llm.inputs.multimodal import (_MM_TOKEN_LAYOUT_FIELDS,
+                                                MultimodalInputLayout)
     from tensorrt_llm.llmapi.llm import (BaseLLM, PreprocessedInputs,
                                          RequestOutput)
 
@@ -447,10 +449,11 @@ def test_decode_keeps_its_identity_without_context_hashes():
                                                                    None, None)
     py_result = SimpleNamespace(**dict.fromkeys(LlmResult.py_result_properties))
     wrapped = LlmResult(response.result, py_result, is_final=True)
+    wrapped.unkeyed_request = True
     context._handle_response(LlmResponse(42, result=wrapped, client_id=42))
     params = context.outputs[0].disaggregated_params
     assert params is not None
-    assert params.multimodal_hashes is None and params.multimodal_positions is None
+    assert params.multimodal_positions == [] and params.multimodal_lengths == []
     params = replace(params, request_type="generation_only")
     ids = [1, 7, 2]
     local = PreprocessedInputs(
@@ -467,19 +470,28 @@ def test_decode_keeps_its_identity_without_context_hashes():
         for handoff in (params,
                         replace(params,
                                 multimodal_positions=[1],
-                                multimodal_lengths=[1])):
+                                multimodal_lengths=[1]),
+                        replace(params,
+                                multimodal_positions=None,
+                                multimodal_lengths=None,
+                                multimodal_input_layout=layout)):
             llm.generate_async(local,
                                sampling,
                                disaggregated_params=handoff,
                                cache_salt="tenant")
     calls = llm._executor.generate_async.call_args_list
-    for call, positions in zip(calls, (None, [1]), strict=True):
-        # Without context hashes, decode keeps the identity it received.
-        sent = call.kwargs["multimodal_params"].multimodal_input
-        assert sent is not None and sent.multimodal_hashes == [[9] * 8]
+    for call, positions in zip(calls, ([], [1], []), strict=True):
+        assert call.kwargs["multimodal_params"].multimodal_input is None
         assert call.kwargs[
             "disaggregated_params"].multimodal_positions == positions
         assert call.kwargs["cache_salt"] == "tenant"
+    # The layout is not sent on, so admission finds no span conflict.
+    _check_mm_identity(
+        SimpleNamespace(
+            multimodal_hashes=None,
+            py_disaggregated_params=calls[-1].kwargs["disaggregated_params"],
+            py_multimodal_data=None,
+            **dict.fromkeys(_MM_TOKEN_LAYOUT_FIELDS)), len(ids))
     assert local.multimodal_params is not None
     assert local.multimodal_params.multimodal_input is not None
     assert local.multimodal_params.multimodal_input.multimodal_hashes == [[9] *
@@ -590,11 +602,11 @@ def test_generation_only_submits_no_context_identity_fields(decode_reuse):
 def test_decode_binds_context_hashes_without_a_layout():
     from dataclasses import replace
 
-    import numpy as np
-
+    from tensorrt_llm._torch.pyexecutor import llm_request
     from tensorrt_llm.llmapi.llm import (BaseLLM, PreprocessedInputs,
                                          RequestOutput)
 
+    gen_only = llm_request.LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
     llm = object.__new__(BaseLLM)
     llm.shutdown = Mock()
     llm._encode_only = False
@@ -635,43 +647,38 @@ def test_decode_binds_context_hashes_without_a_layout():
         with patch.object(RequestOutput, "_from_generation_result"):
             llm.generate_async(inputs, sampling, disaggregated_params=params)
         call = llm._executor.generate_async.call_args
-        assert call.kwargs["disaggregated_params"].multimodal_hashes is None
+        sent = call.kwargs["disaggregated_params"]
+        assert sent.multimodal_hashes is None
         media = call.kwargs["multimodal_params"]
-        return media.multimodal_input if media is not None else None
+        if media is not None and media.multimodal_input is not None:
+            return media.multimodal_input
+        # Admission gives the request without an identity a private scope.
+        assert llm_request._missing_mm_identity(
+            {"llm_request_type": gen_only},
+            media.multimodal_data if media is not None else {}, sent)
+        return sent.multimodal_positions
 
     # The worker gets the context hashes on the prepared spans and runs.
     bound = submit(handoff)
-    assert bound is not None and bound.multimodal_hashes == context
+    assert bound.multimodal_hashes == context
     assert {name: getattr(bound, name) for name in spans} == spans
-    # Without context spans the order of its hashes is unknown, so a random
-    # digest keeps the media out of shared KV reuse.
+    # Without context spans the order of its hashes is unknown, and another
+    # number of hashes names other items: nothing is bound.
     unverified = replace(handoff,
                          multimodal_positions=None,
                          multimodal_lengths=None)
-    # An application that seeds NumPy does not repeat the digest.
-    np.random.seed(0)
-    first = submit(unverified)
-    np.random.seed(0)
-    second = submit(unverified)
-    assert first.multimodal_run_positions == [1, 3, 5]
-    assert first.multimodal_hashes != second.multimodal_hashes
-    assert not any(digest in local + context
-                   for digest in first.multimodal_hashes)
+    assert submit(unverified) == []
+    assert submit(replace(handoff, multimodal_hashes=context[:1])) == [1, 5]
     # Token ids alone have no runs, and the first item's span would cover the
-    # text between its runs, so the handoff's spans carry a random digest too.
-    first, second = (submit(handoff, prepared=False) for _ in range(2))
-    assert first.multimodal_positions == [1, 5]
-    assert first.multimodal_run_positions is None
-    assert first.multimodal_hashes != second.multimodal_hashes
-    assert not any(digest in context for digest in first.multimodal_hashes)
-    # Without spans on either side nothing can be keyed.
-    assert submit(unverified, prepared=False) is None
+    # text between its runs.
+    assert submit(handoff, prepared=False) == [1, 5]
+    assert submit(unverified, prepared=False) == []
     # Spans that differ are rejected, with block reuse on or off.
     differing = replace(handoff, multimodal_positions=[1, 4])
     with pytest.raises(ValueError, match="processed prompt"):
         submit(differing)
     llm.args.kv_cache_config.enable_block_reuse = False
-    assert submit(handoff) is None
+    assert submit(handoff) == [1, 5]
     with pytest.raises(ValueError, match="processed prompt"):
         submit(differing)
 

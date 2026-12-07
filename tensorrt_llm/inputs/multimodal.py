@@ -73,6 +73,12 @@ def _conflicting_mm_field(bound: object,
     return None
 
 
+def warn_unkeyed_multimodal_request(reason: str) -> None:
+    logger.warning_once(
+        f"This multimodal request runs without shared KV block reuse: {reason}",
+        key="unkeyed_multimodal_request")
+
+
 class MultimodalItemPartition(NamedTuple):
     """How one processed field maps to multimodal items.
 
@@ -787,32 +793,24 @@ class MultimodalInput:
         if not isinstance(self.multimodal_hashes, list):
             raise TypeError("multimodal_hashes must be a list")
 
-        # Check that hashes are lists of consistent length containing integers
         if not all(isinstance(h, list) for h in self.multimodal_hashes):
             raise TypeError("Each element in multimodal_hashes must be a list")
 
-        # Check consistent length of hash arrays
-        hash_lengths = [len(h) for h in self.multimodal_hashes]
-        if min(hash_lengths) != max(hash_lengths):
-            raise ValueError(
-                f"All hash arrays must have the same length, got lengths: {hash_lengths}"
-            )
-
-        _validate_multimodal_positions_and_lengths(
-            self.multimodal_positions,
-            self.multimodal_lengths,
-            len(self.multimodal_hashes),
-            "multimodal_hashes",
-        )
+        # A producer can supply item geometry even when hashing failed.
+        num_items = len(self.multimodal_hashes or self.multimodal_positions)
+        _validate_multimodal_positions_and_lengths(self.multimodal_positions,
+                                                   self.multimodal_lengths,
+                                                   num_items,
+                                                   "multimodal items")
 
         # Validate multimodal_uuids if provided
         if self.multimodal_uuids is not None:
             if not isinstance(self.multimodal_uuids, list):
                 raise TypeError("multimodal_uuids must be a list")
-            if len(self.multimodal_uuids) != len(self.multimodal_hashes):
+            if len(self.multimodal_uuids) != num_items:
                 raise ValueError(
                     f"multimodal_uuids length ({len(self.multimodal_uuids)}) must match "
-                    f"multimodal_hashes length ({len(self.multimodal_hashes)})")
+                    f"the number of multimodal items ({num_items})")
             for i, uuid in enumerate(self.multimodal_uuids):
                 if uuid is not None and not isinstance(uuid, str):
                     raise TypeError(
@@ -820,7 +818,7 @@ class MultimodalInput:
                     )
 
         _validate_multimodal_runs(
-            len(self.multimodal_hashes),
+            num_items,
             self.multimodal_lengths,
             self.multimodal_item_run_cu_offsets,
             self.multimodal_run_positions,
@@ -1497,6 +1495,7 @@ def int32_to_hexdigest(int32_values: list[int]) -> str:
 # check_mm_embed_cumsum_if_needed gate short-circuits.
 _MM_METADATA_ONLY_KEYS = frozenset({
     "mrope_config",
+    "mm_bidirectional_blocks",
     "multimodal_embed_mask_cumsum",
     "multimodal_embedding_metadata",
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
