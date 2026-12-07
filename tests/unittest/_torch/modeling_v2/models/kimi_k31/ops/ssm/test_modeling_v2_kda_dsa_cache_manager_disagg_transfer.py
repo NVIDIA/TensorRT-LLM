@@ -95,16 +95,22 @@ def _text_config() -> SimpleNamespace:
 
 
 def _manager(tp: int, rank: int, attention_dp: bool, kv_dtype: str) -> KimiK3DSAHybridCacheManager:
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+
     return KimiK3DSAHybridCacheManager(
-        mamba_d_state=_KDA_HEAD_DIM,
-        mamba_d_conv=_KDA_CONV,
-        mamba_num_heads=_KDA_HEADS,
-        mamba_n_groups=_KDA_HEADS,
-        mamba_head_dim=_KDA_HEAD_DIM,
-        mamba_num_layers=2,
-        mamba_layer_mask=_KDA_MASK,
-        mamba_cache_dtype=torch.bfloat16,
-        mamba_ssm_cache_dtype=torch.float32,
+        mamba_params=MambaKVCacheParams(
+            state_size=_KDA_HEAD_DIM,
+            conv_kernel=_KDA_CONV,
+            num_heads=_KDA_HEADS,
+            n_groups=_KDA_HEADS,
+            head_dim=_KDA_HEAD_DIM,
+            mamba_layer_mask=_KDA_MASK,
+            target_full_attention_layer_mask=_MLA_MASK,
+            num_mamba_layers=2,
+            num_draft_layers=0,
+            dtype=torch.bfloat16,
+            mamba_ssm_cache_dtype=torch.float32,
+        ),
         kv_cache_config=KvCacheConfig(
             max_tokens=512,
             enable_block_reuse=False,
@@ -113,7 +119,6 @@ def _manager(tp: int, rank: int, attention_dp: bool, kv_dtype: str) -> KimiK3DSA
             dtype=kv_dtype,
         ),
         kv_cache_type=CacheTypeCpp.SELFKONLY,
-        num_layers=2,
         num_kv_heads=1,
         head_dim=_LATENT_DIM,
         tokens_per_block=_TOKENS_PER_BLOCK,

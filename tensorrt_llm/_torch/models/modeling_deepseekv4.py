@@ -61,6 +61,7 @@ from ..attention.mla import MLA
 from ..custom_ops import router_logit_partials as router_partials
 from ..custom_ops.router_logit_partials import RouterLogitPartials
 from ..custom_ops.torch_custom_ops import router_gemm_autotuned
+from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from ..distributed import (
     AllReduce,
     AllReduceFusionOp,
@@ -1610,10 +1611,15 @@ class DeepseekV4Gate(nn.Module):
         )
 
     def forward(
-        self, hidden_states: torch.Tensor, partials: bool = False
+        self,
+        hidden_states: torch.Tensor,
+        partials: bool = False,
+        defer: bool = True,
     ) -> Union[torch.Tensor, RouterLogitPartials]:
-        """FP32 router logits; with ``partials`` (the caller's MoE routes only in a launch that sums
-        them) mid-size token counts get K-chunk partials instead, without a split-K reduce launch."""
+        """FP32 router logits; with ``partials`` (the caller's MoE routes only in a launch that
+        accepts ``RouterLogitPartials``) mid-size token counts get K-chunk partials and eligible
+        SM103 large batches defer the router GEMM into the fused route+quant kernel when
+        ``defer`` is True and the autotuner is not tuning."""
         if hidden_states.shape[0] == 0:
             # An empty attention-DP peer still joins expert communication, but
             # the router's cuBLAS fallback does not accept an empty GEMM.
@@ -1622,6 +1628,27 @@ class DeepseekV4Gate(nn.Module):
             hidden_states, self.weight, small_m=self.small_m_logit_partials
         ):
             return router_partials.router_logit_partials(hidden_states, self.weight)
+        if (
+            partials
+            and defer
+            and not self.is_hashed
+            and IS_CUTLASS_DSL_AVAILABLE
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and self.weight.dtype == torch.bfloat16
+            and hidden_states.shape[0] >= 8192
+            and torch.cuda.get_device_capability(hidden_states.device) == (10, 3)
+        ):
+            from ..autotuner import AutoTuner
+
+            if not AutoTuner.get().is_tuning_mode:
+                from ..moe.kernels.blackwell.dsv4_fused_router_quant import (
+                    DeferredRouterGemm,
+                    supports_fused_router_quant,
+                )
+
+                if supports_fused_router_quant(hidden_states, self.weight):
+                    return DeferredRouterGemm(hidden_states, self.weight)
         return router_gemm_autotuned(hidden_states, self.weight)
 
     def load_weights(self, weights: List[Dict]):
@@ -1914,7 +1941,8 @@ class DeepseekV4MoE(nn.Module):
         # The fused shared FC1/activation/FC2 kernel comes with the routed MegaMoE
         # backend; ask that backend for the capability instead of naming a concrete
         # implementation here. Per-layer dynamic EPLB is not a condition, but the
-        # kernel runs only in eager mode, which that load balancer requires.
+        # kernel runs only without decode CUDA graphs, as that load balancer
+        # requires; breakable prefill graphs (planner halo_r) capture it.
         use_fused_fc12 = (
             self._shared_fc12_backend_supported(rebalance_backend)
             and is_sm_100f()
@@ -2151,7 +2179,11 @@ class DeepseekV4MoE(nn.Module):
             and takes_partials is not None
             and takes_partials(routing_aux=image_mask)
         ):
-            router_logits = self.gate(hidden_states, partials=True)
+            router_logits = self.gate(
+                hidden_states,
+                partials=True,
+                defer=moe_hooks is None or moe_hooks.post_routing is None,
+            )
         else:
             router_logits = self.gate(hidden_states)
         if moe_hooks is not None and isinstance(
@@ -2261,7 +2293,7 @@ class DeepseekV4MoE(nn.Module):
             return shared_output + routed_output
 
         # With per-layer dynamic EPLB, the route runs the shared experts after
-        # MAIN has enqueued both HALO-Q and the TMA copy on the high-priority
+        # MAIN has enqueued the replica planner and its copy on the high-priority
         # copy stream, so they overlap planning and the helper-weight copy.
         # Every rank installs the same function.
         if (
@@ -3570,6 +3602,11 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
     model_cls = DeepseekV4Model
     logits_processor_cls = DeepseekV4LogitsProcessor
     weight_loader_cls = DeepseekV4WeightLoader
+
+    @classmethod
+    def supports_ragged_verification(cls, model_config: ModelConfig[PretrainedConfig]) -> bool:
+        """Validated with the DSpark draft embedded in the target checkpoint."""
+        return bool(getattr(model_config.spec_config, "draft_is_embedded_in_target", False))
 
     @property
     def runtime_hooks(self) -> RuntimeHooks:
