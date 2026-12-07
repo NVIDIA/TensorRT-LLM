@@ -147,6 +147,24 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default/test_glm53_flash_default_text_only.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default_mtp_fused/test_glm53_flash_default_mtp_fused_uncertified_generic_calls.py
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_100__default_mtp_fused/test_glm53_flash_default_mtp_fused_text_only.py
+  # Qwen3.8-27B routing, checkpoint mapping, state-pool geometry, cache manager and admission hook
+  # use synthetic configs and tensors on the CPU.
+  - unittest/_torch/modeling_v2/models/qwen3_5/test_routing.py
+  - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_weights.py
+  - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_state_pool.py
+  - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_cache_manager.py
+  - unittest/_torch/modeling_v2/models/qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1/test_modeling_v2_validate_request.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_routing.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_image_input.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_prefill_cuda_graph.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_engram_hash.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_swa_tables.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_launch.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/test_modeling_v2_deepseek_v41_step_hooks.py
+  # DeepSeek-V4.1-Flash dep (8 and 32 ranks) MegaMoE build-time decisions (slots, ladder, placement, refusals): synthetic engine configs.
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_config.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram/engram_table/test_modeling_v2_engram_node_share.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_nvfp4_fc1_scale_fold.py
   - unittest/_torch/pyexecutor
   - unittest/_torch/modules/kimi_kda/test_kimi_kda_bcg_init.py
   - unittest/_torch/moe/test_moe_graph_padding.py
@@ -331,10 +349,6 @@ l0_cpu:
   - unittest/_torch/visual_gen/test_ltx23_pipeline_config.py
   - unittest/_torch/visual_gen/test_wan_fp8.py
   - unittest/_torch/visual_gen/test_ltx23_retake_initialization.py
-  - unittest/_torch/visual_gen/test_minimax_h3_pipeline.py
-  - unittest/_torch/visual_gen/test_minimax_h3_vsa.py
-  - unittest/_torch/visual_gen/test_minimax_h3_tiled_vae.py
-  - unittest/_torch/visual_gen/test_minimax_h3_scheduler_packing.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/test_minimax_h3_pipeline.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/test_fasth3_pipeline.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_routing.py
@@ -387,6 +401,9 @@ l0_cpu:
   - unittest/_torch/weight_sharing
   - unittest/api_stability
   - unittest/bindings
+  - unittest/contracts/test_engine_v1_contract.py
+  - unittest/executor/test_zmq_wire.py
+  - unittest/executor/test_zmq_wire_disagg.py
   - unittest/disaggregated
   - unittest/docs/test_llmapi_reference_docs.py
   - unittest/dynamo
@@ -405,6 +422,10 @@ l0_cpu:
   - unittest/executor/test_rpc_worker_mixin.py
   - unittest/executor/test_rpc_response_registration.py
   - unittest/executor/test_sleep_collective_rpc_guards.py
+  - unittest/executor/test_checkpoint_lifecycle.py
+  - unittest/llmapi/test_checkpoint_serving.py
+  - unittest/_torch/pyexecutor/test_executor_request_queue.py
+  - unittest/_torch/pyexecutor/test_checkpoint_control.py
   - unittest/executor/test_shutdown_retry_contracts.py
   - unittest/executor/test_rpc_proxy_submit_order.py
   - unittest/executor/test_stats_serializer.py
@@ -413,6 +434,7 @@ l0_cpu:
   - unittest/executor/test_stop_word_side_output_trim.py
   - unittest/executor/test_stop_word_streaming_text.py
   - unittest/executor/test_ray_stub.py
+  - unittest/executor/test_engine_wire_cpp.py
   - unittest/executor/test_layering.py
   - unittest/executor/test_generation_request_array_prompt.py
   - unittest/executor/test_postproc_worker_request_end.py

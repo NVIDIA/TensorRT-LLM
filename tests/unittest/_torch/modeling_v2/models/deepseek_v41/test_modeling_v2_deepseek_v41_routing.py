@@ -1,0 +1,338 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""DeepSeek-V4.1-Flash target routing, driven by synthetic configs on CPU, as one table of cases.
+
+Each case is a deployment (one of the four shipped layouts: dep2 context role; tep8 moe tp4 x ep2 and dep at 8 or 32
+ranks, generation roles) with a few settings changed, and what routing must do with it: claim the expected target
+(under ``auto`` and ``require``, also with ``modeling_v2`` unset: the targets are on by default), or refuse it
+(``auto`` keeps the built-in model, ``require`` raises naming the criterion). The refusals kept are the settings a
+target would otherwise accept and then compute something other than what the engine computes with them: a layout or
+shape it was not written for, a GPU other than GB300, routed experts that are not NVFP4, a KV cache that is not FP8, a
+MoE backend / load balancer / combine format it does not run, CSA2 options that change the picks, a draft longer than
+the Engram ring, LoRA, and image input with the encoder on.
+"""
+
+import tempfile
+
+import pytest
+import torch
+from transformers import PretrainedConfig
+
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_resolve
+from tensorrt_llm.llmapi.llm_args import (
+    CSA2SparseAttentionConfig,
+    DSparkDecodingConfig,
+    KvCacheConfig,
+    MoeLoadBalancerConfig,
+    MTPDecodingConfig,
+    TorchLlmArgs,
+)
+from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.quantization.mode import QuantAlgo
+
+pytestmark = pytest.mark.cpu_only
+
+_DUMMY_MODEL = "/tmp/dummy_model"
+_DSPARK = DSparkDecodingConfig(max_draft_len=5)
+_DEP2_TARGET = (
+    "models.deepseek_v41.flash_nvfp4__sm_103__dep2.modeling."
+    "ModelingV2DeepseekV41FlashNvfp4Sm103Dep2"
+)
+_TEP8_TARGET = (
+    "models.deepseek_v41.flash_nvfp4__sm_103__tep8_moe_tp4_ep2.modeling."
+    "ModelingV2DeepseekV41FlashNvfp4Sm103Tep8MoeTp4Ep2"
+)
+# One attention-DP generation target serves both worlds.
+_DEP_TARGET = (
+    "models.deepseek_v41.flash_nvfp4__sm_103__dep.modeling.ModelingV2DeepseekV41FlashNvfp4Sm103Dep"
+)
+# layout -> (mapping, its deployment's speculative config, the target that serves it)
+_LAYOUTS = {
+    "dep2": (
+        dict(world_size=2, tp_size=2, enable_attention_dp=True, moe_ep_size=2, moe_tp_size=1),
+        None,
+        _DEP2_TARGET,
+    ),
+    "tep8": (dict(world_size=8, tp_size=8, moe_ep_size=2, moe_tp_size=4), _DSPARK, _TEP8_TARGET),
+    "dep8": (
+        dict(world_size=8, tp_size=8, enable_attention_dp=True, moe_ep_size=8, moe_tp_size=1),
+        _DSPARK,
+        _DEP_TARGET,
+    ),
+    "dep32": (
+        dict(world_size=32, tp_size=32, enable_attention_dp=True, moe_ep_size=32, moe_tp_size=1),
+        _DSPARK,
+        _DEP_TARGET,
+    ),
+}
+_KEEP = object()  # the layout's own speculative config
+
+
+def _qualified(target) -> str:
+    """``models.<family>.<dir>.modeling.<Class>`` for a resolved target class."""
+    return f"{target.__module__.split('.modeling_v2.')[1]}.{target.__name__}"
+
+
+# Routing declines a config without the checkpoint directory it was loaded from (Engram reads its tokenizer there).
+_CHECKPOINT_DIR = tempfile.gettempdir()
+
+
+def _config(overrides=None, composite=False):
+    """The shape DeepSeek-V4.1-Flash-NVFP4's own config.json declares."""
+    fields = dict(
+        architectures=["DeepseekV41ForCausalLM"],
+        num_hidden_layers=40,
+        hidden_size=5120,
+        n_routed_experts=384,
+        q_lora_rank=1280,
+        candidate_source_layer_id=2,
+    )
+    fields.update(overrides or {})
+    if not composite:
+        fields.setdefault("name_or_path", _CHECKPOINT_DIR)
+    text = PretrainedConfig(**fields)
+    if not composite:
+        return text
+    # The released checkpoint carries a vision tower: the text model is nested.
+    return PretrainedConfig(
+        architectures=["DeepseekV41ForConditionalGeneration"],
+        text_config=text,
+        name_or_path=_CHECKPOINT_DIR,
+    )
+
+
+def _vision_config(composite, layers=32):
+    """The checkpoint as the loader builds it with its vision tower (composite or flat)."""
+    vision = PretrainedConfig(num_hidden_layers=layers, hidden_size=1024)
+    if composite:
+        return PretrainedConfig(
+            architectures=["DeepseekV41ForConditionalGeneration"],
+            text_config=_config(),
+            vision_config=vision,
+            image_token_id=129264,
+            name_or_path=_CHECKPOINT_DIR,
+        )
+    return _config(
+        dict(
+            architectures=["DeepseekV41ForConditionalGeneration"],
+            vision_config=vision,
+            image_token_id=129264,
+        )
+    )
+
+
+def _experts(algo=QuantAlgo.NVFP4, group_size=16, layers=range(40)):
+    """The per-layer routed-expert entries ``ModelConfig`` sets from the checkpoint's expert storage."""
+    return {
+        f"model.layers.{i}.mlp.experts": QuantConfig(quant_algo=algo, group_size=group_size)
+        for i in layers
+    }
+
+
+def _case(
+    id,
+    layout,
+    refuse=None,
+    *,
+    target=None,
+    modes=("auto", "require"),
+    mapping=None,
+    spec=_KEEP,
+    pretrained=_config,
+    model=None,
+    args=None,
+    fields=None,
+    env=None,
+    sm=(10, 3),
+    mnnvl=True,
+):
+    """One row of the table. ``refuse``: the message ``require`` raises (``auto`` keeps the built-in model); else
+    routing must claim ``target`` (default: the layout's) under each of ``modes`` (``"off"``: no target)."""
+    return pytest.param(
+        dict(layout=layout, refuse=refuse, target=target, modes=modes, mapping=mapping or {}, spec=spec,
+             pretrained=pretrained, model=model or {}, args=args or {}, fields=fields or {}, env=env or {}, sm=sm,
+             mnnvl=mnnvl),
+        id=id,
+    )  # fmt: skip
+
+
+def _megamoe(**moe):
+    return dict(moe_config={"backend": "MEGAMOE_CUTEDSL", **moe}, max_num_tokens=1280)
+
+
+def _csa2(**fields):
+    return dict(sparse_attention_config=CSA2SparseAttentionConfig(**fields))
+
+
+_GEN_B_BALANCER = {
+    "num_slots": 416,
+    "layer_updates_per_iter": 0,
+    "warmup_placement": dict(
+        count_every_steps=4, decay=0.5, interval_steps=12000, max_migrations=100000, max_moved_fraction=0.1,
+        min_gain=0.01, min_pos=2, min_round_gain=0.5, min_rows=1048576, planner="cost", start_step=0,
+    ),
+}  # fmt: skip
+
+CASES = [
+    # ---- the deployments each target serves --------------------------------------------------------------------
+    _case("dep2", "dep2", modes=("unset", "auto", "require")),
+    _case("tep8-dspark", "tep8", modes=("unset", "auto", "require")),
+    _case("tep8", "tep8", spec=None),
+    _case("dep8-dspark", "dep8", modes=("unset", "auto", "require")),
+    _case("dep8", "dep8", spec=None),
+    _case("dep8-lm-head-tp", "dep8", mapping=dict(enable_lm_head_tp_in_adp=True)),
+    _case("dep32-dspark", "dep32", modes=("unset", "auto", "require")),
+    _case("dep32-lm-head-tp", "dep32", mapping=dict(enable_lm_head_tp_in_adp=True)),
+    _case("vision-composite-config", "tep8", pretrained=lambda: _config(composite=True)),
+    _case("off-keeps-the-built-in-model", "dep8", modes=("off",)),
+    _case("global-nvfp4-quant-config", "dep2",
+          model=dict(quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4, kv_cache_quant_algo=QuantAlgo.FP8),
+                     quant_config_dict=None)),
+    _case("kv-dtype-argument-overrides-checkpoint", "dep2", model=dict(quant_config=QuantConfig())),
+    _case("dep2-cutedsl-backend", "dep2", args=dict(moe_config={"backend": "CUTEDSL"})),
+    _case("tep8-trtllm-backend", "tep8", args=dict(moe_config={"backend": "TRTLLM"})),
+    _case("dep8-megamoe", "dep8", mapping=dict(enable_lm_head_tp_in_adp=True), args=_megamoe(max_num_tokens=1280)),
+    _case("dep8-megamoe-fused-shared-expert", "dep8", args=_megamoe(megamoe_fuse_shared_expert=True),
+          pretrained=lambda: _config(dict(n_shared_experts=1, moe_intermediate_size=2304))),
+    _case("dep32-megamoe-gen-b-balancer", "dep32", args=_megamoe(load_balancer=_GEN_B_BALANCER),
+          model=dict(moe_load_balancer=MoeLoadBalancerConfig(**_GEN_B_BALANCER))),
+    _case("self-sampling-gvr-top-k", "dep8", model=_csa2(enable_heuristic_topk=True)),
+    _case("13-drafts", "tep8", spec=DSparkDecodingConfig(max_draft_len=13)),
+    _case("vision-without-encoder", "tep8", pretrained=lambda: _vision_config(True),
+          args=dict(disable_mm_encoder=True)),
+    _case("vision-tower-of-zero-layers", "dep2", pretrained=lambda: _vision_config(False, layers=0)),
+    # ---- layouts and shapes no target was written for ----------------------------------------------------------
+    _case("other-width", "tep8", r"shape \(40, 7168, 384, 1280\)", spec=None,
+          pretrained=lambda: _config(dict(hidden_size=7168))),
+    _case("dep2-without-adp", "dep2", "attention_dp=False", mapping=dict(enable_attention_dp=False)),
+    _case("tep8-with-adp", "tep8", "attention_dp=True", spec=None, mapping=dict(enable_attention_dp=True)),
+    _case("dep8-moe-tp2-ep4", "dep8", "moe_ep=4", spec=None, mapping=dict(moe_ep_size=4, moe_tp_size=2)),
+    _case("dep16", "dep8", "world_size=16", spec=None, mapping=dict(world_size=16, tp_size=16, moe_ep_size=16)),
+    _case("ctx-with-dspark", "dep2", "DSPARK.*context role", spec=_DSPARK),
+    _case("mtp", "tep8", "MTP.*DSpark", spec=MTPDecodingConfig(max_draft_len=3)),
+    _case("14-drafts-overrun-the-engram-ring", "tep8", "14 draft tokens per step",
+          spec=DSparkDecodingConfig(max_draft_len=14)),
+    _case("confidence-scheduling", "dep8", "enable_confidence_scheduling",
+          spec=DSparkDecodingConfig(max_draft_len=5, enable_confidence_scheduling=True,
+                                    confidence_cost_table_path="/tmp/costs.json")),
+    _case("other-sm", "dep2", r"compute capability \(10, 0\)", sm=(10, 0)),
+    _case("dep2-lm-head-tp", "dep2", "enable_lm_head_tp_in_adp", mapping=dict(enable_lm_head_tp_in_adp=True)),
+    # ---- weights and caches the targets do not read ------------------------------------------------------------
+    _case("bf16-experts", "dep32", "routed experts unquantized in 40 layers",
+          model=dict(quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8), quant_config_dict=None)),
+    _case("fp8-experts", "dep2", "routed experts FP8_BLOCK_SCALES in 40 layers",
+          model=dict(quant_config=QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES,
+                                              kv_cache_quant_algo=QuantAlgo.FP8), quant_config_dict=None)),
+    _case("mxfp4-experts", "dep8", "routed experts W4A8_MXFP4_MXFP8 in 40 layers",
+          model=dict(quant_config_dict=_experts(QuantAlgo.W4A8_MXFP4_MXFP8, group_size=32))),
+    _case("one-fp8-expert-layer", "tep8", r"routed experts FP8_BLOCK_SCALES in 1 layers \(39\.\.39\)",
+          model=dict(quant_config_dict={**_experts(), **_experts(QuantAlgo.FP8_BLOCK_SCALES, layers=[39])})),
+    _case("no-kv-quant", "dep2", "KV cache", model=dict(quant_config=QuantConfig()),
+          args=dict(kv_cache_config=KvCacheConfig(dtype="auto", tokens_per_block=128))),
+    _case("nvfp4-kv-cache", "dep8", "KV cache",
+          args=dict(kv_cache_config=KvCacheConfig(dtype="nvfp4", tokens_per_block=128))),
+    _case("pages-of-64-rows", "dep2", "tokens_per_block 64",
+          args=dict(kv_cache_config=KvCacheConfig(dtype="fp8", tokens_per_block=64))),
+    _case("pages-of-256-rows", "dep32", "tokens_per_block 256",
+          args=dict(kv_cache_config=KvCacheConfig(dtype="fp8", tokens_per_block=256))),
+    _case("no-csa2", "dep2", "CSA2CacheManager", model=dict(sparse_attention_config=None)),
+    # ---- MoE settings the targets do not run -------------------------------------------------------------------
+    _case("dep2-trtllm-backend", "dep2", "moe_config.backend TRTLLM", args=dict(moe_config={"backend": "TRTLLM"})),
+    _case("dep2-megamoe", "dep2", "moe_config.backend MEGAMOE_CUTEDSL", args=_megamoe()),
+    _case("tep8-megamoe", "tep8", "moe_config.backend MEGAMOE_CUTEDSL", args=_megamoe()),
+    _case("tep8-cutedsl-backend", "tep8", "moe_config.backend CUTEDSL", args=dict(moe_config={"backend": "CUTEDSL"})),
+    _case("dep8-cutlass-backend", "dep8", "moe_config.backend CUTLASS", args=dict(moe_config={"backend": "CUTLASS"})),
+    _case("load-balancer-off-megamoe", "dep8", "moe_config.load_balancer",
+          args=dict(moe_config={"backend": "TRTLLM", "load_balancer": {"num_slots": 384}})),
+    _case("megamoe-per-layer-dynamic-eplb", "dep32", "per_layer_dynamic",
+          args=_megamoe(load_balancer={"mode": "per_layer_dynamic", "num_slots": 416})),
+    _case("megamoe-online-eplb", "dep32", "layer_updates_per_iter 2",
+          args=_megamoe(load_balancer={"num_slots": 416, "layer_updates_per_iter": 2})),
+    _case("megamoe-slots-not-multiple", "dep8", "num_slots 390", args=_megamoe(load_balancer={"num_slots": 390})),
+    _case("megamoe-moe-cap-below-engine-cap", "dep8", "moe_config.max_num_tokens 1024 below max_num_tokens 1280",
+          args=_megamoe(max_num_tokens=1024)),
+    _case("megamoe-combine-format-env", "dep8", "MEGAMOE_COMBINE_FORMAT", args=_megamoe(),
+          env={"MEGAMOE_COMBINE_FORMAT": "32e4m3xe8m0"}),
+    _case("megamoe-unfusable-shared-expert", "dep8", "megamoe_fuse_shared_expert with n_shared_experts 2",
+          args=_megamoe(megamoe_fuse_shared_expert=True),
+          pretrained=lambda: _config(dict(n_shared_experts=2, moe_intermediate_size=2304))),
+    _case("dep8-without-mnnvl", "dep8", "a platform without MNNVL", mnnvl=False),
+    _case("dep32-32-heads", "dep32", "num_attention_heads 32",
+          pretrained=lambda: _config(dict(num_attention_heads=32))),
+    _case("dep2-without-mnnvl", "dep2", "a platform without MNNVL", mnnvl=False),
+    _case("dep2-32-heads", "dep2", "num_attention_heads 32", pretrained=lambda: _config(dict(num_attention_heads=32))),
+    _case("low-precision-combine", "dep8", "use_low_precision_moe_combine",
+          args=dict(moe_config={"backend": "TRTLLM", "use_low_precision_moe_combine": True})),
+    # ---- attention and engine settings the targets do not run --------------------------------------------------
+    _case("bf16-staging", "tep8", "use_fp8_staging false", model=_csa2(use_fp8_staging=False)),
+    _case("temporal-hint-gvr", "dep8", "use_self_sampling_topk false",
+          model=_csa2(enable_heuristic_topk=True, use_self_sampling_topk=False)),
+    _case("no-short-seq-skip", "dep32", "skip_indexer_for_short_seqs false",
+          model=_csa2(skip_indexer_for_short_seqs=False)),
+    _case("tep8-q-split-threshold", "tep8", "q_split_threshold 4096", model=_csa2(q_split_threshold=4096)),
+    _case("deterministic", "dep2", "FORCE_DETERMINISTIC=1", env={"FORCE_DETERMINISTIC": "1"}),
+    _case("lora", "dep32", "LoRA", fields=dict(lora_config=object())),
+    _case("bounded-replay-on-generation", "dep8", "bounded_replay_on_generation",
+          args=dict(bounded_replay_on_generation=True)),
+    _case("vision-with-encoder-composite", "dep2", "disable_mm_encoder", pretrained=lambda: _vision_config(True)),
+    _case("vision-with-encoder-flat", "dep8", "disable_mm_encoder", pretrained=lambda: _vision_config(False)),
+]  # fmt: skip
+
+
+def _llm_args(mode, case) -> TorchLlmArgs:
+    """``mode`` is the ``modeling_v2`` option (``"unset"``: left at its default, as a deployment that never names
+    it); ``fields`` are set past the argument validators (routing reads only the values)."""
+    kwargs = dict(case["args"])
+    kwargs.setdefault("kv_cache_config", KvCacheConfig(dtype="fp8", tokens_per_block=128))
+    if mode != "unset":
+        kwargs["modeling_v2"] = mode
+    args = TorchLlmArgs(model=_DUMMY_MODEL, **kwargs)
+    for name, value in case["fields"].items():
+        object.__setattr__(args, name, value)
+    return args
+
+
+def _model_config(case) -> ModelConfig:
+    mapping, spec, _ = _LAYOUTS[case["layout"]]
+    fields = dict(
+        pretrained_config=case["pretrained"](),
+        mapping=Mapping(**{**mapping, **case["mapping"]}),
+        spec_config=spec if case["spec"] is _KEEP else case["spec"],
+        sparse_attention_config=CSA2SparseAttentionConfig(),
+        quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8),
+        quant_config_dict=_experts(),
+    )
+    fields.update(case["model"])
+    return ModelConfig(**fields)
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_routing(case, monkeypatch):
+    # route as if this were the case's GPU (a GB300 unless the case says otherwise), wherever the test actually runs
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: case["sm"])
+    # and as if its NVLink fabric were the case's (a GB300 NVL72 has MNNVL unless the case says otherwise)
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+
+    monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: case["mnnvl"]))
+    for name, value in case["env"].items():
+        monkeypatch.setenv(name, value)
+    config = _model_config(case)
+
+    def resolve(mode):
+        return modeling_v2_resolve(config, _llm_args(mode, case))
+
+    if case["refuse"] is not None:
+        assert resolve("auto") is None
+        with pytest.raises(ValueError, match=case["refuse"]):
+            resolve("require")
+        return
+    want = case["target"] or _LAYOUTS[case["layout"]][2]
+    for mode in case["modes"]:
+        got = resolve(mode)
+        if mode == "off":
+            assert got is None
+        else:
+            assert got is not None and _qualified(got) == want, mode
