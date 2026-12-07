@@ -274,6 +274,40 @@ def test_two_towers_restore_interleaved_prompt_order_across_requests():
     assert model.mm_encoders["audio"].calls == 1
 
 
+@pytest.mark.parametrize("configured", [None, 8], ids=["default-budget", "user-budget"])
+def test_encoder_profile_covers_the_largest_tower_call(configured):
+    from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
+
+    class LargeCallTower(_TinyTower):
+        max_call_tokens = 32
+
+        def get_mm_max_tokens_per_item(self, input_processor, max_num_encoder_tokens=None):
+            return {"image": min(max_num_encoder_tokens, 64)}
+
+        def get_dummy_mm_data(self, input_processor, *, max_num_encoder_tokens, mm_counts, dtype):
+            return {"image": {"values": torch.zeros(max_num_encoder_tokens, 1)}}
+
+    class LargeCall(_TinyModel):
+        mm_encoder_specs = {
+            "vision": MultimodalEncoderSpec(LargeCallTower, "model.visual.", ("image",))
+        }
+
+    creator = object.__new__(KvCacheCreator)
+    # Without a user setting, the engine's budget is max_num_tokens.
+    creator._model_engine = SimpleNamespace(
+        model=_model(LargeCall),
+        input_processor=None,
+        encoder_max_num_tokens=8,
+        encoder_batch_size=4,
+    )
+    creator._llm_args = SimpleNamespace(
+        multimodal_config=MultimodalConfig(), encoder_max_num_tokens=configured
+    )
+    creator._profiling_stage_data = None
+    (params,), token_cap, _ = creator._create_dummy_encoder_inputs()
+    assert token_cap == len(params.multimodal_data["image"]["values"]) == (configured or 32)
+
+
 def test_registration_requires_an_encoder_packing_hook():
     with pytest.raises(TypeError, match="build_batched_input"):
 

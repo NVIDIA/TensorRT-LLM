@@ -122,6 +122,8 @@ class VisionInputs(MultimodalEncoderMixin):
     supports_encoder_cache = True
     supports_vision_gpu_normalize = True
     supported_encoder_attention_backends = frozenset()
+    # The largest tower call, whatever the encoder token budget; the KV profiler sizes to it.
+    max_call_tokens = VISION_CALL_MAX_PATCHES
 
     # Pixels and M-RoPE positions move to the device. The frame grids are host metadata.
     multimodal_data_device_paths = (
