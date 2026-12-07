@@ -655,7 +655,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # Checked before the segment is mounted, since the kernel answers an
         # unaffordable total by killing the process rather than by failing the
         # allocation.
-        validate_node_budget(self._config)
+        #: The figure `validate_staging_allocation` re-checks against once the
+        #: layout is known, read before this rank pins anything.
+        self._node_available_bytes = validate_node_budget(self._config)
 
         # Write options exist only for a role that writes, so consumer and
         # capacity roles build nothing and need no particular binding.
@@ -935,7 +937,12 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             + worker_slots * self._async_workers * int(self._async_load)
             + num_slots * int(saves)
         )
-        validate_staging_allocation(pinned, budget * (int(loads) + int(saves)))
+        validate_staging_allocation(
+            pinned,
+            budget * (int(loads) + int(saves)),
+            segment_bytes=self._config.global_segment_size,
+            available_bytes=self._node_available_bytes,
+        )
         if loads and not self._async_load:
             self._load_staging = HostStagingPool(
                 slot_bytes=slot_bytes,
@@ -1961,6 +1968,11 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             pools, which the executor must then keep; True once everything is
             released.
         """
+        if "_save_stream" not in self.__dict__:
+            # `__init__` raised before the transfer state below existed (the
+            # last field this reads is `_save_stream`); no thread was started
+            # and no store opened, so there is nothing to stop or release.
+            return True
         # What accumulated since the last line would otherwise be lost.
         self._maybe_log_hole_stats(force=True)
         self._maybe_log_load_stats(force=True)

@@ -1308,6 +1308,7 @@ def test_skipped_generation_retains_pages_and_mooncake_save_ownership(
         take_submitted_saves=lambda: submitted.pop(0) if submitted else set()
     )
     store_scheduler._unconfirmed_saves = {}
+    store_scheduler._unconfirmed_unsafe = {}
     store_scheduler._async_load = False
     store_scheduler._pending_async_loads = []
     state = store_scheduler._state_for(request, request.get_tokens(0), ReuseScope())

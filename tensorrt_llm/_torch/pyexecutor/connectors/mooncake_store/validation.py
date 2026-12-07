@@ -151,7 +151,12 @@ def validate_speculative_config(
     if config.role.saves:
         # A pass whose runtime draft length is zero skips the draft forward,
         # yet its blocks would be published with draft KV it never wrote.
-        if spec_config.draft_len_schedule is not None:
+        # `max_concurrency` becomes a schedule only when `max_draft_len` is
+        # already set at construction; one resolved later stays untranslated.
+        if (
+            spec_config.draft_len_schedule is not None
+            or getattr(spec_config, "max_concurrency", None) is not None
+        ):
             raise NotImplementedError(
                 "The mooncake-store connector cannot save KV with a dynamic draft "
                 "length (draft_len_schedule or max_concurrency): a batch above the "
@@ -208,7 +213,7 @@ def validate_node_budget(
     *,
     ranks_on_node: Optional[int] = None,
     available_bytes: Optional[int] = None,
-) -> None:
+) -> Optional[int]:
     """Reject a segment size this node cannot afford once every rank asks.
 
     Contribution is per rank but host DRAM is a per-node limit, so eight ranks
@@ -223,6 +228,11 @@ def validate_node_budget(
             Defaults to the local MPI communicator's size.
         available_bytes: Host memory to measure against. Defaults to the
             kernel's own figure.
+
+    Returns:
+        The available host memory this decision used, taken before this
+        server pins anything, or None when nothing was measured.
+        `validate_staging_allocation` checks against the same figure.
     """
     if ranks_on_node is None:
         ranks_on_node = _local_ranks()
@@ -243,7 +253,7 @@ def validate_node_budget(
 
     claimed = segment_claim + staging_claim
     if claimed <= 0:
-        return
+        return None
 
     if available_bytes is None:
         available_bytes = _available_host_memory()
@@ -253,7 +263,7 @@ def validate_node_budget(
             f"{claimed / _GIB:.1f} GiB the {ranks_on_node} rank(s) here claim "
             "for the pool is not checked against it."
         )
-        return
+        return None
 
     budget = available_bytes - NODE_BUDGET_RESERVE_BYTES
     if claimed <= budget:
@@ -263,7 +273,7 @@ def validate_node_budget(
             f"{budget / _GIB:.1f} GiB available after a "
             f"{NODE_BUDGET_RESERVE_BYTES / _GIB:.0f} GiB reserve."
         )
-        return
+        return available_bytes
 
     affordable = (budget - staging_claim) // ranks_on_node
     if affordable > 0:
@@ -312,43 +322,46 @@ def validate_staging_allocation(
     pinned_bytes: int,
     configured_bytes: int,
     *,
+    segment_bytes: int,
+    available_bytes: Optional[int],
     ranks_on_node: Optional[int] = None,
-    available_bytes: Optional[int] = None,
 ) -> None:
-    """Reject staging pools that pin more than the node check counted, and cannot fit.
+    """Redo the node check with the staging pools' real size, before any is pinned.
 
     `validate_node_budget` runs before the layout is known and counts
     `staging_buffer_bytes` per direction. A pool is never smaller than one
     page, so a share below one page (for example the budget split over many
-    asynchronous load workers) pins more. Once the layout is known, the pools'
-    real size is checked against what the node still has, before any is pinned.
+    asynchronous load workers) pins more. Once the layout is known, the node
+    total is recomputed with the real size.
+
+    It is measured against the figure `validate_node_budget` read, not a fresh
+    one: by now other ranks on the node may have pinned their own pools, and a
+    fresh reading would count them twice. Every rank therefore reaches the same
+    decision whatever order they pin in.
 
     Args:
         pinned_bytes: What this rank's staging pools will pin.
         configured_bytes: What `validate_node_budget` counted for them.
+        segment_bytes: The segment each rank lends, also counted per rank.
+        available_bytes: What `validate_node_budget` returned; None skips the
+            check, as that function did.
         ranks_on_node: Ranks of this server sharing this physical node.
             Defaults to the local MPI communicator's size.
-        available_bytes: Host memory to measure against. Defaults to the
-            kernel's own figure.
 
     Raises:
         ValueError: When the ranks here cannot pin that much and keep the reserve.
     """
-    if pinned_bytes <= configured_bytes:
+    if pinned_bytes <= configured_bytes or available_bytes is None:
         return
     if ranks_on_node is None:
         ranks_on_node = _local_ranks()
-    if available_bytes is None:
-        available_bytes = _available_host_memory()
-    if available_bytes is None:
-        return
-    claimed = ranks_on_node * pinned_bytes
+    claimed = ranks_on_node * (max(0, segment_bytes) + pinned_bytes)
     budget = available_bytes - NODE_BUDGET_RESERVE_BYTES
     if claimed <= budget:
         return
     raise ValueError(
-        f"mooncake-store: {ranks_on_node} rank(s) on this node would pin "
-        f"{claimed / _GIB:.2f} GiB of staging, more than the "
+        f"mooncake-store: {ranks_on_node} rank(s) on this node would claim "
+        f"{claimed / _GIB:.2f} GiB for segments and staging; staging alone is more than the "
         f"{ranks_on_node * configured_bytes / _GIB:.2f} GiB staging_buffer_bytes "
         "allows, because every staging pool holds at least one whole page. Only "
         f"{available_bytes / _GIB:.1f} GiB is available and "

@@ -811,7 +811,7 @@ without attention DP.
   or not the pool offered anything.
 * Vanilla MTP gets no prompt lookahead at the end of a non-final context chunk, so the draft KV of
   that chunk's last `max_draft_len` positions follows a sampled token. The blocks holding them are
-  never saved; the rest of the prompt is.
+  never saved; the remaining eligible blocks are.
 * A role that saves rejects a dynamic draft length (`draft_len_schedule` or `max_concurrency`) and
   the acceptance-rate speculation gate: a pass without a draft forward would publish blocks without
   their draft KV.

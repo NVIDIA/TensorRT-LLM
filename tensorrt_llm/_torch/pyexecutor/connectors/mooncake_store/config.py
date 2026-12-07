@@ -413,9 +413,10 @@ class MooncakeStoreConnectorConfig:
             namespace=str(raw.get("namespace", DEFAULT_NAMESPACE)),
             model_key=raw.get("model_key") or None,
             transfer_batch_size=int(raw.get("transfer_batch_size", 64)),
-            stage_through_host=bool(raw.get("stage_through_host", False)),
-            # A config provisioned for vLLM carries none of these three, and
-            # gets today's synchronous loads through 1 GiB of staging.
+            stage_through_host=_json_bool(raw, "stage_through_host", False, path),
+            # A config provisioned for vLLM carries none of the staging and
+            # asynchronous-load settings below, and gets synchronous loads
+            # through 1 GiB of staging.
             staging_buffer_bytes=parse_size(
                 raw.get("staging_buffer_bytes", DEFAULT_STAGING_BUFFER_BYTES), strict_units=True
             ),

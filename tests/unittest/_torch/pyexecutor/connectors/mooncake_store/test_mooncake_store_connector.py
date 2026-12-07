@@ -342,7 +342,8 @@ def fake_store(monkeypatch):
     store = FakeStore()
     monkeypatch.setattr(worker_module, "_open_store", lambda _config: (store, "10.0.0.1"))
     # The node budget is a property of the machine the test happens to run on,
-    # which is not what any of these tests are about.
+    # which is not what any of these tests are about. Returning no figure also
+    # skips the staging re-check that measures against it.
     monkeypatch.setattr(worker_module, "validate_node_budget", lambda _config: None)
     yield store
     for worker in store.workers:
@@ -1876,6 +1877,17 @@ def _mtp(*, separate_draft_cache: bool, vanilla: bool = False) -> MTPDecodingCon
     return config
 
 
+def _untranslated_max_concurrency():
+    """`max_concurrency` whose `max_draft_len` was resolved after construction.
+
+    Construction translates it into `draft_len_schedule` only when
+    `max_draft_len` is already set, so a later resolution leaves no schedule.
+    """
+    config = Eagle3DecodingConfig(max_draft_len=3, speculative_model="draft", max_concurrency=4)
+    object.__setattr__(config, "draft_len_schedule", None)
+    return config
+
+
 def test_mooncake_declares_speculative_prefill_support():
     assert MooncakeStoreConnectorScheduler.supports_speculative_prefill is True
     assert MooncakeStoreConnectorWorker.supports_speculative_prefill is True
@@ -1902,6 +1914,7 @@ def test_mooncake_declares_speculative_prefill_support():
             ),
             "dynamic draft length",
         ),
+        (_untranslated_max_concurrency, "dynamic draft length"),
         (
             lambda: MTPDecodingConfig(
                 max_draft_len=1, acceptance_rate_window_size=8, acceptance_rate_threshold=0.5
@@ -1915,6 +1928,7 @@ def test_mooncake_declares_speculative_prefill_support():
         "suffix_automaton",
         "ngram",
         "dynamic_draft_len",
+        "untranslated_max_concurrency",
         "speculation_gate",
     ],
 )
@@ -2911,6 +2925,41 @@ def test_a_load_thread_that_cannot_start_fails_registration(
             pytest.fail("registration should not have completed")
 
 
+def test_shutdown_skips_a_load_thread_whose_start_raised(store_config, fake_store, monkeypatch):
+    """Only started threads are joined, so a failed `start()` cannot stop cleanup."""
+    original_start = threading.Thread.start
+    load_threads = []
+
+    def start(thread):
+        if not thread.name.startswith("mooncake-store-load-"):
+            return original_start(thread)
+        load_threads.append(thread)
+        if len(load_threads) == 2:
+            raise RuntimeError("can't start new thread")
+        return original_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    enable_async_load(store_config, workers=2)
+    set_pool_setting(store_config, role="consumer")
+
+    with make_worker(fake_store) as worker:
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            worker.register_kv_cache_layout(make_layout())
+        assert worker._load_threads == load_threads[:1]
+
+        assert worker.shutdown() is True
+
+        assert not load_threads[0].is_alive()
+        assert fake_store.closed
+
+
+def test_shutdown_of_a_partly_constructed_worker_is_a_no_op() -> None:
+    """`__init__` can raise before any transfer state exists; shutdown must not."""
+    worker = object.__new__(MooncakeStoreConnectorWorker)
+
+    assert worker.shutdown() is True
+
+
 def _blocking_store_get(fake_store):
     """Make the store's get block until released, and say when it is reading."""
     reading = threading.Event()
@@ -3408,6 +3457,32 @@ def test_vanilla_mtp_never_publishes_a_non_final_chunk_tail(store_config, chunk_
     saved = [page.page_index for page in metadata.saves[0].pages]
     assert 10 + tail not in saved
     assert saved == [10 + block for block in range(chunk_blocks, 4)]
+
+
+def test_vanilla_mtp_tail_of_a_skipped_chunk_is_not_excluded(store_config):
+    """Only a chunk whose forward ran decides the tail.
+
+    Attention DP can plan a short chunk and then skip its forward. If the retry
+    computes the whole prompt, the abandoned plan's tail drafted from real
+    tokens after all, so it is published.
+    """
+    config = MTPDecodingConfig(max_draft_len=2, use_mtp_vanilla=True)
+    scheduler = make_scheduler(store_config, hit_blocks=0, speculative_config=config)
+    tokens = list(range(4 * TOKENS_PER_BLOCK + 2))
+    request = make_request(1, tokens)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    pages = list(range(10, 15))
+    data = request_data(
+        1, tokens, pages, computed_position=0, num_scheduled_tokens=2 * TOKENS_PER_BLOCK
+    )
+    metadata = scheduler.build_connector_meta(SchedulerOutput(new_requests=[data]))
+    assert [page.page_index for page in metadata.saves[0].pages] == [10]
+    # The pass is skipped: nothing is submitted.
+
+    data = request_data(1, [], [], computed_position=0, num_scheduled_tokens=len(tokens))
+    metadata = scheduler.build_connector_meta(SchedulerOutput(cached_requests=[data]))
+    assert [page.page_index for page in metadata.saves[0].pages] == [10, 11, 12, 13]
+    assert scheduler._requests[1].unsafe_blocks == set()
 
 
 def test_scheduler_mtp_keys_require_matching_lookahead(store_config):

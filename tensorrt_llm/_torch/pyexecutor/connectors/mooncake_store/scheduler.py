@@ -213,6 +213,9 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         # Saves bound in the last metadata, by request: the block ordinal they
         # end at. Settled by `_confirm_submitted_saves` at the next build.
         self._unconfirmed_saves: Dict[int, int] = {}
+        # Chunk-tail blocks those saves left out; see `_saves_for`. Committed
+        # with them, so a pass that never ran excludes nothing.
+        self._unconfirmed_unsafe: Dict[int, Set[int]] = {}
         # Asynchronous offers park the request. Their transfers travel in the
         # next metadata, which every worker binds after the KV cache manager has
         # published the allocation fence for the batch. Under tensor parallelism
@@ -444,14 +447,19 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             state.load_blocks = 0
 
             if self._config.role.saves:
-                saves, saves_end = self._saves_for(state, request_data, num_loaded_tokens)
+                saves, saves_end, tail = self._saves_for(state, request_data, num_loaded_tokens)
                 if saves.pages:
                     state.emitted_saves = True
                     metadata.saves.append(saves)
                     self._unconfirmed_saves[request_data.request_id] = saves_end
+                    self._unconfirmed_unsafe[request_data.request_id] = tail
                 else:
                     # Nothing publishable in the range, so nothing to confirm.
+                    # Nor is there a save to tell whether this pass ran, so its
+                    # tail is excluded at once: losing reuse is safe, publishing
+                    # a sampled-token draft is not.
                     state.saved_upto = max(state.saved_upto, saves_end)
+                    state.unsafe_blocks.update(tail)
         return metadata
 
     def request_finished(self, request: LlmRequest, cache_block_ids: List[int]) -> bool:
@@ -485,6 +493,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         """
         self._requests.pop(request.request_id, None)
         self._unconfirmed_saves.pop(request.request_id, None)
+        self._unconfirmed_unsafe.pop(request.request_id, None)
         self._pending_async_loads = [
             transfers
             for transfers in self._pending_async_loads
@@ -543,7 +552,9 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
             state = self._requests.get(request_id)
             if state is not None and request_id in submitted:
                 state.saved_upto = max(state.saved_upto, saves_end)
+                state.unsafe_blocks.update(self._unconfirmed_unsafe.get(request_id, ()))
         self._unconfirmed_saves.clear()
+        self._unconfirmed_unsafe.clear()
 
     def _require_worker(self) -> MooncakeStoreConnectorWorker:
         if self._worker is None:
@@ -606,7 +617,7 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
 
     def _saves_for(
         self, state: _RequestState, request_data: RequestData, num_loaded_tokens: int
-    ) -> Tuple[RequestTransfers, int]:
+    ) -> Tuple[RequestTransfers, int, Set[int]]:
         """This pass's newly computed full blocks, and the block ordinal they end at.
 
         Prompt hashes exist before prefill, and pages can run ahead of
@@ -625,25 +636,29 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 back to `computed_position`.
 
         Returns:
-            The pages to save, and the block ordinal the save mark may advance
-            to. The mark itself is left alone; the caller advances it once the
-            saves are known to have been handed to the store.
+            The pages to save, the block ordinal the save mark may advance to,
+            and this pass's chunk-tail blocks to exclude from now on. Neither
+            the mark nor the exclusion is applied here; the caller applies both
+            once the saves are known to have been handed to the store, so a
+            pass that never ran (an attention-DP vote, a rebuilt batch) leaves
+            no hole for a retry with a different chunk.
         """
         transfers = RequestTransfers(request_data.request_id)
         computed_end = (
             request_data.computed_position + num_loaded_tokens + request_data.num_scheduled_tokens
         )
         limit = min(self._addressable_blocks(state), computed_end // self._tokens_per_block)
+        tail: Set[int] = set()
         if self._chunk_tail_breaks_draft_kv and 0 < computed_end < state.prompt_len:
             # The last `_prompt_lookahead` positions of this chunk drafted from
             # a sampled continuation, and no later pass recomputes them.
             first = max(0, computed_end - self._prompt_lookahead) // self._tokens_per_block
             last = (computed_end - 1) // self._tokens_per_block
-            state.unsafe_blocks.update(range(first, last + 1))
+            tail.update(range(first, last + 1))
         for block in range(state.saved_upto, limit):
-            if block not in state.unsafe_blocks:
+            if block not in state.unsafe_blocks and block not in tail:
                 self._append_pages(state, transfers, block)
-        return transfers, max(state.saved_upto, limit)
+        return transfers, max(state.saved_upto, limit), tail
 
     def _append_pages(self, state: _RequestState, transfers: RequestTransfers, block: int) -> None:
         """Add one block's page from every layer group, or none of them."""

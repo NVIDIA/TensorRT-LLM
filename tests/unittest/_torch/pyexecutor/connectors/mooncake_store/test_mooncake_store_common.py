@@ -31,6 +31,7 @@ import pytest
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import config as config_module
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import master as master_module
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import staging as staging_module
+from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import validation as validation_module
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.config import (
     DEFAULT_STAGING_BUFFER_BYTES,
     MooncakeStoreConnectorConfig,
@@ -658,11 +659,12 @@ def test_config_rejects_a_soft_pin_ttl_that_is_not_positive(store_config, ttl):
         resolve_config()
 
 
+@pytest.mark.parametrize("name", ["group_blocks", "stage_through_host"])
 @pytest.mark.parametrize("value", ["yes", "false", 1])
-def test_config_group_blocks_must_be_a_json_boolean(store_config, value):
+def test_config_boolean_settings_must_be_json_booleans(store_config, name, value):
     """`bool("false")` is True, so anything but a JSON boolean is refused."""
-    set_pool_setting(store_config, group_blocks=value)
-    with pytest.raises(ValueError, match="group_blocks"):
+    set_pool_setting(store_config, **{name: value})
+    with pytest.raises(ValueError, match=name):
         resolve_config()
 
 
@@ -788,19 +790,50 @@ def test_validate_node_budget_counts_staging_once_per_direction():
 def test_validate_staging_allocation_counts_pools_raised_to_one_page():
     """An 8 MiB budget over eight load workers with 4 MiB pages pins 32 MiB, not 8."""
     mib = 1024**2
-    pinned, configured = 8 * 4 * mib, 8 * mib
+    pinned, configured, segment = 8 * 4 * mib, 8 * mib, 16 * mib
+    fits = 2 * (segment + pinned) + NODE_BUDGET_RESERVE_BYTES
     # Within what the node check counted: nothing more to check.
-    validate_staging_allocation(configured, configured, ranks_on_node=1, available_bytes=0)
     validate_staging_allocation(
-        pinned, configured, ranks_on_node=2, available_bytes=2 * pinned + NODE_BUDGET_RESERVE_BYTES
+        configured, configured, segment_bytes=segment, ranks_on_node=1, available_bytes=0
+    )
+    # Nothing measured at startup: nothing to check against.
+    validate_staging_allocation(
+        pinned, configured, segment_bytes=segment, ranks_on_node=2, available_bytes=None
+    )
+    validate_staging_allocation(
+        pinned, configured, segment_bytes=segment, ranks_on_node=2, available_bytes=fits
     )
     with pytest.raises(ValueError, match="at least one whole page"):
         validate_staging_allocation(
-            pinned,
-            configured,
-            ranks_on_node=2,
-            available_bytes=2 * pinned + NODE_BUDGET_RESERVE_BYTES - 1,
+            pinned, configured, segment_bytes=segment, ranks_on_node=2, available_bytes=fits - 1
         )
+
+
+def test_validate_staging_allocation_decides_the_same_in_any_rank_order(monkeypatch):
+    """Ranks measure the startup figure, so one rank pinning first does not refuse the next."""
+    mib = 1024**2
+    pinned, configured = 32 * mib, 8 * mib
+    startup = 2 * pinned + NODE_BUDGET_RESERVE_BYTES + 16 * mib
+    # A fresh reading after the first rank pinned would see 32 MiB less.
+    monkeypatch.setattr(validation_module, "_available_host_memory", lambda: startup - pinned)
+    for _rank in range(2):
+        validate_staging_allocation(
+            pinned, configured, segment_bytes=0, ranks_on_node=2, available_bytes=startup
+        )
+
+
+def test_validate_node_budget_returns_the_figure_it_measured():
+    gib = 1024**3
+    config = SimpleNamespace(
+        global_segment_size=gib,
+        stage_through_host=False,
+        role=SimpleNamespace(loads=True, saves=True),
+        staging_buffer_bytes=0,
+    )
+    available = 2 * gib + NODE_BUDGET_RESERVE_BYTES
+    assert validate_node_budget(config, ranks_on_node=2, available_bytes=available) == available
+    config.global_segment_size = 0
+    assert validate_node_budget(config, ranks_on_node=2, available_bytes=available) is None
 
 
 def test_client_config_renders_the_async_and_staging_settings(tmp_path):
