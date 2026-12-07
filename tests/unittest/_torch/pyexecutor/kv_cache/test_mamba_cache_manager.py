@@ -3759,20 +3759,31 @@ def test_v2_hybrid_fallback_warns_about_snapshot_retention(monkeypatch) -> None:
         mgr.shutdown()
 
 
-def test_v2_hybrid_rejects_quota_below_live_state_floor():
+def _live_quota_floor_stub(
+    *,
+    max_batch_size: int = 2,
+    pp_size: int = 1,
+    gen_preemption_headroom: int = 0,
+    spec_config: MTPDecodingConfig | None = None,
+) -> MambaHybridCacheManagerV2:
+    """A V2 hybrid manager stub for live GPU-quota checks. No CUDA."""
     mgr = object.__new__(MambaHybridCacheManagerV2)
     mgr.kv_connector_manager = None
     mgr.is_estimating_kv_cache = False
     mgr.layer_specs = None
     mgr._generation_kv_capacity_headroom = 1
     mgr._has_cp_helix = False
-    mgr.max_batch_size = 2
-    mgr.mapping = Mapping(world_size=1, rank=0, tp_size=1, pp_size=1)
+    mgr.max_batch_size = max_batch_size
+    mgr.gen_preemption_headroom = gen_preemption_headroom
+    mgr.mapping = Mapping(world_size=pp_size, rank=0, tp_size=1, pp_size=pp_size)
     mgr.local_num_mamba_layers = 1
     mgr._mamba_layer_mask = [True, False]
     mgr.ssm_bytes = 64
     mgr.conv_bytes = 32
-    mgr._num_reserved_dummy_slots = 1
+    mgr.spec_config = spec_config
+    mgr._num_reserved_dummy_slots = _get_num_cuda_graph_padding_dummy_slots(
+        spec_config, max_batch_size
+    )
     mgr.tokens_per_block = 32
     mgr.num_local_layers = 2
     mgr.pp_layers = [0, 1]
@@ -3783,6 +3794,12 @@ def test_v2_hybrid_rejects_quota_below_live_state_floor():
     mgr.get_layer_bytes_per_token = lambda **kwargs: 8
     mgr._attention_cache_bytes_per_token = lambda: 16
     mgr.kv_cache_config = KvCacheConfig(enable_partial_reuse=False)
+    return mgr
+
+
+@pytest.mark.cpu_only
+def test_v2_hybrid_rejects_quota_below_live_state_floor():
+    mgr = _live_quota_floor_stub(max_batch_size=2)
     minimum_quota = mgr._minimum_live_gpu_quota()
 
     base_config = KVCacheManagerConfig(
@@ -3791,8 +3808,93 @@ def test_v2_hybrid_rejects_quota_below_live_state_floor():
         layers=[],
     )
 
-    with pytest.raises(ValueError, match="too small for live recurrent states"):
+    with pytest.raises(ValueError, match="too small for live recurrent states") as exc_info:
         mgr._build_cache_config(base_config)
+
+    message = str(exc_info.value)
+    assert f"got {minimum_quota - 1} bytes" in message
+    assert f"need at least {minimum_quota} bytes" in message
+    assert "max_batch_size=2" in message
+    assert "pp_size=1" in message
+    # The stub's floor still fits a smaller batch; the error should name it.
+    feasible = mgr._largest_max_batch_size_for_gpu_quota(minimum_quota - 1)
+    assert feasible == 1
+    assert "Reduce max_batch_size" in message
+    assert "a value of 1 would fit this quota" in message
+    # The search must not leave the configured batch size mutated.
+    assert mgr.max_batch_size == 2
+
+
+@pytest.mark.cpu_only
+def test_v2_hybrid_quota_error_names_a_feasible_max_batch_size():
+    # The default trtllm-serve max_batch_size is 2048; a quota that only
+    # covers 128 sequences should point at 128, not just the byte counts.
+    requested = 2048
+    feasible = 128
+    mgr = _live_quota_floor_stub(max_batch_size=requested)
+    tight = _live_quota_floor_stub(max_batch_size=feasible)
+    quota = tight._minimum_live_gpu_quota()
+    assert mgr._minimum_live_gpu_quota() > quota
+
+    base_config = KVCacheManagerConfig(
+        tokens_per_block=32,
+        cache_tiers=[GpuCacheTierConfig(quota=quota)],
+        layers=[],
+    )
+
+    with pytest.raises(ValueError, match="too small for live recurrent states") as exc_info:
+        mgr._build_cache_config(base_config)
+
+    message = str(exc_info.value)
+    assert f"max_batch_size={requested}" in message
+    assert f"a value of {feasible} would fit this quota" in message
+    assert "Even max_batch_size=1 does not fit" not in message
+    assert mgr._largest_max_batch_size_for_gpu_quota(quota) == feasible
+    assert mgr.max_batch_size == requested
+
+
+@pytest.mark.cpu_only
+def test_v2_hybrid_quota_error_when_even_batch_size_one_does_not_fit():
+    mgr = _live_quota_floor_stub(max_batch_size=2, pp_size=2)
+    one = _live_quota_floor_stub(max_batch_size=1, pp_size=2)
+    quota = one._minimum_live_gpu_quota() - 1
+    assert quota >= 0
+
+    base_config = KVCacheManagerConfig(
+        tokens_per_block=32,
+        cache_tiers=[GpuCacheTierConfig(quota=quota)],
+        layers=[],
+    )
+
+    with pytest.raises(ValueError, match="too small for live recurrent states") as exc_info:
+        mgr._build_cache_config(base_config)
+
+    message = str(exc_info.value)
+    assert "max_batch_size=2" in message
+    assert "pp_size=2" in message
+    assert "max_batch_size * pp_size = 4 sequences" in message
+    assert "Even max_batch_size=1 does not fit this quota" in message
+    assert "a value of" not in message
+    assert mgr._largest_max_batch_size_for_gpu_quota(quota) == 0
+    assert mgr.max_batch_size == 2
+
+
+@pytest.mark.cpu_only
+def test_v2_hybrid_quota_search_recomputes_dummy_slots_per_batch_size():
+    # max_batch_size=2 reaches draft lengths {4, 2} (two dummy slots), while
+    # max_batch_size=1 only reaches 4 (one dummy slot).
+    spec_config = MTPDecodingConfig(max_draft_len=4, draft_len_schedule={1: 4, 2: 2})
+    mgr = _live_quota_floor_stub(max_batch_size=2, spec_config=spec_config)
+    one = _live_quota_floor_stub(max_batch_size=1, spec_config=spec_config)
+    assert mgr._num_reserved_dummy_slots == 2
+    assert one._num_reserved_dummy_slots == 1
+    quota = one._minimum_live_gpu_quota()
+    assert mgr._minimum_live_gpu_quota() > quota
+
+    assert mgr._largest_max_batch_size_for_gpu_quota(quota) == 1
+    # The search must not leave the configured state mutated.
+    assert mgr.max_batch_size == 2
+    assert mgr._num_reserved_dummy_slots == 2
 
 
 @skip_no_cuda
@@ -6493,6 +6595,9 @@ def _v2_kda_draft_record_manager(kda_draft_records, enable_block_reuse):
     mgr.num_local_layers = 2
     mgr.local_num_mamba_layers = 1
     mgr._num_reserved_dummy_slots = 1
+    # No speculative config: one CUDA-graph padding dummy slot, as set above. The
+    # quota error's max_batch_size search recomputes the slots from it.
+    mgr.spec_config = None
     mgr.dtype = DataType.HALF
     mgr.enable_swa_scratch_reuse = False
     mgr.enable_stats = False
@@ -6931,15 +7036,17 @@ def test_v2_kda_replay_suspend_leaves_the_replay_state_to_the_request(manager_cl
     assert _kda_replay_slot(mgr, 0) == (2, [1.0] * len(mgr._kda_replay._layer_replay_buffers()))
 
 
-@pytest.mark.parametrize("recorded_by", ["update_resources", "revert_allocate_generation"])
+@pytest.mark.parametrize(
+    "recorded_by", ["update_resources", "revert_allocate_generation", "keep_generation_allocation"]
+)
 @pytest.mark.parametrize("manager_cls", [KimiK3HybridCacheManager, Glm5NextCacheManager])
 def test_v2_kda_replay_refuses_a_suspend_before_the_host_drafter_acceptance(
     monkeypatch, recorded_by, manager_cls
 ):
     """With a host drafter, update_resources records the acceptance of a batch's verify in the request's replay
     state, which must happen before the request's pages can move. A suspend between the batch's prepare_resources and
-    its update_resources raises. Once update_resources has recorded it, or the batch is reverted without running, the
-    request suspends."""
+    its update_resources raises. Once update_resources has recorded it, or the batch is reverted or kept for a retry
+    without running, the request suspends."""
     mgr = _v2_kda_replay_stub(manager_cls=manager_cls)
     if recorded_by == "update_resources":
         # update_resources records the acceptance with the CUDA kernel.
@@ -6948,8 +7055,13 @@ def test_v2_kda_replay_refuses_a_suspend_before_the_host_drafter_acceptance(
         replay = mgr._kda_replay
         replay.prev_num_accepted_tokens = replay.prev_num_accepted_tokens.cuda()
     mgr.spec_config = SimpleNamespace(decoding_type="NGram")
-    for method in ("prepare_resources", "update_resources", "revert_allocate_generation"):
+    for method in ("prepare_resources", "update_resources"):
         monkeypatch.setattr(KVCacheManagerV2, method, MagicMock())
+    # Stub the base skip paths down to undoing the step's per-request state.
+    for method in ("revert_allocate_generation", "keep_generation_allocation"):
+        monkeypatch.setattr(
+            KVCacheManagerV2, method, lambda self, req: self._undo_generation_step(req)
+        )
     request = SimpleNamespace(
         py_request_id=1, is_dummy=False, py_draft_tokens=[11, 12], py_num_accepted_draft_tokens=2
     )
@@ -6965,7 +7077,7 @@ def test_v2_kda_replay_refuses_a_suspend_before_the_host_drafter_acceptance(
         mgr.update_resources(batch)
         assert int(mgr._kda_replay.prev_num_accepted_tokens[0]) == 2
     else:
-        mgr.revert_allocate_generation(request)
+        getattr(mgr, recorded_by)(request)
     mgr.suspend_request(request)
     assert not mgr.kv_cache_map[1].is_active
 
@@ -12026,6 +12138,7 @@ def test_verification_and_acceptance_replay_in_a_cuda_graph() -> None:
             num_contexts=0,
             num_seqs=2,
             num_tokens=6,
+            num_ctx_tokens=0,
             is_cuda_graph=True,
             seq_lens_cuda=torch.tensor([3, 3], dtype=torch.int32, device="cuda"),
             kv_cache_manager=mgr,

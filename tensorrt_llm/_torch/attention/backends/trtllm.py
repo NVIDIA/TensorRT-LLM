@@ -163,7 +163,10 @@ class _ContextPlan:
 
     workspace: torch.Tensor | None
     fmha_cls: type[PhasedFmha] | None
+    counter_rows: int
     total_num_blocks: int
+    max_q_len: int
+    max_kv_len: int
 
 
 @functools.cache

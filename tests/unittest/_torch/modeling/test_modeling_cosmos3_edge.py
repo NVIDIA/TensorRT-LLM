@@ -349,7 +349,7 @@ def test_edge_decoder_replays_breakable_prefill_graph():
     model = object.__new__(Cosmos3EdgeModel)
     torch.nn.Module.__init__(model)
     model.llm = llm
-    model.model_config = SimpleNamespace(disable_mm_encoder=False)
+    model.model_config = SimpleNamespace(disable_mm_encoder=False, extra_attrs={})
     model.deepstack_num_level = 0
     # The wrapper's mRoPE table and buffers, as Qwen3VLModelBase builds them.
     Cosmos3EdgeModel.init_mrope_embedding(

@@ -1,0 +1,565 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// trtllm.engine.v1: generation request.
+//
+// Conventions:
+//   * Every field is per request (per row of a SubmitBatch); there are no batch-wide parameters.
+//   * One message per request, not columnar; token lists are packed sfixed32.
+//   * "Default" describes the meaning when unset. Materializing defaults is the frontend's job; the one
+//     exception is max_tokens, which the engine derives when unset.
+//   * Every field that changes engine behavior is gated by a capability in `Capabilities`. The frontend
+//     sends only fields and values the host declared; the host rejects an undeclared field or
+//     out-of-range value per row before acceptance with UNSUPPORTED.
+//   * Top-level Request fields are grouped; a grouped sub-message takes the first number of its group.
+//     Fields inside sub-messages are numbered sequentially.
+//   * Request fields 74-79 are reserved for disaggregated n > 1 and encoder disaggregation; numbers
+//     100 and above are left for later minor versions.
+
+syntax = "proto3";
+
+package trtllm.engine.v1;
+
+import "engine/v1/common.proto";
+import "engine/v1/disagg.proto";
+
+// One engine generation request.
+message Request {
+  // Request handle within the session (assigned by the frontend, u64). Must remain unique for the
+  // lifetime of the session (never reused after REQUEST_DONE or rejection, so delayed blob releases
+  // cannot release blobs belonging to a later request). Routing key. Required (explicit presence so
+  // missing handle is rejected while handle = 0 remains a valid value).
+  optional uint64 handle = 1;
+  // Frontend's human-readable id (<= 128 B); only for logs, traces and error echo, never for routing or
+  // deduplication. Default empty.
+  string request_id = 2;
+  // Input tokens (already rendered and tokenized). In media mode they contain unexpanded placeholders;
+  // in preprocessed mode they are already expanded. For GENERATION_ONLY this is
+  // KvHandoff.expanded_prompt_tokens if present, otherwise the user prompt. Required (non-empty).
+  repeated sfixed32 prompt_tokens = 3;
+  // Encoder input tokens of an encoder-decoder model; empty = none. Capability:
+  // Capabilities.model.is_encoder_decoder.
+  repeated sfixed32 encoder_input_tokens = 4;
+  // Phase; default AGGREGATED. GENERATION_ONLY must carry disagg.handoff; other phases must not.
+  // Capability: Capabilities.disagg.phases.
+  Phase phase = 5;
+  // true: emit rows per iteration at the engine's streaming cadence; false (default): emit one row only
+  // when the sequence terminates (full output).
+  bool streaming = 6;
+  // Time the request had already waited before reaching this host (microseconds). The engine uses it
+  // for admission ordering (older first); it does not move the zero point of perf timings. Unset = the
+  // host acceptance time is the arrival time. Not set on the generation leg of generation-first.
+  // Capability: Capabilities.sched.queue_age.
+  optional uint64 queue_age_us = 7;
+  // Same-machine monotonic steady-clock arrival timestamp (nanoseconds) stamped by a co-located frontend
+  // proxy so host-side RequestPerfMetrics include proxy queue + encode + IPC latency. Unset = the host
+  // stamps arrival_time on acceptance; ignored across machines without a shared monotonic clock.
+  optional uint64 arrival_time_ns = 8;
+
+  // Multimodal input; unset = mode NONE.
+  MultimodalInput mm = 10;
+  // Sampling; unset = all engine defaults (num_sequences = beam_width = 1).
+  SamplingParams sampling = 20;
+  // Stop conditions; end_id is required, so this sub-message is always present.
+  StopParams stop = 40;
+  // Output options; unset = no optional outputs.
+  OutputOptions output = 47;
+  // Field 52 (thinking_budget) is retired: the thinking budget is implemented by the client layer
+  // (CancelBatch, then resubmission with the end-of-thinking tag appended). The number is not reused.
+  reserved 52;
+  reserved "thinking_budget";
+  // Batched logits processors registered at engine initialization, by name; each name must be in
+  // Capabilities.proc.registered_names. Default empty.
+  repeated string logits_processors = 53;
+  // Guided decoding (at most one kind); unset = none. Capability: Capabilities.guided.kinds.
+  GuidedDecoding guided = 54;
+  // LoRA adapter reference; unset = base model. Capability: Capabilities.lora.
+  LoraRef lora = 55;
+  // Scheduling.
+  SchedulingParams sched = 60;
+  // KV cache policy.
+  KvParams kv = 66;
+  // W3C trace context; unset = none.
+  TraceContext trace = 69;
+  // Disaggregated serving fields; must not be set when phase = AGGREGATED.
+  DisaggParams disagg = 70;
+
+  // 74-79 are reserved for disaggregated n > 1 and encoder disaggregation.
+  reserved 74 to 79;
+}
+
+// ============================================================================
+// Multimodal
+// ============================================================================
+
+// Multimodal mode; a request uses exactly one.
+enum MultimodalMode {
+  // No multimodal input. Default.
+  MULTIMODAL_MODE_NONE = 0;
+  // Media mode: the frontend only passes media references; the engine fetches and decodes media, runs
+  // HF preprocessing and expands placeholders. The expanded length is reported in
+  // PromptInfo.prompt_len of the first row.
+  MULTIMODAL_MODE_MEDIA = 1;
+  // Preprocessed mode: the frontend runs the input processor and sends the expanded tokens, the layout
+  // and the model input tensors (the TensorRT-LLM default).
+  MULTIMODAL_MODE_PREPROCESSED = 2;
+}
+
+// One media item in media mode (in order of appearance).
+message MediaItem {
+  // Modality; must be in Capabilities.mm.modalities.
+  Modality modality = 1;
+  // Media source; the branch must be in Capabilities.mm.media_sources.
+  oneof source {
+    // URL (http(s), file or data URL), fetched by the engine.
+    string url = 2;
+    // Inline media bytes (bounded by SessionLimits.max_request_bytes; larger media go through a blob).
+    bytes data = 3;
+    // Uploaded first with BlobService.UploadBlob, then referenced.
+    BlobLocation blob = 4;
+  }
+  // MIME type (for example "image/png"); empty = sniffed by the engine.
+  string mime_type = 5;
+  // Media uuid (used for the KV reuse hash); unset = the engine hashes the content.
+  optional string uuid = 6;
+  // Index of the placeholder in the prompt this item fills (zero-based).
+  uint32 placeholder_index = 7;
+}
+
+// One multimodal item in preprocessed mode (KV reuse hash and position in the expanded prompt).
+message MultimodalItem {
+  // KV reuse hash (8 x int32 = 32 B).
+  bytes hash = 1;
+  optional string uuid = 2;
+  // Start position in the expanded prompt.
+  uint32 position = 3;
+  // Length (tokens).
+  uint32 length = 4;
+  // Segmented items: start position of each run (same length as run_lengths); empty = one run.
+  repeated uint32 run_positions = 5;
+  repeated uint32 run_lengths = 6;
+}
+
+// Preprocessed mode: one output of the input processor (qualified path plus typed value).
+message ModelInput {
+  // Qualified path (for example "image.pixel_values", "mrope_config.mrope_position_deltas",
+  // "multimodal_embedding", "mm_bidirectional_blocks"). It must be registered in
+  // Capabilities.mm.model_input_names, and the value type must match the registered kind / dtype /
+  // rank.
+  string path = 1;
+  oneof value {
+    TensorRef tensor = 2;
+    I64List i64_list = 3;
+    F64List f64_list = 4;
+    bool bool_value = 5;
+    int64 i64_value = 6;
+    double f64_value = 7;
+    string string_value = 8;
+  }
+}
+
+// Precomputed embedding (skips the vision encoder); mutually exclusive with model_inputs for the same
+// item.
+message PrecomputedEmbedding {
+  // Index of the multimodal item (zero-based).
+  uint32 item_index = 1;
+  // Embedding tensor; may be a CUDA IPC or blob reference.
+  TensorRef tensor = 2;
+}
+
+// Reference to one item of the native MultimodalItemMetadata.
+message MultimodalItemRef {
+  // Modality name (native string, for example "image").
+  string modality = 1;
+  // Index within that modality.
+  uint32 index = 2;
+}
+
+// Partition of a field along the item axis.
+message MultimodalPartition {
+  string modality = 1;
+  // A ModelInput.path.
+  string field = 2;
+  // Item axis; unset = native default.
+  optional uint32 item_axis = 3;
+  // Length of each item along the item axis.
+  repeated uint32 item_lengths = 4;
+}
+
+// Preprocessed mode: native MultimodalItemMetadata. Must be complete before admission; required when
+// Capabilities.mm.item_metadata is true.
+message MultimodalItemMetadata {
+  // Items in prompt order.
+  repeated MultimodalItemRef item_refs = 1;
+  // Encoder token length of each item; unset = none.
+  U32List encoder_token_lengths = 2;
+  // Output embedding length of each item; unset = none.
+  U32List output_embedding_lengths = 3;
+  repeated MultimodalPartition partitions = 4;
+}
+
+// Multimodal input. Capability: Capabilities.mm.
+message MultimodalInput {
+  // Mode; default NONE. Must be in Capabilities.mm.modes.
+  MultimodalMode mode = 1;
+  // Media items in media mode (mode = MEDIA).
+  repeated MediaItem media = 2;
+  // media_io_kwargs as a typed extension: ext_namespace must be "mm.io"; keys have two levels,
+  // "<modality>.<kwarg>", and must be registered in Capabilities.ext.
+  TypedExtension io_options = 3;
+  // mm_processor_kwargs as a typed extension: ext_namespace must be "mm.processor"; keys must be
+  // registered in Capabilities.ext. In preprocessed mode the frontend consumes them itself and does not
+  // send them.
+  TypedExtension processor_options = 4;
+  // Preprocessed mode: hash and position of each item.
+  repeated MultimodalItem items = 5;
+  // Preprocessed mode: input processor outputs.
+  repeated ModelInput model_inputs = 6;
+  // Precomputed embeddings. Capability: Capabilities.mm.precomputed_embeddings.
+  repeated PrecomputedEmbedding embeddings = 7;
+  // Preprocessed mode: item metadata.
+  MultimodalItemMetadata item_metadata = 8;
+}
+
+// ============================================================================
+// Sampling
+// ============================================================================
+
+// Source of logprob values.
+enum LogprobsMode {
+  // Unset = engine default (native LogprobMode.RAW).
+  LOGPROBS_MODE_UNSPECIFIED = 0;
+  // Raw logits.
+  LOGPROBS_MODE_RAW = 1;
+  // After sampling transforms (temperature, top-k/p, ...).
+  LOGPROBS_MODE_PROCESSED = 2;
+}
+
+// One entry of a sparse logit bias.
+message LogitBias {
+  sfixed32 token_id = 1;
+  float bias = 2;
+}
+
+// Sampling parameters. All scalars are optional: unset = the engine default declared as default_value
+// in the matching Capabilities.sampling / Capabilities.beam ParamDomain. The protocol only distinguishes
+// set from unset; materializing defaults is the frontend's job. Accepted values of each parameter are
+// given by its ParamDomain.
+message SamplingParams {
+  // Number of sequences the engine generates in sampling mode (= native best_of); the frontend picks the
+  // best by cum_logprob. 0 or unset = 1. Bounded by Capabilities.sampling.max_num_sequences; under
+  // disaggregation any value > 1 is rejected before acceptance with UNSUPPORTED_IN_DISAGG.
+  uint32 num_sequences = 1;
+  // > 1 selects beam search, in which case num_sequences must be 1. 0 or unset = 1. Domain:
+  // Capabilities.beam.beam_width (TensorRT-LLM declares VALUES{max_beam_width}).
+  uint32 beam_width = 2;
+  // Number of beams returned in beam mode (native num_return_sequences); unset = beam_width.
+  optional uint32 num_return_beams = 3;
+  // Per-iteration beam widths (non-decreasing); empty = not used. Capability:
+  // Capabilities.beam.width_array.
+  repeated uint32 beam_width_array = 4;
+  // >= 0; 0 = greedy.
+  optional float temperature = 5;
+  // 0 = no limit.
+  optional uint32 top_k = 6;
+  // In (0, 1].
+  optional float top_p = 7;
+  // Top-p decay factor. Capability: Capabilities.sampling.top_p_decay.
+  optional float top_p_decay = 8;
+  // Lower bound of top-p decay. Capability: Capabilities.sampling.top_p_min.
+  optional float top_p_min = 9;
+  // Token id that resets top-p decay. Capability: Capabilities.sampling.top_p_reset_ids.
+  optional sfixed32 top_p_reset_ids = 10;
+  // In [0, 1].
+  optional float min_p = 11;
+  // Unset = engine default (native 0); reproducibility scope is Capabilities.sampling.seed_scope.
+  optional uint64 seed = 12;
+  // Repetition penalty.
+  optional float repetition_penalty = 13;
+  // Presence penalty.
+  optional float presence_penalty = 14;
+  // Frequency penalty.
+  optional float frequency_penalty = 15;
+  // Length (tokens) of the prompt prefix ignored when counting penalties.
+  optional uint32 prompt_ignore_length = 16;
+  // Size of n-grams that must not repeat.
+  optional uint32 no_repeat_ngram_size = 17;
+  // Beam length penalty. Capability: Capabilities.beam.length_penalty.
+  optional float length_penalty = 18;
+  // HF tri-state integer semantics kept as-is (for example 0 / 1 / -1). Capability:
+  // Capabilities.beam.early_stopping.
+  optional int32 early_stopping = 19;
+  // Beam diversity. Capability: Capabilities.beam.diversity_rate.
+  optional float beam_search_diversity_rate = 20;
+  // Sparse logit bias. The frontend converts both the HTTP logit_bias and the LLM API dense
+  // embedding_bias (its non-zero entries) into it. At most Capabilities.sampling.logit_bias.max_entries
+  // entries; a token must not repeat.
+  repeated LogitBias logit_bias = 21;
+  // Whether logprobs come from raw or processed logits; must be in Capabilities.logprobs.modes.
+  LogprobsMode logprobs_mode = 22;
+  // Explicitly select beam search even when beam_width == 1 and beam_width_array is empty.
+  // Unset or false: beam mode is inferred from beam_width > 1 or non-empty beam_width_array.
+  optional bool use_beam_search = 23;
+}
+
+// ============================================================================
+// Stop conditions
+// ============================================================================
+
+// Stop conditions. Handled by the frontend and not part of the protocol: include_stop_str_in_output
+// (trimmed by stop_index), stop-string text matching, all detokenization options,
+// truncate_prompt_tokens, exclude_input_from_output, and similar.
+message StopParams {
+  // Generation limit (>= 1, including the disaggregated first token). Unset = the engine derives
+  // the limit from its effective sequence-length constraints. A value above that limit is clamped
+  // and flagged in PromptInfo.max_tokens_clamped; a derived limit <= 0 is CONTEXT_TOO_LONG. On the
+  // disaggregated generation leg, KvHandoff.effective_max_tokens takes precedence.
+  optional uint32 max_tokens = 1;
+  // Minimum number of generated tokens (suppresses end_id and stop sequences); unset = engine default
+  // (native 1). Domain: Capabilities.stop.min_tokens.
+  optional uint32 min_tokens = 2;
+  // EOS token, required (materialized by the frontend; natively tokenizer.eos_token_id). Unset is
+  // rejected before acceptance with INVALID_ARGUMENT (field = "stop.end_id"). With ignore_eos = false,
+  // sampling it ends the sequence with END_ID and the token is reported as the last output token.
+  optional sfixed32 end_id = 3;
+  // Padding token; unset = end_id.
+  optional sfixed32 pad_id = 4;
+  // Ignore end_id only (it no longer stops the sequence); stop sequences are unaffected. The native
+  // behavior of also clearing stop sequences is implemented by the frontend not sending them.
+  bool ignore_eos = 5;
+  // Stop sequences, assembled in native order: first stop_token_ids (each of length 1), then the
+  // tokenized stop strings; extra EOS tokens from generation_config are also added with length 1. A
+  // match ends with STOP_SEQUENCE and stop_index = the smallest index among all matching suffixes; the
+  // engine does not trim the matched tokens. At most Capabilities.stop.max_sequences entries, each at
+  // most max_sequence_len long.
+  repeated TokenSeq sequences = 6;
+  // Bad-word sequences (tokenized bad strings plus bad_token_ids). Capability:
+  // Capabilities.stop.bad_sequences.
+  repeated TokenSeq bad_sequences = 7;
+}
+
+// ============================================================================
+// Output options
+// ============================================================================
+
+// Which large output tensors to return.
+message TensorOutputRequest {
+  // CONTEXT_LOGITS, returned in PromptInfo.tensors of the first row. Capability:
+  // Capabilities.outputs.context_logits.
+  bool context_logits = 1;
+  // GENERATION_LOGITS: once on the terminal row when not streaming; an append-only segment when
+  // streaming. Capability: Capabilities.outputs.generation_logits.
+  bool generation_logits = 2;
+  // ENCODER_OUTPUT, returned on the first row. Capability: Capabilities.outputs.encoder_output.
+  bool encoder_output = 3;
+  // ROUTED_EXPERTS (whole sequence, int16, once on the terminal row). Capability:
+  // Capabilities.outputs.routed_experts.
+  bool routed_experts = 4;
+  // Names of ADDITIONAL_CONTEXT outputs; each must be registered in Capabilities.outputs.additional_names
+  // with axis = CONTEXT.
+  repeated string additional_context = 5;
+  // Names of ADDITIONAL_GENERATION outputs; each must be registered in
+  // Capabilities.outputs.additional_names with axis = GENERATION.
+  repeated string additional_generation = 6;
+}
+
+// Metrics switches.
+message MetricsRequest {
+  // Terminal row carries RequestTiming; the host may force it on (Capabilities.metrics.forced_perf).
+  bool perf = 1;
+  // Terminal row carries per-step timings (TimeBreakdown).
+  bool time_breakdown = 2;
+  // Every row carries the decoding_iter column and the terminal row carries speculative decoding
+  // counters.
+  bool decoding_stats = 3;
+}
+
+// Output options.
+message OutputOptions {
+  // Unset = no logprobs; 0 = only the logprob (and rank) of the sampled token; k = plus top-k
+  // candidates. Bounded by Capabilities.logprobs.max_top_k.
+  optional uint32 logprobs = 1;
+  // Whether to compute the full-vocabulary rank of the sampled token; unset = true; false leaves the
+  // rank column 0 (not computed). Capability: Capabilities.logprobs.rank.
+  optional bool logprob_rank = 2;
+  // Prompt logprobs top-k (same values as `logprobs`), returned in PromptInfo.prompt_logprobs of the
+  // first row. Capability: Capabilities.logprobs.prompt.
+  optional uint32 prompt_logprobs = 3;
+  // Large tensors.
+  TensorOutputRequest tensors = 4;
+  // Metrics.
+  MetricsRequest metrics = 5;
+  // Ask the first row to return the prompt tokens as rewritten by the engine
+  // (PromptInfo.expanded_prompt_tokens). Requires MEDIA in Capabilities.mm.modes. Default false.
+  bool return_expanded_prompt = 6;
+  // Whether to compute the full-vocabulary rank of prompt logprobs; unset = inherits logprob_rank
+  // (which defaults to true); false leaves PromptLogprobs.rank empty (not computed). Independent of
+  // logprob_rank so generation and prompt logprobs can use different formats.
+  // Capability: Capabilities.logprobs.rank.
+  optional bool prompt_logprob_rank = 7;
+}
+
+// ============================================================================
+// Guided decoding and LoRA
+// ============================================================================
+
+// List of choices (a oneof cannot hold a repeated field directly).
+message ChoiceList {
+  repeated string choices = 1;
+}
+
+// Guided decoding, at most one kind; the branch must be in Capabilities.guided.kinds. A grammar
+// compilation failure is INVALID_ARGUMENT (possibly after acceptance).
+message GuidedDecoding {
+  oneof kind {
+    // JSON schema text (the frontend normalizes dict / BaseModel inputs into a JSON string).
+    string json_schema = 1;
+    // Any JSON object (the value must be true).
+    bool json_object = 2;
+    string regex = 3;
+    string ebnf_grammar = 4;
+    string structural_tag = 5;
+    ChoiceList choice = 6;
+  }
+}
+
+// Adapter reference. With a path, the engine loads the adapter from that path on first use
+// (Capabilities.lora.path_loading). Without a path, the adapter must already be preloaded with
+// LoraLoad, otherwise LORA_NOT_LOADED. The same adapter_id with a different path is LORA_CONFLICT.
+message LoraRef {
+  uint64 adapter_id = 1;
+  string name = 2;
+  optional string path = 3;
+  LoraFormat format = 4;
+}
+
+// ============================================================================
+// Scheduling, KV cache and tracing
+// ============================================================================
+
+// One (agent_type, node_id) entry of an agent tree path (native AgentHierarchy = List[Tuple[str, int]]).
+message AgentHierarchyNode {
+  string agent_type = 1;
+  // Node id (not the depth).
+  int64 node_id = 2;
+}
+
+// Scheduling parameters.
+message SchedulingParams {
+  // Waiting-queue priority in [0, 1], higher first (native float scale); unset = 0.5. Takes effect only
+  // when Capabilities.sched.priority.effective. Capability: Capabilities.sched.priority.
+  optional float priority = 1;
+  // Target a specific attention DP rank; unset = no target. Capability: Capabilities.sched.dp_targeting.
+  optional uint32 attention_dp_rank = 2;
+  // Whether the request may be moved to another rank (name and default follow the native
+  // SchedulingParams); unset = true.
+  optional bool attention_dp_relax = 3;
+  // Agent tree path from the root to this request; empty = none. Capability:
+  // Capabilities.sched.agent_hierarchy.
+  repeated AgentHierarchyNode agent_hierarchy = 4;
+  // Sub-agent affinity id (its signature was already verified by the frontend; the session is a trusted
+  // channel). Capability: Capabilities.sched.subagent_affinity.
+  optional string subagent_affinity_id = 5;
+  // Multi-turn conversation routing / cache affinity id (non-empty). Capability:
+  // Capabilities.sched.conversation_id.
+  optional string conversation_id = 6;
+}
+
+// KV offload transfer mode; values equal the native C++ KvCacheTransferMode.
+enum KvTransferMode {
+  KV_TRANSFER_MODE_DRAM = 0;
+  KV_TRANSFER_MODE_GDS = 1;
+  KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK = 2;
+}
+
+// Retention policy of one token range (native TokenRangeRetentionConfig).
+message TokenRangeRetention {
+  uint32 token_start = 1;
+  // Exclusive; unset = to the end of the sequence.
+  optional uint32 token_end = 2;
+  // Priority in [0, 100]; higher is less likely to be evicted (native default 35). The proto3 zero value
+  // 0 is valid, so the frontend must materialize the default explicitly.
+  uint32 priority = 3;
+  // How long (milliseconds) the blocks stay at this priority; unset = no expiry.
+  optional uint32 duration_ms = 4;
+}
+
+// KV block eviction priority and duration (native KvCacheRetentionConfig). Capability:
+// Capabilities.kv.retention.
+message KvRetention {
+  repeated TokenRangeRetention ranges = 1;
+  // Priority of decode-phase blocks in [0, 100] (the frontend materializes the native default 35).
+  uint32 decode_priority = 2;
+  optional uint32 decode_duration_ms = 3;
+  KvTransferMode transfer_mode = 4;
+  // Offload directory (GDS / POSIX modes).
+  optional string directory = 5;
+}
+
+// One action of kv_hints (native KvHintsEnvelope.actions[]).
+message KvHintAction {
+  string action_id = 1;
+  string action_type = 2;
+  string action_version = 3;
+  // Native dict[str, JsonValue] ("opaque JSON object owned by the action consumer") as canonical JSON
+  // bytes.
+  bytes payload = 4;
+  // Unknown optional fields kept by native extra="allow" (canonical JSON object), passed through
+  // unchanged; unset = none.
+  optional bytes extra_fields = 5;
+}
+
+// Typed outer fields of the native KvHintsEnvelope. Admission (version "0.1" only, 64 KiB limit,
+// malformed hints ignored and counted) is done by the frontend; the host only enforces
+// Capabilities.kv.hints.max_bytes as a backstop (over the limit: row-level INVALID_ARGUMENT).
+message KvHints {
+  string protocol_version = 1;
+  string message_id = 2;
+  repeated KvHintAction actions = 3;
+  optional bytes extra_fields = 4;
+}
+
+// KV cache policy.
+message KvParams {
+  // Reuse KV only with requests that have the same salt (<= 256 B). Capability:
+  // Capabilities.kv.cache_salt.
+  optional string cache_salt = 1;
+  // Unset = none.
+  KvRetention retention = 2;
+  // Unset = none.
+  KvHints hints = 3;
+}
+
+// W3C trace context.
+message TraceContext {
+  string traceparent = 1;
+  string tracestate = 2;
+}
+
+// ============================================================================
+// Disaggregated serving
+// ============================================================================
+
+// Per-request disaggregated serving fields.
+message DisaggParams {
+  // Global id shared by both legs (KV transfer pairing key, fixed 64-bit). CONTEXT_ONLY +
+  // CONTEXT_FIRST: may be unset (the engine uses engine_request_id and reports it in
+  // KvHandoff.disagg_request_id); CONTEXT_ONLY + GENERATION_FIRST: required; GENERATION_ONLY: must
+  // equal KvHandoff.disagg_request_id of the handoff. Ids generated by a frontend or orchestrator are in
+  // [2^40, 2^63). A duplicate on the same context instance is ALREADY_EXISTS.
+  optional fixed64 request_id = 1;
+  // Scheduling style; required for CONTEXT_ONLY. Capability: Capabilities.disagg.schedule_styles.
+  ScheduleStyle schedule_style = 2;
+  // Handoff for GENERATION_ONLY: the SignedHandoff the frontend copied unchanged from the context
+  // result; for generation-first, the unsigned rendezvous subset (which must contain
+  // KvHandoff.rendezvous_ticket). An integrity check failure is HANDOFF_INVALID.
+  SignedHandoff handoff = 3;
+  // On GENERATION_ONLY, copied by the frontend from the context result (FinalInfo.prefill_usage of the
+  // context leg); the engine may ignore it (used for echo and consistency checks).
+  PrefillUsage prefill_usage = 4;
+
+  // 10-19 are reserved for disaggregated n > 1 (an independent disagg_request_id per sequence); 20-29
+  // for encoder disaggregation.
+  reserved 10 to 19;
+  reserved 20 to 29;
+}
