@@ -767,8 +767,8 @@ def test_kimi_k31_chain_and_stages_follow_production_order(monkeypatch):
     adapter.run(handle, inputs)()
     assert [c[0] for c in events] == [
         "router",
-        "noaux",
         "gemm",
+        "noaux",
         "quant",
         "sort",
         "memset",
@@ -782,7 +782,7 @@ def test_kimi_k31_chain_and_stages_follow_production_order(monkeypatch):
     assert [c[0] for c in events] == ["router"]
     events.clear()
     stages[1].call()
-    assert [c[0] for c in events] == ["noaux", "gemm", "quant", "sort", "memset", "fc1", "fc2"], (
+    assert [c[0] for c in events] == ["gemm", "noaux", "quant", "sort", "memset", "fc1", "fc2"], (
         "experts stage must not re-run the router"
     )
 

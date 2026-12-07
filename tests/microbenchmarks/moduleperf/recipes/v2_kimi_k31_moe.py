@@ -8,10 +8,10 @@ target runs (``kimi_k31_pro_nvfp4__sm_107__tep8/modeling.py`` ``_moe_tep_ctx``):
 
 * ``router``: ``dsv3_router_gemm_op(hidden_states, router.t())``
   (``ops/moe/dsv3_router_gemm_op.py``), the BF16 x BF16 gate GEMM with FP32 output;
-* ``experts``: ``noaux_tc_op`` (biased-sigmoid top-16 routing) on the router logits, the
-  ``routed_expert_down_proj`` latent GEMM ``cublas_mm(hidden_states, latent_down.t())``, the
-  ``fp4_quantize`` NVFP4 quantization prologue, and the CUTEDSL grouped NVFP4 expert GEMMs
-  ``rubin_moe_sort`` + ``rubin_moe_output_memset`` + ``rubin_cutedsl_fc1`` +
+* ``experts``: the ``routed_expert_down_proj`` latent GEMM
+  ``cublas_mm(hidden_states, latent_down.t())``, ``noaux_tc_op`` (biased-sigmoid top-16 routing)
+  on the router logits, the ``fp4_quantize`` NVFP4 quantization prologue, and the CUTEDSL grouped
+  NVFP4 expert GEMMs ``rubin_moe_sort`` + ``rubin_moe_output_memset`` + ``rubin_cutedsl_fc1`` +
   ``rubin_cutedsl_fc2_finalize`` (``ops/moe/rubin_*.py``).
 
 The latent all-reduce + ``routed_expert_norm`` and the ``routed_expert_up_proj`` are excluded; the
@@ -214,7 +214,7 @@ def chain_provenance() -> dict[str, Any]:
         "stages": list(RECIPE.stages),
         "router": f"{_ROUTER_MODULE}.dsv3_router_gemm_op",
         "experts": (
-            f"{_NOAUX_MODULE}.noaux_tc_op + {_GEMM_MODULE}.cublas_mm + "
+            f"{_GEMM_MODULE}.cublas_mm + {_NOAUX_MODULE}.noaux_tc_op + "
             f"{_QUANT_MODULE}.fp4_quantize + {_SORT_MODULE}.rubin_moe_sort + "
             f"{_MEMSET_MODULE}.rubin_moe_output_memset + {_FC1_MODULE}.rubin_cutedsl_fc1 + "
             f"{_FC2_MODULE}.rubin_cutedsl_fc2_finalize"
@@ -448,15 +448,16 @@ def _experts_call(
     ep_size = state["moe_ep_size"]
 
     def call() -> Any:
+        logits_val = logits()
+        latent_in = gemm(hidden_states, state["latent_down"].t())
         weights, ids = noaux(
-            logits(),
+            logits_val,
             state["bias"],
             geometry.num_expert_group,
             geometry.num_expert_group,
             geometry.top_k,
             geometry.routed_scaling_factor,
         )
-        latent_in = gemm(hidden_states, state["latent_down"].t())
         x4, sf = quant(latent_in, state["fc31_in_scale"], SCALING_VECTOR_SIZE, False, False)
         sf = sf.view(latent_in.shape[0], latent_in.shape[1] // SCALING_VECTOR_SIZE)
         t2e, t2l, e2p, p2e, _, n = sort(
