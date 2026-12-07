@@ -186,7 +186,19 @@ class ShortcutDecoder(DecoderModel):
                     raise ValueError(
                         f"allreduce_strategy={strategy.name} is not supported by ShortcutDecoder."
                     )
-                if strategy in (AllReduceStrategy.MNNVL, AllReduceStrategy.SYMM_MEM):
+                tp_spans_nodes = any(
+                    mapping.get_node_rank(rank) != mapping.node_rank for rank in mapping.tp_group
+                )
+                if tp_spans_nodes:
+                    if strategy not in (AllReduceStrategy.AUTO, AllReduceStrategy.NCCL):
+                        logger.warning_once(
+                            f"Nemotron Shortcut runs allreduce_strategy={strategy.name} as NCCL "
+                            "across nodes; its attention-TP all-reduce uses NCCL when the TP "
+                            "group spans nodes.",
+                            key=f"shortcut_allreduce_multinode_{strategy.name}",
+                        )
+                    strategy = AllReduceStrategy.NCCL
+                elif strategy in (AllReduceStrategy.MNNVL, AllReduceStrategy.SYMM_MEM):
                     logger.warning_once(
                         f"Nemotron Shortcut runs allreduce_strategy={strategy.name} as AUTO; "
                         f"its attention-TP all-reduce has no {strategy.name} kernel.",
