@@ -39,6 +39,7 @@ from ..ops.moe.megamoe_local import local_impl as _megamoe_local
 from . import corun_band as _cb
 from . import drafter_mxfp8 as _mxd
 from . import gumbel_draft as _gumbel
+from . import idxk_nvfp4 as _idxk_nvfp4
 from . import lc2_decode as _lc2
 from . import logits_widen as _widen
 from . import markov_glue as _glue
@@ -316,6 +317,8 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
         # The family's MSA backend in place of main's when the engine builds its step metadata (msa.engine).
         for layer in self.model.layers:
             _msa_engine.use_family_backend(layer.self_attn)
+        # NVFP4 index-K: the built-in producers decline it, so its sparse layers take this target's (idxk_nvfp4).
+        self._idxk_nvfp4_layers = _idxk_nvfp4.install(self.model.layers)
         if getattr(self.model, "disagg_remote_tail_replay", False):
             raise NoTarget(
                 "the MiniMax-M3.1 DEP target does not serve the attention-DP remote tail replay"
@@ -491,6 +494,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
             f"DEP_SHARED_MXFP8 shared expert MXFP8 hand-offs {shared}; "
             f"DEP_CORUN_BAND shared-expert co-run band {corun_band}; "
             f"DEP_PROJ_PIN qkv_proj / o_proj pinned CuTe DSL tactics {proj_pin}; "
+            f"NVFP4 index-K producers on {self._idxk_nvfp4_layers} sparse layers; "
             "REJ_MC not installed; shared sm_107 opt-ins not armed"
         )
         logger.info(f"[M3.1 DEP] rank {self._rank}: armed hooks {' '.join(armed) or 'none'}")
