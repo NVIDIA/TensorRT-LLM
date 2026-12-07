@@ -59,10 +59,12 @@ class PyStartTracker:
         repository_root: Optional[str] = None,
         include: Iterable[str] = (),
         process_role: str = "",
+        omit: Iterable[str] = (),
     ) -> None:
         self.source_roots = tuple(os.path.realpath(p).rstrip("/") + "/" for p in source_roots if p)
         self.repository_root = os.path.realpath(repository_root) if repository_root else None
         self.include = tuple(include)
+        self.omit = tuple(omit)
         self.data_dir = data_dir
         self.stage = stage
         self.tool_id = tool_id
@@ -142,6 +144,8 @@ class PyStartTracker:
             return ""
         relative = canonicalize_path(absolute, self.repository_root)
         if self.include and not any(fnmatchcase(relative, pattern) for pattern in self.include):
+            return ""
+        if any(fnmatchcase(relative, p) for p in self.omit):
             return ""
         return relative
 
