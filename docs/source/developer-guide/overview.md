@@ -219,21 +219,19 @@ the budget, since a longer timeout also delays detection of real hangs.
 
 The executor proxy and rank-0 worker can exchange requests and responses over
 their ZeroMQ IPC queues using HMAC-authenticated `trtllm.engine.v1` protobuf
-frames instead of Python pickle. Alternatively, `trtllm-serve` can run over
-gRPC using the same `trtllm.engine.v1` contract. Both paths are opt-in
-(`zmq` + `off` by default) while rollout validation is in progress.
+frames instead of Python pickle. This path is opt-in (`off` by default) while
+rollout validation is in progress.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `TLLM_ENGINE_TRANSPORT` | `zmq` | Selects the engine transport: `zmq` uses the existing ZeroMQ IPC queues; `grpc` opts `trtllm-serve` into the `trtllm.engine.v1` gRPC transport. Requires explicit `TLLM_ENGINE_PROTO_MODE=strict` — leaving `TLLM_ENGINE_PROTO_MODE` unset or setting it to `off` / `auto` with `TLLM_ENGINE_TRANSPORT=grpc` fails fast with `ValueError`. Offline `LLM()` currently rejects `TLLM_ENGINE_TRANSPORT=grpc` with `ValueError`. |
-| `TLLM_ENGINE_PROTO_MODE` | `off` | Selects the engine wire mode: `off` / `0` uses the legacy pickle transport; `auto` / `1` sends `trtllm.engine.v1` protobuf frames whenever the contract carries all fields and falls back to pickle otherwise; `strict` forbids pickle fallback and fails unsupported requests/responses explicitly. Must be explicitly set to `strict` when `TLLM_ENGINE_TRANSPORT=grpc`. |
+| `TLLM_ENGINE_PROTO_MODE` | `off` | Selects the engine wire mode: `off` / `0` uses the legacy pickle transport; `auto` / `1` sends `trtllm.engine.v1` protobuf frames whenever the contract carries all fields and falls back to pickle otherwise; `strict` forbids pickle fallback and fails unsupported requests/responses explicitly. |
 | `TLLM_ENGINE_PROTO_STATS_PATH` | *(unset)* | Optional path to a JSONL file. When set, each process appends one line of per-process wire counters (`proto_frames_sent`, `proto_frames_recv`, `control_frames_sent`, `control_frames_recv`, `pickle_fallbacks`, `pid`, `mode`) on exit. |
 
 ### gRPC Engine Server Configuration
 
-When running the `trtllm.engine.v1` gRPC engine server (either in managed mode
-via `TLLM_ENGINE_TRANSPORT=grpc` + `TLLM_ENGINE_PROTO_MODE=strict` or in
-separated mode), the following helper variables control server behavior:
+When hosting the `trtllm.engine.v1` gRPC engine server programmatically via
+`EngineGrpcServer`, the following environment variables control server and
+frontend diagnostics behavior:
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -247,18 +245,17 @@ separated mode), the following helper variables control server behavior:
 
 ### Separated Deployment and External Custom Engines
 
-You can decouple the HTTP serving frontend from the engine process by running
-the `trtllm.engine.v1` gRPC engine server standalone and pointing one or more
-frontends at its endpoint:
+You can decouple the OpenAI-compatible HTTP serving frontend from the engine
+process by pointing `trtllm-serve` at any `trtllm.engine.v1` gRPC endpoint
+(`contracts/engine/v1/*.proto`):
 
 ```bash
-# 1. Start the standalone trtllm.engine.v1 gRPC engine server
-trtllm-serve <model> --grpc --grpc-protocol engine --port 8001
-
-# 2. Attach the OpenAI-compatible HTTP frontend to the engine endpoint
+# Attach the OpenAI-compatible HTTP frontend to an external trtllm.engine.v1 engine endpoint
 trtllm-serve <model> --engine-endpoint 127.0.0.1:8001 --port 8000
 ```
 
-Any external custom inference engine that implements the `trtllm.engine.v1`
-gRPC contract (`contracts/engine/v1/*.proto`) can be attached directly using
-`trtllm-serve <model> --engine-endpoint <host:port>`.
+`trtllm-serve <model> --engine-endpoint <host:port>` connects to any external
+custom inference engine implementing the `trtllm.engine.v1` contract, or to a
+`trtllm-engine` instance exposed programmatically via `EngineGrpcServer`. A
+dedicated CLI entrypoint to launch native TRT-LLM engines over
+`trtllm.engine.v1` will follow in a separate PR.

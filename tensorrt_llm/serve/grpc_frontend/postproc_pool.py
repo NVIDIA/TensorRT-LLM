@@ -30,7 +30,7 @@ from .postproc_dispatch import PostprocResultView, postprocess_step, run_hook
 
 if TYPE_CHECKING:
     from tensorrt_llm.executor.postprocessor_hook import PostProcessorHook
-    from tensorrt_llm.serve.detokenize import IncrementalDetokenizer, StopMatch
+    from tensorrt_llm.serve.detokenize import IncrementalDetokenizer, StopMatch, _TokenStopMatcher
     from tensorrt_llm.tokenizer import TransformersTokenizer
 
     _DetachedPoolResources = tuple[
@@ -386,11 +386,12 @@ class PPUsage:
 
 @dataclasses.dataclass(frozen=True)
 class PPPromptInfo:
-    """Prompt token logprobs (and optional expanded prompt length / cached tokens) sent before generated tokens."""
+    """Prompt token logprobs and optional prompt/cached/ctx_usage metadata sent before generated tokens."""
 
     token_logprobs: tuple[PPTokenLogprob, ...] = ()
     num_prompt_tokens: int | None = None
     cached_tokens: int | None = None
+    ctx_usage: dict[str, object] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -418,6 +419,7 @@ class PPOutputFinished:
     usage: PPUsage | None = None
     spec_dec_counters: dict[str, object] | None = None
     avg_decoded_tokens_per_iter: float | None = None
+    ctx_usage: dict[str, object] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -457,6 +459,7 @@ class PPOpen:
     num_prompt_tokens: int
     sampling_params: object
     max_tokens: tuple[int | None, ...] | None = None
+    stop_token_sequences: tuple[tuple[int, ...], ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -629,6 +632,7 @@ class _WorkerResponseAssembler:
         num_outputs: int,
         engine_stop_texts: bool = False,
         has_hook: bool = False,
+        stop_token_sequences: Sequence[Sequence[int]] = (),
     ) -> None:
         from tensorrt_llm.llmapi.engine_client.grpc.errors import make_completion_output
 
@@ -640,6 +644,7 @@ class _WorkerResponseAssembler:
         self.cached_tokens = 0
         self.avg_decoded_tokens_per_iter: float | None = None
         self.prompt_tokens: int | None = None
+        self.ctx_usage: dict[str, object] | None = None
         self._usage_seen = False
         self._engine_stop = bool(engine_stop_texts)
         self._has_hook = bool(has_hook)
@@ -677,6 +682,35 @@ class _WorkerResponseAssembler:
             except Exception:
                 self._use_inc_detok = False
         self._encoded_stop: list[tuple[str, tuple[int, ...]]] | None = None
+        self._engine_stop_prefix_matchers: list[_TokenStopMatcher | None] = [None] * num_outputs
+        if self._engine_stop and not self._include_stop and not self._ignore_eos:
+            prefix_words: list[tuple[str, tuple[int, ...]]] = []
+            seen_seqs: set[tuple[int, ...]] = set()
+            for raw_seq in stop_token_sequences:
+                seq = tuple(int(t) for t in raw_seq)
+                if len(seq) > 1 and seq not in seen_seqs:
+                    seen_seqs.add(seq)
+                    prefix_words.append(("", seq))
+            if not prefix_words and self._stop and tokenizer is not None:
+                hf_tok = getattr(tokenizer, "tokenizer", None) or tokenizer
+                encode_fn = getattr(hf_tok, "encode", None)
+                if callable(encode_fn):
+                    for s in self._stop:
+                        try:
+                            encoded = encode_fn(s, add_special_tokens=False)
+                        except TypeError:
+                            encoded = encode_fn(s)
+                        if isinstance(encoded, Sequence) and not isinstance(encoded, (str, bytes)):
+                            seq = tuple(int(t) for t in encoded)
+                            if len(seq) > 1 and seq not in seen_seqs:
+                                seen_seqs.add(seq)
+                                prefix_words.append((s, seq))
+            if prefix_words:
+                from tensorrt_llm.serve.detokenize import _TokenStopMatcher
+
+                self._engine_stop_prefix_matchers = [
+                    _TokenStopMatcher(prefix_words) for _ in range(num_outputs)
+                ]
         self._logprobs: int | None = getattr(sampling_params, "logprobs", None)
         self._logprobs_simple = bool(getattr(sampling_params, "logprobs_simple_format", False))
         self._prompt_logprobs: int | None = getattr(sampling_params, "prompt_logprobs", None)
@@ -711,6 +745,8 @@ class _WorkerResponseAssembler:
                         self.cached_tokens = int(event.usage.cached_prompt_tokens)
                 if event.usage.prompt_tokens > 0:
                     self.prompt_tokens = int(event.usage.prompt_tokens)
+            if isinstance(event, PPOutputFinished) and event.ctx_usage is not None:
+                self._apply_ctx_usage(event.ctx_usage)
             if isinstance(event, PPPrefillReady):
                 return self._apply_prefill_ready(event)
             if event.avg_decoded_tokens_per_iter is not None and not math.isnan(
@@ -723,8 +759,35 @@ class _WorkerResponseAssembler:
                 self.cached_tokens = max(self.cached_tokens, int(event.cached_tokens))
             if event.num_prompt_tokens is not None and event.num_prompt_tokens > 0:
                 self.prompt_tokens = int(event.num_prompt_tokens)
+            if event.ctx_usage is not None:
+                self._apply_ctx_usage(event.ctx_usage)
             self._apply_prompt(event)
         return False
+
+    def _apply_ctx_usage(self, ctx_usage: dict[str, object]) -> None:
+        from tensorrt_llm.llmapi.engine_client.grpc.handoff import ClientDisaggregatedParams
+
+        self.ctx_usage = dict(ctx_usage)
+        raw_prompt = ctx_usage.get("prompt_tokens")
+        if isinstance(raw_prompt, int) and not isinstance(raw_prompt, bool) and raw_prompt > 0:
+            self.prompt_tokens = raw_prompt
+        details = ctx_usage.get("prompt_tokens_details")
+        if isinstance(details, dict):
+            raw_cached = details.get("cached_tokens")
+            if isinstance(raw_cached, int) and not isinstance(raw_cached, bool):
+                self.cached_tokens = raw_cached
+                self._usage_seen = True
+        for output in self.outputs:
+            dp = output.disaggregated_params
+            if dp is None:
+                output.disaggregated_params = ClientDisaggregatedParams(
+                    request_type="generation_only",
+                    ctx_usage=dict(ctx_usage),
+                )
+            else:
+                dp_copy = copy.copy(dp)
+                setattr(dp_copy, "ctx_usage", dict(ctx_usage))
+                output.disaggregated_params = dp_copy
 
     def finish_cancelled(self, *, reset_step: bool = True, flush_unvetted: bool = True) -> None:
         if reset_step:
@@ -802,18 +865,27 @@ class _WorkerResponseAssembler:
         held_ids.extend(event.token_ids)
         if self._logprobs is not None and event.logprobs is not None:
             held_logprobs.extend(self._output_logprob(info) for info in event.logprobs)
+        prefix_hold = 0
+        prefix_matcher = self._engine_stop_prefix_matchers[event.output_index]
+        if prefix_matcher is not None:
+            last_match: tuple[str, int] | None = None
+            for tid in event.token_ids:
+                last_match = prefix_matcher.feed(int(tid))
+            prefix_hold = prefix_matcher.held_length
+            if last_match is not None:
+                prefix_hold = max(prefix_hold, min(last_match[1], len(held_ids)))
         detok = self._detokenizer(event.output_index)
-        hold = 0
+        hold = prefix_hold
         if detok is not None:
             delta = detok.step(event.token_ids)
             output.text += delta.text
             if delta.stop is not None:
                 self._end_at_stop(event.output_index, delta.stop)
                 return True
-            hold = detok.held_tokens
+            hold = max(detok.held_tokens, prefix_hold)
             self._release_tokens(event.output_index, hold)
         else:
-            self._release_tokens(event.output_index, 0)
+            self._release_tokens(event.output_index, hold)
             if self._detokenize:
                 output.text = _decode_fallback(
                     self._tokenizer,
@@ -996,20 +1068,21 @@ class _WorkerResponseAssembler:
             )
             output._last_text_len = min(output._last_text_len, len(output.text))
         if self._should_omit_chat_eos(event, output) and event.eos_token_id is not None:
-            self._trim_trailing_stop(
-                output,
-                stop_token_id=event.eos_token_id,
-                stop_text=None,
-                stop_token_ids=(int(event.eos_token_id),),
-                redecode_text=True,
-            )
+            # Parity with executor/result.py:1169-1176: omit trailing EOS from decoded text
+            # only, preserving output.token_ids and output.logprobs intact.
+            if self._detokenize:
+                output.text = _decode_fallback(
+                    self._tokenizer,
+                    output.token_ids[:-1],
+                    skip_special_tokens=self._skip_special,
+                    spaces_between_special_tokens=self._spaces_between,
+                )
+                output._last_text_len = min(output._last_text_len, len(output.text))
         output.finish_reason = event.reason
         if event.stop_token_id is not None:
             output.stop_reason = event.stop_token_id
         elif event.stop_text is not None:
             output.stop_reason = event.stop_text
-        elif event.eos_token_id is not None:
-            output.stop_reason = event.eos_token_id
         return True
 
     def _apply_prefill_ready(self, event: PPPrefillReady) -> bool:
@@ -1078,6 +1151,7 @@ class _RequestRecord:
             num_outputs=message.n,
             engine_stop_texts=message.detok.engine_stop,
             has_hook=hook is not None,
+            stop_token_sequences=message.stop_token_sequences,
         )
         self._abort_requested = False
         self.result = PostprocResultView(
@@ -1819,6 +1893,7 @@ class PostprocPool:
         num_prompt_tokens: int,
         engine_stop_texts: bool = False,
         max_tokens: Sequence[int | None] | None = None,
+        stop_token_sequences: Sequence[Sequence[int]] = (),
     ) -> _ProtocolPostprocSession:
         """Open a request-level postprocessing session routed by ``request_id``."""
         self._check_owner_pid()
@@ -1858,6 +1933,9 @@ class PostprocPool:
             num_prompt_tokens=int(num_prompt_tokens),
             sampling_params=plain_params,
             max_tokens=None if max_tokens is None else tuple(max_tokens),
+            stop_token_sequences=tuple(
+                tuple(int(t) for t in seq) for seq in stop_token_sequences if seq
+            ),
         )
         raw_sess = self.open_session(request_id)
         try:

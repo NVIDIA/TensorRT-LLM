@@ -250,7 +250,7 @@ commands:
         flags:
         - "--grpc"
       grpc_protocol:
-        type: Choice(['engine', 'openengine', 'smg'])
+        type: Choice(['openengine', 'smg'])
         default: smg
         status: prototype
         required: false

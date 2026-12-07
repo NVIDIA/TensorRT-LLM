@@ -12,27 +12,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Single-GPU end-to-end tests for ``trtllm-serve`` over ``trtllm.engine.v1`` gRPC.
+"""Single-GPU E2E tests for ``trtllm-serve --engine-endpoint`` over ``trtllm.engine.v1`` gRPC.
 
-Covers the two Step 2 deployment modes plus fast fail-fast validation:
+Covers two single-GPU deployment topologies using a test-internal programmatic
+``EngineGrpcServer(llm=PyTorchLLM(...))`` engine host:
 
-- Negative startup guard: ``TLLM_ENGINE_TRANSPORT=grpc`` without explicit
-  ``TLLM_ENGINE_PROTO_MODE=strict`` exits non-zero immediately before model load.
-- E2E-1 (managed env-switch mode): ``trtllm-serve <model>`` with
-  ``TLLM_ENGINE_TRANSPORT=grpc`` and ``TLLM_ENGINE_PROTO_MODE=strict`` serving
-  ``/health``, ``/server_info``, ``/v1/completions`` (non-streaming & streaming),
-  ``/v1/chat/completions`` (non-streaming & streaming), ``/v1/responses``,
-  ``/v1/messages``, logprobs / echo / stop trimming / sparse ``logit_bias`` /
-  ``n=2``, ``/metrics``, ``X-TRTLLM-return-metrics: 1``, mid-stream client
-  disconnect cancellation, Plan A ``thinking_token_budget`` truncation +
-  continuation, and greedy parity against default ZMQ (``zmq`` + ``off``).
-- E2E-2 (separated deployment + multi-frontend): standalone
-  ``trtllm-serve <model> --grpc --grpc-protocol engine`` coupled to a CPU-only
-  (``CUDA_VISIBLE_DEVICES=""``) multi-frontend
-  ``trtllm-serve <model> --engine-endpoint ... --num_serve_frontends 2``
-  with ``--num_postprocess_workers 2``,
-  concurrent streaming + non-streaming requests across both frontends, zero GPU
-  compute contexts on frontend processes, and clean ``SIGTERM`` shutdown.
+- E2E-1 (external endpoint full API + parity): test-internal ``EngineGrpcServer``
+  coupled to ``trtllm-serve <model> --engine-endpoint <addr> --num_serve_frontends 2``
+  serving ``/health``, ``/server_info``, ``/v1/completions`` (non-streaming &
+  streaming), ``/v1/chat/completions`` (non-streaming & streaming),
+  ``/v1/responses``, ``/v1/messages``, logprobs / echo / stop trimming / sparse
+  ``logit_bias`` / ``n=2``, ``/metrics``, ``X-TRTLLM-return-metrics: 1``,
+  mid-stream client disconnect cancellation, Plan A ``thinking_token_budget``
+  truncation + continuation, and greedy parity against default ZMQ.
+- E2E-2 (separated deployment + CPU-only multi-frontend): test-internal
+  ``EngineGrpcServer`` coupled to a CPU-only (``CUDA_VISIBLE_DEVICES=""``)
+  multi-frontend ``trtllm-serve <model> --engine-endpoint ... --num_serve_frontends 2``
+  with ``--num_postprocess_workers 2``, concurrent streaming + non-streaming
+  requests across both frontends, zero GPU compute contexts on frontend
+  processes, and clean ``SIGTERM`` shutdown.
 """
 
 from __future__ import annotations
@@ -42,6 +40,8 @@ import os
 import signal
 import socket
 import subprocess
+import sys
+import textwrap
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -349,13 +349,11 @@ def _write_extra_config(tmp_dir: Path, name: str, payload: Mapping[str, object])
 
 def _base_serve_env(
     *,
-    transport: str,
-    proto_mode: str | None,
+    proto_mode: str | None = None,
     server_impl: str | None = None,
     cuda_visible_devices: str | None = None,
 ) -> dict[str, str]:
     env = os.environ.copy()
-    env["TLLM_ENGINE_TRANSPORT"] = transport
     if proto_mode is None:
         env.pop("TLLM_ENGINE_PROTO_MODE", None)
     else:
@@ -368,6 +366,182 @@ def _base_serve_env(
         env["CUDA_VISIBLE_DEVICES"] = cuda_visible_devices
     env.setdefault("TRTLLM_NO_USAGE_STATS", "1")
     return env
+
+
+_ENGINE_HOST_SCRIPT = textwrap.dedent(
+    """\
+    from __future__ import annotations
+
+    import argparse
+    import asyncio
+    import json
+    import signal
+    import threading
+    from collections.abc import Callable, Mapping, Sequence
+    from pathlib import Path
+    from types import FrameType
+
+    from tensorrt_llm import LLM as PyTorchLLM
+    from tensorrt_llm.executor.grpc.server import EngineGrpcServer
+
+    _SignalHandler = Callable[[int, FrameType | None], object] | int | None
+
+
+    def _install_signal_handlers(
+        signals: Sequence[signal.Signals],
+        handler: Callable[[int, FrameType | None], object],
+    ) -> dict[signal.Signals, _SignalHandler]:
+        previous: dict[signal.Signals, _SignalHandler] = {}
+        for sig in signals:
+            try:
+                previous[sig] = signal.signal(sig, handler)
+            except ValueError:
+                pass
+        return previous
+
+
+    def _restore_signal_handlers(previous: Mapping[signal.Signals, _SignalHandler]) -> None:
+        for sig, handler in previous.items():
+            try:
+                signal.signal(sig, handler)
+            except (TypeError, ValueError):
+                pass
+
+
+    def _resolve_preprocessed_inputs_factory() -> Callable[..., object] | None:
+        try:
+            from tensorrt_llm.llmapi.llm import PreprocessedInputs
+        except (ImportError, ModuleNotFoundError):
+            return None
+        return PreprocessedInputs
+
+
+    async def _serve(host: str, port: int, config_path: Path, server_impl: str | None) -> None:
+        llm_args: dict[str, object] = json.loads(config_path.read_text(encoding="utf-8"))
+        model = str(llm_args["model"])
+
+        stop_event = asyncio.Event()
+        startup_cancelled = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def _on_signal(_signum: int, _frame: FrameType | None) -> None:
+            startup_cancelled.set()
+            try:
+                loop.call_soon_threadsafe(stop_event.set)
+            except RuntimeError:
+                pass
+
+        def _is_cancelled() -> bool:
+            return startup_cancelled.is_set() or stop_event.is_set()
+
+        previous_handlers = _install_signal_handlers(
+            (signal.SIGTERM, signal.SIGINT),
+            _on_signal,
+        )
+
+        llm: object | None = None
+        server: EngineGrpcServer | None = None
+        try:
+            if _is_cancelled():
+                return
+            llm_ctor: Callable[..., object] = PyTorchLLM
+            llm = llm_ctor(**llm_args)
+            if _is_cancelled():
+                return
+            server = EngineGrpcServer(
+                host=host,
+                port=port,
+                llm=llm,
+                model=model,
+                server_impl=server_impl,
+                preprocessed_inputs_factory=_resolve_preprocessed_inputs_factory(),
+            )
+            if _is_cancelled():
+                return
+            await server.start()
+            await stop_event.wait()
+        finally:
+            startup_cancelled.set()
+            try:
+                if server is not None:
+                    await server.stop()
+            finally:
+                try:
+                    if llm is not None:
+                        shutdown = getattr(llm, "shutdown", None)
+                        if callable(shutdown):
+                            await asyncio.to_thread(shutdown)
+                finally:
+                    _restore_signal_handlers(previous_handlers)
+
+
+    def main() -> None:
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--host", required=True)
+        parser.add_argument("--port", type=int, required=True)
+        parser.add_argument("--config", required=True)
+        parser.add_argument("--server-impl", default=None)
+        args = parser.parse_args()
+        coro = _serve(args.host, args.port, Path(args.config), args.server_impl)
+        try:
+            import uvloop
+
+            uvloop.run(coro)
+        except ImportError:
+            asyncio.run(coro)
+
+
+    if __name__ == "__main__":
+        main()
+    """
+)
+
+
+def _start_test_engine_host(
+    tmp_dir: Path,
+    *,
+    model_path: str,
+    port: int,
+    server_impl: str,
+    log_name: str,
+    llm_overrides: Mapping[str, object] | None = None,
+) -> _ManagedSubprocess:
+    """Launch a test-internal programmatic ``EngineGrpcServer(llm=PyTorchLLM(...))`` subprocess."""
+    script_path = tmp_dir / "_test_engine_host.py"
+    script_path.write_text(_ENGINE_HOST_SCRIPT, encoding="utf-8")
+
+    llm_args: dict[str, object] = {
+        "model": model_path,
+        "max_batch_size": 32,
+        "max_seq_len": 1024,
+        "max_num_tokens": 1024,
+        "return_perf_metrics": True,
+        "enable_iter_perf_stats": True,
+        "kv_cache_config": {"free_gpu_memory_fraction": 0.25},
+    }
+    if llm_overrides:
+        llm_args.update(llm_overrides)
+
+    cfg_path = tmp_dir / f"{Path(log_name).stem}_llm_args.json"
+    cfg_path.write_text(json.dumps(llm_args), encoding="utf-8")
+
+    env = _base_serve_env(proto_mode="off", server_impl=server_impl)
+    return _ManagedSubprocess(
+        [
+            sys.executable,
+            str(script_path),
+            "--host",
+            _HOST,
+            "--port",
+            str(port),
+            "--config",
+            str(cfg_path),
+            "--server-impl",
+            server_impl,
+        ],
+        env=env,
+        log_path=tmp_dir / log_name,
+    )
 
 
 def _iter_sse_json(response: requests.Response) -> Iterator[dict[str, object]]:
@@ -413,143 +587,106 @@ def _pick_bias_token_ids(model_path: str) -> list[int]:
 
 
 # ---------------------------------------------------------------------------
-# Negative test: strict dual-switch fail-fast before loading any model
+# E2E-1: Programmatic EngineGrpcServer + trtllm-serve --engine-endpoint (1 GPU)
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "proto_mode",
-    [None, "off", "auto"],
-    ids=["proto_unset", "proto_off", "proto_auto"],
-)
-def test_grpc_transport_requires_explicit_strict_proto_mode(
-    proto_mode: str | None,
-) -> None:
-    """``TLLM_ENGINE_TRANSPORT=grpc`` must exit non-zero quickly unless proto mode is ``strict``."""
-    model_path, _ = _resolve_model()
-    port = _reserve_free_port()
-    env = _base_serve_env(transport="grpc", proto_mode=proto_mode)
-    start = time.monotonic()
-    result = subprocess.run(
-        [
-            "trtllm-serve",
-            model_path,
-            "--host",
-            _HOST,
-            "--port",
-            str(port),
-            "--num_serve_frontends",
-            "1",
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30.0,
-        check=False,
-    )
-    elapsed = time.monotonic() - start
-    combined = f"{result.stdout}\n{result.stderr}"
-    assert result.returncode != 0, (
-        f"Expected non-zero exit for TLLM_ENGINE_TRANSPORT=grpc with "
-        f"TLLM_ENGINE_PROTO_MODE={proto_mode!r}, got rc=0.\nOutput:\n{combined}"
-    )
-    assert elapsed < 25.0, (
-        f"Fail-fast check took {elapsed:.1f}s (should reject before loading model)"
-    )
-    assert (
-        "TLLM_ENGINE_PROTO_MODE" in combined
-        or "strict" in combined.lower()
-        or "ValueError" in combined
-    ), f"Expected clear strict-mode validation error, got:\n{combined}"
-
-
-# ---------------------------------------------------------------------------
-# E2E-1: Managed env-switch mode (TLLM_ENGINE_TRANSPORT=grpc + PROTO_MODE=strict)
-# ---------------------------------------------------------------------------
-
-
-class TestManagedGrpcServeE2E:
-    """Single-GPU E2E coverage for ``trtllm-serve`` in managed ``grpc + strict`` mode."""
+class TestExternalEndpointGrpcServeE2E:
+    """Single-GPU E2E coverage for programmatic ``EngineGrpcServer`` + ``--engine-endpoint``."""
 
     @pytest.fixture(scope="class")
     def model_info(self) -> tuple[str, bool]:
         return _resolve_model()
 
     @pytest.fixture(scope="class")
-    def managed_server(
+    def external_endpoint_server(
         self,
         model_info: tuple[str, bool],
         tmp_path_factory: pytest.TempPathFactory,
-    ) -> Iterator[tuple[str, str, bool, _ManagedSubprocess]]:
+    ) -> Iterator[tuple[str, str, bool, _ManagedSubprocess, _ManagedSubprocess]]:
         model_path, is_qwen3 = model_info
-        tmp_dir = tmp_path_factory.mktemp("managed_grpc_e2e")
-        port = _reserve_free_port()
-        extra_cfg = _write_extra_config(
-            tmp_dir,
-            "managed_extra.yaml",
-            {
-                "return_perf_metrics": True,
-                "enable_iter_perf_stats": True,
-                "kv_cache_config": {"free_gpu_memory_fraction": 0.25},
-            },
-        )
-        cmd = [
-            "trtllm-serve",
-            model_path,
-            "--host",
-            _HOST,
-            "--port",
-            str(port),
-            "--backend",
-            "pytorch",
-            "--max_batch_size",
-            "32",
-            "--max_seq_len",
-            "1024",
-            "--max_num_tokens",
-            "1024",
-            "--num_serve_frontends",
-            "2",
-            "--extra_llm_api_options",
-            str(extra_cfg),
-        ]
-        if is_qwen3:
-            cmd.extend(["--reasoning_parser", "qwen3", "--tool_parser", "qwen3"])
+        tmp_dir = tmp_path_factory.mktemp("external_endpoint_grpc_e2e")
+        eng_port = _reserve_free_port()
+        http_port = _reserve_free_port()
 
         # Require native C++ server when compiled in; fall back to auto otherwise.
         server_impl = "cpp" if is_native_available() else "auto"
-        env = _base_serve_env(
-            transport="grpc",
-            proto_mode="strict",
+        eng_proc = _start_test_engine_host(
+            tmp_dir,
+            model_path=model_path,
+            port=eng_port,
             server_impl=server_impl,
+            log_name="engine_host.log",
         )
-        proc = _ManagedSubprocess(cmd, env=env, log_path=tmp_dir / "managed_grpc.log")
-        base_url = f"http://{_HOST}:{port}"
+
+        fe_cfg = _write_extra_config(
+            tmp_dir,
+            "frontend_extra.yaml",
+            {
+                "return_perf_metrics": True,
+                "enable_iter_perf_stats": True,
+            },
+        )
+        fe_cmd = [
+            "trtllm-serve",
+            model_path,
+            "--engine-endpoint",
+            f"{_HOST}:{eng_port}",
+            "--host",
+            _HOST,
+            "--port",
+            str(http_port),
+            "--num_serve_frontends",
+            "2",
+            "--extra_llm_api_options",
+            str(fe_cfg),
+        ]
+        if is_qwen3:
+            fe_cmd.extend(["--reasoning_parser", "qwen3", "--tool_parser", "qwen3"])
+
+        fe_proc: _ManagedSubprocess | None = None
+        base_url = f"http://{_HOST}:{http_port}"
         started_ok = False
         try:
-            _wait_http_health(base_url, proc)
-            # Wait until both managed SO_REUSEPORT frontends are bound on port.
+            _wait_grpc_health(f"{_HOST}:{eng_port}", eng_proc)
+            fe_env = _base_serve_env(proto_mode="off")
+            fe_proc = _ManagedSubprocess(
+                fe_cmd,
+                env=fe_env,
+                log_path=tmp_dir / "frontend.log",
+            )
+            _wait_http_health(base_url, fe_proc)
+            # Wait until both SO_REUSEPORT frontends are bound on http_port.
             deadline = time.monotonic() + 60.0
-            while _count_tcp_listeners(port) < 2:
+            while _count_tcp_listeners(http_port) < 2:
                 assert time.monotonic() < deadline, (
-                    f"Expected 2 listeners on managed gRPC port {port}, "
-                    f"got {_count_tcp_listeners(port)}.\n"
-                    f"Log tail:\n{_read_log_tail(proc.log_path)}"
+                    f"Expected 2 listeners on frontend port {http_port}, "
+                    f"got {_count_tcp_listeners(http_port)}.\n"
+                    f"Log tail:\n{_read_log_tail(fe_proc.log_path)}"
                 )
                 time.sleep(0.25)
             started_ok = True
-            yield base_url, model_path, is_qwen3, proc
+            yield base_url, model_path, is_qwen3, fe_proc, eng_proc
         finally:
-            proc.terminate(
-                grace_s=_SHUTDOWN_GRACE_S,
-                check_clean=started_ok,
-                signal_parent_only=True,
-            )
+            try:
+                if fe_proc is not None:
+                    fe_proc.terminate(
+                        grace_s=_SHUTDOWN_GRACE_S,
+                        check_clean=started_ok,
+                        signal_parent_only=True,
+                    )
+            finally:
+                eng_proc.terminate(
+                    grace_s=_SHUTDOWN_GRACE_S,
+                    check_clean=started_ok,
+                    signal_parent_only=True,
+                )
 
     def test_health_and_server_info(
-        self, managed_server: tuple[str, str, bool, _ManagedSubprocess]
+        self,
+        external_endpoint_server: tuple[str, str, bool, _ManagedSubprocess, _ManagedSubprocess],
     ) -> None:
-        base_url, _, _, proc = managed_server
+        base_url, _, _, _, eng_proc = external_endpoint_server
         health = requests.get(f"{base_url}/health", timeout=15.0)
         assert health.status_code == 200, health.text
 
@@ -561,10 +698,11 @@ class TestManagedGrpcServeE2E:
         assert isinstance(engine_block, dict), (
             f"Expected /server_info to contain gRPC 'engine' block, got: {info}"
         )
-        kind = str(engine_block.get("kind", "")).lower()
-        assert "engine" in kind and "v1" in kind, f"Unexpected engine.kind in /server_info: {info}"
-        assert engine_block.get("transport") in ("unix", "tcp"), (
-            f"Missing/invalid engine.transport in /server_info: {info}"
+        assert engine_block.get("kind") == "trtllm.engine.v1", (
+            f"Unexpected engine.kind in /server_info: {info}"
+        )
+        assert engine_block.get("transport") == "tcp", (
+            f"Expected engine.transport='tcp' in /server_info: {info}"
         )
         assert engine_block.get("connected") is True, (
             f"Expected engine.connected=True in /server_info: {info}"
@@ -578,7 +716,7 @@ class TestManagedGrpcServeE2E:
         if is_native_available():
             host_build = str(engine_block.get("host_build", ""))
             engine_build = str(engine_block.get("engine_build", ""))
-            log_text = _read_log_tail(proc.log_path, max_chars=16000)
+            log_text = _read_log_tail(eng_proc.log_path, max_chars=16000)
             assert (
                 "cpp" in host_build.lower()
                 or "cpp" in engine_build.lower()
@@ -589,10 +727,11 @@ class TestManagedGrpcServeE2E:
             )
 
     def test_http_endpoints_smoke(
-        self, managed_server: tuple[str, str, bool, _ManagedSubprocess]
+        self,
+        external_endpoint_server: tuple[str, str, bool, _ManagedSubprocess, _ManagedSubprocess],
     ) -> None:
         """Exercise /v1/completions, /v1/chat/completions, /v1/responses, and /v1/messages."""
-        base_url, model_path, _, _ = managed_server
+        base_url, model_path, _, _, _ = external_endpoint_server
 
         # 1. /v1/completions non-streaming
         comp = requests.post(
@@ -712,10 +851,11 @@ class TestManagedGrpcServeE2E:
         assert msg_body.get("content")
 
     def test_sampling_features_and_metrics(
-        self, managed_server: tuple[str, str, bool, _ManagedSubprocess]
+        self,
+        external_endpoint_server: tuple[str, str, bool, _ManagedSubprocess, _ManagedSubprocess],
     ) -> None:
         """Check logprobs, echo, stop trimming, logit_bias, n=2, /metrics, and A3 headers."""
-        base_url, model_path, _, _ = managed_server
+        base_url, model_path, _, _, _ = external_endpoint_server
 
         # 1. logprobs + echo + X-TRTLLM-return-metrics: 1 (A3 Server-Timing / Step-Metrics)
         prompt = "Hello, my name is"
@@ -840,10 +980,11 @@ class TestManagedGrpcServeE2E:
         )
 
     def test_mid_stream_disconnect_and_survival(
-        self, managed_server: tuple[str, str, bool, _ManagedSubprocess]
+        self,
+        external_endpoint_server: tuple[str, str, bool, _ManagedSubprocess, _ManagedSubprocess],
     ) -> None:
         """Aborting a streaming HTTP connection mid-stream cancels without harming server."""
-        base_url, model_path, _, _ = managed_server
+        base_url, model_path, _, _, _ = external_endpoint_server
 
         stream_resp = requests.post(
             f"{base_url}/v1/completions",
@@ -883,10 +1024,11 @@ class TestManagedGrpcServeE2E:
         assert follow_up.json()["choices"][0]["text"]
 
     def test_thinking_token_budget_plan_a(
-        self, managed_server: tuple[str, str, bool, _ManagedSubprocess]
+        self,
+        external_endpoint_server: tuple[str, str, bool, _ManagedSubprocess, _ManagedSubprocess],
     ) -> None:
         """Verify Plan A client-side ``thinking_token_budget`` truncation + continuation."""
-        base_url, model_path, is_qwen3, _ = managed_server
+        base_url, model_path, is_qwen3, _, _ = external_endpoint_server
         if not is_qwen3:
             pytest.skip("Model does not use a reasoning parser for thinking_token_budget")
 
@@ -927,11 +1069,11 @@ class TestManagedGrpcServeE2E:
 
     def test_greedy_parity_against_default_zmq(
         self,
-        managed_server: tuple[str, str, bool, _ManagedSubprocess],
+        external_endpoint_server: tuple[str, str, bool, _ManagedSubprocess, _ManagedSubprocess],
         tmp_path: Path,
     ) -> None:
         """Compare greedy (temperature=0, max_tokens=16) gRPC output against default ZMQ."""
-        base_url, model_path, _, _ = managed_server
+        base_url, model_path, _, _, _ = external_endpoint_server
         prompt = "The theory of relativity was developed by"
 
         # Issue 3 identical greedy requests on the gRPC server: request 0 runs cold prefill,
@@ -955,8 +1097,8 @@ class TestManagedGrpcServeE2E:
         assert grpc_outputs[1] == grpc_outputs[2] and grpc_outputs[1]
 
         # Launch a lightweight ZMQ baseline server (free_gpu_memory_fraction=0.25 coexists
-        # comfortably with managed_server on 1 GPU) and verify exact greedy parity on both
-        # cold prefill (request 0) and warm KV-prefix-cache repeat (request 1).
+        # comfortably with external_endpoint_server on 1 GPU) and verify exact greedy parity
+        # on both cold prefill (request 0) and warm KV-prefix-cache repeat (request 1).
         zmq_port = _reserve_free_port()
         zmq_cfg = _write_extra_config(
             tmp_path,
@@ -984,7 +1126,7 @@ class TestManagedGrpcServeE2E:
                 "--extra_llm_api_options",
                 str(zmq_cfg),
             ],
-            env=_base_serve_env(transport="zmq", proto_mode="off"),
+            env=_base_serve_env(proto_mode="off"),
             log_path=tmp_path / "zmq_parity.log",
         )
         zmq_url = f"http://{_HOST}:{zmq_port}"
@@ -1022,7 +1164,7 @@ class TestManagedGrpcServeE2E:
 
 
 class TestSeparatedMultiFrontendGrpcServeE2E:
-    """Single-GPU E2E coverage for standalone ``--grpc-protocol engine`` + 2 CPU frontends."""
+    """Single-GPU E2E coverage for programmatic ``EngineGrpcServer`` + 2 CPU frontends."""
 
     def test_separated_engine_multi_frontend_and_clean_sigterm(
         self,
@@ -1034,45 +1176,13 @@ class TestSeparatedMultiFrontendGrpcServeE2E:
         http_port = _reserve_free_port()
         num_frontends = 2
 
-        eng_cfg = _write_extra_config(
-            tmp_path,
-            "separated_engine_extra.yaml",
-            {
-                "return_perf_metrics": True,
-                "enable_iter_perf_stats": True,
-                "kv_cache_config": {"free_gpu_memory_fraction": 0.25},
-            },
-        )
         server_impl = "cpp" if is_native_available() else "auto"
-        eng_env = _base_serve_env(
-            transport="zmq",
-            proto_mode="off",
+        eng_proc = _start_test_engine_host(
+            tmp_path,
+            model_path=model_path,
+            port=eng_port,
             server_impl=server_impl,
-        )
-        eng_proc = _ManagedSubprocess(
-            [
-                "trtllm-serve",
-                model_path,
-                "--grpc",
-                "--grpc-protocol",
-                "engine",
-                "--host",
-                _HOST,
-                "--port",
-                str(eng_port),
-                "--backend",
-                "pytorch",
-                "--max_batch_size",
-                "32",
-                "--max_seq_len",
-                "1024",
-                "--max_num_tokens",
-                "1024",
-                "--extra_llm_api_options",
-                str(eng_cfg),
-            ],
-            env=eng_env,
-            log_path=tmp_path / "separated_engine.log",
+            log_name="separated_engine.log",
         )
 
         fe_proc: _ManagedSubprocess | None = None
@@ -1081,7 +1191,6 @@ class TestSeparatedMultiFrontendGrpcServeE2E:
             _wait_grpc_health(f"{_HOST}:{eng_port}", eng_proc)
 
             fe_env = _base_serve_env(
-                transport="zmq",
                 proto_mode="off",
                 cuda_visible_devices="",
             )

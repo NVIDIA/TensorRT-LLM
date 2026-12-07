@@ -234,7 +234,7 @@ def test_facade_streaming_nonstreaming_stop_trim_best_of_and_disagg() -> None:
             assert "".join(diffs) == "Hello world"
             assert prom_stream.outputs[0].text == "Hello world"
             assert prom_stream.outputs[0].finish_reason == "stop"
-            assert prom_stream.outputs[0].stop_reason == 2
+            assert prom_stream.outputs[0].stop_reason is None
 
             # 2) Non-streaming with stop_index trimming
             prom_trim = facade.generate_async(
@@ -1349,7 +1349,7 @@ def test_postproc_pool_eos_omit_chat_eos_expanded_prompt_hook_detok_and_sampling
     """Verify P4, P5, P24, and P25 regressions across PostprocPool, PostprocDispatch, and Facade."""
     tok = MockTokenizer()
 
-    # 1) P4: _WorkerResponseAssembler sets stop_reason from eos_token_id and honors _omit_chat_eos.
+    # 1) _WorkerResponseAssembler leaves stop_reason=None on natural EOS and omits EOS only from text.
     sp_eos = SimpleSP(end_id=2, skip_special_tokens=True)
     asm_eos = _WorkerResponseAssembler(sampling_params=sp_eos, tokenizer=tok, num_outputs=1)
     asm_eos.apply(PPTokenDelta(output_index=0, token_ids=(10, 11, 12, 2)))
@@ -1362,7 +1362,7 @@ def test_postproc_pool_eos_omit_chat_eos_expanded_prompt_hook_detok_and_sampling
         )
     )
     assert asm_eos.outputs[0].finish_reason == "stop"
-    assert asm_eos.outputs[0].stop_reason == 2
+    assert asm_eos.outputs[0].stop_reason is None
     assert asm_eos.prompt_tokens == 64
 
     sp_omit = types.SimpleNamespace(
@@ -1388,9 +1388,9 @@ def test_postproc_pool_eos_omit_chat_eos_expanded_prompt_hook_detok_and_sampling
             usage=PPUsage(prompt_tokens=12, completion_tokens=2, cached_prompt_tokens=0),
         )
     )
-    assert asm_omit.outputs[0].token_ids == [10]
+    assert asm_omit.outputs[0].token_ids == [10, 2]
     assert asm_omit.outputs[0].text == "Hello"
-    assert asm_omit.outputs[0].stop_reason == 2
+    assert asm_omit.outputs[0].stop_reason is None
 
     # 2) P25: has_hook=True forces detokenize even when sampling_params.detokenize=False.
     sp_nodetok = SimpleSP(detokenize=False)
@@ -1715,10 +1715,12 @@ def test_facade_deferred_abort_keepalive_ctor_rollback_and_dispatch_fallback(
         class _FakeStream:
             def __init__(self, h: int) -> None:
                 self.handle = h
+                self.done = False
 
             def cancel(self, reason: int = 0) -> None:
                 del reason
                 cancelled_streams.append(self.handle)
+                self.done = True
 
         class _FakeSession:
             def __init__(self) -> None:
@@ -1781,10 +1783,15 @@ def test_facade_deferred_abort_keepalive_ctor_rollback_and_dispatch_fallback(
         assert out_done._deferred_submit_task is not None
         await asyncio.wait_for(asyncio.shield(out_done._deferred_submit_task), timeout=2.0)
         out_done.abort()
+        await asyncio.sleep(0.02)
         assert 51 in cancelled_streams
         assert 51 not in sess.deferred
-        assert not shm1_path.exists()
+        # R2-C004: live-stream abort unpins SHM with cleanup=False so SessionClient unlinks on
+        # terminal frame/cancel while CUDA IPC keepalives close once stream.done becomes True.
+        assert (51, False) in released_pins
         assert "ev-done-task" in destroyed_events
+        blob_client.cleanup_handle_shm(51)
+        assert not shm1_path.exists()
 
         # 2) Unstarted deferred_submit_coro aborted immediately still closes deferred keepalives.
         ka2 = wire_codec._CudaIpcEventKeepalive(destroyed_events.append, "ev-unstarted-coro")
@@ -1841,11 +1848,14 @@ def test_facade_deferred_abort_keepalive_ctor_rollback_and_dispatch_fallback(
         t_wait.cancel()
         with pytest.raises(asyncio.CancelledError):
             await t_wait
+        await asyncio.sleep(0.02)
         assert out_cancel.finished is True
         assert 60 in cancelled_streams
         assert pp_closed_calls == ["cancelled"]
-        assert not shm_cancel_path.exists()
+        assert (60, False) in released_pins
         assert "ev-pooled-cancel" in destroyed_events
+        blob_client.cleanup_handle_shm(60)
+        assert not shm_cancel_path.exists()
 
         ka_final = wire_codec._CudaIpcEventKeepalive(destroyed_events.append, "ev-pooled-final")
         shm_final = wire_codec.write_shm_bytes(b"pooled-final-shm")
@@ -1870,9 +1880,12 @@ def test_facade_deferred_abort_keepalive_ctor_rollback_and_dispatch_fallback(
         out_final._pp_results = asyncio.Queue()
         out_final._pp_results.put_nowait(PPResult("req-pooled-final", "done-chunk", is_final=True))
         await out_final.__anext__()
+        await asyncio.sleep(0.02)
         assert out_final.finished is True
-        assert not shm_final_path.exists()
+        assert (61, False) in released_pins
         assert "ev-pooled-final" in destroyed_events
+        blob_client.cleanup_handle_shm(61)
+        assert not shm_final_path.exists()
 
         # 4) generate_async() immediate path rolls back stream, SHM, pin, and keepalive if pool.open() raises.
         ka_ctor = wire_codec._CudaIpcEventKeepalive(destroyed_events.append, "ev-ctor-rollback")
@@ -2248,8 +2261,9 @@ def test_pooled_pp_feed_skips_main_loop_detok_and_preserves_metrics_and_time_bre
             num_prompt_tokens: int,
             engine_stop_texts: bool = False,
             max_tokens: object = None,
+            stop_token_sequences: object = (),
         ) -> object:
-            del postproc_params, num_prompt_tokens
+            del postproc_params, num_prompt_tokens, stop_token_sequences
             q: asyncio.Queue[PPResult | None] = asyncio.Queue()
             asm = _WorkerResponseAssembler(
                 sampling_params=sampling_params,
@@ -2546,10 +2560,12 @@ def test_facade_deferred_same_turn_abort_ensure_submitted_and_blob_release(
             def __init__(self, handle: int) -> None:
                 self.handle = handle
                 self.cancelled = False
+                self.done = False
 
             def cancel(self, reason: int = 0) -> None:
                 del reason
                 self.cancelled = True
+                self.done = True
 
         class _FakeSession:
             connected = True
@@ -2788,7 +2804,7 @@ def test_facade_thinking_budget_exact_terminal_and_continuation_guards() -> None
             res1 = await out1.aresult()
             assert len(submitted_reqs) == 1
             assert res1.outputs[0].finish_reason == "stop"
-            assert res1.outputs[0].stop_reason == 2
+            assert res1.outputs[0].stop_reason is None
             assert res1.outputs[0].token_ids == [10, 2]
 
             # 2) R1-C048: Continuation whose prompt hits eff_prompt_len == max_seq_len finishes
@@ -3199,6 +3215,15 @@ def test_facade_reconnect_mismatch_closes_session_kv_restart_and_extract_mm() ->
 
     class _FakeMMProcessor:
         multimodal_hashing_supported = False
+
+        def get_vocab_size(self) -> int | None:
+            return None
+
+        def get_mm_token_ids(self) -> None:
+            return None
+
+        def get_mm_special_token_ids(self) -> None:
+            return None
 
         def attach_multimodal_embeddings(
             self, inputs: object, mm_embed_info: object, sampling_params: object
@@ -3690,11 +3715,14 @@ def test_openai_responses_r1_fixes_kwargs_harmony_usage_early_abort_and_mistral_
         with pytest.raises(RuntimeError, match="sentinel-stop-after-parse"):
             await ru_mod._create_input_tokens(
                 request=req_mm,  # type: ignore[arg-type]
-                tokenizer=MockTokenizer(),  # type: ignore[arg-type]
-                processor=None,
-                model_config=mistral_cfg,
-                multimodal_server_config=None,
                 prev_response=None,
+                prev_msgs=[],
+                conversation_store=None,  # type: ignore[arg-type]
+                enable_store=False,
+                tokenizer=MockTokenizer(),  # type: ignore[arg-type]
+                model_config=mistral_cfg,
+                processor=None,
+                multimodal_server_config=None,
                 media_references=_fake_media_refs,
             )
         assert media_ref_calls == []
@@ -3830,7 +3858,7 @@ def test_openai_responses_r1_fixes_kwargs_harmony_usage_early_abort_and_mistral_
     with isolated_serve_env(tmp_path / "pooled") as env_p:
         srv_p = env_p.build_openai_server(AggConfig(num_postprocess_workers=1))
         srv_p._takes_request_data = lambda: True  # type: ignore[method-assign]
-        sp_stream = SamplingParams(max_tokens=16)
+        sp_stream = SamplingParams(max_tokens=16, temperature=1.0, top_p=1.0)
         monkeypatch.setattr(
             server_mod,
             "responses_api_request_preprocess",

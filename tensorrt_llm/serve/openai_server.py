@@ -2534,16 +2534,22 @@ class OpenAIServer(_VideoRoutesMixin):
                 postproc_params: PostprocParams) -> AsyncGenerator[str, None]:
             try:
                 dispatch = self._postproc_dispatch
-                first_response = await anext(promise)
+                stream_end = object()
+                first_response = await anext(promise, stream_end)
+                if first_response is stream_end:
+                    return
                 raw_request.state.server_first_token_time = self._adjusted_steady_clock.now(
                 )
                 pp_results = dispatch.result(first_response, postproc_params)
-                for pp_res in pp_results:
-                    yield pp_res
+                if pp_results is not None:
+                    for pp_res in pp_results:
+                        yield pp_res
                 # Making sure we can handle the situation where there is only one response
                 res = first_response
                 async for res in promise:
                     pp_results = dispatch.result(res, postproc_params)
+                    if pp_results is None:
+                        continue
                     for pp_res in pp_results:
                         yield pp_res
                 yield "data: [DONE]\n\n"
@@ -2862,7 +2868,10 @@ class OpenAIServer(_VideoRoutesMixin):
             try:
                 if resolve_media and media_references is not None:
                     mm_references = self.generator.media_references(
-                        request.messages, request.media_io_kwargs)
+                        request.messages,
+                        request.media_io_kwargs,
+                        mm_processor_kwargs=request.mm_processor_kwargs,
+                    )
                 conversation, mm_coroutines, mm_placeholder_counts, mm_item_order = parse_chat_messages_coroutines(
                     request.messages,
                     self.model_config,
@@ -2876,7 +2885,10 @@ class OpenAIServer(_VideoRoutesMixin):
                 raw_messages = raw_body.get("messages", [])
                 if resolve_media and media_references is not None:
                     mm_references = self.generator.media_references(
-                        raw_messages, request.media_io_kwargs)
+                        raw_messages,
+                        request.media_io_kwargs,
+                        mm_processor_kwargs=request.mm_processor_kwargs,
+                    )
                 conversation, mm_coroutines, mm_placeholder_counts, mm_item_order = parse_chat_messages_coroutines(
                     raw_messages,
                     self.model_config,
@@ -3614,11 +3626,15 @@ class OpenAIServer(_VideoRoutesMixin):
                                        params: Optional[PostprocParams]):
             try:
                 dispatch = self._postproc_dispatch
+                output = None
                 async for output in promise:
                     pp_result = dispatch.result(output, params)
+                    if pp_result is None:
+                        continue
                     for pp_res in pp_result:
                         yield pp_res
-                await self._extract_metrics(output, raw_request)
+                if output is not None:
+                    await self._extract_metrics(output, raw_request)
             except Exception as e:
                 logger.error(traceback.format_exc())
                 # StreamingResponse commits HTTP 200 before the first
@@ -3656,7 +3672,10 @@ class OpenAIServer(_VideoRoutesMixin):
             await asyncio.gather(*tasks)
 
         async def generator_wrapper(generator: AsyncIterator[Any]):
-            first_response = await anext(generator)
+            stream_end = object()
+            first_response = await anext(generator, stream_end)
+            if first_response is stream_end:
+                return
             raw_request.state.server_first_token_time = self._adjusted_steady_clock.now(
             )
             yield first_response
@@ -3800,15 +3819,21 @@ class OpenAIServer(_VideoRoutesMixin):
                                              postproc_params: PostprocParams):
             try:
                 dispatch = self._postproc_dispatch
-                first_response = await anext(promise)
+                stream_end = object()
+                first_response = await anext(promise, stream_end)
+                if first_response is stream_end:
+                    return
                 raw_request.state.server_first_token_time = (
                     self._adjusted_steady_clock.now())
                 pp_results = dispatch.result(first_response, postproc_params)
-                for pp_res in pp_results:
-                    yield pp_res
+                if pp_results is not None:
+                    for pp_res in pp_results:
+                        yield pp_res
                 res = first_response
                 async for res in promise:
                     pp_results = dispatch.result(res, postproc_params)
+                    if pp_results is None:
+                        continue
                     for pp_res in pp_results:
                         yield pp_res
                 yield "data: [DONE]\n\n"

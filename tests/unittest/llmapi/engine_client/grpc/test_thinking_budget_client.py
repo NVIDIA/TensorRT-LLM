@@ -170,7 +170,9 @@ class _InProcessPostprocPool:
         num_prompt_tokens: int,
         engine_stop_texts: bool = False,
         max_tokens: object = None,
+        stop_token_sequences: object = (),
     ) -> _InProcessPostprocSession:
+        del stop_token_sequences
         sess = _InProcessPostprocSession(
             request_id,
             sampling_params=sampling_params,

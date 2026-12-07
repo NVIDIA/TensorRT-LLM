@@ -3552,8 +3552,8 @@ def test_session_per_row_decode_error_isolation_and_frame_level_fatal() -> None:
             # Corrupt frame-level columnar bytes remain session-fatal (EngineProtocolError).
             bad_frame = pb.output_pb2.Frame(
                 frame_seq=99,
-                row_count=2,
-                handles=struct.pack("<1Q", 3),  # truncated column for 2 rows
+                n_rows=2,
+                handle=struct.pack("<1Q", 3),  # truncated column for 2 rows
             )
             with pytest.raises(EngineProtocolError, match="Invalid columnar Frame"):
                 await sess._apply_frame(bad_frame)

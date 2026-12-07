@@ -602,30 +602,6 @@ class RequestMapper:
                         "thinking_token_budget is not supported on a generation-only engine "
                         "that does not advertise PHASE_AGGREGATED"
                     )
-                if (
-                    not req.HasField("mm")
-                    and req.HasField("disagg")
-                    and req.disagg.HasField("handoff")
-                ):
-                    ho_bytes = req.disagg.handoff.handoff_bytes
-                    if ho_bytes:
-                        ho_check = pb.disagg_pb2.KvHandoff()
-                        try:
-                            ho_check.ParseFromString(ho_bytes)
-                        except (DecodeError, ValueError, TypeError):
-                            ho_check = None
-                        if ho_check is not None and (
-                            ho_check.HasField("multimodal")
-                            or (
-                                ho_check.HasField("expanded_prompt_tokens")
-                                and bool(ho_check.expanded_prompt_tokens.tokens)
-                            )
-                        ):
-                            raise ValueError(
-                                "thinking_token_budget is not supported on disaggregated "
-                                "generation_only requests carrying multimodal handoff state "
-                                "without local multimodal inputs"
-                            )
             if sp is not None:
                 use_beam_search = bool(getattr(sp, "use_beam_search", False))
                 has_bwa = bool(getattr(sp, "beam_width_array", None))
@@ -683,6 +659,35 @@ class RequestMapper:
                 keepalives, pending_uploads = self._prepare_multimodal(
                     req, multimodal_input, handle=handle
                 )
+
+            if (
+                thinking_budget_spec is not None
+                and phase == pb.common_pb2.PHASE_GENERATION_ONLY
+                and not (
+                    req.HasField("mm") and int(req.mm.mode) != pb.request_pb2.MULTIMODAL_MODE_NONE
+                )
+                and req.HasField("disagg")
+                and req.disagg.HasField("handoff")
+            ):
+                ho_bytes = req.disagg.handoff.handoff_bytes
+                if ho_bytes:
+                    ho_check = pb.disagg_pb2.KvHandoff()
+                    try:
+                        ho_check.ParseFromString(ho_bytes)
+                    except (DecodeError, ValueError, TypeError):
+                        ho_check = None
+                    if ho_check is not None and (
+                        ho_check.HasField("multimodal")
+                        or (
+                            ho_check.HasField("expanded_prompt_tokens")
+                            and bool(ho_check.expanded_prompt_tokens.tokens)
+                        )
+                    ):
+                        raise ValueError(
+                            "thinking_token_budget is not supported on disaggregated "
+                            "generation_only requests carrying multimodal handoff state "
+                            "without local multimodal inputs"
+                        )
 
             if validate:
                 eff_max = (

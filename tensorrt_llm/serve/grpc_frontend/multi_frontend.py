@@ -229,8 +229,8 @@ def _stopped_by_sigterm(reraise_sigterm: bool = True) -> Iterator[_SigtermGuard]
         if reraise_sigterm:
             signal.raise_signal(signal.SIGTERM)
         elif callable(guard._previous):
-            # Propagate to an outer Python signal guard (e.g. managed gRPC launcher's
-            # signal tracker) so it can re-raise SIGTERM after completing outer teardown.
+            # Propagate to an outer Python signal handler so it can re-raise SIGTERM
+            # after completing outer teardown.
             guard._previous(int(signal.SIGTERM), None)
 
 

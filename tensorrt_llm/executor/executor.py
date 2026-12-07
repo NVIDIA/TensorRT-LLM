@@ -64,19 +64,6 @@ async def empty_async_iterable() -> AsyncIterable:
         yield
 
 
-def _validate_offline_engine_transport() -> tuple[str, str]:
-    """Validate dual-switch env vars and reject ``TLLM_ENGINE_TRANSPORT=grpc`` for offline LLM()."""
-    from .zmq_wire.transport import validate_engine_transport_and_proto_mode
-
-    transport, proto_mode = validate_engine_transport_and_proto_mode()
-    if transport == "grpc":
-        raise ValueError(
-            "TLLM_ENGINE_TRANSPORT=grpc is currently supported only via "
-            "`trtllm-serve` (offline LLM() support is planned in a "
-            "follow-up); use TLLM_ENGINE_TRANSPORT=zmq for offline LLM().")
-    return transport, proto_mode
-
-
 class CppExecutorError(RuntimeError):
 
     def __init__(self, message: Optional[str] = None):
@@ -595,7 +582,6 @@ class GenerationExecutor(ABC):
         llm_args: Optional[BaseLlmArgs] = None,
         **args,
     ) -> Union["GenerationExecutorProxy", "GenerationExecutorWorker"]:
-        _validate_offline_engine_transport()
         if world_size == 0:
             world_size = mpi_world_size()
 

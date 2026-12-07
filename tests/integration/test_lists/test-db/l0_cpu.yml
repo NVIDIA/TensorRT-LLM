@@ -601,7 +601,7 @@ l0_cpu:
   # Keep VisualGen serve tests separate for VisualGen-only CBTS selection.
   - unittest/serve/api/visual_gen/
   - unittest/serve/grpc_frontend/test_facade_and_postproc_pool.py
-  - unittest/serve/grpc_frontend/test_transport_switch_and_external_engine.py
+  - unittest/serve/grpc_frontend/test_serve_cli_and_external_engine.py
   - unittest/tools
   - unittest/usage
   - unittest/utils/test_logger.py

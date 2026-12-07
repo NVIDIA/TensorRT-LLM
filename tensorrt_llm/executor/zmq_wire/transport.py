@@ -33,7 +33,6 @@ HMAC_SIZE = 32
 MIN_FRAME_SIZE = HEADER_SIZE + HMAC_SIZE  # 38 bytes
 
 _ZMQ_WIRE_MODE_ENV_VAR = "TLLM_ENGINE_PROTO_MODE"
-ENGINE_TRANSPORT_ENV_VAR = "TLLM_ENGINE_TRANSPORT"
 
 _MODE_MAP: dict[str, str] = {
     "": "off",
@@ -44,12 +43,6 @@ _MODE_MAP: dict[str, str] = {
     "1": "auto",
     "true": "auto",
     "strict": "strict",
-}
-
-_TRANSPORT_MAP: dict[str, str] = {
-    "": "zmq",
-    "zmq": "zmq",
-    "grpc": "grpc",
 }
 
 
@@ -103,49 +96,6 @@ def get_zmq_wire_mode(override: Optional[str] = None) -> str:
             f"Invalid {_ZMQ_WIRE_MODE_ENV_VAR}={raw!r}; expected one of '0'/'off', 'auto', 'strict'"
         )
     return _MODE_MAP[key]
-
-
-def get_engine_transport(override: Optional[str] = None) -> str:
-    """Resolve TLLM_ENGINE_TRANSPORT into one of {'zmq', 'grpc'}.
-
-    Defaults to ``zmq`` (unset or empty string). Any other value raises ValueError.
-    """
-    raw = os.environ.get(ENGINE_TRANSPORT_ENV_VAR, "zmq") if override is None else override
-    key = str(raw).strip().lower()
-    if key not in _TRANSPORT_MAP:
-        raise ValueError(
-            f"Invalid {ENGINE_TRANSPORT_ENV_VAR}={raw!r}; expected one of 'zmq', 'grpc'"
-        )
-    return _TRANSPORT_MAP[key]
-
-
-def validate_engine_transport_and_proto_mode(
-    transport_override: Optional[str] = None,
-    proto_mode_override: Optional[str] = None,
-) -> tuple[str, str]:
-    """Validate and return ``(transport, proto_mode)`` under the strict dual-switch contract.
-
-    - When ``transport == 'zmq'``, returns ``('zmq', get_zmq_wire_mode(proto_mode_override))``.
-    - When ``transport == 'grpc'``, ``TLLM_ENGINE_PROTO_MODE`` (or ``proto_mode_override``) MUST
-      be explicitly set to ``'strict'``. Unset, empty, ``'off'``, ``'auto'``, or invalid values
-      raise ``ValueError`` (no silent inference or pickle fallback over gRPC).
-    """
-    transport = get_engine_transport(transport_override)
-    if transport == "zmq":
-        return transport, get_zmq_wire_mode(proto_mode_override)
-
-    raw_proto = (
-        os.environ.get(_ZMQ_WIRE_MODE_ENV_VAR)
-        if proto_mode_override is None
-        else proto_mode_override
-    )
-    if raw_proto is None or str(raw_proto).strip().lower() != "strict":
-        raise ValueError(
-            f"{ENGINE_TRANSPORT_ENV_VAR}=grpc requires {_ZMQ_WIRE_MODE_ENV_VAR}=strict "
-            f"(got {_ZMQ_WIRE_MODE_ENV_VAR}={raw_proto!r}). Set both "
-            f"{ENGINE_TRANSPORT_ENV_VAR}=grpc and {_ZMQ_WIRE_MODE_ENV_VAR}=strict explicitly."
-        )
-    return "grpc", "strict"
 
 
 def is_raw_proto_frame(raw: bytes | bytearray | memoryview) -> bool:
@@ -251,7 +201,6 @@ class WireStats:
 
 __all__ = [
     "ChannelTag",
-    "ENGINE_TRANSPORT_ENV_VAR",
     "FRAME_MAGIC",
     "FrameAuthError",
     "FrameFormatError",
@@ -262,10 +211,8 @@ __all__ = [
     "StrictProtoWireError",
     "UnsupportedCallableError",
     "WireStats",
-    "get_engine_transport",
     "get_zmq_wire_mode",
     "is_raw_proto_frame",
     "pack_raw_frame",
     "unpack_raw_frame",
-    "validate_engine_transport_and_proto_mode",
 ]

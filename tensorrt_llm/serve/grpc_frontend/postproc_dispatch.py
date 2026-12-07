@@ -544,15 +544,23 @@ class FacadePostprocDispatch(DefaultPostprocDispatch):
         view = self._view(output)
         self._run_hook_checked(output, view, streaming=False)
 
-    @staticmethod
-    def _view(output: _HasOutputs) -> PostprocResultView:
+    def _view(self, output: _HasOutputs) -> PostprocResultView:
+        req_id = getattr(output, "id")
         abort_fn = getattr(output, "abort")
+        wrapped_abort: Callable[[], None] | None = None
+        if callable(abort_fn):
+
+            def _hook_abort() -> None:
+                self._disarm_hook_request(req_id)
+                abort_fn()
+
+            wrapped_abort = _hook_abort
         view = PostprocResultView(
-            getattr(output, "id"),
+            req_id,
             output.outputs,
             cached_tokens=getattr(output, "cached_tokens"),
             done=getattr(output, "_done"),
-            abort=abort_fn if callable(abort_fn) else None,
+            abort=wrapped_abort,
             context_logits=getattr(output, "context_logits", None),
             avg_decoded_tokens_per_iter=getattr(output, "avg_decoded_tokens_per_iter", None),
             disaggregated_params=getattr(output, "disaggregated_params", None),

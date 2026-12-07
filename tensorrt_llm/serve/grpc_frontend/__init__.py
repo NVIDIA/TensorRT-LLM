@@ -46,7 +46,6 @@ __all__ = [
     "launch_engine_client_server",
     "launch_engine_frontend",
     "launch_frontends",
-    "launch_managed_grpc_serve",
     "postproc_share",
     "resolve_thinking_budget_spec",
     "signed_handoff_to_disaggregated_params",
@@ -75,7 +74,6 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "launch_engine_client_server": (".launch", "launch_engine_client_server"),
     "launch_engine_frontend": (".launch", "launch_engine_frontend"),
     "launch_frontends": (".multi_frontend", "launch_frontends"),
-    "launch_managed_grpc_serve": (".launch", "launch_managed_grpc_serve"),
     "postproc_share": (".multi_frontend", "postproc_share"),
     "takes_request_data": (".postproc_dispatch", "takes_request_data"),
     # Pure protocol/transport client re-exports (tensorrt_llm.llmapi.engine_client.grpc)

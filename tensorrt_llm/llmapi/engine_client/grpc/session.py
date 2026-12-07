@@ -1515,6 +1515,7 @@ class SessionClient:
         *,
         engine_fatal: bool = False,
     ) -> None:
+        safe_message = redact_addresses(message, self._endpoint)
         while self._pending_submits:
             _req, stream = self._pending_submits.popleft()
             self._inflight.setdefault(stream.handle, stream)
@@ -1528,7 +1529,7 @@ class SessionClient:
             self._cleanup_handle_resources(handle, release_remote=False, force_shm=True)
             err = EngineRequestError(
                 code=code,
-                message=message,
+                message=safe_message,
                 retry_scope=_retry_scope_for_phase(stream.phase),
                 engine_fatal=engine_fatal,
             )

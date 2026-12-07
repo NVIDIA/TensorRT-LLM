@@ -2716,6 +2716,13 @@ def test_multimodal_handoff_spans_mrope_handles_and_paired_enforcement(
     fake_st_mod = types.ModuleType("tensorrt_llm._torch.shared_tensor")
     setattr(fake_st_mod, "SharedTensorContainer", _FakeSharedTensorContainer)
     monkeypatch.setitem(sys.modules, "tensorrt_llm._torch.shared_tensor", fake_st_mod)
+    # Also shadow the concrete submodule checked first by _decode_shared_tensor_handle
+    # so a real already-imported SharedTensorContainer in container environments cannot win.
+    fake_st_submod = types.ModuleType("tensorrt_llm._torch.shared_tensor.shared_tensor")
+    setattr(fake_st_submod, "SharedTensorContainer", _FakeSharedTensorContainer)
+    monkeypatch.setitem(
+        sys.modules, "tensorrt_llm._torch.shared_tensor.shared_tensor", fake_st_submod
+    )
 
     dp_shared_handles = types.SimpleNamespace(
         request_type="generation_only",
