@@ -5,7 +5,7 @@
 
 import threading
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -18,6 +18,7 @@ from tensorrt_llm._torch.host_completion import (
     host_completion_policy,
     synchronize_stream,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2
 from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import AsyncWorkerMixin
 
 pytestmark = pytest.mark.cpu_only
@@ -171,6 +172,29 @@ def test_blocking_stream_wait_reuses_one_tail_event_per_thread_and_stream(
     assert event_calls == [{"blocking": True}] * 3
 
 
+def test_blocking_stream_wait_keeps_one_tail_event_per_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Default streams on different devices can share handle 0, and an event
+    # records only on its own device's streams.
+    events: list[Mock] = []
+
+    def create_event(**flags) -> Mock:
+        events.append(Mock(name=f"tail{len(events)}"))
+        return events[-1]
+
+    monkeypatch.setattr(torch.cuda, "Event", create_event)
+    on_zero = SimpleNamespace(device_index=0, cuda_stream=0, synchronize=Mock())
+    on_one = SimpleNamespace(device_index=1, cuda_stream=0, synchronize=Mock())
+
+    for stream in (on_zero, on_one, on_zero):
+        synchronize_stream(stream, "result")
+
+    assert len(events) == 2
+    assert events[0].record.call_args_list == [call(on_zero), call(on_zero)]
+    assert events[1].record.call_args_list == [call(on_one)]
+
+
 def test_blocking_stream_wait_records_at_the_tail_then_waits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -223,3 +247,22 @@ def test_sampler_event_follows_the_selected_mode(
     assert event_calls == [expected]
     event.cuda_event.record.assert_called_once_with()
     assert event.worker_futures is None
+
+
+def test_allocation_fence_fallback_waits_through_the_stream_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A mapped request whose cache has no allocation event waits for the
+    # manager's stream, through the policy's stream wait.
+    waits = []
+    monkeypatch.setattr(
+        kv_cache_manager_v2, "synchronize_stream", lambda stream, kind: waits.append((stream, kind))
+    )
+    manager = SimpleNamespace(
+        _fresh_page_fill=None, _allocation_ready={}, kv_cache_map={5: object()}, _stream=_stream(7)
+    )
+
+    kv_cache_manager_v2.KVCacheManagerV2.wait_allocation_fences(manager, [5])
+
+    assert waits == [(manager._stream, "result")]
+    manager._stream.synchronize.assert_not_called()
