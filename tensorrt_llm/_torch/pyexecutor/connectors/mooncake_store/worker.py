@@ -1680,9 +1680,15 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             The number of save entries removed.
         """
         metadata: Optional[MooncakeStoreMetadata] = self.get_connector_meta()
-        if metadata is None or not metadata.saves:
+        if metadata is None:
             return 0
         drop = set(request_ids)
+        # A confirmation vouches for a pass these requests no longer run.
+        confirms = getattr(metadata, "confirms", None)
+        if confirms:
+            confirms[:] = [request_id for request_id in confirms if request_id not in drop]
+        if not metadata.saves:
+            return 0
         saves = metadata.saves
         kept = [transfers for transfers in saves if transfers.request_id not in drop]
         removed = len(saves) - len(kept)
@@ -1712,9 +1718,18 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     # ---- save path ----
 
     def wait_for_save(self, stream: torch.cuda.Stream):
-        """Hand this pass's saves to the background thread, gated on an event."""
+        """Hand this pass's saves to the background thread, gated on an event.
+
+        Also reports the pass's confirmations: requests with nothing to save
+        whose save mark or chunk-tail exclusion waits on this pass running.
+        """
         metadata: Optional[MooncakeStoreMetadata] = self.get_connector_meta()
-        if metadata is None or not metadata.saves or not self._config.role.saves:
+        if metadata is None or not self._config.role.saves:
+            return
+        confirms = set(getattr(metadata, "confirms", ()))
+        if not metadata.saves:
+            # Replaced, as below.
+            self._submitted_saves = confirms
             return
 
         # The pages are written by kernels still queued on this stream, so the
@@ -1730,7 +1745,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # Replaced rather than accumulated: under tensor parallelism only rank
         # 0's adapter takes these, so the other ranks must not grow the set
         # every pass.
-        self._submitted_saves = {transfers.request_id for transfers in metadata.saves}
+        self._submitted_saves = {transfers.request_id for transfers in metadata.saves} | confirms
 
     def take_submitted_saves(self) -> Set[int]:
         """Requests whose saves the last `wait_for_save` handed to the save thread.

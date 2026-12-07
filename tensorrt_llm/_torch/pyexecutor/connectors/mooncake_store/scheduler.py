@@ -211,7 +211,9 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
         self._requests: Dict[int, _RequestState] = {}
         self._worker: Optional[MooncakeStoreConnectorWorker] = None
         # Saves bound in the last metadata, by request: the block ordinal they
-        # end at. Settled by `_confirm_submitted_saves` at the next build.
+        # end at. A pass with no saves that still moves the mark or excludes a
+        # tail is bound as a confirmation instead. Settled by
+        # `_confirm_submitted_saves` at the next build.
         self._unconfirmed_saves: Dict[int, int] = {}
         # Chunk-tail blocks those saves left out; see `_saves_for`. Committed
         # with them, so a pass that never ran excludes nothing.
@@ -451,15 +453,15 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
                 if saves.pages:
                     state.emitted_saves = True
                     metadata.saves.append(saves)
-                    self._unconfirmed_saves[request_data.request_id] = saves_end
-                    self._unconfirmed_unsafe[request_data.request_id] = tail
+                elif tail or saves_end > state.saved_upto:
+                    # Nothing publishable, but the mark or the exclusion still
+                    # depends on this pass running: a skipped pass retried with
+                    # a longer chunk computes this tail from the prompt.
+                    metadata.confirms.append(request_data.request_id)
                 else:
-                    # Nothing publishable in the range, so nothing to confirm.
-                    # Nor is there a save to tell whether this pass ran, so its
-                    # tail is excluded at once: losing reuse is safe, publishing
-                    # a sampled-token draft is not.
-                    state.saved_upto = max(state.saved_upto, saves_end)
-                    state.unsafe_blocks.update(tail)
+                    continue
+                self._unconfirmed_saves[request_data.request_id] = saves_end
+                self._unconfirmed_unsafe[request_data.request_id] = tail
         return metadata
 
     def request_finished(self, request: LlmRequest, cache_block_ids: List[int]) -> bool:
@@ -531,6 +533,9 @@ class MooncakeStoreConnectorScheduler(KvCacheConnectorScheduler):
 
     def _confirm_submitted_saves(self) -> None:
         """Count the last bound saves as stored once the worker queued them.
+
+        A confirmation, bound for a pass with nothing to save, is reported the
+        same way and settles the same mark and chunk-tail exclusion.
 
         Bound metadata may never reach `wait_for_save`: the iteration can fail
         between `handle_metadata` and the forward pass, and under attention

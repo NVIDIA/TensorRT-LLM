@@ -66,7 +66,11 @@ class MooncakeStoreMetadata:
     #: cache manager's allocation fence. Under TP the scheduler exists on rank 0
     #: only and every rank loads its own shard of the parked request's pages.
     async_loads: List[RequestTransfers] = field(default_factory=list)
+    #: Requests whose pass saves nothing but still moves the save mark or
+    #: excludes a chunk tail. `wait_for_save` reports them with the saves, so
+    #: the scheduler applies either only once the pass is known to have run.
+    confirms: List[int] = field(default_factory=list)
 
     def __bool__(self) -> bool:
         """Whether there is any work at all this iteration."""
-        return bool(self.loads or self.saves or self.async_loads)
+        return bool(self.loads or self.saves or self.async_loads or self.confirms)

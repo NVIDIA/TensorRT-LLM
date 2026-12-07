@@ -1261,6 +1261,24 @@ def test_worker_reports_the_saves_it_queued(store_config, fake_store, monkeypatc
         assert worker.take_submitted_saves() == set()
 
 
+def test_worker_reports_a_pass_with_only_confirmations(store_config, fake_store):
+    """A pass with nothing to save still reports the requests it was bound to confirm."""
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        metadata = MooncakeStoreMetadata(confirms=[4, 5])
+        assert metadata
+        worker.bind_connector_meta(metadata)
+        # A restarted request no longer runs this pass, so it is not confirmed.
+        assert worker.drop_bound_saves([5]) == 0
+        worker.wait_for_save(None)
+        assert worker._save_queue.empty()
+        assert worker.take_submitted_saves() == {4}
+
+        saves = [RequestTransfers(7, [PageTransfer(b"\x07" * 16, 0, 2)])]
+        worker.bind_connector_meta(MooncakeStoreMetadata(saves=saves, confirms=[4]))
+        worker.wait_for_save(None)
+        assert worker.take_submitted_saves() == {4, 7}
+
+
 # ---- soft-pinned and grouped puts ----
 
 
@@ -3103,7 +3121,9 @@ class FakeWorker:
 
 def submit_saves(scheduler, metadata):
     """What `wait_for_save` reports once the pass's forward has been enqueued."""
-    scheduler._worker.submitted = {transfers.request_id for transfers in metadata.saves}
+    scheduler._worker.submitted = {transfers.request_id for transfers in metadata.saves} | set(
+        metadata.confirms
+    )
 
 
 def make_scheduler(store_config, hit_blocks=0, speculative_config=None):
@@ -3455,6 +3475,8 @@ def test_vanilla_mtp_never_publishes_a_non_final_chunk_tail(store_config, chunk_
     tail = chunk_blocks - 1
     saved = [page.page_index for page in metadata.saves[0].pages] if metadata.saves else []
     assert saved == [10 + block for block in range(chunk_blocks) if block != tail]
+    # With nothing to save, the pass is still bound so that running it excludes the tail.
+    assert metadata.confirms == ([] if saved else [1])
     submit_saves(scheduler, metadata)
 
     # The final chunk computes the rest; its own tail drafts from real tokens.
@@ -3467,12 +3489,14 @@ def test_vanilla_mtp_never_publishes_a_non_final_chunk_tail(store_config, chunk_
     assert saved == [10 + block for block in range(chunk_blocks, 4)]
 
 
-def test_vanilla_mtp_tail_of_a_skipped_chunk_is_not_excluded(store_config):
+@pytest.mark.parametrize("chunk_blocks", [1, 2], ids=["nothing_to_save", "saves_block_0"])
+def test_vanilla_mtp_tail_of_a_skipped_chunk_is_not_excluded(store_config, chunk_blocks):
     """Only a chunk whose forward ran decides the tail.
 
     Attention DP can plan a short chunk and then skip its forward. If the retry
     computes the whole prompt, the abandoned plan's tail drafted from real
-    tokens after all, so it is published.
+    tokens after all, so it is published. That holds whether or not the
+    abandoned plan had anything else to save.
     """
     config = MTPDecodingConfig(max_draft_len=2, use_mtp_vanilla=True)
     scheduler = make_scheduler(store_config, hit_blocks=0, speculative_config=config)
@@ -3481,10 +3505,16 @@ def test_vanilla_mtp_tail_of_a_skipped_chunk_is_not_excluded(store_config):
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
     pages = list(range(10, 15))
     data = request_data(
-        1, tokens, pages, computed_position=0, num_scheduled_tokens=2 * TOKENS_PER_BLOCK
+        1, tokens, pages, computed_position=0, num_scheduled_tokens=chunk_blocks * TOKENS_PER_BLOCK
     )
     metadata = scheduler.build_connector_meta(SchedulerOutput(new_requests=[data]))
-    assert [page.page_index for page in metadata.saves[0].pages] == [10]
+    if chunk_blocks == 1:
+        # Block 0 is the whole chunk and its tail: nothing to save, but bound
+        # to be confirmed.
+        assert metadata.saves == []
+        assert metadata.confirms == [1]
+    else:
+        assert [page.page_index for page in metadata.saves[0].pages] == [10]
     # The pass is skipped: nothing is submitted.
 
     data = request_data(1, [], [], computed_position=0, num_scheduled_tokens=len(tokens))
