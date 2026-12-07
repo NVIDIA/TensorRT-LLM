@@ -568,7 +568,7 @@ not run."
 | `rankings` | Best candidates grouped by `(num_tokens, parallel_mode)`. |
 | `workload` | Token settings, per-rank token list, and routing-control request. |
 | `requested_config` | User-requested or search-expanded candidate configuration. |
-| `actual_config` | Backend, communication method, scheduler, EP/TP layout, chunk count, and `epilogue_activation` (`swiglu`, `swiglu_bias`, or `situ`) that actually ran. |
+| `actual_config` | Backend, communication method, scheduler, EP/TP layout, chunk count, and `epilogue_activation` (`swiglu`, `swiglu_bias`, `situ`, or `relu2`) that actually ran. |
 | `status` / `skip_reason` | Candidate outcome and the reason for pruning, skipping, timeout, or failure. |
 | `latency_ms.score` | Ranking score based on slowest-rank latency with robust outlier handling. |
 | `latency_ms.raw_score` | Unfiltered slowest-rank mean. |
@@ -737,9 +737,14 @@ Its NCCL reduction rejects element counts above signed int32 so that
 overflowing counts cannot be reported as successful performance measurements.
 
 `ergo` benchmarks synthetic NVFP4 routed experts at the Amazon Ergo checkpoint shape.
-It uses sigmoid top-8 routing, ReLU² and per-expert output RMSNorm before weighted
-combine. The shared expert and router projection are outside the measurement.
-The published Amazon-FMR/Ergo checkpoint stores its routed weights in MXFP4.
+The checkpoint uses MXFP4, but the generic MXFP4 MoE implementations do not expose
+the per-expert outputs required for RMSNorm. This preset supports the `TRTLLM`
+backend with pure EP, pure TP, and hybrid TP×EP layouts.
+
+The router normalizes the top-8 sigmoid weights and scales them by `sqrt(8)`.
+The experts use ReLU². Before the weighted sum, each expert output is RMS-normalized
+and multiplied by a synthetic per-channel gain. The shared expert and router
+projection are outside the measurement.
 
 `mistral_large_4` uses FP32 softmax routing, normalized top-4 weights and
 plain SwiGLU. Its routed intermediate size is 6144; the dense MLP width

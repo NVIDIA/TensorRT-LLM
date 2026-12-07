@@ -88,7 +88,7 @@ def _comm_method_name(moe) -> str:
 
 
 def _epilogue_activation_name(moe) -> str:
-    """Return the resolved epilogue kind: ``swiglu``, ``swiglu_bias``, or ``situ``.
+    """Return the resolved epilogue kind: ``swiglu``, ``swiglu_bias``, ``situ``, or ``relu2``.
 
     The SiTU request can be dropped for reasons the spec cannot see (wrong
     backend, wrong quant, upstream fallback), so read it back rather than
