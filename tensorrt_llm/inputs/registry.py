@@ -825,6 +825,9 @@ class BaseMultimodalInputProcessor(ABC):
                 loader.load_bytes(video) if isinstance(video, bytes) else video
                 for video in video_items
             ]
+            if len(decoded) > 1:
+                # Decoded clips follow the rule the wrapper checks for supplied ones.
+                _validate_media_representations("video", decoded)
             media = {**media, "video": decoded}
             inputs = {**inputs, "multi_modal_data": media}
         MultimodalHasher.record_decoded_media(media)
@@ -1775,10 +1778,6 @@ def create_input_processor_with_hash(
         item_counts = _mm_data_to_counts(media)
         if uuids := inputs.get("multi_modal_uuids"):
             MultimodalHasher.validate_mm_uuids(item_counts, uuids)
-        for modality in ("image", "video"):
-            items = media.get(modality)
-            if isinstance(items, (list, tuple)) and len(items) > 1:
-                _validate_media_representations(modality, items)
         encoded_videos = {}
         for modality, payload in media.items():
             items = payload if isinstance(payload, list) else [payload]
@@ -1809,6 +1808,11 @@ def create_input_processor_with_hash(
             media[modality] = sources
             decoded[modality] = values if isinstance(payload,
                                                      list) else values[0]
+        # Check decoded images too; encoded videos are checked once decoded.
+        for modality in ("image", "video"):
+            items = media.get(modality)
+            if isinstance(items, (list, tuple)) and len(items) > 1:
+                _validate_media_representations(modality, items)
         if decoded:
             inputs = {
                 **inputs, "multi_modal_data": {

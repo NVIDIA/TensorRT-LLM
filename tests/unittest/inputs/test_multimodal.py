@@ -729,7 +729,8 @@ def test_mixed_hashing_uses_processor_metadata_without_frontend_order(mocker) ->
     assert image_hash != mm_input.multimodal_hashes[1]
 
 
-def test_media_scales_are_checked_per_modality_with_reuse_disabled(mocker) -> None:
+def test_media_scales_are_checked_per_modality_with_reuse_disabled(mocker, tmp_path) -> None:
+    from tensorrt_llm.inputs import registry
     from tensorrt_llm.llmapi.llm import BaseLLM
     from tensorrt_llm.sampling_params import SamplingParams
 
@@ -745,9 +746,21 @@ def test_media_scales_are_checked_per_modality_with_reuse_disabled(mocker) -> No
     ids, _, _, _ = BaseLLM._preprocess(llm, inputs, SamplingParams())
     assert ids == [10, 101, 102, 20]
 
-    media["image"].append(frame)
-    with pytest.raises(ValueError, match="image inputs in one request must use one representation"):
-        BaseLLM._preprocess(llm, inputs, SamplingParams())
+    # A PNG path is checked as the PIL image it decodes to.
+    path = tmp_path / "frame.png"
+    frame.save(path)
+    for item in (frame, path):
+        media["image"] = [image, item]
+        with pytest.raises(ValueError, match="image inputs in one request must use one"):
+            BaseLLM._preprocess(llm, inputs, SamplingParams())
+
+    # An encoded clip is checked as the frames it decodes to.
+    mocker.patch.object(registry._VideoDecoder, "load_bytes", return_value=VideoData([frame], {}))
+    media["image"] = [image]
+    for clip in (VideoData([frame], {}), b"clip"):
+        media["video"] = [VideoData([image], {}), clip]
+        with pytest.raises(ValueError, match="video inputs in one request must use one"):
+            BaseLLM._preprocess(llm, inputs, SamplingParams())
 
 
 @pytest.mark.parametrize("hook_returns_metadata", [False, True])
