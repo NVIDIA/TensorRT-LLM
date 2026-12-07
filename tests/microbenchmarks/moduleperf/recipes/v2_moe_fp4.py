@@ -31,6 +31,8 @@ import hashlib
 from dataclasses import dataclass
 from typing import Any, Optional, Sequence
 
+from .moe_v1_models import get_v1_model_info
+
 RECIPE_NAME = "v2_moe_fp4"
 LAYOUT_VERSION = "fp4_block_scale/v1"
 WEIGHT_LAYOUT = "packed_swizzled_fc1_fc2"
@@ -66,26 +68,6 @@ SMALL_TEST_GEOMETRY = {
     "top_k": 2,
 }
 
-# Production routed-expert geometries from bench_moe's built-in presets.
-DEEPSEEK_V4_1_FLASH_GEOMETRY = {
-    "hidden_size": 5120,
-    "intermediate_size": 2304,
-    "num_experts": 384,
-    "top_k": 6,
-}
-KIMI_K3_1_PRO_GEOMETRY = {
-    "hidden_size": 3584,
-    "intermediate_size": 3072,
-    "num_experts": 896,
-    "top_k": 16,
-}
-GLM_5_3_FLASH_GEOMETRY = {
-    "hidden_size": 4096,
-    "intermediate_size": 2048,
-    "num_experts": 288,
-    "top_k": 8,
-}
-
 
 @dataclass(frozen=True)
 class Fp4MoeGeometry:
@@ -97,6 +79,32 @@ class Fp4MoeGeometry:
     num_experts: int
     top_k: int
     geometry_source: str
+
+
+def bench_moe_geometry(key: str, preset: Optional[str] = None) -> Fp4MoeGeometry:
+    """Derive ``key``'s routed-expert geometry from bench_moe's ``BUILT_IN_MODELS[preset]``.
+
+    ``preset`` defaults to ``key``.
+
+    Raises:
+        ValueError: if ``preset`` is not a bench_moe built-in model preset.
+    """
+    preset = key if preset is None else preset
+    try:
+        info = get_v1_model_info(preset)
+    except KeyError as exc:
+        raise ValueError(
+            f"FP4_MODEL_GEOMETRIES entry {key!r} references bench_moe preset {preset!r}, "
+            "which is missing from tests/microbenchmarks/bench_moe/specs.py:BUILT_IN_MODELS"
+        ) from exc
+    return Fp4MoeGeometry(
+        key=key,
+        hidden_size=info.hidden_size,
+        intermediate_size=info.intermediate_size,
+        num_experts=info.num_experts,
+        top_k=info.top_k,
+        geometry_source=f'tests/microbenchmarks/bench_moe/specs.py:BUILT_IN_MODELS["{preset}"]',
+    )
 
 
 FP4_MODEL_GEOMETRIES = {
@@ -130,21 +138,9 @@ FP4_MODEL_GEOMETRIES = {
         ),
         **SMALL_TEST_GEOMETRY,
     ),
-    "deepseek_v4_1_flash": Fp4MoeGeometry(
-        key="deepseek_v4_1_flash",
-        geometry_source="tests/microbenchmarks/bench_moe/specs.py:506-519",
-        **DEEPSEEK_V4_1_FLASH_GEOMETRY,
-    ),
-    "kimi_k3_1_pro": Fp4MoeGeometry(
-        key="kimi_k3_1_pro",
-        geometry_source="tests/microbenchmarks/bench_moe/specs.py:577-590",
-        **KIMI_K3_1_PRO_GEOMETRY,
-    ),
-    "glm_5_3_flash": Fp4MoeGeometry(
-        key="glm_5_3_flash",
-        geometry_source="tests/microbenchmarks/bench_moe/specs.py:592-605",
-        **GLM_5_3_FLASH_GEOMETRY,
-    ),
+    "deepseek_v4_1_flash": bench_moe_geometry("deepseek_v4_1_flash"),
+    "kimi_k3_1_pro": bench_moe_geometry("kimi_k3_1_pro"),
+    "glm_5_3_flash": bench_moe_geometry("glm_5_3_flash"),
 }
 
 
@@ -648,6 +644,7 @@ __all__ = [
     "WEIGHT_LAYOUT",
     "Fp4MoeGeometry",
     "activation_provenance",
+    "bench_moe_geometry",
     "block32_perm_indices",
     "build_scalars",
     "build_weights",
