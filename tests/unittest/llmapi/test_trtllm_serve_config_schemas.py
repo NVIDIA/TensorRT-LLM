@@ -138,6 +138,21 @@ _COLD_PAGE_FORMAT_CASES = [
         ),
         (generator.SERVE_SCHEMA, {"env_overrides": {"FLAG": 1, "OTHER": True}}, True),
         (generator.SERVE_SCHEMA, {"telemetry_config": {"disabled": True}}, True),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"backend": "NIXL", "enable_fabric_d2d_transfer": True}},
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"backend": "NIXL", "enable_fabric_d2d_transfer": False}},
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cache_transceiver_config": {"backend": "NIXL", "enable_fabric_d2d_transfer": "yes"}},
+            False,
+        ),
         (generator.SERVE_SCHEMA, {"multimodal_config": None}, True),
         (
             generator.SERVE_SCHEMA,

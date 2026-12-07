@@ -253,6 +253,7 @@ def _validate_fp4_mla_bridge_profile(
         # which can still be writing after a failure is reported; the bridge cannot prove that
         # those writes stopped.
         and cache_transceiver_config.kv_cache_bounce_size_mb == 0
+        and not cache_transceiver_config.enable_fabric_d2d_transfer
         and not cache_transceiver_config.enable_pipelined_transfer
         and os.getenv("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP") != "1"
         and os.getenv("TRTLLM_DISAGG_LAYERWISE") != "1"
@@ -546,6 +547,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 # arena shared by send and receive); 0 disables it.
                 agent_buffer_size_mb=cache_transceiver_config.kv_cache_bounce_size_mb,
                 agent_bounce_params=cache_transceiver_config.agent_bounce_params,
+                enable_fabric_d2d_transfer=cache_transceiver_config.enable_fabric_d2d_transfer,
                 rank_info_auth_key=cache_transceiver_config._rank_info_auth_key,
                 recovery_fatal_callback=(
                     self._fail_unproven_transfer if recovery_enabled else None

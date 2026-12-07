@@ -6118,6 +6118,7 @@ def _create_nixl_agent(
     world_size: int,
     agent_buffer_size_mb: int = 0,
     agent_bounce_params: Optional[Dict[str, str]] = None,
+    enable_fabric_d2d_transfer: bool = False,
 ) -> NixlTransferAgent:
     num_threads = int(os.environ.get("TRTLLM_NIXL_NUM_THREADS", "8"))
     kwargs = {}
@@ -6131,6 +6132,7 @@ def _create_nixl_agent(
         world_size=world_size,
         agent_buffer_size_mb=agent_buffer_size_mb,
         agent_bounce_params=agent_bounce_params,
+        enable_fabric_d2d_transfer=enable_fabric_d2d_transfer,
         **kwargs,
     )
 
@@ -6171,6 +6173,8 @@ class TransferWorkerConfig:
     # trailing _BYTES, lowercased); dict > env > default. Ignored when
     # agent_buffer_size_mb == 0.
     agent_bounce_params: Optional[Dict[str, str]] = None
+    # Opt-in 0-SM PostXfer Fabric D2D (CacheTransceiverConfig.enable_fabric_d2d_transfer).
+    enable_fabric_d2d_transfer: bool = False
     rank_info_auth_key: Optional[bytes] = field(default=None, repr=False)
     recovery_fatal_callback: Optional[Callable[[QuiescenceFatalEvent], None]] = None
 
@@ -6343,6 +6347,7 @@ class TransferWorker:
             world_size=mapping.world_size,
             agent_buffer_size_mb=self._config.agent_buffer_size_mb,
             agent_bounce_params=self._config.agent_bounce_params,
+            enable_fabric_d2d_transfer=self._config.enable_fabric_d2d_transfer,
         )
 
     def _setup_transfer_engine(self):
@@ -6360,6 +6365,16 @@ class TransferWorker:
                 f"(kv_cache_bounce_size_mb={self._config.agent_buffer_size_mb}) but is "
                 f"inactive on agent {self._agent.name} (init failed); standard "
                 "per-descriptor NIXL transfers are in use."
+            )
+        if (
+            self._config.enable_fabric_d2d_transfer
+            and hasattr(self._agent, "fabric_d2d_enabled")
+            and not self._agent.fabric_d2d_enabled
+        ):
+            logger.warning(
+                "TransferWorker: 0-SM PostXfer Fabric D2D was requested "
+                f"(enable_fabric_d2d_transfer=True) but is inactive on agent {self._agent.name} "
+                "(fabric probe failed); standard NIXL transfers are in use."
             )
         self._registered_mem: list = []
         try:
@@ -6701,6 +6716,13 @@ class TransferWorker:
                     logger.info(
                         f"TransferWorker.shutdown: agent {agent.name} bounce_submit_count="
                         f"{agent.bounce_submit_count} bounce_reject_count={agent.bounce_reject_count}"
+                    )
+                if getattr(agent, "fabric_d2d_enabled", False):
+                    logger.info(
+                        f"TransferWorker.shutdown: agent {agent.name} fabric_d2d_submit_count="
+                        f"{agent.fabric_d2d_submit_count} fabric_d2d_fallback_count="
+                        f"{agent.fabric_d2d_fallback_count} fabric_d2d_bytes="
+                        f"{agent.fabric_d2d_bytes}"
                     )
             except Exception as e:  # observability only; never skip deregister/shutdown below
                 logger.debug(f"TransferWorker.shutdown: bounce counters unavailable: {e}")

@@ -31,6 +31,8 @@
 namespace tensorrt_llm::executor::kv_cache
 {
 
+class PostXferFabricTransport;
+
 namespace bounce
 {
 // Pimpl holding the bounce v2 transport + its arena/exec pool/control channel. The full definition
@@ -197,6 +199,19 @@ public:
         return out;
     }
 
+    /// Whether the opt-in 0-SM PostXfer Fabric D2D fast path is active on this agent.
+    [[nodiscard]] bool isFabricD2dEnabled() const noexcept
+    {
+        return mPostXferFabric != nullptr;
+    }
+
+    /// Whether remote peer `name` has imported fabric regions ready for 0-SM D2D writes.
+    [[nodiscard]] bool peerSupportsFabricD2d(std::string const& name) const;
+
+    [[nodiscard]] std::uint64_t getFabricD2dSubmitCount() const noexcept;
+    [[nodiscard]] std::uint64_t getFabricD2dFallbackCount() const noexcept;
+    [[nodiscard]] std::uint64_t getFabricD2dBytes() const noexcept;
+
 private:
     /// Counts requests admitted by shouldUseBounce (see getBounceSubmitCount).
     std::atomic<std::uint64_t> mBounceSubmitCount{0};
@@ -234,6 +249,13 @@ private:
     /// unless enabled & built; when null the agent behaves exactly as before. See the design overview
     /// at the top of bounce/BounceTransport.h.
     std::unique_ptr<bounce::NixlBounceState> mBounce;
+
+    /// Opt-in 0-SM PostXfer Fabric D2D transport (CacheTransceiverConfig.enable_fabric_d2d_transfer).
+    /// Null when disabled or when the runtime CU_MEM_HANDLE_TYPE_FABRIC probe fails.
+    std::shared_ptr<PostXferFabricTransport> mPostXferFabric;
+
+    /// Lazily create the PostXfer Fabric D2D transport when enabled.
+    void maybeInitPostXferFabric(bool enableFabricD2dTransfer);
 
     /// Lazily create the bounce transport (ctor, before any metadata exchange) when enabled.
     /// @param agentBufferSizeMb bounce buffer size in MiB from BaseAgentConfig; 0 keeps bounce disabled.

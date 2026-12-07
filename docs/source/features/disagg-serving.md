@@ -157,6 +157,7 @@ cache_transceiver_config:
   max_tokens_in_buffer: <int>
   kv_transfer_timeout_ms: <int>
   kv_cache_bounce_size_mb: <int>
+  enable_fabric_d2d_transfer: <bool>
 ```
 
 `backend` selects the communication library used to transfer the KV cache. Set it to `NIXL`, which transfers over RDMA / NVLink. The field has no default — if it is left unset, the worker still starts, but it brings up no cache transceiver and rejects the disaggregated requests it is then routed. Set the same value on the context and the generation worker.
@@ -204,6 +205,12 @@ By default, only writes with at least 1024 descriptors averaging at most 16 KiB 
 The two sides must also agree on `request_timeout_ms` (an `agent_bounce_params` key) and on the effective chunk size, `min(max_chunk_size, buffer size rounded down to a power of two)`. With the default `max_chunk_size` (32 MiB), the chunk sizes can only differ when a buffer is smaller than 32 MiB. If either value differs, the worker logs a WARNING when it first loads the peer's metadata, and then uses standard NIXL for that peer without further messages.
 
 `agent_bounce_buffer_enable` is deprecated and ignored. Remove it from existing configs.
+
+`enable_fabric_d2d_transfer` (default `false`) enables the opt-in 0-SM MNNVL Fabric batched D2D KV transfer fast path in the C++ NIXL transfer agent.
+
+- When enabled on both context and generation workers inside one NVLink / MNNVL fabric domain (such as an NVL72 GB300 rack), each worker probes `CU_MEM_HANDLE_TYPE_FABRIC` and CUDA 12.8+ `cuMemcpyBatchAsync` at startup, exports its registered VMM KV pools (including unified DSpark draft KV pools) inside `AgentDesc`, and submits eligible VRAM-to-VRAM writes as a single hardware copy-engine batch with zero SM occupancy and zero bounce VRAM.
+- If the runtime fabric probe fails (for example, missing IMEX permissions or an unsupported GPU), if registered memory is not fabric-exportable, or if a remote peer is disabled or in a different NVLink domain, the worker logs a warning and automatically falls back to standard NIXL.
+- It requires the Python transceiver (`transceiver_runtime: PYTHON`) with the C++ NIXL agent binding. The C++ transceiver and the pure-Python NIXL agent ignore it with a warning. Leaving it `false` (default) preserves standard NIXL behavior unchanged.
 
 #### KV transfer lifecycle enforcement (PACT)
 

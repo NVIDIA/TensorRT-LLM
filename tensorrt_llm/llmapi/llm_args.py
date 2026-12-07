@@ -7534,6 +7534,18 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
         "or set to all_reusable. Invalid static settings fail at startup; "
         "per-request constraints reject the request.")
 
+    enable_fabric_d2d_transfer: bool = Field(
+        default=False,
+        description="Enable opt-in 0-SM MNNVL Fabric batched D2D KV transfer "
+        "(cuMemcpyBatchAsync) in the C++ NIXL transfer agent. Default False "
+        "preserves standard NIXL behavior. When enabled on both peers within "
+        "one NVLink/MNNVL fabric domain, registered VMM KV slabs (including "
+        "unified DSpark draft KV pools) are exported via "
+        "CU_MEM_HANDLE_TYPE_FABRIC and written directly with zero SM usage. "
+        "Automatically falls back to standard NIXL if runtime fabric probing, "
+        "export, or peer import fails. Ignored with a warning by the C++ "
+        "transceiver and the pure-Python NIXL agent.")
+
     agent_bounce_buffer_enable: bool = Field(
         default=False,
         status="deprecated",

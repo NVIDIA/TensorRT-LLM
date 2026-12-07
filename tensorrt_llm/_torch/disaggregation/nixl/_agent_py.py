@@ -99,6 +99,7 @@ class NixlTransferAgent(BaseTransferAgent):
         world_size: int | None = None,
         agent_buffer_size_mb: int = 0,
         agent_bounce_params: dict[str, str] | None = None,
+        enable_fabric_d2d_transfer: bool = False,
         **kwargs,
     ):
         """
@@ -118,6 +119,12 @@ class NixlTransferAgent(BaseTransferAgent):
                 "kv_cache_bounce_size_mb > 0 requests the transfer-agent bounce buffer, which "
                 "the pure-Python NIXL agent does not implement; ignoring it and any "
                 "agent_bounce_params (standard NIXL transfers are used)"
+            )
+        if enable_fabric_d2d_transfer:
+            logger.warning(
+                "enable_fabric_d2d_transfer=True is only supported by the C++ NIXL agent "
+                "binding; ignoring it on the pure-Python NIXL agent (standard NIXL transfers "
+                "are used)"
             )
         if (rank is None) != (world_size is None):
             raise ValueError("rank and world_size must be specified together")

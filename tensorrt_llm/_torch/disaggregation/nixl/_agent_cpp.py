@@ -142,6 +142,7 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         world_size: int | None = None,
         agent_buffer_size_mb: int = 0,
         agent_bounce_params: dict[str, str] | None = None,
+        enable_fabric_d2d_transfer: bool = False,
         **kwargs,
     ):
         backend_params = kwargs
@@ -178,6 +179,7 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
             world_size=world_size,
             agent_buffer_size_mb=agent_buffer_size_mb,
             bounce_params=agent_bounce_params or {},
+            enable_fabric_d2d_transfer=enable_fabric_d2d_transfer,
         )
         self._cpp_agent = CppNixlTransferAgent(config)
         self.name = name
@@ -187,6 +189,7 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
             f"enable_telemetry={enable_telemetry} backend_params={backend_params} "
             f"agent_buffer_size_mb={agent_buffer_size_mb} "
             f"agent_bounce_params={agent_bounce_params or {}} "
+            f"enable_fabric_d2d_transfer={enable_fabric_d2d_transfer} "
             f"UCX_TLS={os.environ.get('UCX_TLS', '<unset>')} "
             f"UCX_LOG_LEVEL={os.environ.get('UCX_LOG_LEVEL', '<unset>')}"
         )
@@ -247,6 +250,31 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
     def bounce_reject_counts(self) -> dict[str, int]:
         """Per-reason rejection counts, keyed by the C++ BounceRejectReason snake_case name."""
         return self._cpp_agent.bounce_reject_counts
+
+    @property
+    def fabric_d2d_enabled(self) -> bool:
+        """Whether the opt-in 0-SM PostXfer Fabric D2D fast path is active on this agent."""
+        return bool(getattr(self._cpp_agent, "fabric_d2d_enabled", False))
+
+    def peer_supports_fabric_d2d(self, name: str) -> bool:
+        """Whether remote peer `name` has imported fabric regions ready for 0-SM D2D writes."""
+        supports = getattr(self._cpp_agent, "peer_supports_fabric_d2d", None)
+        return False if supports is None else bool(supports(name))
+
+    @property
+    def fabric_d2d_submit_count(self) -> int:
+        """Number of transfer requests executed via the 0-SM PostXfer Fabric D2D path."""
+        return int(getattr(self._cpp_agent, "fabric_d2d_submit_count", 0))
+
+    @property
+    def fabric_d2d_fallback_count(self) -> int:
+        """Number of transfer requests that fell back to standard NIXL while fabric D2D was on."""
+        return int(getattr(self._cpp_agent, "fabric_d2d_fallback_count", 0))
+
+    @property
+    def fabric_d2d_bytes(self) -> int:
+        """Total bytes transferred via the 0-SM PostXfer Fabric D2D path."""
+        return int(getattr(self._cpp_agent, "fabric_d2d_bytes", 0))
 
     def get_local_agent_desc(self) -> bytes:
         """Get the local agent descriptor as bytes."""

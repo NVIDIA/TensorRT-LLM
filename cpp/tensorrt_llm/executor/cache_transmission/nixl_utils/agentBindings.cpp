@@ -141,6 +141,12 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
                 auto const& desc = self.getBackendAgentDesc();
                 return nb::bytes(desc.data(), desc.size());
             })
+        .def_prop_ro("fabric_regions",
+            [](kvc::AgentDesc const& self)
+            {
+                auto const& regions = self.getFabricRegions();
+                return nb::bytes(regions.data(), regions.size());
+            })
         .def("serialize",
             [](kvc::AgentDesc const& self)
             {
@@ -210,17 +216,18 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
                 bool use_listen_thread, bool enable_telemetry,
                 std::unordered_map<std::string, std::string> backend_params, std::optional<int> rank,
                 std::optional<int> world_size, size_t agent_buffer_size_mb,
-                std::unordered_map<std::string, std::string> bounce_params)
+                std::unordered_map<std::string, std::string> bounce_params, bool enable_fabric_d2d_transfer)
             {
                 new (self) kvc::BaseAgentConfig{std::move(name), use_prog_thread, multi_thread, use_listen_thread,
                     enable_telemetry, std::move(backend_params), rank, world_size, agent_buffer_size_mb,
-                    std::move(bounce_params)};
+                    std::move(bounce_params), enable_fabric_d2d_transfer};
             },
             nb::arg("name"), nb::arg("use_prog_thread") = true, nb::arg("multi_thread") = false,
             nb::arg("use_listen_thread") = false, nb::arg("enable_telemetry") = false,
             nb::arg("backend_params") = std::unordered_map<std::string, std::string>{}, nb::arg("rank") = std::nullopt,
             nb::arg("world_size") = std::nullopt, nb::arg("agent_buffer_size_mb") = 0,
-            nb::arg("bounce_params") = std::unordered_map<std::string, std::string>{})
+            nb::arg("bounce_params") = std::unordered_map<std::string, std::string>{},
+            nb::arg("enable_fabric_d2d_transfer") = false)
         .def_rw("name", &kvc::BaseAgentConfig::mName)
         .def_rw("use_prog_thread", &kvc::BaseAgentConfig::useProgThread)
         .def_rw("multi_thread", &kvc::BaseAgentConfig::multiThread)
@@ -230,7 +237,8 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
         .def_rw("rank", &kvc::BaseAgentConfig::rank)
         .def_rw("world_size", &kvc::BaseAgentConfig::worldSize)
         .def_rw("agent_buffer_size_mb", &kvc::BaseAgentConfig::agentBufferSizeMb)
-        .def_rw("bounce_params", &kvc::BaseAgentConfig::bounceParams);
+        .def_rw("bounce_params", &kvc::BaseAgentConfig::bounceParams)
+        .def_rw("enable_fabric_d2d_transfer", &kvc::BaseAgentConfig::enableFabricD2dTransfer);
 
     // BaseTransferAgent class (abstract base)
     // All transfer-engine operations release the GIL: they may block on NIXL /
@@ -330,7 +338,14 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
                         = nb::int_(counts[i]);
                 }
                 return out;
-            });
+            })
+        // Programmatic 0-SM PostXfer Fabric D2D observability.
+        .def_prop_ro("fabric_d2d_enabled", &kvc::NixlTransferAgent::isFabricD2dEnabled)
+        .def("peer_supports_fabric_d2d", &kvc::NixlTransferAgent::peerSupportsFabricD2d, nb::arg("name"),
+            nb::call_guard<nb::gil_scoped_release>())
+        .def_prop_ro("fabric_d2d_submit_count", &kvc::NixlTransferAgent::getFabricD2dSubmitCount)
+        .def_prop_ro("fabric_d2d_fallback_count", &kvc::NixlTransferAgent::getFabricD2dFallbackCount)
+        .def_prop_ro("fabric_d2d_bytes", &kvc::NixlTransferAgent::getFabricD2dBytes);
 #endif
 
     // NOTE: MooncakeTransferAgent/MooncakeTransferStatus class bindings are intentionally

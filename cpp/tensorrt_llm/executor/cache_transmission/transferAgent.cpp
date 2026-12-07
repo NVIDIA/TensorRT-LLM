@@ -116,6 +116,10 @@ std::string AgentDesc::serialize() const
         su::serialize(r.chunkSize, os);
     }
     su::serialize(mBounceHandshake, os); // NIXL-bounce capability handshake (empty when bounce disabled)
+    if (!mFabricRegions.empty())
+    {
+        su::serialize(mFabricRegions, os);
+    }
     return os.str();
 }
 
@@ -175,7 +179,13 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
     {
         bounceHandshake = readBytes("bounce handshake");
     }
-    return AgentDesc{std::move(backendAgentDesc), std::move(regions), std::move(bounceHandshake)};
+    std::string fabricRegions;
+    if (is.peek() != std::char_traits<char>::eof())
+    {
+        fabricRegions = readBytes("fabric regions");
+    }
+    return AgentDesc{
+        std::move(backendAgentDesc), std::move(regions), std::move(bounceHandshake), std::move(fabricRegions)};
 }
 
 // ── VmmDescSplitter utilities (backend-agnostic, no NIXL dependency) ──

@@ -261,10 +261,12 @@ public:
     {
     }
 
-    AgentDesc(std::string backendAgentDesc, std::vector<VramRegionMeta> vramRegions, std::string bounceHandshake = {})
+    AgentDesc(std::string backendAgentDesc, std::vector<VramRegionMeta> vramRegions, std::string bounceHandshake = {},
+        std::string fabricRegions = {})
         : mBackendAgentDesc{std::move(backendAgentDesc)}
         , mVramRegions{std::move(vramRegions)}
         , mBounceHandshake{std::move(bounceHandshake)}
+        , mFabricRegions{std::move(fabricRegions)}
     {
     }
 
@@ -288,8 +290,15 @@ public:
         return mBounceHandshake;
     }
 
-    /// Serialize the entire AgentDesc (backend blob + VMM regions + bounce handshake) into an
-    /// opaque string.
+    /// Optional MNNVL fabric-region export blob advertised by this agent when opt-in 0-SM PostXfer
+    /// Fabric D2D transfer is enabled and supported. Empty when disabled or unsupported.
+    [[nodiscard]] std::string const& getFabricRegions() const noexcept
+    {
+        return mFabricRegions;
+    }
+
+    /// Serialize the entire AgentDesc (backend blob + VMM regions + bounce handshake + optional
+    /// fabric regions) into an opaque string.
     [[nodiscard]] std::string serialize() const;
 
     /// Deserialize an opaque string back into an AgentDesc.
@@ -299,6 +308,7 @@ private:
     std::string mBackendAgentDesc;
     std::vector<VramRegionMeta> mVramRegions;
     std::string mBounceHandshake;
+    std::string mFabricRegions;
 };
 
 // `TransferOp` is an enumeration that represents the types of transfer operations.
@@ -425,6 +435,10 @@ struct BaseAgentConfig
     /// Precedence: this map > environment variable > built-in default. Ignored when
     /// agentBufferSizeMb == 0.
     std::unordered_map<std::string, std::string> bounceParams;
+    /// Opt-in 0-SM MNNVL Fabric batched D2D fast path (default false). When true, the agent probes
+    /// CU_MEM_HANDLE_TYPE_FABRIC and cuMemcpyBatchAsync at startup and transparently falls back to
+    /// standard NIXL if unavailable or for peers outside the fabric domain.
+    bool enableFabricD2dTransfer{false};
 };
 
 class BaseTransferAgent
