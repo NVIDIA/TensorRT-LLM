@@ -1075,7 +1075,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         )
         host.lists.generation_requests.extend(requests)
 
-        batched_mrope_generation_updates: list[tuple[int, int, torch.Tensor]] = []
+        batched_mrope_generation_updates: list[tuple[int, int, torch.Tensor, int]] = []
         preparer._pack_generation_requests(
             host,
             frozenset(),
@@ -1088,7 +1088,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         )
 
         # Both deltas take the batched scalar path, one row per beam.
-        self.assertEqual([row for row, _, _ in batched_mrope_generation_updates], [0, 1, 2, 3])
+        self.assertEqual([row for row, *_ in batched_mrope_generation_updates], [0, 1, 2, 3])
         self.assertEqual(host.lists.mrope_position_ids, [])
         # Without a previous tensor the past length is num_tokens - 1.
         expected_row = [
@@ -1114,7 +1114,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
 
         def run(
             delta_dtypes: tuple[torch.dtype, torch.dtype],
-        ) -> tuple[HostInputs, list[tuple[int, int, torch.Tensor]], torch.Tensor]:
+        ) -> tuple[HostInputs, list[tuple[int, int, torch.Tensor, int]], torch.Tensor]:
             requests = []
             for seq_slot, (num_tokens, delta, dtype) in enumerate(
                 zip((4, 7), (10, -3), delta_dtypes)
@@ -1140,7 +1140,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                 context_prompt_lookahead=None,
             )
             host.lists.generation_requests.extend(requests)
-            batched_mrope_generation_updates: list[tuple[int, int, torch.Tensor]] = []
+            batched_mrope_generation_updates: list[tuple[int, int, torch.Tensor, int]] = []
             preparer._pack_generation_requests(
                 host,
                 frozenset(),
@@ -1158,7 +1158,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         mixed_host, mixed_updates, mixed = run((torch.int32, torch.int64))
         _, fallback_updates, fallback = run((torch.int64, torch.int64))
 
-        self.assertEqual([row for row, _, _ in mixed_updates], [0])
+        self.assertEqual([row for row, *_ in mixed_updates], [0])
         self.assertEqual(
             [(start, end) for start, end, _ in mixed_host.lists.mrope_position_ids], [(1, 2)]
         )
@@ -1425,6 +1425,127 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         # the text-only requests.
         self.assertEqual(result["mrope_delta_read_seq_slots"].cpu().tolist(), [1, 32, 0, 32])
         self.assertEqual(result["mrope_delta_write_seq_slots"].cpu().tolist(), [1, 0])
+
+    def test_prepare_inputs_spec_decode_mrope_batched_verify_groups_match_per_request(
+        self,
+    ) -> None:
+        """Verify groups join the batched MRoPE update and write the same
+        positions as one span per verify group.
+
+        The step mixes a multimodal context request, verify groups of one to
+        three draft tokens (one with a negative delta, one text-only, one whose
+        int64 delta keeps its own span), plain generation rows with and without
+        a delta, an attention-DP dummy and two rows of CUDA graph padding.
+        """
+
+        def prepare(batched: bool) -> tuple[dict[str, Any], HostInputs, list[Any]]:
+            preparer, kv_cache_manager, attn_metadata = self._setup_mrope_inputs(
+                max_num_tokens=64, spec_config=MTPDecodingConfig(max_draft_len=3)
+            )
+            # A context request with multimodal content takes the
+            # placeholder-token split, which reads the vocabulary size.
+            preparer.model.config.vocab_size = 1000
+            context = self._make_mrope_ctx_request(5, 1, 0, 30)
+            # (num_tokens, req_id, seq_slot, delta)
+            verify = [
+                self._make_mrope_gen_request(4, 2, 1, 10),
+                self._make_mrope_gen_request(6, 3, 2, -2),
+                self._make_mrope_gen_request(5, 4, 3, None),
+                self._make_mrope_gen_request(7, 5, 4, None),
+            ]
+            for request, num_draft_tokens in zip(verify, (1, 3, 2, 2)):
+                request.py_draft_tokens = list(range(7, 7 + num_draft_tokens))
+            # An int64 delta needs a dtype conversion, so this group keeps its span.
+            verify[3].py_multimodal_data = {
+                "mrope_config": {
+                    "mrope_position_deltas": torch.tensor([[20]], dtype=torch.int64, device="cuda")
+                },
+            }
+            plain_mm = self._make_mrope_gen_request(9, 6, 5, 5)
+            plain_text = self._make_mrope_gen_request(3, 7, 6, None)
+            # Dummies carry the zero delta that `add_dummy_requests` attaches on
+            # MRoPE models; CUDA graph padding repeats one dummy request.
+            adp_dummy = self._make_mrope_gen_request(2, 8, 7, 0)
+            adp_dummy.is_attention_dp_dummy = True
+            padding = self._make_mrope_gen_request(2, 9, 8, 0)
+            padding.is_cuda_graph_dummy = True
+            for dummy in (adp_dummy, padding):
+                dummy.py_draft_tokens = [0, 0, 0]
+
+            scheduled_requests = ScheduledRequests()
+            scheduled_requests.context_requests_last_chunk = [context]
+            scheduled_requests.generation_requests = [
+                *verify[:2],
+                plain_mm,
+                adp_dummy,
+                *verify[2:],
+                plain_text,
+                padding,
+                padding,
+            ]
+            spec_metadata = Mock(
+                _force_non_greedy_for_capture=False,
+                context_prompt_lookahead_tokens=None,
+            )
+            pack_extend_requests = preparer._pack_extend_requests
+
+            def pack_per_request(*args: Any, **kwargs: Any) -> None:
+                kwargs.pop("batched_mrope_generation_updates")
+                pack_extend_requests(*args, **kwargs)
+
+            with (
+                patch.object(
+                    preparer,
+                    "_pack_extend_requests",
+                    pack_extend_requests if batched else pack_per_request,
+                ),
+                patch.object(
+                    preparer,
+                    "_copy_position_ids_to_device",
+                    wraps=preparer._copy_position_ids_to_device,
+                ) as copy_position_ids,
+            ):
+                result = preparer.prepare_inputs(
+                    scheduled_requests=scheduled_requests,
+                    kv_cache_manager=kv_cache_manager,
+                    attn_metadata=attn_metadata,
+                    spec_metadata=spec_metadata,
+                    enable_spec_decode=True,
+                    runtime_draft_len=3,
+                    is_dummy=False,
+                ).kwargs
+            (host,) = copy_position_ids.call_args.args
+            updates = copy_position_ids.call_args.kwargs["batched_mrope_generation_updates"]
+            return result, host, updates
+
+        def spans(host: HostInputs) -> list[tuple[int, int]]:
+            return [(start, end) for start, end, _ in host.lists.mrope_position_ids]
+
+        batched, batched_host, batched_updates = prepare(batched=True)
+        reference, reference_host, reference_updates = prepare(batched=False)
+
+        # Rows: context 0-4; verify groups 5-6, 7-10, 11-13 (text-only) and
+        # 14-16 (int64 delta); dummies 17-20, 21-24 and 25-28; plain rows 29-30.
+        self.assertEqual(
+            spans(reference_host),
+            [(0, 5), (5, 7), (7, 11), (14, 17), (17, 21), (21, 25), (25, 29)],
+        )
+        self.assertEqual([(row, rows) for row, _, _, rows in reference_updates], [(29, 1)])
+        self.assertEqual(spans(batched_host), [(0, 5), (14, 17)])
+        self.assertEqual(
+            [(row, rows) for row, _, _, rows in batched_updates],
+            [(5, 2), (7, 4), (17, 4), (21, 4), (25, 4), (29, 1)],
+        )
+        torch.testing.assert_close(
+            batched["position_ids"], reference["position_ids"], atol=0, rtol=0
+        )
+        generation_rows = [13, 14, 3, 4, 5, 6, 4, 5, 6, 26, 27, 28] + [1, 2, 3, 4] * 3 + [13, 2]
+        self._assert_mrope_positions(
+            batched,
+            [[100 + 1000 * axis + i for i in range(5)] + generation_rows for axis in range(3)],
+        )
+        for key in ("mrope_delta_read_seq_slots", "mrope_delta_write_seq_slots"):
+            self.assertEqual(batched[key].cpu().tolist(), reference[key].cpu().tolist())
 
     def test_prepare_inputs_spec_decode_mrope_context_takes_no_read_slot(self) -> None:
         """A context request packs ahead of the verify groups with its own

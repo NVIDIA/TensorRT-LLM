@@ -1472,6 +1472,9 @@ class DecoderInputPreparer:
             )
 
         runtime_tokens_per_gen_step = self.get_runtime_tokens_per_gen_step(runtime_draft_len)
+        batched_mrope_generation_updates: list[tuple[int, int, torch.Tensor, int]] | None = (
+            [] if host.use_mrope else None
+        )
         self._pack_extend_requests(
             host,
             promoted_context_request_ids,
@@ -1479,9 +1482,7 @@ class DecoderInputPreparer:
             runtime_tokens_per_gen_step,
             spec_config,
             enable_spec_decode=enable_spec_decode,
-        )
-        batched_mrope_generation_updates: list[tuple[int, int, torch.Tensor]] | None = (
-            [] if host.use_mrope else None
+            batched_mrope_generation_updates=batched_mrope_generation_updates,
         )
         self._pack_generation_requests(
             host,
@@ -2002,8 +2003,12 @@ class DecoderInputPreparer:
         spec_config: DecodingBaseConfig | None,
         *,
         enable_spec_decode: bool,
+        batched_mrope_generation_updates: list[tuple[int, int, torch.Tensor, int]] | None = None,
     ) -> None:
-        """Pack requests that verify draft tokens or take a promoted context row."""
+        """Pack requests that verify draft tokens or take a promoted context row.
+
+        Collects one (row, base, delta, rows) MRoPE update per verify group when supplied.
+        """
         extend_requests = host.lists.extend_requests
         padding_gen_slots = host.lists.padding_gen_slots
         request_ids = host.lists.request_ids
@@ -2208,18 +2213,30 @@ class DecoderInputPreparer:
                     num_request_tokens = sequence_lengths[-1]
                     token_start = len(position_ids) - num_request_tokens
                     first_position = position_ids[token_start]
-                    extend_mrope_position_ids = (
-                        torch.arange(
-                            first_position,
-                            first_position + num_request_tokens,
-                            dtype=torch.int32,
-                            device=mrope_position_delta.device,
+                    # Batch deltas that need no device or dtype conversion.
+                    mrope_position_buffer = self._buffers.mrope_position_ids_cuda
+                    if (
+                        batched_mrope_generation_updates is not None
+                        and mrope_position_delta.numel() == 1
+                        and mrope_position_delta.device == mrope_position_buffer.device
+                        and mrope_position_delta.dtype == mrope_position_buffer.dtype
+                    ):
+                        batched_mrope_generation_updates.append(
+                            (token_start, first_position, mrope_position_delta, num_request_tokens)
                         )
-                        + mrope_position_delta.reshape(1, 1, 1)
-                    ).expand(3, 1, num_request_tokens)
-                    mrope_position_ids.append(
-                        (token_start, len(position_ids), extend_mrope_position_ids)
-                    )
+                    else:
+                        extend_mrope_position_ids = (
+                            torch.arange(
+                                first_position,
+                                first_position + num_request_tokens,
+                                dtype=torch.int32,
+                                device=mrope_position_delta.device,
+                            )
+                            + mrope_position_delta.reshape(1, 1, 1)
+                        ).expand(3, 1, num_request_tokens)
+                        mrope_position_ids.append(
+                            (token_start, len(position_ids), extend_mrope_position_ids)
+                        )
                     if (
                         request.py_seq_slot is not None
                         and not request.is_dummy
@@ -2308,9 +2325,9 @@ class DecoderInputPreparer:
         promoted_context_request_ids: frozenset[int],
         new_tokens_device: torch.Tensor | None,
         *,
-        batched_mrope_generation_updates: list[tuple[int, int, torch.Tensor]] | None = None,
+        batched_mrope_generation_updates: list[tuple[int, int, torch.Tensor, int]] | None = None,
     ) -> None:
-        """Pack generation tokens, collecting (row, base, delta) updates when supplied."""
+        """Pack generation tokens, collecting (row, base, delta, 1) updates when supplied."""
         generation_requests = host.lists.generation_requests
         draft_lens = host.lists.draft_lens
         sequence_lengths = host.lists.sequence_lengths
@@ -2518,7 +2535,7 @@ class DecoderInputPreparer:
                             token_start = len(position_ids) - beam_width + beam
                             if can_batch_mrope and batched_mrope_generation_updates is not None:
                                 batched_mrope_generation_updates.append(
-                                    (token_start, past_seen_token_num, mrope_position_delta)
+                                    (token_start, past_seen_token_num, mrope_position_delta, 1)
                                 )
                             else:
                                 mrope_position_ids.append(
@@ -2957,7 +2974,8 @@ class DecoderInputPreparer:
         self,
         host: HostInputs,
         *,
-        batched_mrope_generation_updates: Sequence[tuple[int, int, torch.Tensor]] | None = None,
+        batched_mrope_generation_updates: Sequence[tuple[int, int, torch.Tensor, int]]
+        | None = None,
     ) -> None:
         if host.host_position_ids is not None:
             # The speculative overlap staging wrote the positions with the token ids.
@@ -3004,11 +3022,26 @@ class DecoderInputPreparer:
                     segment[:, :, : end_idx - start_idx], non_blocking=True
                 )
             if batched_mrope_generation_updates:
-                rows, positions, deltas = zip(*batched_mrope_generation_updates)
+                # An update (row, base, delta, n) writes base + i + delta to row + i, i < n,
+                # on all three axes.
+                rows, positions, deltas, num_rows = zip(*batched_mrope_generation_updates)
+                host_indices: tuple[Sequence[int], ...] = (rows, positions)
+                if max(num_rows) > 1:
+                    # One entry per row, and a third index row selecting each row's delta.
+                    per_row: tuple[list[int], list[int], list[int]] = ([], [], [])
+                    for update, (row, position, count) in enumerate(zip(rows, positions, num_rows)):
+                        per_row[0].extend(range(row, row + count))
+                        per_row[1].extend(range(position, position + count))
+                        per_row[2].extend(itertools.repeat(update, count))
+                    host_indices = per_row
                 indices_and_positions = torch.tensor(
-                    (rows, positions), dtype=torch.long, pin_memory=prefer_pinned()
+                    host_indices, dtype=torch.long, pin_memory=prefer_pinned()
                 ).to(device=self._buffers.mrope_position_ids_cuda.device, non_blocking=True)
                 generation_positions = torch.cat([delta.reshape(1) for delta in deltas])
+                if len(host_indices) == 3:
+                    generation_positions = generation_positions.index_select(
+                        0, indices_and_positions[2]
+                    )
                 generation_positions.add_(indices_and_positions[1])
                 self._buffers.mrope_position_ids_cuda.index_copy_(
                     2,
