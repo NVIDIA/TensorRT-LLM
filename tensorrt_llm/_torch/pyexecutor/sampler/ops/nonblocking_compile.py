@@ -384,9 +384,9 @@ class _NonBlockingCompiledFunction:
             return _Submission.OVER_BUDGET
         if not _reserve_clone_bytes(clone_bytes, budget):
             return _Submission.BUDGET_FULL
+        # A tensor passed more than once gets one clone, so the repeat is kept.
+        memo: dict[int, Any] = {}
         try:
-            # A tensor passed more than once gets one clone, so the repeat is kept.
-            memo: dict[int, Any] = {}
 
             def clone(x: Any) -> Any:
                 if not isinstance(x, torch.Tensor):
@@ -419,6 +419,8 @@ class _NonBlockingCompiledFunction:
                 )
             )
         except BaseException:
+            # Free the clones made so far before their bytes go back to the budget.
+            memo.clear()
             _release_clone_bytes(clone_bytes)
             raise
         return _Submission.QUEUED
