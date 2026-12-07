@@ -518,18 +518,19 @@ def test_multiple_items_without_hashing_keep_prompt_order(video_handoff, modalit
         _VISION_END_TOKEN_ID,
         12,
     ]
-    item_ids = image_ids if modality == "image" else video_ids
-    item_embeddings = 2 if modality == "image" else 4
+    # The second video has one frame group, so a split by the wrong video's length moves its runs.
+    prompt_ids = image_ids * 2 if modality == "image" else video_ids + video_ids[:7] + [12]
+    item_embeddings = [2, 2] if modality == "image" else [4, 2]
     params = MultimodalParams(
         multimodal_data={
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
                 [(modality, 0), (modality, 1)],
-                output_embedding_lengths=[item_embeddings, item_embeddings],
+                output_embedding_lengths=item_embeddings,
             ),
         }
     )
-    layout = processor.get_disagg_prefill_inputs(item_ids + item_ids, params)
-    assert layout.prompt_token_ids == item_ids + item_ids
+    layout = processor.get_disagg_prefill_inputs(prompt_ids, params)
+    assert layout.prompt_token_ids == prompt_ids
     has_special_ids = processor.get_mm_special_token_ids() is not None
     if modality == "image":
         positions = [1, 7] if has_special_ids else [2, 8]
@@ -541,23 +542,21 @@ def test_multiple_items_without_hashing_keep_prompt_order(video_handoff, modalit
         assert layout.item_types == [0, 0]
     else:
         assert layout.multimodal_positions == ([3, 17] if has_special_ids else [4, 18])
-        assert layout.multimodal_lengths == ([6, 6] if has_special_ids else [4, 4])
-        assert layout.multimodal_item_run_cu_offsets == [0, 2, 4]
-        assert layout.multimodal_run_positions == (
-            [3, 9, 17, 23] if has_special_ids else [4, 10, 18, 24]
-        )
-        assert layout.special_token_offsets == ([0, 3, 6, 9] if has_special_ids else None)
+        assert layout.multimodal_lengths == ([6, 3] if has_special_ids else [4, 2])
+        assert layout.multimodal_item_run_cu_offsets == [0, 2, 3]
+        assert layout.multimodal_run_positions == ([3, 9, 17] if has_special_ids else [4, 10, 18])
+        assert layout.special_token_offsets == ([0, 3, 6] if has_special_ids else None)
         assert layout.item_types == [1, 1]
 
     restored_ids, restored = processor.build_disagg_prefill_multimodal_inputs(
         {},
-        [{"tensor_size": [item_embeddings, 16]}] * 2,
+        [{"tensor_size": [length, 16]} for length in item_embeddings],
         mm_hashes=[[1] * 8, [2] * 8],
         encoder_inputs=layout,
     )
-    assert restored_ids == item_ids + item_ids
+    assert restored_ids == prompt_ids
     assert restored.item_metadata.item_refs == ((modality, 0), (modality, 1))
-    assert restored.item_metadata.output_embedding_lengths == (item_embeddings, item_embeddings)
+    assert restored.item_metadata.output_embedding_lengths == tuple(item_embeddings)
     assert restored.multimodal_input.multimodal_run_positions == layout.multimodal_run_positions
 
 

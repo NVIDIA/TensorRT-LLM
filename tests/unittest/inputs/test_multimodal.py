@@ -243,7 +243,8 @@ def test_prompt_builder_hashes_current_image(tmp_path, async_builder):
     )
 
 
-def test_uuid_count_is_checked_before_processing():
+def test_uuid_count_is_checked_before_processing(mocker):
+    preprocess = mocker.spy(_ItemMetadataFakeProcessor, "__call__")
     process = create_input_processor_with_hash(_ItemMetadataFakeProcessor([2]))
     inputs = {
         "prompt": "Describe the image.",
@@ -252,10 +253,12 @@ def test_uuid_count_is_checked_before_processing():
     }
     with pytest.raises(ValueError, match="UUID list length.*doesn't match.*image"):
         process(inputs, None)
+    preprocess.assert_not_called()
 
     inputs["multi_modal_uuids"] = {"image": ["first"]}
     inputs["mm_processor_kwargs"] = {"custom_setting": object()}
     ids, extra = process(inputs, None)
+    preprocess.assert_called_once()
     assert ids == [101, 102] and extra["multimodal_data"]
     assert "multimodal_input" not in extra
 
@@ -945,6 +948,15 @@ def test_hashes_and_uuids_follow_common_item_refs(use_uuids: bool, frontend_orde
         frontend_order=frontend_order,
     )
     mm_input = extra["multimodal_input"]
+    # Each item keeps the digest it gets alone, in prompt order.
+    alone = {
+        modality: _process_mm_contract(
+            [modality], [10, 101, 102, 20], [101, 102], None, use_uuids=use_uuids
+        )[1]["multimodal_input"].multimodal_hashes[0]
+        for modality in modalities
+    }
+    assert len({tuple(digest) for digest in alone.values()}) == len(modalities)
+    assert mm_input.multimodal_hashes == [alone[modality] for modality in modalities]
     assert mm_input.multimodal_uuids == (
         [f"{modality}-id" for modality in modalities] if use_uuids else None
     )

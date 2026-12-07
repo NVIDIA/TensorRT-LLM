@@ -1072,6 +1072,22 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
         llm_request_type=generation_only,
         py_multimodal_data={"multimodal_embed_mask_cumsum": mask},
     )
+    # Native requests keep only eight-word digests; admission checks the short ones set aside.
+    short = {**record, "multimodal_hashes": [[1, 2, 3, 4]]}
+    short_match = request(
+        14,
+        py_disaggregated_params=DisaggregatedParams(
+            request_type="generation_only", multimodal_hashes=[[1, 2, 3, 4]]
+        ),
+        **short,
+    )
+    short_conflict = request(
+        15,
+        py_disaggregated_params=DisaggregatedParams(
+            request_type="generation_only", multimodal_hashes=[[9] * 4]
+        ),
+        **short,
+    )
     requests = [
         sparse,
         missing,
@@ -1086,6 +1102,8 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
         missing_runs,
         positions_only,
         mask_only,
+        short_match,
+        short_conflict,
     ]
     executor = _make_admission_executor(None, requests)
     executor.enable_kv_cache_reuse = reuse
@@ -1095,12 +1113,12 @@ def test_reuse_checks_media_identity_before_admitting_each_request(reuse: bool) 
         call.kwargs["requests"][0].request_id: call.args[0]
         for call in executor._handle_errors.call_args_list
     }
-    rejected = [wrong_runs, conflicting, keyed_conflict]
+    rejected = [wrong_runs, conflicting, keyed_conflict, short_conflict]
     assert admitted == [req for req in requests if req not in rejected], errors
     assert "embedding slots" in errors[wrong_runs.request_id]
-    assert "multimodal_hashes" in errors[conflicting.request_id]
-    assert "multimodal_hashes" in errors[keyed_conflict.request_id]
-    private = [missing, gen, mrope, missing_runs, positions_only, mask_only]
+    for req in (conflicting, keyed_conflict, short_conflict):
+        assert "multimodal_hashes" in errors[req.request_id]
+    private = [missing, gen, mrope, missing_runs, positions_only, mask_only, short_match]
     salts = {req.cache_salt for req in private}
     assert len(salts) == len(private) and None not in salts
     assert all(req.cache_salt is None for req in (sparse, prepared, framed, text))
