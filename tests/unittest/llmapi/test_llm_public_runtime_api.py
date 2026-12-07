@@ -11,7 +11,7 @@ with object.__new__ plus exactly the attributes BaseLLM.__init__ sets).
 import pytest
 
 from tensorrt_llm.executor.executor import GenerationExecutor
-from tensorrt_llm.executor.proxy import GenerationExecutorProxy
+from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 from tensorrt_llm.llmapi.llm import LLM
 
 pytestmark = pytest.mark.cpu_only

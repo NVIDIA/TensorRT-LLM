@@ -544,7 +544,7 @@ def test_dead_engine_reported_by_llm_engine_dead_fails_liveness(
     from queue import Queue
 
     import tensorrt_llm.grpc.openengine.server as oe_server
-    from tensorrt_llm.executor.proxy import GenerationExecutorProxy
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
     from tensorrt_llm.llmapi.llm import LLM
 
     monkeypatch.setattr(oe_server, "_HEALTH_CHECK_INTERVAL_SECONDS", 0.01)
