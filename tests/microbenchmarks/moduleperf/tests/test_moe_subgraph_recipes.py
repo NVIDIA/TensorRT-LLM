@@ -18,6 +18,7 @@ from moduleperf.adapters.base import InputPack, ModuleHandle
 from moduleperf.adapters.moe_subgraph import MoeV2SubgraphAdapter, _impl
 from moduleperf.recipes import (
     v2_beam_moe,
+    v2_deepseek_v41_moe,
     v2_glm5_next_moe,
     v2_kimi_k31_moe,
     v2_minimax_m3_1_flash_moe,
@@ -1052,6 +1053,7 @@ def test_mistral_large4_chain_and_stages_follow_production_order(monkeypatch):
     ]
     assert torch.equal(stage_out, out)
 
+
 # --------------------------------------------------------------------------- MiniMax M3.1 Flash
 
 _MINIMAX_M31_OP = (
@@ -1244,3 +1246,380 @@ def test_minimax_m3_1_flash_prefill_path_follows_production_order():
     out = v2_minimax_m3_1_flash_moe._prefill_moe(module, x)
     assert events == ["router", "quantize", "runner", "mxfp8", "silu", "mxfp8"], events
     assert out.shape == (16, 6144)
+
+
+# --------------------------------------------------------------------------- DeepSeek-V4.1-Flash
+
+_DSV41_CONFIG = _REPO / "tensorrt_llm/_torch/configs/deepseek_v41.py"
+
+
+def _config_init_defaults(path: Path, cls_name: str, names: set[str]) -> dict[str, object]:
+    """Extract named keyword defaults of ``cls_name.__init__`` from ``path`` without importing it."""
+    tree = ast.parse(path.read_text())
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls_name)
+    init = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
+    defaults = {}
+    for arg, default in zip(init.args.args[-len(init.args.defaults) :], init.args.defaults):
+        if arg.arg in names:
+            defaults[arg.arg] = ast.literal_eval(default)
+    return defaults
+
+
+def test_deepseek_v41_production_geometry_matches_config():
+    cfg = _config_init_defaults(
+        _DSV41_CONFIG,
+        "DeepseekV41TextConfig",
+        {
+            "hidden_size",
+            "moe_intermediate_size",
+            "n_routed_experts",
+            "num_experts_per_tok",
+            "n_shared_experts",
+            "routed_scaling_factor",
+            "swiglu_limit",
+            "scoring_func",
+            "norm_topk_prob",
+        },
+    )
+    geometry = v2_deepseek_v41_moe.get_geometry("deepseek_v4_1_flash")
+    assert geometry.hidden_size == cfg["hidden_size"] == 5120
+    assert geometry.intermediate_size == cfg["moe_intermediate_size"] == 2304
+    assert geometry.num_experts == cfg["n_routed_experts"] == 384
+    assert geometry.top_k == cfg["num_experts_per_tok"] == 6
+    assert geometry.n_shared_experts == cfg["n_shared_experts"] == 1
+    assert geometry.routed_scaling_factor == cfg["routed_scaling_factor"] == 1.5
+    assert geometry.swiglu_limit == cfg["swiglu_limit"] == 10.0
+    assert geometry.scoring_func == cfg["scoring_func"] == "sqrtsoftplus"
+    assert geometry.norm_topk_prob == cfg["norm_topk_prob"] is True
+
+
+def test_deepseek_v41_fc1_interleave_and_swizzle():
+    # I=128 -> [up64, gate64, up64, gate64] in checkpoint [up | gate] concat indices.
+    assert v2_deepseek_v41_moe.fc1_up_gate_interleave_indices(128) == (
+        list(range(0, 64)) + list(range(128, 192)) + list(range(64, 128)) + list(range(192, 256))
+    )
+    # The 128x4 swizzle is the same layout the Beam recipe pins against production.
+    for rows, cols in ((128, 4), (256, 8), (512, 12)):
+        for m in range(rows):
+            for k in range(cols):
+                assert v2_deepseek_v41_moe.swizzled_scale_flat_index(m, k, rows, cols) == (
+                    v2_beam_moe.swizzle_offset(m, k, cols)
+                )
+
+
+def _small_deepseek_v41(monkeypatch):
+    geometry = v2_deepseek_v41_moe.DeepseekV41MoeGeometry(
+        key="dsv41_cpu_h128_i128_e8_k2",
+        hidden_size=128,
+        intermediate_size=128,
+        num_experts=8,
+        top_k=2,
+        n_shared_experts=1,
+        routed_scaling_factor=1.5,
+        swiglu_limit=10.0,
+        scoring_func="sqrtsoftplus",
+        norm_topk_prob=True,
+        geometry_source="CPU regression geometry",
+    )
+    monkeypatch.setitem(v2_deepseek_v41_moe.DEEPSEEK_V41_MODEL_GEOMETRIES, geometry.key, geometry)
+    return geometry
+
+
+def test_deepseek_v41_weight_shapes_and_scalars(monkeypatch):
+    geometry = _small_deepseek_v41(monkeypatch)
+    router = v2_deepseek_v41_moe.build_router_weights(geometry=geometry, seed=1, device="cpu")
+    assert router["gate_weight"].shape == (8, 128) and router["gate_weight"].dtype == torch.bfloat16
+    assert router["gate_bias"].shape == (8,) and router["gate_bias"].dtype == torch.float32
+
+    routed = v2_deepseek_v41_moe.build_routed_experts(
+        geometry=geometry, local_num_experts=4, local_expert_offset=0, seed=2, device="cpu"
+    )
+    assert routed["fc1_w"].shape == (4, 256, 64) and routed["fc1_w"].dtype == torch.uint8
+    assert routed["fc1_s"].shape == (4, 256, 8) and routed["fc1_s"].dtype == torch.float8_e4m3fn
+    assert routed["fc2_w"].shape == (4, 128, 64) and routed["fc2_w"].dtype == torch.uint8
+    assert routed["fc2_s"].shape == (4, 128, 8) and routed["fc2_s"].dtype == torch.float8_e4m3fn
+
+    scalars = v2_deepseek_v41_moe.build_moe_scalars(
+        geometry=geometry, local_num_experts=4, seed=3, device="cpu"
+    )
+    isc1, ws13 = v2_deepseek_v41_moe.PROJECTION_SCALARS["fc1"]
+    isc2, ws2 = v2_deepseek_v41_moe.PROJECTION_SCALARS["fc2"]
+    assert float(scalars["g1"][0]) == pytest.approx(1.0 / isc1)
+    assert float(scalars["o1_gate"][0]) == pytest.approx(isc1 * ws13)
+    assert float(scalars["fc2_global"][0]) == pytest.approx(1.0 / isc2)
+    assert float(scalars["fc2_alpha"][0]) == pytest.approx(isc2 * ws2)
+
+    shared = v2_deepseek_v41_moe.build_shared_expert_weights(
+        geometry=geometry, seed=4, device="cpu"
+    )
+    assert shared["w13"].shape == (256, 128) and shared["w13"].dtype == torch.float8_e4m3fn
+    assert shared["s13"].shape == (2, 1) and shared["s13"].dtype == torch.float32
+    assert shared["w2"].shape == (128, 128) and shared["w2"].dtype == torch.float8_e4m3fn
+    assert shared["s2"].shape == (1, 1) and shared["s2"].dtype == torch.float32
+
+
+def test_deepseek_v41_paths_follow_row_count():
+    assert v2_deepseek_v41_moe.experts_path(64) == "fallback"
+    assert v2_deepseek_v41_moe.experts_path(1024) == "fused"
+    _, case, _ = _expand(_row("deepseek_v41_router_experts_nvfp4"))
+    assert case.config["experts_path"] == "fallback"
+    assert case.config["local_num_experts"] == 192
+    assert case.config["local_intermediate_size"] == 2304
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"moe_ep_size": "4", "moe_tp_size": "1"}, "moe_ep_size must be 2"),
+        ({"moe_ep_size": "2", "moe_tp_size": "2"}, "moe_tp_size must be 1"),
+    ],
+)
+def test_deepseek_v41_rejects_unsupported_rows(overrides, match):
+    with pytest.raises(ValueError, match=match):
+        MoeV2SubgraphAdapter().validate_row(_row("deepseek_v41_router_experts_nvfp4", **overrides))
+
+
+def _install_fake_deepseek_v41_ops(monkeypatch, events: list) -> None:
+    def cublas_mm(mat_a, mat_b, bias, out_dtype, *args):
+        events.append(("cublas_mm", mat_a, mat_b, out_dtype))
+        return torch.zeros(mat_a.shape[0], mat_b.shape[1], dtype=out_dtype)
+
+    def dsv4_route(logits, bias, top_k, routed_scaling_factor, hidden, weights_dtype):
+        events.append(("dsv4_route", logits, top_k, routed_scaling_factor, hidden, weights_dtype))
+        return (
+            torch.zeros(logits.shape[0], top_k, dtype=torch.int32),
+            torch.full((logits.shape[0], top_k), 0.5, dtype=weights_dtype),
+        )
+
+    def dsv4_route_nvfp4_quant(
+        logits, bias, x, global_scale, top_k, routed_scaling_factor, weights_dtype
+    ):
+        events.append(
+            ("dsv4_route_nvfp4_quant", logits, x, top_k, routed_scaling_factor, weights_dtype)
+        )
+        return (
+            torch.zeros(logits.shape[0], top_k, dtype=torch.int32),
+            torch.full((logits.shape[0], top_k), 0.5, dtype=weights_dtype),
+            torch.zeros(x.shape[0], x.shape[1] // 2, dtype=torch.uint8),
+            torch.zeros(x.shape[0], x.shape[1] // 16, dtype=torch.uint8),
+        )
+
+    def nvfp4_fp8_quantize(x, global_scale):
+        events.append(("nvfp4_fp8_quantize", x, global_scale))
+        return (
+            torch.zeros(x.shape[0], x.shape[1] // 2, dtype=torch.uint8),
+            torch.zeros(x.shape[0], x.shape[1] // 16, dtype=torch.uint8),
+            torch.zeros(x.shape, dtype=torch.float8_e4m3fn),
+            torch.zeros(x.shape[0], x.shape[1] // 512, dtype=torch.int32),
+        )
+
+    def cute_dsl_moe_nvfp4(
+        x_fp4,
+        x_sf,
+        ids,
+        weights,
+        fc1_w,
+        fc1_s,
+        fc2_w,
+        fc2_s,
+        fc1_alpha,
+        fc2_alpha,
+        fc2_global,
+        swiglu_limit,
+        num_experts,
+        local_offset,
+        out=None,
+        tile_size=128,
+    ):
+        events.append(("cute_dsl_moe_nvfp4", num_experts, local_offset, tile_size))
+        return torch.zeros(x_fp4.shape[0], fc2_w.shape[1], dtype=torch.bfloat16)
+
+    class FakeSharedExpert:
+        def __init__(self, dim, inter, limit):
+            self.limit = limit
+            f8, f32 = torch.float8_e4m3fn, torch.float32
+            self.w13 = SimpleNamespace(data=torch.empty(2 * inter, dim, dtype=f8))
+            self.s13 = SimpleNamespace(data=torch.empty(2 * inter // 128, dim // 128, dtype=f32))
+            self.w2 = SimpleNamespace(data=torch.empty(dim, inter, dtype=f8))
+            self.s2 = SimpleNamespace(data=torch.empty(dim // 128, inter // 128, dtype=f32))
+
+        def to(self, device):
+            # Mirror ``nn.Module.to``: the real ``SharedExpertFp8`` declares CPU parameters,
+            # so the recipe must move them to the runner device before filling them.
+            return self
+
+        def forward(self, x):
+            events.append(("shared_forward", x))
+            return torch.zeros(x.shape[0], x.shape[1], dtype=torch.bfloat16)
+
+        def forward_fp8(self, a, a_sf):
+            events.append(("shared_forward_fp8", a, a_sf))
+            return torch.zeros(a.shape[0], a.shape[1], dtype=torch.bfloat16)
+
+    _install(monkeypatch, v2_deepseek_v41_moe._CUBLAS_MODULE, cublas_mm=cublas_mm)
+    _install(
+        monkeypatch,
+        v2_deepseek_v41_moe._ROUTE_MODULE,
+        dsv4_route=dsv4_route,
+        dsv4_route_nvfp4_quant=dsv4_route_nvfp4_quant,
+    )
+    _install(monkeypatch, v2_deepseek_v41_moe._QUANT_MODULE, nvfp4_fp8_quantize=nvfp4_fp8_quantize)
+    _install(
+        monkeypatch, v2_deepseek_v41_moe._EXPERTS_MODULE, cute_dsl_moe_nvfp4=cute_dsl_moe_nvfp4
+    )
+    _install(monkeypatch, v2_deepseek_v41_moe._SHARED_MODULE, SharedExpertFp8=FakeSharedExpert)
+
+
+def test_deepseek_v41_fallback_chain_and_stages_follow_production_order(monkeypatch):
+    geometry = _small_deepseek_v41(monkeypatch)
+    events: list = []
+    _install_fake_deepseek_v41_ops(monkeypatch, events)
+    row = _row(
+        "deepseek_v41_router_experts_nvfp4",
+        model=geometry.key,
+        num_tokens="8",
+        world_size="1",
+        simulated_parallel="true",
+        moe_ep_size="2",
+        moe_tp_size="1",
+    )
+    adapter, case, run = _expand(row)
+    assert case.config["experts_path"] == "fallback"
+    handle = adapter.build(run, _ctx())
+    inputs = adapter.make_inputs(run, handle, _ctx())
+
+    out = adapter.run(handle, inputs)()
+    assert [e[0] for e in events] == [
+        "cublas_mm",
+        "dsv4_route_nvfp4_quant",
+        "cute_dsl_moe_nvfp4",
+        "shared_forward",
+    ]
+    assert out.shape == (8, 128)
+
+    # Router GEMM reads the transposed gate weight [H, E] and emits fp32 logits.
+    cublas = events[0]
+    assert cublas[1] is inputs.tensors["x"]
+    assert cublas[2].shape == (128, 8)
+    assert cublas[3] == torch.float32
+    route = events[1]
+    assert (
+        route[2] is inputs.tensors["x"]
+        and route[3] == 2
+        and route[4] == 1.5
+        and route[5] == torch.float32
+    )
+    experts = events[2]
+    assert (
+        experts[1] == 8 and experts[2] == 0 and experts[3] == 128
+    )  # num_experts, offset, tile_size
+
+    events.clear()
+    stages = adapter.stage_callables(handle, inputs)
+    assert [s.name for s in stages] == ["router", "experts"]
+    assert [e[0] for e in events] == ["cublas_mm", "dsv4_route_nvfp4_quant"]
+    events.clear()
+    stages[0].call()
+    assert [e[0] for e in events] == ["cublas_mm", "dsv4_route_nvfp4_quant"]
+    events.clear()
+    stage_out = stages[1].call()
+    assert [e[0] for e in events] == ["cute_dsl_moe_nvfp4", "shared_forward"]
+    assert torch.equal(stage_out, out)
+
+
+def test_deepseek_v41_fused_chain_and_stages_follow_production_order(monkeypatch):
+    geometry = _small_deepseek_v41(monkeypatch)
+    events: list = []
+    _install_fake_deepseek_v41_ops(monkeypatch, events)
+    row = _row(
+        "deepseek_v41_router_experts_nvfp4",
+        model=geometry.key,
+        num_tokens="1024",
+        world_size="1",
+        simulated_parallel="true",
+        moe_ep_size="2",
+        moe_tp_size="1",
+    )
+    adapter, case, run = _expand(row)
+    assert case.config["experts_path"] == "fused"
+    handle = adapter.build(run, _ctx())
+    inputs = adapter.make_inputs(run, handle, _ctx())
+
+    out = adapter.run(handle, inputs)()
+    assert [e[0] for e in events] == [
+        "nvfp4_fp8_quantize",
+        "cublas_mm",
+        "dsv4_route",
+        "cute_dsl_moe_nvfp4",
+        "shared_forward_fp8",
+    ]
+    assert out.shape == (1024, 128)
+
+    # The fused boundary quantizes once, routes alone, and runs the shared expert from the FP8 rows.
+    quant = events[0]
+    assert quant[1] is inputs.tensors["x"]
+    cublas = events[1]
+    assert cublas[2].shape == (128, 8) and cublas[3] == torch.float32
+    route = events[2]
+    assert route[2] == 2 and route[3] == 1.5 and route[4] == 128 and route[5] == torch.float32
+    experts = events[3]
+    assert experts[1] == 8 and experts[2] == 0 and experts[3] == 128
+    shared = events[4]
+    assert shared[1].dtype == torch.float8_e4m3fn
+
+    events.clear()
+    stages = adapter.stage_callables(handle, inputs)
+    assert [s.name for s in stages] == ["router", "experts"]
+    assert [e[0] for e in events] == ["cublas_mm", "dsv4_route"]
+    events.clear()
+    stage_out = stages[1].call()
+    assert [e[0] for e in events] == [
+        "nvfp4_fp8_quantize",
+        "cute_dsl_moe_nvfp4",
+        "shared_forward_fp8",
+    ]
+    assert torch.equal(stage_out, out)
+
+
+def test_deepseek_v41_build_moves_shared_expert_to_the_runner_device(monkeypatch):
+    """The shared expert declares its parameters on CPU; the recipe must move them to the runner
+    device before filling them, otherwise the DeepGEMM shared-expert GEMMs fail their
+    ``t.is_cuda()`` layout assert on GPU (smoke pipeline 88739261)."""
+    geometry = _small_deepseek_v41(monkeypatch)
+    events: list = []
+    _install_fake_deepseek_v41_ops(monkeypatch, events)
+
+    moved: list = []
+
+    class RecordingSharedExpert:
+        def __init__(self, dim, inter, limit):
+            self.limit = limit
+            f8, f32 = torch.float8_e4m3fn, torch.float32
+            self.w13 = SimpleNamespace(data=torch.empty(2 * inter, dim, dtype=f8))
+            self.s13 = SimpleNamespace(data=torch.empty(2 * inter // 128, dim // 128, dtype=f32))
+            self.w2 = SimpleNamespace(data=torch.empty(dim, inter, dtype=f8))
+            self.s2 = SimpleNamespace(data=torch.empty(dim // 128, inter // 128, dtype=f32))
+
+        def to(self, device):
+            moved.append(device)
+            return self
+
+        def forward(self, x):
+            return torch.zeros(x.shape[0], x.shape[1], dtype=torch.bfloat16)
+
+        def forward_fp8(self, a, a_sf):
+            return torch.zeros(a.shape[0], a.shape[1], dtype=torch.bfloat16)
+
+    _install(monkeypatch, v2_deepseek_v41_moe._SHARED_MODULE, SharedExpertFp8=RecordingSharedExpert)
+    row = _row(
+        "deepseek_v41_router_experts_nvfp4",
+        model=geometry.key,
+        num_tokens="8",
+        world_size="1",
+        simulated_parallel="true",
+        moe_ep_size="2",
+        moe_tp_size="1",
+    )
+    adapter, _, run = _expand(row)
+    adapter.build(run, _ctx())
+    assert moved == ["cpu"]
