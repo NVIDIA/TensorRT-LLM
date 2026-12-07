@@ -18,6 +18,7 @@ The authority process and the membership clients run over loopback sockets and a
 """
 
 import contextlib
+import gc
 import logging
 import os
 import random
@@ -1805,6 +1806,9 @@ def test_client_serves_descriptors_above_select_limit():
     """Keep a client whose liveness socket and wake pipe are numbered above select's limit."""
     if resource.getrlimit(resource.RLIMIT_NOFILE)[0] < 2048:
         pytest.skip("the open-file limit is below 2048")
+    # Earlier tests' unreachable sockets would otherwise close during the client's start and free
+    # descriptors below the limit for it.
+    gc.collect()
     placeholders = []
     try:
         while not placeholders or placeholders[-1] < 1024:
