@@ -48,7 +48,6 @@ import difflib
 import json
 import math
 import os
-import re
 import sys
 from collections import defaultdict
 from glob import glob
@@ -67,7 +66,7 @@ sys.path.insert(
 from cbts.blocks import block_matches_stage  # noqa: E402
 from cbts.blocks import (TARGET_SHARD_SECONDS, Stage, YAMLIndex,
                          derive_mako_from_stage, estimate_entries_duration,
-                         load_durations)
+                         load_durations, stage_key_for_split)
 
 # Safety ceiling against a corrupted/stale .test_durations blowing up shard
 # counts. The per-shard target (TARGET_SHARD_SECONDS) and the duration
@@ -101,15 +100,6 @@ def _load_tests_file(path: str) -> List[str]:
             else:
                 tests.append(line)
     return tests
-
-
-def _stage_key_for_split(name, k, split_count):
-    """Stage key of shard k; mirrors stageKeyForSplit in jenkins/L0_Test.groovy."""
-    if '{split}' in name:
-        return name.replace('{split}', str(k))
-    if split_count == 1 and re.search(r'-\d+_of_\d+$', name):
-        return name
-    return f'{name}-{k}'
 
 
 def _extract_terms(entry):
@@ -226,7 +216,7 @@ class StageQuery:
             yml = spec['testDB'] + '.yml'
             splits = overrides.get(spec['name'], spec['splits'])
             for k in range(1, splits + 1):
-                yield _stage_key_for_split(spec['name'], k, splits), yml
+                yield stage_key_for_split(spec['name'], k, splits), yml
 
     def _parse_tests(self, db_dir):
         """Parse tests from YAML files, supporting both .yml and .yaml."""

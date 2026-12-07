@@ -18,7 +18,10 @@ Modes:
   python3 -m cbts.command main --list-needed-diffs
       Print the union of rules' `needs_diff_for` patterns, one per line.
   python3 -m cbts.command main INPUT_JSON
-      INPUT_JSON: {changed_files: [...], diffs: {path: diff}}.
+      INPUT_JSON: {changed_files: [...], diffs: {path: diff},
+      dynamic_split_counts: {family: shards}}. dynamic_split_counts is optional;
+      pass the counts Jenkins applies to L0_Test.groovy so the selected shard
+      names match the real stages (omitted: the JSON's static splits).
       Stages are parsed from jenkins/scripts/test_stage_configs.json; YAMLs from
       tests/integration/test_lists/test-db/. Decision JSON goes to stdout
       with keys: scope, affected_stages, reasons, test_db_dir_override,
@@ -405,6 +408,12 @@ def _load_pr_inputs(input_json_path: Path, repo_root: Path) -> PRInputs:
     )
 
 
+def _load_dynamic_split_counts(input_json_path: Path) -> dict[str, int]:
+    """Per-family shard counts Jenkins applies, from INPUT_JSON (empty if absent)."""
+    counts = json.loads(input_json_path.read_text()).get("dynamic_split_counts")
+    return {str(k): int(v) for k, v in counts.items()} if counts else {}
+
+
 # --- CLI --------------------------------------------------------------------
 
 
@@ -530,7 +539,11 @@ def _run(args: _Args) -> int:
 
     yaml_index = YAMLIndex.load(test_db_dir)
     # Return candidates from every stage; Groovy applies the command-selected scope.
-    stages = parse_stages(config_path, include_post_merge=True)
+    stages = parse_stages(
+        config_path,
+        include_post_merge=True,
+        split_counts=_load_dynamic_split_counts(input_path),
+    )
     pr = _load_pr_inputs(input_path, repo_root)
     rules = build_rules(yaml_index, stages, repo_root)
     selector = Selector(stages)
