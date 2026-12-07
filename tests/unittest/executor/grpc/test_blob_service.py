@@ -1150,7 +1150,12 @@ def test_blob_service_offloads_large_and_shm_fetch_and_single_hashes_large_uploa
             async def _spy_to_thread(
                 func: Callable[..., object], /, *args: object, **kwargs: object
             ) -> object:
-                to_thread_funcs.append(func)
+                # Filter out NativeEngineTransport's background send_server_stream offload which
+                # also uses asyncio.to_thread via the same stdlib asyncio module reference.
+                if getattr(func, "__name__", None) != "send_server_stream" and (
+                    type(func).__module__ != "nanobind"
+                ):
+                    to_thread_funcs.append(func)
                 return await real_to_thread(func, *args, **kwargs)
 
             def _spy_sha256(data: bytes | bytearray | memoryview = b"") -> object:
@@ -2168,3 +2173,141 @@ def test_fetch_blob_streams_bounded_chunks_without_retaining_full_copy_and_survi
         assert shm_digest == hashlib.sha256(expected_shm).digest()
 
     run_async(_run())
+
+
+def test_encode_tensor_ref_honors_caller_delivery_preference_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """encode_raw_tensor_ref and encode_tensor_ref honor negotiated preference order even for small payloads."""
+    from tensorrt_llm.executor.grpc.blob_store import BlobStore
+
+    monkeypatch.setattr(wire_codec, "_shm_root_dir", lambda: tmp_path)
+
+    store = BlobStore(session_quota_bytes=4096, host_quota_bytes=4096, enable_shm=True)
+    small_payload = b"abcd"  # 4 B <= 64 B inline threshold
+    large_payload = b"z" * 128  # 128 B > 64 B inline threshold
+    shm_first = (
+        pb.common_pb2.TENSOR_DELIVERY_SHM,
+        pb.common_pb2.TENSOR_DELIVERY_INLINE,
+        pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+    )
+    inline_first = (
+        pb.common_pb2.TENSOR_DELIVERY_INLINE,
+        pb.common_pb2.TENSOR_DELIVERY_SHM,
+        pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+    )
+    blob_first = (
+        pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+        pb.common_pb2.TENSOR_DELIVERY_INLINE,
+    )
+
+    try:
+        # 1) encode_raw_tensor_ref: [SHM, INLINE, BLOB_FETCH] selects SHM even when nbytes <= threshold.
+        raw_shm_ref = store.encode_raw_tensor_ref(
+            dtype=pb.common_pb2.DTYPE_U8,
+            shape=[len(small_payload)],
+            raw=small_payload,
+            session_id=1,
+            handle=1,
+            inline_threshold_bytes=64,
+            allowed_deliveries=shm_first,
+        )
+        assert raw_shm_ref.WhichOneof("location") == "shm"
+        assert store.resolve_tensor_ref_bytes(raw_shm_ref, session_id=1) == (
+            pb.common_pb2.DTYPE_U8,
+            [len(small_payload)],
+            small_payload,
+        )
+
+        # [BLOB_FETCH, INLINE] selects BLOB_FETCH even when nbytes <= threshold.
+        raw_blob_ref = store.encode_raw_tensor_ref(
+            dtype=pb.common_pb2.DTYPE_U8,
+            shape=[len(small_payload)],
+            raw=small_payload,
+            session_id=1,
+            handle=2,
+            inline_threshold_bytes=64,
+            allowed_deliveries=blob_first,
+        )
+        assert raw_blob_ref.WhichOneof("location") == "blob"
+        assert store.resolve_tensor_ref_bytes(raw_blob_ref, session_id=1) == (
+            pb.common_pb2.DTYPE_U8,
+            [len(small_payload)],
+            small_payload,
+        )
+
+        # [INLINE, SHM, BLOB_FETCH] selects INLINE for small payloads and falls back to SHM when oversized.
+        raw_inline_ref = store.encode_raw_tensor_ref(
+            dtype=pb.common_pb2.DTYPE_U8,
+            shape=[len(small_payload)],
+            raw=small_payload,
+            session_id=1,
+            handle=3,
+            inline_threshold_bytes=64,
+            allowed_deliveries=inline_first,
+        )
+        assert raw_inline_ref.WhichOneof("location") == "inline_bytes"
+        assert raw_inline_ref.inline_bytes == small_payload
+
+        raw_fallback_shm_ref = store.encode_raw_tensor_ref(
+            dtype=pb.common_pb2.DTYPE_U8,
+            shape=[len(large_payload)],
+            raw=large_payload,
+            session_id=1,
+            handle=4,
+            inline_threshold_bytes=64,
+            allowed_deliveries=inline_first,
+        )
+        assert raw_fallback_shm_ref.WhichOneof("location") == "shm"
+        assert store.resolve_tensor_ref_bytes(raw_fallback_shm_ref, session_id=1) == (
+            pb.common_pb2.DTYPE_U8,
+            [len(large_payload)],
+            large_payload,
+        )
+
+        # 2) encode_tensor_ref: [SHM, INLINE, BLOB_FETCH] selects SHM even for small payloads.
+        small_raw_tuple = (pb.common_pb2.DTYPE_U8, [len(small_payload)], small_payload)
+        large_raw_tuple = (pb.common_pb2.DTYPE_U8, [len(large_payload)], large_payload)
+        with mock.patch.object(wire_codec, "tensor_to_raw_bytes", return_value=small_raw_tuple):
+            t_shm_ref = store.encode_tensor_ref(
+                object(),
+                session_id=1,
+                handle=5,
+                preferred_deliveries=shm_first,
+                max_inline_bytes=64,
+            )
+            assert t_shm_ref.WhichOneof("location") == "shm"
+            assert store.resolve_tensor_ref_bytes(t_shm_ref, session_id=1) == (
+                pb.common_pb2.DTYPE_U8,
+                [len(small_payload)],
+                small_payload,
+            )
+
+            # [INLINE, SHM, BLOB_FETCH] selects INLINE for small payloads.
+            t_inline_ref = store.encode_tensor_ref(
+                object(),
+                session_id=1,
+                handle=6,
+                preferred_deliveries=inline_first,
+                max_inline_bytes=64,
+            )
+            assert t_inline_ref.WhichOneof("location") == "inline_bytes"
+            assert t_inline_ref.inline_bytes == small_payload
+
+        # [INLINE, SHM, BLOB_FETCH] falls back to SHM for payloads exceeding max_inline_bytes.
+        with mock.patch.object(wire_codec, "tensor_to_raw_bytes", return_value=large_raw_tuple):
+            t_fallback_shm_ref = store.encode_tensor_ref(
+                object(),
+                session_id=1,
+                handle=7,
+                preferred_deliveries=inline_first,
+                max_inline_bytes=64,
+            )
+            assert t_fallback_shm_ref.WhichOneof("location") == "shm"
+            assert store.resolve_tensor_ref_bytes(t_fallback_shm_ref, session_id=1) == (
+                pb.common_pb2.DTYPE_U8,
+                [len(large_payload)],
+                large_payload,
+            )
+    finally:
+        store.release_all()

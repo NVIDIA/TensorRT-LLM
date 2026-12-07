@@ -878,7 +878,7 @@ def test_progress_coalescing_soft_overload_hard_cutoff_and_notice_barrier() -> N
             sid = acc.accepted.session_id
             sess = server.session_servicer._sessions[sid]
 
-            # Trigger backlog coalescing state artificially (unconsumed_frames >= 2).
+            # Trigger backlog coalescing state artificially (unconsumed_frames > 2).
             sess.emitted_frame_seq = 5
             sess.consumed_frame_seq = 0
             r1 = wire_codec.FrameRow(handle=1, tokens=[1], avg_decoded_tokens_per_iter=1.5)
@@ -5095,5 +5095,371 @@ def test_server_stop_shielded_from_first_caller_cancellation_and_separate_native
             drain_release.set()
             if srv._stop_task is not None and not srv._stop_task.done():
                 await asyncio.gather(srv._stop_task, return_exceptions=True)
+
+    run_async(_run())
+
+
+def test_time_breakdown_continuations_preceded_by_first_row_prompt_info() -> None:
+    """When cont_tb_rows is emitted without cont_plp_rows, FIRST_ROW+PromptInfo precedes it."""
+
+    async def _run() -> None:
+        llm = FakeLLM(vocab_size=64, max_seq_len=256)
+        llm.args.return_perf_metrics = True
+
+        # Build enough StepTiming entries so TimeBreakdown splits inline under max_frame_bytes=1024.
+        tb = {
+            "steps": [
+                {
+                    "iter": idx + 1,
+                    "forward_start_us": idx * 100 + 10,
+                    "forward_end_us": idx * 100 + 50,
+                    "sample_start_us": idx * 100 + 50,
+                    "sample_end_us": idx * 100 + 60,
+                    "token_us": idx * 100 + 60,
+                    "gpu_forward_ms": 0.04,
+                }
+                for idx in range(40)
+            ],
+            "ctx_gpu_forward_ms": 0.12,
+        }
+
+        def _handler(inputs: dict[str, list[int]], **_kwargs: object) -> FakeRequestHandle:
+            # Single-step final result with no prompt_logprobs -> batch_rows holds FIRST_ROW + SEQ_FINAL,
+            # while _make_final_info produces cont_tb_rows (has_more=True).
+            return FakeRequestHandle(
+                [
+                    FakeResult(
+                        prompt_token_ids=inputs["prompt_token_ids"],
+                        iter=1,
+                        decoding_iter=40,
+                        finished=True,
+                        outputs=[
+                            FakeOutput(
+                                index=0,
+                                token_ids=[10, 11],
+                                finish_reason="length",
+                                time_breakdown=tb,
+                            )
+                        ],
+                    )
+                ]
+            )
+
+        llm.custom_handler = _handler
+        async with running_server_channel(
+            llm,
+            "m-tb-order",
+            limits_overrides={"max_frame_bytes": 1024},
+            enable_shm=False,
+        ) as (_server, ch):
+            stub = grpc_stubs.SessionServiceStub(ch)
+            # Restrict deliveries to INLINE only so _split_time_breakdown_pieces emits continuation rows.
+            call, acc = await _open_session(
+                stub,
+                deliveries=[pb.common_pb2.TENSOR_DELIVERY_INLINE],
+            )
+            assert acc.WhichOneof("payload") == "accepted"
+
+            req = make_basic_request(
+                handle=1,
+                prompt_tokens=[1, 2, 3],
+                max_tokens=2,
+                streaming=False,
+                output=pb.request_pb2.OutputOptions(
+                    metrics=pb.request_pb2.MetricsRequest(perf=True, time_breakdown=True)
+                ),
+            )
+            await _submit_requests(call, [req])
+            rows, rejected = await _collect_rows_until_done(call, expected_handles=1)
+            assert not rejected
+            assert len(rows) >= 3
+
+            # Row 0 MUST be FIRST_ROW carrying PromptInfo (0 tokens, non-terminal).
+            r0 = rows[0]
+            assert r0.row_flags & wire_codec.ROW_FLAG_FIRST_ROW
+            assert not (r0.row_flags & wire_codec.ROW_FLAG_SEQ_FINAL)
+            assert r0.tokens == []
+            assert r0.extra is not None and r0.extra.HasField("prompt_info")
+
+            # Intermediate rows MUST be TimeBreakdown continuation pieces (has_more=True),
+            # strictly after FIRST_ROW and strictly before SEQ_FINAL.
+            cont_rows = rows[1:-1]
+            assert len(cont_rows) >= 1
+            collected_steps: list[int] = []
+            for cr in cont_rows:
+                assert not (cr.row_flags & wire_codec.ROW_FLAG_FIRST_ROW)
+                assert not (cr.row_flags & wire_codec.ROW_FLAG_SEQ_FINAL)
+                assert cr.extra is not None and cr.extra.HasField("final_info")
+                assert cr.extra.final_info.time_breakdown.has_more is True
+                collected_steps.extend(
+                    int(s.iter) for s in cr.extra.final_info.time_breakdown.steps
+                )
+
+            # Final row carries tokens, SEQ_FINAL + REQUEST_DONE, and the last TimeBreakdown piece.
+            rlast = rows[-1]
+            assert not (rlast.row_flags & wire_codec.ROW_FLAG_FIRST_ROW)
+            assert rlast.row_flags & wire_codec.ROW_FLAG_SEQ_FINAL
+            assert rlast.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE
+            assert rlast.tokens == [10, 11]
+            assert rlast.extra is not None and not rlast.extra.HasField("prompt_info")
+            assert rlast.extra.final_info.time_breakdown.has_more is False
+            collected_steps.extend(int(s.iter) for s in rlast.extra.final_info.time_breakdown.steps)
+            assert collected_steps == list(range(1, 41))
+            await _close_session_and_expect_eof(call)
+
+    run_async(_run())
+
+
+def test_result_finished_with_missing_seqs_synthesizes_seq_final_rows() -> None:
+    """result.finished=True with len(finished_seqs) < expected_seqs synthesizes missing SEQ_FINALs."""
+
+    async def _run() -> None:
+        llm = FakeLLM(vocab_size=64, max_seq_len=256)
+        call_idx = 0
+
+        def _handler(inputs: dict[str, list[int]], **_kwargs: object) -> FakeRequestHandle:
+            nonlocal call_idx
+            call_idx += 1
+            ptoks = inputs["prompt_token_ids"]
+            if call_idx == 1:
+                # Case 1 (batch_rows non-empty): n=2, engine marks finished=True with only seq 0.
+                return FakeRequestHandle(
+                    [
+                        FakeResult(
+                            prompt_token_ids=ptoks,
+                            iter=1,
+                            finished=True,
+                            outputs=[FakeOutput(index=0, token_ids=[10, 11], finish_reason="stop")],
+                        )
+                    ]
+                )
+            # Case 2 (batch_rows empty on terminal step): n=2, step 1 finishes seq 0,
+            # step 2 sets finished=True with no new outputs (seq 1 never produced a row).
+            return FakeRequestHandle(
+                [
+                    FakeResult(
+                        prompt_token_ids=ptoks,
+                        iter=2,
+                        finished=False,
+                        outputs=[FakeOutput(index=0, token_ids=[20], finish_reason="stop")],
+                    ),
+                    FakeResult(
+                        prompt_token_ids=ptoks,
+                        iter=3,
+                        finished=True,
+                        outputs=[FakeOutput(index=0, token_ids=[20], finish_reason="stop")],
+                    ),
+                ]
+            )
+
+        llm.custom_handler = _handler
+        async with running_server_channel(llm, "m-missing-seqs") as (_server, ch):
+            stub = grpc_stubs.SessionServiceStub(ch)
+            call, acc = await _open_session(stub)
+            assert acc.WhichOneof("payload") == "accepted"
+
+            req1 = make_basic_request(
+                handle=1,
+                prompt_tokens=[1, 2],
+                max_tokens=4,
+                streaming=True,
+                sampling=pb.request_pb2.SamplingParams(num_sequences=2),
+            )
+            req2 = make_basic_request(
+                handle=2,
+                prompt_tokens=[3, 4],
+                max_tokens=4,
+                streaming=True,
+                sampling=pb.request_pb2.SamplingParams(num_sequences=2),
+            )
+            await _submit_requests(call, [req1, req2])
+            rows, rejected = await _collect_rows_until_done(call, expected_handles=2)
+            assert not rejected
+
+            for h in (1, 2):
+                h_rows = [r for r in rows if r.handle == h]
+                final_rows = [r for r in h_rows if r.row_flags & wire_codec.ROW_FLAG_SEQ_FINAL]
+                assert sorted(r.seq for r in final_rows) == [0, 1]
+
+                req_done_rows = [
+                    r for r in h_rows if r.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE
+                ]
+                assert len(req_done_rows) == 1
+                assert req_done_rows[0] is h_rows[-1]
+                assert req_done_rows[0].seq == 1
+                assert req_done_rows[0].finish == pb.common_pb2.FINISH_REASON_LENGTH
+                assert req_done_rows[0].extra is not None
+                assert req_done_rows[0].extra.HasField("final_info")
+
+            await _close_session_and_expect_eof(call)
+
+    run_async(_run())
+
+
+def test_cum_logprob_nan_preserved_with_has_cum_logprob_flag() -> None:
+    """Genuine engine NaN cumulative_logprob preserves NaN with ROW_FLAG_HAS_CUM_LOGPROB set."""
+
+    async def _run() -> None:
+        llm = FakeLLM(vocab_size=64, max_seq_len=256)
+
+        def _handler(inputs: dict[str, list[int]], **_kwargs: object) -> FakeRequestHandle:
+            return FakeRequestHandle(
+                [
+                    FakeResult(
+                        prompt_token_ids=inputs["prompt_token_ids"],
+                        iter=1,
+                        finished=True,
+                        outputs=[
+                            FakeOutput(
+                                index=0,
+                                token_ids=[10],
+                                finish_reason="length",
+                                cumulative_logprob=float("nan"),
+                            ),
+                            FakeOutput(
+                                index=1,
+                                token_ids=[11],
+                                finish_reason="length",
+                                cumulative_logprob=None,
+                            ),
+                        ],
+                    )
+                ]
+            )
+
+        llm.custom_handler = _handler
+        async with running_server_channel(llm, "m-nan-cumlp") as (_server, ch):
+            stub = grpc_stubs.SessionServiceStub(ch)
+            call, acc = await _open_session(stub)
+            assert acc.WhichOneof("payload") == "accepted"
+
+            req = make_basic_request(
+                handle=1,
+                prompt_tokens=[1, 2],
+                max_tokens=2,
+                streaming=False,
+                sampling=pb.request_pb2.SamplingParams(num_sequences=2),
+            )
+            await _submit_requests(call, [req])
+            rows, rejected = await _collect_rows_until_done(call, expected_handles=1)
+            assert not rejected
+            by_seq = {r.seq: r for r in rows}
+            assert set(by_seq.keys()) == {0, 1}
+
+            # seq 0 carried a genuine NaN cumulative_logprob -> flag MUST be set and value NaN.
+            r0 = by_seq[0]
+            assert r0.row_flags & wire_codec.ROW_FLAG_HAS_CUM_LOGPROB
+            assert r0.cum_logprob is not None and math.isnan(r0.cum_logprob)
+
+            # seq 1 had cumulative_logprob=None -> flag MUST be clear and decoded value None.
+            r1 = by_seq[1]
+            assert not (r1.row_flags & wire_codec.ROW_FLAG_HAS_CUM_LOGPROB)
+            assert r1.cum_logprob is None
+            await _close_session_and_expect_eof(call)
+
+    run_async(_run())
+
+
+def test_should_coalesce_uses_strict_gt_on_unconsumed_frames() -> None:
+    """should_coalesce triggers only when unconsumed_frames > merge_unconsumed_frames."""
+    from tensorrt_llm.executor.grpc import session_servicer as ss
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        server = EngineGrpcServer(
+            "127.0.0.1", 0, llm, "m-coalesce-gt", health_check_interval_s=0, server_impl="python"
+        )
+        limits = pb.session_pb2.SessionLimits(
+            max_rows_per_frame=64,
+            max_frame_bytes=65536,
+            merge_unconsumed_frames=2,
+            merge_unconsumed_bytes=65536,
+        )
+        sess = ss._SessionState(
+            server.session_servicer,
+            session_id=1,
+            frontend_label="coalesce-gt",
+            effective_minor=1,
+            capabilities=server.capabilities,
+            limits=limits,
+            preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+            want_iteration_stats=False,
+        )
+        sess.consumed_frame_seq = 0
+        sess.emitted_frame_seq = 2  # unconsumed_frames == merge_unconsumed_frames (2)
+        assert sess.unconsumed_frames == 2
+        assert sess.should_coalesce() is False
+
+        sess.emitted_frame_seq = 3  # unconsumed_frames > merge_unconsumed_frames (3 > 2)
+        assert sess.unconsumed_frames == 3
+        assert sess.should_coalesce() is True
+
+    run_async(_run())
+
+
+def test_sync_native_health_state_passes_explicit_executor_ok_and_dead_callback_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """_sync_native_health_state always passes explicit executor_ok; failing dead callback logs."""
+    recorded: list[tuple[int, str, str, int, bool | None]] = []
+
+    class _RecordingTransport:
+        def set_health_state(
+            self,
+            health_state: int,
+            message: str = "",
+            transfer_backend: str = "",
+            active_handoffs: int = 0,
+            executor_ok: bool | None = None,
+        ) -> None:
+            recorded.append((health_state, message, transfer_backend, active_handoffs, executor_ok))
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        srv = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-health-sync",
+            health_check_interval_s=0,
+            server_impl="python",
+        )
+        monkeypatch.setattr(srv, "_native_transport", _RecordingTransport())
+
+        # Healthy SERVING -> executor_ok=True
+        srv._last_engine_ok = True
+        srv._sync_native_health_state(pb.control_pb2.HEALTH_STATE_SERVING)
+        assert recorded[-1][0] == pb.control_pb2.HEALTH_STATE_SERVING
+        assert recorded[-1][4] is True
+
+        # Healthy draining NOT_SERVING -> executor_ok=True
+        srv._sync_native_health_state(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
+        assert recorded[-1][0] == pb.control_pb2.HEALTH_STATE_NOT_SERVING
+        assert recorded[-1][1] == ""
+        assert recorded[-1][4] is True
+
+        # Unhealthy NOT_SERVING -> executor_ok=False
+        srv._last_engine_ok = False
+        srv._sync_native_health_state(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
+        assert recorded[-1][0] == pb.control_pb2.HEALTH_STATE_NOT_SERVING
+        assert recorded[-1][1] == "executor unhealthy"
+        assert recorded[-1][4] is False
+
+        # DEAD -> executor_ok=False even if _last_engine_ok had not flipped yet
+        srv._last_engine_ok = True
+        srv._sync_native_health_state(pb.control_pb2.HEALTH_STATE_DEAD)
+        assert recorded[-1][0] == pb.control_pb2.HEALTH_STATE_DEAD
+        assert recorded[-1][4] is False
+
+        # mark_engine_dead logs callback failures instead of silently swallowing them.
+        def _boom(_reason: str) -> None:
+            raise RuntimeError("dead-callback-boom")
+
+        srv.session_servicer._on_engine_dead = _boom
+        with caplog.at_level("WARNING", logger="tensorrt_llm.executor.grpc.session_servicer"):
+            srv.session_servicer.mark_engine_dead("fatal test")
+        assert srv.session_servicer.is_engine_dead is True
+        assert any("dead-callback-boom" in rec.getMessage() for rec in caplog.records)
 
     run_async(_run())

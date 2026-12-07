@@ -26,7 +26,6 @@ import dataclasses
 import importlib
 import inspect
 import logging
-import math
 import secrets
 import struct
 import sys
@@ -36,6 +35,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Callable, Mapping, Seq
 from typing import Protocol, SupportsIndex, SupportsInt
 
 import grpc
+from google.protobuf.message import DecodeError
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
@@ -279,7 +279,7 @@ def _release_mapped_mrope_handles(mapped: MappedRequest) -> None:
             _release_shared_handle_if_needed(handle_obj)
             try:
                 setattr(dp, dp_attr, None)
-            except Exception:
+            except (AttributeError, TypeError):
                 pass
 
 
@@ -304,7 +304,7 @@ def _release_preprocessed_mm_handles(
                 if dp_h is not None and dp_h is mrope_cfg.get(cfg_key):
                     try:
                         setattr(dp, dp_attr, None)
-                    except Exception:
+                    except (AttributeError, TypeError):
                         pass
     release_fn = getattr(mm_params, "release_handles", None)
     if callable(release_fn):
@@ -530,7 +530,7 @@ def _is_row_splittable(row: wire_codec.FrameRow) -> bool:
             extra_msg = pb.output_pb2.RowExtra()
             try:
                 extra_msg.ParseFromString(bytes(row.extra))
-            except Exception:
+            except (DecodeError, TypeError, ValueError):
                 return False
         else:
             extra_msg = row.extra
@@ -680,7 +680,7 @@ def _split_prompt_info_from_row(
         orig_extra = pb.output_pb2.RowExtra()
         try:
             orig_extra.ParseFromString(bytes(row.extra))
-        except Exception:
+        except (DecodeError, TypeError, ValueError):
             return None
     else:
         orig_extra = pb.output_pb2.RowExtra()
@@ -727,6 +727,41 @@ def _split_prompt_info_from_row(
         avg_decoded_tokens_per_iter=row.avg_decoded_tokens_per_iter,
     )
     return first_row, tail_row
+
+
+def _extract_first_row_from_batch(
+    batch_rows: Sequence[wire_codec.FrameRow],
+) -> wire_codec.FrameRow | None:
+    """Split ``FIRST_ROW`` + ``PromptInfo`` off its owning row in ``batch_rows`` into a 0-token row.
+
+    Mutates the owning row in-place to clear ``prompt_info`` and ``ROW_FLAG_FIRST_ROW`` (and clears
+    ``ROW_FLAG_HAS_EXTRA`` if no other ``RowExtra`` fields remain). Returns the extracted 0-token
+    ``FIRST_ROW`` so callers can enqueue it ahead of continuation rows (``PromptLogprobs`` /
+    ``TimeBreakdown``) per ``common.proto:80-81``, or ``None`` if no row carries ``PromptInfo``.
+    """
+    for orig in batch_rows:
+        if (
+            (orig.row_flags & wire_codec.ROW_FLAG_FIRST_ROW)
+            and orig.extra is not None
+            and not isinstance(orig.extra, (bytes, bytearray, memoryview))
+            and orig.extra.HasField("prompt_info")
+        ):
+            first_extra = pb.output_pb2.RowExtra(prompt_info=orig.extra.prompt_info)
+            first_row = wire_codec.FrameRow(
+                handle=orig.handle,
+                seq=orig.seq,
+                tokens=[],
+                finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+                row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+                extra=first_extra,
+            )
+            orig.extra.ClearField("prompt_info")
+            orig.row_flags &= ~wire_codec.ROW_FLAG_FIRST_ROW
+            if orig.extra.ByteSize() == 0:
+                orig.extra = None
+                orig.row_flags &= ~wire_codec.ROW_FLAG_HAS_EXTRA
+            return first_row
+    return None
 
 
 def _make_oversized_row_error_row(
@@ -1834,7 +1869,7 @@ class _SessionState:
     def should_coalesce(self) -> bool:
         merge_frames = int(self.limits.merge_unconsumed_frames)
         merge_bytes = int(self.limits.merge_unconsumed_bytes)
-        if merge_frames > 0 and self.unconsumed_frames >= merge_frames:
+        if merge_frames > 0 and self.unconsumed_frames > merge_frames:
             return True
         if merge_bytes > 0 and self.unconsumed_bytes >= merge_bytes:
             return True
@@ -2417,8 +2452,12 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     caps.disagg.rendezvous.extend(tickets)
                     del self._capabilities.disagg.rendezvous[:]
                     self._capabilities.disagg.rendezvous.extend(tickets)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Failed to lazily populate disagg rendezvous tickets: %s",
+                    exc,
+                    exc_info=True,
+                )
         if effective_minor is not None:
             return filter_capabilities_for_minor(caps, effective_minor)
         return caps
@@ -2593,8 +2632,13 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         if self._on_engine_dead is not None:
             try:
                 self._on_engine_dead(reason)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "on_engine_dead callback failed (reason=%s): %s",
+                    reason,
+                    exc,
+                    exc_info=True,
+                )
 
         try:
             running_loop = asyncio.get_running_loop()
@@ -3607,10 +3651,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     cum_lp = getattr(output, "cumulative_logprob", None)
                     if cum_lp is not None:
                         cum_lp = float(cum_lp)
-                        if math.isnan(cum_lp):
-                            cum_lp = None
-                        else:
-                            flags |= wire_codec.ROW_FLAG_HAS_CUM_LOGPROB
+                        flags |= wire_codec.ROW_FLAG_HAS_CUM_LOGPROB
 
                     if is_seq_final:
                         flags |= wire_codec.ROW_FLAG_SEQ_FINAL
@@ -3664,19 +3705,43 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     req_state.terminal_emitted = True
 
                 # Mark REQUEST_DONE on the final row of the request.
-                if (
-                    not req_state.terminal_emitted
-                    and batch_rows
-                    and (len(finished_seqs) >= expected_seqs or getattr(result, "finished", False))
+                result_finished = bool(getattr(result, "finished", False))
+                if not req_state.terminal_emitted and (
+                    len(finished_seqs) >= expected_seqs or result_finished
                 ):
-                    batch_rows[-1].row_flags |= wire_codec.ROW_FLAG_REQUEST_DONE
-                    req_state.terminal_emitted = True
-                elif (
-                    not req_state.terminal_emitted
-                    and not batch_rows
-                    and getattr(result, "finished", False)
-                    and len(finished_seqs) >= expected_seqs
-                ):
+                    if (
+                        result_finished
+                        and len(finished_seqs) < expected_seqs
+                        and not (is_ctx_only and batch_context_done_emitted)
+                    ):
+                        if req_state.cancelled_reason != pb.common_pb2.CANCEL_REASON_UNSPECIFIED:
+                            synth_rows = _make_synthesized_terminal_rows(
+                                finish=pb.common_pb2.FINISH_REASON_CANCELLED,
+                                cancel_reason=req_state.cancelled_reason,
+                            )
+                        elif is_ctx_only:
+                            synth_rows = _make_synthesized_terminal_rows(
+                                finish=pb.common_pb2.FINISH_REASON_ERROR,
+                                error_info=pb.common_pb2.ErrorInfo(
+                                    code=pb.common_pb2.ERROR_CODE_INTERNAL,
+                                    retry_scope=_submit_retry_scope_for_phase(mapped.phase),
+                                    message=(
+                                        "context-only request finished without producing KV handoff"
+                                    ),
+                                ),
+                            )
+                        else:
+                            synth_rows = _make_synthesized_terminal_rows(
+                                finish=pb.common_pb2.FINISH_REASON_LENGTH,
+                            )
+                        if synth_rows:
+                            for br in batch_rows:
+                                br.row_flags &= ~wire_codec.ROW_FLAG_REQUEST_DONE
+                            batch_rows.extend(synth_rows)
+                    if batch_rows:
+                        for br in batch_rows[:-1]:
+                            br.row_flags &= ~wire_codec.ROW_FLAG_REQUEST_DONE
+                        batch_rows[-1].row_flags |= wire_codec.ROW_FLAG_REQUEST_DONE
                     req_state.terminal_emitted = True
 
                 # Enqueue rows respecting chunk-0-before-continuations and continuation-before-SEQ_FINAL:
@@ -3688,7 +3753,9 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 #   2. If cont_plp_rows exist and batch_rows is non-terminal, enqueue batch_rows first
                 #      (containing chunk 0), then each cont_plp_row individually.
                 #   3. Any TimeBreakdown continuation pieces (has_more=True) always precede the
-                #      SEQ_FINAL row and are enqueued one piece per outbox item to respect max_frame_bytes.
+                #      SEQ_FINAL row and are enqueued one piece per outbox item to respect max_frame_bytes;
+                #      if batch_rows still carries FIRST_ROW + PromptInfo, split FIRST_ROW ahead of
+                #      cont_tb_rows so PromptInfo always precedes continuation rows per common.proto:80-81.
                 batch_has_context_done = is_ctx_only and any(
                     r.finish == pb.common_pb2.FINISH_REASON_CONTEXT_DONE for r in batch_rows
                 )
@@ -3701,51 +3768,18 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                         for r in batch_rows
                     )
                     if batch_rows and has_terminal_row:
-                        prompt_row_idx: int | None = None
-                        for br_idx, br in enumerate(batch_rows):
-                            if (
-                                (br.row_flags & wire_codec.ROW_FLAG_FIRST_ROW)
-                                and br.extra is not None
-                                and not isinstance(br.extra, (bytes, bytearray, memoryview))
-                                and br.extra.HasField("prompt_info")
-                            ):
-                                prompt_row_idx = br_idx
-                                break
-                        if prompt_row_idx is not None:
-                            orig = batch_rows[prompt_row_idx]
-                            assert isinstance(orig.extra, ProtoMessage)
-                            first_extra = pb.output_pb2.RowExtra(prompt_info=orig.extra.prompt_info)
-                            first_row = wire_codec.FrameRow(
-                                handle=orig.handle,
-                                seq=orig.seq,
-                                tokens=[],
-                                finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
-                                row_flags=wire_codec.ROW_FLAG_FIRST_ROW
-                                | wire_codec.ROW_FLAG_HAS_EXTRA,
-                                extra=first_extra,
-                            )
-                            orig.extra.ClearField("prompt_info")
-                            orig.row_flags &= ~wire_codec.ROW_FLAG_FIRST_ROW
+                        first_row = _extract_first_row_from_batch(batch_rows)
+                        if first_row is not None:
                             # Enqueue each PromptLogprobs chunk in its own outbox item so each
                             # can respect max_frame_bytes cleanly.
                             sess.enqueue_rows([first_row], iter_no)
-                            for c_row in cont_plp_rows:
-                                sess.enqueue_rows([c_row], iter_no)
-                            for tb_row in cont_tb_rows:
-                                sess.enqueue_rows([tb_row], iter_no)
-                            sess.enqueue_rows(batch_rows, iter_no)
-                            if batch_has_context_done and not sess.closed:
-                                context_done_enqueued = True
-                        else:
-                            # Chunk 0 was already emitted in an earlier iteration; continuations
-                            # still strictly precede terminal batch_rows.
-                            for c_row in cont_plp_rows:
-                                sess.enqueue_rows([c_row], iter_no)
-                            for tb_row in cont_tb_rows:
-                                sess.enqueue_rows([tb_row], iter_no)
-                            sess.enqueue_rows(batch_rows, iter_no)
-                            if batch_has_context_done and not sess.closed:
-                                context_done_enqueued = True
+                        for c_row in cont_plp_rows:
+                            sess.enqueue_rows([c_row], iter_no)
+                        for tb_row in cont_tb_rows:
+                            sess.enqueue_rows([tb_row], iter_no)
+                        sess.enqueue_rows(batch_rows, iter_no)
+                        if batch_has_context_done and not sess.closed:
+                            context_done_enqueued = True
                     else:
                         if batch_rows:
                             sess.enqueue_rows(batch_rows, iter_no)
@@ -3756,8 +3790,12 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                         for tb_row in cont_tb_rows:
                             sess.enqueue_rows([tb_row], iter_no)
                 elif batch_rows:
-                    for tb_row in cont_tb_rows:
-                        sess.enqueue_rows([tb_row], iter_no)
+                    if cont_tb_rows:
+                        first_row = _extract_first_row_from_batch(batch_rows)
+                        if first_row is not None:
+                            sess.enqueue_rows([first_row], iter_no)
+                        for tb_row in cont_tb_rows:
+                            sess.enqueue_rows([tb_row], iter_no)
                     sess.enqueue_rows(batch_rows, iter_no)
                     if batch_has_context_done and not sess.closed:
                         context_done_enqueued = True
@@ -3959,7 +3997,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         kv_h = pb.disagg_pb2.KvHandoff()
         try:
             kv_h.ParseFromString(hb)
-        except Exception:
+        except (DecodeError, TypeError, ValueError):
             return None
         ctx_id = kv_h.ctx_instance_id or default_instance_id
         did = int(kv_h.disagg_request_id)
@@ -3977,7 +4015,10 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         for raw in raw_messages:
             try:
                 kind, payload = wire_codec.parse_server_message(raw)
-            except Exception:
+            except (DecodeError, TypeError, ValueError) as exc:
+                logger.debug(
+                    "Skipping malformed raw server message during handoff release: %s", exc
+                )
                 continue
             if kind != "frame" or not isinstance(payload, wire_codec.DecodedFrame):
                 continue
@@ -4476,8 +4517,8 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 for k, v in inv_meta:
                     if isinstance(v, str):
                         meta_headers[str(k).lower()] = v
-        except Exception:
-            pass
+        except (AttributeError, TypeError, ValueError) as exc:
+            logger.debug("Failed to read session invocation metadata: %s", exc)
 
         sess = _SessionState(
             self,

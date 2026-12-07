@@ -23,6 +23,7 @@ from google.protobuf.message import Message as ProtoMessage
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
 
+from .blob_store import BlobQuotaExceededError
 from .capabilities import (
     _build_rendezvous_tickets,
     _normalize_optional_dir,
@@ -847,8 +848,8 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                     caps.disagg.rendezvous.extend(tickets)
                     del self._session.capabilities.disagg.rendezvous[:]
                     self._session.capabilities.disagg.rendezvous.extend(tickets)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("dynamic disagg rendezvous refresh failed: %s", exc)
         return caps
 
     def _engine_is_healthy(self) -> bool:
@@ -1019,8 +1020,8 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         if callable(abort_fn):
             try:
                 abort_fn()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("probe handle abort failed: %s", exc)
 
     async def _execute_probe(self) -> ProtoMessage:
         handle = None
@@ -1318,8 +1319,8 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             oldest_entry = ring[0]
             oldest_id = int(oldest_entry.event.event_id)
             if from_event_id < oldest_id:
-                gap = (evicted_id is not None and from_event_id < evicted_id) or (
-                    from_event_id + 1 < oldest_id
+                gap = evicted_id is not None and (
+                    from_event_id < evicted_id or from_event_id + 1 < oldest_id
                 )
                 return (oldest_entry.ring_seq - 1, 0, evicted_seq, gap)
             cursor_seq = oldest_entry.ring_seq - 1
@@ -1357,9 +1358,11 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             explicit_trunc = self._kv_events_backend_trunc_epoch > trunc_epoch_seen
         else:
             unseen_entries = [entry for entry in ring if entry.ring_seq > cursor_seq]
-            eviction_gap = (ring_oldest_seq is not None and cursor_seq + 1 < ring_oldest_seq) or (
-                evicted_is_new and evicted_through > cursor_seq
-            )
+            eviction_gap = (
+                evicted_through > 0
+                and ring_oldest_seq is not None
+                and cursor_seq + 1 < ring_oldest_seq
+            ) or (evicted_is_new and evicted_through > cursor_seq)
             explicit_trunc = (
                 self._kv_events_backend_trunc_epoch > trunc_epoch_seen
                 and self._kv_events_backend_trunc_at_seq >= cursor_seq
@@ -1525,7 +1528,8 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         async with self._kv_events_poll_lock:
             try:
                 raw_events = await _maybe_call(getter, 0)
-            except Exception:
+            except Exception as exc:
+                logger.debug("llm.get_kv_cache_events poll skipped: %s", exc)
                 return 0
             if not raw_events or not isinstance(raw_events, (list, tuple)):
                 return 0
@@ -1778,8 +1782,8 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 )
                 if raw_parked:
                     return [str(t) for t in raw_parked]
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("default wakeup tags query failed: %s", exc)
         return self._default_sleep_tags()
 
     @staticmethod
@@ -2045,6 +2049,9 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                         blob_ttl_ms=blob_store.blob_ttl_ms,
                     )
                 return pb.control_pb2.AdminResponse(message="ok", memory_report=report_info)
+        except BlobQuotaExceededError as exc:
+            await context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, str(exc))
+            return pb.control_pb2.AdminResponse()
         except Exception as exc:
             await context.abort(grpc.StatusCode.INTERNAL, f"Admin.{cmd_name} failed: {exc}")
             return pb.control_pb2.AdminResponse()

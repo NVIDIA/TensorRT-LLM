@@ -1092,31 +1092,32 @@ class BlobStore:
     ) -> ProtoMessage:
         """Encode raw tensor bytes into ``common_pb2.TensorRef`` under allowed deliveries.
 
-        Inline is preferred when allowed and ``len(raw) <= inline_threshold_bytes``. Otherwise,
-        when ``allowed_deliveries`` is an ordered sequence, deliveries are tried in caller order;
-        when it is an unordered set, the canonical fallback order SHM -> BLOB_FETCH -> INLINE is
-        used.
+        When ``allowed_deliveries`` is an ordered sequence, deliveries are tried strictly in
+        caller preference order (with ``TENSOR_DELIVERY_INLINE`` used only when
+        ``len(raw) <= inline_threshold_bytes``). When it is an unordered set, the canonical
+        order INLINE -> SHM -> BLOB_FETCH is used.
         """
         nbytes = len(raw)
         if isinstance(allowed_deliveries, Sequence):
             ordered_deliveries = tuple(int(d) for d in allowed_deliveries)
-            allowed_set = set(ordered_deliveries)
         else:
             allowed_set = {int(d) for d in allowed_deliveries}
             ordered_deliveries = tuple(
                 d
                 for d in (
+                    pb.common_pb2.TENSOR_DELIVERY_INLINE,
                     pb.common_pb2.TENSOR_DELIVERY_SHM,
                     pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
-                    pb.common_pb2.TENSOR_DELIVERY_INLINE,
                 )
                 if d in allowed_set
             )
 
-        if pb.common_pb2.TENSOR_DELIVERY_INLINE in allowed_set and nbytes <= inline_threshold_bytes:
-            return pb.common_pb2.TensorRef(dtype=dtype, shape=shape, inline_bytes=raw)
-
         for delivery in ordered_deliveries:
+            if (
+                delivery == pb.common_pb2.TENSOR_DELIVERY_INLINE
+                and nbytes <= inline_threshold_bytes
+            ):
+                return pb.common_pb2.TensorRef(dtype=dtype, shape=shape, inline_bytes=raw)
             if delivery == pb.common_pb2.TENSOR_DELIVERY_SHM:
                 loc = self.put_shm_bytes(
                     session_id,
@@ -1128,11 +1129,6 @@ class BlobStore:
             if delivery == pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH:
                 loc = self.put_blob(session_id, raw, handle=handle, compute_digest=True)
                 return pb.common_pb2.TensorRef(dtype=dtype, shape=shape, blob=loc)
-            if (
-                delivery == pb.common_pb2.TENSOR_DELIVERY_INLINE
-                and nbytes <= inline_threshold_bytes
-            ):
-                return pb.common_pb2.TensorRef(dtype=dtype, shape=shape, inline_bytes=raw)
 
         raise TensorDeliveryError(
             f"Cannot deliver tensor ({nbytes} B) under negotiated deliveries "
@@ -1172,7 +1168,7 @@ class BlobStore:
         max_inline_bytes: int,
     ) -> ProtoMessage:
         """Serialize a tensor into ``common_pb2.TensorRef`` following delivery preference order."""
-        # Prefer CUDA_IPC directly when tensor is on CUDA and negotiated first.
+        # Prefer CUDA_IPC directly when tensor is on CUDA and negotiated first (avoids D2H copy).
         cuda_ipc_tried = False
         for delivery in preferred_deliveries:
             if delivery == pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC:
@@ -1191,19 +1187,14 @@ class BlobStore:
         dt, shape, raw = wire_codec.tensor_to_raw_bytes(tensor)
         nbytes = len(raw)
 
-        # Inline when allowed and within threshold.
-        if (
-            pb.common_pb2.TENSOR_DELIVERY_INLINE in preferred_deliveries
-            and nbytes <= max_inline_bytes
-        ):
-            return pb.common_pb2.TensorRef(dtype=dt, shape=shape, inline_bytes=raw)
-
         for delivery in preferred_deliveries:
             if delivery == pb.common_pb2.TENSOR_DELIVERY_CUDA_IPC and not cuda_ipc_tried:
                 cuda_ipc_tried = True
                 ref = self._try_make_cuda_ipc_ref(tensor, session_id=session_id, handle=handle)
                 if ref is not None:
                     return ref
+            if delivery == pb.common_pb2.TENSOR_DELIVERY_INLINE and nbytes <= max_inline_bytes:
+                return pb.common_pb2.TensorRef(dtype=dt, shape=shape, inline_bytes=raw)
             if delivery == pb.common_pb2.TENSOR_DELIVERY_SHM:
                 loc = self.put_shm_bytes(
                     session_id,
@@ -1215,8 +1206,6 @@ class BlobStore:
             if delivery == pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH:
                 loc = self.put_blob(session_id, raw, handle=handle, compute_digest=True)
                 return pb.common_pb2.TensorRef(dtype=dt, shape=shape, blob=loc)
-            if delivery == pb.common_pb2.TENSOR_DELIVERY_INLINE and nbytes <= max_inline_bytes:
-                return pb.common_pb2.TensorRef(dtype=dt, shape=shape, inline_bytes=raw)
 
         raise TensorDeliveryError(
             f"Cannot deliver tensor ({nbytes} B) under negotiated deliveries "

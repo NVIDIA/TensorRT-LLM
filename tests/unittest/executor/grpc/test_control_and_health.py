@@ -2325,3 +2325,140 @@ def test_subscribed_session_receives_iteration_stats_without_get_iteration_stats
                 stream.cancel()
 
     run_async(_run())
+
+
+def test_kv_events_non_contiguous_initial_id_not_truncated_without_eviction() -> None:
+    """Non-contiguous or >1 initial backend event_id must not report truncated=True when no eviction occurred."""
+
+    async def _run() -> None:
+        llm = FakeLLM(kv_events_enabled=True)
+        async with _control_client(llm, "m-kv-noncontig") as (server, ctl, _ch):
+            # Publish initial events starting at event_id=100 (and a non-contiguous gap to 105)
+            # with zero ring evictions.
+            await server.control_servicer.publish_kv_events(
+                [
+                    {"event_id": 100, "data": {"type": "removed", "block_hashes": [100]}},
+                    {"event_id": 105, "data": {"type": "removed", "block_hashes": [105]}},
+                ]
+            )
+
+            # Subscribe from_event_id=10 (and 0) must deliver both events with truncated=False.
+            for start_cursor in (10, 0):
+                sub = ctl.SubscribeKvEvents(
+                    pb.control_pb2.SubscribeKvEventsRequest(from_event_id=start_cursor),
+                    timeout=5.0,
+                )
+                batch = await asyncio.wait_for(sub.read(), timeout=2.0)
+                assert [int(e.event_id) for e in batch.events] == [100, 105]
+                assert batch.truncated is False
+                sub.cancel()
+
+            # GetKvEvents pull must also report truncated=False.
+            pulled = await ctl.GetKvEvents(pb.control_pb2.GetKvEventsRequest(max_count=10))
+            assert [int(e.event_id) for e in pulled.events] == [100, 105]
+            assert pulled.truncated is False
+
+            # Shrink ring capacity to 2 and publish one more event to cause an actual eviction
+            # of event_id=100; resuming from from_event_id=10 must now report truncated=True.
+            async with server.control_servicer._kv_events_cond:
+                existing = list(server.control_servicer._kv_events_ring)
+                server.control_servicer._kv_events_ring = type(
+                    server.control_servicer._kv_events_ring
+                )(existing, maxlen=2)
+            await server.control_servicer.publish_kv_events(
+                [{"event_id": 110, "data": {"type": "removed", "block_hashes": [110]}}]
+            )
+            sub_evicted = ctl.SubscribeKvEvents(
+                pb.control_pb2.SubscribeKvEventsRequest(from_event_id=10),
+                timeout=5.0,
+            )
+            evicted_batch = await asyncio.wait_for(sub_evicted.read(), timeout=2.0)
+            assert [int(e.event_id) for e in evicted_batch.events] == [105, 110]
+            assert evicted_batch.truncated is True
+            sub_evicted.cancel()
+
+    run_async(_run())
+
+
+def test_get_kv_events_pull_reports_eviction_truncation_only_once() -> None:
+    """Repeated GetKvEvents calls after a ring eviction must not repeatedly report truncated=True."""
+
+    async def _run() -> None:
+        llm = FakeLLM(kv_events_enabled=True)
+        async with _control_client(llm, "m-kv-pull-evict") as (server, ctl, _ch):
+            # Configure a small ring (maxlen=2) so publishing 3 events evicts the first one.
+            async with server.control_servicer._kv_events_cond:
+                server.control_servicer._kv_events_ring = type(
+                    server.control_servicer._kv_events_ring
+                )(maxlen=2)
+
+            await server.control_servicer.publish_kv_events(
+                [
+                    {"event_id": 1, "data": {"type": "removed", "block_hashes": [1]}},
+                    {"event_id": 2, "data": {"type": "removed", "block_hashes": [2]}},
+                    {"event_id": 3, "data": {"type": "removed", "block_hashes": [3]}},
+                ]
+            )
+
+            # First pull observes the eviction truncation once alongside remaining events.
+            b1 = await ctl.GetKvEvents(pb.control_pb2.GetKvEventsRequest(max_count=10))
+            assert [int(e.event_id) for e in b1.events] == [2, 3]
+            assert b1.truncated is True
+
+            # Subsequent pulls on an unchanged ring must report truncated=False.
+            b2 = await ctl.GetKvEvents(pb.control_pb2.GetKvEventsRequest(max_count=10))
+            assert len(b2.events) == 0
+            assert b2.truncated is False
+
+            # Even if the ring is cleared after an eviction (no new evictions), repeated pulls stay False.
+            async with server.control_servicer._kv_events_cond:
+                server.control_servicer._kv_events_ring.clear()
+            b3 = await ctl.GetKvEvents(pb.control_pb2.GetKvEventsRequest(max_count=10))
+            assert len(b3.events) == 0
+            assert b3.truncated is False
+
+            # Also verify initial empty-ring post-eviction pull only reports truncated=True once.
+            async with server.control_servicer._kv_events_cond:
+                server.control_servicer._kv_events_pull_cursor_seq = None
+                server.control_servicer._kv_events_pull_evicted_seq_seen = 0
+            b4 = await ctl.GetKvEvents(pb.control_pb2.GetKvEventsRequest(max_count=10))
+            assert len(b4.events) == 0
+            assert b4.truncated is True
+
+            b5 = await ctl.GetKvEvents(pb.control_pb2.GetKvEventsRequest(max_count=10))
+            assert len(b5.events) == 0
+            assert b5.truncated is False
+
+    run_async(_run())
+
+
+def test_admin_get_memory_report_blob_quota_exceeded_returns_resource_exhausted() -> None:
+    """Admin get_memory_report overflow exceeding BlobStore quota aborts with RESOURCE_EXHAUSTED."""
+
+    async def _run() -> None:
+        large_report = {
+            "rank": 0,
+            "allocated_bytes": 65536,
+            "detail": "z" * 4096,
+        }
+        llm = FakeLLM(enable_admin=True, memory_reports=[large_report])
+        async with _control_client(
+            llm,
+            "m-admin-blob-quota",
+            admin_capabilities={"memory_report": True},
+            session_blob_quota_bytes=2048,
+            host_blob_quota_bytes=2048,
+        ) as (server, ctl, _ch):
+            # Force inline threshold below the serialized report payload size so it spills to BlobStore,
+            # while the combined payload exceeds the 2048-byte blob quota.
+            server._control._max_inline_memory_report_bytes = 1024
+            await _assert_rpc_error(
+                ctl.Admin(
+                    pb.control_pb2.AdminRequest(
+                        get_memory_report=pb.control_pb2.GetMemoryReportCommand()
+                    )
+                ),
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+            )
+
+    run_async(_run())

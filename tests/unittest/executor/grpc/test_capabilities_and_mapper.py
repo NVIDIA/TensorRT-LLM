@@ -1069,18 +1069,22 @@ def _import_real_sampling_params(monkeypatch: pytest.MonkeyPatch) -> type[object
                 if parent_pkg is not None and mod_name.startswith("tensorrt_llm."):
                     sub_attr = mod_name.split(".", 2)[1]
                     if mod_name == f"tensorrt_llm.{sub_attr}":
-                        monkeypatch.setattr(parent_pkg, sub_attr, mod_obj, raising=False)
+                        monkeypatch.setitem(vars(parent_pkg), sub_attr, mod_obj)
 
         # Remove any partially cached entry before importing against temporary stubs, then
         # register monkeypatch undo records AFTER import succeeds so monkeypatch.undo()
         # cleanly removes or restores both sys.modules and parent package attribute bindings.
         had_sp_mod = "tensorrt_llm.sampling_params" in sys.modules
         orig_sp_mod = sys.modules.get("tensorrt_llm.sampling_params")
-        had_sp_attr = parent_pkg is not None and hasattr(parent_pkg, "sampling_params")
-        orig_sp_attr = getattr(parent_pkg, "sampling_params", None) if had_sp_attr else None
+        had_sp_attr = parent_pkg is not None and "sampling_params" in vars(parent_pkg)
+        orig_sp_attr = (
+            vars(parent_pkg).get("sampling_params")
+            if (parent_pkg is not None and had_sp_attr)
+            else None
+        )
 
         sys.modules.pop("tensorrt_llm.sampling_params", None)
-        if parent_pkg is not None and hasattr(parent_pkg, "sampling_params"):
+        if parent_pkg is not None and "sampling_params" in vars(parent_pkg):
             delattr(parent_pkg, "sampling_params")
 
         try:
@@ -1092,24 +1096,26 @@ def _import_real_sampling_params(monkeypatch: pytest.MonkeyPatch) -> type[object
             if parent_pkg is not None:
                 if had_sp_attr:
                     setattr(parent_pkg, "sampling_params", orig_sp_attr)
-                elif hasattr(parent_pkg, "sampling_params"):
+                elif "sampling_params" in vars(parent_pkg):
                     delattr(parent_pkg, "sampling_params")
             raise
 
         # Register clean rollback with monkeypatch:
         # temporarily restore the original pre-import state, then re-apply sp_mod through
-        # monkeypatch so undo() restores (or deletes) both sys.modules and parent attribute.
+        # monkeypatch.setitem(vars(parent_pkg), ...) rather than monkeypatch.setattr(parent_pkg, ...)
+        # so pytest does not invoke tensorrt_llm.__getattr__ lazy import when recording undo state.
         sys.modules.pop("tensorrt_llm.sampling_params", None)
         if had_sp_mod and orig_sp_mod is not None:
             sys.modules["tensorrt_llm.sampling_params"] = orig_sp_mod
         monkeypatch.setitem(sys.modules, "tensorrt_llm.sampling_params", sp_mod)
 
         if parent_pkg is not None:
+            pkg_dict = vars(parent_pkg)
             if had_sp_attr:
-                setattr(parent_pkg, "sampling_params", orig_sp_attr)
-            elif hasattr(parent_pkg, "sampling_params"):
-                delattr(parent_pkg, "sampling_params")
-            monkeypatch.setattr(parent_pkg, "sampling_params", sp_mod, raising=False)
+                pkg_dict["sampling_params"] = orig_sp_attr
+            else:
+                pkg_dict.pop("sampling_params", None)
+            monkeypatch.setitem(pkg_dict, "sampling_params", sp_mod)
 
         return sp_mod.SamplingParams
 
@@ -3499,21 +3505,23 @@ def test_import_real_sampling_params_restores_sys_modules_and_parent_attr() -> N
     parent_pkg = sys.modules.get("tensorrt_llm")
     had_sp = "tensorrt_llm.sampling_params" in sys.modules
     orig_sp = sys.modules.get("tensorrt_llm.sampling_params")
-    had_attr = parent_pkg is not None and hasattr(parent_pkg, "sampling_params")
-    orig_attr = getattr(parent_pkg, "sampling_params", None) if had_attr else None
+    had_attr = parent_pkg is not None and "sampling_params" in vars(parent_pkg)
+    orig_attr = (
+        vars(parent_pkg).get("sampling_params") if (parent_pkg is not None and had_attr) else None
+    )
 
     # Only run the stub-restoration check when real SamplingParams cannot already be imported
     # (or force a clean unimported state inside a nested MonkeyPatch).
     with pytest.MonkeyPatch.context() as outer_mp:
         outer_mp.delitem(sys.modules, "tensorrt_llm.sampling_params", raising=False)
-        if parent_pkg is not None and hasattr(parent_pkg, "sampling_params"):
-            outer_mp.delattr(parent_pkg, "sampling_params", raising=False)
+        if parent_pkg is not None and "sampling_params" in vars(parent_pkg):
+            outer_mp.delitem(vars(parent_pkg), "sampling_params", raising=False)
         # Force the stub fallback path deterministically by blocking torch and bindings.
         outer_mp.setitem(sys.modules, "torch", None)
         outer_mp.setitem(sys.modules, "tensorrt_llm.bindings", None)
         outer_mp.setitem(sys.modules, "tensorrt_llm.bindings.executor", None)
-        if parent_pkg is not None and hasattr(parent_pkg, "bindings"):
-            outer_mp.delattr(parent_pkg, "bindings", raising=False)
+        if parent_pkg is not None and "bindings" in vars(parent_pkg):
+            outer_mp.delitem(vars(parent_pkg), "bindings", raising=False)
 
         with pytest.MonkeyPatch.context() as inner_mp:
             sp_cls = _import_real_sampling_params(inner_mp)
@@ -3522,17 +3530,75 @@ def test_import_real_sampling_params_restores_sys_modules_and_parent_attr() -> N
             assert isinstance(sys.modules.get("tensorrt_llm.bindings"), types.ModuleType)
 
         # After inner_mp teardown, stub-bound tensorrt_llm.sampling_params and bindings must not
-        # remain cached.
+        # remain cached (check __dict__ directly so tensorrt_llm.__getattr__ lazy loader is not
+        # re-triggered when checking absence of the attribute).
         assert "tensorrt_llm.sampling_params" not in sys.modules
         assert sys.modules.get("tensorrt_llm.bindings") is None
         if parent_pkg is not None:
-            assert not hasattr(parent_pkg, "sampling_params")
-            assert not hasattr(parent_pkg, "bindings")
+            assert "sampling_params" not in vars(parent_pkg)
+            assert "bindings" not in vars(parent_pkg)
 
     assert ("tensorrt_llm.sampling_params" in sys.modules) == had_sp
     if had_sp:
         assert sys.modules["tensorrt_llm.sampling_params"] is orig_sp
     if parent_pkg is not None:
-        assert hasattr(parent_pkg, "sampling_params") == had_attr
+        assert ("sampling_params" in vars(parent_pkg)) == had_attr
         if had_attr:
-            assert getattr(parent_pkg, "sampling_params") is orig_attr
+            assert vars(parent_pkg)["sampling_params"] is orig_attr
+
+
+def test_build_session_limits_clamps_progress_interval_below_stall_timeout() -> None:
+    """build_session_limits enforces progress_interval_ms < session_stall_timeout_ms when both > 0."""
+    # Progress interval strictly greater than stall timeout is clamped below stall timeout.
+    lim_gt = build_session_limits(
+        overrides={"session_stall_timeout_ms": 1000, "progress_interval_ms": 1500}
+    )
+    assert lim_gt.session_stall_timeout_ms == 1000
+    assert 0 < lim_gt.progress_interval_ms < lim_gt.session_stall_timeout_ms
+    assert lim_gt.progress_interval_ms == 250
+
+    # Progress interval equal to stall timeout is also clamped strictly below stall timeout.
+    lim_eq = build_session_limits(
+        overrides={"session_stall_timeout_ms": 1000, "progress_interval_ms": 1000}
+    )
+    assert lim_eq.session_stall_timeout_ms == 1000
+    assert 0 < lim_eq.progress_interval_ms < lim_eq.session_stall_timeout_ms
+    assert lim_eq.progress_interval_ms == 250
+
+    # Lowering stall timeout alone below the default progress_interval_ms (5000) clamps progress.
+    lim_default_progress = build_session_limits(overrides={"session_stall_timeout_ms": 80})
+    assert lim_default_progress.session_stall_timeout_ms == 80
+    assert 0 < lim_default_progress.progress_interval_ms < 80
+    assert lim_default_progress.progress_interval_ms == 20
+
+    # Smallest stall timeout with a valid positive progress interval (2 ms -> 1 ms).
+    lim_two = build_session_limits(
+        overrides={"session_stall_timeout_ms": 2, "progress_interval_ms": 2}
+    )
+    assert lim_two.session_stall_timeout_ms == 2
+    assert lim_two.progress_interval_ms == 1
+
+    # stall_timeout_ms == 1 has no positive int strictly less than 1 -> cleared to 0 (default).
+    lim_one = build_session_limits(
+        overrides={"session_stall_timeout_ms": 1, "progress_interval_ms": 10}
+    )
+    assert lim_one.session_stall_timeout_ms == 1
+    assert lim_one.progress_interval_ms == 0
+
+    # Valid progress_interval_ms strictly below session_stall_timeout_ms is preserved unchanged.
+    lim_valid = build_session_limits(
+        overrides={"session_stall_timeout_ms": 1000, "progress_interval_ms": 200}
+    )
+    assert lim_valid.session_stall_timeout_ms == 1000
+    assert lim_valid.progress_interval_ms == 200
+
+    # Zero progress_interval_ms (host default) and zero stall_timeout_ms (disabled) are preserved.
+    lim_zero_prog = build_session_limits(
+        overrides={"session_stall_timeout_ms": 1000, "progress_interval_ms": 0}
+    )
+    assert lim_zero_prog.progress_interval_ms == 0
+    lim_zero_stall = build_session_limits(
+        overrides={"session_stall_timeout_ms": 0, "progress_interval_ms": 5000}
+    )
+    assert lim_zero_stall.session_stall_timeout_ms == 0
+    assert lim_zero_stall.progress_interval_ms == 5000

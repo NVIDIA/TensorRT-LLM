@@ -493,10 +493,10 @@ class EngineGrpcServer:
     def _sync_native_health_state(self, state: int) -> None:
         if self._native_transport is None:
             return
-        engine_ok = (
-            False
-            if (state == pb.control_pb2.HEALTH_STATE_DEAD or self._session.is_engine_dead)
-            else self._last_engine_ok
+        engine_ok = bool(
+            self._last_engine_ok
+            and not self._session.is_engine_dead
+            and state != pb.control_pb2.HEALTH_STATE_DEAD
         )
         if state == pb.control_pb2.HEALTH_STATE_DEAD:
             msg = "engine dead"

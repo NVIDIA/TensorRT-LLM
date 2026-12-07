@@ -140,6 +140,8 @@ class _NativeModule(Protocol):
         max_send_message_bytes: int = ...,
     ) -> _NativeCppServer: ...
 
+    def _peek_frame_seq_for_test(self, raw: bytes) -> int | None: ...
+
     def _peek_client_consumed_frame_seq_for_test(self, raw: bytes) -> int: ...
 
     def _coalesce_frames_for_test(
@@ -561,13 +563,21 @@ class NativeEngineTransport:
                 int(active_handoffs),
             )
         else:
-            cpp.set_health_state(
-                int(health_state),
-                str(message),
-                str(transfer_backend),
-                int(active_handoffs),
-                bool(executor_ok),
-            )
+            try:
+                cpp.set_health_state(
+                    int(health_state),
+                    str(message),
+                    str(transfer_backend),
+                    int(active_handoffs),
+                    bool(executor_ok),
+                )
+            except TypeError:
+                cpp.set_health_state(
+                    int(health_state),
+                    str(message),
+                    str(transfer_backend),
+                    int(active_handoffs),
+                )
 
     def set_load_snapshot(
         self, load_proto: ProtoMessage, *, _refresh_steady_ts: bool = True

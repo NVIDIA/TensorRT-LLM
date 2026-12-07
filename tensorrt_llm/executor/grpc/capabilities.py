@@ -1747,6 +1747,13 @@ def build_session_limits(
         vals["max_inline_tensor_bytes"] = min(
             vals["max_inline_tensor_bytes"], int(client_max_inline_bytes)
         )
+    stall_timeout_ms = vals["session_stall_timeout_ms"]
+    progress_interval_ms = vals["progress_interval_ms"]
+    if stall_timeout_ms > 0 and progress_interval_ms >= stall_timeout_ms:
+        # Per session.proto, non-zero progress_interval_ms must be strictly less than
+        # session_stall_timeout_ms; for stall_timeout_ms == 1 no positive integer satisfies
+        # this, so leave progress_interval_ms unset (0 = frontend default).
+        vals["progress_interval_ms"] = max(1, stall_timeout_ms // 4) if stall_timeout_ms > 1 else 0
     return pb.session_pb2.SessionLimits(**vals)
 
 

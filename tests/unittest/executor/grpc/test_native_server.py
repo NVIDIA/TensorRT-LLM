@@ -7,8 +7,8 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import math
-import multiprocessing
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -1577,6 +1577,48 @@ def test_native_cpp_health_sticky_dead_draining_checks_and_parse_cpu_list_edges(
             assert checks_drain["adapter"].ok is True
             assert checks_drain["transceiver"].ok is True
 
+            # NOT_SERVING with a non-empty non-draining message defaults executor_ok=False when omitted,
+            # while explicit executor_ok=True/False always overrides the default.
+            srv.native_transport.set_health_state(
+                pb.control_pb2.HEALTH_STATE_NOT_SERVING,
+                message="CUDA context error",
+            )
+            h_unhealthy_default = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
+            assert h_unhealthy_default.state == pb.control_pb2.HEALTH_STATE_NOT_SERVING
+            checks_unhealthy = {c.name: c for c in h_unhealthy_default.checks}
+            assert checks_unhealthy["executor_loop"].ok is False
+            assert checks_unhealthy["executor_loop"].message == "CUDA context error"
+            assert checks_unhealthy["transceiver"].ok is False
+
+            srv.native_transport.set_health_state(
+                pb.control_pb2.HEALTH_STATE_NOT_SERVING,
+                message="custom maintenance pause",
+                executor_ok=True,
+            )
+            h_explicit_ok = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
+            checks_explicit_ok = {c.name: c for c in h_explicit_ok.checks}
+            assert checks_explicit_ok["executor_loop"].ok is True
+            assert checks_explicit_ok["transceiver"].ok is True
+
+            # UNSPECIFIED and STARTING coerce to SERVING when executor_ok is True (matching Python).
+            for transient_state in (
+                pb.control_pb2.HEALTH_STATE_UNSPECIFIED,
+                pb.control_pb2.HEALTH_STATE_STARTING,
+            ):
+                srv.native_transport.set_health_state(transient_state, message="", executor_ok=True)
+                h_coerced = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
+                assert h_coerced.state == pb.control_pb2.HEALTH_STATE_SERVING
+                checks_coerced = {c.name: c for c in h_coerced.checks}
+                assert checks_coerced["executor_loop"].ok is True
+
+                srv.native_transport.set_health_state(
+                    transient_state, message="warmup failed", executor_ok=False
+                )
+                h_not_coerced = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
+                assert h_not_coerced.state == transient_state
+                checks_not_coerced = {c.name: c for c in h_not_coerced.checks}
+                assert checks_not_coerced["executor_loop"].ok is False
+
             # Transition to DEAD must be sticky: subsequent SERVING update is ignored.
             srv.native_transport.set_health_state(
                 pb.control_pb2.HEALTH_STATE_DEAD,
@@ -1599,70 +1641,56 @@ def test_native_cpp_health_sticky_dead_draining_checks_and_parse_cpu_list_edges(
     asyncio.run(_run())
 
 
-def _concurrent_stop_child_main(err_q: multiprocessing.Queue[str]) -> None:
-    """Child-process entry point for ``test_native_cpp_concurrent_stop_safe``."""
-    try:
-        from tensorrt_llm.executor.grpc.native_server import load_native_module
-
-        mod = load_native_module()
-        if mod is None:
-            err_q.put("load_native_module() returned None in child process")
-            return
-        cpp_srv = mod.NativeEngineGrpcServer("127.0.0.1:0", 4 * 1024 * 1024, "")
-        barrier = threading.Barrier(3)
-        errors: list[str] = []
-        err_lock = threading.Lock()
-
-        def _worker() -> None:
-            try:
-                barrier.wait(timeout=2.0)
-                cpp_srv.stop(0.2)
-            except BaseException as exc:
-                with err_lock:
-                    errors.append(f"{type(exc).__name__}: {exc}")
-
-        threads = [threading.Thread(target=_worker) for _ in range(3)]
-        for t in threads:
-            t.start()
-        for idx, t in enumerate(threads):
-            t.join(timeout=5.0)
-            if t.is_alive():
-                with err_lock:
-                    errors.append(f"worker thread {idx} timed out inside cpp_srv.stop()")
-        for msg in errors:
-            err_q.put(msg)
-    except BaseException as exc:
-        err_q.put(f"{type(exc).__name__}: {exc}")
-
-
 @_requires_native
 def test_native_cpp_concurrent_stop_safe() -> None:
     """Concurrent NativeEngineGrpcServer.stop() calls wait for Shutdown/Wait instead of racing teardown."""
-    ctx = multiprocessing.get_context("spawn")
-    err_q: multiprocessing.Queue[str] = ctx.Queue()
-    proc = ctx.Process(target=_concurrent_stop_child_main, args=(err_q,))
-    proc.start()
+    # Run inside a fresh subprocess via python -c so multiprocessing 'spawn' does not re-import
+    # this test module (which may sit outside sys.path when invoked via pytest) and so any crash /
+    # stderr is captured cleanly.
+    child_code = """
+import sys, threading
+from tensorrt_llm.executor.grpc.native_server import load_native_module
+
+mod = load_native_module()
+assert mod is not None, "load_native_module() returned None"
+cpp_srv = mod.NativeEngineGrpcServer("127.0.0.1:0", 4 * 1024 * 1024, "")
+barrier = threading.Barrier(3)
+errors = []
+err_lock = threading.Lock()
+
+def _worker():
     try:
-        proc.join(timeout=15.0)
-        if proc.is_alive():
-            proc.terminate()
-            proc.join(timeout=3.0)
-            if proc.is_alive():
-                proc.kill()
-                proc.join(timeout=2.0)
-            pytest.fail("Concurrent NativeEngineGrpcServer.stop() deadlocked in child process")
-        errors: list[str] = []
-        while not err_q.empty():
-            errors.append(err_q.get_nowait())
-        assert proc.exitcode == 0, (
-            f"Concurrent stop child exited with {proc.exitcode}; errors={errors}"
-        )
-        assert errors == []
-    finally:
-        if proc.is_alive():
-            proc.kill()
-            proc.join(timeout=2.0)
-        err_q.close()
+        barrier.wait(timeout=2.0)
+        cpp_srv.stop(0.2)
+    except BaseException as exc:
+        with err_lock:
+            errors.append(f"{type(exc).__name__}: {exc}")
+
+threads = [threading.Thread(target=_worker) for _ in range(3)]
+for t in threads:
+    t.start()
+for idx, t in enumerate(threads):
+    t.join(timeout=5.0)
+    if t.is_alive():
+        with err_lock:
+            errors.append(f"worker thread {idx} timed out inside cpp_srv.stop()")
+if errors:
+    print("; ".join(errors), file=sys.stderr)
+    sys.exit(2)
+"""
+    env = os.environ.copy()
+    proc = subprocess.run(
+        [sys.executable, "-c", child_code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Concurrent stop child exited with {proc.returncode}; "
+        f"stdout={proc.stdout!r}; stderr={proc.stderr!r}"
+    )
 
 
 @_requires_native
@@ -4041,5 +4069,237 @@ def test_native_cpp_fetch_blob_write_backpressure_and_cancel_unblocks() -> None:
             finally:
                 await sess_q.put(None)
                 sess_stream.cancel()
+
+    asyncio.run(_run())
+
+
+def test_native_bridge_set_health_state_forwards_executor_ok_and_legacy_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NativeEngineTransport.set_health_state forwards explicit executor_ok and tolerates 4-arg stubs."""
+
+    async def _run() -> None:
+        transport, fake_mod = _make_stub_transport(monkeypatch)
+        transport.set_health_state(
+            pb.control_pb2.HEALTH_STATE_NOT_SERVING,
+            message="gpu fault",
+            transfer_backend="nixl",
+            active_handoffs=2,
+            executor_ok=False,
+        )
+        transport.set_health_state(
+            pb.control_pb2.HEALTH_STATE_NOT_SERVING,
+            message="",
+            transfer_backend="nixl",
+            active_handoffs=1,
+        )
+        assert fake_mod.health_states == [
+            (pb.control_pb2.HEALTH_STATE_NOT_SERVING, "gpu fault", "nixl", 2),
+            (pb.control_pb2.HEALTH_STATE_NOT_SERVING, "", "nixl", 1),
+        ]
+        assert fake_mod.health_executor_ok == [False, None]
+
+        # Backward compatibility with 4-argument C++ / fake stubs that do not accept executor_ok.
+        legacy_calls: list[tuple[int, str, str, int]] = []
+
+        def _legacy_set_health_state(
+            health_state: int,
+            message: str = "",
+            transfer_backend: str = "",
+            active_handoffs: int = 0,
+        ) -> None:
+            legacy_calls.append((health_state, message, transfer_backend, active_handoffs))
+
+        monkeypatch.setattr(fake_mod, "set_health_state", _legacy_set_health_state)
+        transport.set_health_state(
+            pb.control_pb2.HEALTH_STATE_SERVING,
+            message="",
+            transfer_backend="nixl",
+            active_handoffs=0,
+            executor_ok=True,
+        )
+        assert legacy_calls == [(pb.control_pb2.HEALTH_STATE_SERVING, "", "nixl", 0)]
+
+    asyncio.run(_run())
+
+
+@_requires_native
+def test_native_cpp_warm_getload_rejects_malformed_request_with_invalid_argument() -> None:
+    """Warm C++ GetLoad fast path parses GetLoadRequest and returns INVALID_ARGUMENT on bad bytes."""
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        async with running_server_channel(
+            llm,
+            model="getload-malformed-test",
+            server_impl="cpp",
+            health_check_interval_s=1.0,
+            grace=1.0,
+        ) as (srv, ch):
+            assert srv.native_transport is not None
+            snap = pb.control_pb2.LoadInfo(sampled_at_unix_nanos=4242, inflight_handles=1)
+            srv.native_transport.set_load_snapshot(snap, _refresh_steady_ts=True)
+
+            ctl = grpc_stubs.ControlServiceStub(ch)
+            ok_resp = await asyncio.wait_for(
+                ctl.GetLoad(pb.control_pb2.GetLoadRequest()), timeout=3.0
+            )
+            assert ok_resp.sampled_at_unix_nanos == 4242
+
+            raw_call = ch.unary_unary(
+                "/trtllm.engine.v1.ControlService/GetLoad",
+                request_serializer=lambda b: b,
+                response_deserializer=lambda b: b,
+            )
+            with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                await asyncio.wait_for(raw_call(_BAD_PROTOBUF_BYTES), timeout=3.0)
+            assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+
+    asyncio.run(_run())
+
+
+@_requires_native
+def test_native_cpp_slow_consumer_abort_does_not_duplicate_rejected_frame_in_unsent() -> None:
+    """When send_session_message() returns False on slow-consumer abort, the frame is not duplicated in C++ unsent."""
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        async with running_server_channel(
+            llm,
+            model="slow-consumer-no-dup-test",
+            server_impl="cpp",
+            health_check_interval_s=1.0,
+            grace=1.0,
+            limits_overrides={
+                "merge_unconsumed_frames": 0,
+                "merge_unconsumed_bytes": 0,
+                "session_hard_unconsumed_bytes": 8 * 1024,
+                "session_stall_timeout_ms": 30_000,
+            },
+            channel_options=_TIGHT_HTTP2_CHANNEL_OPTIONS,
+        ) as (srv, ch):
+            stream, out_q, _ = await _open_native_session(
+                ch, frontend_label="slow-consumer-no-dup", timeout=5.0, rpc_timeout=30.0
+            )
+            cpp = _require_cpp(srv)
+            assert srv.native_transport is not None
+            stream_id = next(iter(srv.native_transport._session_streams))
+
+            payload_tokens = list(range(1024))
+            rejected_raw: bytes | None = None
+            for seq in range(1, 32):
+                raw = _serialize_frame_message(
+                    [wire_codec.FrameRow(handle=900 + seq, seq=0, tokens=payload_tokens)],
+                    frame_seq=seq,
+                    iter_first=seq,
+                )
+                if not cpp.send_session_message(stream_id, raw, True, False, False):
+                    rejected_raw = raw
+                    break
+
+            assert rejected_raw is not None, "Expected slow-consumer hard limit to reject frame"
+            drained = [bytes(x) for x in cpp.drain_unsent_session_messages(stream_id)]
+            assert rejected_raw not in drained
+            await out_q.put(None)
+            stream.cancel()
+
+    asyncio.run(_run())
+
+
+@_requires_native
+def test_native_cpp_peek_frame_seq_wire_last_value_wins() -> None:
+    """PeekFrameSeqWire scans full ServerMessage and Frame submessages with last-value-wins semantics."""
+    from tensorrt_llm.executor.grpc.native_server import load_native_module
+
+    mod = load_native_module()
+    assert mod is not None
+    peek = mod._peek_frame_seq_for_test
+
+    # Repeated frame_seq inside a single Frame submessage: last value wins.
+    frame_repeated_seq = (
+        _encode_varint((1 << 3) | 0)
+        + _encode_varint(11)
+        + _encode_varint((1 << 3) | 0)
+        + _encode_varint(42)
+    )
+    assert peek(_encode_len_delim(2, frame_repeated_seq)) == 42
+
+    # Split Frame submessages (field 2 repeated): later submessage overrides earlier frame_seq,
+    # while a trailing Frame submessage without field 1 preserves the merged frame_seq.
+    frame_only_seq_7 = _encode_varint((1 << 3) | 0) + _encode_varint(7)
+    frame_only_seq_99 = _encode_varint((1 << 3) | 0) + _encode_varint(99)
+    frame_only_n_rows = _encode_varint((4 << 3) | 0) + _encode_varint(1)
+    assert (
+        peek(_encode_len_delim(2, frame_only_seq_7) + _encode_len_delim(2, frame_only_seq_99)) == 99
+    )
+    assert (
+        peek(_encode_len_delim(2, frame_only_seq_99) + _encode_len_delim(2, frame_only_n_rows))
+        == 99
+    )
+
+    # Oneof last-field-wins: a later non-frame payload clears frame; a trailing frame restores it.
+    notice_bytes = pb.session_pb2.ServerMessage(
+        notice=pb.session_pb2.SessionNotice(kind=pb.session_pb2.SESSION_NOTICE_KIND_DRAINING)
+    ).SerializeToString()
+    assert peek(_encode_len_delim(2, frame_only_seq_99) + notice_bytes) is None
+    assert peek(notice_bytes + _encode_len_delim(2, frame_only_seq_7)) == 7
+
+    # Malformed trailing bytes must fail rather than returning early on the first field.
+    assert peek(_encode_len_delim(2, frame_only_seq_7) + b"\x08") is None
+
+
+@_requires_native
+def test_native_cpp_stop_unwinds_stalled_fetch_blob_server_stream_promptly() -> None:
+    """ServerStreamReactor cancels stalled FetchBlob writes via TryCancel() during stop()."""
+
+    async def _run() -> None:
+        chunk_bytes = 64 * 1024
+        total_bytes = 2 * 1024 * 1024
+        payload = bytes(range(256)) * (total_bytes // 256)
+        llm = FakeLLM()
+        srv = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            model="blob-stop-unwind-test",
+            server_impl="cpp",
+            blob_chunk_bytes=chunk_bytes,
+            health_check_interval_s=1.0,
+        )
+        await srv.start()
+        try:
+            cpp = _require_cpp(srv)
+            cpp._set_server_stream_max_outbox_bytes_for_test(128 * 1024)
+            async with grpc.aio.insecure_channel(
+                srv.address, options=list(_TIGHT_HTTP2_CHANNEL_OPTIONS)
+            ) as ch:
+                sess_stream, sess_q, sess_accepted = await _open_native_session(
+                    ch, frontend_label="blob-stop-unwind", timeout=5.0, rpc_timeout=30.0
+                )
+                sid = int(sess_accepted.accepted.session_id)
+                ref = srv.blob_store.put_blob(session_id=sid, data=payload)
+                blob = grpc_stubs.BlobServiceStub(ch)
+
+                # Start FetchBlob and stop reading after 1 chunk so StartWrite stalls in flow control.
+                fetch_stream = blob.FetchBlob(
+                    pb.control_pb2.FetchBlobRequest(session_id=sid, blob_id=ref.blob_id),
+                    timeout=30.0,
+                )
+                first = await asyncio.wait_for(fetch_stream.read(), timeout=5.0)
+                assert first != grpc.aio.EOF
+                await asyncio.sleep(0.05)
+
+                # Server stop() with a long grace deadline must unwind promptly via TryCancel()
+                # instead of hanging until the 10s shutdown deadline.
+                t0 = time.monotonic()
+                await asyncio.wait_for(srv.stop(grace=10.0), timeout=4.0)
+                elapsed = time.monotonic() - t0
+                assert elapsed < 3.5
+
+                await sess_q.put(None)
+                sess_stream.cancel()
+                fetch_stream.cancel()
+        finally:
+            await srv.stop(grace=0.5)
 
     asyncio.run(_run())

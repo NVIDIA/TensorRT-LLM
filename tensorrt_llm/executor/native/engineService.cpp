@@ -23,6 +23,7 @@
 #include "engine/v1/session.pb.h"
 #include "grpc/health/v1/health.pb.h"
 
+#include <grpc/slice.h>
 #include <grpcpp/generic/callback_generic_service.h>
 #include <grpcpp/security/server_credentials.h>
 #include <grpcpp/server.h>
@@ -40,6 +41,7 @@
 #endif // !defined(_WIN32)
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cctype>
@@ -97,24 +99,38 @@ constexpr size_t kResumeInboundBytes = kMaxInboundBytes / 2;
 constexpr size_t kServerStreamMaxOutboxBytes = 8ULL * 1024 * 1024;
 
 // Event kinds delivered to Python intake threads.
-#define ENGINE_SERVICE_EVENT_KINDS(X)                                                                                  \
-    X(kSessionOpened, "EVT_SESSION_OPENED", 1)                                                                         \
-    X(kSessionMessage, "EVT_SESSION_MESSAGE", 2)                                                                       \
-    X(kSessionClientEof, "EVT_SESSION_CLIENT_EOF", 3)                                                                  \
-    X(kSessionCancelled, "EVT_SESSION_CANCELLED", 4)                                                                   \
-    X(kUnaryCall, "EVT_UNARY_CALL", 5)                                                                                 \
-    X(kServerStreamOpen, "EVT_SERVER_STREAM_OPEN", 6)                                                                  \
-    X(kClientStreamMsg, "EVT_CLIENT_STREAM_MSG", 7)                                                                    \
-    X(kClientStreamEof, "EVT_CLIENT_STREAM_EOF", 8)                                                                    \
-    X(kCallCancelled, "EVT_CALL_CANCELLED", 9)                                                                         \
-    X(kSessionUnsentFrame, "EVT_SESSION_UNSENT_FRAME", 10)
-
 enum class EventKind : int
 {
-#define DEFINE_EVENT_KIND_ENUM(name, pyAttr, value) name = (value),
-    ENGINE_SERVICE_EVENT_KINDS(DEFINE_EVENT_KIND_ENUM)
-#undef DEFINE_EVENT_KIND_ENUM
+    kSessionOpened = 1,
+    kSessionMessage = 2,
+    kSessionClientEof = 3,
+    kSessionCancelled = 4,
+    kUnaryCall = 5,
+    kServerStreamOpen = 6,
+    kClientStreamMsg = 7,
+    kClientStreamEof = 8,
+    kCallCancelled = 9,
+    kSessionUnsentFrame = 10,
 };
+
+struct EventKindExport
+{
+    char const* pyAttr;
+    EventKind kind;
+};
+
+constexpr std::array<EventKindExport, 10> kEventKindExports = {{
+    {"EVT_SESSION_OPENED", EventKind::kSessionOpened},
+    {"EVT_SESSION_MESSAGE", EventKind::kSessionMessage},
+    {"EVT_SESSION_CLIENT_EOF", EventKind::kSessionClientEof},
+    {"EVT_SESSION_CANCELLED", EventKind::kSessionCancelled},
+    {"EVT_UNARY_CALL", EventKind::kUnaryCall},
+    {"EVT_SERVER_STREAM_OPEN", EventKind::kServerStreamOpen},
+    {"EVT_CLIENT_STREAM_MSG", EventKind::kClientStreamMsg},
+    {"EVT_CLIENT_STREAM_EOF", EventKind::kClientStreamEof},
+    {"EVT_CALL_CANCELLED", EventKind::kCallCancelled},
+    {"EVT_SESSION_UNSENT_FRAME", EventKind::kSessionUnsentFrame},
+}};
 
 // ---------------------------------------------------------------------------
 // Utility helpers (no GIL, pure C++)
@@ -173,8 +189,9 @@ ByteBuffer serializeToBuffer(MsgT const& msg)
         grpc::Slice emptySlice;
         return ByteBuffer(&emptySlice, 1);
     }
-    grpc::Slice slice(sz);
-    msg.SerializeWithCachedSizesToArray(const_cast<uint8_t*>(slice.begin()));
+    grpc_slice raw = grpc_slice_malloc(sz);
+    msg.SerializeWithCachedSizesToArray(GRPC_SLICE_START_PTR(raw));
+    grpc::Slice slice(raw, grpc::Slice::STEAL_REF);
     return ByteBuffer(&slice, 1);
 }
 
@@ -508,6 +525,8 @@ bool peekFrameSeqWire(std::string_view serialized, uint64_t* outSeq)
     auto const* data = reinterpret_cast<uint8_t const*>(serialized.data());
     size_t const size = serialized.size();
     size_t pos = 0;
+    bool hasFrame = false;
+    uint64_t seq = 0;
     while (pos < size)
     {
         uint32_t fieldNum = 0;
@@ -524,20 +543,40 @@ bool peekFrameSeqWire(std::string_view serialized, uint64_t* outSeq)
             {
                 return false;
             }
-            uint64_t seq = 0;
-            if (!scanSubmessageVarint(data, subBegin, subEnd, /*targetField=*/1U, &seq, nullptr, /*stopOnFirst=*/true))
+            uint64_t subSeq = 0;
+            bool subFound = false;
+            if (!scanSubmessageVarint(
+                    data, subBegin, subEnd, /*targetField=*/1U, &subSeq, &subFound, /*stopOnFirst=*/false))
             {
                 return false;
             }
-            *outSeq = seq;
-            return true;
+            if (!hasFrame)
+            {
+                hasFrame = true;
+                seq = subSeq;
+            }
+            else if (subFound)
+            {
+                seq = subSeq;
+            }
+            continue;
+        }
+        if ((fieldNum == 1 || fieldNum == 3 || fieldNum == 4 || fieldNum == 5 || fieldNum == 6) && wireType == 2)
+        {
+            hasFrame = false;
+            seq = 0;
         }
         if (!skipProtoField(data, size, &pos, wireType))
         {
             return false;
         }
     }
-    return false;
+    if (!hasFrame)
+    {
+        return false;
+    }
+    *outSeq = seq;
+    return true;
 }
 
 // Fast zero-allocation protobuf wire peek for ServerMessage.notice.kind == SESSION_NOTICE_KIND_ENGINE_DEAD.
@@ -2834,7 +2873,7 @@ public:
             size_t const unconsumedBytes
                 = mSlot->outboxBytes + mSlot->unackedBytes + mSlot->encodingBytes + item.byteSize;
             bool const shouldCoalesce = item.isFrame && !mSlot->outbox.empty() && mSlot->outbox.front().isFrame
-                && ((mSlot->mergeUnconsumedFrames > 0 && unconsumedFrames >= mSlot->mergeUnconsumedFrames)
+                && ((mSlot->mergeUnconsumedFrames > 0 && unconsumedFrames > mSlot->mergeUnconsumedFrames)
                     || (mSlot->mergeUnconsumedBytes > 0 && unconsumedBytes >= mSlot->mergeUnconsumedBytes));
 
             if (shouldCoalesce && coalesceBatch != nullptr)
@@ -3480,12 +3519,18 @@ public:
                     else
                     {
                         int st = mState->healthState;
-                        bool alive = (st != static_cast<int>(pb::HEALTH_STATE_DEAD));
+                        bool const alive = (st != static_cast<int>(pb::HEALTH_STATE_DEAD));
                         // Align with Python control_servicer.py: during graceful DRAINING
                         // (HEALTH_STATE_NOT_SERVING while executor is alive and healthy),
                         // executor_loop and transceiver remain ok=true; they are only unhealthy
                         // when engine is DEAD or explicitly reported unhealthy.
-                        bool executorOk = alive && mState->healthExecutorOk;
+                        bool const executorOk = alive && mState->healthExecutorOk;
+                        if (executorOk
+                            && (st == static_cast<int>(pb::HEALTH_STATE_UNSPECIFIED)
+                                || st == static_cast<int>(pb::HEALTH_STATE_STARTING)))
+                        {
+                            st = static_cast<int>(pb::HEALTH_STATE_SERVING);
+                        }
                         hresp.set_state(static_cast<pb::HealthState>(st));
                         hresp.set_active_handoffs(mState->activeHandoffs);
                         auto* c1 = hresp.add_checks();
@@ -3621,9 +3666,64 @@ public:
         : mState(std::move(state))
         , mMethod(std::move(method))
         , mMetadata(extractMetadata(ctx))
+        , mCtx(ctx)
     {
         ReactorHoldGuard guard(this);
         StartRead(&mReqBuf);
+    }
+
+    // Safely invoke TryCancel() on the gRPC ServerContext to unwind a flow-control-stalled
+    // StartWrite() (must only be called while holding a ReactorHoldGuard / mHolds).
+    // Holds mCancellingCount > 0 across ctx->TryCancel() so deferred Finish() cannot run
+    // (and gRPC cannot invoke OnDone() and destroy the CallbackServerContext) while
+    // TryCancel() is still in flight.
+    void tryCancelContext()
+    {
+        grpc::CallbackServerContext* ctx = nullptr;
+        {
+            std::lock_guard lock(mState->mutex);
+            if (!mFinished && mCtxAlive && mCtx != nullptr)
+            {
+                ctx = mCtx;
+                ++mCancellingCount;
+            }
+        }
+        if (ctx == nullptr)
+        {
+            return;
+        }
+
+        struct CancelGuard
+        {
+            ServerStreamReactor* self;
+
+            ~CancelGuard() noexcept
+            {
+                bool doFinish = false;
+                Status finishSt = Status::OK;
+                try
+                {
+                    {
+                        std::lock_guard lock(self->mState->mutex);
+                        if (self->mCancellingCount > 0)
+                        {
+                            --self->mCancellingCount;
+                        }
+                        self->tryClaimDeferredFinishLocked(&doFinish, &finishSt);
+                    }
+                    if (doFinish)
+                    {
+                        self->Finish(finishSt);
+                    }
+                }
+                catch (...)
+                {
+                    // Guard destructor must not throw while unwinding; swallow unexpected lock errors.
+                }
+            }
+        } cancelGuard{this};
+
+        ctx->TryCancel();
     }
 
     void OnReadDone(bool ok) override
@@ -3632,18 +3732,27 @@ public:
         if (!ok)
         {
             bool finishNow = false;
+            Status finishSt(StatusCode::CANCELLED, "stream read failed");
             {
                 std::lock_guard lock(mState->mutex);
                 mReading = false;
                 if (!mFinished)
                 {
-                    mFinished = true;
-                    finishNow = true;
+                    if (mCancellingCount == 0)
+                    {
+                        mFinished = true;
+                        finishNow = true;
+                    }
+                    else
+                    {
+                        mFinishPending = true;
+                        mFinishStatus = finishSt;
+                    }
                 }
             }
             if (finishNow)
             {
-                Finish(Status(StatusCode::CANCELLED, "stream read failed"));
+                Finish(finishSt);
             }
             return;
         }
@@ -3711,26 +3820,43 @@ public:
         return true;
     }
 
-    void requestFinishLocked(Status status, bool* shouldFinish)
+    void requestFinishLocked(Status status, bool* shouldFinish, bool* shouldCancelCtx = nullptr)
     {
         *shouldFinish = false;
+        if (shouldCancelCtx != nullptr)
+        {
+            *shouldCancelCtx = false;
+        }
         if (mFinished)
         {
             return;
         }
+        bool const hasPriorNonOk = mFinishPending && !mFinishStatus.ok();
+        if (!hasPriorNonOk || !status.ok())
+        {
+            mFinishStatus = std::move(status);
+        }
         mFinishPending = true;
-        mFinishStatus = std::move(status);
         if (!mFinishStatus.ok())
         {
             // Non-OK aborts/shutdown must not drain stale queued chunks before delivering error.
             mOutbox.clear();
             mOutboxBytes = 0;
         }
-        if (!mWriting)
+        if (!mReading && !mWriting)
         {
-            mFinished = true;
+            if (mCancellingCount == 0)
+            {
+                mFinished = true;
+                addHold();
+                *shouldFinish = true;
+            }
+        }
+        else if (!mFinishStatus.ok() && shouldCancelCtx != nullptr && !mCancelRequested && mCtxAlive && mCtx != nullptr)
+        {
+            mCancelRequested = true;
             addHold();
-            *shouldFinish = true;
+            *shouldCancelCtx = true;
         }
     }
 
@@ -3762,11 +3888,12 @@ public:
                 notifyWriteWaiters = true;
                 if (!mFinished)
                 {
-                    mFinished = true;
-                    doFinish = true;
-                    finishSt = (mFinishPending && !mFinishStatus.ok())
-                        ? mFinishStatus
-                        : Status(StatusCode::CANCELLED, "stream write failed");
+                    if (!mFinishPending || mFinishStatus.ok())
+                    {
+                        mFinishPending = true;
+                        mFinishStatus = Status(StatusCode::CANCELLED, "stream write failed");
+                    }
+                    tryClaimDeferredFinishLocked(&doFinish, &finishSt);
                 }
             }
             else if (mFinishPending && !mFinishStatus.ok())
@@ -3774,12 +3901,7 @@ public:
                 mOutbox.clear();
                 mOutboxBytes = 0;
                 notifyWriteWaiters = true;
-                if (!mFinished)
-                {
-                    mFinished = true;
-                    doFinish = true;
-                    finishSt = mFinishStatus;
-                }
+                tryClaimDeferredFinishLocked(&doFinish, &finishSt);
             }
             else if (!mOutbox.empty())
             {
@@ -3795,9 +3917,7 @@ public:
             else if (mFinishPending && !mFinished)
             {
                 notifyWriteWaiters = true;
-                mFinished = true;
-                doFinish = true;
-                finishSt = mFinishStatus;
+                tryClaimDeferredFinishLocked(&doFinish, &finishSt);
             }
             else
             {
@@ -3822,6 +3942,7 @@ public:
     {
         ReactorHoldGuard guard(this);
         bool doFinish = false;
+        Status finishSt(StatusCode::CANCELLED, "stream cancelled");
         {
             std::lock_guard lock(mState->mutex);
             mCancelled = true;
@@ -3835,17 +3956,21 @@ public:
                 ev.method = mMethod;
                 pushControlEventLocked(*mState, std::move(ev));
             }
-            if (!mReading && !mWriting && !mFinished)
+            if (!mReading && !mFinished)
             {
-                mFinished = true;
-                doFinish = true;
+                if (!mFinishPending || mFinishStatus.ok())
+                {
+                    mFinishPending = true;
+                    mFinishStatus = finishSt;
+                }
+                tryClaimDeferredFinishLocked(&doFinish, &finishSt);
             }
         }
         mState->serverStreamWriteCv.notify_all();
         mState->controlCv.notify_one();
         if (doFinish)
         {
-            Finish(Status(StatusCode::CANCELLED, "stream cancelled"));
+            Finish(finishSt);
         }
     }
 
@@ -3853,6 +3978,8 @@ public:
     {
         {
             std::lock_guard lock(mState->mutex);
+            mCtxAlive = false;
+            mCtx = nullptr;
             mOutbox.clear();
             mOutboxBytes = 0;
             mInflightWriteBytes = 0;
@@ -3866,9 +3993,23 @@ public:
     }
 
 private:
+    void tryClaimDeferredFinishLocked(bool* doFinish, Status* finishSt)
+    {
+        if (!mFinished && mFinishPending && !mReading && !mWriting && mCancellingCount == 0)
+        {
+            mFinished = true;
+            *doFinish = true;
+            *finishSt = mFinishStatus;
+        }
+    }
+
     std::shared_ptr<SharedState> mState;
     std::string mMethod;
     std::vector<std::pair<std::string, std::string>> mMetadata;
+    grpc::CallbackServerContext* mCtx = nullptr;
+    bool mCtxAlive = true;
+    uint32_t mCancellingCount = 0;
+    bool mCancelRequested = false;
     uint64_t mCallId = 0;
     bool mReading = true;
     bool mRegistered = false;
@@ -4356,8 +4497,13 @@ public:
                 if (!snap.empty() && updatedNs > 0 && currentNs >= updatedNs && (currentNs - updatedNs) < 2000000000ULL)
                 {
                     return new ImmediateUnaryReactor(
-                        [snap = std::move(snap)](ByteBuffer const&, ByteBuffer* respBuf) -> Status
+                        [snap = std::move(snap)](ByteBuffer const& reqBuf, ByteBuffer* respBuf) -> Status
                         {
+                            pb::GetLoadRequest req;
+                            if (!parseFromBuffer(reqBuf, &req))
+                            {
+                                return Status(StatusCode::INVALID_ARGUMENT, "invalid GetLoadRequest");
+                            }
                             *respBuf = toBuffer(snap);
                             return Status::OK;
                         });
@@ -4525,11 +4671,35 @@ public:
             }
             else if (healthState == static_cast<int>(pb::HEALTH_STATE_NOT_SERVING))
             {
-                // During normal graceful drain (NOT_SERVING with empty/draining message),
-                // executor_loop and transceiver remain healthy; only mark unhealthy when an
-                // explicit unhealthy error message is supplied.
-                mState->healthExecutorOk = (message.find("unhealthy") == std::string::npos
-                    && message.find("dead") == std::string::npos && message.find("fatal") == std::string::npos);
+                // When callers omit executor_ok, treat empty or explicit drain/shutdown messages
+                // as healthy draining and default any other non-empty NOT_SERVING message to unhealthy.
+                auto containsLower = [](std::string_view text, std::string_view needle)
+                {
+                    if (needle.empty() || text.size() < needle.size())
+                    {
+                        return false;
+                    }
+                    for (size_t i = 0; i + needle.size() <= text.size(); ++i)
+                    {
+                        bool match = true;
+                        for (size_t j = 0; j < needle.size(); ++j)
+                        {
+                            if (std::tolower(static_cast<unsigned char>(text[i + j]))
+                                != static_cast<unsigned char>(needle[j]))
+                            {
+                                match = false;
+                                break;
+                            }
+                        }
+                        if (match)
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                mState->healthExecutorOk
+                    = message.empty() || containsLower(message, "drain") || containsLower(message, "shut");
             }
             if (!transferBackend.empty())
             {
@@ -4868,18 +5038,27 @@ public:
             }
             OutboundSessionMsg msg;
             msg.byteSize = copy.size();
+            bool const msgNonEmpty = !copy.empty();
             msg.serialized = std::move(copy);
             msg.isFrame = isFrame;
             msg.isEngineDead = effectiveEngineDead;
             msg.frameSeq = peekedSeq;
+            size_t const unsentSizeBefore = slot->unsentMessages.size();
             slot->outboxBytes += msg.byteSize;
             slot->outbox.push_back(std::move(msg));
             reactor = slot->reactor;
             reactor->prepareNextLocked(&action);
             if (slot->closing)
             {
-                // Slow-consumer backpressure aborted this session on this enqueue:
-                // return false so Python stops enqueuing immediately and runs non-OK cleanup.
+                // Slow-consumer backpressure aborted this session on this enqueue: return false so
+                // Python stops enqueuing immediately and retains ownership of this failed frame.
+                // Remove the current frame from unsentMessages if stashUnsentOutboxLocked() just
+                // appended it so Python does not receive it twice via send_session_message()==False
+                // and drain_unsent_session_messages().
+                if (isFrame && msgNonEmpty && slot->unsentMessages.size() > unsentSizeBefore)
+                {
+                    slot->unsentMessages.pop_back();
+                }
                 accepted = false;
             }
             if (action.needsReactorCall())
@@ -5026,6 +5205,7 @@ public:
         ServerStreamReactor* sstream = nullptr;
         bool finishCstreamNow = false;
         bool finishSstream = false;
+        bool cancelSstreamCtx = false;
         Status st(static_cast<StatusCode>(grpcCode), message);
         {
             std::lock_guard lock(mState->mutex);
@@ -5050,7 +5230,7 @@ public:
             else if (auto sit = mState->serverStreams.find(callId); sit != mState->serverStreams.end())
             {
                 sstream = sit->second;
-                sstream->requestFinishLocked(st, &finishSstream);
+                sstream->requestFinishLocked(st, &finishSstream, &cancelSstreamCtx);
             }
         }
         if (sstream != nullptr)
@@ -5070,6 +5250,11 @@ public:
         else if (sstream != nullptr && finishSstream)
         {
             sstream->finishNow(st);
+            sstream->removeHold();
+        }
+        else if (sstream != nullptr && cancelSstreamCtx)
+        {
+            sstream->tryCancelContext();
             sstream->removeHold();
         }
     }
@@ -5120,6 +5305,7 @@ public:
         nb::gil_scoped_release release;
         ServerStreamReactor* reactor = nullptr;
         bool shouldFinish = false;
+        bool shouldCancelCtx = false;
         Status st = (grpcCode == 0) ? Status::OK : Status(static_cast<StatusCode>(grpcCode), message);
         {
             std::lock_guard lock(mState->mutex);
@@ -5129,12 +5315,17 @@ public:
                 return;
             }
             reactor = it->second;
-            reactor->requestFinishLocked(st, &shouldFinish);
+            reactor->requestFinishLocked(st, &shouldFinish, &shouldCancelCtx);
         }
         mState->serverStreamWriteCv.notify_all();
         if (shouldFinish && reactor != nullptr)
         {
             reactor->finishNow(st);
+            reactor->removeHold();
+        }
+        else if (shouldCancelCtx && reactor != nullptr)
+        {
+            reactor->tryCancelContext();
             reactor->removeHold();
         }
     }
@@ -5183,6 +5374,7 @@ public:
         std::vector<UnaryCallReactor*> unariesToFail;
         std::vector<ClientStreamReactor*> cstreamsToFinish;
         std::vector<std::pair<ServerStreamReactor*, Status>> sstreamsToFinish;
+        std::vector<ServerStreamReactor*> sstreamsToCancel;
         std::vector<SessionReactor*> pausedSessionsToRelease;
         std::vector<std::shared_ptr<SessionSlot>> sessionSnapshot;
         std::vector<SessionReactor*> sessionsToWrite;
@@ -5227,10 +5419,15 @@ public:
             for (auto& [id, r] : mState->serverStreams)
             {
                 bool fin = false;
-                r->requestFinishLocked(shutdownStatus, &fin);
+                bool cancelCtx = false;
+                r->requestFinishLocked(shutdownStatus, &fin, &cancelCtx);
                 if (fin)
                 {
                     sstreamsToFinish.emplace_back(r, shutdownStatus);
+                }
+                else if (cancelCtx)
+                {
+                    sstreamsToCancel.push_back(r);
                 }
             }
             // Snapshot session shared_ptrs under mState->mutex ONLY, then release mState->mutex
@@ -5317,6 +5514,11 @@ public:
             r->finishNow(st);
             r->removeHold();
         }
+        for (auto* r : sstreamsToCancel)
+        {
+            r->tryCancelContext();
+            r->removeHold();
+        }
         for (auto& [r, batch] : sessionsToCoalesce)
         {
             r->runCoalescedWrite(std::move(batch));
@@ -5392,10 +5594,23 @@ private:
 
 void initBindings(nb::module_& m)
 {
-#define EXPORT_EVENT_KIND_ATTR(name, pyAttr, value) m.attr(pyAttr) = static_cast<int>(EventKind::name);
-    ENGINE_SERVICE_EVENT_KINDS(EXPORT_EVENT_KIND_ATTR)
-#undef EXPORT_EVENT_KIND_ATTR
-#undef ENGINE_SERVICE_EVENT_KINDS
+    for (auto const& entry : kEventKindExports)
+    {
+        m.attr(entry.pyAttr) = static_cast<int>(entry.kind);
+    }
+
+    m.def(
+        "_peek_frame_seq_for_test",
+        [](nb::bytes const& raw) -> nb::object
+        {
+            uint64_t seq = 0;
+            if (!peekFrameSeqWire(std::string_view(raw.c_str(), raw.size()), &seq))
+            {
+                return nb::none();
+            }
+            return nb::int_(seq);
+        },
+        nb::arg("raw"), "Test helper exposing the zero-allocation ServerMessage.frame.frame_seq wire peeker.");
 
     m.def(
         "_peek_client_consumed_frame_seq_for_test",
