@@ -988,7 +988,7 @@ class ModelEngine:
                 if layer is not None:
                     layer.validate_breakable_cuda_graph()
 
-        if keeps_text_prefill_body(self.model, self.llm_args.disable_mm_encoder):
+        if keeps_text_prefill_body(self.model):
             return
         decoder_model = getattr(self.model, "llm", None)
         if (

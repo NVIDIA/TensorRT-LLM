@@ -325,11 +325,12 @@ A V2 worker, with or without a local encoder, accepts attached embeddings only
 if its model declares `support_mm_disagg`.
 The Qwen composites encode their own media and reject attached embeddings during
 prefill. M-RoPE positions alone require no encoder. Generation-only requests
-skip encoder checks. Admission reads `disable_mm_encoder` from the model's
-`ModelConfig`. The LLM arguments set it on every worker but the encoder worker
-when `TLLM_MULTIMODAL_DISAGGREGATED=1`. A text-only target sets it on its own
-`model_config` as the last step of its construction, so a target that refuses
-there leaves the user's setting to the built-in fallback.
+skip encoder checks. Once the model is built, admission, item scheduling, the
+encoder memory profile and the breakable prefill body read `disable_mm_encoder`
+from the model's `ModelConfig`. The LLM arguments set it on every worker but
+the encoder worker when `TLLM_MULTIMODAL_DISAGGREGATED=1`. A text-only target
+sets it on its own `model_config` as the last step of its construction, so a
+target that refuses there leaves the user's setting to the built-in fallback.
 
 | Media architecture | Composite | Existing encoder | Text-only targets |
 | --- | --- | --- | --- |

@@ -701,7 +701,7 @@ class DecoderRunner(ScheduledModelRunner):
 
         prepare_inputs = input_buffers = None
         if isinstance(self._model, MultimodalModelMixin) and not keeps_text_prefill_body(
-            self._model, self._model.model_config.disable_mm_encoder
+            self._model
         ):
             # Fused embeddings are new tensors every step, so replay must refresh them.
             decoder_model = self._model.language_model

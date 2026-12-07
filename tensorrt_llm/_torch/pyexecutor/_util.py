@@ -98,7 +98,7 @@ from .dwdp import DwdpManager
 from .engine.lora import make_lora_model_config
 from .engine.multimodal import (_mm_dummy_data, _mm_max_tokens_per_item,
                                 _set_mm_encoder_capacity, is_multimodal,
-                                use_mrope)
+                                mm_encoder_disabled, use_mrope)
 from .engine.runners.common import get_speculative_model
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
@@ -1977,8 +1977,8 @@ class KvCacheCreator:
         if explicit:
             if _active_encoder_layout(model) is None:
                 return None
-        elif self._llm_args.disable_mm_encoder or (hasattr(
-                model, "mm_encoder") and model.mm_encoder is None):
+        elif mm_encoder_disabled(model) or (hasattr(model, "mm_encoder")
+                                            and model.mm_encoder is None):
             return None
 
         input_processor = self._model_engine.input_processor
