@@ -24,6 +24,7 @@ import os
 import sys
 from collections.abc import Callable, Mapping, Sequence, Sized
 from pathlib import Path
+from typing import SupportsIndex, SupportsInt
 from urllib.parse import urlparse
 
 from google.protobuf.message import DecodeError as ProtoDecodeError
@@ -157,8 +158,11 @@ _DEFAULT_MM_IO_KEYS: tuple[tuple[int, str, int], ...] = (
 )
 
 
+_INT_LIKE_TYPES = (int, float, str, SupportsInt, SupportsIndex)
+
+
 def _positive_int(value: object, default: int = 0) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+    if isinstance(value, bool) or not isinstance(value, _INT_LIKE_TYPES):
         return default
     try:
         n = int(value)
@@ -168,7 +172,7 @@ def _positive_int(value: object, default: int = 0) -> int:
 
 
 def _nonneg_int(value: object, default: int = 0) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+    if isinstance(value, bool) or not isinstance(value, _INT_LIKE_TYPES):
         return default
     try:
         n = int(value)
@@ -178,7 +182,7 @@ def _nonneg_int(value: object, default: int = 0) -> int:
 
 
 def _int_or_none(value: object) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+    if isinstance(value, bool) or not isinstance(value, _INT_LIKE_TYPES):
         return None
     try:
         return int(value)
@@ -616,7 +620,7 @@ def _probe_max_seq_len_from_obj_or_dict(
     candidates: list[object] = [root]
     is_mapping = isinstance(root, Mapping)
     for sub_name in sub_keys:
-        sub = root.get(sub_name) if is_mapping else getattr(root, sub_name, None)
+        sub = root.get(sub_name) if isinstance(root, Mapping) else getattr(root, sub_name, None)
         if sub is not None:
             candidates.append(sub)
     for cfg_obj in candidates:
@@ -2717,6 +2721,10 @@ def validate_request(
     _cached_handoff: ProtoMessage | None = None
     _handoff_parse_exc: Exception | None = None
 
+    cap_disagg_limit = (
+        int(capabilities.disagg.max_handoff_bytes) if capabilities.HasField("disagg") else 0
+    )
+
     def _get_parsed_handoff() -> tuple[ProtoMessage | None, Exception | None]:
         nonlocal _handoff_parsed, _cached_handoff, _handoff_parse_exc
         if not _handoff_parsed:
@@ -2726,6 +2734,8 @@ def validate_request(
                 and req.disagg.HasField("handoff")
                 and req.disagg.handoff.handoff_bytes
             ):
+                if cap_disagg_limit > 0 and req.disagg.handoff.ByteSize() > cap_disagg_limit:
+                    return None, None
                 ho = pb.disagg_pb2.KvHandoff()
                 try:
                     ho.ParseFromString(req.disagg.handoff.handoff_bytes)

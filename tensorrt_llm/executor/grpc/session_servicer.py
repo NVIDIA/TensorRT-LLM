@@ -33,7 +33,7 @@ import sys
 import time
 from collections import deque
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Mapping, Sequence
-from typing import Protocol
+from typing import Protocol, SupportsIndex, SupportsInt
 
 import grpc
 from google.protobuf.message import Message as ProtoMessage
@@ -801,8 +801,18 @@ def _build_preprocessed_multimodal_params(
             hashes.append(_hash_bytes_to_int32_list(raw_bytes))
             raw_pos = item.get("position", 0)
             raw_len = item.get("length", 0)
-            pos_val = int(raw_pos) if isinstance(raw_pos, (int, float, str)) else 0
-            len_val = int(raw_len) if isinstance(raw_len, (int, float, str)) else 0
+            pos_val = (
+                int(raw_pos)
+                if isinstance(raw_pos, (int, float, str, SupportsInt, SupportsIndex))
+                and not isinstance(raw_pos, bool)
+                else 0
+            )
+            len_val = (
+                int(raw_len)
+                if isinstance(raw_len, (int, float, str, SupportsInt, SupportsIndex))
+                and not isinstance(raw_len, bool)
+                else 0
+            )
             positions.append(pos_val)
             lengths.append(len_val)
             u_val = item.get("uuid")

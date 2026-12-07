@@ -15,6 +15,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping
+from typing import SupportsFloat, SupportsIndex, SupportsInt
 
 import grpc
 from google.protobuf.message import Message as ProtoMessage
@@ -232,11 +233,15 @@ def _first_present(mapping: Mapping[str, object], *keys: str) -> object | None:
     return None
 
 
+_INT_LIKE_TYPES = (int, float, str, SupportsInt, SupportsIndex)
+_FLOAT_LIKE_TYPES = (int, float, str, SupportsFloat, SupportsIndex)
+
+
 def _get_int(mapping: Mapping[str, object], *keys: str, default: int = 0) -> int:
     val = _first_present(mapping, *keys)
     if val is None or isinstance(val, bool):
         return int(val) if isinstance(val, bool) else default
-    if isinstance(val, (int, float, str)):
+    if isinstance(val, _INT_LIKE_TYPES):
         return int(val)
     return default
 
@@ -245,7 +250,7 @@ def _get_float(mapping: Mapping[str, object], *keys: str, default: float = 0.0) 
     val = _first_present(mapping, *keys)
     if val is None:
         return default
-    if isinstance(val, (int, float, str)):
+    if isinstance(val, _FLOAT_LIKE_TYPES):
         return float(val)
     return default
 
@@ -954,18 +959,16 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
 
             caps = self._session.capabilities
             max_beam_width = int(caps.beam.max_beam_width) if caps.HasField("beam") else 1
-            probe_kwargs: dict[str, object] = (
-                {
-                    "max_tokens": 1,
-                    "use_beam_search": True,
-                    "best_of": max_beam_width,
-                    "n": 1,
-                }
-                if max_beam_width > 1
-                else {"max_tokens": 1, "temperature": 0.0}
-            )
             try:
-                sp = _try_make_native_sampling_params(**probe_kwargs)
+                if max_beam_width > 1:
+                    sp = _try_make_native_sampling_params(
+                        max_tokens=1,
+                        use_beam_search=True,
+                        best_of=max_beam_width,
+                        n=1,
+                    )
+                else:
+                    sp = _try_make_native_sampling_params(max_tokens=1, temperature=0.0)
             except Exception:
                 if max_beam_width > 1:
                     sp = MappedSamplingParams(
@@ -1042,8 +1045,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         raw_sampled_at = _first_present(snapshot, "timestampUnixNanos", "sampled_at_unix_nanos")
         sampled_at = (
             int(raw_sampled_at)
-            if isinstance(raw_sampled_at, (int, float, str))
-            and not isinstance(raw_sampled_at, bool)
+            if isinstance(raw_sampled_at, _INT_LIKE_TYPES) and not isinstance(raw_sampled_at, bool)
             else 0
         )
 
@@ -1060,7 +1062,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         top_running = _first_present(snapshot, "runningRequests", "running_requests")
         if (
             top_running is not None
-            and isinstance(top_running, (int, float, str))
+            and isinstance(top_running, _INT_LIKE_TYPES)
             and not isinstance(top_running, bool)
         ):
             running = int(top_running)
@@ -1072,7 +1074,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 running = sum(
                     int(v)
                     for v in rank_running_vals
-                    if isinstance(v, (int, float, str)) and not isinstance(v, bool)
+                    if isinstance(v, _INT_LIKE_TYPES) and not isinstance(v, bool)
                 )
             else:
                 running = inflight
@@ -1120,7 +1122,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 raw_rk_ts = _first_present(rk, "timestampUnixNanos", "sampled_at_unix_nanos")
                 rk_ts = (
                     int(raw_rk_ts)
-                    if isinstance(raw_rk_ts, (int, float, str)) and not isinstance(raw_rk_ts, bool)
+                    if isinstance(raw_rk_ts, _INT_LIKE_TYPES) and not isinstance(raw_rk_ts, bool)
                     else sampled_at
                 )
                 rk_msg = load.per_dp_rank.add(

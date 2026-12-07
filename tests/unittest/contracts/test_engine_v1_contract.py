@@ -1127,6 +1127,22 @@ def test_shm_default_prefix_enforcement_and_sanitized_errors(
             wc._shm_path_for_name(bad_name)
         if bad_name:
             assert bad_name not in str(exc_info.value)
+            assert bad_name.lstrip("/") not in str(exc_info.value)
+
+        bad_loc = pb.common_pb2.ShmLocation(name=bad_name, offset=0, size=4)
+        with pytest.raises(ValueError, match="invalid shared memory segment name") as exc_read_bad:
+            wc.read_shm_bytes(bad_loc, max_bytes=1024)
+        if bad_name:
+            assert bad_name not in str(exc_read_bad.value)
+            assert bad_name.lstrip("/") not in str(exc_read_bad.value)
+
+        with pytest.raises(
+            ValueError, match="invalid shared memory segment name"
+        ) as exc_unlink_bad:
+            wc.unlink_shm(bad_loc)
+        if bad_name:
+            assert bad_name not in str(exc_unlink_bad.value)
+            assert bad_name.lstrip("/") not in str(exc_unlink_bad.value)
 
     # Custom prefix segments are rejected under default required_prefix and accepted when explicit.
     custom_loc = wc.write_shm_bytes(b"custom-payload", prefix="trtllm_test_custom_")
@@ -1134,9 +1150,11 @@ def test_shm_default_prefix_enforcement_and_sanitized_errors(
         with pytest.raises(ValueError, match="invalid shared memory segment name") as exc_read:
             wc.read_shm_bytes(custom_loc)
         assert custom_loc.name not in str(exc_read.value)
+        assert custom_loc.name.lstrip("/") not in str(exc_read.value)
         with pytest.raises(ValueError, match="invalid shared memory segment name") as exc_unlink:
             wc.unlink_shm(custom_loc)
         assert custom_loc.name not in str(exc_unlink.value)
+        assert custom_loc.name.lstrip("/") not in str(exc_unlink.value)
         assert (
             wc.read_shm_bytes(custom_loc, required_prefix="trtllm_test_custom_")
             == b"custom-payload"
@@ -1148,15 +1166,20 @@ def test_shm_default_prefix_enforcement_and_sanitized_errors(
     payload = b"0123456789abcdef"  # 16 bytes
     loc = wc.write_shm_bytes(payload)
     try:
+        # Exact max_bytes boundary succeeds.
+        assert wc.read_shm_bytes(loc, max_bytes=16) == payload
+
         with pytest.raises(ValueError, match="exceeds max_bytes limit") as exc_cap:
             wc.read_shm_bytes(loc, max_bytes=8)
         assert loc.name not in str(exc_cap.value)
+        assert loc.name.lstrip("/") not in str(exc_cap.value)
 
         oob_loc = pb.common_pb2.ShmLocation(name=loc.name, offset=0, size=100)
         with pytest.raises(ValueError, match="exceeds segment bounds") as exc_oob:
             wc.read_shm_bytes(oob_loc, max_bytes=1024)
         assert "16" not in str(exc_oob.value)
         assert loc.name not in str(exc_oob.value)
+        assert loc.name.lstrip("/") not in str(exc_oob.value)
 
         real_fstat = os.fstat
         fake_uid = os.getuid() + 12345
@@ -1171,6 +1194,7 @@ def test_shm_default_prefix_enforcement_and_sanitized_errors(
         assert str(fake_uid) not in str(exc_uid.value)
         assert str(os.getuid()) not in str(exc_uid.value)
         assert loc.name not in str(exc_uid.value)
+        assert loc.name.lstrip("/") not in str(exc_uid.value)
         monkeypatch.undo()
         monkeypatch.setattr(wc, "_shm_root_dir", lambda: tmp_path)
 
@@ -1184,7 +1208,9 @@ def test_shm_default_prefix_enforcement_and_sanitized_errors(
         with pytest.raises(PermissionError, match="owned by another user") as exc_ul_uid:
             wc.unlink_shm(loc)
         assert str(fake_uid) not in str(exc_ul_uid.value)
+        assert str(os.getuid()) not in str(exc_ul_uid.value)
         assert loc.name not in str(exc_ul_uid.value)
+        assert loc.name.lstrip("/") not in str(exc_ul_uid.value)
         monkeypatch.undo()
         monkeypatch.setattr(wc, "_shm_root_dir", lambda: tmp_path)
     finally:
@@ -1194,6 +1220,7 @@ def test_shm_default_prefix_enforcement_and_sanitized_errors(
     with pytest.raises(ValueError, match="unavailable") as exc_missing:
         wc.read_shm_bytes(loc)
     assert loc.name not in str(exc_missing.value)
+    assert loc.name.lstrip("/") not in str(exc_missing.value)
     assert str(tmp_path) not in str(exc_missing.value)
 
 

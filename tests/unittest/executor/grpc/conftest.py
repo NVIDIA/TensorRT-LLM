@@ -815,16 +815,17 @@ async def running_server(
     """Start an EngineGrpcServer, yield it, and guarantee stop() on exit."""
     from tensorrt_llm.executor.grpc import EngineGrpcServer
 
-    server = EngineGrpcServer(
+    server_ctor: Callable[..., EngineGrpcServer] = EngineGrpcServer
+    server = server_ctor(
         host,
         port,
         llm,
         model,
         health_check_interval_s=health_check_interval_s,
-        **server_kwargs,  # type: ignore[arg-type]
+        **server_kwargs,
     )
-    await server.start()
     try:
+        await server.start()
         yield server
     finally:
         if grace is not None:
@@ -844,7 +845,10 @@ async def running_server_channel(
     """Start an EngineGrpcServer and yield ``(server, channel)`` with clean teardown."""
     import grpc
 
-    async with running_server(llm, model, **kwargs) as server:  # type: ignore[arg-type]
+    server_cm: Callable[..., contextlib.AbstractAsyncContextManager[EngineGrpcServer]] = (
+        running_server
+    )
+    async with server_cm(llm, model, **kwargs) as server:
         options = list(channel_options) if channel_options is not None else None
         async with grpc.aio.insecure_channel(server.address, options=options) as ch:
             yield server, ch

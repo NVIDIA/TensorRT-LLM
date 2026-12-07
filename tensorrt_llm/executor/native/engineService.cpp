@@ -2721,13 +2721,25 @@ public:
     };
 
     // Execute an OutboundAction AFTER releasing mSlot->mu (and without holding mState->mutex).
-    // If releaseHold is true, releases the reactor hold previously acquired by the caller while
-    // holding mSlot->mu (when action.needsReactorCall() was true).
+    // Caller MUST already hold a reactor hold (via ReactorHoldGuard or addHold() acquired under
+    // mSlot->mu when action.needsReactorCall() was true); never call this on an unheld reactor.
     void executeOutboundAction(OutboundAction&& action, bool releaseHold)
     {
+        struct ReleaseHoldGuard
+        {
+            RefCountedReactor* reactor;
+
+            ~ReleaseHoldGuard() noexcept
+            {
+                if (reactor != nullptr)
+                {
+                    reactor->removeHold();
+                }
+            }
+        } holdGuard{releaseHold ? this : nullptr};
+
         emitSessionEvents(*mState, action.pendingEvents);
         bool const hasCoalesce = !action.coalesceBatch.items.empty();
-        bool const hadReactorCall = action.doWrite || action.doFinish || action.doCancelCtx || hasCoalesce;
         if (action.doCancelCtx)
         {
             tryCancelContext();
@@ -2743,10 +2755,6 @@ public:
         else if (action.doFinish)
         {
             Finish(std::move(action.finishStatus));
-        }
-        if (releaseHold && hadReactorCall)
-        {
-            removeHold();
         }
     }
 
@@ -4771,7 +4779,11 @@ public:
                 reactor->addHold();
             }
         }
-        reactor->executeOutboundAction(std::move(action), /*releaseHold=*/true);
+        emitSessionEvents(*mState, action.pendingEvents);
+        if (action.needsReactorCall())
+        {
+            reactor->executeOutboundAction(std::move(action), /*releaseHold=*/true);
+        }
         return accepted;
     }
 
@@ -4817,7 +4829,11 @@ public:
                 reactor->addHold();
             }
         }
-        reactor->executeOutboundAction(std::move(action), /*releaseHold=*/true);
+        emitSessionEvents(*mState, action.pendingEvents);
+        if (action.needsReactorCall())
+        {
+            reactor->executeOutboundAction(std::move(action), /*releaseHold=*/true);
+        }
     }
 
     nb::list drainUnsentSessionMessages(uint64_t streamId)

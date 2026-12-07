@@ -772,10 +772,10 @@ class NativeEngineTransport:
         method: str,
         rpc_kind: str,
         ctx: _NativeServicerContext,
-        coro: Awaitable[ProtoMessage],
+        invoke: Callable[[], Awaitable[ProtoMessage]],
     ) -> None:
         try:
-            resp = await coro
+            resp = await invoke()
             cpp = self._cpp
             if cpp is None:
                 return
@@ -1117,7 +1117,7 @@ class NativeEngineTransport:
         if req is None:
             return
         ctx = _NativeServicerContext(metadata)
-        await self._finish_unary_reply(call_id, method, "unary", ctx, handler(req, ctx))
+        await self._finish_unary_reply(call_id, method, "unary", ctx, lambda: handler(req, ctx))
 
     async def _run_server_stream(
         self,
@@ -1201,7 +1201,7 @@ class NativeEngineTransport:
                 return
             _, handler = spec
             await self._finish_unary_reply(
-                call_id, method, "client-stream", ctx, handler(q_iter, ctx)
+                call_id, method, "client-stream", ctx, lambda: handler(q_iter, ctx)
             )
         finally:
             q_iter.close_threadsafe()

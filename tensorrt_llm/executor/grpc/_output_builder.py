@@ -48,13 +48,20 @@ def _as_float(value: object) -> float | None:
     return None
 
 
-def _as_int_or_zero(value: object) -> int:
-    """Convert an integer-like value to int, treating None/falsy values as 0."""
-    if not value:
-        return 0
+def _as_strict_int(value: object) -> int:
+    """Convert a non-bool integer-like value to int, rejecting None, bool, and non-numeric types."""
+    if isinstance(value, bool):
+        raise TypeError("Expected integer-like value, got bool")
     if isinstance(value, (int, float, str, bytes, bytearray, SupportsInt, SupportsIndex)):
         return int(value)
     raise TypeError(f"Expected integer-like value, got {type(value).__name__}")
+
+
+def _as_int_or_zero(value: object) -> int:
+    """Convert an integer-like value to int, treating None as 0 while rejecting bool/invalid types."""
+    if value is None:
+        return 0
+    return _as_strict_int(value)
 
 
 def _get_field(obj: object, key: str, default: object = None) -> object:
@@ -659,7 +666,7 @@ def build_time_breakdown(
         )
         it = _get_field(s, "iter", None)
         if it is not None:
-            st.iter = _as_int_or_zero(it)
+            st.iter = _as_strict_int(it)
         if gf is not None:
             gf_f = _as_float(gf)
             if gf_f is not None:
@@ -692,12 +699,20 @@ def _extract_spec_dec_fields(
     """Extract ``(drafted, accepted, totals)`` from a counter mapping or object."""
     if source is None:
         return None, None, None
-    drafted = _get_field(source, "drafted_per_pos")
-    if drafted is None:
-        drafted = _get_field(source, "per_pos_drafted")
-    accepted = _get_field(source, "accepted_per_pos")
-    if accepted is None:
-        accepted = _get_field(source, "per_pos_accepted")
+    if isinstance(source, Mapping):
+        drafted = source.get("drafted_per_pos")
+        if drafted is None:
+            drafted = source.get("per_pos_drafted")
+        accepted = source.get("accepted_per_pos")
+        if accepted is None:
+            accepted = source.get("per_pos_accepted")
+    else:
+        drafted = getattr(source, "per_pos_drafted", None)
+        if drafted is None:
+            drafted = getattr(source, "drafted_per_pos", None)
+        accepted = getattr(source, "per_pos_accepted", None)
+        if accepted is None:
+            accepted = getattr(source, "accepted_per_pos", None)
     totals = _get_field(source, "spec_dec_totals")
     if totals is None:
         tot_d = _get_field(source, "total_drafted")
@@ -725,15 +740,15 @@ def build_spec_stats(result: object, output: object) -> ProtoMessage | None:
     if drafted is None and accepted is None and totals is None:
         return None
     if _is_non_bytes_sequence(drafted):
-        drafted_list = [_as_int_or_zero(x) for x in drafted]
+        drafted_list = [_as_strict_int(x) for x in drafted]
     else:
         drafted_list = []
     if _is_non_bytes_sequence(accepted):
-        accepted_list = [_as_int_or_zero(x) for x in accepted]
+        accepted_list = [_as_strict_int(x) for x in accepted]
     else:
         accepted_list = []
     if _is_non_bytes_sequence(totals) and len(totals) >= 2:
-        total_accepted, total_drafted = _as_int_or_zero(totals[0]), _as_int_or_zero(totals[1])
+        total_accepted, total_drafted = _as_strict_int(totals[0]), _as_strict_int(totals[1])
     else:
         total_drafted = sum(drafted_list)
         total_accepted = sum(accepted_list)
@@ -773,7 +788,7 @@ def _encode_inline_tensor_or_handle(value: object) -> ProtoMessage | None:
                 )
             return pb.common_pb2.InlineTensor(
                 dtype=raw_dtype,
-                shape=[_as_int_or_zero(d) for d in raw_shape],
+                shape=[_as_strict_int(d) for d in raw_shape],
                 data=bytes(raw_data),
             )
         if "method_key" in value:
