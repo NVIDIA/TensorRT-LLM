@@ -1698,8 +1698,10 @@ def test_qwen_video_sampling_option_validation(nested: bool) -> None:
         ([0, 0, 10, 10, 20, 20, 30, 30], 40, 10.0, 1.0, [0, 2, 4, 6]),
         ([0, 0, 10, 10], 40, 10.0, 1.0, [0, 2]),
         ([0, 0, 0, 100, 100, 100], 300, 30.0, 20 / 9, [0, 4, 8]),
+        # Both groups show one source instant, so they share a temporal position.
+        ([0, 0, 0, 0], 300, 30.0, 0.0, [0, 0]),
     ],
-    ids=["stride-two", "complete-pairs", "truncated-pairs", "truncated-triples"],
+    ids=["stride-two", "complete-pairs", "truncated-pairs", "truncated-triples", "one-instant"],
 )
 def test_qwen2_5_video_cadence_after_incomplete_decode(
     indices: list[int], total: int, fps: float, seconds: float, starts: list[int]

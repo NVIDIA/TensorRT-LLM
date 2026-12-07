@@ -1523,8 +1523,10 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                 indices = record["frames_indices"]
                 # A repeated frame counts as delivered but adds no source time.
                 distinct = list(dict.fromkeys(indices))
-                if len(distinct) > 1 and all(
-                        b >= a for a, b in zip(indices, indices[1:])):
+                if len(distinct) == 1:
+                    # Every temporal group shows the same source instant.
+                    processed["second_per_grid_ts"][i] = 0.0
+                elif all(b >= a for a, b in zip(indices, indices[1:])):
                     span = distinct[-1] - distinct[0]
                     step = span / (len(distinct) - 1)
                     total = record["total_num_frames"]
