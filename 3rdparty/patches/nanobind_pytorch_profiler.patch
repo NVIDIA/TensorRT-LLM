@@ -100,81 +100,38 @@ diff --git a/src/common.cpp b/src/common.cpp
 diff --git a/src/nb_func.cpp b/src/nb_func.cpp
 --- a/src/nb_func.cpp
 +++ b/src/nb_func.cpp
-@@ -10,6 +10,9 @@
+@@ -10,6 +10,11 @@
  #include "nb_internals.h"
  #include "buffer.h"
  #include "nb_ft.h"
 +#if defined(NB_CALL_OBSERVER_HEADER)
 +#  include NB_CALL_OBSERVER_HEADER
++#else
++template <auto dispatch> static constexpr auto nb_observed_dispatch = dispatch;
 +#endif
  
  /// Maximum number of arguments supported by 'nb_vectorcall_simple'
  #define NB_MAXARGS_SIMPLE 8
-@@ -37,6 +40,44 @@
-                                            size_t, PyObject *) noexcept;
- static PyObject *nb_func_vectorcall_complex(PyObject *, PyObject *const *,
-                                             size_t, PyObject *) noexcept;
-+
-+#if defined(NB_CALL_OBSERVER_HEADER)
-+static thread_local bool in_observer_callback = false;
-+
-+// current() is a cheap native lookup and returns nullptr when idle. All three
-+// callbacks must be noexcept. Keep the observer valid until leave(), even if
-+// capture stops inside the call. All Python objects are borrowed. Keyword
-+// values follow the positional arguments. A null enter token declines the event.
-+template <auto dispatch>
-+static PyObject *observed_dispatch(PyObject *fn, PyObject *const *args,
-+                                   size_t nargsf, PyObject *kwnames) noexcept {
-+    auto *observer = nanobind_call_observer::current();
-+    if (NB_LIKELY(!observer) || in_observer_callback)
-+        return dispatch(fn, args, nargsf, kwnames);
-+
-+    void *token;
-+    in_observer_callback = true;
-+    {
-+        error_scope preserve;
-+        token = observer->enter(fn, args, (size_t) NB_VECTORCALL_NARGS(nargsf), kwnames);
-+    }
-+    in_observer_callback = false;
-+
-+    PyObject *result = dispatch(fn, args, nargsf, kwnames);
-+    if (token) {
-+        in_observer_callback = true;
-+        {
-+            error_scope preserve;
-+            observer->leave(token, result); // nullptr when the binding raised
-+        }
-+        in_observer_callback = false;
-+    }
-+    return result;
-+}
-+#else
-+template <auto dispatch> static constexpr auto observed_dispatch = dispatch;
-+#endif
-+
- static uint32_t nb_func_render_signature(const func_data *f,
-                                          bool nb_signature_mode = false) noexcept;
- 
-@@ -343,14 +384,14 @@
+@@ -343,14 +348,14 @@
  
      PyObject* (*vectorcall)(PyObject *, PyObject * const*, size_t, PyObject *);
      if (complex_call) {
 -        vectorcall = nb_func_vectorcall_complex;
-+        vectorcall = observed_dispatch<nb_func_vectorcall_complex>;
++        vectorcall = nb_observed_dispatch<nb_func_vectorcall_complex>;
      } else {
          if (f->nargs == 0 && !prev_overloads)
 -            vectorcall = nb_func_vectorcall_simple_0;
-+            vectorcall = observed_dispatch<nb_func_vectorcall_simple_0>;
++            vectorcall = nb_observed_dispatch<nb_func_vectorcall_simple_0>;
          else if (f->nargs == 1 && !prev_overloads)
 -            vectorcall = nb_func_vectorcall_simple_1;
-+            vectorcall = observed_dispatch<nb_func_vectorcall_simple_1>;
++            vectorcall = nb_observed_dispatch<nb_func_vectorcall_simple_1>;
          else
 -            vectorcall = nb_func_vectorcall_simple;
-+            vectorcall = observed_dispatch<nb_func_vectorcall_simple>;
++            vectorcall = nb_observed_dispatch<nb_func_vectorcall_simple>;
      }
      func->vectorcall = vectorcall;
  
-@@ -1362,6 +1403,9 @@
+@@ -1362,6 +1367,9 @@
          (f->flags & (uint32_t) func_flags::has_name)) {
          PyObject *scope_name = PyObject_GetAttrString(f->scope, "__qualname__");
          if (scope_name) {

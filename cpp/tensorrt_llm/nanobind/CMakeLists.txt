@@ -66,7 +66,7 @@ endif()
 
 if(ENABLE_NANOBIND_PROFILING)
   file(STRINGS "${nanobind_SOURCE_DIR}/src/nb_func.cpp" TRTLLM_NB_HOOK
-       REGEX "^# *include NB_CALL_OBSERVER_HEADER")
+       REGEX "vectorcall = nb_observed_dispatch<")
   file(STRINGS "${nanobind_SOURCE_DIR}/src/common.cpp" TRTLLM_NB_PROPERTY_HOOK
        REGEX "^# *include NB_PROPERTY_OBSERVER_HEADER")
   if(NOT TRTLLM_NB_HOOK OR NOT TRTLLM_NB_PROPERTY_HOOK)
@@ -97,7 +97,7 @@ if(ENABLE_NANOBIND_PROFILING)
   target_sources(${TRTLLM_NB_PROFILING_RUNTIME} PRIVATE common/callObserver.cpp)
   target_compile_definitions(
     ${TRTLLM_NB_PROFILING_RUNTIME}
-    PRIVATE NB_CALL_OBSERVER_HEADER="callObserver.h"
+    PRIVATE NB_CALL_OBSERVER_HEADER="observedDispatch.h"
             NB_PROPERTY_OBSERVER_HEADER="callObserver.h"
             NB_NAME_PROPERTY_ACCESSORS)
   target_compile_definitions(${TRTLLM_NB_MODULE}
