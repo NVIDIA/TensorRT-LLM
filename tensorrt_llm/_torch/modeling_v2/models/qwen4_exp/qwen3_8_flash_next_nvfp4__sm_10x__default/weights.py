@@ -1077,7 +1077,7 @@ class Qwen4ExpDefaultWeights:
         # (`d.in_proj_split`), each checkpoint block copied into its own row range.
         W(
             "in_proj_w",
-            shape=lambda d: (sum(d.in_proj_split), d.hidden),
+            shape=lambda d: ((sum(d.in_proj_split) + 7) // 8 * 8, d.hidden),
             src=_in_proj,
             layers=_gdn_layers,
         ),
