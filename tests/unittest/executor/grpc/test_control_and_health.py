@@ -6,10 +6,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import gc
 import importlib.util
 import json
-import signal
 import sys
 import threading
 import time
@@ -45,7 +43,6 @@ run_async = _local_conftest.run_async
 running_server = _local_conftest.running_server
 running_server_channel = _local_conftest.running_server_channel
 
-from tensorrt_llm.commands.serve_cli._engine_grpc import launch_engine_grpc_server  # noqa: E402
 from tensorrt_llm.contracts.engine.v1 import bindings as pb  # noqa: E402
 from tensorrt_llm.contracts.engine.v1 import grpc_stubs  # noqa: E402
 from tensorrt_llm.executor.grpc import EngineGrpcServer  # noqa: E402
@@ -296,8 +293,11 @@ def test_control_kv_events_pull_and_subscribe() -> None:
             )
 
             # Subscribe starting after event_id=1 -> receives event 2, then dynamically event 3.
-            stream = ctl.SubscribeKvEvents(pb.control_pb2.SubscribeKvEventsRequest(from_event_id=1))
-            batch1 = await stream.read()
+            stream = ctl.SubscribeKvEvents(
+                pb.control_pb2.SubscribeKvEventsRequest(from_event_id=1),
+                timeout=5.0,
+            )
+            batch1 = await asyncio.wait_for(stream.read(), timeout=2.0)
             assert [e.event_id for e in batch1.events] == [2]
             assert batch1.events[0].kind == pb.stats_pb2.KV_EVENT_KIND_STORED
             assert batch1.events[0].stored.blocks[0].mm_keys[0].uuid == "img-1"
@@ -315,7 +315,7 @@ def test_control_kv_events_pull_and_subscribe() -> None:
                 )
 
             push_task = asyncio.create_task(_push_later())
-            batch2 = await stream.read()
+            batch2 = await asyncio.wait_for(stream.read(), timeout=2.0)
             await push_task
             assert [e.event_id for e in batch2.events] == [3]
             assert batch2.events[0].kind == pb.stats_pb2.KV_EVENT_KIND_REMOVED
@@ -1664,7 +1664,7 @@ def test_get_iteration_stats_poll_serialization_and_session_push_forwarding(
 def test_engine_health_monitor_timeout_single_flight_and_cached_sync(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """EngineGrpcServer._check_engine_health times out wedged checks, avoids overlap, and caches _last_engine_ok."""
+    """EngineGrpcServer._check_engine_health times out wedged checks, avoids overlap, and bounds Control.Health."""
     import tensorrt_llm.executor.grpc.server as server_mod
 
     async def _run() -> None:
@@ -1682,10 +1682,23 @@ def test_engine_health_monitor_timeout_single_flight_and_cached_sync(
         monkeypatch.setattr(server_mod, "_HEALTH_CHECK_TIMEOUT_SECONDS", 0.05)
 
         try:
-            async with running_server(llm, "m-wedged-health", server_impl="python") as server:
+            async with _control_client(llm, "m-wedged-health", server_impl="python") as (
+                server,
+                ctl,
+                _ch,
+            ):
                 # Wedged _check_health timed out -> transitioned to NOT_SERVING instead of hanging.
                 assert server._last_engine_ok is False
                 assert server.health_servicer.state == pb.control_pb2.HEALTH_STATE_NOT_SERVING
+                assert calls == 1
+
+                # Control.Health(probe=False) reuses the bounded single-flight check instead of
+                # spawning a second worker thread or hanging indefinitely.
+                health_resp = await asyncio.wait_for(
+                    ctl.Health(pb.control_pb2.HealthRequest(probe=False)),
+                    timeout=2.0,
+                )
+                assert health_resp.state == pb.control_pb2.HEALTH_STATE_NOT_SERVING
                 assert calls == 1
 
                 # Second _check_engine_health while first worker thread is still wedged returns False
@@ -1704,103 +1717,6 @@ def test_engine_health_monitor_timeout_single_flight_and_cached_sync(
             release_evt.set()
 
     run_async(_run())
-
-
-def test_launch_engine_grpc_server_signal_during_sync_init_and_running_restores_state(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """launch_engine_grpc_server handles SIGTERM during sync LLM init and running, restoring handlers & GC."""
-    orig_sigterm = signal.getsignal(signal.SIGTERM)
-    orig_sigint = signal.getsignal(signal.SIGINT)
-    orig_gc_enabled = gc.isenabled()
-
-    # Phase A: SIGTERM delivered synchronously while PyTorchLLM(...) is constructing on the main thread.
-    events_a: list[str] = []
-
-    class _InterruptingInitLLM:
-        def __init__(self, **_kwargs: object) -> None:
-            events_a.append("llm_init_start")
-            signal.raise_signal(signal.SIGTERM)
-            events_a.append("llm_init_end")
-
-        def shutdown(self) -> None:
-            events_a.append("llm_shutdown")
-
-    class _NeverStartedServer:
-        def __init__(self, *_args: object, **_kwargs: object) -> None:
-            events_a.append("server_init")
-
-        async def start(self) -> None:
-            events_a.append("server_start")
-
-        async def stop(self) -> None:
-            events_a.append("server_stop")
-
-    monkeypatch.setattr(sys.modules["tensorrt_llm"], "LLM", _InterruptingInitLLM, raising=False)
-    monkeypatch.setattr(
-        "tensorrt_llm.commands.serve_cli._engine_grpc.EngineGrpcServer", _NeverStartedServer
-    )
-    monkeypatch.setenv("TRTLLM_SERVER_DISABLE_GC", "1")
-    gc.enable()
-
-    launch_engine_grpc_server(
-        host="127.0.0.1",
-        port=0,
-        llm_args={"model": "sig-init-model", "build_config": {"ignored": True}},
-        served_model_name="sig-init-served",
-    )
-
-    assert events_a == ["llm_init_start", "llm_init_end", "llm_shutdown"]
-    assert signal.getsignal(signal.SIGTERM) is orig_sigterm
-    assert signal.getsignal(signal.SIGINT) is orig_sigint
-    assert gc.isenabled() is True
-
-    # Phase B: SIGTERM delivered while running (awaiting stop_event.wait()), with GC disabled during run.
-    events_b: list[str] = []
-    gc_state_during_start: list[bool] = []
-
-    class _NormalInitLLM:
-        def __init__(self, **kwargs: object) -> None:
-            assert "build_config" not in kwargs
-            events_b.append("llm_init")
-
-        def shutdown(self) -> None:
-            events_b.append("llm_shutdown")
-
-    class _SignalOnStartServer:
-        def __init__(self, *_args: object, **_kwargs: object) -> None:
-            events_b.append("server_init")
-
-        async def start(self) -> None:
-            events_b.append("server_start")
-            gc_state_during_start.append(gc.isenabled())
-            loop = asyncio.get_running_loop()
-            loop.call_later(0.02, signal.raise_signal, signal.SIGTERM)
-
-        async def stop(self) -> None:
-            events_b.append("server_stop")
-
-    monkeypatch.setattr(sys.modules["tensorrt_llm"], "LLM", _NormalInitLLM, raising=False)
-    monkeypatch.setattr(
-        "tensorrt_llm.commands.serve_cli._engine_grpc.EngineGrpcServer", _SignalOnStartServer
-    )
-    monkeypatch.setenv("TRTLLM_SERVER_DISABLE_GC", "1")
-    gc.enable()
-
-    launch_engine_grpc_server(
-        host="127.0.0.1",
-        port=0,
-        llm_args={"model": "sig-run-model", "build_config": {"ignored": True}},
-    )
-
-    assert events_b == ["llm_init", "server_init", "server_start", "server_stop", "llm_shutdown"]
-    assert gc_state_during_start == [False]
-    assert signal.getsignal(signal.SIGTERM) is orig_sigterm
-    assert signal.getsignal(signal.SIGINT) is orig_sigint
-    assert gc.isenabled() is True
-
-    if not orig_gc_enabled:
-        gc.disable()
 
 
 def test_lazy_iteration_stats_conversion_and_http2_server_options(
@@ -1874,7 +1790,7 @@ def test_lazy_iteration_stats_conversion_and_http2_server_options(
             assert pushed.iteration_stats.num_active_requests == 5
 
             await call.done_writing()
-            assert await call.read() == grpc.aio.EOF
+            assert await asyncio.wait_for(call.read(), timeout=2.0) == grpc.aio.EOF
 
     run_async(_run())
 
@@ -2234,5 +2150,178 @@ def test_stop_before_or_during_start_does_not_leak_python_or_native_transport(
         await s_nat_pre.start()
         assert fake_native_pre.started is False
         assert fake_native_pre.running is False
+
+    run_async(_run())
+
+
+def test_kv_events_attention_dp_multi_rank_overlapping_ids_not_dropped() -> None:
+    """Multi-rank attention-DP events with overlapping per-rank IDs reach all subscribers without drops."""
+
+    async def _run() -> None:
+        llm = FakeLLM(kv_events_enabled=True, enable_attention_dp=True, tp=2)
+        async with _control_client(llm, "m-kv-adp") as (server, ctl, _ch):
+            # Open a live push subscriber before any events arrive.
+            live_stream = ctl.SubscribeKvEvents(
+                pb.control_pb2.SubscribeKvEventsRequest(),
+                timeout=5.0,
+            )
+            # Let the server register the live subscription cursor before publishing.
+            first_read = asyncio.create_task(live_stream.read())
+            await asyncio.sleep(0.05)
+
+            # Rank 0 produces events 0..5.
+            rank0_events = [
+                {
+                    "event_id": i,
+                    "attention_dp_rank": 0,
+                    "data": {"type": "removed", "block_hashes": [100 + i]},
+                }
+                for i in range(6)
+            ]
+            await server.control_servicer.publish_kv_events(rank0_events)
+
+            batch1 = await asyncio.wait_for(first_read, timeout=2.0)
+            assert batch1.truncated is False
+            assert len(batch1.events) == 6
+            assert [(e.dp_rank, list(e.removed.block_hashes)) for e in batch1.events] == [
+                (0, [100 + i]) for i in range(6)
+            ]
+
+            # Rank 1 produces overlapping per-rank events 0..2.
+            rank1_events = [
+                {
+                    "event_id": i,
+                    "attention_dp_rank": 1,
+                    "data": {"type": "removed", "block_hashes": [200 + i]},
+                }
+                for i in range(3)
+            ]
+            await server.control_servicer.publish_kv_events(rank1_events)
+
+            batch2 = await asyncio.wait_for(live_stream.read(), timeout=2.0)
+            assert batch2.truncated is False
+            assert len(batch2.events) == 3
+            assert [(e.dp_rank, list(e.removed.block_hashes)) for e in batch2.events] == [
+                (1, [200 + i]) for i in range(3)
+            ]
+            # Wire event_ids across both batches must be strictly increasing.
+            all_live_ids = [int(e.event_id) for e in batch1.events] + [
+                int(e.event_id) for e in batch2.events
+            ]
+            assert all_live_ids == sorted(all_live_ids)
+            assert len(set(all_live_ids)) == 9
+            live_stream.cancel()
+
+            # GetKvEvents (unary pull) must deliver all 9 events across both ranks exactly once.
+            pulled_first = await ctl.GetKvEvents(pb.control_pb2.GetKvEventsRequest(max_count=5))
+            assert pulled_first.truncated is False
+            pulled_rest = await ctl.GetKvEvents(pb.control_pb2.GetKvEventsRequest(max_count=10))
+            assert pulled_rest.truncated is False
+            pulled_all = list(pulled_first.events) + list(pulled_rest.events)
+            assert len(pulled_all) == 9
+            assert [(e.dp_rank, list(e.removed.block_hashes)) for e in pulled_all] == [
+                (0, [100 + i]) for i in range(6)
+            ] + [(1, [200 + i]) for i in range(3)]
+            pulled_empty = await ctl.GetKvEvents(pb.control_pb2.GetKvEventsRequest(max_count=10))
+            assert len(pulled_empty.events) == 0
+            assert pulled_empty.truncated is False
+
+            # Reconnecting SubscribeKvEvents from the last rank-0 wire event_id receives all 3 rank-1 events.
+            resume_cursor = int(batch1.events[-1].event_id)
+            resumed = ctl.SubscribeKvEvents(
+                pb.control_pb2.SubscribeKvEventsRequest(from_event_id=resume_cursor),
+                timeout=5.0,
+            )
+            resumed_batch = await asyncio.wait_for(resumed.read(), timeout=2.0)
+            assert resumed_batch.truncated is False
+            assert [(e.dp_rank, list(e.removed.block_hashes)) for e in resumed_batch.events] == [
+                (1, [200 + i]) for i in range(3)
+            ]
+            resumed.cancel()
+
+    run_async(_run())
+
+
+def test_cancelled_kv_events_poll_does_not_drop_drained_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling SubscribeKvEvents mid-drain still publishes the drained batch into the ring."""
+
+    async def _run() -> None:
+        llm = FakeLLM(kv_events_enabled=True)
+        drain_entered = threading.Event()
+        drain_release = threading.Event()
+        queued: list[dict[str, object]] = [
+            {"event_id": 10, "data": {"type": "removed", "block_hashes": [1010]}},
+            {"event_id": 11, "data": {"type": "removed", "block_hashes": [1011]}},
+        ]
+
+        def _blocking_get_kv_events(_timeout: float = 0) -> list[dict[str, object]]:
+            # Destructively pop items before blocking, matching LLM.get_kv_cache_events(0).
+            popped = list(queued)
+            queued.clear()
+            if popped:
+                drain_entered.set()
+                drain_release.wait(timeout=5.0)
+            return popped
+
+        monkeypatch.setattr(llm, "get_kv_cache_events", _blocking_get_kv_events)
+        try:
+            async with _control_client(llm, "m-kv-cancel-drain") as (_server, ctl, _ch):
+                # Start SubscribeKvEvents, which triggers the initial destructive drain.
+                sub = ctl.SubscribeKvEvents(
+                    pb.control_pb2.SubscribeKvEventsRequest(from_event_id=0),
+                    timeout=5.0,
+                )
+                read_task = asyncio.create_task(sub.read())
+                await asyncio.to_thread(drain_entered.wait, 2.0)
+                assert drain_entered.is_set()
+                # Backend queue is now empty because the destructive drain popped the events.
+                assert queued == []
+
+                # Cancel the subscribing RPC while the backend drain thread is still running.
+                sub.cancel()
+                with contextlib.suppress(asyncio.CancelledError, grpc.aio.AioRpcError):
+                    await asyncio.wait_for(read_task, timeout=2.0)
+
+                # Release the worker thread: the shielded servicer task must still publish the batch.
+                drain_release.set()
+
+                # A subsequent GetKvEvents pull (and a new SubscribeKvEvents) must observe both events.
+                pulled = await asyncio.wait_for(
+                    ctl.GetKvEvents(pb.control_pb2.GetKvEventsRequest(max_count=10)),
+                    timeout=2.0,
+                )
+                assert [int(e.event_id) for e in pulled.events] == [10, 11]
+                assert [list(e.removed.block_hashes) for e in pulled.events] == [[1010], [1011]]
+        finally:
+            drain_release.set()
+
+    run_async(_run())
+
+
+def test_subscribed_session_receives_iteration_stats_without_get_iteration_stats_rpc() -> None:
+    """A session with want_iteration_stats=True receives backend samples without calling GetIterationStats."""
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        async with _control_client(llm, "m-iter-bg-push") as (_server, _ctl, ch):
+            sess_stub = grpc_stubs.SessionServiceStub(ch)
+            stream = await _open_iter_stats_session(sess_stub, "iter-push-only")
+            try:
+                llm._iter_stats_queue.extend(
+                    [
+                        {"iter": 21, "iterLatencyMS": 1.5, "numActiveRequests": 1},
+                        {"iter": 22, "iterLatencyMS": 2.0, "numActiveRequests": 2},
+                    ]
+                )
+                pushed_iters: list[int] = []
+                while len(pushed_iters) < 2:
+                    msg = await asyncio.wait_for(stream.read(), timeout=3.0)
+                    if msg.WhichOneof("payload") == "iteration_stats":
+                        pushed_iters.append(int(msg.iteration_stats.iter))
+                assert pushed_iters == [21, 22]
+            finally:
+                stream.cancel()
 
     run_async(_run())

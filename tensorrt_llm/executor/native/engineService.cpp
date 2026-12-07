@@ -93,6 +93,8 @@ constexpr size_t kMaxInboundEvents = 65536;
 constexpr size_t kMaxInboundBytes = 256ULL * 1024 * 1024;
 constexpr size_t kResumeInboundEvents = kMaxInboundEvents / 2;
 constexpr size_t kResumeInboundBytes = kMaxInboundBytes / 2;
+// Server-streaming response (e.g. BlobService.FetchBlob) outbound backpressure cap.
+constexpr size_t kServerStreamMaxOutboxBytes = 8ULL * 1024 * 1024;
 
 // Event kinds delivered to Python intake threads.
 #define ENGINE_SERVICE_EVENT_KINDS(X)                                                                                  \
@@ -1769,6 +1771,7 @@ struct SharedState
     std::mutex mutex;
     std::condition_variable eventCv;
     std::condition_variable controlCv;
+    std::condition_variable serverStreamWriteCv;
 
     std::deque<EventItem> sessionEvents;
     size_t sessionEventsBytes = 0;
@@ -1805,6 +1808,7 @@ struct SharedState
     uint64_t cachedLoadUpdatedSteadyNs = 0;
 
     std::string grpcCoreAffinity;
+    size_t serverStreamMaxOutboxBytes = kServerStreamMaxOutboxBytes;
     std::atomic<uint64_t> coalescedFrameCount{0};
 };
 
@@ -3665,6 +3669,26 @@ public:
         }
     }
 
+    bool isAcceptingWritesLocked() const noexcept
+    {
+        return !mFinished && !mCancelled && !mFinishPending;
+    }
+
+    size_t pendingWriteBytesLocked() const noexcept
+    {
+        return mOutboxBytes + mInflightWriteBytes;
+    }
+
+    bool canAcceptWriteLocked(size_t maxOutboxBytes) const noexcept
+    {
+        if (!isAcceptingWritesLocked())
+        {
+            return true;
+        }
+        // Always allow a write when nothing is in flight or queued so single large chunks make progress.
+        return (!mWriting && mOutbox.empty()) || pendingWriteBytesLocked() < maxOutboxBytes;
+    }
+
     bool enqueueWriteLocked(std::string data, bool* shouldWrite)
     {
         *shouldWrite = false;
@@ -3672,15 +3696,18 @@ public:
         {
             return false;
         }
-        mOutbox.push_back(std::move(data));
-        if (!mWriting)
+        size_t const dataBytes = data.size();
+        if (!mWriting && mOutbox.empty())
         {
-            mWriteBuf = toBuffer(mOutbox.front());
-            mOutbox.pop_front();
+            mWriteBuf = toBuffer(data);
+            mInflightWriteBytes = dataBytes;
             mWriting = true;
             addHold();
             *shouldWrite = true;
+            return true;
         }
+        mOutboxBytes += dataBytes;
+        mOutbox.push_back(std::move(data));
         return true;
     }
 
@@ -3697,6 +3724,7 @@ public:
         {
             // Non-OK aborts/shutdown must not drain stale queued chunks before delivering error.
             mOutbox.clear();
+            mOutboxBytes = 0;
         }
         if (!mWriting)
         {
@@ -3721,13 +3749,17 @@ public:
         ReactorHoldGuard guard(this);
         bool writeAgain = false;
         bool doFinish = false;
+        bool notifyWriteWaiters = false;
         Status finishSt = Status::OK;
         {
             std::lock_guard lock(mState->mutex);
             mWriting = false;
+            mInflightWriteBytes = 0;
             if (!ok || mCancelled)
             {
                 mOutbox.clear();
+                mOutboxBytes = 0;
+                notifyWriteWaiters = true;
                 if (!mFinished)
                 {
                     mFinished = true;
@@ -3740,6 +3772,8 @@ public:
             else if (mFinishPending && !mFinishStatus.ok())
             {
                 mOutbox.clear();
+                mOutboxBytes = 0;
+                notifyWriteWaiters = true;
                 if (!mFinished)
                 {
                     mFinished = true;
@@ -3749,17 +3783,30 @@ public:
             }
             else if (!mOutbox.empty())
             {
+                size_t const nextBytes = mOutbox.front().size();
                 mWriteBuf = toBuffer(mOutbox.front());
                 mOutbox.pop_front();
+                mOutboxBytes = (mOutboxBytes > nextBytes) ? (mOutboxBytes - nextBytes) : 0;
+                mInflightWriteBytes = nextBytes;
                 mWriting = true;
                 writeAgain = true;
+                notifyWriteWaiters = true;
             }
             else if (mFinishPending && !mFinished)
             {
+                notifyWriteWaiters = true;
                 mFinished = true;
                 doFinish = true;
                 finishSt = mFinishStatus;
             }
+            else
+            {
+                notifyWriteWaiters = true;
+            }
+        }
+        if (notifyWriteWaiters)
+        {
+            mState->serverStreamWriteCv.notify_all();
         }
         if (writeAgain)
         {
@@ -3779,6 +3826,7 @@ public:
             std::lock_guard lock(mState->mutex);
             mCancelled = true;
             mOutbox.clear();
+            mOutboxBytes = 0;
             if (mRegistered)
             {
                 EventItem ev;
@@ -3793,6 +3841,7 @@ public:
                 doFinish = true;
             }
         }
+        mState->serverStreamWriteCv.notify_all();
         mState->controlCv.notify_one();
         if (doFinish)
         {
@@ -3804,11 +3853,15 @@ public:
     {
         {
             std::lock_guard lock(mState->mutex);
+            mOutbox.clear();
+            mOutboxBytes = 0;
+            mInflightWriteBytes = 0;
             if (mRegistered)
             {
                 mState->serverStreams.erase(mCallId);
             }
         }
+        mState->serverStreamWriteCv.notify_all();
         removeHold();
     }
 
@@ -3822,6 +3875,8 @@ private:
     ByteBuffer mReqBuf;
     ByteBuffer mWriteBuf;
     std::deque<std::string> mOutbox;
+    size_t mOutboxBytes = 0;
+    size_t mInflightWriteBytes = 0;
     bool mWriting = false;
     bool mFinishPending = false;
     Status mFinishStatus = Status::OK;
@@ -4348,18 +4403,20 @@ private:
 class NativeEngineGrpcServer
 {
 public:
-    NativeEngineGrpcServer(std::string const& bindAddress, int maxMessageBytes, std::string const& coreAffinity)
+    NativeEngineGrpcServer(std::string const& bindAddress, int maxReceiveMessageBytes, std::string const& coreAffinity,
+        int maxSendMessageBytes = -1)
         : mState(std::make_shared<SharedState>())
         , mService(mState)
     {
         mState->grpcCoreAffinity = coreAffinity;
-        int const maxBytes = (maxMessageBytes > 0) ? maxMessageBytes : kMaxGrpcMessageBytes;
+        int const maxRecvBytes = (maxReceiveMessageBytes > 0) ? maxReceiveMessageBytes : kMaxGrpcMessageBytes;
+        int const maxSendBytes = (maxSendMessageBytes > 0) ? maxSendMessageBytes : maxRecvBytes;
 
         grpc::ServerBuilder builder;
         builder.AddListeningPort(bindAddress, grpc::InsecureServerCredentials(), &mBoundPort);
         builder.RegisterCallbackGenericService(&mService);
-        builder.SetMaxReceiveMessageSize(maxBytes);
-        builder.SetMaxSendMessageSize(maxBytes);
+        builder.SetMaxReceiveMessageSize(maxRecvBytes);
+        builder.SetMaxSendMessageSize(maxSendBytes);
         builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_TIME_MS, 30000);
         builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 10000);
         builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS, 1);
@@ -4492,13 +4549,64 @@ public:
     }
 
     // Publish serialized LoadInfo snapshot for zero-GIL GetLoad fast path (empty clears cache).
-    void setLoadSnapshot(nb::bytes const& data)
+    // When refreshTimestamp is false (counter-only republish), preserve the original steady TTL
+    // timestamp so stale KV metrics still expire on schedule.
+    void setLoadSnapshot(nb::bytes const& data, bool refreshTimestamp = true)
     {
         std::string copy(data.c_str(), data.size());
         nb::gil_scoped_release release;
         std::lock_guard lock(mState->mutex);
+        if (copy.empty())
+        {
+            mState->cachedLoadBytes.clear();
+            mState->cachedLoadUpdatedSteadyNs = 0;
+            return;
+        }
         mState->cachedLoadBytes = std::move(copy);
-        mState->cachedLoadUpdatedSteadyNs = steadyNowNs();
+        if (refreshTimestamp || mState->cachedLoadUpdatedSteadyNs == 0)
+        {
+            mState->cachedLoadUpdatedSteadyNs = steadyNowNs();
+        }
+    }
+
+    nb::dict loadSnapshotMetaForTest() const
+    {
+        size_t size = 0;
+        uint64_t updatedNs = 0;
+        {
+            nb::gil_scoped_release release;
+            std::lock_guard lock(mState->mutex);
+            size = mState->cachedLoadBytes.size();
+            updatedNs = mState->cachedLoadUpdatedSteadyNs;
+        }
+        nb::dict out;
+        out["size"] = size;
+        out["updated_steady_ns"] = updatedNs;
+        return out;
+    }
+
+    void ageLoadSnapshotForTest(uint64_t ageNs)
+    {
+        nb::gil_scoped_release release;
+        std::lock_guard lock(mState->mutex);
+        if (mState->cachedLoadUpdatedSteadyNs > ageNs)
+        {
+            mState->cachedLoadUpdatedSteadyNs -= ageNs;
+        }
+        else if (mState->cachedLoadUpdatedSteadyNs > 0)
+        {
+            mState->cachedLoadUpdatedSteadyNs = 1;
+        }
+    }
+
+    void setServerStreamMaxOutboxBytesForTest(size_t maxBytes)
+    {
+        nb::gil_scoped_release release;
+        {
+            std::lock_guard lock(mState->mutex);
+            mState->serverStreamMaxOutboxBytes = (maxBytes > 0) ? maxBytes : kServerStreamMaxOutboxBytes;
+        }
+        mState->serverStreamWriteCv.notify_all();
     }
 
     // Configure per-session C++ coalescing & backpressure limits after SessionOpen.
@@ -4945,6 +5053,10 @@ public:
                 sstream->requestFinishLocked(st, &finishSstream);
             }
         }
+        if (sstream != nullptr)
+        {
+            mState->serverStreamWriteCv.notify_all();
+        }
         if (unary != nullptr)
         {
             unary->fail(st);
@@ -4970,13 +5082,29 @@ public:
         bool shouldWrite = false;
         bool accepted = false;
         {
-            std::lock_guard lock(mState->mutex);
-            auto it = mState->serverStreams.find(callId);
-            if (it == mState->serverStreams.end())
+            std::unique_lock lock(mState->mutex);
+            while (true)
             {
-                return false;
+                if (mState->stopped.load(std::memory_order_acquire))
+                {
+                    return false;
+                }
+                auto it = mState->serverStreams.find(callId);
+                if (it == mState->serverStreams.end())
+                {
+                    return false;
+                }
+                reactor = it->second;
+                if (!reactor->isAcceptingWritesLocked())
+                {
+                    return false;
+                }
+                if (reactor->canAcceptWriteLocked(mState->serverStreamMaxOutboxBytes))
+                {
+                    break;
+                }
+                mState->serverStreamWriteCv.wait(lock);
             }
-            reactor = it->second;
             accepted = reactor->enqueueWriteLocked(std::move(copy), &shouldWrite);
         }
         if (shouldWrite && reactor != nullptr)
@@ -5003,6 +5131,7 @@ public:
             reactor = it->second;
             reactor->requestFinishLocked(st, &shouldFinish);
         }
+        mState->serverStreamWriteCv.notify_all();
         if (shouldFinish && reactor != nullptr)
         {
             reactor->finishNow(st);
@@ -5116,6 +5245,7 @@ public:
             }
             mState->eventCv.notify_all();
             mState->controlCv.notify_all();
+            mState->serverStreamWriteCv.notify_all();
         }
         for (auto* r : pausedSessionsToRelease)
         {
@@ -5299,15 +5429,21 @@ void initBindings(nb::module_& m)
         "Rank-0 C++ gRPC Callback server for trtllm.engine.v1 via nanobind. "
         "All gRPC network I/O, grpc.health.v1, backlog frame coalescing, and consumed_frame_seq "
         "backpressure run on C++ callback threads without holding the Python GIL.")
-        .def(nb::init<std::string const&, int, std::string const&>(), nb::arg("bind_address"),
-            nb::arg("max_message_bytes") = kMaxGrpcMessageBytes, nb::arg("core_affinity") = std::string())
+        .def(nb::init<std::string const&, int, std::string const&, int>(), nb::arg("bind_address"),
+            nb::arg("max_message_bytes") = kMaxGrpcMessageBytes, nb::arg("core_affinity") = std::string(),
+            nb::arg("max_send_message_bytes") = -1)
         .def_prop_ro("port", &NativeEngineGrpcServer::port)
         .def_prop_ro("coalesced_frame_count", &NativeEngineGrpcServer::coalescedFrameCount)
         .def("_session_stats_for_test", &NativeEngineGrpcServer::sessionStatsForTest, nb::arg("stream_id"))
+        .def("_load_snapshot_meta_for_test", &NativeEngineGrpcServer::loadSnapshotMetaForTest)
+        .def("_age_load_snapshot_for_test", &NativeEngineGrpcServer::ageLoadSnapshotForTest, nb::arg("age_ns"))
+        .def("_set_server_stream_max_outbox_bytes_for_test",
+            &NativeEngineGrpcServer::setServerStreamMaxOutboxBytesForTest, nb::arg("max_bytes"))
         .def("set_health_state", &NativeEngineGrpcServer::setHealthState, nb::arg("health_state"),
             nb::arg("message") = std::string(), nb::arg("transfer_backend") = std::string(),
             nb::arg("active_handoffs") = 0U, nb::arg("executor_ok") = nb::none())
-        .def("set_load_snapshot", &NativeEngineGrpcServer::setLoadSnapshot, nb::arg("data"))
+        .def("set_load_snapshot", &NativeEngineGrpcServer::setLoadSnapshot, nb::arg("data"),
+            nb::arg("refresh_timestamp") = true)
         .def("configure_session", &NativeEngineGrpcServer::configureSession, nb::arg("stream_id"),
             nb::arg("max_rows_per_frame"), nb::arg("max_frame_bytes"), nb::arg("merge_unconsumed_frames"),
             nb::arg("merge_unconsumed_bytes"), nb::arg("hard_unconsumed_bytes"), nb::arg("stall_timeout_ms"))

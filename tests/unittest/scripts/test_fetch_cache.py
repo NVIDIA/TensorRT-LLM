@@ -566,5 +566,158 @@ def test_wrapper_submodule_update_unmatched_path_matches_git_error(workspace: Pa
     assert not (consumer / "third_party" / "re2" / "re2.txt").exists()
 
 
+def test_wrapper_recursive_submodule_strips_git_dir_and_work_tree(
+    workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wrapper = _load_wrapper_module()
+    assert wrapper._strip_repo_global_opts(
+        [
+            "-C",
+            "/tmp/a",
+            "-C/tmp/b",
+            "--git-dir",
+            "/tmp/repo/.git",
+            "--work-tree",
+            "/tmp/repo",
+            "--git-dir=/tmp/repo2/.git",
+            "--work-tree=/tmp/repo2",
+            "-c",
+            "foo=bar",
+            "-c",
+            "protocol.file.allow=always",
+        ]
+    ) == ["-c", "foo=bar", "-c", "protocol.file.allow=always"]
+
+    # Unit check on handle_submodule() recursive dispatch: parent commands keep
+    # --git-dir/--work-tree, while the recursive invocation strips them,
+    # preserves -c foo=bar, runs in the child submodule cwd, and terminates.
+    top = workspace / "fake_parent"
+    sub_dir = top / "mid"
+    sub_dir.mkdir(parents=True)
+    (top / ".gitmodules").write_text('[submodule "mid"]\n\tpath = mid\n\turl = file:///mid.git\n')
+    (sub_dir / ".gitmodules").write_text(
+        '[submodule "leaf"]\n\tpath = leaf\n\turl = file:///leaf.git\n'
+    )
+
+    recorded_cmds: list[tuple[list[str], str | None]] = []
+
+    def fake_run(
+        cmd: list[str],
+        *,
+        cwd: str | None = None,
+        capture_output: bool = False,
+        text: bool = False,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append((list(cmd), cwd))
+        if "rev-parse" in cmd and "--show-toplevel" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{top}\n", stderr="")
+        if "config" in cmd and "--get-regexp" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="submodule.mid.path mid\n", stderr="")
+        if "config" in cmd and "--get" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="file:///mid.git\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    git_dir = str((top / ".git").resolve())
+    work_tree = str(top.resolve())
+    with monkeypatch.context() as mp:
+        mp.setattr(wrapper, "REAL_GIT", "/usr/bin/git")
+        mp.setattr(wrapper, "CACHE_DIR", str(workspace / "cache"))
+        mp.setattr(wrapper.subprocess, "run", fake_run)
+        with pytest.raises(SystemExit) as exc_info:
+            wrapper.handle_submodule(
+                ["--git-dir", git_dir, "--work-tree", work_tree, "-c", "foo=bar"],
+                ["update", "--init", "--recursive"],
+            )
+    assert exc_info.value.code == 0
+
+    parent_update_cmds = [
+        (cmd, cwd) for cmd, cwd in recorded_cmds if cmd[0] == "/usr/bin/git" and "submodule" in cmd
+    ]
+    assert len(parent_update_cmds) == 1
+    parent_cmd, parent_cwd = parent_update_cmds[0]
+    assert parent_cwd == str(top)
+    assert "--git-dir" in parent_cmd
+    assert git_dir in parent_cmd
+    assert "--work-tree" in parent_cmd
+    assert work_tree in parent_cmd
+    assert ["-c", "foo=bar"] == parent_cmd[parent_cmd.index("-c") : parent_cmd.index("-c") + 2]
+
+    recursive_cmds = [
+        (cmd, cwd)
+        for cmd, cwd in recorded_cmds
+        if cmd[0] == sys.executable and cmd[1] == str(FETCH_CACHE_WRAPPER)
+    ]
+    assert len(recursive_cmds) == 1
+    rec_cmd, rec_cwd = recursive_cmds[0]
+    assert rec_cwd == str(sub_dir)
+    assert rec_cmd == [
+        sys.executable,
+        str(FETCH_CACHE_WRAPPER),
+        "-c",
+        "foo=bar",
+        "submodule",
+        "update",
+        "--init",
+        "--recursive",
+    ]
+
+    # End-to-end check with real nested submodules (parent -> mid -> leaf)
+    # invoked with explicit absolute --git-dir and --work-tree from an
+    # unrelated working directory: must initialize both levels without
+    # infinite recursion and carry both submodules via cache alternates.
+    cache = workspace / "e2e_cache"
+    cache.mkdir()
+    leaf_upstream = _init_bare(workspace / "leaf.git")
+    leaf_seed = _init_worktree(workspace / "leaf_seed", str(leaf_upstream))
+    _commit(leaf_seed, {"leaf.txt": b"leaf-v1\n"}, "l1")
+    _git("push", "origin", "main", cwd=leaf_seed)
+
+    mid_upstream = _init_bare(workspace / "mid.git")
+    mid_seed = _init_worktree(workspace / "mid_seed", str(mid_upstream))
+    _commit(mid_seed, {"mid.txt": b"mid-v1\n"}, "m1")
+    _git("submodule", "add", _file_url(leaf_upstream), "nested/leaf", cwd=mid_seed)
+    _git("commit", "-m", "add leaf submodule", cwd=mid_seed)
+    _git("push", "origin", "main", cwd=mid_seed)
+
+    parent_upstream = _init_bare(workspace / "nested_parent.git")
+    par_seed = _init_worktree(workspace / "nested_par_seed", str(parent_upstream))
+    _commit(par_seed, {"top.txt": b"top-v1\n"}, "p1")
+    _git("submodule", "add", _file_url(mid_upstream), "deps/mid", cwd=par_seed)
+    _git("commit", "-m", "add mid submodule", cwd=par_seed)
+    _git("push", "origin", "main", cwd=par_seed)
+
+    src = workspace / "nested_src"
+    _git("clone", "--recurse-submodules", parent_upstream, src)
+    _set_origin_url(src, "https://example.com/nested_parent.git")
+    _fetch_cache_update(cache, src)
+
+    consumer = workspace / "nested_consumer"
+    _git("clone", _file_url(parent_upstream), consumer)
+    outside_cwd = workspace / "outside"
+    outside_cwd.mkdir()
+
+    res = _run_wrapper(
+        cache,
+        "--git-dir",
+        (consumer / ".git").resolve(),
+        "--work-tree",
+        consumer.resolve(),
+        "-c",
+        "foo.bar=baz",
+        "submodule",
+        "update",
+        "--init",
+        "--recursive",
+        cwd=outside_cwd,
+    )
+    assert res.returncode == 0, f"nested recursive wrapper failed:\n{res.stdout}\n{res.stderr}"
+    assert (consumer / "deps" / "mid" / "mid.txt").read_bytes() == b"mid-v1\n"
+    assert (consumer / "deps" / "mid" / "nested" / "leaf" / "leaf.txt").read_bytes() == b"leaf-v1\n"
+    assert _local_object_counts(consumer / "deps" / "mid") == (0, 0)
+    assert _local_object_counts(consumer / "deps" / "mid" / "nested" / "leaf") == (0, 0)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

@@ -19,7 +19,12 @@ from .health import EngineHealthServicer, health_state_to_grpc_status
 from .native_server import NativeEngineTransport, is_native_available, load_native_module
 from .request_mapper import MappedRequest, RequestMapper, map_request
 from .server import EngineGrpcServer
-from .session_servicer import SessionServiceServicer
+from .session_servicer import (
+    EngineRuntimeAdapter,
+    SessionServiceServicer,
+    TrtllmRuntimeAdapter,
+    resolve_runtime_adapter,
+)
 
 __all__ = [
     "BlobRecord",
@@ -30,11 +35,13 @@ __all__ = [
     "DEFAULT_SESSION_LIMITS",
     "EngineGrpcServer",
     "EngineHealthServicer",
+    "EngineRuntimeAdapter",
     "LoraRegistry",
     "MappedRequest",
     "NativeEngineTransport",
     "RequestMapper",
     "SessionServiceServicer",
+    "TrtllmRuntimeAdapter",
     "build_capabilities",
     "build_session_limits",
     "compute_tokenizer_fingerprint_pb",
@@ -43,5 +50,6 @@ __all__ = [
     "is_native_available",
     "load_native_module",
     "map_request",
+    "resolve_runtime_adapter",
     "validate_request",
 ]

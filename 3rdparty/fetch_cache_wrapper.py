@@ -256,6 +256,32 @@ def _strip_dir_global_opts(global_args: list[str]) -> list[str]:
     return stripped
 
 
+def _strip_repo_global_opts(global_args: list[str]) -> list[str]:
+    """Strip repo-targeting global options before recursing into a submodule.
+
+    Drops ``-C``, ``--git-dir``, and ``--work-tree`` (in both separate-argument
+    and attached ``--opt=value`` / ``-C<dir>`` forms) so the child invocation
+    resolves its own repository from ``cwd`` instead of re-targeting the parent,
+    while preserving non-targeting options such as ``-c key=value``.
+    """
+    stripped: list[str] = []
+    i = 0
+    while i < len(global_args):
+        arg = global_args[i]
+        if arg in ("-C", "--git-dir", "--work-tree"):
+            i += 2
+        elif (
+            (arg.startswith("-C") and len(arg) > 2)
+            or arg.startswith("--git-dir=")
+            or arg.startswith("--work-tree=")
+        ):
+            i += 1
+        else:
+            stripped.append(arg)
+            i += 1
+    return stripped
+
+
 # ---------------------------------------------------------------------------
 # submodule update --init
 # ---------------------------------------------------------------------------
@@ -354,11 +380,12 @@ def handle_submodule(global_args: list[str], sub_args: list[str]) -> None:
 
     # Recurse into submodules that have their own .gitmodules
     if ns.recursive:
+        rec_global_args = _strip_repo_global_opts(sub_global_args)
         for sub_path in updated:
             sub_dir = os.path.join(top, sub_path)
             if os.path.isfile(os.path.join(sub_dir, ".gitmodules")):
                 rec = subprocess.run(
-                    [sys.executable, __file__, *sub_global_args,
+                    [sys.executable, __file__, *rec_global_args,
                      "submodule", "update", "--init", "--recursive"],
                     cwd=sub_dir, check=False,
                 )

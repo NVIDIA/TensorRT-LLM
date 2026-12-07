@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import importlib.util
 import math
 import struct
@@ -67,6 +68,9 @@ class _DummyServicerContext:
         raise RuntimeError(f"aborted: {code} {details}")
 
 
+_SESSION_RPC_TIMEOUT_SECONDS = 30.0
+
+
 async def _open_session(
     stub: grpc_stubs.SessionServiceStub,
     *,
@@ -75,8 +79,9 @@ async def _open_session(
     deliveries: list[int] | None = None,
     want_iteration_stats: bool = False,
     max_inline_tensor_bytes: int = 0,
+    rpc_timeout: float = _SESSION_RPC_TIMEOUT_SECONDS,
 ) -> tuple[grpc.aio.StreamStreamCall, ProtoMessage]:
-    call = stub.Stream()
+    call = stub.Stream(timeout=rpc_timeout)
     pref = pb.session_pb2.SessionPreferences(
         tensor_delivery=deliveries or [],
         max_inline_tensor_bytes=max_inline_tensor_bytes,
@@ -158,7 +163,7 @@ def test_handshake_version_negotiation_and_major_mismatch() -> None:
             stub = grpc_stubs.SessionServiceStub(ch)
 
             # Major != 1 -> FAILED_PRECONDITION
-            call = stub.Stream()
+            call = stub.Stream(timeout=_SESSION_RPC_TIMEOUT_SECONDS)
             await call.write(
                 pb.session_pb2.ClientMessage(
                     open=pb.session_pb2.SessionOpen(
@@ -171,7 +176,7 @@ def test_handshake_version_negotiation_and_major_mismatch() -> None:
             assert exc_info.value.code() == grpc.StatusCode.FAILED_PRECONDITION
 
             # First message not SessionOpen -> INVALID_ARGUMENT
-            call2 = stub.Stream()
+            call2 = stub.Stream(timeout=_SESSION_RPC_TIMEOUT_SECONDS)
             await call2.write(
                 pb.session_pb2.ClientMessage(progress=pb.session_pb2.Progress(consumed_frame_seq=0))
             )
@@ -2283,17 +2288,21 @@ def test_context_only_no_bogus_context_done_on_early_stop_cancel_or_missing_hand
 def test_submit_to_engine_unwraps_async_llm_mro_filters_arrival_time_and_does_not_retry_typeerror() -> (
     None
 ):
-    """_submit_to_engine unwraps AsyncLLM (*args, **kwargs) to BaseLLM params and filters arrival_time."""
+    """Explicit runtime adapter omits allowlisted arrival_time once at init and fails loudly on core gaps."""
+    from tensorrt_llm.executor.grpc import session_servicer as ss
 
     async def _run() -> None:
         llm = FakeAsyncLLM()
-        async with running_server_channel(llm, "m-async-mro") as (_server, ch):
+        async with running_server_channel(llm, "m-async-mro") as (server, ch):
+            assert server.session_servicer.runtime_adapter.omitted_optional_args == frozenset(
+                {"arrival_time"}
+            )
             stub = grpc_stubs.SessionServiceStub(ch)
             call, _acc = await _open_session(stub)
 
-            # arrival_time_ns populates mapped.arrival_time_ns, which _submit_to_engine puts into
-            # kwargs['arrival_time'] unless MRO unwrapping sees FakeLLM.generate_async has no
-            # arrival_time parameter and filters it out proactively.
+            # arrival_time_ns populates mapped.arrival_time_ns, which the resolved
+            # TrtllmRuntimeAdapter explicitly omits for BaseLLM-shaped runtimes without
+            # per-request signature reflection.
             req = make_basic_request(
                 handle=1,
                 max_tokens=1,
@@ -2332,6 +2341,116 @@ def test_submit_to_engine_unwraps_async_llm_mro_filters_arrival_time_and_does_no
             assert err_row.extra.error.code == pb.common_pb2.ERROR_CODE_INTERNAL
 
             await _close_session_and_expect_eof(call)
+
+        # Missing a core generate_async parameter (e.g. kv_hints) must fail loudly instead of
+        # being silently dropped by reflection.
+        class _IncompleteLLM(FakeLLM):
+            def generate_async(  # type: ignore[override]
+                self,
+                inputs: object,
+                sampling_params: object = None,
+                streaming: bool = False,
+            ) -> FakeRequestHandle:
+                del inputs, sampling_params, streaming
+                return FakeRequestHandle([])
+
+        incomplete = _IncompleteLLM()
+        adapter = ss.resolve_runtime_adapter(incomplete)
+        assert adapter.omitted_optional_args == frozenset({"arrival_time"})
+        with pytest.raises(TypeError):
+            adapter.submit(
+                {"prompt_token_ids": [1, 2]},
+                sampling_params=None,
+                streaming=False,
+                lora_request=None,
+                kv_cache_retention_config=None,
+                disaggregated_params=None,
+                trace_headers=None,
+                scheduling_params=None,
+                conversation_params=None,
+                cache_salt=None,
+                priority=0.5,
+                kv_hints=None,
+                arrival_time=12.5,
+            )
+
+        # TrtllmRuntimeAdapter rejects unknown non-allowlisted omitted_optional_args.
+        with pytest.raises(ValueError, match="omitted_optional_args"):
+            ss.TrtllmRuntimeAdapter(llm=llm, omitted_optional_args=frozenset({"kv_hints"}))
+
+        # Custom EngineRuntimeAdapter injection bypasses default generate_async directly.
+        custom_calls: list[dict[str, object]] = []
+
+        class _CustomAdapter:
+            omitted_optional_args = frozenset()
+
+            def submit(
+                self,
+                inputs: object,
+                *,
+                sampling_params: object,
+                streaming: bool,
+                lora_request: object,
+                kv_cache_retention_config: object,
+                disaggregated_params: object,
+                trace_headers: dict[str, str] | None,
+                scheduling_params: object,
+                conversation_params: object,
+                cache_salt: str | None,
+                priority: float,
+                kv_hints: object,
+                arrival_time: float | None = None,
+            ) -> FakeRequestHandle:
+                del (
+                    sampling_params,
+                    lora_request,
+                    kv_cache_retention_config,
+                    disaggregated_params,
+                    trace_headers,
+                    scheduling_params,
+                    conversation_params,
+                    cache_salt,
+                    priority,
+                    kv_hints,
+                )
+                custom_calls.append(
+                    {"inputs": inputs, "streaming": streaming, "arrival_time": arrival_time}
+                )
+                ptoks = inputs["prompt_token_ids"] if isinstance(inputs, dict) else [1]
+                return FakeRequestHandle(
+                    [
+                        FakeResult(
+                            prompt_token_ids=list(ptoks),  # type: ignore[arg-type]
+                            finished=True,
+                            outputs=[FakeOutput(index=0, token_ids=[55], finish_reason="length")],
+                        )
+                    ]
+                )
+
+        llm_custom = FakeLLM()
+        async with running_server_channel(
+            llm_custom, "m-custom-adapter", runtime_adapter=_CustomAdapter()
+        ) as (_srv_c, ch_c):
+            stub_c = grpc_stubs.SessionServiceStub(ch_c)
+            call_c, _ = await _open_session(stub_c)
+            await _submit_requests(
+                call_c,
+                [
+                    make_basic_request(
+                        handle=1,
+                        max_tokens=1,
+                        streaming=False,
+                        arrival_time_ns=2_500_000_000,
+                    )
+                ],
+            )
+            c_rows, _ = await _collect_rows_until_done(call_c, expected_handles=1)
+            assert [r.tokens for r in c_rows] == [[55]]
+            assert len(custom_calls) == 1
+            assert custom_calls[0]["streaming"] is False
+            assert custom_calls[0]["arrival_time"] == pytest.approx(2.5)
+            assert len(llm_custom.submitted_calls) == 0
+            await _close_session_and_expect_eof(call_c)
 
     run_async(_run())
 
@@ -3423,7 +3542,7 @@ def test_raw_bytes_fast_path_parity_and_raw_stub_responses(
         try:
             async with grpc.aio.insecure_channel(server.address) as ch:
                 raw_stub = grpc_stubs.SessionServiceStub(ch, raw_stream_responses=True)
-                call = raw_stub.Stream()
+                call = raw_stub.Stream(timeout=_SESSION_RPC_TIMEOUT_SECONDS)
                 await call.write(
                     pb.session_pb2.ClientMessage(
                         open=pb.session_pb2.SessionOpen(
@@ -4373,3 +4492,608 @@ def test_base_llm_detection_delegation_magicmock_and_factory_resolution(
         preprocessed_inputs_factory=_StubPreprocessedInputs,
     )
     assert isinstance(out, _StubPreprocessedInputs)
+
+
+def test_non_streaming_generation_logits_passes_streaming_false_and_accumulates_step_chunks() -> (
+    None
+):
+    """Non-streaming generation_logits requests pass streaming=False and preserve all token rows."""
+
+    async def _run() -> None:
+        llm = FakeLLM(vocab_size=64)
+
+        def _handler(inputs: dict[str, list[int]], **_kwargs: object) -> FakeRequestHandle:
+            ptoks = list(inputs["prompt_token_ids"])
+            # Emit 3 one-token engine chunks where each output carries only that step's [1, 4]
+            # generation_logits slice. Final non-streaming tensor must have 3 rows ([3, 4]).
+            step1 = make_raw_tensor_dict(pb.common_pb2.DTYPE_F32, [1, 4], [1.0, 2.0, 3.0, 4.0])
+            step2 = make_raw_tensor_dict(pb.common_pb2.DTYPE_F32, [1, 4], [5.0, 6.0, 7.0, 8.0])
+            step3 = make_raw_tensor_dict(pb.common_pb2.DTYPE_F32, [1, 4], [9.0, 10.0, 11.0, 12.0])
+            return FakeRequestHandle(
+                [
+                    FakeResult(
+                        prompt_token_ids=ptoks,
+                        iter=1,
+                        decoding_iter=1,
+                        outputs=[
+                            FakeOutput(index=0, token_ids=[10], generation_logits=step1),
+                        ],
+                    ),
+                    FakeResult(
+                        prompt_token_ids=ptoks,
+                        iter=2,
+                        decoding_iter=2,
+                        outputs=[
+                            FakeOutput(index=0, token_ids=[10, 11], generation_logits=step2),
+                        ],
+                    ),
+                    FakeResult(
+                        prompt_token_ids=ptoks,
+                        iter=3,
+                        decoding_iter=3,
+                        finished=True,
+                        outputs=[
+                            FakeOutput(
+                                index=0,
+                                token_ids=[10, 11, 12],
+                                finish_reason="length",
+                                generation_logits=step3,
+                            ),
+                        ],
+                    ),
+                ]
+            )
+
+        llm.custom_handler = _handler
+        async with running_server_channel(llm, "m-nonstream-logits") as (_server, ch):
+            stub = grpc_stubs.SessionServiceStub(ch)
+            call, _acc = await _open_session(stub)
+            req = make_basic_request(
+                handle=1,
+                streaming=False,
+                max_tokens=3,
+                output=pb.request_pb2.OutputOptions(
+                    tensors=pb.request_pb2.TensorOutputRequest(generation_logits=True),
+                ),
+            )
+            await _submit_requests(call, [req])
+            rows, rejected = await _collect_rows_until_done(call, expected_handles=1)
+            assert rejected == []
+            assert len(llm.submitted_calls) == 1
+            assert llm.submitted_calls[0]["streaming"] is False
+
+            final_rows = [r for r in rows if r.row_flags & wire_codec.ROW_FLAG_SEQ_FINAL]
+            assert len(final_rows) == 1
+            assert final_rows[0].tokens == [10, 11, 12]
+            assert final_rows[0].extra is not None
+            gen_tensors = [
+                t
+                for t in final_rows[0].extra.final_info.tensors
+                if t.kind == pb.output_pb2.OUTPUT_TENSOR_KIND_GENERATION_LOGITS
+            ]
+            assert len(gen_tensors) == 1
+            gt = gen_tensors[0]
+            assert gt.token_range.begin == 0 and gt.token_range.end == 3
+            assert list(gt.ref.shape) == [3, 4]
+            vals = list(struct.unpack("<12f", bytes(gt.ref.inline_bytes)))
+            assert vals == [float(i) for i in range(1, 13)]
+            await _close_session_and_expect_eof(call, timeout=3.0)
+
+    run_async(_run())
+
+
+def test_preprocessed_mrope_releases_superseded_handoff_handles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When preprocessed inputs supply mRoPE config, superseded handoff handles are released."""
+    from tensorrt_llm.executor.grpc import session_servicer as ss
+    from tensorrt_llm.executor.grpc.request_mapper import MappedMultimodalInput, MappedRequest
+
+    class _StubMultimodalParams:
+        def __init__(
+            self,
+            multimodal_input: object = None,
+            multimodal_data: dict[str, object] | None = None,
+        ) -> None:
+            self.multimodal_input = multimodal_input
+            self.multimodal_data = multimodal_data
+
+        def has_content(self) -> bool:
+            return bool(self.multimodal_input is not None or self.multimodal_data)
+
+        def to_handle(self, _key: str) -> None:
+            assert isinstance(self.multimodal_data, dict)
+            mrope = self.multimodal_data.get("mrope_config")
+            if isinstance(mrope, dict):
+                mrope["mrope_position_ids"] = {"handle": "preprocessed-ids"}
+                mrope["mrope_position_deltas"] = {"handle": "preprocessed-deltas"}
+
+    class _StubBaseMMProc:
+        pass
+
+    stub_mm_mod = types.ModuleType("tensorrt_llm.inputs.multimodal")
+    setattr(stub_mm_mod, "MULTIMODAL_ENCODER_ITEM_METADATA_KEY", "multimodal_encoder_item_metadata")
+    setattr(stub_mm_mod, "MultimodalInput", object)
+    setattr(stub_mm_mod, "MultimodalItemMetadata", object)
+    setattr(stub_mm_mod, "MultimodalItemPartition", object)
+    setattr(stub_mm_mod, "MultimodalParams", _StubMultimodalParams)
+    stub_reg_mod = types.ModuleType("tensorrt_llm.inputs.registry")
+    setattr(stub_reg_mod, "BaseMultimodalInputProcessor", _StubBaseMMProc)
+    setattr(stub_reg_mod, "maybe_compute_mm_embed_cumsum", lambda *_a: None)
+
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.inputs.multimodal", stub_mm_mod)
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.inputs.registry", stub_reg_mod)
+
+    released: list[object] = []
+    monkeypatch.setattr(ss, "_release_shared_handle_if_needed", lambda h: released.append(h))
+
+    handoff_ids = {"handle": "handoff-ids"}
+    handoff_deltas = {"handle": "handoff-deltas"}
+    dp = types.SimpleNamespace(
+        mrope_position_ids_handle=handoff_ids,
+        mrope_position_deltas_handle=handoff_deltas,
+    )
+    mapped = MappedRequest(
+        handle=1,
+        request_id="mrope-replace",
+        prompt_tokens=[1, 2, 3],
+        encoder_input_tokens=None,
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        streaming=True,
+        queue_age_us=None,
+        sampling_params=None,
+        effective_max_tokens=4,
+        max_tokens_clamped=False,
+        stop_sequences=[],
+        bad_sequences=[],
+        end_id=2,
+        pad_id=0,
+        ignore_eos=False,
+        disaggregated_params=dp,
+        multimodal_input=MappedMultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            model_inputs={
+                "mrope_config.mrope_position_ids": "raw-ids",
+                "mrope_config.mrope_position_deltas": "raw-deltas",
+            },
+        ),
+    )
+
+    mm_params = ss._build_preprocessed_multimodal_params(mapped, FakeLLM())
+    assert mm_params is not None
+    # Superseded handoff pair was released; replacement pair remains live on dp.
+    assert released == [handoff_ids, handoff_deltas]
+    assert dp.mrope_position_ids_handle == {"handle": "preprocessed-ids"}
+    assert dp.mrope_position_deltas_handle == {"handle": "preprocessed-deltas"}
+
+    # Identical replacement must NOT release the live handle.
+    released.clear()
+
+    class _IdentityMMParams(_StubMultimodalParams):
+        def to_handle(self, _key: str) -> None:
+            return None
+
+    setattr(stub_mm_mod, "MultimodalParams", _IdentityMMParams)
+    same_ids = dp.mrope_position_ids_handle
+    same_deltas = dp.mrope_position_deltas_handle
+    mapped_same = dataclasses.replace(
+        mapped,
+        multimodal_input=MappedMultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            model_inputs={
+                "mrope_config.mrope_position_ids": same_ids,
+                "mrope_config.mrope_position_deltas": same_deltas,
+            },
+        ),
+    )
+    ss._build_preprocessed_multimodal_params(mapped_same, FakeLLM())
+    assert released == []
+    assert dp.mrope_position_ids_handle is same_ids
+    assert dp.mrope_position_deltas_handle is same_deltas
+
+
+def test_disagg_id_remains_claimed_during_disconnect_cleanup() -> None:
+    """Another stream cannot claim an active disagg_request_id until old request cleanup completes."""
+
+    async def _run() -> None:
+        release_entered = asyncio.Event()
+        release_gate = asyncio.Event()
+        req_entered = asyncio.Event()
+
+        async def _slow_release_handoffs(keys: list[tuple[str, int]]) -> list[str]:
+            release_entered.set()
+            await release_gate.wait()
+            return ["released"] * len(keys)
+
+        class _WaitingCtxHandle:
+            def __init__(self) -> None:
+                self._never = asyncio.Event()
+
+            def abort(self) -> None:
+                return None
+
+            async def __aiter__(self) -> AsyncIterator[FakeResult]:
+                req_entered.set()
+                await self._never.wait()
+                if False:
+                    yield FakeResult()
+
+        llm = FakeLLM(disagg_backend="nixl", release_handoffs_fn=_slow_release_handoffs)  # type: ignore[arg-type]
+        llm.custom_handler = lambda _inputs, **_kw: _WaitingCtxHandle()  # type: ignore[assignment]
+        disagg_id = (1 << 41) + 701
+
+        async with running_server_channel(llm, "m-disagg-claim", instance_id="ctx-claim") as (
+            server,
+            ch,
+        ):
+            stub = grpc_stubs.SessionServiceStub(ch)
+            call1, _ = await _open_session(stub)
+            call2, _ = await _open_session(stub)
+
+            req_ctx = make_basic_request(
+                handle=1,
+                phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+                disagg=pb.request_pb2.DisaggParams(
+                    request_id=disagg_id,
+                    schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+                ),
+            )
+            await _submit_requests(call1, [req_ctx])
+            await asyncio.wait_for(req_entered.wait(), timeout=3.0)
+
+            # Disconnect stream 1; its _run_request finally pauses inside _slow_release_handoffs.
+            call1.cancel()
+            await asyncio.wait_for(release_entered.wait(), timeout=3.0)
+
+            try:
+                # While cleanup is suspended, stream 2 must NOT be able to claim the same disagg ID.
+                req_dup = make_basic_request(
+                    handle=2,
+                    phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+                    disagg=pb.request_pb2.DisaggParams(
+                        request_id=disagg_id,
+                        schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+                    ),
+                )
+                await _submit_requests(call2, [req_dup])
+                ack_msg = await asyncio.wait_for(call2.read(), timeout=3.0)
+                assert ack_msg.WhichOneof("payload") == "submit_ack"
+                assert len(ack_msg.submit_ack.rejected) == 1
+                assert (
+                    ack_msg.submit_ack.rejected[0].error.code
+                    == pb.common_pb2.ERROR_CODE_ALREADY_EXISTS
+                )
+            finally:
+                release_gate.set()
+
+            # Wait until stream 1 cleanup finishes and releases the disagg ID claim.
+            for _ in range(100):
+                if disagg_id not in server.session_servicer._active_disagg_ids:
+                    break
+                await asyncio.sleep(0.02)
+            assert disagg_id not in server.session_servicer._active_disagg_ids
+
+            # Now stream 2 can cleanly claim the same disagg ID on a new request.
+            llm.custom_handler = None
+            req_ok = make_basic_request(
+                handle=3,
+                phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+                disagg=pb.request_pb2.DisaggParams(
+                    request_id=disagg_id,
+                    schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+                ),
+            )
+            await _submit_requests(call2, [req_ok])
+            rows, rejected = await _collect_rows_until_done(call2, expected_handles=1)
+            assert rejected == []
+            assert any(r.finish == pb.common_pb2.FINISH_REASON_CONTEXT_DONE for r in rows)
+            await _close_session_and_expect_eof(call2, timeout=3.0)
+
+    run_async(_run())
+
+
+def test_final_output_encoding_failure_emits_terminal_error_and_request_done() -> None:
+    """TensorDeliveryError in _make_final_info leaves seq unfinished so error path emits REQUEST_DONE."""
+
+    async def _run() -> None:
+        llm = FakeLLM(vocab_size=32)
+
+        def _handler(inputs: dict[str, list[int]], **_kwargs: object) -> FakeRequestHandle:
+            # Oversized generation_logits (256 bytes > 64-byte inline limit) under INLINE-only.
+            big_logits = make_raw_tensor_dict(pb.common_pb2.DTYPE_F32, [2, 32], [0.25] * (2 * 32))
+            return FakeRequestHandle(
+                [
+                    FakeResult(
+                        prompt_token_ids=list(inputs["prompt_token_ids"]),
+                        iter=1,
+                        decoding_iter=2,
+                        finished=True,
+                        outputs=[
+                            FakeOutput(
+                                index=0,
+                                token_ids=[10, 11],
+                                finish_reason="length",
+                                generation_logits=big_logits,
+                            )
+                        ],
+                    )
+                ]
+            )
+
+        llm.custom_handler = _handler
+        async with running_server_channel(
+            llm,
+            "m-final-enc-err",
+            limits_overrides={"max_inline_tensor_bytes": 64},
+        ) as (_server, ch):
+            stub = grpc_stubs.SessionServiceStub(ch)
+            call, _ = await _open_session(
+                stub,
+                deliveries=[pb.common_pb2.TENSOR_DELIVERY_INLINE],
+                max_inline_tensor_bytes=64,
+            )
+            req = make_basic_request(
+                handle=1,
+                streaming=False,
+                max_tokens=2,
+                output=pb.request_pb2.OutputOptions(
+                    tensors=pb.request_pb2.TensorOutputRequest(generation_logits=True),
+                ),
+            )
+            await _submit_requests(call, [req])
+            rows, rejected = await _collect_rows_until_done(call, expected_handles=1, timeout=3.0)
+            assert rejected == []
+            assert len(rows) == 1
+            assert rows[0].handle == 1
+            assert rows[0].finish == pb.common_pb2.FINISH_REASON_ERROR
+            assert rows[0].row_flags & wire_codec.ROW_FLAG_SEQ_FINAL
+            assert rows[0].row_flags & wire_codec.ROW_FLAG_REQUEST_DONE
+            assert rows[0].extra is not None
+            assert rows[0].extra.error.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+            assert rows[0].extra.error.field == "output.tensors"
+            await _close_session_and_expect_eof(call, timeout=3.0)
+
+    run_async(_run())
+
+
+def test_single_oversized_row_respects_max_frame_bytes_both_serializers() -> None:
+    """Single rows exceeding max_frame_bytes are split or replaced so frames never exceed the limit."""
+    from tensorrt_llm.executor.grpc import session_servicer as ss
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        server = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-oversized-row",
+            health_check_interval_s=0,
+            limits_overrides={"max_frame_bytes": 1024},
+        )
+        servicer = server.session_servicer
+        limits = pb.session_pb2.SessionLimits(max_rows_per_frame=64, max_frame_bytes=1024)
+
+        # 1) Non-streaming final row with 300 tokens (1,200 bytes of token data alone > 1,024):
+        #    both protobuf and raw-bytes serializers split tokens across frames <= 1,024 bytes.
+        big_tokens = list(range(100, 400))
+        final_extra = pb.output_pb2.RowExtra(
+            final_info=pb.output_pb2.FinalInfo(
+                usage=pb.output_pb2.Usage(prompt_tokens=3, completion_tokens=300),
+                decoding=pb.output_pb2.DecodingStats(decoding_iter=300),
+            )
+        )
+        for use_raw in (False, True):
+            sess = ss._SessionState(
+                servicer,
+                session_id=100 + int(use_raw),
+                frontend_label="oversized-split",
+                effective_minor=1,
+                capabilities=server.capabilities,
+                limits=limits,
+                preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+                want_iteration_stats=False,
+            )
+            big_row = wire_codec.FrameRow(
+                handle=7,
+                seq=0,
+                tokens=list(big_tokens),
+                finish=pb.common_pb2.FINISH_REASON_LENGTH,
+                row_flags=(
+                    wire_codec.ROW_FLAG_FIRST_ROW
+                    | wire_codec.ROW_FLAG_SEQ_FINAL
+                    | wire_codec.ROW_FLAG_REQUEST_DONE
+                    | wire_codec.ROW_FLAG_HAS_EXTRA
+                ),
+                extra=final_extra,
+            )
+            sess.enqueue_rows([big_row], iter_no=1)
+
+            decoded_rows: list[wire_codec.FrameRow] = []
+            frame_count = 0
+            while True:
+                if use_raw:
+                    popped = sess.pop_next_server_message_bytes()
+                    if popped is None:
+                        break
+                    raw, is_frame, _, _ = popped
+                    assert is_frame is True
+                    assert len(raw) <= 1024
+                    kind, parsed = wire_codec.parse_server_message(raw)
+                    assert kind == "frame" and isinstance(parsed, wire_codec.DecodedFrame)
+                    decoded_rows.extend(parsed.rows)
+                else:
+                    msg = sess.pop_next_server_message()
+                    if msg is None:
+                        break
+                    assert msg.WhichOneof("payload") == "frame"
+                    assert msg.frame.ByteSize() <= 1024
+                    decoded_rows.extend(wire_codec.decode_frame(msg.frame))
+                frame_count += 1
+
+            assert frame_count >= 2
+            assert [tok for r in decoded_rows for tok in r.tokens] == big_tokens
+            assert decoded_rows[0].row_flags & wire_codec.ROW_FLAG_FIRST_ROW
+            assert decoded_rows[-1].row_flags & wire_codec.ROW_FLAG_SEQ_FINAL
+            assert decoded_rows[-1].row_flags & wire_codec.ROW_FLAG_REQUEST_DONE
+            assert decoded_rows[-1].finish == pb.common_pb2.FINISH_REASON_LENGTH
+            assert all(
+                not (
+                    r.row_flags & (wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE)
+                )
+                for r in decoded_rows[:-1]
+            )
+
+        # 2) Unsplittable oversized row (0 tokens, huge RowExtra) -> bounded terminal ERROR <= 1024 B.
+        for use_raw in (False, True):
+            sess2 = ss._SessionState(
+                servicer,
+                session_id=200 + int(use_raw),
+                frontend_label="oversized-err",
+                effective_minor=1,
+                capabilities=server.capabilities,
+                limits=limits,
+                preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+                want_iteration_stats=False,
+            )
+            huge_extra = pb.output_pb2.RowExtra(
+                error=pb.common_pb2.ErrorInfo(
+                    code=pb.common_pb2.ERROR_CODE_INTERNAL,
+                    message="x" * 2048,
+                )
+            )
+            unsplittable_row = wire_codec.FrameRow(
+                handle=9,
+                seq=0,
+                tokens=[],
+                finish=pb.common_pb2.FINISH_REASON_ERROR,
+                row_flags=(
+                    wire_codec.ROW_FLAG_SEQ_FINAL
+                    | wire_codec.ROW_FLAG_REQUEST_DONE
+                    | wire_codec.ROW_FLAG_HAS_EXTRA
+                ),
+                extra=huge_extra,
+            )
+            sess2.enqueue_rows([unsplittable_row], iter_no=1)
+            if use_raw:
+                popped = sess2.pop_next_server_message_bytes()
+                assert popped is not None
+                raw, is_frame, _, _ = popped
+                assert is_frame is True
+                assert len(raw) <= 1024
+                kind, parsed = wire_codec.parse_server_message(raw)
+                assert kind == "frame" and isinstance(parsed, wire_codec.DecodedFrame)
+                out_rows = parsed.rows
+            else:
+                msg = sess2.pop_next_server_message()
+                assert msg is not None and msg.WhichOneof("payload") == "frame"
+                assert msg.frame.ByteSize() <= 1024
+                out_rows = wire_codec.decode_frame(msg.frame)
+            assert len(out_rows) == 1
+            assert out_rows[0].finish == pb.common_pb2.FINISH_REASON_ERROR
+            assert out_rows[0].row_flags & wire_codec.ROW_FLAG_REQUEST_DONE
+            assert out_rows[0].extra is not None
+            assert out_rows[0].extra.error.code == pb.common_pb2.ERROR_CODE_INTERNAL
+            assert "max_frame_bytes" in out_rows[0].extra.error.message
+
+    run_async(_run())
+
+
+def test_inline_only_session_rejects_streaming_generation_logits_before_engine_call() -> None:
+    """INLINE-only session rejects streaming generation_logits at SubmitAck without calling engine."""
+
+    async def _run() -> None:
+        llm = FakeLLM(vocab_size=32)
+        async with running_server_channel(llm, "m-inline-stream-reject") as (_server, ch):
+            stub = grpc_stubs.SessionServiceStub(ch)
+            call, _ = await _open_session(
+                stub,
+                deliveries=[pb.common_pb2.TENSOR_DELIVERY_INLINE],
+            )
+            req = make_basic_request(
+                handle=1,
+                streaming=True,
+                max_tokens=2,
+                output=pb.request_pb2.OutputOptions(
+                    tensors=pb.request_pb2.TensorOutputRequest(generation_logits=True),
+                ),
+            )
+            await _submit_requests(call, [req])
+            ack_msg = await asyncio.wait_for(call.read(), timeout=3.0)
+            assert ack_msg.WhichOneof("payload") == "submit_ack"
+            assert len(ack_msg.submit_ack.rejected) == 1
+            rej = ack_msg.submit_ack.rejected[0]
+            assert rej.handle == 1
+            assert rej.error.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+            assert rej.error.field == "output.tensors.generation_logits"
+            assert len(llm.submitted_calls) == 0
+            await _close_session_and_expect_eof(call, timeout=3.0)
+
+    run_async(_run())
+
+
+def test_server_stop_shielded_from_first_caller_cancellation_and_separate_native_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling first stop() waiter keeps shutdown running; native message limits stay separate."""
+    from tensorrt_llm.executor.grpc.server import _resolve_native_message_limits
+
+    # 1) _resolve_native_message_limits preserves distinct receive vs send limits.
+    recv_lim, send_lim = _resolve_native_message_limits(
+        [
+            ("grpc.max_receive_message_length", 1 * 1024 * 1024),
+            ("grpc.max_send_message_length", 64 * 1024 * 1024),
+        ]
+    )
+    assert recv_lim == 1 * 1024 * 1024
+    assert send_lim == 64 * 1024 * 1024
+
+    # 2) Cancelling the first stop() caller does not abandon shutdown; a second stop() completes it.
+    async def _run() -> None:
+        llm = FakeLLM()
+        srv = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-stop-shield",
+            health_check_interval_s=0,
+            server_impl="python",
+        )
+        await srv.start()
+        assert srv._server is not None
+
+        drain_entered = asyncio.Event()
+        drain_release = asyncio.Event()
+        orig_stop = srv._server.stop
+        stop_finished = False
+
+        async def _slow_stop(grace: float | None = None) -> None:
+            nonlocal stop_finished
+            drain_entered.set()
+            await drain_release.wait()
+            await orig_stop(grace=grace)
+            stop_finished = True
+
+        monkeypatch.setattr(srv._server, "stop", _slow_stop)
+
+        first_stop = asyncio.create_task(srv.stop(grace=2.0))
+        try:
+            await asyncio.wait_for(drain_entered.wait(), timeout=3.0)
+            first_stop.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first_stop
+
+            # Underlying shutdown task must still be running, not cancelled.
+            assert srv._stop_task is not None
+            assert not srv._stop_task.cancelled()
+
+            second_stop = asyncio.create_task(srv.stop(grace=2.0))
+            drain_release.set()
+            await asyncio.wait_for(second_stop, timeout=3.0)
+            assert stop_finished is True
+            assert srv._server_started is False
+        finally:
+            drain_release.set()
+            if srv._stop_task is not None and not srv._stop_task.done():
+                await asyncio.gather(srv._stop_task, return_exceptions=True)
+
+    run_async(_run())

@@ -1061,9 +1061,12 @@ def _map_disagg_params(
         handoff.ParseFromString(dp.handoff.handoff_bytes)
         parsed_handoff = handoff
 
-        kw["disagg_request_id"] = (
-            int(dp.request_id) if dp.HasField("request_id") else int(handoff.disagg_request_id)
-        )
+        if dp.HasField("request_id") and int(dp.request_id) != int(handoff.disagg_request_id):
+            raise ValueError(
+                f"disagg.request_id ({dp.request_id}) != "
+                f"handoff.disagg_request_id ({handoff.disagg_request_id})"
+            )
+        kw["disagg_request_id"] = int(handoff.disagg_request_id)
         if handoff.HasField("ctx_engine_request_id"):
             kw["ctx_request_id"] = int(handoff.ctx_engine_request_id)
         if handoff.HasField("ctx_dp_rank"):

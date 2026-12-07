@@ -8,10 +8,12 @@ import asyncio
 import dataclasses
 import hashlib
 import logging
+import os
 import secrets
 import threading
 import time
-from collections.abc import AsyncIterator, Iterable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from typing import Protocol, TypeVar
 
 import grpc
 from google.protobuf.message import Message as ProtoMessage
@@ -22,11 +24,59 @@ from tensorrt_llm.contracts.engine.v1.wire_codec import _open_shm_readonly_fd, _
 
 logger = logging.getLogger(__name__)
 
+_T = TypeVar("_T")
+
 DEFAULT_SESSION_BLOB_QUOTA_BYTES = 256 * 1024 * 1024  # 256 MiB
 DEFAULT_HOST_BLOB_QUOTA_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 DEFAULT_BLOB_TTL_MS = 300_000  # 5 minutes
 DEFAULT_CHUNK_BYTES = 1 * 1024 * 1024  # 1 MiB
+DEFAULT_UPLOAD_IDLE_TIMEOUT_S = 30.0
 _FETCH_OFFLOAD_THRESHOLD_BYTES = 64 * 1024  # 64 KiB
+
+
+async def _anext_with_timeout(
+    iterator: AsyncIterator[_T],
+    timeout_s: float,
+) -> tuple[bool, _T | None]:
+    """Read one item from ``iterator`` with a Python 3.10+ compatible idle timeout.
+
+    Returns ``(True, item)`` on success, ``(False, None)`` on ``StopAsyncIteration``,
+    raises ``TimeoutError`` if ``timeout_s > 0`` expires, and preserves external task
+    cancellation cleanly.
+    """
+    if timeout_s <= 0:
+        try:
+            return True, await iterator.__anext__()
+        except StopAsyncIteration:
+            return False, None
+
+    next_task: asyncio.Task[_T] = asyncio.ensure_future(iterator.__anext__())
+    loop = asyncio.get_running_loop()
+    timed_out = False
+
+    def _on_timeout() -> None:
+        nonlocal timed_out
+        if not next_task.done():
+            timed_out = True
+            next_task.cancel()
+
+    timer = loop.call_later(timeout_s, _on_timeout)
+    try:
+        return True, await next_task
+    except StopAsyncIteration:
+        return False, None
+    except asyncio.CancelledError:
+        if timed_out:
+            raise TimeoutError("UploadBlob stream timed out waiting for next message") from None
+        if not next_task.done():
+            next_task.cancel()
+            try:
+                await next_task
+            except BaseException:
+                pass
+        raise
+    finally:
+        timer.cancel()
 
 
 def _close_cuda_ipc_keepalive(keepalive: object) -> None:
@@ -42,8 +92,16 @@ def _open_cuda_ipc_ref(ref: ProtoMessage, *, max_bytes: int) -> object:
         return wire_codec.open_cuda_ipc_ref(ref)
 
 
-class BlobQuotaExceededError(RuntimeError):
+class BlobError(RuntimeError):
+    """Base exception for BlobStore lifecycle and quota errors."""
+
+
+class BlobQuotaExceededError(BlobError):
     """Raised when storing or growing a blob exceeds session or host quota."""
+
+
+class BlobSessionClosedError(BlobError):
+    """Raised when an in-flight upload attempts to commit after its owning session closed."""
 
 
 class BlobNotFoundError(KeyError):
@@ -52,6 +110,155 @@ class BlobNotFoundError(KeyError):
 
 class TensorDeliveryError(ValueError):
     """Raised when no negotiated tensor delivery method can carry a tensor payload."""
+
+
+class BlobFetchReader:
+    """Bounded streaming reader for a pinned in-memory or SHM blob slice.
+
+    Holds either a direct reference to the backing ``bytearray`` (immutable once published,
+    surviving concurrent record removal) or a pinned read-only SHM file descriptor (surviving
+    concurrent ``unlink``). Callers read one bounded chunk at a time without copying the
+    entire range into a second buffer.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_offset: int,
+        total_len: int,
+        cached_digest: bytes,
+        offload_chunks: bool,
+        data_ref: bytes | bytearray | None = None,
+        data_start: int = 0,
+        data_lock: threading.RLock | None = None,
+        shm_fd: int = -1,
+        shm_file_size: int = 0,
+        shm_offset: int = 0,
+        max_shm_bytes: int | None = None,
+    ) -> None:
+        self.base_offset = base_offset
+        self.total_len = total_len
+        self.cached_digest = cached_digest
+        self.offload_chunks = offload_chunks
+        self._data_ref = data_ref
+        self._data_start = data_start
+        self._data_lock = data_lock
+        self._shm_fd = shm_fd
+        self._shm_file_size = shm_file_size
+        self._shm_offset = shm_offset
+        self._max_shm_bytes = max_shm_bytes
+        self._pos = 0
+        self._closed = False
+        self._hasher = None if cached_digest else hashlib.sha256()
+
+    @property
+    def is_shm(self) -> bool:
+        return self._shm_fd >= 0
+
+    @property
+    def remaining(self) -> int:
+        return max(0, self.total_len - self._pos)
+
+    def validate_shm_bounds(self) -> None:
+        """Validate SHM slice bounds before streaming chunks."""
+        if self._shm_fd < 0:
+            return
+        if self._shm_offset < 0 or self.total_len < 0:
+            raise ValueError("invalid shared memory slice bounds")
+        if self._max_shm_bytes is not None and self.total_len > self._max_shm_bytes:
+            raise ValueError("shared memory slice exceeds max_bytes limit")
+        if self._shm_offset + self.total_len > self._shm_file_size:
+            raise ValueError("shared memory slice exceeds segment bounds")
+
+    def read_chunk(self, max_bytes: int) -> tuple[bytes, int, bool, bytes]:
+        """Read the next bounded chunk and return ``(data, offset, eof, digest_if_eof)``."""
+        if self._closed:
+            raise RuntimeError("BlobFetchReader is closed")
+        chunk_cap = max(1, int(max_bytes))
+        if self.total_len == 0:
+            digest = self.cached_digest if self.cached_digest else self.finalize_digest()
+            return b"", self.base_offset, True, digest
+
+        cur_pos = self._pos
+        read_len = min(self.total_len - cur_pos, chunk_cap)
+        if read_len <= 0:
+            return b"", self.base_offset + cur_pos, True, self.finalize_digest()
+
+        if self._data_ref is not None:
+            start = self._data_start + cur_pos
+            end = start + read_len
+            if self._data_lock is not None:
+                with self._data_lock:
+                    mv = memoryview(self._data_ref)
+                    try:
+                        chunk = bytes(mv[start:end])
+                    finally:
+                        mv.release()
+            else:
+                mv = memoryview(self._data_ref)
+                try:
+                    chunk = bytes(mv[start:end])
+                finally:
+                    mv.release()
+            # If a concurrent truncate_blob shortened a pinned append-only blob before
+            # this chunk, clamp self._pos and finish cleanly rather than looping forever.
+            if len(chunk) < read_len:
+                self._pos = self.total_len
+            else:
+                self._pos = cur_pos + read_len
+        else:
+            chunk = self._read_shm_pread(self._shm_offset + cur_pos, read_len)
+            self._pos = cur_pos + read_len
+
+        if self._hasher is not None:
+            self._hasher.update(chunk)
+        is_last = self._pos >= self.total_len
+        digest = self.finalize_digest() if is_last else b""
+        return chunk, self.base_offset + cur_pos, is_last, digest
+
+    def _read_shm_pread(self, file_offset: int, size: int) -> bytes:
+        if size == 0:
+            return b""
+        buf = bytearray(size)
+        mv = memoryview(buf)
+        nread = 0
+        try:
+            while nread < size:
+                chunk = os.pread(self._shm_fd, size - nread, file_offset + nread)
+                if not chunk:
+                    raise ValueError("shared memory short read")
+                mv[nread : nread + len(chunk)] = chunk
+                nread += len(chunk)
+        except OSError as exc:
+            raise ValueError("shared memory segment is unavailable") from exc
+        finally:
+            mv.release()
+        return bytes(buf)
+
+    def finalize_digest(self) -> bytes:
+        if self.cached_digest:
+            return self.cached_digest
+        assert self._hasher is not None
+        return self._hasher.digest()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._data_ref = None
+        if self._shm_fd >= 0:
+            fd = self._shm_fd
+            self._shm_fd = -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __enter__(self) -> BlobFetchReader:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
 
 
 @dataclasses.dataclass
@@ -117,6 +324,32 @@ class BlobStore:
         self._by_session_handle: dict[tuple[int, int], set[int]] = {}
         # Index: session_id -> set[blob_id]
         self._by_session: dict[int, set[int]] = {}
+        # Epoch counters bumped by release_session() / release_all() so in-flight
+        # UploadBlob commits cannot outlive a session sweep and leave orphan records.
+        self._global_epoch: int = 0
+        self._session_epochs: dict[int, int] = {}
+        self._closed_sessions: dict[int, None] = {}
+        self._max_tracked_closed_sessions: int = 4096
+
+    def _prune_closed_session_tracking_locked(self) -> None:
+        """Bound closed-session tracking dicts over long-running server lifetimes."""
+        cap = self._max_tracked_closed_sessions
+        if len(self._closed_sessions) > cap:
+            excess = len(self._closed_sessions) - cap
+            for old_sid in list(self._closed_sessions)[:excess]:
+                self._closed_sessions.pop(old_sid, None)
+                if old_sid not in self._by_session and old_sid not in self._session_bytes:
+                    self._session_epochs.pop(old_sid, None)
+        if len(self._session_epochs) > cap * 2:
+            for old_sid in list(self._session_epochs):
+                if (
+                    old_sid not in self._by_session
+                    and old_sid not in self._session_bytes
+                    and old_sid not in self._closed_sessions
+                ):
+                    self._session_epochs.pop(old_sid, None)
+                    if len(self._session_epochs) <= cap:
+                        break
 
     @property
     def host_used_bytes(self) -> int:
@@ -126,6 +359,27 @@ class BlobStore:
     def session_used_bytes(self, session_id: int) -> int:
         with self._lock:
             return self._session_bytes.get(session_id, 0)
+
+    def open_session(self, session_id: int) -> None:
+        """Mark ``session_id`` open (clears any prior closed mark for explicit session tracking)."""
+        with self._lock:
+            self._closed_sessions.pop(session_id, None)
+
+    def reopen_session(self, session_id: int) -> None:
+        """Alias for ``open_session(session_id)``."""
+        self.open_session(session_id)
+
+    def mark_session_closed(self, session_id: int) -> None:
+        """Mark ``session_id`` closed and advance its epoch without waiting for blob sweep."""
+        with self._lock:
+            self._closed_sessions[session_id] = None
+            self._session_epochs[session_id] = self._session_epochs.get(session_id, 0) + 1
+            self._prune_closed_session_tracking_locked()
+
+    def is_session_open(self, session_id: int) -> bool:
+        """Return False if ``session_id`` has been closed/swept and not reopened."""
+        with self._lock:
+            return session_id not in self._closed_sessions
 
     def check_quota(self, session_id: int, additional_bytes: int) -> bool:
         """Return True if ``additional_bytes`` fits within both session and host quotas."""
@@ -152,6 +406,42 @@ class BlobStore:
             return
         with self._lock:
             self._evict_expired_locked()
+            self._charge_locked(session_id, nbytes)
+
+    def begin_upload_reservation(self, session_id: int, nbytes: int) -> tuple[int, int]:
+        """Atomically reserve ``nbytes`` and capture the session epoch token for commit fencing.
+
+        Works even when ``nbytes == 0`` (e.g., streaming upload without declared ``total_size``)
+        so the returned ``(global_epoch, session_epoch)`` still detects a concurrent
+        ``release_session(session_id)`` or ``release_all()`` before commit.
+        """
+        nbytes = int(nbytes)
+        if nbytes < 0:
+            raise ValueError(f"begin_upload_reservation nbytes must be >= 0, got {nbytes}")
+        with self._lock:
+            self._evict_expired_locked()
+            if nbytes > 0:
+                self._charge_locked(session_id, nbytes)
+            return self._global_epoch, self._session_epochs.get(session_id, 0)
+
+    def extend_upload_reservation(
+        self,
+        session_id: int,
+        nbytes: int,
+        *,
+        upload_epoch: tuple[int, int] | None = None,
+    ) -> None:
+        """Reserve additional quota for an in-flight upload while fencing against session closure."""
+        nbytes = int(nbytes)
+        if nbytes < 0:
+            raise ValueError(f"extend_upload_reservation nbytes must be >= 0, got {nbytes}")
+        if nbytes == 0:
+            return
+        with self._lock:
+            self._evict_expired_locked()
+            cur_epoch = (self._global_epoch, self._session_epochs.get(session_id, 0))
+            if upload_epoch is not None and cur_epoch != upload_epoch:
+                raise BlobSessionClosedError(f"session {session_id} was closed during blob upload")
             self._charge_locked(session_id, nbytes)
 
     def release_reservation(self, session_id: int, nbytes: int) -> None:
@@ -273,8 +563,16 @@ class BlobStore:
         digest: bytes | None = None,
         is_input: bool = False,
         pre_reserved: int = 0,
+        upload_epoch: tuple[int, int] | None = None,
+        check_session_open: bool = False,
     ) -> ProtoMessage:
-        """Store raw bytes in the repository and return a ``common_pb2.BlobLocation``."""
+        """Store raw bytes in the repository and return a ``common_pb2.BlobLocation``.
+
+        When ``upload_epoch`` is provided (from ``begin_upload_reservation``), verifies under
+        ``self._lock`` that no ``release_session(session_id)`` or ``release_all()`` ran since
+        the upload started; if the session was swept in between, releases ``pre_reserved``
+        and raises ``BlobSessionClosedError`` so no orphan record or quota charge survives.
+        """
         pre_reserved = int(pre_reserved)
         if pre_reserved < 0:
             raise ValueError(f"pre_reserved must be >= 0, got {pre_reserved}")
@@ -286,6 +584,15 @@ class BlobStore:
             resolved_digest = hashlib.sha256(memoryview(buf)).digest() if compute_digest else b""
         with self._lock:
             self._evict_expired_locked()
+            cur_epoch = (self._global_epoch, self._session_epochs.get(session_id, 0))
+            if (upload_epoch is not None and cur_epoch != upload_epoch) or (
+                check_session_open and session_id in self._closed_sessions
+            ):
+                if pre_reserved > 0:
+                    self._release_charge_locked(session_id, pre_reserved)
+                raise BlobSessionClosedError(
+                    f"session {session_id} was closed before blob upload committed"
+                )
             delta = nbytes - pre_reserved
             if delta > 0:
                 self._charge_locked(session_id, delta)
@@ -636,6 +943,87 @@ class BlobStore:
         digest = cached_digest if cached_digest else hashlib.sha256(chunk).digest()
         return chunk, digest
 
+    def open_fetch_reader(
+        self,
+        blob_id: int,
+        *,
+        session_id: int,
+        offset: int = 0,
+        length: int = 0,
+    ) -> BlobFetchReader:
+        """Open a bounded, pinned chunk reader for ``[offset, offset + length)``.
+
+        For in-memory blobs, pins a reference to the backing ``bytearray`` without copying
+        the full range. For SHM blobs, pins a validated read-only file descriptor so chunks
+        can be streamed via ``os.pread`` outside ``self._lock`` even if the segment is
+        concurrently released and unlinked.
+        """
+        offset = int(offset)
+        length = int(length)
+        if offset < 0 or length < 0:
+            raise ValueError(
+                f"open_fetch_reader offset/length must be >= 0, got offset={offset}, length={length}"
+            )
+        with self._lock:
+            self._evict_expired_locked()
+            rec = self._records.get(blob_id)
+            if rec is None:
+                raise BlobNotFoundError(f"blob_id={blob_id} not found")
+            if rec.session_id != session_id:
+                raise BlobNotFoundError(f"blob_id={blob_id} not found for session {session_id}")
+            rec.last_activity_monotonic = time.monotonic()
+            if rec.shm_location is not None:
+                base_offset = int(rec.shm_location.offset)
+                total = int(rec.shm_location.size)
+                if base_offset < 0 or total < 0:
+                    raise ValueError("invalid shared memory slice bounds")
+                if offset > total:
+                    raise ValueError(f"offset {offset} exceeds blob size {total}")
+                end = total if length == 0 else min(total, offset + length)
+                read_len = end - offset
+                max_shm_bytes = self._max_shm_bytes()
+                if max_shm_bytes is not None and read_len > max_shm_bytes:
+                    raise ValueError("shared memory slice exceeds max_bytes limit")
+                shm_fd, shm_file_size = _open_shm_readonly_fd(rec.shm_location)
+                reader = BlobFetchReader(
+                    base_offset=offset,
+                    total_len=read_len,
+                    cached_digest=b"",
+                    offload_chunks=True,
+                    shm_fd=shm_fd,
+                    shm_file_size=shm_file_size,
+                    shm_offset=base_offset + offset,
+                    max_shm_bytes=max_shm_bytes,
+                )
+                try:
+                    reader.validate_shm_bounds()
+                except BaseException:
+                    reader.close()
+                    raise
+                return reader
+            if rec.cuda_keepalive is not None or rec.size_override is not None:
+                raise ValueError(
+                    f"blob_id={blob_id} is backed by CUDA IPC and cannot be read as host bytes"
+                )
+            total = len(rec.data)
+            if offset > total:
+                raise ValueError(f"offset {offset} exceeds blob size {total}")
+            end = total if length == 0 else min(total, offset + length)
+            read_len = end - offset
+            cached_digest = rec.digest if (offset == 0 and end == total and rec.digest) else b""
+            # For pinned append-only blobs, synchronize chunk slices under self._lock so
+            # concurrent append_blob / write_at_blob / truncate_blob cannot collide with a
+            # memoryview slice.
+            return BlobFetchReader(
+                base_offset=offset,
+                total_len=read_len,
+                cached_digest=cached_digest,
+                offload_chunks=read_len > _FETCH_OFFLOAD_THRESHOLD_BYTES,
+                data_ref=rec.data,
+                data_start=offset,
+                data_lock=self._lock if rec.pinned else None,
+            )
+
     def release_blob_ids(self, session_id: int, blob_ids: Sequence[int]) -> int:
         """Idempotently release specific blob_ids belonging to ``session_id``."""
         released = 0
@@ -661,23 +1049,34 @@ class BlobStore:
                         released += 1
         return released
 
-    def release_session(self, session_id: int) -> int:
+    def release_session(self, session_id: int, *, mark_closed: bool = True) -> int:
         """Release all blobs, SHM segments, and pinned CUDA IPC tensors owned by a session."""
         released = 0
         with self._lock:
+            self._session_epochs[session_id] = self._session_epochs.get(session_id, 0) + 1
+            if mark_closed:
+                self._closed_sessions[session_id] = None
             bids = list(self._by_session.get(session_id, ()))
             for bid in bids:
                 if self._drop_record_locked(bid):
                     released += 1
+            self._prune_closed_session_tracking_locked()
         return released
 
     def release_all(self) -> int:
         """Release every object in the store (used on server shutdown)."""
         released = 0
         with self._lock:
+            self._global_epoch += 1
+            for sid in list(self._session_epochs):
+                self._session_epochs[sid] = self._session_epochs.get(sid, 0) + 1
+            for sid in list(self._by_session):
+                self._session_epochs[sid] = self._session_epochs.get(sid, 0) + 1
+                self._closed_sessions[sid] = None
             for bid in list(self._records):
                 if self._drop_record_locked(bid):
                     released += 1
+            self._prune_closed_session_tracking_locked()
         return released
 
     def encode_raw_tensor_ref(
@@ -861,11 +1260,25 @@ class BlobStore:
         raise ValueError("TensorRef has no location set")
 
 
+class _AbortableServicerContext(Protocol):
+    """Minimal servicer context surface used by BlobServiceServicer handlers."""
+
+    async def abort(self, code: grpc.StatusCode, details: str = "") -> object: ...
+
+
 class BlobServiceServicer(grpc_stubs.BlobServiceServicer):
     """gRPC BlobService implementation (CTL-11 FetchBlob, CTL-12 UploadBlob, CTL-13 ReleaseBlobs)."""
 
-    def __init__(self, store: BlobStore) -> None:
+    def __init__(
+        self,
+        store: BlobStore,
+        *,
+        is_session_active: Callable[[int], bool] | None = None,
+        upload_idle_timeout_s: float = DEFAULT_UPLOAD_IDLE_TIMEOUT_S,
+    ) -> None:
         self._store = store
+        self._is_session_active = is_session_active
+        self._upload_idle_timeout_s = max(0.0, float(upload_idle_timeout_s))
 
     @property
     def store(self) -> BlobStore:
@@ -874,7 +1287,7 @@ class BlobServiceServicer(grpc_stubs.BlobServiceServicer):
     async def FetchBlob(
         self,
         request: ProtoMessage,
-        context: grpc.aio.ServicerContext,
+        context: _AbortableServicerContext,
     ) -> AsyncIterator[ProtoMessage]:
         session_id = int(request.session_id)
         if session_id == 0:
@@ -893,15 +1306,15 @@ class BlobServiceServicer(grpc_stubs.BlobServiceServicer):
                 offset=offset,
                 length=length,
             ):
-                data, digest = await asyncio.to_thread(
-                    self._store.read_range,
+                reader = await asyncio.to_thread(
+                    self._store.open_fetch_reader,
                     blob_id,
                     session_id=session_id,
                     offset=offset,
                     length=length,
                 )
             else:
-                data, digest = self._store.read_range(
+                reader = self._store.open_fetch_reader(
                     blob_id,
                     session_id=session_id,
                     offset=offset,
@@ -917,34 +1330,44 @@ class BlobServiceServicer(grpc_stubs.BlobServiceServicer):
             await context.abort(grpc.StatusCode.PERMISSION_DENIED, str(exc))
             return
 
-        base_offset = offset
         chunk_size = self._store.chunk_bytes
-        total = len(data)
-        if total == 0:
-            yield pb.control_pb2.BlobChunk(
-                data=b"",
-                offset=base_offset,
-                eof=True,
-                digest=digest,
-            )
-            return
+        try:
+            if reader.total_len == 0:
+                yield pb.control_pb2.BlobChunk(
+                    data=b"",
+                    offset=reader.base_offset,
+                    eof=True,
+                    digest=reader.finalize_digest(),
+                )
+                return
 
-        pos = 0
-        while pos < total:
-            end = min(total, pos + chunk_size)
-            is_last = end >= total
-            yield pb.control_pb2.BlobChunk(
-                data=data[pos:end],
-                offset=base_offset + pos,
-                eof=is_last,
-                digest=digest if is_last else b"",
-            )
-            pos = end
+            while reader.remaining > 0:
+                try:
+                    if reader.offload_chunks:
+                        chunk_data, chunk_offset, is_last, digest = await asyncio.to_thread(
+                            reader.read_chunk, chunk_size
+                        )
+                    else:
+                        chunk_data, chunk_offset, is_last, digest = reader.read_chunk(chunk_size)
+                except ValueError as exc:
+                    await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+                    return
+                except PermissionError as exc:
+                    await context.abort(grpc.StatusCode.PERMISSION_DENIED, str(exc))
+                    return
+                yield pb.control_pb2.BlobChunk(
+                    data=chunk_data,
+                    offset=chunk_offset,
+                    eof=is_last,
+                    digest=digest if is_last else b"",
+                )
+        finally:
+            reader.close()
 
     async def UploadBlob(
         self,
         request_iterator: AsyncIterator[ProtoMessage],
-        context: grpc.aio.ServicerContext,
+        context: _AbortableServicerContext,
     ) -> ProtoMessage:
         header = None
         buf = bytearray()
@@ -952,6 +1375,7 @@ class BlobServiceServicer(grpc_stubs.BlobServiceServicer):
         expected_total = 0
         expected_digest = b""
         reserved = 0
+        upload_epoch: tuple[int, int] | None = None
         max_blob_bytes = (
             self._store.session_quota_bytes
             if self._store.session_quota_bytes > 0
@@ -963,7 +1387,19 @@ class BlobServiceServicer(grpc_stubs.BlobServiceServicer):
         )
 
         try:
-            async for msg in request_iterator:
+            while True:
+                try:
+                    has_msg, msg = await _anext_with_timeout(
+                        request_iterator, self._upload_idle_timeout_s
+                    )
+                except TimeoutError:
+                    await context.abort(
+                        grpc.StatusCode.DEADLINE_EXCEEDED,
+                        "UploadBlob stream timed out waiting for next message",
+                    )
+                    return pb.control_pb2.UploadBlobResponse()
+                if not has_msg or msg is None:
+                    break
                 kind = msg.WhichOneof("payload")
                 if header is None:
                     if kind != "header":
@@ -980,6 +1416,14 @@ class BlobServiceServicer(grpc_stubs.BlobServiceServicer):
                             "UploadBlob requires a non-zero session_id",
                         )
                         return pb.control_pb2.UploadBlobResponse()
+                    if self._is_session_active is not None and not self._is_session_active(
+                        session_id
+                    ):
+                        await context.abort(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            f"UploadBlob session {session_id} is not active",
+                        )
+                        return pb.control_pb2.UploadBlobResponse()
                     expected_total = int(header.total_size)
                     if expected_total < 0:
                         await context.abort(
@@ -994,22 +1438,27 @@ class BlobServiceServicer(grpc_stubs.BlobServiceServicer):
                             f"UploadBlobHeader.digest must be 32 bytes (SHA-256), got {len(expected_digest)}",
                         )
                         return pb.control_pb2.UploadBlobResponse()
-                    if expected_total > 0:
-                        if max_blob_bytes > 0 and expected_total > max_blob_bytes:
-                            await context.abort(
-                                grpc.StatusCode.RESOURCE_EXHAUSTED,
-                                f"UploadBlob total_size={expected_total} exceeds session/host blob quota",
-                            )
-                            return pb.control_pb2.UploadBlobResponse()
-                        try:
-                            self._store.reserve_quota(session_id, expected_total)
-                        except BlobQuotaExceededError:
-                            await context.abort(
-                                grpc.StatusCode.RESOURCE_EXHAUSTED,
-                                f"UploadBlob total_size={expected_total} exceeds session/host blob quota",
-                            )
-                            return pb.control_pb2.UploadBlobResponse()
-                        reserved += expected_total
+                    if (
+                        expected_total > 0
+                        and max_blob_bytes > 0
+                        and expected_total > max_blob_bytes
+                    ):
+                        await context.abort(
+                            grpc.StatusCode.RESOURCE_EXHAUSTED,
+                            f"UploadBlob total_size={expected_total} exceeds session/host blob quota",
+                        )
+                        return pb.control_pb2.UploadBlobResponse()
+                    try:
+                        upload_epoch = self._store.begin_upload_reservation(
+                            session_id, expected_total
+                        )
+                    except BlobQuotaExceededError:
+                        await context.abort(
+                            grpc.StatusCode.RESOURCE_EXHAUSTED,
+                            f"UploadBlob total_size={expected_total} exceeds session/host blob quota",
+                        )
+                        return pb.control_pb2.UploadBlobResponse()
+                    reserved += expected_total
                 else:
                     if kind != "chunk":
                         await context.abort(
@@ -1031,10 +1480,23 @@ class BlobServiceServicer(grpc_stubs.BlobServiceServicer):
                             "UploadBlob exceeded session/host blob quota",
                         )
                         return pb.control_pb2.UploadBlobResponse()
+                    if self._is_session_active is not None and not self._is_session_active(
+                        session_id
+                    ):
+                        await context.abort(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            f"UploadBlob session {session_id} closed during upload",
+                        )
+                        return pb.control_pb2.UploadBlobResponse()
                     if new_len > reserved:
                         delta = new_len - reserved
                         try:
-                            self._store.reserve_quota(session_id, delta)
+                            self._store.extend_upload_reservation(
+                                session_id, delta, upload_epoch=upload_epoch
+                            )
+                        except BlobSessionClosedError as exc:
+                            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
+                            return pb.control_pb2.UploadBlobResponse()
                         except BlobQuotaExceededError:
                             await context.abort(
                                 grpc.StatusCode.RESOURCE_EXHAUSTED,
@@ -1071,6 +1533,13 @@ class BlobServiceServicer(grpc_stubs.BlobServiceServicer):
                 )
                 return pb.control_pb2.UploadBlobResponse()
 
+            if self._is_session_active is not None and not self._is_session_active(session_id):
+                await context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"UploadBlob session {session_id} closed before commit",
+                )
+                return pb.control_pb2.UploadBlobResponse()
+
             try:
                 loc = self._store.put_blob(
                     session_id,
@@ -1080,8 +1549,13 @@ class BlobServiceServicer(grpc_stubs.BlobServiceServicer):
                     digest=actual_digest,
                     is_input=True,
                     pre_reserved=reserved,
+                    upload_epoch=upload_epoch,
                 )
                 reserved = 0
+            except BlobSessionClosedError as exc:
+                reserved = 0  # put_blob already released pre_reserved under self._lock
+                await context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
+                return pb.control_pb2.UploadBlobResponse()
             except BlobQuotaExceededError as exc:
                 await context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, str(exc))
                 return pb.control_pb2.UploadBlobResponse()
@@ -1094,7 +1568,7 @@ class BlobServiceServicer(grpc_stubs.BlobServiceServicer):
     async def ReleaseBlobs(
         self,
         request: ProtoMessage,
-        context: grpc.aio.ServicerContext,
+        context: _AbortableServicerContext,
     ) -> ProtoMessage:
         session_id = int(request.session_id)
         if session_id == 0:
@@ -1112,14 +1586,18 @@ class BlobServiceServicer(grpc_stubs.BlobServiceServicer):
 
 
 __all__ = [
+    "BlobError",
+    "BlobFetchReader",
     "BlobNotFoundError",
     "BlobQuotaExceededError",
     "BlobRecord",
     "BlobServiceServicer",
+    "BlobSessionClosedError",
     "BlobStore",
     "DEFAULT_BLOB_TTL_MS",
     "DEFAULT_CHUNK_BYTES",
     "DEFAULT_HOST_BLOB_QUOTA_BYTES",
     "DEFAULT_SESSION_BLOB_QUOTA_BYTES",
+    "DEFAULT_UPLOAD_IDLE_TIMEOUT_S",
     "TensorDeliveryError",
 ]

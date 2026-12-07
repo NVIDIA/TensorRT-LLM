@@ -14,8 +14,8 @@ import os
 import threading
 import time
 from collections import deque
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping
-from typing import SupportsFloat, SupportsIndex, SupportsInt
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from typing import NamedTuple, SupportsFloat, SupportsIndex, SupportsInt
 
 import grpc
 from google.protobuf.message import Message as ProtoMessage
@@ -36,10 +36,19 @@ from .session_servicer import SessionServiceServicer, _parse_release_handoff_sta
 logger = logging.getLogger(__name__)
 
 _PROBE_TIMEOUT_SECONDS = 30.0
+_HEALTH_CHECK_TIMEOUT_SECONDS = 5.0
 _DEFAULT_ITER_STATS_BUFFER = 1000
 _DEFAULT_KV_EVENTS_BUFFER = 4096
 # Inline threshold for Admin.GetMemoryReport before falling back to BlobStore (4 MiB).
 _MAX_INLINE_MEMORY_REPORT_BYTES = 4 * 1024 * 1024
+
+
+class _KvRingEntry(NamedTuple):
+    """One entry in the KV event ring paired with a server-assigned monotonic sequence."""
+
+    ring_seq: int
+    event: ProtoMessage
+
 
 _KV_ITER_STATS_KEYS: tuple[str, ...] = (
     "kvCacheIterationStats",
@@ -698,6 +707,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         allowed_profile_dir: str | None = None,
         allowed_lora_dir: str | None = None,
         max_inline_memory_report_bytes: int = _MAX_INLINE_MEMORY_REPORT_BYTES,
+        check_engine_health: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         self._llm = llm
         self._session = session_servicer
@@ -712,6 +722,8 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         self._allowed_profile_dir = _normalize_optional_dir(allowed_profile_dir)
         self._allowed_lora_dir = _normalize_optional_dir(allowed_lora_dir)
         self._max_inline_memory_report_bytes = max(1024, int(max_inline_memory_report_bytes))
+        self._check_engine_health_fn = check_engine_health
+        self._local_health_task: asyncio.Task[bool] | None = None
 
         caps = session_servicer.capabilities
         iter_max = (
@@ -726,21 +738,28 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         )
         self._iter_stats_ring: deque[object] = deque(maxlen=iter_max)
         self._iter_stats_poll_lock = asyncio.Lock()
+        self._iter_stats_poll_tasks: set[asyncio.Task[int]] = set()
         self._kv_events_poll_lock = asyncio.Lock()
-        self._kv_events_ring: deque[ProtoMessage] = deque(maxlen=kv_ev_max)
-        # Fallback monotonic sequence used when an incoming event lacks an explicit event_id,
-        # and high-water mark synchronized with published pb_ev.event_id values.
+        self._kv_poll_tasks: set[asyncio.Task[int]] = set()
+        self._kv_events_ring: deque[_KvRingEntry] = deque(maxlen=kv_ev_max)
+        # Strictly monotonic server-assigned sequence for every ring entry (1, 2, 3, ...),
+        # plus high-water wire event_id so multi-rank attention-DP events never collide or drop.
+        self._kv_ring_seq = 0
         self._kv_event_seq = 0
         self._kv_event_last_id: int | None = None
-        # Monotonic truncation tracking:
-        # - `_kv_events_evicted_through_id`: highest event_id evicted from the ring.
+        # Monotonic truncation tracking keyed by ring_seq and wire event_id:
+        # - `_kv_events_evicted_through_seq`: highest ring_seq evicted from the ring.
+        # - `_kv_events_evicted_through_id`: highest wire event_id evicted from the ring.
         # - `_kv_events_backend_trunc_epoch`: incremented on explicit `publish_kv_events(..., truncated=True)`.
-        # Each consumer tracks its own cursor independently against eviction gaps and backend epochs.
+        # Each consumer tracks its own ring_seq cursor independently against eviction gaps and backend epochs.
+        self._kv_events_evicted_through_seq = 0
         self._kv_events_evicted_through_id: int | None = None
         self._kv_events_backend_trunc_epoch = 0
+        self._kv_events_backend_trunc_at_seq = 0
         self._kv_events_backend_trunc_at_id: int | None = None
-        self._kv_events_pull_cursor: int | None = None
+        self._kv_events_pull_cursor_seq: int | None = None
         self._kv_events_pull_trunc_epoch_seen = 0
+        self._kv_events_pull_evicted_seq_seen = 0
         self._kv_events_cond = asyncio.Condition()
         self._probe_future: asyncio.Future[ProtoMessage] | None = None
 
@@ -766,23 +785,36 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 self._kv_event_seq += 1
                 pb_ev = _convert_kv_event(raw, self._kv_event_seq)
                 ev_id = int(pb_ev.event_id)
+                if self._kv_event_last_id is not None and ev_id <= self._kv_event_last_id:
+                    # Multi-rank attention-DP backends reuse per-rank 0-based counters.
+                    # Reassign a strictly monotonic wire event_id on a copy so external
+                    # from_event_id cursors and ring ordering never collide or drop events.
+                    ev_id = self._kv_event_last_id + 1
+                    pb_copy = pb.stats_pb2.KvEvent()
+                    pb_copy.CopyFrom(pb_ev)
+                    pb_copy.event_id = ev_id
+                    pb_ev = pb_copy
                 if ev_id > self._kv_event_seq:
                     self._kv_event_seq = ev_id
-                if self._kv_event_last_id is None or ev_id > self._kv_event_last_id:
-                    self._kv_event_last_id = ev_id
+                self._kv_event_last_id = ev_id
+                self._kv_ring_seq += 1
                 if (
                     self._kv_events_ring.maxlen is not None
                     and len(self._kv_events_ring) == self._kv_events_ring.maxlen
                 ):
-                    evicted_id = int(self._kv_events_ring[0].event_id)
+                    evicted_entry = self._kv_events_ring[0]
+                    evicted_id = int(evicted_entry.event.event_id)
+                    if evicted_entry.ring_seq > self._kv_events_evicted_through_seq:
+                        self._kv_events_evicted_through_seq = evicted_entry.ring_seq
                     if (
                         self._kv_events_evicted_through_id is None
                         or evicted_id > self._kv_events_evicted_through_id
                     ):
                         self._kv_events_evicted_through_id = evicted_id
-                self._kv_events_ring.append(pb_ev)
+                self._kv_events_ring.append(_KvRingEntry(self._kv_ring_seq, pb_ev))
             if truncated:
                 self._kv_events_backend_trunc_epoch += 1
+                self._kv_events_backend_trunc_at_seq = self._kv_ring_seq
                 self._kv_events_backend_trunc_at_id = self._kv_event_last_id
             self._kv_events_cond.notify_all()
 
@@ -840,6 +872,44 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 return False
         return True
 
+    @staticmethod
+    def _consume_background_result(task: asyncio.Task[object]) -> None:
+        if not task.cancelled():
+            task.exception()
+
+    async def _check_engine_health_bounded(self) -> bool:
+        """Run a bounded single-flight executor health probe."""
+        if self._check_engine_health_fn is not None:
+            return bool(await self._check_engine_health_fn())
+        if self._session.is_engine_dead:
+            return False
+        task = self._local_health_task
+        if task is not None:
+            if not task.done():
+                return False
+            self._local_health_task = None
+            if not task.cancelled():
+                task.exception()
+
+        task = asyncio.create_task(asyncio.to_thread(self._engine_is_healthy))
+        self._local_health_task = task
+        task.add_done_callback(self._consume_background_result)
+        done, _ = await asyncio.wait((task,), timeout=_HEALTH_CHECK_TIMEOUT_SECONDS)
+        if not done:
+            logger.warning(
+                "ControlServiceServicer executor health check timed out after %.1fs",
+                _HEALTH_CHECK_TIMEOUT_SECONDS,
+            )
+            return False
+        self._local_health_task = None
+        if task.cancelled():
+            return False
+        try:
+            return bool(task.result())
+        except Exception as exc:
+            logger.warning("ControlServiceServicer executor health check failed: %s", exc)
+            return False
+
     # ---- CTL-01 GetInfo ----
 
     async def GetInfo(
@@ -880,7 +950,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
     ) -> ProtoMessage:
         del context
         checks: list[ProtoMessage] = []
-        engine_ok = await asyncio.to_thread(self._engine_is_healthy)
+        engine_ok = await self._check_engine_health_bounded()
         checks.append(
             pb.control_pb2.HealthCheckItem(
                 name="executor_loop",
@@ -1177,6 +1247,38 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
 
     # ---- CTL-05 GetIterationStats ----
 
+    async def _drain_and_record_iteration_stats(self, getter: Callable[..., object]) -> int:
+        # Serialize destructive llm.get_stats(0) polling and forward drained records through
+        # record_iteration_stat so ring order stays monotonic and subscribed push sessions see them.
+        async with self._iter_stats_poll_lock:
+            try:
+                raw_list = await _maybe_call(getter, 0)
+            except Exception as exc:
+                logger.debug("llm.get_stats poll skipped: %s", exc)
+                return 0
+            if not raw_list or not isinstance(raw_list, (list, tuple)):
+                return 0
+            for item in raw_list:
+                self.record_iteration_stat(item)
+            return len(raw_list)
+
+    async def poll_backend_iteration_stats(self) -> int:
+        """Drain pending backend iteration stats into the ring and subscribed push sessions."""
+        if not self._session.capabilities.metrics.iteration_stats:
+            return 0
+        getter = getattr(self._llm, "get_stats", None)
+        if not callable(getter):
+            return 0
+        task = asyncio.create_task(self._drain_and_record_iteration_stats(getter))
+        self._iter_stats_poll_tasks.add(task)
+
+        def _cleanup(done_task: asyncio.Task[int]) -> None:
+            self._iter_stats_poll_tasks.discard(done_task)
+            self._consume_background_result(done_task)
+
+        task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
+
     async def GetIterationStats(
         self, request: ProtoMessage, context: grpc.aio.ServicerContext
     ) -> ProtoMessage:
@@ -1184,18 +1286,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         if not self._session.capabilities.metrics.iteration_stats:
             return pb.control_pb2.GetIterationStatsResponse()
 
-        # Serialize destructive llm.get_stats(0) polling and forward drained records through
-        # record_iteration_stat so ring order stays monotonic and subscribed push sessions see them.
-        getter = getattr(self._llm, "get_stats", None)
-        if callable(getter):
-            async with self._iter_stats_poll_lock:
-                try:
-                    raw_list = await _maybe_call(getter, 0)
-                    if raw_list and isinstance(raw_list, (list, tuple)):
-                        for item in raw_list:
-                            self.record_iteration_stat(item)
-                except Exception as exc:
-                    logger.debug("llm.get_stats poll skipped: %s", exc)
+        await self.poll_backend_iteration_stats()
 
         items: list[ProtoMessage] = []
         for idx, raw in enumerate(self._iter_stats_ring):
@@ -1214,51 +1305,79 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
 
     # ---- CTL-06 SubscribeKvEvents (server-streaming) ----
 
+    def _resolve_from_event_id_locked(self, from_event_id: int) -> tuple[int, int, int, bool]:
+        """Map an external ``from_event_id`` cursor into internal ``ring_seq`` tracking state.
+
+        Returns ``(cursor_seq, trunc_epoch_seen, evicted_seq_seen, gap_detected)``.
+        """
+        ring = self._kv_events_ring
+        evicted_id = self._kv_events_evicted_through_id
+        evicted_seq = self._kv_events_evicted_through_seq
+
+        if ring:
+            oldest_entry = ring[0]
+            oldest_id = int(oldest_entry.event.event_id)
+            if from_event_id < oldest_id:
+                gap = (evicted_id is not None and from_event_id < evicted_id) or (
+                    from_event_id + 1 < oldest_id
+                )
+                return (oldest_entry.ring_seq - 1, 0, evicted_seq, gap)
+            cursor_seq = oldest_entry.ring_seq - 1
+            for entry in ring:
+                if int(entry.event.event_id) <= from_event_id:
+                    cursor_seq = entry.ring_seq
+                else:
+                    break
+            return (cursor_seq, 0, evicted_seq, False)
+
+        # Ring is empty: check whether events beyond from_event_id were already evicted.
+        gap = evicted_id is not None and from_event_id < evicted_id
+        return (self._kv_ring_seq, 0, evicted_seq, gap)
+
     def _collect_kv_events_locked(
         self,
-        cursor: int | None,
+        cursor_seq: int | None,
         trunc_epoch_seen: int,
-        evicted_seen: int | None = None,
+        evicted_seq_seen: int = 0,
         *,
         max_count: int = 0,
-    ) -> tuple[list[ProtoMessage], bool, int | None, int, int | None]:
+        pending_gap: bool = False,
+    ) -> tuple[list[ProtoMessage], bool, int | None, int, int]:
         """Collect unseen KV events and compute truncation/cursor updates under ``_kv_events_cond``.
 
-        Returns ``(events, truncated, next_cursor, next_trunc_epoch_seen, next_evicted_seen)``.
+        Returns ``(events, truncated, next_cursor_seq, next_trunc_epoch_seen, next_evicted_seq_seen)``.
         """
-        ring_oldest = int(self._kv_events_ring[0].event_id) if self._kv_events_ring else None
-        evicted_through = self._kv_events_evicted_through_id
-        evicted_is_new = evicted_through is not None and (
-            evicted_seen is None or evicted_through > evicted_seen
-        )
-        if cursor is None:
-            unseen = list(self._kv_events_ring)
+        ring = self._kv_events_ring
+        ring_oldest_seq = ring[0].ring_seq if ring else None
+        evicted_through = self._kv_events_evicted_through_seq
+        evicted_is_new = evicted_through > evicted_seq_seen
+        if cursor_seq is None:
+            unseen_entries = list(ring)
             eviction_gap = evicted_is_new
             explicit_trunc = self._kv_events_backend_trunc_epoch > trunc_epoch_seen
         else:
-            unseen = [e for e in self._kv_events_ring if int(e.event_id) > cursor]
-            eviction_gap = (ring_oldest is not None and cursor + 1 < ring_oldest) or (
-                evicted_is_new and evicted_through is not None and evicted_through > cursor
+            unseen_entries = [entry for entry in ring if entry.ring_seq > cursor_seq]
+            eviction_gap = (ring_oldest_seq is not None and cursor_seq + 1 < ring_oldest_seq) or (
+                evicted_is_new and evicted_through > cursor_seq
             )
-            explicit_trunc = self._kv_events_backend_trunc_epoch > trunc_epoch_seen and (
-                self._kv_events_backend_trunc_at_id is None
-                or self._kv_events_backend_trunc_at_id >= cursor
+            explicit_trunc = (
+                self._kv_events_backend_trunc_epoch > trunc_epoch_seen
+                and self._kv_events_backend_trunc_at_seq >= cursor_seq
             )
-        events = unseen[:max_count] if max_count > 0 else unseen
-        trunc = bool(eviction_gap or explicit_trunc)
+        selected = unseen_entries[:max_count] if max_count > 0 else unseen_entries
+        events = [entry.event for entry in selected]
+        trunc = bool(pending_gap or eviction_gap or explicit_trunc)
 
-        next_cursor = cursor
-        if events:
-            next_cursor = int(events[-1].event_id)
-        elif self._kv_event_last_id is not None and (
-            cursor is None or self._kv_event_last_id > cursor
-        ):
-            next_cursor = self._kv_event_last_id
+        next_cursor_seq = cursor_seq
+        if selected:
+            next_cursor_seq = selected[-1].ring_seq
+        elif self._kv_ring_seq > 0 and (cursor_seq is None or self._kv_ring_seq > cursor_seq):
+            next_cursor_seq = self._kv_ring_seq
 
         return (
             events,
             trunc,
-            next_cursor,
+            next_cursor_seq,
             self._kv_events_backend_trunc_epoch,
             evicted_through,
         )
@@ -1281,42 +1400,43 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         await self._poll_backend_kv_events()
 
         async with self._kv_events_cond:
+            pending_gap = False
             if request.HasField("from_event_id"):
-                last_sent_id: int | None = int(request.from_event_id)
-                trunc_epoch_seen = 0
-                evicted_seen: int | None = None
+                (
+                    last_sent_seq,
+                    trunc_epoch_seen,
+                    evicted_seq_seen,
+                    pending_gap,
+                ) = self._resolve_from_event_id_locked(int(request.from_event_id))
             else:
                 # control.proto: unset from_event_id starts from the current live position.
-                last_sent_id = (
-                    int(self._kv_events_ring[-1].event_id)
-                    if self._kv_events_ring
-                    else self._kv_event_last_id
-                )
+                last_sent_seq = self._kv_ring_seq
                 trunc_epoch_seen = self._kv_events_backend_trunc_epoch
-                evicted_seen = self._kv_events_evicted_through_id
+                evicted_seq_seen = self._kv_events_evicted_through_seq
 
         while not context.cancelled():
             async with self._kv_events_cond:
                 (
                     pending,
                     trunc,
-                    next_cursor,
+                    next_cursor_seq,
                     next_epoch_seen,
                     next_evicted_seen,
                 ) = self._collect_kv_events_locked(
-                    last_sent_id,
+                    last_sent_seq,
                     trunc_epoch_seen,
-                    evicted_seen,
+                    evicted_seq_seen,
+                    pending_gap=pending_gap,
                 )
                 if pending or trunc:
-                    last_sent_id = next_cursor
+                    last_sent_seq = next_cursor_seq
                     trunc_epoch_seen = next_epoch_seen
-                    evicted_seen = next_evicted_seen
+                    evicted_seq_seen = next_evicted_seen
+                    pending_gap = False
                 else:
                     try:
-                        async with asyncio.timeout(0.25):
-                            await self._kv_events_cond.wait()
-                    except TimeoutError:
+                        await asyncio.wait_for(self._kv_events_cond.wait(), timeout=0.25)
+                    except asyncio.TimeoutError:
                         pass
             if pending or trunc:
                 yield pb.stats_pb2.KvEventBatch(events=pending, truncated=trunc)
@@ -1347,16 +1467,18 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             (
                 events,
                 trunc,
-                next_cursor,
+                next_cursor_seq,
                 next_epoch_seen,
-                _,
+                next_evicted_seen,
             ) = self._collect_kv_events_locked(
-                self._kv_events_pull_cursor,
+                self._kv_events_pull_cursor_seq,
                 self._kv_events_pull_trunc_epoch_seen,
+                self._kv_events_pull_evicted_seq_seen,
                 max_count=max_count,
             )
-            self._kv_events_pull_cursor = next_cursor
+            self._kv_events_pull_cursor_seq = next_cursor_seq
             self._kv_events_pull_trunc_epoch_seen = next_epoch_seen
+            self._kv_events_pull_evicted_seq_seen = next_evicted_seen
         return pb.stats_pb2.KvEventBatch(events=events, truncated=trunc)
 
     @staticmethod
@@ -1397,12 +1519,9 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         _visit(items)
         return flat
 
-    async def _poll_backend_kv_events(self) -> int:
-        getter = getattr(self._llm, "get_kv_cache_events", None)
-        if not callable(getter):
-            return 0
-        # Serialize destructive llm.get_kv_cache_events(0) polling and ring insertion so concurrent
-        # SubscribeKvEvents/GetKvEvents callers cannot publish batches out of order and drop events.
+    async def _drain_and_publish_kv_events(self, getter: Callable[..., object]) -> int:
+        # Keep the destructive llm.get_kv_cache_events(0) drain, flatten, and publish_kv_events
+        # under one lock in a servicer-owned task so RPC cancellation cannot abandon a drained batch.
         async with self._kv_events_poll_lock:
             try:
                 raw_events = await _maybe_call(getter, 0)
@@ -1415,6 +1534,20 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 return 0
             await self.publish_kv_events(flat_events)
             return len(flat_events)
+
+    async def _poll_backend_kv_events(self) -> int:
+        getter = getattr(self._llm, "get_kv_cache_events", None)
+        if not callable(getter):
+            return 0
+        task = asyncio.create_task(self._drain_and_publish_kv_events(getter))
+        self._kv_poll_tasks.add(task)
+
+        def _cleanup(done_task: asyncio.Task[int]) -> None:
+            self._kv_poll_tasks.discard(done_task)
+            self._consume_background_result(done_task)
+
+        task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
 
     # ---- CTL-08 ReleaseHandoffs ----
 

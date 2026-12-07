@@ -1277,7 +1277,7 @@ class CapabilitiesBuilder:
             agent_hierarchy=agent_hierarchy_supported,
             subagent_affinity=subagent_affinity_supported,
             conversation_id=True,
-            queue_age=True,
+            queue_age=False,
         )
 
         # CAP-14 KvCapabilities (includes v1.1 kv.events.sources)
@@ -2678,12 +2678,18 @@ def validate_request(
                 field="disagg",
             )
 
-    # 5. queue_age_us (CAP-13).
+    # 5. queue_age_us (CAP-13 / CAP-15).
     if req.HasField("queue_age_us"):
-        if not (capabilities.HasField("sched") and capabilities.sched.queue_age):
+        if phase == EC.PHASE_GENERATION_ONLY:
+            queue_age_supported = bool(cap_disagg is not None and cap_disagg.queue_age)
+        else:
+            queue_age_supported = bool(
+                capabilities.HasField("sched") and capabilities.sched.queue_age
+            )
+        if not queue_age_supported:
             return _err(
                 EC.ERROR_CODE_UNSUPPORTED,
-                "queue_age_us is not supported by this engine",
+                "queue_age_us is not supported for this phase by this engine",
                 field="queue_age_us",
             )
 
@@ -3107,6 +3113,25 @@ def validate_request(
                         EC.ERROR_CODE_UNSUPPORTED,
                         f"additional_generation output {name!r} is not declared in CAP-07",
                         field="output.tensors.additional_generation",
+                    )
+            if req.streaming and (treq.generation_logits or len(treq.additional_generation) > 0):
+                cap_has_blob = (
+                    not capabilities.HasField("tensor")
+                    or EC.TENSOR_DELIVERY_BLOB_FETCH in capabilities.tensor.deliveries
+                )
+                neg_has_blob = (
+                    negotiated_deliveries is None
+                    or EC.TENSOR_DELIVERY_BLOB_FETCH in negotiated_deliveries
+                )
+                if not (cap_has_blob and neg_has_blob):
+                    return _err(
+                        EC.ERROR_CODE_UNSUPPORTED,
+                        "streaming output tensors require TENSOR_DELIVERY_BLOB_FETCH delivery",
+                        field=(
+                            "output.tensors.generation_logits"
+                            if treq.generation_logits
+                            else "output.tensors.additional_generation"
+                        ),
                     )
             # Pre-admission output tensor quota estimate.
             if blob_store is not None and vocab_size > 0:
@@ -3860,16 +3885,22 @@ def validate_request(
                     "KvHandoff contains unknown protobuf fields for the negotiated protocol minor",
                     field="disagg.handoff",
                 )
-            if (
-                dp.HasField("request_id")
-                and handoff.disagg_request_id != 0
-                and int(dp.request_id) != int(handoff.disagg_request_id)
-            ):
-                return _err(
-                    EC.ERROR_CODE_HANDOFF_INVALID,
-                    f"disagg.request_id ({dp.request_id}) != handoff.disagg_request_id ({handoff.disagg_request_id})",
-                    field="disagg.request_id",
-                )
+            if dp.HasField("request_id"):
+                if handoff.disagg_request_id == 0:
+                    if int(dp.request_id) != 0:
+                        return _err(
+                            EC.ERROR_CODE_HANDOFF_INVALID,
+                            f"disagg.request_id ({dp.request_id}) cannot be supplied when "
+                            "handoff.disagg_request_id is absent/zero",
+                            field="disagg.request_id",
+                        )
+                elif int(dp.request_id) != int(handoff.disagg_request_id):
+                    return _err(
+                        EC.ERROR_CODE_HANDOFF_INVALID,
+                        f"disagg.request_id ({dp.request_id}) != "
+                        f"handoff.disagg_request_id ({handoff.disagg_request_id})",
+                        field="disagg.request_id",
+                    )
             if (
                 handoff.transfer_backend
                 and cap_disagg.transfer_backend

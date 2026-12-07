@@ -67,7 +67,7 @@ class _NativeCppServer(Protocol):
         executor_ok: bool | None = ...,
     ) -> None: ...
 
-    def set_load_snapshot(self, data: bytes) -> None: ...
+    def set_load_snapshot(self, data: bytes, refresh_timestamp: bool = ...) -> None: ...
 
     def configure_session(
         self,
@@ -111,6 +111,12 @@ class _NativeCppServer(Protocol):
 
     def _session_stats_for_test(self, stream_id: int) -> dict[str, int | bool]: ...
 
+    def _load_snapshot_meta_for_test(self) -> dict[str, int]: ...
+
+    def _age_load_snapshot_for_test(self, age_ns: int) -> None: ...
+
+    def _set_server_stream_max_outbox_bytes_for_test(self, max_bytes: int) -> None: ...
+
 
 class _NativeModule(Protocol):
     """Typed boundary for the compiled nanobind ``engine_service`` extension module."""
@@ -127,7 +133,11 @@ class _NativeModule(Protocol):
     EVT_SESSION_UNSENT_FRAME: int
 
     def NativeEngineGrpcServer(
-        self, bind_address: str, max_message_bytes: int, core_affinity: str
+        self,
+        bind_address: str,
+        max_message_bytes: int,
+        core_affinity: str,
+        max_send_message_bytes: int = ...,
     ) -> _NativeCppServer: ...
 
     def _peek_client_consumed_frame_seq_for_test(self, raw: bytes) -> int: ...
@@ -377,6 +387,52 @@ def _build_dispatch_tables(
     return unary, server_stream, client_stream
 
 
+_DEFAULT_HANDOFF_CLEANUP_TIMEOUT_S = 5.0
+_DEFAULT_PUMP_MAX_PENDING_ITEMS = 256
+_DEFAULT_PUMP_MAX_PENDING_BYTES = 32 * 1024 * 1024
+
+
+class _PumpIntakeBudget:
+    """Shared bounded in-flight budget between a C++ event pump thread and the asyncio loop."""
+
+    def __init__(self, *, max_items: int, max_bytes: int) -> None:
+        self._max_items = max(1, int(max_items))
+        self._max_bytes = max(1, int(max_bytes))
+        self._cond = threading.Condition()
+        self._pending_items = 0
+        self._pending_bytes = 0
+        self._closed = False
+
+    def wait_for_capacity(self, should_stop: Callable[[], bool]) -> bool:
+        """Block the pump thread until in-flight callbacks drop below budget or shutdown begins."""
+        with self._cond:
+            while (
+                not self._closed
+                and not should_stop()
+                and (
+                    self._pending_items >= self._max_items or self._pending_bytes >= self._max_bytes
+                )
+            ):
+                self._cond.wait(timeout=0.05)
+            return not self._closed and not should_stop()
+
+    def charge(self, items: int, nbytes: int) -> None:
+        with self._cond:
+            self._pending_items += items
+            self._pending_bytes += nbytes
+
+    def release(self, items: int, nbytes: int) -> None:
+        with self._cond:
+            self._pending_items = max(0, self._pending_items - items)
+            self._pending_bytes = max(0, self._pending_bytes - nbytes)
+            self._cond.notify_all()
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+
 class NativeEngineTransport:
     """Drives the C++ ``NativeEngineGrpcServer`` from an asyncio loop.
 
@@ -393,6 +449,8 @@ class NativeEngineTransport:
         control_servicer: object,
         blob_servicer: object,
         max_message_bytes: int = 64 * 1024 * 1024,
+        max_receive_message_bytes: int | None = None,
+        max_send_message_bytes: int | None = None,
         core_affinity: str | None = None,
     ) -> None:
         mod = load_native_module()
@@ -409,15 +467,38 @@ class NativeEngineTransport:
         affinity = (
             core_affinity if core_affinity is not None else os.getenv("TLLM_ENGINE_GRPC_CORES", "")
         )
-        cpp = mod.NativeEngineGrpcServer(bind_address, int(max_message_bytes), affinity)
+        recv_bytes = (
+            int(max_receive_message_bytes)
+            if max_receive_message_bytes is not None
+            else int(max_message_bytes)
+        )
+        send_bytes = (
+            int(max_send_message_bytes) if max_send_message_bytes is not None else recv_bytes
+        )
+        try:
+            cpp = mod.NativeEngineGrpcServer(bind_address, recv_bytes, affinity, send_bytes)
+        except TypeError:
+            if send_bytes != recv_bytes:
+                raise
+            cpp = mod.NativeEngineGrpcServer(bind_address, recv_bytes, affinity)
         self._cpp: _NativeCppServer | None = cpp
         self._cached_port = int(cpp.port)
         self._cached_coalesced_frame_count = 0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stopping = False
         self._stopped = False
+        self._stop_task: asyncio.Task[None] | None = None
         self._session_thread: threading.Thread | None = None
         self._control_thread: threading.Thread | None = None
+        self._session_intake_budget = _PumpIntakeBudget(
+            max_items=_DEFAULT_PUMP_MAX_PENDING_ITEMS,
+            max_bytes=_DEFAULT_PUMP_MAX_PENDING_BYTES,
+        )
+        self._control_intake_budget = _PumpIntakeBudget(
+            max_items=_DEFAULT_PUMP_MAX_PENDING_ITEMS,
+            max_bytes=_DEFAULT_PUMP_MAX_PENDING_BYTES,
+        )
+        self._cleanup_timeout_s: float = _DEFAULT_HANDOFF_CLEANUP_TIMEOUT_S
         self._load_refresh_task: asyncio.Task[object] | None = None
         self._last_load_proto: ProtoMessage | None = None
         self._last_load_steady_ns: int = 0
@@ -497,7 +578,11 @@ class NativeEngineTransport:
         cpp = self._cpp
         if cpp is None or self._stopped:
             return
-        cpp.set_load_snapshot(load_proto.SerializeToString())
+        raw = load_proto.SerializeToString()
+        try:
+            cpp.set_load_snapshot(raw, _refresh_steady_ts)
+        except TypeError:
+            cpp.set_load_snapshot(raw)
 
     def sync_disagg_counters_to_load_snapshot(self) -> None:
         """Immediately reflect disagg_counters mutations in the cached C++ LoadInfo snapshot.
@@ -555,6 +640,8 @@ class NativeEngineTransport:
 
     async def _teardown_started_workers(self) -> None:
         """Tear down pump threads and refresh task if stop() raced with start()."""
+        self._session_intake_budget.close()
+        self._control_intake_budget.close()
         refresh_task = self._load_refresh_task
         self._load_refresh_task = None
         if refresh_task is not None:
@@ -588,9 +675,14 @@ class NativeEngineTransport:
         label: str,
         *,
         drain_after_stop: bool,
+        budget: _PumpIntakeBudget,
     ) -> None:
         assert self._loop is not None
+        loop = self._loop
         while drain_after_stop or not self._stopped:
+            if not self._stopped:
+                if not budget.wait_for_capacity(lambda: self._stopped) and not drain_after_stop:
+                    break
             try:
                 batch = take_events(0.2)
             except Exception:
@@ -602,9 +694,24 @@ class NativeEngineTransport:
             if batch is None:
                 break
             if batch:
+                batch_items = len(batch)
+                batch_bytes = sum(len(payload) for _k, _id, _m, payload, _meta in batch)
+                budget.charge(batch_items, batch_bytes)
+
+                def _accept_batch(
+                    items_batch: list[_RawEvent] = batch,
+                    n_items: int = batch_items,
+                    n_bytes: int = batch_bytes,
+                ) -> None:
+                    try:
+                        dispatch(items_batch)
+                    finally:
+                        budget.release(n_items, n_bytes)
+
                 try:
-                    self._loop.call_soon_threadsafe(dispatch, batch)
+                    loop.call_soon_threadsafe(_accept_batch)
                 except RuntimeError:
+                    budget.release(batch_items, batch_bytes)
                     break
             elif drain_after_stop and self._stopped:
                 break
@@ -618,6 +725,7 @@ class NativeEngineTransport:
             self._dispatch_session_events,
             "session",
             drain_after_stop=True,
+            budget=self._session_intake_budget,
         )
 
     def _pump_control_events(self) -> None:
@@ -629,6 +737,7 @@ class NativeEngineTransport:
             self._dispatch_control_events,
             "control",
             drain_after_stop=False,
+            budget=self._control_intake_budget,
         )
 
     def _get_release_undelivered_fn(
@@ -1152,7 +1261,19 @@ class NativeEngineTransport:
             try:
                 async for item in server_gen:
                     cpp = self._cpp
-                    if cpp is None or not cpp.send_server_stream(call_id, item.SerializeToString()):
+                    if cpp is None:
+                        ctx.mark_cancelled()
+                        break
+                    raw_item = item.SerializeToString()
+                    try:
+                        sent = await asyncio.to_thread(cpp.send_server_stream, call_id, raw_item)
+                    except asyncio.CancelledError:
+                        # Wake any C++ serverStreamWriteCv waiter promptly before awaiting server_aclose().
+                        self._finish_call_status(
+                            call_id, grpc.StatusCode.CANCELLED, "cancelled", is_server_stream=True
+                        )
+                        raise
+                    if not sent:
                         ctx.mark_cancelled()
                         break
             finally:
@@ -1258,9 +1379,14 @@ class NativeEngineTransport:
         return max(0.0, grace_s - elapsed)
 
     async def stop(self, grace: float = 5.0) -> None:
-        if self._stopping or self._stopped:
+        if self._terminated.is_set():
             return
-        self._stopping = True
+        if self._stop_task is None:
+            self._stopping = True
+            self._stop_task = asyncio.create_task(self._stop_impl(float(grace)))
+        await asyncio.shield(self._stop_task)
+
+    async def _stop_impl(self, grace: float) -> None:
         if self._load_refresh_task is not None:
             self._load_refresh_task.cancel()
             await asyncio.gather(self._load_refresh_task, return_exceptions=True)
@@ -1268,12 +1394,14 @@ class NativeEngineTransport:
 
         # Phase 1: Let active sessions flush queued DRAINING notices and drain in-flight requests
         # within the grace window BEFORE marking contexts cancelled or closing C++ slots.
-        remaining_grace = await self._drain_sessions_before_stop(float(grace))
+        remaining_grace = await self._drain_sessions_before_stop(grace)
 
         # Phase 2: Stop accepting new dispatches and invoke C++ server shutdown first so C++
         # can flush any already-queued DRAINING/ENGINE_DEAD notices or tail frames without
         # Python overwriting the reactor's finish status with CANCELLED and stashing the outbox.
         self._stopped = True
+        self._session_intake_budget.close()
+        self._control_intake_budget.close()
         cpp = self._cpp
         if cpp is not None:
             await asyncio.to_thread(cpp.stop, float(remaining_grace))
@@ -1301,6 +1429,9 @@ class NativeEngineTransport:
             if pump_thread is not None and pump_thread.is_alive():
                 await asyncio.to_thread(pump_thread.join, 2.0)
 
+        cleanup_budget = max(0.05, float(self._cleanup_timeout_s))
+        cleanup_deadline = time.monotonic() + cleanup_budget
+
         # Drain any trailing EVT_SESSION_UNSENT_FRAME events emitted during cpp.stop()
         # after the session pump exited (or when pump threads were not started in unit tests).
         release_fn = self._get_release_undelivered_fn()
@@ -1318,8 +1449,23 @@ class NativeEngineTransport:
                             if kind == unsent_evt_kind and payload
                         ]
                         if raw_frames and release_fn is not None:
+                            rem = cleanup_deadline - time.monotonic()
+                            if rem <= 0.0:
+                                logger.warning(
+                                    "NativeEngineTransport.stop() handoff cleanup budget (%.2fs) "
+                                    "exhausted; skipping remaining trailing unsent-frame releases",
+                                    cleanup_budget,
+                                )
+                                break
                             try:
-                                await release_fn(raw_frames)
+                                await asyncio.wait_for(release_fn(raw_frames), timeout=rem)
+                            except asyncio.TimeoutError:
+                                logger.warning(
+                                    "NativeEngineTransport.stop() timed out releasing trailing "
+                                    "unsent handoffs after %.2fs",
+                                    cleanup_budget,
+                                )
+                                break
                             except Exception as exc:
                                 logger.debug(
                                     "Failed to release trailing unsent handoffs on stop: %s", exc
@@ -1341,7 +1487,23 @@ class NativeEngineTransport:
         # Allow scheduled call_soon_threadsafe(_dispatch_session_events) unsent-frame callbacks to run.
         await asyncio.sleep(0)
         if self._cleanup_tasks:
-            await asyncio.gather(*list(self._cleanup_tasks), return_exceptions=True)
+            cleanup_snapshot = list(self._cleanup_tasks)
+            rem = max(0.0, cleanup_deadline - time.monotonic())
+            if rem > 0.0:
+                _done, pending_cleanup = await asyncio.wait(cleanup_snapshot, timeout=rem)
+            else:
+                pending_cleanup = {t for t in cleanup_snapshot if not t.done()}
+            if pending_cleanup:
+                logger.warning(
+                    "NativeEngineTransport.stop() cancelling %d stuck handoff cleanup task(s) "
+                    "after %.2fs cleanup budget",
+                    len(pending_cleanup),
+                    cleanup_budget,
+                )
+                for stuck_task in pending_cleanup:
+                    if not stuck_task.done():
+                        stuck_task.cancel()
+                await asyncio.wait(pending_cleanup, timeout=0.5)
             self._cleanup_tasks.clear()
         self._session_streams.clear()
         self._server_streams.clear()

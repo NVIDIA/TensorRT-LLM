@@ -11,6 +11,7 @@ import json
 import logging
 import sys
 import types
+from collections.abc import Sequence
 from datetime import timedelta
 from pathlib import Path
 from types import ModuleType
@@ -97,6 +98,7 @@ def _assert_rejected(
     session_id: int = 0,
     lora_registry: object | None = None,
     active_disagg_ids: set[int] | None = None,
+    negotiated_deliveries: Sequence[int] | None = None,
     allowed_kv_offload_dir: str | None = None,
     allowed_lora_dir: str | None = None,
     msg: str = "",
@@ -110,6 +112,7 @@ def _assert_rejected(
         session_id=session_id,
         lora_registry=lora_registry,
         active_disagg_ids=active_disagg_ids,
+        negotiated_deliveries=negotiated_deliveries,
         allowed_kv_offload_dir=allowed_kv_offload_dir,
         allowed_lora_dir=allowed_lora_dir,
     )
@@ -383,6 +386,8 @@ def test_capabilities_all_21_groups_populated(tmp_path: Path) -> None:
     assert caps.sched.dp_targeting is True
     assert caps.sched.agent_hierarchy is True
     assert caps.sched.subagent_affinity is True
+    assert caps.sched.queue_age is False
+    assert caps.disagg.queue_age is True
     assert caps.kv.tokens_per_block == 32
     assert caps.kv.total_blocks == 1024
     assert caps.kv.host_blocks == 256
@@ -700,7 +705,6 @@ def test_request_mapper_all_19_fields() -> None:
         prompt_tokens=[10, 20, 30, 40],
         encoder_input_tokens=[5, 6],
         max_tokens=500,  # exceeds derived 100 - 4 = 96 -> clamped
-        queue_age_us=12500,
         mm=pb.request_pb2.MultimodalInput(
             mode=pb.request_pb2.MULTIMODAL_MODE_MEDIA,
             media=[
@@ -1022,7 +1026,12 @@ def test_multimodal_mode_isolation_and_engine_url_scheme_rejection() -> None:
 
 
 def _import_real_sampling_params(monkeypatch: pytest.MonkeyPatch) -> type[object]:
-    """Import real SamplingParams even on CPU runners without torch/pydantic/bindings."""
+    """Import real SamplingParams even on CPU runners without torch/pydantic/bindings.
+
+    When stub dependencies are installed to import ``tensorrt_llm.sampling_params``,
+    both ``sys.modules`` entries and parent package attribute bindings are scoped via
+    ``monkeypatch`` so stub-bound modules cannot leak to subsequent tests.
+    """
     try:
         from tensorrt_llm.sampling_params import SamplingParams as RealSamplingParams
 
@@ -1035,33 +1044,73 @@ def _import_real_sampling_params(monkeypatch: pytest.MonkeyPatch) -> type[object
         class _StrEnum(str, enum.Enum):
             pass
 
+        parent_pkg = sys.modules.get("tensorrt_llm")
         executor_stub = _make_stub_module(
             "tensorrt_llm.bindings.executor",
             SamplingConfig=object,
             OutputConfig=object,
             GuidedDecodingParams=object,
         )
+        bindings_stub = _make_stub_module("tensorrt_llm.bindings", executor=executor_stub)
+        logger_stub = _make_stub_module(
+            "tensorrt_llm.logger", logger=logging.getLogger("test_sampling_params")
+        )
         stubs = (
             ("torch", _make_stub_module("torch", Tensor=object)),
             ("pydantic", _make_stub_module("pydantic", BaseModel=_BaseModel)),
             ("strenum", _make_stub_module("strenum", StrEnum=_StrEnum)),
-            (
-                "tensorrt_llm.bindings",
-                _make_stub_module("tensorrt_llm.bindings", executor=executor_stub),
-            ),
+            ("tensorrt_llm.bindings", bindings_stub),
             ("tensorrt_llm.bindings.executor", executor_stub),
-            (
-                "tensorrt_llm.logger",
-                _make_stub_module(
-                    "tensorrt_llm.logger", logger=logging.getLogger("test_sampling_params")
-                ),
-            ),
+            ("tensorrt_llm.logger", logger_stub),
         )
         for mod_name, mod_obj in stubs:
-            if mod_name not in sys.modules:
+            if sys.modules.get(mod_name) is None:
                 monkeypatch.setitem(sys.modules, mod_name, mod_obj)
-        monkeypatch.delitem(sys.modules, "tensorrt_llm.sampling_params", raising=False)
-        sp_mod = importlib.import_module("tensorrt_llm.sampling_params")
+                if parent_pkg is not None and mod_name.startswith("tensorrt_llm."):
+                    sub_attr = mod_name.split(".", 2)[1]
+                    if mod_name == f"tensorrt_llm.{sub_attr}":
+                        monkeypatch.setattr(parent_pkg, sub_attr, mod_obj, raising=False)
+
+        # Remove any partially cached entry before importing against temporary stubs, then
+        # register monkeypatch undo records AFTER import succeeds so monkeypatch.undo()
+        # cleanly removes or restores both sys.modules and parent package attribute bindings.
+        had_sp_mod = "tensorrt_llm.sampling_params" in sys.modules
+        orig_sp_mod = sys.modules.get("tensorrt_llm.sampling_params")
+        had_sp_attr = parent_pkg is not None and hasattr(parent_pkg, "sampling_params")
+        orig_sp_attr = getattr(parent_pkg, "sampling_params", None) if had_sp_attr else None
+
+        sys.modules.pop("tensorrt_llm.sampling_params", None)
+        if parent_pkg is not None and hasattr(parent_pkg, "sampling_params"):
+            delattr(parent_pkg, "sampling_params")
+
+        try:
+            sp_mod = importlib.import_module("tensorrt_llm.sampling_params")
+        except BaseException:
+            sys.modules.pop("tensorrt_llm.sampling_params", None)
+            if had_sp_mod and orig_sp_mod is not None:
+                sys.modules["tensorrt_llm.sampling_params"] = orig_sp_mod
+            if parent_pkg is not None:
+                if had_sp_attr:
+                    setattr(parent_pkg, "sampling_params", orig_sp_attr)
+                elif hasattr(parent_pkg, "sampling_params"):
+                    delattr(parent_pkg, "sampling_params")
+            raise
+
+        # Register clean rollback with monkeypatch:
+        # temporarily restore the original pre-import state, then re-apply sp_mod through
+        # monkeypatch so undo() restores (or deletes) both sys.modules and parent attribute.
+        sys.modules.pop("tensorrt_llm.sampling_params", None)
+        if had_sp_mod and orig_sp_mod is not None:
+            sys.modules["tensorrt_llm.sampling_params"] = orig_sp_mod
+        monkeypatch.setitem(sys.modules, "tensorrt_llm.sampling_params", sp_mod)
+
+        if parent_pkg is not None:
+            if had_sp_attr:
+                setattr(parent_pkg, "sampling_params", orig_sp_attr)
+            elif hasattr(parent_pkg, "sampling_params"):
+                delattr(parent_pkg, "sampling_params")
+            monkeypatch.setattr(parent_pkg, "sampling_params", sp_mod, raising=False)
+
         return sp_mod.SamplingParams
 
 
@@ -3246,3 +3295,244 @@ def test_mapped_sampling_params_explicit_stop_and_bad_word_helpers() -> None:
     sp.bad = ["BAD"]
     assert sp._get_stop_words() == [[5], [99, 100], [10, 11]]
     assert sp._get_bad_words() == [[6], [88, 89], [20, 21]]
+
+
+def test_streaming_output_tensors_require_blob_fetch_delivery() -> None:
+    """Streaming generation_logits/additional_generation reject INLINE-only delivery at admission."""
+    llm = FakeLLM()
+    caps = CapabilitiesBuilder(
+        llm,
+        additional_outputs=[
+            pb.capabilities_pb2.AdditionalOutputSpec(
+                name="gen_hidden",
+                axis=pb.capabilities_pb2.ADDITIONAL_OUTPUT_AXIS_GENERATION,
+                dtype=pb.common_pb2.DTYPE_F32,
+            ),
+        ],
+    ).build()
+    inline_only = [pb.common_pb2.TENSOR_DELIVERY_INLINE]
+    with_blob = [
+        pb.common_pb2.TENSOR_DELIVERY_INLINE,
+        pb.common_pb2.TENSOR_DELIVERY_BLOB_FETCH,
+    ]
+
+    req_stream_logits = make_basic_request(
+        streaming=True,
+        output=pb.request_pb2.OutputOptions(
+            tensors=pb.request_pb2.TensorOutputRequest(generation_logits=True),
+        ),
+    )
+    req_stream_add_gen = make_basic_request(
+        streaming=True,
+        output=pb.request_pb2.OutputOptions(
+            tensors=pb.request_pb2.TensorOutputRequest(additional_generation=["gen_hidden"]),
+        ),
+    )
+    req_nonstream_logits = make_basic_request(
+        streaming=False,
+        output=pb.request_pb2.OutputOptions(
+            tensors=pb.request_pb2.TensorOutputRequest(generation_logits=True),
+        ),
+    )
+    req_nonstream_add_gen = make_basic_request(
+        streaming=False,
+        output=pb.request_pb2.OutputOptions(
+            tensors=pb.request_pb2.TensorOutputRequest(additional_generation=["gen_hidden"]),
+        ),
+    )
+
+    # INLINE-only negotiated deliveries reject streaming generation tensors at admission.
+    _assert_rejected(
+        req_stream_logits,
+        caps,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        expected_field="output.tensors.generation_logits",
+        negotiated_deliveries=inline_only,
+    )
+    _assert_rejected(
+        req_stream_add_gen,
+        caps,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        expected_field="output.tensors.additional_generation",
+        negotiated_deliveries=inline_only,
+    )
+
+    # Capabilities lacking BLOB_FETCH also reject streaming generation tensors even when
+    # negotiated_deliveries is omitted.
+    caps_inline_only = _copy_caps(caps)
+    del caps_inline_only.tensor.deliveries[:]
+    caps_inline_only.tensor.deliveries.append(pb.common_pb2.TENSOR_DELIVERY_INLINE)
+    _assert_rejected(
+        req_stream_logits,
+        caps_inline_only,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        expected_field="output.tensors.generation_logits",
+    )
+    _assert_rejected(
+        req_stream_add_gen,
+        caps_inline_only,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        expected_field="output.tensors.additional_generation",
+    )
+
+    # Streaming requests with BLOB_FETCH negotiated succeed.
+    assert validate_request(req_stream_logits, caps, negotiated_deliveries=with_blob) is None
+    assert validate_request(req_stream_add_gen, caps, negotiated_deliveries=with_blob) is None
+
+    # Non-streaming inline output tensors remain valid under INLINE-only delivery.
+    assert validate_request(req_nonstream_logits, caps, negotiated_deliveries=inline_only) is None
+    assert validate_request(req_nonstream_add_gen, caps, negotiated_deliveries=inline_only) is None
+    assert validate_request(req_nonstream_logits, caps_inline_only) is None
+    assert validate_request(req_nonstream_add_gen, caps_inline_only) is None
+
+
+def test_gen_only_disagg_request_id_cannot_substitute_absent_handoff_id() -> None:
+    """PHASE_GENERATION_ONLY rejects nonzero disagg.request_id when handoff.disagg_request_id is 0."""
+    caps = build_capabilities(FakeLLM(disagg_backend="nixl", max_seq_len=64))
+
+    # 1) Handoff omits disagg_request_id (0) while Request.disagg supplies nonzero request_id.
+    ho_zero = pb.disagg_pb2.KvHandoff(disagg_request_id=0, ctx_endpoint="127.0.0.1:9000")
+    req_mismatch_zero = _make_gen_only_request(ho_zero, request_id=4242)
+    _assert_rejected(
+        req_mismatch_zero,
+        caps,
+        pb.common_pb2.ERROR_CODE_HANDOFF_INVALID,
+        expected_field="disagg.request_id",
+    )
+    with pytest.raises(ValueError, match="handoff.disagg_request_id"):
+        map_request(req_mismatch_zero, caps)
+
+    # 2) Nonzero mismatch between disagg.request_id and handoff.disagg_request_id is also rejected.
+    ho_nonzero = pb.disagg_pb2.KvHandoff(disagg_request_id=1001, ctx_endpoint="127.0.0.1:9000")
+    req_mismatch_nonzero = _make_gen_only_request(ho_nonzero, request_id=1002)
+    _assert_rejected(
+        req_mismatch_nonzero,
+        caps,
+        pb.common_pb2.ERROR_CODE_HANDOFF_INVALID,
+        expected_field="disagg.request_id",
+    )
+    with pytest.raises(ValueError, match="handoff.disagg_request_id"):
+        map_request(req_mismatch_nonzero, caps)
+
+    # 3) Matching nonzero IDs remain valid.
+    req_match = _make_gen_only_request(ho_nonzero, request_id=1001)
+    assert validate_request(req_match, caps) is None
+    mapped_match = map_request(req_match, caps)
+    assert mapped_match.disaggregated_params is not None
+    assert mapped_match.disaggregated_params.disagg_request_id == 1001
+
+    # 4) Valid case where only handoff supplies disagg_request_id (disagg.request_id unset).
+    req_handoff_only = make_basic_request(
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        disagg=pb.request_pb2.DisaggParams(
+            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_nonzero.SerializeToString()),
+        ),
+    )
+    assert validate_request(req_handoff_only, caps) is None
+    mapped_ho_only = map_request(req_handoff_only, caps)
+    assert mapped_ho_only.disaggregated_params is not None
+    assert mapped_ho_only.disaggregated_params.disagg_request_id == 1001
+
+
+def test_queue_age_capability_and_phase_gating() -> None:
+    """CAP-13 sched.queue_age is False on aggregated/context paths while disagg gen-only honors queue_age_us."""
+    caps_agg = build_capabilities(FakeLLM(disagg_backend=None))
+    assert caps_agg.sched.queue_age is False
+    assert caps_agg.disagg.queue_age is False
+
+    # Aggregated request with queue_age_us is rejected when sched.queue_age is False.
+    req_agg_qa = make_basic_request(queue_age_us=12500)
+    _assert_rejected(
+        req_agg_qa,
+        caps_agg,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        expected_field="queue_age_us",
+    )
+
+    caps_disagg = build_capabilities(FakeLLM(disagg_backend="nixl", max_seq_len=64))
+    assert caps_disagg.sched.queue_age is False
+    assert caps_disagg.disagg.queue_age is True
+
+    # Aggregated and CONTEXT_ONLY reject queue_age_us even on a disagg-capable engine.
+    _assert_rejected(
+        req_agg_qa,
+        caps_disagg,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        expected_field="queue_age_us",
+    )
+    req_ctx_qa = make_basic_request(
+        phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+        queue_age_us=5000,
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=7001,
+            schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+        ),
+    )
+    _assert_rejected(
+        req_ctx_qa,
+        caps_disagg,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        expected_field="queue_age_us",
+    )
+
+    # PHASE_GENERATION_ONLY accepts queue_age_us when disagg.queue_age is True and maps orig_elapsed_s.
+    ho = pb.disagg_pb2.KvHandoff(disagg_request_id=7002, ctx_endpoint="127.0.0.1:9000")
+    req_gen_qa = _make_gen_only_request(ho, request_id=7002, queue_age_us=12500)
+    assert validate_request(req_gen_qa, caps_disagg) is None
+    mapped_gen = map_request(req_gen_qa, caps_disagg)
+    assert mapped_gen.disaggregated_params is not None
+    assert mapped_gen.disaggregated_params.orig_elapsed_s == pytest.approx(0.0125)
+
+    # PHASE_GENERATION_ONLY rejects queue_age_us when disagg.queue_age is False.
+    caps_no_disagg_qa = _copy_caps(caps_disagg)
+    caps_no_disagg_qa.disagg.queue_age = False
+    _assert_rejected(
+        req_gen_qa,
+        caps_no_disagg_qa,
+        pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+        expected_field="queue_age_us",
+    )
+
+
+def test_import_real_sampling_params_restores_sys_modules_and_parent_attr() -> None:
+    """Stub-backed _import_real_sampling_params cleans up sys.modules and parent attr on teardown."""
+    parent_pkg = sys.modules.get("tensorrt_llm")
+    had_sp = "tensorrt_llm.sampling_params" in sys.modules
+    orig_sp = sys.modules.get("tensorrt_llm.sampling_params")
+    had_attr = parent_pkg is not None and hasattr(parent_pkg, "sampling_params")
+    orig_attr = getattr(parent_pkg, "sampling_params", None) if had_attr else None
+
+    # Only run the stub-restoration check when real SamplingParams cannot already be imported
+    # (or force a clean unimported state inside a nested MonkeyPatch).
+    with pytest.MonkeyPatch.context() as outer_mp:
+        outer_mp.delitem(sys.modules, "tensorrt_llm.sampling_params", raising=False)
+        if parent_pkg is not None and hasattr(parent_pkg, "sampling_params"):
+            outer_mp.delattr(parent_pkg, "sampling_params", raising=False)
+        # Force the stub fallback path deterministically by blocking torch and bindings.
+        outer_mp.setitem(sys.modules, "torch", None)
+        outer_mp.setitem(sys.modules, "tensorrt_llm.bindings", None)
+        outer_mp.setitem(sys.modules, "tensorrt_llm.bindings.executor", None)
+        if parent_pkg is not None and hasattr(parent_pkg, "bindings"):
+            outer_mp.delattr(parent_pkg, "bindings", raising=False)
+
+        with pytest.MonkeyPatch.context() as inner_mp:
+            sp_cls = _import_real_sampling_params(inner_mp)
+            assert sp_cls.__name__ == "SamplingParams"
+            assert "tensorrt_llm.sampling_params" in sys.modules
+            assert isinstance(sys.modules.get("tensorrt_llm.bindings"), types.ModuleType)
+
+        # After inner_mp teardown, stub-bound tensorrt_llm.sampling_params and bindings must not
+        # remain cached.
+        assert "tensorrt_llm.sampling_params" not in sys.modules
+        assert sys.modules.get("tensorrt_llm.bindings") is None
+        if parent_pkg is not None:
+            assert not hasattr(parent_pkg, "sampling_params")
+            assert not hasattr(parent_pkg, "bindings")
+
+    assert ("tensorrt_llm.sampling_params" in sys.modules) == had_sp
+    if had_sp:
+        assert sys.modules["tensorrt_llm.sampling_params"] is orig_sp
+    if parent_pkg is not None:
+        assert hasattr(parent_pkg, "sampling_params") == had_attr
+        if had_attr:
+            assert getattr(parent_pkg, "sampling_params") is orig_attr

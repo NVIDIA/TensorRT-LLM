@@ -92,6 +92,150 @@ _TERMINAL_RELEASE_HANDOFF_STATUSES: frozenset[int] = frozenset(
     }
 )
 
+# Optional compatibility arguments that a concrete runtime adapter may explicitly omit when
+# the underlying engine computes them internally (e.g. BaseLLM computes arrival_time via
+# steady_clock_now()). Core generate_async arguments are never silently dropped.
+_COMPAT_OMITTABLE_GENERATE_ARGS: frozenset[str] = frozenset({"arrival_time"})
+
+_FRAME_HEADER_OVERHEAD_BYTES = 64
+
+
+class EngineRuntimeAdapter(Protocol):
+    """Explicit submission interface decoupling SessionServiceServicer from LLM signatures."""
+
+    @property
+    def omitted_optional_args(self) -> frozenset[str]: ...
+
+    def submit(
+        self,
+        inputs: object,
+        *,
+        sampling_params: object,
+        streaming: bool,
+        lora_request: object,
+        kv_cache_retention_config: object,
+        disaggregated_params: object,
+        trace_headers: dict[str, str] | None,
+        scheduling_params: object,
+        conversation_params: object,
+        cache_salt: str | None,
+        priority: float,
+        kv_hints: object,
+        arrival_time: float | None = None,
+    ) -> object: ...
+
+
+@dataclasses.dataclass(frozen=True)
+class TrtllmRuntimeAdapter:
+    """Explicit runtime adapter for TensorRT-LLM ``BaseLLM`` / ``AsyncLLM`` / test runtimes."""
+
+    llm: object
+    omitted_optional_args: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        unknown = self.omitted_optional_args - _COMPAT_OMITTABLE_GENERATE_ARGS
+        if unknown:
+            raise ValueError(
+                f"omitted_optional_args may only contain {sorted(_COMPAT_OMITTABLE_GENERATE_ARGS)}, "
+                f"got {sorted(unknown)}"
+            )
+
+    def submit(
+        self,
+        inputs: object,
+        *,
+        sampling_params: object,
+        streaming: bool,
+        lora_request: object,
+        kv_cache_retention_config: object,
+        disaggregated_params: object,
+        trace_headers: dict[str, str] | None,
+        scheduling_params: object,
+        conversation_params: object,
+        cache_salt: str | None,
+        priority: float,
+        kv_hints: object,
+        arrival_time: float | None = None,
+    ) -> object:
+        gen_fn = getattr(self.llm, "generate_async", None)
+        if not callable(gen_fn):
+            raise AttributeError(f"{type(self.llm).__name__} has no callable generate_async")
+        kwargs: dict[str, object] = {
+            "sampling_params": sampling_params,
+            "streaming": streaming,
+            "lora_request": lora_request,
+            "kv_cache_retention_config": kv_cache_retention_config,
+            "disaggregated_params": disaggregated_params,
+            "trace_headers": trace_headers,
+            "scheduling_params": scheduling_params,
+            "conversation_params": conversation_params,
+            "cache_salt": cache_salt,
+            "priority": priority,
+            "kv_hints": kv_hints,
+        }
+        if arrival_time is not None and "arrival_time" not in self.omitted_optional_args:
+            kwargs["arrival_time"] = arrival_time
+        return gen_fn(inputs, **kwargs)
+
+
+def _runtime_accepts_optional_arg(llm: object, arg_name: str) -> bool:
+    """Determine once at servicer setup whether ``llm.generate_async`` accepts ``arg_name``."""
+    gen_fn = getattr(llm, "generate_async", None)
+    if not callable(gen_fn):
+        return True
+    try:
+        sig = inspect.signature(gen_fn)
+    except (TypeError, ValueError):
+        return True
+
+    params = list(sig.parameters.values())
+    if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+        return any(
+            p.name == arg_name
+            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            for p in params
+        )
+
+    # Instance-bound callable accepting **kwargs directly (e.g. test stub closure).
+    if "generate_async" in getattr(llm, "__dict__", {}):
+        return True
+
+    # Unwrap thin (*args, **kwargs) class forwarders (e.g. AsyncLLM -> BaseLLM) once at init.
+    for cls in type(llm).__mro__:
+        raw = cls.__dict__.get("generate_async")
+        if raw is None:
+            continue
+        try:
+            cls_sig = inspect.signature(raw)
+        except (TypeError, ValueError):
+            continue
+        cls_params = list(cls_sig.parameters.values())
+        if cls_params and cls_params[0].name in ("self", "cls"):
+            cls_params = cls_params[1:]
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in cls_params):
+            return any(
+                p.name == arg_name
+                and p.kind
+                in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+                for p in cls_params
+            )
+    return True
+
+
+def resolve_runtime_adapter(llm: object) -> TrtllmRuntimeAdapter:
+    """Resolve an explicit ``TrtllmRuntimeAdapter`` for ``llm`` once at servicer construction."""
+    omitted: set[str] = set()
+    for opt_arg in _COMPAT_OMITTABLE_GENERATE_ARGS:
+        if not _runtime_accepts_optional_arg(llm, opt_arg):
+            omitted.add(opt_arg)
+    if omitted:
+        logger.debug(
+            "TrtllmRuntimeAdapter for %s omits allowlisted optional args %s",
+            type(llm).__name__,
+            sorted(omitted),
+        )
+    return TrtllmRuntimeAdapter(llm=llm, omitted_optional_args=frozenset(omitted))
+
 
 class _AsyncMediaLoader(Protocol):
     async def async_load_bytes(self, data: bytes) -> object: ...
@@ -374,6 +518,305 @@ def _estimate_row_bytes(row: wire_codec.FrameRow) -> int:
     return n
 
 
+def _is_row_splittable(row: wire_codec.FrameRow) -> bool:
+    """Return True when ``row`` can safely be split into token prefix + suffix chunks."""
+    if len(row.tokens) <= 1:
+        return False
+    if row.replace_from != wire_codec.NO_REPLACE_FROM:
+        return False
+    if row.extra is not None:
+        extra_msg: ProtoMessage | None
+        if isinstance(row.extra, (bytes, bytearray, memoryview)):
+            extra_msg = pb.output_pb2.RowExtra()
+            try:
+                extra_msg.ParseFromString(bytes(row.extra))
+            except Exception:
+                return False
+        else:
+            extra_msg = row.extra
+        # Splitting a row with streaming OutputTensor slices would desync token_range.
+        if extra_msg.tensors:
+            return False
+    return True
+
+
+def _split_oversized_row_once(
+    row: wire_codec.FrameRow,
+    *,
+    max_bytes: int,
+    force_split: bool = False,
+) -> tuple[wire_codec.FrameRow, wire_codec.FrameRow] | None:
+    """Split ``row`` into ``(head_chunk, tail_chunk)`` preserving wire invariants.
+
+    ``head_chunk`` carries a non-empty prefix of ``row.tokens`` (and ``FIRST_ROW`` /
+    ``PromptInfo`` if present), while ``tail_chunk`` retains ``SEQ_FINAL`` / ``REQUEST_DONE`` /
+    ``FinalInfo`` / ``ErrorInfo`` / ``SignedHandoff`` and the remaining tokens.
+    """
+    if not _is_row_splittable(row):
+        return None
+    n_tok = len(row.tokens)
+
+    # Separate PromptInfo (belongs on head_chunk) from terminal/other RowExtra fields (tail_chunk).
+    head_extra: ProtoMessage | None = None
+    tail_extra: ProtoMessage | None = None
+    if row.extra is not None:
+        if isinstance(row.extra, (bytes, bytearray, memoryview)):
+            orig_extra = pb.output_pb2.RowExtra()
+            orig_extra.ParseFromString(bytes(row.extra))
+        else:
+            orig_extra = pb.output_pb2.RowExtra()
+            orig_extra.CopyFrom(row.extra)
+        if orig_extra.HasField("prompt_info"):
+            head_extra = pb.output_pb2.RowExtra(prompt_info=orig_extra.prompt_info)
+            orig_extra.ClearField("prompt_info")
+        if orig_extra.ByteSize() > 0:
+            tail_extra = orig_extra
+
+    head_base = _FRAME_HEADER_OVERHEAD_BYTES + 64 + (head_extra.ByteSize() if head_extra else 0)
+    avail = max(16, max_bytes - head_base)
+
+    # Choose the largest non-empty token prefix fitting within ``avail`` (leaving >= 1 token
+    # or at least splitting in half when ``force_split`` is requested after wire-size check).
+    per_tok = 4
+    if row.lp_sampled is not None:
+        per_tok += 4
+    if row.lp_rank is not None:
+        per_tok += 4
+    split_k = 0
+    acc = 4 if row.lp_topk is not None else 0
+    for idx in range(n_tok):
+        step_b = per_tok + (8 * len(row.lp_topk[idx]) + 4 if row.lp_topk is not None else 0)
+        if split_k > 0 and acc + step_b > avail:
+            break
+        acc += step_b
+        split_k += 1
+
+    is_terminal = bool(
+        row.row_flags & (wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE)
+    )
+    if split_k >= n_tok:
+        if is_terminal and tail_extra is not None:
+            # Move tokens onto a non-terminal prefix row so the final metadata fits on its own row.
+            split_k = max(1, min(n_tok, avail // max(1, per_tok)))
+            if split_k == n_tok and force_split and n_tok > 1:
+                split_k = n_tok // 2
+        elif force_split and n_tok > 1:
+            split_k = n_tok // 2
+        else:
+            return None
+    if split_k <= 0:
+        return None
+    if not is_terminal and split_k >= n_tok:
+        split_k = n_tok // 2
+        if split_k <= 0:
+            return None
+
+    head_flags = row.row_flags & ~(
+        wire_codec.ROW_FLAG_SEQ_FINAL
+        | wire_codec.ROW_FLAG_REQUEST_DONE
+        | wire_codec.ROW_FLAG_HAS_EXTRA
+        | wire_codec.ROW_FLAG_HAS_CUM_LOGPROB
+    )
+    if head_extra is not None:
+        head_flags |= wire_codec.ROW_FLAG_HAS_EXTRA
+
+    tail_flags = row.row_flags & ~(
+        wire_codec.ROW_FLAG_FIRST_ROW
+        | wire_codec.ROW_FLAG_OMIT_FIRST_LOGPROB
+        | wire_codec.ROW_FLAG_HAS_EXTRA
+    )
+    if tail_extra is not None:
+        tail_flags |= wire_codec.ROW_FLAG_HAS_EXTRA
+
+    tail_tokens = row.tokens[split_k:]
+    tail_has_lp = row.lp_sampled is not None and len(tail_tokens) > 0
+    if not tail_has_lp:
+        tail_flags &= ~wire_codec.ROW_FLAG_HAS_LOGPROBS
+
+    head_row = wire_codec.FrameRow(
+        handle=row.handle,
+        seq=row.seq,
+        tokens=row.tokens[:split_k],
+        finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+        row_flags=head_flags,
+        stop_index=wire_codec.NO_STOP_INDEX,
+        replace_from=wire_codec.NO_REPLACE_FROM,
+        cum_logprob=None,
+        decoding_iter=row.decoding_iter,
+        cached_tokens=row.cached_tokens,
+        lp_sampled=row.lp_sampled[:split_k] if row.lp_sampled is not None else None,
+        lp_rank=row.lp_rank[:split_k] if row.lp_rank is not None else None,
+        lp_topk=row.lp_topk[:split_k] if row.lp_topk is not None else None,
+        extra=head_extra,
+        avg_decoded_tokens_per_iter=row.avg_decoded_tokens_per_iter,
+    )
+    tail_row = wire_codec.FrameRow(
+        handle=row.handle,
+        seq=row.seq,
+        tokens=tail_tokens,
+        finish=row.finish,
+        row_flags=tail_flags,
+        stop_index=row.stop_index,
+        replace_from=wire_codec.NO_REPLACE_FROM,
+        cum_logprob=row.cum_logprob,
+        decoding_iter=row.decoding_iter,
+        cached_tokens=row.cached_tokens,
+        lp_sampled=row.lp_sampled[split_k:] if tail_has_lp and row.lp_sampled is not None else None,
+        lp_rank=row.lp_rank[split_k:] if tail_has_lp and row.lp_rank is not None else None,
+        lp_topk=row.lp_topk[split_k:] if tail_has_lp and row.lp_topk is not None else None,
+        extra=tail_extra,
+        avg_decoded_tokens_per_iter=row.avg_decoded_tokens_per_iter,
+    )
+    return head_row, tail_row
+
+
+def _split_prompt_info_from_row(
+    row: wire_codec.FrameRow,
+) -> tuple[wire_codec.FrameRow, wire_codec.FrameRow] | None:
+    """Split ``PromptInfo`` off into a preceding 0-token ``FIRST_ROW`` when combined with tokens/other extras."""
+    if row.extra is None:
+        return None
+    if isinstance(row.extra, (bytes, bytearray, memoryview)):
+        orig_extra = pb.output_pb2.RowExtra()
+        try:
+            orig_extra.ParseFromString(bytes(row.extra))
+        except Exception:
+            return None
+    else:
+        orig_extra = pb.output_pb2.RowExtra()
+        orig_extra.CopyFrom(row.extra)
+    if not orig_extra.HasField("prompt_info"):
+        return None
+    prompt_extra = pb.output_pb2.RowExtra(prompt_info=orig_extra.prompt_info)
+    orig_extra.ClearField("prompt_info")
+    # Only split when the remaining row still carries tokens, terminal flags, or other extras.
+    has_other_extra = orig_extra.ByteSize() > 0
+    is_terminal = bool(
+        row.row_flags & (wire_codec.ROW_FLAG_SEQ_FINAL | wire_codec.ROW_FLAG_REQUEST_DONE)
+    )
+    if not row.tokens and not has_other_extra and not is_terminal:
+        return None
+    first_row = wire_codec.FrameRow(
+        handle=row.handle,
+        seq=row.seq,
+        tokens=[],
+        finish=pb.common_pb2.FINISH_REASON_NOT_FINISHED,
+        row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_HAS_EXTRA,
+        extra=prompt_extra,
+    )
+    tail_flags = row.row_flags & ~wire_codec.ROW_FLAG_FIRST_ROW
+    if has_other_extra:
+        tail_flags |= wire_codec.ROW_FLAG_HAS_EXTRA
+    else:
+        tail_flags &= ~wire_codec.ROW_FLAG_HAS_EXTRA
+    tail_row = wire_codec.FrameRow(
+        handle=row.handle,
+        seq=row.seq,
+        tokens=row.tokens,
+        finish=row.finish,
+        row_flags=tail_flags,
+        stop_index=row.stop_index,
+        replace_from=row.replace_from,
+        cum_logprob=row.cum_logprob,
+        decoding_iter=row.decoding_iter,
+        cached_tokens=row.cached_tokens,
+        lp_sampled=row.lp_sampled,
+        lp_rank=row.lp_rank,
+        lp_topk=row.lp_topk,
+        extra=orig_extra if has_other_extra else None,
+        avg_decoded_tokens_per_iter=row.avg_decoded_tokens_per_iter,
+    )
+    return first_row, tail_row
+
+
+def _make_oversized_row_error_row(
+    row: wire_codec.FrameRow,
+    *,
+    actual_bytes: int,
+    max_frame_bytes: int,
+) -> wire_codec.FrameRow:
+    """Replace an unsplittable oversized row with a bounded terminal ERROR row."""
+    err_msg = f"frame row exceeds max_frame_bytes ({actual_bytes} > {max_frame_bytes})"
+    flags = (
+        wire_codec.ROW_FLAG_SEQ_FINAL
+        | wire_codec.ROW_FLAG_REQUEST_DONE
+        | wire_codec.ROW_FLAG_HAS_EXTRA
+    )
+    extra = pb.output_pb2.RowExtra(
+        error=pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_INTERNAL,
+            retry_scope=pb.common_pb2.RETRY_SCOPE_NONE,
+            message=err_msg,
+        )
+    )
+    return wire_codec.FrameRow(
+        handle=row.handle,
+        seq=row.seq,
+        tokens=[],
+        finish=pb.common_pb2.FINISH_REASON_ERROR,
+        row_flags=flags,
+        extra=extra,
+    )
+
+
+def _concat_non_streaming_tensor_chunks(chunks: Sequence[object]) -> object:
+    """Concatenate per-step generation tensor chunks along axis 0 for non-streaming FinalInfo."""
+    if len(chunks) == 1:
+        return chunks[0]
+    first_dt: int | None = None
+    trailing: list[int] | None = None
+    total_rows = 0
+    raw_parts: list[bytes] = []
+    for chunk in chunks:
+        if isinstance(chunk, dict) and "raw_bytes" in chunk:
+            dt = int(chunk["dtype"])
+            shape = [int(d) for d in chunk["shape"]]
+            raw = bytes(chunk["raw_bytes"])
+        else:
+            dt, shape, raw = wire_codec.tensor_to_raw_bytes(chunk)
+        if len(shape) == 1:
+            rows = 1
+            trail = list(shape)
+        elif len(shape) >= 2:
+            rows = shape[0]
+            trail = list(shape[1:])
+        else:
+            return chunks[-1]
+        if first_dt is None:
+            first_dt = dt
+            trailing = trail
+        elif dt != first_dt or trail != trailing:
+            return chunks[-1]
+        total_rows += rows
+        raw_parts.append(raw)
+    assert first_dt is not None and trailing is not None
+    return {
+        "dtype": first_dt,
+        "shape": [total_rows, *trailing],
+        "raw_bytes": b"".join(raw_parts),
+    }
+
+
+def _tensor_axis0_len(tensor: object) -> int | None:
+    """Return axis-0 token count of a 2D+ tensor/raw-tensor-dict, or 1 for 1D, else None."""
+    if isinstance(tensor, dict) and "shape" in tensor:
+        shape = tensor["shape"]
+        if isinstance(shape, Sequence) and not isinstance(shape, (str, bytes)):
+            if len(shape) == 1:
+                return 1
+            if len(shape) >= 2:
+                return int(shape[0])
+        return None
+    shape_attr = getattr(tensor, "shape", None)
+    if shape_attr is not None:
+        dims = [int(d) for d in shape_attr]
+        if len(dims) == 1:
+            return 1
+        if len(dims) >= 2:
+            return dims[0]
+    return None
+
+
 def _negotiate_deliveries(
     client_want: ProtoMessage | None, cap_tensor: ProtoMessage | None
 ) -> tuple[int, ...]:
@@ -580,56 +1023,6 @@ def _resolve_preprocessed_inputs_factory(
         factory = vars(llm_mod).get("PreprocessedInputs")
         if callable(factory):
             return factory
-    return None
-
-
-def _resolve_generate_async_accepted_params(llm: object) -> frozenset[str] | None:
-    """Inspect accepted keyword parameters of ``llm.generate_async`` across the MRO.
-
-    Unwraps thin ``(*args, **kwargs)`` forwarders (such as ``AsyncLLM.generate_async``)
-    so we inspect the underlying concrete ``BaseLLM.generate_async`` signature instead of
-    treating the wrapper as accepting arbitrary kwargs. Returns ``None`` only when the
-    concrete target genuinely accepts arbitrary ``**kwargs`` (e.g. ``FakeLLM``).
-    """
-    gen_fn = getattr(llm, "generate_async", None)
-    if gen_fn is None:
-        return None
-    # First check direct callable (handles instance-bound closures/lambdas/mocks).
-    try:
-        sig = inspect.signature(gen_fn)
-    except (TypeError, ValueError):
-        return None
-
-    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-    if not has_var_kw:
-        return frozenset(
-            name
-            for name, p in sig.parameters.items()
-            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-        )
-
-    # Check if generate_async is a method on a subclass whose MRO has a concrete
-    # non-VAR_KEYWORD implementation (e.g. AsyncLLM -> LLM -> _TorchLLM -> BaseLLM).
-    if "generate_async" in getattr(llm, "__dict__", {}):
-        return None
-    for cls in type(llm).__mro__:
-        raw = cls.__dict__.get("generate_async")
-        if raw is None:
-            continue
-        try:
-            cls_sig = inspect.signature(raw)
-        except (TypeError, ValueError):
-            continue
-        params = list(cls_sig.parameters.values())
-        if params and params[0].name in ("self", "cls"):
-            params = params[1:]
-        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
-            return frozenset(
-                p.name
-                for p in params
-                if p.kind
-                in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-            )
     return None
 
 
@@ -913,8 +1306,14 @@ def _build_preprocessed_multimodal_params(
                 mrope_deltas = mrope_cfg.get("mrope_position_deltas")
                 if mrope_ids is not None and mrope_deltas is not None:
                     if hasattr(dp, "mrope_position_ids_handle"):
+                        old_ids = getattr(dp, "mrope_position_ids_handle", None)
+                        if old_ids is not None and old_ids is not mrope_ids:
+                            _release_shared_handle_if_needed(old_ids)
                         setattr(dp, "mrope_position_ids_handle", mrope_ids)
                     if hasattr(dp, "mrope_position_deltas_handle"):
+                        old_deltas = getattr(dp, "mrope_position_deltas_handle", None)
+                        if old_deltas is not None and old_deltas is not mrope_deltas:
+                            _release_shared_handle_if_needed(old_deltas)
                         setattr(dp, "mrope_position_deltas_handle", mrope_deltas)
             else:
                 try:
@@ -1164,6 +1563,9 @@ class _SessionState:
         self.outbox_event = asyncio.Event()
 
         self.inflight: dict[int, _InflightRequest] = {}
+        # Handles terminated by the frame serializer (e.g. unsplittable oversized row);
+        # any subsequent queued rows for these handles are dropped so REQUEST_DONE is never duplicated.
+        self._aborted_oversized_handles: set[int] = set()
         # Tracks every explicitly set handle ever seen in this session (never reused after
         # REQUEST_DONE or rejection, per request.proto:28-31). Uses sorted disjoint closed
         # intervals [start, end] so monotonic runs (regardless of starting offset or permanent
@@ -1346,11 +1748,46 @@ class _SessionState:
     ) -> None:
         if not rows or self.closed:
             return
+        if self._aborted_oversized_handles:
+            rows = [r for r in rows if r.handle not in self._aborted_oversized_handles]
+            if not rows:
+                return
         approx = sum(_estimate_row_bytes(r) for r in rows)
         self.enqueue(
             _OutboxItem(kind="rows", payload=rows, iter_no=iter_no, approx_bytes=approx),
             bypass_backpressure=bypass_backpressure,
         )
+
+    def _drop_queued_rows_for_handle(self, handle: int) -> None:
+        """Remove any queued rows belonging to ``handle`` from ``self.outbox`` after a terminal error."""
+        if not self.outbox:
+            return
+        new_outbox: deque[_OutboxItem] = deque()
+        new_bytes = 0
+        new_rows_count = 0
+        new_notice_count = 0
+        for item in self.outbox:
+            if item.kind == "rows":
+                assert isinstance(item.payload, list)
+                kept = [r for r in item.payload if r.handle != handle]
+                if not kept:
+                    continue
+                if len(kept) != len(item.payload):
+                    item = _OutboxItem(
+                        kind="rows",
+                        payload=kept,
+                        iter_no=item.iter_no,
+                        approx_bytes=sum(_estimate_row_bytes(r) for r in kept),
+                    )
+                new_rows_count += 1
+            elif item.kind == "notice":
+                new_notice_count += 1
+            new_outbox.append(item)
+            new_bytes += item.approx_bytes
+        self.outbox = new_outbox
+        self.outbox_bytes = new_bytes
+        self._outbox_rows_count = new_rows_count
+        self._outbox_notice_count = new_notice_count
 
     @staticmethod
     def _wrap_standalone_control_item(item: _OutboxItem) -> ProtoMessage | None:
@@ -1464,7 +1901,10 @@ class _SessionState:
                 if it.kind == "rows" and isinstance(it.payload, list) and it.payload:
                     first_row_bytes = _estimate_row_bytes(it.payload[0])
                     break
-            if 64 + self.outbox[0].approx_bytes + first_row_bytes > max_bytes:
+            if (
+                _FRAME_HEADER_OVERHEAD_BYTES + self.outbox[0].approx_bytes + first_row_bytes
+                > max_bytes
+            ):
                 return self._wrap_standalone_control_item(self._popleft_outbox())
 
         acks: list[ProtoMessage] = []
@@ -1473,7 +1913,7 @@ class _SessionState:
         rows: list[wire_codec.FrameRow] = []
         iter_first: int | None = None
         iter_last: int = 0
-        acc_bytes = 64
+        acc_bytes = _FRAME_HEADER_OVERHEAD_BYTES
         row_items_taken = 0
 
         while self.outbox:
@@ -1539,12 +1979,23 @@ class _SessionState:
                     continue
                 # Take as many rows from this item as fit in max_rows & max_bytes.
                 taken_idx = 0
+                split_tail: wire_codec.FrameRow | None = None
                 for r in pending_rows:
                     rb = _estimate_row_bytes(r)
                     if (rows or acks or iter_stats or lora_deltas) and (
                         len(rows) + 1 > max_rows or acc_bytes + rb > max_bytes
                     ):
                         break
+                    if not rows and not acks and not iter_stats and not lora_deltas:
+                        if acc_bytes + rb > max_bytes:
+                            split = _split_oversized_row_once(r, max_bytes=max_bytes)
+                            if split is not None:
+                                head_r, tail_r = split
+                                rows.append(head_r)
+                                acc_bytes += _estimate_row_bytes(head_r)
+                                split_tail = tail_r
+                                taken_idx += 1
+                                break
                     rows.append(r)
                     acc_bytes += rb
                     taken_idx += 1
@@ -1556,11 +2007,15 @@ class _SessionState:
                     iter_first = min(iter_first, head.iter_no)
                 iter_last = max(iter_last, head.iter_no)
                 row_items_taken += 1
-                if taken_idx == len(pending_rows):
+                if taken_idx == len(pending_rows) and split_tail is None:
                     self._popleft_outbox()
                 else:
-                    # Split oversized row batch across frames.
-                    remaining = pending_rows[taken_idx:]
+                    # Split oversized row or row batch across frames.
+                    remaining = (
+                        [split_tail, *pending_rows[taken_idx:]]
+                        if split_tail is not None
+                        else pending_rows[taken_idx:]
+                    )
                     rem_bytes = sum(_estimate_row_bytes(r) for r in remaining)
                     consumed_b = max(0, head.approx_bytes - rem_bytes)
                     head.payload = remaining
@@ -1586,6 +2041,148 @@ class _SessionState:
             lora_deltas=lora_deltas,
         )
 
+    def _prepend_outbox_item(self, item: _OutboxItem) -> None:
+        self.outbox.appendleft(item)
+        self.outbox_bytes += item.approx_bytes
+        if item.kind == "rows":
+            self._outbox_rows_count += 1
+        elif item.kind == "notice":
+            self._outbox_notice_count += 1
+
+    def _requeue_frame_payload_remainder(
+        self,
+        *,
+        rows: list[wire_codec.FrameRow],
+        iter_last: int,
+        acks: Sequence[ProtoMessage] = (),
+        iter_stats: Sequence[ProtoMessage] = (),
+        lora_deltas: Sequence[ProtoMessage] = (),
+    ) -> None:
+        if rows:
+            self._prepend_outbox_item(
+                _OutboxItem(
+                    kind="rows",
+                    payload=rows,
+                    iter_no=iter_last,
+                    approx_bytes=sum(_estimate_row_bytes(r) for r in rows),
+                )
+            )
+        for delta in reversed(lora_deltas):
+            self._prepend_outbox_item(
+                _OutboxItem(kind="lora_changed", payload=delta, approx_bytes=delta.ByteSize())
+            )
+        for st in reversed(iter_stats):
+            self._prepend_outbox_item(
+                _OutboxItem(kind="iter_stats", payload=st, approx_bytes=st.ByteSize())
+            )
+        for ack in reversed(acks):
+            self._prepend_outbox_item(
+                _OutboxItem(kind="ack", payload=ack, approx_bytes=ack.ByteSize())
+            )
+
+    def _shrink_oversized_frame_payload(
+        self,
+        payload: _FramePayloadParts,
+        *,
+        actual_bytes: int,
+        max_bytes: int,
+    ) -> _FramePayloadParts | ProtoMessage:
+        """Reduce an encoded frame exceeding ``max_bytes`` while preserving wire order.
+
+        Returns either a smaller ``_FramePayloadParts`` to re-encode (re-queuing the
+        remainder at the front of ``self.outbox``) or a standalone control ``ServerMessage``
+        when leading control items must be emitted ahead of rows.
+        """
+        # 1. Shed piggybacked control items first if rows are present.
+        if payload.rows and (payload.acks or payload.iter_stats or payload.lora_deltas):
+            self._requeue_frame_payload_remainder(
+                rows=payload.rows,
+                iter_last=payload.iter_last,
+                acks=payload.acks[1:] if payload.acks else (),
+                iter_stats=payload.iter_stats if payload.acks else payload.iter_stats[1:],
+                lora_deltas=(
+                    payload.lora_deltas
+                    if (payload.acks or payload.iter_stats)
+                    else payload.lora_deltas[1:]
+                ),
+            )
+            if payload.acks:
+                return pb.session_pb2.ServerMessage(submit_ack=payload.acks[0])
+            if payload.iter_stats:
+                return pb.session_pb2.ServerMessage(iteration_stats=payload.iter_stats[0])
+            return pb.session_pb2.ServerMessage(lora_set_changed=payload.lora_deltas[0])
+
+        # 2. If multiple rows were packed and estimate underestimated wire size, split batch in half.
+        if len(payload.rows) > 1:
+            half = max(1, len(payload.rows) // 2)
+            self._requeue_frame_payload_remainder(
+                rows=payload.rows[half:],
+                iter_last=payload.iter_last,
+            )
+            return _FramePayloadParts(
+                rows=payload.rows[:half],
+                iter_first=payload.iter_first,
+                iter_last=payload.iter_last,
+                acks=[],
+                iter_stats=[],
+                lora_deltas=[],
+            )
+
+        # 3. Single row exceeds max_bytes: first try splitting PromptInfo off into a dedicated
+        #    FIRST_ROW (preserves streaming tensors/logprobs on the data row), then try token
+        #    splitting, else terminate the request cleanly with a bounded ERROR + REQUEST_DONE row.
+        if len(payload.rows) == 1:
+            single = payload.rows[0]
+            prompt_split = _split_prompt_info_from_row(single)
+            if prompt_split is not None:
+                head_r, tail_r = prompt_split
+                self._requeue_frame_payload_remainder(rows=[tail_r], iter_last=payload.iter_last)
+                return _FramePayloadParts(
+                    rows=[head_r],
+                    iter_first=payload.iter_first,
+                    iter_last=payload.iter_last,
+                    acks=[],
+                    iter_stats=[],
+                    lora_deltas=[],
+                )
+            split = _split_oversized_row_once(single, max_bytes=max_bytes, force_split=True)
+            if split is not None:
+                head_r, tail_r = split
+                self._requeue_frame_payload_remainder(rows=[tail_r], iter_last=payload.iter_last)
+                return _FramePayloadParts(
+                    rows=[head_r],
+                    iter_first=payload.iter_first,
+                    iter_last=payload.iter_last,
+                    acks=[],
+                    iter_stats=[],
+                    lora_deltas=[],
+                )
+            # Last resort: emit terminal ERROR + REQUEST_DONE and cancel/drop any subsequent
+            # rows for this handle so REQUEST_DONE is emitted at most once.
+            self._aborted_oversized_handles.add(single.handle)
+            self._drop_queued_rows_for_handle(single.handle)
+            req_state = self.inflight.get(single.handle)
+            if req_state is not None:
+                req_state.terminal_emitted = True
+                _abort_engine_handle(req_state.engine_handle, req_state.handle)
+                if req_state.task is not None and not req_state.task.done() and req_state.started:
+                    req_state.task.cancel()
+            err_row = _make_oversized_row_error_row(
+                single,
+                actual_bytes=actual_bytes,
+                max_frame_bytes=max_bytes,
+            )
+            return _FramePayloadParts(
+                rows=[err_row],
+                iter_first=payload.iter_first,
+                iter_last=payload.iter_last,
+                acks=[],
+                iter_stats=[],
+                lora_deltas=[],
+            )
+
+        return payload
+
     def pop_next_server_message(
         self, *, aggregate_queued_rows: bool = False
     ) -> ProtoMessage | None:
@@ -1607,18 +2204,44 @@ class _SessionState:
         if not isinstance(payload, _FramePayloadParts):
             return payload
 
-        self.emitted_frame_seq += 1
+        max_bytes = max(1024, int(self.limits.max_frame_bytes))
+        next_seq = self.emitted_frame_seq + 1
+        emit_ns = time.monotonic_ns()
         frame = wire_codec.encode_frame(
             payload.rows,
-            frame_seq=self.emitted_frame_seq,
+            frame_seq=next_seq,
             iter_first=payload.iter_first,
             iter_last=payload.iter_last,
-            emit_time_ns=time.monotonic_ns(),
+            emit_time_ns=emit_ns,
             acks=payload.acks,
             iteration_stats=payload.iter_stats,
             lora_set_changed=payload.lora_deltas,
         )
         wire_bytes = frame.ByteSize()
+        for _ in range(32):
+            if wire_bytes <= max_bytes:
+                break
+            shrunk = self._shrink_oversized_frame_payload(
+                payload, actual_bytes=wire_bytes, max_bytes=max_bytes
+            )
+            if not isinstance(shrunk, _FramePayloadParts):
+                return shrunk
+            if shrunk is payload:
+                break
+            payload = shrunk
+            frame = wire_codec.encode_frame(
+                payload.rows,
+                frame_seq=next_seq,
+                iter_first=payload.iter_first,
+                iter_last=payload.iter_last,
+                emit_time_ns=emit_ns,
+                acks=payload.acks,
+                iteration_stats=payload.iter_stats,
+                lora_set_changed=payload.lora_deltas,
+            )
+            wire_bytes = frame.ByteSize()
+
+        self.emitted_frame_seq = next_seq
         self.unacked_frames.append((self.emitted_frame_seq, wire_bytes))
         self.unacked_bytes += wire_bytes
         if not getattr(self.servicer, "is_engine_dead", False):
@@ -1646,19 +2269,51 @@ class _SessionState:
             )
             return payload.SerializeToString(), False, is_notice, is_dead
 
-        self.emitted_frame_seq += 1
+        max_bytes = max(1024, int(self.limits.max_frame_bytes))
+        next_seq = self.emitted_frame_seq + 1
+        emit_ns = time.monotonic_ns()
         raw = wire_codec.encode_frame_bytes(
             payload.rows,
-            frame_seq=self.emitted_frame_seq,
+            frame_seq=next_seq,
             iter_first=payload.iter_first,
             iter_last=payload.iter_last,
-            emit_time_ns=time.monotonic_ns(),
+            emit_time_ns=emit_ns,
             acks=payload.acks,
             iteration_stats=payload.iter_stats,
             lora_set_changed=payload.lora_deltas,
             server_message=True,
         )
         wire_bytes = len(raw)
+        for _ in range(32):
+            if wire_bytes <= max_bytes:
+                break
+            shrunk = self._shrink_oversized_frame_payload(
+                payload, actual_bytes=wire_bytes, max_bytes=max_bytes
+            )
+            if not isinstance(shrunk, _FramePayloadParts):
+                which = shrunk.WhichOneof("payload")
+                is_notice = which == "notice"
+                is_dead = is_notice and (
+                    int(shrunk.notice.kind) == pb.session_pb2.SESSION_NOTICE_KIND_ENGINE_DEAD
+                )
+                return shrunk.SerializeToString(), False, is_notice, is_dead
+            if shrunk is payload:
+                break
+            payload = shrunk
+            raw = wire_codec.encode_frame_bytes(
+                payload.rows,
+                frame_seq=next_seq,
+                iter_first=payload.iter_first,
+                iter_last=payload.iter_last,
+                emit_time_ns=emit_ns,
+                acks=payload.acks,
+                iteration_stats=payload.iter_stats,
+                lora_set_changed=payload.lora_deltas,
+                server_message=True,
+            )
+            wire_bytes = len(raw)
+
+        self.emitted_frame_seq = next_seq
         self.unacked_frames.append((self.emitted_frame_seq, wire_bytes))
         self.unacked_bytes += wire_bytes
         if not getattr(self.servicer, "is_engine_dead", False):
@@ -1683,6 +2338,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         allowed_kv_offload_dir: str | None = None,
         allowed_lora_dir: str | None = None,
         preprocessed_inputs_factory: Callable[..., object] | None = None,
+        runtime_adapter: EngineRuntimeAdapter | None = None,
     ) -> None:
         self._llm = llm
         self._capabilities = capabilities
@@ -1695,13 +2351,16 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         self._allowed_kv_offload_dir = _normalize_optional_dir(allowed_kv_offload_dir)
         self._allowed_lora_dir = _normalize_optional_dir(allowed_lora_dir)
         self._preprocessed_inputs_factory = preprocessed_inputs_factory
+        self._runtime_adapter: EngineRuntimeAdapter = (
+            runtime_adapter if runtime_adapter is not None else resolve_runtime_adapter(llm)
+        )
 
         self._next_engine_req_id = 1
         self._iter_counter = 0
 
         self._sessions: dict[int, _SessionState] = {}
         self._iter_stats_session_id: int | None = None
-        self._active_disagg_ids: set[int] = set()
+        self._active_disagg_ids: dict[int, _InflightRequest] = {}
         self._released_handoff_keys: dict[tuple[str, int], None] = {}
         self._inflight_release_handoff_keys: set[tuple[str, int]] = set()
         self.disagg_counters = DisaggCounters()
@@ -1711,8 +2370,6 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         self._engine_dead = False
         self._engine_dead_reason = ""
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._gen_async_cache_fn: object | None = None
-        self._gen_async_accepted_params: frozenset[str] | None = None
 
     def _alloc_session_id(self) -> int:
         """Allocate an unpredictable non-zero 63-bit session ID."""
@@ -1792,6 +2449,22 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
 
     def active_session_ids(self) -> list[int]:
         return list(self._sessions.keys())
+
+    def has_active_session(self, session_id: int) -> bool:
+        """Return True if ``session_id`` refers to a currently open generation session."""
+        sess = self._sessions.get(session_id)
+        return sess is not None and not sess.closed
+
+    @property
+    def runtime_adapter(self) -> EngineRuntimeAdapter:
+        """Return the explicit engine submission adapter bound to this servicer."""
+        return self._runtime_adapter
+
+    def _release_disagg_claim(self, req_state: _InflightRequest) -> None:
+        """Release ``req_state.disagg_request_id`` only if ``req_state`` still owns the claim."""
+        did = req_state.disagg_request_id
+        if did is not None and self._active_disagg_ids.get(did) is req_state:
+            del self._active_disagg_ids[did]
 
     def _alloc_engine_req_id(self) -> int:
         rid = self._next_engine_req_id
@@ -1968,13 +2641,6 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 decoded_media = await _decode_media_items_for_llm(mm, self._llm)
         return self._submit_to_engine(mapped, decoded_media=decoded_media)
 
-    def _get_generate_async_accepted_params(self, gen_fn: object) -> frozenset[str] | None:
-        """Return cached accepted kwarg names for ``gen_fn`` (or None if unbounded ``**kwargs``)."""
-        if self._gen_async_cache_fn is not gen_fn:
-            self._gen_async_accepted_params = _resolve_generate_async_accepted_params(self._llm)
-            self._gen_async_cache_fn = gen_fn
-        return self._gen_async_accepted_params
-
     def _submit_to_engine(
         self,
         mapped: MappedRequest,
@@ -1984,7 +2650,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         ]
         | None = None,
     ) -> object:
-        """Invoke ``llm.generate_async`` adapting to real TRT-LLM or FakeLLM signatures."""
+        """Invoke the configured runtime adapter with explicit generate_async arguments."""
         inputs = _build_engine_inputs(
             mapped,
             decoded_media=decoded_media,
@@ -1992,31 +2658,26 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             preprocessed_inputs_factory=self._preprocessed_inputs_factory,
         )
         try:
-            kwargs: dict[str, object] = {
-                "sampling_params": mapped.sampling_params,
-                "streaming": True,  # Server drives streaming vs non-streaming row emission.
-                "lora_request": mapped.lora_request,
-                "kv_cache_retention_config": mapped.kv_cache_retention_config,
-                "disaggregated_params": mapped.disaggregated_params,
-                "trace_headers": mapped.trace_headers,
-                "scheduling_params": mapped.scheduling_params,
-                "conversation_params": mapped.conversation_params,
-                "cache_salt": mapped.cache_salt,
-                "priority": mapped.priority,
-                "kv_hints": mapped.kv_hints,
-            }
-            if mapped.arrival_time_ns is not None:
-                kwargs["arrival_time"] = float(mapped.arrival_time_ns) / 1_000_000_000.0
-            # Filter optional kwargs proactively against the concrete generate_async signature
-            # (unwrapping AsyncLLM's *args/**kwargs wrapper to BaseLLM.generate_async) so we never
-            # silently catch and retry internal TypeErrors.
-            gen_fn = getattr(self._llm, "generate_async")
-            if not callable(gen_fn):
-                raise AttributeError(f"{type(self._llm).__name__} has no callable generate_async")
-            accepted_params = self._get_generate_async_accepted_params(gen_fn)
-            if accepted_params is not None:
-                kwargs = {k: v for k, v in kwargs.items() if k in accepted_params}
-            return gen_fn(inputs, **kwargs)
+            arrival_time = (
+                float(mapped.arrival_time_ns) / 1_000_000_000.0
+                if mapped.arrival_time_ns is not None
+                else None
+            )
+            return self._runtime_adapter.submit(
+                inputs,
+                sampling_params=mapped.sampling_params,
+                streaming=mapped.streaming,
+                lora_request=mapped.lora_request,
+                kv_cache_retention_config=mapped.kv_cache_retention_config,
+                disaggregated_params=mapped.disaggregated_params,
+                trace_headers=mapped.trace_headers,
+                scheduling_params=mapped.scheduling_params,
+                conversation_params=mapped.conversation_params,
+                cache_salt=mapped.cache_salt,
+                priority=mapped.priority,
+                kv_hints=mapped.kv_hints,
+                arrival_time=arrival_time,
+            )
         except BaseException:
             _release_preprocessed_mm_handles(inputs, mapped)
             raise
@@ -2045,6 +2706,10 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         context_done_enqueued = False
         seen_ctx_handoff_keys: set[tuple[str, int]] = set()
         omitted_first_lp_seqs: set[int] = set()
+        # Non-streaming fallback accumulators when an engine yields incremental step chunks.
+        nonstream_gen_logits_chunks: dict[int, list[object]] = {}
+        nonstream_add_gen_chunks: dict[tuple[int, str], list[object]] = {}
+        nonstream_seen_tokens: dict[int, int] = {}
 
         def _make_synthesized_terminal_rows(
             *,
@@ -2193,13 +2858,19 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 )
                 if raw_plp:
                     plp_start = int(getattr(output, "prompt_logprobs_start", 0) or 0)
+                    # Leave explicit headroom for PromptInfo tensors/fields + Frame framing overhead
+                    # so chunk 0 fits inside max_frame_bytes alongside context_logits / RowExtra.
+                    plp_frame_budget = max(
+                        512,
+                        int(sess.limits.max_frame_bytes) - pi.ByteSize() - 256,
+                    )
                     chunks = build_prompt_logprobs_chunks(
                         prompt_toks,
                         raw_plp,
                         first_gen_token=first_gen_token,
                         want_top_k=mapped.want_prompt_logprobs,
                         want_rank=mapped.want_prompt_logprob_rank,
-                        max_frame_bytes=int(sess.limits.max_frame_bytes),
+                        max_frame_bytes=plp_frame_budget,
                         start_offset=plp_start,
                         blob_store=self._blob_store,
                         session_id=sess.session_id,
@@ -2319,6 +2990,18 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             # FI-07: non-streaming generation logits, additional_generation, and routed_experts.
             if not mapped.streaming:
                 gen_logits = getattr(output, "generation_logits", None)
+                if gen_logits is None:
+                    gen_logits = getattr(output, "generation_logits_diff", None)
+                if mapped.want_generation_logits:
+                    acc_chunks = nonstream_gen_logits_chunks.get(seq_idx)
+                    if acc_chunks:
+                        final_rows = _tensor_axis0_len(gen_logits) if gen_logits is not None else 0
+                        if (
+                            gen_logits is None
+                            or final_rows is None
+                            or (comp_tokens > 0 and final_rows < comp_tokens)
+                        ):
+                            gen_logits = _concat_non_streaming_tensor_chunks(acc_chunks)
                 if mapped.want_generation_logits and gen_logits is not None:
                     fi.tensors.append(
                         encode_output_tensor(
@@ -2335,10 +3018,20 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     )
                 add_gen = getattr(output, "additional_generation_outputs", None) or {}
                 for name in mapped.want_additional_generation:
-                    if name in add_gen and add_gen[name] is not None:
+                    add_val = add_gen.get(name)
+                    acc_add = nonstream_add_gen_chunks.get((seq_idx, name))
+                    if acc_add:
+                        final_rows = _tensor_axis0_len(add_val) if add_val is not None else 0
+                        if (
+                            add_val is None
+                            or final_rows is None
+                            or (comp_tokens > 0 and final_rows < comp_tokens)
+                        ):
+                            add_val = _concat_non_streaming_tensor_chunks(acc_add)
+                    if add_val is not None:
                         fi.tensors.append(
                             encode_output_tensor(
-                                add_gen[name],
+                                add_val,
                                 kind=pb.output_pb2.OUTPUT_TENSOR_KIND_ADDITIONAL_GENERATION,
                                 name=name,
                                 token_begin=0,
@@ -2498,17 +3191,76 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 if res_avg_d is not None:
                     req_state.last_avg_decoded_tokens_per_iter = res_avg_d
 
-                # Non-streaming mode waits until the engine reports finished (or all seqs finish).
-                if not mapped.streaming and not getattr(result, "finished", False):
-                    all_have_fr = all(
-                        getattr(o, "finish_reason", None) is not None for o in outputs
-                    )
-                    if not all_have_fr:
-                        continue
+                # Non-streaming mode: accumulate incremental step tensor slices if the backend
+                # yields multiple intermediate updates despite streaming=False, and wait until
+                # the engine reports finished (or all seqs finish) before emitting rows.
+                if not mapped.streaming:
+                    if mapped.want_generation_logits or mapped.want_additional_generation:
+                        for out_idx, out_item in enumerate(outputs):
+                            s_idx = int(getattr(out_item, "index", out_idx))
+                            if s_idx in finished_seqs:
+                                continue
+                            raw_tids = getattr(out_item, "token_ids", None)
+                            cur_tok_count = len(raw_tids) if raw_tids is not None else 0
+                            prev_tok_count = nonstream_seen_tokens.get(s_idx, 0)
+                            delta_toks = max(0, cur_tok_count - prev_tok_count)
+                            nonstream_seen_tokens[s_idx] = max(prev_tok_count, cur_tok_count)
+                            if mapped.want_generation_logits:
+                                diff_gl = getattr(out_item, "generation_logits_diff", None)
+                                if diff_gl is not None:
+                                    nonstream_gen_logits_chunks.setdefault(s_idx, []).append(
+                                        diff_gl
+                                    )
+                                else:
+                                    full_gl = getattr(out_item, "generation_logits", None)
+                                    if full_gl is not None:
+                                        gl_rows = _tensor_axis0_len(full_gl)
+                                        # If tensor covers the cumulative token count (> delta_toks),
+                                        # replace stored chunks with the latest cumulative snapshot
+                                        # rather than duplicating earlier prefixes on concatenation.
+                                        if (
+                                            gl_rows is not None
+                                            and cur_tok_count > 0
+                                            and gl_rows >= cur_tok_count
+                                            and (delta_toks == 0 or gl_rows > delta_toks)
+                                        ):
+                                            nonstream_gen_logits_chunks[s_idx] = [full_gl]
+                                        else:
+                                            nonstream_gen_logits_chunks.setdefault(
+                                                s_idx, []
+                                            ).append(full_gl)
+                            if mapped.want_additional_generation:
+                                step_ag = (
+                                    getattr(out_item, "additional_generation_outputs", None) or {}
+                                )
+                                for name in mapped.want_additional_generation:
+                                    val = step_ag.get(name)
+                                    if val is not None:
+                                        val_rows = _tensor_axis0_len(val)
+                                        if (
+                                            val_rows is not None
+                                            and cur_tok_count > 0
+                                            and val_rows >= cur_tok_count
+                                            and (delta_toks == 0 or val_rows > delta_toks)
+                                        ):
+                                            nonstream_add_gen_chunks[(s_idx, name)] = [val]
+                                        else:
+                                            nonstream_add_gen_chunks.setdefault(
+                                                (s_idx, name), []
+                                            ).append(val)
+                    if not getattr(result, "finished", False):
+                        all_have_fr = all(
+                            getattr(o, "finish_reason", None) is not None for o in outputs
+                        )
+                        if not all_have_fr:
+                            continue
 
                 batch_rows: list[wire_codec.FrameRow] = []
                 cont_plp_rows: list[wire_codec.FrameRow] = []
                 cont_tb_rows: list[wire_codec.FrameRow] = []
+                batch_finished_seqs: set[int] = set()
+                batch_terminal = False
+                batch_context_done_emitted = False
                 now_ns = time.monotonic_ns()
 
                 for out_idx, output in enumerate(outputs):
@@ -2680,10 +3432,9 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                                 max_tokens_clamped=mapped.max_tokens_clamped,
                             )
                             extra.handoff.CopyFrom(signed_ho)
-                            self.disagg_counters.context_done_emitted += 1
-                            self.notify_counters_changed()
-                            finished_seqs.add(seq_idx)
-                            req_state.terminal_emitted = True
+                            batch_context_done_emitted = True
+                            batch_finished_seqs.add(seq_idx)
+                            batch_terminal = True
                             # CONTEXT_DONE row carries no tokens (common.proto:64).
                             batch_rows.append(
                                 wire_codec.FrameRow(
@@ -2862,7 +3613,6 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                             flags |= wire_codec.ROW_FLAG_HAS_CUM_LOGPROB
 
                     if is_seq_final:
-                        finished_seqs.add(seq_idx)
                         flags |= wire_codec.ROW_FLAG_SEQ_FINAL
                         fi_msg, tb_rows = _make_final_info(
                             result,
@@ -2880,6 +3630,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                         extra.final_info.CopyFrom(fi_msg)
                         cont_tb_rows.extend(tb_rows)
                         has_extra = True
+                        batch_finished_seqs.add(seq_idx)
 
                     if has_extra:
                         flags |= wire_codec.ROW_FLAG_HAS_EXTRA
@@ -2903,6 +3654,14 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                             avg_decoded_tokens_per_iter=out_avg_d,
                         )
                     )
+
+                # Commit staged completion state only after all rows in this update succeeded.
+                finished_seqs.update(batch_finished_seqs)
+                if batch_context_done_emitted:
+                    self.disagg_counters.context_done_emitted += 1
+                    self.notify_counters_changed()
+                if batch_terminal:
+                    req_state.terminal_emitted = True
 
                 # Mark REQUEST_DONE on the final row of the request.
                 if (
@@ -3125,8 +3884,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             if sess.inflight.get(handle) is req_state:
                 del sess.inflight[handle]
                 removed = True
-            if req_state.disagg_request_id is not None:
-                self._active_disagg_ids.discard(req_state.disagg_request_id)
+            self._release_disagg_claim(req_state)
             for seg_key in [k for k in sess.streaming_segments if k[0] == handle]:
                 seg = sess.streaming_segments.pop(seg_key, None)
                 if seg is not None:
@@ -3438,7 +4196,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 blob_store=self._blob_store,
                 session_id=sess.session_id,
                 lora_registry=self._lora_registry,
-                active_disagg_ids=self._active_disagg_ids | batch_disagg_ids,
+                active_disagg_ids=set(self._active_disagg_ids) | batch_disagg_ids,
                 negotiated_deliveries=sess.preferred_deliveries,
                 allowed_kv_offload_dir=self._allowed_kv_offload_dir,
                 allowed_lora_dir=self._allowed_lora_dir,
@@ -3566,7 +4324,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 did = getattr(mapped.disaggregated_params, "disagg_request_id", None)
                 if did is not None:
                     req_state.disagg_request_id = int(did)
-                    self._active_disagg_ids.add(int(did))
+                    self._active_disagg_ids[int(did)] = req_state
             elif mapped.phase == pb.common_pb2.PHASE_GENERATION_ONLY:
                 self.disagg_counters.accepted_generation_only += 1
 
@@ -3587,8 +4345,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 if _sess.inflight.get(_req.handle) is _req:
                     del _sess.inflight[_req.handle]
                     removed = True
-                if _req.disagg_request_id is not None:
-                    self._active_disagg_ids.discard(_req.disagg_request_id)
+                self._release_disagg_claim(_req)
                 if removed:
                     self.notify_counters_changed()
 
@@ -3946,14 +4703,19 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     continue
                 if client_eof.is_set() and not sess.inflight:
                     return
+                wait_task = asyncio.create_task(sess.outbox_event.wait())
                 try:
-                    # Use asyncio.timeout (not asyncio.wait_for) so external gRPC task
-                    # cancellation is never swallowed as a TimeoutError in Python 3.11.
-                    async with asyncio.timeout(stall_check_s):
-                        await sess.outbox_event.wait()
-                    just_woke = True
-                except TimeoutError:
-                    pass
+                    done, _ = await asyncio.wait((wait_task,), timeout=stall_check_s)
+                    if done:
+                        just_woke = True
+                    else:
+                        wait_task.cancel()
+                        await asyncio.gather(wait_task, return_exceptions=True)
+                except asyncio.CancelledError:
+                    if not wait_task.done():
+                        wait_task.cancel()
+                        await asyncio.gather(wait_task, return_exceptions=True)
+                    raise
         finally:
             sess.closed = True
             self._sessions.pop(session_id, None)
@@ -3969,7 +4731,8 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 reader_task.cancel()
                 await asyncio.gather(reader_task, return_exceptions=True)
 
-            # Cancel all remaining in-flight requests and await their cleanup.
+            # Cancel all remaining in-flight requests and await their cleanup before releasing
+            # any disagg ID claims so another session cannot reclaim an ID mid-teardown.
             tasks_to_wait: list[asyncio.Task[object]] = []
             remaining_reqs = list(sess.inflight.values())
             for req_state in remaining_reqs:
@@ -3978,11 +4741,10 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 )
                 if req_state.task is not None:
                     tasks_to_wait.append(req_state.task)
-                if req_state.disagg_request_id is not None:
-                    self._active_disagg_ids.discard(req_state.disagg_request_id)
             if tasks_to_wait:
                 await asyncio.gather(*tasks_to_wait, return_exceptions=True)
-            # Defense in depth: clean up any inflight entry or mRoPE handle that was never entered.
+            # Defense in depth: clean up any inflight entry, disagg claim, or mRoPE handle that
+            # was never entered (only releasing disagg claims still owned by req_state).
             removed_any = False
             for req_state in remaining_reqs:
                 if req_state.engine_handle is None:
@@ -3990,8 +4752,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 if sess.inflight.get(req_state.handle) is req_state:
                     del sess.inflight[req_state.handle]
                     removed_any = True
-                if req_state.disagg_request_id is not None:
-                    self._active_disagg_ids.discard(req_state.disagg_request_id)
+                self._release_disagg_claim(req_state)
             if removed_any:
                 self.notify_counters_changed()
 
@@ -4005,5 +4766,8 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
 
 __all__ = [
     "DisaggCounters",
+    "EngineRuntimeAdapter",
     "SessionServiceServicer",
+    "TrtllmRuntimeAdapter",
+    "resolve_runtime_adapter",
 ]

@@ -7,6 +7,8 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import math
+import multiprocessing
+import os
 import sys
 import threading
 import time
@@ -63,10 +65,35 @@ pytestmark = [
     pytest.mark.threadleak(enabled=False),
 ]
 
+
+def _native_extension_required() -> bool:
+    """Return True when the native engine_service extension must be present (no silent skip)."""
+    if os.environ.get("TRTLLM_REQUIRE_NATIVE_ENGINE_GRPC") == "1":
+        return True
+    try:
+        return importlib.util.find_spec("tensorrt_llm.bindings.internal") is not None
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return False
+
+
+_NATIVE_AVAILABLE = is_native_available()
+_NATIVE_REQUIRED = _native_extension_required()
+
 _requires_native = pytest.mark.skipif(
-    not is_native_available(),
+    not _NATIVE_AVAILABLE and not _NATIVE_REQUIRED,
     reason="Native nanobind C++ gRPC module (engine_service / _engine_service_native) not built",
 )
+
+
+def test_native_extension_available_when_required() -> None:
+    """Fail loudly in wheel/CI jobs if bindings.internal exists without engine_service."""
+    if _NATIVE_REQUIRED:
+        assert _NATIVE_AVAILABLE, (
+            "Native engine_service nanobind extension is required "
+            "(TRTLLM_REQUIRE_NATIVE_ENGINE_GRPC=1 or tensorrt_llm.bindings.internal installed) "
+            "but load_native_module() returned None"
+        )
+
 
 _TIGHT_HTTP2_CHANNEL_OPTIONS: tuple[tuple[str, int], ...] = (
     ("grpc.http2.bdp_probe", 0),
@@ -106,6 +133,7 @@ async def _open_native_session(
     *,
     frontend_label: str,
     timeout: float | None = 3.0,
+    rpc_timeout: float | None = 30.0,
 ) -> tuple[grpc.aio.StreamStreamCall, asyncio.Queue[ProtoMessage | None], ProtoMessage]:
     """Open a ``SessionService.Stream``, complete the SessionOpen handshake, and return handles."""
     stub = grpc_stubs.SessionServiceStub(ch)
@@ -118,7 +146,7 @@ async def _open_native_session(
                 return
             yield item
 
-    stream = stub.Stream(_req_iter())
+    stream = stub.Stream(_req_iter(), timeout=rpc_timeout)
     await out_q.put(
         pb.session_pb2.ClientMessage(
             open=pb.session_pb2.SessionOpen(
@@ -153,7 +181,7 @@ async def _run_single_prompt(
 ) -> tuple[list[int], int]:
     async with grpc.aio.insecure_channel(address) as ch:
         stream, out_q, _ = await _open_native_session(
-            ch, frontend_label="test-native", timeout=None
+            ch, frontend_label="test-native", timeout=5.0, rpc_timeout=30.0
         )
 
         await out_q.put(
@@ -174,7 +202,7 @@ async def _run_single_prompt(
         tokens: list[int] = []
         finish_reason = 0
         while True:
-            msg = await stream.read()
+            msg = await asyncio.wait_for(stream.read(), timeout=10.0)
             if msg == grpc.aio.EOF:
                 break
             kind = msg.WhichOneof("payload")
@@ -273,34 +301,45 @@ def test_native_cpp_matches_python_parity() -> None:
                 load = await ctl.GetLoad(pb.control_pb2.GetLoadRequest())
                 assert load.sampled_at_unix_nanos > 0
 
-                payload = b"hello-native-cpp-blob-payload" * 1024
+                # Open a real session so BlobService active-session ownership check passes.
+                sess_stream, sess_q, sess_accepted = await _open_native_session(
+                    ch, frontend_label="parity-blob-session", timeout=5.0, rpc_timeout=30.0
+                )
+                blob_sid = int(sess_accepted.accepted.session_id)
+                try:
+                    payload = b"hello-native-cpp-blob-payload" * 1024
 
-                async def _upload_chunks() -> AsyncIterator[ProtoMessage]:
-                    yield pb.control_pb2.UploadBlobRequest(
-                        header=pb.control_pb2.UploadBlobHeader(
-                            session_id=77,
-                            total_size=len(payload),
+                    async def _upload_chunks() -> AsyncIterator[ProtoMessage]:
+                        yield pb.control_pb2.UploadBlobRequest(
+                            header=pb.control_pb2.UploadBlobHeader(
+                                session_id=blob_sid,
+                                total_size=len(payload),
+                            )
+                        )
+                        yield pb.control_pb2.UploadBlobRequest(chunk=payload[:4096])
+                        yield pb.control_pb2.UploadBlobRequest(chunk=payload[4096:])
+
+                    up_resp = await blob.UploadBlob(_upload_chunks())
+                    assert up_resp.blob.blob_id > 0
+
+                    fetched = bytearray()
+                    async for chnk in blob.FetchBlob(
+                        pb.control_pb2.FetchBlobRequest(
+                            session_id=blob_sid, blob_id=up_resp.blob.blob_id
+                        )
+                    ):
+                        fetched.extend(chnk.data)
+                    assert bytes(fetched) == payload
+
+                    rel = await blob.ReleaseBlobs(
+                        pb.control_pb2.ReleaseBlobsRequest(
+                            session_id=blob_sid, blob_ids=[up_resp.blob.blob_id]
                         )
                     )
-                    yield pb.control_pb2.UploadBlobRequest(chunk=payload[:4096])
-                    yield pb.control_pb2.UploadBlobRequest(chunk=payload[4096:])
-
-                up_resp = await blob.UploadBlob(_upload_chunks())
-                assert up_resp.blob.blob_id > 0
-
-                fetched = bytearray()
-                async for chnk in blob.FetchBlob(
-                    pb.control_pb2.FetchBlobRequest(session_id=77, blob_id=up_resp.blob.blob_id)
-                ):
-                    fetched.extend(chnk.data)
-                assert bytes(fetched) == payload
-
-                rel = await blob.ReleaseBlobs(
-                    pb.control_pb2.ReleaseBlobsRequest(
-                        session_id=77, blob_ids=[up_resp.blob.blob_id]
-                    )
-                )
-                assert rel.released_count == 1
+                    assert rel.released_count == 1
+                finally:
+                    await sess_q.put(None)
+                    sess_stream.cancel()
 
     asyncio.run(_run())
 
@@ -426,14 +465,24 @@ class _FakeNativeMod:
         self.health_states: list[tuple[int, str, str, int]] = []
         self.health_executor_ok: list[bool | None] = []
         self.load_snapshots: list[bytes] = []
+        self.load_snapshot_refresh_flags: list[bool] = []
+        self.init_args: list[tuple[str, int, str, int]] = []
         self.stop_calls: list[float] = []
         self.lifecycle_log: list[str] = []
         self.send_session_message_result: bool = True
         self.send_server_stream_result: bool = True
+        self.send_server_stream_handler: Callable[[int, bytes], bool] | None = None
         self.drain_unsent_handler: Callable[[int], list[bytes]] | None = None
         self.on_stop_hook: Callable[[float], None] | None = None
 
-    def NativeEngineGrpcServer(self, _bind: str, _max_bytes: int, _affinity: str) -> _FakeNativeMod:
+    def NativeEngineGrpcServer(
+        self,
+        bind: str,
+        max_bytes: int,
+        affinity: str,
+        max_send_bytes: int = -1,
+    ) -> _FakeNativeMod:
+        self.init_args.append((bind, max_bytes, affinity, max_send_bytes))
         return self
 
     @property
@@ -455,8 +504,9 @@ class _FakeNativeMod:
         self.health_states.append((health_state, message, transfer_backend, active_handoffs))
         self.health_executor_ok.append(executor_ok)
 
-    def set_load_snapshot(self, data: bytes) -> None:
+    def set_load_snapshot(self, data: bytes, refresh_timestamp: bool = True) -> None:
         self.load_snapshots.append(bytes(data))
+        self.load_snapshot_refresh_flags.append(bool(refresh_timestamp))
 
     def configure_session(
         self,
@@ -528,7 +578,9 @@ class _FakeNativeMod:
     def reply_unary(self, call_id: int, data: bytes) -> None:
         self.replied_unaries.append((call_id, data))
 
-    def send_server_stream(self, _call_id: int, _data: bytes) -> bool:
+    def send_server_stream(self, call_id: int, data: bytes) -> bool:
+        if self.send_server_stream_handler is not None:
+            return self.send_server_stream_handler(call_id, bytes(data))
         return self.send_server_stream_result
 
     def finish_server_stream(self, call_id: int, code: int, message: str) -> None:
@@ -917,7 +969,7 @@ def test_native_cpp_coalescing_preserves_max_frame_seq_avg_decoded_and_drains_un
             channel_options=_TIGHT_HTTP2_CHANNEL_OPTIONS,
         ) as (srv, ch):
             stream, out_q, _ = await _open_native_session(
-                ch, frontend_label="coalesce-native", timeout=None
+                ch, frontend_label="coalesce-native", timeout=5.0, rpc_timeout=30.0
             )
 
             cpp = _require_cpp(srv)
@@ -963,7 +1015,7 @@ def test_native_cpp_coalescing_preserves_max_frame_seq_avg_decoded_and_drains_un
             received_frame_count = 0
             received_row_count = 0
             while True:
-                msg = await stream.read()
+                msg = await asyncio.wait_for(stream.read(), timeout=10.0)
                 if msg == grpc.aio.EOF:
                     break
                 if msg.WhichOneof("payload") != "frame":
@@ -1547,31 +1599,70 @@ def test_native_cpp_health_sticky_dead_draining_checks_and_parse_cpu_list_edges(
     asyncio.run(_run())
 
 
+def _concurrent_stop_child_main(err_q: multiprocessing.Queue[str]) -> None:
+    """Child-process entry point for ``test_native_cpp_concurrent_stop_safe``."""
+    try:
+        from tensorrt_llm.executor.grpc.native_server import load_native_module
+
+        mod = load_native_module()
+        if mod is None:
+            err_q.put("load_native_module() returned None in child process")
+            return
+        cpp_srv = mod.NativeEngineGrpcServer("127.0.0.1:0", 4 * 1024 * 1024, "")
+        barrier = threading.Barrier(3)
+        errors: list[str] = []
+        err_lock = threading.Lock()
+
+        def _worker() -> None:
+            try:
+                barrier.wait(timeout=2.0)
+                cpp_srv.stop(0.2)
+            except BaseException as exc:
+                with err_lock:
+                    errors.append(f"{type(exc).__name__}: {exc}")
+
+        threads = [threading.Thread(target=_worker) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for idx, t in enumerate(threads):
+            t.join(timeout=5.0)
+            if t.is_alive():
+                with err_lock:
+                    errors.append(f"worker thread {idx} timed out inside cpp_srv.stop()")
+        for msg in errors:
+            err_q.put(msg)
+    except BaseException as exc:
+        err_q.put(f"{type(exc).__name__}: {exc}")
+
+
 @_requires_native
 def test_native_cpp_concurrent_stop_safe() -> None:
     """Concurrent NativeEngineGrpcServer.stop() calls wait for Shutdown/Wait instead of racing teardown."""
-    from tensorrt_llm.executor.grpc.native_server import load_native_module
-
-    mod = load_native_module()
-    assert mod is not None
-    cpp_srv = mod.NativeEngineGrpcServer("127.0.0.1:0", 4 * 1024 * 1024, "")
-    barrier = threading.Barrier(3)
-    errors: list[BaseException] = []
-
-    def _worker() -> None:
-        try:
-            barrier.wait(timeout=2.0)
-            cpp_srv.stop(0.2)
-        except BaseException as exc:
-            errors.append(exc)
-
-    threads = [threading.Thread(target=_worker) for _ in range(3)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=5.0)
-        assert not t.is_alive()
-    assert errors == []
+    ctx = multiprocessing.get_context("spawn")
+    err_q: multiprocessing.Queue[str] = ctx.Queue()
+    proc = ctx.Process(target=_concurrent_stop_child_main, args=(err_q,))
+    proc.start()
+    try:
+        proc.join(timeout=15.0)
+        if proc.is_alive():
+            proc.terminate()
+            proc.join(timeout=3.0)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=2.0)
+            pytest.fail("Concurrent NativeEngineGrpcServer.stop() deadlocked in child process")
+        errors: list[str] = []
+        while not err_q.empty():
+            errors.append(err_q.get_nowait())
+        assert proc.exitcode == 0, (
+            f"Concurrent stop child exited with {proc.exitcode}; errors={errors}"
+        )
+        assert errors == []
+    finally:
+        if proc.is_alive():
+            proc.kill()
+            proc.join(timeout=2.0)
+        err_q.close()
 
 
 @_requires_native
@@ -2117,7 +2208,7 @@ def test_native_cpp_piggybacked_progress_and_coalesce_encoding_bytes_accounting(
             },
         ) as (srv, ch):
             stream, out_q, _ = await _open_native_session(
-                ch, frontend_label="peek-bp", timeout=None
+                ch, frontend_label="peek-bp", timeout=5.0, rpc_timeout=30.0
             )
 
             cpp = _require_cpp(srv)
@@ -2214,7 +2305,7 @@ def test_native_cpp_coalesce_backpressure_hard_limit_and_zero_leaked_encoding_by
             channel_options=_TIGHT_HTTP2_CHANNEL_OPTIONS,
         ) as (srv, ch):
             stream, out_q, _ = await _open_native_session(
-                ch, frontend_label="coalesce-bp-hard", timeout=None
+                ch, frontend_label="coalesce-bp-hard", timeout=5.0, rpc_timeout=30.0
             )
 
             cpp = _require_cpp(srv)
@@ -2963,12 +3054,14 @@ def test_native_bridge_malformed_message_keeps_stream_tracked_until_cleanup_and_
         assert 301 in transport._client_streams
 
         stop_task = asyncio.create_task(transport.stop(grace=0.1))
-        await asyncio.sleep(0.05)
-        assert not stop_task.done(), "stop() must await tracked malformed stream cleanup tasks"
-        assert session_saw_stop_cancel is True
-        assert client_saw_stop_cancel is True
-        allow_session_cleanup.set()
-        allow_client_cleanup.set()
+        try:
+            await asyncio.sleep(0.05)
+            assert not stop_task.done(), "stop() must await tracked malformed stream cleanup tasks"
+            assert session_saw_stop_cancel is True
+            assert client_saw_stop_cancel is True
+        finally:
+            allow_session_cleanup.set()
+            allow_client_cleanup.set()
         await asyncio.wait_for(stop_task, timeout=2.0)
 
         assert session_cleanup_done is True
@@ -3439,5 +3532,514 @@ def test_native_cpp_engine_dead_bypasses_slow_consumer_and_preserves_session_acc
                 assert await stream_b.code() == grpc.StatusCode.OK
                 await q_a.put(None)
                 await q_b.put(None)
+
+    asyncio.run(_run())
+
+
+def test_native_bridge_counter_only_load_snapshot_preserves_refresh_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Counter-only load republish passes refresh_timestamp=False to C++ without resetting TTL."""
+
+    async def _run() -> None:
+        class _Counters:
+            def has_activity(self) -> bool:
+                return True
+
+            def to_proto(self) -> ProtoMessage:
+                return pb.control_pb2.DisaggLoadInfo(accepted_aggregated=3)
+
+        class _DisaggCaps:
+            transfer_backend = "nixl"
+
+        class _Caps:
+            disagg = _DisaggCaps()
+
+        class _CounterSession(_DummySession):
+            capabilities = _Caps()
+            disagg_counters = _Counters()
+            dropped_rows = 2
+
+            def total_inflight_handles(self) -> int:
+                return 5
+
+        transport, fake_mod = _make_stub_transport(monkeypatch, session_servicer=_CounterSession())
+        initial = pb.control_pb2.LoadInfo(sampled_at_unix_nanos=12345)
+        transport.set_load_snapshot(initial)
+        assert fake_mod.load_snapshot_refresh_flags == [True]
+
+        transport.sync_disagg_counters_to_load_snapshot()
+        assert fake_mod.load_snapshot_refresh_flags == [True, False]
+        republished = pb.control_pb2.LoadInfo.FromString(fake_mod.load_snapshots[-1])
+        assert republished.inflight_handles == 5
+        assert republished.dropped_rows == 2
+        assert republished.disagg.accepted_aggregated == 3
+
+    asyncio.run(_run())
+
+
+@_requires_native
+def test_native_cpp_load_snapshot_counter_republish_does_not_extend_ttl() -> None:
+    """C++ set_load_snapshot(refresh_timestamp=False) keeps original TTL so stale snapshots expire."""
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        async with running_server_channel(
+            llm,
+            model="load-ttl-test",
+            server_impl="cpp",
+            health_check_interval_s=1.0,
+            grace=1.0,
+        ) as (srv, ch):
+            assert srv.native_transport is not None
+            cpp = _require_cpp(srv)
+            ctl = grpc_stubs.ControlServiceStub(ch)
+
+            # Pause background load refresh so this test directly controls snapshot updates.
+            if srv.native_transport._load_refresh_task is not None:
+                srv.native_transport._load_refresh_task.cancel()
+                await asyncio.gather(
+                    srv.native_transport._load_refresh_task, return_exceptions=True
+                )
+                srv.native_transport._load_refresh_task = None
+
+            base_snap = pb.control_pb2.LoadInfo(sampled_at_unix_nanos=1111, inflight_handles=1)
+            srv.native_transport.set_load_snapshot(base_snap, _refresh_steady_ts=True)
+            meta_initial = cpp._load_snapshot_meta_for_test()
+            assert meta_initial["size"] > 0
+            ts_initial = meta_initial["updated_steady_ns"]
+            assert ts_initial > 0
+
+            # Age snapshot to 1.85s and publish a counter-only update (refresh_timestamp=False).
+            cpp._age_load_snapshot_for_test(1_850_000_000)
+            ts_aged = cpp._load_snapshot_meta_for_test()["updated_steady_ns"]
+            assert ts_aged < ts_initial
+
+            counter_snap = pb.control_pb2.LoadInfo(sampled_at_unix_nanos=1111, inflight_handles=9)
+            srv.native_transport.set_load_snapshot(counter_snap, _refresh_steady_ts=False)
+            assert cpp._load_snapshot_meta_for_test()["updated_steady_ns"] == ts_aged
+
+            # Before original 2s expiry: fast path still serves the counter-updated cached snapshot.
+            hit = await asyncio.wait_for(ctl.GetLoad(pb.control_pb2.GetLoadRequest()), timeout=3.0)
+            assert hit.sampled_at_unix_nanos == 1111
+            assert hit.inflight_handles == 9
+
+            # Advance past the original 2s TTL with no further updates: must fall through to Python.
+            await asyncio.sleep(0.25)
+            fresh = await asyncio.wait_for(
+                ctl.GetLoad(pb.control_pb2.GetLoadRequest()), timeout=3.0
+            )
+            assert fresh.sampled_at_unix_nanos != 1111
+
+    asyncio.run(_run())
+
+
+def test_native_bridge_forwards_separate_receive_and_send_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NativeEngineTransport forwards distinct receive and send message size limits to C++."""
+    fake_mod = _FakeNativeMod()
+    monkeypatch.setattr(
+        "tensorrt_llm.executor.grpc.native_server.load_native_module",
+        lambda: fake_mod,
+    )
+    transport = NativeEngineTransport(
+        bind_address="127.0.0.1:0",
+        session_servicer=_DummySession(),
+        control_servicer=_DummyControl(),
+        blob_servicer=_DummyBlob(),
+        max_receive_message_bytes=256 * 1024,
+        max_send_message_bytes=4 * 1024 * 1024,
+    )
+    assert transport.port == 43210
+    assert fake_mod.init_args == [("127.0.0.1:0", 256 * 1024, "", 4 * 1024 * 1024)]
+
+
+@_requires_native
+def test_native_cpp_separate_receive_and_send_message_limits_parity() -> None:
+    """Both python and cpp transports reject requests > recv limit while allowing responses > recv limit."""
+
+    async def _run_for_impl(impl: str) -> None:
+        recv_limit = 64 * 1024
+        send_limit = 2 * 1024 * 1024
+        large_payload = b"X" * (256 * 1024)
+        small_chunk = b"Y" * (16 * 1024)
+        llm = FakeLLM()
+        async with running_server_channel(
+            llm,
+            model=f"limit-parity-{impl}",
+            server_impl=impl,
+            blob_chunk_bytes=512 * 1024,
+            server_options=[
+                ("grpc.max_receive_message_length", recv_limit),
+                ("grpc.max_send_message_length", send_limit),
+            ],
+            channel_options=[
+                ("grpc.max_receive_message_length", send_limit),
+                ("grpc.max_send_message_length", send_limit),
+            ],
+            health_check_interval_s=1.0,
+            grace=1.0,
+        ) as (srv, ch):
+            blob = grpc_stubs.BlobServiceStub(ch)
+            sess_stream, sess_q, sess_accepted = await _open_native_session(
+                ch, frontend_label=f"limit-parity-{impl}", timeout=5.0, rpc_timeout=30.0
+            )
+            sid = int(sess_accepted.accepted.session_id)
+            try:
+                # 1) A single request message exceeding recv_limit must be rejected with RESOURCE_EXHAUSTED.
+                async def _oversized_upload() -> AsyncIterator[ProtoMessage]:
+                    yield pb.control_pb2.UploadBlobRequest(
+                        header=pb.control_pb2.UploadBlobHeader(
+                            session_id=sid, total_size=len(large_payload)
+                        )
+                    )
+                    yield pb.control_pb2.UploadBlobRequest(chunk=large_payload)
+
+                with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                    await asyncio.wait_for(blob.UploadBlob(_oversized_upload()), timeout=5.0)
+                assert exc_info.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+
+                # 2) Store a 256 KiB blob (> recv_limit, < send_limit) directly and FetchBlob in one chunk:
+                #    the response exceeds recv_limit and must succeed under send_limit.
+                blob_ref = srv.blob_store.put_blob(session_id=sid, data=large_payload)
+                fetched = bytearray()
+                chunk_sizes: list[int] = []
+                async for chunk in blob.FetchBlob(
+                    pb.control_pb2.FetchBlobRequest(session_id=sid, blob_id=blob_ref.blob_id),
+                    timeout=10.0,
+                ):
+                    fetched.extend(chunk.data)
+                    chunk_sizes.append(len(chunk.data))
+                assert bytes(fetched) == large_payload
+                assert max(chunk_sizes) > recv_limit
+
+                # 3) Control check: chunks below recv_limit still upload cleanly.
+                async def _small_upload() -> AsyncIterator[ProtoMessage]:
+                    yield pb.control_pb2.UploadBlobRequest(
+                        header=pb.control_pb2.UploadBlobHeader(
+                            session_id=sid, total_size=len(small_chunk)
+                        )
+                    )
+                    yield pb.control_pb2.UploadBlobRequest(chunk=small_chunk)
+
+                up = await asyncio.wait_for(blob.UploadBlob(_small_upload()), timeout=5.0)
+                assert up.blob.blob_id > 0
+            finally:
+                await sess_q.put(None)
+                sess_stream.cancel()
+
+    async def _run() -> None:
+        await _run_for_impl("python")
+        await _run_for_impl("cpp")
+
+    asyncio.run(_run())
+
+
+def test_native_bridge_stop_bounds_stuck_handoff_cleanup_and_signals_termination(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """stop() bounds both trailing-frame and scheduled handoff release waits and sets termination."""
+
+    async def _run() -> None:
+        trailing_started = asyncio.Event()
+        trailing_cancelled = False
+        scheduled_started = asyncio.Event()
+        scheduled_cancelled = False
+        never_event = asyncio.Event()
+
+        class _HangingReleaseSession(_DummySession):
+            def __init__(self) -> None:
+                self._calls = 0
+
+            async def release_undelivered_raw_messages(self, _raws: list[bytes]) -> int:
+                nonlocal trailing_cancelled, scheduled_cancelled
+                self._calls += 1
+                call_no = self._calls
+                if call_no == 1:
+                    scheduled_started.set()
+                    try:
+                        await never_event.wait()
+                    except asyncio.CancelledError:
+                        scheduled_cancelled = True
+                        raise
+                else:
+                    trailing_started.set()
+                    try:
+                        await never_event.wait()
+                    except asyncio.CancelledError:
+                        trailing_cancelled = True
+                        raise
+                return 0
+
+        transport, fake_mod = _make_stub_transport(
+            monkeypatch, session_servicer=_HangingReleaseSession()
+        )
+        transport._cleanup_timeout_s = 0.15
+
+        # 1) Pre-schedule a stuck cleanup task via EVT_SESSION_UNSENT_FRAME.
+        transport._dispatch_session_events(
+            [(fake_mod.EVT_SESSION_UNSENT_FRAME, 10, "", b"stuck-scheduled-frame", [])]
+        )
+        await asyncio.wait_for(scheduled_started.wait(), timeout=2.0)
+
+        # 2) Also leave a trailing unsent frame in C++ queue to exercise the trailing release loop.
+        fake_mod.session_event_responses = [
+            [(fake_mod.EVT_SESSION_UNSENT_FRAME, 11, "", b"stuck-trailing-frame", [])],
+            [],
+        ]
+
+        t0 = time.monotonic()
+        await asyncio.wait_for(transport.stop(grace=0.05), timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.5
+        assert trailing_started.is_set()
+        assert trailing_cancelled is True
+        assert scheduled_cancelled is True
+        assert transport._cleanup_tasks == set()
+        await asyncio.wait_for(transport.wait_for_termination(), timeout=1.0)
+
+    asyncio.run(_run())
+
+
+def test_native_bridge_stop_retry_after_waiter_cancellation_completes_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling a waiter on stop() keeps shared shutdown running and a retry awaits completion."""
+
+    async def _run() -> None:
+        stop_entered = threading.Event()
+        release_cpp_stop = threading.Event()
+
+        transport, fake_mod = _make_stub_transport(monkeypatch)
+        fake_mod.on_stop_hook = lambda _grace: (
+            stop_entered.set(),
+            release_cpp_stop.wait(timeout=5.0),
+        )
+
+        first_waiter = asyncio.create_task(transport.stop(grace=1.0))
+        await asyncio.to_thread(stop_entered.wait, 2.0)
+        assert stop_entered.is_set()
+
+        # Cancel the first caller while C++ stop is still draining.
+        first_waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first_waiter
+
+        # Second stop() must still wait for actual completion rather than returning early.
+        second_waiter = asyncio.create_task(transport.stop(grace=1.0))
+        await asyncio.sleep(0.05)
+        assert not second_waiter.done()
+
+        release_cpp_stop.set()
+        await asyncio.wait_for(second_waiter, timeout=2.0)
+        await asyncio.wait_for(transport.wait_for_termination(), timeout=1.0)
+        assert len(fake_mod.stop_calls) == 1
+
+    asyncio.run(_run())
+
+
+def test_native_bridge_pump_intake_backpressure_pauses_until_loop_drains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Event pump pauses take_events() once pending loop callbacks reach the intake budget."""
+
+    async def _run() -> None:
+        transport, fake_mod = _make_stub_transport(monkeypatch)
+        transport._control_intake_budget._max_items = 2
+        transport._control_intake_budget._max_bytes = 64
+
+        batches_taken = 0
+        taken_lock = threading.Lock()
+        first_batch_taken = threading.Event()
+        second_batch_taken = threading.Event()
+
+        def _take_control(
+            _timeout: float = 0.2,
+        ) -> list[tuple[int, int, str, bytes, list[tuple[str, str | bytes]]]] | None:
+            nonlocal batches_taken
+            with taken_lock:
+                batches_taken += 1
+                idx = batches_taken
+            if idx == 1:
+                first_batch_taken.set()
+                return [
+                    (
+                        fake_mod.EVT_UNARY_CALL,
+                        1,
+                        "/trtllm.engine.v1.ControlService/GetInfo",
+                        b"a" * 32,
+                        [],
+                    ),
+                    (
+                        fake_mod.EVT_UNARY_CALL,
+                        2,
+                        "/trtllm.engine.v1.ControlService/GetInfo",
+                        b"b" * 32,
+                        [],
+                    ),
+                ]
+            if idx == 2:
+                second_batch_taken.set()
+                return None
+            return None
+
+        monkeypatch.setattr(fake_mod, "take_control_events", _take_control)
+        dispatched: list[int] = []
+        monkeypatch.setattr(
+            transport,
+            "_dispatch_control_events",
+            lambda batch: dispatched.append(len(batch)),
+        )
+
+        # Hold the event loop thread busy after starting the pump so the queued callback cannot run yet.
+        pump = threading.Thread(target=transport._pump_control_events, daemon=True)
+        pump.start()
+        try:
+            assert first_batch_taken.wait(timeout=2.0)
+            # While the event loop has not yielded to run the callback, budget is full (2/2 items, 64/64 bytes).
+            assert not second_batch_taken.wait(timeout=0.15)
+            with taken_lock:
+                assert batches_taken == 1
+
+            # Yield to the event loop so the queued batch dispatches and releases capacity.
+            await asyncio.sleep(0.05)
+            assert await asyncio.to_thread(second_batch_taken.wait, 2.0)
+            await asyncio.to_thread(pump.join, 2.0)
+            assert not pump.is_alive()
+            assert dispatched == [2]
+        finally:
+            transport._stopped = True
+            transport._control_intake_budget.close()
+            if pump.is_alive():
+                await asyncio.to_thread(pump.join, 2.0)
+
+    asyncio.run(_run())
+
+
+def test_native_bridge_server_stream_send_runs_off_event_loop_for_backpressure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_run_server_stream offloads blocking cpp.send_server_stream to a worker thread and unblocks on cancel."""
+
+    async def _run() -> None:
+        send_started = threading.Event()
+        release_send = threading.Event()
+        send_threads: list[int] = []
+        loop_thread_id = threading.get_ident()
+        chunks_produced = 0
+
+        class _MultiChunkBlob(_DummyBlob):
+            async def FetchBlob(
+                self, _req: ProtoMessage, _ctx: _NativeServicerContext
+            ) -> AsyncIterator[ProtoMessage]:
+                nonlocal chunks_produced
+                for idx in range(4):
+                    chunks_produced += 1
+                    yield pb.control_pb2.BlobChunk(data=bytes([idx]) * 16)
+
+        transport, fake_mod = _make_stub_transport(monkeypatch, blob_servicer=_MultiChunkBlob())
+
+        def _blocking_send(_call_id: int, _data: bytes) -> bool:
+            send_threads.append(threading.get_ident())
+            if len(send_threads) == 2:
+                send_started.set()
+                release_send.wait(timeout=5.0)
+                return False
+            return True
+
+        fake_mod.send_server_stream_handler = _blocking_send
+
+        ctx = _NativeServicerContext([])
+        task = asyncio.create_task(
+            transport._run_server_stream(
+                501,
+                "/trtllm.engine.v1.BlobService/FetchBlob",
+                pb.control_pb2.FetchBlobRequest(session_id=1, blob_id=1).SerializeToString(),
+                ctx,
+            )
+        )
+        try:
+            assert await asyncio.to_thread(send_started.wait, 2.0)
+            # Event loop stayed responsive while the 2nd send was blocked in C++ backpressure.
+            await asyncio.sleep(0.02)
+            assert not task.done()
+            assert chunks_produced == 2
+            assert all(tid != loop_thread_id for tid in send_threads)
+        finally:
+            release_send.set()
+        await asyncio.wait_for(task, timeout=2.0)
+        assert ctx.cancelled() is True
+        assert fake_mod.finished_server_streams[-1] == (
+            501,
+            grpc.StatusCode.CANCELLED.value[0],
+            "cancelled",
+        )
+
+    asyncio.run(_run())
+
+
+@_requires_native
+def test_native_cpp_fetch_blob_write_backpressure_and_cancel_unblocks() -> None:
+    """C++ ServerStreamReactor backpressures FetchBlob chunks under a tight outbox cap and unblocks on cancel."""
+
+    async def _run() -> None:
+        chunk_bytes = 64 * 1024
+        total_bytes = 1024 * 1024
+        payload = bytes(range(256)) * (total_bytes // 256)
+        llm = FakeLLM()
+        async with running_server_channel(
+            llm,
+            model="blob-backpressure-test",
+            server_impl="cpp",
+            blob_chunk_bytes=chunk_bytes,
+            channel_options=_TIGHT_HTTP2_CHANNEL_OPTIONS,
+            health_check_interval_s=1.0,
+            grace=1.0,
+        ) as (srv, ch):
+            cpp = _require_cpp(srv)
+            # Configure a small server-stream outbox cap (128 KiB) to trigger write backpressure.
+            cpp._set_server_stream_max_outbox_bytes_for_test(128 * 1024)
+
+            sess_stream, sess_q, sess_accepted = await _open_native_session(
+                ch, frontend_label="blob-bp-session", timeout=5.0, rpc_timeout=30.0
+            )
+            sid = int(sess_accepted.accepted.session_id)
+            try:
+                ref = srv.blob_store.put_blob(session_id=sid, data=payload)
+                blob = grpc_stubs.BlobServiceStub(ch)
+
+                # 1) Full slow read still completes with exact bytes and digest.
+                fetched = bytearray()
+                async for chunk in blob.FetchBlob(
+                    pb.control_pb2.FetchBlobRequest(session_id=sid, blob_id=ref.blob_id),
+                    timeout=15.0,
+                ):
+                    fetched.extend(chunk.data)
+                assert bytes(fetched) == payload
+
+                # 2) Start a second FetchBlob, read 1 chunk, pause so C++ outbox saturates, then cancel;
+                #    server-side task must unblock cleanly and remain responsive.
+                stream = blob.FetchBlob(
+                    pb.control_pb2.FetchBlobRequest(session_id=sid, blob_id=ref.blob_id),
+                    timeout=15.0,
+                )
+                first = await asyncio.wait_for(stream.read(), timeout=5.0)
+                assert first != grpc.aio.EOF
+                assert len(first.data) == chunk_bytes
+                await asyncio.sleep(0.05)
+                stream.cancel()
+
+                transport = srv.native_transport
+                assert transport is not None
+                await _wait_for(
+                    lambda: not transport._server_streams,
+                    attempts=100,
+                    delay_s=0.02,
+                )
+                assert not transport._server_streams
+            finally:
+                await sess_q.put(None)
+                sess_stream.cancel()
 
     asyncio.run(_run())

@@ -32,13 +32,14 @@ from .capabilities import CapabilitiesBuilder, _normalize_optional_dir
 from .control_servicer import ControlServiceServicer, LoraRegistry
 from .health import EngineHealthServicer
 from .native_server import NativeEngineTransport, is_native_available
-from .session_servicer import SessionServiceServicer
+from .session_servicer import EngineRuntimeAdapter, SessionServiceServicer
 
 logger = logging.getLogger(__name__)
 
 _MAX_MESSAGE_BYTES = 64 * 1024 * 1024  # 64 MiB
 _HEALTH_CHECK_INTERVAL_SECONDS = 1.0
 _HEALTH_CHECK_TIMEOUT_SECONDS = 5.0
+_ITER_STATS_POLL_INTERVAL_SECONDS = 0.05
 
 _SERVER_OPTIONS: list[tuple[str, int]] = [
     ("grpc.max_receive_message_length", _MAX_MESSAGE_BYTES),
@@ -130,20 +131,22 @@ def _parse_admin_capabilities_env(
     return out
 
 
-def _resolve_native_max_message_bytes(
+def _resolve_native_message_limits(
     server_options: Sequence[tuple[str, object]] | None,
-) -> int:
+) -> tuple[int, int]:
+    """Resolve ``(max_receive_message_bytes, max_send_message_bytes)`` separately."""
+    max_recv = _MAX_MESSAGE_BYTES
+    max_send = _MAX_MESSAGE_BYTES
     if server_options is None:
-        return _MAX_MESSAGE_BYTES
-    positive_sizes = [
-        opt_val
-        for opt_key, opt_val in server_options
-        if opt_key in ("grpc.max_receive_message_length", "grpc.max_send_message_length")
-        and isinstance(opt_val, int)
-        and not isinstance(opt_val, bool)
-        and opt_val > 0
-    ]
-    return max(positive_sizes) if positive_sizes else _MAX_MESSAGE_BYTES
+        return max_recv, max_send
+    for opt_key, opt_val in server_options:
+        if not isinstance(opt_val, int) or isinstance(opt_val, bool) or opt_val <= 0:
+            continue
+        if opt_key == "grpc.max_receive_message_length":
+            max_recv = opt_val
+        elif opt_key == "grpc.max_send_message_length":
+            max_send = opt_val
+    return max_recv, max_send
 
 
 async def _cancel_and_await_task(task: asyncio.Task[object] | None) -> None:
@@ -201,6 +204,7 @@ class EngineGrpcServer:
         grpc_core_affinity: str | None = None,
         tracing_enabled: bool | None = None,
         preprocessed_inputs_factory: Callable[..., object] | None = None,
+        runtime_adapter: EngineRuntimeAdapter | None = None,
     ) -> None:
         self.host = host
         self.port = int(port)
@@ -210,9 +214,11 @@ class EngineGrpcServer:
         self._started_at_unix_ms = int(time.time() * 1000)
         self._server_started = False
         self._stopping = False
+        self._stop_task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._bg_tasks: set[asyncio.Task[object]] = set()
         self._health_task: asyncio.Task[object] | None = None
+        self._iter_stats_task: asyncio.Task[object] | None = None
         self._engine_health_task: asyncio.Task[bool] | None = None
         self._last_engine_ok: bool = True
         self._server_role = server_role
@@ -323,6 +329,7 @@ class EngineGrpcServer:
             allowed_kv_offload_dir=self._allowed_kv_offload_dir,
             allowed_lora_dir=self._allowed_lora_dir,
             preprocessed_inputs_factory=preprocessed_inputs_factory,
+            runtime_adapter=runtime_adapter,
         )
         self._control = ControlServiceServicer(
             llm,
@@ -335,8 +342,12 @@ class EngineGrpcServer:
             diag_info=diag_info,
             allowed_profile_dir=self._allowed_profile_dir,
             allowed_lora_dir=self._allowed_lora_dir,
+            check_engine_health=self._check_engine_health,
         )
-        self._blob_servicer = BlobServiceServicer(self._blob_store)
+        self._blob_servicer = BlobServiceServicer(
+            self._blob_store,
+            is_session_active=self._session.has_active_session,
+        )
 
         bind_addr = _format_host_port(self.host, self.port)
         if not _is_loopback_host(self.host):
@@ -348,12 +359,14 @@ class EngineGrpcServer:
 
         if use_native:
             self._server: grpc.aio.Server | None = None
+            max_recv_bytes, max_send_bytes = _resolve_native_message_limits(server_options)
             self._native_transport = NativeEngineTransport(
                 bind_address=bind_addr,
                 session_servicer=self._session,
                 control_servicer=self._control,
                 blob_servicer=self._blob_servicer,
-                max_message_bytes=_resolve_native_max_message_bytes(server_options),
+                max_receive_message_bytes=max_recv_bytes,
+                max_send_message_bytes=max_send_bytes,
                 core_affinity=grpc_core_affinity,
             )
             self._sync_native_health_state(self._health.state)
@@ -574,9 +587,29 @@ class EngineGrpcServer:
             return
         if self._health_check_interval_s > 0:
             self._health_task = asyncio.create_task(self._monitor_health())
+        if (
+            self._capabilities.HasField("metrics")
+            and self._capabilities.metrics.iteration_stats
+            and callable(getattr(self._llm, "get_stats", None))
+        ):
+            self._iter_stats_task = asyncio.create_task(self._poll_iteration_stats())
         msg = f"EngineGrpcServer (trtllm.engine.v1, impl={self._server_impl}) started on {self.address}"
         logger.info("%s", msg)
         tllm_logger.info(msg)
+
+    async def _poll_iteration_stats(self) -> None:
+        """Continuously drain backend iteration stats while a subscribed session is active."""
+        while not self._stopping:
+            if self._session.has_iter_stats_subscriber():
+                poll_fn = getattr(self._control, "poll_backend_iteration_stats", None)
+                if callable(poll_fn):
+                    try:
+                        await poll_fn()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.debug("EngineGrpcServer iteration stats poll failed: %s", exc)
+            await asyncio.sleep(_ITER_STATS_POLL_INTERVAL_SECONDS)
 
     async def _monitor_health(self) -> None:
         while not self._stopping:
@@ -601,16 +634,14 @@ class EngineGrpcServer:
             except Exception as exc:
                 logger.warning("EngineGrpcServer health monitor error: %s", exc)
 
-    async def stop(self, grace: float = 5.0) -> None:
-        """Gracefully drain and stop the gRPC server, releasing all blobs."""
-        if self._stopping:
-            return
-        self._stopping = True
+    async def _run_stop(self, grace: float) -> None:
         try:
             self._session.begin_draining("server shutting down")
             await self._health.enter_graceful_shutdown()
             health_task, self._health_task = self._health_task, None
             await _cancel_and_await_task(health_task)
+            iter_stats_task, self._iter_stats_task = self._iter_stats_task, None
+            await _cancel_and_await_task(iter_stats_task)
             if self._engine_health_task is not None and not self._engine_health_task.done():
                 engine_health_task, self._engine_health_task = self._engine_health_task, None
                 await _cancel_and_await_task(engine_health_task)
@@ -632,6 +663,18 @@ class EngineGrpcServer:
                 logger.debug("EngineGrpcServer media_io session cleanup skipped: %s", exc)
         logger.info("EngineGrpcServer stopped")
         tllm_logger.info("EngineGrpcServer stopped")
+
+    async def stop(self, grace: float = 5.0) -> None:
+        """Gracefully drain and stop the gRPC server, releasing all blobs.
+
+        Shutdown runs inside a shared task shielded from individual caller cancellation so a
+        cancelled/timed-out waiter never strands drain or cleanup, and subsequent ``stop()``
+        calls await completion of the same shutdown task.
+        """
+        if self._stop_task is None:
+            self._stopping = True
+            self._stop_task = asyncio.create_task(self._run_stop(grace))
+        await asyncio.shield(self._stop_task)
 
     async def wait_for_termination(self) -> None:
         if self._native_transport is not None:
