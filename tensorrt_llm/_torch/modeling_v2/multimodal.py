@@ -174,7 +174,12 @@ class MultimodalModelForCausalLM(MultimodalModelMixin, nn.Module):
         groups = []
         if not model_config.disable_mm_encoder:
             for name, spec in self.mm_encoder_specs.items():
-                tower_config = getattr(composite, f"{name}_config", composite)
+                if not hasattr(composite, f"{name}_config"):
+                    raise ValueError(
+                        f"{type(self).__name__} declares the {name!r} encoder, but the "
+                        f"checkpoint config has no {name}_config"
+                    )
+                tower_config = getattr(composite, f"{name}_config")
                 if tower_config is None:
                     continue
                 kwargs = {}
