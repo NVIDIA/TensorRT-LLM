@@ -24,24 +24,37 @@ def _gpu_lo_cut(
     pools = native.get_life_cycle_pool_group_indices(level1)
     stats = native.get_storage_statistics(level1)
     blocks = -(-reused // per_block)
+    by_pool: dict[int, list[int]] = {}
     for layer_group in range(len(pools)):
-        if not native.is_read_in_place_layer_group(layer_group):
-            continue
-        total = int(stats[int(pools[layer_group])].total)
+        if native.is_read_in_place_layer_group(layer_group):
+            by_pool.setdefault(int(pools[layer_group]), []).append(layer_group)
+    best_cut: Optional[int] = None
+    for pool_id, groups in by_pool.items():
+        total = int(stats[pool_id].total)
         limit = max(1, total - max(1, total // 10))
-        if blocks <= limit:
+        if blocks * len(groups) <= limit:
             continue
-        levels = kv_cache.get_page_info(layer_group)["level"][:blocks].tolist()
-        low_sources = {
-            level
-            for level in set(levels)
-            if level > 0
-            and int(native.return_level(CacheLevel(level), layer_group)) == capacity.level1
-        }
-        in_gpu_lo = [block for block, level in enumerate(levels) if level in low_sources]
-        if len(in_gpu_lo) > limit:
-            return in_gpu_lo[limit] * per_block
-    return None
+        per_block_demand = [0] * blocks
+        for layer_group in groups:
+            levels = kv_cache.get_page_info(layer_group)["level"][:blocks].tolist()
+            low_sources = {
+                level
+                for level in set(levels)
+                if level > 0
+                and int(native.return_level(CacheLevel(level), layer_group)) == capacity.level1
+            }
+            for block, level in enumerate(levels):
+                if level in low_sources:
+                    per_block_demand[block] += 1
+        used = 0
+        for block, need in enumerate(per_block_demand):
+            if used + need > limit:
+                cut_tokens = block * per_block
+                if best_cut is None or cut_tokens < best_cut:
+                    best_cut = cut_tokens
+                break
+            used += need
+    return best_cut
 
 
 def reuse_fit_cut(
@@ -65,34 +78,53 @@ def reuse_fit_cut(
     stats1 = native.get_storage_statistics(level1)
     blocks = -(-reused // per_block)
     prompt_blocks = -(-int(prompt_tokens) // per_block)
-    best_cut: Optional[int] = None
+    by_pool1: dict[int, list[int]] = {}
     for layer_group in range(len(pools1)):
-        if not native.is_read_in_place_layer_group(layer_group):
-            continue
-        st1 = stats1[int(pools1[layer_group])]
+        if native.is_read_in_place_layer_group(layer_group):
+            by_pool1.setdefault(int(pools1[layer_group]), []).append(layer_group)
+    best_cut: Optional[int] = None
+    for pool1, groups in by_pool1.items():
+        st1 = stats1[pool1]
         avail1 = int(st1.free) + int(st1.evictable)
         if int(st1.total) <= avail1:
             continue
-        levels = kv_cache.get_page_info(layer_group)["level"][:blocks].tolist()
-        incoming_levels = {
-            level
-            for level in set(levels)
-            if level > 0
-            and level != capacity.level1
-            and int(native.return_level(CacheLevel(level), layer_group)) == capacity.level1
-        }
-        if not incoming_levels:
+        in_level1_total = 0
+        incoming_per_block = [0] * blocks
+        for layer_group in groups:
+            levels = kv_cache.get_page_info(layer_group)["level"][:blocks].tolist()
+            incoming_levels = {
+                level
+                for level in set(levels)
+                if level > 0
+                and level != capacity.level1
+                and int(native.return_level(CacheLevel(level), layer_group)) == capacity.level1
+            }
+            for block, level in enumerate(levels):
+                if level == capacity.level1:
+                    in_level1_total += 1
+                elif level in incoming_levels:
+                    incoming_per_block[block] += 1
+        if sum(incoming_per_block) == 0:
             continue
-        in_level1 = sum(1 for level in levels if level == capacity.level1)
-        budget1 = max(0, avail1 - in_level1)
-        incoming = [block for block, level in enumerate(levels) if level in incoming_levels]
-        if len(incoming) <= budget1:
+        budget1 = max(0, avail1 - in_level1_total)
+        if sum(incoming_per_block) <= budget1:
             continue
-        cut_block = incoming[budget1]
-        st0 = stats0[int(pools0[layer_group])]
-        avail0 = int(st0.free) + int(st0.evictable)
-        if avail0 < (prompt_blocks - cut_block) + 1:
-            return None
+        used = 0
+        cut_block = blocks
+        for block, need in enumerate(incoming_per_block):
+            if used + need > budget1:
+                cut_block = block
+                break
+            used += need
+        groups_by_pool0: dict[int, int] = {}
+        for layer_group in groups:
+            pool0 = int(pools0[layer_group])
+            groups_by_pool0[pool0] = groups_by_pool0.get(pool0, 0) + 1
+        for pool0, g_count in groups_by_pool0.items():
+            st0 = stats0[pool0]
+            avail0 = int(st0.free) + int(st0.evictable)
+            if avail0 < ((prompt_blocks - cut_block) + 1) * g_count:
+                return None
         cut_tokens = cut_block * per_block
         if best_cut is None or cut_tokens < best_cut:
             best_cut = cut_tokens

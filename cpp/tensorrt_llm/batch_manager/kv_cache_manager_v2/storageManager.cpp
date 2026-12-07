@@ -565,13 +565,15 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
                                                                   : defaultHostSparsePoolQuota(config.cacheTiers);
     auto const hotSecondBudget = _secondaryBudget(sparsePools, hostMemSizeGranularity(), mHostSparsePoolQuota);
     // A GPU level read in place shares the GPU budget with level 0. The pool groups never read there keep at level 0
-    // at least the slots level 0 would give them with the whole budget, as floors. When level 0's quota cannot hold
-    // the floors, the difference comes off the read-in-place level's quota, so the GPU total stays as configured.
+    // at least the slots level 0 would give them with the whole budget, as floors, and the configured low-precision
+    // share splits only the remaining compressible GPU budget between gpu.hi and gpu.lo so the total stays as
+    // configured.
     std::optional<size_t> readInPlaceQuota;
     std::optional<CacheLevel> gpuReadLevel;
     TypedVec<LifeCycleId, bool> readThere = mReadInPlaceKind;
     TypedVec<PoolGroupIndex, bool> readPoolGroup;
-    auto whole = std::get<GpuCacheTierConfig>(config.cacheTiers[kHotLevel]);
+    auto hotTierConfig = config.cacheTiers[kHotLevel];
+    auto whole = std::get<GpuCacheTierConfig>(hotTierConfig);
     TypedVec<PoolGroupIndex, SlotCount> hotFloors;
     if (mReadInPlaceLevel.has_value()
         && std::holds_alternative<GpuCacheTierConfig>(config.cacheTiers[*mReadInPlaceLevel]))
@@ -580,7 +582,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         hotFloors = mHotMinSlots;
         readPoolGroup.resize(slotSizeLists.size(), false);
         gpuReadLevel = readLevel;
-        size_t const hotQuota = cacheTierQuota(config.cacheTiers[kHotLevel]);
+        size_t const hotQuota = cacheTierQuota(hotTierConfig);
         size_t const readQuota = cacheTierQuota(config.cacheTiers[readLevel]);
         whole.quota = hotQuota + readQuota;
         auto const wholeSlots = computeSlotCountForLevel(whole, slotSizeLists, hotRatio, mHotMinSlots, gpuGranularity,
@@ -602,31 +604,61 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
                 readPoolGroup[getPoolGroupIndex(kHotLevel, lifeCycle)] = true;
             }
         }
+        TypedVec<PoolGroupIndex, SlotCount> nonReadSlots(slotSizeLists.size(), SlotCount{0});
+        bool hasNonReadPoolGroup = false;
         for (PoolGroupIndex pgIdx{0}; pgIdx < slotSizeLists.size(); ++pgIdx)
         {
             if (!readPoolGroup[pgIdx] && !mFixedSlots[pgIdx].has_value())
             {
                 mHotMinSlots[pgIdx] = std::max(mHotMinSlots[pgIdx], wholeSlots[pgIdx]);
+                nonReadSlots[pgIdx] = mHotMinSlots[pgIdx];
+                hasNonReadPoolGroup = true;
+            }
+        }
+        size_t const wholeAligned = roundDown(whole.quota, gpuGranularity);
+        size_t const nonReadBytes
+            = hasNonReadPoolGroup ? minQuotaForLevel(slotSizeLists, gpuGranularity, nonReadSlots, hotSecondBudget) : 0;
+        if (hasNonReadPoolGroup && nonReadBytes > 0 && whole.quota > 0 && wholeAligned > nonReadBytes)
+        {
+            size_t const compressibleBudget = wholeAligned - nonReadBytes;
+            double const lowShare = static_cast<double>(readQuota) / static_cast<double>(whole.quota);
+            size_t targetReadQuota = roundDown(static_cast<size_t>(compressibleBudget * lowShare), gpuGranularity);
+            if (targetReadQuota == 0 && readQuota > 0 && compressibleBudget >= 2 * gpuGranularity)
+            {
+                targetReadQuota = gpuGranularity;
+            }
+            size_t const newReadQuota = std::min(compressibleBudget, targetReadQuota);
+            size_t const newHotQuota = wholeAligned - newReadQuota;
+            if (newHotQuota > hotQuota)
+            {
+                std::get<GpuCacheTierConfig>(hotTierConfig).quota = newHotQuota;
+                readInPlaceQuota = newReadQuota;
+                TLLM_LOG_INFO(
+                    "KVCacheManagerV2: level 0 reserves %zu bytes for layer groups never read in place at cache "
+                    "level %d; remaining %zu compressible bytes split gpu.hi=%zu / gpu.lo=%zu",
+                    nonReadBytes, readLevel.value(), compressibleBudget, newHotQuota, newReadQuota);
             }
         }
         size_t const needed = minQuotaForLevel(slotSizeLists, gpuGranularity, mHotMinSlots, hotSecondBudget);
-        size_t const held = roundUp(hotQuota, gpuGranularity);
-        if (needed > held)
+        size_t const curHot = roundUp(cacheTierQuota(hotTierConfig), gpuGranularity);
+        if (needed > curHot)
         {
-            size_t const moved = std::min(needed - held, readQuota);
-            readInPlaceQuota = readQuota - moved;
+            size_t const curRead = readInPlaceQuota.value_or(readQuota);
+            size_t const moved = std::min(needed - curHot, curRead);
+            std::get<GpuCacheTierConfig>(hotTierConfig).quota = curHot + moved;
+            readInPlaceQuota = curRead - moved;
             TLLM_LOG_INFO(
                 "KVCacheManagerV2: level 0 keeps the slots of the layer groups never read in place at cache level %d: "
                 "%zu bytes of that level's quota of %zu move to level 0",
-                readLevel.value(), moved, readQuota);
+                readLevel.value(), moved, curRead);
         }
     }
     // From the descriptors: the level's storage does not exist yet.
-    auto gpuSlotCounts = computeSlotCountForLevel(config.cacheTiers[kHotLevel], slotSizeLists, hotRatio, mHotMinSlots,
-        gpuGranularity, hotSecondBudget, mFixedSlots, mNumLocalityDomains);
+    auto gpuSlotCounts = computeSlotCountForLevel(hotTierConfig, slotSizeLists, hotRatio, mHotMinSlots, gpuGranularity,
+        hotSecondBudget, mFixedSlots, mNumLocalityDomains);
     if (gpuReadLevel.has_value())
     {
-        if (auto const* hotGpu = std::get_if<GpuCacheTierConfig>(&config.cacheTiers[kHotLevel]);
+        if (auto const* hotGpu = std::get_if<GpuCacheTierConfig>(&hotTierConfig);
             hotGpu != nullptr && hotGpu->hotWindowSlots.has_value() && *hotGpu->hotWindowSlots > 0)
         {
             auto capped = gpuSlotCounts;
@@ -644,12 +676,13 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             if (cappedCost < beforeCost && cappedCost < wholeAligned)
             {
                 gpuSlotCounts = std::move(capped);
+                std::get<GpuCacheTierConfig>(hotTierConfig).quota = cappedCost;
                 readInPlaceQuota = wholeAligned - cappedCost;
             }
         }
     }
-    mLevels.emplace_back(lifeCycleGrouping(kHotLevel), kHotLevel, config.cacheTiers[kHotLevel], slotDescList(kHotLevel),
-        gpuSlotCounts, mGpuPhysMemAllocator.get(), HostMemBackingOptions{}, mHostSparsePoolQuota);
+    mLevels.emplace_back(lifeCycleGrouping(kHotLevel), kHotLevel, hotTierConfig, slotDescList(kHotLevel), gpuSlotCounts,
+        mGpuPhysMemAllocator.get(), HostMemBackingOptions{}, mHostSparsePoolQuota);
     for (PoolGroupIndex pgIdx{0}; pgIdx < numPoolGroups(); ++pgIdx)
     {
         if (mFixedSlots[pgIdx])

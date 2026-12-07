@@ -236,10 +236,8 @@ def life_cycle_rules(
         }
 
     def successor(level: int, group: int) -> Optional[int]:
-        following = native.eviction_successor(_level(level))
-        while following is not None and not native.holds_layer_group(_level(int(following)), group):
-            following = native.eviction_successor(_level(int(following)))
-        return None if following is None else int(following)
+        target = native.pressure_target(_level(level), group)
+        return None if target is None else int(target)
 
     rules = []
     for row in layer_group_kinds(manager):
@@ -276,10 +274,9 @@ def life_cycle_rules(
                         "changes_size": False,
                     }
                 )
-            elif read_in_place and op(level, in_place) == "RAW_COPY":
-                returns.append(hop(level, in_place, group))
             else:
-                returns.append(hop(level, 0, group))
+                ret_dst = int(native.return_level(_level(level), group))
+                returns.append(hop(level, ret_dst, group))
         rules.append(
             {
                 **row,

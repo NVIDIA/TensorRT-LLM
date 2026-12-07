@@ -276,7 +276,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
     def _cache_levels_split_gpu_levels(
         self, config: KVCacheManagerConfigPy
     ) -> KVCacheManagerConfigPy:
-        """Cache levels: keep the bytes only GPU cache level 0 can hold out of the low-precision GPU level."""
+        """Record level-0 attention share for typical-step sizing; C++ StorageManager carves GPU quotas uniformly."""
         plan = self._level_plan
         if (
             plan is None
@@ -288,53 +288,8 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         if low_level is None or not isinstance(config.cache_tiers[low_level], GpuCacheTierConfig):
             return config
         low_fraction = next(share for hardware, share, _ in plan.shares if hardware == "gpu")
-        tiers = list(config.cache_tiers)
-        level0_quota, low_quota = int(tiers[0].quota), int(tiers[low_level].quota)
-        gpu_quota = level0_quota + low_quota
-        max_util = float(self.kv_cache_config.max_util_for_resume)
-        # The token capacity the whole GPU budget holds by this manager's quota model (states, snapshots and
-        # regions included), and the bytes of its attention pages alone.
-        max_tokens = self._max_tokens_for_gpu_quota(gpu_quota, max_util)
-        if math.isinf(max_tokens):
-            return config
-        attention_quota = min(
-            gpu_quota,
-            int(
-                math.ceil(
-                    KVCacheManagerV2._get_quota_from_max_tokens(self, int(max_tokens)) / max_util
-                )
-            ),
-        )
-        new_low = int(attention_quota * float(low_fraction))
-        if new_low <= 0:
-            raise ValueError(
-                f"{plan.choice.configuration}: the GPU KV budget of {gpu_quota} bytes holds {int(max_tokens)} "
-                "tokens of "
-                f"attention pages ({attention_quota} bytes) beside the recurrent states, their snapshots and "
-                "the regions, which leaves no bytes for a low-precision GPU level. Raise the KV cache budget "
-                "(max_tokens / free_gpu_memory_fraction)."
-            )
-        new_level0 = gpu_quota - new_low
-        self._cache_levels_level0_attention_share = (attention_quota - new_low) / attention_quota
-        tiers[0] = GpuCacheTierConfig(
-            quota=new_level0, enable_locality_domains=tiers[0].enable_locality_domains
-        )
-        tiers[low_level] = GpuCacheTierConfig(quota=new_low)
-        self._level_plan = replace(
-            plan,
-            levels=tuple(
-                replace(spec, quota=int(tier.quota)) for spec, tier in zip(plan.levels, tiers)
-            ),
-        )
-        logger.info(
-            "[MambaHybridCacheManagerV2] cache-levels: recurrent states, their snapshots and the regions live "
-            f"in GPU cache level 0 only, so {gpu_quota - attention_quota} of the {gpu_quota} bytes of the "
-            "GPU KV budget stay there; the low-precision GPU level gets "
-            f"{float(low_fraction):.2f} of the other {attention_quota} bytes (the attention pages of "
-            f"{int(max_tokens)} tokens): level 0 {level0_quota} -> {new_level0} bytes, low-precision GPU "
-            f"level {low_quota} -> {new_low} bytes"
-        )
-        return replace(config, cache_tiers=tiers)
+        self._cache_levels_level0_attention_share = max(0.0, 1.0 - float(low_fraction))
+        return config
 
     # Construction and cache configuration
 
@@ -1213,7 +1168,9 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         kv_cache_config = self.kv_cache_config
         # Cache levels with a low-precision GPU level: what only level 0 can hold stays in level 0.
         config = self._cache_levels_split_gpu_levels(config)
-        gpu_quota = config.cache_tiers[0].quota
+        gpu_quota = sum(
+            int(tier.quota) for tier in config.cache_tiers if isinstance(tier, GpuCacheTierConfig)
+        )
         minimum_live_quota = self._minimum_live_gpu_quota()
         if minimum_live_quota > gpu_quota:
             raise ValueError(
