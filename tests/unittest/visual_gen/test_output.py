@@ -20,7 +20,7 @@ from tensorrt_llm._torch.visual_gen.output import (
     to_visual_gen_output,
 )
 from tensorrt_llm.media import encoding
-from tensorrt_llm.visual_gen import EngineBusy, VisualGenMetrics, VisualGenOutput
+from tensorrt_llm.visual_gen import VisualGenMetrics, VisualGenOutput
 
 pytestmark = pytest.mark.cpu_only
 
@@ -909,17 +909,16 @@ def test_media_output_unimportable():
     [
         ("client", ValueError),
         ("capacity", MemoryError),
-        ("busy", EngineBusy),
         (None, RuntimeError),
     ],
-    ids=["client", "capacity", "busy", "unclassified"],
+    ids=["client", "capacity", "unclassified"],
 )
 def test_single_prompt_failure_raises_by_error_class(error_type, expected):
-    """The worker's failure class reaches the public API as its own exception type.
+    """The worker's failure class survives to the public API as a built-in.
 
-    Asserts the *exact* type: the routes map client / capacity / unclassified
-    to 400 / 503 / 500, so a subclass relationship creeping back in would
-    silently collapse two of the cases into one.
+    Asserts the *exact* type: the routes map these three to 400 / 503 / 500,
+    so a subclass relationship creeping back in would silently collapse two
+    of the cases into one.
     """
     from tensorrt_llm.visual_gen.visual_gen import VisualGenResult
 
@@ -937,8 +936,8 @@ def test_single_prompt_failure_raises_by_error_class(error_type, expected):
 
 @pytest.mark.parametrize(
     "error_type",
-    ["client", "capacity", "busy", None],
-    ids=["client", "capacity", "busy", "unclassified"],
+    ["client", "capacity", None],
+    ids=["client", "capacity", "unclassified"],
 )
 def test_batch_failure_never_raises_regardless_of_error_class(error_type):
     """Batch handles keep Option B semantics for every failure class.

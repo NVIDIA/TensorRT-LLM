@@ -56,6 +56,9 @@ class SessionCommand:
     answers ``session_id``."""
 
     session_id: int
+    # The worker's batching scheduler merges generation requests by their
+    # params; a message with none is handed on alone, in arrival order.
+    params = None
 
 
 @dataclass

@@ -17,7 +17,7 @@
 A session is a generation whose model state stays alive on the worker while it
 delivers results one advance at a time and takes input while it runs.
 
-Open one with :meth:`tensorrt_llm.visual_gen.VisualGen.open_session`. The session
+Open one with :meth:`tensorrt_llm.visual_gen.StreamingVisualGen.open_session`. The session
 delivers :class:`SessionResult` objects through :meth:`VisualGenSession.results`
 or, for an interactive pipeline, through :meth:`VisualGenSession.advance`. Each
 result is a lease on worker-owned storage that expires when the next result is
@@ -44,7 +44,8 @@ from tensorrt_llm.llmapi.utils import set_api_status
 from tensorrt_llm.visual_gen.session_errors import SessionEnded, SessionError, SessionLeaseExpired
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.visual_gen.executor import DiffusionRemoteClient, SessionChannel
+    from tensorrt_llm._torch.visual_gen.session_channel import SessionChannel
+    from tensorrt_llm._torch.visual_gen.streaming_executor import StreamingDiffusionRemoteClient
 
 __all__ = [
     "SessionResult",
@@ -270,7 +271,7 @@ class VisualGenSession:
     :class:`SessionError` instead of waiting.
     """
 
-    def __init__(self, client: DiffusionRemoteClient, channel: SessionChannel):
+    def __init__(self, client: StreamingDiffusionRemoteClient, channel: SessionChannel):
         self._client = client  # sends the session's commands to the worker
         self._channel = channel  # this session's record on the client: replies land here
         # The hold on the slot of the one result the client is reading; requesting

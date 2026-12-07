@@ -51,7 +51,6 @@ if TYPE_CHECKING:
         QuantAttentionConfig,
         RuntimeLoRAConfig,
         SeaCacheConfig,
-        SessionConfig,
         SkipSoftmaxAttentionConfig,
         SolAttentionConfig,
         SparseAttentionConfig,
@@ -71,6 +70,8 @@ if TYPE_CHECKING:
         SessionLeaseExpired,
         SessionQueueFull,
     )
+    from .streaming import StreamingVisualGen
+    from .streaming_args import SessionConfig, StreamingVisualGenArgs
     from .visual_gen import ExtraParamSchema, VisualGen, VisualGenResult
 
 # Public name -> providing module.
@@ -98,7 +99,9 @@ _LAZY_ATTRS = {
     "TorchCompileConfig": "tensorrt_llm.visual_gen.args",
     "VideoSparseAttentionConfig": "tensorrt_llm.visual_gen.args",
     "VAEConfig": "tensorrt_llm.visual_gen.args",
-    "SessionConfig": "tensorrt_llm.visual_gen.args",
+    "SessionConfig": "tensorrt_llm.visual_gen.streaming_args",
+    "StreamingVisualGenArgs": "tensorrt_llm.visual_gen.streaming_args",
+    "StreamingVisualGen": "tensorrt_llm.visual_gen.streaming",
     "VisualGenSession": "tensorrt_llm.visual_gen.session",
     "SessionResultsIterator": "tensorrt_llm.visual_gen.session",
     "SessionResult": "tensorrt_llm.visual_gen.session",
@@ -166,6 +169,9 @@ __all__ = [
     "VisualGenMetrics",
     "ExtraParamSchema",
     # Streaming sessions
+    "StreamingVisualGen",
+    "StreamingVisualGenArgs",
+    "SessionConfig",
     "VisualGenSession",
     "SessionResultsIterator",
     "SessionResult",
@@ -189,7 +195,6 @@ __all__ = [
     "VideoSparseAttentionConfig",
     "SolAttentionConfig",
     "VAEConfig",
-    "SessionConfig",
     "CacheConfig",
     "TeaCacheConfig",
     "CacheDiTConfig",

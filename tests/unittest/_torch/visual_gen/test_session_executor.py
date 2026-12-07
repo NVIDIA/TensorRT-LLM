@@ -12,8 +12,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The session protocol end to end in one process: a rank-0 ``DiffusionExecutor``
-over fake sockets, a ``DiffusionRemoteClient`` fed by them, the public
+"""The session protocol end to end in one process: a rank-0
+``StreamingDiffusionExecutor`` over fake sockets, a
+``StreamingDiffusionRemoteClient`` fed by them, the public
 ``VisualGenSession`` on top, and a synthetic pipeline that counts advances. No GPU,
 no worker processes, no model."""
 
@@ -43,12 +44,9 @@ from tensorrt_llm._torch.visual_gen import executor as executor_module
 from tensorrt_llm._torch.visual_gen import pipeline as pipeline_module
 from tensorrt_llm._torch.visual_gen import session_worker as session_worker_module
 from tensorrt_llm._torch.visual_gen import slot_pool as slot_pool_module
-from tensorrt_llm._torch.visual_gen.executor import (
-    DiffusionExecutor,
-    DiffusionRemoteClient,
-    DiffusionRequest,
-    DiffusionResponse,
-)
+from tensorrt_llm._torch.visual_gen import streaming_executor as streaming_module
+from tensorrt_llm._torch.visual_gen.batching import DynamicBatchScheduler, request_batch_key
+from tensorrt_llm._torch.visual_gen.executor import DiffusionRequest, DiffusionResponse
 from tensorrt_llm._torch.visual_gen.pipeline import (
     AdvanceResult,
     BasePipeline,
@@ -71,6 +69,11 @@ from tensorrt_llm._torch.visual_gen.session_protocol import (
 )
 from tensorrt_llm._torch.visual_gen.session_worker import SessionExit, SessionWorker
 from tensorrt_llm._torch.visual_gen.slot_pool import SlotPool
+from tensorrt_llm._torch.visual_gen.streaming_executor import (
+    StreamingDiffusionExecutor,
+    StreamingDiffusionRemoteClient,
+)
+from tensorrt_llm.visual_gen import StreamingVisualGenArgs, VisualGenArgs, VisualGenParams
 from tensorrt_llm.visual_gen import session as session_module
 from tensorrt_llm.visual_gen.session import VisualGenSession
 from tensorrt_llm.visual_gen.session_errors import (
@@ -80,7 +83,7 @@ from tensorrt_llm.visual_gen.session_errors import (
     SessionLeaseExpired,
     SessionQueueFull,
 )
-from tensorrt_llm.visual_gen.visual_gen import VisualGen
+from tensorrt_llm.visual_gen.streaming import StreamingVisualGen, _StreamingVisualGenResult
 
 pytestmark = pytest.mark.cpu_only
 
@@ -235,7 +238,7 @@ class FakeCommandPoller:
 
 
 def _make_executor(pipeline, session_config=None, *, rank=0, world_size=1, in_client_process=True):
-    ex = DiffusionExecutor.__new__(DiffusionExecutor)
+    ex = StreamingDiffusionExecutor.__new__(StreamingDiffusionExecutor)
     ex.pipeline = pipeline
     ex.rank = rank
     ex.world_size = world_size
@@ -251,7 +254,7 @@ def _make_executor(pipeline, session_config=None, *, rank=0, world_size=1, in_cl
 
 
 def _make_client():
-    client = DiffusionRemoteClient.__new__(DiffusionRemoteClient)
+    client = StreamingDiffusionRemoteClient.__new__(StreamingDiffusionRemoteClient)
     client._sessions = {}
     client._sessions_lock = threading.Lock()
     client._closed_reason = None
@@ -984,15 +987,15 @@ def test_slot_pool_that_fails_part_way_releases_what_it_exported(monkeypatch):
 def test_slots_that_fail_to_map_fail_the_open_and_free_the_worker(harness, monkeypatch):
     pipe = CountingPipeline(initial=False)
     with harness(pipe) as h:
-        real = executor_module.map_slots
+        real = streaming_module.map_slots
         monkeypatch.setattr(
-            executor_module, "map_slots", lambda handles: (_ for _ in ()).throw(OSError("no map"))
+            streaming_module, "map_slots", lambda handles: (_ for _ in ()).throw(OSError("no map"))
         )
         with pytest.raises(RuntimeError, match="cannot map the delivery slots"):
             h.open()
         _wait_until(lambda: pipe.closed == 1, what="the worker to close the unusable session")
         assert h.client._sessions == {}
-        monkeypatch.setattr(executor_module, "map_slots", real)
+        monkeypatch.setattr(streaming_module, "map_slots", real)
         channel = h.client.open_session(_request(2))
         channel.wait_open(timeout=10)
         VisualGenSession(h.client, channel).close()
@@ -1100,7 +1103,7 @@ def test_a_result_offers_no_public_way_to_drop_its_slot(harness):
 def test_interrupted_open_gives_the_session_up(harness, monkeypatch):
     pipe = CountingPipeline(initial=False)
     with harness(pipe) as h:
-        engine = VisualGen.__new__(VisualGen)
+        engine = StreamingVisualGen.__new__(StreamingVisualGen)
         engine.executor = h.client
         try:
             monkeypatch.setattr(engine, "_session_request", lambda prompt, params: _request(1))
@@ -1122,7 +1125,7 @@ def test_interrupted_open_gives_the_session_up(harness, monkeypatch):
             VisualGenSession(h.client, channel).close()
             assert pipe.opened == 2
         finally:
-            engine.executor = None  # nothing for ``VisualGen.__del__`` to shut down
+            engine.executor = None  # nothing for ``StreamingVisualGen.__del__`` to shut down
 
 
 def test_async_open_prepares_the_request_off_the_event_loop(harness, monkeypatch):
@@ -1130,7 +1133,7 @@ def test_async_open_prepares_the_request_off_the_event_loop(harness, monkeypatch
     on another thread, and the caller's loop keeps running meanwhile."""
     pipe = CountingPipeline(initial=False)
     with harness(pipe) as h:
-        engine = VisualGen.__new__(VisualGen)
+        engine = StreamingVisualGen.__new__(StreamingVisualGen)
         engine.executor = h.client
         prepared_on = []
         release = threading.Event()
@@ -1155,7 +1158,7 @@ def test_async_open_prepares_the_request_off_the_event_loop(harness, monkeypatch
             asyncio.run(run())
             assert prepared_on != [threading.get_ident()]
         finally:
-            engine.executor = None  # nothing for ``VisualGen.__del__`` to shut down
+            engine.executor = None  # nothing for ``StreamingVisualGen.__del__`` to shut down
 
 
 def test_async_open_cancelled_during_preparation_releases_the_request(harness, monkeypatch):
@@ -1163,7 +1166,7 @@ def test_async_open_cancelled_during_preparation_releases_the_request(harness, m
     its caller left is never queued, and its shared-memory payload is released."""
     pipe = CountingPipeline(initial=False)
     with harness(pipe) as h:
-        engine = VisualGen.__new__(VisualGen)
+        engine = StreamingVisualGen.__new__(StreamingVisualGen)
         engine.executor = h.client
         started, release = threading.Event(), threading.Event()
         released = []
@@ -1202,7 +1205,7 @@ def test_async_open_timed_out_right_before_the_event_loop_exits_releases_the_req
     preparing thread finishes afterwards is still released."""
     pipe = CountingPipeline(initial=False)
     with harness(pipe) as h:
-        engine = VisualGen.__new__(VisualGen)
+        engine = StreamingVisualGen.__new__(StreamingVisualGen)
         engine.executor = h.client
         started, release = threading.Event(), threading.Event()
         released = []
@@ -1254,9 +1257,9 @@ def test_generate_after_the_sessions_were_failed_is_refused_and_releases_its_pay
     assert client.pending_requests.empty()
 
 
-def test_shutdown_refuses_new_work_from_the_moment_it_queues_its_signal():
+def test_shutdown_refuses_new_work_from_its_start():
     """Nothing queued behind the shutdown signal is sent, so a generate and an
-    open issued once it is queued are refused and their payloads released."""
+    open issued once shutdown has begun are refused and their payloads released."""
     client = _make_client()
     client.background_thread = SimpleNamespace(is_alive=lambda: False)
     client.event_loop_ready = threading.Event()
@@ -1280,7 +1283,7 @@ def test_shutdown_refuses_new_work_from_the_moment_it_queues_its_signal():
 
 
 def test_generate_on_a_shut_down_engine_is_refused_before_any_payload():
-    engine = VisualGen.__new__(VisualGen)
+    engine = StreamingVisualGen.__new__(StreamingVisualGen)
     engine.executor = None
     with pytest.raises(RuntimeError, match="the engine shut down"):
         engine.generate_async("a prompt")
@@ -1303,7 +1306,7 @@ def test_open_on_a_pipeline_without_sessions_is_refused_and_leaves_the_engine_fr
 def test_open_on_a_pipeline_without_sessions_prepares_no_request(monkeypatch):
     client = _make_client()
     client.supports_sessions = False
-    engine = VisualGen.__new__(VisualGen)
+    engine = StreamingVisualGen.__new__(StreamingVisualGen)
     engine.executor = client
     prepared = []
     try:
@@ -1336,7 +1339,7 @@ def test_ready_signal_tells_the_client_whether_the_pipeline_has_sessions(monkeyp
 
     monkeypatch.setattr(executor_module, "PipelineLoader", Loader)
     monkeypatch.setattr(executor_module.dist, "barrier", lambda: None)
-    ex = DiffusionExecutor.__new__(DiffusionExecutor)
+    ex = StreamingDiffusionExecutor.__new__(StreamingDiffusionExecutor)
     ex.rank = 0
     ex.device_id = 0
     ex.memory_monitor = SimpleNamespace(
@@ -1351,9 +1354,21 @@ def test_ready_signal_tells_the_client_whether_the_pipeline_has_sessions(monkeyp
     async def receive():
         client = _make_client()
         client.supports_sessions = not supported
-        client.lock = asyncio.Lock()
-        client.completed_responses = {-1: ready}
-        await client._wait_ready_async()
+        client._event_loop = asyncio.get_running_loop()
+        stored = asyncio.Event()
+
+        async def store(response):
+            assert response is ready
+            stored.set()
+
+        client._store_response = store
+        waiting = [ready]
+        client.responses_ipc = SimpleNamespace(
+            poll=lambda timeout: bool(waiting), get=lambda: waiting.pop()
+        )
+        assert client._process_responses(max_responses=2) is False
+        # The READY signal still reaches the base client's wait for it.
+        await asyncio.wait_for(stored.wait(), timeout=10)
         return client.supports_sessions
 
     assert asyncio.run(receive()) is supported
@@ -1395,9 +1410,9 @@ def test_slot_return_records_its_event_only_while_the_session_has_it(monkeypatch
 
 
 def test_generation_requests_queue_under_the_session_lock():
-    """A session's retirement filters the queue under ``_sessions_lock``; a
-    generation request enqueued meanwhile waits for it instead of landing in the
-    middle and overtaking the ones being put back."""
+    """The abort of the worker group drains the queue under ``_sessions_lock``; a
+    generation request enqueued meanwhile waits for it, and is then refused or
+    queued, instead of landing behind the drain."""
     client = _make_client()
     client._iter_stats = SimpleNamespace(record_enqueue=lambda depth: None)
     done = threading.Event()
@@ -1412,6 +1427,125 @@ def test_generation_requests_queue_under_the_session_lock():
         assert not done.wait(0.2) and client.pending_requests.empty()
     t.join(timeout=10)
     assert done.is_set() and client.pending_requests.qsize() == 1
+
+
+def test_closed_session_drops_its_unsent_submits_and_keeps_the_rest_in_order():
+    """A session the worker closed leaves submits behind in the client's queue.
+    They are removed in one step; what other callers queued stays, in order,
+    the shutdown signal included."""
+    client = _make_client()
+    channel = SessionChannel(7)
+    client._sessions[7] = channel
+    channel.open_succeeded(CountingPipeline().session_capabilities(None).public(), [])
+    first, other, last = _request(1), SessionSubmit.pack(8, "controls", 1), _request(2)
+    for item in (
+        first,
+        SessionSubmit.pack(7, "controls", 1),
+        other,
+        SessionSubmit.pack(7, "controls", 2),
+        last,
+        None,
+    ):
+        client.pending_requests.put(item)
+    client._request_to_send = SessionSubmit.pack(7, "controls", 0)
+    client._enqueue_control(SessionControl(7, ControlType.KEEP_ALIVE))
+    client._enqueue_control(SessionControl(8, ControlType.KEEP_ALIVE))
+    client._dispatch_session_reply(SessionClosed(7))
+    assert client._request_to_send is None
+    assert list(client.pending_requests.queue) == [first, other, last, None]
+    assert client.pending_requests.qsize() == 4
+    assert [key[0] for key in client._controls] == [8]
+
+
+def test_session_commands_are_never_merged_and_keep_fifo_order():
+    """The worker's batching scheduler sees session commands between generation
+    requests on the request socket; it hands each on alone, in arrival order."""
+
+    def generate(request_id):
+        return DiffusionRequest(
+            request_id=request_id, prompt=["p"], params=VisualGenParams(seed=request_id)
+        )
+
+    first, third = generate(1), generate(3)
+    session_open = SessionOpen(generate(2))
+    submit = SessionSubmit.pack(2, "controls", 1)
+    arrivals = [first, session_open, submit, third, None]
+    scheduler = DynamicBatchScheduler(4, 5)
+    assert request_batch_key(first) is not None
+    assert request_batch_key(session_open) is None and request_batch_key(submit) is None
+
+    def step():
+        return scheduler.next_request(
+            lambda: arrivals.pop(0), lambda timeout: bool(arrivals), enabled=True
+        )
+
+    assert step() is first
+    assert step() is session_open
+    assert step() is submit
+    assert step() is third
+    assert step() is None
+
+
+def test_control_socket_address_is_drawn_once_on_the_request_sockets_host(monkeypatch):
+    ports = iter([29503, 29504])
+    monkeypatch.setattr(streaming_module, "find_free_port", lambda: next(ports))
+    client = _make_client()
+    client._control_addrs = None
+    client._control_addrs_lock = threading.Lock()
+    client.ctl_hmac_key = b"k" * 32
+    client.req_addr_connect = "tcp://10.1.2.3:29501"
+    factory = client._executor_factory()
+    assert factory.func is StreamingDiffusionExecutor
+    assert factory.keywords == {
+        "control_queue_addr": "tcp://10.1.2.3:29503",
+        "ctl_hmac_key": b"k" * 32,
+    }
+    assert client._control_endpoint() == ("tcp://0.0.0.0:29503", "tcp://10.1.2.3:29503")
+    assert client._executor_factory().keywords == factory.keywords
+
+
+@pytest.mark.parametrize(
+    "error_type, expected",
+    [("busy", EngineBusy), ("client", ValueError), ("capacity", MemoryError), (None, RuntimeError)],
+    ids=["busy", "client", "capacity", "unclassified"],
+)
+def test_request_the_worker_refused_for_a_session_raises_engine_busy(error_type, expected):
+    """A streaming engine's result handle adds ``EngineBusy`` for the worker's
+    busy refusal and leaves the other failure classes as ``VisualGen`` has them."""
+    handle = _StreamingVisualGenResult(request_id=1, executor=None)
+    handle._resolved = handle._build_resolved(
+        DiffusionResponse(request_id=1, error_msg="session 3 is open", error_type=error_type)
+    )
+    handle._finished = True
+    with pytest.raises(expected, match="session 3 is open") as excinfo:
+        handle._resolved_value()
+    assert type(excinfo.value) is expected
+
+
+def test_batch_request_the_worker_refused_for_a_session_does_not_raise():
+    handle = _StreamingVisualGenResult(request_id=1, executor=None, batch_size=2)
+    handle._resolved = handle._build_resolved(
+        DiffusionResponse(request_id=1, error_msg="session 3 is open", error_type="busy")
+    )
+    handle._finished = True
+    outputs = handle._resolved_value()
+    assert [output.error for output in outputs] == ["session 3 is open"] * 2
+
+
+def test_streaming_args_add_the_session_settings_to_the_engine_args(tmp_path):
+    assert "session_config" not in VisualGenArgs.model_fields
+    args = StreamingVisualGenArgs()
+    assert (args.session_config.delivery_slots, args.session_config.idle_timeout) == (2, 10.0)
+    config = tmp_path / "args.yaml"
+    config.write_text("session_config:\n  delivery_slots: 3\n  idle_timeout: null\n")
+    loaded = StreamingVisualGenArgs.from_yaml(config)
+    assert isinstance(loaded, StreamingVisualGenArgs)
+    assert (loaded.session_config.delivery_slots, loaded.session_config.idle_timeout) == (3, None)
+    # The engine copies its args when it starts; the copy keeps the session settings.
+    copied = loaded.model_copy(update={"model": "m"})
+    assert copied.session_config.delivery_slots == 3
+    with pytest.raises(ValueError):
+        VisualGenArgs.from_yaml(config)
 
 
 def test_close_discards_queued_inputs_and_second_session_opens(harness):
@@ -3221,7 +3355,7 @@ def test_worker_refuses_an_open_and_a_generate_while_a_session_is_open(harness):
 
 def _request_with_payload(request_id):
     """A request carrying one image reference, moved to shared memory the way
-    VisualGen._session_request does before open_session."""
+    StreamingVisualGen._session_request does before open_session."""
     ref = SimpleNamespace(content=b"\x07" * 4096)
     req = DiffusionRequest(
         request_id=request_id, prompt=["p"], params=SimpleNamespace(image_reference=[ref])
@@ -3254,16 +3388,15 @@ def test_open_after_a_worker_failure_refuses_and_releases_its_payload():
 def test_abort_between_the_failure_check_and_the_reservation_fails_the_opener(monkeypatch):
     """The abort lands after open_session built its channel and before it took
     the lock: the open must then see the failure, not register behind it."""
-    import tensorrt_llm._torch.visual_gen.executor as executor_module
 
     client = _aborting_client()
-    real = executor_module.SessionChannel
+    real = streaming_module.SessionChannel
 
     def abort_then_build(session_id):
         client._abort_worker_group("review probe: worker exited")
         return real(session_id)
 
-    monkeypatch.setattr(executor_module, "SessionChannel", abort_then_build)
+    monkeypatch.setattr(streaming_module, "SessionChannel", abort_then_build)
     req, ref = _request_with_payload(3)
     with pytest.raises(RuntimeError, match="worker exited"):
         client.open_session(req)
@@ -3297,7 +3430,7 @@ def test_rejected_second_open_consumes_its_real_payload(harness):
 
 # --------------------------------------------------------------------------- cancelled opening
 #
-# open_session_async on the client is the code VisualGen.open_session_async runs
+# open_session_async on the client is the code StreamingVisualGen.open_session_async runs
 # after building the request; the tests drive it directly.
 
 
@@ -4165,21 +4298,19 @@ def test_interrupted_advance_validation_releases_both_reservations(harness):
     with harness(pipe) as h:
         with h.open() as s:
             channel = s._channel
-            import tensorrt_llm._torch.visual_gen.executor as executor_module
-
-            original = executor_module.SessionSubmit
+            original = streaming_module.SessionSubmit
 
             class Interrupted:
                 @staticmethod
                 def pack(*args):  # between the reservation and the publication
                     raise KeyboardInterrupt
 
-            executor_module.SessionSubmit = Interrupted
+            streaming_module.SessionSubmit = Interrupted
             try:
                 with pytest.raises(KeyboardInterrupt):
                     s.advance(1)
             finally:
-                executor_module.SessionSubmit = original
+                streaming_module.SessionSubmit = original
             assert channel._submit is None and channel._reader is None  # nothing leaked
             r = s.advance(1)
             assert r.advance_index == 0 and pipe.advances == [{"controls": 1, "camera": 0}]

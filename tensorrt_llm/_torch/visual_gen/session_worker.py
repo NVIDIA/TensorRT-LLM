@@ -41,7 +41,8 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.session_errors import SessionEnded, SessionQueueFull
 
 if TYPE_CHECKING:
-    from tensorrt_llm._torch.visual_gen.executor import DiffusionExecutor, DiffusionRequest
+    from tensorrt_llm._torch.visual_gen.executor import DiffusionRequest
+    from tensorrt_llm._torch.visual_gen.streaming_executor import StreamingDiffusionExecutor
 
 # Seconds a rank whose session step failed waits for its peers to report theirs.
 RANK_AGREEMENT_TIMEOUT = 10.0
@@ -72,12 +73,12 @@ class SessionsUnsupported(ValueError):
 
 
 class SessionWorker:
-    """Serves sessions on one rank of a ``DiffusionExecutor``, one at a time:
+    """Serves sessions on one rank of a ``StreamingDiffusionExecutor``, one at a time:
     ``serve`` runs a session from its open request to its end. The executor
     owns the sockets, the response queue and the pipeline; this object owns
     what a session adds to them."""
 
-    def __init__(self, executor: DiffusionExecutor):
+    def __init__(self, executor: StreamingDiffusionExecutor):
         self.executor = executor
         # The process group of the session steps' status all-reduce; made at the
         # first session, so no collective a pipeline runs can pair up with it.

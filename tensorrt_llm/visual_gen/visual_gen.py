@@ -16,9 +16,8 @@ import asyncio
 import itertools
 import secrets
 import sys
-import threading
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Dict, List, Literal, Optional, Union
+from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Union
 
 from tensorrt_llm._torch.visual_gen import DiffusionRequest, DiffusionResponse
 from tensorrt_llm._torch.visual_gen.executor import (
@@ -36,8 +35,6 @@ from tensorrt_llm.visual_gen.params import (
     prepare_reference_slots,
     validate_visual_gen_params,
 )
-from tensorrt_llm.visual_gen.session import VisualGenSession
-from tensorrt_llm.visual_gen.session_errors import EngineBusy
 
 __all__ = [
     "VisualGen",
@@ -45,49 +42,9 @@ __all__ = [
     "ExtraParamSchema",
     "RefSlotSpec",
     "VisualGenResult",
-    "VisualGenSession",
 ]
 from tensorrt_llm.llmapi.utils import set_api_status
 from tensorrt_llm.logger import logger
-
-
-class _SessionRequestPreparation:
-    """Builds a session request on a worker thread for a caller that may leave.
-
-    The thread cannot be stopped. A request it finishes after the caller
-    abandoned it is never sent, so its shared-memory payload is released: by
-    the thread when it finishes later, by ``abandon`` when it already has.
-    """
-
-    def __init__(self, build: Callable[[], DiffusionRequest]):
-        self._build = build
-        self._lock = threading.Lock()
-        self._request: Optional[DiffusionRequest] = None
-        self._abandoned = False
-
-    def run(self) -> DiffusionRequest:
-        request = self._build()
-        with self._lock:
-            if not self._abandoned:
-                self._request = request
-                return request
-        self._release(request)
-        return request
-
-    def abandon(self) -> None:
-        with self._lock:
-            self._abandoned = True
-            request, self._request = self._request, None
-        if request is not None:
-            self._release(request)
-
-    @staticmethod
-    def _release(request: DiffusionRequest) -> None:
-        try:
-            # Rebuilding the references from shared memory drops the producer's hold.
-            request.refs_from_shm()
-        except RuntimeError as e:
-            logger.warning(f"VisualGen: failed to release an unsent session request: {e}")
 
 
 @set_api_status("prototype")
@@ -214,9 +171,8 @@ class VisualGenResult:
         # exception carrying the detail in its message: ``ValueError`` for
         # client errors (unusable reference content, conditioning bounds) —
         # uniform with the synchronous parameter validation at
-        # ``generate_async`` entry — ``MemoryError`` for capacity, ``EngineBusy``
-        # when a session holds the model instance, and ``RuntimeError`` for
-        # anything unclassified. For batches, return the
+        # ``generate_async`` entry — ``MemoryError`` for capacity, and
+        # ``RuntimeError`` for anything unclassified. For batches, return the
         # list as-is so callers iterate per-item ``error``.
         if self._batch_size is None and isinstance(self._resolved, VisualGenOutput):
             if self._resolved.error is not None:
@@ -226,14 +182,15 @@ class VisualGenResult:
                     raise ValueError(message)
                 if error_type == "capacity":
                     raise MemoryError(message)
-                if error_type == "busy":
-                    raise EngineBusy(self._resolved.error)
                 raise RuntimeError(message)
         return self._resolved
 
 
 class VisualGen:
     """High-level API for visual generation."""
+
+    # The client this engine reaches its workers through.
+    _client_class = DiffusionRemoteClient
 
     @classmethod
     @set_api_status("prototype")
@@ -318,13 +275,14 @@ class VisualGen:
                     req_hmac_key=None,
                     resp_hmac_key=None,
                     local_rank=local_rank,
+                    executor_factory=self._client_class.executor_class,
                 )
                 sys.exit(0)
             logger.info(
                 f"VisualGen: rank 0/{world_size} — coordinator + worker (external launch mode)"
             )
 
-        self.executor = DiffusionRemoteClient(
+        self.executor = self._client_class(
             args=self.args,
         )
         self._req_counter = itertools.count()
@@ -407,7 +365,6 @@ class VisualGen:
         Raises:
             NotImplementedError: ``params`` is a list (per-item parameters
                 are not yet supported).
-            EngineBusy: A streaming session holds this model instance.
         """
         return self.generate_async(inputs=inputs, params=params).result(timeout=None)
 
@@ -430,8 +387,6 @@ class VisualGen:
 
         Raises:
             ValueError: ``inputs`` is empty or contains non-strings.
-            EngineBusy: A streaming session holds this model instance.
-            RuntimeError: The engine has shut down or is shutting down.
             NotImplementedError: ``params`` is a list.
         """
         if isinstance(params, list):
@@ -439,7 +394,6 @@ class VisualGen:
                 "Per-item params (List[VisualGenParams]) are not supported in this "
                 "release; pass a single VisualGenParams shared across the batch."
             )
-        executor = self._live_executor()
 
         req_id = next(self._req_counter)
 
@@ -472,9 +426,9 @@ class VisualGen:
             # to deal with genuine runtime failures from ``pipeline.infer()``.
             validate_visual_gen_params(
                 resolved_params,
-                declared_defaults=executor.default_generation_params,
-                extra_param_specs=executor.extra_param_specs,
-                ref_slot_specs=executor.ref_slot_specs,
+                declared_defaults=self.executor.default_generation_params,
+                extra_param_specs=self.executor.extra_param_specs,
+                ref_slot_specs=self.executor.ref_slot_specs,
             )
         else:
             resolved_params = self.default_params
@@ -502,100 +456,8 @@ class VisualGen:
         # through the request pickle, which copies every reference byte to
         # cross one process boundary.
         request.refs_to_shm()
-        executor.enqueue_requests([request])
-        return VisualGenResult(req_id, executor, batch_size=batch_size)
-
-    def _live_executor(self) -> DiffusionRemoteClient:
-        """Return the executor one call uses from start to end.
-
-        A ``shutdown()`` that runs meanwhile is then answered by that executor's
-        own refusal. Raises ``RuntimeError`` when the engine has shut down.
-        """
-        executor = self.executor
-        if executor is None:
-            raise RuntimeError("the engine shut down")
-        return executor
-
-    def _session_request(self, prompt: str, params: Optional[VisualGenParams]) -> DiffusionRequest:
-        if not isinstance(prompt, str):
-            raise ValueError("a session takes one prompt string")
-        req_id = next(self._req_counter)
-        if params is not None:
-            resolved_params = params.model_copy(deep=True)
-            validate_visual_gen_params(
-                resolved_params,
-                declared_defaults=self.executor.default_generation_params,
-                extra_param_specs=self.executor.extra_param_specs,
-                ref_slot_specs=self.executor.ref_slot_specs,
-            )
-        else:
-            resolved_params = self.default_params
-        if resolved_params.seed is None:
-            resolved_params.seed = secrets.randbits(63)
-        prepare_reference_slots(resolved_params)
-        request = DiffusionRequest(request_id=req_id, prompt=[prompt], params=resolved_params)
-        request.refs_to_shm()
-        return request
-
-    @set_api_status("prototype")
-    def open_session(
-        self,
-        prompt: str,
-        params: Optional[VisualGenParams] = None,
-    ) -> VisualGenSession:
-        """Open a streaming session.
-
-        The model state for ``prompt`` and ``params`` stays alive on the worker while
-        the session delivers results one advance at a time and accepts input while
-        it runs.
-
-        Blocks until the worker has initialized the session. Behind an ordinary
-        ``generate()`` it waits as any request does. From the moment it is called
-        until the session has closed, the model instance takes no other work: a
-        second ``open_session`` and ``generate()`` raise ``EngineBusy`` without
-        waiting. Raises ``ValueError`` when the pipeline does not support sessions
-        (at once, and the model instance keeps taking other work), or when it
-        refuses the request and reports the request as the cause; ``MemoryError``
-        when it lacks the capacity; ``RuntimeError`` for any other failure to open.
-        """
-        executor = self._live_executor()
-        executor.check_sessions_supported()
-        request = self._session_request(prompt, params)
-        channel = executor.open_session(request)
-        try:
-            channel.wait_open()
-        except BaseException as e:
-            if not isinstance(e, Exception):
-                # Interrupted while waiting (``KeyboardInterrupt``): the open may
-                # still succeed with nobody holding the session, so it is closed
-                # as soon as the worker acknowledges it.
-                executor.session_close(channel)
-            raise
-        return VisualGenSession(executor, channel)
-
-    @set_api_status("prototype")
-    async def open_session_async(
-        self,
-        prompt: str,
-        params: Optional[VisualGenParams] = None,
-    ) -> VisualGenSession:
-        """Asynchronous form of :meth:`open_session`, same contract.
-
-        Cancelling the awaiting task relinquishes the session: an open that
-        completes anyway is closed on the worker and its capacity released.
-        """
-        executor = self._live_executor()
-        executor.check_sessions_supported()
-        # Preparing the request validates the params and loads reference media
-        # (network and file reads), so it runs off the caller's event loop.
-        preparation = _SessionRequestPreparation(lambda: self._session_request(prompt, params))
-        try:
-            request = await asyncio.to_thread(preparation.run)
-        except asyncio.CancelledError:
-            preparation.abandon()
-            raise
-        channel = await executor.open_session_async(request)
-        return VisualGenSession(executor, channel)
+        self.executor.enqueue_requests([request])
+        return VisualGenResult(req_id, self.executor, batch_size=batch_size)
 
     def __enter__(self):
         return self

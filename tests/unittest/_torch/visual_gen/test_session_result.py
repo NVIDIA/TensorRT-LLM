@@ -24,8 +24,8 @@ import torch
 from test_session_executor import CountingPipeline, Harness, _make_executor, _wait_until
 
 from tensorrt_llm._torch.shared_tensor.shared_tensor import _LocalTensorStore
-from tensorrt_llm._torch.visual_gen import executor as executor_module
 from tensorrt_llm._torch.visual_gen import slot_pool as slot_pool_module
+from tensorrt_llm._torch.visual_gen import streaming_executor as executor_module
 from tensorrt_llm._torch.visual_gen.executor import DiffusionRequest
 from tensorrt_llm._torch.visual_gen.pipeline import (
     AdvanceResult,
