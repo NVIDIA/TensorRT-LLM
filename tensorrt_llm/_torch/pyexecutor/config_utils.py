@@ -327,6 +327,26 @@ def resolve_hf_torch_dtype(config):
     return None
 
 
+@dataclasses.dataclass(frozen=True)
+class SSMStatePoolGeometry:
+    """Target-declared storage for one recurrent-state head, before TP sharding.
+
+    ``shape`` excludes the slot, layer, and head axes. ``dtype`` describes the
+    backing tensor; ``layout`` identifies the encoding consumed by the target.
+    """
+
+    layout: str
+    dtype: torch.dtype
+    shape: tuple[int, int]
+
+    def __post_init__(self) -> None:
+        if not self.layout or len(self.shape) != 2 or any(d <= 0
+                                                          for d in self.shape):
+            raise ValueError(
+                "SSM state geometry requires a layout and two positive dimensions"
+            )
+
+
 def resolve_ssm_cache_dtype(config):
     """Return the dtype to use for hybrid SSM-style state cache allocations.
 
@@ -592,6 +612,7 @@ class MambaKVCacheParams:
     dtype: torch.dtype  # config.torch_dtype
     mamba_ssm_cache_dtype: Optional[
         torch.dtype]  # quant_config.mamba_ssm_cache_dtype
+    ssm_state_pool_geometry: Optional[SSMStatePoolGeometry] = None
 
     def get_layer_masks(
         self,
@@ -635,16 +656,28 @@ class MambaKVCacheParams:
         ssm_dtype = (self.mamba_ssm_cache_dtype
                      if self.mamba_ssm_cache_dtype is not None else self.dtype)
         conv_bytes = conv_dim * (self.conv_kernel - 1) * conv_dtype.itemsize
-        ssm_bytes = (nheads * self.head_dim * self.state_size *
-                     ssm_dtype.itemsize)
+        geometry = self.ssm_state_pool_geometry
+        rows, columns = (geometry.shape if geometry is not None else
+                         (self.head_dim, self.state_size))
+        if geometry is not None and geometry.dtype != ssm_dtype:
+            raise ValueError(
+                "SSM state geometry dtype differs from the cache dtype")
+        ssm_bytes = nheads * rows * columns * ssm_dtype.itemsize
         state_bytes_per_layer = conv_bytes + ssm_bytes
         return state_bytes_per_layer
 
 
-def extract_mamba_kv_cache_params(config,
-                                  spec_config=None,
-                                  quant_config=None) -> MambaKVCacheParams:
-    """Return the cache geometry that the model class of ``config`` declares."""
+def extract_mamba_kv_cache_params(
+        config,
+        spec_config=None,
+        quant_config=None,
+        ssm_state_pool_geometry=None) -> MambaKVCacheParams:
+    """Return the cache geometry that the model class of ``config`` declares.
+
+    ``ssm_state_pool_geometry`` is the storage a modeling_v2 target declares
+    for the SSM plane (see ``SSMStatePoolGeometry``); ``None`` keeps the
+    declared plane shape.
+    """
     # Imported lazily: both modules import this one.
     from ..models.modeling_utils import (resolve_model_class,
                                          resolve_recurrent_state_spec)
@@ -663,8 +696,10 @@ def extract_mamba_kv_cache_params(config,
     if spec_config is not None:
         from ..speculative.utils import get_num_spec_layers
         num_draft_layers = get_num_spec_layers(spec_config) or 0
-    return mamba_params_from_recurrent_state_spec(
+    params = mamba_params_from_recurrent_state_spec(
         spec, num_draft_layers=num_draft_layers)
+    params.ssm_state_pool_geometry = ssm_state_pool_geometry
+    return params
 
 
 def build_mamba_kv_cache_params(config,

@@ -130,6 +130,14 @@ class H3PipelineBase(BasePipeline):
             raise NotImplementedError(
                 "CUDA graphs are not yet supported for MiniMax-H3's packed layout inputs."
             )
+        recipe = getattr(pipeline_config.attention, "quant_attention_config", None)
+        if recipe is not None and (
+            getattr(recipe, "ignore", None) or getattr(recipe, "ignore_steps", None)
+        ):
+            raise NotImplementedError(
+                "MiniMax-H3 does not yet support quant_attention_config.ignore or "
+                "quant_attention_config.ignore_steps."
+            )
         vgm = getattr(pipeline_config, "visual_gen_mapping", None)
         world_size = vgm.world_size if vgm is not None else pipeline_config.mapping.world_size
         vae_size = pipeline_config.parallel.parallel_vae_size
@@ -859,9 +867,10 @@ class H3PipelineBase(BasePipeline):
             )
         ]
         with self.offloader.context_if_requested("transformer"):
-            static_context = self.transformer.prepare_static_context(
-                prompt_embeds,
-                position_ids,
+            static_context = self.prepare_transformer_inputs(
+                "prepare_static_context",
+                encoder_hidden_states=prompt_embeds,
+                position_ids=position_ids,
             )
         condition_rows = layout.num_condition_video_rows
         condition_prefix = latents[:condition_rows][None]
@@ -917,7 +926,7 @@ class H3PipelineBase(BasePipeline):
                 audio_indices=audio_indices,
                 text_indices=text_indices,
                 return_dict=False,
-                static_context=static_context,
+                static_context=self.resolve_transformer_inputs(static_context),
             )
             if vsa_metadata is not None:
                 transformer_kwargs["vsa_metadata"] = vsa_metadata
