@@ -1570,12 +1570,110 @@ def test_mla_context_wrapper_reuses_plan_and_updates_chunk_offsets(
     assert wrapper.plan.call_args.kwargs["max_kv_len"] == (256 if head_dim == 192 else 16)
     assert wrapper.plan.call_args.kwargs["packed_query"] is True
 
+    # The Q offset is part of the plan key. Within one capacity bucket, equal host
+    # Q and KV lengths take a zero-offset causal plan, and both plans are reused.
+    def run_with_kv_lengths(lengths: list[int]) -> None:
+        kv_lens.copy_(torch.tensor(lengths, dtype=torch.int32))
+        params.sequence_lengths.copy_(kv_lens)
+        fmha.run_mla_context(params)
+
+    plans = factory.call_count
+    run_with_kv_lengths([3, 2])
+    if causal:
+        assert factory.call_count == plans + 1
+        assert wrapper.plan.call_args.kwargs["has_q_offset"] is False
+    run_with_kv_lengths([3, 6])
+    run_with_kv_lengths([3, 2])
+    assert factory.call_count == wrapper.plan.call_count == plans + causal
+    assert {key[-1] for key in fmha._mla_context_wrappers} == ({False, True} if causal else {False})
+
     if helix:
         # A reused plan must not bypass the owner-prepared context contract.
         params.fwd.latent_cache = torch.empty(5, 576)
         with pytest.raises(AssertionError, match="owner-prepared Q/K/V"):
             fmha.run_mla_context(params)
-        assert native_preprocess.call_count == wrapper.run.call_count == 5
+        assert native_preprocess.call_count == wrapper.run.call_count == 8
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fp8", [False, True])
+def test_mla_context_single_request_kv_indptr_and_workspace_replacement(
+    monkeypatch: pytest.MonkeyPatch, fp8: bool
+) -> None:
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    num_heads, head_dim, v_head_dim = 6, 192, 128
+    attn = _Attention(head_dim=head_dim, is_mla=True, num_heads=num_heads, num_kv_heads=num_heads)
+    attn.qk_nope_head_dim = head_dim - 64
+    attn.v_head_dim = v_head_dim
+    attn.quant_mode = QuantMode.from_description(use_fp8_kv_cache=fp8)
+    attn._ensure_rope_table_size = Mock()
+    attn.get_local_layer_idx = lambda _meta: 0
+    attn.rotary_cos_sin = torch.empty(1)
+    fmha = PrimsTSFmha(attn)
+    q = torch.empty(4, num_heads * head_dim, dtype=torch.bfloat16)
+    k = torch.empty(9, num_heads * head_dim, dtype=q.dtype)
+    kv_width = num_heads * (attn.qk_nope_head_dim + v_head_dim)
+    v = torch.empty(9, kv_width, dtype=q.dtype)[:, num_heads * attn.qk_nope_head_dim :]
+    meta = SimpleNamespace(
+        helix_position_offsets=None,
+        helix_context_local_slots=None,
+        mla_prepare_ctx_cu_seqlens=lambda: torch.tensor([0, 4], dtype=torch.int32),
+        seq_lens=torch.tensor([4], dtype=torch.int32),
+        kv_lens_runtime=torch.tensor([9], dtype=torch.int32),
+        max_seq_len=4096,
+        kv_cache_block_offsets=torch.empty(1, 2, 64, dtype=torch.int32),
+        host_kv_cache_pool_pointers=torch.empty(1),
+        host_kv_cache_pool_mapping=torch.zeros(1, 2, dtype=torch.int32),
+        is_spec_decoding_enabled=False,
+        use_spec_decoding=False,
+    )
+    workspace_bytes = fmha._mla_context_workspace_layout(q, k, 1)[1]
+    params = FmhaParams(
+        attn=attn,
+        meta=meta,
+        fwd=AttentionForwardArgs(
+            attention_input_type=AttentionInputType.context_only,
+            attention_mask=PredefinedAttentionMask.CAUSAL,
+            is_fused_qkv=False,
+        ),
+        workspace=torch.empty(workspace_bytes, dtype=torch.uint8),
+        query_input=q,
+        key_input=k,
+        value_input=v,
+        output=torch.empty(4, num_heads, v_head_dim, dtype=q.dtype),
+        sequence_lengths=torch.tensor([9], dtype=torch.int32),
+        batch_size=1,
+        input_seq_length=4,
+        max_past_kv_length=9,
+        tokens_per_block=128,
+        cyclic_attention_window_size=4096,
+    )
+    monkeypatch.setattr(torch.ops.trtllm, "mla_context_preprocess", Mock())
+    wrapper = create_autospec(prims_context_module.BatchPrefillTSWrapper, instance=True)
+    monkeypatch.setattr(prims_context_module, "BatchPrefillTSWrapper", Mock(return_value=wrapper))
+
+    # One request's KV indptr is [0, kv_len], rebuilt from each call's live length.
+    fmha.run_mla_context(params)
+    torch.testing.assert_close(wrapper.run.call_args.args[4], torch.tensor([0, 9]).int())
+    params.sequence_lengths.copy_(torch.tensor([7], dtype=torch.int32))
+    fmha.run_mla_context(params)
+    torch.testing.assert_close(wrapper.run.call_args.args[4], torch.tensor([0, 7]).int())
+
+    # A replaced workspace at the same operand shapes gets views into the new one.
+    params.workspace = torch.empty(workspace_bytes, dtype=torch.uint8)
+    fmha.run_mla_context(params)
+    run_args = wrapper.run.call_args.args
+    staged = [run_args[4]] + list(run_args[:3] if fp8 else ())
+    start = params.workspace.data_ptr()
+    for tensor in staged:
+        assert start <= tensor.data_ptr() < start + workspace_bytes
+    assert len(fmha._mla_context_buffer_views) == 1
+
+    # The test switch turns on the wrapper's per-request validation.
+    assert wrapper.run.call_args.kwargs["validate"] is False
+    monkeypatch.setenv("TLLM_PRIMS_TS_VALIDATE_MLA_CONTEXT", "1")
+    fmha.run_mla_context(params)
+    assert wrapper.run.call_args.kwargs["validate"] is True
 
 
 @pytest.mark.cpu_only
@@ -2176,6 +2274,8 @@ def test_workspace_allocation_change_invalidates_only_workspace_bound_wrappers()
     fmha._context_wrappers[1] = Mock()
     fmha._decode_wrappers[1] = Mock()
     fmha._mla_decode_wrappers[(1, 1)] = Mock()
+    fmha._mla_context_buffer_views[((1,), (1,), 1, 0)] = {}
+    fmha._mla_context_buffer_base = (first_workspace.data_ptr(), first_workspace.numel())
 
     second_workspace = torch.empty(64, dtype=torch.uint8)
     fmha._update_workspace_allocation(second_workspace)
@@ -2183,6 +2283,44 @@ def test_workspace_allocation_change_invalidates_only_workspace_bound_wrappers()
     assert set(fmha._context_wrappers) == {1}
     assert fmha._decode_wrappers == {}
     assert fmha._mla_decode_wrappers == {}
+    assert not fmha._mla_context_buffer_views
+    assert fmha._mla_context_buffer_base is None
+
+
+def _views_inside(buffers: dict[str, torch.Tensor], workspace: torch.Tensor) -> bool:
+    start = workspace.data_ptr()
+    end = start + workspace.numel() * workspace.element_size()
+    return all(
+        start <= view.data_ptr() and view.data_ptr() + view.numel() * view.element_size() <= end
+        for view in buffers.values()
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fp8", [False, True])
+def test_mla_context_view_cache_stays_bounded(fp8: bool) -> None:
+    attn = _Attention(head_dim=192, is_mla=True, num_heads=6, num_kv_heads=6)
+    attn.qk_nope_head_dim = 128
+    attn.v_head_dim = 128
+    attn.quant_mode = QuantMode.from_description(use_fp8_kv_cache=fp8)
+    fmha = PrimsTSFmha(attn)
+    k = torch.empty(64, 6 * 192, dtype=torch.bfloat16)
+    largest = torch.empty(100, 6 * 192, dtype=torch.bfloat16)
+    workspace = torch.empty(fmha._mla_context_workspace_layout(largest, k, 2)[1], dtype=torch.uint8)
+
+    for rows in range(1, 101):
+        q = torch.empty(rows, 6 * 192, dtype=torch.bfloat16)
+        assert _views_inside(fmha._mla_context_buffers(workspace, q, k, 2), workspace)
+    assert len(fmha._mla_context_buffer_views) == prims_ts_module._MLA_CONTEXT_VIEW_CACHE_ENTRIES
+
+    # The most recent shape stays cached; a replaced workspace drops every view.
+    assert fmha._mla_context_buffers(workspace, q, k, 2) is fmha._mla_context_buffers(
+        workspace, q, k, 2
+    )
+    replacement = torch.empty_like(workspace)
+    buffers = fmha._mla_context_buffers(replacement, q, k, 2)
+    assert _views_inside(buffers, replacement)
+    assert len(fmha._mla_context_buffer_views) == 1
 
 
 def _get_test_mla_wrapper(

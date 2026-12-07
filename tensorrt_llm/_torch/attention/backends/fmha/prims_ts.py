@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 import os
+from collections import OrderedDict
 from collections.abc import Callable
 from functools import cache
 from importlib import import_module
@@ -62,6 +63,13 @@ if TYPE_CHECKING:
 
 _MIN_CUTLASS_COMPILER_VERSION = "13.3"
 _WORKSPACE_ALIGNMENT = 32
+# MLA context scratch views kept per layer. One chunked-prefill step uses a few
+# (Q, K) shapes: full chunks, the tail chunk and the current chunk.
+_MLA_CONTEXT_VIEW_CACHE_ENTRIES = 8
+# `1` runs every MLA context call with the wrapper's request validation, which
+# rejects a request that breaks the zero-offset causal promise. It synchronizes
+# with the host on every call, so it is meant for tests.
+_VALIDATE_MLA_CONTEXT_ENV = "TLLM_PRIMS_TS_VALIDATE_MLA_CONTEXT"
 
 
 @cache
@@ -114,11 +122,14 @@ def _has_uniform_generation_query_lengths(
 
 
 def _mla_context_has_q_offset(meta: "TrtllmAttentionMetadata", batch_size: int) -> bool:
-    """Return whether a request of an MLA context call has Sq != Sk.
+    """Return False only when the host lengths show Sq == Sk for each of the first
+    ``batch_size`` requests of an MLA context call.
 
-    Reads the host copies of the lengths the call passes to the kernel: the Q
-    lengths behind ``mla_prepare_ctx_cu_seqlens`` and the KV lengths behind
-    ``kv_lens_cuda_runtime``. Without host lengths, assume an offset.
+    The host copies must equal the device lengths the kernel reads
+    (``seq_lens_cuda`` behind ``mla_prepare_ctx_cu_seqlens``, and
+    ``kv_lens_cuda_runtime``). Runs are validated only under
+    ``TLLM_PRIMS_TS_VALIDATE_MLA_CONTEXT=1``. Missing or device-resident lengths
+    keep the offset schedule.
     """
     q_lens, kv_lens = meta.seq_lens, meta.kv_lens_runtime
     if q_lens is None or kv_lens is None or q_lens.is_cuda or kv_lens.is_cuda:
@@ -301,8 +312,12 @@ class PrimsTSFmha(PhasedFmha):
         self._mla_context_plan_profiles: set[_MlaContextPlan] = set()
         # Leading zero of a single-request MLA context KV indptr, per device.
         self._kv_indptr_zero: dict[torch.device, torch.Tensor] = {}
-        # MLA context scratch views, keyed by workspace allocation and operand shapes.
-        self._mla_context_buffer_views: dict[tuple[Any, ...], dict[str, torch.Tensor]] = {}
+        # MLA context scratch views of the current workspace (`_mla_context_buffer_base`),
+        # keyed by (Q shape, K shape, batch size, quant mode), least recently used first.
+        self._mla_context_buffer_views: OrderedDict[
+            tuple[tuple[int, ...], tuple[int, ...], int, int], dict[str, torch.Tensor]
+        ] = OrderedDict()
+        self._mla_context_buffer_base: tuple[int, int] | None = None
         self._mla_decode_plan_profiles: set[_MlaDecodePlan] = set()
         # Dense MLA's quantization scales are fixed for this layer/model. PrimTS
         # takes host scalars, so read them once during eager warmup, not capture.
@@ -949,6 +964,8 @@ class PrimsTSFmha(PhasedFmha):
         self._workspace_allocation = allocation
         self._decode_wrappers.clear()
         self._mla_decode_wrappers.clear()
+        self._mla_context_buffer_views.clear()
+        self._mla_context_buffer_base = None
 
     def _get_or_plan_context_wrapper(
         self,
@@ -1479,21 +1496,31 @@ class PrimsTSFmha(PhasedFmha):
     def _mla_context_buffers(
         self, workspace: torch.Tensor, q: torch.Tensor, k: torch.Tensor, batch_size: int
     ) -> dict[str, torch.Tensor]:
-        """Views of the context scratch, reused while the workspace and shapes are unchanged."""
+        """Views of the context scratch, reused while the workspace and shapes are unchanged.
+
+        Up to `_MLA_CONTEXT_VIEW_CACHE_ENTRIES` shapes keep their views; a replaced
+        workspace drops them all.
+        """
         base = (workspace.data_ptr(), workspace.numel() * workspace.element_size())
-        key = (*base, tuple(q.shape), tuple(k.shape), batch_size, int(self.attn.quant_mode))
-        buffers = self._mla_context_buffer_views.get(key)
-        if buffers is None:
-            # Drop views of a replaced workspace so they do not keep its memory alive.
-            for stale in [entry for entry in self._mla_context_buffer_views if entry[:2] != base]:
-                del self._mla_context_buffer_views[stale]
-            layout, _ = self._mla_context_workspace_layout(q, k, batch_size)
-            flat = workspace.view(torch.uint8).view(-1)
-            buffers = {
-                name: flat.narrow(0, offset, size).view(dtype).view(shape)
-                for name, (offset, size, dtype, shape) in layout.items()
-            }
-            self._mla_context_buffer_views[key] = buffers
+        views = self._mla_context_buffer_views
+        if base != self._mla_context_buffer_base:
+            # Views of a replaced workspace would keep its memory alive.
+            views.clear()
+            self._mla_context_buffer_base = base
+        key = (tuple(q.shape), tuple(k.shape), batch_size, int(self.attn.quant_mode))
+        buffers = views.get(key)
+        if buffers is not None:
+            views.move_to_end(key)
+            return buffers
+        layout, _ = self._mla_context_workspace_layout(q, k, batch_size)
+        flat = workspace.view(torch.uint8).view(-1)
+        buffers = {
+            name: flat.narrow(0, offset, size).view(dtype).view(shape)
+            for name, (offset, size, dtype, shape) in layout.items()
+        }
+        views[key] = buffers
+        if len(views) > _MLA_CONTEXT_VIEW_CACHE_ENTRIES:
+            views.popitem(last=False)
         return buffers
 
     def run_mla_context(self, params: FmhaParams) -> None:
@@ -1638,7 +1665,8 @@ class PrimsTSFmha(PhasedFmha):
             lse=lse,
             softmax_scale=softmax_scale,
             output_scale=output_scale,
-            validate=False,
+            validate=os.environ.get(_VALIDATE_MLA_CONTEXT_ENV) == "1"
+            and not torch.cuda.is_current_stream_capturing(),
         )
 
     def run_context(self, params: FmhaParams) -> None:

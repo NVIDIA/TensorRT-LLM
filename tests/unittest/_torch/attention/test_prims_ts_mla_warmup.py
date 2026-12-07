@@ -87,7 +87,7 @@ def _capacities() -> Callable[[int, int], tuple[int, int]]:
     return partial(_capacity_function(), **{name: geometry[name] for name in fields})
 
 
-def _profiles(**overrides: object) -> list[tuple[int, int, str, bool]]:
+def _profiles(**overrides: object) -> list[tuple[int, int, str, bool, bool]]:
     fields = dict(
         max_num_tokens=2048,
         max_seq_len=4608,
@@ -150,7 +150,10 @@ def test_context_profiles_respect_staging_and_cache_modes() -> None:
     limited = _profiles(chunk_size=128, chunk_batch_size=1)
     assert all(kv == 128 for _, kv, mask, _, _ in limited if mask == "dense")
     unchunked = _profiles(chunked_prefill=False)
+    # A causal call over a cached prefix keeps the bottom-right offset form, and
+    # fresh requests of the same model keep the zero-offset form.
     assert (256, 8192, "causal", False, True) in unchunked
+    assert (256, 128, "causal", False, False) in unchunked
     assert all(mask == "causal" and not stats for _, _, mask, stats, _ in unchunked)
     assert _profiles(max_seq_len=1) == [(256, 128, "causal", False, False)]
     with pytest.raises(ValueError, match="positive staging capacity"):
@@ -161,11 +164,6 @@ def test_context_profiles_mark_bottom_right_q_offsets() -> None:
     # Fresh and current-chunk causal calls have Sq == Sk for every request.
     for profiles in (_profiles(), _profiles(cached_context=False)):
         assert not any(offset for _, _, mask, _, offset in profiles if mask == "causal")
-    # A causal call over a cached prefix keeps the bottom-right offset form,
-    # and fresh requests of the same model keep the zero-offset form.
-    unchunked = _profiles(chunked_prefill=False)
-    assert (256, 8192, "causal", False, True) in unchunked
-    assert (256, 128, "causal", False, False) in unchunked
     assert not any(offset for _, _, mask, _, offset in _profiles() if mask == "dense")
 
 

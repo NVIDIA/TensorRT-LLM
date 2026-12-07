@@ -111,6 +111,9 @@ l0_gr100:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_flashinfer[enable_chunked_prefill=True]
   - unittest/_torch/attention/test_fp4_mla.py
   - unittest/_torch/attention/test_fp4_mla_packed.py
+  # PrimTS E4M3 192/128 MLA context: the SM107 route and its adapter.
+  - unittest/_torch/attention/test_prims_ts_attention_backend.py -k "kimi_k3 or mla_context or mla_preprocessing"
+  - unittest/_torch/attention/test_prims_ts_mla_context_geometry.py
   - unittest/_torch/speculative/test_dspark_cute_dsl_attention.py
   - unittest/_torch/speculative/test_dspark_cute_dsl_rmsnorm_rope.py
   # DeepSeek-V4.1 on SM107: query/prefill GEMMs, Top-K routing and packed schedules in CUDA graphs.
