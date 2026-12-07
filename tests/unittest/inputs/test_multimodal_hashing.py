@@ -18,7 +18,7 @@ from blake3 import blake3
 from PIL import Image
 
 from tensorrt_llm.inputs import multimodal_data as md
-from tensorrt_llm.inputs.media_io import _INPUT_MEDIA_IO
+from tensorrt_llm.inputs.media_io import MEDIA_IO_REGISTRY
 from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata, apply_mm_hashes
 from tensorrt_llm.inputs.multimodal_data import AudioData, MultimodalHasher, VideoData
 
@@ -519,7 +519,7 @@ def test_hash_helper_treats_strings_as_text(
         hash_items({"image": tmp_path / "image.png"})
 
 
-def test_image_identity_keeps_source_bytes_and_effective_format(tmp_path):
+def test_image_identity_uses_decoded_pixels_and_effective_format(tmp_path):
     image = Image.new("RGB", (8, 8), color=(1, 2, 3))
     sources = []
     for compression in (0, 9):
@@ -530,11 +530,11 @@ def test_image_identity_keeps_source_bytes_and_effective_format(tmp_path):
     path.write_bytes(sources[0])
     format_keys = []
     for output_format in ("pil", "np", "pt"):
-        loader = _INPUT_MEDIA_IO["image"].create({"format": output_format}, None)
+        loader = MEDIA_IO_REGISTRY["image"].create({"format": output_format}, None)
         items = [loader.load_bytes(data) for data in sources]
         items.append(loader.load_file(str(path)))
         hashes = MultimodalHasher.apply_mm_hashes({"image": items}).hashes["image"]
-        assert hashes[0] != hashes[1] and hashes[0] == hashes[2]
+        assert hashes[0] == hashes[1] == hashes[2]
         format_keys.append(hashes[0])
     assert len(set(format_keys)) == 3
 
@@ -542,16 +542,17 @@ def test_image_identity_keeps_source_bytes_and_effective_format(tmp_path):
 def test_scoped_media_digest_goldens():
     encoded = b"P6\n2 1\n255\n" + bytes(range(6))
     pixels = np.arange(6, dtype=np.uint8).reshape(1, 2, 3)
-    source = bytes.fromhex("ab" * 32)
-    video = VideoData(pixels[None], {"frames_indices": [0], "fps": 2.0})
+    metadata = {"frames_indices": [0], "fps": 2.0}
     media = {
-        "image": [encoded, _INPUT_MEDIA_IO["image"](format="pil").load_bytes(encoded), pixels],
-        "video": [video, md._DecodedMedia(video, source, ())],
+        "image": [encoded, pixels],
+        "video": [
+            VideoData(pixels[None], metadata),
+            VideoData(pixels[None], metadata, raw_bytes_hash="ab" * 32),
+        ],
     }
     assert MultimodalHasher.apply_mm_hashes(media, settings_digest=bytes(range(32))).hashes == {
         "image": [
             "94148b292bb2eb2873ffe281873968cd5daa0b550d6639ceba19ddf72b8e9a4d",
-            "ec66ceac6b11c359bb8e1a3dd321bf1061546860b2083f9b26bea41a373ec955",
             "dabd863ee8f18002ba3ee141bdcb8500f8712e0911491e8c32327acf8c035db7",
         ],
         "video": [

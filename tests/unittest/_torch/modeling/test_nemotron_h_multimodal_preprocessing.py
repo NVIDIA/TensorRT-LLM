@@ -2420,6 +2420,26 @@ class TestNemotronEpdEvs:
             count + 2 for item in counts for count in item
         ]
 
+    def test_handoff_takes_a_served_video(self, tmp_path) -> None:
+        import cv2
+
+        from tensorrt_llm.serve.chat_utils import _make_media_io
+
+        path = tmp_path / "clip.mp4"
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 30, (32, 32))
+        for i in range(3):
+            writer.write(np.full((32, 32, 3), 40 * i, dtype=np.uint8))
+        writer.release()
+        # The E->P prefill worker gets the video as the trtllm-serve loader returns it.
+        video = _make_media_io("video", None, None).load_bytes(path.read_bytes())
+        processor = self._processor([[2, 1]])
+        _, params = processor.build_disagg_prefill_multimodal_inputs(
+            {"prompt_token_ids": [101, 600, 102], "multi_modal_data": {"video": [video]}},
+            [{"tensor_size": [3, 2], "metadata": {"retained_token_counts": [2, 1]}}],
+            mm_hashes=[[0] * 8],
+        )
+        assert params.multimodal_input.multimodal_run_lengths == [4, 3]
+
     @pytest.mark.parametrize("item_counts", [None, [3], [-1, 4], [2, 2], [True, 2], [1.0, 2]])
     def test_handoff_rejects_invalid_retained_counts(
         self, item_counts: list[int | float] | None

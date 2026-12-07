@@ -51,7 +51,6 @@ from tensorrt_llm.inputs.multimodal_data import (
     MediaModality,
     MultimodalHasher,
     VideoData,
-    _DecodedMedia,
 )
 from tensorrt_llm.logger import logger
 from tensorrt_llm.metrics.perf_utils import (
@@ -1798,8 +1797,6 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
                 merged.pop("num_frames", None)
         return merged
 
-    _hash_source = True
-
     def load_bytes(self, data: bytes) -> VideoData:
         _check_media_size(len(data), _MAX_RESPONSE_BYTES)
         # In-memory fast path when cv2 has a stream-buffered backend; spill
@@ -1807,7 +1804,7 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
         # is unlinked on context exit; the inode survives until cv2 closes
         # its own fd (Linux semantics), so the decode inside the `with`
         # block reads safely.
-        raw_bytes_hash = MultimodalHasher.source_digest(data).hex() if self._hash_source else None
+        raw_bytes_hash = MultimodalHasher.source_digest(data).hex()
         cv2_backend = _select_cv2_stream_buffered_backend()
         if cv2_backend is not None:
             return _load_video_by_cv2(
@@ -1838,54 +1835,10 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
             )
 
 
-class _VideoDecoder(VideoMediaIO):
-    """Decode request bytes whose identity is managed by the input loader."""
-
-    _hash_source = False
-
-
-class _InputMediaIO(BaseMediaIO[_DecodedMedia]):
-    """Decode a request item and retain the bytes' identity on the same worker."""
-
-    _decoder_type: ClassVar[type[ImageMediaIO | AudioMediaIO | VideoMediaIO]]
-
-    def __init__(self, **kwargs) -> None:
-        self.decoder = self._decoder_type(**kwargs)
-
-    def load_bytes(self, data: bytes) -> _DecodedMedia:
-        return _DecodedMedia.from_bytes(self.decoder.load_bytes(data), data)
-
-    def _load_allowed_local_file(self, url: str) -> _DecodedMedia:
-        return self.load_bytes(read_allowed_local_media(url))
-
-
-class _InputImageMediaIO(_InputMediaIO):
-    _decoder_type = ImageMediaIO
-    _modality = ImageMediaIO._modality
-    _data_uri_mime_prefix = ImageMediaIO._data_uri_mime_prefix
-
-
-class _InputVideoMediaIO(_InputMediaIO):
-    _decoder_type = _VideoDecoder
-    _modality = VideoMediaIO._modality
-    _data_uri_mime_prefix = VideoMediaIO._data_uri_mime_prefix
-    merge_kwargs = VideoMediaIO.merge_kwargs
-
-
-class _InputAudioMediaIO(_InputMediaIO):
-    _decoder_type = AudioMediaIO
-    _modality = AudioMediaIO._modality
-    _data_uri_mime_prefix = AudioMediaIO._data_uri_mime_prefix
-
-
 MEDIA_IO_REGISTRY: Mapping[MediaModality, Type[BaseMediaIO]] = MappingProxyType(
     {
         "image": ImageMediaIO,
         "video": VideoMediaIO,
         "audio": AudioMediaIO,
     }
-)
-
-_INPUT_MEDIA_IO = MappingProxyType(
-    {"image": _InputImageMediaIO, "video": _InputVideoMediaIO, "audio": _InputAudioMediaIO}
 )

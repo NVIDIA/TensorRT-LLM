@@ -151,32 +151,27 @@ class MultimodalHasher:
         yield from cls._iter_serialized_item((audio.samples, audio.sample_rate))
 
     @classmethod
-    def _video_chunks(
-        cls, video: "VideoData", source_hash: str | None
-    ) -> Iterator[_Chunk | BaseModalityData]:
+    def _video_chunks(cls, video: "VideoData") -> Iterator[_Chunk | BaseModalityData]:
         yield b"<video>"
         yield from cls._iter_serialized_item(
             {k: video.metadata[k] for k in _VIDEO_HASH_METADATA_FIELDS if k in video.metadata}
         )
         # The source digest and the sampling metadata identify the decoded frames.
-        source_hash = source_hash or video.raw_bytes_hash
-        if source_hash is None:
+        if video.raw_bytes_hash is None:
             for frame in video.frames:
                 yield b"<frame>"
                 yield from cls._iter_serialized_item(frame)
         else:
             yield b"<raw_bytes>"
-            yield source_hash.encode("utf-8")
+            yield video.raw_bytes_hash.encode("utf-8")
         if video.audio is not None:
             yield from cls._modality_chunks(video.audio)
 
     @classmethod
-    def _modality_chunks(
-        cls, item: "BaseModalityData", video_source: str | None = None
-    ) -> Iterator[_Chunk | BaseModalityData]:
+    def _modality_chunks(cls, item: "BaseModalityData") -> Iterator[_Chunk | BaseModalityData]:
         implementation = getattr(item.update_hash, "__func__", None)
         if isinstance(item, VideoData) and implementation is VideoData.update_hash:
-            yield from cls._video_chunks(item, video_source)
+            yield from cls._video_chunks(item)
         elif isinstance(item, AudioData) and implementation is AudioData.update_hash:
             yield from cls._audio_chunks(item)
         else:
@@ -191,21 +186,12 @@ class MultimodalHasher:
             yield b"<settings>"
             yield from cls._iter_serialized_item(scope)
             yield from cls._iter_serialized_item(modality)
-        video_source = None
-        if isinstance(item, _DecodedMedia):
-            if isinstance(item.value, VideoData):
-                video_source = item.source_digest.hex()
-                item = item.value
-            else:
-                yield b"<decoder>"
-                yield from cls._iter_serialized_item(item.decoder_settings)
-                item = item.source_digest
         if uuid is not None:
             yield b"<uuid-v2>"
             yield from cls._iter_serialized_item(uuid)
         yield cls._HASH_SCHEME_TAG
         if isinstance(item, BaseModalityData):
-            yield from cls._modality_chunks(item, video_source)
+            yield from cls._modality_chunks(item)
         else:
             yield from cls._iter_serialized_item(item)
 
@@ -458,7 +444,7 @@ class MultimodalHasher:
                 if isinstance(item, VideoData):
                     item = item.frames
                 frames = item if modality == "video" and isinstance(item, (list, tuple)) else [item]
-                formats = [_DecodedMedia.format(frame) for frame in frames]
+                formats = [_media_format(frame) for frame in frames]
                 if len(items) > 1:
                     for frame, fmt in zip(frames, formats):
                         # HF infers channels first when the leading image dimension is 1 or 3.
@@ -609,33 +595,16 @@ class MultimodalHasher:
 serialize_item = MultimodalHasher.serialize_item
 
 
-@dataclass(frozen=True)
-class _DecodedMedia:
-    """Private loader result consumed before model preprocessing."""
-
-    value: Any
-    source_digest: bytes
-    decoder_settings: tuple[str, ...]
-
-    @staticmethod
-    def format(value: Any) -> tuple[str, ...]:
-        if isinstance(value, Image.Image):
-            return ("pil", value.mode, "base" if type(value) is Image.Image else "plugin")
-        if isinstance(value, torch.Tensor):
-            return ("pt", str(value.dtype), value.device.type)
-        if isinstance(value, np.ndarray):
-            return ("np", value.dtype.str)
-        if isinstance(value, bytes):
-            return ("bytes",)
-        return ("audio",)
-
-    @classmethod
-    def from_bytes(cls, value: Any, source: bytes) -> "_DecodedMedia":
-        digest = MultimodalHasher.source_digest(source)
-        if isinstance(value, VideoData):
-            value.raw_bytes_hash = digest.hex()
-            return cls(value, digest, ())
-        return cls(value, digest, cls.format(value))
+def _media_format(value: Any) -> tuple[str, ...]:
+    if isinstance(value, Image.Image):
+        return ("pil", value.mode, "base" if type(value) is Image.Image else "plugin")
+    if isinstance(value, torch.Tensor):
+        return ("pt", str(value.dtype), value.device.type)
+    if isinstance(value, np.ndarray):
+        return ("np", value.dtype.str)
+    if isinstance(value, bytes):
+        return ("bytes",)
+    return ("audio",)
 
 
 class BaseModalityData:
@@ -697,4 +666,4 @@ class VideoData(BaseModalityData):
             raise TypeError("metadata must be a dictionary")
 
     def update_hash(self, hasher: ContentHasher) -> None:
-        MultimodalHasher._update_chunks(hasher, MultimodalHasher._video_chunks(self, None))
+        MultimodalHasher._update_chunks(hasher, MultimodalHasher._video_chunks(self))

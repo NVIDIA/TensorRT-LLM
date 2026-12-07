@@ -417,7 +417,7 @@ async def test_audio_text_prompt_survives_preparation_without_placeholders(
     assert responses[-1].HasField("finished")
     inputs = llm.generate_kwargs["inputs"]
     assert inputs["prompt"] == prompt
-    samples, rate = inputs["multi_modal_data"]["audio"][0].value
+    samples, rate = inputs["multi_modal_data"]["audio"][0]
     assert samples.shape == (32,) and rate == 16000
     assert inference.active_request_count() == 0
 
@@ -489,7 +489,7 @@ async def test_prompt_validation_token_ids_are_reused_only_on_compatible_paths(
         async def async_load_bytes(self, data):
             return np.zeros((1, 1, 3), dtype=np.uint8)
 
-    monkeypatch.setattr(request_mapping, "_InputImageMediaIO", ImageIo)
+    monkeypatch.setattr(request_mapping, "ImageMediaIO", ImageIo)
     request = generation_pb2.GenerateRequest(
         request_id="reuse-validation",
         model="image-model",
@@ -725,7 +725,7 @@ async def test_audio_request_uses_one_shared_budget_without_double_charging(
     )
     request = generation_pb2.GenerateRequest(prompt="transcribe", media=[item])
     mapped = await request_mapping._input_from_request(request, image_video_audio_llm)
-    assert mapped["multi_modal_data"]["audio"][0].value[0].nbytes == 256
+    assert mapped["multi_modal_data"]["audio"][0][0].nbytes == 256
     request.media.append(item)
     with pytest.raises(ValueError, match="decoded media exceeds"):
         await request_mapping._input_from_request(request, image_video_audio_llm)
@@ -1367,7 +1367,7 @@ async def test_image_sources_preserve_order_and_uuid(image_llm, monkeypatch):
         async def async_load_bytes(self, data):
             return f"decoded-bytes:{data.decode()}"
 
-    monkeypatch.setattr(request_mapping, "_InputImageMediaIO", _ImageIo)
+    monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
     _ignore_synthetic_decoded_size(monkeypatch)
     request = generation_pb2.GenerateRequest(
         prompt="<image_1><image_2><image_3> describe",
@@ -1445,9 +1445,9 @@ async def test_media_sources_preserve_global_order(image_video_audio_llm, monkey
             audio_sources.append(source)
             return np.zeros(8, dtype=np.float32), 16000
 
-    monkeypatch.setattr(request_mapping, "_InputImageMediaIO", _ImageIo)
-    monkeypatch.setattr(request_mapping, "_InputVideoMediaIO", _VideoIo)
-    monkeypatch.setattr(request_mapping, "_InputAudioMediaIO", _AudioIo)
+    monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
+    monkeypatch.setattr(request_mapping, "VideoMediaIO", _VideoIo)
+    monkeypatch.setattr(request_mapping, "AudioMediaIO", _AudioIo)
     request = generation_pb2.GenerateRequest(
         prompt="mixed media",
         media=[
@@ -1535,7 +1535,7 @@ async def test_request_validation_precedes_media_loading(
         def create(cls, defaults, runtime):
             raise AssertionError("media loading must not start for an invalid request")
 
-    monkeypatch.setattr(request_mapping, "_InputImageMediaIO", _ImageIo)
+    monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
     request = generation_pb2.GenerateRequest(
         request_id=f"invalid-{invalid_case}",
         model="image-model",
@@ -1613,7 +1613,7 @@ async def test_all_media_descriptions_are_validated_before_loading(image_llm, mo
         def create(cls, defaults, runtime):
             raise AssertionError("media loading must not start before every item is valid")
 
-    monkeypatch.setattr(request_mapping, "_InputImageMediaIO", _ImageIo)
+    monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
     request = generation_pb2.GenerateRequest(
         prompt="images",
         media=[
@@ -1673,7 +1673,7 @@ async def test_image_loading_has_a_bounded_concurrency(image_llm, monkeypatch):
             finally:
                 type(self).active -= 1
 
-    monkeypatch.setattr(request_mapping, "_InputImageMediaIO", _ImageIo)
+    monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
     _ignore_synthetic_decoded_size(monkeypatch)
     request = generation_pb2.GenerateRequest(
         prompt="images",
@@ -1716,7 +1716,7 @@ async def test_image_loading_cancels_siblings_after_a_failure(image_llm, monkeyp
             await slow_started.wait()
             raise ValueError("decode failed")
 
-    monkeypatch.setattr(request_mapping, "_InputImageMediaIO", _ImageIo)
+    monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
     request = generation_pb2.GenerateRequest(
         prompt="images",
         media=[
@@ -1742,7 +1742,7 @@ async def test_image_count_is_bounded_before_decoding(image_llm, monkeypatch):
         def create(cls, defaults, runtime):
             raise AssertionError("the media-count guard must run before decoder creation")
 
-    monkeypatch.setattr(request_mapping, "_InputImageMediaIO", _ImageIo)
+    monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
     request = generation_pb2.GenerateRequest(
         prompt="too many images",
         media=[
@@ -1787,7 +1787,7 @@ async def test_total_decoded_image_bytes_are_bounded(image_llm, monkeypatch):
         async def async_load_bytes(self, data):
             return np.zeros((2, 2, 3), dtype=np.uint8)
 
-    monkeypatch.setattr(request_mapping, "_InputImageMediaIO", _ImageIo)
+    monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
     monkeypatch.setattr(request_mapping, "_MAX_TOTAL_DECODED_MEDIA_BYTES", 20)
     request = generation_pb2.GenerateRequest(
         prompt="images",
@@ -1824,7 +1824,7 @@ async def test_concurrent_video_loads_share_budget_before_allocation(image_video
             finally:
                 reservation.release()
 
-    monkeypatch.setattr(request_mapping, "_InputVideoMediaIO", _VideoIo)
+    monkeypatch.setattr(request_mapping, "VideoMediaIO", _VideoIo)
     monkeypatch.setattr(request_mapping, "_MAX_TOTAL_DECODED_MEDIA_BYTES", 20)
     request = generation_pb2.GenerateRequest(
         prompt="videos",
@@ -1855,7 +1855,7 @@ async def test_image_mapping_supports_token_ids(image_llm, monkeypatch):
         async def async_load_bytes(self, data):
             return "decoded"
 
-    monkeypatch.setattr(request_mapping, "_InputImageMediaIO", _ImageIo)
+    monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
     _ignore_synthetic_decoded_size(monkeypatch)
     request = generation_pb2.GenerateRequest(
         token_ids=generation_pb2.TokenIds(ids=[10, 20]),
@@ -1890,7 +1890,7 @@ async def test_generate_submits_image_and_reports_expanded_prompt_usage(image_ll
         async def async_load_bytes(self, data):
             return "decoded"
 
-    monkeypatch.setattr(request_mapping, "_InputImageMediaIO", _ImageIo)
+    monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
     _ignore_synthetic_decoded_size(monkeypatch)
     servicer = OpenEngineInferenceServicer(llm, model="image-model")
     request = generation_pb2.GenerateRequest(
@@ -1967,7 +1967,7 @@ async def test_placeholder_mismatch_does_not_poison_hashing(
         processor.multimodal_hashing_supported = True
         return inputs
 
-    monkeypatch.setattr(request_mapping, "_InputImageMediaIO", _ImageIo)
+    monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
     monkeypatch.setattr(llm, "preprocess", preprocess)
     servicer = OpenEngineInferenceServicer(llm, model="image-model")
     request = generation_pb2.GenerateRequest(
@@ -2075,8 +2075,8 @@ async def test_media_preprocessing_is_offloaded_and_abort_aware(
         submitted.append(kwargs["inputs"])
         return llm.result_handle
 
-    monkeypatch.setattr(request_mapping, "_InputImageMediaIO", _ImageIo)
-    monkeypatch.setattr(request_mapping, "_InputVideoMediaIO", _ImageIo)
+    monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
+    monkeypatch.setattr(request_mapping, "VideoMediaIO", _ImageIo)
     monkeypatch.setattr(llm, "preprocess", preprocess)
     monkeypatch.setattr(llm, "generate_async", generate_async)
     # Pools must close during the call phase, before pytest-threadleak's snapshot.
@@ -2198,7 +2198,7 @@ async def test_preprocessing_errors_are_classified(image_llm, monkeypatch, error
     def preprocess(*args):
         raise error
 
-    monkeypatch.setattr(request_mapping, "_InputImageMediaIO", _ImageIo)
+    monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
     monkeypatch.setattr(llm, "preprocess", preprocess)
     outcomes = []
     metrics = SimpleNamespace(record_outcome=lambda *args: outcomes.append(args))
@@ -2255,7 +2255,7 @@ async def test_duplicate_request_id_is_reserved_while_media_loads(image_llm, mon
                 load_cancelled.set()
                 raise
 
-    monkeypatch.setattr(request_mapping, "_InputImageMediaIO", _ImageIo)
+    monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
     servicer = OpenEngineInferenceServicer(llm, model="image-model")
     request = generation_pb2.GenerateRequest(
         request_id="duplicate-image-request",
@@ -2325,7 +2325,7 @@ async def test_media_loading_stops_for_coordinator_abort_or_rpc_cancellation(
                 load_cancelled.set()
                 raise
 
-    monkeypatch.setattr(request_mapping, "_InputImageMediaIO", _ImageIo)
+    monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
     frontend = _Frontend()
     servicer = OpenEngineInferenceServicer(llm, model="image-model", frontend=frontend)
     request = generation_pb2.GenerateRequest(
@@ -2393,7 +2393,7 @@ async def test_coordinator_abort_before_reservation_binding_prevents_media_loadi
         async def async_load_bytes(self, data):
             return np.zeros((1, 1, 3), dtype=np.uint8)
 
-    monkeypatch.setattr(request_mapping, "_InputImageMediaIO", _ImageIo)
+    monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
     frontend = _Frontend(abort_before_bind=True)
     servicer = OpenEngineInferenceServicer(llm, model="image-model", frontend=frontend)
     request = generation_pb2.GenerateRequest(
@@ -2495,7 +2495,7 @@ async def test_generate_maps_transient_media_fetch_to_failed_precondition(
         async def async_load(self, source):
             raise MediaFetchError(message)
 
-    monkeypatch.setattr(request_mapping, "_InputImageMediaIO", _ImageIo)
+    monkeypatch.setattr(request_mapping, "ImageMediaIO", _ImageIo)
     servicer = OpenEngineInferenceServicer(llm, model="image-model")
     context = FakeServicerContext()
     request = generation_pb2.GenerateRequest(
@@ -2656,7 +2656,7 @@ async def test_image_e_pd_over_grpc_uses_encoder_cache_without_downstream_fetch(
             calls.append(data)
             return np.zeros((1, 1, 3), dtype=np.uint8)
 
-    monkeypatch.setattr(request_mapping, "_InputImageMediaIO", ImageIo)
+    monkeypatch.setattr(request_mapping, "ImageMediaIO", ImageIo)
     received = []
     prepared_state = {}
     restored_state = []
@@ -2987,7 +2987,7 @@ async def test_openengine_generate_accepts_kimi_media_pad_token_ids(monkeypatch)
 
     monkeypatch.setattr(
         request_mapping,
-        "_InputImageMediaIO",
+        "ImageMediaIO",
         SimpleNamespace(
             create=lambda *_a: SimpleNamespace(async_load_bytes=lambda d: load_img(None, d))
         ),

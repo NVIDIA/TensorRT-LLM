@@ -24,7 +24,7 @@ from typing_extensions import Required
 from tensorrt_llm.inputs import (ContentFormat, ConversationMessage,
                                  MultimodalData, MultimodalDataTracker,
                                  async_load_base64_tensor)
-from tensorrt_llm.inputs.media_io import (_INPUT_MEDIA_IO, BaseMediaIO,
+from tensorrt_llm.inputs.media_io import (MEDIA_IO_REGISTRY, BaseMediaIO,
                                           is_local_media_url)
 from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
@@ -219,10 +219,10 @@ def _make_media_io(
     server_kwargs = (server_config.media_io_kwargs
                      if server_config else None) or {}
     request_kwargs = request_kwargs or {}
-    media_io_cls = _INPUT_MEDIA_IO.get(modality)
+    media_io_cls = MEDIA_IO_REGISTRY.get(modality)
     if media_io_cls is None:
         raise ValueError(f"Unsupported modality {modality!r}. "
-                         f"Registered modalities: {list(_INPUT_MEDIA_IO)}")
+                         f"Registered modalities: {list(MEDIA_IO_REGISTRY)}")
     return media_io_cls.create(
         server_kwargs.get(modality),
         request_kwargs.get(modality),

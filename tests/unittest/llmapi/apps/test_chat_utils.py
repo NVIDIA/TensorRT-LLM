@@ -11,14 +11,8 @@ import pytest
 import torch
 
 from tensorrt_llm.inputs import MultimodalDataTracker
-from tensorrt_llm.inputs.media_io import (
-    _INPUT_MEDIA_IO,
-    BaseMediaIO,
-    VideoMediaIO,
-    _InputVideoMediaIO,
-)
+from tensorrt_llm.inputs.media_io import AudioMediaIO
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
-from tensorrt_llm.inputs.multimodal_data import _DecodedMedia
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
 from tensorrt_llm.inputs.utils import retrieve_multimodal_placeholder
 from tensorrt_llm.serve import chat_utils as _chat_utils
@@ -748,20 +742,14 @@ class TestParseChatMessageContentPart:
             torch.testing.assert_close(item["mm_embeddings"], embeds)
 
 
-def _video_decoder(media_io: BaseMediaIO) -> VideoMediaIO:
-    assert isinstance(media_io, _InputVideoMediaIO)
-    assert isinstance(media_io.decoder, VideoMediaIO)
-    return media_io.decoder
-
-
 class TestMakeMediaIo:
     """_make_media_io constructs correctly-configured MediaIO instances."""
 
     def test_server_only_used_when_request_absent(self):
         server = MultimodalServerConfig(media_io_kwargs={"video": {"num_frames": 8, "fps": 1}})
-        decoder = _video_decoder(_make_media_io("video", server, None))
-        assert decoder._num_frames == 8
-        assert decoder._fps == 1
+        io = _make_media_io("video", server, None)
+        assert io._num_frames == 8
+        assert io._fps == 1
 
     @pytest.mark.parametrize(
         ("flags", "key"),
@@ -785,16 +773,16 @@ class TestMakeMediaIo:
 
     def test_other_modalities_fall_back_to_server(self):
         server = MultimodalServerConfig(media_io_kwargs={"video": {"fps": 4}})
-        decoder = _video_decoder(_make_media_io("video", server, {"audio": {}}))
-        assert decoder._fps == 4
+        io = _make_media_io("video", server, {"audio": {}})
+        assert io._fps == 4
 
     def test_video_num_frames_override_drops_server_fps(self):
         """Overriding only `num_frames` drops the server's `fps` so the loader's built-in is used."""
         server = MultimodalServerConfig(media_io_kwargs={"video": {"num_frames": 8, "fps": 1}})
         request = {"video": {"num_frames": 32}}
-        decoder = _video_decoder(_make_media_io("video", server, request))
-        assert decoder._num_frames == 32
-        assert decoder._fps == 30  # default, not the server's overridden value
+        io = _make_media_io("video", server, request)
+        assert io._num_frames == 32
+        assert io._fps == 30  # default, not the server's overridden value
 
 
 class TestMediaIoKwargsLoaderForwarding:
@@ -831,9 +819,8 @@ class TestMediaIoKwargsLoaderForwarding:
             parse_chat_message_content_part(part, tracker)["data"].close()
 
         assert len(captured) == 1
-        decoder = _video_decoder(captured[0])
-        assert decoder._num_frames == 4
-        assert decoder._extract_audio is True
+        assert captured[0]._num_frames == 4
+        assert captured[0]._extract_audio is True
 
     @pytest.mark.asyncio
     async def test_input_audio_synthesizes_data_url(self, mm_tracker_factory):
@@ -846,9 +833,7 @@ class TestMediaIoKwargsLoaderForwarding:
             "type": "input_audio",
             "input_audio": {"data": "AAAA", "format": "wav"},
         }
-        with patch.object(
-            _INPUT_MEDIA_IO["audio"], "async_load", new_callable=AsyncMock
-        ) as mock_load:
+        with patch.object(AudioMediaIO, "async_load", new_callable=AsyncMock) as mock_load:
             result = parse_chat_message_content_part(part, tracker)
             await result["data"]
         mock_load.assert_called_once_with("data:audio/wav;base64,AAAA")
@@ -971,8 +956,7 @@ class TestRequestLocalMediaPaths:
     async def _load(url, kind="image_url"):
         tracker = MultimodalDataTracker(model_type="dummy")
         part = {"type": kind, kind: {"url": url}}
-        item = await parse_chat_message_content_part(part, tracker)["data"]
-        return item.value if isinstance(item, _DecodedMedia) else item
+        return await parse_chat_message_content_part(part, tracker)["data"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("form", ["file_uri", "bare_path"])
@@ -1055,9 +1039,8 @@ class TestRequestLocalMediaPaths:
     @pytest.mark.asyncio
     async def test_remote_url_not_checked_as_local(self, monkeypatch):
         monkeypatch.delenv(self._ENV, raising=False)
-        with patch.object(
-            _INPUT_MEDIA_IO["image"],
-            "async_load",
+        with patch(
+            "tensorrt_llm.inputs.media_io.ImageMediaIO.async_load",
             new_callable=AsyncMock,
             return_value="loaded",
         ) as load:
@@ -1087,6 +1070,26 @@ class TestRequestLocalMediaPaths:
         samples, sample_rate = await self._load(str(path), kind="audio_url")
         assert sample_rate == 16000
         assert len(samples) == 160
+
+    @pytest.mark.asyncio
+    async def test_video_loaded_inside_allowed_directory(self, monkeypatch, media_dirs):
+        import cv2
+        import numpy as np
+        from blake3 import blake3
+
+        from tensorrt_llm.inputs.multimodal_data import VideoData
+
+        allowed, _ = media_dirs
+        monkeypatch.setenv(self._ENV, str(allowed))
+        path = allowed / "clip.mp4"
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 30, (8, 8))
+        for _ in range(2):
+            writer.write(np.zeros((8, 8, 3), dtype=np.uint8))
+        writer.release()
+        video = await self._load(str(path), kind="video_url")
+        # Processors and handoff builders get a VideoData keyed by its source bytes.
+        assert isinstance(video, VideoData)
+        assert video.raw_bytes_hash == blake3(path.read_bytes()).hexdigest()
 
     @pytest.mark.asyncio
     async def test_symlink_inside_allowed_directory_loaded(self, monkeypatch, media_dirs):
