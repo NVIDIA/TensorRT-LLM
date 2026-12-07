@@ -650,6 +650,16 @@ class K31KdaLayer(nn.Module):
             self.layer_idx_str = register_kda_layer(extra_attrs, self, layer_idx)
             self.register_to_config = True
 
+    def validate_breakable_cuda_graph(self) -> None:
+        """Check, before the breakable CUDA graph captures, what its KDA core break needs (ModelEngine calls it on
+        every registered KDA layer). The constructor admits only the layer shape the break runs, so the fused decode
+        weights of ``finalize_decode_weights`` are what remains."""
+        if self._qkvg_proj_weight is None or self._bfa_proj_weight is None:
+            raise ValueError(
+                "the Kimi K3.1 KDA layer's breakable CUDA graph needs its fused decode weights "
+                "(finalize_decode_weights, after the weight load)"
+            )
+
     # ---------------------------------------------------------------------------------------------------------------
     # Weights
     # ---------------------------------------------------------------------------------------------------------------

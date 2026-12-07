@@ -1329,6 +1329,8 @@ class DecoderInputPreparer:
         """
         set_per_request_prefill_cuda_graph_flag(False)
         self.moe_graph_padding = None
+        if spec_metadata is not None:
+            spec_metadata.is_warmup = is_dummy
         # A cp_type takes effect only with context parallelism on.
         if "cp_type" in self.mapping.cp_config and self.mapping.cp_size > 1:
             cp_type = self.mapping.cp_config["cp_type"]

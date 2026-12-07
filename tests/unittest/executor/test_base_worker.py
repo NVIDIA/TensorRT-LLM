@@ -46,6 +46,7 @@ from tensorrt_llm.executor.result import GenerationResult
 from tensorrt_llm.executor.rpc_proxy_mixin import RpcExecutorMixin
 from tensorrt_llm.executor.utils import (ErrorResponse, RequestError,
                                          context_length_exceeded_message)
+from tensorrt_llm.executor.worker import GenerationExecutorWorker
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.sampling_params import LogprobParams, SamplingParams
@@ -83,6 +84,36 @@ def test_response_metrics_are_deserialized_only_when_requested(
     else:
         assert wrapped.request_perf_metrics is metrics
         deserialize.assert_called_once_with()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("collective", [False, True])
+def test_shutdown_stops_response_thread_with_admission_closed(collective):
+    """Checkpoint admission does not control ownership of the response thread."""
+    worker = object.__new__(GenerationExecutorWorker)
+    worker.doing_shutdown = False
+    worker.rpc_server = None
+    worker.llm_args = SimpleNamespace(backend="pytorch")
+    worker.engine = MagicMock()
+    worker.engine.can_enqueue_requests.return_value = False
+    worker.await_response_thread = MagicMock()
+    worker.await_response_thread.is_alive.return_value = True
+    worker._handle_background_error = MagicMock()
+    thread = worker.await_response_thread
+    engine = worker.engine
+    with (
+            patch("tensorrt_llm.executor.worker.uses_collective_shutdown",
+                  return_value=collective),
+            patch("tensorrt_llm.executor.worker.mpi_comm") as comm,
+            patch("torch.distributed.is_initialized", return_value=False),
+            patch("torch.cuda.empty_cache"),
+    ):
+        comm.return_value.allgather.side_effect = lambda value: [value]
+        worker.shutdown()
+    thread.stop.assert_called_once()
+    thread.join.assert_called_once()
+    engine.shutdown.assert_called_once()
+    assert worker.engine is None
 
 
 @pytest.mark.cpu_only
@@ -970,6 +1001,51 @@ def test_submit_cleans_up_failed_enqueue(
         assert worker._client_id_to_request_id == {7: 70, 8: 80}
 
 
+@pytest.mark.cpu_only
+def test_submit_rejection_reaches_postproc_worker() -> None:
+    """The error of a request its submit rejected takes the request's postproc lane.
+
+    The rejection leaves no result behind, and with postproc workers but no
+    direct result route the postproc workers are the error's only way to the
+    proxy; they pass an ErrorResponse through without request parameters.
+    """
+    request = GenerationRequest(prompt_token_ids=[10, 11],
+                                sampling_params=SamplingParams(max_tokens=8))
+    request.set_id(7)
+    worker = MagicMock(
+        rank=0,
+        _results={},
+        _client_id_to_request_id={},
+        frontend_result_queues=None,
+        result_queue=None,
+        postproc_config=SimpleNamespace(num_postprocess_workers=2))
+    worker._handle_background_error = MethodType(lambda self: None, worker)
+    worker._get_logprob_params.return_value = None
+    worker._enqueue_request.side_effect = RequestError(
+        context_length_exceeded_message(max_context_length=131072,
+                                        num_prompt_tokens=131263))
+    with pytest.raises(RequestError) as exc_info:
+        BaseWorker.submit(worker, request)
+    assert worker._results == {}
+
+    # What worker_main queues for the rejected request.
+    error = ErrorResponse(request.id, exc_info.value, request.id)
+    postproc_batches = [[], []]
+    rsp_batch = []
+    base_worker._send_rsp(worker,
+                          error,
+                          postproc_batches=postproc_batches,
+                          rsp_batch=rsp_batch)
+
+    assert postproc_batches[0] == []
+    assert rsp_batch == []
+    (inp, ) = postproc_batches[1]
+    assert inp.rsp is error
+    assert inp.sampling_params is None
+    assert inp.postproc_params is None
+    assert inp.disaggregated_params is None
+
+
 def _load_ray_executor(monkeypatch: pytest.MonkeyPatch) -> type:
     """Load the real Ray executor with cluster-only imports stubbed."""
     importlib.import_module("tensorrt_llm.executor.ray.utils")
@@ -1168,12 +1244,14 @@ def test_worker_enqueues_serializable_python_input_envelope(
         arrival_time=123.0,
     ).set_id(11)
 
+    request._checkpoint_validation_token = "private-probe" if simple else None
     assert worker._enqueue_request(request) == 42
     assert len(captured) == 1
     envelope = captured[0]
     assert isinstance(envelope, ExecutorRequest)
     assert not hasattr(envelope.request, "py_logprobs_mode")
     restored = pickle.loads(pickle.dumps(envelope))
+    assert restored.py_checkpoint_validation_token == request._checkpoint_validation_token
     parent = executor_request_to_llm_request(42, restored, [43, 44], False)
     for translated in (parent, *parent.child_requests):
         assert translated.py_client_id == 11

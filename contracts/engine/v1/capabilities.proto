@@ -1,0 +1,682 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// trtllm.engine.v1: typed capability declarations.
+//
+// The host core builds the capability snapshot it publishes from what the engine adapter declares.
+// Most items are the intersection of "declared by the adapter" and "supported by the host core"; the
+// host also adds items (Capabilities.mm.media_sources gains BLOB and Capabilities.tensor.deliveries
+// gains BLOB_FETCH / SHM) and fills or rewrites host-owned items (Capabilities.disagg.instance_id,
+// integrity, and the issued rendezvous[] tickets). The snapshot is sent in SessionAccepted, returned by
+// ControlService.GetInfo, and resent in SessionNotice(CAPABILITIES_CHANGED) when static capabilities
+// change.
+//
+// Presence semantics:
+//   * capability sub-message absent = the (older) host does not know this group or parameter;
+//   * capability sub-message present with ParamDomain.kind = UNSUPPORTED (or a bool set to false) =
+//     explicitly unsupported;
+//   * in both cases the frontend must not send the corresponding request field; the host rejects an
+//     undeclared field or an out-of-range value per row with UNSUPPORTED.
+
+syntax = "proto3";
+
+package trtllm.engine.v1;
+
+import "engine/v1/common.proto";
+import "engine/v1/disagg.proto";
+import "engine/v1/request.proto";
+
+// ============================================================================
+// Parameter domain building blocks
+// ============================================================================
+
+// Kind of a parameter's accepted value domain.
+enum ParamDomainKind {
+  // Unset / explicitly unsupported: the field cannot be used; a request that sets it is rejected per
+  // row with UNSUPPORTED.
+  PARAM_DOMAIN_KIND_UNSUPPORTED = 0;
+  // Any valid value within the field's protocol-defined range.
+  PARAM_DOMAIN_KIND_ANY = 1;
+  // The closed interval [min_value, max_value] (min_exclusive / max_exclusive can make a bound open).
+  PARAM_DOMAIN_KIND_RANGE = 2;
+  // Only the discrete set values[]. For example TensorRT-LLM declares beam_width = VALUES{max_beam_width},
+  // and one-model speculative decoding accepts only VALUES{0} for some parameters.
+  PARAM_DOMAIN_KIND_VALUES = 3;
+  // Only values equivalent to not setting the field (for example an engine whose penalties accept only
+  // 1.0 / 0.0). The allowed no-effect values are listed in default_value (or values[]) so the frontend
+  // can check them exactly.
+  PARAM_DOMAIN_KIND_NO_EFFECT_ONLY = 4;
+}
+
+// Typed value domain of a float parameter.
+message FloatParamDomain {
+  ParamDomainKind kind = 1;
+  // Lower / upper bound when kind = RANGE; unset = no extra narrowing on that side (only the field's own
+  // definition applies).
+  optional float min_value = 2;
+  optional float max_value = 3;
+  // true = strictly greater than min_value (for example top_p in (0, 1]).
+  bool min_exclusive = 4;
+  // true = strictly less than max_value.
+  bool max_exclusive = 5;
+  // Discrete allowed values when kind = VALUES (or NO_EFFECT_ONLY).
+  repeated float values = 6;
+  // Value the engine uses when the parameter is unset (lets the frontend know and validate; the protocol
+  // itself only distinguishes set from unset).
+  optional float default_value = 7;
+}
+
+// Typed value domain of an unsigned 32-bit integer parameter.
+message Uint32ParamDomain {
+  ParamDomainKind kind = 1;
+  optional uint32 min_value = 2;
+  optional uint32 max_value = 3;
+  repeated uint32 values = 4;
+  optional uint32 default_value = 5;
+}
+
+// Typed value domain of a signed 32-bit integer parameter (early_stopping, top_p_reset_ids, ...).
+message Int32ParamDomain {
+  ParamDomainKind kind = 1;
+  optional int32 min_value = 2;
+  optional int32 max_value = 3;
+  repeated int32 values = 4;
+  optional int32 default_value = 5;
+}
+
+// Typed value domain of an unsigned 64-bit integer parameter (seed).
+message Uint64ParamDomain {
+  ParamDomainKind kind = 1;
+  optional uint64 min_value = 2;
+  optional uint64 max_value = 3;
+  repeated uint64 values = 4;
+  optional uint64 default_value = 5;
+}
+
+// ============================================================================
+// Capability groups (Capabilities fields 1-10)
+// ============================================================================
+
+// Model and executor basics (Capabilities.model).
+message ModelCapabilities {
+  // Primary model name (for example an HF repo id or a local directory name).
+  string name = 1;
+  // Model aliases served externally (shown by /v1/models).
+  repeated string served_names = 2;
+  // Model architecture name (for example "LlamaForCausalLM", "Glm4MoeForCausalLM").
+  string architecture = 3;
+  // Engine implementation name (for example "trtllm-pytorch").
+  string engine_name = 4;
+  // Engine version / build identifier (git sha, version number, ...).
+  string engine_build = 5;
+  // Vocabulary size.
+  uint32 vocab_size = 6;
+  // Whether the model is encoder-decoder (gates Request.encoder_input_tokens).
+  bool is_encoder_decoder = 7;
+  // Maximum total length of one sequence (prompt + output); the basis for deriving max_tokens.
+  uint32 max_seq_len = 8;
+  // Maximum token budget per iteration (together with chunked_prefill and cp_size it bounds prompt
+  // admission).
+  uint32 max_num_tokens = 9;
+  // Maximum static batch size.
+  uint32 max_batch_size = 10;
+  // Whether chunked prefill is enabled.
+  bool chunked_prefill = 11;
+  // Default EOS tokens of the model.
+  repeated sfixed32 eos_token_ids = 12;
+  // BOS token (unset = none).
+  optional sfixed32 bos_token_id = 13;
+  // Default PAD token (unset = none / same as EOS).
+  optional sfixed32 pad_token_id = 14;
+  // Engine streaming interval (results are reported at least once every this many iterations).
+  uint32 stream_interval = 15;
+  // Default reasoning parser name suggested by the engine (unset = none).
+  optional string reasoning_parser = 16;
+  // Default tool call parser name suggested by the engine (unset = none).
+  optional string tool_call_parser = 17;
+}
+
+// Tokenizer consistency fingerprint (Capabilities.tokenizer). The frontend checks it after loading its
+// local tokenizer and fails startup on a mismatch.
+message TokenizerFingerprint {
+  uint32 vocab_size = 1;
+  repeated sfixed32 eos_token_ids = 2;
+  optional sfixed32 bos_token_id = 3;
+  // Canonical SHA-256 (32 B) over the key tokenizer files; empty = no file digest provided.
+  bytes files_sha256 = 4;
+}
+
+// Reproducibility scope of the random seed (SamplingParams.seed).
+enum SeedScope {
+  // seed is not supported (or reproducibility cannot be guaranteed).
+  SEED_SCOPE_NONE = 0;
+  // Reproducible for the same batch composition, not across different batches.
+  SEED_SCOPE_BATCH_DEPENDENT = 1;
+  // Reproducible per request, independent of other requests in the batch.
+  SEED_SCOPE_PER_REQUEST = 2;
+}
+
+// Sparse logit_bias capability (SamplingParams.logit_bias).
+message LogitBiasCapability {
+  bool supported = 1;
+  // Maximum bias entries per request; 0 = no fixed limit (bounded by max_request_bytes).
+  uint32 max_entries = 2;
+}
+
+// Sampling parameter capabilities (Capabilities.sampling; one domain per SamplingParams field).
+// Parameters unavailable under one-model speculative decoding are declared here as UNSUPPORTED or
+// VALUES{0}, so the frontend can reject them with a 4xx up front.
+message SamplingCapabilities {
+  // Upper bound of SamplingParams.num_sequences in sampling mode (1 = n / best_of > 1 unsupported).
+  uint32 max_num_sequences = 1;
+  FloatParamDomain temperature = 2;
+  Uint32ParamDomain top_k = 3;
+  FloatParamDomain top_p = 4;
+  FloatParamDomain top_p_decay = 5;
+  FloatParamDomain top_p_min = 6;
+  Int32ParamDomain top_p_reset_ids = 7;
+  FloatParamDomain min_p = 8;
+  Uint64ParamDomain seed = 9;
+  SeedScope seed_scope = 10;
+  FloatParamDomain repetition_penalty = 11;
+  FloatParamDomain presence_penalty = 12;
+  FloatParamDomain frequency_penalty = 13;
+  Uint32ParamDomain prompt_ignore_length = 14;
+  Uint32ParamDomain no_repeat_ngram_size = 15;
+  LogitBiasCapability logit_bias = 16;
+}
+
+// Beam search capabilities (Capabilities.beam).
+message BeamCapabilities {
+  // Maximum beam width (1 = beam search unsupported; declared by the adapter from its real
+  // configuration).
+  uint32 max_beam_width = 1;
+  // Exact accepted domain of SamplingParams.beam_width. TensorRT-LLM declares VALUES{max_beam_width}:
+  // when max_beam_width > 1, plain sampling requests with beam_width = 1 are rejected too.
+  Uint32ParamDomain beam_width = 2;
+  // Whether SamplingParams.beam_width_array is supported.
+  bool width_array = 3;
+  FloatParamDomain length_penalty = 4;
+  Int32ParamDomain early_stopping = 5;
+  FloatParamDomain diversity_rate = 6;
+}
+
+// Stop condition capabilities (Capabilities.stop).
+message StopCapabilities {
+  Uint32ParamDomain min_tokens = 1;
+  // Maximum number of StopParams.sequences; 0 = stop sequences unsupported.
+  uint32 max_sequences = 2;
+  // Maximum token length of each stop sequence.
+  uint32 max_sequence_len = 3;
+  // Whether StopParams.bad_sequences is supported.
+  bool bad_sequences = 4;
+  // Maximum count and length of bad sequences (0 = same as max_sequences / max_sequence_len, or no fixed
+  // limit).
+  uint32 max_bad_sequences = 5;
+  uint32 max_bad_sequence_len = 6;
+}
+
+// How prompt logprobs are handled on a prefix cache hit.
+enum PromptLogprobsCachedPrefixPolicy {
+  PROMPT_LOGPROBS_CACHED_PREFIX_UNSPECIFIED = 0;
+  // Skip prefix reuse for requests that ask for prompt_logprobs, so the full [0, prompt_len) is
+  // returned.
+  PROMPT_LOGPROBS_CACHED_PREFIX_BYPASS_REUSE = 1;
+  // Return only the non-cached part; PromptLogprobs.start gives its first position. Padding with NaN
+  // posing as valid values is not allowed.
+  PROMPT_LOGPROBS_CACHED_PREFIX_PARTIAL = 2;
+}
+
+// Prompt logprobs capability (OutputOptions.prompt_logprobs).
+message PromptLogprobsCapability {
+  bool supported = 1;
+  // 0 = only the target token itself; k = also up to top-k candidates.
+  uint32 max_top_k = 2;
+  PromptLogprobsCachedPrefixPolicy cached_prefix = 3;
+}
+
+// Logprobs capabilities (Capabilities.logprobs).
+message LogprobsCapabilities {
+  // Unset = generation logprobs unsupported; 0 = only the sampled token itself; k = also up to top-k
+  // candidates.
+  optional uint32 max_top_k = 1;
+  // Whether the full-vocabulary rank can be computed (OutputOptions.logprob_rank).
+  bool rank = 2;
+  PromptLogprobsCapability prompt = 3;
+  // Supported SamplingParams.logprobs_mode values (RAW / PROCESSED).
+  repeated LogprobsMode modes = 4;
+}
+
+// Time axis of a named additional output tensor.
+enum AdditionalOutputAxis {
+  ADDITIONAL_OUTPUT_AXIS_UNSPECIFIED = 0;
+  // ADDITIONAL_CONTEXT (prompt-aligned, in PromptInfo.tensors of the first row).
+  ADDITIONAL_OUTPUT_AXIS_CONTEXT = 1;
+  // ADDITIONAL_GENERATION (output-aligned, on the terminal row or in a streaming append-only segment).
+  ADDITIONAL_OUTPUT_AXIS_GENERATION = 2;
+}
+
+// One registered named additional output tensor.
+message AdditionalOutputSpec {
+  string name = 1;
+  AdditionalOutputAxis axis = 2;
+  DType dtype = 3;
+}
+
+// Large output tensor capabilities (Capabilities.outputs; gates TensorOutputRequest).
+message OutputTensorCapabilities {
+  bool context_logits = 1;
+  bool generation_logits = 2;
+  bool encoder_output = 3;
+  bool routed_experts = 4;
+  // Whether ROUTED_EXPERTS can be streamed as per-row slices (default false: the whole-sequence int16
+  // tensor comes once on the terminal row).
+  bool routed_experts_streaming = 5;
+  repeated AdditionalOutputSpec additional_names = 6;
+}
+
+// Metrics and statistics capabilities (Capabilities.metrics).
+message MetricsCapabilities {
+  bool perf = 1;
+  bool time_breakdown = 2;
+  bool decoding_stats = 3;
+  // perf forced on for the whole server (native return_perf_metrics = true): RequestTiming is returned
+  // on the terminal row even when the request did not set metrics.perf.
+  bool forced_perf = 4;
+  // Whether iteration statistics are enabled (GetIterationStats and session pushes).
+  bool iteration_stats = 5;
+  // Maximum iteration statistics records kept in the engine ring buffer.
+  uint32 iteration_stats_max = 6;
+  // Whether iteration statistics include per-request details (IterationStats.request_stats).
+  bool request_stats = 7;
+}
+
+// Processor capabilities (Capabilities.proc). Field 1 (thinking_budget) is retired; the thinking budget
+// is implemented by the client layer.
+message ProcessorCapabilities {
+  reserved 1;
+  reserved "thinking_budget";
+  // Names of the batched logits processors registered at engine initialization
+  // (Request.logits_processors may only use these names).
+  repeated string registered_names = 2;
+}
+
+// Guided decoding kinds (one-to-one with the GuidedDecoding.kind branches).
+enum GuidedDecodingKind {
+  GUIDED_DECODING_KIND_UNSPECIFIED = 0;
+  GUIDED_DECODING_KIND_JSON_SCHEMA = 1;
+  GUIDED_DECODING_KIND_JSON_OBJECT = 2;
+  GUIDED_DECODING_KIND_REGEX = 3;
+  GUIDED_DECODING_KIND_EBNF_GRAMMAR = 4;
+  GUIDED_DECODING_KIND_STRUCTURAL_TAG = 5;
+  GUIDED_DECODING_KIND_CHOICE = 6;
+}
+
+// Guided decoding capabilities (Capabilities.guided).
+message GuidedDecodingCapabilities {
+  repeated GuidedDecodingKind kinds = 1;
+  // Informational backend name (for example "xgrammar", "llguidance").
+  string backend = 2;
+}
+
+// ============================================================================
+// Capability groups (Capabilities fields 11-21)
+// ============================================================================
+
+// LoRA capabilities (Capabilities.lora).
+message LoraCapabilities {
+  bool supported = 1;
+  // Maximum number of adapters resident at the same time.
+  uint32 max_loras = 2;
+  // Whether a Request.lora carrying a path is loaded on first use.
+  bool path_loading = 3;
+  // Whether LoraLoad / LoraUnload explicit management is supported.
+  bool preload = 4;
+  // Supported checkpoint formats (HF / NEMO).
+  repeated LoraFormat formats = 5;
+  // Snapshot of the currently loaded adapters (full list in the handshake and GetInfo; run-time changes
+  // arrive as Frame.lora_set_changed deltas).
+  repeated LoraAdapterInfo loaded = 6;
+}
+
+// Media source kind (one-to-one with the MediaItem.source branches).
+enum MediaSourceKind {
+  MEDIA_SOURCE_KIND_UNSPECIFIED = 0;
+  MEDIA_SOURCE_KIND_URL = 1;
+  MEDIA_SOURCE_KIND_DATA = 2;
+  MEDIA_SOURCE_KIND_BLOB = 3;
+}
+
+// Value kind of a preprocessed model input (one-to-one with the ModelInput.value branches).
+enum ModelInputValueKind {
+  MODEL_INPUT_VALUE_KIND_UNSPECIFIED = 0;
+  MODEL_INPUT_VALUE_KIND_TENSOR = 1;
+  MODEL_INPUT_VALUE_KIND_I64_LIST = 2;
+  MODEL_INPUT_VALUE_KIND_F64_LIST = 3;
+  MODEL_INPUT_VALUE_KIND_BOOL = 4;
+  MODEL_INPUT_VALUE_KIND_I64 = 5;
+  MODEL_INPUT_VALUE_KIND_F64 = 6;
+  MODEL_INPUT_VALUE_KIND_STRING = 7;
+}
+
+// Type registration of one preprocessed model input path (ModelInput).
+message ModelInputSpec {
+  // Qualified path (for example "image.pixel_values", "mrope_config.mrope_position_deltas").
+  string path = 1;
+  ModelInputValueKind kind = 2;
+  // Meaningful only when kind = TENSOR.
+  DType dtype = 3;
+  // Meaningful only when kind = TENSOR; unset = variable rank or validated by the model.
+  optional uint32 rank = 4;
+}
+
+// Multimodal capabilities (Capabilities.mm).
+message MultimodalCapabilities {
+  // Supported modes (MEDIA / PREPROCESSED); empty = multimodal unsupported.
+  repeated MultimodalMode modes = 1;
+  repeated Modality modalities = 2;
+  repeated MediaSourceKind media_sources = 3;
+  // Registered MultimodalInput.model_inputs paths and their type constraints in preprocessed mode.
+  repeated ModelInputSpec model_input_names = 6;
+  // Whether MultimodalInput.item_metadata is required in PREPROCESSED mode.
+  bool item_metadata = 7;
+  // Whether precomputed embeddings (MultimodalInput.embeddings) are supported.
+  bool precomputed_embeddings = 8;
+  // Maximum multimodal items per request; 0 = no fixed limit.
+  uint32 max_items = 9;
+  // Version of the image-aware KV routing convention; 0 = unsupported.
+  uint32 image_routing_version = 10;
+
+  reserved 4, 5;
+  reserved "io_option_keys", "processor_option_keys";
+}
+
+// Priority scheduling capability.
+message PriorityCapability {
+  // Whether SchedulingParams.priority is accepted.
+  bool supported = 1;
+  // Whether the engine's waiting-queue policy actually orders by priority (when false, whether the field
+  // is accepted is decided by `supported`, and the frontend can warn accordingly).
+  bool effective = 2;
+}
+
+// Scheduling capabilities (Capabilities.sched).
+message SchedulingCapabilities {
+  PriorityCapability priority = 1;
+  // Whether SchedulingParams.attention_dp_rank / attention_dp_relax are supported.
+  bool dp_targeting = 2;
+  // Whether SchedulingParams.agent_hierarchy is supported.
+  bool agent_hierarchy = 3;
+  // Whether SchedulingParams.subagent_affinity_id is supported.
+  bool subagent_affinity = 4;
+  // Whether SchedulingParams.conversation_id is supported.
+  bool conversation_id = 5;
+  // Whether admission ordering by Request.queue_age_us is supported.
+  bool queue_age = 6;
+}
+
+// KV event delivery mode.
+enum KvEventsMode {
+  // No KV events.
+  KV_EVENTS_MODE_NONE = 0;
+  // Only the server push stream SubscribeKvEvents.
+  KV_EVENTS_MODE_PUSH = 1;
+  // Only pulling with GetKvEvents.
+  KV_EVENTS_MODE_PULL = 2;
+  // Both push and pull.
+  KV_EVENTS_MODE_BOTH = 3;
+}
+
+// One optional side channel on which the engine publishes KV events directly.
+message KvEventSourceInfo {
+  string transport = 1;
+  string encoding = 2;
+  uint32 schema_version = 3;
+  string endpoint = 4;
+  string topic = 5;
+  optional uint32 dp_rank = 6;
+}
+
+// KV event capability.
+message KvEventsCapability {
+  KvEventsMode mode = 1;
+  // Maximum entries in the engine event ring buffer (0 = disabled).
+  uint32 buffer_max = 2;
+  // Side channels on which the engine publishes KV events directly; empty = only through
+  // SubscribeKvEvents.
+  repeated KvEventSourceInfo sources = 3;
+}
+
+// KV hints capability (KvParams.hints).
+message KvHintsCapability {
+  // Supported protocol_version values (for example ["0.1"]); empty = KV hints unsupported.
+  repeated string versions = 1;
+  // Host backstop limit on the total KvHints bytes per request (natively 64 KiB); beyond it the row is
+  // rejected with INVALID_ARGUMENT.
+  uint32 max_bytes = 2;
+}
+
+// KV cache capabilities (Capabilities.kv).
+message KvCapabilities {
+  // tokens_per_block actually in effect at run time (not the static configuration value).
+  uint32 tokens_per_block = 1;
+  uint32 total_blocks = 2;
+  uint32 host_blocks = 3;
+  bool block_reuse = 4;
+  // Block hash algorithm name (for example "sha256", "blake3", "none").
+  string hash_algo = 5;
+  KvEventsCapability events = 6;
+  bool cache_salt = 7;
+  bool retention = 8;
+  KvHintsCapability hints = 9;
+}
+
+// KV layout compatibility fingerprint, used by an orchestrator at startup to check that context and
+// generation instances are compatible.
+message KvLayoutFingerprint {
+  DType dtype = 1;
+  // Layout fingerprint bytes computed by the engine (head count, layer count, block size,
+  // quantization / paging format, ...).
+  bytes layout_fingerprint = 2;
+}
+
+// Host-level integrity scheme for handoffs and rendezvous tickets.
+enum IntegrityScheme {
+  // No signature (only for trusted isolated networks or tests).
+  INTEGRITY_SCHEME_NONE = 0;
+  // HMAC-SHA256 (SignedHandoff and RendezvousTicket share the deployment key).
+  INTEGRITY_SCHEME_HMAC_SHA256 = 1;
+}
+
+// Integrity declaration.
+message IntegrityCapability {
+  IntegrityScheme scheme = 1;
+  // Key ids currently accepted (several keys may coexist during key rotation; signing uses the first
+  // active key).
+  repeated string key_ids = 2;
+}
+
+// Disaggregated serving capabilities (Capabilities.disagg).
+// The host must not silently narrow the adapter's capabilities without declaring it; if the host itself
+// cannot support an item (such as signing), it must declare that truthfully.
+message DisaggCapabilities {
+  // Unique id of this host instance (= KvHandoff.ctx_instance_id of handoffs it produces).
+  string instance_id = 1;
+  // Phases this instance accepts (AGGREGATED / CONTEXT_ONLY / GENERATION_ONLY); a fixed-role instance
+  // reports only one.
+  repeated Phase phases = 2;
+  // Supported scheduling styles (CONTEXT_FIRST / GENERATION_FIRST).
+  repeated ScheduleStyle schedule_styles = 3;
+  // KV transfer backend name (for example "nixl", "ucx", "mpi", "mooncake"); empty = KV transfer
+  // disabled.
+  string transfer_backend = 4;
+  // Generation-first rendezvous tickets (issued by the context host; endpoint is byte-identical to
+  // KvHandoff.ctx_endpoint of context-first handoffs).
+  repeated RendezvousTicket rendezvous = 5;
+  // KV layout fingerprint (compatibility check when pairing at startup).
+  KvLayoutFingerprint kv_layout = 6;
+  // Default validity of a context-side handoff (milliseconds; reclaimed by the clock).
+  uint32 handoff_ttl_ms = 7;
+  // KV transfer timeout (milliseconds, measured by the adapter from entering the transfer state).
+  uint32 kv_transfer_timeout_ms = 8;
+  // Host watchdog limit for a generation leg (milliseconds = engine queueing limit +
+  // kv_transfer_timeout_ms + margin).
+  uint32 gen_max_wait_ms = 9;
+  // Whether ReleaseHandoffs actually frees the KV (false = handoffs can only expire after
+  // handoff_ttl_ms).
+  bool supports_release = 10;
+  // Maximum beam width under disaggregation (1 = beam search unsupported with disaggregation;
+  // TensorRT-LLM declares it from its real configuration).
+  uint32 max_beam_width = 11;
+  // Maximum sampled sequences under disaggregation (must be 1 in this version; any n > 1 is rejected
+  // with UNSUPPORTED_IN_DISAGG).
+  uint32 max_num_sequences = 12;
+
+  // Feature combination bits (undeclared = false; requests using the combination are rejected before
+  // acceptance with UNSUPPORTED_IN_DISAGG).
+  bool first_gen_logits = 13;
+  bool remote_tail = 14;
+  bool multimodal_pd = 15;
+  // Encoder disaggregation; always false in this version.
+  bool encoder_disagg = 16;
+  bool queue_age = 17;
+  bool pipelined_transfer = 18;
+  // Whether generation-first provides the real first-token logprob (NaN when false; beam > 1 requests
+  // are rejected when this is false).
+  bool gen_first_first_token_logprobs = 19;
+  bool routed_experts = 20;
+
+  // Maximum SignedHandoff size in bytes (including inline tensors such as first_gen_logits and
+  // multimodal); larger handoffs are rejected before acceptance with UNSUPPORTED_IN_DISAGG.
+  uint32 max_handoff_bytes = 21;
+  // Supported KvHandoff.digest_version values (this version includes 1).
+  repeated uint32 digest_versions = 22;
+  // Whether the engine produces / consumes the opaque KvHandoff.engine_state.
+  bool uses_engine_state = 23;
+  // Declarative confirmation that the context engine forces CONTEXT_ONLY requests to generate exactly
+  // one token, so the frontend does not rewrite max_tokens (must be true).
+  bool ctx_forces_single_token = 24;
+  // Host-level integrity scheme (shared by SignedHandoff and RendezvousTicket).
+  IntegrityCapability integrity = 25;
+  // Whether gen-only benchmark requests without rendezvous information are accepted (test feature,
+  // default false).
+  bool benchmark_gen_only = 26;
+
+  // 30-39 are reserved for disaggregated n > 1; 40-49 for encoder disaggregation.
+  reserved 30 to 39;
+  reserved 40 to 49;
+}
+
+// Parallel topology (Capabilities.parallel).
+message ParallelCapabilities {
+  uint32 tp = 1;
+  uint32 pp = 2;
+  uint32 cp = 3;
+  uint32 ep = 4;
+  uint32 attention_dp_size = 5;
+  bool attention_dp_enabled = 6;
+}
+
+// Host large-object delivery capabilities and quotas (Capabilities.tensor).
+message TensorCapabilities {
+  // Delivery methods available on the host (INLINE / SHM / CUDA_IPC / BLOB_FETCH).
+  repeated TensorDelivery deliveries = 1;
+  // Default inline tensor limit allowed by the host (bytes).
+  uint64 max_inline_bytes = 2;
+  // Backstop TTL of host blobs (milliseconds).
+  uint32 blob_ttl_ms = 3;
+  // Blob byte quota per session (input UploadBlob plus output blobs and pinned CUDA IPC memory).
+  uint64 session_blob_quota_bytes = 4;
+  // Global blob byte quota of the host.
+  uint64 host_blob_quota_bytes = 5;
+}
+
+// Tracing capabilities (Capabilities.trace).
+message TraceCapabilities {
+  // Informational: whether the engine / host emits its own OpenTelemetry spans from Request.trace.
+  bool engine_spans = 1;
+}
+
+// Admin (operations / RL) command capabilities (Capabilities.admin; one bool per AdminRequest command,
+// undeclared = unsupported).
+message AdminCapabilities {
+  bool profile = 1;
+  bool sleep_wakeup = 2;
+  bool update_weights = 3;
+  bool reset_prefix_cache = 4;
+  bool truncate_kv = 5;
+  bool memory_status = 6;
+  bool memory_report = 7;
+}
+
+// Specification of one registered typed-extension key.
+message ExtensionKeySpec {
+  // Key name (two levels, "<modality>.<kwarg>", in the "mm.io" namespace).
+  string key = 1;
+  // Allowed value kind (must match the TypedValue oneof branch).
+  TypedValueKind kind = 2;
+}
+
+// Key registry of one typed-extension namespace.
+message ExtensionNamespaceSpec {
+  // Closed list: request direction only "mm.io" and "mm.processor"; output direction only "diag".
+  string ext_namespace = 1;
+  repeated ExtensionKeySpec keys = 2;
+}
+
+// Registry of all typed extensions (Capabilities.ext), including "mm.io" and "mm.processor" keys.
+// It is the sole run-time gate for typed extensions.
+message ExtensionCapabilities {
+  repeated ExtensionNamespaceSpec namespaces = 1;
+  // Maximum total bytes of all TypedExtension values in one request.
+  uint32 max_bytes = 2;
+}
+
+// Speculative decoding mode (informational; its effect on sampling parameters is declared precisely by
+// the Capabilities.sampling parameter domains).
+enum SpeculativeMode {
+  SPECULATIVE_MODE_NONE = 0;
+  SPECULATIVE_MODE_ONE_MODEL = 1;
+  SPECULATIVE_MODE_TWO_MODEL = 2;
+}
+
+// Speculative decoding capabilities (Capabilities.spec; informational).
+message SpeculativeCapabilities {
+  SpeculativeMode mode = 1;
+  uint32 max_draft_len = 2;
+}
+
+// ============================================================================
+// Full capability snapshot
+// ============================================================================
+
+// Full capability snapshot published by the host. Each top-level field is one capability group; fields
+// 22-39 are reserved for groups added by later minor versions.
+message Capabilities {
+  ModelCapabilities model = 1;
+  TokenizerFingerprint tokenizer = 2;
+  SamplingCapabilities sampling = 3;
+  BeamCapabilities beam = 4;
+  StopCapabilities stop = 5;
+  LogprobsCapabilities logprobs = 6;
+  OutputTensorCapabilities outputs = 7;
+  MetricsCapabilities metrics = 8;
+  ProcessorCapabilities proc = 9;
+  GuidedDecodingCapabilities guided = 10;
+  LoraCapabilities lora = 11;
+  MultimodalCapabilities mm = 12;
+  SchedulingCapabilities sched = 13;
+  KvCapabilities kv = 14;
+  DisaggCapabilities disagg = 15;
+  ParallelCapabilities parallel = 16;
+  TensorCapabilities tensor = 17;
+  TraceCapabilities trace = 18;
+  AdminCapabilities admin = 19;
+  ExtensionCapabilities ext = 20;
+  SpeculativeCapabilities spec = 21;
+
+  // 22-29 are reserved for new capability groups such as encoder disaggregation; 30-39 for later minor
+  // versions.
+  reserved 22 to 29;
+  reserved 30 to 39;
+}
