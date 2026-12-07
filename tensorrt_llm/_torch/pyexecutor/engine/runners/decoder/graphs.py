@@ -1164,6 +1164,9 @@ class DecoderCudaGraphs:
                             )
         # Piecewise graphs skip the attention workspace, so only a capture pass captures them.
         if not is_warmup_only and capture_prefill:
+            # The warmup-only pass does not run this phase, so a CUDA graph that its forwards
+            # capture runs its eager forwards first.
+            self.cuda_graph_runner.skip_capture_warmup = False
             self._capture_prefill_cuda_graphs(resource_manager)
 
     @staticmethod

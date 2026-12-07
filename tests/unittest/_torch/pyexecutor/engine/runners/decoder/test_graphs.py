@@ -1621,6 +1621,39 @@ def test_only_a_warmup_only_pass_tuning_mxfp8_agrees_per_shape(
 
 
 @pytest.mark.cpu_only
+def test_skip_capture_warmup_ends_before_the_prefill_phase(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A capture pass skips the eager forwards only for the graphs the warmup-only pass ran: the
+    prefill phase, which only a capture pass runs, keeps them for any graph its forwards capture."""
+    graphs = decoder_graphs(
+        decoder_config(),
+        cuda_graph_runner=Mock(
+            enabled=True, is_warmup_only=False, short_long_seq_len_threshold=None
+        ),
+    )
+    graphs.cuda_graph_runner.skip_capture_warmup = True
+    monkeypatch.setattr(graphs, "_flashinfer_mxfp8_autotune_methods", lambda: [])
+    skips: list[tuple[str, bool]] = []
+    monkeypatch.setattr(
+        graphs,
+        "_capture_generation_cuda_graphs",
+        lambda resource_manager, *, agree_tuned_tactics: skips.append(
+            ("generation", graphs.cuda_graph_runner.skip_capture_warmup)
+        ),
+    )
+    monkeypatch.setattr(
+        graphs,
+        "_capture_prefill_cuda_graphs",
+        lambda resource_manager: skips.append(
+            ("prefill", graphs.cuda_graph_runner.skip_capture_warmup)
+        ),
+    )
+
+    graphs.run_cuda_graph_warmup(ResourceManager({}))
+
+    assert skips == [("generation", True), ("prefill", False)]
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "own_changes,peer_answers,shape_2_runs",
     [
@@ -1645,9 +1678,9 @@ def test_warmup_only_pass_runs_a_shape_again_while_the_agreement_changes_its_tac
             enabled=True, is_warmup_only=True, short_long_seq_len_threshold=None
         ),
     )
+    answers = iter(peer_answers or ())
     if peer_answers is not None:
         mapping = Mapping(world_size=2, tp_size=2)
-        answers = iter(peer_answers)
         peer_dist = MagicMock(world_size=2)
         peer_dist.allgather.side_effect = lambda value: [value, next(answers)]
         runner._agreement = WarmupAgreement(peer_dist, mapping)
@@ -1684,5 +1717,4 @@ def test_warmup_only_pass_runs_a_shape_again_while_the_agreement_changes_its_tac
 
     assert events == [4, "agree"] + [2, "agree"] * shape_2_runs + [1, "agree"]
     assert next(changes, None) is None
-    if peer_answers is not None:
-        assert next(answers, None) is None
+    assert next(answers, None) is None
