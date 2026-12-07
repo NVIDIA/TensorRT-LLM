@@ -2251,3 +2251,152 @@ def test_draining_not_flipped_to_serving_and_stop_unstarted_python_server() -> N
             await s_mon.stop()
 
     run_async(_run())
+
+
+def test_stop_before_or_during_start_does_not_leak_python_or_native_transport() -> None:
+    """Calling stop() before start() or concurrently with start() leaves neither transport running."""
+
+    async def _run() -> None:
+        # 1) Calling stop() before start() makes start() a no-op for both python and native paths.
+        s_py_pre = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            FakeLLM(),
+            "m-stop-pre-py",
+            health_check_interval_s=0,
+            server_impl="python",
+        )
+        assert s_py_pre._server is not None
+        py_pre_start_calls = 0
+        orig_py_pre_start = s_py_pre._server.start
+
+        async def _spy_py_pre_start() -> None:
+            nonlocal py_pre_start_calls
+            py_pre_start_calls += 1
+            await orig_py_pre_start()
+
+        s_py_pre._server.start = _spy_py_pre_start  # type: ignore[method-assign]
+        await s_py_pre.stop()
+        await s_py_pre.start()
+        assert py_pre_start_calls == 0
+        assert s_py_pre._server_started is False
+
+        # 2) Concurrent stop() while python self._server.start() is suspended tears down _server.
+        s_py_race = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            FakeLLM(),
+            "m-stop-race-py",
+            health_check_interval_s=0,
+            server_impl="python",
+        )
+        assert s_py_race._server is not None
+        py_start_entered = asyncio.Event()
+        py_start_release = asyncio.Event()
+        py_stop_graces: list[float | None] = []
+        orig_py_start = s_py_race._server.start
+        orig_py_stop = s_py_race._server.stop
+
+        async def _gated_py_start() -> None:
+            py_start_entered.set()
+            await py_start_release.wait()
+            await orig_py_start()
+
+        async def _spy_py_stop(grace: float | None = None) -> None:
+            py_stop_graces.append(grace)
+            await orig_py_stop(grace=grace)
+
+        s_py_race._server.start = _gated_py_start  # type: ignore[method-assign]
+        s_py_race._server.stop = _spy_py_stop  # type: ignore[method-assign]
+
+        start_task = asyncio.create_task(s_py_race.start())
+        try:
+            await asyncio.wait_for(py_start_entered.wait(), timeout=2.0)
+            # stop() runs while _server.start() is still awaiting (so _server_started is still False).
+            await s_py_race.stop()
+            assert py_stop_graces == []
+            # Now let _server.start() finish: start() must observe _stopping and stop _server(grace=0).
+            py_start_release.set()
+            await asyncio.wait_for(start_task, timeout=2.0)
+            assert py_stop_graces == [0]
+            assert s_py_race._server_started is False
+            assert s_py_race._health_task is None
+        finally:
+            py_start_release.set()
+            if not start_task.done():
+                await asyncio.gather(start_task, return_exceptions=True)
+
+        # 3) Concurrent stop() while _native_transport.start() is suspended tears down _native_transport.
+        class _FakeNativeTransport:
+            def __init__(self) -> None:
+                self.start_entered = asyncio.Event()
+                self.start_release = asyncio.Event()
+                self.started = False
+                self.running = False
+                self.stop_graces: list[float] = []
+
+            async def start(self) -> None:
+                self.start_entered.set()
+                await self.start_release.wait()
+                self.started = True
+                self.running = True
+
+            async def stop(self, grace: float = 5.0) -> None:
+                self.stop_graces.append(grace)
+                self.running = False
+
+            def set_health_state(self, *_args: object, **_kwargs: object) -> None:
+                return None
+
+            def sync_disagg_counters_to_load_snapshot(self) -> None:
+                return None
+
+        s_nat_race = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            FakeLLM(),
+            "m-stop-race-native",
+            health_check_interval_s=0,
+            server_impl="python",
+        )
+        fake_native = _FakeNativeTransport()
+        s_nat_race._server = None
+        s_nat_race._native_transport = fake_native  # type: ignore[assignment]
+
+        nat_start_task = asyncio.create_task(s_nat_race.start())
+        try:
+            await asyncio.wait_for(fake_native.start_entered.wait(), timeout=2.0)
+            await s_nat_race.stop(grace=1.5)
+            assert fake_native.stop_graces == [1.5]
+            assert fake_native.running is False
+            # Letting native start() finish must observe _stopping and stop native transport again.
+            fake_native.start_release.set()
+            await asyncio.wait_for(nat_start_task, timeout=2.0)
+            assert fake_native.started is True
+            assert fake_native.running is False
+            assert fake_native.stop_graces == [1.5, 0]
+            assert s_nat_race._health_task is None
+        finally:
+            fake_native.start_release.set()
+            if not nat_start_task.done():
+                await asyncio.gather(nat_start_task, return_exceptions=True)
+
+        # 4) Calling stop() before start() with _native_transport also leaves native transport unstarted.
+        s_nat_pre = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            FakeLLM(),
+            "m-stop-pre-native",
+            health_check_interval_s=0,
+            server_impl="python",
+        )
+        fake_native_pre = _FakeNativeTransport()
+        fake_native_pre.start_release.set()
+        s_nat_pre._server = None
+        s_nat_pre._native_transport = fake_native_pre  # type: ignore[assignment]
+        await s_nat_pre.stop()
+        await s_nat_pre.start()
+        assert fake_native_pre.started is False
+        assert fake_native_pre.running is False
+
+    run_async(_run())

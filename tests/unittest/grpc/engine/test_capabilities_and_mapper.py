@@ -2329,7 +2329,9 @@ def test_disagg_gen_only_expanded_prompt_capacity_and_min_max_tokens() -> None:
     assert err_tok.code == pb.common_pb2.ERROR_CODE_HANDOFF_INVALID
     assert err_tok.field == "disagg.handoff"
 
-    # 3) expanded_prompt_tokens exceeding max_num_tokens without chunked_prefill -> CONTEXT_TOO_LONG.
+    # 3) PHASE_GENERATION_ONLY with max_num_tokens < expanded_prompt_tokens < max_seq_len and
+    # chunked_prefill=False is accepted (matching BaseLLM._check_arguments: decode workers do not
+    # run prefill), whereas PHASE_AGGREGATED / PHASE_CONTEXT_ONLY remain rejected.
     ho_over_num = pb.disagg_pb2.KvHandoff(
         disagg_request_id=803,
         ctx_endpoint="127.0.0.1:9000",
@@ -2343,10 +2345,23 @@ def test_disagg_gen_only_expanded_prompt_capacity_and_min_max_tokens() -> None:
             handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_over_num.SerializeToString()),
         ),
     )
-    err_num = validate_request(req_over_num, caps)
-    assert err_num is not None
-    assert err_num.code == pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG
-    assert err_num.field == "disagg.handoff"
+    assert validate_request(req_over_num, caps) is None
+    mapped_over_num = map_request(req_over_num, caps)
+    assert len(mapped_over_num.prompt_tokens) == 11
+
+    for prefill_phase, disagg_param in (
+        (pb.common_pb2.PHASE_AGGREGATED, None),
+        (pb.common_pb2.PHASE_CONTEXT_ONLY, pb.request_pb2.DisaggParams(request_id=806)),
+    ):
+        req_prefill_over = make_basic_request(
+            phase=prefill_phase,
+            prompt_tokens=[1] * 11,
+            disagg=disagg_param,
+        )
+        err_prefill_num = validate_request(req_prefill_over, caps)
+        assert err_prefill_num is not None
+        assert err_prefill_num.code == pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG
+        assert err_prefill_num.field == "prompt_tokens"
 
     # 4) Valid expanded_prompt_tokens replaces prompt_tokens and honors min(ho_max, req_max).
     ho_valid = pb.disagg_pb2.KvHandoff(
@@ -2800,6 +2815,192 @@ def test_disagg_first_gen_logprobs_simple_format_and_topk_ranks() -> None:
     assert lp_42 == pytest.approx(-0.25) and rk_42 == 2
     assert lp_7 == pytest.approx(-0.10) and rk_7 == 1
     assert lp_9 == pytest.approx(-0.80) and rk_9 == 3
+
+    # 3) logprobs=2 + logprob_rank=False -> keeps rank=None on sampled and top-k entries.
+    req_unranked_topk = make_basic_request(
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        output=pb.request_pb2.OutputOptions(logprobs=2, logprob_rank=False),
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=950,
+            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_bytes),
+        ),
+    )
+    assert validate_request(req_unranked_topk, caps) is None
+    mapped_unranked_topk = map_request(req_unranked_topk, caps)
+    assert mapped_unranked_topk.disaggregated_params is not None
+    fgl_unranked = mapped_unranked_topk.disaggregated_params.first_gen_log_probs
+    assert isinstance(fgl_unranked, list) and len(fgl_unranked) == 1
+    beam0_unranked = fgl_unranked[0]
+    assert isinstance(beam0_unranked, dict)
+    assert list(beam0_unranked.keys()) == [42, 7, 9]
+    assert _lp_rank(beam0_unranked[42]) == (pytest.approx(-0.25), None)
+    assert _lp_rank(beam0_unranked[7]) == (pytest.approx(-0.10), None)
+    assert _lp_rank(beam0_unranked[9]) == (pytest.approx(-0.80), None)
+
+
+def test_disagg_first_gen_logprobs_unranked_single_entry_and_output_builder_roundtrip() -> None:
+    """Unranked single-entry handoff keeps rank=None and omits synthetic 1-entry topk."""
+    from tensorrt_llm.grpc.engine._output_builder import build_signed_handoff
+    from tensorrt_llm.grpc.engine.request_mapper import _decode_first_gen_logprobs
+
+    def _lp_rank(val: object) -> tuple[float, int | None]:
+        if isinstance(val, dict):
+            return float(val["logprob"]), val["rank"]
+        return float(getattr(val, "logprob")), getattr(val, "rank")
+
+    # (a) _output_builder must not emit synthetic 1-entry topk for unranked sampled-only dict,
+    # and decode must not fabricate rank=1 (even if a single-entry topk arrives over the wire).
+    out_disagg_unranked = types.SimpleNamespace(
+        disagg_request_id=951,
+        ctx_info_endpoint="127.0.0.1:9000",
+        first_gen_tokens=[42],
+        first_gen_log_probs=[{42: {"logprob": -0.35, "rank": None}}],
+    )
+    signed_unranked = build_signed_handoff(
+        out_disagg_unranked,
+        ctx_instance_id="ctx-1",
+        transfer_backend="nixl",
+    )
+    ho_unranked = pb.disagg_pb2.KvHandoff()
+    ho_unranked.ParseFromString(signed_unranked.handoff_bytes)
+    assert len(ho_unranked.first_gen_logprobs) == 1
+    flp_unranked = ho_unranked.first_gen_logprobs[0]
+    assert flp_unranked.token_id == 42
+    assert flp_unranked.logprob == pytest.approx(-0.35)
+    assert flp_unranked.rank == 0
+    assert list(flp_unranked.topk) == []
+
+    # Decoding beam-search handoff with rank=0 (empty or synthetic 1-entry topk) keeps rank=None.
+    caps_beam = build_capabilities(FakeLLM(disagg_backend="nixl", max_seq_len=64, max_beam_width=2))
+    req_beam = make_basic_request(
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        sampling=pb.request_pb2.SamplingParams(beam_width=2),
+        output=pb.request_pb2.OutputOptions(logprobs=0, logprob_rank=True),
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=951,
+            handoff=signed_unranked,
+        ),
+    )
+    assert validate_request(req_beam, caps_beam) is None
+    mapped_beam = map_request(req_beam, caps_beam)
+    assert mapped_beam.disaggregated_params is not None
+    beam_fgl = mapped_beam.disaggregated_params.first_gen_log_probs
+    assert isinstance(beam_fgl, list) and len(beam_fgl) == 1
+    assert isinstance(beam_fgl[0], dict)
+    assert _lp_rank(beam_fgl[0][42]) == (pytest.approx(-0.35), None)
+
+    ho_synthetic_single = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=952,
+        ctx_endpoint="127.0.0.1:9000",
+        first_gen_tokens=[42],
+        first_gen_logprobs=[
+            pb.disagg_pb2.FirstTokenLogprob(
+                token_id=42,
+                logprob=-0.35,
+                rank=0,
+                topk=[pb.disagg_pb2.TopLogprob(token_id=42, logprob=-0.35)],
+            )
+        ],
+    )
+    decoded_single = _decode_first_gen_logprobs(
+        ho_synthetic_single.first_gen_logprobs,
+        simple_format=False,
+        want_logprob_rank=True,
+    )
+    assert isinstance(decoded_single[0], dict)
+    assert decoded_single[0][42]["logprob"] == pytest.approx(-0.35)
+    assert decoded_single[0][42]["rank"] is None
+
+    # (b) Genuine top-k with logprob_rank=True roundtrips ranks via build_signed_handoff -> decode,
+    # while logprob_rank=False strips ranks to None on token 0.
+    out_disagg_ranked = types.SimpleNamespace(
+        disagg_request_id=953,
+        ctx_info_endpoint="127.0.0.1:9000",
+        first_gen_tokens=[42],
+        first_gen_log_probs=[
+            {
+                42: {"logprob": -0.25, "rank": 2},
+                7: {"logprob": -0.10, "rank": 1},
+                9: {"logprob": -0.80, "rank": 3},
+            }
+        ],
+    )
+    signed_ranked = build_signed_handoff(
+        out_disagg_ranked,
+        ctx_instance_id="ctx-1",
+        transfer_backend="nixl",
+    )
+    ho_ranked = pb.disagg_pb2.KvHandoff()
+    ho_ranked.ParseFromString(signed_ranked.handoff_bytes)
+    assert ho_ranked.first_gen_logprobs[0].rank == 2
+    assert [int(c.token_id) for c in ho_ranked.first_gen_logprobs[0].topk] == [7, 42, 9]
+
+    decoded_ranked = _decode_first_gen_logprobs(
+        ho_ranked.first_gen_logprobs,
+        simple_format=False,
+        want_logprob_rank=True,
+    )
+    assert isinstance(decoded_ranked[0], dict)
+    assert list(decoded_ranked[0].keys()) == [42, 7, 9]
+    assert decoded_ranked[0][42] == {"logprob": pytest.approx(-0.25), "rank": 2}
+    assert decoded_ranked[0][7] == {"logprob": pytest.approx(-0.10), "rank": 1}
+    assert decoded_ranked[0][9] == {"logprob": pytest.approx(-0.80), "rank": 3}
+
+    decoded_no_rank = _decode_first_gen_logprobs(
+        ho_ranked.first_gen_logprobs,
+        simple_format=False,
+        want_logprob_rank=False,
+    )
+    assert isinstance(decoded_no_rank[0], dict)
+    assert list(decoded_no_rank[0].keys()) == [42, 7, 9]
+    assert decoded_no_rank[0][42] == {"logprob": pytest.approx(-0.25), "rank": None}
+    assert decoded_no_rank[0][7] == {"logprob": pytest.approx(-0.10), "rank": None}
+    assert decoded_no_rank[0][9] == {"logprob": pytest.approx(-0.80), "rank": None}
+
+
+def test_prompt_tail_request_trim_blocker_blocks_pretokenized_bad_word_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """request_trim_blocker blocks trimming when only _bad_word_ids is populated."""
+    real_sp_cls = _import_real_sampling_params(monkeypatch)
+    # Import prompt_tail cleanly even on CPU runners without compiled bindings.
+    if "tensorrt_llm.disaggregated_params" not in sys.modules:
+        disagg_mod = types.ModuleType("tensorrt_llm.disaggregated_params")
+
+        class _DisaggScheduleStyle(enum.IntEnum):
+            CONTEXT_FIRST = 0
+            GENERATION_FIRST = 1
+
+        disagg_mod.DisaggScheduleStyle = _DisaggScheduleStyle  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "tensorrt_llm.disaggregated_params", disagg_mod)
+    if "tensorrt_llm.executor" not in sys.modules:
+        repo_root = Path(__file__).resolve().parents[4]
+        exec_pkg = types.ModuleType("tensorrt_llm.executor")
+        exec_pkg.__path__ = [str(repo_root / "tensorrt_llm" / "executor")]
+        monkeypatch.setitem(sys.modules, "tensorrt_llm.executor", exec_pkg)
+    prompt_tail_mod = importlib.import_module("tensorrt_llm.executor.prompt_tail")
+
+    sp = real_sp_cls()
+    sp._bad_word_ids = [[1, 2]]
+    assert sp.bad is None
+    assert sp.bad_token_ids is None
+
+    req = types.SimpleNamespace(
+        disaggregated_params=types.SimpleNamespace(
+            request_type="generation_only",
+            schedule_style=None,
+            remote_tail_start=None,
+            multimodal_positions=None,
+            multimodal_embedding_handles=None,
+            multimodal_hashes=None,
+        ),
+        multimodal_params=None,
+        encoder_input_token_ids=None,
+        sampling_params=sp,
+    )
+    blocker = prompt_tail_mod.request_trim_blocker(req, tail=8)
+    assert blocker is not None
+    assert "bad" in blocker.lower()
 
 
 def test_streaming_beam_generation_logits_rejected() -> None:

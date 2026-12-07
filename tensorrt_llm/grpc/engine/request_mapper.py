@@ -776,6 +776,13 @@ def _map_multimodal(
     )
 
 
+def _extract_want_logprob_rank(req: ProtoMessage) -> bool:
+    """Return effective ``output.logprob_rank`` (defaults to True when omitted)."""
+    if req.HasField("output") and req.output.HasField("logprob_rank"):
+        return bool(req.output.logprob_rank)
+    return True
+
+
 def _compute_logprobs_simple_format(req: ProtoMessage) -> bool:
     """Return True when ``req`` selects ``SamplingParams.logprobs_simple_format``."""
     use_beam_search = False
@@ -786,13 +793,9 @@ def _compute_logprobs_simple_format(req: ProtoMessage) -> bool:
         explicit_beam = bool(s.use_beam_search) if s.HasField("use_beam_search") else False
         use_beam_search = explicit_beam or raw_bw > 1 or bool(bwa)
     want_logprobs: int | None = None
-    want_logprob_rank = True
-    if req.HasField("output"):
-        out = req.output
-        if out.HasField("logprobs"):
-            want_logprobs = int(out.logprobs)
-        if out.HasField("logprob_rank"):
-            want_logprob_rank = bool(out.logprob_rank)
+    want_logprob_rank = _extract_want_logprob_rank(req)
+    if req.HasField("output") and req.output.HasField("logprobs"):
+        want_logprobs = int(req.output.logprobs)
     return want_logprobs == 0 and not want_logprob_rank and not use_beam_search
 
 
@@ -800,8 +803,9 @@ def _decode_first_gen_logprobs(
     entries: Sequence[ProtoMessage],
     *,
     simple_format: bool,
+    want_logprob_rank: bool = True,
 ) -> list[float | dict[int, dict[str, object]]]:
-    """Decode ``KvHandoff.first_gen_logprobs`` into scalar floats or ranked token dicts."""
+    """Decode ``KvHandoff.first_gen_logprobs`` into scalar floats or token logprob dicts."""
     lps: list[float | dict[int, dict[str, object]]] = []
     for flp in entries:
         tok_id = int(flp.token_id)
@@ -810,11 +814,12 @@ def _decode_first_gen_logprobs(
             lps.append(float(flp.logprob))
             continue
         sampled_lp = float(flp.logprob)
-        sampled_rank: int | None = rk if rk > 0 else None
+        sampled_rank: int | None = (rk if rk > 0 else None) if want_logprob_rank else None
+        can_infer_sampled_rank = want_logprob_rank and len(flp.topk) > 1
         for position, cand in enumerate(flp.topk, 1):
             if int(cand.token_id) == tok_id:
                 sampled_lp = float(cand.logprob)
-                if sampled_rank is None:
+                if sampled_rank is None and can_infer_sampled_rank:
                     sampled_rank = position
                 break
         # Preserve native sampler invariant: sampled token is always the first dict key.
@@ -830,7 +835,10 @@ def _decode_first_gen_logprobs(
                 continue
             entry.setdefault(
                 cid,
-                {"logprob": float(cand.logprob), "rank": position},
+                {
+                    "logprob": float(cand.logprob),
+                    "rank": position if want_logprob_rank else None,
+                },
             )
         lps.append(entry)
     return lps
@@ -841,6 +849,7 @@ def _map_disagg_params(
     *,
     phase: int,
     logprobs_simple_format: bool = False,
+    want_logprob_rank: bool | None = None,
 ) -> tuple[object | None, ProtoMessage | None]:
     """Map Request.disagg into (DisaggregatedParams, parsed KvHandoff | None)."""
     EC = pb.common_pb2
@@ -886,9 +895,13 @@ def _map_disagg_params(
         if handoff.HasField("remote_tail_start"):
             kw["remote_tail_start"] = int(handoff.remote_tail_start)
         if handoff.first_gen_logprobs:
+            effective_want_rank = (
+                _extract_want_logprob_rank(req) if want_logprob_rank is None else want_logprob_rank
+            )
             kw["first_gen_log_probs"] = _decode_first_gen_logprobs(
                 handoff.first_gen_logprobs,
                 simple_format=logprobs_simple_format,
+                want_logprob_rank=effective_want_rank,
             )
         if handoff.first_gen_logits:
             kw["first_gen_logits"] = [_decode_inline_tensor(t) for t in handoff.first_gen_logits]
@@ -1015,11 +1028,13 @@ class RequestMapper:
         )
         phase = int(req.phase)
 
+        want_logprob_rank = _extract_want_logprob_rank(req)
         logprobs_simple_format = _compute_logprobs_simple_format(req)
         disagg_params, parsed_handoff = _map_disagg_params(
             req,
             phase=phase,
             logprobs_simple_format=logprobs_simple_format,
+            want_logprob_rank=want_logprob_rank,
         )
         try:
             # Per disagg.proto:145-148, on PHASE_GENERATION_ONLY the generation leg uses

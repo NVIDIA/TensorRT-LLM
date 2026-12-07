@@ -538,14 +538,20 @@ class EngineGrpcServer:
 
     async def start(self) -> None:
         """Start serving ``trtllm.engine.v1`` RPCs and transition HealthState to SERVING."""
+        if self._stopping:
+            return
         self._loop = asyncio.get_running_loop()
         if self._native_transport is not None:
             await self._native_transport.start()
+            if self._stopping:
+                await self._native_transport.stop(grace=0)
+                return
         elif self._server is not None:
             await self._server.start()
+            if self._stopping:
+                await self._server.stop(grace=0)
+                return
             self._server_started = True
-        if self._stopping:
-            return
         if self._session.is_engine_dead:
             self._last_engine_ok = False
             await self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD)

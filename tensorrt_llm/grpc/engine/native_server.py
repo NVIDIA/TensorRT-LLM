@@ -162,6 +162,16 @@ class _QueueAsyncIterator:
             self._closed = True
             self._loop.call_soon_threadsafe(self._queue.put_nowait, self._sentinel)
 
+    def clear_and_close(self) -> None:
+        """Close the iterator and drop any buffered items (must run on the owning event loop)."""
+        self._closed = True
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        self._queue.put_nowait(self._sentinel)
+
     def __aiter__(self) -> _QueueAsyncIterator:
         return self
 
@@ -424,6 +434,8 @@ class NativeEngineTransport:
         self.set_load_snapshot(load, _refresh_steady_ts=False)
 
     async def start(self) -> None:
+        if self._stopping or self._stopped:
+            return
         self._loop = asyncio.get_running_loop()
         self._session_thread = threading.Thread(
             target=self._pump_session_events,
@@ -438,6 +450,21 @@ class NativeEngineTransport:
         self._session_thread.start()
         self._control_thread.start()
         self._load_refresh_task = asyncio.create_task(self._refresh_load_snapshot_loop())
+        if self._stopping or self._stopped:
+            await self._teardown_started_workers()
+
+    async def _teardown_started_workers(self) -> None:
+        """Tear down pump threads and refresh task if stop() raced with start()."""
+        refresh_task = self._load_refresh_task
+        self._load_refresh_task = None
+        if refresh_task is not None:
+            refresh_task.cancel()
+            await asyncio.gather(refresh_task, return_exceptions=True)
+        for thread_attr in ("_session_thread", "_control_thread"):
+            t = getattr(self, thread_attr)
+            if t is not None and t.is_alive():
+                await asyncio.to_thread(t.join, 2.0)
+            setattr(self, thread_attr, None)
 
     async def _refresh_load_snapshot_loop(self) -> None:
         """Periodically publish a C++ LoadInfo snapshot so GetLoad serves off-GIL."""
@@ -531,6 +558,62 @@ class NativeEngineTransport:
     def _schedule_release_undelivered_raw(self, raw_messages: list[bytes]) -> None:
         self._create_release_undelivered_task(raw_messages)
 
+    def _register_session_stream(
+        self,
+        stream_id: int,
+        q_iter: _QueueAsyncIterator,
+        ctx: _NativeServicerContext,
+        task: asyncio.Task[object],
+    ) -> None:
+        entry = (q_iter, ctx, task)
+        self._session_streams[stream_id] = entry
+
+        def _on_done(done_task: asyncio.Task[object]) -> None:
+            if self._session_streams.get(stream_id) is entry:
+                self._session_streams.pop(stream_id, None)
+            q_iter.clear_and_close()
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_on_done)
+
+    def _register_server_stream(
+        self,
+        call_id: int,
+        ctx: _NativeServicerContext,
+        task: asyncio.Task[object],
+    ) -> None:
+        entry = (ctx, task)
+        self._server_streams[call_id] = entry
+
+        def _on_done(done_task: asyncio.Task[object]) -> None:
+            if self._server_streams.get(call_id) is entry:
+                self._server_streams.pop(call_id, None)
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_on_done)
+
+    def _register_client_stream(
+        self,
+        call_id: int,
+        q_iter: _QueueAsyncIterator,
+        ctx: _NativeServicerContext,
+        task: asyncio.Task[object],
+    ) -> tuple[_QueueAsyncIterator, _NativeServicerContext, asyncio.Task[object]]:
+        entry = (q_iter, ctx, task)
+        self._client_streams[call_id] = entry
+
+        def _on_done(done_task: asyncio.Task[object]) -> None:
+            if self._client_streams.get(call_id) is entry:
+                self._client_streams.pop(call_id, None)
+            q_iter.clear_and_close()
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_on_done)
+        return entry
+
     def _dispatch_session_events(
         self, batch: list[tuple[int, int, str, bytes, list[tuple[str, str | bytes]]]]
     ) -> None:
@@ -559,7 +642,7 @@ class NativeEngineTransport:
                 task: asyncio.Task[object] = self._loop.create_task(
                     self._run_session_stream(stream_id, q_iter, ctx)
                 )
-                self._session_streams[stream_id] = (q_iter, ctx, task)
+                self._register_session_stream(stream_id, q_iter, ctx, task)
             elif kind == mod.EVT_SESSION_MESSAGE:  # type: ignore[attr-defined]
                 entry = self._session_streams.get(stream_id)
                 if entry is not None:
@@ -616,7 +699,7 @@ class NativeEngineTransport:
                 task = self._loop.create_task(
                     self._run_server_stream(call_id, method, payload, ctx)
                 )
-                self._server_streams[call_id] = (ctx, task)
+                self._register_server_stream(call_id, ctx, task)
             elif kind == mod.EVT_CLIENT_STREAM_MSG:  # type: ignore[attr-defined]
                 if call_id in self._aborted_client_streams:
                     continue
@@ -661,8 +744,7 @@ class NativeEngineTransport:
                     task = self._loop.create_task(
                         self._run_client_stream(call_id, method, q_iter, ctx)
                     )
-                    entry = (q_iter, ctx, task)
-                    self._client_streams[call_id] = entry
+                    entry = self._register_client_stream(call_id, q_iter, ctx, task)
                 entry[0].push_threadsafe(req)
             elif kind == mod.EVT_CLIENT_STREAM_EOF:  # type: ignore[attr-defined]
                 if call_id in self._aborted_client_streams:
@@ -680,7 +762,7 @@ class NativeEngineTransport:
                     task = self._loop.create_task(
                         self._run_client_stream(call_id, method, q_iter, ctx)
                     )
-                    self._client_streams[call_id] = (q_iter, ctx, task)
+                    self._register_client_stream(call_id, q_iter, ctx, task)
             elif kind == mod.EVT_CALL_CANCELLED:  # type: ignore[attr-defined]
                 self._aborted_client_streams.discard(call_id)
                 s_entry = self._server_streams.get(call_id)

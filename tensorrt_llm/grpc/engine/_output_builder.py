@@ -841,7 +841,7 @@ def build_signed_handoff(
                 sampled_lp = float("nan")
                 sampled_rk = 0
                 sampled_found = False
-                topks: list[ProtoMessage] = []
+                parsed_entries: list[tuple[int, float, int]] = []
                 for cid, lp_obj in pos.items():
                     cid_i = int(cid)
                     if isinstance(lp_obj, (int, float)):
@@ -857,7 +857,21 @@ def build_signed_handoff(
                         sampled_lp = v
                         sampled_rk = rk
                         sampled_found = True
-                    topks.append(pb.disagg_pb2.TopLogprob(token_id=cid_i, logprob=v))
+                    parsed_entries.append((cid_i, v, rk))
+                # Only populate topk with genuine top-k candidates:
+                # - do not emit a synthetic 1-entry topk for an unranked sampled-only dict
+                # - do not place an out-of-topk sampled token at a fabricated positional rank
+                other_has_rank = any(rk > 0 for cid_i, _v, rk in parsed_entries if cid_i != tid)
+                exclude_sampled_from_topk = sampled_found and (
+                    (len(parsed_entries) == 1 and sampled_rk == 0)
+                    or sampled_rk > len(parsed_entries)
+                    or (sampled_rk == 0 and other_has_rank)
+                )
+                topks: list[ProtoMessage] = [
+                    pb.disagg_pb2.TopLogprob(token_id=cid_i, logprob=v)
+                    for cid_i, v, _rk in parsed_entries
+                    if not (exclude_sampled_from_topk and cid_i == tid)
+                ]
                 topks.sort(
                     key=lambda item: (-math.inf if math.isnan(item.logprob) else item.logprob),
                     reverse=True,

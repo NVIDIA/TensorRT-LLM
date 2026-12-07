@@ -4613,3 +4613,207 @@ def test_context_only_releases_handoff_on_cancel_and_disconnect_race() -> None:
             await server.stop()
 
     run_async(_run())
+
+
+def test_context_only_finally_releases_handoff_on_suspended_cancel_and_post_handoff_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CONTEXT_ONLY releases fallback or observed KV handoffs in finally on cancel and encode error."""
+    import tensorrt_llm.grpc.engine.session_servicer as ss
+
+    async def _run() -> None:
+        released_calls: list[list[tuple[str, int]]] = []
+
+        def _release_handoffs(keys: list[tuple[str, int]]) -> list[str]:
+            released_calls.append(list(keys))
+            return ["released"] * len(keys)
+
+        class _SuspendedContextHandle:
+            """Suspends at __aiter__ until cancelled without yielding a result."""
+
+            def __init__(self, entered: asyncio.Event) -> None:
+                self._entered = entered
+                self._never = asyncio.Event()
+                self.aborted = False
+
+            def abort(self) -> None:
+                self.aborted = True
+
+            async def __aiter__(self) -> AsyncIterator[FakeResult]:
+                self._entered.set()
+                await self._never.wait()
+                if False:
+                    yield FakeResult()
+
+        class _ObservedHandoffHandle:
+            """Yields a completed CONTEXT_ONLY result carrying a live KV handoff."""
+
+            def __init__(self, prompt_ids: list[int], ctx_inst: str, did: int) -> None:
+                self._prompt_ids = prompt_ids
+                self._ctx_inst = ctx_inst
+                self._did = did
+
+            async def __aiter__(self) -> AsyncIterator[FakeResult]:
+                out_dp = types.SimpleNamespace(
+                    request_type="context_only",
+                    ctx_instance_id=self._ctx_inst,
+                    ctx_request_id=self._did,
+                    disagg_request_id=self._did,
+                    ctx_info_endpoint="tcp://127.0.0.1:9500",
+                    opaque_state=b"kv-live-handoff",
+                    first_gen_tokens=[42],
+                )
+                yield FakeResult(
+                    prompt_token_ids=self._prompt_ids,
+                    finished=True,
+                    iter=1,
+                    decoding_iter=1,
+                    outputs=[
+                        FakeOutput(
+                            index=0,
+                            token_ids=[42],
+                            finish_reason="stop",
+                            disaggregated_params=out_dp,
+                        )
+                    ],
+                )
+
+        did_cancel = (1 << 41) + 401
+        did_encode_err = (1 << 41) + 402
+        suspended_entered = asyncio.Event()
+        suspended_handles: list[_SuspendedContextHandle] = []
+
+        def _handler(
+            inputs: dict[str, list[int]], **kwargs: object
+        ) -> _SuspendedContextHandle | _ObservedHandoffHandle:
+            dp = kwargs["disaggregated_params"]
+            did = int(getattr(dp, "disagg_request_id", 0))
+            if did == did_cancel:
+                hdl = _SuspendedContextHandle(suspended_entered)
+                suspended_handles.append(hdl)
+                return hdl
+            return _ObservedHandoffHandle(list(inputs["prompt_token_ids"]), "ctx-observed", did)
+
+        llm = FakeLLM(disagg_backend="nixl", release_handoffs_fn=_release_handoffs)
+        llm.custom_handler = _handler
+        server = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-ctx-finally-release",
+            instance_id="ctx-fallback-inst",
+            health_check_interval_s=0,
+        )
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                stub = grpc_stubs.SessionServiceStub(ch)
+                call, acc = await _open_session(stub)
+                sid = acc.accepted.session_id
+                sess = server.session_servicer._sessions[sid]
+
+                # (a) PHASE_CONTEXT_ONLY cancelled while suspended at `async for result in engine_handle`
+                #     releases the fallback (default_inst, disagg_request_id) KV handoff in finally.
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(
+                            requests=[
+                                make_basic_request(
+                                    handle=1,
+                                    phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+                                    disagg=pb.request_pb2.DisaggParams(
+                                        request_id=did_cancel,
+                                        schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+                                    ),
+                                )
+                            ]
+                        )
+                    )
+                )
+                await asyncio.wait_for(suspended_entered.wait(), timeout=3.0)
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        cancel_batch=pb.session_pb2.CancelBatch(
+                            cancels=[
+                                pb.session_pb2.CancelItem(
+                                    handle=1,
+                                    reason=pb.common_pb2.CANCEL_REASON_DEADLINE,
+                                )
+                            ]
+                        )
+                    )
+                )
+
+                cancel_row: wire_codec.FrameRow | None = None
+                while cancel_row is None:
+                    msg = await asyncio.wait_for(call.read(), timeout=3.0)
+                    if msg.WhichOneof("payload") == "frame":
+                        for row in wire_codec.decode_frame(msg.frame):
+                            if row.handle == 1 and (
+                                row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE
+                            ):
+                                cancel_row = row
+
+                assert cancel_row.finish == pb.common_pb2.FINISH_REASON_CANCELLED
+                assert cancel_row.extra is not None
+                assert not cancel_row.extra.HasField("handoff")
+                assert len(suspended_handles) == 1 and suspended_handles[0].aborted is True
+                assert 1 not in sess.inflight
+                assert released_calls == [[("ctx-fallback-inst", did_cancel)]]
+                assert server.session_servicer.disagg_counters.released_undelivered_handoffs == 1
+                assert server.session_servicer.disagg_counters.context_done_emitted == 0
+
+                # (b) PHASE_CONTEXT_ONLY post-handoff encoding error (build_signed_handoff raises)
+                #     releases the observed KV handoff in finally and emits FINISH_REASON_ERROR.
+                released_calls.clear()
+
+                def _boom_signed_handoff(*_args: object, **_kwargs: object) -> ProtoMessage:
+                    raise RuntimeError("simulated handoff encoding failure")
+
+                monkeypatch.setattr(ss, "build_signed_handoff", _boom_signed_handoff)
+
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(
+                            requests=[
+                                make_basic_request(
+                                    handle=2,
+                                    phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+                                    disagg=pb.request_pb2.DisaggParams(
+                                        request_id=did_encode_err,
+                                        schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+                                    ),
+                                )
+                            ]
+                        )
+                    )
+                )
+
+                err_row: wire_codec.FrameRow | None = None
+                while err_row is None:
+                    msg = await asyncio.wait_for(call.read(), timeout=3.0)
+                    if msg.WhichOneof("payload") == "frame":
+                        for row in wire_codec.decode_frame(msg.frame):
+                            if row.handle == 2 and (
+                                row.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE
+                            ):
+                                err_row = row
+
+                assert err_row.finish == pb.common_pb2.FINISH_REASON_ERROR
+                assert err_row.extra is not None
+                assert not err_row.extra.HasField("handoff")
+                assert err_row.extra.error.code == pb.common_pb2.ERROR_CODE_INTERNAL
+                assert "simulated handoff encoding failure" in err_row.extra.error.message
+                assert 2 not in sess.inflight
+                assert len(released_calls) == 1
+                assert set(released_calls[0]) == {
+                    ("ctx-observed", did_encode_err),
+                    ("ctx-fallback-inst", did_encode_err),
+                }
+                assert server.session_servicer.disagg_counters.context_done_emitted == 0
+                await call.done_writing()
+                assert await call.read() == grpc.aio.EOF
+        finally:
+            await server.stop()
+
+    run_async(_run())

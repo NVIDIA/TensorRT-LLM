@@ -3333,6 +3333,65 @@ def test_native_bridge_malformed_message_keeps_stream_tracked_until_cleanup_and_
     asyncio.run(_run())
 
 
+def test_native_bridge_same_batch_valid_then_malformed_client_stream_evicts_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same-batch valid + malformed EVT_CLIENT_STREAM_MSG cancels unstarted task and evicts entry."""
+
+    async def _run() -> None:
+        transport, fake_mod = _make_stub_transport(monkeypatch)
+        transport._loop = asyncio.get_running_loop()
+
+        valid_hdr = pb.control_pb2.UploadBlobRequest(
+            header=pb.control_pb2.UploadBlobHeader(session_id=9, total_size=16)
+        ).SerializeToString()
+        bad_payload = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
+
+        # Both events arrive in one _dispatch_control_events batch so _run_client_stream
+        # is cancelled before its first event-loop step.
+        transport._dispatch_control_events(
+            [
+                (
+                    fake_mod.EVT_CLIENT_STREAM_MSG,
+                    401,
+                    "/trtllm.engine.v1.BlobService/UploadBlob",
+                    valid_hdr,
+                    [],
+                ),
+                (
+                    fake_mod.EVT_CLIENT_STREAM_MSG,
+                    401,
+                    "/trtllm.engine.v1.BlobService/UploadBlob",
+                    bad_payload,
+                    [],
+                ),
+            ]
+        )
+        assert 401 in transport._client_streams
+        q_iter, cli_ctx, cli_task = transport._client_streams[401]
+        assert cli_ctx._code == grpc.StatusCode.INVALID_ARGUMENT
+        assert cli_ctx.cancelled() is True
+
+        # Let the cancelled task finalize and fire its done_callback.
+        await asyncio.gather(cli_task, return_exceptions=True)
+        await asyncio.sleep(0)
+
+        assert cli_task.cancelled()
+        assert 401 not in transport._client_streams
+        assert q_iter._closed is True
+        # Only the closing sentinel should remain in the queue (buffered payload dropped).
+        drained: list[object] = []
+        while not q_iter._queue.empty():
+            drained.append(q_iter._queue.get_nowait())
+        assert drained == [q_iter._sentinel]
+        assert any(
+            cid == 401 and code == grpc.StatusCode.INVALID_ARGUMENT.value[0]
+            for cid, code, _ in fake_mod.failed_calls
+        )
+
+    asyncio.run(_run())
+
+
 @_requires_native
 def test_native_cpp_graceful_drain_on_eof_and_stop_waits_for_coalescing_without_unavailable() -> (
     None
@@ -3573,57 +3632,75 @@ def test_native_cpp_health_watch_aba_flap_clears_stale_pending_status() -> None:
                 hlth = health_pb2_grpc.HealthStub(ch)
                 ctl = grpc_stubs.ControlServiceStub(ch)
                 watch = hlth.Watch(health_pb2.HealthCheckRequest(service="readiness"))
+                status_q: asyncio.Queue[int | None] = asyncio.Queue()
 
-                initial = await asyncio.wait_for(watch.read(), timeout=3.0)
-                assert initial.status == health_pb2.HealthCheckResponse.SERVING
-                last_observed = int(initial.status)
+                async def _reader() -> None:
+                    try:
+                        while True:
+                            msg = await watch.read()
+                            if msg == grpc.aio.EOF:
+                                await status_q.put(None)
+                                break
+                            await status_q.put(int(msg.status))
+                    except (asyncio.CancelledError, grpc.aio.AioRpcError):
+                        pass
 
-                # Each round triggers an immediate target -> other -> target (A -> B -> A) flap:
-                # the first set_health_state(target) puts HealthWatchReactor into mWriting == true
-                # with mLastSent == target; the second queues mPendingStatus == other; the third
-                # reverts back to target (st == mLastSent) and MUST clear mHasPending = false.
-                for round_idx in range(12):
-                    if round_idx % 2 == 0:
-                        target_proto = pb.control_pb2.HEALTH_STATE_NOT_SERVING
-                        other_proto = pb.control_pb2.HEALTH_STATE_SERVING
-                        target_std = int(health_pb2.HealthCheckResponse.NOT_SERVING)
-                    else:
-                        target_proto = pb.control_pb2.HEALTH_STATE_SERVING
-                        other_proto = pb.control_pb2.HEALTH_STATE_NOT_SERVING
-                        target_std = int(health_pb2.HealthCheckResponse.SERVING)
+                reader_task: asyncio.Task[None] = asyncio.create_task(_reader())
+                try:
+                    initial = await asyncio.wait_for(status_q.get(), timeout=3.0)
+                    assert initial is not None
+                    assert initial == int(health_pb2.HealthCheckResponse.SERVING)
+                    last_observed = initial
 
-                    srv.native_transport.set_health_state(target_proto)
-                    srv.native_transport.set_health_state(other_proto)
-                    srv.native_transport.set_health_state(target_proto)
+                    # Each round triggers an immediate target -> other -> target (A -> B -> A) flap:
+                    # the first set_health_state(target) puts HealthWatchReactor into mWriting == true
+                    # with mLastSent == target; the second queues mPendingStatus == other; the third
+                    # reverts back to target (st == mLastSent) and MUST clear mHasPending = false.
+                    for round_idx in range(12):
+                        if round_idx % 2 == 0:
+                            target_proto = pb.control_pb2.HEALTH_STATE_NOT_SERVING
+                            other_proto = pb.control_pb2.HEALTH_STATE_SERVING
+                            target_std = int(health_pb2.HealthCheckResponse.NOT_SERVING)
+                        else:
+                            target_proto = pb.control_pb2.HEALTH_STATE_SERVING
+                            other_proto = pb.control_pb2.HEALTH_STATE_NOT_SERVING
+                            target_std = int(health_pb2.HealthCheckResponse.SERVING)
 
-                    # Read first update (must reflect the new transition), then drain until quiet.
-                    first = await asyncio.wait_for(watch.read(), timeout=3.0)
-                    round_statuses = [int(first.status)]
-                    while True:
-                        try:
-                            nxt = await asyncio.wait_for(watch.read(), timeout=0.06)
-                        except asyncio.TimeoutError:
-                            break
-                        assert nxt != grpc.aio.EOF
-                        round_statuses.append(int(nxt.status))
+                        srv.native_transport.set_health_state(target_proto)
+                        srv.native_transport.set_health_state(other_proto)
+                        srv.native_transport.set_health_state(target_proto)
 
-                    # Verify no duplicate consecutive status and final status matches target_std
-                    # (never left stuck on stale intermediate status `other_std`).
-                    prev = last_observed
-                    for st in round_statuses:
-                        assert st != prev, (
-                            f"Duplicate consecutive HealthWatch status {st} in round {round_idx}"
+                        # Read first update (must reflect the new transition), then drain until quiet.
+                        first = await asyncio.wait_for(status_q.get(), timeout=3.0)
+                        assert first is not None
+                        round_statuses = [first]
+                        while True:
+                            try:
+                                nxt = await asyncio.wait_for(status_q.get(), timeout=0.06)
+                            except asyncio.TimeoutError:
+                                break
+                            assert nxt is not None
+                            round_statuses.append(nxt)
+
+                        # Verify no duplicate consecutive status and final status matches target_std
+                        # (never left stuck on stale intermediate status `other_std`).
+                        prev = last_observed
+                        for st in round_statuses:
+                            assert st != prev, (
+                                f"Duplicate consecutive HealthWatch status {st} in round {round_idx}"
+                            )
+                            prev = st
+                        last_observed = round_statuses[-1]
+                        assert last_observed == target_std, (
+                            f"HealthWatch left on stale status {last_observed} != {target_std} "
+                            f"after A->B->A flap in round {round_idx} (seq={round_statuses})"
                         )
-                        prev = st
-                    last_observed = round_statuses[-1]
-                    assert last_observed == target_std, (
-                        f"HealthWatch left on stale status {last_observed} != {target_std} "
-                        f"after A->B->A flap in round {round_idx} (seq={round_statuses})"
-                    )
-                    h_ctl = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
-                    assert h_ctl.state == target_proto
-
-                watch.cancel()
+                        h_ctl = await ctl.Health(pb.control_pb2.HealthRequest(probe=False))
+                        assert h_ctl.state == target_proto
+                finally:
+                    watch.cancel()
+                    reader_task.cancel()
+                    await asyncio.gather(reader_task, return_exceptions=True)
         finally:
             await srv.stop(grace=1.0)
 

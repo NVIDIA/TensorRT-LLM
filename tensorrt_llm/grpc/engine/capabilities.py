@@ -25,6 +25,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from urllib.parse import urlparse
 
+from google.protobuf.message import DecodeError as ProtoDecodeError
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
@@ -2485,20 +2486,40 @@ def validate_request(
         )
 
     # Prompt length admission check (for non-MEDIA modes where prompt length is already known).
+    # For PHASE_GENERATION_ONLY, skip the non-chunked max_num_tokens check (matching
+    # BaseLLM._check_arguments: decode workers receive KV cache and do not run prefill), and
+    # defer max_seq_len enforcement to the disagg handoff check whenever handoff carries
+    # authoritative non-empty expanded_prompt_tokens.
     mm_mode = int(req.mm.mode) if req.HasField("mm") else pb.request_pb2.MULTIMODAL_MODE_NONE
     if mm_mode != pb.request_pb2.MULTIMODAL_MODE_MEDIA and capabilities.HasField("model"):
         cp_size = max(1, int(capabilities.parallel.cp)) if capabilities.HasField("parallel") else 1
         max_seq_len = int(capabilities.model.max_seq_len)
         max_num_tokens = int(capabilities.model.max_num_tokens)
         eff_prompt_len = len(req.prompt_tokens) // cp_size
-        if max_seq_len > 0 and eff_prompt_len >= max_seq_len:
+        defer_gen_only_seq_len = False
+        if (
+            phase == EC.PHASE_GENERATION_ONLY
+            and req.HasField("disagg")
+            and req.disagg.HasField("handoff")
+            and req.disagg.handoff.handoff_bytes
+        ):
+            try:
+                _early_ho = pb.disagg_pb2.KvHandoff()
+                _early_ho.ParseFromString(req.disagg.handoff.handoff_bytes)
+                defer_gen_only_seq_len = _early_ho.HasField("expanded_prompt_tokens") and bool(
+                    _early_ho.expanded_prompt_tokens.tokens
+                )
+            except (ProtoDecodeError, ValueError, TypeError):
+                defer_gen_only_seq_len = False
+        if max_seq_len > 0 and not defer_gen_only_seq_len and eff_prompt_len >= max_seq_len:
             return _err(
                 EC.ERROR_CODE_CONTEXT_TOO_LONG,
                 f"prompt length {len(req.prompt_tokens)} (effective {eff_prompt_len}) >= max_seq_len {max_seq_len}",
                 field="prompt_tokens",
             )
         if (
-            not capabilities.model.chunked_prefill
+            phase != EC.PHASE_GENERATION_ONLY
+            and not capabilities.model.chunked_prefill
             and max_num_tokens > 0
             and eff_prompt_len > max_num_tokens
         ):
@@ -3826,9 +3847,9 @@ def validate_request(
             max_seq_len_ho = (
                 int(capabilities.model.max_seq_len) if capabilities.HasField("model") else 0
             )
-            max_num_tokens_ho = (
-                int(capabilities.model.max_num_tokens) if capabilities.HasField("model") else 0
-            )
+            # Decode-only workers receive KV cache from the context worker and do not run
+            # prefill, so only max_seq_len (not non-chunked max_num_tokens) constrains the
+            # handoff prompt length (matching BaseLLM._check_arguments).
             if capabilities.HasField("model"):
                 if max_seq_len_ho > 0 and eff_ho_prompt_len >= max_seq_len_ho:
                     return _err(
@@ -3836,18 +3857,6 @@ def validate_request(
                         f"handoff prompt length {ho_prompt_len} (effective {eff_ho_prompt_len}) "
                         f">= max_seq_len {max_seq_len_ho}",
                         field="disagg.handoff" if has_expanded else "prompt_tokens",
-                    )
-                if (
-                    has_expanded
-                    and not capabilities.model.chunked_prefill
-                    and max_num_tokens_ho > 0
-                    and eff_ho_prompt_len > max_num_tokens_ho
-                ):
-                    return _err(
-                        EC.ERROR_CODE_CONTEXT_TOO_LONG,
-                        f"handoff expanded prompt length {ho_prompt_len} exceeds max_num_tokens "
-                        f"{max_num_tokens_ho} without chunked_prefill",
-                        field="disagg.handoff",
                     )
             if handoff.HasField("effective_max_tokens"):
                 ho_max = int(handoff.effective_max_tokens.value)

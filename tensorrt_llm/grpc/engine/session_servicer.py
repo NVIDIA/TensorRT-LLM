@@ -1869,6 +1869,8 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         last_prompt_len = len(mapped.prompt_tokens)
         last_completion_counts: dict[int, int] = {}
         engine_finished = False
+        context_done_enqueued = False
+        seen_ctx_handoff_keys: set[tuple[str, int]] = set()
         omitted_first_lp_seqs: set[int] = set()
 
         def _make_synthesized_terminal_rows(
@@ -2235,8 +2237,8 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 return
             try:
                 await asyncio.shield(self._release_handoff_keys(keys))
-            except asyncio.CancelledError:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to release suppressed ctx handoffs: %s", exc)
 
         try:
             req_state.started = True
@@ -2270,8 +2272,10 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                             key = _output_handoff_key(
                                 getattr(out_obj, "disaggregated_params", None)
                             )
-                            if key is not None and key not in suppressed_keys:
-                                suppressed_keys.append(key)
+                            if key is not None:
+                                seen_ctx_handoff_keys.add(key)
+                                if key not in suppressed_keys:
+                                    suppressed_keys.append(key)
                         await _release_suppressed_ctx_handoffs(suppressed_keys)
                     return
                 iter_no = int(getattr(result, "iter", 0) or 0) or self._next_iter()
@@ -2387,6 +2391,10 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                             or bool(getattr(out_disagg, "ctx_info_endpoint", None))
                             or bool(getattr(out_disagg, "opaque_state", None))
                         )
+                        if has_handoff:
+                            obs_key = _output_handoff_key(out_disagg)
+                            if obs_key is not None:
+                                seen_ctx_handoff_keys.add(obs_key)
                         ctx_fr, _ = resolve_finish_reason(
                             output,
                             mapped,
@@ -2752,6 +2760,9 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 #      (containing chunk 0), then each cont_plp_row individually.
                 #   3. Any TimeBreakdown continuation pieces (has_more=True) always precede the
                 #      SEQ_FINAL row and are enqueued one piece per outbox item to respect max_frame_bytes.
+                batch_has_context_done = is_ctx_only and any(
+                    r.finish == pb.common_pb2.FINISH_REASON_CONTEXT_DONE for r in batch_rows
+                )
                 if cont_plp_rows:
                     has_terminal_row = any(
                         bool(
@@ -2794,6 +2805,8 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                             for tb_row in cont_tb_rows:
                                 sess.enqueue_rows([tb_row], iter_no)
                             sess.enqueue_rows(batch_rows, iter_no)
+                            if batch_has_context_done and not sess.closed:
+                                context_done_enqueued = True
                         else:
                             # Chunk 0 was already emitted in an earlier iteration; continuations
                             # still strictly precede terminal batch_rows.
@@ -2802,9 +2815,13 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                             for tb_row in cont_tb_rows:
                                 sess.enqueue_rows([tb_row], iter_no)
                             sess.enqueue_rows(batch_rows, iter_no)
+                            if batch_has_context_done and not sess.closed:
+                                context_done_enqueued = True
                     else:
                         if batch_rows:
                             sess.enqueue_rows(batch_rows, iter_no)
+                            if batch_has_context_done and not sess.closed:
+                                context_done_enqueued = True
                         for c_row in cont_plp_rows:
                             sess.enqueue_rows([c_row], iter_no)
                         for tb_row in cont_tb_rows:
@@ -2813,6 +2830,8 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     for tb_row in cont_tb_rows:
                         sess.enqueue_rows([tb_row], iter_no)
                     sess.enqueue_rows(batch_rows, iter_no)
+                    if batch_has_context_done and not sess.closed:
+                        context_done_enqueued = True
 
                 if req_state.terminal_emitted:
                     return
@@ -2938,8 +2957,31 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                         close_res = aclose_fn()
                         if inspect.isawaitable(close_res):
                             await close_res
-                    except Exception as exc:
+                    except (asyncio.CancelledError, Exception) as exc:
                         logger.debug("aclose failed for handle=%s: %s", handle, exc)
+            if (
+                is_ctx_only
+                and req_state.engine_handle is not None
+                and not context_done_enqueued
+                and not self._engine_dead
+            ):
+                release_keys: set[tuple[str, int]] = set(seen_ctx_handoff_keys)
+                if req_state.disagg_request_id:
+                    default_inst = (
+                        self._capabilities.disagg.instance_id
+                        if self._capabilities.HasField("disagg")
+                        else ""
+                    )
+                    release_keys.add((default_inst, int(req_state.disagg_request_id)))
+                if release_keys:
+                    try:
+                        await asyncio.shield(self._release_handoff_keys(list(release_keys)))
+                    except (asyncio.CancelledError, Exception) as exc:
+                        logger.warning(
+                            "Failed to release ctx handoffs in finally for handle=%s: %s",
+                            handle,
+                            exc,
+                        )
             removed = False
             if sess.inflight.get(handle) is req_state:
                 del sess.inflight[handle]
