@@ -78,11 +78,11 @@ void raiseIf(bool cond, PyObject* exc, char const* msg)
 
 struct InternedNames
 {
-    std::array<PyObject*, 8> common{};
+    std::array<PyObject*, 9> common{};
     std::array<PyObject*, 10> upd{};
     std::array<PyObject*, 4> scan{};
     std::array<PyObject*, 6> acc{};
-    std::array<PyObject*, 5> filt{};
+    std::array<PyObject*, 4> filt{};
     PyObject* zeroInt{nullptr};
 };
 
@@ -99,7 +99,7 @@ InternedNames const& getNames()
         };
         InternedNames r{};
         intern(std::array{"state", "get_num_tokens", "add_new_token", "finish_by", "state_value", "is_finished",
-                   "streaming", "is_generation_only_request"},
+                   "streaming", "is_generation_only_request", "return_perf_metrics"},
             r.common);
         intern(std::array{"py_seq_slot", "py_max_new_tokens", "py_orig_prompt_len", "py_stop_words_list", "py_end_id",
                    "py_num_accepted_draft_tokens", "py_rewind_len", "py_draft_tokens", "py_decoding_iter",
@@ -109,8 +109,8 @@ InternedNames const& getNames()
         intern(std::array{"py_num_draft_tokens_verified", "py_num_accepted_draft_tokens", "py_total_draft_tokens",
                    "py_total_accepted_draft_tokens", "py_per_pos_drafted", "py_per_pos_accepted"},
             r.acc);
-        intern(std::array{"is_attention_dp_dummy", "py_kv_transfer_timed_out", "return_perf_metrics",
-                   "py_decoding_iter", "py_gen_first_emitted"},
+        intern(
+            std::array{"is_attention_dp_dummy", "py_kv_transfer_timed_out", "py_decoding_iter", "py_gen_first_emitted"},
             r.filt);
         r.zeroInt = checkRef(PyLong_FromLong(0)).release().ptr();
         return r;
@@ -128,10 +128,9 @@ struct SpecHostState
     };
 
     PlainCache plainUpdate{}, plainScan{}, plainAcc{}, plainFilter{};
-    uint64_t nativeCalls{0}, declines{0}, scan2Calls{0}, scan2Generic{0}, accumulateCalls{0}, filterCalls{0};
+    uint64_t nativeCalls{0}, declines{0}, scan2Calls{0}, scan2Generic{0};
+    uint64_t accumulateCalls{0}, filterCalls{0}, filterGeneric{0};
 };
-
-using PlainCache = SpecHostState::PlainCache;
 
 SpecHostState& getState()
 {
@@ -139,14 +138,20 @@ SpecHostState& getState()
     return sState;
 }
 
-bool typeIsPlainFor(PyTypeObject* tp, PyObject* const* names, size_t nNames, PlainCache& cache, char const** reason)
+bool typeIsPlainFor(
+    PyTypeObject* tp, PyObject* const* names, size_t nNames, SpecHostState::PlainCache& cache, char const** reason)
 {
-    bool const tagged = (tp->tp_flags & Py_TPFLAGS_VALID_VERSION_TAG) != 0;
+    bool const tagged = (tp->tp_flags & Py_TPFLAGS_VALID_VERSION_TAG) != 0 && tp->tp_version_tag != 0;
+    int existingSlot = -1;
     for (int i = 0; tagged && i < cache.count; ++i)
     {
         if (cache.type[i] == tp && cache.tag[i] == tp->tp_version_tag)
         {
             return true;
+        }
+        if (cache.type[i] == tp)
+        {
+            existingSlot = i;
         }
     }
 #if defined(Py_TPFLAGS_MANAGED_DICT)
@@ -165,10 +170,9 @@ bool typeIsPlainFor(PyTypeObject* tp, PyObject* const* names, size_t nNames, Pla
         *reason = fail;
         return false;
     }
-    PyObject* const mro = tp->tp_mro;
-    for (Py_ssize_t j = 0, mroLen = PyTuple_GET_SIZE(mro); j < mroLen; ++j)
+    for (Py_ssize_t j = 0, mroLen = PyTuple_GET_SIZE(tp->tp_mro); j < mroLen; ++j)
     {
-        PyObject* const base = PyTuple_GET_ITEM(mro, j);
+        PyObject* const base = PyTuple_GET_ITEM(tp->tp_mro, j);
         if (!PyType_Check(base))
         {
             continue;
@@ -178,12 +182,8 @@ bool typeIsPlainFor(PyTypeObject* tp, PyObject* const* names, size_t nNames, Pla
 #else
         nb::object baseDict = nb::borrow<nb::object>(reinterpret_cast<PyTypeObject*>(base)->tp_dict);
 #endif
-        if (!baseDict.is_valid())
-        {
-            checkOk(PyErr_Occurred() ? -1 : 0);
-            continue;
-        }
-        for (size_t k = 0; k < nNames; ++k)
+        checkOk(!baseDict.is_valid() && PyErr_Occurred() ? -1 : 0);
+        for (size_t k = 0; baseDict.is_valid() && k < nNames; ++k)
         {
             if (PyDict_GetItemWithError(baseDict.ptr(), names[k]) != nullptr)
             {
@@ -195,8 +195,9 @@ bool typeIsPlainFor(PyTypeObject* tp, PyObject* const* names, size_t nNames, Pla
     }
     if (tagged)
     {
-        int const slot
-            = cache.count < kPlainCacheSize ? cache.count++ : static_cast<int>(tp->tp_version_tag % kPlainCacheSize);
+        int const slot = existingSlot >= 0  ? existingSlot
+            : cache.count < kPlainCacheSize ? cache.count++
+                                            : static_cast<int>(tp->tp_version_tag % kPlainCacheSize);
         cache.type[slot] = tp;
         cache.tag[slot] = tp->tp_version_tag;
     }
@@ -204,10 +205,9 @@ bool typeIsPlainFor(PyTypeObject* tp, PyObject* const* names, size_t nNames, Pla
 }
 
 PyObject* resolveExactDict(PyObject* req, PyTypeObject*& lastType, bool& plain, PyObject* const* fields, size_t nFields,
-    PlainCache& cache, nb::object& dictOwner, uint64_t* genericCounter = nullptr)
+    SpecHostState::PlainCache& cache, nb::object& dictOwner, uint64_t* genericCounter = nullptr)
 {
-    PyTypeObject* const tp = Py_TYPE(req);
-    if (tp != lastType)
+    if (PyTypeObject* const tp = Py_TYPE(req); tp != lastType)
     {
         char const* reason = nullptr;
         plain = typeIsPlainFor(tp, fields, nFields, cache, &reason);
@@ -227,13 +227,15 @@ PyObject* resolveExactDict(PyObject* req, PyTypeObject*& lastType, bool& plain, 
 
 bool tryPyLongToI64(PyObject* obj, int64_t& out)
 {
+    bool const exact = PyLong_CheckExact(obj);
 #if PY_VERSION_HEX >= 0x030C0000
-    if (PyLong_CheckExact(obj) && PyUnstable_Long_IsCompact(reinterpret_cast<PyLongObject*>(obj)))
+    if (exact && PyUnstable_Long_IsCompact(reinterpret_cast<PyLongObject*>(obj)))
     {
         out = static_cast<int64_t>(PyUnstable_Long_CompactValue(reinterpret_cast<PyLongObject*>(obj)));
         return true;
     }
 #endif
+    nb::object keep = exact ? nb::object() : nb::borrow<nb::object>(obj);
     long long const raw = PyLong_AsLongLong(obj);
     if (raw == -1 && PyErr_Occurred())
     {
@@ -277,18 +279,19 @@ nb::object addDelta(PyObject* x, int64_t delta)
 {
     if (PyLong_CheckExact(x) && delta < kSafeAddBound && delta > -kSafeAddBound)
     {
-        int64_t val = 0;
-        if (tryPyLongToI64(x, val) && val < kSafeAddBound && val > -kSafeAddBound)
+        if (int64_t val = 0; tryPyLongToI64(x, val) && val < kSafeAddBound && val > -kSafeAddBound)
         {
             return checkRef(PyLong_FromLongLong(static_cast<long long>(val + delta)));
         }
         PyErr_Clear();
     }
+    nb::object keep = nb::borrow<nb::object>(x);
     return checkRef(PyNumber_InPlaceAdd(x, checkRef(PyLong_FromLongLong(static_cast<long long>(delta))).ptr()));
 }
 
 void bumpPrefix(PyObject* lst, Py_ssize_t count, PyObject* zeroInt)
 {
+    nb::object lstRef = nb::borrow<nb::object>(lst);
     bool const exact = PyList_CheckExact(lst);
     Py_ssize_t const n = exact ? PyList_GET_SIZE(lst) : PySequence_Size(lst);
     checkOk(n < 0 ? -1 : 0);
@@ -299,6 +302,7 @@ void bumpPrefix(PyObject* lst, Py_ssize_t count, PyObject* zeroInt)
     }
     for (Py_ssize_t pos = 0; pos < count; ++pos)
     {
+        raiseIf(exact && pos >= PyList_GET_SIZE(lst), PyExc_RuntimeError, "spec_host: list mutated during iteration");
         checkOk(exact ? PyList_SetItem(lst, pos, addDelta(PyList_GET_ITEM(lst, pos), 1).release().ptr())
                       : PySequence_SetItem(lst, pos, addDelta(checkRef(PySequence_GetItem(lst, pos)).ptr(), 1).ptr()));
     }
@@ -333,6 +337,7 @@ int64_t findEndTokenIndex(FusedUpdateContext const& ctx, int64_t seqSlot, int64_
         PyErr_Clear();
         return limit;
     }
+    nb::object endRef = exactInt ? nb::object() : nb::borrow<nb::object>(endObj);
     for (int64_t i = 0; i < limit; ++i)
     {
         int32_t const tok = ctx.newTokens[i * ctx.numSlots + seqSlot];
@@ -364,7 +369,7 @@ void updateOneRequest(PyObject* req, PyObject* exactDict, Py_ssize_t idx, FusedU
         return;
     }
 
-    nb::object slotOwner, maxNewOwn, promptOwn, stopOwner, endOwner;
+    nb::object slotOwner, maxNewOwn, promptOwn, stopOwner, endOwner, iterOwn;
     PyObject* const slotObj = lookupField(req, exactDict, u[0], slotOwner);
     raiseIf(slotObj == Py_None, PyExc_AssertionError, "seq_slot must not be None");
     int64_t seqSlot = pyLongToI64(slotObj);
@@ -374,13 +379,13 @@ void updateOneRequest(PyObject* req, PyObject* exactDict, Py_ssize_t idx, FusedU
     int64_t const numNewTokens = static_cast<int64_t>(ctx.lens[seqSlot]);
     if (numNewTokens < 0 || numNewTokens > ctx.maxAcceptedPathLen || numNewTokens > ctx.pathLen)
     {
-        PyErr_Format(numNewTokens > ctx.maxAcceptedPathLen ? PyExc_AssertionError : PyExc_ValueError,
+        bool const overMax = numNewTokens > ctx.maxAcceptedPathLen;
+        PyErr_Format(numNewTokens < 0 ? PyExc_ValueError : (overMax ? PyExc_AssertionError : PyExc_ValueError),
             numNewTokens < 0 ? "spec_host: negative new_tokens_lens %lld"
-                : numNewTokens > ctx.maxAcceptedPathLen
-                ? "accepted %lld tokens in one step, but new_tokens is sized for %lld"
-                : "spec_host: accepted %lld tokens exceeds path_len %lld",
+                : overMax    ? "accepted %lld tokens in one step, but new_tokens is sized for %lld"
+                             : "spec_host: accepted %lld tokens exceeds path_len %lld",
             static_cast<long long>(numNewTokens),
-            static_cast<long long>(numNewTokens > ctx.maxAcceptedPathLen ? ctx.maxAcceptedPathLen : ctx.pathLen));
+            static_cast<long long>(overMax ? ctx.maxAcceptedPathLen : ctx.pathLen));
         throwPyErr();
     }
 
@@ -390,7 +395,10 @@ void updateOneRequest(PyObject* req, PyObject* exactDict, Py_ssize_t idx, FusedU
     int64_t const room = std::min(pyLongToI64(lookupField(req, exactDict, u[1], maxNewOwn))
             - (numTokens - pyLongToI64(lookupField(req, exactDict, u[2], promptOwn))),
         ctx.maxSeqLen - numTokens);
-    int const hasStopWords = PyObject_IsTrue(lookupField(req, exactDict, u[3], stopOwner));
+    PyObject* const swObj = lookupField(req, exactDict, u[3], stopOwner);
+    int const hasStopWords = (swObj == Py_None || (PyList_CheckExact(swObj) && PyList_GET_SIZE(swObj) == 0))
+        ? 0
+        : PyObject_IsTrue(nb::borrow<nb::object>(swObj).ptr());
     checkOk(hasStopWords);
 
     if (numNewTokens > 0 && hasStopWords != 0)
@@ -398,14 +406,15 @@ void updateOneRequest(PyObject* req, PyObject* exactDict, Py_ssize_t idx, FusedU
         nb::object toks = makeInt32List(ctx.newTokens + seqSlot, ctx.numSlots, numNewTokens);
         checkRef(PyObject_CallFunctionObjArgs(ctx.stopWordsFn, req, toks.ptr(),
             checkRef(PyLong_FromLongLong(static_cast<long long>(numNewTokens))).ptr(),
-            checkRef(PyLong_FromLongLong(static_cast<long long>(room))).ptr(), nullptr));
+            checkRef(PyLong_FromLongLong(static_cast<long long>(room))).ptr(), ctx.beamObj, nullptr));
     }
     else if (numNewTokens > 0)
     {
-        int64_t stopAt = findEndTokenIndex(ctx, seqSlot, numNewTokens, lookupField(req, exactDict, u[4], endOwner));
-        PyObject* reason = stopAt < numNewTokens ? ctx.endReason : nullptr;
+        int64_t const scanLim = std::min(numNewTokens, std::max<int64_t>(room, 1));
+        int64_t stopAt = findEndTokenIndex(ctx, seqSlot, scanLim, lookupField(req, exactDict, u[4], endOwner));
+        PyObject* reason = stopAt < scanLim ? ctx.endReason : nullptr;
         int64_t const lengthAt = room > 0 ? room - 1 : 0;
-        if (lengthAt < stopAt)
+        if (lengthAt < numNewTokens && (reason == nullptr || lengthAt < stopAt))
         {
             stopAt = lengthAt;
             reason = ctx.lengthReason;
@@ -421,15 +430,24 @@ void updateOneRequest(PyObject* req, PyObject* exactDict, Py_ssize_t idx, FusedU
     }
 
     int64_t const numAccepted = numNewTokens - 1;
-    int64_t const draftedLen
-        = ctx.draftLens != Py_None ? pyLongToI64(checkRef(PySequence_GetItem(ctx.draftLens, idx)).ptr()) : 0;
-    auto setI64 = [&](PyObject* key, int64_t v)
-    { fieldSet(req, exactDict, key, checkRef(PyLong_FromLongLong(static_cast<long long>(v))).ptr()); };
-    setI64(u[5], numAccepted);
-    setI64(u[9], std::min(draftedLen, ctx.runtimeDraftLen));
-    setI64(u[6], ctx.runtimeDraftLen - numAccepted);
-    fieldSet(req, exactDict, u[7], makeInt32List(ctx.drafts + seqSlot * ctx.draftWidth, 1, ctx.draftKeep).ptr());
-    nb::object iterOwn;
+    int64_t draftedLen = 0;
+    if (ctx.draftLens != Py_None)
+    {
+        bool const exactDl = PyList_CheckExact(ctx.draftLens);
+        raiseIf(exactDl && idx >= PyList_GET_SIZE(ctx.draftLens), PyExc_IndexError, "fused_update: draft_lens mutated");
+        draftedLen = pyLongToI64(
+            exactDl ? PyList_GET_ITEM(ctx.draftLens, idx) : checkRef(PySequence_GetItem(ctx.draftLens, idx)).ptr());
+    }
+    for (auto const& [key, v] :
+        std::array{std::pair{u[5], numAccepted}, std::pair{u[9], std::min(draftedLen, ctx.runtimeDraftLen)},
+            std::pair{u[6], ctx.runtimeDraftLen - numAccepted}})
+    {
+        fieldSet(req, exactDict, key, checkRef(PyLong_FromLongLong(static_cast<long long>(v))).ptr());
+    }
+    fieldSet(req, exactDict, u[7],
+        (ctx.draftKeep > 0 ? makeInt32List(ctx.drafts + seqSlot * ctx.draftWidth, 1, ctx.draftKeep)
+                           : checkRef(PyList_New(0)))
+            .ptr());
     fieldSet(req, exactDict, u[8], addDelta(lookupField(req, exactDict, u[8], iterOwn), 1).ptr());
 }
 
@@ -445,7 +463,7 @@ nb::tuple fusedUpdate(nb::handle requestsObj, uintptr_t newTokensAddr, uintptr_t
     auto const* const lens = reinterpret_cast<int32_t const*>(lensAddr);
     auto const* const drafts = reinterpret_cast<int32_t const*>(draftsAddr);
     raiseIf(nt == nullptr || lens == nullptr || (draftKeep > 0 && drafts == nullptr) || numSlots <= 0 || pathLen <= 0
-            || draftWidth < 0 || runtimeDraftLen < 0,
+            || draftWidth < 0 || runtimeDraftLen < 0 || maxAcceptedPathLen <= 0,
         PyExc_ValueError, "fused_update: bad buffer description");
 
     FusedUpdateContext const ctx{nt, lens, drafts, numSlots, pathLen, draftWidth, runtimeDraftLen, draftKeep,
@@ -488,9 +506,13 @@ nb::tuple fusedUpdate(nb::handle requestsObj, uintptr_t newTokensAddr, uintptr_t
 
 nb::object computeEffectiveDraftLen(PyObject* eff, PyObject* draftObj)
 {
-    Py_ssize_t const draftLen = draftObj == Py_None ? 0
-        : PyList_CheckExact(draftObj)               ? PyList_GET_SIZE(draftObj)
-                                                    : PyObject_Length(draftObj);
+    bool const fastDraft = draftObj == Py_None || PyList_CheckExact(draftObj);
+    nb::object effRef
+        = (fastDraft && (eff == Py_None || PyLong_CheckExact(eff))) ? nb::object() : nb::borrow<nb::object>(eff);
+    nb::object draftRef = fastDraft ? nb::object() : nb::borrow<nb::object>(draftObj);
+    Py_ssize_t const draftLen = draftObj == Py_None
+        ? 0
+        : (PyList_CheckExact(draftObj) ? PyList_GET_SIZE(draftObj) : PyObject_Length(draftObj));
     checkOk(draftLen < 0 ? -1 : 0);
     if (eff == Py_None)
     {
@@ -513,16 +535,13 @@ nb::tuple scanSample2(nb::handle requestsObj, bool checkVerifyLen)
 {
     PyObject* const requests = requestsObj.ptr();
     raiseIf(!PyList_CheckExact(requests), PyExc_TypeError, "scan_sample2: requests must be a list");
-
     auto const& s = getNames().scan;
     auto& state = getState();
     ++state.scan2Calls;
     Py_ssize_t const n = PyList_GET_SIZE(requests);
-    nb::object lens = checkRef(PyList_New(n));
-    nb::object slots = checkRef(PyList_New(n));
+    nb::object lens = checkRef(PyList_New(n)), slots = checkRef(PyList_New(n));
     bool anyVerify = false, plain = false;
     PyTypeObject* lastType = nullptr;
-
     for (Py_ssize_t i = 0; i < n; ++i)
     {
         raiseIf(
@@ -534,27 +553,26 @@ nb::tuple scanSample2(nb::handle requestsObj, bool checkVerifyLen)
         PyObject* const eff = lookupField(req.ptr(), exactDict, s[2], effOwner);
         PyObject* const draftObj = lookupField(req.ptr(), exactDict, s[1], draftOwner);
         PyObject* const slotObj = lookupField(req.ptr(), exactDict, s[0], slotOwner);
-        PyList_SET_ITEM(lens.ptr(), i, computeEffectiveDraftLen(eff, draftObj).release().ptr());
         PyList_SET_ITEM(slots.ptr(), i,
             (slotOwner.is_valid() ? std::move(slotOwner) : nb::borrow<nb::object>(slotObj)).release().ptr());
+        PyList_SET_ITEM(lens.ptr(), i, computeEffectiveDraftLen(eff, draftObj).release().ptr());
         if (checkVerifyLen && !anyVerify)
         {
-            PyObject* rawVal = nullptr;
+            PyObject* raw = nullptr;
             if (exactDict != nullptr)
             {
-                rawVal = PyDict_GetItemWithError(exactDict, s[3]);
-                checkOk((rawVal == nullptr && PyErr_Occurred()) ? -1 : 0);
-                anyVerify = rawVal != nullptr && rawVal != Py_None;
+                raw = PyDict_GetItemWithError(exactDict, s[3]);
+                checkOk((raw == nullptr && PyErr_Occurred()) ? -1 : 0);
+                anyVerify = raw != nullptr && raw != Py_None;
             }
             else
             {
 #if PY_VERSION_HEX >= 0x030D0000
-                checkOk(PyObject_GetOptionalAttr(req.ptr(), s[3], &rawVal));
+                checkOk(PyObject_GetOptionalAttr(req.ptr(), s[3], &raw));
 #else
-                checkOk(_PyObject_LookupAttr(req.ptr(), s[3], &rawVal));
+                checkOk(_PyObject_LookupAttr(req.ptr(), s[3], &raw));
 #endif
-                nb::object val = nb::steal<nb::object>(rawVal);
-                anyVerify = val.is_valid() && val.ptr() != Py_None;
+                anyVerify = nb::steal<nb::object>(raw).ptr() != nullptr && raw != Py_None;
             }
         }
     }
@@ -569,7 +587,7 @@ void fastAccumulateSpecStats(nb::handle requestsObj, int64_t maxDraftLen)
     ++state.accumulateCalls;
     nb::object fastSeq
         = checkRef(PySequence_Fast(requestsObj.ptr(), "fast_accumulate_spec_stats: requests must be iterable"));
-    bool const isList = PyList_CheckExact(fastSeq.ptr());
+    bool const isList = PyList_Check(fastSeq.ptr());
     PyTypeObject* lastType = nullptr;
     bool plain = false;
     for (Py_ssize_t i = 0, n = PySequence_Fast_GET_SIZE(fastSeq.ptr()); i < n; ++i)
@@ -612,39 +630,23 @@ bool isSteadyNonEmitting(
     {
         nb::object own;
         PyObject* const t = lookupField(req, dict, key, own, /*clearOnErr=*/true);
-        int const r = t != nullptr ? PyObject_IsTrue(t) : -1;
-        if (r < 0)
-        {
-            PyErr_Clear();
-        }
-        return r;
+        int const r = t == Py_False ? 0
+            : t == Py_True          ? 1
+            : t != nullptr          ? PyObject_IsTrue(nb::borrow<nb::object>(t).ptr())
+                                    : -1;
+        return r < 0 ? (PyErr_Clear(), -1) : r;
     };
     auto i64 = [&](PyObject* dict, PyObject* key, int64_t& out) -> bool
     {
         nb::object own;
         PyObject* const t = lookupField(req, dict, key, own, /*clearOnErr=*/true);
-        bool const ok = t != nullptr && tryPyLongToI64(t, out);
-        if (!ok)
-        {
-            PyErr_Clear();
-        }
-        return ok;
+        return (t != nullptr && PyLong_CheckExact(t) && tryPyLongToI64(t, out)) ? true : (PyErr_Clear(), false);
     };
     int64_t dIter = 0, sv = 0;
-    if (flag(exactDict, f[0]) != 0 || flag(exactDict, f[1]) != 0 || flag(exactDict, f[2]) != 0
-        || !i64(exactDict, f[3], dIter) || dIter <= minStreamIter || !i64(nullptr, c[4], sv) || sv != genInProgVal)
+    if (flag(exactDict, f[0]) != 0 || flag(exactDict, f[1]) != 0 || !i64(exactDict, f[2], dIter)
+        || dIter <= minStreamIter || flag(nullptr, c[8]) != 0 || !i64(nullptr, c[4], sv) || sv != genInProgVal
+        || flag(nullptr, c[5]) != 0)
     {
-        return false;
-    }
-    PyObject* finRaw = nullptr;
-#if PY_VERSION_HEX >= 0x030D0000
-    int const finRc = PyObject_GetOptionalAttr(req, c[5], &finRaw);
-#else
-    int const finRc = _PyObject_LookupAttr(req, c[5], &finRaw);
-#endif
-    if (finRc < 0 || (finRaw != nullptr && PyObject_IsTrue(nb::steal<nb::object>(finRaw).ptr()) != 0))
-    {
-        PyErr_Clear();
         return false;
     }
     int const isStreaming = flag(nullptr, c[6]);
@@ -652,12 +654,12 @@ bool isSteadyNonEmitting(
     {
         return true;
     }
-    if (isStreaming > 0 && streamInterval > 1 && (dIter % streamInterval) != 0)
+    if (isStreaming <= 0 || streamInterval <= 1 || (dIter % streamInterval) == 0)
     {
-        int const isGenOnly = flag(nullptr, c[7]);
-        return isGenOnly == 0 || (isGenOnly > 0 && flag(exactDict, f[4]) > 0);
+        return false;
     }
-    return false;
+    int const isGenOnly = flag(nullptr, c[7]);
+    return isGenOnly == 0 || (isGenOnly > 0 && flag(exactDict, f[3]) > 0);
 }
 
 nb::tuple fastFilterInProgResponses(
@@ -666,7 +668,6 @@ nb::tuple fastFilterInProgResponses(
     auto const& f = getNames().filt;
     auto& state = getState();
     ++state.filterCalls;
-
     PyObject* const lst = activeRequestsObj.ptr();
     raiseIf(!PyList_CheckExact(lst), PyExc_TypeError, "fast_filter_in_prog_responses: active_requests must be a list");
     int64_t const minStreamIter = std::max<int64_t>(1, firstContentEmitIters);
@@ -679,9 +680,11 @@ nb::tuple fastFilterInProgResponses(
             "fast_filter_in_prog_responses: active_requests list mutated during iteration");
         nb::object req = nb::borrow<nb::object>(PyList_GET_ITEM(lst, i));
         nb::object dictOwner;
-        PyObject* const exactDict
-            = resolveExactDict(req.ptr(), lastType, plain, f.data(), f.size(), state.plainFilter, dictOwner);
-        bool const fast = isSteadyNonEmitting(req.ptr(), exactDict, genInProgVal, streamInterval, minStreamIter);
+        PyObject* const exactDict = streamInterval > 0 ? resolveExactDict(req.ptr(), lastType, plain, f.data(),
+                                        f.size(), state.plainFilter, dictOwner, &state.filterGeneric)
+                                                       : nullptr;
+        bool const fast = streamInterval > 0
+            && isSteadyNonEmitting(req.ptr(), exactDict, genInProgVal, streamInterval, minStreamIter);
         checkOk(fast ? PyList_Append(fastRequests.ptr(), req.ptr())
                      : PyList_Append(slowIndices.ptr(), checkRef(PyLong_FromSsize_t(i)).ptr()));
     }
@@ -721,12 +724,13 @@ void initBindings(nb::module_& m)
         {
             auto const& s = getState();
             nb::dict out;
-            out["native_calls"] = s.nativeCalls;
-            out["declines"] = s.declines;
-            out["scan2_calls"] = s.scan2Calls;
-            out["scan2_generic_types"] = s.scan2Generic;
-            out["accumulate_calls"] = s.accumulateCalls;
-            out["filter_calls"] = s.filterCalls;
+            for (auto const& [k, v] : std::array{std::pair{"native_calls", s.nativeCalls},
+                     std::pair{"declines", s.declines}, std::pair{"scan2_calls", s.scan2Calls},
+                     std::pair{"scan2_generic_types", s.scan2Generic}, std::pair{"accumulate_calls", s.accumulateCalls},
+                     std::pair{"filter_calls", s.filterCalls}, std::pair{"filter_generic_types", s.filterGeneric}})
+            {
+                out[k] = v;
+            }
             return out;
         });
 }
