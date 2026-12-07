@@ -1007,10 +1007,7 @@ def test_unset_default_on_switches_log_no_warning_when_inapplicable(monkeypatch)
 
 @pytest.mark.cpu_only
 def test_dp_hicap_preserves_wide384_verify_head_ceiling(monkeypatch):
-    monkeypatch.setattr(M, "_dp_head_shard_group", lambda: "domain")
-    monkeypatch.setattr(M, "_dp_hicap", lambda core: frozenset({"head"}))
     monkeypatch.setattr(M, "_DP_HEAD_SHARD_REQUESTS", {"verify": (1, 96)})
-    core = SimpleNamespace(dp_size=4, mapping=SimpleNamespace(world_size=4, gpus_per_node=4))
     lo, hi = M._DP_HEAD_SHARD_REQUESTS["verify"]
     lo = min(lo, M._DP_HICAP_HEAD_VERIFY[0])
     hi = max(hi, M._DP_HICAP_HEAD_VERIFY[1])

@@ -1219,8 +1219,6 @@ def test_replay_region_refreshes_moved_slots_without_resetting_live_history(
 
 
 def test_ple_adds_buffers_without_overriding_snapshot_or_budget_solver():
-    monkeypatch.setenv("TRTLLM_INFORWARD_SNAPSHOT_MAX_ROWS", "4")
-    monkeypatch.setenv("TRTLLM_INFORWARD_SNAPSHOT_STAGING_MIB", "512")
     manager = object.__new__(Qwen4ExpHybridCacheManager)
     manager._speculative_state = None
     manager._mamba_layer_mask = [True, True]

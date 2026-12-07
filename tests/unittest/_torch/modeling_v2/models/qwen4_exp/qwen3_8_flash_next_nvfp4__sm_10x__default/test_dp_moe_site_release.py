@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The MoE site's early release (`DP_MOE_SITE_RELEASE_ENV`, default-on, opt-out with `=0`): the build (default-on and opt-out,
+"""The MoE site's early release (`DP_MOE_SITE_RELEASE_ENV`, default-on, opt-out with `=0`):
+the build (default-on and opt-out,
 every decline, the kernels it compiles), both site forms taking it on the switch alone, and on
 SM103 the values: switch on against off bitwise at every row count the site-B fold serves (and
 the unfolded site's), eagerly and replayed from a CUDA graph whose up kernel releases a PDL
