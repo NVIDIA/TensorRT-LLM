@@ -283,6 +283,22 @@ def test_context_result_preserves_multimodal_spans() -> None:
     assert params.multimodal_input_layout is not None
     assert params.multimodal_input_layout.multimodal_embedding_lengths == [1, 1]
     assert params.multimodal_input_layout.special_token_offsets == [1]
+    for specials in ([0, 3], [3, 0]):
+        # Each item has one framing token and one embedding in either order.
+        framed = GenerationRequest(
+            prompt_token_ids=[7, 20, 7, 24, 7],
+            sampling_params=SamplingParams(max_tokens=1),
+            multimodal_params=MultimodalParams(
+                MultimodalInput([[0] * 8, [1] * 8], [1, 3], [2, 2],
+                                multimodal_item_run_cu_offsets=[0, 1, 2],
+                                multimodal_run_positions=[1, 3],
+                                multimodal_run_lengths=[2, 2]),
+                {"special_token_offsets": specials}))
+        framed.set_id(43)
+        layout = GenerationResult(
+            framed, disaggregated_params=original
+        )._disaggregated_params.multimodal_input_layout
+        assert layout.multimodal_embedding_lengths == [1, 1]
     handoff = replace(params, request_type="generation_only")
     for inputs in (ids, {
             "prompt": "<image>",
