@@ -28,7 +28,9 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <numeric>
 #include <string>
 
@@ -67,6 +69,23 @@ TEST_F(UtilsTest, LoadNpy)
     EXPECT_EQ(loadedTensor->getShape().nbDims, 2);
     EXPECT_EQ(loadedTensor->getShape().d[0], 8);
     EXPECT_EQ(loadedTensor->getShape().d[1], 12);
+}
+
+TEST_F(UtilsTest, LoadNpyRejectsExcessiveRank)
+{
+    auto const filename = fs::temp_directory_path() / "trtllm-excessive-rank.npy";
+    std::string const header = "{'descr': '<f4', 'fortran_order': False, 'shape': (1,1,1,1,1,1,1,1,1), }";
+    {
+        std::ofstream file(filename, std::ios::binary);
+        file.write("\x93NUMPY", 6);
+        file.put(1);
+        file.put(0);
+        auto const headerLength = static_cast<uint16_t>(header.size());
+        file.write(reinterpret_cast<char const*>(&headerLength), sizeof(headerLength));
+        file.write(header.data(), header.size());
+    }
+    EXPECT_THROW(utils::loadNpy(*mManager, filename.string(), MemoryType::kCPU), std::runtime_error);
+    fs::remove(filename);
 }
 
 TEST_F(UtilsTest, LoadStoreNpy)
