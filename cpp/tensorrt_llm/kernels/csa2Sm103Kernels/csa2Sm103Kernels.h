@@ -75,7 +75,7 @@ void runPrefixGatherV4(PrefixGatherV4Params const& params, cudaStream_t stream);
 void runSharedCompactWlV3(SharedCompactWlV3Params const& params, cudaStream_t stream);
 void runSharedDecodeWlV3(SharedDecodeWlV3Params const& params, cudaStream_t stream);
 void runGatherRmsNormBf16D512(void const* src, void const* indices, bool indicesInt64, void const* weight, void* out,
-    int64_t outRows, int64_t srcRowStride, float eps, cudaStream_t stream);
+    int64_t outRows, int64_t srcRows, int64_t srcRowStride, float eps, cudaStream_t stream);
 
 } // namespace kernels::csa2Sm103
 

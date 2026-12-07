@@ -42,7 +42,8 @@ namespace kernels::csa2Sm103
 namespace
 {
 
-constexpr int32_t kSelBit = 0x40000000, kScaleMask = 0x1FF;
+using i64 = int64_t;
+constexpr int32_t kSelBit = 0x40000000, kScaleMask = 0x1FF, kI32Max = std::numeric_limits<int32_t>::max();
 constexpr float kLog2e = 1.4426950408889634F;
 
 struct alignas(32) U32x8
@@ -56,7 +57,6 @@ inline int32_t pow2Shift(int64_t v)
 }
 
 #if defined(CSA2_SM103_AUX_ARCH_SUPPORTED)
-
 __device__ __forceinline__ void stgV8(void* ptr, U32x8 const& r)
 {
     asm volatile("st.global.v8.u32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};" ::"l"(ptr), "r"(r.v[0]), "r"(r.v[1]), "r"(r.v[2]),
@@ -86,14 +86,14 @@ __device__ __forceinline__ uint32_t packFp8x4(float a0, float a1, float a2, floa
     return out;
 }
 
-__device__ __forceinline__ int64_t lookupSlot(int32_t const* tbl, int64_t req, int64_t pos, int32_t rows, int32_t cols,
-    int64_t stride, int64_t ps, int32_t sh, int64_t maxPos, int64_t cap)
+__device__ __forceinline__ i64 lookupSlot(int32_t const* tbl, i64 req, i64 pos, int32_t rows, int32_t cols, i64 stride,
+    i64 ps, int32_t sh, i64 maxPos, i64 cap)
 {
     if (pos < 0 || pos >= maxPos || req < 0 || req >= rows)
         return -1LL;
-    int64_t const col = (sh >= 0) ? (pos >> sh) : (pos / ps), rem = (sh >= 0) ? (pos & ((1LL << sh) - 1)) : (pos % ps);
-    int64_t const phys = (col < cols) ? static_cast<int64_t>(__ldg(tbl + req * stride + col)) : -1LL;
-    int64_t const sl = (phys >= 0) ? ((sh >= 0) ? ((phys << sh) + rem) : (phys * ps + rem)) : -1LL;
+    i64 const col = (sh >= 0) ? (pos >> sh) : (pos / ps), rem = (sh >= 0) ? (pos & ((1LL << sh) - 1)) : (pos % ps);
+    i64 const phys = (col < cols) ? i64(__ldg(tbl + req * stride + col)) : -1LL;
+    i64 const sl = (phys >= 0) ? ((sh >= 0) ? ((phys << sh) + rem) : (phys * ps + rem)) : -1LL;
     return (sl >= 0 && sl < cap) ? sl : -1LL;
 }
 
@@ -117,7 +117,7 @@ __device__ __forceinline__ U32x8 decodeMainRow32(
             if (premul)
                 asm("mul.rn.f16x2 %0,%0,%1;" : "+r"(gs) : "r"(qpair));
         }
-        float const fac = qpow2 ? 0.0F : e4m3x2ToF2(static_cast<uint16_t>(sb)).x;
+        float const fac = qpow2 ? 0.0F : e4m3x2ToF2(uint16_t(sb)).x;
 #pragma unroll
         for (int i = 0; i < 4; ++i)
         {
@@ -140,37 +140,35 @@ __device__ __forceinline__ U32x8 decodeMainRow32(
             {
                 float2 const p0 = __half22float2(*reinterpret_cast<__half2 const*>(&l)),
                              p1 = __half22float2(*reinterpret_cast<__half2 const*>(&h));
-                out.v[4 * g + i] = packFp8x4(__fmul_rn(p0.x, fac) * quant, __fmul_rn(p0.y, fac) * quant,
-                    __fmul_rn(p1.x, fac) * quant, __fmul_rn(p1.y, fac) * quant);
+                auto f = [&](float x) { return __fmul_rn(x, fac) * quant; };
+                out.v[4 * g + i] = packFp8x4(f(p0.x), f(p0.y), f(p1.x), f(p1.y));
             }
         }
     }
     return out;
 }
 
-__device__ __forceinline__ int32_t findPiece(int32_t const* desc, int32_t pieces, int32_t col, int64_t val)
+__device__ __forceinline__ int32_t findPiece(int32_t const* desc, int32_t pieces, int32_t col, i64 val)
 {
     int32_t lo = 0, hi = pieces - 1;
     while (lo < hi)
     {
         int32_t const m = (lo + hi + 1) >> 1;
-        bool const ge = val >= __ldg(desc + static_cast<int64_t>(m) * 5 + col);
-        lo = ge ? m : lo, hi = ge ? hi : (m - 1);
+        val >= __ldg(desc + i64(m) * 5 + col) ? (lo = m) : (hi = m - 1);
     }
     return lo;
 }
 
-__device__ __forceinline__ int64_t bcastI64(int64_t v, int32_t lane)
+__device__ __forceinline__ i64 bcastI64(i64 v, int32_t lane, uint32_t mask = 0xFFFFFFFFU)
 {
-    uint32_t const lo = __shfl_sync(0xFFFFFFFFU, static_cast<uint32_t>(v), lane),
-                   hi = __shfl_sync(0xFFFFFFFFU, static_cast<uint32_t>(static_cast<uint64_t>(v) >> 32), lane);
-    return static_cast<int64_t>((static_cast<uint64_t>(hi) << 32) | lo);
+    uint32_t const lo = __shfl_sync(mask, uint32_t(v), lane), hi = __shfl_sync(mask, uint32_t(uint64_t(v) >> 32), lane);
+    return i64((uint64_t(hi) << 32) | lo);
 }
 
 __device__ __forceinline__ int32_t resolveRow(int32_t slane, int32_t hwBase, bool active, bool zeroOnly,
-    uint8_t const* pool, int64_t stride, int32_t const* pages, int64_t const* starts, int64_t const* offsets,
-    int64_t row, int32_t& rh, int64_t& eh, int64_t cap, int32_t cols, int64_t pStride, int64_t pSize, int32_t pShift,
-    int32_t reqN, bool isSwa, uint8_t const*& rBase)
+    uint8_t const* pool, i64 stride, int32_t const* pages, i64 const* starts, i64 const* offsets, i64 row, int32_t& rh,
+    i64& eh, i64 cap, int32_t cols, i64 pStride, i64 pSize, int32_t pShift, int32_t reqN, bool isSwa,
+    uint8_t const*& rBase)
 {
     int32_t kd = 3;
     uintptr_t rb = 0;
@@ -189,64 +187,62 @@ __device__ __forceinline__ int32_t resolveRow(int32_t slane, int32_t hwBase, boo
                 }
                 rh = lo, eh = (lo < reqN) ? __ldg(offsets + lo + 1) : -1LL;
             }
-            int64_t const lg = (rh < reqN) ? (row - __ldg(offsets + rh) + (isSwa ? __ldg(starts + rh) : 0LL)) : -1LL;
-            if (int64_t const sl = lookupSlot(pages, rh, lg, reqN, cols, pStride, pSize, pShift, 0x7FFFFFFFLL, cap);
+            i64 const lg = (rh < reqN) ? (row - __ldg(offsets + rh) + (isSwa ? __ldg(starts + rh) : 0LL)) : -1LL;
+            if (i64 const sl = lookupSlot(pages, rh, lg, reqN, cols, pStride, pSize, pShift, 0x7FFFFFFFLL, cap);
                 sl >= 0)
                 kd = 1, rb = reinterpret_cast<uintptr_t>(pool + sl * stride);
         }
     }
-    rBase = reinterpret_cast<uint8_t const*>(static_cast<uintptr_t>(bcastI64(static_cast<int64_t>(rb), hwBase)));
-    return __shfl_sync(0xFFFFFFFFU, kd, hwBase);
+    uint32_t const hwMask = hwBase ? 0xFFFF0000U : 0x0000FFFFU;
+    rBase = reinterpret_cast<uint8_t const*>(uintptr_t(bcastI64(i64(rb), hwBase, hwMask)));
+    return __shfl_sync(hwMask, kd, hwBase);
 }
 
-__device__ __forceinline__ int32_t emitBallot(
-    bool ok, int64_t br, int32_t tot, uint32_t below, int32_t cap, int32_t* idx)
+__device__ __forceinline__ int32_t emitBallot(bool ok, i64 br, int32_t tot, uint32_t below, int32_t cap, int32_t* idx)
 {
     uint32_t const b = __ballot_sync(0xFFFFFFFFU, ok);
     if (int32_t const dst = tot + __popc(b & below); ok && dst < cap)
-        idx[dst] = static_cast<int32_t>(br);
+        idx[dst] = int32_t(br);
     return tot + __popc(b);
 }
 
 #endif
 
-__launch_bounds__(256) __global__
-    void prefixGatherFusedV4Kernel(PrefixGatherV4Params const p, int32_t pageShift, int32_t keyBlocks)
+__launch_bounds__(256) __global__ void prefixGatherFusedV4Kernel(PrefixGatherV4Params const p, int32_t sh, int32_t kb)
 {
 #if defined(CSA2_SM103_AUX_ARCH_SUPPORTED)
     int const tid = threadIdx.x, block = blockIdx.x;
-    if (block < keyBlocks)
+    if (block < kb)
     {
         int const klane = tid & 3, baseLane = (tid & 31) & ~3;
-        int64_t const key = static_cast<int64_t>(block) * 64 + (tid >> 2);
-        int64_t sl = -1LL;
+        i64 const key = i64(block) * 64 + (tid >> 2);
+        i64 sl = -1LL;
         if (klane == 0 && key < p.totalKeys)
         {
-            int32_t const* const dp
-                = p.descriptors + static_cast<int64_t>(findPiece(p.descriptors, p.pieces, 2, key)) * 5;
+            int32_t const* const dp = p.descriptors + i64(findPiece(p.descriptors, p.pieces, 2, key)) * 5;
             sl = lookupSlot(p.table, __ldg(dp), key - __ldg(dp + 2), p.tableRows, p.columns, p.tableStride, p.pageSize,
-                pageShift, p.maxPositions, p.capacity);
+                sh, p.maxPositions, p.capacity);
         }
         sl = bcastI64(sl, baseLane);
         if (key >= p.totalKeys)
             return;
         bool const ok = sl >= 0;
-        int64_t const base = ok ? ((sl >> 6) * (64LL * 17LL)) : 0LL, rw = sl & 63LL;
+        i64 const base = ok ? ((sl >> 6) * (64LL * 17LL)) : 0LL, rw = sl & 63LL;
         *reinterpret_cast<uint4*>(p.keysOut + key * 16LL + klane * 4) = ok
             ? __ldg(reinterpret_cast<uint4 const*>(p.pages + base + rw * 16LL + klane * 4))
             : make_uint4(0U, 0U, 0U, 0U);
         if (klane == 0)
-            p.scalesOut[key] = ok ? static_cast<int32_t>(__ldg(p.pages + base + 64LL * 16LL + rw)) : 0,
+            p.scalesOut[key] = ok ? int32_t(__ldg(p.pages + base + 64LL * 16LL + rw)) : 0,
             p.validOut[key] = ok ? 1U : 0U;
     }
-    else if (int32_t const r = (block - keyBlocks) * 256 + tid; r < p.rows)
+    else if (int32_t const r = (block - kb) * 256 + tid; r < p.rows)
     {
-        int32_t const* const dp = p.descriptors + static_cast<int64_t>(findPiece(p.descriptors, p.pieces, 4, r)) * 5;
+        int32_t const* const dp = p.descriptors + i64(findPiece(p.descriptors, p.pieces, 4, r)) * 5;
         int32_t const width = __ldg(dp + 1), start = __ldg(dp + 2);
-        int64_t const q = static_cast<int64_t>(__ldg(dp + 3)) + (r - __ldg(dp + 4)), n = p.rows, r64 = r;
-        int64_t const vis = p.visibleInt32 ? static_cast<int64_t>(__ldg(static_cast<int32_t const*>(p.visible) + q))
-                                           : __ldg(static_cast<int64_t const*>(p.visible) + q);
-        int32_t const end = static_cast<int32_t>(min(static_cast<int64_t>(width), max(int64_t{0}, vis)));
+        i64 const q = i64(__ldg(dp + 3)) + (r - __ldg(dp + 4)), n = p.rows, r64 = r;
+        i64 const vis = p.visibleInt32 ? i64(__ldg(static_cast<int32_t const*>(p.visible) + q))
+                                       : __ldg(static_cast<i64 const*>(p.visible) + q);
+        int32_t const end = int32_t(min(i64(width), max(i64{0}, vis)));
         p.rowsOut[r64] = start, p.rowsOut[n + r64] = start + end, p.rowsOut[2 * n + r64] = end,
         p.rowsOut[3 * n + r64] = width, p.rowsOut[4 * n + r64] = 0;
     }
@@ -264,46 +260,44 @@ __launch_bounds__(128) __global__ void sharedCompactWlV3Kernel(SharedCompactWlV3
     int32_t mainWord = 0;
     if (q < p.count)
     {
-        int64_t const req = __ldg(p.p64[0] + q), pos = __ldg(p.positions + q), swaCap = p.d[2], ps = p.d[3],
-                      maxPos = p.d[4], reqN = p.d[5], cap = p.d[6], win = p.d[7];
+        i64 const req = __ldg(p.p64[0] + q), pos = __ldg(p.positions + q), swaCap = p.d[2], ps = p.d[3],
+                  maxPos = p.d[4], reqN = p.d[5], cap = p.d[6], win = p.d[7];
         bool const reqOk = (reqN > 0) && (req >= 0) && (req < reqN);
-        int32_t const sReq = reqOk ? static_cast<int32_t>(req) : 0, cap32 = static_cast<int32_t>(cap);
-        int64_t swaStart = 0, swaBeg = 0, swaEnd = 0, mainBeg = 0, mainEnd = 0;
+        int32_t const sReq = reqOk ? int32_t(req) : 0, cap32 = int32_t(cap);
+        i64 swaStart = 0, swaBeg = 0, swaEnd = 0, mainBeg = 0, mainEnd = 0;
         if (reqOk)
         {
-            int64_t const first = __ldg(p.p64[1] + sReq);
-            swaStart = max(
-                int64_t{0}, max(__ldg(p.p64[2] + sReq), static_cast<int64_t>(__ldg(p.positions + first)) - win + 1));
+            i64 const first = __ldg(p.p64[1] + sReq);
+            swaStart = max(i64{0}, max(__ldg(p.p64[2] + sReq), i64(__ldg(p.positions + first)) - win + 1));
             if (q == first && lane == 0)
                 p.swaStarts[sReq] = swaStart;
             swaBeg = __ldg(p.p64[3] + sReq), swaEnd = __ldg(p.p64[3] + sReq + 1);
             mainBeg = __ldg(p.p64[4] + sReq), mainEnd = __ldg(p.p64[4] + sReq + 1);
         }
         uint32_t const below = (1U << lane) - 1U;
-        int32_t total = 0, *const idxRow = p.indices + static_cast<int64_t>(q) * cap;
+        int32_t total = 0, *const idxRow = p.indices + i64(q) * cap;
         for (int32_t chunk = 0; chunk < p.swaWidth; chunk += 32)
         {
             int32_t const col = chunk + lane;
-            int64_t const sl = (col < p.swaWidth) ? __ldg(p.swaSlots + q * p.swaRs + col * p.swaCs) : -1LL;
-            int64_t const br = swaBeg + (pos - p.swaWidth + 1 + col) - swaStart;
-            bool const ok
-                = reqOk && (col < p.swaWidth) && (sl >= 0) && (sl < swaCap) && (br >= swaBeg) && (br < swaEnd);
+            i64 const sl = (col < p.swaWidth) ? __ldg(p.swaSlots + q * p.swaRs + col * p.swaCs) : -1LL,
+                      br = swaBeg + (pos - p.swaWidth + 1 + col) - swaStart;
+            bool const ok = reqOk && col < p.swaWidth && sl >= 0 && sl < swaCap && br >= swaBeg && br < swaEnd;
             if (ok)
                 p.selected[br] = 1;
             total = emitBallot(ok, br, total, below, cap32, idxRow);
         }
-        int64_t const domain = mainEnd - mainBeg, limit = min(__ldg(p.p64[5] + q), maxPos);
+        i64 const domain = mainEnd - mainBeg, limit = min(__ldg(p.p64[5] + q), maxPos);
         for (int32_t chunk = 0; chunk < p.mainWidth; chunk += 128)
         {
-            int64_t ls[4], sls[4];
+            i64 ls[4], sls[4];
 #pragma unroll
             for (int u = 0; u < 4; ++u)
             {
                 int32_t const col = chunk + 32 * u + lane;
-                int64_t const off = q * p.mainRs + col * p.mainCs;
+                i64 const off = q * p.mainRs + col * p.mainCs;
                 ls[u] = (col < p.mainWidth)
-                    ? (p.logicalInt64 ? __ldg(static_cast<int64_t const*>(p.mainLogical) + off)
-                                      : static_cast<int64_t>(__ldg(static_cast<int32_t const*>(p.mainLogical) + off)))
+                    ? (p.logicalInt64 ? __ldg(static_cast<i64 const*>(p.mainLogical) + off)
+                                      : i64(__ldg(static_cast<int32_t const*>(p.mainLogical) + off)))
                     : -1LL;
                 sls[u] = (col < p.mainWidth && p.premapped) ? __ldg(p.mainSlots + q * p.slotRs + col * p.slotCs)
                                                             : lookupSlot(p.table, req, ls[u], p.tableRows, p.tableCols,
@@ -312,8 +306,8 @@ __launch_bounds__(128) __global__ void sharedCompactWlV3Kernel(SharedCompactWlV3
 #pragma unroll
             for (int u = 0; u < 4; ++u)
             {
-                int64_t const lg = ls[u], sl = sls[u], br = mainBeg + lg;
-                bool const ok = reqOk && (lg >= 0) && (lg < domain) && (sl >= 0) && (sl < p.mainCapacity);
+                i64 const lg = ls[u], sl = sls[u], br = mainBeg + lg;
+                bool const ok = reqOk && lg >= 0 && lg < domain && sl >= 0 && sl < p.mainCapacity;
                 if (ok)
                 {
                     int32_t cur = p.selected[br];
@@ -325,12 +319,12 @@ __launch_bounds__(128) __global__ void sharedCompactWlV3Kernel(SharedCompactWlV3
                         int32_t mx = -1;
 #pragma unroll
                         for (int i = 0; i < 32; ++i)
-                            if (int32_t const v = static_cast<int32_t>((sw[i >> 2] >> (8 * (i & 3))) & 255U); v < 127)
+                            if (int32_t const v = int32_t((sw[i >> 2] >> (8 * (i & 3))) & 255U); v < 127)
                                 mx = max(mx, v);
                         if (int32_t const w = max(0, mx + 1); w > 0)
                             atomicOr(p.selected + br, w), mainWord = max(mainWord, w);
                         if (int32_t const pw = atomicAdd(&p.wl[2][0], 1); pw < p.wlCap && sl < 0x7FFFFFFFLL)
-                            p.wl[0][pw] = static_cast<int32_t>(br), p.wl[1][pw] = static_cast<int32_t>(sl);
+                            p.wl[0][pw] = int32_t(br), p.wl[1][pw] = int32_t(sl);
                         else
                             p.wl[2][3] = 1;
                     }
@@ -360,13 +354,13 @@ __launch_bounds__(128) __global__ void sharedCompactWlV3Kernel(SharedCompactWlV3
 }
 
 __launch_bounds__(256) __global__
-    void sharedDecodeWlV3Kernel(SharedDecodeWlV3Params const p, int32_t swaPageShift, int32_t mainPageShift)
+    void sharedDecodeWlV3Kernel(SharedDecodeWlV3Params const p, int32_t swSh, int32_t mnSh)
 {
 #if defined(CSA2_SM103_AUX_ARCH_SUPPORTED)
     int const tid = threadIdx.x, hw = tid >> 4, slane = tid & 15, hwBase = (tid & 31) & 16, firstCh = slane * 32;
-    int64_t const mainBase = p.d[0], swaPs = p.d[1], mainPs = p.d[2], reuse = p.d[4], par = p.d[5],
-                  strideRows = static_cast<int64_t>(gridDim.x) * 16;
-    int32_t const reqN = static_cast<int32_t>(p.d[3]), scaleBits = __float_as_int(__ldg(p.sc[0]));
+    i64 const mainBase = p.d[0], swaPs = p.d[1], mainPs = p.d[2], reuse = p.d[4], par = p.d[5],
+              strideRows = i64(gridDim.x) * 16;
+    int32_t const reqN = int32_t(p.d[3]), scaleBits = __float_as_int(__ldg(p.sc[0]));
     bool const scaleChanged = (reuse == 0) || (__ldg(p.mainScales + par) != scaleBits);
     int32_t const wlCnt = __ldg(p.wlMeta + 0), wlDec = __ldg(p.wlMeta + 1 + par), overflow = __ldg(p.wlMeta + 3);
     if (blockIdx.x == 0 && tid == 0)
@@ -376,19 +370,19 @@ __launch_bounds__(256) __global__
         p.bmm1Scale[0] = b1, p.bmm1Scale[1] = b1 * kLog2e, *p.bmm2Scale = dq;
     }
     float const quant = __int_as_float(scaleBits);
-    uint32_t const qbits = static_cast<uint32_t>(scaleBits), qpair = f16x2Splat(quant);
-    int32_t const qexp = static_cast<int32_t>((qbits >> 23) & 255U) - 127;
+    uint32_t const qbits = uint32_t(scaleBits), qpair = f16x2Splat(quant);
+    int32_t const qexp = int32_t((qbits >> 23) & 255U) - 127;
     bool const qpow2 = ((qbits & 0x807FFFFFU) == 0U) && (qexp >= -24) && (qexp <= 15),
                premul = qpow2 && (qexp >= -5) && (qexp <= 4);
 
     int32_t rh = -1;
-    int64_t eh = -1;
-    for (int64_t row = static_cast<int64_t>(blockIdx.x) * 16 + hw; row < mainBase; row += strideRows)
+    i64 eh = -1;
+    for (i64 row = i64(blockIdx.x) * 16 + hw; row < mainBase; row += strideRows)
     {
         uint8_t const* rBase = nullptr;
         int32_t const kd = resolveRow(slane, hwBase, row == 0 || __ldg(p.selected + row) != 0, row == 0, p.swaPool,
             p.swaStride, p.swaPages, p.p64[0], p.p64[1], row, rh, eh, p.swaCapacity, p.swaPageCols, p.swaPageStride,
-            swaPs, swaPageShift, reqN, true, rBase);
+            swaPs, swSh, reqN, true, rBase);
         if (kd == 3)
             continue;
         U32x8 out{};
@@ -402,7 +396,7 @@ __launch_bounds__(256) __global__
                          : "=r"(w.v[4]), "=r"(w.v[5]), "=r"(w.v[6]), "=r"(w.v[7])
                          : "l"(rBase + firstCh + 16));
             int32_t const sb = __ldg(rBase + 512 + slane), expEff = sb - 127 + qexp;
-            float const fac = __uint_as_float(static_cast<uint32_t>(sb & 255) << 23);
+            float const fac = __uint_as_float(sb == 0 ? 0x00400000U : (uint32_t(sb & 255) << 23));
             bool const fast = qpow2 && sb >= 10 && sb <= 245 && expEff >= -24 && expEff <= 15;
             uint32_t const sc2 = fast ? f16x2Splat(fac * quant) : 0U;
             if (qpow2 && expEff == 0)
@@ -418,8 +412,7 @@ __launch_bounds__(256) __global__
                             : "r"(w.v[i]), "r"(sc2));
                     else
                     {
-                        float2 const p0 = e4m3x2ToF2(static_cast<uint16_t>(w.v[i])),
-                                     p1 = e4m3x2ToF2(static_cast<uint16_t>(w.v[i] >> 16));
+                        float2 const p0 = e4m3x2ToF2(uint16_t(w.v[i])), p1 = e4m3x2ToF2(uint16_t(w.v[i] >> 16));
                         auto s
                             = [&](float x) { return __bfloat162float(__float2bfloat16_rn(__fmul_rn(x, fac))) * quant; };
                         out.v[i] = packFp8x4(s(p0.x), s(p0.y), s(p1.x), s(p1.y));
@@ -429,20 +422,20 @@ __launch_bounds__(256) __global__
     }
 
     if (!overflow)
-        for (int32_t idx = (scaleChanged ? 0 : wlDec) + static_cast<int32_t>(blockIdx.x) * 16 + hw; idx < wlCnt;
-             idx += static_cast<int32_t>(strideRows))
-            stgV8(p.bank + static_cast<int64_t>(__ldg(p.wlRows + idx)) * 512LL + firstCh,
-                decodeMainRow32(p.mainPool + static_cast<int64_t>(__ldg(p.wlSlots + idx)) * p.mainStride, slane, qpow2,
-                    premul, qpair, quant));
+        for (int32_t idx = (scaleChanged ? 0 : wlDec) + int32_t(blockIdx.x) * 16 + hw; idx < wlCnt;
+             idx += int32_t(strideRows))
+            stgV8(p.bank + i64(__ldg(p.wlRows + idx)) * 512LL + firstCh,
+                decodeMainRow32(
+                    p.mainPool + i64(__ldg(p.wlSlots + idx)) * p.mainStride, slane, qpow2, premul, qpair, quant));
     else if (scaleChanged || wlCnt > wlDec)
     {
         int32_t mrh = -1;
-        int64_t meh = -1;
+        i64 meh = -1;
         uint8_t const* rBase = nullptr;
-        for (int64_t row = mainBase + static_cast<int64_t>(blockIdx.x) * 16 + hw; row < p.rows; row += strideRows)
+        for (i64 row = mainBase + i64(blockIdx.x) * 16 + hw; row < p.rows; row += strideRows)
             if (int32_t const kd = resolveRow(slane, hwBase, (__ldg(p.selected + row) & kSelBit) != 0, false,
                     p.mainPool, p.mainStride, p.mainPages, p.p64[0], p.p64[2], row, mrh, meh, p.mainCapacity,
-                    p.mainPageCols, p.mainPageStride, mainPs, mainPageShift, reqN, false, rBase);
+                    p.mainPageCols, p.mainPageStride, mainPs, mnSh, reqN, false, rBase);
                 kd != 3)
                 stgV8(p.bank + row * 512LL + firstCh,
                     (kd == 0) ? U32x8{} : decodeMainRow32(rBase, slane, qpow2, premul, qpair, quant));
@@ -454,14 +447,16 @@ __launch_bounds__(256) __global__
 
 __global__ void __launch_bounds__(128, 8) gatherRmsNormBf16D512Kernel(__nv_bfloat16 const* __restrict__ src,
     void const* __restrict__ indices, bool indicesInt64, __nv_bfloat16 const* __restrict__ weight,
-    __nv_bfloat16* __restrict__ out, int64_t outRows, int64_t srcRowStride, float eps)
+    __nv_bfloat16* __restrict__ out, i64 outRows, i64 srcRows, i64 srcRowStride, float eps)
 {
 #if defined(CSA2_SM103_AUX_ARCH_SUPPORTED)
-    int64_t const outR = static_cast<int64_t>(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    i64 const outR = i64(blockIdx.x) * 4 + (threadIdx.x >> 5);
     if (outR >= outRows)
         return;
-    int64_t const srcR = indicesInt64 ? __ldg(static_cast<int64_t const*>(indices) + outR)
-                                      : static_cast<int64_t>(__ldg(static_cast<int32_t const*>(indices) + outR));
+    i64 const srcR = indicesInt64 ? __ldg(static_cast<i64 const*>(indices) + outR)
+                                  : i64(__ldg(static_cast<int32_t const*>(indices) + outR));
+    if (srcR < 0 || srcR >= srcRows)
+        asm volatile("trap;");
     uint64_t ef;
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ef));
     int const col = (threadIdx.x & 31) * 16;
@@ -470,8 +465,8 @@ __global__ void __launch_bounds__(128, 8) gatherRmsNormBf16D512Kernel(__nv_bfloa
                  : "=r"(xv.v[0]), "=r"(xv.v[1]), "=r"(xv.v[2]), "=r"(xv.v[3]), "=r"(xv.v[4]), "=r"(xv.v[5]),
                  "=r"(xv.v[6]), "=r"(xv.v[7])
                  : "l"(src + srcR * srcRowStride + col), "l"(ef));
-    uint4 const* const wp = reinterpret_cast<uint4 const*>(weight + col);
-    uint4 const w0 = __ldg(wp), w1 = __ldg(wp + 1);
+    uint4 const w0 = __ldg(reinterpret_cast<uint4 const*>(weight + col)),
+                w1 = __ldg(reinterpret_cast<uint4 const*>(weight + col) + 1);
     uint32_t const wu[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
     float xf[16], sumSq = 0.0F;
 #pragma unroll
@@ -483,7 +478,7 @@ __global__ void __launch_bounds__(128, 8) gatherRmsNormBf16D512Kernel(__nv_bfloa
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1)
         sumSq += __shfl_xor_sync(0xFFFFFFFFU, sumSq, off);
-    float const rstd = rsqrtf(sumSq * (1.0F / static_cast<float>(kHeadDim)) + eps);
+    float const rstd = rsqrtf(sumSq * (1.0F / float(kHeadDim)) + eps);
 #pragma unroll
     for (int i = 0; i < 8; ++i)
     {
@@ -501,12 +496,12 @@ __global__ void __launch_bounds__(128, 8) gatherRmsNormBf16D512Kernel(__nv_bfloa
 #endif
 }
 
-__launch_bounds__(256) __global__ void clearSelectedWlKernel(int32_t* sel, int32_t n, int32_t* wlMeta)
+__launch_bounds__(256) __global__ void clearSelectedWlKernel(int32_t* sel, i64 n, int32_t* wlMeta)
 {
-    int32_t const tid = blockIdx.x * 256 + threadIdx.x, step = gridDim.x * 256;
+    i64 const tid = i64(blockIdx.x) * 256 + threadIdx.x;
     if (wlMeta && tid < 4)
         wlMeta[tid] = 0;
-    for (int32_t i = tid; i < n; i += step)
+    for (i64 i = tid; i < n; i += i64(gridDim.x) * 256)
         sel[i] = 0;
 }
 
@@ -523,9 +518,9 @@ bool isSupported()
         if (int const known = cached[dev].load(std::memory_order_acquire); known != 0)
             return known == 1;
     cudaFuncAttributes attr{};
-    bool ok = common::getSMVersion() == 103 && cudaFuncGetAttributes(&attr, prefixGatherFusedV4Kernel) == cudaSuccess;
-    if (!ok)
-        static_cast<void>(cudaGetLastError());
+    bool ok = common::getSMVersion() == 103;
+    if (ok && cudaFuncGetAttributes(&attr, prefixGatherFusedV4Kernel) != cudaSuccess)
+        static_cast<void>(cudaGetLastError()), ok = false;
     if (dev >= 0 && dev < 64)
         cached[dev].store(ok ? 1 : 2, std::memory_order_release);
     return ok;
@@ -536,24 +531,23 @@ void runPrefixGatherV4(PrefixGatherV4Params const& p, cudaStream_t stream)
 {
     if (p.pieces <= 0 || (p.totalKeys <= 0 && p.rows <= 0))
         return;
-    TLLM_CHECK_WITH_INFO(isSupported(), "CSA2 SM103 PrefixGatherV4 requires SM103");
-    int64_t const kb = (p.totalKeys + 63) / 64, tb = kb + (static_cast<int64_t>(p.rows) + 255) / 256;
-    TLLM_CHECK_WITH_INFO(tb <= std::numeric_limits<int32_t>::max(), "PrefixGatherV4 grid overflow");
-    prefixGatherFusedV4Kernel<<<static_cast<int32_t>(tb), 256, 0, stream>>>(
-        p, pow2Shift(p.pageSize), static_cast<int32_t>(kb));
+    TLLM_CHECK_WITH_INFO(isSupported(), "CSA2 SM103 requires SM103");
+    i64 const kb = (p.totalKeys + 63) / 64, tb = kb + (i64(p.rows) + 255) / 256;
+    TLLM_CHECK_WITH_INFO(tb <= kI32Max, "PrefixGatherV4 grid overflow");
+    prefixGatherFusedV4Kernel<<<int32_t(tb), 256, 0, stream>>>(p, pow2Shift(p.pageSize), int32_t(kb));
     TLLM_CUDA_CHECK(cudaGetLastError());
 }
 
 void runSharedCompactWlV3(SharedCompactWlV3Params const& p, cudaStream_t stream)
 {
-    TLLM_CHECK_WITH_INFO(isSupported(), "CSA2 SM103 DecBank20 V3 requires SM103");
-    int32_t const n = static_cast<int32_t>(p.reuseMain ? p.d[1] : p.d[0]);
-    int32_t const cg = std::max(1, std::min((n + 255) / 256, 256));
+    TLLM_CHECK_WITH_INFO(isSupported(), "CSA2 SM103 requires SM103");
+    i64 const n = p.reuseMain ? p.d[1] : p.d[0];
+    int32_t const cg = int32_t(std::max<i64>(1, std::min<i64>((n + 255) / 256, 256)));
     clearSelectedWlKernel<<<cg, 256, 0, stream>>>(p.selected, n, p.reuseMain ? nullptr : p.wl[2]);
     TLLM_CUDA_CHECK(cudaGetLastError());
     if (p.count > 0)
     {
-        sharedCompactWlV3Kernel<<<(p.count + 3) / 4, 128, 0, stream>>>(p, pow2Shift(p.d[3]));
+        sharedCompactWlV3Kernel<<<int32_t((i64(p.count) + 3) / 4), 128, 0, stream>>>(p, pow2Shift(p.d[3]));
         TLLM_CUDA_CHECK(cudaGetLastError());
     }
 }
@@ -562,22 +556,23 @@ void runSharedDecodeWlV3(SharedDecodeWlV3Params const& p, cudaStream_t stream)
 {
     if (p.rows <= 0)
         return;
-    TLLM_CHECK_WITH_INFO(isSupported(), "CSA2 SM103 DecBank20 V3 requires SM103");
-    int32_t const g = std::min((p.rows + 15) / 16, std::max(152, common::getMultiProcessorCount() * 8));
-    sharedDecodeWlV3Kernel<<<g, 256, 0, stream>>>(p, pow2Shift(p.d[1]), pow2Shift(p.d[2]));
+    TLLM_CHECK_WITH_INFO(isSupported(), "CSA2 SM103 requires SM103");
+    i64 const cap = std::max<i64>(152, i64(common::getMultiProcessorCount()) * 8);
+    sharedDecodeWlV3Kernel<<<int32_t(std::min<i64>((i64(p.rows) + 15) / 16, cap)), 256, 0, stream>>>(
+        p, pow2Shift(p.d[1]), pow2Shift(p.d[2]));
     TLLM_CUDA_CHECK(cudaGetLastError());
 }
 
-void runGatherRmsNormBf16D512(void const* src, void const* idx, bool idx64, void const* w, void* out, int64_t n,
-    int64_t stride, float eps, cudaStream_t stream)
+void runGatherRmsNormBf16D512(void const* src, void const* idx, bool idx64, void const* w, void* out, i64 n,
+    i64 srcRows, i64 stride, float eps, cudaStream_t stream)
 {
     if (n <= 0)
         return;
-    TLLM_CHECK_WITH_INFO(isSupported(), "CSA2 SM103 gather_rmsnorm_bf16_d512 requires SM103");
-    int64_t const g = (n + 3) / 4;
-    TLLM_CHECK_WITH_INFO(g <= std::numeric_limits<int32_t>::max(), "gather_rmsnorm_bf16_d512 grid overflow");
-    gatherRmsNormBf16D512Kernel<<<static_cast<int32_t>(g), 128, 0, stream>>>(static_cast<__nv_bfloat16 const*>(src),
-        idx, idx64, static_cast<__nv_bfloat16 const*>(w), static_cast<__nv_bfloat16*>(out), n, stride, eps);
+    TLLM_CHECK_WITH_INFO(isSupported(), "CSA2 SM103 requires SM103");
+    i64 const g = (n + 3) / 4;
+    TLLM_CHECK_WITH_INFO(g <= kI32Max, "gather_rmsnorm_bf16_d512 grid overflow");
+    gatherRmsNormBf16D512Kernel<<<int32_t(g), 128, 0, stream>>>(static_cast<__nv_bfloat16 const*>(src), idx, idx64,
+        static_cast<__nv_bfloat16 const*>(w), static_cast<__nv_bfloat16*>(out), n, srcRows, stride, eps);
     TLLM_CUDA_CHECK(cudaGetLastError());
 }
 

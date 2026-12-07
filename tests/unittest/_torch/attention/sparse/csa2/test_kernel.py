@@ -1810,23 +1810,19 @@ def test_shared_active_rows_preserve_compaction_and_decode_once(dtype):
             main_a = pack_rows(torch.randn(32, 512, device="cuda", dtype=torch.bfloat16), "main")
             b_rows = [[0, 1, 3, -1], [2, 3, 0, -1], [-1] * 4, [0, 2, 3, -1], [0] * 4]
             log_b = torch.tensor(b_rows, device="cuda", dtype=torch.int32)
-            vis_m = torch.full((5,), 4, device="cuda")
+            vis_m, np2 = torch.full((5,), 4, device="cuda"), torch.tensor([0.3], device="cuda")
             mp_arg = (plan.main_pages, 8, 16, plan.query_requests, vis_m)
-            np2 = torch.tensor([0.3], device="cuda")
             qd = torch.randn(5, 8, 512, device="cuda", dtype=torch.bfloat16)
 
             def cm():
-                d = {
-                    k: (v.clone() if isinstance(v, torch.Tensor) else v)
-                    for k, v in vars(metadata).items()
-                    if not k.startswith("_csa2_wl")
-                }
-                d["shared_pool"] = torch.zeros_like(bank)
+                it = vars(metadata).items()
+                d = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in it}
+                d.pop("_csa2_wl_rows", None)
+                d["shared_pool"], d["_csa2_shared_format"] = torch.zeros_like(bank), None
                 d["_csa2_shared_selected"] = torch.zeros_like(metadata._csa2_shared_selected)
                 d["_csa2_shared_main_scales"] = torch.zeros(2, device="cuda", dtype=torch.int32)
                 d["_csa2_stage_scale_bitmap"] = torch.zeros(17, device="cuda", dtype=torch.int32)
                 d["_csa2_stage_kv_dequant"], d["_csa2_stage_kv_quant"] = unit.clone(), unit.clone()
-                d["_csa2_shared_format"] = None
                 return SimpleNamespace(**d)
 
             def st(m, v3=True, sw=swa, ms=main_slots, ml=logical, qs=unit, dqs=unit, **kw):
@@ -1837,33 +1833,37 @@ def test_shared_active_rows_preserve_compaction_and_decode_once(dtype):
                 for a in ("prepared_indices", "prepared_lens", "mla_bmm1_scale", "mla_bmm2_scale"):
                     assert torch.equal(getattr(m1, a), getattr(m2, a))
                 u = sorted({int(x) for x in m2.prepared_indices.flatten().tolist() if x >= 0})
-                a, b = m1.shared_pool[u].view(torch.uint8), m2.shared_pool[u].view(torch.uint8)
-                assert torch.equal(a, b)
+                p1, p2 = m1.shared_pool[u].view(torch.uint8), m2.shared_pool[u].view(torch.uint8)
+                assert torch.equal(p1, p2)
 
             rm, vm, om, rm0, rm2, mm, um, gm = (cm() for _ in range(8))
+            swa_sb0, q_hi = swa.clone(), torch.tensor([2.0**115], device="cuda")
+            swa_sb0[:, 512] = 0
+            kw1, kw2 = dict(main_mapping=mp_arg, parity=1), dict(main_mapping=mp_arg, compact=False)
             for m, v3 in ((rm, False), (vm, True)):
                 kq, kdq = m._csa2_stage_kv_quant, m._csa2_stage_kv_dequant
                 st(m, v3, qs=kq, dqs=kdq, scale=(qd, True, -12, 12))
-                kw1 = dict(main_mapping=mp_arg, parity=1, reuse_main=v3)
-                st(m, v3, other_swa, None, log_b, kq, kdq, **kw1)
-                kw2 = dict(main_mapping=mp_arg, compact=False)
-                st(m, v3, swa, None, log_b, np2.reciprocal(), np2, **kw2)
+                st(m, v3, other_swa, None, log_b, kq, kdq, reuse_main=v3, **kw1)
+                st(m, v3, swa_sb0, None, log_b, q_hi, q_hi.reciprocal(), **kw2)
+            eq(vm, rm)
+            for m, v3 in ((rm, False), (vm, True)):
+                st(m, v3, swa, None, log_b, np2.reciprocal(), np2, reuse_main=v3, **kw1)
             eq(vm, rm)
             om._csa2_wl_rows = torch.empty(1, dtype=torch.int32, device="cuda")
-            om._csa2_wl_slots = torch.empty(1, dtype=torch.int32, device="cuda")
-            om._csa2_wl_cap = 100
+            om._csa2_wl_slots, om._csa2_wl_cap = om._csa2_wl_rows.clone(), 100
             om._csa2_wl_meta = torch.zeros(4, dtype=torch.int32, device="cuda")
             st(om, True)
             st(rm0, False)
             st(rm2, False, other_swa, main_slots, logical, 2 * unit, unit / 2)
             assert om._csa2_wl_meta[3].item() == 1
             eq(om, rm0)
-            s2 = (other_swa, main_slots, logical, 2 * unit, unit / 2)
+            s2, f1 = (other_swa, main_slots, logical, 2 * unit, unit / 2), dict(compact=False)
+            f1["parity"] = 1
             for a, kw, fmt, ref in (
                 ((False,), {}, "fallback", rm0),
-                ((True, *s2), dict(compact=False, parity=1), "fallback", rm2),
+                ((True, *s2), f1, "fallback", rm2),
                 ((True,), dict(reuse_main=True), "v3", rm0),
-                ((False, *s2), dict(compact=False, parity=1), "fallback", rm2),
+                ((False, *s2), f1, "fallback", rm2),
                 ((True,), dict(compact=False), "fallback", rm0),
             ):
                 st(mm, *a, **kw)
@@ -1874,13 +1874,11 @@ def test_shared_active_rows_preserve_compaction_and_decode_once(dtype):
             assert getattr(um, "_csa2_wl_rows", None) is None
             assert um._csa2_shared_format == "fallback"
             st(gm, True)
-            cg = torch.cuda.CUDAGraph()
+            cg, swa_bk, ref_g = torch.cuda.CUDAGraph(), swa.clone(), cm()
             with torch.cuda.graph(cg):
                 st(gm, True)
-            swa_bk = swa.clone()
             swa.copy_(other_swa)
             cg.replay()
-            ref_g = cm()
             st(ref_g, False)
             eq(gm, ref_g)
             swa.copy_(swa_bk)
@@ -3349,16 +3347,21 @@ def test_sm103_stage_block8_pow2_overflow_and_extent_validation(monkeypatch):
 def test_sm103_gather_rmsnorm_bf16_d512():
     """gather_rmsnorm_bf16_d512: int32/int64, strided, empty, CUDA Graph & bad-stride rejection."""
     op = torch.ops.trtllm.csa2_gather_rmsnorm_bf16_d512
-    src_w = torch.randn(512, 1024, device="cuda", dtype=torch.bfloat16)
-    src, w = src_w[:, :512], torch.randn(512, device="cuda", dtype=torch.bfloat16)
+    src = torch.randn(512, 1024, device="cuda", dtype=torch.bfloat16)[:, :512]
+    w = torch.randn(512, device="cuda", dtype=torch.bfloat16)
     for dt in (torch.int32, torch.int64):
-        idx = torch.randint(0, 512, (384,), device="cuda", dtype=dt)
+        idx = torch.randint(0, 512, (385,), device="cuda", dtype=dt)
         act = op(src, idx, w, 1e-20)
         gr = src.index_select(0, idx.long()).float()
         exp = (gr * torch.rsqrt(gr.pow(2).mean(-1, keepdim=True) + 1e-20) * w.float()).bfloat16()
         cos = torch.nn.functional.cosine_similarity(act.float().flatten(), exp.float().flatten(), 0)
         assert cos > 0.99999
         torch.testing.assert_close(act, exp, atol=2e-2, rtol=2e-2)
+    cg = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(cg):
+        g_out = op(src, idx, w, 1e-20)
+    cg.replay()
+    assert torch.equal(g_out, act)
     assert op(src, torch.empty(0, device="cuda", dtype=torch.int64), w, 1e-6).shape == (0, 512)
     bad = torch.empty((4, 520), device="cuda", dtype=torch.bfloat16)[:, :512]
     with pytest.raises(RuntimeError):

@@ -1194,22 +1194,21 @@ class DeepseekV41Attention(nn.Module):
 
     def _select_global_inputs(self, x, metadata, global_hidden_states=None):
         get_idx, comp = getattr(metadata, "global_source_gather_indices", None), self.compressor
-        idx = None
-        is_neox = getattr(self.rotary_emb, "is_neox", True)
+        neox = getattr(self.rotary_emb, "is_neox", True)
         ok_m = get_idx is not None and getattr(comp, "ratio", None) == 1
-        ok_m = ok_m and getattr(comp, "head_dim", None) == 512 and not is_neox
+        ok_m = ok_m and getattr(comp, "head_dim", None) == 512 and not neox
         if ok_m and x.is_cuda and x.dtype == torch.bfloat16 and x.dim() == 2:
             w, cand = comp.norm.weight, get_idx(self.layer.layer_idx, x, global_hidden_states)
-            ok_w = w.dtype == torch.bfloat16 and w.is_contiguous() and w.data_ptr() % 16 == 0
-            ok_i = cand is not None and cand.is_cuda and cand.is_contiguous() and cand.dim() == 1
+            ok_w = w.is_cuda and w.device == x.device and w.dtype == torch.bfloat16
+            ok_w = ok_w and w.is_contiguous() and w.numel() == 512 and w.data_ptr() % 16 == 0
+            ok_i = cand is not None and cand.is_cuda and cand.device == x.device
+            ok_i = ok_i and cand.is_contiguous() and cand.dim() == 1
             ok_i = ok_i and cand.dtype in (torch.int32, torch.int64)
             if ok_w and ok_i and cand.numel() >= int(0.65 * x.shape[0]):
                 from .kernel import sm103_aux_supported
 
                 if sm103_aux_supported(x.device.index):
-                    idx = cand
-        if idx is not None:
-            return None, idx
+                    return None, cand
         return metadata.select_global_source(self.layer.layer_idx, x, global_hidden_states), None
 
     def _prepare_global(

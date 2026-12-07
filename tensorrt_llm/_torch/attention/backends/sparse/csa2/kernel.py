@@ -3195,13 +3195,20 @@ def sm103_aux_supported(device_index: int | None) -> bool:
             with torch.cuda.device(idx):
                 ok = bool(op())
     except (RuntimeError, AssertionError):
-        ok = False
+        pass
     _SM103_AUX_SUPPORT_CACHE[idx] = (op, ok)
     return ok
 
 
 def _dec_bank_v3_wl_cap(main_rows: int, count: int) -> int:
     return min(int(main_rows), max(65536, min(2_000_000, int(count) * 1024)))
+
+
+def _wl_ready(m, device: torch.device, need: int) -> bool:
+    wr, ws = getattr(m, "_csa2_wl_rows", None), getattr(m, "_csa2_wl_slots", None)
+    wm, cap = getattr(m, "_csa2_wl_meta", None), getattr(m, "_csa2_wl_cap", 0)
+    ok = wr is not None and ws is not None and wm is not None
+    return ok and wr.device == ws.device == wm.device == device and cap >= need
 
 
 def can_use_dec_bank_v3(bank, swa_pool, main_pool, plan, metadata, count: int) -> bool:
@@ -3213,12 +3220,7 @@ def can_use_dec_bank_v3(bank, swa_pool, main_pool, plan, metadata, count: int) -
     ok = ok and sm103_aux_supported(bank.device.index)
     if not ok or not torch.cuda.is_current_stream_capturing():
         return ok
-    wr, wm = getattr(metadata, "_csa2_wl_rows", None), getattr(metadata, "_csa2_wl_meta", None)
-    cap = getattr(metadata, "_csa2_wl_cap", 0)
-    need = _dec_bank_v3_wl_cap(plan.main_rows, count)
-    return (
-        wr is not None and wm is not None and wr.device == wm.device == bank.device and cap >= need
-    )
+    return _wl_ready(metadata, bank.device, _dec_bank_v3_wl_cap(plan.main_rows, count))
 
 
 def gather_prefix_keys_(
@@ -8702,19 +8704,21 @@ def stage_shared_rows(
     if use_v3:
         main_base, need_wl = int(1 + plan.swa_rows), _dec_bank_v3_wl_cap(plan.main_rows, count)
         p, m = plan, metadata
-        wl_r = getattr(m, "_csa2_wl_rows", None)
-        if wl_r is None or getattr(m, "_csa2_wl_cap", 0) < need_wl or wl_r.device != device:
-            m._csa2_wl_rows = torch.empty(need_wl, dtype=torch.int32, device=device)
-            m._csa2_wl_slots = torch.empty(need_wl, dtype=torch.int32, device=device)
-            m._csa2_wl_cap = need_wl
-        if getattr(m, "_csa2_wl_meta", None) is None or m._csa2_wl_meta.device != device:
-            m._csa2_wl_meta = torch.zeros(4, dtype=torch.int32, device=device)
+        if not _wl_ready(m, device, need_wl):
+            if not compact:
+                use_v3 = False
+            else:
+                m._csa2_wl_rows = torch.empty(need_wl, dtype=torch.int32, device=device)
+                m._csa2_wl_slots = torch.empty(need_wl, dtype=torch.int32, device=device)
+                m._csa2_wl_meta = torch.zeros(4, dtype=torch.int32, device=device)
+                m._csa2_wl_cap, reuse_main = need_wl, False
+    if use_v3:
         reuse_main = reuse_main and (not compact or prev_format == "v3")
         m._csa2_shared_format = None
         if compact:
             swa_slots = swa_slots if swa_slots.dtype == torch.int64 else swa_slots.long()
-            z64 = _constant_zeros(device, (1, 1), torch.int64)
             if main_mapping is None:
+                _check(main_slots is not None, "Shared MAIN staging requires slots or a page table")
                 premapped, ps, mp = True, 1, 2**62
                 slots = main_slots if main_slots.dtype == torch.int64 else main_slots.long()
                 logical = main_logical if main_logical is not None else slots
@@ -8726,7 +8730,7 @@ def stage_shared_rows(
                     tbl = tbl.to(torch.int32).contiguous()
                 vis, logical = _as_int64(vis).contiguous(), main_logical
                 ok_s = main_slots is not None and main_slots.dtype == torch.int64
-                slots = main_slots if ok_s else z64
+                slots = main_slots if ok_s else _constant_zeros(device, (1, 1), torch.int64)
             ro = [main_pool, swa_slots, logical, slots, p.query_positions, tbl]
             ro += [p.query_requests, p.swa_first, p.swa_floors, p.swa_offsets, p.main_offsets, vis]
             dims = [int(bank.shape[0]), main_base, int(swa_pool.shape[0]), int(ps), int(mp)]
