@@ -876,9 +876,21 @@ def test_nvfp4_qkv_runs_fused_on_prims_ts_and_tracks_trtllm(tmp_path, monkeypatc
         )
         assert_parity(batch[1:], actual, relative_l2=1e-3, cosine=0.99999)
 
+    # Quant ignore_steps runs post_load_weights again, and the attention falls back to TRT-LLM's
+    # GEMMs without a word when the fused Q/K/V can't run, so check that each one still runs.
+    transformer.post_load_weights()
+    assert all(attn.prims_ts_qkv is not None for attn in separate)
+    calls, forward = [], prims_ts_qkv.PrimsTsQKV.forward
+
+    def counted_forward(self, *args, **kwargs):
+        calls.append(self)
+        return forward(self, *args, **kwargs)
+
+    monkeypatch.setattr(prims_ts_qkv.PrimsTsQKV, "forward", counted_forward)
     with torch.inference_mode():
         actual = transformer(**kwargs)["x_image"]
         expected_image = reference(**kwargs)["x_image"]
+    assert len(calls) == len(separate)
     assert_parity(actual, expected_image, **PARITY["nvfp4"])
 
 
@@ -922,6 +934,9 @@ def test_fp8r_blocks_run_on_prims_ts_and_track_trtllm(tmp_path, monkeypatch):
     assert_parity(actual, expected, relative_l2=0.03, cosine=0.999)
     assert_parity(batched[1:], actual, relative_l2=1e-3, cosine=0.99999)
 
+    # Quant ignore_steps runs post_load_weights again on the repacked blocks.
+    transformer.post_load_weights()
+    assert all(block.prims_ts_fp8 is not None for block in blocks)
     with torch.inference_mode():
         image = transformer(**kwargs)["x_image"]
         expected_image = reference(**kwargs)["x_image"]

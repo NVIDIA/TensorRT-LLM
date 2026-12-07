@@ -494,6 +494,10 @@ def test_flux3_fused_gemm_example(_visual_gen_deps, llm_root, llm_venv, variant)
     )
     log = output.decode() if isinstance(output, bytes) else output
     assert "FLUX 3 fused GEMMs:" in log, f"FLUX 3 {variant} blocks fell back to TRT-LLM GEMMs"
+    # Each kernel that ran took every block it could, e.g. "7/7 Prims-TS FP8 blocks".
+    summary = log.split("FLUX 3 fused GEMMs:", 1)[1].splitlines()[0]
+    counts = [part.split()[0].split("/") for part in summary.split(", ")]
+    assert all(fused == total for fused, total in counts), summary
     with PIL.Image.open(output_path) as image:
         assert image.size == (256, 256), f"Unexpected FLUX 3 output size {image.size}"
         pixels = np.asarray(image.convert("RGB"), dtype=np.float32)
