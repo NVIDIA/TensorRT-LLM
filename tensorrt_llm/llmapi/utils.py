@@ -271,14 +271,11 @@ def download_hf_model(model: str, revision: Optional[str] = None) -> Path:
                 logger.warning(
                     f"Hugging Face cache miss for {model}{revision_note} "
                     f"(cache: {huggingface_hub.constants.HF_HUB_CACHE}). "
-                    "Missing model files may be downloaded before generation "
-                    "starts. If this process is already running in a GPU "
-                    "allocation, the GPUs remain reserved during the wait. "
-                    "To pre-stage the model, set HF_HUB_CACHE to persistent "
-                    "storage visible to all compute nodes and download the "
-                    "same revision in a CPU-only job before launching the GPU "
-                    "job. You can also pass a complete local model directory "
-                    "to LLM.")
+                    "The model will be downloaded before generation, which "
+                    "may keep GPUs allocated while the download completes. "
+                    "To avoid downloading on GPU nodes, download the model "
+                    "into this cache from a CPU-only job first; otherwise, "
+                    "the GPU job will download it now.")
         hf_folder = snapshot_download(
             repo_id,
             local_files_only=offline,
