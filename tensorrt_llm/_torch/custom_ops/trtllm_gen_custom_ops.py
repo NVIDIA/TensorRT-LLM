@@ -17,7 +17,7 @@ import os
 from abc import abstractmethod
 from dataclasses import dataclass, replace
 from functools import cache, lru_cache
-from typing import Callable, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
 
 import torch
 
@@ -30,6 +30,9 @@ from tensorrt_llm._torch.utils import (ActType_TrtllmGen, Fp4QuantizedTensor,
 from ..autotuner import (AutoTuner, ConstraintSpec, DistributedTuningStrategy,
                          DynamicTensorSpec, OptimizationProfile, TunableRunner,
                          TuningConfig)
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.moe.fused_moe.routing import BaseMoeRoutingMethod
 
 _MOE_AUTOTUNE_DUMMY_DISTRIBUTION_ENV = (
     "TRTLLM_GEN_MOE_AUTOTUNE_DUMMY_DISTRIBUTION")
@@ -267,7 +270,7 @@ def prepare_dummy_topk_and_hook(
         # method emits global indices and would have to be re-projected.
         return make_routing_dummy_topk(num_tokens, device)
 
-    def make_routing_method(device: torch.device):
+    def make_routing_method(device: torch.device) -> "BaseMoeRoutingMethod":
 
         # Lazy import to avoid circular import: fused_moe imports from this module.
         from tensorrt_llm._torch.moe.fused_moe.routing import (
@@ -306,6 +309,16 @@ def prepare_dummy_topk_and_hook(
         return ROUTING_METHOD_TYPE_TO_CLASS[routing_method_type](
             top_k=top_k, **routing_cls_kwargs)
 
+    def make_dummy_routing_logits(num_tokens: int,
+                                  device: torch.device) -> torch.Tensor:
+        gen = torch.Generator(device=device)
+        gen.manual_seed(num_tokens)
+        return torch.randn(num_tokens,
+                           num_experts,
+                           dtype=torch.bfloat16,
+                           device=device,
+                           generator=gen)
+
     def make_routing_dummy_topk(
         num_tokens: int,
         device: torch.device,
@@ -335,9 +348,9 @@ def prepare_dummy_topk_and_hook(
             so the per-expert distribution matches what real inference
             would observe.
         """
-        gen = torch.Generator(device=device)
-        gen.manual_seed(num_tokens)
         if is_local:
+            gen = torch.Generator(device=device)
+            gen.manual_seed(num_tokens)
             k_fill = min(top_k, local_num_experts)
             logits = torch.randn(num_tokens,
                                  local_num_experts,
@@ -358,11 +371,7 @@ def prepare_dummy_topk_and_hook(
                                       device=device)
             return topk_weights, topk_ids
         routing_method = make_routing_method(device)
-        logits = torch.randn(num_tokens,
-                             num_experts,
-                             dtype=torch.bfloat16,
-                             device=device,
-                             generator=gen)
+        logits = make_dummy_routing_logits(num_tokens, device)
         topk_ids, topk_weights = routing_method.apply(logits)
         return topk_weights.to(torch.bfloat16), topk_ids
 
@@ -376,10 +385,8 @@ def prepare_dummy_topk_and_hook(
     else:
         # Normal routing: need routing_logits, topk will be computed by kernel
         if routing_logits is None:
-            routing_logits_for_tuner = torch.randn(hidden_states.shape[0],
-                                                   num_experts,
-                                                   dtype=torch.bfloat16,
-                                                   device=hidden_states.device)
+            routing_logits_for_tuner = make_dummy_routing_logits(
+                hidden_states.shape[0], hidden_states.device)
         else:
             routing_logits_for_tuner = routing_logits
         topk_weights_for_tuner = topk_weights
@@ -412,10 +419,8 @@ def prepare_dummy_topk_and_hook(
             assert inputs[0] is None
         # Recreate routing logits if token count changed
         elif inputs[0] is None or inputs[0].shape[0] != current_num_tokens:
-            inputs[0] = torch.randn(current_num_tokens,
-                                    num_experts,
-                                    dtype=torch.bfloat16,
-                                    device=inputs[hidden_states_index].device)
+            inputs[0] = make_dummy_routing_logits(
+                current_num_tokens, inputs[hidden_states_index].device)
 
         return inputs
 

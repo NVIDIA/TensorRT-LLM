@@ -30,7 +30,7 @@ import tempfile
 import threading
 import weakref
 from types import SimpleNamespace
-from typing import Any, List
+from typing import Any, List, Optional
 
 import cloudpickle
 import pytest
@@ -2185,7 +2185,7 @@ def test_trtllm_gen_moe_dummy_topk_is_redrawn_at_every_bucket():
 
 @pytest.mark.parametrize("use_dp", [False, True])
 def test_trtllm_gen_moe_dummy_topk_is_deterministic_per_bucket(
-        use_dp, monkeypatch):
+        use_dp: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     """Per-bucket dummy routing is seeded by bucket row count, so it is
     independent of global CUDA RNG state, tuned call size, and supplied logits,
     and does not advance the global CUDA RNG."""
@@ -2200,7 +2200,9 @@ def test_trtllm_gen_moe_dummy_topk_is_deterministic_per_bucket(
     weights_stack = [torch.zeros(1, device="cuda")] * 4
     tuner = AutoTuner.get()
 
-    def collect_buckets(num_tokens: int, seed: int, with_logits: bool):
+    def collect_buckets(
+            num_tokens: int, seed: int,
+            with_logits: bool) -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
         hidden_states = torch.zeros(num_tokens, hidden, device="cuda")
         topk_ids = torch.zeros(num_tokens,
                                top_k,
@@ -2269,13 +2271,70 @@ def test_trtllm_gen_moe_dummy_topk_is_deterministic_per_bucket(
     assert len({tuple(row) for row in ref[64][1].tolist()}) > 32
 
 
-@pytest.mark.parametrize("routing_case", [
-    ("deepseek_ungrouped", 384, 6, 1, 1, 1.5),
-    ("deepseek_grouped", 256, 8, 8, 4, 2.5),
-    ("minimax2", 256, 8, None, None, None),
-])
+def test_trtllm_gen_moe_dummy_routing_logits_is_deterministic_per_bucket(
+) -> None:
+    """With need_dummy_topk=False, generated routing_logits are seeded per
+    token count and do not advance the global CUDA RNG."""
+    from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import \
+        prepare_dummy_topk_and_hook
+    from tensorrt_llm._torch.moe.fused_moe.routing import RoutingMethodType
+
+    top_k, hidden, num_experts = 4, 128, 128
+
+    def run_once(num_tokens: int,
+                 seed: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        hidden_states = torch.zeros(num_tokens, hidden, device="cuda")
+        with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+            torch.cuda.manual_seed(seed)
+            rng_start = torch.cuda.get_rng_state()
+            with autotune():
+                logits, weights, ids, config = prepare_dummy_topk_and_hook(
+                    None, None, hidden_states, None, RoutingMethodType.Llama4,
+                    TuningConfig(), top_k, num_experts, num_experts, None, None,
+                    None)
+            assert weights is None and ids is None
+            assert logits is not None
+            assert logits.shape == (num_tokens, num_experts)
+            assert logits.dtype == torch.bfloat16
+            assert torch.equal(torch.cuda.get_rng_state(), rng_start)
+
+            resized_hidden = torch.zeros(64, hidden, device="cuda")
+            rng_before = torch.cuda.get_rng_state()
+            out_none = config.inputs_pre_hook([None, None, resized_hidden])[0]
+            assert torch.equal(torch.cuda.get_rng_state(), rng_before)
+
+            rng_before = torch.cuda.get_rng_state()
+            out_mismatch = config.inputs_pre_hook(
+                [logits, None, resized_hidden])[0]
+            assert torch.equal(torch.cuda.get_rng_state(), rng_before)
+        return logits.clone(), out_none.clone(), out_mismatch.clone()
+
+    init_a, hook_none_a, hook_mismatch_a = run_once(32, seed=111)
+    init_b, hook_none_b, hook_mismatch_b = run_once(32, seed=999)
+    init_64, _, _ = run_once(64, seed=777)
+
+    torch.testing.assert_close(init_a, init_b, rtol=0, atol=0)
+    torch.testing.assert_close(hook_none_a, hook_none_b, rtol=0, atol=0)
+    torch.testing.assert_close(hook_none_a, hook_mismatch_a, rtol=0, atol=0)
+    torch.testing.assert_close(hook_none_a, hook_mismatch_b, rtol=0, atol=0)
+    torch.testing.assert_close(hook_none_a, init_64, rtol=0, atol=0)
+    assert not torch.equal(init_a, init_64[:32])
+
+
+@pytest.mark.parametrize(
+    "routing_case",
+    [
+        ("deepseek_ungrouped", 384, 6, 1, 1, 1.5),
+        ("deepseek_grouped", 256, 8, 8, 4, 2.5),
+        ("minimax2", 256, 8, None, None, None),
+    ],
+    ids=lambda case: case[0],
+)
 def test_trtllm_gen_moe_dummy_topk_bias_does_not_collapse_experts(
-        routing_case, monkeypatch):
+    routing_case: tuple[str, int, int, Optional[int], Optional[int],
+                        Optional[float]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """DeepSeekV3 and MiniMax2 dummy routing must use zero correction bias so
     sigmoid(logits) + bias spreads tokens across experts instead of collapsing
     onto ~top_k random-bias winners."""
