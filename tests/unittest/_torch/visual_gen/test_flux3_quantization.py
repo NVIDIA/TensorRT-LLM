@@ -902,6 +902,24 @@ def test_fused_gemms_can_be_disabled(tmp_path, monkeypatch):
     for name in ("prims_ts_qkv", "prims_ts_fp8", "sm120_nvfp4"):
         assert not any(getattr(m, name, None) is not None for m in modules), name
     assert not any(getattr(m, "share_nvfp4_quant", False) for m in modules)
+    assert not any(getattr(m, "fused_adaln", False) for m in modules)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("value, fused", [(None, True), ("0", True), ("1", False)])
+def test_fused_kernels_env_switch_is_read_at_import(monkeypatch, value, fused):
+    """Read at import, so it reaches VisualGen's spawned workers, which import afresh."""
+    import importlib
+
+    if value is None:
+        monkeypatch.delenv("TRTLLM_DISABLE_FLUX3_FUSED_KERNELS", raising=False)
+    else:
+        monkeypatch.setenv("TRTLLM_DISABLE_FLUX3_FUSED_KERNELS", value)
+    try:
+        assert importlib.reload(fused_gemm_common).FUSED_GEMMS is fused
+    finally:
+        monkeypatch.undo()
+        importlib.reload(fused_gemm_common)
 
 
 @requires_prims_ts

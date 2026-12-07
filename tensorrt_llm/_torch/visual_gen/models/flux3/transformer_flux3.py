@@ -720,9 +720,12 @@ class _Flux3Block(nn.Module):
             has_bias=False,
             dtype=config.torch_dtype,
         )
-        # LayerNorm + per-token modulate in one CuTe DSL kernel where the GPU supports it.
-        self.fused_adaln = pertoken_adaln.fused_pertoken_adaln is not None and (
-            pertoken_adaln.is_supported(hidden_size, config.torch_dtype or torch.bfloat16)
+        # LayerNorm + per-token modulate in one CuTe DSL kernel where the GPU supports it,
+        # unless the fused kernels are off.
+        self.fused_adaln = (
+            fused_gemm_common.FUSED_GEMMS
+            and pertoken_adaln.fused_pertoken_adaln is not None
+            and pertoken_adaln.is_supported(hidden_size, config.torch_dtype or torch.bfloat16)
         )
         self.attn = Flux3Attention(
             hidden_size,

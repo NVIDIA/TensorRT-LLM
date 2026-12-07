@@ -14,9 +14,9 @@
 # limitations under the License.
 """Helpers shared by the FLUX 3 fused block GEMMs (Prims-TS on SM100/103/107, CuTe DSL on SM120).
 
-Fused kernels are picked from the GPU and the checkpoint, not by a user option. Set
-``FUSED_GEMMS = False`` before the model loads to keep every projection on TRT-LLM's
-GEMMs (tests and A/B runs).
+Fused kernels are picked from the GPU and the checkpoint. ``TRTLLM_DISABLE_FLUX3_FUSED_KERNELS=1``
+keeps every projection on TRT-LLM's GEMMs and the AdaLN unfused; it is read at import, so it
+reaches VisualGen's spawned workers. Tests patch ``FUSED_GEMMS`` before the model loads.
 
 Under tensor parallelism each rank fuses its own column shards of Q/K/V and gate/up, as the
 Linears they replace compute them, and the block still all-reduces once. Eligibility follows
@@ -26,6 +26,7 @@ the local shapes, so a block whose shards do not fit a kernel keeps TRT-LLM's GE
 from __future__ import annotations
 
 import math
+import os
 from typing import Tuple
 
 import torch
@@ -35,7 +36,8 @@ from tensorrt_llm._torch.modules.linear import Linear, NVFP4LinearMethod, Tensor
 from tensorrt_llm._torch.utils import compute_swizzled_sf_shape
 from tensorrt_llm._torch.visual_gen import prims_ts
 
-FUSED_GEMMS = True
+# Also gates the fused AdaLN.
+FUSED_GEMMS = os.environ.get("TRTLLM_DISABLE_FLUX3_FUSED_KERNELS", "0") != "1"
 
 HEAD_DIM = 128  # head size of the fused QK-norm + RoPE epilogues
 RMS_EPS = 1e-6  # their fixed RMSNorm epsilon
