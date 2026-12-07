@@ -628,7 +628,7 @@ class Flux3Pipeline(BasePipeline):
                         image=image,
                     )
 
-        if AutoTuner.get().is_tuning_mode:
+        if prims_ts.autotune_enabled() and AutoTuner.get().is_tuning_mode:
             # The base warmup's tuning pass: rank 0 tunes the Prims-TS GEMMs in the eager runs
             # before any capture and saves them; the other ranks keep the defaults until then.
             context = prims_ts.autotune_context(self.device, tune=self.rank == 0)
