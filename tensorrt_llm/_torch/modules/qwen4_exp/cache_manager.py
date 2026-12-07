@@ -64,6 +64,7 @@ from tensorrt_llm._utils import TensorWrapper, binding_to_torch_dtype, convert_t
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType as CacheTypeCpp
 from tensorrt_llm.logger import logger
+from tensorrt_llm.math_utils import ceil_div
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole, PageIndexMode
 
 if TYPE_CHECKING:
@@ -188,33 +189,6 @@ def _qwen4_exp_ple_state_bytes_per_rank(
         + ple_params.ngram_context_len * torch.int64.itemsize
     )
     return local_ple_layers * ple_bytes_per_layer
-
-
-def _qsa_side_bytes_per_token(model_config, mapping, *, tokens_per_block: int, **kwargs) -> int:
-    """Bytes per token of the QSA pages a manager not yet built registers beside K/V.
-
-    `Qwen4ExpHybridCacheManager._extra_buffers_per_layer` adds an index-K page to every local
-    attention layer and one position page, or packs them into one side-plane page grown in
-    `_SIDE_PLANES_SIZE_STEP` steps until it is no K/V page size; one step is charged for that.
-    0 when QSA is off (the manager registers nothing then)."""
-    sparse = getattr(model_config, "sparse_attention_config", None)
-    pretrained = model_config.pretrained_config
-    if getattr(sparse, "algorithm", None) != "qsa" or not is_qwen4_exp(pretrained):
-        return 0
-    _, _, attention_layers = _get_local_mamba_cache_layout(
-        model_config,
-        mapping,
-        spec_config=kwargs.get("spec_config"),
-        is_draft=kwargs.get("is_draft", False),
-        use_separate_draft_kv_cache=kwargs.get("use_separate_draft_kv_cache", False),
-    )
-    if not attention_layers:
-        return 0
-    params = sparse.to_sparse_params(pretrained_config=pretrained)
-    index_size = params.index_kv_heads * params.index_head_dim * _INDEX_K_ELEMENT_BYTES
-    position_size = QSA_POSITION_COORDINATE_AXES * _POSITION_ELEMENT_BYTES
-    block = (attention_layers * index_size + position_size) * tokens_per_block
-    return -(-(block + _SIDE_PLANES_SIZE_STEP) // tokens_per_block)
 
 
 class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV2):
@@ -1120,37 +1094,43 @@ class Qwen4ExpHybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV
     @override
     def _estimate_attention_cache_cost(
         cls, model_config, mapping, *, max_batch_size: int, tokens_per_block: int, **kwargs
-    ):
-        """The attention cost with the QSA index-K and position pages each attention token also
-        takes (`_extra_buffers_per_layer`). The target/draft budget split gives both pools one
-        token count from these slopes, so a slope without the pages leaves the separate MTP
-        draft pool (one layer: 2048 B of K/V, 268 B of QSA pages) 12% short of the target's
-        tokens, and the draft resize fails once the target pool is nearly full."""
-        slope, intercept, page_bytes = super()._estimate_attention_cache_cost(
+    ) -> tuple[int | None, int, int]:
+        """Include QSA side pages in the pre-allocation attention cost estimate."""
+        base_cost = super()._estimate_attention_cache_cost(
             model_config,
             mapping,
             max_batch_size=max_batch_size,
             tokens_per_block=tokens_per_block,
             **kwargs,
         )
-        side = _qsa_side_bytes_per_token(
-            model_config, mapping, tokens_per_block=tokens_per_block, **kwargs
+        sparse = getattr(model_config, "sparse_attention_config", None)
+        if getattr(sparse, "algorithm", None) != "qsa" or not is_qwen4_exp(
+            model_config.pretrained_config
+        ):
+            return base_cost
+        _, _, local_attention_layers = _get_local_mamba_cache_layout(
+            model_config,
+            mapping,
+            spec_config=kwargs.get("spec_config"),
+            is_draft=kwargs.get("is_draft", False),
+            use_separate_draft_kv_cache=kwargs.get("use_separate_draft_kv_cache", False),
         )
-        if not side:
-            return slope, intercept, page_bytes
+        if not local_attention_layers:
+            return base_cost
+        slope, intercept, page_bytes = base_cost
         if slope is None:
-            # The generic K/V estimate `_estimate_mamba_hybrid_cache_cost` would make.
-            _, _, attention_layers = _get_local_mamba_cache_layout(
-                model_config,
-                mapping,
-                spec_config=kwargs.get("spec_config"),
-                is_draft=kwargs.get("is_draft", False),
-                use_separate_draft_kv_cache=kwargs.get("use_separate_draft_kv_cache", False),
-            )
             slope = KVCacheManager.get_cache_size_per_token(
-                model_config, mapping, num_layers=attention_layers, **kwargs
+                model_config, mapping, num_layers=local_attention_layers, **kwargs
             )
-        return slope + side, intercept, page_bytes
+        params = sparse.to_sparse_params(pretrained_config=model_config.pretrained_config)
+        index_bytes = params.index_kv_heads * params.index_head_dim * _INDEX_K_ELEMENT_BYTES
+        # Index keys are per layer; positions are shared. Reserve one packing step per block.
+        side_bytes = (
+            local_attention_layers * index_bytes
+            + QSA_POSITION_COORDINATE_AXES * _POSITION_ELEMENT_BYTES
+            + ceil_div(_SIDE_PLANES_SIZE_STEP, tokens_per_block)
+        )
+        return slope + side_bytes, intercept, page_bytes
 
     @classmethod
     @override
