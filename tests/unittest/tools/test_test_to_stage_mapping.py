@@ -26,6 +26,7 @@ from types import SimpleNamespace
 import pytest
 
 __extra_import_path__ = ["~/scripts"]
+import test_to_stage_mapping
 from test_to_stage_mapping import StageQuery
 
 pytestmark = pytest.mark.cpu_only
@@ -94,6 +95,42 @@ def test_single_shard_slot_name_is_not_suffixed(tmp_path: Path) -> None:
         }))
     stages, _ = StageQuery._parse_stage_mapping(config, None, {})
     assert stages == {'GB300-PerfSanity-Post-Merge-4_of_4': 'perf_context.yml'}
+
+
+def test_cbts_and_mapping_expand_the_same_stage_names(monkeypatch) -> None:
+    """CBTS selects shards by name, so its expansion must match this script's.
+
+    Covers the static splits and per-family overrides, including families
+    that grow or shrink and the "{split}" and "-k_of_N" naming forms.
+    """
+    from cbts.blocks import parse_stages
+
+    with open(STAGE_CONFIG_JSON) as f:
+        specs = json.load(f)['configs']
+    overrides = {}
+    for spec in specs:
+        if spec['splits'] > 1:
+            overrides[spec['name']] = spec['splits'] + 2  # grow
+        if '{split}' in spec['name'] and spec['splits'] == 1:
+            overrides[spec['name']] = 3
+    assert len(overrides) > 1
+    shrunk = next(s for s in specs if s['splits'] > 2)
+    overrides[shrunk['name']] = 1
+
+    for counts in ({}, overrides):
+        monkeypatch.setattr(test_to_stage_mapping,
+                            '_dynamic_split_counts',
+                            lambda *_a, _c=counts: _c)
+        mapped = {
+            stage
+            for stage, _yml in StageQuery._expand_json_specs(
+                STAGE_CONFIG_JSON, None, {})
+        }
+        parsed = set(
+            parse_stages(Path(STAGE_CONFIG_JSON),
+                         include_post_merge=True,
+                         split_counts=counts))
+        assert parsed == mapped
 
 
 def _stage_backed_tests(stage_query: StageQuery) -> list[str]:

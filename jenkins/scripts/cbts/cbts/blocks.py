@@ -29,7 +29,7 @@ import shutil
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, Mapping, Optional
 
 import yaml
 
@@ -494,12 +494,33 @@ def derive_mako_from_stage(stage_name: str) -> dict[str, str]:
     return mako
 
 
-def parse_stages(config_path: Path, include_post_merge: bool = False) -> dict[str, Stage]:
+def stage_key_for_split(name: str, k: int, split_count: int) -> str:
+    """Stage name of shard k of a family spec named `name`.
+
+    Mirrors stageKeyForSplit in jenkins/L0_Test.groovy. This is the one
+    Python implementation of the expansion: parse_stages and
+    scripts/test_to_stage_mapping.py both use it.
+    """
+    if "{split}" in name:
+        return name.replace("{split}", str(k))
+    if split_count == 1 and re.search(r"-\d+_of_\d+$", name):
+        return name
+    return f"{name}-{k}"
+
+
+def parse_stages(
+    config_path: Path,
+    include_post_merge: bool = False,
+    split_counts: Mapping[str, int] | None = None,
+) -> dict[str, Stage]:
     """Expand `jenkins/scripts/test_stage_configs.json` into {stage_name -> Stage}.
 
     Mirrors `buildStageConfigsFromSpecs` in jenkins/L0_Test.groovy: each
-    family spec yields shards `<name>-1 .. <name>-<splits>` using the spec's
-    static `splits` (runtime duration-based resizing is not applied here).
+    family spec yields shards `<name>-1 .. <name>-<splits>`. `splits` is the
+    spec's static value unless `split_counts` (family name -> shard count, as
+    computed by `test_to_stage_mapping.py --emit-splits` and applied by
+    L0_Test.groovy's applyDynamicSplitCounts) overrides it. Pass the same
+    counts Jenkins uses, or the shard names differ from the real stages.
 
     - cpu_arch comes from the spec's `arch` ("x86" or "SBSA").
     - mako is derived via `derive_mako_from_stage` (pure stage-name logic), plus
@@ -507,20 +528,16 @@ def parse_stages(config_path: Path, include_post_merge: bool = False) -> dict[st
       block conditioned on `cpu` matches only the stages of that architecture.
     - Post-Merge stages are excluded by default (CBTS runs in pre-merge CI).
     """
+    split_counts = split_counts or {}
     stages: dict[str, Stage] = {}
     for spec in json.loads(config_path.read_text())["configs"]:
         name = spec["name"]
         if not include_post_merge and "Post-Merge" in name:
             continue
-        splits = int(spec["splits"])
+        splits = int(split_counts.get(name, spec["splits"]))
         arch = "sbsa" if str(spec["arch"]).lower() == "sbsa" else "x86"
         for k in range(1, splits + 1):
-            if "{split}" in name:
-                stage_name = name.replace("{split}", str(k))
-            elif splits == 1 and re.search(r"-\d+_of_\d+$", name):
-                stage_name = name
-            else:
-                stage_name = f"{name}-{k}"
+            stage_name = stage_key_for_split(name, k, splits)
             stages[stage_name] = Stage(
                 name=stage_name,
                 yaml_stem=spec["testDB"],
