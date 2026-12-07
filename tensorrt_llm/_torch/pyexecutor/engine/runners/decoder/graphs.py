@@ -467,8 +467,7 @@ class DecoderCudaGraphs:
                 # the warmup-only pass because its per-shape tactic agreement is collective, and
                 # a skip needs every rank to take part in it or none.
                 may_skip = self._agree_skip_capture_warmup(
-                    not (warm_up_before_capture or self._autotunes_lora()),
-                    tunes_mxfp8=bool(self._flashinfer_mxfp8_autotune_methods()),
+                    not (warm_up_before_capture or self._autotunes_lora()), with_mxfp8_tuning=True
                 )
                 self._agree_tactics_per_shape = may_skip
                 try:
@@ -492,22 +491,28 @@ class DecoderCudaGraphs:
                     self.cuda_graph_runner.skip_capture_warmup = False
         self._warm_inforward_split(resource_manager)
 
-    def _agree_skip_capture_warmup(self, requested: bool, *, tunes_mxfp8: bool = False) -> bool:
+    def _agree_skip_capture_warmup(
+        self, requested: bool, *, with_mxfp8_tuning: bool = False
+    ) -> bool:
         """Whether every rank of the forward group captures without the eager forward.
 
         The forward is collective, so a rank that keeps it keeps it on every rank, as does a
         forward group whose communicator cannot establish unanimity (such as DWDP).
-        ``tunes_mxfp8`` is whether this rank's warmup-only pass tunes FlashInfer MXFP8 decode
-        GEMMs, and so agrees on their tactics after each shape when the capture may skip. That
-        agreement is collective, and a rank without the optional FlashInfer op tunes none, so
-        ranks that differ in it keep the eager forward on every rank.
+        ``with_mxfp8_tuning`` adds to each rank's vote whether its warmup-only pass tunes
+        FlashInfer MXFP8 decode GEMMs, and so agrees on their tactics after each shape when the
+        capture may skip. That agreement is collective, and a rank without the optional
+        FlashInfer op tunes none, so ranks that differ in it keep the eager forward on every rank.
         """
         if not self.cuda_graph_runner.enabled:
             return False
         if not self._agreement.is_distributed_forward():
             return requested
         allgather = self._agreement.allgather()
-        votes = None if allgather is None else allgather([int(requested), int(tunes_mxfp8)])
+        if allgather is None:
+            votes = None
+        else:
+            tunes_mxfp8 = with_mxfp8_tuning and bool(self._flashinfer_mxfp8_autotune_methods())
+            votes = allgather([int(requested), int(tunes_mxfp8)])
         agreed = (
             votes is not None
             and all(rank_requested for rank_requested, _ in votes)
