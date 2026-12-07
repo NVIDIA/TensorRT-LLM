@@ -42,7 +42,7 @@ from tensorrt_llm._torch.distributed import AllReduce, AllReduceStrategy
 from tensorrt_llm._torch.distributed.allreduce_helper import CustomAllReduceHelper
 from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._torch.distributed.ops import allgather
-from tensorrt_llm._torch.modules.embedding import LMHead
+from tensorrt_llm._torch.modules.embedding import Embedding, LMHead
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
 from tensorrt_llm._torch.nccl_window_graph import nccl_window_graph_capture
 from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
@@ -54,6 +54,8 @@ from tensorrt_llm._torch.speculative.vocab_parallel import (
     _select_tokens,
     markov_chain_logits,
     markov_sampled_chain,
+    shard_argmax_with_embedding,
+    supports_argmax_embedding_exchange,
     tp_pair_exchange,
 )
 from tensorrt_llm.mapping import Mapping
@@ -159,6 +161,50 @@ def _special_rows(full):
     full[4, vocab - 1] = 2.0
     full[4, 1] = 2.0
     return full
+
+
+@torch.inference_mode()
+def _argmax_embedding_check(rank, tp, mnnvl):
+    head, vocab = _make_head(rank, tp, mnnvl)
+    embedding = Embedding(
+        vocab,
+        HIDDEN,
+        dtype=torch.bfloat16,
+        mapping=head.lm_head.mapping,
+        tensor_parallel_mode=TensorParallelMode.COLUMN,
+    ).cuda()
+    assert supports_argmax_embedding_exchange(head.lm_head, embedding)
+    full_embedding = torch.arange(vocab * HIDDEN, device="cuda", dtype=torch.int32)
+    full_embedding = (full_embedding % 4093).to(torch.bfloat16).reshape(vocab, HIDDEN)
+    embedding.weight.copy_(full_embedding[rank * SHARD : (rank + 1) * SHARD])
+
+    gen = torch.Generator(device="cuda").manual_seed(9)
+    full = _special_rows(torch.randn(7, vocab, device="cuda", generator=gen))
+    local = _shard(full, rank)
+
+    def select():
+        return shard_argmax_with_embedding(local, embedding)
+
+    def check(result):
+        tokens, selected = result
+        expected_tokens = full.argmax(dim=-1)
+        assert tokens.dtype == torch.int32
+        assert torch.equal(tokens, expected_tokens.to(torch.int32))
+        assert torch.equal(
+            selected.view(torch.int16), full_embedding[expected_tokens].view(torch.int16)
+        )
+
+    check(select())
+    graph, output = _capture(select, local)
+    graph.replay()
+    check(output)
+    # Move the winning tokens to the other rank while reusing the same graph.
+    full.fill_(0)
+    full[::2, SHARD + 1] = 2
+    full[1::2, 1] = 2
+    local.copy_(_shard(full, rank))
+    graph.replay()
+    check(output)
 
 
 @torch.inference_mode()
@@ -745,6 +791,7 @@ def test_fused_draft_head(mpi_pool_executor):
 
 _CHECKS = {
     "argmax": _argmax_check,
+    "argmax_embedding": _argmax_embedding_check,
     "sample": _sample_check,
     "markov": _markov_check,
     "markov_sampled": _markov_sampled_check,
@@ -754,7 +801,7 @@ _CHECKS = {
 }
 # Checks that run at TP2 only: what they add over the other checks (the worker
 # plumbing) does not depend on the TP size.
-_TP2_ONLY_CHECKS = {"worker_argmax"}
+_TP2_ONLY_CHECKS = {"argmax_embedding", "worker_argmax"}
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs 2 GPUs")

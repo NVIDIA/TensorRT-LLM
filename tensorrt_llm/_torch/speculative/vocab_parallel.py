@@ -62,7 +62,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ..distributed import AllReduce, AllReduceStrategy, allgather
-from ..modules.embedding import LMHead
+from ..modules.embedding import Embedding, LMHead
 from ..modules.linear import TensorParallelMode
 from ..pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 
@@ -101,6 +101,7 @@ VOCAB_PARALLEL_ARGMAX_ENV_VAR = "TLLM_SPEC_VOCAB_PARALLEL_ARGMAX"
 # with its own seed always takes the latter). The MTP-Eagle fast paths do not
 # read it: they draw temperature-only target tokens on the shard regardless.
 VOCAB_PARALLEL_TEMPERATURE_ENV_VAR = "TLLM_SPEC_VOCAB_PARALLEL_TEMPERATURE"
+EAGLE3_EMBEDDING_EXCHANGE_ENV_VAR = "TLLM_SPEC_EAGLE3_EMBEDDING_EXCHANGE"
 
 
 def vocab_parallel_argmax_enabled() -> bool:
@@ -138,6 +139,24 @@ def is_vocab_sharded_lm_head(lm_head: torch.nn.Module) -> bool:
     return type(lm_head) is LMHead and _gathers_even_vocab_shards(lm_head)
 
 
+def supports_argmax_embedding_exchange(lm_head: LMHead, embedding: torch.nn.Module | None) -> bool:
+    """Whether the draft logits and input embeddings have the same vocab shards."""
+    return (
+        is_vocab_sharded_lm_head(lm_head)
+        and type(embedding) is Embedding
+        and embedding.tp_size == 2
+        and embedding.tp_mode == TensorParallelMode.COLUMN
+        and embedding.mapping.tp_group == lm_head.mapping.tp_group
+        and embedding.tp_rank == lm_head.tp_rank
+        and embedding.num_embeddings == lm_head.num_embeddings
+        and embedding.padding_size == 0
+        and embedding.weight.ndim == 2
+        and embedding.weight.is_contiguous()
+        and embedding.weight.dtype in (torch.float16, torch.bfloat16)
+        and embedding.weight.shape[1] % 2 == 0
+    )
+
+
 @triton.jit
 def argmax_combine(val_a, idx_a, val_b, idx_b):
     """``tl.reduce`` combine in ``torch.argmax`` order: NaN beats any number,
@@ -150,6 +169,81 @@ def argmax_combine(val_a, idx_a, val_b, idx_b):
         (~nan_b) & ((val_a > val_b) | ((val_a == val_b) & (idx_a < idx_b))),
     )
     return tl.where(take_a, val_a, val_b), tl.where(take_a, idx_a, idx_b)
+
+
+@triton.jit
+def _pack_argmax_embedding(
+    scores,
+    local_ids,
+    weight,
+    packets,
+    vocab_offset,
+    WORDS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    offsets = tl.arange(0, BLOCK)
+    local_id = tl.load(local_ids + row).to(tl.int32)
+    score = tl.load(scores + row).to(tl.float32)
+    packet = packets + row * (WORDS + 2)
+    tl.store(packet, score.to(tl.int32, bitcast=True))
+    tl.store(packet + 1, local_id + vocab_offset)
+    packed_embedding = tl.load(weight + local_id * WORDS + offsets, offsets < WORDS)
+    tl.store(packet + 2 + offsets, packed_embedding, offsets < WORDS)
+
+
+@triton.jit(do_not_specialize=["rows"])
+def _select_argmax_embedding(
+    packets,
+    tokens,
+    embeddings,
+    rows,
+    shard_size,
+    TP_SIZE: tl.constexpr,
+    WORDS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    ranks = tl.arange(0, TP_SIZE)
+    offsets = tl.arange(0, BLOCK)
+    candidates = packets + (ranks * rows + row) * (WORDS + 2)
+    scores = tl.load(candidates).to(tl.float32, bitcast=True)
+    ids = tl.load(candidates + 1)
+    _, token = tl.reduce((scores, ids), 0, argmax_combine)
+    packet = packets + (token // shard_size * rows + row) * (WORDS + 2)
+    embedding = tl.load(packet + 2 + offsets, offsets < WORDS)
+    tl.store(tokens + row, token)
+    tl.store(embeddings + row * WORDS + offsets, embedding, offsets < WORDS)
+
+
+def shard_argmax_with_embedding(
+    logits: torch.Tensor,
+    embedding: Embedding,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select greedy tokens and their input embeddings in one TP all-gather.
+
+    Each rank sends a float32 score, a global token id, and the local winner's
+    16-bit embedding packed into int32 words. The winner is resolved in
+    ``torch.argmax`` order and its embedding is copied without conversion.
+    Callers must first check :func:`supports_argmax_embedding_exchange`.
+    """
+    rows, shard_size = logits.shape
+    assert rows > 0
+    scores, local_ids = logits.max(dim=-1)
+    weight = embedding.weight.view(torch.int32)
+    words = weight.shape[1]
+    packets = torch.empty((rows, words + 2), device=logits.device, dtype=torch.int32)
+    block_size = triton.next_power_of_2(words)
+    _pack_argmax_embedding[(rows,)](
+        scores, local_ids, weight, packets, embedding.vocab_start_index, words, block_size
+    )
+    packets = allgather(packets, embedding.mapping, dim=0)
+    tokens = torch.empty((rows,), device=logits.device, dtype=torch.int32)
+    embeddings = torch.empty((rows, words), device=logits.device, dtype=torch.int32)
+    _select_argmax_embedding[(rows,)](
+        packets, tokens, embeddings, rows, shard_size, embedding.tp_size, words, block_size
+    )
+    return tokens, embeddings.view(embedding.weight.dtype)
 
 
 @triton.jit
