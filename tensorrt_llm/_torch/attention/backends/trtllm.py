@@ -653,6 +653,7 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         self.beam_shared_prefix_enabled = is_fmha_lib_enabled(
             "beam_shared_prefix")
         self.fmha_step_caches = {}
+        self.context_plan = None
         # Each copy records and restores its own draft swaps.
         self.draft_replay_swapped_attrs = {}
         self._post_init_with_buffers(self.cuda_graph_buffers)
@@ -728,7 +729,15 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         self.mla_ctx_cu_q_seqlens[:1].zero_()
         self._invalidate_mla_scheduler_buffers()
 
-        if self.workspace is None:
+        if self.is_cuda_graph:
+            # CUDA-graph metadata is shallow-copied from the eager metadata and
+            # reads only cuda_graph_workspace (via effective_workspace). Drop
+            # eager-only workspace references so reclaiming or shrinking the
+            # eager workspace releases its storage instead of pinning it behind
+            # cached graph metadata.
+            self.workspace = None
+            self.locality_domain_workspaces = None
+        elif self.workspace is None:
             self.workspace = torch.empty(
                 (0, ),
                 device='cuda',
