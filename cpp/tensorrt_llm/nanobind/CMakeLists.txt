@@ -34,6 +34,7 @@ set(SRCS
     executor/bindings.cpp
     executor/executorConfig.cpp
     executor/request.cpp
+    executor/shmRing.cpp
     kvCacheCompression/bindings.cpp
     process_group/bindings.cpp
     runtime/bindings.cpp
@@ -62,6 +63,12 @@ if(ENABLE_BOLT_COMPATIBLE)
   nanobind_add_module(${TRTLLM_NB_MODULE} NOSTRIP ${SRCS})
 else()
   nanobind_add_module(${TRTLLM_NB_MODULE} ${SRCS})
+endif()
+
+if(NOT MSVC)
+  set_source_files_properties(
+    executor/shmRing.cpp PROPERTIES COMPILE_OPTIONS
+                                    "$<$<NOT:$<CONFIG:Debug>>:-O3>")
 endif()
 
 # SHA-256 symbols are provided by tllm_kv_cache through the shared library. Its
@@ -96,6 +103,9 @@ target_link_libraries(
          ${CUDA_DRV_LIB}
          th_common
          pg_utils)
+if(RT_LIB)
+  target_link_libraries(${TRTLLM_NB_MODULE} PRIVATE ${RT_LIB})
+endif()
 target_compile_definitions(
   ${TRTLLM_NB_MODULE}
   PUBLIC TRTLLM_NB_MODULE=${TRTLLM_NB_MODULE} PYBIND11_DETAILED_ERROR_MESSAGES=1
