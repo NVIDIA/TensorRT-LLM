@@ -84,10 +84,13 @@ RECIPE_MODULES: Mapping[str, str] = {
     "beam_router_experts_nvfp4": "v2_beam_moe",
     "glm5_next_router_experts_fp8": "v2_glm5_next_moe",
     "mistral_large4_router_experts_nvfp4": "v2_mistral_large4_moe",
+    "minimax_m3_1_flash_router_experts_nvfp4": "v2_minimax_m3_1_flash_moe",
     "inkling2_prologue_paged_attention": "v2_inkling2_attention",
     "glm5_next_sparse_mla_decode": "v2_glm5_next_attention",
     "minimax_m3_sparse_decode": "v2_minimax_m3_attention",
+    "beam_thop_attention": "v2_beam_attention",
     "mistral_large4_sparse_mla_decode": "v2_mistral_large4_attention",
+    "kimi_k31_sparse_decode": "v2_kimi_k31_attention",
 }
 
 _RECIPES: dict[str, SubgraphRecipe] = {}

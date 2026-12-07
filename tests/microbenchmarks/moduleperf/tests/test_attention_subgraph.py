@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import ast
 import csv
 import dataclasses
 import importlib
@@ -30,8 +31,10 @@ from moduleperf.adapters import attention_subgraph as dispatch
 from moduleperf.adapters.base import InputPack, ModuleHandle
 from moduleperf.adapters.registry import create_adapter_for_impl
 from moduleperf.recipes import subgraph
+from moduleperf.recipes import v2_beam_attention as beam
 from moduleperf.recipes import v2_glm5_next_attention as glm
 from moduleperf.recipes import v2_inkling2_attention as inkling
+from moduleperf.recipes import v2_kimi_k31_attention as kimi
 from moduleperf.recipes import v2_minimax_m3_attention as minimax
 from moduleperf.recipes import v2_mistral_large4_attention as mistral
 
@@ -69,7 +72,9 @@ def test_every_recipe_is_registered_with_layout_and_semantics():
     assert inkling.RECIPE.stages == ("prologue", "attention")
     assert glm.RECIPE.stages == ("indexer", "attention")
     assert minimax.RECIPE.stages == ("indexer", "attention")
+    assert beam.RECIPE.stages == ("prologue", "attention")
     assert mistral.RECIPE.stages == ("indexer", "attention")
+    assert kimi.RECIPE.stages == ("indexer", "attention")
     assert {r["recipe"] for r in _rows()} == set(dispatch.recipe_names())
 
 
@@ -115,6 +120,14 @@ def test_rows_route_and_carry_e2e_and_provenance():
         ("minimax_m3_sparse_decode", {"num_cached_tokens": "40000"}, "32768"),
         ("minimax_m3_sparse_decode", {"kv_cache_dtype": "fp8"}, "NVFP4"),
         ("minimax_m3_sparse_decode", {"dtype": "float16"}, "bfloat16"),
+        ("beam_thop_attention", {"num_heads": "48"}, "num_heads=12"),
+        ("beam_thop_attention", {"num_kv_heads": "8"}, "num_kv_heads=2"),
+        ("beam_thop_attention", {"attention_window_size": "1024"}, "window"),
+        ("beam_thop_attention", {"phase": "generation"}, "context"),
+        ("beam_thop_attention", {"kv_cache_dtype": "fp8"}, "BF16"),
+        ("beam_thop_attention", {"num_cached_tokens": "1"}, "num_cached_tokens"),
+        ("beam_thop_attention", {"model": "custom"}, "model="),
+        ("beam_thop_attention", {"dtype": "float16"}, "bfloat16"),
         ("mistral_large4_sparse_mla_decode", {"num_heads": "16"}, "num_heads=64"),
         ("mistral_large4_sparse_mla_decode", {"index_topk": "1024"}, "index_topk=2048"),
         ("mistral_large4_sparse_mla_decode", {"model": "custom"}, "model="),
@@ -124,6 +137,13 @@ def test_rows_route_and_carry_e2e_and_provenance():
         ("mistral_large4_sparse_mla_decode", {"num_cached_tokens": "40000"}, "32768"),
         ("mistral_large4_sparse_mla_decode", {"kv_cache_dtype": "bf16"}, "fp8_ds_mla"),
         ("mistral_large4_sparse_mla_decode", {"dtype": "float16"}, "bfloat16"),
+        ("kimi_k31_sparse_decode", {"num_heads": "96"}, "num_heads=128"),
+        ("kimi_k31_sparse_decode", {"index_topk": "1024"}, "index_topk=2048"),
+        ("kimi_k31_sparse_decode", {"model": "custom"}, "model="),
+        ("kimi_k31_sparse_decode", {"world_size": "4"}, "world_size=1"),
+        ("kimi_k31_sparse_decode", {"num_cached_tokens": "1000"}, "2048"),
+        ("kimi_k31_sparse_decode", {"kv_cache_dtype": "bf16", "quant_mode": "0"}, "FP8"),
+        ("kimi_k31_sparse_decode", {"dtype": "float16"}, "bfloat16"),
     ],
 )
 def test_non_production_geometry_is_rejected(recipe, overrides, match):
@@ -162,6 +182,46 @@ def test_glm5_next_step_plan_matches_op_tests():
     assert plan["bmm1_scale"] == pytest.approx(0.75 * 256**-0.5)
 
 
+def test_beam_geometry_matches_constants():
+    namespace: dict = {}
+    tree = ast.parse(
+        (ROOT.parents[2] / "tensorrt_llm/_torch/modeling_v2/models/beam/_constants.py").read_text()
+    )
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) in {
+            "SUPPORTED_CONFIG",
+            "SLIDING_ROPE_THETA",
+            "WORLD_SIZE",
+        }:
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "c", "exec"), namespace)
+    config = namespace["SUPPORTED_CONFIG"]
+    world = namespace["WORLD_SIZE"]
+    geo = beam.GEOMETRY
+    assert geo["num_heads"] == config["num_attention_heads"] // world == 12
+    assert geo["num_kv_heads"] == config["num_key_value_heads"] // world == 2
+    assert geo["head_dim"] == config["head_dim"] == 128
+    assert geo["hidden_size"] == config["hidden_size"] == 5120
+    assert geo["sliding_window"] == config["sliding_window"] == 512
+    assert geo["rope_theta"] == namespace["SLIDING_ROPE_THETA"] == 10000.0
+    assert geo["rms_norm_eps"] == config["rms_norm_eps"] == 1e-6
+
+
+def test_beam_step_plan_matches_production_geometry():
+    adapter = dispatch.AttentionSubgraphAdapter()
+    case = adapter.validate_row(_row(beam.RECIPE.name))
+    plan = beam.step_plan(case)
+    # One TP4 rank: 12 q / 2 kv heads of 128; the window (512) sizes the BF16 pool.
+    assert plan["batch"] == 1 and plan["seq_len"] == 17 and plan["total_q_rows"] == 17
+    assert plan["sliding"] and plan["window"] == 512
+    assert plan["max_seq_len"] == 512 and plan["num_blocks"] == 16
+    assert plan["qkv_width"] == (12 + 2 * 2) * 128 == 2048
+    # A full-attention layer keeps the same retention-sized pool and attends the whole
+    # cache (max_seq_len), matching `_attention.attention(..., window=step["max_seq_len"])`.
+    full_case = adapter.validate_row(_row(beam.RECIPE.name, attention_window_size=""))
+    full_plan = beam.step_plan(full_case)
+    assert not full_plan["sliding"] and full_plan["window"] == full_plan["max_seq_len"] == 512
+
+
 def test_dispatch_delegates_to_recipe(monkeypatch):
     recipe = subgraph.SubgraphRecipe(
         name="fake_attention_chain",
@@ -176,7 +236,7 @@ def test_dispatch_delegates_to_recipe(monkeypatch):
     fake.RECIPE = recipe
     fake.build = lambda run, ctx: ModuleHandle(None, {"recipe": recipe.name}, {})
     fake.make_inputs = lambda run, handle, ctx: InputPack({}, {}, 0)
-    fake.chain = lambda handle, inputs: (lambda: "chain")
+    fake.chain = lambda handle, inputs: lambda: "chain"
     fake.stages = lambda handle, inputs: (
         subgraph.ChainStage("a", lambda: 1),
         subgraph.ChainStage("b", lambda: 2),
@@ -242,7 +302,101 @@ class _Any:
 
 
 #: Ops whose result the recipes unpack, and its length.
-_TUPLE_RESULTS = {"tile_plan": 2, "inkling2_attention_prologue": 4, "kpool_select": 3}
+_TUPLE_RESULTS = {
+    "tile_plan": 2,
+    "inkling2_attention_prologue": 4,
+    "kpool_select": 3,
+    "beam_neox_rope": 2,
+}
+
+#: The required (no-default) parameters of catalog ``thop_attention.__call__``. The recipes must
+#: pass every one; the fakes accept any kwargs, so this is what catches a dropped argument at
+#: test time rather than a ``TypeError`` from the real op on the cluster.
+_THOP_REQUIRED = frozenset(
+    {
+        "q",
+        "k",
+        "v",
+        "output",
+        "output_sf",
+        "workspace",
+        "sequence_length",
+        "host_past_key_value_lengths",
+        "host_total_kv_lens",
+        "context_lengths",
+        "host_context_lengths",
+        "host_request_types",
+        "max_context_q_len_override",
+        "kv_cache_block_offsets",
+        "host_kv_cache_pool_pointers",
+        "host_kv_cache_pool_mapping",
+        "cache_indirection",
+        "kv_scale_orig_quant",
+        "kv_scale_quant_orig",
+        "out_scale",
+        "rotary_inv_freq",
+        "rotary_cos_sin",
+        "latent_cache",
+        "q_pe",
+        "block_ids_per_seq",
+        "attention_sinks",
+        "is_fused_qkv",
+        "update_kv_cache",
+        "predicted_tokens_per_seq",
+        "local_layer_idx",
+        "num_heads",
+        "num_kv_heads",
+        "head_size",
+        "tokens_per_block",
+        "max_num_requests",
+        "max_context_length",
+        "max_seq_len",
+        "attention_window_size",
+        "beam_width",
+        "mask_type",
+        "quant_mode",
+        "q_scaling",
+        "position_embedding_type",
+        "rope_dim",
+        "rope_base",
+        "rope_scale_type",
+        "rope_scale",
+        "rope_short_m_scale",
+        "rope_long_m_scale",
+        "rope_max_positions",
+        "rope_original_max_positions",
+        "use_paged_context_fmha",
+        "attention_input_type",
+        "is_mla_enable",
+        "chunked_prefill_buffer_batch_size",
+        "q_lora_rank",
+        "kv_lora_rank",
+        "qk_nope_head_dim",
+        "qk_rope_head_dim",
+        "v_head_dim",
+        "rope_append",
+        "mrope_rotary_cos_sin",
+        "mrope_position_deltas",
+        "helix_position_offsets",
+        "helix_is_inactive_rank",
+        "attention_chunk_size",
+        "softmax_stats_tensor",
+        "is_spec_decoding_enabled",
+        "use_spec_decoding",
+        "is_spec_dec_tree",
+        "spec_decoding_generation_lengths",
+        "spec_decoding_position_offsets",
+        "spec_decoding_packed_mask",
+        "spec_decoding_bl_tree_mask_offset",
+        "spec_decoding_bl_tree_mask",
+        "spec_bl_tree_first_sparse_mask_offset_kv",
+        "sparse_kv_indices",
+        "sparse_kv_offsets",
+        "sparse_attn_indices",
+        "sparse_attn_offsets",
+        "sparse_attn_indices_block_size",
+    }
+)
 
 
 class _FakeModule(types.ModuleType):
@@ -257,6 +411,11 @@ class _FakeModule(types.ModuleType):
 
         def op(*args, **kwargs):
             self._calls.append(attr)
+            if attr == "thop_attention":
+                missing = _THOP_REQUIRED - kwargs.keys()
+                assert not missing, (
+                    f"thop_attention missing required argument(s): {sorted(missing)}"
+                )
             return tuple(_Any() for _ in range(arity)) if arity else _Any()
 
         return op
@@ -279,6 +438,13 @@ _OP_MODULES = {
         minimax._WRITER,
         "tensorrt_llm._torch.flashinfer_utils",
     ),
+    beam.RECIPE.name: (
+        "tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm",
+        f"{beam._OPS}.beam_neox_rope",
+        f"{beam._OPS}.beam_nope_query_scale",
+        "tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention",
+        f"{beam._OPS}.beam_output_gate",
+    ),
     mistral.RECIPE.name: (
         f"{mistral._OPS}.cute_dsl_fp8_paged_mqa_logits",
         f"{mistral._OPS}.cute_dsl_radix_topk_decode",
@@ -287,6 +453,15 @@ _OP_MODULES = {
         "tensorrt_llm.deep_gemm",
         "tensorrt_llm.flash_mla",
     ),
+    kimi.RECIPE.name: (
+        f"{kimi._OPS}.cute_dsl_fp8_paged_mqa_logits",
+        f"{kimi._OPS}.indexer_topk_decode_gvr",
+        f"{kimi._OPS}.indexer_topk_decode",
+        f"{kimi._OPS}.convert_req_index_to_global",
+        f"{kimi._OPS}.get_paged_mqa_logits_metadata",
+        f"{kimi._OPS}.dsa_indexer",
+        kimi._THOP,
+    ),
 }
 
 #: Ops each chain launches, in order (stage callables included).
@@ -294,11 +469,24 @@ _CHAIN_OPS = {
     inkling.RECIPE.name: ["inkling2_attention_prologue", "inkling2_paged_attention"],
     glm.RECIPE.name: ["kpool_score", "kpool_select", "sparse_mla_decode"],
     minimax.RECIPE.name: ["m3_index_score", "long_select_blocks", "m3_sparse_decode"],
+    beam.RECIPE.name: [
+        "flashinfer_rmsnorm",
+        "flashinfer_rmsnorm",
+        "beam_neox_rope",
+        "thop_attention",
+        "beam_output_gate",
+    ],
     mistral.RECIPE.name: [
         "cute_dsl_fp8_paged_mqa_logits",
         "cute_dsl_radix_topk_decode",
         "convert_req_index_to_global",
         "flash_mla_sparse_decode",
+    ],
+    kimi.RECIPE.name: [
+        "cute_dsl_fp8_paged_mqa_logits",
+        "indexer_topk_decode_gvr",
+        "convert_req_index_to_global",
+        "thop_attention",
     ],
 }
 
@@ -396,6 +584,17 @@ def test_mistral_large4_step_plan_matches_op_tests():
     assert plan["num_blocks"] == 8 * 256 and plan["table_width"] == 256
     assert plan["stride_factor"] == 63 * 32 and plan["layer_id"] == 1
     assert plan["softmax_scale"] == pytest.approx(128**-0.5)
+
+
+def test_kimi_step_plan_matches_op_tests():
+    case = dispatch.AttentionSubgraphAdapter().validate_row(_row(kimi.RECIPE.name))
+    plan = kimi.step_plan(case)
+    # One decode row per request at kv8k (8191 cached + 1), 64-token pages, 2048-key top-k.
+    assert plan["batch"] == 8 and plan["rows"] == 8 and plan["kv_len"] == 8192
+    assert plan["pages_per_request"] == 128 and plan["num_pages"] == 1024
+    assert plan["max_context_len"] == 8192 and plan["max_seq_len"] == 8192
+    assert plan["stride_factor"] == 64 and plan["layer_id"] == 0
+    assert plan["bmm1"] == 192
 
 
 def test_build_import_failure_becomes_version_skip(monkeypatch):
