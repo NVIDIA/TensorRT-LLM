@@ -118,6 +118,11 @@ any evidence by its path, not status reports (past 1200 characters the planner r
 the path of the whole). A message rides with the planner's next turn; `--now` wakes it, for what
 must change before that.
 
+**Existing families.** When `target.family` already has a sibling target, adapt
+its structure and fast kernel paths while leaving sibling files untouched
+(cross-target hoisting stays for PR clean-up). Record any fix outside
+`modeling_v2/` in the task receipt for splitting.
+
 ## Design
 
 1. **Specify and prepare:** derive or validate `task.yaml`, check the environment and agent access,
