@@ -3874,78 +3874,88 @@ class TestSparseDataPath(unittest.TestCase):
     def test_partial_flush_preserves_unmodified_token_groups(self) -> None:
         """A flush copies only touched token groups within every head."""
         ctypes, cudart, torch = self._deps()
-        for chunks, token_bytes, token_offset, grain in itertools.product(
-            (1, 2, 4), (1, 2, 8, 16, 128), (0, 37, self.TPB - 1), (1, 4)
-        ):
-            with self.subTest(
-                chunks=chunks, token_bytes=token_bytes, token_offset=token_offset, grain=grain
-            ):
-                size = chunks * self.TPB * token_bytes
-                manager = self._manager(
-                    include_partial_units=True,
-                    chunks=chunks,
-                    buffer_bytes=size,
-                    write_back_granularity=grain,
-                    host_sparse_pool_quota=128 << 20,
-                )
-                cache = None
-                batch = None
-                try:
-                    group = manager.get_layer_group_id(0)
-                    pool = int(manager.get_mem_pool_base_address(LayerId(0), "key"))
-                    stride = manager.get_page_stride(LayerId(0), "key")
-                    cache = manager.create_kv_cache()
-                    with TemporaryCudaStream([]) as stream:
-                        handle = cast(CudaStream, stream.handle)
-                        self.assertTrue(cache.resume(handle))
-                        history = self.TPB + token_offset
-                        self.assertTrue(cache.resize(history + 1, history))
-                        pages = [int(x) for x in cache.get_base_page_indices(group)]
-                        address = pool + pages[1] * stride
-                        initial = self._pattern(size, 7)
-                        replacement = self._pattern(size, 11)
-                        ctypes.memmove(address, initial, size)
-                        batch = Batch(
-                            manager,
-                            handle,
-                            max_batch_size=1,
-                            max_blocks_per_seq=8,
-                            index_tables=manager.sparse_index_table_specs(),
-                        )
-                        batch.add_kv_cache(cache)
-                        batch.publish()
-                        out = torch.full((1, 1), BAD_PAGE_INDEX, dtype=torch.int32, device="cuda")
-                        batch.prepare_sparse_write_indices([BufferId(0, "key")], out, handle)
-                        torch.cuda.synchronize()
-                        arena = int(batch.get_sparse_cache_base_address(LayerId(0), "key"))
-                        source = (ctypes.c_ubyte * size).from_buffer_copy(replacement)
-                        (err,) = cudart.cudaMemcpy(
-                            arena + int(out[0, 0]) * size,
-                            ctypes.addressof(source),
-                            size,
-                            cudart.cudaMemcpyKind.cudaMemcpyHostToDevice,
-                        )
-                        self.assertEqual(int(err), 0)
-                        batch.wait_published()
-                        batch.flush_sparse_units([history + 1])
-                        self.assertTrue(cache.resize(history + 1, history + 1))
-                        torch.cuda.synchronize()
-                        expected = bytearray(initial)
-                        for chunk in range(chunks):
-                            start = (chunk * self.TPB + token_offset // grain * grain) * token_bytes
-                            expected[start : start + token_bytes * grain] = replacement[
-                                start : start + token_bytes * grain
-                            ]
-                        actual = ctypes.string_at(address, size)
-                        batch.remove_kv_cache(cache)
-                        self.assertEqual(actual, bytes(expected))
-                finally:
-                    if cache is not None:
-                        if batch is not None and batch.row_of(cache) is not None:
-                            batch.remove_kv_cache(cache)
-                        cache.close()
-                    del batch
-                    manager.shutdown()
+        for chunks, token_bytes, grain in itertools.product((1, 2, 4), (1, 2, 8, 16, 128), (1, 4)):
+            size = chunks * self.TPB * token_bytes
+            manager = self._manager(
+                include_partial_units=True,
+                chunks=chunks,
+                buffer_bytes=size,
+                write_back_granularity=grain,
+                # Bound the sparse host pool to avoid pinning the ~1 GiB default per manager.
+                host_sparse_pool_quota=16 << 20,
+            )
+            try:
+                group = manager.get_layer_group_id(0)
+                pool = int(manager.get_mem_pool_base_address(LayerId(0), "key"))
+                stride = manager.get_page_stride(LayerId(0), "key")
+                for token_offset in (0, 37, self.TPB - 1):
+                    with self.subTest(
+                        chunks=chunks,
+                        token_bytes=token_bytes,
+                        token_offset=token_offset,
+                        grain=grain,
+                    ):
+                        cache = None
+                        batch = None
+                        try:
+                            cache = manager.create_kv_cache()
+                            with TemporaryCudaStream([]) as stream:
+                                handle = cast(CudaStream, stream.handle)
+                                self.assertTrue(cache.resume(handle))
+                                history = self.TPB + token_offset
+                                self.assertTrue(cache.resize(history + 1, history))
+                                pages = [int(x) for x in cache.get_base_page_indices(group)]
+                                address = pool + pages[1] * stride
+                                initial = self._pattern(size, 7)
+                                replacement = self._pattern(size, 11)
+                                ctypes.memmove(address, initial, size)
+                                batch = Batch(
+                                    manager,
+                                    handle,
+                                    max_batch_size=1,
+                                    max_blocks_per_seq=8,
+                                    index_tables=manager.sparse_index_table_specs(),
+                                )
+                                batch.add_kv_cache(cache)
+                                batch.publish()
+                                out = torch.full(
+                                    (1, 1), BAD_PAGE_INDEX, dtype=torch.int32, device="cuda"
+                                )
+                                batch.prepare_sparse_write_indices(
+                                    [BufferId(0, "key")], out, handle
+                                )
+                                torch.cuda.synchronize()
+                                arena = int(batch.get_sparse_cache_base_address(LayerId(0), "key"))
+                                source = (ctypes.c_ubyte * size).from_buffer_copy(replacement)
+                                (err,) = cudart.cudaMemcpy(
+                                    arena + int(out[0, 0]) * size,
+                                    ctypes.addressof(source),
+                                    size,
+                                    cudart.cudaMemcpyKind.cudaMemcpyHostToDevice,
+                                )
+                                self.assertEqual(int(err), 0)
+                                batch.wait_published()
+                                batch.flush_sparse_units([history + 1])
+                                self.assertTrue(cache.resize(history + 1, history + 1))
+                                torch.cuda.synchronize()
+                                expected = bytearray(initial)
+                                for chunk in range(chunks):
+                                    start = (
+                                        chunk * self.TPB + token_offset // grain * grain
+                                    ) * token_bytes
+                                    expected[start : start + token_bytes * grain] = replacement[
+                                        start : start + token_bytes * grain
+                                    ]
+                                actual = ctypes.string_at(address, size)
+                                self.assertEqual(actual, bytes(expected))
+                        finally:
+                            if cache is not None:
+                                if batch is not None and batch.row_of(cache) is not None:
+                                    batch.remove_kv_cache(cache)
+                                cache.close()
+                            del batch
+            finally:
+                manager.shutdown()
 
     def test_partial_unit_settings_are_rejected_where_they_cannot_apply(self) -> None:
         """Token-group write-back needs a growing unit, and its groups must tile the unit."""

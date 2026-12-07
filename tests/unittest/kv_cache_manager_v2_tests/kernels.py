@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import array
 import contextlib
 import ctypes
@@ -20,7 +22,6 @@ import struct
 import sys
 from collections.abc import Sequence
 from functools import lru_cache
-from importlib.util import find_spec
 from typing import TYPE_CHECKING, Iterator
 
 import cuda.bindings.driver as drv
@@ -31,16 +32,8 @@ except ImportError:
     from cuda.core.experimental import Kernel, Program, ProgramOptions
     from cuda.core.experimental._module import ObjectCode
 
-if not TYPE_CHECKING and find_spec("kv_cache_manager_v2") is not None:
-    from kv_cache_manager_v2 import CudaStream, LayerId, MemAddress, MmItemContext, TokenIdExt
-else:
-    from tensorrt_llm.runtime.kv_cache_manager_v2 import (
-        CudaStream,
-        LayerId,
-        MemAddress,
-        MmItemContext,
-        TokenIdExt,
-    )
+if TYPE_CHECKING:
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import CudaStream, LayerId, MemAddress, TokenIdExt
 
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 # cuda_test_utils supplies temporary_sys_path, so its own path entry is added and
@@ -342,7 +335,7 @@ def encode_token(token: TokenIdExt) -> int:
     """Encode a token ID or multimodal token digest as an unsigned 32-bit value."""
     if isinstance(token, int):
         return token & 0xFFFFFFFF
-    raw = token.digest[:4] if isinstance(token, MmItemContext) else token[:4]
+    raw = token[:4] if isinstance(token, (bytes, bytearray)) else token.digest[:4]
     return int.from_bytes(raw, "little", signed=False)
 
 
