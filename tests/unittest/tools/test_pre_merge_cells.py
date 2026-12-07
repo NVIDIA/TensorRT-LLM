@@ -81,11 +81,13 @@ def test_reports_each_unmatched_function_and_cell(pytester: pytest.Pytester) -> 
         def test_empty(x):
             pass
     """)
+    pytester.makepyfile(test_empty_module='PRE_MERGE_CELLS = {"test_removed": [{"x": 1}]}')
     result = pytester.runpytest_inprocess("-q", "-m", "not post_merge", plugins=[pre_merge_cells])
-    result.assert_outcomes(errors=1)
+    result.assert_outcomes(errors=2)
     output = result.stdout.str()
     assert "invalid PRE_MERGE_CELLS" in output
     assert "test_old_name: no parametrized test was collected" in output
+    assert "test_removed: no parametrized test was collected" in output
     assert "test_grid: no collected case matches {'x': 4}" in output
     assert "test_grid: no collected case matches {'old_param': None}" in output
     assert "test_predicate: no collected case matches" in output
@@ -112,3 +114,37 @@ def test_cells_can_span_test_classes(pytester: pytest.Pytester) -> None:
     pytester.runpytest_inprocess(
         "-q", f"{suite}::TestFirst::test_grid[1]", plugins=[pre_merge_cells]
     ).assert_outcomes(passed=1)
+
+
+def test_last_failed_skips_uncollected_modules(pytester: pytest.Pytester) -> None:
+    pytester.makepyfile(
+        test_retry="""
+            from pathlib import Path
+            import pytest
+
+            PRE_MERGE_CELLS = {"test_case": [{"x": 1}, {"x": 2}]}
+
+            @pytest.mark.parametrize("x", [1, 2])
+            def test_case(x):
+                assert x == 1 or Path("retry-ready").exists()
+        """,
+        test_sibling="""
+            from pathlib import Path
+            import pytest
+
+            Path("sibling-imported").touch()
+            PRE_MERGE_CELLS = {"test_grid": [{"x": 1}]}
+
+            @pytest.mark.parametrize("x", [1, 2])
+            def test_grid(x):
+                pass
+        """,
+    )
+    pytester.runpytest_inprocess("-q", plugins=[pre_merge_cells]).assert_outcomes(
+        passed=3, failed=1
+    )
+    imported = pytester.path / "sibling-imported"
+    imported.unlink()
+    (pytester.path / "retry-ready").touch()
+    pytester.runpytest_inprocess("-q", "--lf", plugins=[pre_merge_cells]).assert_outcomes(passed=1)
+    assert not imported.exists()

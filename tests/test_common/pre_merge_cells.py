@@ -42,6 +42,10 @@ def pytest_make_collect_report(
 ) -> Generator[None, pytest.CollectReport, pytest.CollectReport]:
     # Inspect the unfiltered grid before pytest narrows it for node IDs, --lf or -m.
     report = yield
+    # --lf returns an empty report for files it skips without calling collect().
+    # A genuinely empty module has a collection call and must still be checked.
+    if not report.result and not hasattr(report, "call"):
+        return report
     module = collector.getparent(pytest.Module)
     if not report.passed or module is None:
         return report
