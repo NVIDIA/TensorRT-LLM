@@ -389,7 +389,9 @@ def output_cast(hidden: torch.Tensor) -> torch.Tensor:
         and hidden.is_contiguous()
         and hidden.data_ptr() % 16 == 0
     )
-    return cast.cast(hidden, 1, BLOCKS, THREADS) if eligible else hidden.float()
+    return (
+        cast.cast(hidden, 1, BLOCKS, THREADS) if eligible else hidden.to(torch.float32, copy=True)
+    )
 
 
 @output_cast.register_fake
@@ -446,6 +448,8 @@ class Fp8U1Down(OpWrapper):
 
 
 class Fp8U1Norm(OpWrapper):
+    """BF16 rows of width 1..6144, with a contiguous norm-weight vector."""
+
     CELLS = Fp8U1Qkv.CELLS
 
     def __call__(self, hidden, weight, modulation, indices, reciprocal_scale, eps):

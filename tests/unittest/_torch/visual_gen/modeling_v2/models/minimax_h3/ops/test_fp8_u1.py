@@ -554,3 +554,18 @@ def test_norm_wrapper_against_plain_torch(scenario, cell):
     expected = ops.fp8_u1_norm.reference(*args)
     assert _same_fraction(actual, expected) > 0.97
     assert _relative_l2(actual, expected) < 0.02
+
+
+@pytest.mark.parametrize("case", ("over_width", "strided_weight"))
+def test_norm_rejects_unsupported_addressing(scenario, case):
+    width = 7168 if case == "over_width" else 12
+    hidden = torch.ones(1, 2, width, device="cuda", dtype=BF16)
+    weight = torch.ones(width * 2, device="cuda", dtype=BF16)[::2]
+    if case == "over_width":
+        weight = weight.contiguous()
+    mod = torch.zeros(1, 6 * width, device="cuda", dtype=BF16)
+    idx = torch.zeros(2, device="cuda", dtype=torch.int64)
+    factor = torch.ones(1, device="cuda")
+    reason = "width in" if case == "over_width" else "contiguous width-sized vector"
+    with pytest.raises(ValueError, match=reason):
+        ops.fp8_u1_norm(hidden, weight, mod, idx, factor, EPS)

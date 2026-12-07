@@ -107,7 +107,11 @@ def _adaln_fp8_kernel(
 
 
 def launch(x, a, w, mod, idx, scale, eps, gate_col, scale_col, shift_col):
+    if x.ndim < 2 or x.dtype != torch.bfloat16 or not 0 < x.shape[-1] <= 6144:
+        raise ValueError("FP8 AdaLN requires BF16 rank >= 2 and width in [1, 6144]")
     width = x.shape[-1]
+    if w.shape != (width,) or not w.is_contiguous():
+        raise ValueError("FP8 AdaLN norm weight must be a contiguous width-sized vector")
     sequence = x.shape[-2]
     x2 = x.reshape(-1, width)
     has_res = a is not None

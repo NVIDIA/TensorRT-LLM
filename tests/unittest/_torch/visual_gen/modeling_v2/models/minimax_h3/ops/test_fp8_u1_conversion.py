@@ -88,3 +88,14 @@ def test_native_outputs_preserve_guards(prepared, length):
         launch(out)
         assert bool((owner[:256] == 165).all())
         assert bool((owner[-256:] == 165).all())
+
+
+@pytest.mark.parametrize("case", ("fp32", "noncontiguous_bf16"))
+def test_output_cast_fallback_allocates(prepared, case):
+    raw = torch.arange(34, device="cuda", dtype=torch.float32)
+    if case == "noncontiguous_bf16":
+        raw = raw.bfloat16()[::2]
+        assert not raw.is_contiguous()
+    actual = fp8_u1.fp8_u1_output_cast(raw)
+    assert actual.data_ptr() != raw.data_ptr()
+    torch.testing.assert_close(actual, raw.float(), rtol=0, atol=0)
