@@ -5711,6 +5711,33 @@
           "title": "Mode",
           "type": "string"
         },
+        "multi_item_sequence_lengths": {
+          "anyOf": [
+            {
+              "items": {
+                "items": {
+                  "maximum": 65535,
+                  "minimum": 4,
+                  "type": "integer"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Ordered per-request token widths for startup graphs for FlashInfer multi-item encode with per-token logits. Use enable_padding to pad shorter requests to the slot widths. Give each worker the same layouts to share the warmup configuration.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Multi Item Sequence Lengths"
+        },
         "num_tokens": {
           "anyOf": [
             {

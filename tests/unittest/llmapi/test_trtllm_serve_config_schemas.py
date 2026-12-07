@@ -212,6 +212,16 @@ _COLD_PAGE_FORMAT_CASES = [
         (generator.SERVE_SCHEMA, {"cuda_graph_config": {"batch_sizes": [1, 2, 4]}}, True),
         (
             generator.SERVE_SCHEMA,
+            {"cuda_graph_config": {"multi_item_sequence_lengths": [[16, 32]]}},
+            True,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {"cuda_graph_config": {"mode": "encode", "multi_item_sequence_lengths": [[]]}},
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
             {
                 "kv_cache_config": {
                     "dtype": "mixed_nvfp4_fp8",

@@ -636,9 +636,20 @@ def test_decoder_graph_metadata_distinguishes_kv_graph_families(
         assert item["workflow.graph.key.packed_split"] is packed_split
 
 
-@pytest.mark.parametrize("kind", ["decoder", "encoder"])
+@pytest.mark.parametrize(
+    ("kind", "key"),
+    [
+        pytest.param("decoder", cuda_graph_runner.KeyType(4, 2), id="decoder"),
+        pytest.param("encoder", (4, 12, 3), id="encoder"),
+        pytest.param(
+            "encoder", cuda_graph_runner.MultiItemEncoderKey((5, 7)), id="multi-item-encoder"
+        ),
+    ],
+)
 @pytest.mark.parametrize("operation", ["capture", "replay"])
-def test_graph_metadata_accepts_additive_call_keywords(kind: str, operation: str) -> None:
+def test_graph_metadata_accepts_additive_call_keywords(
+    kind: str, key: cuda_graph_runner.KeyType | cuda_graph_runner.EncoderGraphKey, operation: str
+) -> None:
     """New execution kwargs must not silently discard graph scope metadata."""
     owner = SimpleNamespace(
         padding_enabled=True,
@@ -649,10 +660,10 @@ def test_graph_metadata_accepts_additive_call_keywords(kind: str, operation: str
         graph_variants=(),
         _get_num_tokens_for_key=lambda key: 12,
     )
-    key = cuda_graph_runner.KeyType(4, 2) if kind == "decoder" else (4, 12, 3)
     inputs = {
         "input_ids": torch.arange(12),
         "encoder_hidden_states": torch.ones(5, 8),
+        cuda_graph_runner._ENCODER_SOURCE_SEQ_LENS: [4, 6],
     }
     factory = getattr(cuda_graph_runner, f"_{kind}_{operation}_workflow_metadata")
     args = (
@@ -665,6 +676,12 @@ def test_graph_metadata_accepts_additive_call_keywords(kind: str, operation: str
     assert fields["workflow.graph.operation"] == operation
     if kind == "decoder":
         assert fields["workflow.graph.encoder_hidden_state_rows"] == 5
+    if isinstance(key, cuda_graph_runner.MultiItemEncoderKey):
+        assert fields["workflow.graph.key.padded_batch_size"] == 2
+        assert fields["workflow.graph.key.padded_total_tokens"] == 12
+        assert fields["workflow.graph.key.max_seq_len_bucket"] == 7
+        assert fields["workflow.graph.source_tokens"] == 10
+        assert fields["workflow.graph.padding_tokens"] == 2
 
 
 @pytest.mark.parametrize(

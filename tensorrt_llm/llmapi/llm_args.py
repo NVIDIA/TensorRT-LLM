@@ -556,6 +556,19 @@ class EncodeCudaGraphConfig(BaseCudaGraphConfig):
         "`seq_lens` is generated from this value. Ignored by a fixed-shape "
         "feature encoder.")
 
+    multi_item_sequence_lengths: Optional[List[Annotated[
+        List[Annotated[int, Field(ge=4, le=65535)]],
+        Field(min_length=1)]]] = Field(
+            default=None,
+            min_length=1,
+            status="prototype",
+            telemetry=False,
+            description="Ordered per-request token widths for startup graphs "
+            "for FlashInfer multi-item encode with per-token logits. "
+            "Use enable_padding to pad shorter requests to the slot widths. "
+            "Give each worker the same layouts to share the warmup configuration."
+        )
+
     extra_model_inputs: List[EncodeExtraInputSpec] = Field(
         default_factory=list,
         description=
@@ -8834,7 +8847,8 @@ class TorchLlmArgs(BaseLlmArgs):
     def infer_cuda_graph_config_mode(cls, v):
         if isinstance(v, dict) and "mode" not in v:
             encoder_keys = {
-                "num_tokens", "max_num_token", "seq_lens", "max_seq_len"
+                "num_tokens", "max_num_token", "seq_lens", "max_seq_len",
+                "multi_item_sequence_lengths"
             }
             v = dict(v)
             v["mode"] = "encode" if any(k in v and v[k] not in (None, 0)
