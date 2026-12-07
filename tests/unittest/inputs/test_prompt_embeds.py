@@ -474,3 +474,27 @@ def test_row_digests_are_sha256_per_row(num_rows: int) -> None:
         expected = hashlib.sha256(prefix + rows[row].view(torch.uint8).numpy().tobytes()).digest()
         assert pe.row_digest(row) == expected
     assert len(pe.row_digests) == 32 * num_rows
+
+
+def test_prompt_tail_keeps_prompt_embeds_requests_whole() -> None:
+    """gen_prompt_tail_tokens leaves a generation-only request with prompt embeddings untrimmed."""
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.executor.prompt_tail import request_trim_blocker
+    from tensorrt_llm.executor.request import GenerationRequest
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    ids, mask = [5, 0, 0, 6], [False, True, True, False]
+    identity = build_prompt_embeds(ids, _rows(2), mask)[1].identity_only()
+
+    def request(prompt_embeds: Any, params_embeds: Any) -> GenerationRequest:
+        params = DisaggregatedParams(request_type="generation_only", prompt_embeds=params_embeds)
+        return GenerationRequest(
+            ids,
+            SamplingParams(max_tokens=4),
+            disaggregated_params=params,
+            prompt_embeds=prompt_embeds,
+        )
+
+    assert request_trim_blocker(request(None, None), 2) is None
+    assert request_trim_blocker(request(identity, identity), 2) == "prompt embeddings"
+    assert request_trim_blocker(request(None, identity), 2) == "prompt embeddings"

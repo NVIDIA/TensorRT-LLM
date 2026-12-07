@@ -56,6 +56,9 @@ def request_trim_blocker(request, tail: int) -> Optional[str]:
         return "a multimodal request"
     if request.encoder_input_token_ids is not None:
         return "an encoder-decoder request"
+    if request.prompt_embeds is not None or params.prompt_embeds is not None:
+        # The ids at embedding positions are part of the rows' KV block keys.
+        return "prompt embeddings"
     sp = request.sampling_params
     if (
         _is_set(sp.repetition_penalty, 1.0)
