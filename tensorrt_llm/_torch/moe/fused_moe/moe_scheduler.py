@@ -54,7 +54,7 @@ from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
 from tensorrt_llm._torch.moe import live_rows
 from tensorrt_llm._torch.moe.expert_statistic import ExpertStatistic
 from tensorrt_llm._torch.route_capture import get_active_route_capture  # R3
-from tensorrt_llm._torch.utils import EventType, Fp4QuantizedTensor
+from tensorrt_llm._torch.utils import EventType, Fp4QuantizedTensor, get_moe_graph_padding
 from tensorrt_llm.logger import logger
 from tensorrt_llm.tools.layer_wise_benchmarks import get_calibrator
 from tensorrt_llm.tools.layer_wise_benchmarks.calibrator import Mode as CalibratorMode
@@ -157,6 +157,36 @@ class MoEForwardHooks:
         callback, self.post_routing = self.post_routing, None
         if callback is not None:
             callback()
+
+
+def _mask_prefill_padding_routes(
+    slots: torch.Tensor, padding: torch.Tensor, row_offset: Optional[int]
+) -> torch.Tensor:
+    if row_offset is None:
+        # Empty DP chunks still participate in collectives, but send no tokens.
+        return torch.full_like(slots, -1)
+    end = row_offset + slots.shape[0]
+    if row_offset < 0 or end > padding.shape[0]:
+        raise ValueError("MoE chunk exceeds the BCG padding mask")
+    return slots.masked_fill(padding[row_offset:end, None], -1)
+
+
+def _get_supported_graph_padding(moe: "ConfigurableMoE") -> Optional[torch.Tensor]:
+    padding = get_moe_graph_padding()
+    if padding is None:
+        return None
+    if (
+        moe.backend.capabilities.supports_graph_padding_trim
+        and moe.comm is not None
+        and moe.comm.supports_graph_padding_trim
+    ):
+        return padding
+    logger.warning_once(
+        f"BCG padding trim is unsupported for {type(moe.backend).__name__}/"
+        f"{type(moe.comm).__name__}; padding tokens will still be computed.",
+        key=("moe_graph_padding", type(moe.backend), type(moe.comm)),
+    )
+    return None
 
 
 def routes_padding_nowhere(moe) -> bool:
@@ -742,6 +772,13 @@ class ExternalCommMoEScheduler(MoEScheduler):
             token_selected_experts = None
             token_final_scales = None
 
+        # Exclude padding from EPLB without changing Router Replay's logical routes.
+        graph_padding = _get_supported_graph_padding(moe)
+        if graph_padding is not None and token_selected_experts is not None:
+            token_selected_experts = _mask_prefill_padding_routes(
+                token_selected_experts, graph_padding, row_offset
+            )
+
         # ========== Step 3: EPLB - Update statistics and route ==========
         if moe.layer_load_balancer and token_selected_experts is not None:
             # Only a fused-comm backend's routing launch counts its own picks (routes_counted).
@@ -761,15 +798,34 @@ class ExternalCommMoEScheduler(MoEScheduler):
             )
 
             token_selected_slots = moe._load_balancer_route(token_selected_experts, moe.use_dp)
+            # EPLB remapping can replace masked padding routes before statistics run.
+            if (
+                graph_padding is not None
+                and token_selected_slots is not None
+                and token_selected_slots is not token_selected_experts
+            ):
+                token_selected_slots = _mask_prefill_padding_routes(
+                    token_selected_slots, graph_padding, row_offset
+                )
         else:
             token_selected_slots = token_selected_experts
 
         if token_selected_slots is not None:
             ExpertStatistic.set_layer(moe.layer_idx)
             ExpertStatistic.maybe_add_info(moe.num_slots, token_selected_slots)
+        pre_replay_slots = token_selected_slots
         token_selected_slots = get_calibrator().maybe_collect_or_replay_slots(
             moe.num_slots, token_selected_slots
         )
+        # Calibration replay can replace masked routes.
+        if (
+            graph_padding is not None
+            and token_selected_slots is not None
+            and token_selected_slots is not pre_replay_slots
+        ):
+            token_selected_slots = _mask_prefill_padding_routes(
+                token_selected_slots, graph_padding, row_offset
+            )
         if (
             unrouted_rows is not None
             and token_selected_slots is not None
@@ -1386,6 +1442,7 @@ class ExternalCommMoEScheduler(MoEScheduler):
             recv_expert_count=recv_expert_count,
             deep_ep_expert_capacity=deep_ep_expert_capacity,
             use_deep_ep_direct_metadata=use_deep_ep_direct_metadata,
+            compact_dispatch_output=moe.comm is not None and moe.comm.dispatch_output_is_compact(),
         )
 
 

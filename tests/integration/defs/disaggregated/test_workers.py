@@ -693,7 +693,6 @@ def background_workers(llm_venv, config_file: str):
         terminate(*ctx_workers, *gen_workers, disagg_server)
 
 
-@pytest.mark.skip(reason="https://nvbugs/5372970")
 def test_workers_conditional_disaggregation(disaggregated_test_root,
                                             disaggregated_example_root,
                                             llm_venv):

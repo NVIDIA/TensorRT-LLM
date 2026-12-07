@@ -90,6 +90,8 @@ PERIODIC_INTERVAL_VAR = "TLLM_MEM_MONITOR_INTERVAL"
 OOM_INTERVAL_VAR = "TLLM_MEM_MONITOR_OOM_INTERVAL"
 #: Directory to which every report except on-demand ones is also written, one file per report.
 DIR_VAR = "TLLM_MEM_MONITOR_DIR"
+#: Whether PyTorch's OOM observer captures a fault-time memory snapshot before unwinding.
+OOM_SNAPSHOT_VAR = "TLLM_MEM_MONITOR_OOM_SNAPSHOT"
 
 
 class Mode(StrEnum):
@@ -127,7 +129,6 @@ MIN_PERIODIC_INTERVAL_S = 1.0
 #: Minimum seconds between two out-of-memory reports when none is configured.
 DEFAULT_OOM_INTERVAL_S = 60.0
 #: The ``memory_monitor_config`` field each variable stands for.
-OOM_SNAPSHOT_VAR = "TLLM_MEM_MONITOR_OOM_SNAPSHOT"
 _FIELDS: dict[str, str] = {
     ENV_VAR: "mode",
     RANK_ENV_VAR: "ranks",
@@ -408,16 +409,18 @@ def mode() -> Mode:
     * ``0`` (also ``off``, ``false``, ``no``) -- off: no reports are
       produced on their own.
     * ``oom`` (the default, also when unset) -- a report when the executor's
-      own error handling sees an out-of-memory error: a failed request, a
-      crashed executor loop or a failed wakeup. The PyTorch observer records allocator failures
-      after startup when snapshots are enabled; the report
-      includes component rows for a matching snapshot, without comparison with
-      warmup, which need recording during startup.
+      own error handling sees an out-of-memory error (a failed request, a
+      crashed executor loop, a failed wakeup, or a matching PyTorch allocator
+      failure escaping executor startup). The PyTorch observer captures
+      allocator failures during monitored startup and serving when snapshots
+      are enabled; the report includes component rows for a matching snapshot,
+      without comparison with warmup, which needs recording during startup.
     * ``1`` (also ``full``, ``on``, ``true``, ``yes``) -- full: also records
-      startup, reports when it completes, reports out-of-memory errors seen
-      anywhere in the process (logged errors, dying threads, PyTorch's OOM
-      observer), and enables the periodic report, stack mode, every-rank
-      gathering under MPI and ``trtllm-serve``'s ``/memory_report``.
+      startup tags and live-block Python stacks, reports when startup
+      completes, reports out-of-memory errors seen anywhere in the process
+      (logged errors, dying threads, PyTorch's OOM observer), and enables the
+      periodic report, serving stack mode, every-rank gathering under MPI and
+      ``trtllm-serve``'s ``/memory_report``.
 
     An unrecognised value falls back to the default, with one warning.
     """
@@ -457,6 +460,11 @@ def oom_reports_enabled(rank: int | None = None) -> bool:
 
 
 def oom_snapshot_enabled() -> bool:
+    """Whether fault-time OOM snapshots are enabled via ``TLLM_MEM_MONITOR_OOM_SNAPSHOT``.
+
+    Unset, blank, and unrecognized values all mean enabled; only explicit falsy
+    values (``0``, ``off``, ``false``, ``no``) disable snapshots.
+    """
     raw = _environment(OOM_SNAPSHOT_VAR)
     if raw is None:
         return True
