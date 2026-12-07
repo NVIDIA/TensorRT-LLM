@@ -634,16 +634,30 @@ class DeepseekV4WeightLoader:
         self.model_config = model.model_config
         self.is_draft_model = is_draft_model
 
-    def load_weights(self, weights: Dict, skip_modules: List[str] = []):
+    def load_weights(
+        self,
+        weights: Dict,
+        skip_modules: List[str] = [],
+        allow_partial_loading: bool = False,
+    ):
         # Opt-in WAR (TRTLLM_PINNED_WEIGHT_STAGING=1) for drivers where
         # pageable H2D copies stall during weight loading; staging buffers
         # are freed on scope exit. See pinned_weight_staging.py.
         from tensorrt_llm._torch import pinned_weight_staging
 
         with pinned_weight_staging.staging_scope():
+            if allow_partial_loading:
+                return self._load_weights_impl(
+                    weights, skip_modules=skip_modules, allow_partial_loading=True
+                )
             return self._load_weights_impl(weights, skip_modules=skip_modules)
 
-    def _load_weights_impl(self, weights: Dict, skip_modules: List[str] = []):
+    def _load_weights_impl(
+        self,
+        weights: Dict,
+        skip_modules: List[str] = [],
+        allow_partial_loading: bool = False,
+    ):
         # If the checkpoint uses raw DS-V4 keys (layers.X.attn.wkv.weight,
         # mtp.0.*, embed.weight, head.weight), rewrite them to the model's
         # named-parameter keys before iterating modules. The detection is by
@@ -656,27 +670,28 @@ class DeepseekV4WeightLoader:
                 kv_lora_rank=self.config.kv_lora_rank,
             )
             weights = ConsumableWeightsDict.take_ownership(weights, remapped_weights)
-            # Synthesize defaults (with correct shape pulled from the model)
-            # for parameters the model has but the V4 checkpoint omits. We do
-            # this in one place vs scattering zero-fills through the per-
-            # module branches so the missing-key contract is auditable here.
-            #   indexer.k_norm.weight     → ones
-            #   indexer.k_norm.bias       → zeros
-            #   indexer.wk.weight         → zeros (V4 indexer's k path is
-            #                                served by compressor; wk unused)
-            _ones_suffixes = ("self_attn.indexer.k_norm.weight",)
-            _zeros_suffixes = (
-                "self_attn.indexer.k_norm.bias",
-                "self_attn.indexer.wk.weight",
-            )
-            model_params = dict(self.model.named_parameters())
-            for pname, p in model_params.items():
-                if pname in weights:
-                    continue
-                if any(pname.endswith(s) for s in _ones_suffixes):
-                    weights[pname] = torch.ones_like(p, device="cpu")
-                elif any(pname.endswith(s) for s in _zeros_suffixes):
-                    weights[pname] = torch.zeros_like(p, device="cpu")
+            if not allow_partial_loading:
+                # Synthesize defaults (with correct shape pulled from the model)
+                # for parameters the model has but the V4 checkpoint omits. We do
+                # this in one place vs scattering zero-fills through the per-
+                # module branches so the missing-key contract is auditable here.
+                #   indexer.k_norm.weight     → ones
+                #   indexer.k_norm.bias       → zeros
+                #   indexer.wk.weight         → zeros (V4 indexer's k path is
+                #                                served by compressor; wk unused)
+                _ones_suffixes = ("self_attn.indexer.k_norm.weight",)
+                _zeros_suffixes = (
+                    "self_attn.indexer.k_norm.bias",
+                    "self_attn.indexer.wk.weight",
+                )
+                model_params = dict(self.model.named_parameters())
+                for pname, p in model_params.items():
+                    if pname in weights:
+                        continue
+                    if any(pname.endswith(s) for s in _ones_suffixes):
+                        weights[pname] = torch.ones_like(p, device="cpu")
+                    elif any(pname.endswith(s) for s in _zeros_suffixes):
+                        weights[pname] = torch.zeros_like(p, device="cpu")
 
         def requantize_weight_with_new_scale(
             weight, weight_scale, old_scale_2, new_scale_2, device
@@ -993,6 +1008,8 @@ class DeepseekV4WeightLoader:
                     name = ".".join(names)
                 mark_consumed = can_mark_consumed and not is_shared_mtp_layer
                 if names[-1] == "kv_b_proj":
+                    if allow_partial_loading and f"{name}.weight" not in weights:
+                        continue
                     # TODO: remove weight_dequant after enabling fp8_bmm
                     dequant_kv_b_proj = (
                         self.model_config.quant_config.is_module_excluded_from_quantization(
@@ -1054,6 +1071,11 @@ class DeepseekV4WeightLoader:
                     if mark_consumed:
                         weights.mark_consumed(name)
                 elif names[-1] == "kv_a_proj_with_mqa":
+                    if (
+                        allow_partial_loading
+                        and f"{'.'.join(names[:-1])}.kv_a_proj_with_mqa.weight" not in weights
+                    ):
+                        continue
                     nvfp4_fused_a = (
                         self.model_config.get_quant_config().layer_quant_mode.has_nvfp4()
                         and weights[f"{'.'.join(names[:-1])}.kv_a_proj_with_mqa.weight"].dtype
@@ -1196,12 +1218,16 @@ class DeepseekV4WeightLoader:
                         module_weights.append(
                             filter_weights(".".join(names[:-1] + [new_name]), weights)
                         )
+                    if allow_partial_loading and not any(module_weights):
+                        continue
                     module.load_weights(weights=module_weights)
                     if mark_consumed:
                         for src_name in params_map[names[-1]]:
                             weights.mark_consumed(".".join(names[:-1] + [src_name]))
                 elif names[-1] == "experts":
                     module_weights = filter_weights(name, weights)
+                    if allow_partial_loading and not module_weights:
+                        continue
                     module_weights = rename_moe_weight(
                         module_weights,
                         {
@@ -1222,6 +1248,8 @@ class DeepseekV4WeightLoader:
                     # After MoE refactoring is fully complete, all paths will follow this branch.
                     parent_name = ".".join(names[:-1])
                     module_weights = filter_weights(parent_name, weights)
+                    if allow_partial_loading and not module_weights:
+                        continue
                     module_weights = rename_moe_weight(
                         module_weights,
                         {
@@ -1281,6 +1309,8 @@ class DeepseekV4WeightLoader:
                     continue
                 else:
                     module_weights = filter_weights(name, weights)
+                    if allow_partial_loading and not module_weights:
+                        continue
                     if hasattr(module, "load_weights"):
                         try:
                             module.load_weights(weights=[module_weights])
@@ -1291,6 +1321,8 @@ class DeepseekV4WeightLoader:
                             ) from error
                     else:
                         for n, p in module.named_parameters():
+                            if allow_partial_loading and n not in module_weights:
+                                continue
                             p.data.copy_(module_weights[n][:])
 
 
@@ -3990,9 +4022,12 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
             **kwargs,
         )
 
-    def load_weights(self, weights: Dict):
+    def load_weights(self, weights: Dict, allow_partial_loading: bool = False):
         weight_loader = self.weight_loader_cls(self)
-        weight_loader.load_weights(weights)
+        if allow_partial_loading:
+            weight_loader.load_weights(weights, allow_partial_loading=True)
+        else:
+            weight_loader.load_weights(weights)
 
     def _post_load_decoder_layers(self) -> nn.ModuleList:
         return self.model.layers[: self.config.num_hidden_layers]

@@ -3592,7 +3592,12 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
         self._forwarded = forwarded
         return forwarded
 
-    def _load_weights_impl(self, weights: Dict, skip_modules: Sequence[str] = ()) -> None:
+    def _load_weights_impl(
+        self,
+        weights: Dict,
+        skip_modules: Sequence[str] = (),
+        allow_partial_loading: bool = False,
+    ) -> None:
         """Load CSA2 subtrees locally, then reuse V4's walk for other modules."""
         if any(key == "embed.weight" or key.startswith("layers.") for key in weights):
             remapped = self.remap_checkpoint_keys(
@@ -3634,34 +3639,57 @@ class DeepseekV41WeightLoader(DeepseekV4WeightLoader):
                 for key, value in weights.items()
                 if key.startswith(prefix)
             }
+            if allow_partial_loading and not selected:
+                attention_subtrees.append(name)
+                continue
             module.load_weights([selected])
             del selected
             if isinstance(weights, ConsumableWeightsDict):
                 weights.mark_consumed(name)
             attention_subtrees.append(name)
+        if allow_partial_loading:
+            return super()._load_weights_impl(
+                weights,
+                skip_modules=[*skip_modules, *attention_subtrees],
+                allow_partial_loading=True,
+            )
         return super()._load_weights_impl(
             weights, skip_modules=[*skip_modules, *attention_subtrees]
         )
 
-    def load_weights(self, weights: Dict, skip_modules: List[str] = []):
+    def load_weights(
+        self,
+        weights: Dict,
+        skip_modules: List[str] = [],
+        allow_partial_loading: bool = False,
+    ):
         for module in self.model.modules():
             if isinstance(module, DeepseekV41Engram):
                 module._gate_norm_product = None
-        result = super().load_weights(weights, skip_modules=skip_modules)
-        self.assert_load_complete()
+        if allow_partial_loading:
+            result = super().load_weights(
+                weights, skip_modules=skip_modules, allow_partial_loading=True
+            )
+        else:
+            result = super().load_weights(weights, skip_modules=skip_modules)
+        self.assert_load_complete(allow_partial_loading=allow_partial_loading)
         return result
 
-    def assert_load_complete(self) -> None:
+    def assert_load_complete(self, allow_partial_loading: bool = False) -> None:
         """Raise unless every forwarded key had a consumer and every parameter a source.
 
         Full-model HF-style loads skip the remap and have no census to audit.
         Context-only HF-style loads audit their filtered parameter ownership.
+        Under ``allow_partial_loading=True``, untouched parameters (``unfed``) are
+        permitted while unexpected keys still raise.
         """
         if self._forwarded is None:
             return
         unexpected, unfed = _v41_load_coverage(
             self.model, self._forwarded.all_keys, skip_modules=("draft_model",)
         )
+        if allow_partial_loading:
+            unfed = []
         if not unexpected and not unfed:
             logger.info(
                 "DeepSeek-V4.1 load coverage: "
