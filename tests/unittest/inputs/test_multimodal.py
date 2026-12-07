@@ -721,11 +721,12 @@ def test_hashing_probe_latches_off_only_when_the_basic_path_alone_succeeds() -> 
     # Items missing from the prompt run without an identity and keep the latch,
     # before and after a successful probe.
     for latch in (None, True):
-        processor.media_tokens = False
+        # The span check comes first, so a hashing error cannot change the latch.
+        processor.media_tokens, processor.hash_error = False, True
         _, extra = wrapped(inputs, None)
         assert "multimodal_input" not in extra
         assert processor.multimodal_hashing_supported is latch
-        processor.media_tokens = True
+        processor.media_tokens, processor.hash_error = True, False
         _, extra = wrapped(inputs, None)
         assert processor.multimodal_hashing_supported is True
         assert extra["multimodal_input"].multimodal_hashes
@@ -1269,11 +1270,14 @@ def test_item_spans_from_expanded_prompt(ids, refs, counts, options, expected):
     assert [
         (ref, runs[a:b]) for ref, a, b in zip(ordered_refs, offsets[:-1], offsets[1:], strict=True)
     ] == expected
+    assert layout.multimodal_positions == [spans[0][0] for _, spans in expected]
     assert layout.multimodal_lengths == [
         sum(length for _, length in spans) for _, spans in expected
     ]
-    if counts is not None:
-        assert layout.multimodal_embedding_lengths == counts
+    # Tokens 8 and above are framing tokens; the others are embedding slots.
+    slots = [sum(t < 8 for pos, n in spans for t in ids[pos : pos + n]) for _, spans in expected]
+    assert layout.multimodal_embedding_lengths == slots
+    assert counts is None or counts == slots
     owned_ids = [
         token for _, spans in expected for pos, length in spans for token in ids[pos : pos + length]
     ]
