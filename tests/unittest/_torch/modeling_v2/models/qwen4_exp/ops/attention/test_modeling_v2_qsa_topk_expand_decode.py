@@ -218,8 +218,9 @@ def compiled_keys(monkeypatch):
     ids=["deep", "mixed", "table end"],
 )
 def test_context_launch_is_the_decode_launch(
-    width: int, fill: str, requests, compiled_keys
+    monkeypatch, width: int, fill: str, requests, compiled_keys
 ) -> None:
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "0")
     """A context chunk on the context launch (smaller CTAs, no window cache, the bound from all
     lanes) selects exactly what the decode launch selects: block lists and token selections,
     over ties, flat and clustered rows, relu-sparse rows with negative zeros, windows of fewer
@@ -245,7 +246,8 @@ def test_context_launch_is_the_decode_launch(
 
 
 @pytest.mark.parametrize("rows", [1, 256])
-def test_small_context_calls_keep_the_decode_launch(rows: int, compiled_keys) -> None:
+def test_small_context_calls_keep_the_decode_launch(monkeypatch, rows: int, compiled_keys) -> None:
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_TOPK_WIDE_768", "0")
     """At or below `CONTEXT_MIN_ROWS` rows, or over a table the narrow kernel serves, a
     `context=True` call is the decode launch."""
     spec = dict(rows=rows, requests=((70000, rows),), width=65568, relu_sum=True)

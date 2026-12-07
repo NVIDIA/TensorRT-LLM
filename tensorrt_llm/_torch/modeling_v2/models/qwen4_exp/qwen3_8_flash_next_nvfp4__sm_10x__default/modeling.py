@@ -4946,9 +4946,16 @@ def _dp_pack_block(
     else:
         logits = _decode_router(x, L.router).contiguous()
     _pf_l = int(os.environ.get("TRTLLM_QWEN4_EXP_PACK_PF_LINES", "0"))
-    _pf_ptr = L.fc1_w.data_ptr() if _pf_l > 0 else 0
-    _pf_nb = (L.fc1_w.numel() * L.fc1_w.element_size()) if _pf_l > 0 else 0
-    xq, xsf, lg = gather(x, logits, L.moe_gscale, pf_ptr=_pf_ptr, pf_bytes=_pf_nb)
+    if _pf_l > 0:
+        xq, xsf, lg = gather(
+            x,
+            logits,
+            L.moe_gscale,
+            pf_ptr=L.fc1_w.data_ptr(),
+            pf_bytes=L.fc1_w.numel() * L.fc1_w.element_size(),
+        )
+    else:
+        xq, xsf, lg = gather(x, logits, L.moe_gscale)
     if not forked:
         shared_expert()
     tile = int(st.tactics[g][0])
@@ -11329,7 +11336,7 @@ def _selection(
         placement = _topk_placement(scores, draft) if cluster_rows > _TOPK_CLUSTER_MAX_ROWS else {}
         if not context and getattr(core, "topk_cowrite", False):
             placement["cowrite"] = True
-            if os.environ.get("TRTLLM_QWEN4_EXP_TOPK_LEAN", "1") != "0":
+            if getattr(core, "topk_lean", False):
                 placement["lean"] = True
         qsa_topk_expand_cluster(
             scores,
@@ -14720,7 +14727,7 @@ class DecodeTarget:
                 md,
                 draft,
                 torch.reshape(head[:, : core.q_width], [n, core.heads_q, core.head_dim]),
-                head[:, core.qkv_width :],
+                torch.reshape(head[:, core.qkv_width :], [n, core.heads_q, core.head_dim]),
                 None if reuse else q_index,
                 req_idx,
                 logical,
@@ -15766,8 +15773,9 @@ class DecodeTarget:
             )
             if share:
                 self._capture_selection(md, topk_indices, visible_blocks, gen_seqs, p)
+        gate_2d = gate.reshape(n, core.q_width) if gate.dim() == 3 else gate
         attn = _sparse_gqa_decode(
-            core, kv, q, block_table, selected, q_req_idx, tokens_per_block, gate,
+            core, kv, q, block_table, selected, q_req_idx, tokens_per_block, gate_2d,
             p if cont is None else 1,
         )  # fmt: skip
         if attn is not None:
@@ -16551,7 +16559,11 @@ def _host_step_forms(core, device=None) -> dict:
     `qsa_replay_gap`. A switch set to 1 where its row table does not reach warns once. Decided
     from the layout and the GPU only, so every rank of a group decides alike."""
     if device is None:
-        device = torch.device("cuda", torch.cuda.current_device())
+        device = (
+            torch.device("cuda", torch.cuda.current_device())
+            if torch.cuda.is_available()
+            else torch.device("cpu")
+        )
     dp = _dp_decode_rank(core, device)
     tep = _tep4_layout(core) and _is_sm103(device)
     dp_steady = dp and _switch(DP_STEPEDGE_ENV, default=True)
@@ -17037,7 +17049,12 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
             # rank constructs the model in step); None at one rank, under attention DP, without
             # peer memory or with `TLLM_SPEC_VOCAB_PARALLEL_ARGMAX=0`.
             key_exchange = None
-            if not self.one_rank and vocab_parallel_argmax_enabled():
+            if (
+                not self.one_rank
+                and not model_config.mapping.enable_attention_dp
+                and torch.cuda.is_available()
+                and vocab_parallel_argmax_enabled()
+            ):
                 from tensorrt_llm._torch.distributed import ll_exchange
 
                 key_exchange = ll_exchange.create_tp_key_exchange(

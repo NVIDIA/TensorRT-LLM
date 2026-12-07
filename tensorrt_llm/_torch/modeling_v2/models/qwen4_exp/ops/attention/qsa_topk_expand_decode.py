@@ -1842,6 +1842,7 @@ class QsaTopkExpandDecode(OpWrapper):
         out=None,
         row_order=None,
         context=False,
+        packed_quads=False,
     ):
         """`(topk_indices_after, selection)`: a stable descending sort per row (ties to the
         higher block), the k first in block order, then the expansion entry's reference.
@@ -1879,6 +1880,7 @@ class QsaTopkExpandDecode(OpWrapper):
         out=None,
         row_order=None,
         context=False,
+        packed_quads=False,
     ):
         assert scores.dtype == torch.float32 and scores.stride(1) == 1, (
             "fp32 scores, unit column stride"
@@ -1900,11 +1902,14 @@ class QsaTopkExpandDecode(OpWrapper):
         assert token_topk == topk_indices.shape[1] * compress_ratio, (
             "token_topk = k * compress_ratio"
         )
+        expected_out_cols = (
+            topk_indices.shape[1] + 1 if packed_quads else token_topk + compress_ratio - 1
+        )
         assert out is None or (
             out.dtype == torch.int32
             and out.is_contiguous()
-            and out.shape == (scores.shape[0], token_topk + compress_ratio - 1)
-        ), "out: contiguous int32 [rows, token_topk + compress_ratio - 1]"
+            and out.shape == (scores.shape[0], expected_out_cols)
+        ), f"out: contiguous int32 [rows, {expected_out_cols}]"
         assert row_order is None or (
             row_order.dtype == torch.int32
             and row_order.is_contiguous()

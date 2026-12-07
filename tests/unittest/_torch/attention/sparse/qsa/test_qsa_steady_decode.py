@@ -151,7 +151,7 @@ def _record_calls(monkeypatch, md, new_keys, fused=(False, False)):
     ):
         monkeypatch.setattr(md, name, lambda name=name: calls.append(name), raising=False)
     monkeypatch.setattr(
-        md, "_copy_changed_block_offsets", lambda last: calls.append("fused") or fused
+        md, "_copy_changed_block_offsets", lambda last, kv_lens=None: calls.append("fused") or fused
     )
     return calls
 
@@ -341,16 +341,17 @@ def test_row_diff_copy_grows_staging_buffer_past_512(monkeypatch):
     md.beam_width = 1
     md.num_seqs = num_seqs
     md.request_ids = list(range(num_seqs))
-    old_key = tuple(0 for _ in range(num_seqs))
-    new_key = tuple(0 if r == 0 else 1 for r in range(num_seqs))
+    old_key = tuple((8, 0) for _ in range(num_seqs))
+    new_key = tuple((8, 0) if r == 0 else (9, 1) for r in range(num_seqs))
     md._steady_block_table_keys = (old_key, None)
+    md._qsa_prev_req_ids = [tuple(md.request_ids), None]
     seen = []
-    monkeypatch.setattr(qsa_metadata, "_QSA_ROW_DIFF_COPY", True)
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_QSA_COPY_INCR", "1")
     monkeypatch.setattr(qsa_metadata, "_plain_block_offsets_copy", lambda *a: True)
     monkeypatch.setattr(
         qsa_metadata,
-        "triton_qsa_copy_block_offsets_rows",
-        lambda **kw: seen.append(kw["changed_rows"].shape[0]),
+        "triton_qsa_copy_block_offsets",
+        lambda **kw: seen.append(kw["changed_seqs"].shape[0]),
     )
     md.kv_cache_manager = SimpleNamespace(
         batch_block_table_key=lambda req_ids: new_key,
