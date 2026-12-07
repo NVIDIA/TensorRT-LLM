@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import ast
 import csv
 import dataclasses
 import importlib
@@ -30,6 +31,7 @@ from moduleperf.adapters import attention_subgraph as dispatch
 from moduleperf.adapters.base import InputPack, ModuleHandle
 from moduleperf.adapters.registry import create_adapter_for_impl
 from moduleperf.recipes import subgraph
+from moduleperf.recipes import v2_beam_attention as beam
 from moduleperf.recipes import v2_glm5_next_attention as glm
 from moduleperf.recipes import v2_inkling2_attention as inkling
 from moduleperf.recipes import v2_minimax_m3_attention as minimax
@@ -68,6 +70,7 @@ def test_every_recipe_is_registered_with_layout_and_semantics():
     assert inkling.RECIPE.stages == ("prologue", "attention")
     assert glm.RECIPE.stages == ("indexer", "attention")
     assert minimax.RECIPE.stages == ("indexer", "attention")
+    assert beam.RECIPE.stages == ("prologue", "attention")
     assert {r["recipe"] for r in _rows()} == set(dispatch.recipe_names())
 
 
@@ -113,6 +116,14 @@ def test_rows_route_and_carry_e2e_and_provenance():
         ("minimax_m3_sparse_decode", {"num_cached_tokens": "40000"}, "32768"),
         ("minimax_m3_sparse_decode", {"kv_cache_dtype": "fp8"}, "NVFP4"),
         ("minimax_m3_sparse_decode", {"dtype": "float16"}, "bfloat16"),
+        ("beam_thop_attention", {"num_heads": "48"}, "num_heads=12"),
+        ("beam_thop_attention", {"num_kv_heads": "8"}, "num_kv_heads=2"),
+        ("beam_thop_attention", {"attention_window_size": "1024"}, "window"),
+        ("beam_thop_attention", {"phase": "generation"}, "context"),
+        ("beam_thop_attention", {"kv_cache_dtype": "fp8"}, "BF16"),
+        ("beam_thop_attention", {"num_cached_tokens": "1"}, "num_cached_tokens"),
+        ("beam_thop_attention", {"model": "custom"}, "model="),
+        ("beam_thop_attention", {"dtype": "float16"}, "bfloat16"),
     ],
 )
 def test_non_production_geometry_is_rejected(recipe, overrides, match):
@@ -149,6 +160,46 @@ def test_glm5_next_step_plan_matches_op_tests():
     assert plan["kv_lens"] == [8192 - b % 4 for b in range(8)]
     assert plan["num_pools_max"] == plan["pages"] * 32 // 4
     assert plan["bmm1_scale"] == pytest.approx(0.75 * 256**-0.5)
+
+
+def test_beam_geometry_matches_constants():
+    namespace: dict = {}
+    tree = ast.parse(
+        (ROOT.parents[2] / "tensorrt_llm/_torch/modeling_v2/models/beam/_constants.py").read_text()
+    )
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) in {
+            "SUPPORTED_CONFIG",
+            "SLIDING_ROPE_THETA",
+            "WORLD_SIZE",
+        }:
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "c", "exec"), namespace)
+    config = namespace["SUPPORTED_CONFIG"]
+    world = namespace["WORLD_SIZE"]
+    geo = beam.GEOMETRY
+    assert geo["num_heads"] == config["num_attention_heads"] // world == 12
+    assert geo["num_kv_heads"] == config["num_key_value_heads"] // world == 2
+    assert geo["head_dim"] == config["head_dim"] == 128
+    assert geo["hidden_size"] == config["hidden_size"] == 5120
+    assert geo["sliding_window"] == config["sliding_window"] == 512
+    assert geo["rope_theta"] == namespace["SLIDING_ROPE_THETA"] == 10000.0
+    assert geo["rms_norm_eps"] == config["rms_norm_eps"] == 1e-6
+
+
+def test_beam_step_plan_matches_production_geometry():
+    adapter = dispatch.AttentionSubgraphAdapter()
+    case = adapter.validate_row(_row(beam.RECIPE.name))
+    plan = beam.step_plan(case)
+    # One TP4 rank: 12 q / 2 kv heads of 128; the window (512) sizes the BF16 pool.
+    assert plan["batch"] == 1 and plan["seq_len"] == 17 and plan["total_q_rows"] == 17
+    assert plan["sliding"] and plan["window"] == 512
+    assert plan["max_seq_len"] == 512 and plan["num_blocks"] == 16
+    assert plan["qkv_width"] == (12 + 2 * 2) * 128 == 2048
+    # A full-attention layer keeps the same retention-sized pool and attends the whole
+    # cache (max_seq_len), matching `_attention.attention(..., window=step["max_seq_len"])`.
+    full_case = adapter.validate_row(_row(beam.RECIPE.name, attention_window_size=""))
+    full_plan = beam.step_plan(full_case)
+    assert not full_plan["sliding"] and full_plan["window"] == full_plan["max_seq_len"] == 512
 
 
 def test_dispatch_delegates_to_recipe(monkeypatch):
@@ -231,7 +282,12 @@ class _Any:
 
 
 #: Ops whose result the recipes unpack, and its length.
-_TUPLE_RESULTS = {"tile_plan": 2, "inkling2_attention_prologue": 4, "kpool_select": 3}
+_TUPLE_RESULTS = {
+    "tile_plan": 2,
+    "inkling2_attention_prologue": 4,
+    "kpool_select": 3,
+    "beam_neox_rope": 2,
+}
 
 
 class _FakeModule(types.ModuleType):
@@ -268,6 +324,13 @@ _OP_MODULES = {
         minimax._WRITER,
         "tensorrt_llm._torch.flashinfer_utils",
     ),
+    beam.RECIPE.name: (
+        "tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm",
+        f"{beam._OPS}.beam_neox_rope",
+        f"{beam._OPS}.beam_nope_query_scale",
+        "tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention",
+        f"{beam._OPS}.beam_output_gate",
+    ),
 }
 
 #: Ops each chain launches, in order (stage callables included).
@@ -275,6 +338,13 @@ _CHAIN_OPS = {
     inkling.RECIPE.name: ["inkling2_attention_prologue", "inkling2_paged_attention"],
     glm.RECIPE.name: ["kpool_score", "kpool_select", "sparse_mla_decode"],
     minimax.RECIPE.name: ["m3_index_score", "long_select_blocks", "m3_sparse_decode"],
+    beam.RECIPE.name: [
+        "flashinfer_rmsnorm",
+        "flashinfer_rmsnorm",
+        "beam_neox_rope",
+        "thop_attention",
+        "beam_output_gate",
+    ],
 }
 
 
