@@ -1993,8 +1993,13 @@ class DFlashForCausalLM(nn.Module):
                 )
             cache_dtype = noise_embedding.dtype if kv_scales is None else torch.float8_e4m3fn
             if any(cache.dtype != cache_dtype for cache in ctx_kv_cache):
+                required_dtype = (
+                    f"the draft activation dtype {cache_dtype}"
+                    if kv_scales is None
+                    else str(cache_dtype)
+                )
                 raise ValueError(
-                    f"DFlash paged KV cache must use {cache_dtype} on every layer "
+                    f"DFlash paged KV cache must use {required_dtype} on every layer "
                     f"(FP8 scales {'configured' if kv_scales is not None else 'unset'})."
                 )
         elif self.dflash_attention_backend != "VANILLA":

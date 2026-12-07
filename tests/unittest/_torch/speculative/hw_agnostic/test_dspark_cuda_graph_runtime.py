@@ -323,6 +323,7 @@ def test_decoder_selects_confidence_graph_subclass_only_when_enabled(
     decoder = SimpleNamespace(
         _dspark_confidence_enabled=confidence_enabled,
         _cuda_graph_runner_config=lambda: config,
+        _spec_cache_graph_eligible=Mock(return_value=True),
         _model=SimpleNamespace(register_cuda_graph_pre_replay_hooks=registered.append),
     )
 
@@ -331,6 +332,7 @@ def test_decoder_selects_confidence_graph_subclass_only_when_enabled(
 
     expected_type = DSparkCUDAGraphRunner if confidence_enabled else CUDAGraphRunner
     assert type(runner) is expected_type
+    assert runner.spec_cache_graph_eligible is decoder._spec_cache_graph_eligible
     assert registered == [runner]
     for name in (
         "agreed_ragged_bucket",
