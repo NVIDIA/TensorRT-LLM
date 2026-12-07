@@ -43,8 +43,7 @@ A recipe names its algorithm and its Q/K and V formats. The Fields column lists 
 | `CUTEDSL` | `bf16` | `fp8` | — | QK16PV8 |
 | `CUTEDSL` | `mxfp8` | `fp8` | `v_scale_granularity`: `per_tensor`, `per_channel` | MXFP8 Q/K |
 | `CUTEDSL` | `nvfp4` | `fp8` | `v_scale_granularity`: `per_tensor`, `per_channel` | NVFP4 Q/K |
-| `CUTEDSL` | `nvfp4` | `fp8` | `q_channels`, `k_channels`: multiples of 16; `basis`: `shared`, `separate`; `visual_weight`; `q_sample_rate`, `k_sample_rate`; `min_sample_rows` | DeCo-Attention with FP8 PV (default) and compensation channels (`algorithm: deco_attention`) |
-| `CUTEDSL` | `nvfp4` | `nvfp4` | `q_channels`, `k_channels`: multiples of 16; `basis`: `shared`, `separate`; `visual_weight`; `q_sample_rate`, `k_sample_rate`; `min_sample_rows` | DeCo-Attention with NVFP4 PV on RTX Blackwell (SM120) (`algorithm: deco_attention`) |
+| `CUTEDSL` | `nvfp4` | `fp8` (default) or `nvfp4` (SM120 only) | `q_channels`, `k_channels` in nonnegative multiples of 16 or `null`<br>`basis` in {`shared`, `separate`}<br>`visual_weight` in [0, 1]<br>`q_sample_rate`, `k_sample_rate` in (0, 1]<br>`min_sample_rows` ≥ 1 (integer) or `null` | DeCo-Attention (`algorithm: deco_attention`). See [`DeCoQuantAttentionConfig` field defaults](#configuration-surface). |
 | `FLASHINFER` | `mxfp8` | `fp8` | — | MXFP8 Q/K |
 | `FLASHINFER` | `nvfp4` | `fp8` | — | NVFP4 Q/K |
 | `FLASHINFER` | `nvfp4` | `nvfp4` | — | NVFP4 Attention |

@@ -44,12 +44,14 @@ attention(operands, out)                   # BF16 [B, S, H, 128] out
 | Function | Result |
 |---|---|
 | `pv_formats()` | The PV formats of the current GPU; `NotImplementedError` on a GPU without kernels. |
+| `default_rank()` | Compensation channels for each of Q and K when `rank=None` on the current GPU. |
 | `max_comp_channels()` | The most compensation channels r_q + r_k of the current GPU: 64, or 128 with the 256-channel QK. |
 | `rescale_thresholds(pv)` | The rescale thresholds that the attention of a PV format offers on the current GPU, the default first. |
 | `min_seq_len(pv)` | On SM120 the default FP8 kernel requires 128 tokens. Explicit NVFP4 on SM120 and FP8 on the other supported GPUs take as few as one token. |
 | `workspace_size(batch, seq_len, heads, device, pv, rank, *, bases)` | The bytes of workspace of a call, a small multiple of the bytes of `q`. |
 | `prepare(q, k, v, workspace, pv, rank, rows, valid_seq_lens, *, bases, grams, basis)` | The operands of the attention, views into the workspace that hold until it is written again. |
 | `attention(operands, out, *, rescale_threshold)` | `out`, written by the attention kernel. |
+| `sample_count(s, rank=None, rate=None, min_rows=None)` | Requested row count for a sequence of length `s`, including the sampling floor. It can exceed `s` for short sequences. |
 | `sample_rows(seq_len, device, rank, tokens, *, rate, min_rows, prefix)` | Basis row indices for `prepare`. With `prefix=True`, each mask describes a valid prefix by its token count. |
 | `modality_grams(q, k, token_tags, tokens, *, q_rows, k_rows, visual_weight)` | FP32 Q and K Gram matrices with the caller's modality weights, ready for `prepare(..., grams=...)`. |
 

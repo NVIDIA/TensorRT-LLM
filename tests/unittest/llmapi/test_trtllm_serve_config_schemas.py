@@ -475,16 +475,6 @@ _COLD_PAGE_FORMAT_CASES = [
         ),
         (
             generator.VISUAL_GEN_SCHEMA,
-            {"attention_config": {"quant_attention_config": {"q_channels": 32}}},
-            False,
-        ),
-        (
-            generator.VISUAL_GEN_SCHEMA,
-            {"attention_config": {"quant_attention_config": {"deco_attention": True}}},
-            False,
-        ),
-        (
-            generator.VISUAL_GEN_SCHEMA,
             {
                 "attention_config": {
                     "quant_attention_config": {"algorithm": "deco_attention", "qk_dtype": "fp8"}
@@ -755,40 +745,61 @@ def test_config_validation(
     assert (not errors) == valid, [error.message for error in errors]
 
 
+_DECO_FIELD_CASES = [
+    ({"basis": "separate"}, True),
+    ({"visual_weight": 0}, True),
+    ({"visual_weight": 1, "v_dtype": "nvfp4"}, True),
+    ({"visual_weight": 0.25, "basis": "shared"}, True),
+    ({"visual_weight": -0.1}, False),
+    ({"visual_weight": 1.1}, False),
+    ({"visual_weight": None}, False),
+    ({"basis": None}, False),
+    ({"min_sample_rows": None}, True),
+    ({"v_dtype": None}, False),
+    ({"v_dtype": "fp8", "min_sample_rows": 64}, True),
+    ({"v_dtype": "auto"}, False),
+    ({"min_sample_rows": 0}, False),
+    ({"min_sample_rows": True}, False),
+    ({"q_sample_rate": True}, False),
+    ({"k_sample_rate": "0.5"}, False),
+    ({"k_channels": "16"}, False),
+    ({"q_channels": 16, "k_channels": 112}, True),
+    ({"q_channels": 40}, False),
+    ({"q_channels": None, "k_channels": 64}, True),
+]
+
+
 @pytest.mark.parametrize(
-    ("knobs", "valid"),
+    ("attention_config", "valid"),
     [
-        ({"basis": "separate"}, True),
-        ({"visual_weight": 0}, True),
-        ({"visual_weight": 1, "v_dtype": "nvfp4"}, True),
-        ({"visual_weight": 0.25, "basis": "shared"}, True),
-        ({"visual_weight": -0.1}, False),
-        ({"visual_weight": 1.1}, False),
-        ({"visual_weight": None}, False),
-        ({"basis": None}, False),
-        ({"min_sample_rows": None}, True),
-        ({"v_dtype": None}, False),
-        ({"v_dtype": "fp8", "min_sample_rows": 64}, True),
-        ({"v_dtype": "auto"}, False),
-        ({"min_sample_rows": 0}, False),
-        ({"min_sample_rows": True}, False),
-        ({"q_sample_rate": True}, False),
-        ({"k_sample_rate": "0.5"}, False),
-        ({"k_channels": "16"}, False),
-        ({"q_channels": 16, "k_channels": 112}, True),
-        ({"q_channels": 40}, False),
-        ({"q_channels": None, "k_channels": 64}, True),
+        (
+            {
+                "backend": "CUTEDSL",
+                "quant_attention_config": {"algorithm": "deco_attention", **fields},
+            },
+            valid,
+        )
+        for fields, valid in _DECO_FIELD_CASES
+    ]
+    + [
+        pytest.param(
+            {"quant_attention_config": {"q_channels": 32}}, False, id="channels_without_algorithm"
+        ),
+        pytest.param(
+            {"quant_attention_config": {"deco_attention": True}},
+            False,
+            id="deco_flag_without_algorithm",
+        ),
     ],
 )
 def test_visual_gen_deco_schema_matches_runtime(
-    schemas: dict[str, dict], knobs: dict, valid: bool, tmp_path: Path
+    schemas: dict[str, dict], attention_config: dict, valid: bool, tmp_path: Path
 ) -> None:
     from pydantic import ValidationError
 
     from tensorrt_llm.visual_gen.args import VisualGenArgs
 
-    recipe = {"algorithm": "deco_attention", **knobs}
-    config = {"attention_config": {"backend": "CUTEDSL", "quant_attention_config": recipe}}
+    config = {"attention_config": attention_config}
     yaml_file = tmp_path / "config.yml"
     yaml_file.write_text(yaml.safe_dump(config))
     assert Draft202012Validator(schemas[generator.VISUAL_GEN_SCHEMA]).is_valid(config) is valid
