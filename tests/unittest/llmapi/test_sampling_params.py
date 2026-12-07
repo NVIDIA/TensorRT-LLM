@@ -707,6 +707,91 @@ def test_prepare_sampling_params_generation_config_eos_only_for_default_end_id(e
 _JSON_SCHEMA_GUIDE = GuidedDecodingParams(json={"type": "object"})
 
 
+def test_generate_rejects_mixed_guided_batch_without_backend_before_submission() -> None:
+    processor = RecordingInputProcessor()
+    sampling_params = [
+        SamplingParams(end_id=2),
+        SamplingParams(end_id=2, guided_decoding=_JSON_SCHEMA_GUIDE),
+    ]
+    with ExecutorStubLLM(guided_decoding_backend=None, input_processor=processor) as llm:
+        with pytest.raises(ValueError, match="guided_decoding_backend"):
+            llm.generate(["first", "second"], sampling_params=sampling_params, use_tqdm=False)
+        assert len(llm._stub_executor.submitted_sampling_params) == 0
+        assert processor.calls == []
+
+
+@pytest.mark.parametrize(
+    "backend, guided_decoding",
+    [
+        pytest.param(None, None, id="unguided"),
+        pytest.param(None, GuidedDecodingParams(), id="noop-guide"),
+        pytest.param("xgrammar", _JSON_SCHEMA_GUIDE, id="configured-guide"),
+    ],
+)
+def test_generate_accepts_batch_with_supported_guided_decoding(
+    backend: Optional[str], guided_decoding: Optional[GuidedDecodingParams]
+) -> None:
+    sampling_params = [
+        SamplingParams(end_id=2),
+        SamplingParams(end_id=2, guided_decoding=guided_decoding),
+    ]
+    with ExecutorStubLLM(guided_decoding_backend=backend) as llm:
+        outputs = llm.generate(["first", "second"], sampling_params=sampling_params, use_tqdm=False)
+        assert isinstance(outputs, list)
+        assert len(outputs) == 2
+        assert all(output.finished for output in outputs)
+        assert llm._stub_executor.submitted_sampling_params == sampling_params
+
+
+@pytest.mark.parametrize("call_shape", ["single", "broadcast", "invalid-first", "invalid-last"])
+def test_generate_preserves_invalid_sampling_params_type_error(call_shape: str) -> None:
+    prompts = "first" if call_shape == "single" else ["first", "second"]
+    sampling_params: Any = {}
+    if call_shape == "invalid-first":
+        sampling_params = [{}, SamplingParams(end_id=2, guided_decoding=_JSON_SCHEMA_GUIDE)]
+    elif call_shape == "invalid-last":
+        sampling_params = [SamplingParams(end_id=2), {}]
+    with ExecutorStubLLM(guided_decoding_backend=None) as llm:
+        with pytest.raises(
+            TypeError, match="The sampling_params must be type SamplingParams or None"
+        ):
+            llm.generate(prompts, sampling_params=sampling_params, use_tqdm=False)
+
+
+@pytest.mark.parametrize(
+    "engine_state, call_shape",
+    [
+        pytest.param("encoder-only", "batch-list", id="encoder-only-batch-list"),
+        pytest.param("no-executor", "batch-list", id="no-executor-batch-list"),
+        pytest.param("shutdown", "batch-list", id="shutdown-batch-list"),
+        pytest.param("encoder-only", "single-list", id="encoder-only-single-list"),
+        pytest.param("no-executor", "batch-scalar", id="no-executor-broadcast"),
+        pytest.param("shutdown", "single-scalar", id="shutdown-single"),
+    ],
+)
+def test_generate_preserves_engine_state_errors_before_guided_admission(
+    engine_state: str, call_shape: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prompts = ["first", "second"] if call_shape.startswith("batch") else "first"
+    guided_params = SamplingParams(end_id=2, guided_decoding=_JSON_SCHEMA_GUIDE)
+    sampling_params: SamplingParams | list[SamplingParams] = guided_params
+    if call_shape == "single-list":
+        sampling_params = [guided_params]
+    elif call_shape == "batch-list":
+        sampling_params = [SamplingParams(end_id=2), guided_params]
+    with ExecutorStubLLM(guided_decoding_backend=None) as llm:
+        if engine_state == "encoder-only":
+            llm._encode_only = True
+        elif engine_state == "no-executor":
+            llm._executor = None
+        else:
+            monkeypatch.setattr(llm._stub_executor, "is_shutdown", lambda: True)
+        message = "encode_only=True" if engine_state == "encoder-only" else "LLM is shutting down"
+        with pytest.raises(RuntimeError, match=message):
+            llm.generate(prompts, sampling_params=sampling_params, use_tqdm=False)
+        assert llm._stub_executor.submitted_sampling_params == []
+
+
 @pytest.mark.parametrize(
     "guided_decoding, suggest_llguidance",
     [

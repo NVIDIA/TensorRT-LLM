@@ -922,6 +922,18 @@ class BaseLLM:
                 raise ValueError(
                     f"priority must be a float in [0.0, 1.0], got {priority}")
 
+        if (isinstance(sampling_params, list) and len(request_inputs_list) > 1
+                and not self._encode_only and self._executor is not None
+                and not self._executor.is_shutdown()):
+            for request_sampling_params in sampling_params[:len(
+                    request_inputs_list)]:
+                if request_sampling_params is None:
+                    continue
+                if not isinstance(request_sampling_params, SamplingParams):
+                    break
+                _validate_guided_decoding_backend(self.args,
+                                                  request_sampling_params)
+
         futures = []
         for i, request_input in enumerate(request_inputs_list):
             future = self.generate_async(
