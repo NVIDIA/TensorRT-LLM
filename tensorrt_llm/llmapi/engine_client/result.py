@@ -936,11 +936,6 @@ class GenerationResultBase:
         else:
             raise ValueError(f"Unknown response type: {response}")
 
-    @property
-    def num_prompt_tokens(self) -> int:
-        """Prompt length, without building the list of an int32-buffer prompt."""
-        return self._num_prompt_tokens()
-
     def _num_prompt_tokens(self) -> int:
         """Prompt length without expanding an int32-buffer prompt into a list."""
         num = getattr(getattr(self, "_generation_request", None),
@@ -1469,8 +1464,11 @@ class GenerationResult(GenerationResultBase):
     def prompt_token_ids(self) -> List[int]:
         return self._generation_request.prompt_token_ids
 
-    def prompt_token_ids_int32(self) -> Optional[np.ndarray]:
-        """The flat prompt as int32; see GenerationRequest.prompt_token_ids_int32."""
+    def _prompt_token_ids_int32(self) -> Optional[np.ndarray]:
+        """The flat prompt as int32; see GenerationRequest.prompt_token_ids_int32.
+
+        Private, so RequestOutput's public API stays the same.
+        """
         return self._generation_request.prompt_token_ids_int32()
 
     def abort(self) -> None:

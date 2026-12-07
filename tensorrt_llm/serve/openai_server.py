@@ -540,7 +540,7 @@ def _encode_prompt_token_ids_b64(promise, prompt_token_ids) -> str:
     context server converts its prompt from Python ints once, not twice.
     """
     import numpy as np
-    to_int32 = getattr(promise, "prompt_token_ids_int32", None)
+    to_int32 = getattr(promise, "_prompt_token_ids_int32", None)
     ids = to_int32() if to_int32 is not None else None
     if ids is None:
         ids = np.asarray(prompt_token_ids, dtype=np.int32)
@@ -549,7 +549,8 @@ def _encode_prompt_token_ids_b64(promise, prompt_token_ids) -> str:
 
 def _num_prompt_tokens(promise) -> int:
     """Prompt length, without building the list of an int32-buffer prompt."""
-    num = getattr(promise, "num_prompt_tokens", None)
+    count = getattr(promise, "_num_prompt_tokens", None)
+    num = count() if callable(count) else None
     return num if isinstance(num, int) else len(promise.prompt_token_ids)
 
 

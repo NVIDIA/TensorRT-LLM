@@ -192,7 +192,7 @@ def test_server_prompt_length_does_not_build_the_list():
         prompt_token_ids=_relay(ids), sampling_params=SamplingParams(max_tokens=1)
     )
     result = GenerationResult(req)
-    assert result.num_prompt_tokens == len(ids)
+    assert result._num_prompt_tokens() == len(ids)
     assert _num_prompt_tokens(result) == len(ids)
     assert req.__dict__["_prompt_token_ids"] is None
     assert _num_prompt_tokens(SimpleNamespace(prompt_token_ids=[3, 4, 5])) == 3
@@ -227,7 +227,7 @@ def test_context_relay_reuses_the_wire_encoding(monkeypatch):
     wire = req.__dict__["_prompt_token_ids_wire"]
     assert wire.tobytes() == raw
     result = GenerationResult(req)
-    relayed = result.prompt_token_ids_int32()
+    relayed = result._prompt_token_ids_int32()
     # A read-only view of that array: a caller cannot change the bytes the relay sends.
     assert np.shares_memory(relayed, wire)
     assert not relayed.flags.writeable

@@ -363,9 +363,10 @@ def _serve(
 
     def generate_async(*, inputs, disaggregated_params=None, **kwargs):
         if isinstance(inputs, dict):
-            ids = inputs.get("prompt_token_ids") or tokenize_prompt(
-                tokenizer, inputs["prompt"], add_special_tokens=False
-            )
+            # A relayed prompt can be an int32 array: check for None, not truthiness.
+            ids = inputs.get("prompt_token_ids")
+            if ids is None:
+                ids = tokenize_prompt(tokenizer, inputs["prompt"], add_special_tokens=False)
         else:
             ids = list(inputs)
         prompts.append(ids)
