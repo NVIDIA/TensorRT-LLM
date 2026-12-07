@@ -30,6 +30,7 @@ class _ScratchMetadata:
     is_cuda_graph: bool = False
     workspace_reclaimable: bool = True
     cuda_graph_workspace: torch.Tensor | None = None
+    context_plan: object | None = None
 
 
 class TestWorkspaceShrinkPolicy(unittest.TestCase):
@@ -106,7 +107,12 @@ class TestEagerWorkspaceReclaimer(unittest.TestCase):
                 self.assertEqual(self.metadata.workspace.numel(), 8192)
                 self.assertEqual(self.metadata.workspace.data_ptr(), pointer)
                 self.assertEqual(self.metadata.workspace.untyped_storage().nbytes(), 16384)
+                # Simulate a cached per-forward context plan referencing the eager workspace.
+                self.metadata.context_plan = SimpleNamespace(workspace=self.metadata.workspace)
             self.assertEqual(self.reclaimer.policy.remaining, remaining)
+            if remaining != 3:
+                self.assertIsNotNone(self.metadata.context_plan)
+        self.assertIsNone(self.metadata.context_plan)
         self.assertIsNone(previous())
         self.assertEqual(self.metadata.workspace.dtype, torch.int8)
         self.assertEqual(self.metadata.workspace.untyped_storage().nbytes(), 8192)
