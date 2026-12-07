@@ -158,7 +158,7 @@ def plan_layer_placement(
         elif free.any():
             # Prefer a rank whose node has no host weights for the expert, then the fewest filled
             # spare slots, then the rank order.
-            key = (has_host_weights[rank_order, expert_id] * (spare.shape[1] + 1) + filled_count)
+            key = has_host_weights[rank_order, expert_id] * (spare.shape[1] + 1) + filled_count
             key = key * rank_order.size + np.arange(rank_order.size)
             order = int(np.argmin(np.where(free, key, np.iinfo(key.dtype).max)))
             slot = active_slot_count + free_slots[order, taken_count[order]]
