@@ -11756,9 +11756,6 @@
       }
     },
     {
-      "$ref": "#/$defs/DynamicEplbPrefill"
-    },
-    {
       "if": {
         "properties": {
           "kv_cache_config": {
@@ -11887,6 +11884,9 @@
           }
         }
       }
+    },
+    {
+      "$ref": "#/$defs/DynamicEplbPrefill"
     },
     {
       "if": {

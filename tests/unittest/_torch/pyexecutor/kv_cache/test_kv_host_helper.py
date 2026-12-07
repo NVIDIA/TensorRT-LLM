@@ -262,6 +262,7 @@ def _manager(request_ids=(), is_draft=False, cls=KVCacheManagerV2):
     manager._disagg_receive_ready = {}
     manager._on_allocation_stream = set()
     manager._allocation_ready = {}
+    manager._retained_generation_allocations = {}
     return manager, caches
 
 

@@ -41,6 +41,7 @@ def _request(
         is_first_context_chunk=first_chunk,
         is_dummy_request=dummy,
         is_generation_only_request=generation_only,
+        is_finished=(state == LlmRequestState.GENERATION_COMPLETE),
     )
 
 
@@ -72,7 +73,7 @@ def test_a_context_only_forward_opens_the_window_and_claims_ahead() -> None:
     ex._kv_host_helper.end_forward.assert_called_once_with()
     (candidates,), _ = ex.kv_cache_manager.claim_context_ahead.call_args
     assert [req.py_request_id for req in candidates] == [2, 5]
-    ex._forward_step_impl.assert_called_once_with(batch, None)
+    ex._forward_step_impl.assert_called_once_with(batch, None, microbatch_id=None)
 
 
 def test_the_scheduler_s_picks_replace_the_arrival_order() -> None:
