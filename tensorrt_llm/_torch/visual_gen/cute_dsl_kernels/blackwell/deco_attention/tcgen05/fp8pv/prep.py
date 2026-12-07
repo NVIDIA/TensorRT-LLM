@@ -234,7 +234,7 @@ def scratch(B: int, S: int, H: int, rank: tuple[int, int], bases: str) -> Layout
     atoms = qk_scale_atoms(qk_channels(rank))
     directions = eig_directions(rank)
     return {
-        # the per-call words (maxima and the V scan's unit count), U^T of the basis (one per term with bases
+        # the per-call words (maxima and the V scan's piece count), U^T of the basis (one per term with bases
         # "separate"; none without compensation channels) and the provisional Q' / K' block scales
         "gmax": (torch.float32, (GMAX_WORDS,)),
         **(

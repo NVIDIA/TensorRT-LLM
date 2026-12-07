@@ -63,9 +63,9 @@ from ..valid_len import valid_len
 EIG_THREADS = 288  # eigensolver CTA: eight row warps and the pivot warp
 # the directions an eigensolver CTA is built for: 256 / DIRECTIONS threads per eigenvalue
 EIG_DIRECTIONS = (32, 64, 128)
-# Per-call words of gmax (module docstring): count; first Q' and K' maximum, V maximum, the V scan's unit count
+# Per-call words of gmax (module docstring): count; first Q' and K' maximum, V maximum, the V scan's piece count
 GMAX_WORDS = 8
-GMAX_Q, GMAX_K, GMAX_V, GMAX_UNIT = 0, 3, 6, 7
+GMAX_Q, GMAX_K, GMAX_V, GMAX_PIECE = 0, 3, 6, 7
 
 
 @functools.cache

@@ -33,7 +33,7 @@ from cutlass import Float32, Int32, Int64, Uint32
 from ...common.expmath import bf16x2, e4m3x4, f2u, pow2_ceil_448, u2f, warp_max
 from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
 from ...constants import KEY_TILE, V_MEAN_HEADROOM
-from ..prep.basis import GMAX_UNIT, GMAX_V
+from ..prep.basis import GMAX_PIECE, GMAX_V
 from ..ptx import max_bf16x2, min_bf16x2
 from ..valid_len import valid_len
 
@@ -68,7 +68,7 @@ def _take_piece(units: Int32, taken: Int32, gb: Int64, tidx: Int32, pieces: Int3
     """Return the next piece of the scan of the CTA, which has taken `taken` pieces; a unit has `pieces` pieces.
 
     * counted == 0: the pieces of every gdim-th unit from the CTA's index on, in order.
-    * Otherwise thread 0 takes the piece from the counter of the call (word GMAX_UNIT of gmax at gb, an atomic add)
+    * Otherwise thread 0 takes the piece from the counter of the call (word GMAX_PIECE of gmax at gb, an atomic add)
       and publishes it in shared memory, which every thread reads after the CTA barrier. units: the shared address
       of two words, used in turn.
     """
@@ -80,7 +80,7 @@ def _take_piece(units: Int32, taken: Int32, gb: Int64, tidx: Int32, pieces: Int3
         slot = units + (taken & 1) * 4
         if tidx == 0:
             unit = cute.arch.atomic_add(
-                gptr(Int32, gb + Int64(4 * GMAX_UNIT)), Int32(1), sem="relaxed", scope="gpu"
+                gptr(Int32, gb + Int64(4 * GMAX_PIECE)), Int32(1), sem="relaxed", scope="gpu"
             )
             cute.arch.store(sptr(Int32, slot), Int32(unit))
         cute.arch.sync_threads()

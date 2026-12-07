@@ -41,7 +41,7 @@ class Tuning(NamedTuple):
     kv_split: bool
     # The QK builds of at least this many channels stage the Q' scale factors of a QK right after the QK before it
     # is issued, ahead of the PV between the two, instead of right before the QK; 0: no build does.
-    q_scales_early: int
+    q_scales_early_channels: int
     # The warp roles (among load, mma, softmax, epilogue, store) that read the valid prefix lengths with loads of their
     # own in a main launch with lengths (kernel.py, _role_work); the others read them as data that no thread writes.
     lens_own_loads: tuple[str, ...]
@@ -54,7 +54,7 @@ TUNING = {
         rescale_loop=True,
         vs_batched=False,
         kv_split=True,
-        q_scales_early=0,
+        q_scales_early_channels=0,
         lens_own_loads=("load", "mma"),
     ),
     "sm_103": Tuning(
@@ -63,7 +63,7 @@ TUNING = {
         rescale_loop=False,
         vs_batched=False,
         kv_split=True,
-        q_scales_early=0,
+        q_scales_early_channels=0,
         lens_own_loads=("mma", "softmax", "epilogue", "store"),
     ),
     "sm_107": Tuning(
@@ -72,7 +72,7 @@ TUNING = {
         rescale_loop=False,
         vs_batched=True,
         kv_split=False,
-        q_scales_early=256,
+        q_scales_early_channels=256,
         lens_own_loads=("load", "mma", "softmax", "epilogue", "store"),
     ),
 }
