@@ -180,6 +180,7 @@ def load_projection(
         input_scales = [
             p["input_scale"].reshape(()).to(device) for p in parts if "input_scale" in p
         ]
+        module.has_static_input_scale = bool(input_scales)
         if input_scales:
             if any(not torch.allclose(input_scales[0], s) for s in input_scales[1:]):
                 raise ValueError(f"Fused NVFP4 projection {name} needs one global activation scale")

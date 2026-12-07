@@ -196,6 +196,8 @@ class Linear(nn.Module):
         self.packed_sm100 = torch.cuda.is_available() and is_sm_100f()
         self.packed_sm120 = sm in (120, 121)
         self.fp8_low_m_limit = 0
+        # Set by the loader when the checkpoint carries a calibrated NVFP4 activation scale.
+        self.has_static_input_scale = False
         self._weights_created = False
         self._weights_transformed = False
         if not skip_create_weights_in_init:
@@ -224,8 +226,15 @@ class Linear(nn.Module):
     def disable_quantization(self):
         if self.quant_config is None:
             return
-        self.quant_config = QuantConfig(kv_cache_quant_algo=self.quant_config.kv_cache_quant_algo)
+        self.set_quant_config(
+            QuantConfig(kv_cache_quant_algo=self.quant_config.kv_cache_quant_algo)
+        )
+
+    def set_quant_config(self, quant_config: QuantConfig) -> None:
+        """Replace the precision this projection was constructed with and rebuild its buffers."""
+        self.quant_config = quant_config
         self.use_fused_gemm_allreduce = False
+        self.has_static_input_scale = False
         if self._weights_created:
             self._parameters.clear()
             self._weights_created = False
@@ -378,9 +387,12 @@ class Linear(nn.Module):
     def _nvfp4(self, x, bias):
         orig = x.shape
         x = x.reshape(-1, orig[-1])
-        amax = x.abs().amax().float()
-        scale = (448.0 * 6.0) / amax
-        alpha = (amax / (448.0 * 6.0)) * self.weight_scale_2
+        if self.has_static_input_scale and not self.force_dynamic_quantization:
+            scale, alpha = self.input_scale, self.alpha
+        else:
+            amax = x.abs().amax().float()
+            scale = (448.0 * 6.0) / amax
+            alpha = (amax / (448.0 * 6.0)) * self.weight_scale_2
         q, sf = tunable_fp4_quantize(x, scale, 16)
         if self.use_fused_gemm_allreduce:
             output = nvfp4_gemm_allreduce(

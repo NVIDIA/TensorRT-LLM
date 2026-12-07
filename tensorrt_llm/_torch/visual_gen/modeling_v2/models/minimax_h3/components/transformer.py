@@ -17,6 +17,7 @@
 
 """MiniMax-H3 packed audio-video diffusion transformer."""
 
+from collections import Counter
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Optional
@@ -28,10 +29,13 @@ from diffusers.models.embeddings import TimestepEmbedding, Timesteps
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
+from tensorrt_llm.logger import logger
+from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.visual_gen.args import AttentionConfig
 
 from ....catalog.attention import KeyPadding
+from ..checkpoint import is_mixed_precision, load_mixed_precision_quant_configs
 from ..kernels.fused_adaln import h3_adaln_supported
 from ..ops.adaln import gate_res_norm_mod as h3_gate_res_norm_mod
 from ..ops.adaln import norm_mod as h3_norm_mod
@@ -459,19 +463,36 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         self._requires_trailing_padding = padding is KeyPadding.PREFIX
         self._uses_deco = uses_deco_attention(model_config.attention)
         quant_algo = model_config.quant_config.quant_algo
-        if quant_algo is not None and not (
+        dynamic_weights = model_config.dynamic_weight_quant
+        dynamic_supported = (
             quant_algo in (QuantAlgo.FP8, QuantAlgo.FP8_BLOCK_SCALES, QuantAlgo.NVFP4)
-            and model_config.dynamic_weight_quant
-        ):
-            raise NotImplementedError(
-                "MiniMax-H3 supports BF16, or dynamically quantized FP8 / FP8_BLOCK_SCALES / NVFP4 weights only."
-            )
-        # The NVFP4 quantizer consumes BF16 media activations.
-        self._projection_act_dtype = (
-            model_config.torch_dtype if quant_algo == QuantAlgo.NVFP4 else torch.float32
+            and dynamic_weights
         )
+        static_supported = quant_algo in (QuantAlgo.NVFP4, QuantAlgo.FP8) and not dynamic_weights
+        if quant_algo is not None and not (dynamic_supported or static_supported):
+            raise NotImplementedError(
+                "MiniMax-H3 supports BF16, dynamically quantized FP8 / FP8_BLOCK_SCALES / NVFP4 "
+                "weights, or a pre-quantized NVFP4 / FP8 checkpoint only."
+            )
+        # A MIXED_PRECISION export assigns static NVFP4 or FP8 per checkpoint Linear.
+        self._layer_quant_configs: dict[str, QuantConfig] | None = None
+        self._checkpoint_exclusions = QuantConfig()
+        checkpoint_quant = getattr(model_config.pretrained_config, "quantization_config", None)
+        if is_mixed_precision(checkpoint_quant):
+            if not static_supported:
+                raise NotImplementedError(
+                    "A MiniMax-H3 MIXED_PRECISION checkpoint holds pre-quantized NVFP4 / FP8 "
+                    "weights; serve it with quant_config {quant_algo: NVFP4, dynamic: false}."
+                )
+            layers, ignore, _ = load_mixed_precision_quant_configs(checkpoint_quant)
+            self._layer_quant_configs = layers
+            self._checkpoint_exclusions = QuantConfig(exclude_modules=ignore)
         # The dynamic loader does not initialize NVFP4's static activation scale.
-        if quant_algo == QuantAlgo.NVFP4 and not model_config.force_dynamic_quantization:
+        if (
+            quant_algo == QuantAlgo.NVFP4
+            and dynamic_weights
+            and not model_config.force_dynamic_quantization
+        ):
             raise NotImplementedError(
                 f"MiniMax-H3 {quant_algo.name} requires force_dynamic_quantization=True; "
                 "the dynamic loader does not calibrate Linear.input_scale, so the "
@@ -617,18 +638,109 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             hidden_size, audio_in_channels, bias=True, **fp32_linear_kwargs
         )
 
-        self.apply_quant_config_exclude_modules()
+        self.apply_layer_quant_configs()
 
-    def apply_quant_config_exclude_modules(self) -> None:
+    # Family Linears that fuse several checkpoint Linears, and the checkpoint names the
+    # fused module stands for, relative to the parent module.
+    _FUSED_CHECKPOINT_LINEARS = {
+        "qkv_proj": ("to_q", "to_k", "to_v"),
+        "gate_up_proj": ("net.0.proj",),
+        "down_proj": ("net.2",),
+    }
+
+    @classmethod
+    def _checkpoint_linear_names(cls, name: str) -> tuple[str, ...]:
+        """Checkpoint module names behind Linear ``name`` (one, or several when fused)."""
+        parent, _, leaf = name.rpartition(".")
+        members = cls._FUSED_CHECKPOINT_LINEARS.get(leaf)
+        if members is None:
+            return (name,)
+        return tuple(f"{parent}.{member}" if parent else member for member in members)
+
+    def _is_excluded(self, name: str) -> bool:
         quant_config = self.model_config.quant_config
-        if quant_config is None or quant_config.exclude_modules is None:
-            return
+        return (
+            quant_config is not None and quant_config.is_module_excluded_from_quantization(name)
+        ) or self._checkpoint_exclusions.is_module_excluded_from_quantization(name)
 
+    def _layer_quant_config(self, name: str) -> QuantConfig:
+        """The checkpoint's QuantConfig for Linear ``name`` under a MIXED_PRECISION export.
+
+        A fused Linear holds one weight buffer and one set of scales, so all of its checkpoint
+        names must carry one precision. A Linear that no group covers is an error, never a
+        fallback to the model-wide algorithm.
+        """
+        configs = {
+            member: self._layer_quant_configs.get(member)
+            for member in self._checkpoint_linear_names(name)
+        }
+        missing = [member for member, config in configs.items() if config is None]
+        if missing:
+            raise ValueError(
+                f"MIXED_PRECISION checkpoint assigns no precision to Linear '{name}' "
+                f"(checkpoint names {missing}) and does not list it under 'ignore'"
+            )
+        if len({config.quant_algo for config in configs.values()}) != 1:
+            raise ValueError(
+                f"MIXED_PRECISION checkpoint gives the fused Linear '{name}' several precisions: "
+                + ", ".join(
+                    f"{member}={config.quant_algo.name}" for member, config in configs.items()
+                )
+            )
+        return next(iter(configs.values()))
+
+    def apply_layer_quant_configs(self) -> Counter:
+        """Give every Linear the precision the checkpoint assigns it, before weights load.
+
+        Every Linear is constructed with the model-wide ``quant_config``. Excluded modules keep
+        high precision, and under a MIXED_PRECISION export each quantized Linear takes its
+        group's recipe. Exclusion lists and MIXED_PRECISION tables use checkpoint names
+        (``attn.to_q``, ``ff.net.0.proj``), so a fused Linear is excluded when all of its
+        checkpoint members are; excluding only part of one is an error.
+
+        Returns the number of Linears per precision (``NVFP4`` / ``FP8`` / ``BF16``).
+        """
+        quant_config = self.model_config.quant_config
+        census: Counter = Counter()
+        if quant_config is None or quant_config.quant_algo is None:
+            return census
+        layered = self._layer_quant_configs is not None
         for name, module in self.named_modules():
-            if isinstance(module, Linear) and quant_config.is_module_excluded_from_quantization(
-                name
-            ):
+            if not isinstance(module, Linear) or not module.has_any_quant:
+                continue
+            members = self._checkpoint_linear_names(name)
+            excluded = [self._is_excluded(member) for member in members]
+            if self._is_excluded(name) or all(excluded):
+                target = None
+            elif any(excluded):
+                raise ValueError(
+                    f"exclude_modules covers only part of the fused Linear '{name}': "
+                    + ", ".join(
+                        f"{member} {'excluded' if e else 'quantized'}"
+                        for member, e in zip(members, excluded)
+                    )
+                )
+            elif layered:
+                target = self._layer_quant_config(name)
+            else:
+                target = module.quant_config
+            census[target.quant_algo.name if target is not None else "BF16"] += 1
+            if target is None:
                 module.disable_quantization()
+            elif target.quant_algo != module.quant_algo:
+                module.set_quant_config(target)
+        if layered:
+            logger.info(
+                "MiniMax-H3 MIXED_PRECISION checkpoint: "
+                + ", ".join(f"{count} {algo}" for algo, count in sorted(census.items()))
+                + " Linears"
+            )
+        return census
+
+    def _project(self, projection: Linear, x: torch.Tensor) -> torch.Tensor:
+        # The NVFP4 quantizer consumes BF16 media activations; other projections run in FP32.
+        dtype = self.model_config.torch_dtype if projection.has_nvfp4 else torch.float32
+        return projection(x.to(dtype))
 
     @property
     def device(self) -> torch.device:
@@ -721,8 +833,8 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         if static_context.text_embeds.shape[1] != text_indices.numel():
             raise ValueError("text_indices must contain one entry for every cached text embedding.")
 
-        video_embeds = self.proj_in(hidden_states.to(self._projection_act_dtype))
-        audio_embeds = self.audio_proj_in(audio_hidden_states.to(self._projection_act_dtype))
+        video_embeds = self._project(self.proj_in, hidden_states)
+        audio_embeds = self._project(self.audio_proj_in, audio_hidden_states)
         text_embeds = static_context.text_embeds
         packed_hidden_states = text_embeds.new_zeros(
             (text_embeds.shape[0], sequence_length, text_embeds.shape[-1])
@@ -784,12 +896,12 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
             dim=1,
             unpad_to=sequence_length,
         )
-        video_output = self.proj_out(
-            packed_hidden_states.to(self._projection_act_dtype)
-        ).index_select(1, video_indices)
-        audio_output = self.audio_proj_out(
-            packed_hidden_states.to(self._projection_act_dtype)
-        ).index_select(1, audio_indices)
+        video_output = self._project(self.proj_out, packed_hidden_states).index_select(
+            1, video_indices
+        )
+        audio_output = self._project(self.audio_proj_out, packed_hidden_states).index_select(
+            1, audio_indices
+        )
 
         if not return_dict:
             return video_output, audio_output

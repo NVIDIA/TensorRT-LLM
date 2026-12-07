@@ -32,11 +32,17 @@ from tensorrt_llm._torch.visual_gen.config import (
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import (
     deco_attention as deco_catalog,
 )
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.checkpoint import (
+    load_mixed_precision_quant_configs,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
     attention as attention_module,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
     mlp as gated_mlp_module,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
+    projection_weights,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components import (
     transformer as h3,
@@ -241,17 +247,16 @@ def test_adaln_modulation_keeps_dynamic_fp8_input_high_precision() -> None:
 @pytest.mark.parametrize(
     ("quant_algo", "dynamic_weight_quant"),
     [
-        (QuantAlgo.FP8, False),
         (QuantAlgo.FP8_BLOCK_SCALES, False),
-        (QuantAlgo.NVFP4, False),
         (QuantAlgo.W4A8_AWQ, True),
+        (QuantAlgo.W4A8_AWQ, False),
     ],
 )
 def test_transformer_rejects_unvalidated_quantization_modes(
     quant_algo: QuantAlgo,
     dynamic_weight_quant: bool,
 ) -> None:
-    with pytest.raises(NotImplementedError, match="dynamically quantized"):
+    with pytest.raises(NotImplementedError, match="pre-quantized NVFP4 / FP8 checkpoint"):
         h3.MiniMaxH3Transformer3DModel(
             _make_model_config(
                 quant_config=QuantConfig(quant_algo=quant_algo),
@@ -1897,3 +1902,240 @@ def test_load_weights_accepts_diffusers_layout_with_async_ulysses(
     # Every parameter, including the re-ordered gate_up_proj and the renamed down_proj.
     for name, parameter in model.named_parameters():
         torch.testing.assert_close(parameter, expected[name].to(parameter.dtype), rtol=0, atol=0)
+
+
+_NVFP4_GROUP = {"num_bits": 4, "type": "float", "group_size": 16}
+_FP8_GROUP = {"num_bits": 8, "type": "float"}
+
+
+def _make_static_model_config(
+    quant_algo: QuantAlgo = QuantAlgo.NVFP4, **overrides: object
+) -> DiffusionModelConfig:
+    """A pre-quantized checkpoint: neither weights nor activations are quantized at load."""
+    return _make_model_config(
+        quant_config=QuantConfig(quant_algo=quant_algo),
+        dynamic_weight_quant=False,
+        **(_NVFP4_SHAPES | {"num_layers": 1, "num_refiner_layers": 1} | overrides),
+    )
+
+
+def _checkpoint_linear_names(model: h3.MiniMaxH3Transformer3DModel) -> list[str]:
+    """Checkpoint names of every quantized family Linear, in module order."""
+    return [
+        member
+        for name, module in model.named_modules()
+        if isinstance(module, h3.Linear) and module.has_any_quant
+        for member in model._checkpoint_linear_names(name)
+    ]
+
+
+def _mixed_precision_config(
+    nvfp4: list[str], fp8: list[str], ignore: list[str] | None = None
+) -> dict[str, object]:
+    groups = {}
+    if nvfp4:
+        groups["group_0"] = {
+            "weights": _NVFP4_GROUP,
+            "input_activations": _NVFP4_GROUP,
+            "targets": nvfp4,
+        }
+    if fp8:
+        groups["group_1"] = {
+            "weights": _FP8_GROUP,
+            "input_activations": _FP8_GROUP,
+            "targets": fp8,
+        }
+    return {"quant_algo": "MIXED_PRECISION", "config_groups": groups, "ignore": ignore or []}
+
+
+@pytest.mark.parametrize("quant_algo", [QuantAlgo.NVFP4, QuantAlgo.FP8])
+def test_transformer_accepts_pre_quantized_checkpoints(quant_algo: QuantAlgo) -> None:
+    model = h3.MiniMaxH3Transformer3DModel(_make_static_model_config(quant_algo))
+
+    linears = [m for m in model.modules() if isinstance(m, h3.Linear)]
+    assert linears and all(m.quant_algo == quant_algo for m in linears)
+
+
+def test_static_nvfp4_projection_uses_checkpoint_activation_scale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A calibrated input_scale selects the static activation path; its absence does not."""
+    monkeypatch.setattr(
+        projection_weights,
+        "pack_nvfp4_weight_scales",
+        lambda scales: torch.zeros(128 * 4, dtype=torch.uint8),
+    )
+    config = _make_static_model_config()
+    name = "proj"
+    weights = {
+        f"{name}.weight": torch.zeros(32, 16, dtype=torch.uint8),
+        f"{name}.weight_scale": torch.ones(32, 2, dtype=torch.float32),
+        f"{name}.weight_scale_2": torch.tensor(0.5),
+    }
+    projection = h3.Linear(
+        32, 32, bias=False, dtype=torch.bfloat16, quant_config=config.quant_config
+    )
+    assert not projection.has_static_input_scale
+
+    assert projection.load_checkpoint(name, weights, config) == []
+    assert not projection.has_static_input_scale
+
+    weights[f"{name}.input_scale"] = torch.tensor(0.25)
+    assert projection.load_checkpoint(name, weights, config) == []
+    assert projection.has_static_input_scale
+    torch.testing.assert_close(projection.input_scale, torch.tensor([4.0]))
+    torch.testing.assert_close(projection.alpha, torch.tensor([0.125]))
+
+    projection.disable_quantization()
+    assert not projection.has_static_input_scale
+
+
+def test_feed_forward_remap_shares_per_module_scales() -> None:
+    """Row tensors split into up and gate; per-module scalars go to both halves."""
+    prefix = "transformer_blocks.0.ff."
+    remapped = remap_feed_forward_weights(
+        {
+            f"{prefix}net.0.proj.weight": torch.arange(8.0).reshape(4, 2),
+            f"{prefix}net.0.proj.weight_scale": torch.arange(4.0).reshape(4, 1),
+            f"{prefix}net.0.proj.weight_scale_2": torch.tensor(3.0),
+            f"{prefix}net.0.proj.input_scale": torch.tensor([2.0]),
+            f"{prefix}net.2.input_scale": torch.tensor(5.0),
+        }
+    )
+
+    torch.testing.assert_close(remapped[f"{prefix}up.weight"], torch.arange(4.0).reshape(2, 2))
+    torch.testing.assert_close(
+        remapped[f"{prefix}gate.weight"], torch.arange(4.0, 8.0).reshape(2, 2)
+    )
+    torch.testing.assert_close(remapped[f"{prefix}gate.weight_scale"], torch.tensor([[2.0], [3.0]]))
+    for half in ("gate", "up"):
+        torch.testing.assert_close(remapped[f"{prefix}{half}.weight_scale_2"], torch.tensor(3.0))
+        torch.testing.assert_close(remapped[f"{prefix}{half}.input_scale"], torch.tensor([2.0]))
+    torch.testing.assert_close(remapped[f"{prefix}down_proj.input_scale"], torch.tensor(5.0))
+
+
+def test_mixed_precision_parser_unions_groups_and_quantized_layers() -> None:
+    config = _mixed_precision_config(["a.to_q", "a.to_k"], ["b.net.2"], ignore=["proj_in"])
+    config["quantized_layers"] = {
+        "a.to_v": {"quant_algo": "NVFP4", "group_size": 16},
+        "b.net.2": {"quant_algo": "FP8"},
+    }
+
+    layers, ignore, dominant = load_mixed_precision_quant_configs(config)
+
+    assert {name: c.quant_algo for name, c in layers.items()} == {
+        "a.to_q": QuantAlgo.NVFP4,
+        "a.to_k": QuantAlgo.NVFP4,
+        "a.to_v": QuantAlgo.NVFP4,
+        "b.net.2": QuantAlgo.FP8,
+    }
+    assert layers["a.to_q"].group_size == 16
+    assert ignore == ["proj_in"]
+    assert dominant == QuantAlgo.NVFP4
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (lambda c: c.update(config_groups={}), "no config_groups"),
+        (lambda c: c["config_groups"]["group_0"].update(targets=[]), "lists no targets"),
+        (lambda c: c["config_groups"]["group_0"].update(targets=["a.*"]), "names the pattern"),
+        (
+            lambda c: c["config_groups"]["group_0"].update(
+                weights=_NVFP4_GROUP | {"dynamic": True}
+            ),
+            "dynamic quantization",
+        ),
+        (
+            lambda c: c["config_groups"]["group_0"].update(
+                weights={"num_bits": 4, "type": "int", "group_size": 16}
+            ),
+            "is not NVFP4",
+        ),
+        (lambda c: c["config_groups"]["group_1"].update(targets=["a.to_q"]), "both NVFP4 and FP8"),
+        (
+            lambda c: c.update(quantized_layers={"a.to_q": {"quant_algo": "W4A8_AWQ"}}),
+            "unsupported quant_algo",
+        ),
+        (
+            lambda c: c.update(
+                quantized_layers={"a.to_q": {"quant_algo": "NVFP4", "group_size": 32}}
+            ),
+            "group_size",
+        ),
+    ],
+)
+def test_mixed_precision_parser_rejects_invalid_tables(mutate, message: str) -> None:
+    config = _mixed_precision_config(["a.to_q"], ["b.net.2"])
+    mutate(config)
+
+    with pytest.raises(ValueError, match=message):
+        load_mixed_precision_quant_configs(config)
+
+
+def test_mixed_precision_checkpoint_assigns_each_linear_its_precision() -> None:
+    names = _checkpoint_linear_names(h3.MiniMaxH3Transformer3DModel(_make_static_model_config()))
+    ignore = [n for n in names if "." not in n]
+    fp8 = [n for n in names if ".ff." in n]
+    nvfp4 = [n for n in names if n not in ignore and n not in fp8]
+    assert ignore and fp8 and nvfp4
+
+    model = h3.MiniMaxH3Transformer3DModel(
+        _make_static_model_config(
+            quantization_config=_mixed_precision_config(nvfp4, fp8, ignore=ignore)
+        )
+    )
+
+    block = model.transformer_blocks[0]
+    assert block.ff.gate_up_proj.quant_algo == QuantAlgo.FP8
+    assert block.ff.down_proj.quant_algo == QuantAlgo.FP8
+    assert block.ff.gate_up_proj.weight.dtype == torch.float8_e4m3fn
+    assert block.attn.to_out[0].quant_algo == QuantAlgo.NVFP4
+    assert block.attn.to_out[0].weight.dtype == torch.uint8
+    assert not model.proj_in.has_any_quant
+    census = model.apply_layer_quant_configs()
+    assert census["FP8"] and census["NVFP4"]
+    assert "BF16" not in census
+
+
+def test_mixed_precision_checkpoint_requires_a_static_serving_config() -> None:
+    quantization_config = _mixed_precision_config(["proj_in"], [])
+    with pytest.raises(NotImplementedError, match="MIXED_PRECISION checkpoint"):
+        h3.MiniMaxH3Transformer3DModel(
+            _make_dynamic_nvfp4_model_config(quantization_config=quantization_config)
+        )
+
+
+def test_mixed_precision_checkpoint_must_cover_every_linear() -> None:
+    names = _checkpoint_linear_names(h3.MiniMaxH3Transformer3DModel(_make_static_model_config()))
+    quantization_config = _mixed_precision_config(names[1:], [])
+
+    with pytest.raises(ValueError, match="assigns no precision"):
+        h3.MiniMaxH3Transformer3DModel(
+            _make_static_model_config(quantization_config=quantization_config)
+        )
+
+
+def test_mixed_precision_checkpoint_rejects_split_fused_linear() -> None:
+    names = _checkpoint_linear_names(h3.MiniMaxH3Transformer3DModel(_make_static_model_config()))
+    split = next(n for n in names if n.endswith(".to_q"))
+    quantization_config = _mixed_precision_config([n for n in names if n != split], [split])
+
+    with pytest.raises(ValueError, match="several precisions"):
+        h3.MiniMaxH3Transformer3DModel(
+            _make_static_model_config(quantization_config=quantization_config)
+        )
+
+
+def test_partial_exclusion_of_a_fused_linear_is_rejected() -> None:
+    config = _make_model_config(
+        quant_config=QuantConfig(
+            quant_algo=QuantAlgo.NVFP4,
+            exclude_modules=["transformer_blocks.0.attn.to_q"],
+        ),
+        dynamic_weight_quant=False,
+        **(_NVFP4_SHAPES | {"num_layers": 1, "num_refiner_layers": 1}),
+    )
+
+    with pytest.raises(ValueError, match="only part of the fused Linear"):
+        h3.MiniMaxH3Transformer3DModel(config)
