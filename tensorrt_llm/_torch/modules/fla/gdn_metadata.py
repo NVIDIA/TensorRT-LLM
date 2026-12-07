@@ -278,6 +278,14 @@ class GDNMambaMetadata(Mamba2Metadata):
         vals["cu_tail"].append(0)
         start = 0
         for rid, length, entry in zip(request_ids, lens, entries):
+            if entry is not None:
+                before, after = entry.num_before, entry.num_after
+                if before + after != length or before < width or after <= 0:
+                    raise RuntimeError(
+                        f"In-forward Mamba snapshot: request {rid} chunk of "
+                        f"{length} tokens does not match the plan ({before} + "
+                        f"{after}, window {width})"
+                    )
             slot = kv_cache_manager.state_index(rid)
             vals["live"].append(slot)
             vals["main_rows"].append(len(vals["gather"]))
@@ -286,12 +294,6 @@ class GDNMambaMetadata(Mamba2Metadata):
                 vals["cu"].append(start + length)
             else:
                 before, after = entry.num_before, entry.num_after
-                if before + after != length or before < width or after <= 0:
-                    raise RuntimeError(
-                        f"In-forward Mamba snapshot: request {rid} chunk of "
-                        f"{length} tokens does not match the plan ({before} + "
-                        f"{after}, window {width})"
-                    )
                 vals["split_rows"].append(len(vals["gather"]) - 1)
                 vals["stage_rows"].append(entry.row)
                 vals["cu"].append(start + before)
