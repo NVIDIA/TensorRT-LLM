@@ -91,6 +91,7 @@ Welcome to TensorRT LLM's Documentation!
    features/guided-decoding.md
    features/speculative-decoding.md
    features/checkpoint-loading.md
+   features/checkpoint-lifecycle.md
    features/model-express.md
    features/sleep-wakeup.md
    features/memory-monitor.md
@@ -111,6 +112,7 @@ Welcome to TensorRT LLM's Documentation!
    developer-guide/multimodal.md
    developer-guide/perf-analysis.md
    developer-guide/profiler-metadata.md
+   developer-guide/workflow-profiler-regions.md
    developer-guide/perf-benchmarking.md
    developer-guide/moe-perf-guide.md
    developer-guide/ci-overview.md

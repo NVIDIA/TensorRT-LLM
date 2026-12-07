@@ -211,7 +211,12 @@ TWO_WAVE_SPLITS = 2
 #: Read at import; the launch entries take `softmax_split=` to override it. Up to four rows a
 #: request and 16 q heads a KV head; other geometries take the default kernel.
 SOFTMAX_SPLIT_ENV = "TRTLLM_QWEN4_EXP_DP_GQA_SOFTMAX_SPLIT"
-SOFTMAX_SPLIT = os.environ.get(SOFTMAX_SPLIT_ENV, "1").strip().lower() not in ("0", "false", "no", "off")
+SOFTMAX_SPLIT = os.environ.get(SOFTMAX_SPLIT_ENV, "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
 
 
 def _softmax_split_fits(rpr: int, group: int) -> bool:
