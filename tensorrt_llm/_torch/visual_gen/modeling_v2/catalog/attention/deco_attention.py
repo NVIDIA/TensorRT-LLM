@@ -131,14 +131,8 @@ def _untagged_rows(
     q_sample_rate: float,
     k_sample_rate: float,
     min_sample_rows: int | None,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
-    """The sampled rows of an untagged sequence, one draw or one per operand; None when the
-    kernels draw their own rows."""
-    if (
-        min_sample_rows is None
-        and q_sample_rate == k_sample_rate == 1 / kernels.constants.SAMPLE_FRAC
-    ):
-        return None
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Sample untagged rows, sharing one draw when Q and K have the same budget."""
     q_budget, k_budget, min_rows = _sample_budgets(
         kernels, seq_len, rank, q_sample_rate, k_sample_rate, min_sample_rows
     )

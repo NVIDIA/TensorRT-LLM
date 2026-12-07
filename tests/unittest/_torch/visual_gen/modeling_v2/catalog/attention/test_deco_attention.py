@@ -16,11 +16,21 @@ def _relative_error(out: torch.Tensor, ref: torch.Tensor) -> float:
     return float((out.float() - ref.float()).norm() / ref.float().norm())
 
 
-@pytest.mark.parametrize("cell", deco_attention.CELLS, ids=lambda cell: cell.why)
-def test_deco_attention(cell, require_deco_kernels):
+@pytest.mark.parametrize(
+    "spec",
+    [pytest.param(cell.spec, id=cell.why) for cell in deco_attention.CELLS]
+    + [
+        pytest.param(
+            dict(v_dtype="fp8", tokens=8448, padding=(256, 0), untagged_rate=1 / 256),
+            id="untagged-per-sample-padding-1over256-rank-floor",
+        )
+    ],
+)
+def test_deco_attention(spec, require_deco_kernels):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
         pytest.skip("DeCo-Attention cells are certified on SM100")
-    v_dtype, tokens, padding = cell.spec["v_dtype"], cell.spec["tokens"], cell.spec["padding"]
+    v_dtype, tokens, padding = spec["v_dtype"], spec["tokens"], spec["padding"]
+    untagged_rate = spec.get("untagged_rate")
     require_deco_kernels(v_dtype)
     paddings = padding if isinstance(padding, tuple) else (padding,)
     shape = (len(paddings), tokens, 2, 128)
@@ -35,11 +45,16 @@ def test_deco_attention(cell, require_deco_kernels):
     kwargs = dict(v_dtype=v_dtype)
     if any(paddings):
         kwargs["key_padding_mask"] = tokens_mask
-        tags = torch.zeros(tokens, dtype=torch.long, device="cuda")
-        tags[:64], tags[64:96], tags[int(valid.max()) :] = 1, 2, -1
-        kwargs["token_tags"] = tags
         k[~tokens_mask] = float("nan")
         v[~tokens_mask] = float("nan")
+        if untagged_rate is not None:
+            kwargs.update(
+                q_sample_rate=untagged_rate, k_sample_rate=untagged_rate, min_sample_rows=None
+            )
+        else:
+            tags = torch.zeros(tokens, dtype=torch.long, device="cuda")
+            tags[:64], tags[64:96], tags[int(valid.max()) :] = 1, 2, -1
+            kwargs["token_tags"] = tags
     deco_attention.is_valid(q, k, v, **kwargs)
     from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import deco_attention as provider
 
@@ -49,9 +64,14 @@ def test_deco_attention(cell, require_deco_kernels):
     assert prepare.call_count == int(quantized)
     if any(paddings) and quantized:
         assert prepare.call_args.kwargs["valid_seq_lens"].tolist() == valid.tolist()
-        # A tagged sequence estimates the bases from the modality Grams.
-        assert prepare.call_args.kwargs["rows"] is None
-        assert prepare.call_args.kwargs["grams"] is not None
+        if "token_tags" in kwargs:
+            assert prepare.call_args.kwargs["rows"] is None
+            assert prepare.call_args.kwargs["grams"] is not None
+        else:
+            rows = provider.sample_rows(
+                tokens, q.device, tokens=tokens_mask, rate=untagged_rate, prefix=True
+            )
+            torch.testing.assert_close(prepare.call_args.kwargs["rows"], rows)
     assert torch.equal(actual[~tokens_mask], torch.zeros_like(actual[~tokens_mask]))
     expected = deco_attention.reference(q, k, v, **kwargs)
     out, ref = actual[tokens_mask], expected[tokens_mask]

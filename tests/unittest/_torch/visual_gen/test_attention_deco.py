@@ -106,7 +106,7 @@ def _backend(num_heads: int, recipe: DeCoQuantAttentionConfig) -> DeCoAttention:
 
 
 def _kernel_recipe(v_dtype: str = "fp8", **overrides) -> DeCoQuantAttentionConfig:
-    """Use the standalone kernel's shared basis and sampling defaults for direct comparisons."""
+    """Match the standalone kernel's shared basis and unmasked draw for direct comparisons."""
     rate = 1 / deco_attention.constants.SAMPLE_FRAC
     settings = dict(basis="shared", q_sample_rate=rate, k_sample_rate=rate, min_sample_rows=None)
     return DeCoQuantAttentionConfig(v_dtype=v_dtype, **(settings | overrides))
@@ -728,10 +728,9 @@ def test_deco_compensation_fields_follow_the_scores(
 def test_deco_sample_rates_and_minimum_set_the_basis_rows(
     require_deco_kernels, deco_recipe, kernel_inputs: list
 ) -> None:
-    """The sample rates and the minimum of sampled tokens of the config set the rows that reach
-    the preparation: the kernels' own draw when requested, one set for equal rates and a
-    pair (rows of Q, rows of K) for different ones, each of its rate of the sequence and at
-    least the minimum. Under a mask every sample draws its rows from its own tokens, and both
+    """Equal row budgets share a draw, and different budgets get a draw for each operand.
+    Each budget uses the configured fraction of the sequence and at least the configured
+    minimum. Under a mask every sample draws its rows from its own tokens, and both
     draws are kept for the next call that passes the same mask tensor. With tags these counts
     give the visual row budgets for the Q and K Grams."""
     device = require_deco_kernels()
@@ -739,7 +738,7 @@ def test_deco_sample_rates_and_minimum_set_the_basis_rows(
     q, k, v = _random_qkv(batch_size, seq_len, num_heads, device, q_scale=4.0)
 
     _backend(num_heads, _kernel_recipe()).forward(q, k, v)
-    assert kernel_inputs[-1][0] is None
+    torch.testing.assert_close(kernel_inputs[-1][0], deco_attention.sample_rows(seq_len, device))
     _backend(num_heads, deco_recipe()).forward(q, k, v)
     default_rows = kernel_inputs[-1][0]
     assert isinstance(default_rows, torch.Tensor) and default_rows.shape == (1024,)
@@ -1329,7 +1328,7 @@ def test_deco_prefix_mask_attends_the_prefix(
 ) -> None:
     """The tokens of a sample are its first rows and the rows after them padding: the tokens
     attend their own keys only, whatever the padding holds, and the padded rows come back zero.
-    With the standalone kernel's draw, a mask without padding gives the bits of an unmasked call."""
+    A mask without padding gives the bits of an unmasked call."""
     device = require_deco_kernels(v_dtype)
     batch_size, seq_len, num_tokens, num_heads = 2, 1024, 700, 3
     q, k, v = _random_qkv(batch_size, seq_len, num_heads, device, q_scale=4.0)
@@ -1338,6 +1337,8 @@ def test_deco_prefix_mask_attends_the_prefix(
     positions = torch.arange(seq_len, device=device).expand(batch_size, -1)
     prefix_mask = positions < num_tokens
     expected = attn.forward(q, k, v, key_padding_mask=prefix_mask)
+    rows = deco_attention.sample_rows(seq_len, device, tokens=prefix_mask, prefix=True)
+    torch.testing.assert_close(kernel_inputs[-1][0], rows)
 
     assert expected.shape == q.shape and expected.dtype == torch.bfloat16
     assert not expected[:, num_tokens:].any()
@@ -1368,11 +1369,12 @@ def test_deco_prefix_mask_attends_the_prefix(
         assert torch.equal(out[:, :num_tokens], prefix)
         assert not out[:, num_tokens:].any()
 
-    # A batch element without valid tokens comes back zero, whatever its padding holds.
+    # Standalone prepare maps its implicit draw from the padded sequence into each prefix.
     lens = torch.tensor([0, num_tokens], dtype=torch.int32, device=device)
+    mapped = deco_attention.sample_rows(seq_len, device) * lens[:, None] // seq_len
     out = _kernels(q, k, v, v_dtype, valid_seq_lens=lens)
+    assert torch.equal(out, _kernels(q, k, v, v_dtype, rows=mapped, valid_seq_lens=lens))
     assert not out[0].any()
-    assert torch.equal(out[1, :num_tokens], prefix[1])
     assert not out[1, num_tokens:].any()
 
 

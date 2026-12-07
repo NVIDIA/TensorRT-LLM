@@ -253,16 +253,11 @@ class DeCoAttention(AttentionBackend):
 
     def _untagged_rows(
         self, seq_len: int, device: torch.device, mask: torch.Tensor | None
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
-        """Return the sampled rows of an untagged sequence, one draw or one per operand. None
-        with native sampling: prepare draws its own rows and maps them into each valid prefix.
-        """
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Sample untagged rows, sharing one draw when Q and K have the same budget."""
         kernels = deco_attention
         assert kernels is not None
         config = self.quant_attention_config
-        q_rate, k_rate = config.q_sample_rate, config.k_sample_rate
-        if config.min_sample_rows is None and q_rate == k_rate == 1 / kernels.constants.SAMPLE_FRAC:
-            return None
         q_budget, k_budget, min_rows = self._sample_budgets(seq_len)
 
         def draw(rate: float) -> torch.Tensor:
@@ -277,8 +272,8 @@ class DeCoAttention(AttentionBackend):
                 prefix=mask is not None,
             )
 
-        rows = draw(q_rate)
-        return rows if q_budget == k_budget else (rows, draw(k_rate))
+        rows = draw(config.q_sample_rate)
+        return rows if q_budget == k_budget else (rows, draw(config.k_sample_rate))
 
     @torch.compiler.disable
     def _launch(
