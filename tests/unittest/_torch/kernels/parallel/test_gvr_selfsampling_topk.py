@@ -90,13 +90,7 @@ _F32, _BF16, _F16 = torch.float32, torch.bfloat16, torch.float16
 
 def _fp32_and(*cells):
     """Select every fp32 case of a test, plus the cases matching one of ``cells``."""
-
-    def select(params):
-        return params["dtype"] == _F32 or any(
-            all(params[name] == value for name, value in cell.items()) for cell in cells
-        )
-
-    return select
+    return [dict(dtype=_F32), *cells]
 
 
 PRE_MERGE_CELLS = {
