@@ -220,11 +220,13 @@ def _logic_tp2_fused_gemms(rank: int, world_size: int, *, checkpoint: str, varia
             assert all(b.attn.prims_ts_qkv is not None and b.share_nvfp4_quant for b in blocks)
             assert not any(b.attn.prims_ts_qkv is not None for b in trtllm_blocks)
             # This rank's heads: one fused GEMM against TRT-LLM's three and eager norm + RoPE.
+            # The fused block's projections read the packed buffer, so the unfused block is
+            # the reference.
             attn = block.attn
             planes = attn.prims_ts_qkv(hidden, cos, sin)
             shape = (*hidden.shape[:-1], attn.local_num_attention_heads, attn.head_dim)
-            q, k, v = (t.view(shape) for t in attn.get_qkv(hidden))
-            q, k = attn.apply_qk_norm(q, k)
+            q, k, v = (t.view(shape) for t in trtllm_block.attn.get_qkv(hidden))
+            q, k = trtllm_block.attn.apply_qk_norm(q, k)
             expected = (apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin), v)
             for plane, reference in zip(planes, expected):
                 assert_parity(

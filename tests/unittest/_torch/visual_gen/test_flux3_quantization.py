@@ -854,13 +854,17 @@ def test_nvfp4_qkv_runs_fused_on_prims_ts_and_tracks_trtllm(tmp_path, monkeypatc
     )
 
     # One fused GEMM + QK-norm + RoPE matches the three TRT-LLM GEMMs and eager norm/RoPE.
+    # Its projections read the packed buffer, so the TRT-LLM reference loads separately.
     attn, tokens = separate[0], 96
+    name = next(name for name, module in transformer.named_modules() if module is attn)
+    trtllm_attn = _trtllm_transformer(tmp_path, monkeypatch, "nvfp4").get_submodule(name)
+    assert trtllm_attn.prims_ts_qkv is None
     hidden, (cos, sin) = _block_inputs(attn, tokens)
     heads = attn.local_num_attention_heads
     with torch.inference_mode():
         fused = attn.prims_ts_qkv(hidden, cos, sin)
-        q, k, v = (t.view(1, tokens, heads, attn.head_dim) for t in attn.get_qkv(hidden))
-        q, k = attn.apply_qk_norm(q, k)
+        q, k, v = (t.view(1, tokens, heads, attn.head_dim) for t in trtllm_attn.get_qkv(hidden))
+        q, k = trtllm_attn.apply_qk_norm(q, k)
         expected = (apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin), v)
         # One sequence's RoPE table broadcasts over a batch.
         batched = attn.prims_ts_qkv(hidden.expand(2, -1, -1).contiguous(), cos, sin)
