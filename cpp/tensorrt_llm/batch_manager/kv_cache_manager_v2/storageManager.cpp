@@ -2885,7 +2885,7 @@ void StorageManager::batchedMigrate(CacheLevel dstLevel, std::vector<SharedPtr<P
             sorted.push_back(page.get());
         }
         std::sort(sorted.begin(), sorted.end());
-        KVCM2_CHECK_DEBUG_WITH_INFO(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end(),
+        TLLM_CHECK_WITH_INFO(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end(),
             "batchedMigrate: pagesAreUnique but a page is listed twice");
     }
     std::map<MigrationBatchKey, std::vector<SharedPtr<Page>>> groups;

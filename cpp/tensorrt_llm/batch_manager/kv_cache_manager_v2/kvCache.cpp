@@ -575,7 +575,7 @@ void KvCache::activate()
     KVCM2_CHECK_DEBUG_WITH_INFO(mCudaStream.has_value(), "cuda_stream must be set before activate()");
 
     mFinishEvent.reset();
-    mFinishEventStream = nullptr;
+    mFinishEventStream.reset();
 
     // Residency is a property of the life cycle: every page of a sparse buffer locks at the
     // host tier, written or not, and reaches the kernels through the per-request cache.
@@ -584,52 +584,59 @@ void KvCache::activate()
     targets.reserve(activePages.size());
 
     size_t const numActive = activePages.size();
-    auto pagesRow = [&](size_t i) -> LifeCycleBlockPages const*
+    auto pagesRow = [&](size_t i) -> LifeCycleBlockPages const&
     {
         auto const& ap = activePages[i];
-        return ap.ordinal == kBadBlockOrdinal ? &mSsmBlocks[ap.beamIdx] : &mBlocks[ap.ordinal].pages[ap.beamIdx];
+        return ap.ordinal == kBadBlockOrdinal ? mSsmBlocks[ap.beamIdx] : mBlocks[ap.ordinal].pages[ap.beamIdx];
     };
-    auto prefetchAhead = [&](size_t i)
+    auto prefetchHolder = [&](size_t idx, bool prefetchPage)
     {
-        if (i + 16 < numActive)
+        auto const& row = pagesRow(idx);
+        if (auto const* holder = std::get_if<SharedPtr<PageHolder>>(&row[activePages[idx].lcId]))
         {
-            prefetchObject(pagesRow(i + 16));
-        }
-        if (i + 12 < numActive)
-        {
-            if (auto const* row = pagesRow(i + 12))
+            if (prefetchPage)
             {
-                prefetchObject(&(*row)[activePages[i + 12].lcId]);
-            }
-        }
-        if (i + 8 < numActive)
-        {
-            if (auto const* row = pagesRow(i + 8))
-            {
-                if (auto const* holder = std::get_if<SharedPtr<PageHolder>>(&(*row)[activePages[i + 8].lcId]))
+                if (*holder)
                 {
-                    prefetchObject(holder->get());
+                    prefetchObject((*holder)->page.get(), sizeof(CommittedPage));
                 }
             }
-        }
-        if (i + 4 < numActive)
-        {
-            if (auto const* row = pagesRow(i + 4))
+            else
             {
-                if (auto const* holder = std::get_if<SharedPtr<PageHolder>>(&(*row)[activePages[i + 4].lcId]))
-                {
-                    if (*holder)
-                    {
-                        prefetchObject((*holder)->page.get(), sizeof(CommittedPage));
-                    }
-                }
+                prefetchObject(holder->get());
             }
         }
     };
+    bool const usePrefetch = numActive > 4;
+    if (usePrefetch)
+    {
+        for (size_t k = 0; k < std::min<size_t>(numActive, 16); ++k)
+        {
+            prefetchObject(&pagesRow(k));
+        }
+    }
     for (size_t i = 0; i < numActive; ++i)
     {
         auto const& ap = activePages[i];
-        prefetchAhead(i);
+        if (usePrefetch)
+        {
+            if (i + 16 < numActive)
+            {
+                prefetchObject(&pagesRow(i + 16));
+            }
+            if (i + 12 < numActive)
+            {
+                prefetchObject(&pagesRow(i + 12)[activePages[i + 12].lcId]);
+            }
+            if (i + 8 < numActive)
+            {
+                prefetchHolder(i + 8, /*prefetchPage=*/false);
+            }
+            if (i + 4 < numActive)
+            {
+                prefetchHolder(i + 4, /*prefetchPage=*/true);
+            }
+        }
         BlockPage* bp = nullptr;
         if (ap.ordinal == kBadBlockOrdinal)
         {
@@ -1627,11 +1634,15 @@ bool KvCache::_hasReuseSource(BlockPage const& page)
 
 void KvCache::_prefetchBlocksForRelease(size_t beg, size_t end) const noexcept
 {
+    if (end <= beg + 2)
+    {
+        return;
+    }
     auto const& blocks = mBlocks.raw();
     for (size_t i = beg; i < end; ++i)
     {
         prefetchObject(&blocks[i], sizeof(SeqBlock));
-        if (blocks[i].pages.stdSize() > kInlineBeams)
+        if (isExternalStorage(blocks[i].pages.raw()))
         {
             prefetchObject(blocks[i].pages.raw().data(), blocks[i].pages.stdSize() * sizeof(LifeCycleBlockPages));
         }
@@ -1640,7 +1651,7 @@ void KvCache::_prefetchBlocksForRelease(size_t beg, size_t end) const noexcept
     {
         for (auto const& row : blocks[i].pages)
         {
-            if (row.stdSize() > kInlineLifeCycles)
+            if (isExternalStorage(row.raw()))
             {
                 prefetchObject(row.raw().data(), row.stdSize() * sizeof(BlockPage));
             }
@@ -1657,6 +1668,17 @@ void KvCache::_prefetchBlocksForRelease(size_t beg, size_t end) const noexcept
                     if (auto const* lock = std::get_if<SharedPageLock>(&bp))
                     {
                         lock->prefetchForRelease(stage);
+                    }
+                    else if (auto const* holder = std::get_if<SharedPtr<PageHolder>>(&bp))
+                    {
+                        if (stage == 0)
+                        {
+                            prefetchObject(holder->get());
+                        }
+                        else if (stage == 1 && *holder)
+                        {
+                            prefetchObject((*holder)->page.get(), sizeof(CommittedPage));
+                        }
                     }
                 }
             }
@@ -2238,35 +2260,47 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
             newSlots.resize(numLc);
         }
 
-        // Wait on newly allocated slots.
-        std::vector<CUevent> newSlotEvents;
-        std::vector<std::pair<SlotId, CUevent>> newSlotRecords;
+        // Wait on newly allocated slots once here; excess scratch slots detached below
+        // are waited on separately so we never re-scan or re-wait new slot events.
         {
+            std::vector<CUevent> newSlotEvents;
             for (auto const& lcSlots : newSlots)
+            {
                 for (auto const& slot : lcSlots)
+                {
                     if (CUevent const h = slot.readyEvent.handle())
                     {
                         newSlotEvents.push_back(h);
-                        if (TLLM_UNLIKELY(gDebug))
-                        {
-                            newSlotRecords.emplace_back(slot.slotId(), h);
-                        }
                     }
-            std::sort(newSlotEvents.begin(), newSlotEvents.end());
-            newSlotEvents.erase(std::unique(newSlotEvents.begin(), newSlotEvents.end()), newSlotEvents.end());
+                }
+            }
             if (!newSlotEvents.empty())
-                streamWaitEvents(reinterpret_cast<CudaStream>(cudaStream()), newSlotEvents);
+            {
+                streamWaitEvents(reinterpret_cast<CudaStream>(cudaStream()), std::move(newSlotEvents));
+            }
         }
 
         // Combine: new slots + excess scratch detached slots.
         TypedVec<LifeCycleId, std::vector<Slot>> slots(numLc);
+        std::vector<CUevent> excessScratchEvents;
         for (LifeCycleId lc{0}; lc < numLc; ++lc)
         {
             auto& combined = slots[lc];
             combined = std::move(newSlots[lc]);
             for (auto& lock : excessScratchSlots[lc])
-                combined.push_back(lock.detachSlot());
+            {
+                auto slot = lock.detachSlot();
+                if (CUevent const h = slot.readyEvent.handle())
+                {
+                    excessScratchEvents.push_back(h);
+                }
+                combined.push_back(std::move(slot));
+            }
             excessScratchSlots[lc].clear();
+        }
+        if (!excessScratchEvents.empty())
+        {
+            streamWaitEvents(reinterpret_cast<CudaStream>(cudaStream()), std::move(excessScratchEvents));
         }
 
         // Release excess if net is negative.
@@ -2305,35 +2339,6 @@ bool KvCache::resize(std::optional<int> capacity, std::optional<int> historyLeng
                 slots[lc].pop_back();
                 mScratchSlots[lc].emplaceBack(std::move(slot), *this, lc, /*skipWait=*/true);
             }
-        }
-
-        // Wait for all slots that will back new pages. This includes detached excess scratch slots,
-        // which are not covered by the earlier wait on newly allocated slots.
-        {
-            std::vector<CUevent> readyEvents;
-            for (auto const& lcSlots : slots)
-                for (auto const& slot : lcSlots)
-                {
-                    CUevent const h = slot.readyEvent.handle();
-                    if (h != nullptr && !std::binary_search(newSlotEvents.begin(), newSlotEvents.end(), h))
-                    {
-                        readyEvents.push_back(h);
-                    }
-                }
-            if (TLLM_UNLIKELY(gDebug))
-            {
-                for (auto const& lcSlots : slots)
-                    for (auto const& slot : lcSlots)
-                        for (auto const& [id, h] : newSlotRecords)
-                            if (id == slot.slotId())
-                            {
-                                KVCM2_CHECK_DEBUG_WITH_INFO(
-                                    slot.readyEvent.handle() == nullptr || slot.readyEvent.handle() == h,
-                                    "a new slot's event changed between the two resize waits");
-                            }
-            }
-            if (!readyEvents.empty())
-                streamWaitEvents(reinterpret_cast<CudaStream>(cudaStream()), std::move(readyEvents));
         }
 
         // Scratch and stale blocks do not consume per-request KV pages, so exclude them from allocation stats.
@@ -2812,11 +2817,14 @@ TypedVec<LifeCycleId, KvCache::TakenPage> KvCache::_takeUncommittedPage(SeqBlock
 SharedPageLock KvCache::_lockCommittedPage(
     SharedPtr<CommittedPage> const& committed, BlockOrdinal ordinal, LifeCycleId lc)
 {
-    bool const ownEvent = mFinishEvent.has_value() && committed->readyEvent.handle() == mFinishEvent->handle();
-    bool const sameStream = mCudaStream.has_value() && mFinishEventStream == *mCudaStream;
+    CUevent const readyHandle = committed->readyEvent.handle();
+    bool const ownEvent = mFinishEvent.has_value() && readyHandle == mFinishEvent->handle();
+    bool const sameStream
+        = mCudaStream.has_value() && mFinishEventStream.has_value() && *mFinishEventStream == *mCudaStream;
     KVCM2_CHECK_DEBUG_WITH_INFO(
         !mFinishEvent.has_value() || ownEvent, "a page committed in this scope must carry the scope's finish event");
-    return committed->lock(*this, kDefaultBeamIndex, ordinal, lc, /*skipWait=*/ownEvent && sameStream);
+    bool const skipWait = (readyHandle == nullptr) || (ownEvent && sameStream);
+    return committed->lock(*this, kDefaultBeamIndex, ordinal, lc, skipWait);
 }
 
 void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, bool ssmFromPending)
@@ -2967,8 +2975,7 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
                         {
                             newBlock->eventSink->addStoredLifeCycle(*newBlock, lc);
                         }
-                        bp = isLocked ? BlockPage{_lockCommittedPage(committed, static_cast<BlockOrdinal>(ord), lc)}
-                                      : BlockPage{committed->hold()};
+                        bp = _lockCommittedPage(committed, static_cast<BlockOrdinal>(ord), lc);
                     }
                 }
                 else if (auto* holder = std::get_if<SharedPtr<PageHolder>>(&bp))
@@ -4079,7 +4086,7 @@ int KvCache::updateBasePageIndex(BeamIndex bi, BlockOrdinal ord, LifeCycleId lc,
     // entry point because this is the one place they all funnel through, so a page-touching
     // API added later is covered without being enumerated.
     //
-    // Gated on the package's cached gDebug rather than KVCM2_CHECK_DEBUG_WITH_INFO, whose
+    // Gated on the package's cached gDebug rather than TLLM_CHECK_DEBUG_WITH_INFO, whose
     // gate is an out-of-line call into another TU. This runs once per page per life cycle.
     if (TLLM_UNLIKELY(gDebug))
     {

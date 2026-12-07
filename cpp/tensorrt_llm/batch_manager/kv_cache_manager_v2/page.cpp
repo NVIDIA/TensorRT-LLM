@@ -492,12 +492,15 @@ void SharedPageLock::prefetchForRelease(int stage) const noexcept
     case 0: prefetchObject(ul, sizeof(UniqPageLock)); return;
     case 1:
         prefetchObject(ul->holder.get());
-        prefetchObject(ul->finishEvents.data());
+        if (isExternalStorage(ul->finishEvents))
+        {
+            prefetchObject(ul->finishEvents.data(), ul->finishEvents.size() * sizeof(CachedCudaEvent));
+        }
         return;
     case 2:
         if (ul->holder)
         {
-            prefetchObject(ul->holder->page.get(), sizeof(Page));
+            prefetchObject(ul->holder->page.get(), sizeof(CommittedPage));
         }
         for (auto const& event : ul->finishEvents)
         {

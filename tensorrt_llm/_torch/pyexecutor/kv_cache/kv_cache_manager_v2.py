@@ -1022,6 +1022,28 @@ def _donor_skipped_for_rank(mapping: Mapping) -> bool:
     return min_rank > 0 and getattr(mapping, "rank", 0) < min_rank
 
 
+def _count_unstarted_local_donors(mapping: Mapping, donation_started: bool) -> int:
+    """Count co-located ranks on this host whose remote donation has not started yet.
+
+    Only called when ``TRTLLM_REMOTE_KV_DONOR_MIN_RANK > 0``: gathers
+    ``(hostname, will_donate, donation_started)`` across all ranks after early
+    donors finish ``wait_started()`` so both donating and skipped ranks measure
+    post-donation host memory and subtract the exact unstarted local donation.
+    """
+    will_donate = not _donor_skipped_for_rank(mapping)
+    if mapping.world_size <= 1:
+        return 1 if (will_donate and not donation_started) else 0
+    import socket
+
+    hostname = socket.gethostname()
+    entries = Distributed.get(mapping).allgather((hostname, will_donate, donation_started))
+    return sum(
+        1
+        for peer_host, peer_will_donate, peer_started in entries
+        if peer_host == hostname and peer_will_donate and not peer_started
+    )
+
+
 def _disagg_prealloc_tokens() -> int:
     return _parse_nonneg_int_env("TRTLLM_KV2_DISAGG_PREALLOC_TOKENS")
 
@@ -3335,32 +3357,40 @@ class KVCacheManagerV2(BaseResourceManager):
             # ~170GiB device quota each on a 975GiB node).
             remote_config = kv_cache_config.remote_cache_config
             donation_started = remote_donor is not None
-            if donation_started:
-                # The co-located ranks started their donations as early as this one: measure with them resident.
-                remote_donor.wait_started()
+            unstarted_local_donors: Optional[int] = None
+            if remote_config is not None and remote_config.donor is not None:
+                if donation_started:
+                    # The co-located ranks started their donations as early as this one: measure with them resident.
+                    remote_donor.wait_started()
+                if _remote_donor_min_rank() > 0:
+                    # Sync after early donors finish faulting in, before measuring mem_available.
+                    unstarted_local_donors = _count_unstarted_local_donors(
+                        mapping, donation_started
+                    )
             local_ranks, mem_available, memlock_limit = get_host_memory_limits(mapping)
             # Every rank on the node also pins its host-backed sparse pools and
             # its sparse Batch's staging copy.
             offload_pinned_bytes = self._host_history_budget + self._sparse_batch_staging_bytes
             mem_available = max(0.0, mem_available - local_ranks * offload_pinned_bytes)
             memlock_limit = max(0.0, memlock_limit - offload_pinned_bytes)
-            if (
-                remote_config is not None
-                and remote_config.donor is not None
-                and not donation_started
-                and not _donor_skipped_for_rank(mapping)
-            ):
-                # Every co-located rank donates this much more, faulted in after this sizing.
-                donated = local_ranks * remote_config.donor.size
-                if donated >= mem_available:
-                    remote_init_error = ValueError(
-                        f"remote_cache_config.donor.size x {local_ranks} rank(s) leaves none of the "
-                        f"{mem_available / (1 << 30):.2f}GiB available host memory to the automatic "
-                        "host tier; set kv_cache_config.host_cache_size."
-                    )
-                    self._report_unstarted_donation(remote_init_error)
-                else:
-                    mem_available -= donated
+            if remote_config is not None and remote_config.donor is not None:
+                donors_to_subtract = (
+                    (0 if donation_started else local_ranks)
+                    if unstarted_local_donors is None
+                    else unstarted_local_donors
+                )
+                if donors_to_subtract > 0:
+                    # Every unstarted co-located donor faults in this much after this sizing.
+                    donated = donors_to_subtract * remote_config.donor.size
+                    if donated >= mem_available:
+                        remote_init_error = ValueError(
+                            f"remote_cache_config.donor.size x {donors_to_subtract} rank(s) leaves none of the "
+                            f"{mem_available / (1 << 30):.2f}GiB available host memory to the automatic "
+                            "host tier; set kv_cache_config.host_cache_size."
+                        )
+                        self._report_unstarted_donation(remote_init_error)
+                    else:
+                        mem_available -= donated
             host_quota = _compute_auto_host_tier_quota(
                 quota,
                 local_ranks,
@@ -3414,12 +3444,16 @@ class KVCacheManagerV2(BaseResourceManager):
                 f"KV cache manager v2 host cache quota set to {host_quota / (1 << 30):.2f}GiB"
             )
             if host_tier_allow_numa_fallback:
-                host_tier_numa_node = _resolve_gpu_host_numa_node()
-                if host_tier_numa_node is not None and not self.is_estimating_kv_cache:
-                    logger.info(
-                        f"KV cache manager v2 host tier: TRTLLM_KV2_HOST_NUMA_FALLBACK=1 "
-                        f"(MPOL_PREFERRED on NUMA node {host_tier_numa_node})"
+                if (
+                    kv_cache_config.host_cache_bind_to_gpu_numa_node
+                    and not self.is_estimating_kv_cache
+                ):
+                    logger.warning(
+                        "KV cache manager v2 host tier: TRTLLM_KV2_HOST_NUMA_FALLBACK=1 overrides "
+                        "host_cache_bind_to_gpu_numa_node=True (using elastic MPOL_PREFERRED "
+                        "instead of strict MPOL_BIND)"
                     )
+                host_tier_numa_node = _resolve_gpu_host_numa_node()
             elif kv_cache_config.host_cache_bind_to_gpu_numa_node:
                 host_tier_numa_node = _host_tier_numa_node(int(host_quota), mapping)
             cache_tiers.append(HostCacheTierConfig(quota=int(host_quota)))
@@ -3570,8 +3604,16 @@ class KVCacheManagerV2(BaseResourceManager):
                 raise RuntimeError("KV cache manager initialization failed on another rank")
 
         assert candidate is not None
-        if host_tier_numa_node is not None:
-            logger.info(f"KV cache manager v2 host tier bound to NUMA node {host_tier_numa_node}")
+        if host_tier_numa_node is not None and not self.is_estimating_kv_cache:
+            if host_tier_allow_numa_fallback:
+                logger.info(
+                    f"KV cache manager v2 host tier preferred (MPOL_PREFERRED, remote fallback "
+                    f"allowed) on NUMA node {host_tier_numa_node}"
+                )
+            else:
+                logger.info(
+                    f"KV cache manager v2 host tier bound to NUMA node {host_tier_numa_node}"
+                )
         if self._get_external_cache_bytes(candidate):
             config = replace(
                 config,
@@ -3692,11 +3734,13 @@ class KVCacheManagerV2(BaseResourceManager):
         self._swa_lazy_shift_cached: Optional[int] = None
         self._logical_cap: dict[int, int] = {}
         self._cpp_cap: dict[int, int] = {}
+        self._prealloc_floor_cpp: dict[int, int] = {}
         self._synced_hist_block: dict[int, int] = {}
         self._deferred_hist_len: dict[int, int] = {}
         # Opt-in disaggregated generation admission token preallocation credits.
+        self._disagg_prealloc_tokens_cached: Optional[int] = None
         self._disagg_prealloc_credit: dict[int, int] = {}
-        self._disagg_prealloc_inflight_used: dict[int, list[int]] = {}
+        self._disagg_prealloc_inflight_used: dict[int, Union[int, list[int]]] = {}
         # Defensive cap for get_num_available_tokens: when host cache is
         # enabled, clamp_max_seq_len_for_mem may return a value that spans
         # both GPU and host tiers.  Storing the explicit max_tokens (if set)
@@ -7055,14 +7099,17 @@ class KVCacheManagerV2(BaseResourceManager):
     def _round_up_lazy_cap(self, logical_cap: int) -> int:
         tpb = self.tokens_per_block
         target = ((logical_cap + tpb - 1) // tpb) * tpb
-        if target > self.max_seq_len:
-            return self.max_seq_len if logical_cap <= self.max_seq_len else logical_cap
+        max_cap = self.max_seq_len + self._kv_alloc_extra_tokens
+        if target > max_cap:
+            return max_cap if logical_cap <= max_cap else logical_cap
         return target
 
     def _can_swa_lazy_sync(self) -> bool:
         if self._swa_lazy_sync_flag is None:
             self._swa_lazy_sync_flag = (
                 os.environ.get("TRTLLM_KV2_SWA_LAZY_SYNC", "0") == "1"
+                and type(self) is KVCacheManagerV2
+                and self.kv_cache_type in (CacheTypeCpp.SELF, CacheTypeCpp.SELFKONLY)
                 and not self.is_draft
                 and not self.enable_block_reuse
                 and self._sharing is None
@@ -7082,9 +7129,24 @@ class KVCacheManagerV2(BaseResourceManager):
                 )
         return self._swa_lazy_sync_flag
 
+    def _get_disagg_prealloc_tokens(self) -> int:
+        if self._disagg_prealloc_tokens_cached is None:
+            self._disagg_prealloc_tokens_cached = _disagg_prealloc_tokens()
+        return self._disagg_prealloc_tokens_cached
+
     def _clear_deferred_tracking(self, request_id: int) -> None:
+        if (
+            not self._logical_cap
+            and not self._deferred_hist_len
+            and not self._synced_hist_block
+            and not self._disagg_prealloc_credit
+            and not self._disagg_prealloc_inflight_used
+            and not self._prealloc_floor_cpp
+        ):
+            return
         self._logical_cap.pop(request_id, None)
         self._cpp_cap.pop(request_id, None)
+        self._prealloc_floor_cpp.pop(request_id, None)
         self._deferred_hist_len.pop(request_id, None)
         self._synced_hist_block.pop(request_id, None)
         self._disagg_prealloc_credit.pop(request_id, None)
@@ -7093,6 +7155,7 @@ class KVCacheManagerV2(BaseResourceManager):
     def _flush_deferred_state(self, request_id: int, kv_cache: Optional[_KVCache]) -> None:
         lcap = self._logical_cap.pop(request_id, None)
         ccap = self._cpp_cap.pop(request_id, None)
+        self._prealloc_floor_cpp.pop(request_id, None)
         hist = self._deferred_hist_len.pop(request_id, None)
         self._synced_hist_block.pop(request_id, None)
         credit = self._disagg_prealloc_credit.pop(request_id, 0)
@@ -7106,8 +7169,11 @@ class KVCacheManagerV2(BaseResourceManager):
                 min_cap = hist if hist is not None else kv_cache.history_length
                 if trimmed >= min_cap:
                     new_cap = trimmed
-            if new_cap is not None or hist is not None:
-                kv_cache.resize(new_cap, hist)
+            if (new_cap is not None or hist is not None) and not kv_cache.resize(new_cap, hist):
+                raise RuntimeError(
+                    f"Failed to flush deferred KV cache state for request {request_id} "
+                    f"(capacity={new_cap}, history_length={hist})"
+                )
 
     def _resize_lazy_cap(self, request_id: int, kv_cache: _KVCache, target_cpp: int) -> bool:
         """Resize a lazy-tracked cache to ``target_cpp``, fusing any pending deferred history."""
@@ -7125,6 +7191,27 @@ class KVCacheManagerV2(BaseResourceManager):
         self._cpp_cap[request_id] = target_cpp
         return True
 
+    def _push_disagg_inflight(self, request_id: int, used: int) -> None:
+        prev = self._disagg_prealloc_inflight_used.get(request_id)
+        if prev is None:
+            self._disagg_prealloc_inflight_used[request_id] = used
+        elif isinstance(prev, list):
+            prev.append(used)
+        else:
+            self._disagg_prealloc_inflight_used[request_id] = [prev, used]
+
+    def _pop_disagg_inflight(self, request_id: int, *, fifo: bool) -> int:
+        val = self._disagg_prealloc_inflight_used.get(request_id)
+        if val is None:
+            return 0
+        if isinstance(val, list):
+            used = val.pop(0) if fifo else val.pop()
+            if not val:
+                del self._disagg_prealloc_inflight_used[request_id]
+            return used
+        del self._disagg_prealloc_inflight_used[request_id]
+        return val
+
     def _consume_disagg_credit(self, request_id: int, amount: int) -> tuple[int, int]:
         """Return ``(used_credit, remaining_growth)`` without mutating state yet."""
         credit = self._disagg_prealloc_credit.get(request_id, 0)
@@ -7140,11 +7227,13 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._disagg_prealloc_credit.pop(request_id, None)
         if append_step:
             if used > 0 or request_id in self._disagg_prealloc_inflight_used:
-                self._disagg_prealloc_inflight_used.setdefault(request_id, []).append(used)
+                self._push_disagg_inflight(request_id, used)
         elif used > 0:
-            used_list = self._disagg_prealloc_inflight_used.get(request_id)
-            if used_list:
-                used_list[-1] += used
+            val = self._disagg_prealloc_inflight_used.get(request_id)
+            if isinstance(val, list):
+                val[-1] += used
+            elif val is not None:
+                self._disagg_prealloc_inflight_used[request_id] = val + used
 
     def _record_gen_draft_slots(self, request_id: int, draft_slots: int) -> None:
         self._allocated_draft_lens[request_id] = draft_slots
@@ -7173,8 +7262,11 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._logical_cap[request_id] = new_logical
                 self._record_gen_draft_slots(request_id, draft_slots)
                 return True
-            if not (
-                self.enable_swa_scratch_reuse and getattr(kv_cache, "has_scratch_slots", False)
+            if (
+                not (
+                    self.enable_swa_scratch_reuse and getattr(kv_cache, "has_scratch_slots", False)
+                )
+                and getattr(kv_cache, "batch_row", None) is None
             ):
                 if not kv_cache.is_active:
                     if not kv_cache.resume(self._stream.cuda_stream):
@@ -7188,6 +7280,8 @@ class KVCacheManagerV2(BaseResourceManager):
                     if credit > 0:
                         self._disagg_prealloc_credit[request_id] = credit
                     return False
+                if credit > 0 and new_logical <= pre_capacity:
+                    self._prealloc_floor_cpp[request_id] = pre_capacity
                 self._logical_cap[request_id] = new_logical
                 self._cpp_cap[request_id] = target_cpp
                 self._record_gen_draft_slots(request_id, draft_slots)
@@ -7219,12 +7313,30 @@ class KVCacheManagerV2(BaseResourceManager):
         is_helix_req = self._has_cp_helix and not req.is_dummy_request
         if is_helix_req:
             self._set_helix_rank_fields(req)
+        growth = 1 + draft_slots
+        if self._disagg_prealloc_credit:
+            credit = self._disagg_prealloc_credit.get(request_id, 0)
+            if credit >= growth:
+                rem = credit - growth
+                if rem > 0:
+                    self._disagg_prealloc_credit[request_id] = rem
+                else:
+                    del self._disagg_prealloc_credit[request_id]
+                self._push_disagg_inflight(request_id, growth)
+                if is_helix_req:
+                    req.py_helix_decode_group_index += 1
+                self._record_gen_draft_slots(request_id, draft_slots)
+                return True
+            used = credit
+            delta = growth - used
+        else:
+            used, delta = 0, growth
         pre_capacity = kv_cache.capacity
-        used, delta = self._consume_disagg_credit(request_id, 1 + draft_slots)
         new_capacity = pre_capacity + delta
         if delta > 0 and not kv_cache.resize(new_capacity):
             return False
-        self._commit_disagg_credit_usage(request_id, used, append_step=True)
+        if used > 0 or self._disagg_prealloc_inflight_used:
+            self._commit_disagg_credit_usage(request_id, used, append_step=True)
         self._fill_fresh_kv_pages(request_id)
         self._log_window_crossing(req, kv_cache, pre_capacity, new_capacity, "generation")
         if is_helix_req:
@@ -7260,11 +7372,8 @@ class KVCacheManagerV2(BaseResourceManager):
         assert retained_slots == draft_slots
         if not inflight:
             del self._inflight_draft_lens[request_id]
-        used_list = self._disagg_prealloc_inflight_used.get(request_id)
-        if used_list:
-            used_list.pop()
-            if not used_list:
-                del self._disagg_prealloc_inflight_used[request_id]
+        if self._disagg_prealloc_inflight_used:
+            self._pop_disagg_inflight(request_id, fifo=False)
 
     def revert_allocate_generation(self, req: LlmRequest) -> None:
         """Undo the capacity growth from try_allocate_generation.
@@ -7301,7 +7410,10 @@ class KVCacheManagerV2(BaseResourceManager):
             if reverted_logical < 0:
                 return
             self._logical_cap[request_id] = reverted_logical
-            target_cpp = max(kv_cache.history_length, self._round_up_lazy_cap(reverted_logical))
+            floor_cpp = self._prealloc_floor_cpp.get(request_id, 0)
+            target_cpp = max(
+                kv_cache.history_length, floor_cpp, self._round_up_lazy_cap(reverted_logical)
+            )
             if target_cpp < self._cpp_cap[request_id]:
                 if not kv_cache.resize(target_cpp):
                     raise RuntimeError(
@@ -7309,10 +7421,11 @@ class KVCacheManagerV2(BaseResourceManager):
                     )
                 self._cpp_cap[request_id] = target_cpp
         else:
-            used_list = self._disagg_prealloc_inflight_used.get(request_id)
-            used = used_list.pop() if used_list else 0
-            if used_list is not None and not used_list:
-                del self._disagg_prealloc_inflight_used[request_id]
+            used = (
+                self._pop_disagg_inflight(request_id, fifo=False)
+                if self._disagg_prealloc_inflight_used
+                else 0
+            )
             if used > 0:
                 self._disagg_prealloc_credit[request_id] = (
                     self._disagg_prealloc_credit.get(request_id, 0) + used
@@ -7396,6 +7509,8 @@ class KVCacheManagerV2(BaseResourceManager):
         else:
             pre_cap = req.py_ctx_pre_resize_cap
             req.py_ctx_pre_resize_cap = None
+            self._disagg_prealloc_credit.pop(req.py_request_id, None)
+            self._disagg_prealloc_inflight_used.pop(req.py_request_id, None)
         kv_cache = self.kv_cache_map.get(req.py_request_id)
         if pre_cap is None or kv_cache is None or not kv_cache.is_active:
             return
@@ -8078,7 +8193,7 @@ class KVCacheManagerV2(BaseResourceManager):
         target = base_target
         prealloc_added = 0
         if not self.is_draft and not self.enable_block_reuse and not self._has_cp_helix:
-            extra_tokens = _disagg_prealloc_tokens()
+            extra_tokens = self._get_disagg_prealloc_tokens()
             if extra_tokens > 0:
                 max_cap = self.max_seq_len + self._kv_alloc_extra_tokens
                 target = min(max_cap, base_target + extra_tokens)
@@ -8133,7 +8248,11 @@ class KVCacheManagerV2(BaseResourceManager):
         kv_cache = self.kv_cache_map.get(req.py_request_id)
         if kv_cache is None:
             return None
-        return self._deferred_hist_len.get(req.py_request_id, kv_cache.history_length)
+        if self._deferred_hist_len:
+            deferred = self._deferred_hist_len.get(req.py_request_id)
+            if deferred is not None:
+                return deferred
+        return kv_cache.history_length
 
     def extend_capacity_for_tokens(self, request: LlmRequest) -> None:
         """Extend KV cache capacity for the CUDA-graph padding delta.
@@ -8166,7 +8285,10 @@ class KVCacheManagerV2(BaseResourceManager):
                     )
             self._logical_cap[request_id] = new_logical
         else:
-            used, rem_delta = self._consume_disagg_credit(request_id, delta)
+            if self._disagg_prealloc_credit:
+                used, rem_delta = self._consume_disagg_credit(request_id, delta)
+            else:
+                used, rem_delta = 0, delta
             if rem_delta > 0:
                 new_capacity = kv_cache.capacity + rem_delta
                 if not kv_cache.resize(new_capacity):
@@ -8174,7 +8296,8 @@ class KVCacheManagerV2(BaseResourceManager):
                         f"Failed to extend capacity of KV cache for request "
                         f"{request_id} by {delta} tokens (target capacity {new_capacity})"
                     )
-            self._commit_disagg_credit_usage(request_id, used, append_step=False)
+            if used > 0:
+                self._commit_disagg_credit_usage(request_id, used, append_step=False)
         self._allocated_draft_lens[request_id] = current_draft_len
         # The padding widens the newest in-flight allocation.
         inflight = self._inflight_draft_lens.get(request_id)
@@ -8401,7 +8524,8 @@ class KVCacheManagerV2(BaseResourceManager):
         kv_cache = self.kv_cache_map.get(request.py_request_id)
         if kv_cache is None:
             return [[] for _ in range(len(self._layer_ids_by_group))]
-        history_length = kv_cache.history_length
+        history_length = self.get_history_length(request)
+        assert history_length is not None
         by_group: List[List[int]] = []
         for layer_group_id in range(len(self._layer_ids_by_group)):
             indices = list(kv_cache.get_aggregated_page_indices(layer_group_id, valid_only=False))
@@ -11061,6 +11185,13 @@ class KVCacheManagerV2(BaseResourceManager):
             kv_cache.close()
         self.kv_cache_map.clear()
         self._retained_generation_allocations.clear()
+        self._logical_cap.clear()
+        self._cpp_cap.clear()
+        self._prealloc_floor_cpp.clear()
+        self._synced_hist_block.clear()
+        self._deferred_hist_len.clear()
+        self._disagg_prealloc_credit.clear()
+        self._disagg_prealloc_inflight_used.clear()
         self._disagg_receive_ready.clear()
         self._on_allocation_stream.clear()
         self._allocation_ready.clear()
@@ -11653,18 +11784,20 @@ class KVCacheManagerV2(BaseResourceManager):
             step_draft_slots = inflight.pop(0) if inflight else None
             if inflight is not None and not inflight:
                 del self._inflight_draft_lens[rid]
-            used_list = self._disagg_prealloc_inflight_used.get(rid)
-            if used_list:
-                used_list.pop(0)
-                if not used_list:
-                    del self._disagg_prealloc_inflight_used[rid]
+            step_prealloc_used = (
+                self._pop_disagg_inflight(rid, fifo=True)
+                if self._disagg_prealloc_inflight_used
+                else 0
+            )
             in_lazy = swa_lazy and rid in self._logical_cap
             # In the overlap scheduler, the scheduler for iteration N+1
             # may suspend a gen request's KV cache (via self-eviction or
             # victim eviction) while iteration N's update_resources still
             # needs to process it. Skip suspended caches — the request
             # will be resumed by the scheduler on the next iteration.
-            if not in_lazy and not kv_cache.is_active:
+            if not kv_cache.is_active:
+                if in_lazy:
+                    self._clear_deferred_tracking(rid)
                 continue
             accepted_draft_len = req.py_num_accepted_draft_tokens
             runtime_draft_len = req.py_rewind_len + accepted_draft_len
@@ -11691,18 +11824,25 @@ class KVCacheManagerV2(BaseResourceManager):
                 LlmRequestState.CONTEXT_INIT,
             )
             history_length = self._generation_history_length(req)
+            if in_lazy and history_length is None:
+                self._flush_deferred_state(rid, kv_cache)
+                in_lazy = False
             if in_lazy and history_length is not None:
                 new_logical = self._logical_cap[rid] - rewind_len
                 self._logical_cap[rid] = new_logical
                 if not is_terminal_or_ctx:
                     cur_cpp = self._cpp_cap[rid]
-                    needed_cpp = max(history_length, self._round_up_lazy_cap(new_logical))
-                    if (
-                        self._keep_growth_block
-                        and needed_cpp < cur_cpp
-                        and new_logical + 1 + allocated_draft_slots > needed_cpp
-                    ):
-                        needed_cpp = cur_cpp
+                    floor_cpp = self._prealloc_floor_cpp.get(rid, 0)
+                    if floor_cpp > 0 and new_logical >= floor_cpp:
+                        self._prealloc_floor_cpp.pop(rid, None)
+                        floor_cpp = 0
+                    needed_cpp = max(
+                        history_length, floor_cpp, self._round_up_lazy_cap(new_logical)
+                    )
+                    if self._keep_growth_block and needed_cpp < cur_cpp:
+                        next_draft = self._allocated_draft_lens.get(rid, allocated_draft_slots)
+                        if new_logical + 1 + next_draft > needed_cpp:
+                            needed_cpp = min(cur_cpp, needed_cpp + self.tokens_per_block)
                     cur_blk = self._swa_hist_block(history_length, swa_shift)
                     need_cap_shrink = needed_cpp < cur_cpp
                     need_hist_sync = self._synced_hist_block.get(rid) != cur_blk
@@ -11724,17 +11864,27 @@ class KVCacheManagerV2(BaseResourceManager):
                     continue
                 self._logical_cap.pop(rid, None)
                 self._cpp_cap.pop(rid, None)
-                ctx_cap = new_logical if req.state == LlmRequestState.CONTEXT_INIT else None
-                if not kv_cache.resize(ctx_cap, history_length):
+                self._prealloc_floor_cpp.pop(rid, None)
+                self._deferred_hist_len.pop(rid, None)
+                if req.state == LlmRequestState.GENERATION_COMPLETE:
+                    self._synced_hist_block.pop(rid, None)
+                else:
+                    self._synced_hist_block[rid] = self._swa_hist_block(history_length, swa_shift)
+                if not kv_cache.resize(None, history_length):
                     raise ValueError(
                         f"Failed to resize KV cache for request {rid} "
-                        f"to capacity {ctx_cap} and history length {history_length}"
+                        f"to capacity None and history length {history_length}"
                     )
-                self._synced_hist_block[rid] = self._swa_hist_block(history_length, swa_shift)
-                self._deferred_hist_len.pop(rid, None)
                 self._allocated_draft_lens.pop(rid, None)
                 continue
             if is_terminal_or_ctx:
+                new_capacity = None
+            elif rewind_len > 0 and (rid in self._disagg_prealloc_credit or step_prealloc_used > 0):
+                # Return speculative rewind slots back into the prealloc credit pool
+                # instead of shrinking away preallocated blocks on every step.
+                self._disagg_prealloc_credit[rid] = (
+                    self._disagg_prealloc_credit.get(rid, 0) + rewind_len
+                )
                 new_capacity = None
             elif self._keep_growth_block and not self.kv_compression_manages_history:
                 new_capacity = self._kept_generation_update(

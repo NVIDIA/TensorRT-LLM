@@ -645,7 +645,7 @@ public:
             [this]()
             {
                 mFinishEvent.reset();
-                mFinishEventStream = nullptr;
+                mFinishEventStream.reset();
             });
     }
 
@@ -958,7 +958,7 @@ private:
     bool mEnableRequestStats = false;
     int mNumCommittedBlocks;
     std::optional<CachedCudaEvent> mFinishEvent;
-    CUstream mFinishEventStream{nullptr};
+    std::optional<CUstream> mFinishEventStream;
     int mTokensPerBlock;
     Average mAvgHistoryLength;
     Average mAvgCapacity;

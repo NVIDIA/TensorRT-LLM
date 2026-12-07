@@ -100,6 +100,13 @@ __global__ void batchedCopy(std::array<MMTask, N> const __grid_constant__ tasks,
     }
 }
 
+common::CUDADriverWrapper* cachedDriverWrapper()
+{
+    static auto const* const driverHolder
+        = new std::shared_ptr<common::CUDADriverWrapper>(common::CUDADriverWrapper::getInstance());
+    return driverHolder->get();
+}
+
 template <uint32_t N>
 CUresult launchBatchedCopyImpl(
     bool lowBandwidth, MMTask const* tasks, uint32_t nbTasks, uint32_t nbBytes, cudaStream_t stream)
@@ -127,9 +134,7 @@ CUresult launchBatchedCopyImpl(
         TLLM_CUDA_CHECK(cudaGetKernel(&kernel, reinterpret_cast<void const*>(&batchedCopy<N>)));
         return kernel;
     }();
-    static common::CUDADriverWrapper* const driver
-        = (new std::shared_ptr<common::CUDADriverWrapper>(common::CUDADriverWrapper::getInstance()))->get();
-    return driver->cuLaunchKernel(reinterpret_cast<CUfunction>(kernel), nbSplits, nbTasks,
+    return cachedDriverWrapper()->cuLaunchKernel(reinterpret_cast<CUfunction>(kernel), nbSplits, nbTasks,
         1,             // gridDimX, gridDimY, gridDimZ
         ctaSize, 1, 1, // blockDimX, blockDimY, blockDimZ
         0,             // sharedMemBytes

@@ -561,4 +561,41 @@ TEST(HostMemNumaPolicyFallbackTest, SelectsPreferredOrBindWithTargetNodeMask)
     EXPECT_EQ(fakeMbindState().lastMaskWord, 1UL << 3);
 }
 
+TEST(HostMemNumaPolicyFallbackTest, RejectsOutOfRangeNodeAndHandlesMissingTopology)
+{
+    // node > maxNode must never invoke mbind and must fall back in preferred mode / throw in strict mode.
+    fakeMbindState() = FakeMbindState{.returnErrno = 0};
+    EXPECT_EQ(detail::bindRangeToNumaNode(/*addr=*/0x1000, /*size=*/4096, /*numaNode=*/999,
+                  /*allowRemoteFallback=*/true, /*gpuNode=*/-1, /*hasMultipleNumaNodes=*/true,
+                  /*libnumaAvailable=*/true, /*maxNode=*/3, &fakeMbind),
+        detail::NumaPolicyOutcome::kFallbackFirstTouch);
+    EXPECT_EQ(fakeMbindState().calls, 0);
+
+    EXPECT_THROW(detail::bindRangeToNumaNode(/*addr=*/0x1000, /*size=*/4096, /*numaNode=*/999,
+                     /*allowRemoteFallback=*/false, /*gpuNode=*/0, /*hasMultipleNumaNodes=*/true,
+                     /*libnumaAvailable=*/true, /*maxNode=*/3, &fakeMbind),
+        LogicError);
+    EXPECT_EQ(fakeMbindState().calls, 0);
+
+    // gpuNode < 0 without explicit numaNode: strict throws, preferred skips.
+    EXPECT_THROW(detail::bindRangeToNumaNode(/*addr=*/0x1000, /*size=*/4096, /*numaNode=*/std::nullopt,
+                     /*allowRemoteFallback=*/false, /*gpuNode=*/-1, /*hasMultipleNumaNodes=*/true,
+                     /*libnumaAvailable=*/true, /*maxNode=*/3, &fakeMbind),
+        LogicError);
+    EXPECT_EQ(detail::bindRangeToNumaNode(/*addr=*/0x1000, /*size=*/4096, /*numaNode=*/std::nullopt,
+                  /*allowRemoteFallback=*/true, /*gpuNode=*/-1, /*hasMultipleNumaNodes=*/true,
+                  /*libnumaAvailable=*/true, /*maxNode=*/3, &fakeMbind),
+        detail::NumaPolicyOutcome::kSkipped);
+
+    // Single-node host or maxNode < 1 skips regardless of strictness or libnuma availability.
+    EXPECT_EQ(detail::bindRangeToNumaNode(/*addr=*/0x1000, /*size=*/4096, /*numaNode=*/std::nullopt,
+                  /*allowRemoteFallback=*/false, /*gpuNode=*/0, /*hasMultipleNumaNodes=*/false,
+                  /*libnumaAvailable=*/false, /*maxNode=*/-1, &fakeMbind),
+        detail::NumaPolicyOutcome::kSkipped);
+    EXPECT_EQ(detail::bindRangeToNumaNode(/*addr=*/0x1000, /*size=*/4096, /*numaNode=*/0,
+                  /*allowRemoteFallback=*/true, /*gpuNode=*/0, /*hasMultipleNumaNodes=*/true,
+                  /*libnumaAvailable=*/true, /*maxNode=*/0, &fakeMbind),
+        detail::NumaPolicyOutcome::kSkipped);
+}
+
 } // namespace

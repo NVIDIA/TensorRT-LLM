@@ -19,17 +19,17 @@
 
 #include "tensorrt_llm/common/assert.h"
 
-namespace tensorrt_llm::batch_manager::kv_cache_manager_v2::detail
+namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
-//! Cached value of TLLM_DEBUG_MODE read once at library load to avoid out-of-line
-//! DebugConfig::isCheckDebugEnabled() calls on hot per-page and per-index paths.
-inline bool const kCheckDebugEnabled = ::tensorrt_llm::DebugConfig::isCheckDebugEnabled();
-} // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2::detail
+//! Cached value of TLLM_DEBUG_MODE (defined in common.cpp) read once at library load
+//! to avoid out-of-line DebugConfig::isCheckDebugEnabled() calls on hot paths.
+extern bool const gDebug;
+} // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 
 #define KVCM2_CHECK_DEBUG(val)                                                                                         \
     do                                                                                                                 \
     {                                                                                                                  \
-        if (TLLM_UNLIKELY(::tensorrt_llm::batch_manager::kv_cache_manager_v2::detail::kCheckDebugEnabled))             \
+        if (TLLM_UNLIKELY(::tensorrt_llm::batch_manager::kv_cache_manager_v2::gDebug))                                 \
         {                                                                                                              \
             TLLM_LIKELY(static_cast<bool>(val))                                                                        \
             ? ((void) 0) : tensorrt_llm::common::throwRuntimeError(__FILE__, __LINE__, #val);                          \
@@ -39,7 +39,7 @@ inline bool const kCheckDebugEnabled = ::tensorrt_llm::DebugConfig::isCheckDebug
 #define KVCM2_CHECK_DEBUG_WITH_INFO(val, info, ...)                                                                    \
     do                                                                                                                 \
     {                                                                                                                  \
-        if (TLLM_UNLIKELY(::tensorrt_llm::batch_manager::kv_cache_manager_v2::detail::kCheckDebugEnabled))             \
+        if (TLLM_UNLIKELY(::tensorrt_llm::batch_manager::kv_cache_manager_v2::gDebug))                                 \
         {                                                                                                              \
             TLLM_LIKELY(static_cast<bool>(val))                                                                        \
             ? ((void) 0)                                                                                               \
