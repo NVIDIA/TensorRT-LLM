@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -103,7 +104,12 @@ def load_timeline_events(path: str) -> list[dict[str, Any]]:
 
 
 def _pos_ms(value: Any) -> int | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and int(value) > 0:
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and int(value) > 0
+    ):
         return int(value)
     return None
 

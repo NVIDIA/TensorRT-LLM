@@ -92,10 +92,10 @@ _emit_install_phase_event() {
     if [ "${SLURM_PROCID:-0}" -ne 0 ] || [ -z "${jobWorkspace:-}" ]; then
         return 0
     fi
-    local start_ms="$1" end_ms="$2" fat_hit="$3" mamba_build="$4"
+    local start_ms="$1" end_ms="$2" fat_hit="$3"
     mkdir -p "$jobWorkspace" 2>/dev/null || true
-    printf '{"v":1,"layer":"L3","kind":"phase","phase_id":"container_install","start_ms":%s,"end_ms":%s,"meta":{"fat_sqsh_hit":%s,"mamba_build":%s}}\n' \
-        "$start_ms" "$end_ms" "$fat_hit" "$mamba_build" \
+    printf '{"v":1,"layer":"L3","kind":"phase","phase_id":"container_install","start_ms":%s,"end_ms":%s,"meta":{"fat_sqsh_hit":%s}}\n' \
+        "$start_ms" "$end_ms" "$fat_hit" \
         >> "$jobWorkspace/phase_timeline.jsonl" 2>/dev/null || true
 }
 
@@ -117,10 +117,9 @@ slurm_install_setup() {
     lock_file="install_lock_job_${SLURM_JOB_ID:-local}_node_${SLURM_NODEID:-0}.lock"
 
     if [ $SLURM_LOCALID -eq 0 ]; then
-        local _install_start_ms _fat_sqsh_hit _mamba_build
+        local _install_start_ms _fat_sqsh_hit
         _install_start_ms=$(_phase_now_ms)
         _fat_sqsh_hit=false
-        _mamba_build=false
         # Authenticate github.com traffic. GITHUB_CLONE_TOKEN is exported by the sbatch launch script
         set +x
         if [ -n "${GITHUB_CLONE_TOKEN:-}" ]; then
@@ -143,13 +142,6 @@ slurm_install_setup() {
             resourcePathNode=/tmp
             download_cpp_tests
             remove_artifactory_netrc
-            # mamba-ssm and causal-conv1d are compiled here rather than baked into the fat
-            # sqsh, as on the agent path in L0_Test.groovy: only Ray jobs pay for the build,
-            # and other stages keep the same environment as the non-fat path.
-            if [[ $pytestCommand == *--run-ray* ]]; then
-                _mamba_build=true
-                retry_command --timeout 2700 bash "$resourcePathNode/TensorRT-LLM/src/jenkins/scripts/install_mamba.sh"
-            fi
         else
             cd "$resourcePathNode"
             archive_path="$resourcePathNode/$tarName"
@@ -182,10 +174,6 @@ slurm_install_setup() {
             llmSrcNode=$resourcePathNode/TensorRT-LLM/src
             retry_command --timeout 2700 bash -c "cd $llmSrcNode && pip3 install --retries 10 -r requirements-dev.txt"
             retry_command --timeout 2700 bash -c "cd $llmSrcNode && pip3 install --retries 10 -r requirements-grpc-smg.txt"
-            if [[ $pytestCommand == *--run-ray* ]]; then
-                _mamba_build=true
-                retry_command --timeout 2700 bash "$llmSrcNode/jenkins/scripts/install_mamba.sh"
-            fi
             retry_command --timeout 2700 bash -c "cd $resourcePathNode && pip3 install --retries 10 --force-reinstall --no-deps TensorRT-LLM/tensorrt_llm-*.whl"
         fi
         llmSrcNode=$resourcePathNode/TensorRT-LLM/src
@@ -198,7 +186,7 @@ slurm_install_setup() {
         echo "HOST_NODE_NAME = $hostNodeName ; GPU_UUIDS = $gpuUuids ; STAGE_NAME = $stageName"
         echo "(Writing install lock) Current directory: $(pwd)"
         touch "$lock_file"
-        _emit_install_phase_event "$_install_start_ms" "$(_phase_now_ms)" "$_fat_sqsh_hit" "$_mamba_build"
+        _emit_install_phase_event "$_install_start_ms" "$(_phase_now_ms)" "$_fat_sqsh_hit"
     else
         echo "(Waiting for install lock) Current directory: $(pwd)"
         while [ ! -f "$lock_file" ]; do
