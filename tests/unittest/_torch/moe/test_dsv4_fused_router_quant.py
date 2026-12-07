@@ -801,7 +801,8 @@ def test_fused_router_quant_fail_closed_fallback(monkeypatch: pytest.MonkeyPatch
             live_row_word=torch.ones(1, dtype=torch.int32, device="cuda"),
         )
 
-    # Resident cluster query honors sm_reserve() and fails closed on capture miss.
+    # Resident cluster query honors sm_reserve() even during capture once base occupancy is cached,
+    # and fails closed on a cold capture miss.
     from tensorrt_llm._torch.cute_dsl_utils import set_sm_reserve, sm_reserve
 
     base_clusters = frq._max_clusters_for_device(x_lg.device)
@@ -809,11 +810,14 @@ def test_fused_router_quant_fail_closed_fallback(monkeypatch: pytest.MonkeyPatch
     prev_reserve = sm_reserve()
     try:
         set_sm_reserve(8)
-        reserved_clusters = frq._max_clusters_for_device(x_lg.device)
-        assert 0 < reserved_clusters < base_clusters
+        with monkeypatch.context() as mp:
+            mp.setattr(frq, "_is_stream_capturing", lambda _dev=None: True)
+            reserved_clusters = frq._max_clusters_for_device(x_lg.device)
+            assert 0 < reserved_clusters < base_clusters
     finally:
         set_sm_reserve(prev_reserve)
     with monkeypatch.context() as mp:
+        mp.setattr(frq, "_BASE_CLUSTERS_CACHE", {})
         mp.setattr(frq, "_MAX_CLUSTERS_CACHE", {})
         mp.setattr(frq, "_is_stream_capturing", lambda _dev=None: True)
         assert frq._max_clusters_for_device(x_lg.device) == 0
@@ -842,20 +846,41 @@ def test_fused_router_quant_fail_closed_fallback(monkeypatch: pytest.MonkeyPatch
     for g, w in zip(got_fb[:4], want_fb[:4]):
         torch.testing.assert_close(g, w, atol=0, rtol=0)
 
-    # 6. Uncompiled V4 specialization during CUDA Graph capture fails closed to fallback.
+    # 6. Capture-time V4 miss after V4-only eager warmup falls back without compiling in capture.
+    from tensorrt_llm._torch.moe import live_rows
+
     monkeypatch.undo()
+    rq._compile.cache_clear()
     monkeypatch.setattr(frq, "_V4_COMPILED_CACHE", {})
-    # Pre-warm fallback kernel for this shape outside capture.
+    cap_bucket = m + 256
+    cap_staged = (
+        torch.empty((cap_bucket, TOP_K), dtype=torch.int64, device="cuda"),
+        torch.empty((cap_bucket, TOP_K), dtype=torch.float32, device="cuda"),
+        torch.empty((cap_bucket, HIDDEN_SIZE // 2), dtype=torch.uint8, device="cuda"),
+        torch.empty((cap_bucket, HIDDEN_SIZE // 16), dtype=torch.uint8, device="cuda"),
+    )
+    cap_fp8 = torch.empty((m, HIDDEN_SIZE), dtype=torch.uint8, device="cuda")
+    cap_sf8 = torch.empty(
+        (((m + 127) // 128) * 128 * (HIDDEN_SIZE // 32),), dtype=torch.uint8, device="cuda"
+    )
+    cap_word = torch.tensor([live_rows.encode(2, 4)], dtype=torch.int32, device="cuda")
+    # Warm ONLY through V4 eagerly (no prior stock call for mxfp8=True, drop_rows=True).
     dsv4_route_nvfp4_quant(
-        _stock_logits(x_lg, weight_lg),
+        frq.DeferredRouterGemm(x_lg, weight_lg),
         bias_lg,
         x_lg,
         gs_lg,
         TOP_K,
         ROUTED_SCALING_FACTOR,
         torch.float32,
+        staged=cap_staged,
+        mxfp8=(cap_fp8, cap_sf8),
+        live_row_word=cap_word,
     )
     torch.cuda.synchronize()
+    # Force a V4 cache miss inside CUDA Graph capture; fallback must hit rq._compile's cache.
+    monkeypatch.setattr(frq, "_V4_COMPILED_CACHE", {})
+    misses_before = rq._compile.cache_info().misses
     cap_graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(cap_graph):
         got_cap = dsv4_route_nvfp4_quant(
@@ -866,12 +891,75 @@ def test_fused_router_quant_fail_closed_fallback(monkeypatch: pytest.MonkeyPatch
             TOP_K,
             ROUTED_SCALING_FACTOR,
             torch.float32,
+            staged=cap_staged,
+            mxfp8=(cap_fp8, cap_sf8),
+            live_row_word=cap_word,
         )
+    assert rq._compile.cache_info().misses == misses_before
+    assert len(frq._V4_COMPILED_CACHE) == 0
     cap_graph.replay()
     torch.cuda.synchronize()
-    assert len(frq._V4_COMPILED_CACHE) == 0
-    for g, w in zip(got_cap[:4], want_fb[:4]):
+    ref_staged = tuple(torch.empty_like(t) for t in cap_staged)
+    ref_fp8, ref_sf8 = torch.empty_like(cap_fp8), torch.empty_like(cap_sf8)
+    want_cap = dsv4_route_nvfp4_quant(
+        _stock_logits(x_lg, weight_lg),
+        bias_lg,
+        x_lg,
+        gs_lg,
+        TOP_K,
+        ROUTED_SCALING_FACTOR,
+        torch.float32,
+        staged=ref_staged,
+        mxfp8=(ref_fp8, ref_sf8),
+        live_row_word=cap_word,
+    )
+    for g, w in zip(got_cap[:4], want_cap[:4]):
         torch.testing.assert_close(g, w, atol=0, rtol=0)
+    torch.testing.assert_close(cap_staged[0], ref_staged[0], atol=0, rtol=0)
+    torch.testing.assert_close(cap_fp8, ref_fp8, atol=0, rtol=0)
+    torch.testing.assert_close(cap_sf8, ref_sf8, atol=0, rtol=0)
+
+    # 7. prewarm() compiles V4 and caches device occupancy ahead of a cold CUDA Graph capture.
+    with monkeypatch.context() as mp:
+        mp.setattr(frq, "_V4_COMPILED_CACHE", {})
+        mp.setattr(frq, "_BASE_CLUSTERS_CACHE", {})
+        mp.setattr(frq, "_MAX_CLUSTERS_CACHE", {})
+        assert frq.prewarm(
+            top_k=TOP_K,
+            routed_scaling_factor=ROUTED_SCALING_FACTOR,
+            with_mxfp8=True,
+            staged=True,
+            staged_i64=True,
+            has_drop_rows=True,
+            use_pdl=bool(rq.TRTLLM_ENABLE_PDL),
+            device=x_lg.device,
+        )
+        v4_calls: list[bool] = []
+        orig_fused = frq.fused_router_gemm_quant_route
+
+        def _spy_prewarm(*args, **kwargs):
+            ran = orig_fused(*args, **kwargs)
+            v4_calls.append(ran)
+            return ran
+
+        mp.setattr(frq, "fused_router_gemm_quant_route", _spy_prewarm)
+        pw_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(pw_graph):
+            dsv4_route_nvfp4_quant(
+                frq.DeferredRouterGemm(x_lg, weight_lg),
+                bias_lg,
+                x_lg,
+                gs_lg,
+                TOP_K,
+                ROUTED_SCALING_FACTOR,
+                torch.float32,
+                staged=cap_staged,
+                mxfp8=(cap_fp8, cap_sf8),
+                live_row_word=cap_word,
+            )
+        assert v4_calls == [True]
+        pw_graph.replay()
+        torch.cuda.synchronize()
 
 
 @torch.inference_mode()
@@ -974,3 +1062,146 @@ def test_deepseek_v4_gate_defers_to_fused_router_quant(monkeypatch: pytest.Monke
     assert (got_ids_zero >= 0).all()
     assert (staged_ids == -1).all()
     assert (got_w_zero == 0.0).all()
+
+
+@torch.inference_mode()
+def test_stock_route_quant_cuda_graph_replay_pdl_live_row_word(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Chained PDL CUDA Graph replay on M < 8192 dsv4_route_nvfp4_quant with RouterLogitPartials,
+    staged + MXFP8, and cuStreamWriteValue32 live_row_word mutations across replays."""
+    from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
+    from tensorrt_llm._torch.moe import live_rows
+
+    monkeypatch.setattr(rq, "TRTLLM_ENABLE_PDL", True)
+    num_tokens, bucket_rows = 512, 640
+    x_a, weight, bias, global_scale = _make_inputs(num_tokens, seed=61)
+    x_b, _, bias_b, _ = _make_inputs(num_tokens, seed=62)
+    gen = torch.Generator(device="cuda").manual_seed(63)
+    parts_a = torch.randn(
+        2, num_tokens, NUM_EXPERTS, dtype=torch.float32, device="cuda", generator=gen
+    )
+    parts_b = torch.randn(
+        2, num_tokens, NUM_EXPERTS, dtype=torch.float32, device="cuda", generator=gen
+    )
+    downstream_logits = _stock_logits(x_a[:64].contiguous(), weight)
+
+    x_buf = x_a.clone()
+    bias_buf = bias.clone()
+    parts_buf = parts_a.clone()
+    staged = (
+        torch.empty((bucket_rows, TOP_K), dtype=torch.int64, device="cuda"),
+        torch.empty((bucket_rows, TOP_K), dtype=torch.float32, device="cuda"),
+        torch.empty((bucket_rows, HIDDEN_SIZE // 2), dtype=torch.uint8, device="cuda"),
+        torch.empty((bucket_rows, HIDDEN_SIZE // 16), dtype=torch.uint8, device="cuda"),
+    )
+    x_fp8 = torch.empty((num_tokens, HIDDEN_SIZE), dtype=torch.uint8, device="cuda")
+    x_sf8 = torch.empty(
+        (((num_tokens + 127) // 128) * 128 * (HIDDEN_SIZE // 32),), dtype=torch.uint8, device="cuda"
+    )
+    live_word = live_rows.LiveRowWord()
+    word_tensor = live_word.tensor(x_buf.device)
+
+    # Warm up both PDL kernels eagerly before capture.
+    dsv4_route_nvfp4_quant(
+        RouterLogitPartials(parts_buf),
+        bias_buf,
+        x_buf,
+        global_scale,
+        TOP_K,
+        ROUTED_SCALING_FACTOR,
+        torch.float32,
+        staged=staged,
+        mxfp8=(x_fp8, x_sf8),
+        live_row_word=word_tensor,
+    )
+    dsv4_route(
+        downstream_logits, bias_buf, TOP_K, ROUTED_SCALING_FACTOR, torch.float32, HIDDEN_SIZE
+    )
+    torch.cuda.synchronize()
+
+    captured_compile_flags: list[tuple[bool, bool, int]] = []
+    orig_compile = rq._compile
+
+    def _spy_compile(*args, **kwargs):
+        captured_compile_flags.append(
+            (
+                bool(kwargs.get("pdl", False)),
+                bool(kwargs.get("drop_rows", False)),
+                int(kwargs.get("splits", 1)),
+            )
+        )
+        return orig_compile(*args, **kwargs)
+
+    monkeypatch.setattr(rq, "_compile", _spy_compile)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        g_ids, g_w, g_fp4, g_sf, _ = dsv4_route_nvfp4_quant(
+            RouterLogitPartials(parts_buf),
+            bias_buf,
+            x_buf,
+            global_scale,
+            TOP_K,
+            ROUTED_SCALING_FACTOR,
+            torch.float32,
+            staged=staged,
+            mxfp8=(x_fp8, x_sf8),
+            live_row_word=word_tensor,
+        )
+        pdl_ids, pdl_w, _ = dsv4_route(
+            downstream_logits, bias_buf, TOP_K, ROUTED_SCALING_FACTOR, torch.float32, HIDDEN_SIZE
+        )
+    assert captured_compile_flags == [(True, True, 2), (True, False, 1)]
+    monkeypatch.setattr(rq, "_compile", orig_compile)
+
+    # Replay back-to-back while mutating live_row_word via cuStreamWriteValue32.
+    for word_val in (
+        live_rows.ALL_ROWS,
+        live_rows.encode(2, 4),
+        live_rows.NO_ROWS,
+        live_rows.encode(1, 4),
+    ):
+        live_word.write(word_val)
+        graph.replay()
+    # Final replay mutates activations, partials, bias, and live_row_word together.
+    x_buf.copy_(x_b)
+    parts_buf.copy_(parts_b)
+    bias_buf.copy_(bias_b)
+    final_word = live_rows.encode(3, 4)
+    live_word.write(final_word)
+    assert live_word._stream_writes_supported
+    graph.replay()
+    torch.cuda.synchronize()
+
+    ref_staged = tuple(torch.empty_like(t) for t in staged)
+    ref_fp8, ref_sf8 = torch.empty_like(x_fp8), torch.empty_like(x_sf8)
+    ref_word = torch.tensor([final_word], dtype=torch.int32, device="cuda")
+    ref_ids, ref_w, ref_fp4, ref_sf, _ = dsv4_route_nvfp4_quant(
+        parts_b.sum(dim=0),
+        bias_b,
+        x_b,
+        global_scale,
+        TOP_K,
+        ROUTED_SCALING_FACTOR,
+        torch.float32,
+        staged=ref_staged,
+        mxfp8=(ref_fp8, ref_sf8),
+        live_row_word=ref_word,
+    )
+    torch.testing.assert_close(g_ids, ref_ids, atol=0, rtol=0)
+    torch.testing.assert_close(g_w, ref_w, atol=0, rtol=0)
+    torch.testing.assert_close(g_fp4, ref_fp4, atol=0, rtol=0)
+    torch.testing.assert_close(g_sf, ref_sf, atol=0, rtol=0)
+    torch.testing.assert_close(staged[0], ref_staged[0], atol=0, rtol=0)
+    torch.testing.assert_close(staged[1], ref_staged[1], atol=0, rtol=0)
+    torch.testing.assert_close(x_fp8, ref_fp8, atol=0, rtol=0)
+    torch.testing.assert_close(x_sf8, ref_sf8, atol=0, rtol=0)
+    live_n = live_rows.live_row_count(final_word, num_tokens)
+    assert (staged[0][:live_n] == ref_ids[:live_n].to(torch.int64)).all()
+    assert (staged[0][live_n:] == -1).all()
+    assert (staged[1][live_n:] == 0.0).all()
+    ref_pdl_ids, ref_pdl_w, _ = dsv4_route(
+        downstream_logits, bias_b, TOP_K, ROUTED_SCALING_FACTOR, torch.float32, HIDDEN_SIZE
+    )
+    torch.testing.assert_close(pdl_ids, ref_pdl_ids, atol=0, rtol=0)
+    torch.testing.assert_close(pdl_w, ref_pdl_w, atol=0, rtol=0)

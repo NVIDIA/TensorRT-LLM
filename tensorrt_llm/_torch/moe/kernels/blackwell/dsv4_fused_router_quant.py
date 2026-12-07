@@ -27,7 +27,12 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from tensorrt_llm._torch.custom_ops.router_logit_partials import RouterLogitPartials
-from tensorrt_llm._torch.cute_dsl_utils import gmem_ptr, sm_reserve, smem_optin_bytes
+from tensorrt_llm._torch.cute_dsl_utils import (
+    gmem_ptr,
+    reserved_max_active_clusters,
+    sm_reserve,
+    smem_optin_bytes,
+)
 from tensorrt_llm._torch.kernels.blackwell.moe_decode_front import (
     _asm,
     _f32,
@@ -1429,6 +1434,7 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
 
 
 _V4_COMPILED_CACHE: dict[tuple, object] = {}
+_BASE_CLUSTERS_CACHE: dict[int, int] = {}
 _MAX_CLUSTERS_CACHE: dict[tuple[int, int], int] = {}
 
 
@@ -1477,7 +1483,12 @@ def _max_clusters_for_device(device: Optional[torch.device] = None) -> int:
     else:
         device_index = device.index if device.index is not None else torch.cuda.current_device()
         dev = device
-    key = (device_index, int(sm_reserve()))
+    reserve = int(sm_reserve())
+    base = _BASE_CLUSTERS_CACHE.get(device_index)
+    if base is not None:
+        queried = reserved_max_active_clusters(base, 2, reserve)
+        return min(_MAX_SINGLE_WAVE_CLUSTERS, queried) if queried > 0 else 0
+    key = (device_index, reserve)
     cached = _MAX_CLUSTERS_CACHE.get(key)
     if cached is not None:
         return cached
@@ -1486,6 +1497,8 @@ def _max_clusters_for_device(device: Optional[torch.device] = None) -> int:
     with torch.cuda.device(dev):
         torch.cuda.current_stream(dev)
         queried = int(utils.HardwareInfo(device_id=device_index).get_max_active_clusters(2))
+    if reserve == 0:
+        _BASE_CLUSTERS_CACHE[device_index] = queried
     val = min(_MAX_SINGLE_WAVE_CLUSTERS, queried) if queried > 0 else 0
     _MAX_CLUSTERS_CACHE[key] = val
     return val

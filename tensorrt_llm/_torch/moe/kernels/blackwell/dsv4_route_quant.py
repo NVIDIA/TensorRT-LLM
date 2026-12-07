@@ -1448,7 +1448,7 @@ def dsv4_route_nvfp4_quant(
     )
     routing_tiles = routing_tiles if with_routing_tables else ()
     if deferred_router is not None:
-        from .dsv4_fused_router_quant import fused_router_gemm_quant_route
+        from .dsv4_fused_router_quant import _is_stream_capturing, fused_router_gemm_quant_route
 
         if (
             num_tokens > 0
@@ -1479,6 +1479,31 @@ def dsv4_route_nvfp4_quant(
                 live_row_word=None if live_row_word is None else live_row_word.view(1),
             )
         ):
+            if not _is_stream_capturing(device):
+                # Warm the matching symbolic fallback kernel eagerly (compile only, no launch) so
+                # a later CUDA Graph capture that declines V4 hits _compile's cache cleanly.
+                _compile(
+                    num_experts,
+                    top_k,
+                    routed_scaling_factor,
+                    hidden_size,
+                    weights_dtype,
+                    routing_tiles,
+                    staged_index_dtype,
+                    slot_of_expert is not None,
+                    counters is not None,
+                    count_rows is not None,
+                    mxfp8 is not None,
+                    replicas,
+                    num_local=num_local,
+                    pdl=bool(TRTLLM_ENABLE_PDL)
+                    and not with_routing_tables
+                    and _cuda_sm_version(device) == 103,
+                    cta_scoring=_cta_scoring(num_tokens, num_experts),
+                    splits=splits,
+                    dynamic_ep=tuple(dynamic_ep) if dynamic_ep else (0, 0),
+                    drop_rows=live_row_word is not None,
+                )
             if staged is not None:
                 rows = slice(0, num_tokens)
                 return ids, weights[rows], x_fp4[rows].view(torch.uint8), x_sf[rows], None
