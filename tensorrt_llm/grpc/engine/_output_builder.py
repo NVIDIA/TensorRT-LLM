@@ -1050,17 +1050,42 @@ def append_streaming_tensor_slice(
             f"(expected 0 <= token_begin < token_end)"
         )
     n_tok = token_end - token_begin
+    # Beam-search streaming steps pass replace_from == token_begin >= 0 with
+    # token_range=[replace_from, total_len), while real PyExecutor streaming generation_logits
+    # only exposes the latest 1-token step chunk (rows == 1, or 1D [D]). Detect that case and
+    # write it cleanly at [token_end - 1, token_end).
+    if replace_from != wire_codec.NO_REPLACE_FROM:
+        if replace_from < 0:
+            raise ValueError(
+                f"Invalid replace_from={replace_from} for {(handle, seq, kind, name or '')}"
+            )
+        if replace_from != token_begin:
+            raise ValueError(
+                f"Streaming tensor replace_from={replace_from} does not match "
+                f"token_begin={token_begin} for {(handle, seq, kind, name or '')}"
+            )
+    is_beam_replace = replace_from != wire_codec.NO_REPLACE_FROM
+    eff_token_begin = token_begin
+    eff_replace_from = replace_from
     if isinstance(tensor_slice, dict) and "raw_bytes" in tensor_slice:
         dt = int(tensor_slice["dtype"])
         shape = [int(d) for d in tensor_slice["shape"]]
         raw = bytes(tensor_slice["raw_bytes"])
-        if len(shape) == 1 and n_tok == 1:
+        if len(shape) == 1 and (n_tok == 1 or (is_beam_replace and n_tok > 1)):
             # 1D per-step feature vector [D] represents a single token step -> shape [1, D].
+            if is_beam_replace and n_tok > 1:
+                eff_token_begin = token_end - 1
+                n_tok = 1
+                eff_replace_from = wire_codec.NO_REPLACE_FROM
             shape = [1, shape[0]]
         elif len(shape) >= 2:
             rows = shape[0]
             if rows != n_tok:
-                if rows > n_tok and token_end <= rows:
+                if rows == 1 and is_beam_replace and n_tok > 1:
+                    eff_token_begin = token_end - 1
+                    n_tok = 1
+                    eff_replace_from = wire_codec.NO_REPLACE_FROM
+                elif rows > n_tok and token_end <= rows:
                     if len(raw) % rows != 0:
                         raise ValueError(
                             f"Streaming tensor raw byte length {len(raw)} is not divisible by "
@@ -1090,7 +1115,11 @@ def append_streaming_tensor_slice(
             if len(t_dims) >= 2:
                 rows = t_dims[0]
                 if rows != n_tok:
-                    if rows > n_tok and token_end <= rows:
+                    if rows == 1 and is_beam_replace and n_tok > 1:
+                        eff_token_begin = token_end - 1
+                        n_tok = 1
+                        eff_replace_from = wire_codec.NO_REPLACE_FROM
+                    elif rows > n_tok and token_end <= rows:
                         tensor_slice = tensor_slice[token_begin:token_end]  # type: ignore[index]
                     else:
                         raise ValueError(
@@ -1098,12 +1127,20 @@ def append_streaming_tensor_slice(
                             f"[{token_begin}, {token_end}) (n_tok={n_tok}, shape={t_dims})"
                         )
         dt, shape, raw = wire_codec.tensor_to_raw_bytes(tensor_slice)
-        if len(shape) == 1 and n_tok == 1:
+        if len(shape) == 1 and (n_tok == 1 or (is_beam_replace and n_tok > 1)):
+            if is_beam_replace and n_tok > 1:
+                eff_token_begin = token_end - 1
+                n_tok = 1
+                eff_replace_from = wire_codec.NO_REPLACE_FROM
             shape = [1, shape[0]]
         elif len(shape) >= 2:
             rows = shape[0]
             if rows != n_tok:
-                if rows > n_tok and token_end <= rows:
+                if rows == 1 and is_beam_replace and n_tok > 1:
+                    eff_token_begin = token_end - 1
+                    n_tok = 1
+                    eff_replace_from = wire_codec.NO_REPLACE_FROM
+                elif rows > n_tok and token_end <= rows:
                     if len(raw) % rows != 0:
                         raise ValueError(
                             f"Streaming tensor raw byte length {len(raw)} is not divisible by "
@@ -1135,8 +1172,8 @@ def append_streaming_tensor_slice(
 
     if seg is None:
         initial_data = raw
-        if token_begin > 0 and bytes_per_token > 0:
-            initial_data = (b"\x00" * (token_begin * bytes_per_token)) + raw
+        if eff_token_begin > 0 and bytes_per_token > 0:
+            initial_data = (b"\x00" * (eff_token_begin * bytes_per_token)) + raw
         loc = blob_store.create_append_blob(session_id, handle=handle, initial_data=initial_data)
         seg = StreamingTensorSegment(
             blob_id=int(loc.blob_id),
@@ -1149,7 +1186,7 @@ def append_streaming_tensor_slice(
         segments[seg_key] = seg
         out_tensor = pb.output_pb2.OutputTensor(
             kind=kind,
-            token_range=pb.common_pb2.TokenRange(begin=token_begin, end=token_end),
+            token_range=pb.common_pb2.TokenRange(begin=eff_token_begin, end=token_end),
             ref=pb.common_pb2.TensorRef(
                 dtype=dt,
                 shape=[token_end, *trailing],
@@ -1177,28 +1214,28 @@ def append_streaming_tensor_slice(
             f"(n_tok={n_tok}, bytes_per_token={seg.bytes_per_token})"
         )
 
-    if replace_from != wire_codec.NO_REPLACE_FROM:
-        if replace_from < 0:
-            raise ValueError(f"Invalid replace_from={replace_from} for {seg_key}")
-        if replace_from != token_begin:
+    if eff_replace_from != wire_codec.NO_REPLACE_FROM:
+        if eff_replace_from < 0:
+            raise ValueError(f"Invalid replace_from={eff_replace_from} for {seg_key}")
+        if eff_replace_from != eff_token_begin:
             raise ValueError(
-                f"Streaming tensor replace_from={replace_from} does not match "
-                f"token_begin={token_begin} for {seg_key}"
+                f"Streaming tensor replace_from={eff_replace_from} does not match "
+                f"token_begin={eff_token_begin} for {seg_key}"
             )
-        offset_bytes = replace_from * seg.bytes_per_token
+        offset_bytes = eff_replace_from * seg.bytes_per_token
         blob_store.write_at_blob(session_id, seg.blob_id, offset_bytes, raw, truncate=True)
         seg.tokens_written = token_end
-    elif token_begin == seg.tokens_written:
+    elif eff_token_begin == seg.tokens_written:
         blob_store.append_blob(session_id, seg.blob_id, raw)
         seg.tokens_written = token_end
     else:
-        offset_bytes = token_begin * seg.bytes_per_token
+        offset_bytes = eff_token_begin * seg.bytes_per_token
         blob_store.write_at_blob(session_id, seg.blob_id, offset_bytes, raw, truncate=False)
         seg.tokens_written = max(seg.tokens_written, token_end)
 
     out_tensor = pb.output_pb2.OutputTensor(
         kind=kind,
-        token_range=pb.common_pb2.TokenRange(begin=token_begin, end=token_end),
+        token_range=pb.common_pb2.TokenRange(begin=eff_token_begin, end=token_end),
     )
     if name is not None:
         out_tensor.name = name

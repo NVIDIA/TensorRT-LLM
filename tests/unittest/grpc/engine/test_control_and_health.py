@@ -1373,12 +1373,27 @@ def test_convert_kv_event_json_str_native_object_and_mm_keys(
     assert ev_bad.kind == pb.stats_pb2.KV_EVENT_KIND_UNSPECIFIED
 
     # 3) Native KVCacheEvent-like object serialized via tensorrt_llm._utils.KVCacheEventSerializer.
+    # Real KVCacheEventSerializer.to_json_str returns a dict; test both dict and str returns.
     class _FakeNativeKvEvent:
-        def __init__(self) -> None:
-            self.event_id = 0
+        def __init__(self, event_id: int = 0) -> None:
+            self.event_id = event_id
             self.data = "native-payload"
 
-    class _FakeSerializer:
+    class _FakeDictSerializer:
+        @staticmethod
+        def to_json_str(obj: object) -> dict[str, object]:
+            return {
+                "event_id": getattr(obj, "event_id"),
+                "window_size": 0,
+                "data": {
+                    "type": "updated",
+                    "block_hash": 555,
+                    "cache_level": {"old_value": 0, "new_value": 1},
+                    "priority": {"old_value": 35, "new_value": 80},
+                },
+            }
+
+    class _FakeStrSerializer:
         @staticmethod
         def to_json_str(obj: object) -> str:
             return json.dumps(
@@ -1387,25 +1402,35 @@ def test_convert_kv_event_json_str_native_object_and_mm_keys(
                     "window_size": 0,
                     "data": {
                         "type": "updated",
-                        "block_hash": 555,
-                        "cache_level": {"old_value": 0, "new_value": 1},
-                        "priority": {"old_value": 35, "new_value": 80},
+                        "block_hash": 666,
+                        "cache_level": {"old_value": 1, "new_value": 2},
+                        "priority": {"old_value": 40, "new_value": 90},
                     },
                 }
             )
 
     fake_utils = types.ModuleType("tensorrt_llm._utils")
-    fake_utils.KVCacheEventSerializer = _FakeSerializer  # type: ignore[attr-defined]
+    fake_utils.KVCacheEventSerializer = _FakeDictSerializer  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "tensorrt_llm._utils", fake_utils)
 
-    ev_native = _convert_kv_event(_FakeNativeKvEvent(), fallback_id=88)
-    assert ev_native.event_id == 0
-    assert ev_native.kind == pb.stats_pb2.KV_EVENT_KIND_UPDATED
-    assert ev_native.updated.block_hash == 555
-    assert ev_native.updated.cache_level.old_value == 0
-    assert ev_native.updated.cache_level.new_value == 1
-    assert ev_native.updated.priority.old_value == 35
-    assert ev_native.updated.priority.new_value == 80
+    ev_native_dict = _convert_kv_event(_FakeNativeKvEvent(0), fallback_id=88)
+    assert ev_native_dict.event_id == 0
+    assert ev_native_dict.kind == pb.stats_pb2.KV_EVENT_KIND_UPDATED
+    assert ev_native_dict.updated.block_hash == 555
+    assert ev_native_dict.updated.cache_level.old_value == 0
+    assert ev_native_dict.updated.cache_level.new_value == 1
+    assert ev_native_dict.updated.priority.old_value == 35
+    assert ev_native_dict.updated.priority.new_value == 80
+
+    fake_utils.KVCacheEventSerializer = _FakeStrSerializer  # type: ignore[attr-defined]
+    ev_native_str = _convert_kv_event(_FakeNativeKvEvent(7), fallback_id=89)
+    assert ev_native_str.event_id == 7
+    assert ev_native_str.kind == pb.stats_pb2.KV_EVENT_KIND_UPDATED
+    assert ev_native_str.updated.block_hash == 666
+    assert ev_native_str.updated.cache_level.old_value == 1
+    assert ev_native_str.updated.cache_level.new_value == 2
+    assert ev_native_str.updated.priority.old_value == 40
+    assert ev_native_str.updated.priority.new_value == 90
 
 
 def test_convert_iteration_stat_full_fields_and_none_optional_timing_keys() -> None:
@@ -1787,7 +1812,7 @@ def test_get_iteration_stats_poll_serialization_and_session_push_forwarding() ->
                     )
                 )
                 first_msg = await asyncio.wait_for(stream.read(), timeout=2.0)
-                assert first_msg.WhichOneof("body") == "accepted"
+                assert first_msg.WhichOneof("payload") == "accepted"
 
                 # Fire two concurrent GetIterationStats RPCs -> polls must serialize (max_concurrent == 1).
                 r1, r2 = await asyncio.gather(
@@ -1805,7 +1830,7 @@ def test_get_iteration_stats_poll_serialization_and_session_push_forwarding() ->
                 pushed_iters: list[int] = []
                 while len(pushed_iters) < 3:
                     msg = await asyncio.wait_for(stream.read(), timeout=2.0)
-                    if msg.WhichOneof("body") == "iteration_stats":
+                    if msg.WhichOneof("payload") == "iteration_stats":
                         pushed_iters.append(int(msg.iteration_stats.iter))
                 assert pushed_iters == [1, 2, 3]
                 stream.cancel()
@@ -1900,9 +1925,9 @@ def test_launch_engine_grpc_server_sigterm_during_model_init_cancels_cleanly(
     monkeypatch.setattr(EngineGrpcServer, "start", _track_start)
 
     launch_engine_grpc_server(
-        {"model": "fake-model"},
         host="127.0.0.1",
         port=0,
+        llm_args={"model": "fake-model"},
     )
 
     assert start_called is False
@@ -1999,5 +2024,230 @@ def test_lazy_iteration_stats_conversion_and_http2_server_options(
                 assert await call.read() == grpc.aio.EOF
         finally:
             await server.stop()
+
+    run_async(_run())
+
+
+def test_poll_backend_kv_events_serialization_and_nested_batch_flattening() -> None:
+    """Concurrent _poll_backend_kv_events calls serialize and flatten nested/empty batches."""
+
+    async def _run() -> None:
+        llm = FakeLLM(kv_events_enabled=True)
+        active_polls = 0
+        max_concurrent_polls = 0
+        batches: list[list[object]] = [
+            [
+                None,
+                {},
+                "{}",
+                [
+                    {
+                        "event_id": 1,
+                        "data": {"type": "created", "num_blocks_per_cache_level": [64]},
+                    },
+                    {"event_id": 2, "data": {"type": "removed", "block_hashes": [10]}},
+                ],
+                json.dumps(
+                    [
+                        {},
+                        {"event_id": 3, "data": {"type": "removed", "block_hashes": [11]}},
+                    ]
+                ),
+            ],
+            [
+                {"event_id": 4, "data": {"type": "removed", "block_hashes": [12]}},
+            ],
+        ]
+
+        async def _slow_get_kv_events(_timeout: float = 0) -> list[object]:
+            nonlocal active_polls, max_concurrent_polls
+            active_polls += 1
+            max_concurrent_polls = max(max_concurrent_polls, active_polls)
+            try:
+                await asyncio.sleep(0.05)
+                return batches.pop(0) if batches else []
+            finally:
+                active_polls -= 1
+
+        llm.get_kv_cache_events = _slow_get_kv_events  # type: ignore[method-assign]
+        server = EngineGrpcServer("127.0.0.1", 0, llm, "m-kv-poll-lock", health_check_interval_s=0)
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                ctl = grpc_stubs.ControlServiceStub(ch)
+                c1, c2 = await asyncio.gather(
+                    server.control_servicer._poll_backend_kv_events(),
+                    server.control_servicer._poll_backend_kv_events(),
+                )
+                assert max_concurrent_polls == 1
+                assert sorted([c1, c2]) == [1, 3]
+
+                pulled = await ctl.GetKvEvents(pb.control_pb2.GetKvEventsRequest(max_count=10))
+                assert [e.event_id for e in pulled.events] == [1, 2, 3, 4]
+                assert pulled.truncated is False
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_admin_sleep_wakeup_and_memory_status_unimplemented_when_sleep_config_none() -> None:
+    """CAP-19 and Admin RPC reject sleep, wakeup, and get_memory_status when sleep_config=None."""
+
+    async def _run() -> None:
+        llm = FakeLLM(enable_admin=True)
+        llm.args.sleep_config = None
+        # Attach both llm-level and executor-level sleep/wakeup methods to ensure every path
+        # respects the sleep_config gate.
+        llm.sleep = lambda _tags=None: None  # type: ignore[attr-defined]
+        llm.wakeup = lambda _tags=None: None  # type: ignore[attr-defined]
+        llm._executor.sleep = lambda _tags: None  # type: ignore[attr-defined]
+        llm._executor.wakeup = lambda _tags: None  # type: ignore[attr-defined]
+
+        server = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-nosleep-cfg",
+            admin_capabilities={"sleep_wakeup": True, "memory_status": True},
+            health_check_interval_s=0,
+        )
+        await server.start()
+        try:
+            assert server.capabilities.admin.sleep_wakeup is False
+            assert server.capabilities.admin.memory_status is False
+
+            # First verify CAP-19 rejects all three commands via ControlService.Admin.
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                ctl = grpc_stubs.ControlServiceStub(ch)
+                cmds = [
+                    pb.control_pb2.AdminRequest(sleep=pb.control_pb2.SleepCommand()),
+                    pb.control_pb2.AdminRequest(wakeup=pb.control_pb2.WakeupCommand()),
+                    pb.control_pb2.AdminRequest(
+                        get_memory_status=pb.control_pb2.GetMemoryStatusCommand()
+                    ),
+                ]
+                for req in cmds:
+                    with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                        await ctl.Admin(req)
+                    assert exc_info.value.code() == grpc.StatusCode.UNIMPLEMENTED
+
+                # Also verify ControlServiceServicer.Admin defense-in-depth sleep_config checks
+                # directly by forcing CAP-19 flags True on the server capabilities.
+                server.capabilities.admin.sleep_wakeup = True
+                server.capabilities.admin.memory_status = True
+                for req in cmds:
+                    with pytest.raises(grpc.aio.AioRpcError) as exc_info:
+                        await ctl.Admin(req)
+                    assert exc_info.value.code() == grpc.StatusCode.UNIMPLEMENTED
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_draining_not_flipped_to_serving_and_stop_unstarted_python_server() -> None:
+    """Draining stays NOT_SERVING across health checks, and stop() on unstarted server is safe."""
+
+    async def _run() -> None:
+        # 1) Unstarted python EngineGrpcServer.stop() must not call grpc.aio.Server.stop().
+        llm_unstarted = FakeLLM()
+        s_unstarted = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm_unstarted,
+            "m-unstarted-stop",
+            health_check_interval_s=0,
+            server_impl="python",
+        )
+        assert s_unstarted._server is not None
+        assert s_unstarted._server_started is False
+
+        stop_calls = 0
+        orig_server_stop = s_unstarted._server.stop
+
+        async def _spy_server_stop(grace: float | None = None) -> None:
+            nonlocal stop_calls
+            stop_calls += 1
+            await orig_server_stop(grace=grace)
+
+        s_unstarted._server.stop = _spy_server_stop  # type: ignore[method-assign]
+        await s_unstarted.stop()
+        assert stop_calls == 0
+
+        # 2) Draining triggered mid-probe in start() and _monitor_health() never flips to SERVING.
+        entered_probe = threading.Event()
+        release_probe = threading.Event()
+        probe_count = 0
+
+        def _gated_health() -> bool:
+            nonlocal probe_count
+            probe_count += 1
+            entered_probe.set()
+            release_probe.wait(timeout=5.0)
+            return True
+
+        llm_start = FakeLLM()
+        llm_start._check_health = _gated_health  # type: ignore[method-assign]
+        s_start = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm_start,
+            "m-drain-start",
+            health_check_interval_s=0,
+            server_impl="python",
+        )
+        start_task = asyncio.create_task(s_start.start())
+        try:
+            await asyncio.to_thread(entered_probe.wait, 2.0)
+            assert entered_probe.is_set()
+            s_start.session_servicer.begin_draining("draining during startup")
+            release_probe.set()
+            await asyncio.wait_for(start_task, timeout=2.0)
+            assert s_start.health_servicer.state == pb.control_pb2.HEALTH_STATE_NOT_SERVING
+        finally:
+            release_probe.set()
+            if not start_task.done():
+                await asyncio.gather(start_task, return_exceptions=True)
+            await s_start.stop()
+
+        # 3) _monitor_health() while draining keeps probing executor health without flipping
+        #    HealthState back to SERVING.
+        mon_entered = threading.Event()
+        mon_release = threading.Event()
+        mon_probes = 0
+
+        def _mon_health() -> bool:
+            nonlocal mon_probes
+            mon_probes += 1
+            if mon_probes >= 2:
+                mon_entered.set()
+                mon_release.wait(timeout=5.0)
+            return True
+
+        llm_mon = FakeLLM()
+        llm_mon._check_health = _mon_health  # type: ignore[method-assign]
+        s_mon = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm_mon,
+            "m-drain-monitor",
+            health_check_interval_s=0.02,
+            server_impl="python",
+        )
+        await s_mon.start()
+        try:
+            assert s_mon.health_servicer.state == pb.control_pb2.HEALTH_STATE_SERVING
+            await asyncio.to_thread(mon_entered.wait, 2.0)
+            assert mon_entered.is_set()
+            s_mon.session_servicer.begin_draining("draining during monitor probe")
+            await s_mon.health_servicer.set_state(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
+            mon_release.set()
+            await asyncio.sleep(0.08)
+            assert mon_probes >= 2
+            assert s_mon.health_servicer.state == pb.control_pb2.HEALTH_STATE_NOT_SERVING
+        finally:
+            mon_release.set()
+            await s_mon.stop()
 
     run_async(_run())

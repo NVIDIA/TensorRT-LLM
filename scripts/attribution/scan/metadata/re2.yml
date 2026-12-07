@@ -1,8 +1,5 @@
 name: re2
 description: RE2 regular expression library bundled with gRPC
 source: fetched
-basename_matches:
-- libre2.a
 directory_matches:
-- third_party/re2
-- re2
+- _deps/grpc-src/third_party/re2

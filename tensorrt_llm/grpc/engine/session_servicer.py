@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import contextlib
 import dataclasses
 import inspect
 import logging
@@ -78,6 +79,40 @@ def _release_mapped_mrope_handles(mapped: MappedRequest) -> None:
                 pass
 
 
+def _release_preprocessed_mm_handles(
+    inputs_obj: object, mapped: MappedRequest | None = None
+) -> None:
+    """Release exported SharedTensorContainer handles on a PreprocessedInputs or MultimodalParams."""
+    mm_params = getattr(inputs_obj, "multimodal_params", None)
+    if mm_params is None:
+        mm_params = inputs_obj if hasattr(inputs_obj, "release_handles") else None
+    if mm_params is None:
+        return
+    # Clear matching mRoPE references from mapped.disaggregated_params before releasing so
+    # _release_mapped_mrope_handles() in finally does not double-release the same handle dicts.
+    dp = mapped.disaggregated_params if mapped is not None else None
+    mm_dict = getattr(mm_params, "multimodal_data", None)
+    if dp is not None and isinstance(mm_dict, dict):
+        mrope_cfg = mm_dict.get("mrope_config")
+        if isinstance(mrope_cfg, dict):
+            for dp_attr, cfg_key in (
+                ("mrope_position_ids_handle", "mrope_position_ids"),
+                ("mrope_position_deltas_handle", "mrope_position_deltas"),
+            ):
+                dp_h = getattr(dp, dp_attr, None)
+                if dp_h is not None and dp_h is mrope_cfg.get(cfg_key):
+                    try:
+                        setattr(dp, dp_attr, None)
+                    except Exception:
+                        pass
+    release_fn = getattr(mm_params, "release_handles", None)
+    if callable(release_fn):
+        try:
+            release_fn()
+        except Exception as exc:
+            logger.debug("Failed to release preprocessed multimodal handles: %s", exc)
+
+
 logger = logging.getLogger(__name__)
 
 # Hard upper bound on disjoint handle intervals per session so pathological
@@ -111,6 +146,7 @@ class _InflightRequest:
     engine_request_id: int
     engine_handle: object = None
     task: asyncio.Task[object] | None = None
+    started: bool = False
     cancelled_reason: int = pb.common_pb2.CANCEL_REASON_UNSPECIFIED
     terminal_emitted: bool = False
     disagg_request_id: int | None = None
@@ -652,9 +688,54 @@ def _build_preprocessed_multimodal_params(
         multimodal_input=mm_input_obj,
         multimodal_data=mm_data,
     )
+    dp = mapped.disaggregated_params
     if mm_params.has_content():
         mm_params.to_handle("multimodal_data")
+        mm_dict = mm_params.multimodal_data
+        if dp is not None and isinstance(mm_dict, dict):
+            # Mirror BaseLLM._preprocess() mRoPE handle propagation because returning
+            # PreprocessedInputs bypasses BaseLLM._preprocess() inside generate_async().
+            if "mrope_config" in mm_dict and isinstance(mm_dict["mrope_config"], dict):
+                mrope_cfg = mm_dict["mrope_config"]
+                mrope_ids = mrope_cfg.get("mrope_position_ids")
+                mrope_deltas = mrope_cfg.get("mrope_position_deltas")
+                if mrope_ids is not None and mrope_deltas is not None:
+                    if hasattr(dp, "mrope_position_ids_handle"):
+                        setattr(dp, "mrope_position_ids_handle", mrope_ids)
+                    if hasattr(dp, "mrope_position_deltas_handle"):
+                        setattr(dp, "mrope_position_deltas_handle", mrope_deltas)
+            else:
+                dp_ids = getattr(dp, "mrope_position_ids_handle", None)
+                dp_deltas = getattr(dp, "mrope_position_deltas_handle", None)
+                if dp_ids is not None:
+                    if dp_deltas is None:
+                        mm_params.release_handles()
+                        raise RuntimeError(
+                            "`mrope_position_ids_handle` and `mrope_position_deltas_handle` "
+                            "must both be provided, or both `None`."
+                        )
+                    mm_dict["mrope_config"] = {
+                        "mrope_position_ids": dp_ids,
+                        "mrope_position_deltas": dp_deltas,
+                    }
         return mm_params
+    if dp is not None:
+        dp_ids = getattr(dp, "mrope_position_ids_handle", None)
+        dp_deltas = getattr(dp, "mrope_position_deltas_handle", None)
+        if dp_ids is not None:
+            if dp_deltas is None:
+                raise RuntimeError(
+                    "`mrope_position_ids_handle` and `mrope_position_deltas_handle` "
+                    "must both be provided, or both `None`."
+                )
+            return MultimodalParams(
+                multimodal_data={
+                    "mrope_config": {
+                        "mrope_position_ids": dp_ids,
+                        "mrope_position_deltas": dp_deltas,
+                    }
+                }
+            )
     return None
 
 
@@ -772,20 +853,51 @@ def _build_engine_inputs(
                     sampling_params=mapped.sampling_params,
                     disaggregated_params=mapped.disaggregated_params,
                 )
-                return PreprocessedInputs(
-                    prompt_token_ids=list(prep.prompt_token_ids),
-                    multimodal_params=prep.multimodal_params,
-                    encoder_input_token_ids=list(mapped.encoder_input_tokens),
+                try:
+                    return PreprocessedInputs(
+                        prompt_token_ids=list(prep.prompt_token_ids),
+                        multimodal_params=prep.multimodal_params,
+                        encoder_input_token_ids=list(mapped.encoder_input_tokens),
+                    )
+                except BaseException:
+                    _release_preprocessed_mm_handles(prep, mapped)
+                    raise
+        elif mapped.disaggregated_params is not None:
+            # Encoder-decoder without preprocessed MM: preserve GENERATION_ONLY mRoPE handles
+            # since returning PreprocessedInputs bypasses BaseLLM._preprocess().
+            dp = mapped.disaggregated_params
+            dp_ids = getattr(dp, "mrope_position_ids_handle", None)
+            dp_deltas = getattr(dp, "mrope_position_deltas_handle", None)
+            if dp_ids is not None:
+                if dp_deltas is None:
+                    raise RuntimeError(
+                        "`mrope_position_ids_handle` and `mrope_position_deltas_handle` "
+                        "must both be provided, or both `None`."
+                    )
+                from tensorrt_llm.inputs.multimodal import MultimodalParams
+
+                mm_params = MultimodalParams(
+                    multimodal_data={
+                        "mrope_config": {
+                            "mrope_position_ids": dp_ids,
+                            "mrope_position_deltas": dp_deltas,
+                        }
+                    }
                 )
-        return PreprocessedInputs(
-            prompt_token_ids=list(mapped.prompt_tokens),
-            multimodal_params=mm_params,
-            encoder_input_token_ids=(
-                list(mapped.encoder_input_tokens)
-                if mapped.encoder_input_tokens is not None
-                else None
-            ),
-        )
+        try:
+            return PreprocessedInputs(
+                prompt_token_ids=list(mapped.prompt_tokens),
+                multimodal_params=mm_params,
+                encoder_input_token_ids=(
+                    list(mapped.encoder_input_tokens)
+                    if mapped.encoder_input_tokens is not None
+                    else None
+                ),
+            )
+        except BaseException:
+            if mm_params is not None:
+                _release_preprocessed_mm_handles(mm_params, mapped)
+            raise
 
     d: dict[str, object] = {"prompt_token_ids": list(mapped.prompt_tokens)}
     if mapped.encoder_input_tokens is not None:
@@ -1354,7 +1466,8 @@ class _SessionState:
         wire_bytes = len(raw)
         self.unacked_frames.append((self.emitted_frame_seq, wire_bytes))
         self.unacked_bytes += wire_bytes
-        self.check_hard_backpressure()
+        if not getattr(self.servicer, "is_engine_dead", False):
+            self.check_hard_backpressure()
         return raw, True, False, False
 
 
@@ -1568,6 +1681,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     req_state.task is not None
                     and not req_state.task.done()
                     and req_state.task is not current_task
+                    and req_state.started
                 ):
                     req_state.task.cancel()
                 err = pb.common_pb2.ErrorInfo(
@@ -1663,7 +1777,11 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     abort_fn()
                 except Exception as exc:
                     logger.warning("abort failed for handle=%s: %s", req_state.handle, exc)
-        if req_state.task is not None and not req_state.task.done():
+        # Only cancel the asyncio Task once _run_request has entered its try/finally block;
+        # cancelling a brand-new Task before its first step skips the coroutine body completely,
+        # dropping terminal rows and leaking inflight/disagg/mRoPE state. When started is False,
+        # cancelled_reason is already set and _run_request handles cancellation on its first step.
+        if req_state.task is not None and not req_state.task.done() and req_state.started:
             req_state.task.cancel()
 
     async def _submit_to_engine_async(self, mapped: MappedRequest) -> object:
@@ -1702,29 +1820,33 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
     ) -> object:
         """Invoke ``llm.generate_async`` adapting to real TRT-LLM or FakeLLM signatures."""
         inputs = _build_engine_inputs(mapped, decoded_media=decoded_media, llm=self._llm)
-        kwargs: dict[str, object] = {
-            "sampling_params": mapped.sampling_params,
-            "streaming": True,  # Server drives streaming vs non-streaming row emission.
-            "lora_request": mapped.lora_request,
-            "kv_cache_retention_config": mapped.kv_cache_retention_config,
-            "disaggregated_params": mapped.disaggregated_params,
-            "trace_headers": mapped.trace_headers,
-            "scheduling_params": mapped.scheduling_params,
-            "conversation_params": mapped.conversation_params,
-            "cache_salt": mapped.cache_salt,
-            "priority": mapped.priority,
-            "kv_hints": mapped.kv_hints,
-        }
-        if mapped.arrival_time_ns is not None:
-            kwargs["arrival_time"] = float(mapped.arrival_time_ns) / 1_000_000_000.0
-        # Filter optional kwargs proactively against the concrete generate_async signature
-        # (unwrapping AsyncLLM's *args/**kwargs wrapper to BaseLLM.generate_async) so we never
-        # silently catch and retry internal TypeErrors.
-        gen_fn = self._llm.generate_async  # type: ignore[attr-defined]
-        accepted_params = self._get_generate_async_accepted_params(gen_fn)
-        if accepted_params is not None:
-            kwargs = {k: v for k, v in kwargs.items() if k in accepted_params}
-        return gen_fn(inputs, **kwargs)
+        try:
+            kwargs: dict[str, object] = {
+                "sampling_params": mapped.sampling_params,
+                "streaming": True,  # Server drives streaming vs non-streaming row emission.
+                "lora_request": mapped.lora_request,
+                "kv_cache_retention_config": mapped.kv_cache_retention_config,
+                "disaggregated_params": mapped.disaggregated_params,
+                "trace_headers": mapped.trace_headers,
+                "scheduling_params": mapped.scheduling_params,
+                "conversation_params": mapped.conversation_params,
+                "cache_salt": mapped.cache_salt,
+                "priority": mapped.priority,
+                "kv_hints": mapped.kv_hints,
+            }
+            if mapped.arrival_time_ns is not None:
+                kwargs["arrival_time"] = float(mapped.arrival_time_ns) / 1_000_000_000.0
+            # Filter optional kwargs proactively against the concrete generate_async signature
+            # (unwrapping AsyncLLM's *args/**kwargs wrapper to BaseLLM.generate_async) so we never
+            # silently catch and retry internal TypeErrors.
+            gen_fn = self._llm.generate_async  # type: ignore[attr-defined]
+            accepted_params = self._get_generate_async_accepted_params(gen_fn)
+            if accepted_params is not None:
+                kwargs = {k: v for k, v in kwargs.items() if k in accepted_params}
+            return gen_fn(inputs, **kwargs)
+        except BaseException:
+            _release_preprocessed_mm_handles(inputs, mapped)
+            raise
 
     async def _run_request(self, sess: _SessionState, req_state: _InflightRequest) -> None:
         """Drive one accepted request from engine async stream into ``sess`` columnar rows."""
@@ -2080,7 +2202,44 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 fi.ctx_chunks.CopyFrom(ctx_chunks_stats)
             return fi, cont_tb_rows
 
+        def _output_handoff_key(out_disagg: object) -> tuple[str, int] | None:
+            if out_disagg is None:
+                return None
+            has_ho = (
+                getattr(out_disagg, "ctx_request_id", None) is not None
+                or bool(getattr(out_disagg, "ctx_info_endpoint", None))
+                or bool(getattr(out_disagg, "opaque_state", None))
+            )
+            if not has_ho:
+                return None
+            raw_did = getattr(out_disagg, "disagg_request_id", None)
+            if raw_did is None:
+                raw_did = req_state.disagg_request_id
+            if raw_did is None and mapped.disaggregated_params is not None:
+                raw_did = getattr(mapped.disaggregated_params, "disagg_request_id", None)
+            if raw_did is None:
+                return None
+            did_int = int(raw_did)
+            if did_int == 0:
+                return None
+            default_inst = (
+                self._capabilities.disagg.instance_id
+                if self._capabilities.HasField("disagg")
+                else ""
+            )
+            ctx_inst = str(getattr(out_disagg, "ctx_instance_id", None) or default_inst)
+            return (ctx_inst, did_int)
+
+        async def _release_suppressed_ctx_handoffs(keys: list[tuple[str, int]]) -> None:
+            if not keys:
+                return
+            try:
+                await asyncio.shield(self._release_handoff_keys(keys))
+            except asyncio.CancelledError:
+                pass
+
         try:
+            req_state.started = True
             if req_state.engine_handle is None:
                 if (
                     sess.closed
@@ -2105,6 +2264,15 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 if getattr(result, "finished", False):
                     engine_finished = True
                 if sess.closed or self._engine_dead:
+                    if is_ctx_only:
+                        suppressed_keys: list[tuple[str, int]] = []
+                        for out_obj in getattr(result, "outputs", None) or ():
+                            key = _output_handoff_key(
+                                getattr(out_obj, "disaggregated_params", None)
+                            )
+                            if key is not None and key not in suppressed_keys:
+                                suppressed_keys.append(key)
+                        await _release_suppressed_ctx_handoffs(suppressed_keys)
                     return
                 iter_no = int(getattr(result, "iter", 0) or 0) or self._next_iter()
                 if first_iter is None:
@@ -2249,6 +2417,13 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                                 pb.common_pb2.FINISH_REASON_STOP_SEQUENCE,
                             )
                         ):
+                            # Prefill may have finished concurrently with CancelBatch/abort and
+                            # already allocated a live KV handoff on the context server; release
+                            # it immediately since we will not emit a CONTEXT_DONE row.
+                            if ctx_is_aborted and has_handoff:
+                                key = _output_handoff_key(out_disagg)
+                                if key is not None:
+                                    await _release_suppressed_ctx_handoffs([key])
                             # Fall through to normal terminal row emission.
                             pass
                         elif not has_handoff:
@@ -3289,7 +3464,28 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                 self.disagg_counters.accepted_generation_only += 1
 
             sess.inflight[mapped.handle] = req_state
-            req_state.task = asyncio.create_task(self._run_request(sess, req_state))
+            task = asyncio.create_task(self._run_request(sess, req_state))
+            req_state.task = task
+
+            def _cleanup_unstarted_task(
+                _t: asyncio.Task[object],
+                _sess: _SessionState = sess,
+                _req: _InflightRequest = req_state,
+            ) -> None:
+                if _req.started:
+                    return
+                if _req.engine_handle is None:
+                    _release_mapped_mrope_handles(_req.mapped)
+                removed = False
+                if _sess.inflight.get(_req.handle) is _req:
+                    del _sess.inflight[_req.handle]
+                    removed = True
+                if _req.disagg_request_id is not None:
+                    self._active_disagg_ids.discard(_req.disagg_request_id)
+                if removed:
+                    self.notify_counters_changed()
+
+            task.add_done_callback(_cleanup_unstarted_task)
         if accepted_pairs:
             self.notify_counters_changed()
 
@@ -3322,9 +3518,12 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         request_iterator: AsyncIterator[ProtoMessage],
         context: grpc.aio.ServicerContext,
     ) -> AsyncIterator[ProtoMessage]:
-        async for msg in self._stream_impl(request_iterator, context, output_mode="proto"):
-            assert isinstance(msg, ProtoMessage)
-            yield msg
+        async with contextlib.aclosing(
+            self._stream_impl(request_iterator, context, output_mode="proto")
+        ) as stream:
+            async for msg in stream:
+                assert isinstance(msg, ProtoMessage)
+                yield msg
 
     async def StreamRaw(
         self,
@@ -3332,9 +3531,12 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         context: grpc.aio.ServicerContext,
     ) -> AsyncIterator[bytes]:
         """Yield pre-serialized ``ServerMessage`` wire bytes without protobuf round-trip."""
-        async for raw in self._stream_impl(request_iterator, context, output_mode="raw_bytes"):
-            assert isinstance(raw, bytes)
-            yield raw
+        async with contextlib.aclosing(
+            self._stream_impl(request_iterator, context, output_mode="raw_bytes")
+        ) as stream:
+            async for raw in stream:
+                assert isinstance(raw, bytes)
+                yield raw
 
     async def _stream_raw_for_grpc(
         self,
@@ -3342,9 +3544,12 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         context: grpc.aio.ServicerContext,
     ) -> AsyncIterator[bytes]:
         """GRPC server fast path bound by ``add_SessionServiceServicer_to_server``."""
-        async for raw in self._stream_impl(request_iterator, context, output_mode="raw_bytes"):
-            assert isinstance(raw, bytes)
-            yield raw
+        async with contextlib.aclosing(
+            self._stream_impl(request_iterator, context, output_mode="raw_bytes")
+        ) as stream:
+            async for raw in stream:
+                assert isinstance(raw, bytes)
+                yield raw
 
     async def _stream_raw_envelopes(
         self,
@@ -3352,11 +3557,12 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
         context: grpc.aio.ServicerContext,
     ) -> AsyncIterator[_RawStreamEnvelope]:
         """Native C++ transport fast path yielding raw ``ServerMessage`` bytes + metadata."""
-        async for env in self._stream_impl(
-            request_iterator, context, output_mode="native_envelope"
-        ):
-            assert isinstance(env, _RawStreamEnvelope)
-            yield env
+        async with contextlib.aclosing(
+            self._stream_impl(request_iterator, context, output_mode="native_envelope")
+        ) as stream:
+            async for env in stream:
+                assert isinstance(env, _RawStreamEnvelope)
+                yield env
 
     async def _stream_impl(
         self,
@@ -3483,7 +3689,7 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
             async def _reader() -> None:
                 try:
                     async for msg in request_iterator:
-                        if sess.closed or sess.slow_consumer_tripped:
+                        if sess.closed or (not self._engine_dead and sess.slow_consumer_tripped):
                             return
                         kind = msg.WhichOneof("payload")
                         if kind == "submit_batch":
@@ -3668,7 +3874,8 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
 
             # Cancel all remaining in-flight requests and await their cleanup.
             tasks_to_wait: list[asyncio.Task[object]] = []
-            for req_state in list(sess.inflight.values()):
+            remaining_reqs = list(sess.inflight.values())
+            for req_state in remaining_reqs:
                 self._cancel_request_state(
                     req_state, pb.common_pb2.CANCEL_REASON_CLIENT_DISCONNECTED
                 )
@@ -3678,6 +3885,18 @@ class SessionServiceServicer(grpc_stubs.SessionServiceServicer):
                     self._active_disagg_ids.discard(req_state.disagg_request_id)
             if tasks_to_wait:
                 await asyncio.gather(*tasks_to_wait, return_exceptions=True)
+            # Defense in depth: clean up any inflight entry or mRoPE handle that was never entered.
+            removed_any = False
+            for req_state in remaining_reqs:
+                if req_state.engine_handle is None:
+                    _release_mapped_mrope_handles(req_state.mapped)
+                if sess.inflight.get(req_state.handle) is req_state:
+                    del sess.inflight[req_state.handle]
+                    removed_any = True
+                if req_state.disagg_request_id is not None:
+                    self._active_disagg_ids.discard(req_state.disagg_request_id)
+            if removed_any:
+                self.notify_counters_changed()
 
             # Drain any undelivered CONTEXT_DONE handoffs remaining in outbox (or mid-yield)
             # and release them on the backend (session.proto:17-20).

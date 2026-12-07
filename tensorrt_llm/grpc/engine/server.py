@@ -185,6 +185,7 @@ class EngineGrpcServer:
         self._model = model
         self._health_check_interval_s = float(health_check_interval_s)
         self._started_at_unix_ms = int(time.time() * 1000)
+        self._server_started = False
         self._stopping = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._bg_tasks: set[asyncio.Task[object]] = set()
@@ -542,13 +543,30 @@ class EngineGrpcServer:
             await self._native_transport.start()
         elif self._server is not None:
             await self._server.start()
+            self._server_started = True
+        if self._stopping:
+            return
         if self._session.is_engine_dead:
             self._last_engine_ok = False
             await self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD)
-        elif await self._check_engine_health():
-            await self._health.set_state(pb.control_pb2.HEALTH_STATE_SERVING)
         else:
-            await self._health.set_state(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
+            prev_ok = self._last_engine_ok
+            ok = await self._check_engine_health()
+            if self._stopping:
+                return
+            if self._session.is_engine_dead:
+                self._last_engine_ok = False
+                await self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD)
+            elif self._session.is_draining:
+                await self._health.set_state(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
+            elif ok:
+                await self._health.set_state(pb.control_pb2.HEALTH_STATE_SERVING)
+            else:
+                await self._health.set_state(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
+            if ok != prev_ok:
+                self._sync_native_health_state(self._health.state)
+        if self._stopping:
+            return
         if self._health_check_interval_s > 0:
             self._health_task = asyncio.create_task(self._monitor_health())
         msg = f"EngineGrpcServer (trtllm.engine.v1, impl={self._server_impl}) started on {self.address}"
@@ -575,16 +593,22 @@ class EngineGrpcServer:
                     self._last_engine_ok = False
                     await self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD)
                     return
-                if self._session.is_draining:
-                    await self._health.set_state(pb.control_pb2.HEALTH_STATE_NOT_SERVING)
-                    continue
                 prev_ok = self._last_engine_ok
                 ok = await self._check_engine_health()
-                target_state = (
-                    pb.control_pb2.HEALTH_STATE_SERVING
-                    if ok
-                    else pb.control_pb2.HEALTH_STATE_NOT_SERVING
-                )
+                if self._stopping:
+                    return
+                if self._session.is_engine_dead:
+                    self._last_engine_ok = False
+                    await self._health.set_state(pb.control_pb2.HEALTH_STATE_DEAD)
+                    return
+                if self._session.is_draining:
+                    target_state = pb.control_pb2.HEALTH_STATE_NOT_SERVING
+                else:
+                    target_state = (
+                        pb.control_pb2.HEALTH_STATE_SERVING
+                        if ok
+                        else pb.control_pb2.HEALTH_STATE_NOT_SERVING
+                    )
                 await self._health.set_state(target_state)
                 if ok != prev_ok:
                     self._sync_native_health_state(self._health.state)
@@ -614,8 +638,9 @@ class EngineGrpcServer:
                 self._bg_tasks.clear()
             if self._native_transport is not None:
                 await self._native_transport.stop(grace=grace)
-            elif self._server is not None:
+            elif self._server is not None and self._server_started:
                 await self._server.stop(grace=grace)
+                self._server_started = False
         finally:
             self._blob_store.release_all()
             try:

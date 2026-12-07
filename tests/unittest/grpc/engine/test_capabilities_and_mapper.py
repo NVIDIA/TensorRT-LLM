@@ -805,7 +805,7 @@ def test_multimodal_mode_isolation_and_engine_url_scheme_rejection() -> None:
         )
         with pytest.raises(
             ValueError,
-            match="only permits http/https schemes|must be a non-empty NUL-free http/https URL",
+            match="only http/https media URLs are permitted|must be a non-empty NUL-free http/https URL",
         ):
             run_async(_decode_media_items_for_llm(mm_bad, llm))
 
@@ -1862,7 +1862,6 @@ def test_request_mapper_r1_fixes_disagg_kv_hints_logits_proc_cuda_ipc_and_output
             mrope_position_ids=mrope_ids,
             mrope_position_deltas=mrope_deltas,
         ),
-        engine_state=b"opaque-eng-state",
     )
     req_gen = make_basic_request(
         phase=pb.common_pb2.PHASE_GENERATION_ONLY,
@@ -1891,8 +1890,36 @@ def test_request_mapper_r1_fixes_disagg_kv_hints_logits_proc_cuda_ipc_and_output
     assert dp_mapped.multimodal_lengths == [2]
     assert dp_mapped.mrope_position_ids_handle is not None
     assert dp_mapped.mrope_position_deltas_handle is not None
-    if hasattr(dp_mapped, "engine_state"):
-        assert dp_mapped.engine_state == b"opaque-eng-state"
+
+    # handoff.engine_state is rejected when uses_engine_state=False and accepted when True.
+    kv_ho_eng = pb.disagg_pb2.KvHandoff()
+    kv_ho_eng.CopyFrom(kv_ho)
+    kv_ho_eng.engine_state = b"opaque-eng-state"
+    req_gen_eng = make_basic_request(
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        prompt_tokens=[10, 20, 30, 40],
+        max_tokens=30,
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=777,
+            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=kv_ho_eng.SerializeToString()),
+            prefill_usage=pb.common_pb2.PrefillUsage(prompt_tokens=4, cached_tokens=2),
+        ),
+    )
+    assert caps.disagg.uses_engine_state is False
+    err_eng = validate_request(req_gen_eng, caps)
+    assert err_eng is not None
+    assert err_eng.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG
+    assert err_eng.field == "disagg.handoff"
+
+    caps_eng_state = pb.capabilities_pb2.Capabilities()
+    caps_eng_state.CopyFrom(caps)
+    caps_eng_state.disagg.uses_engine_state = True
+    assert validate_request(req_gen_eng, caps_eng_state) is None
+    mapped_gen_eng = map_request(req_gen_eng, caps_eng_state)
+    dp_mapped_eng = mapped_gen_eng.disaggregated_params
+    assert dp_mapped_eng is not None
+    if hasattr(dp_mapped_eng, "engine_state"):
+        assert dp_mapped_eng.engine_state == b"opaque-eng-state"
 
     # Handoff effective_max_tokens exceeding local derived limit (64 - 4 = 60) -> PEER_INCOMPATIBLE / ValueError.
     kv_ho_big = pb.disagg_pb2.KvHandoff(
@@ -2087,3 +2114,727 @@ def test_request_mapper_r1_fixes_disagg_kv_hints_logits_proc_cuda_ipc_and_output
     assert mapped_dedup.sampling_params.additional_model_outputs == ["h1", "h2"]
     assert getattr(mapped_dedup.sampling_params, "logprobs_simple_format", None) is True
     assert getattr(mapped_dedup.sampling_params, "prompt_logprobs_simple_format", None) is True
+
+
+def test_cap19_sleep_config_none_hides_sleep_wakeup_and_memory_status() -> None:
+    """CAP-19 gates legacy sleep/wakeup and memory_status on sleep_config presence."""
+    llm = FakeLLM(enable_admin=True)
+    llm.args.sleep_config = None
+    # Attach legacy sleep/wakeup hooks on both llm and executor to verify neither bypasses sleep_config.
+    llm.sleep = lambda *a, **kw: None
+    llm.wakeup = lambda *a, **kw: None
+    llm._executor.sleep = lambda *a, **kw: None
+    llm._executor.wakeup = lambda *a, **kw: None
+    llm._executor.sleep_async = lambda *a, **kw: None
+    llm._executor.wakeup_async = lambda *a, **kw: None
+
+    caps = CapabilitiesBuilder(
+        llm,
+        admin_capabilities={
+            "sleep_wakeup": True,
+            "memory_status": True,
+            "memory_report": True,
+        },
+    ).build()
+    assert caps.admin.sleep_wakeup is False
+    assert caps.admin.memory_status is False
+    assert caps.admin.memory_report is True
+
+    # Restoring sleep_config re-enables both sleep_wakeup and memory_status.
+    llm.args.sleep_config = types.SimpleNamespace(restore_modes={})
+    caps_enabled = CapabilitiesBuilder(
+        llm,
+        admin_capabilities={"sleep_wakeup": True, "memory_status": True},
+    ).build()
+    assert caps_enabled.admin.sleep_wakeup is True
+    assert caps_enabled.admin.memory_status is True
+
+    # Duck-typed args without a sleep_config attribute still allow legacy sleep/wakeup and memory_status.
+    delattr(llm.args, "sleep_config")
+    delattr(llm, "release")
+    delattr(llm, "resume")
+    caps_legacy = CapabilitiesBuilder(
+        llm,
+        admin_capabilities={"sleep_wakeup": True, "memory_status": True},
+    ).build()
+    assert caps_legacy.admin.sleep_wakeup is True
+    assert caps_legacy.admin.memory_status is True
+
+
+def test_auto_decoding_config_disables_one_model_edit_pass() -> None:
+    """AutoDecodingConfig (spec_dec_mode.name=='AUTO' with is_sa()==False) disables edit pass."""
+    llm_auto = FakeLLM()
+    llm_auto.args.speculative_config = types.SimpleNamespace(
+        spec_dec_mode=types.SimpleNamespace(
+            name="AUTO",
+            is_none=lambda: False,
+            is_save_hidden_states=lambda: False,
+            use_one_engine=lambda: False,
+            has_spec_drafter=lambda: False,
+            is_sa=lambda: False,
+        ),
+        max_draft_len=None,
+        enable_penalty=True,
+        advanced_sampling_mode=types.SimpleNamespace(
+            skips_top_k=False,
+            skips_top_p=False,
+            is_fused=True,
+        ),
+    )
+    caps_auto = build_capabilities(llm_auto)
+    assert caps_auto.spec.mode == pb.capabilities_pb2.SPECULATIVE_MODE_ONE_MODEL
+    assert caps_auto.sampling.min_p.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_RANGE
+    assert (
+        caps_auto.sampling.repetition_penalty.kind
+        == pb.capabilities_pb2.PARAM_DOMAIN_KIND_NO_EFFECT_ONLY
+    )
+    assert caps_auto.sampling.logit_bias.supported is False
+    assert caps_auto.stop.bad_sequences is False
+    assert caps_auto.stop.max_bad_sequence_len == 0
+
+    # Non-AUTO/non-SA one-model spec with is_sa()==False and enable_penalty=True still supports edit pass.
+    llm_mtp = FakeLLM()
+    llm_mtp.args.speculative_config = types.SimpleNamespace(
+        spec_dec_mode=types.SimpleNamespace(
+            name="MTP",
+            is_none=lambda: False,
+            is_save_hidden_states=lambda: False,
+            use_one_engine=lambda: True,
+            has_spec_drafter=lambda: False,
+            is_sa=lambda: False,
+        ),
+        max_draft_len=3,
+        enable_penalty=True,
+        advanced_sampling_mode=types.SimpleNamespace(
+            skips_top_k=False,
+            skips_top_p=False,
+            is_fused=True,
+        ),
+    )
+    caps_mtp = build_capabilities(llm_mtp)
+    assert caps_mtp.sampling.repetition_penalty.kind == pb.capabilities_pb2.PARAM_DOMAIN_KIND_RANGE
+    assert caps_mtp.sampling.logit_bias.supported is True
+    assert caps_mtp.stop.bad_sequences is True
+    assert caps_mtp.stop.max_bad_sequence_len == 16
+
+
+def test_cap14_kv_events_live_authoritative_auto_v1_fallback_and_null_publisher() -> None:
+    """CAP-14 treats live kvEventsEnabled as authoritative, handles 'auto' V1 fallback and null publisher."""
+    # 1) Live kvEventsEnabled=False overrides config kv_events_config; unresolved 'auto' falls back to V1.
+    llm_live_v1 = FakeLLM(kv_events_enabled=True, kv_events_streaming=False)
+    llm_live_v1.args.kv_cache_config.use_kv_cache_manager_v2 = "auto"
+    llm_live_v1.args.kv_cache_config.event_buffer_max_size = 512
+    llm_live_v1.args.kv_cache_config.kv_events_config = types.SimpleNamespace(
+        enable_kv_cache_events=True,
+        publisher="zmq",
+    )
+    llm_live_v1.args.kv_cache_config.kv_cache_event_hash_algo = "v2_sha256_64"
+    caps_live_v1 = build_capabilities(llm_live_v1)
+    assert caps_live_v1.kv.events.mode == pb.capabilities_pb2.KV_EVENTS_MODE_BOTH
+    assert caps_live_v1.kv.events.buffer_max == 512
+    assert caps_live_v1.kv.hash_algo == "v1_block_key"
+
+    # 2) Live kvEventsEnabled=True with unresolved 'auto' proves V2 streaming active.
+    llm_live_v2 = FakeLLM(kv_events_enabled=True, kv_events_streaming=True)
+    llm_live_v2.args.kv_cache_config.use_kv_cache_manager_v2 = "auto"
+    llm_live_v2.args.kv_cache_config.event_buffer_max_size = 512
+    caps_live_v2 = build_capabilities(llm_live_v2)
+    assert caps_live_v2.kv.events.mode == pb.capabilities_pb2.KV_EVENTS_MODE_NONE
+    assert caps_live_v2.kv.events.buffer_max == 0
+    assert caps_live_v2.kv.hash_algo == "v2_sha256_64"
+
+    # 3) Empty live kv_cap_dict + V2 + publisher=='null' still suppresses buffered events and skips discovery.
+    discovery_calls: list[int] = []
+
+    def _fail_discovery() -> dict[str, object]:
+        discovery_calls.append(1)
+        return {"sources": [{"transport": "zmq", "endpoint": "tcp://127.0.0.1:5557"}]}
+
+    llm_null_pub = FakeLLM(kv_events_enabled=True, kv_events_streaming=False)
+    llm_null_pub._executor.get_kv_cache_capacity = lambda: {}
+    llm_null_pub._executor.get_openengine_discovery = _fail_discovery
+    llm_null_pub.args.kv_cache_config.use_kv_cache_manager_v2 = True
+    llm_null_pub.args.kv_cache_config.event_buffer_max_size = 512
+    llm_null_pub.args.kv_cache_config.kv_events_config = types.SimpleNamespace(
+        enable_kv_cache_events=True,
+        publisher="null",
+    )
+    caps_null_pub = build_capabilities(llm_null_pub)
+    assert caps_null_pub.kv.events.mode == pb.capabilities_pb2.KV_EVENTS_MODE_NONE
+    assert caps_null_pub.kv.events.buffer_max == 0
+    assert caps_null_pub.kv.hash_algo == "v2_sha256_64"
+    assert list(caps_null_pub.kv.events.sources) == []
+    assert discovery_calls == []
+
+    # 4) Empty live kv_cap_dict + use_kv_cache_manager_v2=='auto' falls back conservatively to V1 buffered.
+    llm_empty_auto = FakeLLM(kv_events_enabled=True, kv_events_streaming=False)
+    llm_empty_auto._executor.get_kv_cache_capacity = lambda: {}
+    llm_empty_auto.args.kv_cache_config.use_kv_cache_manager_v2 = "auto"
+    llm_empty_auto.args.kv_cache_config.event_buffer_max_size = 256
+    llm_empty_auto.args.kv_cache_config.kv_events_config = types.SimpleNamespace(
+        enable_kv_cache_events=True,
+        publisher="zmq",
+    )
+    caps_empty_auto = build_capabilities(llm_empty_auto)
+    assert caps_empty_auto.kv.events.mode == pb.capabilities_pb2.KV_EVENTS_MODE_BOTH
+    assert caps_empty_auto.kv.events.buffer_max == 256
+    assert caps_empty_auto.kv.hash_algo == "v1_block_key"
+
+
+def test_disagg_gen_only_expanded_prompt_capacity_and_min_max_tokens() -> None:
+    """GEN_ONLY validates expanded_prompt_tokens, avoids clamping <=0 remaining to 1, and takes min max_tokens."""
+    llm = FakeLLM(disagg_backend="nixl", vocab_size=100, max_seq_len=16, max_num_tokens=10)
+    llm.args.enable_chunked_prefill = False
+    caps = build_capabilities(llm)
+
+    # 1) expanded_prompt_tokens reaching max_seq_len (remaining <= 0) is rejected (not clamped to 1).
+    ho_too_long = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=801,
+        ctx_endpoint="127.0.0.1:9000",
+        expanded_prompt_tokens=pb.common_pb2.TokenSeq(tokens=[1] * 16),
+        effective_max_tokens=pb.disagg_pb2.EffectiveMaxTokens(value=1, clamped=False),
+    )
+    req_too_long = make_basic_request(
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        prompt_tokens=[1, 2],
+        max_tokens=4,
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=801,
+            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_too_long.SerializeToString()),
+        ),
+    )
+    err_long = validate_request(req_too_long, caps)
+    assert err_long is not None
+    assert err_long.code == pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG
+    assert err_long.field == "disagg.handoff"
+    with pytest.raises(ValueError, match="max_seq_len"):
+        map_request(req_too_long, caps)
+
+    # 2) expanded_prompt_tokens with out-of-vocab token rejected with HANDOFF_INVALID.
+    ho_bad_tok = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=802,
+        ctx_endpoint="127.0.0.1:9000",
+        expanded_prompt_tokens=pb.common_pb2.TokenSeq(tokens=[1, 100]),
+    )
+    req_bad_tok = make_basic_request(
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        prompt_tokens=[1, 2],
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=802,
+            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_bad_tok.SerializeToString()),
+        ),
+    )
+    err_tok = validate_request(req_bad_tok, caps)
+    assert err_tok is not None
+    assert err_tok.code == pb.common_pb2.ERROR_CODE_HANDOFF_INVALID
+    assert err_tok.field == "disagg.handoff"
+
+    # 3) expanded_prompt_tokens exceeding max_num_tokens without chunked_prefill -> CONTEXT_TOO_LONG.
+    ho_over_num = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=803,
+        ctx_endpoint="127.0.0.1:9000",
+        expanded_prompt_tokens=pb.common_pb2.TokenSeq(tokens=[1] * 11),
+    )
+    req_over_num = make_basic_request(
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        prompt_tokens=[1, 2],
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=803,
+            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_over_num.SerializeToString()),
+        ),
+    )
+    err_num = validate_request(req_over_num, caps)
+    assert err_num is not None
+    assert err_num.code == pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG
+    assert err_num.field == "disagg.handoff"
+
+    # 4) Valid expanded_prompt_tokens replaces prompt_tokens and honors min(ho_max, req_max).
+    ho_valid = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=804,
+        ctx_endpoint="127.0.0.1:9000",
+        expanded_prompt_tokens=pb.common_pb2.TokenSeq(tokens=[10, 20, 30, 40, 50, 60]),
+        effective_max_tokens=pb.disagg_pb2.EffectiveMaxTokens(value=8, clamped=True),
+    )
+    req_smaller_stop = make_basic_request(
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        prompt_tokens=[1, 2],
+        max_tokens=3,
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=804,
+            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_valid.SerializeToString()),
+        ),
+    )
+    assert validate_request(req_smaller_stop, caps) is None
+    mapped_smaller = map_request(req_smaller_stop, caps)
+    assert mapped_smaller.prompt_tokens == [10, 20, 30, 40, 50, 60]
+    assert mapped_smaller.effective_max_tokens == 3
+    assert mapped_smaller.max_tokens_clamped is False
+    assert mapped_smaller.sampling_params.max_tokens == 3
+
+    # Larger stop.max_tokens keeps handoff.effective_max_tokens and its clamped flag.
+    req_larger_stop = make_basic_request(
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        prompt_tokens=[1, 2],
+        max_tokens=10,
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=804,
+            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_valid.SerializeToString()),
+        ),
+    )
+    assert validate_request(req_larger_stop, caps) is None
+    mapped_larger = map_request(req_larger_stop, caps)
+    assert mapped_larger.prompt_tokens == [10, 20, 30, 40, 50, 60]
+    assert mapped_larger.effective_max_tokens == 8
+    assert mapped_larger.max_tokens_clamped is True
+    assert mapped_larger.sampling_params.max_tokens == 8
+
+    # ho_max exceeding max_seq_len - len(expanded_prompt_tokens) = 16 - 6 = 10 -> PEER_INCOMPATIBLE.
+    ho_exceeds = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=805,
+        ctx_endpoint="127.0.0.1:9000",
+        expanded_prompt_tokens=pb.common_pb2.TokenSeq(tokens=[10, 20, 30, 40, 50, 60]),
+        effective_max_tokens=pb.disagg_pb2.EffectiveMaxTokens(value=11, clamped=False),
+    )
+    req_exceeds = make_basic_request(
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        prompt_tokens=[1, 2],
+        max_tokens=2,
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=805,
+            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_exceeds.SerializeToString()),
+        ),
+    )
+    err_peer = validate_request(req_exceeds, caps)
+    assert err_peer is not None
+    assert err_peer.code == pb.common_pb2.ERROR_CODE_PEER_INCOMPATIBLE
+    assert err_peer.field == "stop.max_tokens"
+    with pytest.raises(ValueError, match="effective_max_tokens"):
+        map_request(req_exceeds, caps)
+
+    # 5) Output-tensor quota estimate uses min(ho_max, stop.max_tokens) instead of ho_max alone.
+    class _QuotaSpyStore:
+        def __init__(self, limit_bytes: int) -> None:
+            self.limit_bytes = limit_bytes
+            self.checked_bytes: list[int] = []
+
+        def check_quota(self, session_id: int, size_bytes: int) -> bool:
+            del session_id
+            self.checked_bytes.append(size_bytes)
+            return size_bytes <= self.limit_bytes
+
+    # est_bytes = min(8, 3) * vocab(100) * 4 = 1200 B; with ho_max=8 alone it would be 3200 B.
+    limits_zero_inline = build_session_limits(
+        capabilities=caps, overrides={"max_inline_tensor_bytes": 0}
+    )
+    spy_store = _QuotaSpyStore(limit_bytes=2000)
+    req_quota = make_basic_request(
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        prompt_tokens=[1, 2],
+        max_tokens=3,
+        output=pb.request_pb2.OutputOptions(
+            tensors=pb.request_pb2.TensorOutputRequest(generation_logits=True),
+        ),
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=804,
+            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_valid.SerializeToString()),
+        ),
+    )
+    assert validate_request(req_quota, caps, limits_zero_inline, blob_store=spy_store) is None
+    assert spy_store.checked_bytes == [1200]
+
+    # 6) Direct map_request on AGGREGATED with prompt_tokens reaching max_seq_len raises ValueError.
+    req_agg_full = make_basic_request(prompt_tokens=[1] * 16, max_tokens=2)
+    with pytest.raises(ValueError, match="max_seq_len"):
+        map_request(req_agg_full, caps)
+
+
+def test_kv_handoff_cap15_gates_unknown_fields_and_inline_tensors() -> None:
+    """KvHandoff rejects unknown fields, unsupported CAP-15 gates, and malformed InlineTensors."""
+    llm = FakeLLM(disagg_backend="nixl", modalities=("image",))
+    caps = build_capabilities(llm)
+
+    def _gen_req(handoff_bytes: bytes, *, req_id: int = 900) -> object:
+        return make_basic_request(
+            phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+            disagg=pb.request_pb2.DisaggParams(
+                request_id=req_id,
+                handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=handoff_bytes),
+            ),
+        )
+
+    # 1) Unknown protobuf field inside KvHandoff -> UNSUPPORTED.
+    # Tag 999 varint = ((999 << 3) | 0) = 7992 -> b"\xb8\x3e\x01".
+    base_ho = pb.disagg_pb2.KvHandoff(disagg_request_id=900, ctx_endpoint="127.0.0.1:9000")
+    err_unk = validate_request(_gen_req(base_ho.SerializeToString() + b"\xb8\x3e\x01"), caps)
+    assert err_unk is not None
+    assert err_unk.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert err_unk.field == "disagg.handoff"
+
+    # 2) handoff.schedule_style not in CAP-15 schedule_styles -> UNSUPPORTED.
+    caps_ctx_only_style = pb.capabilities_pb2.Capabilities()
+    caps_ctx_only_style.CopyFrom(caps)
+    del caps_ctx_only_style.disagg.schedule_styles[:]
+    caps_ctx_only_style.disagg.schedule_styles.append(pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST)
+    ho_gen_first = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=901,
+        ctx_endpoint="127.0.0.1:9000",
+        schedule_style=pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST,
+    )
+    err_style = validate_request(
+        _gen_req(ho_gen_first.SerializeToString(), req_id=901), caps_ctx_only_style
+    )
+    assert err_style is not None
+    assert err_style.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert err_style.field == "disagg.handoff"
+
+    # 3) handoff.first_gen_logits gated by CAP-15 first_gen_logits and validated as InlineTensor.
+    good_logits = pb.common_pb2.InlineTensor(
+        dtype=pb.common_pb2.DTYPE_F32,
+        shape=[2],
+        data=b"\x00" * 8,
+    )
+    bad_logits_len = pb.common_pb2.InlineTensor(
+        dtype=pb.common_pb2.DTYPE_F32,
+        shape=[2],
+        data=b"\x00" * 4,
+    )
+    bad_logits_dtype = pb.common_pb2.InlineTensor(
+        dtype=pb.common_pb2.DTYPE_UNSPECIFIED,
+        shape=[2],
+        data=b"\x00" * 8,
+    )
+    ho_logits = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=902,
+        ctx_endpoint="127.0.0.1:9000",
+        first_gen_logits=[good_logits],
+    )
+    assert validate_request(_gen_req(ho_logits.SerializeToString(), req_id=902), caps) is None
+
+    caps_no_fgl = pb.capabilities_pb2.Capabilities()
+    caps_no_fgl.CopyFrom(caps)
+    caps_no_fgl.disagg.first_gen_logits = False
+    err_fgl_gate = validate_request(
+        _gen_req(ho_logits.SerializeToString(), req_id=902), caps_no_fgl
+    )
+    assert err_fgl_gate is not None
+    assert err_fgl_gate.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG
+    assert err_fgl_gate.field == "disagg.handoff"
+
+    for bad_t in (bad_logits_len, bad_logits_dtype):
+        ho_bad_fgl = pb.disagg_pb2.KvHandoff(
+            disagg_request_id=903,
+            ctx_endpoint="127.0.0.1:9000",
+            first_gen_logits=[bad_t],
+        )
+        err_fgl_t = validate_request(_gen_req(ho_bad_fgl.SerializeToString(), req_id=903), caps)
+        assert err_fgl_t is not None
+        assert err_fgl_t.code == pb.common_pb2.ERROR_CODE_HANDOFF_INVALID
+        assert err_fgl_t.field == "disagg.handoff"
+
+    # 4) handoff.multimodal gated by CAP-15 multimodal_pd and validates mRoPE InlineTensors.
+    mrope_ok = pb.common_pb2.InlineTensor(
+        dtype=pb.common_pb2.DTYPE_I32,
+        shape=[1, 2],
+        data=b"\x01\x00\x00\x00" * 2,
+    )
+    mrope_bad = pb.common_pb2.InlineTensor(
+        dtype=pb.common_pb2.DTYPE_I32,
+        shape=[1, 2],
+        data=b"\x01\x00\x00\x00",
+    )
+    ho_mm_ok = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=904,
+        ctx_endpoint="127.0.0.1:9000",
+        multimodal=pb.disagg_pb2.MultimodalHandoff(
+            positions=[0],
+            lengths=[2],
+            mrope_position_ids=mrope_ok,
+            mrope_position_deltas=mrope_ok,
+        ),
+    )
+    assert validate_request(_gen_req(ho_mm_ok.SerializeToString(), req_id=904), caps) is None
+
+    caps_no_mmpd = pb.capabilities_pb2.Capabilities()
+    caps_no_mmpd.CopyFrom(caps)
+    caps_no_mmpd.disagg.multimodal_pd = False
+    err_mmpd = validate_request(_gen_req(ho_mm_ok.SerializeToString(), req_id=904), caps_no_mmpd)
+    assert err_mmpd is not None
+    assert err_mmpd.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG
+    assert err_mmpd.field == "disagg.handoff"
+
+    ho_mm_bad_mrope = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=905,
+        ctx_endpoint="127.0.0.1:9000",
+        multimodal=pb.disagg_pb2.MultimodalHandoff(
+            positions=[0],
+            lengths=[2],
+            mrope_position_ids=mrope_ok,
+            mrope_position_deltas=mrope_bad,
+        ),
+    )
+    err_mrope = validate_request(_gen_req(ho_mm_bad_mrope.SerializeToString(), req_id=905), caps)
+    assert err_mrope is not None
+    assert err_mrope.code == pb.common_pb2.ERROR_CODE_HANDOFF_INVALID
+    assert err_mrope.field == "disagg.handoff"
+
+
+def test_preprocessed_mm_items_and_item_metadata_pre_admission_validation() -> None:
+    """PREPROCESSED validates mm.items and mm.item_metadata invariants pre-admission."""
+    llm = FakeLLM(modalities=("image", "video"))
+    caps = build_capabilities(llm)
+
+    # 1) mm.items invariant rejections.
+    bad_items = [
+        # length <= 0
+        pb.request_pb2.MultimodalItem(hash=b"\x01" * 32, position=0, length=0),
+        # position + length > INT32_MAX
+        pb.request_pb2.MultimodalItem(hash=b"\x01" * 32, position=0x7FFFFFFF, length=1),
+        # run_lengths entry <= 0
+        pb.request_pb2.MultimodalItem(
+            hash=b"\x01" * 32,
+            position=0,
+            length=4,
+            run_positions=[0, 2],
+            run_lengths=[4, 0],
+        ),
+        # overlapping / unordered runs
+        pb.request_pb2.MultimodalItem(
+            hash=b"\x01" * 32,
+            position=0,
+            length=4,
+            run_positions=[4, 2],
+            run_lengths=[2, 2],
+        ),
+        # run_lengths sum != length
+        pb.request_pb2.MultimodalItem(
+            hash=b"\x01" * 32,
+            position=0,
+            length=5,
+            run_positions=[0, 3],
+            run_lengths=[2, 2],
+        ),
+    ]
+    for bad_it in bad_items:
+        req = make_basic_request(
+            mm=pb.request_pb2.MultimodalInput(
+                mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+                items=[bad_it],
+            )
+        )
+        err = validate_request(req, caps)
+        assert err is not None
+        assert err.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+        assert err.field == "mm.items"
+
+    # Valid segmented item passes.
+    req_good_item = make_basic_request(
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            items=[
+                pb.request_pb2.MultimodalItem(
+                    hash=b"\x01" * 32,
+                    position=0,
+                    length=4,
+                    run_positions=[0, 5],
+                    run_lengths=[2, 2],
+                )
+            ],
+        )
+    )
+    assert validate_request(req_good_item, caps) is None
+
+    # 2) mm.item_metadata invariant rejections.
+    bad_metas = [
+        # empty modality
+        pb.request_pb2.MultimodalItemMetadata(
+            item_refs=[pb.request_pb2.MultimodalItemRef(modality="", index=0)],
+        ),
+        # non-contiguous indices for a modality
+        pb.request_pb2.MultimodalItemMetadata(
+            item_refs=[
+                pb.request_pb2.MultimodalItemRef(modality="image", index=0),
+                pb.request_pb2.MultimodalItemRef(modality="image", index=2),
+            ],
+        ),
+        # encoder_token_lengths length mismatch
+        pb.request_pb2.MultimodalItemMetadata(
+            item_refs=[pb.request_pb2.MultimodalItemRef(modality="image", index=0)],
+            encoder_token_lengths=pb.common_pb2.U32List(values=[4, 4]),
+        ),
+        # encoder_token_lengths entry < 1
+        pb.request_pb2.MultimodalItemMetadata(
+            item_refs=[pb.request_pb2.MultimodalItemRef(modality="image", index=0)],
+            encoder_token_lengths=pb.common_pb2.U32List(values=[0]),
+        ),
+        # output_embedding_lengths length mismatch
+        pb.request_pb2.MultimodalItemMetadata(
+            item_refs=[pb.request_pb2.MultimodalItemRef(modality="image", index=0)],
+            output_embedding_lengths=pb.common_pb2.U32List(values=[4, 4]),
+        ),
+        # partition with empty field
+        pb.request_pb2.MultimodalItemMetadata(
+            item_refs=[pb.request_pb2.MultimodalItemRef(modality="image", index=0)],
+            partitions=[pb.request_pb2.MultimodalPartition(modality="image", field="")],
+        ),
+        # partition referencing absent modality
+        pb.request_pb2.MultimodalItemMetadata(
+            item_refs=[pb.request_pb2.MultimodalItemRef(modality="image", index=0)],
+            partitions=[
+                pb.request_pb2.MultimodalPartition(modality="video", field="video.pixel_values")
+            ],
+        ),
+        # partition item_lengths count mismatch
+        pb.request_pb2.MultimodalItemMetadata(
+            item_refs=[pb.request_pb2.MultimodalItemRef(modality="image", index=0)],
+            partitions=[
+                pb.request_pb2.MultimodalPartition(
+                    modality="image",
+                    field="image.pixel_values",
+                    item_lengths=[2, 2],
+                )
+            ],
+        ),
+    ]
+    for bad_md in bad_metas:
+        req = make_basic_request(
+            mm=pb.request_pb2.MultimodalInput(
+                mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+                item_metadata=bad_md,
+            )
+        )
+        err = validate_request(req, caps)
+        assert err is not None
+        assert err.code == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+        assert err.field == "mm.item_metadata"
+
+    # Valid complete item_metadata passes.
+    req_good_md = make_basic_request(
+        mm=pb.request_pb2.MultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            item_metadata=pb.request_pb2.MultimodalItemMetadata(
+                item_refs=[
+                    pb.request_pb2.MultimodalItemRef(modality="image", index=0),
+                    pb.request_pb2.MultimodalItemRef(modality="image", index=1),
+                ],
+                encoder_token_lengths=pb.common_pb2.U32List(values=[16, 16]),
+                output_embedding_lengths=pb.common_pb2.U32List(values=[8, 8]),
+                partitions=[
+                    pb.request_pb2.MultimodalPartition(
+                        modality="image",
+                        field="image.pixel_values",
+                        item_axis=0,
+                        item_lengths=[1, 1],
+                    )
+                ],
+            ),
+        )
+    )
+    assert validate_request(req_good_md, caps) is None
+
+
+def test_disagg_first_gen_logprobs_simple_format_and_topk_ranks() -> None:
+    """GEN_ONLY decodes first_gen_logprobs as scalar floats in simple_format and ranked dicts otherwise."""
+    llm = FakeLLM(disagg_backend="nixl", max_seq_len=64)
+    caps = build_capabilities(llm)
+
+    ho = pb.disagg_pb2.KvHandoff(
+        disagg_request_id=950,
+        ctx_endpoint="127.0.0.1:9000",
+        first_gen_tokens=[42],
+        first_gen_logprobs=[
+            pb.disagg_pb2.FirstTokenLogprob(
+                token_id=42,
+                logprob=-0.25,
+                rank=0,
+                topk=[
+                    pb.disagg_pb2.TopLogprob(token_id=7, logprob=-0.10),
+                    pb.disagg_pb2.TopLogprob(token_id=42, logprob=-0.25),
+                    pb.disagg_pb2.TopLogprob(token_id=9, logprob=-0.80),
+                ],
+            )
+        ],
+    )
+    ho_bytes = ho.SerializeToString()
+
+    # 1) logprobs=0 + logprob_rank=False (non-beam) -> simple_format unwrapped scalar float.
+    req_simple = make_basic_request(
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        output=pb.request_pb2.OutputOptions(logprobs=0, logprob_rank=False),
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=950,
+            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_bytes),
+        ),
+    )
+    assert validate_request(req_simple, caps) is None
+    mapped_simple = map_request(req_simple, caps)
+    assert mapped_simple.disaggregated_params is not None
+    assert mapped_simple.disaggregated_params.first_gen_log_probs == [pytest.approx(-0.25)]
+    assert isinstance(mapped_simple.disaggregated_params.first_gen_log_probs[0], float)
+
+    # 2) logprobs=2 + logprob_rank=True -> dict with sampled token first and 1-based positional ranks.
+    req_ranked = make_basic_request(
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        output=pb.request_pb2.OutputOptions(logprobs=2, logprob_rank=True),
+        disagg=pb.request_pb2.DisaggParams(
+            request_id=950,
+            handoff=pb.disagg_pb2.SignedHandoff(handoff_bytes=ho_bytes),
+        ),
+    )
+    assert validate_request(req_ranked, caps) is None
+    mapped_ranked = map_request(req_ranked, caps)
+    assert mapped_ranked.disaggregated_params is not None
+    fgl = mapped_ranked.disaggregated_params.first_gen_log_probs
+    assert isinstance(fgl, list) and len(fgl) == 1
+    beam0 = fgl[0]
+    assert isinstance(beam0, dict)
+    assert list(beam0.keys()) == [42, 7, 9]
+
+    def _lp_rank(val: object) -> tuple[float, int | None]:
+        if isinstance(val, dict):
+            return float(val["logprob"]), val["rank"]
+        return float(getattr(val, "logprob")), getattr(val, "rank")
+
+    lp_42, rk_42 = _lp_rank(beam0[42])
+    lp_7, rk_7 = _lp_rank(beam0[7])
+    lp_9, rk_9 = _lp_rank(beam0[9])
+    assert lp_42 == pytest.approx(-0.25) and rk_42 == 2
+    assert lp_7 == pytest.approx(-0.10) and rk_7 == 1
+    assert lp_9 == pytest.approx(-0.80) and rk_9 == 3
+
+
+def test_streaming_beam_generation_logits_rejected() -> None:
+    """streaming=True + beam_width > 1 + output.tensors.generation_logits is rejected."""
+    llm = FakeLLM(max_beam_width=2)
+    caps = build_capabilities(llm)
+
+    req_bad = make_basic_request(
+        streaming=True,
+        sampling=pb.request_pb2.SamplingParams(beam_width=2),
+        output=pb.request_pb2.OutputOptions(
+            tensors=pb.request_pb2.TensorOutputRequest(generation_logits=True),
+        ),
+    )
+    err = validate_request(req_bad, caps)
+    assert err is not None
+    assert err.code == pb.common_pb2.ERROR_CODE_UNSUPPORTED
+    assert err.field == "output.tensors.generation_logits"
+
+    # Non-streaming beam generation_logits remains allowed.
+    req_non_stream = make_basic_request(
+        streaming=False,
+        sampling=pb.request_pb2.SamplingParams(beam_width=2),
+        output=pb.request_pb2.OutputOptions(
+            tensors=pb.request_pb2.TensorOutputRequest(generation_logits=True),
+        ),
+    )
+    assert validate_request(req_non_stream, caps) is None
+
+    # Streaming non-beam generation_logits remains allowed.
+    caps_no_beam = build_capabilities(FakeLLM(max_beam_width=1))
+    req_stream_single = make_basic_request(
+        streaming=True,
+        output=pb.request_pb2.OutputOptions(
+            tensors=pb.request_pb2.TensorOutputRequest(generation_logits=True),
+        ),
+    )
+    assert validate_request(req_stream_single, caps_no_beam) is None

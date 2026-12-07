@@ -1323,6 +1323,13 @@ def test_blob_service_offloads_large_and_shm_fetch_and_single_hashes_large_uploa
                             ):
                                 pass
                     assert exc_perm.value.code() == grpc.StatusCode.PERMISSION_DENIED
+                    perm_details = exc_perm.value.details() or ""
+                    assert perm_details == "shared memory segment is not owned by current user"
+                    assert str(foreign_uid) not in perm_details
+                    assert str(os.getuid()) not in perm_details
+                    assert shm_loc.name not in perm_details
+                    assert shm_loc.name.lstrip("/") not in perm_details
+                    assert "/dev/shm" not in perm_details
         finally:
             await server.stop()
 
@@ -1773,3 +1780,194 @@ def test_append_streaming_tensor_slice_validation_and_non_contiguous_offsets() -
     )
     assert store.get_bytes(bid, session_id=1) == b"AAAABBBBCCCCDDDD"
     assert seg.tokens_written == 4
+
+
+def test_blob_store_sanitized_shm_errors_and_cuda_ipc_read_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SHM open/fstat/read failures return sanitized errors; CUDA IPC rejects host byte reads."""
+    from tensorrt_llm.grpc.engine import blob_store as blob_store_mod
+    from tensorrt_llm.grpc.engine.blob_store import BlobStore
+
+    monkeypatch.setattr(wire_codec, "_shm_root_dir", lambda: tmp_path)
+
+    async def _run() -> None:
+        llm = FakeLLM()
+        server = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "fake-model",
+            session_blob_quota_bytes=64 * 1024,
+            host_blob_quota_bytes=128 * 1024,
+            enable_shm=True,
+            enable_cuda_ipc=True,
+            health_check_interval_s=0,
+        )
+        await server.start()
+        try:
+            # 1) Externally unlinked SHM file raises sanitized ValueError on get_bytes/read_range
+            #    and INVALID_ARGUMENT on FetchBlob without leaking paths or segment names.
+            unlinked_loc = wire_codec.write_shm_bytes(b"0123456789abcdef")
+            unlinked_path = wire_codec._shm_path_for_name(unlinked_loc.name)
+            unlinked_bid = server.blob_store.register_shm(11, unlinked_loc, handle=1)
+            unlinked_path.unlink()
+            assert not unlinked_path.exists()
+
+            for fn in (
+                lambda: server.blob_store.get_bytes(unlinked_bid, session_id=11),
+                lambda: server.blob_store.read_range(
+                    unlinked_bid, session_id=11, offset=0, length=8
+                ),
+            ):
+                with pytest.raises(ValueError) as exc_unlinked:
+                    fn()
+                msg = str(exc_unlinked.value)
+                assert msg == "shared memory segment is unavailable"
+                assert unlinked_loc.name not in msg
+                assert unlinked_loc.name.lstrip("/") not in msg
+                assert str(unlinked_path) not in msg
+                assert "/dev/shm" not in msg
+
+            # 2) Non-regular file, UID mismatch, OOB slice, and max_bytes errors are sanitized.
+            shm_payload = b"abcdefghijklmnop"  # 16 bytes
+            shm_loc = wire_codec.write_shm_bytes(shm_payload)
+            shm_path = wire_codec._shm_path_for_name(shm_loc.name)
+            shm_stat = os.stat(shm_path)
+            shm_bid = server.blob_store.register_shm(11, shm_loc, handle=2)
+
+            real_fstat = os.fstat
+            foreign_uid = os.getuid() + 43210
+
+            def _fake_non_reg_fstat(fd: int) -> object:
+                st = real_fstat(fd)
+                if st.st_ino == shm_stat.st_ino and st.st_dev == shm_stat.st_dev:
+                    return types.SimpleNamespace(
+                        st_mode=0o040755, st_uid=st.st_uid, st_size=st.st_size
+                    )
+                return st
+
+            with mock.patch.object(blob_store_mod.os, "fstat", side_effect=_fake_non_reg_fstat):
+                with pytest.raises(ValueError) as exc_nonreg:
+                    server.blob_store.get_bytes(shm_bid, session_id=11)
+            assert str(exc_nonreg.value) == "shared memory target is not a regular file"
+            assert shm_loc.name.lstrip("/") not in str(exc_nonreg.value)
+
+            def _fake_uid_fstat(fd: int) -> object:
+                st = real_fstat(fd)
+                if st.st_ino == shm_stat.st_ino and st.st_dev == shm_stat.st_dev:
+                    return types.SimpleNamespace(
+                        st_mode=st.st_mode, st_uid=foreign_uid, st_size=st.st_size
+                    )
+                return st
+
+            with mock.patch.object(blob_store_mod.os, "fstat", side_effect=_fake_uid_fstat):
+                with pytest.raises(PermissionError) as exc_uid:
+                    server.blob_store.get_bytes(shm_bid, session_id=11)
+            uid_msg = str(exc_uid.value)
+            assert uid_msg == "shared memory segment is not owned by current user"
+            assert str(foreign_uid) not in uid_msg
+            assert str(os.getuid()) not in uid_msg
+            assert shm_loc.name.lstrip("/") not in uid_msg
+
+            # Truncated / oversized SHM location exceeds actual file size (16) without leaking 16.
+            oversized_loc = pb.common_pb2.ShmLocation(name=shm_loc.name, offset=0, size=64)
+            oversized_bid = server.blob_store.register_shm(11, oversized_loc, handle=3)
+            with pytest.raises(ValueError) as exc_oob:
+                server.blob_store.read_range(oversized_bid, session_id=11, offset=0, length=64)
+            oob_msg = str(exc_oob.value)
+            assert oob_msg == "shared memory slice exceeds segment bounds"
+            assert "16" not in oob_msg
+            assert "64" not in oob_msg
+            assert shm_loc.name.lstrip("/") not in oob_msg
+
+            # max_bytes cap in _read_shm_fd_slice does not leak cap value or segment name.
+            small_store = BlobStore(session_quota_bytes=8, host_quota_bytes=64, enable_shm=True)
+            fd, file_size = blob_store_mod._open_shm_readonly_fd(shm_loc)
+            with pytest.raises(ValueError) as exc_max:
+                blob_store_mod._read_shm_fd_slice(
+                    fd,
+                    file_size,
+                    offset=0,
+                    size=16,
+                    max_bytes=small_store._max_shm_bytes(),
+                )
+            max_msg = str(exc_max.value)
+            assert max_msg == "shared memory slice exceeds max_bytes limit"
+            assert "8" not in max_msg
+            assert "16" not in max_msg
+            assert shm_loc.name.lstrip("/") not in max_msg
+
+            # 3) CUDA_IPC record rejects get_bytes, read_range, and FetchBlob (never empty bytes).
+            destroyed: list[object] = []
+            ev = wire_codec._CudaIpcEventKeepalive(
+                destroyed.append, "ev-cuda-ipc-read", device_index=None
+            )
+            ipc_bid = server.blob_store.register_cuda_ipc(
+                11, (object(), ev), size_bytes=128, handle=4
+            )
+            assert (
+                server.blob_store._should_offload_fetch(ipc_bid, session_id=11, offset=0, length=0)
+                is False
+            )
+            with pytest.raises(ValueError, match="CUDA IPC"):
+                server.blob_store.get_bytes(ipc_bid, session_id=11)
+            with pytest.raises(ValueError, match="CUDA IPC"):
+                server.blob_store.read_range(ipc_bid, session_id=11, offset=0, length=0)
+
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                stub = grpc_stubs.BlobServiceStub(ch)
+
+                with pytest.raises(grpc.aio.AioRpcError) as exc_fetch_unlinked:
+                    async for _ in stub.FetchBlob(
+                        pb.control_pb2.FetchBlobRequest(
+                            session_id=11,
+                            blob_id=unlinked_bid,
+                            offset=0,
+                            length=8,
+                        )
+                    ):
+                        pass
+                assert exc_fetch_unlinked.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+                unlinked_details = exc_fetch_unlinked.value.details() or ""
+                assert unlinked_details == "shared memory segment is unavailable"
+                assert unlinked_loc.name not in unlinked_details
+                assert unlinked_loc.name.lstrip("/") not in unlinked_details
+                assert str(unlinked_path) not in unlinked_details
+                assert "/dev/shm" not in unlinked_details
+
+                with pytest.raises(grpc.aio.AioRpcError) as exc_fetch_oob:
+                    async for _ in stub.FetchBlob(
+                        pb.control_pb2.FetchBlobRequest(
+                            session_id=11,
+                            blob_id=oversized_bid,
+                            offset=0,
+                            length=64,
+                        )
+                    ):
+                        pass
+                assert exc_fetch_oob.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+                oob_details = exc_fetch_oob.value.details() or ""
+                assert oob_details == "shared memory slice exceeds segment bounds"
+                assert "16" not in oob_details
+                assert shm_loc.name.lstrip("/") not in oob_details
+
+                with pytest.raises(grpc.aio.AioRpcError) as exc_fetch_ipc:
+                    async for _ in stub.FetchBlob(
+                        pb.control_pb2.FetchBlobRequest(
+                            session_id=11,
+                            blob_id=ipc_bid,
+                            offset=0,
+                            length=0,
+                        )
+                    ):
+                        pass
+                assert exc_fetch_ipc.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+                assert "CUDA IPC" in (exc_fetch_ipc.value.details() or "")
+
+            assert server.blob_store.release_handles(11, [4]) == 1
+            assert destroyed == ["ev-cuda-ipc-read"]
+        finally:
+            await server.stop()
+
+    run_async(_run())

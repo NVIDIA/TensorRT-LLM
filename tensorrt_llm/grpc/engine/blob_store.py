@@ -43,15 +43,19 @@ def _open_shm_readonly_fd(loc: ProtoMessage) -> tuple[int, int]:
         | getattr(os, "O_NONBLOCK", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
-    fd = os.open(str(path), open_flags)
     try:
-        st = os.fstat(fd)
+        fd = os.open(str(path), open_flags)
+    except OSError as exc:
+        raise ValueError("shared memory segment is unavailable") from exc
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            raise ValueError("shared memory segment is unavailable") from exc
         if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"SHM target is not a regular file: {loc.name!r}")
+            raise ValueError("shared memory target is not a regular file")
         if hasattr(os, "getuid") and st.st_uid != os.getuid():
-            raise PermissionError(
-                f"SHM segment {loc.name!r} uid={st.st_uid} does not match current uid={os.getuid()}"
-            )
+            raise PermissionError("shared memory segment is not owned by current user")
         return fd, int(st.st_size)
     except BaseException:
         os.close(fd)
@@ -69,22 +73,23 @@ def _read_shm_fd_slice(
     """Read ``[offset, offset + size)`` from an already-opened SHM fd and always close ``fd``."""
     try:
         if offset < 0 or size < 0:
-            raise ValueError(f"Invalid SHM bounds: offset={offset}, size={size}")
+            raise ValueError("invalid shared memory slice bounds")
         if max_bytes is not None and size > max_bytes:
-            raise ValueError(f"SHM slice size {size} exceeds max_bytes={max_bytes}")
+            raise ValueError("shared memory slice exceeds max_bytes limit")
         if offset + size > file_size:
-            raise ValueError(
-                f"SHM slice [{offset}:{offset + size}] exceeds segment size {file_size}"
-            )
+            raise ValueError("shared memory slice exceeds segment bounds")
         if size == 0:
             return b""
         buf = bytearray(size)
-        with os.fdopen(fd, "rb") as f:
-            fd = -1
-            f.seek(offset)
-            nread = f.readinto(buf)
-            if nread != size:
-                raise ValueError(f"SHM short read: got {nread} bytes, expected {size}")
+        try:
+            with os.fdopen(fd, "rb") as f:
+                fd = -1
+                f.seek(offset)
+                nread = f.readinto(buf)
+        except OSError as exc:
+            raise ValueError("shared memory segment is unavailable") from exc
+        if nread != size:
+            raise ValueError("shared memory short read")
         return bytes(buf)
     finally:
         if fd >= 0:
@@ -568,6 +573,8 @@ class BlobStore:
                 return False
             if rec.shm_location is not None:
                 return True
+            if rec.cuda_keepalive is not None or rec.size_override is not None:
+                return False
             total = len(rec.data)
             if offset < 0 or length < 0 or offset > total:
                 return False
@@ -588,6 +595,10 @@ class BlobStore:
             if session_id is not None and rec.session_id != session_id:
                 raise BlobNotFoundError(f"blob_id={blob_id} not found for session {session_id}")
             if rec.shm_location is None:
+                if rec.cuda_keepalive is not None or rec.size_override is not None:
+                    raise ValueError(
+                        f"blob_id={blob_id} is backed by CUDA IPC and cannot be read as host bytes"
+                    )
                 return bytes(rec.data)
             shm_offset = int(rec.shm_location.offset)
             shm_size = int(rec.shm_location.size)
@@ -636,13 +647,17 @@ class BlobStore:
                 base_offset = int(rec.shm_location.offset)
                 total = int(rec.shm_location.size)
                 if base_offset < 0 or total < 0:
-                    raise ValueError(f"Invalid SHM bounds: offset={base_offset}, size={total}")
+                    raise ValueError("invalid shared memory slice bounds")
                 if offset > total:
                     raise ValueError(f"offset {offset} exceeds blob size {total}")
                 end = total if length == 0 else min(total, offset + length)
                 shm_read_offset = base_offset + offset
                 shm_read_size = end - offset
                 shm_fd, shm_file_size = _open_shm_readonly_fd(rec.shm_location)
+            elif rec.cuda_keepalive is not None or rec.size_override is not None:
+                raise ValueError(
+                    f"blob_id={blob_id} is backed by CUDA IPC and cannot be read as host bytes"
+                )
             else:
                 total = len(rec.data)
                 if offset > total:

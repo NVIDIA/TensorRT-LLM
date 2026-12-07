@@ -573,9 +573,10 @@ class NativeEngineTransport:
                             exc,
                         )
                         q_iter, ctx, _task = entry
+                        ctx.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                        ctx.set_details("malformed ClientMessage")
                         ctx.mark_cancelled()
                         q_iter.close_threadsafe()
-                        self._session_streams.pop(stream_id, None)
                         cpp.finish_session(  # type: ignore[attr-defined]
                             stream_id,
                             _status_code_int(grpc.StatusCode.INVALID_ARGUMENT),
@@ -639,9 +640,11 @@ class NativeEngineTransport:
                         exc,
                     )
                     self._aborted_client_streams.add(call_id)
-                    existing = self._client_streams.pop(call_id, None)
+                    existing = self._client_streams.get(call_id)
                     if existing is not None:
                         q_iter, ctx, existing_task = existing
+                        ctx.set_code(grpc.StatusCode.INVALID_ARGUMENT)
+                        ctx.set_details(f"malformed request for {method}")
                         ctx.mark_cancelled()
                         q_iter.close_threadsafe()
                         existing_task.cancel()

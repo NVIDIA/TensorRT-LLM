@@ -330,7 +330,13 @@ def _convert_iteration_stat(raw: object) -> ProtoMessage:
         if callable(to_dict):
             raw = to_dict()
         elif callable(to_json_str):
-            raw = json.loads(str(to_json_str()))
+            serialized = to_json_str()
+            if isinstance(serialized, dict):
+                raw = serialized
+            elif isinstance(serialized, (str, bytes, bytearray)):
+                raw = json.loads(serialized)
+            else:
+                raw = json.loads(str(serialized))
     if not isinstance(raw, dict):
         return pb.stats_pb2.IterationStats(iter=int(getattr(raw, "iter", 0) or 0))
 
@@ -549,7 +555,13 @@ def _convert_kv_event(raw: object, fallback_id: int) -> ProtoMessage:
         try:
             from tensorrt_llm._utils import KVCacheEventSerializer
 
-            raw = json.loads(KVCacheEventSerializer.to_json_str(raw))
+            serialized = KVCacheEventSerializer.to_json_str(raw)
+            if isinstance(serialized, dict):
+                raw = serialized
+            elif isinstance(serialized, (str, bytes, bytearray)):
+                raw = json.loads(serialized)
+            else:
+                return pb.stats_pb2.KvEvent(event_id=fallback_id)
         except Exception:
             return pb.stats_pb2.KvEvent(event_id=fallback_id)
     if not isinstance(raw, dict):
@@ -718,6 +730,7 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
         )
         self._iter_stats_ring: deque[object] = deque(maxlen=iter_max)
         self._iter_stats_poll_lock = asyncio.Lock()
+        self._kv_events_poll_lock = asyncio.Lock()
         self._kv_events_ring: deque[ProtoMessage] = deque(maxlen=kv_ev_max)
         # Fallback monotonic sequence used when an incoming event lacks an explicit event_id,
         # and high-water mark synchronized with published pb_ev.event_id values.
@@ -751,8 +764,9 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
 
     async def publish_kv_events(self, events: list[object], *, truncated: bool = False) -> None:
         """Publish KV events into the append-only ring buffer and wake active subscribers."""
+        flat_events = self._flatten_raw_kv_events(events)
         async with self._kv_events_cond:
-            for raw in events:
+            for raw in flat_events:
                 self._kv_event_seq += 1
                 pb_ev = _convert_kv_event(raw, self._kv_event_seq)
                 ev_id = int(pb_ev.event_id)
@@ -1365,18 +1379,62 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             self._kv_events_pull_trunc_epoch_seen = self._kv_events_backend_trunc_epoch
         return pb.stats_pb2.KvEventBatch(events=events, truncated=trunc)
 
+    @staticmethod
+    def _flatten_raw_kv_events(items: object) -> list[object]:
+        """Flatten nested event batches and drop empty ``None``/``{}`` entries."""
+        flat: list[object] = []
+
+        def _visit(obj: object) -> None:
+            if obj is None:
+                return
+            if isinstance(obj, (list, tuple)):
+                for elem in obj:
+                    _visit(elem)
+                return
+            if isinstance(obj, str):
+                stripped = obj.strip()
+                if not stripped or stripped == "{}":
+                    return
+                if stripped.startswith("["):
+                    try:
+                        parsed = json.loads(stripped)
+                    except (TypeError, ValueError):
+                        flat.append(obj)
+                        return
+                    if isinstance(parsed, list):
+                        _visit(parsed)
+                        return
+                    if isinstance(parsed, dict):
+                        if parsed:
+                            flat.append(parsed)
+                        return
+                flat.append(obj)
+                return
+            if isinstance(obj, dict) and not obj:
+                return
+            flat.append(obj)
+
+        _visit(items)
+        return flat
+
     async def _poll_backend_kv_events(self) -> int:
         getter = getattr(self._llm, "get_kv_cache_events", None)
         if not callable(getter):
             return 0
-        try:
-            raw_events = await _maybe_call(getter, 0)
-        except Exception:
-            return 0
-        if not raw_events or not isinstance(raw_events, (list, tuple)):
-            return 0
-        await self.publish_kv_events(list(raw_events))
-        return len(raw_events)
+        # Serialize destructive llm.get_kv_cache_events(0) polling and ring insertion so concurrent
+        # SubscribeKvEvents/GetKvEvents callers cannot publish batches out of order and drop events.
+        async with self._kv_events_poll_lock:
+            try:
+                raw_events = await _maybe_call(getter, 0)
+            except Exception:
+                return 0
+            if not raw_events or not isinstance(raw_events, (list, tuple)):
+                return 0
+            flat_events = self._flatten_raw_kv_events(raw_events)
+            if not flat_events:
+                return 0
+            await self.publish_kv_events(flat_events)
+            return len(flat_events)
 
     # ---- CTL-08 ReleaseHandoffs ----
 
@@ -1682,21 +1740,21 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             if cmd_name == "sleep":
                 tags_list = list(request.sleep.tags)
                 llm_args = getattr(self._llm, "args", None)
-                release_enabled = getattr(llm_args, "sleep_config", None) is not None or (
+                sleep_enabled = getattr(llm_args, "sleep_config", None) is not None or (
                     llm_args is None or not hasattr(llm_args, "sleep_config")
                 )
-                release_fn = getattr(self._llm, "release", None)
-                if callable(release_fn) and release_enabled:
+                release_fn = _find_method("release")
+                if release_fn is not None and sleep_enabled:
                     await _maybe_call(release_fn, tags_list or None)
                     return pb.control_pb2.AdminResponse(message="ok")
                 llm_sleep = getattr(self._llm, "sleep", None)
-                if callable(llm_sleep):
+                if callable(llm_sleep) and sleep_enabled:
                     await _maybe_call(llm_sleep, tags_list or None)
                     return pb.control_pb2.AdminResponse(message="ok")
                 exec_sleep = getattr(executor, "sleep_async", None) or getattr(
                     executor, "sleep", None
                 )
-                if callable(exec_sleep):
+                if callable(exec_sleep) and sleep_enabled:
                     # Low-level BaseWorker/RayExecutor.sleep(list[str]) requires an iterable of
                     # tag strings and crashes on None.
                     await _maybe_call(exec_sleep, tags_list or _default_sleep_tags())
@@ -1707,21 +1765,21 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
             if cmd_name == "wakeup":
                 tags_list = list(request.wakeup.tags)
                 llm_args = getattr(self._llm, "args", None)
-                resume_enabled = getattr(llm_args, "sleep_config", None) is not None or (
+                sleep_enabled = getattr(llm_args, "sleep_config", None) is not None or (
                     llm_args is None or not hasattr(llm_args, "sleep_config")
                 )
-                resume_fn = getattr(self._llm, "resume", None)
-                if callable(resume_fn) and resume_enabled:
+                resume_fn = _find_method("resume")
+                if resume_fn is not None and sleep_enabled:
                     await _maybe_call(resume_fn, tags_list or None)
                     return pb.control_pb2.AdminResponse(message="ok")
                 llm_wakeup = getattr(self._llm, "wakeup", None)
-                if callable(llm_wakeup):
+                if callable(llm_wakeup) and sleep_enabled:
                     await _maybe_call(llm_wakeup, tags_list or None)
                     return pb.control_pb2.AdminResponse(message="ok")
                 exec_wakeup = getattr(executor, "wakeup_async", None) or getattr(
                     executor, "wakeup", None
                 )
-                if callable(exec_wakeup):
+                if callable(exec_wakeup) and sleep_enabled:
                     # Low-level BaseWorker.wakeup(list[str]) requires an iterable of tag strings.
                     await _maybe_call(exec_wakeup, tags_list or await _default_wakeup_tags())
                     return pb.control_pb2.AdminResponse(message="ok")
@@ -1793,8 +1851,12 @@ class ControlServiceServicer(grpc_stubs.ControlServiceServicer):
                 return pb.control_pb2.AdminResponse()
 
             if cmd_name == "get_memory_status":
+                llm_args = getattr(self._llm, "args", None)
+                sleep_enabled = getattr(llm_args, "sleep_config", None) is not None or (
+                    llm_args is None or not hasattr(llm_args, "sleep_config")
+                )
                 fn = _find_method("get_memory_status")
-                if fn is None:
+                if fn is None or not sleep_enabled:
                     await context.abort(
                         grpc.StatusCode.UNIMPLEMENTED, "get_memory_status unavailable"
                     )

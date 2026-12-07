@@ -776,10 +776,71 @@ def _map_multimodal(
     )
 
 
+def _compute_logprobs_simple_format(req: ProtoMessage) -> bool:
+    """Return True when ``req`` selects ``SamplingParams.logprobs_simple_format``."""
+    use_beam_search = False
+    if req.HasField("sampling"):
+        s = req.sampling
+        bwa = list(s.beam_width_array) if s.beam_width_array else []
+        raw_bw = int(s.beam_width) if s.beam_width > 0 else 0
+        explicit_beam = bool(s.use_beam_search) if s.HasField("use_beam_search") else False
+        use_beam_search = explicit_beam or raw_bw > 1 or bool(bwa)
+    want_logprobs: int | None = None
+    want_logprob_rank = True
+    if req.HasField("output"):
+        out = req.output
+        if out.HasField("logprobs"):
+            want_logprobs = int(out.logprobs)
+        if out.HasField("logprob_rank"):
+            want_logprob_rank = bool(out.logprob_rank)
+    return want_logprobs == 0 and not want_logprob_rank and not use_beam_search
+
+
+def _decode_first_gen_logprobs(
+    entries: Sequence[ProtoMessage],
+    *,
+    simple_format: bool,
+) -> list[float | dict[int, dict[str, object]]]:
+    """Decode ``KvHandoff.first_gen_logprobs`` into scalar floats or ranked token dicts."""
+    lps: list[float | dict[int, dict[str, object]]] = []
+    for flp in entries:
+        tok_id = int(flp.token_id)
+        rk = int(flp.rank)
+        if simple_format:
+            lps.append(float(flp.logprob))
+            continue
+        sampled_lp = float(flp.logprob)
+        sampled_rank: int | None = rk if rk > 0 else None
+        for position, cand in enumerate(flp.topk, 1):
+            if int(cand.token_id) == tok_id:
+                sampled_lp = float(cand.logprob)
+                if sampled_rank is None:
+                    sampled_rank = position
+                break
+        # Preserve native sampler invariant: sampled token is always the first dict key.
+        entry: dict[int, dict[str, object]] = {
+            tok_id: {
+                "logprob": sampled_lp,
+                "rank": sampled_rank,
+            }
+        }
+        for position, cand in enumerate(flp.topk, 1):
+            cid = int(cand.token_id)
+            if cid == tok_id:
+                continue
+            entry.setdefault(
+                cid,
+                {"logprob": float(cand.logprob), "rank": position},
+            )
+        lps.append(entry)
+    return lps
+
+
 def _map_disagg_params(
     req: ProtoMessage,
     *,
     phase: int,
+    logprobs_simple_format: bool = False,
 ) -> tuple[object | None, ProtoMessage | None]:
     """Map Request.disagg into (DisaggregatedParams, parsed KvHandoff | None)."""
     EC = pb.common_pb2
@@ -825,21 +886,10 @@ def _map_disagg_params(
         if handoff.HasField("remote_tail_start"):
             kw["remote_tail_start"] = int(handoff.remote_tail_start)
         if handoff.first_gen_logprobs:
-            lps: list[dict[int, dict[str, object]]] = []
-            for flp in handoff.first_gen_logprobs:
-                entry: dict[int, dict[str, object]] = {
-                    int(flp.token_id): {
-                        "logprob": float(flp.logprob),
-                        "rank": int(flp.rank) if flp.rank > 0 else None,
-                    }
-                }
-                for cand in flp.topk:
-                    entry.setdefault(
-                        int(cand.token_id),
-                        {"logprob": float(cand.logprob), "rank": None},
-                    )
-                lps.append(entry)
-            kw["first_gen_log_probs"] = lps
+            kw["first_gen_log_probs"] = _decode_first_gen_logprobs(
+                handoff.first_gen_logprobs,
+                simple_format=logprobs_simple_format,
+            )
         if handoff.first_gen_logits:
             kw["first_gen_logits"] = [_decode_inline_tensor(t) for t in handoff.first_gen_logits]
         if handoff.HasField("multimodal"):
@@ -905,19 +955,26 @@ def _map_disagg_params(
         native_kw = {k: v for k, v in kw.items() if k in valid_native}
         if "schedule_style" in native_kw and native_kw["schedule_style"] is not None:
             native_kw["schedule_style"] = DisaggScheduleStyle(native_kw["schedule_style"])
-        # Convert first_gen_log_probs dicts to native Logprob when available.
+        # Convert first_gen_log_probs dicts to native Logprob when available; keep
+        # simple-format scalar floats unwrapped to preserve SimpleTokenLogprobs.
         if "first_gen_log_probs" in native_kw:
-            try:
-                from tensorrt_llm.executor.logprobs import Logprob
-            except (ImportError, ModuleNotFoundError):
-                return MappedDisaggregatedParams(**kw), parsed_handoff  # type: ignore[arg-type]
-
             raw_beams = native_kw["first_gen_log_probs"]
             assert isinstance(raw_beams, list)
-            native_kw["first_gen_log_probs"] = [
-                {tid: Logprob(logprob=v["logprob"], rank=v["rank"]) for tid, v in beam_dict.items()}
-                for beam_dict in raw_beams
-            ]
+            if any(isinstance(entry, dict) for entry in raw_beams):
+                try:
+                    from tensorrt_llm.executor.logprobs import Logprob
+                except (ImportError, ModuleNotFoundError):
+                    return MappedDisaggregatedParams(**kw), parsed_handoff  # type: ignore[arg-type]
+
+                native_kw["first_gen_log_probs"] = [
+                    {
+                        tid: Logprob(logprob=v["logprob"], rank=v["rank"])
+                        for tid, v in beam_entry.items()
+                    }
+                    if isinstance(beam_entry, dict)
+                    else beam_entry
+                    for beam_entry in raw_beams
+                ]
         return DisaggregatedParams(**native_kw), parsed_handoff  # type: ignore[arg-type]
     except BaseException:
         _cleanup_mrope_handles()
@@ -958,40 +1015,67 @@ class RequestMapper:
         )
         phase = int(req.phase)
 
-        # Effective max_tokens derivation & clamping (REQ-40 / PI-04).
-        # When max_seq_len == 0 (unbounded/unspecified in capabilities), do not artificially clamp.
-        derived_max = (
-            max(1, max_seq_len - (len(prompt_tokens) // cp_size)) if max_seq_len > 0 else 0
+        logprobs_simple_format = _compute_logprobs_simple_format(req)
+        disagg_params, parsed_handoff = _map_disagg_params(
+            req,
+            phase=phase,
+            logprobs_simple_format=logprobs_simple_format,
         )
-        stop = req.stop
-        if stop.HasField("max_tokens"):
-            req_max = int(stop.max_tokens)
-            if derived_max > 0 and req_max > derived_max:
-                effective_max_tokens = derived_max
-                max_tokens_clamped = True
-            else:
-                effective_max_tokens = req_max
-                max_tokens_clamped = False
-        else:
-            effective_max_tokens = derived_max if derived_max > 0 else 2048
-            max_tokens_clamped = False
-
-        # On PHASE_GENERATION_ONLY, KvHandoff.effective_max_tokens takes precedence over
-        # stop.max_tokens (request.proto / disagg.proto HO-20).
-        disagg_params, parsed_handoff = _map_disagg_params(req, phase=phase)
         try:
+            # Per disagg.proto:145-148, on PHASE_GENERATION_ONLY the generation leg uses
+            # KvHandoff.expanded_prompt_tokens as prompt_tokens whenever set.
+            if (
+                phase == pb.common_pb2.PHASE_GENERATION_ONLY
+                and parsed_handoff is not None
+                and parsed_handoff.HasField("expanded_prompt_tokens")
+                and parsed_handoff.expanded_prompt_tokens.tokens
+            ):
+                prompt_tokens = [int(t) for t in parsed_handoff.expanded_prompt_tokens.tokens]
+
+            # Effective max_tokens derivation & clamping (REQ-40 / PI-04).
+            # When max_seq_len == 0 (unbounded/unspecified in capabilities), do not artificially clamp.
+            mm_mode = (
+                int(req.mm.mode) if req.HasField("mm") else pb.request_pb2.MULTIMODAL_MODE_NONE
+            )
+            if max_seq_len > 0:
+                remaining = max_seq_len - (len(prompt_tokens) // cp_size)
+                is_unexpanded_media = (
+                    mm_mode == pb.request_pb2.MULTIMODAL_MODE_MEDIA
+                    and phase != pb.common_pb2.PHASE_GENERATION_ONLY
+                )
+                if remaining <= 0 and not is_unexpanded_media:
+                    raise ValueError(
+                        f"effective prompt length {len(prompt_tokens) // cp_size} "
+                        f"reaches or exceeds max_seq_len ({max_seq_len})"
+                    )
+                derived_max = max(1, remaining) if remaining <= 0 else remaining
+            else:
+                derived_max = 0
+
+            stop = req.stop
+            if stop.HasField("max_tokens"):
+                req_max = int(stop.max_tokens)
+                if derived_max > 0 and req_max > derived_max:
+                    effective_max_tokens = derived_max
+                    max_tokens_clamped = True
+                else:
+                    effective_max_tokens = req_max
+                    max_tokens_clamped = False
+            else:
+                effective_max_tokens = derived_max if derived_max > 0 else 2048
+                max_tokens_clamped = False
+
             return self._map_rest(
                 req=req,
                 session_id=session_id,
                 caps=caps,
                 vocab_size=vocab_size,
-                max_seq_len=max_seq_len,
-                cp_size=cp_size,
                 prompt_tokens=prompt_tokens,
                 encoder_tokens=encoder_tokens,
                 phase=phase,
                 effective_max_tokens=effective_max_tokens,
                 max_tokens_clamped=max_tokens_clamped,
+                derived_max=derived_max,
                 disagg_params=disagg_params,
                 parsed_handoff=parsed_handoff,
             )
@@ -1012,13 +1096,12 @@ class RequestMapper:
         session_id: int,
         caps: ProtoMessage,
         vocab_size: int,
-        max_seq_len: int,
-        cp_size: int,
         prompt_tokens: list[int],
         encoder_tokens: list[int] | None,
         phase: int,
         effective_max_tokens: int,
         max_tokens_clamped: bool,
+        derived_max: int,
         disagg_params: object | None,
         parsed_handoff: ProtoMessage | None,
     ) -> MappedRequest:
@@ -1031,22 +1114,22 @@ class RequestMapper:
             ho_max = int(parsed_handoff.effective_max_tokens.value)
             if ho_max <= 0:
                 raise ValueError("handoff.effective_max_tokens.value must be >= 1")
-            ho_prompt_len = (
-                len(parsed_handoff.expanded_prompt_tokens.tokens)
-                if parsed_handoff.HasField("expanded_prompt_tokens")
-                and parsed_handoff.expanded_prompt_tokens.tokens
-                else len(prompt_tokens)
-            )
-            ho_derived_max = (
-                max(1, max_seq_len - (ho_prompt_len // cp_size)) if max_seq_len > 0 else 0
-            )
-            if ho_derived_max > 0 and ho_max > ho_derived_max:
+            if derived_max > 0 and ho_max > derived_max:
                 raise ValueError(
                     f"handoff.effective_max_tokens.value ({ho_max}) exceeds local max_tokens "
-                    f"limit ({ho_derived_max})"
+                    f"limit ({derived_max})"
                 )
-            effective_max_tokens = ho_max
-            max_tokens_clamped = bool(parsed_handoff.effective_max_tokens.clamped)
+            if stop.HasField("max_tokens"):
+                req_max = int(stop.max_tokens)
+                if req_max < ho_max:
+                    effective_max_tokens = req_max
+                    max_tokens_clamped = False
+                else:
+                    effective_max_tokens = ho_max
+                    max_tokens_clamped = bool(parsed_handoff.effective_max_tokens.clamped)
+            else:
+                effective_max_tokens = ho_max
+                max_tokens_clamped = bool(parsed_handoff.effective_max_tokens.clamped)
 
         end_id = int(stop.end_id)
         pad_id = int(stop.pad_id) if stop.HasField("pad_id") else end_id

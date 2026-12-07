@@ -1,8 +1,5 @@
 name: zlib
 description: zlib compression library bundled with gRPC
 source: fetched
-basename_matches:
-- libz.a
 directory_matches:
-- third_party/zlib
-- zlib
+- _deps/grpc-src/third_party/zlib

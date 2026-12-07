@@ -2841,8 +2841,8 @@ def test_engine_dead_error_in_run_request_marks_engine_dead_and_bypasses_hard_ba
             llm,
             "m-dead-err",
             limits_overrides={
-                "session_soft_unconsumed_bytes": 200,
-                "session_hard_unconsumed_bytes": 400,
+                "session_soft_unconsumed_bytes": 2048,
+                "session_hard_unconsumed_bytes": 4096,
             },
             health_check_interval_s=0,
         )
@@ -2872,7 +2872,7 @@ def test_engine_dead_error_in_run_request_marks_engine_dead_and_bypasses_hard_ba
                                 saw_step1 = True
 
                 # Push unacked_bytes right below hard limit so non-bypassed terminal rows would abort.
-                sess.unacked_bytes = 390
+                sess.unacked_bytes = 4086
                 die_gate.set()
 
                 term_row: wire_codec.FrameRow | None = None
@@ -2888,6 +2888,7 @@ def test_engine_dead_error_in_run_request_marks_engine_dead_and_bypasses_hard_ba
                         assert m.notice.kind == pb.session_pb2.SESSION_NOTICE_KIND_ENGINE_DEAD
                         saw_dead_notice = True
 
+                assert not sess.slow_consumer_tripped
                 assert term_row is not None
                 assert term_row.finish == pb.common_pb2.FINISH_REASON_ERROR
                 assert term_row.extra is not None
@@ -2899,6 +2900,69 @@ def test_engine_dead_error_in_run_request_marks_engine_dead_and_bypasses_hard_ba
 
                 h = await ctrl.Health(pb.control_pb2.HealthRequest())
                 assert h.state == pb.control_pb2.HEALTH_STATE_DEAD
+
+                # Verify pop_next_server_message_bytes raw-bytes fast path also bypasses hard
+                # backpressure once is_engine_dead is True.
+                from tensorrt_llm.grpc.engine import session_servicer as ss
+
+                raw_sess = ss._SessionState(
+                    server.session_servicer,
+                    session_id=999_001,
+                    frontend_label="dead-raw-fastpath",
+                    effective_minor=1,
+                    capabilities=server.capabilities,
+                    limits=pb.session_pb2.SessionLimits(
+                        max_rows_per_frame=64,
+                        max_frame_bytes=65536,
+                        session_soft_unconsumed_bytes=200,
+                        session_hard_unconsumed_bytes=400,
+                    ),
+                    preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+                    want_iteration_stats=False,
+                )
+                raw_sess.unacked_bytes = 395
+                raw_sess.enqueue_rows(
+                    [
+                        wire_codec.FrameRow(
+                            handle=88,
+                            tokens=[],
+                            finish=pb.common_pb2.FINISH_REASON_ERROR,
+                            row_flags=(
+                                wire_codec.ROW_FLAG_SEQ_FINAL
+                                | wire_codec.ROW_FLAG_REQUEST_DONE
+                                | wire_codec.ROW_FLAG_HAS_EXTRA
+                            ),
+                            extra=pb.output_pb2.RowExtra(
+                                error=pb.common_pb2.ErrorInfo(
+                                    code=pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
+                                    engine_fatal=True,
+                                    message="dead",
+                                )
+                            ),
+                        )
+                    ],
+                    iter_no=1,
+                    bypass_backpressure=True,
+                )
+                raw_sess.enqueue_notice(
+                    pb.session_pb2.SessionNotice(
+                        kind=pb.session_pb2.SESSION_NOTICE_KIND_ENGINE_DEAD,
+                        message="dead",
+                    ),
+                    bypass_backpressure=True,
+                )
+                popped_frame = raw_sess.pop_next_server_message_bytes()
+                assert popped_frame is not None
+                raw_bytes, is_frame, is_notice, is_dead = popped_frame
+                assert is_frame is True and is_notice is False and is_dead is False
+                assert len(raw_bytes) > 0
+                assert raw_sess.unacked_bytes > 400
+                assert raw_sess.slow_consumer_tripped is False
+                popped_notice = raw_sess.pop_next_server_message_bytes()
+                assert popped_notice is not None
+                _, n_frame, n_notice, n_dead = popped_notice
+                assert n_frame is False and n_notice is True and n_dead is True
+                assert raw_sess.slow_consumer_tripped is False
         finally:
             await server.stop()
 
@@ -3982,6 +4046,569 @@ def test_same_turn_row_aggregation_coalesces_concurrent_requests() -> None:
 
                 await call.done_writing()
                 assert await asyncio.wait_for(call.read(), timeout=3.0) == grpc.aio.EOF
+        finally:
+            await server.stop()
+
+    run_async(_run())
+
+
+def test_stream_wrappers_aclose_runs_stream_impl_cleanup() -> None:
+    """Closing any stream wrapper via aclose() executes _stream_impl finally cleanup."""
+
+    class _DummyCtx:
+        def invocation_metadata(self) -> tuple[tuple[str, str], ...]:
+            return ()
+
+        def cancelled(self) -> bool:
+            return False
+
+        async def abort(self, code: grpc.StatusCode, details: str = "") -> None:
+            raise RuntimeError(f"aborted: {code} {details}")
+
+    async def _run() -> None:
+        for method_name in (
+            "Stream",
+            "StreamRaw",
+            "_stream_raw_for_grpc",
+            "_stream_raw_envelopes",
+        ):
+            llm = FakeLLM()
+            server = EngineGrpcServer(
+                "127.0.0.1", 0, llm, f"m-aclose-{method_name}", health_check_interval_s=0
+            )
+            servicer = server.session_servicer
+            release_gate = asyncio.Event()
+            req_started = asyncio.Event()
+            aborted_handles: list[FakeRequestHandle] = []
+
+            def _handler(
+                inputs: dict[str, list[int]],
+                **_kw: object,
+            ) -> FakeRequestHandle:
+                req_started.set()
+                h = FakeRequestHandle(
+                    [
+                        FakeResult(
+                            prompt_token_ids=list(inputs["prompt_token_ids"]),
+                            finished=True,
+                            outputs=[FakeOutput(index=0, token_ids=[10], finish_reason="length")],
+                        )
+                    ],
+                    gate=release_gate,
+                )
+                aborted_handles.append(h)
+                return h
+
+            llm.custom_handler = _handler
+            keep_open = asyncio.Event()
+
+            async def _req_iter() -> AsyncIterator[ProtoMessage]:
+                yield pb.session_pb2.ClientMessage(
+                    open=pb.session_pb2.SessionOpen(
+                        version=pb.common_pb2.ProtocolVersion(major=1, minor=1),
+                        frontend_label=f"aclose-{method_name}",
+                        want=pb.session_pb2.SessionPreferences(want_iteration_stats=True),
+                    )
+                )
+                yield pb.session_pb2.ClientMessage(
+                    submit_batch=pb.session_pb2.SubmitBatch(
+                        requests=[make_basic_request(handle=1, max_tokens=2, streaming=True)]
+                    )
+                )
+                await keep_open.wait()
+
+            wrapper = getattr(servicer, method_name)(_req_iter(), _DummyCtx())
+            try:
+                first = await asyncio.wait_for(wrapper.__anext__(), timeout=3.0)
+                assert first is not None
+                assert len(servicer._sessions) == 1
+                sid = next(iter(servicer._sessions))
+                sess = servicer._sessions[sid]
+                assert servicer._iter_stats_session_id == sid
+                blob_loc = servicer.blob_store.put_blob(sid, b"session-owned-blob")
+
+                # Wait until SubmitAck is emitted and the inflight task reaches engine submission.
+                second = await asyncio.wait_for(wrapper.__anext__(), timeout=3.0)
+                assert second is not None
+                await asyncio.wait_for(req_started.wait(), timeout=3.0)
+                assert len(sess.inflight) == 1
+            finally:
+                await wrapper.aclose()
+
+            assert sess.closed is True
+            assert sid not in servicer._sessions
+            assert servicer._iter_stats_session_id is None
+            assert len(sess.inflight) == 0
+            assert len(aborted_handles) == 1 and aborted_handles[0].aborted is True
+            with pytest.raises(KeyError):
+                servicer.blob_store.get_bytes(int(blob_loc.blob_id), session_id=sid)
+
+    run_async(_run())
+
+
+def test_preprocessed_mm_handles_released_on_generate_async_or_build_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exported MultimodalParams handles are released without double-releasing mRoPE handles."""
+    import dataclasses as _dc
+    import sys
+
+    from tensorrt_llm.grpc.engine import session_servicer as ss
+    from tensorrt_llm.grpc.engine.request_mapper import MappedMultimodalInput, MappedRequest
+
+    @_dc.dataclass
+    class _StubPreprocessedInputs:
+        prompt_token_ids: list[int]
+        multimodal_params: object = None
+        encoder_input_token_ids: list[int] | None = None
+
+    class _StubBaseLLM:
+        def __init__(self, *, fail_generate: bool = True) -> None:
+            self._fail_generate = fail_generate
+            self.generate_calls = 0
+
+        def _preprocess(self, *_a: object, **_kw: object) -> object:
+            return None
+
+        def generate_async(self, inputs: object, **_kw: object) -> object:
+            self.generate_calls += 1
+            if self._fail_generate:
+                raise RuntimeError("engine submission rejected")
+            return FakeRequestHandle([])
+
+    class _StubMultimodalInput:
+        def __init__(self, **kwargs: object) -> None:
+            self.__dict__.update(kwargs)
+
+        @classmethod
+        def from_components(cls, **kwargs: object) -> _StubMultimodalInput:
+            return cls(**kwargs)
+
+    class _StubMultimodalItemPartition:
+        @classmethod
+        def shared(cls) -> object:
+            return ("shared",)
+
+        @classmethod
+        def packed(cls, item_lengths: list[int], axis: int = 0) -> object:
+            return ("packed", list(item_lengths), axis)
+
+        @classmethod
+        def batched(cls, axis: int = 0) -> object:
+            return ("batched", axis)
+
+    class _StubMultimodalItemMetadata:
+        def __init__(self, **kwargs: object) -> None:
+            self.__dict__.update(kwargs)
+
+        def validate(self) -> None:
+            return None
+
+    created_mm_params: list[_StubMultimodalParams] = []
+
+    class _StubMultimodalParams:
+        def __init__(
+            self,
+            multimodal_input: object = None,
+            multimodal_data: dict[str, object] | None = None,
+        ) -> None:
+            self.multimodal_input = multimodal_input
+            self.multimodal_data = multimodal_data
+            self.to_handle_keys: list[str] = []
+            self.release_calls = 0
+            created_mm_params.append(self)
+
+        def has_content(self) -> bool:
+            return bool(self.multimodal_input is not None or self.multimodal_data)
+
+        def to_handle(self, key: str) -> None:
+            self.to_handle_keys.append(key)
+
+        def release_handles(self) -> None:
+            self.release_calls += 1
+
+    class _StubBaseMMProc:
+        pass
+
+    stub_llm_mod = types.ModuleType("tensorrt_llm.llmapi.llm")
+    stub_llm_mod.BaseLLM = _StubBaseLLM  # type: ignore[attr-defined]
+    stub_llm_mod.PreprocessedInputs = _StubPreprocessedInputs  # type: ignore[attr-defined]
+    stub_mm_mod = types.ModuleType("tensorrt_llm.inputs.multimodal")
+    stub_mm_mod.MULTIMODAL_ENCODER_ITEM_METADATA_KEY = "multimodal_encoder_item_metadata"  # type: ignore[attr-defined]
+    stub_mm_mod.MultimodalInput = _StubMultimodalInput  # type: ignore[attr-defined]
+    stub_mm_mod.MultimodalItemMetadata = _StubMultimodalItemMetadata  # type: ignore[attr-defined]
+    stub_mm_mod.MultimodalItemPartition = _StubMultimodalItemPartition  # type: ignore[attr-defined]
+    stub_mm_mod.MultimodalParams = _StubMultimodalParams  # type: ignore[attr-defined]
+    stub_reg_mod = types.ModuleType("tensorrt_llm.inputs.registry")
+    stub_reg_mod.BaseMultimodalInputProcessor = _StubBaseMMProc  # type: ignore[attr-defined]
+    stub_reg_mod.maybe_compute_mm_embed_cumsum = lambda *_a: None  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.llmapi.llm", stub_llm_mod)
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.inputs.multimodal", stub_mm_mod)
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.inputs.registry", stub_reg_mod)
+
+    mrope_ids_handle = {"handle": "mrope-ids-1"}
+    mrope_deltas_handle = {"handle": "mrope-deltas-1"}
+    mrope_releases: list[object] = []
+    monkeypatch.setattr(
+        ss,
+        "_release_shared_handle_if_needed",
+        lambda h: mrope_releases.append(h),
+    )
+
+    real_llm = _StubBaseLLM(fail_generate=True)
+    servicer = ss.SessionServiceServicer(
+        real_llm,
+        capabilities=pb.capabilities_pb2.Capabilities(),
+        blob_store=ss.BlobStore(),
+    )
+    disagg_dp = types.SimpleNamespace(
+        mrope_position_ids_handle=mrope_ids_handle,
+        mrope_position_deltas_handle=mrope_deltas_handle,
+    )
+    mapped_mm = MappedRequest(
+        handle=1,
+        request_id="mm-fail-1",
+        prompt_tokens=[1, 5, 6, 2],
+        encoder_input_tokens=None,
+        phase=pb.common_pb2.PHASE_GENERATION_ONLY,
+        streaming=True,
+        queue_age_us=None,
+        sampling_params=None,
+        effective_max_tokens=4,
+        max_tokens_clamped=False,
+        stop_sequences=[],
+        bad_sequences=[],
+        end_id=2,
+        pad_id=0,
+        ignore_eos=False,
+        disaggregated_params=disagg_dp,
+        multimodal_input=MappedMultimodalInput(
+            mode=pb.request_pb2.MULTIMODAL_MODE_PREPROCESSED,
+            model_inputs={
+                "image.pixel_values": make_raw_tensor_dict(
+                    pb.common_pb2.DTYPE_F32, [1, 2], [1.0, 2.0]
+                )
+            },
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="engine submission rejected"):
+        servicer._submit_to_engine(mapped_mm)
+
+    assert real_llm.generate_calls == 1
+    assert len(created_mm_params) == 1
+    mm_p = created_mm_params[0]
+    assert mm_p.to_handle_keys == ["multimodal_data"]
+    assert mm_p.release_calls == 1
+    assert isinstance(mm_p.multimodal_data, dict)
+    assert mm_p.multimodal_data["mrope_config"] == {
+        "mrope_position_ids": mrope_ids_handle,
+        "mrope_position_deltas": mrope_deltas_handle,
+    }
+    # Matching mRoPE handle refs were cleared on disaggregated_params before release_handles()
+    # so a subsequent _release_mapped_mrope_handles() in finally does not double-release them.
+    assert disagg_dp.mrope_position_ids_handle is None
+    assert disagg_dp.mrope_position_deltas_handle is None
+    ss._release_mapped_mrope_handles(mapped_mm)
+    assert mrope_releases == []
+
+    # 2) PreprocessedInputs construction failure also releases MultimodalParams handles.
+    def _failing_preprocessed_inputs(**_kw: object) -> object:
+        raise ValueError("PreprocessedInputs validation failed")
+
+    stub_llm_mod.PreprocessedInputs = _failing_preprocessed_inputs  # type: ignore[attr-defined]
+    created_mm_params.clear()
+    with pytest.raises(ValueError, match="PreprocessedInputs validation failed"):
+        ss._build_engine_inputs(mapped_mm, llm=real_llm)
+    assert len(created_mm_params) == 1
+    assert created_mm_params[0].release_calls == 1
+
+
+def test_cancel_unstarted_run_request_task_emits_terminal_and_cleans_up_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling a newly spawned _run_request before its first step emits CANCELLED and cleans up."""
+    from tensorrt_llm.grpc.engine import session_servicer as ss
+
+    async def _run() -> None:
+        mrope_releases: list[object] = []
+        monkeypatch.setattr(
+            ss,
+            "_release_shared_handle_if_needed",
+            lambda h: mrope_releases.append(h),
+        )
+
+        # 1) Same-turn SubmitBatch + CancelBatch before _run_request's first loop step:
+        #    req_state.started is still False, so _cancel_request_state must NOT cancel the raw
+        #    Task before _run_request enters try/finally. The task runs its first step, emits
+        #    FINISH_REASON_CANCELLED with the cancel reason, skips generate_async, and cleans up.
+        llm = FakeLLM(disagg_backend="nixl")
+        server = EngineGrpcServer(
+            "127.0.0.1", 0, llm, "m-unstarted-cancel", health_check_interval_s=0
+        )
+        servicer = server.session_servicer
+        limits = pb.session_pb2.SessionLimits(max_rows_per_frame=64, max_frame_bytes=65536)
+        sess = ss._SessionState(
+            servicer,
+            session_id=7001,
+            frontend_label="unstarted-cancel",
+            effective_minor=1,
+            capabilities=server.capabilities,
+            limits=limits,
+            preferred_deliveries=(pb.common_pb2.TENSOR_DELIVERY_INLINE,),
+            want_iteration_stats=False,
+        )
+        servicer._sessions[sess.session_id] = sess
+
+        disagg_id = (1 << 41) + 91
+        req_ctx = make_basic_request(
+            handle=11,
+            phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+            disagg=pb.request_pb2.DisaggParams(
+                request_id=disagg_id,
+                schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+            ),
+        )
+        await servicer._handle_submit_batch(sess, pb.session_pb2.SubmitBatch(requests=[req_ctx]))
+
+        # Immediately cancel before yielding to the event loop: task has not started yet.
+        req_state = sess.inflight[11]
+        assert req_state.started is False
+        assert req_state.task is not None
+        assert disagg_id in servicer._active_disagg_ids
+        fake_mrope_id = {"handle": "unstarted-mrope-id"}
+        if req_state.mapped.disaggregated_params is not None:
+            setattr(
+                req_state.mapped.disaggregated_params,
+                "mrope_position_ids_handle",
+                fake_mrope_id,
+            )
+
+        servicer._handle_cancel_batch(
+            sess,
+            pb.session_pb2.CancelBatch(
+                cancels=[
+                    pb.session_pb2.CancelItem(
+                        handle=11,
+                        reason=pb.common_pb2.CANCEL_REASON_DEADLINE,
+                    )
+                ]
+            ),
+        )
+        assert req_state.task.cancelling() == 0
+        await asyncio.wait_for(req_state.task, timeout=3.0)
+
+        assert req_state.started is True
+        assert 11 not in sess.inflight
+        assert disagg_id not in servicer._active_disagg_ids
+        assert len(llm.submitted_calls) == 0
+        assert fake_mrope_id in mrope_releases
+
+        terminal_rows: list[wire_codec.FrameRow] = []
+        while True:
+            msg = sess.pop_next_server_message()
+            if msg is None:
+                break
+            if msg.WhichOneof("payload") == "frame":
+                terminal_rows.extend(wire_codec.decode_frame(msg.frame))
+        assert len(terminal_rows) == 1
+        assert terminal_rows[0].handle == 11
+        assert terminal_rows[0].finish == pb.common_pb2.FINISH_REASON_CANCELLED
+        assert terminal_rows[0].row_flags & wire_codec.ROW_FLAG_REQUEST_DONE
+        assert terminal_rows[0].extra is not None
+        assert (
+            terminal_rows[0].extra.final_info.cancel_reason == pb.common_pb2.CANCEL_REASON_DEADLINE
+        )
+
+        # 2) External direct task.cancel() on an unstarted task still invokes _cleanup_unstarted_task
+        #    done callback to release inflight, _active_disagg_ids, and mRoPE handles.
+        mrope_releases.clear()
+        disagg_id2 = (1 << 41) + 92
+        req_ctx2 = make_basic_request(
+            handle=12,
+            phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+            disagg=pb.request_pb2.DisaggParams(
+                request_id=disagg_id2,
+                schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+            ),
+        )
+        await servicer._handle_submit_batch(sess, pb.session_pb2.SubmitBatch(requests=[req_ctx2]))
+        req_state2 = sess.inflight[12]
+        assert req_state2.started is False
+        assert req_state2.task is not None
+        fake_mrope_id2 = {"handle": "unstarted-mrope-id-2"}
+        if req_state2.mapped.disaggregated_params is not None:
+            setattr(
+                req_state2.mapped.disaggregated_params,
+                "mrope_position_ids_handle",
+                fake_mrope_id2,
+            )
+
+        req_state2.task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await req_state2.task
+        await asyncio.sleep(0)
+
+        assert req_state2.started is False
+        assert 12 not in sess.inflight
+        assert disagg_id2 not in servicer._active_disagg_ids
+        assert fake_mrope_id2 in mrope_releases
+
+    run_async(_run())
+
+
+def test_context_only_releases_handoff_on_cancel_and_disconnect_race() -> None:
+    """CONTEXT_ONLY releases live KV handoffs when prefill completes racing with cancel/disconnect."""
+
+    async def _run() -> None:
+        released_calls: list[list[tuple[str, int]]] = []
+
+        def _release_handoffs(keys: list[tuple[str, int]]) -> list[str]:
+            released_calls.append(list(keys))
+            return ["released"] * len(keys)
+
+        class _RaceContextHandle:
+            """Yields a live CONTEXT_ONLY KV handoff after gate opens even if abort() was called."""
+
+            def __init__(self, prompt_ids: list[int], did: int, gate: asyncio.Event) -> None:
+                self._prompt_ids = prompt_ids
+                self._did = did
+                self._gate = gate
+                self.aborted = False
+
+            def abort(self) -> None:
+                self.aborted = True
+
+            async def __aiter__(self) -> AsyncIterator[FakeResult]:
+                await self._gate.wait()
+                out_dp = types.SimpleNamespace(
+                    request_type="context_only",
+                    ctx_request_id=self._did,
+                    disagg_request_id=self._did,
+                    ctx_info_endpoint="tcp://127.0.0.1:9500",
+                    opaque_state=b"kv-live-handoff",
+                    first_gen_tokens=[42],
+                )
+                yield FakeResult(
+                    prompt_token_ids=self._prompt_ids,
+                    finished=True,
+                    iter=1,
+                    decoding_iter=1,
+                    outputs=[
+                        FakeOutput(
+                            index=0,
+                            token_ids=[42],
+                            finish_reason="stop",
+                            disaggregated_params=out_dp,
+                        )
+                    ],
+                )
+
+        # 1) Race with CancelBatch: prefill allocates a live KV handoff while cancelled_reason
+        #    is already set (engine abort races with prefill completion). Server suppresses
+        #    CONTEXT_DONE, emits CANCELLED, and releases the live handoff immediately.
+        llm = FakeLLM(disagg_backend="nixl", release_handoffs_fn=_release_handoffs)
+        cancel_gate = asyncio.Event()
+        disconnect_gate = asyncio.Event()
+        req1_submitted = asyncio.Event()
+        req2_submitted = asyncio.Event()
+        did_cancel = (1 << 41) + 301
+        did_disconnect = (1 << 41) + 302
+
+        def _handler(inputs: dict[str, list[int]], **kwargs: object) -> _RaceContextHandle:
+            dp = kwargs["disaggregated_params"]
+            did = int(getattr(dp, "disagg_request_id", 0))
+            if did == did_cancel:
+                req1_submitted.set()
+                return _RaceContextHandle(list(inputs["prompt_token_ids"]), did, cancel_gate)
+            req2_submitted.set()
+            return _RaceContextHandle(list(inputs["prompt_token_ids"]), did, disconnect_gate)
+
+        llm.custom_handler = _handler
+        server = EngineGrpcServer(
+            "127.0.0.1",
+            0,
+            llm,
+            "m-ctx-race",
+            instance_id="ctx-race-inst",
+            health_check_interval_s=0,
+        )
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(server.address) as ch:
+                stub = grpc_stubs.SessionServiceStub(ch)
+                call, acc = await _open_session(stub)
+                sid = acc.accepted.session_id
+                sess = server.session_servicer._sessions[sid]
+
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(
+                            requests=[
+                                make_basic_request(
+                                    handle=1,
+                                    phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+                                    disagg=pb.request_pb2.DisaggParams(
+                                        request_id=did_cancel,
+                                        schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+                                    ),
+                                )
+                            ]
+                        )
+                    )
+                )
+                await asyncio.wait_for(req1_submitted.wait(), timeout=3.0)
+                req_state = sess.inflight[1]
+                # Simulate CancelBatch setting cancelled_reason concurrently with prefill finishing
+                # and yielding a result containing a live KV handoff before task cancellation.
+                req_state.cancelled_reason = pb.common_pb2.CANCEL_REASON_DEADLINE
+                cancel_gate.set()
+
+                term_row: wire_codec.FrameRow | None = None
+                while term_row is None:
+                    m = await asyncio.wait_for(call.read(), timeout=3.0)
+                    if m.WhichOneof("payload") == "frame":
+                        for r in wire_codec.decode_frame(m.frame):
+                            if r.handle == 1 and (r.row_flags & wire_codec.ROW_FLAG_REQUEST_DONE):
+                                term_row = r
+
+                assert term_row.finish == pb.common_pb2.FINISH_REASON_CANCELLED
+                assert term_row.extra is not None
+                assert not term_row.extra.HasField("handoff")
+                assert server.session_servicer.disagg_counters.context_done_emitted == 0
+                assert released_calls == [[("ctx-race-inst", did_cancel)]]
+                assert server.session_servicer.disagg_counters.released_undelivered_handoffs == 1
+
+                # 2) Race with session disconnect (sess.closed becomes True before prefill yields):
+                #    suppressed handoff in _run_request must be released on the backend.
+                released_calls.clear()
+                await call.write(
+                    pb.session_pb2.ClientMessage(
+                        submit_batch=pb.session_pb2.SubmitBatch(
+                            requests=[
+                                make_basic_request(
+                                    handle=2,
+                                    phase=pb.common_pb2.PHASE_CONTEXT_ONLY,
+                                    disagg=pb.request_pb2.DisaggParams(
+                                        request_id=did_disconnect,
+                                        schedule_style=pb.common_pb2.SCHEDULE_STYLE_CONTEXT_FIRST,
+                                    ),
+                                )
+                            ]
+                        )
+                    )
+                )
+                await asyncio.wait_for(req2_submitted.wait(), timeout=3.0)
+                req_state2 = sess.inflight[2]
+                assert req_state2.task is not None
+                sess.closed = True
+                disconnect_gate.set()
+                await asyncio.wait_for(req_state2.task, timeout=3.0)
+
+                assert released_calls == [[("ctx-race-inst", did_disconnect)]]
+                assert server.session_servicer.disagg_counters.released_undelivered_handoffs == 2
+                assert server.session_servicer.disagg_counters.context_done_emitted == 0
         finally:
             await server.stop()
 

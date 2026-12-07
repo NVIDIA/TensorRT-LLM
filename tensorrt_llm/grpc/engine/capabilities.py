@@ -72,6 +72,7 @@ _MAX_EXTENSION_BYTES = 64 * 1024
 _MAX_HANDOFF_BYTES = 16 * 1024 * 1024
 _MAX_CACHE_SALT_BYTES = 256
 _DEFAULT_KV_TRANSFER_TIMEOUT_MS = 60_000
+_INT32_MAX = 0x7FFFFFFF
 _KV_CACHE_HASH_ALGO_AUTO = "auto"
 _KV_CACHE_HASH_ALGO_V1 = "v1_block_key"
 _KV_CACHE_HASH_ALGO_V2_64 = "v2_sha256_64"
@@ -368,7 +369,7 @@ def _one_model_edit_pass_supported(spec_cfg: object) -> bool:
     if getattr(spec_cfg, "use_relaxed_acceptance_for_thinking", False):
         return False
     is_sa_fn = getattr(spec_dec_mode, "is_sa", None)
-    is_sa = bool(is_sa_fn()) if callable(is_sa_fn) else mode_name in ("SA", "AUTO")
+    is_sa = (callable(is_sa_fn) and bool(is_sa_fn())) or mode_name in ("SA", "AUTO")
     if is_sa:
         return False
     return True
@@ -1188,16 +1189,29 @@ class CapabilitiesBuilder:
         host_blocks = _nonneg_int(kv_cap_dict.get("hostMaxNumBlocks"), 0)
         block_reuse = bool(getattr(kv_cfg, "enable_block_reuse", True))
         raw_use_v2 = getattr(kv_cfg, "use_kv_cache_manager_v2", True)
-        use_v2 = raw_use_v2 is not False
         kv_events_cfg = getattr(kv_cfg, "kv_events_config", None)
-        kv_events_enabled = bool(
-            kv_events_cfg is not None
-            and getattr(kv_events_cfg, "enable_kv_cache_events", False)
-            and getattr(kv_events_cfg, "publisher", "zmq") != "null"
+        kv_events_flag = bool(
+            kv_events_cfg is not None and getattr(kv_events_cfg, "enable_kv_cache_events", False)
         )
-        streaming_active = bool(
-            kv_cap_dict.get("kvEventsEnabled") is True or (use_v2 and kv_events_enabled)
+        kv_events_publisher = (
+            getattr(kv_events_cfg, "publisher", "zmq") if kv_events_cfg is not None else None
         )
+        has_live_kv_cap = bool(kv_cap_dict)
+        if has_live_kv_cap:
+            streaming_active = kv_cap_dict.get("kvEventsEnabled") is True
+            if raw_use_v2 == "auto":
+                # In multi-process mode, parent llm.args can retain "auto" while the worker
+                # resolved it to V1/V2. If streaming events were enabled in config, V2 sets
+                # kvEventsEnabled=True whereas V1 ignores kv_events_config; otherwise treat
+                # unresolved "auto" conservatively as V1 unless live kvEventsEnabled proved V2.
+                use_v2 = streaming_active
+            else:
+                use_v2 = raw_use_v2 is not False
+        else:
+            use_v2 = raw_use_v2 is True
+            # KVCacheManagerV2 constructs StreamingKVCacheEventManager whenever
+            # enable_kv_cache_events=True (even if publisher=="null"), suppressing buffered events.
+            streaming_active = bool(use_v2 and kv_events_flag)
         event_buf_max = _nonneg_int(getattr(kv_cfg, "event_buffer_max_size", 0), 0)
         buffered_active = event_buf_max > 0 and not streaming_active
         if buffered_active:
@@ -1206,7 +1220,7 @@ class CapabilitiesBuilder:
             ev_mode = pb.capabilities_pb2.KV_EVENTS_MODE_NONE
 
         event_sources = list(self._kv_event_sources)
-        if not event_sources and streaming_active:
+        if not event_sources and streaming_active and kv_events_publisher != "null":
             disc_getter = getattr(executor, "get_openengine_discovery", None)
             if callable(disc_getter):
                 try:
@@ -1430,17 +1444,20 @@ class CapabilitiesBuilder:
         )
         has_ray_worker_ext = bool(getattr(args, "ray_worker_extension_cls", None))
         has_sleep_config = getattr(args, "sleep_config", None) is not None
-        has_release_resume = _has_callable("release", "resume") and (
-            has_sleep_config or not hasattr(args, "sleep_config")
-        )
+        sleep_config_ok = has_sleep_config or not hasattr(args, "sleep_config")
+        has_release_resume = _has_callable("release", "resume") and sleep_config_ok
         has_legacy_sleep_wakeup = (
-            callable(getattr(llm, "sleep", None))
-            or callable(getattr(executor, "sleep_async", None))
-            or callable(getattr(executor, "sleep", None))
-        ) and (
-            callable(getattr(llm, "wakeup", None))
-            or callable(getattr(executor, "wakeup_async", None))
-            or callable(getattr(executor, "wakeup", None))
+            (
+                callable(getattr(llm, "sleep", None))
+                or callable(getattr(executor, "sleep_async", None))
+                or callable(getattr(executor, "sleep", None))
+            )
+            and (
+                callable(getattr(llm, "wakeup", None))
+                or callable(getattr(executor, "wakeup_async", None))
+                or callable(getattr(executor, "wakeup", None))
+            )
+            and sleep_config_ok
         )
 
         def _has_admin(cap_key: str, *method_names: str) -> bool:
@@ -1472,7 +1489,9 @@ class CapabilitiesBuilder:
                     or getattr(executor, "resource_governor_queue", None) is not None
                 )
             ),
-            memory_status=_has_admin("memory_status", "get_memory_status"),
+            memory_status=bool(
+                _has_admin("memory_status", "get_memory_status") and sleep_config_ok
+            ),
             memory_report=_has_admin("memory_report", "get_memory_report"),
         )
 
@@ -2029,6 +2048,192 @@ def _validate_tensor_ref_location(
         f"{field} unknown TensorRef location {loc_kind!r}",
         field=field,
     )
+
+
+def _validate_inline_tensor(
+    tensor: ProtoMessage,
+    *,
+    field: str,
+    label: str,
+    error_code: int = pb.common_pb2.ERROR_CODE_HANDOFF_INVALID,
+) -> ProtoMessage | None:
+    """Validate an ``InlineTensor``'s dtype, shape dimensions, and exact byte length."""
+    dtype_val = int(tensor.dtype)
+    dtype_info = wire_codec.DTYPE_INFO.get(dtype_val)
+    if dtype_info is None:
+        return _err(
+            error_code,
+            f"{label} InlineTensor has unsupported or unspecified dtype={dtype_val}",
+            field=field,
+        )
+    dims: list[int] = []
+    for d in tensor.shape:
+        dim = int(d)
+        if dim < 0:
+            return _err(
+                error_code,
+                f"{label} InlineTensor has negative shape dimension {dim}",
+                field=field,
+            )
+        dims.append(dim)
+    itemsize = int(dtype_info[2])
+    expected_bytes = math.prod(dims) * itemsize
+    actual_bytes = len(tensor.data)
+    if actual_bytes != expected_bytes:
+        return _err(
+            error_code,
+            f"{label} InlineTensor data size {actual_bytes} != expected {expected_bytes} "
+            f"for shape {dims} and itemsize {itemsize}",
+            field=field,
+        )
+    return None
+
+
+def _validate_preprocessed_mm_items(items: Sequence[ProtoMessage]) -> ProtoMessage | None:
+    """Validate ``MULTIMODAL_MODE_PREPROCESSED`` ``mm.items`` invariants pre-admission.
+
+    Mirrors ``MultimodalInput.from_components`` / ``_validate_multimodal_positions_and_lengths`` /
+    ``_validate_multimodal_runs`` so malformed client inputs fail with ``INVALID_ARGUMENT`` before
+    acceptance instead of crashing in ``_build_preprocessed_multimodal_params``.
+    """
+    EC = pb.common_pb2
+    for idx, it in enumerate(items):
+        pos = int(it.position)
+        length = int(it.length)
+        if length <= 0:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                f"mm.items[{idx}].length must be > 0, got {length}",
+                field="mm.items",
+            )
+        if pos > _INT32_MAX or length > _INT32_MAX or pos + length > _INT32_MAX:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                f"mm.items[{idx}] position/length out of int32 range "
+                f"(position={pos}, length={length})",
+                field="mm.items",
+            )
+        if len(it.run_positions) != len(it.run_lengths):
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                f"mm.items[{idx}] run_positions length ({len(it.run_positions)}) != "
+                f"run_lengths length ({len(it.run_lengths)})",
+                field="mm.items",
+            )
+        if it.run_positions:
+            run_sum = 0
+            prev_end: int | None = None
+            for r_idx, (rp_raw, rl_raw) in enumerate(zip(it.run_positions, it.run_lengths)):
+                rp = int(rp_raw)
+                rl = int(rl_raw)
+                if rl <= 0:
+                    return _err(
+                        EC.ERROR_CODE_INVALID_ARGUMENT,
+                        f"mm.items[{idx}].run_lengths[{r_idx}] must be > 0, got {rl}",
+                        field="mm.items",
+                    )
+                if rp > _INT32_MAX or rl > _INT32_MAX or rp + rl > _INT32_MAX:
+                    return _err(
+                        EC.ERROR_CODE_INVALID_ARGUMENT,
+                        f"mm.items[{idx}] run {r_idx} exceeds int32 range "
+                        f"(position={rp}, length={rl})",
+                        field="mm.items",
+                    )
+                if prev_end is not None and rp < prev_end:
+                    return _err(
+                        EC.ERROR_CODE_INVALID_ARGUMENT,
+                        f"mm.items[{idx}] runs must be ordered and non-overlapping "
+                        f"(run {r_idx} starts at {rp} < previous end {prev_end})",
+                        field="mm.items",
+                    )
+                prev_end = rp + rl
+                run_sum += rl
+            if run_sum != length:
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    f"mm.items[{idx}] run_lengths sum ({run_sum}) != length ({length})",
+                    field="mm.items",
+                )
+    return None
+
+
+def _validate_preprocessed_item_metadata(md: ProtoMessage) -> ProtoMessage | None:
+    """Validate ``MULTIMODAL_MODE_PREPROCESSED`` ``mm.item_metadata`` invariants pre-admission.
+
+    Mirrors ``MultimodalItemMetadata.validate()`` so malformed metadata is rejected before
+    acceptance with ``INVALID_ARGUMENT``.
+    """
+    EC = pb.common_pb2
+    indices_by_modality: dict[str, list[int]] = {}
+    for idx, ref in enumerate(md.item_refs):
+        mod = str(ref.modality)
+        if not mod:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                f"mm.item_metadata.item_refs[{idx}].modality must be non-empty",
+                field="mm.item_metadata",
+            )
+        indices_by_modality.setdefault(mod, []).append(int(ref.index))
+    for mod, indices in indices_by_modality.items():
+        if sorted(indices) != list(range(len(indices))):
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                f"mm.item_metadata.item_refs for modality {mod!r} must cover 0..{len(indices) - 1} "
+                f"once, got {indices}",
+                field="mm.item_metadata",
+            )
+
+    num_refs = len(md.item_refs)
+    if md.HasField("encoder_token_lengths"):
+        enc_lens = [int(v) for v in md.encoder_token_lengths.values]
+        if len(enc_lens) != num_refs:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                f"mm.item_metadata.encoder_token_lengths length ({len(enc_lens)}) != "
+                f"item_refs length ({num_refs})",
+                field="mm.item_metadata",
+            )
+        if any(v < 1 for v in enc_lens):
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                "mm.item_metadata.encoder_token_lengths values must be >= 1",
+                field="mm.item_metadata",
+            )
+    if md.HasField("output_embedding_lengths"):
+        out_lens = [int(v) for v in md.output_embedding_lengths.values]
+        if len(out_lens) != num_refs:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                f"mm.item_metadata.output_embedding_lengths length ({len(out_lens)}) != "
+                f"item_refs length ({num_refs})",
+                field="mm.item_metadata",
+            )
+
+    for idx, part in enumerate(md.partitions):
+        mod = str(part.modality)
+        field_name = str(part.field)
+        if not mod or not field_name:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                f"mm.item_metadata.partitions[{idx}] must have non-empty modality and field",
+                field="mm.item_metadata",
+            )
+        if mod not in indices_by_modality:
+            return _err(
+                EC.ERROR_CODE_INVALID_ARGUMENT,
+                f"mm.item_metadata.partitions[{idx}] references absent modality {mod!r}",
+                field="mm.item_metadata",
+            )
+        if part.item_lengths:
+            expected_count = len(indices_by_modality[mod])
+            if len(part.item_lengths) != expected_count:
+                return _err(
+                    EC.ERROR_CODE_INVALID_ARGUMENT,
+                    f"mm.item_metadata.partitions[{idx}].item_lengths length "
+                    f"({len(part.item_lengths)}) != modality {mod!r} item count ({expected_count})",
+                    field="mm.item_metadata",
+                )
+    return None
 
 
 def _normalize_optional_dir(path: str | None) -> str | None:
@@ -2624,6 +2829,12 @@ def validate_request(
                     "output.tensors.generation_logits is not supported",
                     field="output.tensors.generation_logits",
                 )
+            if treq.generation_logits and req.streaming and beam_width > 1:
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "streaming output.tensors.generation_logits is not supported with beam_width > 1",
+                    field="output.tensors.generation_logits",
+                )
             if treq.encoder_output and (cap_out is None or not cap_out.encoder_output):
                 return _err(
                     EC.ERROR_CODE_UNSUPPORTED,
@@ -2697,6 +2908,16 @@ def validate_request(
                             try:
                                 _q_ho = pb.disagg_pb2.KvHandoff()
                                 _q_ho.ParseFromString(req.disagg.handoff.handoff_bytes)
+                                if (
+                                    _q_ho.HasField("expanded_prompt_tokens")
+                                    and _q_ho.expanded_prompt_tokens.tokens
+                                    and max_seq_q > 0
+                                ):
+                                    derived_max = max(
+                                        1,
+                                        max_seq_q
+                                        - (len(_q_ho.expanded_prompt_tokens.tokens) // cp_size_q),
+                                    )
                                 if _q_ho.HasField("effective_max_tokens") and (
                                     int(_q_ho.effective_max_tokens.value) > 0
                                 ):
@@ -2704,7 +2925,13 @@ def validate_request(
                             except Exception:
                                 handoff_max = None
                         if handoff_max is not None:
-                            est_max = handoff_max
+                            est_max = (
+                                min(handoff_max, int(stop.max_tokens))
+                                if stop.HasField("max_tokens")
+                                else handoff_max
+                            )
+                            if derived_max > 0:
+                                est_max = min(est_max, derived_max)
                         elif stop.HasField("max_tokens"):
                             req_max = int(stop.max_tokens)
                             est_max = min(req_max, derived_max) if derived_max > 0 else req_max
@@ -3019,14 +3246,9 @@ def validate_request(
                     f"mm.embeddings count {len(mm.embeddings)} exceeds max_items {cap_mm.max_items}",
                     field="mm.embeddings",
                 )
-            for idx, it in enumerate(mm.items):
-                if len(it.run_positions) != len(it.run_lengths):
-                    return _err(
-                        EC.ERROR_CODE_INVALID_ARGUMENT,
-                        f"mm.items[{idx}] run_positions length ({len(it.run_positions)}) != "
-                        f"run_lengths length ({len(it.run_lengths)})",
-                        field="mm.items",
-                    )
+            items_err = _validate_preprocessed_mm_items(mm.items)
+            if items_err is not None:
+                return items_err
             if negotiated_deliveries is not None:
                 allowed_deliveries = {int(d) for d in negotiated_deliveries}
             elif capabilities.HasField("tensor"):
@@ -3042,6 +3264,10 @@ def validate_request(
                     "mm.item_metadata is required in PREPROCESSED mode",
                     field="mm.item_metadata",
                 )
+            if mm.HasField("item_metadata"):
+                meta_err = _validate_preprocessed_item_metadata(mm.item_metadata)
+                if meta_err is not None:
+                    return meta_err
             if mm.embeddings and not cap_mm.precomputed_embeddings:
                 return _err(
                     EC.ERROR_CODE_UNSUPPORTED,
@@ -3440,6 +3666,12 @@ def validate_request(
                     f"failed to parse KvHandoff: {exc}",
                     field="disagg.handoff",
                 )
+            if _has_unknown_fields(handoff):
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    "KvHandoff contains unknown protobuf fields for the negotiated protocol minor",
+                    field="disagg.handoff",
+                )
             if (
                 dp.HasField("request_id")
                 and handoff.disagg_request_id != 0
@@ -3478,6 +3710,19 @@ def validate_request(
                 if handoff.schedule_style != EC.SCHEDULE_STYLE_UNSPECIFIED
                 else dp.schedule_style
             )
+            if eff_style != EC.SCHEDULE_STYLE_UNSPECIFIED and int(eff_style) not in list(
+                cap_disagg.schedule_styles
+            ):
+                style_field = (
+                    "disagg.handoff"
+                    if handoff.schedule_style != EC.SCHEDULE_STYLE_UNSPECIFIED
+                    else "disagg.schedule_style"
+                )
+                return _err(
+                    EC.ERROR_CODE_UNSUPPORTED,
+                    f"disagg schedule_style={int(eff_style)} not in CAP-15 schedule_styles",
+                    field=style_field,
+                )
             if (
                 eff_style == EC.SCHEDULE_STYLE_GENERATION_FIRST
                 and beam_width > 1
@@ -3500,7 +3745,28 @@ def validate_request(
                     "handoff.engine_state is not supported by this gen engine",
                     field="disagg.handoff",
                 )
+            if handoff.first_gen_logits:
+                if not cap_disagg.first_gen_logits:
+                    return _err(
+                        EC.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+                        "handoff.first_gen_logits is not supported by this gen engine",
+                        field="disagg.handoff",
+                    )
+                for idx, logit_tensor in enumerate(handoff.first_gen_logits):
+                    t_err = _validate_inline_tensor(
+                        logit_tensor,
+                        field="disagg.handoff",
+                        label=f"handoff.first_gen_logits[{idx}]",
+                    )
+                    if t_err is not None:
+                        return t_err
             if handoff.HasField("multimodal"):
+                if not cap_disagg.multimodal_pd:
+                    return _err(
+                        EC.ERROR_CODE_UNSUPPORTED_IN_DISAGG,
+                        "handoff.multimodal is not supported by this gen engine",
+                        field="disagg.handoff",
+                    )
                 mm_ho = handoff.multimodal
                 if len(mm_ho.positions) != len(mm_ho.lengths):
                     return _err(
@@ -3522,6 +3788,67 @@ def validate_request(
                         "must be set together",
                         field="disagg.handoff",
                     )
+                if mm_ho.HasField("mrope_position_ids"):
+                    t_err = _validate_inline_tensor(
+                        mm_ho.mrope_position_ids,
+                        field="disagg.handoff",
+                        label="handoff.multimodal.mrope_position_ids",
+                    )
+                    if t_err is not None:
+                        return t_err
+                    t_err = _validate_inline_tensor(
+                        mm_ho.mrope_position_deltas,
+                        field="disagg.handoff",
+                        label="handoff.multimodal.mrope_position_deltas",
+                    )
+                    if t_err is not None:
+                        return t_err
+            has_expanded = handoff.HasField("expanded_prompt_tokens") and bool(
+                handoff.expanded_prompt_tokens.tokens
+            )
+            if has_expanded:
+                for tid in handoff.expanded_prompt_tokens.tokens:
+                    if not _is_valid_token_id(int(tid), vocab_size):
+                        return _err(
+                            EC.ERROR_CODE_HANDOFF_INVALID,
+                            f"handoff.expanded_prompt_tokens id {tid} out of vocabulary range [0, {vocab_size})",
+                            field="disagg.handoff",
+                        )
+            cp_size_ho = (
+                max(1, int(capabilities.parallel.cp)) if capabilities.HasField("parallel") else 1
+            )
+            ho_prompt_len = (
+                len(handoff.expanded_prompt_tokens.tokens)
+                if has_expanded
+                else len(req.prompt_tokens)
+            )
+            eff_ho_prompt_len = ho_prompt_len // cp_size_ho
+            max_seq_len_ho = (
+                int(capabilities.model.max_seq_len) if capabilities.HasField("model") else 0
+            )
+            max_num_tokens_ho = (
+                int(capabilities.model.max_num_tokens) if capabilities.HasField("model") else 0
+            )
+            if capabilities.HasField("model"):
+                if max_seq_len_ho > 0 and eff_ho_prompt_len >= max_seq_len_ho:
+                    return _err(
+                        EC.ERROR_CODE_CONTEXT_TOO_LONG,
+                        f"handoff prompt length {ho_prompt_len} (effective {eff_ho_prompt_len}) "
+                        f">= max_seq_len {max_seq_len_ho}",
+                        field="disagg.handoff" if has_expanded else "prompt_tokens",
+                    )
+                if (
+                    has_expanded
+                    and not capabilities.model.chunked_prefill
+                    and max_num_tokens_ho > 0
+                    and eff_ho_prompt_len > max_num_tokens_ho
+                ):
+                    return _err(
+                        EC.ERROR_CODE_CONTEXT_TOO_LONG,
+                        f"handoff expanded prompt length {ho_prompt_len} exceeds max_num_tokens "
+                        f"{max_num_tokens_ho} without chunked_prefill",
+                        field="disagg.handoff",
+                    )
             if handoff.HasField("effective_max_tokens"):
                 ho_max = int(handoff.effective_max_tokens.value)
                 if ho_max < 1:
@@ -3530,23 +3857,8 @@ def validate_request(
                         f"handoff.effective_max_tokens.value must be >= 1, got {ho_max}",
                         field="disagg.handoff",
                     )
-                if capabilities.HasField("model") and int(capabilities.model.max_seq_len) > 0:
-                    cp_size_ho = (
-                        max(1, int(capabilities.parallel.cp))
-                        if capabilities.HasField("parallel")
-                        else 1
-                    )
-                    ho_prompt_len = (
-                        len(handoff.expanded_prompt_tokens.tokens)
-                        if (
-                            handoff.HasField("expanded_prompt_tokens")
-                            and handoff.expanded_prompt_tokens.tokens
-                        )
-                        else len(req.prompt_tokens)
-                    )
-                    local_derived_max = max(
-                        1, int(capabilities.model.max_seq_len) - (ho_prompt_len // cp_size_ho)
-                    )
+                if max_seq_len_ho > 0:
+                    local_derived_max = max_seq_len_ho - eff_ho_prompt_len
                     if ho_max > local_derived_max:
                         return _err(
                             EC.ERROR_CODE_PEER_INCOMPATIBLE,

@@ -488,6 +488,80 @@ bool peekFrameSeqWire(std::string_view serialized, uint64_t* outSeq)
     return false;
 }
 
+// Fast zero-allocation protobuf wire peek for ServerMessage.notice.kind == SESSION_NOTICE_KIND_ENGINE_DEAD.
+// Wire layout from session.proto:
+//   ServerMessage.notice = field 4 (wire type 2 = length-delimited)
+//   SessionNotice.kind   = field 1 (wire type 0 = varint, value 2 = ENGINE_DEAD)
+bool peekEngineDeadNoticeWire(std::string_view serialized)
+{
+    auto const* data = reinterpret_cast<uint8_t const*>(serialized.data());
+    size_t const size = serialized.size();
+    size_t pos = 0;
+    bool isEngineDead = false;
+    while (pos < size)
+    {
+        uint64_t tag = 0;
+        if (!readVarint(data, size, &pos, &tag))
+        {
+            return false;
+        }
+        if ((tag >> 3) == 0 || (tag >> 3) > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
+        {
+            return false;
+        }
+        uint32_t const fieldNum = static_cast<uint32_t>(tag >> 3);
+        uint32_t const wireType = static_cast<uint32_t>(tag & 0x7u);
+        if (fieldNum == 4 && wireType == 2)
+        {
+            uint64_t noticeLen = 0;
+            if (!readVarint(data, size, &pos, &noticeLen) || noticeLen > static_cast<uint64_t>(size - pos))
+            {
+                return false;
+            }
+            size_t const noticeEnd = pos + static_cast<size_t>(noticeLen);
+            size_t npos = pos;
+            uint64_t kind = 0;
+            while (npos < noticeEnd)
+            {
+                uint64_t ntag = 0;
+                if (!readVarint(data, noticeEnd, &npos, &ntag))
+                {
+                    return false;
+                }
+                if ((ntag >> 3) == 0 || (ntag >> 3) > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
+                {
+                    return false;
+                }
+                uint32_t const nFieldNum = static_cast<uint32_t>(ntag >> 3);
+                uint32_t const nWireType = static_cast<uint32_t>(ntag & 0x7u);
+                if (nFieldNum == 1 && nWireType == 0)
+                {
+                    if (!readVarint(data, noticeEnd, &npos, &kind))
+                    {
+                        return false;
+                    }
+                }
+                else if (!skipProtoField(data, noticeEnd, &npos, nWireType))
+                {
+                    return false;
+                }
+            }
+            isEngineDead = (kind == static_cast<uint64_t>(pb::SESSION_NOTICE_KIND_ENGINE_DEAD));
+            pos = noticeEnd;
+            continue;
+        }
+        if ((fieldNum == 1 || fieldNum == 2 || fieldNum == 3 || fieldNum == 5 || fieldNum == 6) && wireType == 2)
+        {
+            isEngineDead = false;
+        }
+        if (!skipProtoField(data, size, &pos, wireType))
+        {
+            return false;
+        }
+    }
+    return isEngineDead;
+}
+
 // Fast zero-allocation protobuf wire peek for ClientMessage's consumed_frame_seq without
 // deserializing full SubmitBatch/CancelBatch/Progress payloads (which may contain large prompts).
 // Wire layout from session.proto:
@@ -701,8 +775,13 @@ constexpr uint16_t kRowFlagHasLogprobs = static_cast<uint16_t>(pb::ROW_FLAG_HAS_
 constexpr uint16_t kRowFlagOmitFirstLogprob = static_cast<uint16_t>(pb::ROW_FLAG_OMIT_FIRST_LOGPROB);
 constexpr uint16_t kRowFlagHasCumLogprob = static_cast<uint16_t>(pb::ROW_FLAG_HAS_CUM_LOGPROB);
 
-constexpr uint16_t kRowFoldDisallowedFlags
-    = kRowFlagHasExtra | kRowFlagHasLogprobs | kRowFlagOmitFirstLogprob | kRowFlagHasCumLogprob;
+constexpr uint16_t kKnownRowFlagsMask = kRowFlagFirstRow | kRowFlagSeqFinal | kRowFlagRequestDone | kRowFlagHasExtra
+    | kRowFlagHasLogprobs | kRowFlagOmitFirstLogprob | kRowFlagHasCumLogprob;
+
+// Disallow folding rows carrying extra/logprobs/cum_logprob or any unknown/reserved high bits
+// (bits 7..15, common.proto:76-77) so unknown future flags are never stripped during folding.
+constexpr uint16_t kRowFoldDisallowedFlags = kRowFlagHasExtra | kRowFlagHasLogprobs | kRowFlagOmitFirstLogprob
+    | kRowFlagHasCumLogprob | static_cast<uint16_t>(~kKnownRowFlagsMask);
 
 struct RowKey
 {
@@ -977,15 +1056,23 @@ bool coalesceFrameInto(pb::Frame& dst, pb::Frame const& src, uint32_t maxRows, u
 
     if (viewsValid)
     {
-        // Track the latest (tail) output row for each (handle, seq) and whether it is foldable.
+        // Track the latest (tail) output row for each (handle, seq) and whether it is foldable,
+        // along with the highest emitted output-row index per handle so folding a
+        // ROW_FLAG_REQUEST_DONE row never moves REQUEST_DONE ahead of another sequence's row for
+        // the same handle (common.proto:86-88: "last row of the request").
         // A tail row is foldable iff it is non-terminal (FINISH_REASON_NOT_FINISHED, no SEQ_FINAL /
-        // REQUEST_DONE), has no extra, no replace_from, and no logprobs/cum_logprob flags.
+        // REQUEST_DONE), has no extra, no replace_from, no logprobs/cum_logprob, and no unknown
+        // reserved row_flags bits.
         // Any later row for the same (handle, seq) supersedes the previous tail.
         std::unordered_map<RowKey, uint32_t, RowKeyHash> tailRowByKey;
         tailRowByKey.reserve(static_cast<size_t>(n1));
+        std::unordered_map<uint64_t, uint32_t> lastOutputRowByHandle;
+        lastOutputRowByHandle.reserve(static_cast<size_t>(n1));
         for (uint32_t i = 0; i < n1; ++i)
         {
-            RowKey const key{dstView.handle(i), dstView.seq(i)};
+            uint64_t const h = dstView.handle(i);
+            lastOutputRowByHandle[h] = i;
+            RowKey const key{h, dstView.seq(i)};
             uint16_t const flags = dstView.rowFlags(i);
             uint8_t const fin = dstView.finish(i);
             bool const eligibleTail = (fin == static_cast<uint8_t>(pb::FINISH_REASON_NOT_FINISHED))
@@ -1002,11 +1089,17 @@ bool coalesceFrameInto(pb::Frame& dst, pb::Frame const& src, uint32_t maxRows, u
         }
 
         foldTarget.assign(n2, kNoFold);
+        // Track whether each src row was folded carrying ROW_FLAG_REQUEST_DONE into a target row
+        // so that if any subsequent non-folded row for the same handle is emitted later in src,
+        // we can reject folding that REQUEST_DONE row retroactively before building output.
+        std::unordered_map<uint64_t, uint32_t> foldedReqDoneSrcIdxByHandle;
         for (uint32_t j = 0; j < n2; ++j)
         {
-            RowKey const key{srcView.handle(j), srcView.seq(j)};
+            uint64_t const h = srcView.handle(j);
+            RowKey const key{h, srcView.seq(j)};
             uint16_t const sFlags = srcView.rowFlags(j);
             uint8_t const sFin = srcView.finish(j);
+            bool const sHasRequestDone = (sFlags & kRowFlagRequestDone) != 0;
             bool const sTerminal = (sFin != static_cast<uint8_t>(pb::FINISH_REASON_NOT_FINISHED))
                 || ((sFlags & (kRowFlagSeqFinal | kRowFlagRequestDone)) != 0);
             bool const sHasDisallowed = ((sFlags & kRowFoldDisallowedFlags) != 0) || !srcView.isRowExtraAbsent(j)
@@ -1014,10 +1107,26 @@ bool coalesceFrameInto(pb::Frame& dst, pb::Frame const& src, uint32_t maxRows, u
             bool const incomingEligible = !sHasDisallowed && ((sFlags & kRowFlagFirstRow) == 0);
 
             auto it = tailRowByKey.find(key);
-            if (it != tailRowByKey.end() && incomingEligible)
+            bool canFold = (it != tailRowByKey.end()) && incomingEligible;
+            if (canFold && sHasRequestDone)
+            {
+                auto lastIt = lastOutputRowByHandle.find(h);
+                if (lastIt != lastOutputRowByHandle.end() && lastIt->second > it->second)
+                {
+                    // Another output row for the same handle already follows the fold target;
+                    // folding REQUEST_DONE backwards would place it before that later row.
+                    canFold = false;
+                }
+            }
+
+            if (canFold)
             {
                 foldTarget[j] = it->second;
                 ++foldedCount;
+                if (sHasRequestDone)
+                {
+                    foldedReqDoneSrcIdxByHandle[h] = j;
+                }
                 if (sTerminal)
                 {
                     tailRowByKey.erase(it);
@@ -1025,8 +1134,24 @@ bool coalesceFrameInto(pb::Frame& dst, pb::Frame const& src, uint32_t maxRows, u
             }
             else
             {
-                // This src row is emitted as its own output row; determine whether subsequent
-                // pure-decode rows for the same (handle, seq) may fold into it.
+                // This src row is emitted as its own output row at logical index (n1 + j).
+                // If an earlier src row folded REQUEST_DONE for this same handle into an earlier
+                // target row, undo that fold so REQUEST_DONE is never emitted before this row.
+                if (auto reqDoneIt = foldedReqDoneSrcIdxByHandle.find(h);
+                    reqDoneIt != foldedReqDoneSrcIdxByHandle.end())
+                {
+                    uint32_t const prevJ = reqDoneIt->second;
+                    if (foldTarget[prevJ] != kNoFold)
+                    {
+                        foldTarget[prevJ] = kNoFold;
+                        --foldedCount;
+                    }
+                    foldedReqDoneSrcIdxByHandle.erase(reqDoneIt);
+                }
+                lastOutputRowByHandle[h] = n1 + j;
+
+                // Determine whether subsequent pure-decode rows for the same (handle, seq) may
+                // fold into this emitted row.
                 if (!sTerminal && !sHasDisallowed)
                 {
                     tailRowByKey[key] = n1 + j;
@@ -1743,6 +1868,7 @@ struct SessionSlot
     size_t encodingBytes = 0;
     uint64_t stallSinceNs = 0;
 
+    bool acceptedSent = false;
     bool closing = false;
     bool finishWithStatus = false;
     Status finishStatus = Status::OK;
@@ -1775,6 +1901,10 @@ struct SharedState
 
     uint64_t nextId = 1;
     std::atomic<bool> stopped{false};
+    // Sticky engine-dead flag (CB-05): set on HEALTH_STATE_DEAD or ENGINE_DEAD notice so
+    // SessionReactor bypasses slow-consumer backpressure and flushes terminal ERROR(ENGINE_DEAD)
+    // rows and the ENGINE_DEAD SessionNotice even past hardUnconsumedBytes / stallTimeoutMs.
+    std::atomic<bool> engineDead{false};
 
     // Fast-path C++ snapshots (Guardrail #3: Health / GetLoad answered without Python GIL)
     int healthState = static_cast<int>(pb::HEALTH_STATE_STARTING);
@@ -2028,6 +2158,9 @@ public:
         mapHealthStatus(mService, healthState, &st);
         if (st == mLastSent)
         {
+            // Cancel any queued intermediate transition (A -> B -> A flap while writing A) so
+            // OnWriteDone() does not emit stale status B after reverting back to A.
+            mHasPending = false;
             return;
         }
         mPendingStatus = st;
@@ -2401,20 +2534,7 @@ public:
                 {
                     emitEof = true;
                 }
-                if (mCancelled)
-                {
-                    requestPendingFinishLocked(mSlot->finishWithStatus
-                            ? mSlot->finishStatus
-                            : Status(StatusCode::CANCELLED, "session cancelled"));
-                }
-                else if (mSlot->finishWithStatus && mSlot->outbox.empty())
-                {
-                    requestPendingFinishLocked(mSlot->finishStatus);
-                }
-                else if (mState->stopped.load(std::memory_order_relaxed))
-                {
-                    requestPendingFinishLocked(Status(StatusCode::UNAVAILABLE, "server stopped"));
-                }
+                maybeLatchFinishOnReadLocked();
                 tryClaimDeferredFinishLocked(&finishNow, &finishSt);
             }
             if (emitEof)
@@ -2464,20 +2584,7 @@ public:
             }
             if (mCancelled || mPendingFinish || mState->stopped.load(std::memory_order_relaxed) || mSlot->closing)
             {
-                if (mCancelled)
-                {
-                    requestPendingFinishLocked(mSlot->finishWithStatus
-                            ? mSlot->finishStatus
-                            : Status(StatusCode::CANCELLED, "session cancelled"));
-                }
-                else if (mSlot->finishWithStatus && mSlot->outbox.empty())
-                {
-                    requestPendingFinishLocked(mSlot->finishStatus);
-                }
-                else if (mState->stopped.load(std::memory_order_relaxed))
-                {
-                    requestPendingFinishLocked(Status(StatusCode::UNAVAILABLE, "server stopped"));
-                }
+                maybeLatchFinishOnReadLocked();
                 tryClaimDeferredFinishLocked(&finishNow, &finishSt);
             }
             else
@@ -2512,20 +2619,7 @@ public:
                     if (mCancelled || mPendingFinish || mState->stopped.load(std::memory_order_relaxed)
                         || mSlot->closing)
                     {
-                        if (mCancelled)
-                        {
-                            requestPendingFinishLocked(mSlot->finishWithStatus
-                                    ? mSlot->finishStatus
-                                    : Status(StatusCode::CANCELLED, "session cancelled"));
-                        }
-                        else if (mSlot->finishWithStatus && mSlot->outbox.empty())
-                        {
-                            requestPendingFinishLocked(mSlot->finishStatus);
-                        }
-                        else if (mState->stopped.load(std::memory_order_relaxed))
-                        {
-                            requestPendingFinishLocked(Status(StatusCode::UNAVAILABLE, "server stopped"));
-                        }
+                        maybeLatchFinishOnReadLocked();
                         tryClaimDeferredFinishLocked(&finishNow, &finishSt);
                     }
                     else if (!mReadPaused)
@@ -2571,20 +2665,7 @@ public:
                             std::lock_guard slotLock(mSlot->mu);
                             if (!mFinished)
                             {
-                                if (mCancelled)
-                                {
-                                    requestPendingFinishLocked(mSlot->finishWithStatus
-                                            ? mSlot->finishStatus
-                                            : Status(StatusCode::CANCELLED, "session cancelled"));
-                                }
-                                else if (mSlot->finishWithStatus && mSlot->outbox.empty())
-                                {
-                                    requestPendingFinishLocked(mSlot->finishStatus);
-                                }
-                                else if (mState->stopped.load(std::memory_order_relaxed))
-                                {
-                                    requestPendingFinishLocked(Status(StatusCode::UNAVAILABLE, "server stopped"));
-                                }
+                                maybeLatchFinishOnReadLocked();
                                 tryClaimDeferredFinishLocked(&finishNow, &finishSt);
                             }
                         }
@@ -2595,7 +2676,7 @@ public:
                         mReadPaused = false;
                         if (!mFinished)
                         {
-                            requestPendingFinishLocked(Status(StatusCode::UNAVAILABLE, "server stopped"));
+                            maybeLatchFinishOnReadLocked();
                             tryClaimDeferredFinishLocked(&finishNow, &finishSt);
                         }
                     }
@@ -2610,20 +2691,7 @@ public:
                 }
                 if (mCancelled || mPendingFinish || mState->stopped.load(std::memory_order_relaxed) || mSlot->closing)
                 {
-                    if (mCancelled)
-                    {
-                        requestPendingFinishLocked(mSlot->finishWithStatus
-                                ? mSlot->finishStatus
-                                : Status(StatusCode::CANCELLED, "session cancelled"));
-                    }
-                    else if (mSlot->finishWithStatus && mSlot->outbox.empty())
-                    {
-                        requestPendingFinishLocked(mSlot->finishStatus);
-                    }
-                    else if (mState->stopped.load(std::memory_order_relaxed))
-                    {
-                        requestPendingFinishLocked(Status(StatusCode::UNAVAILABLE, "server stopped"));
-                    }
+                    maybeLatchFinishOnReadLocked();
                     tryClaimDeferredFinishLocked(&finishNow, &finishSt);
                 }
                 else
@@ -2648,6 +2716,13 @@ public:
         }
     }
 
+    // Must be called WITH mSlot->mu held. Returns true while an outbound write or off-lock
+    // coalescing batch is active.
+    bool isWritingLocked() const noexcept
+    {
+        return mWriting;
+    }
+
     // Must be called WITH mSlot->mu held (and WITHOUT mState->mutex). Evaluates slow-consumer hard
     // byte ceiling and stall timeout even while mWriting == true (when HTTP/2 flow control stalls
     // StartWrite). Returns true if slow-consumer abort was triggered on this call (setting
@@ -2656,6 +2731,21 @@ public:
     bool enforceSlowConsumerLocked(bool* doCancelCtx, std::vector<EventItem>* outEvents)
     {
         if (mFinished || !mSlot || mSlot->finishWithStatus)
+        {
+            return false;
+        }
+        // Once the engine enters sticky ENGINE_DEAD state, bypass slow-consumer backpressure so
+        // synthesized ERROR(ENGINE_DEAD) terminal frames and the ENGINE_DEAD SessionNotice are
+        // never dropped (session.proto:13-16, 192-194).
+        if (mState->engineDead.load(std::memory_order_acquire))
+        {
+            return false;
+        }
+        // Never trip slow-consumer backpressure on the initial SessionAccepted handshake before
+        // it has been written (e.g., when configured hardUnconsumedBytes is smaller than the
+        // serialized SessionAccepted message).
+        if (!mSlot->acceptedSent && mSlot->emittedFrameSeq == 0 && mSlot->outbox.size() == 1
+            && !mSlot->outbox.front().isFrame)
         {
             return false;
         }
@@ -3142,6 +3232,38 @@ public:
     }
 
 private:
+    // Must be called WITH mSlot->mu held. True when outbound messages are still queued, being
+    // coalesced off-lock, or in flight in StartWrite().
+    bool hasPendingOutboundLocked() const noexcept
+    {
+        return !mSlot->outbox.empty() || mSlot->encodingBytes > 0 || mWriting;
+    }
+
+    // Must be called WITH mSlot->mu held from OnReadDone() whenever the read loop stops (EOF,
+    // cancel, server stop, or slot closing). Latches a pending Finish without aborting graceful
+    // drain of queued notices / tail frames or off-lock coalescing batches.
+    void maybeLatchFinishOnReadLocked()
+    {
+        if (mCancelled)
+        {
+            requestPendingFinishLocked(
+                mSlot->finishWithStatus ? mSlot->finishStatus : Status(StatusCode::CANCELLED, "session cancelled"));
+            return;
+        }
+        if (mSlot->finishWithStatus)
+        {
+            if (!mSlot->finishStatus.ok() || !hasPendingOutboundLocked())
+            {
+                requestPendingFinishLocked(mSlot->finishStatus);
+            }
+            return;
+        }
+        if (mState->stopped.load(std::memory_order_acquire) && !hasPendingOutboundLocked())
+        {
+            requestPendingFinishLocked(Status(StatusCode::UNAVAILABLE, "server stopped"));
+        }
+    }
+
     void requestPendingFinishLocked(Status status)
     {
         if (mFinished)
@@ -3212,8 +3334,18 @@ private:
         }
         if (mPendingFinish)
         {
-            tryClaimDeferredFinishLocked(doFinish, finishSt);
-            return;
+            // If an OK finish was somehow latched while outbound messages remain queued (e.g.
+            // unmerged tail frames pushed back from off-lock coalescing), keep draining outbox
+            // before claiming Finish(Status::OK). Non-OK or cancelled finishes terminate immediately.
+            if (mPendingFinishStatus.ok() && !mCancelled && !mSlot->outbox.empty())
+            {
+                mPendingFinish = false;
+            }
+            else
+            {
+                tryClaimDeferredFinishLocked(doFinish, finishSt);
+                return;
+            }
         }
         if (mCancelled)
         {
@@ -3359,6 +3491,10 @@ private:
                 mSlot->unackedFrames.emplace_back(item.frameSeq, item.byteSize);
                 mSlot->unackedBytes += item.byteSize;
                 updateStallTimerLocked(*mSlot, steadyNowNs());
+            }
+            else if (!item.isFrame)
+            {
+                mSlot->acceptedSent = true;
             }
 
             mLastWriteWasEngineDead = item.isEngineDead;
@@ -4549,6 +4685,10 @@ public:
             {
                 return;
             }
+            if (healthState == deadState)
+            {
+                mState->engineDead.store(true, std::memory_order_release);
+            }
             mState->healthState = healthState;
             mState->healthMessage = message;
             if (executorOk.has_value())
@@ -4685,37 +4825,41 @@ public:
 
             // Periodically enforce slow-consumer stall timeouts across active sessions even
             // when StartWrite() is stalled in HTTP/2 flow control (mWriting == true).
+            // Skip once engineDead is set so ENGINE_DEAD terminal frames and notice are never dropped.
             std::vector<EventItem> sweepEvents;
-            for (auto const& slot : sessionSnapshot)
+            if (!mState->engineDead.load(std::memory_order_acquire))
             {
-                std::lock_guard slotLock(slot->mu);
-                if (slot->closing || slot->finishWithStatus || slot->reactor == nullptr)
+                for (auto const& slot : sessionSnapshot)
                 {
-                    continue;
-                }
-                if (slot->stallTimeoutMs == 0 && slot->hardUnconsumedBytes == 0)
-                {
-                    continue;
-                }
-                bool doCancelCtx = false;
-                if (slot->reactor->enforceSlowConsumerLocked(&doCancelCtx, &sweepEvents))
-                {
-                    if (doCancelCtx)
+                    std::lock_guard slotLock(slot->mu);
+                    if (slot->closing || slot->finishWithStatus || slot->reactor == nullptr)
                     {
-                        slot->reactor->addHold();
-                        stalledToCancel.push_back(slot->reactor);
+                        continue;
                     }
-                    else
+                    if (slot->stallTimeoutMs == 0 && slot->hardUnconsumedBytes == 0)
                     {
-                        bool doWrite = false;
-                        bool doFinish = false;
-                        Status finishSt = Status::OK;
-                        slot->reactor->prepareNextForExternalLocked(
-                            &doWrite, &doFinish, &finishSt, nullptr, &sweepEvents);
-                        if (doFinish)
+                        continue;
+                    }
+                    bool doCancelCtx = false;
+                    if (slot->reactor->enforceSlowConsumerLocked(&doCancelCtx, &sweepEvents))
+                    {
+                        if (doCancelCtx)
                         {
                             slot->reactor->addHold();
-                            stalledToFinish.emplace_back(slot->reactor, std::move(finishSt));
+                            stalledToCancel.push_back(slot->reactor);
+                        }
+                        else
+                        {
+                            bool doWrite = false;
+                            bool doFinish = false;
+                            Status finishSt = Status::OK;
+                            slot->reactor->prepareNextForExternalLocked(
+                                &doWrite, &doFinish, &finishSt, nullptr, &sweepEvents);
+                            if (doFinish)
+                            {
+                                slot->reactor->addHold();
+                                stalledToFinish.emplace_back(slot->reactor, std::move(finishSt));
+                            }
                         }
                     }
                 }
@@ -4830,9 +4974,13 @@ public:
     bool sendSessionMessage(
         uint64_t streamId, nb::bytes const& data, bool isFrame, bool isNoticeBarrier, bool isEngineDead)
     {
-        (void) isNoticeBarrier;
         std::string copy(data.c_str(), data.size());
         nb::gil_scoped_release release;
+        bool const effectiveEngineDead = isEngineDead || (isNoticeBarrier && peekEngineDeadNoticeWire(copy));
+        if (effectiveEngineDead)
+        {
+            mState->engineDead.store(true, std::memory_order_release);
+        }
         // Zero-allocation wire peek of frame_seq outside locks so single-frame hot path
         // does not parse protobuf under any mutex (NATIVE-12).
         uint64_t peekedSeq = 0;
@@ -4872,7 +5020,7 @@ public:
             msg.byteSize = copy.size();
             msg.serialized = std::move(copy);
             msg.isFrame = isFrame;
-            msg.isEngineDead = isEngineDead;
+            msg.isEngineDead = effectiveEngineDead;
             msg.frameSeq = peekedSeq;
             slot->outboxBytes += msg.byteSize;
             slot->outbox.push_back(std::move(msg));
@@ -5303,10 +5451,13 @@ public:
             if (!slot->finishWithStatus)
             {
                 slot->finishWithStatus = true;
-                // When pending terminal notices/frames are queued, finish cleanly with OK after
-                // flushing them; when no frames are queued, mark UNAVAILABLE so synchronous
-                // drainUnsentSessionMessages() sees nonOkClosing if needed.
-                slot->finishStatus = slot->outbox.empty() ? shutdownStatus : Status::OK;
+                // When pending terminal notices/frames are queued, being coalesced off-lock, or
+                // actively writing, finish cleanly with OK after flushing them; when completely
+                // idle, mark UNAVAILABLE so synchronous drainUnsentSessionMessages() sees
+                // nonOkClosing if needed.
+                bool const hasPendingOutbound = !slot->outbox.empty() || slot->encodingBytes > 0
+                    || (slot->reactor != nullptr && slot->reactor->isWritingLocked());
+                slot->finishStatus = hasPendingOutbound ? Status::OK : shutdownStatus;
             }
             if (slot->reactor != nullptr)
             {
