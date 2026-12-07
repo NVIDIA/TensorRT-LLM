@@ -298,6 +298,7 @@ def assert_cuda_graph_replays(fn: Callable[[], Any]) -> Any:
     for got, want in zip(
         captured if isinstance(captured, tuple) else (captured,),
         eager if isinstance(eager, tuple) else (eager,),
+        strict=True,
     ):
         assert torch.equal(got, want)
     return eager
