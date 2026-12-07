@@ -2126,21 +2126,21 @@ def test_disaggregated_deepseek_v3_lite_fp8_nixl(disaggregated_test_root,
     # to the 1200s budget other disagg tests already use (a real hang still
     # fails at 1200s). H100 registers in ~138s and its 300s-mark failures are
     # dominated by a separate UCX/NIXL issue, not slow warmup, so keep 300s
-    # there rather than delaying those failures.
+    # there rather than delaying those failures. The B200/B300 and H100 figures
+    # were measured at the default max_batch_size (2048); the config now sets 8.
     #
     # On Rubin (SM107) PrimTS dense MLA decode is the default and compiles its
-    # decode kernels during warmup. Cold-start readiness is ~530s on VR200 with
+    # decode kernels during warmup. Cold-start readiness is ~530s on Rubin with
     # the max_batch_size of 8 this test's config sets, so SM107 gets the 1200s
     # budget too.
     sm_version = get_sm_version()
-    server_start_timeout = 1200 if sm_version == 107 else 300
+    server_start_timeout = 1200 if sm_version in (100, 103, 107) else 300
     if sm_version in (100, 103):
         gen_env = {
             "TLLM_LOG_LEVEL": "INFO",
             "TLLM_FMHA_LIBS": "cute_dsl_mla,fallback"
         }
         assert_gen_log_contains = "CuteDSL MLA decode: compiling kernel variant"
-        server_start_timeout = 1200
 
     run_disaggregated_test(disaggregated_example_root,
                            "deepseek_v3_lite_fp8_nixl",
