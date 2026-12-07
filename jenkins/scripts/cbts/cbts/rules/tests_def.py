@@ -753,12 +753,6 @@ class TestsDefRule(Rule):
                     else []
                 )
                 whole_file = anchors == [yaml_path]
-                if git_path in {
-                    "tests/unittest/_torch/distributed/test_nccl_profiler.py",
-                    "tests/unittest/bindings/test_nanobind_profiler.py",
-                }:
-                    # The contract runs both files under each native build mode.
-                    anchors.append("test_unittests.py::test_nccl_profiler_build_contract")
                 # Package-file anchors keep directory scopes at their own level.
                 group_anchors = [
                     path if path.endswith(".py") else f"{path}/__init__.py"

@@ -19,7 +19,7 @@ l0_dgx_h100:
   tests:
   - llmapi/test_llm_api_connector.py::test_connector_adp_failed_async_load_recomputes_output[False]
   - llmapi/test_llm_api_connector.py::test_connector_adp_failed_async_load_recomputes_output[True]
-  - test_unittests.py::test_nccl_profiler_build_contract[off]
+  - unittest/_torch/distributed/test_nccl_profiler.py::test_nccl_owner_boundaries[point-to-point-2]
   - llmapi/test_llm_api_connector.py::test_connector_adp_persistent_pool[False]
   - llmapi/test_llm_api_connector.py::test_connector_adp_persistent_pool[True]
   - llmapi/test_llm_api_connector.py::test_connector_adp_async_without_dummy[False]

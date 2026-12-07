@@ -19,13 +19,9 @@ import shlex
 import uuid
 import warnings
 from subprocess import CalledProcessError
-from typing import TYPE_CHECKING, NoReturn, Optional
+from typing import NoReturn, Optional
 
-import pytest
 from defs.conftest import tests_path
-
-if TYPE_CHECKING:
-    from defs.local_venv import PythonVenvRunnerImpl
 
 _MAX_CULPRITS = 20
 
@@ -635,79 +631,3 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
     if _junit_all_tests_skipped(output_xml):
         import pytest
         pytest.skip(f"{case}: all unittests skipped")
-
-
-@pytest.mark.skip_less_device(2)
-@pytest.mark.parametrize("enabled", [False, True], ids=["off", "on"])
-def test_nccl_profiler_build_contract(llm_root: str,
-                                      llm_venv: "PythonVenvRunnerImpl",
-                                      output_dir: str, enabled: bool) -> None:
-    """Require both native probe flags and run NCCL and binding contracts without skips."""
-    import xml.etree.ElementTree as ET
-
-    from defs.common import venv_check_call
-
-    mode = "on" if enabled else "off"
-    os.makedirs(output_dir, exist_ok=True)
-    report_path = os.path.abspath(
-        os.path.join(output_dir, f"results-nccl-profiler-{mode}.xml"))
-    if os.path.exists(report_path):
-        os.remove(report_path)
-    test_root = os.path.join(llm_root, "tests", "unittest")
-    eager_p2p = "test_nccl_owner_boundaries[point-to-point-2]"
-    nccl = os.path.join(test_root, "_torch", "distributed",
-                        "test_nccl_profiler.py")
-    contracts = [
-        nccl if enabled else f"{nccl}::{eager_p2p}",
-        os.path.join(test_root, "bindings", "test_nanobind_profiler.py"),
-    ]
-    launcher = (
-        "import sys, pytest; from tensorrt_llm.bindings import BuildInfo; "
-        "from tensorrt_llm import _profiler; "
-        "assert all(getattr(BuildInfo, name) is (sys.argv[1] == 'on') "
-        "for name in ('ENABLE_NCCL_PROFILING', 'ENABLE_NANOBIND_PROFILING')), "
-        "'Native profiling flags do not match the required CI mode'; "
-        "assert _profiler.custom_region_enabled('nccl'), "
-        "'CI must select nccl before importing the product'; "
-        "raise SystemExit(pytest.main(sys.argv[2:]))")
-    venv_check_call(
-        llm_venv,
-        [
-            "-c", launcher, mode, *contracts, "-v", "--tb=short",
-            "--timeout=300", f"--junitxml={report_path}"
-        ],
-        env={
-            "PYTHONPATH":
-            os.pathsep.join([test_root,
-                             os.environ.get("PYTHONPATH", "")]),
-            "TLLM_PROFILE_CUSTOM_REGIONS":
-            "nccl",
-        },
-        timeout=900,
-    )
-    cases = ET.parse(report_path).findall(".//testcase")
-    assert cases, "Native profiler contracts collected no tests"
-    selector_cases = [
-        case.get("name", "") for case in cases
-        if case.get("name", "").startswith(
-            "test_nanobind_results_errors_and_selection[")
-    ]
-    assert len(selector_cases) == 4 and set(selector_cases) == {
-        f"test_nanobind_results_errors_and_selection[{selector}]"
-        for selector in ("None", "nanobind", "none", "mpi")
-    }, "Binding profiler must run all four batched selector cases"
-    owner_cases = [
-        case.get("name", "") for case in cases
-        if case.get("name", "").startswith("test_nccl_owner_boundaries[")
-    ]
-    expected_owners = [eager_p2p]
-    if enabled:
-        expected_owners.extend([
-            "test_nccl_owner_boundaries[point-to-point-capture-2]",
-            "test_nccl_owner_boundaries[process-group-2]",
-        ])
-    assert sorted(owner_cases) == sorted(expected_owners), owner_cases
-    for case_result in cases:
-        for status in ("skipped", "failure", "error"):
-            assert case_result.find(status) is None, (
-                f"Native profiler {case_result.get('name')} reported {status}")

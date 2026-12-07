@@ -44,6 +44,17 @@ callback, ABI entry point or shared-library static initializer.
 Runtime selection cannot enable instrumentation omitted at build time. Build
 capabilities are exposed by `tensorrt_llm.bindings.BuildInfo`.
 
+To compile the profiling-enabled nanobind dispatcher and adapter on Linux, run
+the native profiler tests from the repository root in a TRT-LLM build environment.
+This builds the `profilerTest` target and its dependencies without packaging a wheel.
+
+```bash
+python3 scripts/build_wheel.py --configure-only -b Release --build_dir cpp/build-profiler \
+    -D ENABLE_NANOBIND_PROFILING=ON
+cmake --build cpp/build-profiler --target profilerTest -j 4
+ctest --test-dir cpp/build-profiler -R '^Profiler' --output-on-failure --no-tests=error
+```
+
 ## Capture prerequisites and output formats
 
 Custom Python scopes require a `torch.profiler.profile` session active on the
