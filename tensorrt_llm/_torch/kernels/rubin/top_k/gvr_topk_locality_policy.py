@@ -1,69 +1,39 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Locality policy by candidate count and resource-normalized rows."""
+"""Select row-local execution for a streaming workload on the available hardware."""
 
 import torch
 
-COSCHEDULED_SM_COUNT = 4
 
-
-# Inclusive (K, N range, resource-normalized row range, execution mode).
-# None denotes an open upper bound.
-_REGIONS: tuple[tuple[int, int, int | None, int, int | None, str], ...] = (
-    (512, 131072, None, 17, 128, "local_preserve"),
-    (512, 65536, None, 129, None, "local_preserve"),
-    (1024, 32768, 131071, 129, None, "local_preserve"),
-    (1024, 131072, None, 17, None, "local_preserve"),
-    (2048, 4096, 32767, 513, None, "local_preserve"),
-    (2048, 32768, None, 129, None, "local_preserve"),
-)
-
-_LOWP_REGIONS: dict[torch.dtype, tuple[tuple[int, int, int | None, int, int | None, str], ...]] = {
-    torch.float16: (
-        (512, 131072, None, 257, None, "local_preserve"),
-        (512, 32768, 131071, 513, None, "local_preserve"),
-        (512, 258048, None, 129, 256, "local_preserve"),
-        (1024, 131072, None, 257, None, "local_preserve"),
-        (1024, 65536, 131071, 513, None, "local_preserve"),
-        (1024, 258048, None, 129, 256, "local_preserve"),
-        (2048, 131072, None, 257, None, "local_preserve"),
-        (2048, 32768, 131071, 513, None, "local_preserve"),
-        (2048, 159744, None, 129, 256, "local_preserve"),
-    ),
-    torch.bfloat16: (
-        (512, 131072, None, 257, None, "local_preserve"),
-        (512, 258048, None, 129, 256, "local_preserve"),
-        (512, 65536, 131071, 513, None, "local_preserve"),
-        (1024, 131072, None, 257, None, "local_preserve"),
-        (1024, 258048, None, 129, 256, "local_preserve"),
-        (1024, 65536, 131071, 513, None, "local_preserve"),
-        (2048, 65536, None, 257, None, "local_preserve"),
-        (2048, 159744, None, 129, 256, "local_preserve"),
-        (2048, 32768, 65535, 513, None, "local_preserve"),
-    ),
-}
+def is_rubin_sm(sm_version: int) -> bool:
+    """Whether the architecture has validated Rubin routing and locality support."""
+    return sm_version == 107
 
 
 def choose_locality(
-    dtype: torch.dtype, k: int, n: int, rows: int, sms: int, sm_version: int
-) -> tuple[str, int] | None:
-    """Return (execution mode, coscheduled SM count), or retain global GVR.
+    dtype: torch.dtype,
+    k: int,
+    n: int,
+    rows: int,
+    sms: int | None,
+    sm_version: int,
+    *,
+    l2_bytes: int | None = None,
+) -> tuple[str, None] | None:
+    """Require enough rows to occupy the SMs and more logical input than fits in L2.
 
-    The caller must verify allocation ownership and device resource compatibility.
+    With no partition yet, the caller checks SM coverage after resource creation.
+    A returned budget of None requests the driver's native co-scheduling granularity.
+    Allocation ownership and the compiled kernel's cluster size are checked at bind time.
     """
-    if sm_version < 107 or rows < 1 or sms < 1 or n <= k:
+    if not is_rubin_sm(sm_version) or rows < 1 or k not in (512, 1024, 2048) or n <= k:
         return None
-    regions = _REGIONS if dtype == torch.float32 else _LOWP_REGIONS.get(dtype, ())
-    reference_rows = (rows * 208 + sms - 1) // sms
-    return next(
-        (
-            (mode, COSCHEDULED_SM_COUNT)
-            for kk, lo, hi, blo, bhi, mode in regions
-            if k == kk
-            and lo <= n
-            and (hi is None or n <= hi)
-            and blo <= reference_rows
-            and (bhi is None or reference_rows <= bhi)
-        ),
-        None,
-    )
+    if sms is not None and not 0 < sms <= rows:
+        return None
+    if dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        return None
+    if l2_bytes is None:
+        l2_bytes = torch.cuda.get_device_properties(torch.cuda.current_device()).L2_cache_size
+    if l2_bytes <= 0 or rows * n * dtype.itemsize <= l2_bytes:
+        return None
+    return "local_preserve", None

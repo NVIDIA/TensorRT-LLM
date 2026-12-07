@@ -68,6 +68,7 @@ def _device():
     return _dev_mod
 
 
+TALL_WS_CONSUMER_THREADS = 512
 _tallws_mod = None
 
 
@@ -104,8 +105,9 @@ def _sort_rows(indices: torch.Tensor) -> None:
 # ===========================================================================
 """Pure-Python mirror of the GVR CUDA host dispatch (gvr_topk_launch).
 
-route(b, n, npad, k, num_sms, sm_version) is a PURE function of its arguments -- no env
-knobs, no GPU, stdlib only.  It returns the kernel family, its compile-time
+route(b, n, npad, k, num_sms, sm_version) supports host-only planning. Passing a device index also
+checks hardware occupancy and memory bandwidth. Offline Hopper plans estimate occupancy from the
+SM budget and portable cluster ranks.  It returns the kernel family, its compile-time
 template tuple, the runtime scalar pack `rt`, grid/cluster/block geometry,
 smem size, and whether the family needs the workspace.
 
@@ -143,11 +145,11 @@ BLKC = 1024  # CTA size of the clustered register path
 # thread-block clusters, distributed shared memory and st.async, and the device module
 # compiles for either. The dispatch reads the device as (num_sms, sm_version):
 #   - ``num_sms`` sizes the register-resident waves on every target;
-#   - ``wave_sms`` sizes decode streaming and clustered-register waves: Blackwell/Rubin use
-#     148 SMs, Hopper uses its SM count; prefill uses physical counts on Hopper/Rubin;
+#   - ``wave_sms`` uses the physical SM budget on Hopper and Rubin and 148 SMs on Blackwell;
 #   - ``cluster_fits`` keeps clustered plans to the clusters a Hopper GPU co-schedules.
 SUPPORTED_SM_VERSIONS = (90, 100, 103, 107)
 # BF16 elements per 8-byte PCW load.
+F16_DENSE_BIN_MULT__main = 8
 PCW_VECTOR_ELEMENTS = 4
 # Public GVR row alignment in BF16 elements.
 PCW_API_ROW_ELEMENTS = 16 // 2
@@ -160,52 +162,71 @@ _BLACKWELL_WAVE_SMS = 148
 _TUNED_SM_VERSIONS = (90, 100, 103)
 
 
+def is_rubin_sm(sm_version: int) -> bool:
+    # Blackwell and Hopper host-only planning works without importing the Rubin package.
+    if sm_version in _TUNED_SM_VERSIONS:
+        return False
+    from tensorrt_llm._torch.kernels.rubin.top_k.gvr_topk_locality_policy import (
+        is_rubin_sm as supported,
+    )
+
+    return supported(sm_version)
+
+
 def wave_sms(num_sms: int, sm_version: int) -> int:
     """SM budget of the decode streaming and clustered-register wave arithmetic."""
-    return _BLACKWELL_WAVE_SMS if sm_version in _BLACKWELL_SM_VERSIONS else num_sms
-
-
-def _prefill_wave_sms(num_sms: int, sm_version: int) -> int:
-    """Prefill keeps Blackwell's fixed budget and uses physical SM counts on Hopper/Rubin."""
     return _BLACKWELL_WAVE_SMS if sm_version in (100, 103) else num_sms
 
 
-# Co-resident clusters per cluster size at one CTA per SM (cudaOccupancyMaxActiveClusters), by
-# SM count: H100 and H200 SXM (132 SMs) and H20 (78 SMs). GPC floorsweeping hosts fewer clusters
-# than SMs / cluster size, and no H20 GPC holds a cluster of more than 12 CTAs. Other Hopper SM
-# counts scale the 132-SM row and keep to portable clusters, which every SM90 GPU launches.
-_HOPPER_CLUSTER_ROWS = {
-    132: {
-        2: 66, 3: 39, 4: 30, 5: 22, 6: 17, 7: 15, 8: 15, 9: 9,
-        10: 7, 11: 7, 12: 7, 13: 7, 14: 7, 15: 7, 16: 7,
-    },
-    78: {
-        2: 39, 3: 18, 4: 15, 5: 10, 6: 8, 7: 7, 8: 7, 9: 3,
-        10: 3, 11: 1, 12: 1, 13: 0, 14: 0, 15: 0, 16: 0,
-    },
-}  # fmt: skip
-_HOPPER_PORTABLE_CLUSTER = 8
+def _prefill_wave_sms(num_sms: int, sm_version: int) -> int:
+    """Prefill and decode share the per-target physical wave budget."""
+    return wave_sms(num_sms, sm_version)
 
 
-def hopper_cluster_rows(cluster_size: int, num_sms: int) -> int:
-    """Clusters of ``cluster_size`` CTAs, one CTA per SM, that a Hopper GPU co-schedules."""
-    measured = _HOPPER_CLUSTER_ROWS.get(num_sms)
-    if measured is not None:
-        return measured[cluster_size]
-    if cluster_size > _HOPPER_PORTABLE_CLUSTER:
+_CLUSTER_CAPACITIES: dict[tuple[int, int], int] = {}
+
+
+def cluster_capacity(device: int, cluster: int) -> int:
+    """Cache positive one-CTA-per-SM occupancy results for the requested device."""
+    key = (device, cluster)
+    if key in _CLUSTER_CAPACITIES:
+        return _CLUSTER_CAPACITIES[key]
+    from cutlass.utils.hardware_info import HardwareInfo
+
+    try:
+        with torch.cuda.device(device):
+            capacity = HardwareInfo(device).get_max_active_clusters(cluster)
+    except RuntimeError:
         return 0
-    return _HOPPER_CLUSTER_ROWS[132][cluster_size] * num_sms // 132
+    if capacity > 0:
+        _CLUSTER_CAPACITIES[key] = capacity
+    return capacity
 
 
-def cluster_fits(cluster_size: int, rows: int, num_sms: int, sm_version: int) -> bool:
+def hopper_cluster_rows(cluster_size: int, num_sms: int, device_index: int | None = None) -> int:
+    """Resident clusters on a device, or a portable-rank estimate for offline planning."""
+    if device_index is None:
+        return num_sms // cluster_size if 1 <= cluster_size <= 8 else 0
+    return min(num_sms // cluster_size, cluster_capacity(device_index, cluster_size))
+
+
+def cluster_fits(
+    cluster_size: int, rows: int, num_sms: int, sm_version: int, *, device_index: int | None = None
+) -> bool:
     """Whether ``rows`` clusters of ``cluster_size`` CTAs, one CTA per SM, run in one wave.
 
     Blackwell's clustered rungs carry their own tuned row limits, so this holds there, and a
     single CTA is no cluster.
     """
+    if is_rubin_sm(sm_version) and cluster_size > 1:
+        from tensorrt_llm._torch.kernels.rubin.top_k.gvr_topk_rubin_dispatch import (
+            rubin_cluster_fits,
+        )
+
+        return rubin_cluster_fits(device_index, cluster_size, rows, num_sms)
     if sm_version in _BLACKWELL_SM_VERSIONS or cluster_size < 2:
         return True
-    return rows <= hopper_cluster_rows(cluster_size, num_sms)
+    return rows <= hopper_cluster_rows(cluster_size, num_sms, device_index)
 
 
 def _regsel_rows(dtype: torch.dtype, num_rows: int, num_sms: int) -> bool:
@@ -217,10 +238,36 @@ def _regsel_rows(dtype: torch.dtype, num_rows: int, num_sms: int) -> bool:
     return dtype is torch.bfloat16 and num_rows > 4 * num_sms
 
 
-# Hopper SM counts whose DRAM bandwidth per SM is close to datacenter Blackwell's: the 78-SM H20
-# streams 1.4x (H200) to 2x (H100 SXM) the DRAM bytes per SM of a 132-SM part. Its 256-thread slab
-# stays faster below 128K scores per row, and re-reading staged survivors costs it little.
-_HOPPER_BLACKWELL_BANDWIDTH_SMS = (78,)
+_DRAM_BYTES_PER_GPU_CLOCK: dict[int, float] = {}
+
+
+def _high_bandwidth_hopper(num_sms: int, sm_version: int, device_index: int | None) -> bool:
+    """Select the bandwidth-oriented path at 24 peak DRAM bytes per SM per clock."""
+    if sm_version != 90 or device_index is None or num_sms <= 0:
+        return False
+    device_rate = _DRAM_BYTES_PER_GPU_CLOCK.get(device_index)
+    if device_rate is None:
+        try:
+            from cuda.bindings import driver
+        except ImportError:
+            return False
+
+        attrs = driver.CUdevice_attribute
+        values = []
+        for attr in (
+            attrs.CU_DEVICE_ATTRIBUTE_CLOCK_RATE,
+            attrs.CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE,
+            attrs.CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH,
+        ):
+            status, value = driver.cuDeviceGetAttribute(attr, device_index)
+            if status != driver.CUresult.CUDA_SUCCESS or value <= 0:
+                return False
+            values.append(value)
+        sm_clock, memory_clock, bus_bits = values
+        # DDR transfers twice per memory clock. Both clock rates use kHz.
+        device_rate = 2 * memory_clock * bus_bits / (8 * sm_clock)
+        _DRAM_BYTES_PER_GPU_CLOCK[device_index] = device_rate
+    return device_rate >= 24 * num_sms
 
 
 def _wide_slab(
@@ -231,6 +278,8 @@ def _wide_slab(
     sm_version: int,
     regsel: bool = False,
     fp16: bool = False,
+    *,
+    device_index: int | None = None,
 ) -> bool:
     """Whether a main slab that is not ``big`` runs 512-thread CTAs (two per SM) rather than 256.
 
@@ -246,37 +295,37 @@ def _wide_slab(
     if (
         sm_version in _BLACKWELL_SM_VERSIONS
         or k > (2048 if fp16 else 1024)
-        or n < (131072 if wave in _HOPPER_BLACKWELL_BANDWIDTH_SMS else 65536)
+        or n < (131072 if _high_bandwidth_hopper(wave, sm_version, device_index) else 65536)
     ):
         return False
     return not (regsel and k == 1024 and n < 131072)
 
 
-def _three_cta_clusters(b: int, num_sms: int, sm_version: int) -> bool:
+def _three_cta_clusters(
+    b: int, num_sms: int, sm_version: int, *, device_index: int | None = None
+) -> bool:
     """Whether ``b`` rows whose 4-CTA clusters a Hopper GPU cannot co-schedule take 3-CTA ones.
 
     The 132-SM parts co-schedule 39 clusters of three CTAs but only 30 of four, so this holds for
     31-39 rows there. The streaming rungs split rows over four CTAs only in batches of up to 32
     rows, so their 31- and 32-row batches can split a row over three CTAs rather than two (each
     rung adds its own row conditions); FP16 K=2048 code-radix clusters just above 32K and 64K
-    scores take three CTAs at 31-39 rows. The H20 keeps its 2-CTA plans.
+    scores take three CTAs at 31-39 rows. The 2-CTA plan remains available if three ranks do not fit.
     """
     return (
         sm_version not in _BLACKWELL_SM_VERSIONS
-        and num_sms not in _HOPPER_BLACKWELL_BANDWIDTH_SMS
-        and not cluster_fits(4, b, num_sms, sm_version)
-        and cluster_fits(3, b, num_sms, sm_version)
+        and not cluster_fits(4, b, num_sms, sm_version, device_index=device_index)
+        and cluster_fits(3, b, num_sms, sm_version, device_index=device_index)
     )
 
 
-# Tall decode batches on the 132-SM Hopper parts (H100 / H200 SXM) run the persistent
+# Tall decode batches on Hopper can run the persistent
 # warp-specialized engine of ``gvr_topk_decode_tall_ws``, which streams a CTA's next row while it
 # selects the current one. A launch of R = ceil(rows / SMs) rows per CTA on G = ceil(rows / R) CTAs
-# runs it when a band (min R, min G, min n, n bound) of its (K, logits element bytes) admits it, n
+# runs it when a band (min R, min G per 132 SMs, min n, n bound) of its (K, logits element bytes) admits it, n
 # being the envelope clamped to the row stride. Fewer CTAs stream slower than the one-row plans'
 # waves, and 16-bit rows stage so many survivors per streamed byte that they gain only on longer
 # rows or with more rows per CTA.
-_TALLWS_PROFILE = (132, 90)
 _TALLWS_BANDS = {
     (2048, 4): ((1, 64, 32768, math.inf),),
     (2048, 2): ((1, 128, 65536, math.inf),),
@@ -295,15 +344,27 @@ def _tallws_gate(
     sm_version: int,
     dtype: torch.dtype,
     det: bool,
+    *,
+    device_index: int | None = None,
 ) -> bool:
     """Whether a varlen decode launch runs the tall-batch engine (``n_kernel``: the launch
     envelope clamped to the row stride)."""
-    if (num_sms, sm_version) != _TALLWS_PROFILE or det or num_rows < 1:
+    if det or num_rows < 1:
+        return False
+    if is_rubin_sm(sm_version):
+        from tensorrt_llm._torch.kernels.rubin.top_k.gvr_topk_rubin_dispatch import (
+            use_persistent_rows,
+        )
+
+        return use_persistent_rows(num_rows, n_kernel, k, num_sms, _DTYPE_TAG[dtype])
+    if sm_version != 90 or num_sms < 1 or _high_bandwidth_hopper(num_sms, sm_version, device_index):
         return False
     per_cta = -(-num_rows // num_sms)
     grid = -(-num_rows // per_cta)
     bands = _TALLWS_BANDS.get((k, 4 if dtype is torch.float32 else 2), ())
-    return any(per_cta >= r and grid >= g and lo <= n_kernel < hi for r, g, lo, hi in bands)
+    return any(
+        per_cta >= r and 132 * grid >= g * num_sms and lo <= n_kernel < hi for r, g, lo, hi in bands
+    )
 
 
 def _even_chunk_u(vectors: int, u: int) -> int:
@@ -334,6 +395,9 @@ def route(
     sm_version: int = 100,
     det: bool = False,
     r_cap: int = 0,
+    *,
+    device_index: int | None = None,
+    use_tuned_register_routes: bool = False,
 ) -> dict[str, object]:
     """Select a kernel and launch resources from the shape and device properties; ``r_cap`` > 0
     caps the streaming split's CTAs per row (a split of 2..8 takes the cluster family)."""
@@ -343,6 +407,7 @@ def route(
         raise RuntimeError(f"route requires num_sms >= 1, got {num_sms}")
     # The register-resident rungs scale with the available SM count, the streaming
     # and clustered-register paths with the target's wave budget.
+    tuned_registers = use_tuned_register_routes or sm_version in _TUNED_SM_VERSIONS
     wide = b <= num_sms
     wave = wave_sms(num_sms, sm_version)
 
@@ -351,18 +416,18 @@ def route(
     CMP = n if n < 2560 else 2560
     QC = 160
     CURE = not (n < 2 * k and b > num_sms)
-    if not wide and k == 2048 and sm_version in _TUNED_SM_VERSIONS and 512 < n4 <= 1024:
+    if not wide and k == 2048 and tuned_registers and 512 < n4 <= 1024:
         CURE = True
     DEGE = (n <= 3 * k) or (n <= 4 * k + 64)
     if DEGE and CMP < n:
         CMP = n
     long_register = (
         not wide
-        and sm_version in _TUNED_SM_VERSIONS
+        and tuned_registers
         and n4 > 2048
         and ((k == 2048 and n4 <= 3072) or (512 < k <= 1024 and n4 <= 5 * 512))
     )
-    short_wide = wide and k == 2048 and sm_version in _TUNED_SM_VERSIONS and 512 < n4 <= 1024
+    short_wide = wide and k == 2048 and tuned_registers and 512 < n4 <= 1024
     NBSEL = (2 * NB) if (n4 > 512 and not (n4 <= 2048 and not wide)) else NB
     if long_register or short_wide:
         NBSEL = NB
@@ -429,18 +494,18 @@ def route(
                     "ws": False,
                 }
             return _reg(1024, 1, 1, 2 * NB)
-        if sm_version in _TUNED_SM_VERSIONS and k == 2048 and n4 <= 768:
+        if tuned_registers and k == 2048 and n4 <= 768:
             return _reg(256, 3, 4, NB)
         return _reg(512, 2, 4, NB)
 
-    if k == 1024 and b in (512, 1024) and 1024 < n4 <= 1536 and sm_version in _TUNED_SM_VERSIONS:
+    if k == 1024 and b in (512, 1024) and 1024 < n4 <= 1536 and tuned_registers:
         return _reg(256, (n4 + 255) // 256, 4, NB)
 
     # Seven/eight resident fragments use rematerialized bins in the varlen launcher.
-    if k == 1024 and b in (512, 1024) and 1536 < n4 <= 2048 and sm_version in _TUNED_SM_VERSIONS:
+    if k == 1024 and b in (512, 1024) and 1536 < n4 <= 2048 and tuned_registers:
         return _reg(256, (n4 + 255) // 256, 4, NB)
 
-    if k == 512 and sm_version in _TUNED_SM_VERSIONS:
+    if k == 512 and tuned_registers:
         if b > 6 * num_sms and 1024 < n4 <= 2560:
             if n4 <= 2048:
                 return _reg(512, (n4 + 511) // 512, 4, NB)
@@ -450,7 +515,7 @@ def route(
 
     # Wide K=2048 rows that fit one wave of register CTAs (<= 4 streaming splits).
     k2048_reg_rung = False
-    if wide and k == 2048 and sm_version in _TUNED_SM_VERSIONS and n4 <= 8192:
+    if wide and k == 2048 and tuned_registers and n4 <= 8192:
         streaming_splits = min(wave // b, (n4 + 1023) // 1024) if b <= 32 else 1
         k2048_reg_rung = streaming_splits <= 4 or (b <= 16 and n == 32768)
 
@@ -472,7 +537,7 @@ def route(
                     c <<= 1
                 if c == 8 and b > 15:  # the veto
                     continue
-                if c <= amax and cluster_fits(c, b, num_sms, sm_version):
+                if c <= amax and cluster_fits(c, b, num_sms, sm_version, device_index=device_index):
                     vsel = v
                     cs = c
                     break
@@ -492,24 +557,14 @@ def route(
     # 4K < n <= 8K: select register geometry from the row count and K.
     if n4 <= 2048:
         if wide:
-            if k == 2048 and sm_version in _TUNED_SM_VERSIONS and n4 <= 1536:
+            if k == 2048 and tuned_registers and n4 <= 1536:
                 return _reg(512, 3, 1, 2 * NB)
             return _reg(1024, 2, 1, 2 * NB)
-        # the large-batch K=2048 register rung: 148-SM Blackwell and Hopper
-        large_batch_k2048 = (
-            sm_version in _TUNED_SM_VERSIONS
-            and (num_sms == 148 or sm_version not in _BLACKWELL_SM_VERSIONS)
-            and 512 <= b <= 1024
-            and k == 2048
-        )
+        # Large-batch K=2048 register rung on Hopper and datacenter Blackwell.
+        large_batch_k2048 = tuned_registers and 512 <= b <= 1024 and k == 2048
         if b <= 2 * num_sms or large_batch_k2048:
             if n4 <= 1536:
-                if (
-                    sm_version in _TUNED_SM_VERSIONS
-                    and k == 2048
-                    and n4 <= 1280
-                    and b > 2 * num_sms
-                ):
+                if tuned_registers and k == 2048 and n4 <= 1280 and b > 2 * num_sms:
                     sparse_final_slot = n4 <= 4 * 256 + 128
                     if b <= 4 * num_sms or (b > 6 * num_sms and sparse_final_slot):
                         return _reg(256, 5, 4, NB)
@@ -543,7 +598,7 @@ def route(
         R = r1 if r1 < r2 else r2
         if R < 1:
             R = 1
-    elif b <= wave // 2 and (n >> 2) >= 16384 and k <= 1024:  # shallow R=2 split
+    elif b <= min(_MAXC, wave // 2) and (n >> 2) >= 16384 and k <= 1024:  # shallow R=2 split
         R = 2
     if r_cap > 0 and R > r_cap:
         R = r_cap
@@ -557,20 +612,21 @@ def route(
         # register path; same veto, same b > 15 threshold.
         if p2 == 8 and b > 15:
             p2 = 4
-        while p2 > 2 and not cluster_fits(p2, b, num_sms, sm_version):
+        while p2 > 2 and not cluster_fits(p2, b, num_sms, sm_version, device_index=device_index):
             p2 >>= 1
         # FP32 rows take 3-CTA clusters where U=8 chunks split evenly over them: sm_90a spills the
         # U=4 builds, and the smaller-U builds of the batch-uniform deterministic arm
         if (
             p2 == 2
             and R >= 3
-            and _three_cta_clusters(b, num_sms, sm_version)
+            and _three_cta_clusters(b, num_sms, sm_version, device_index=device_index)
             and ((n >> 2) + 2) // 3 >= 8 * 1024
             and _even_chunk_u(n >> 2, 8) == 8
         ):
             p2 = 3
-        R = p2
-        useclus = True
+        if cluster_fits(p2, b, num_sms, sm_version, device_index=device_index):
+            R = p2
+            useclus = True
 
     big = b * R <= wave
     SCAP = (16384 if R == 1 else 8192) if big else (8192 if k > 1024 else 4096)
@@ -681,7 +737,7 @@ def route(
             "ws": False,
         }
 
-    wide_slab = _wide_slab(b, n, k, wave, sm_version)
+    wide_slab = _wide_slab(b, n, k, wave, sm_version, device_index=device_index)
     smem_main = (SCAP + 4) * (8 if (R > 1 or wide_slab) else 4) + (CMP + 1) * 8
 
     def _main(BLK, MINB, U, SPLIT):
@@ -784,11 +840,13 @@ def route_static(
     k: int,
     num_sms: int = 148,
     sm_version: int = 100,
+    *,
+    device_index: int | None = None,
 ) -> dict[str, object]:
     """route() with the n-continuous fields redacted (see _DYN_RT/_DYN_SMEM).
     Constant on maximal n-intervals ("bands"); every redacted field is
     reconstructible from (static, n) by route_dynamic."""
-    plan = route(b, n, npad, k, num_sms, sm_version)
+    plan = route(b, n, npad, k, num_sms, sm_version, device_index=device_index)
     st = {key: (dict(val) if isinstance(val, dict) else val) for key, val in plan.items()}
     for f in _DYN_RT[st["kernel"]]:
         st["rt"].pop(f)
@@ -884,10 +942,12 @@ def route_split(
     k: int,
     num_sms: int = 148,
     sm_version: int = 100,
+    *,
+    device_index: int | None = None,
 ) -> dict[str, object]:
     """route_static + route_dynamic recombined — must equal route() exactly
     (the factorization fuzz in the unit tests asserts this)."""
-    st = route_static(b, n, npad, k, num_sms, sm_version)
+    st = route_static(b, n, npad, k, num_sms, sm_version, device_index=device_index)
     dyn, smem = route_dynamic(st, n, wave_sms(num_sms, sm_version))
     plan = {key: (dict(val) if isinstance(val, dict) else val) for key, val in st.items()}
     plan["rt"].update(dyn)
@@ -907,6 +967,8 @@ def route_streaming(
     fp16: bool = False,
     *,
     wave_budget: int | None = None,
+    r_cap: int = 0,
+    device_index: int | None = None,
 ) -> dict[str, object]:
     """route() restricted to its STREAMING half (main / clus) — the varlen
     capture policy: per-row kernels must be picked from the families that are
@@ -925,8 +987,10 @@ def route_streaming(
         r1 = max(wave // b, 1)
         r2 = max(((n >> 2) + 1023) // 1024, 1)
         R = max(min(r1, r2), 1)
-    elif b <= wave // 2 and (n >> 2) >= 16384 and k <= 1024:
+    elif b <= min(_MAXC, wave // 2) and (n >> 2) >= 16384 and k <= 1024:
         R = 2
+    if r_cap > 0:
+        R = min(R, r_cap)
     useclus = False
     if not force_main and 2 <= R <= 8 and k <= 1024:
         p2 = 1
@@ -934,20 +998,21 @@ def route_streaming(
             p2 <<= 1
         if p2 == 8 and b > 15:
             p2 = 4
-        while p2 > 2 and not cluster_fits(p2, b, num_sms, sm_version):
+        while p2 > 2 and not cluster_fits(p2, b, num_sms, sm_version, device_index=device_index):
             p2 >>= 1
         # FP32 rows take 3-CTA clusters where U=8 chunks split evenly over them: sm_90a spills the
         # U=4 builds, and the smaller-U builds of the batch-uniform deterministic arm
         if (
             p2 == 2
             and R >= 3
-            and _three_cta_clusters(b, num_sms, sm_version)
+            and _three_cta_clusters(b, num_sms, sm_version, device_index=device_index)
             and ((n >> 2) + 2) // 3 >= 8 * 1024
             and _even_chunk_u(n >> 2, 8) == 8
         ):
             p2 = 3
-        R = p2
-        useclus = True
+        if cluster_fits(p2, b, num_sms, sm_version, device_index=device_index):
+            R = p2
+            useclus = True
     big = b * R <= wave
     scap = (16384 if R == 1 else 8192) if big else (8192 if k > 1024 else 4096)
     cmp_ = (4096 if k > 1024 else 2048) if big else 1024
@@ -1015,7 +1080,7 @@ def route_streaming(
             "smem": smc,
             "ws": False,
         }
-    wide_slab = _wide_slab(b, n, k, wave, sm_version, regsel, fp16)
+    wide_slab = _wide_slab(b, n, k, wave, sm_version, regsel, fp16, device_index=device_index)
     smem_main = (scap + 4) * (8 if (R > 1 or wide_slab) else 4) + (cmp_ + 1) * 8
 
     def _main(blk_, minb_, u_, split_):
@@ -1081,6 +1146,12 @@ def _halve_u_streaming_16bit(plan: dict, b: int = 0, n: int = 0, k: int = 0) -> 
     return _halve_u_16bit(plan)
 
 
+def _fp16_dense_sampling_capacity(capacity: int, nbs: int, staged_k: int) -> int:
+    """Resident 8-byte survivor slots after reserving the dense histogram and staged indices."""
+    extra_bins = nbs * (F16_DENSE_BIN_MULT__main - 1)
+    return capacity - 4 * ((extra_bins + 7) // 8 + (staged_k + 7) // 8)
+
+
 def _gvr_main_gate(blk: int, kpt: int, split: bool = True) -> tuple[int, int]:
     """(SCPB, CMPB) constexpr mirror of GvrMainKernel.__init__.
     Kept here so a route rung can check what it does to the
@@ -1106,6 +1177,8 @@ def _route_table_16bit(
     k: int,
     num_sms: int = 148,
     sm_version: int = 100,
+    *,
+    device_index: int | None = None,
 ) -> dict[str, object]:
     """Base plan of ``_route_16bit``: an FP32-style dispatch table kept separate from ``route``.
 
@@ -1213,7 +1286,7 @@ def _route_table_16bit(
                     c <<= 1
                 if c == 8 and b > 15:  # the veto
                     continue
-                if c <= amax and cluster_fits(c, b, num_sms, sm_version):
+                if c <= amax and cluster_fits(c, b, num_sms, sm_version, device_index=device_index):
                     vsel = v
                     cs = c
                     break
@@ -1237,11 +1310,9 @@ def _route_table_16bit(
     if n4 <= 2048:
         if wide:
             return _reg(1024, 2, 1, 2 * NB)
-        # On SM103 with 148 SMs, k=2048 rows at b=512..1024 also keep the register plan;
+        # On SM103, k=2048 rows at b=512..1024 also keep the register plan;
         # every other batch above 2 * num_sms takes the streaming path.
-        sm103_large_batch_k2048 = (
-            sm_version == 103 and num_sms == 148 and 512 <= b <= 1024 and k == 2048
-        )
+        sm103_large_batch_k2048 = sm_version == 103 and 512 <= b <= 1024 and k == 2048
         if b <= 2 * num_sms or sm103_large_batch_k2048:
             return _reg(512, 4, 2, NB)
 
@@ -1260,7 +1331,7 @@ def _route_table_16bit(
         R = r1 if r1 < r2 else r2
         if R < 1:
             R = 1
-    elif b <= wave // 2 and (n >> 2) >= 16384 and k <= 1024:  # shallow R=2 split
+    elif b <= min(_MAXC, wave // 2) and (n >> 2) >= 16384 and k <= 1024:  # shallow R=2 split
         R = 2
 
     useclus = False
@@ -1272,13 +1343,19 @@ def _route_table_16bit(
         # register path; same veto, same b > 15 threshold.
         if p2 == 8 and b > 15:
             p2 = 4
-        while p2 > 2 and not cluster_fits(p2, b, num_sms, sm_version):
+        while p2 > 2 and not cluster_fits(p2, b, num_sms, sm_version, device_index=device_index):
             p2 >>= 1
-        if p2 == 2 and R >= 3 and _three_cta_clusters(b, num_sms, sm_version) and n > 3 * 65536:
+        if (
+            p2 == 2
+            and R >= 3
+            and _three_cta_clusters(b, num_sms, sm_version, device_index=device_index)
+            and n > 3 * 65536
+        ):
             # rows of more than 192K scores: each of the three ranks still streams 64K or more
             p2 = 3
-        R = p2
-        useclus = True
+        if cluster_fits(p2, b, num_sms, sm_version, device_index=device_index):
+            R = p2
+            useclus = True
 
     big = b * R <= wave
     SCAP = (16384 if R == 1 else 8192) if big else (8192 if k > 1024 else 4096)
@@ -1389,7 +1466,7 @@ def _route_table_16bit(
             "ws": False,
         }
 
-    wide_slab = _wide_slab(b, n, k, wave, sm_version)
+    wide_slab = _wide_slab(b, n, k, wave, sm_version, device_index=device_index)
     smem_main = (SCAP + 4) * (8 if (R > 1 or wide_slab) else 4) + (CMP + 1) * 8
 
     def _main(BLK, MINB, U, SPLIT):
@@ -1443,6 +1520,8 @@ def _route_override_16bit(
     dtype: torch.dtype,
     num_sms: int = 148,
     sm_version: int = 100,
+    *,
+    device_index: int | None = None,
 ) -> dict | None:
     """Shape-specific 16-bit plan that replaces the table plan of family ``kernel``; None keeps it.
 
@@ -1459,7 +1538,9 @@ def _route_override_16bit(
         elif bf16 and k in (512, 1024) and 131000 < n <= 131100 and b == 16:
             # needs the single-code window: linear bins lose on this geometry
             cluster = (4, 4, True)
-        if cluster is not None and cluster_fits(cluster[1], b, num_sms, sm_version):
+        if cluster is not None and cluster_fits(
+            cluster[1], b, num_sms, sm_version, device_index=device_index
+        ):
             vpt, cs, window = cluster
             return {
                 "kernel": "reg_clus",
@@ -1560,6 +1641,8 @@ def _route_16bit(
     num_sms: int = 148,
     sm_version: int = 100,
     dtype: torch.dtype = torch.bfloat16,
+    *,
+    device_index: int | None = None,
 ) -> dict[str, object]:
     """Dispatch plan for 16-bit logits; ``dtype`` is bfloat16 or float16.
 
@@ -1574,7 +1657,7 @@ def _route_16bit(
         and k == 2048
         and 32768 < n <= 32768 + 64
         and 32 < b <= 64
-        and cluster_fits(2, b, num_sms, sm_version)
+        and cluster_fits(2, b, num_sms, sm_version, device_index=device_index)
     ):
         return {
             "kernel": "reg_clus",
@@ -1591,7 +1674,7 @@ def _route_16bit(
         and k == 2048
         and 163000 < n <= 164000
         and b <= 8
-        and cluster_fits(10, b, num_sms, sm_version)
+        and cluster_fits(10, b, num_sms, sm_version, device_index=device_index)
     ):
         return {
             "kernel": "reg_clus",
@@ -1617,7 +1700,7 @@ def _route_16bit(
             "pk16": False,
             "ws": False,
         }
-    plan = _route_table_16bit(b, n, npad, k, num_sms, sm_version)
+    plan = _route_table_16bit(b, n, npad, k, num_sms, sm_version, device_index=device_index)
     if dtype is torch.bfloat16:
         if (
             plan["kernel"] == "main"
@@ -1625,7 +1708,7 @@ def _route_16bit(
             and k in (512, 1024)
             and n >= 196608
             and b == 8
-            and cluster_fits(8, b, num_sms, sm_version)
+            and cluster_fits(8, b, num_sms, sm_version, device_index=device_index)
         ):
             return _halve_u_streaming_16bit(_clus_plan_bf16(b, n, npad, k, 8, wave), b, n, k)
         if (
@@ -1634,11 +1717,18 @@ def _route_16bit(
                 and ((k == 512 and n >= 196608) or (k in (512, 1024) and 131070 < n <= 131080))
             )
             or (b in (8, 16) and k == 1024 and n >= 196608)
-        ) and cluster_fits(4, b, num_sms, sm_version):
+        ) and cluster_fits(4, b, num_sms, sm_version, device_index=device_index):
             return _halve_u_streaming_16bit(_clus_plan_bf16(b, n, npad, k, 4, wave), b, n, k)
-        if k == 2048 and b in (16, 32) and n >= 163000 and cluster_fits(4, b, num_sms, sm_version):
+        if (
+            k == 2048
+            and b in (16, 32)
+            and n >= 163000
+            and cluster_fits(4, b, num_sms, sm_version, device_index=device_index)
+        ):
             return _halve_u_streaming_16bit(_clus_plan_bf16(b, n, npad, k, 4, wave), b, n, k)
-    override = _route_override_16bit(b, n, npad, k, plan["kernel"], dtype, num_sms, sm_version)
+    override = _route_override_16bit(
+        b, n, npad, k, plan["kernel"], dtype, num_sms, sm_version, device_index=device_index
+    )
     if override is not None:
         return override
     if plan["kernel"] in ("reg", "regimg") and k == 512 and (n <= 1280) and (b > wave):
@@ -1768,7 +1858,7 @@ def _route_16bit(
                     continue
                 if c >= 16 and n >= 131072 and (b >= 8):
                     continue
-                if c <= amax and cluster_fits(c, b, num_sms, sm_version):
+                if c <= amax and cluster_fits(c, b, num_sms, sm_version, device_index=device_index):
                     vsel = v
                     cs = c
                     break
@@ -1776,11 +1866,15 @@ def _route_16bit(
                     # A Hopper GPU that does not co-schedule these clusters (H20: 8 rows of 8 CTAs,
                     # any 16-CTA cluster): K=2048 rows take twice the vectors on half the CTAs,
                     # K <= 1024 rows stream through 4-CTA clusters; both beat the split main slab
-                    if k == 2048 and cluster_fits(c // 2, b, num_sms, sm_version):
+                    if k == 2048 and cluster_fits(
+                        c // 2, b, num_sms, sm_version, device_index=device_index
+                    ):
                         vsel = 4
                         cs = c // 2
                         break
-                    if k <= 1024 and cluster_fits(4, b, num_sms, sm_version):
+                    if k <= 1024 and cluster_fits(
+                        4, b, num_sms, sm_version, device_index=device_index
+                    ):
                         return _halve_u_streaming_16bit(
                             _clus_plan_bf16(b, n, npad, k, 4, wave), b, n, k
                         )
@@ -1799,12 +1893,14 @@ def _route_16bit(
             k == 2048
             and n <= 262144
             and sm_version not in _BLACKWELL_SM_VERSIONS
-            and not cluster_fits(4, b, num_sms, sm_version)
-            and cluster_fits(2, b, num_sms, sm_version)
+            and not cluster_fits(4, b, num_sms, sm_version, device_index=device_index)
+            and cluster_fits(2, b, num_sms, sm_version, device_index=device_index)
         ):
             # Hopper K=2048 rows whose 4-CTA clusters do not co-reside (32 rows) stream through
             # 3-CTA clusters where those co-reside, else 2-CTA ones; both beat the split main slab
-            ranks = 3 if _three_cta_clusters(b, num_sms, sm_version) else 2
+            ranks = (
+                3 if _three_cta_clusters(b, num_sms, sm_version, device_index=device_index) else 2
+            )
             return _halve_u_streaming_16bit(_clus_plan_bf16(b, n, npad, k, ranks, wave), b, n, k)
     if plan["kernel"] in ("main", "clus"):
         plan = _halve_u_streaming_16bit(plan, b, n, k)
@@ -1822,7 +1918,7 @@ def _route_16bit(
                     c <<= 1
                 if c == 8 and b > 15:
                     continue
-                if c <= amax and cluster_fits(c, b, num_sms, sm_version):
+                if c <= amax and cluster_fits(c, b, num_sms, sm_version, device_index=device_index):
                     vsel = v
                     cs = c
                     break
@@ -1926,6 +2022,7 @@ def _route_streaming_16bit(
     sm_version: int = 100,
     *,
     wave_budget: int | None = None,
+    device_index: int | None = None,
 ) -> dict[str, object]:
     """16-bit form of ``route_streaming``.
 
@@ -1949,6 +2046,7 @@ def _route_streaming_16bit(
         regsel,
         dtype is torch.float16,
         wave_budget=wave,
+        device_index=device_index,
     )
     if plan["kernel"] in ("main", "clus"):
         tpl = plan["tpl"]
@@ -2037,7 +2135,9 @@ def _route_streaming_16bit(
             chunk_pow2 = (n + r_pow2 - 1) // r_pow2
             rolls_now = (chunk_now + 1024 * u_const * 8 - 1) // (1024 * u_const * 8)
             rolls_pow2 = (chunk_pow2 + 1024 * u_pow2 * 8 - 1) // (1024 * u_pow2 * 8)
-            if r_pow2 < r_const and b * r_pow2 >= 128 and (rolls_pow2 < rolls_now):
+            min_ctas = (128 * wave + 147) // 148 if is_rubin_sm(sm_version) else 128
+            enough_ctas = b * r_pow2 >= min_ctas
+            if r_pow2 < r_const and enough_ctas and rolls_pow2 < rolls_now:
                 plan["tpl"] = (tpl[0], u_pow2) + tuple(tpl[2:])
                 plan["rt"]["R"] = r_pow2
                 plan["rt"]["Q"] = ((n >> 2) + r_pow2 - 1) // r_pow2
@@ -2427,7 +2527,13 @@ def _main_samp_rounds_fp16(n, k, blk, kpt, split, r_const, aim_base, sfac, amin,
 
 
 def _code_radix_cluster_plans_fp16(
-    k: int, n_kernel: int, num_rows: int, num_sms: int, sm_version: int = 100
+    k: int,
+    n_kernel: int,
+    num_rows: int,
+    num_sms: int,
+    sm_version: int = 100,
+    *,
+    device_index: int | None = None,
 ):
     """FP16 cluster code-radix geometries, preferred first.
 
@@ -2435,8 +2541,22 @@ def _code_radix_cluster_plans_fp16(
     64K and 128K, or just below 160K and 256K, have any; the choice depends on K and on how many
     rows fit the SMs (Hopper rows of 3-CTA clusters: ``_three_cta_clusters``).
     """
+    reference_rows = num_rows
+    if is_rubin_sm(sm_version):
+        from tensorrt_llm._torch.kernels.rubin.top_k.gvr_topk_rubin_dispatch import (
+            reference_batch_size,
+        )
+
+        reference_rows = reference_batch_size(num_rows, num_sms)
+
+    def fits_half_wave(ranks: int, legacy_rows: int) -> bool:
+        # A wide cluster trades parallel work within each row for fewer resident rows.
+        if is_rubin_sm(sm_version):
+            return 2 * num_rows * ranks <= num_sms
+        return num_rows <= legacy_rows
+
     if 8192 < n_kernel <= 8192 + 64 and (
-        (k == 512 and num_rows <= 32) or (k == 2048 and num_rows <= 2)
+        (k == 512 and reference_rows <= 32) or (k == 2048 and reference_rows <= 2)
     ):
         yield (256, 2, 4, False)
     if k == 1024 and 8192 < n_kernel <= 8192 + 64:
@@ -2445,58 +2565,76 @@ def _code_radix_cluster_plans_fp16(
         if num_rows * 2 <= num_sms:
             yield (512, 2, 2, False)
     if 16384 < n_kernel <= 16384 + 512:
-        if num_rows <= 8:
+        if fits_half_wave(8, 8):
             yield (256, 2, 8, False)
         if num_rows * 4 <= num_sms:
             yield (512, 2, 4, False)
         if num_rows * 2 <= num_sms and k <= 1024:
             yield (512, 4, 2, False)
     if 32768 < n_kernel <= 32768 + 512:
-        if num_rows <= 8:
+        if fits_half_wave(8, 8):
             yield (512, 2, 8, False)
         if num_rows * 4 <= num_sms:
             yield (512, 4, 4, False)
         if k <= 1024 and num_rows * 2 <= num_sms:
             yield (512, 8, 2, True)
-        if k == 2048 and _three_cta_clusters(num_rows, num_sms, sm_version):
+        if k == 2048 and _three_cta_clusters(
+            num_rows, num_sms, sm_version, device_index=device_index
+        ):
             yield (1024, 3, 3, True)
     if 65536 < n_kernel <= 65536 + 512:
-        if num_rows <= 8 or (k == 2048 and num_rows <= 18):
+        if fits_half_wave(8, 8) or (k == 2048 and reference_rows <= 18):
             yield (512, 4, 8, True)
         if num_rows * 4 <= num_sms:
             yield (512, 8, 4, True) if k <= 1024 else (1024, 4, 4, True)
-        if num_rows <= 64:
+        if reference_rows <= 64:
             yield (512, 8, 4, True)
-        if k == 2048 and _three_cta_clusters(num_rows, num_sms, sm_version):
+        if k == 2048 and _three_cta_clusters(
+            num_rows, num_sms, sm_version, device_index=device_index
+        ):
             yield (1024, 6, 3, True)
         if num_rows * 2 <= num_sms:
             yield (1024, 8, 2, True)
     if 131072 < n_kernel <= 131072 + 512:
-        if num_rows <= 8:
+        if fits_half_wave(8, 8):
             yield (512, 8, 8, True)
         if num_rows * 4 <= num_sms:
             yield (1024, 8, 4, True)
-    if 163840 - 128 < n_kernel <= 163840 and num_rows <= 8:
+    if 163840 - 128 < n_kernel <= 163840 and fits_half_wave(10, 8):
         yield (512, 8, 10, True)
-    if k == 2048 and 163840 - 128 < n_kernel <= 163840 and 9 <= num_rows <= 16:
+    # On Rubin a 10-rank half wave can exceed the device's resident cluster capacity.
+    if (
+        k == 2048
+        and 163840 - 128 < n_kernel <= 163840
+        and fits_half_wave(6, 16)
+        and (is_rubin_sm(sm_version) or num_rows > 8)
+    ):
         yield (1024, 7, 6, True)
-    if 163840 - 128 < n_kernel <= 163840 and num_rows * 5 <= num_sms and num_rows <= 16:
+    if 163840 - 128 < n_kernel <= 163840 and num_rows * 5 <= num_sms and fits_half_wave(5, 16):
         yield (1024, 8, 5, True)
-    if 262144 - 64 < n_kernel <= 262144 and num_rows <= 4:
+    if 262144 - 64 < n_kernel <= 262144 and fits_half_wave(16, 4):
         yield (512, 8, 16, True)
-    if 262144 - 64 < n_kernel <= 262144 and num_rows <= 8:
+    if 262144 - 64 < n_kernel <= 262144 and fits_half_wave(8, 8):
         yield (1024, 8, 8, True)
 
 
 def _code_radix_cluster_plan_fp16(
-    k: int, n_kernel: int, num_rows: int, num_sms: int, sm_version: int = 100
+    k: int,
+    n_kernel: int,
+    num_rows: int,
+    num_sms: int,
+    sm_version: int = 100,
+    *,
+    device_index: int | None = None,
 ):
     """The first FP16 cluster code-radix geometry whose clusters run in one wave, or None."""
     return next(
         (
             plan
-            for plan in _code_radix_cluster_plans_fp16(k, n_kernel, num_rows, num_sms, sm_version)
-            if cluster_fits(plan[2], num_rows, num_sms, sm_version)
+            for plan in _code_radix_cluster_plans_fp16(
+                k, n_kernel, num_rows, num_sms, sm_version, device_index=device_index
+            )
+            if cluster_fits(plan[2], num_rows, num_sms, sm_version, device_index=device_index)
         ),
         None,
     )
@@ -2537,13 +2675,21 @@ def _tallws_launcher(
     cr_shift: int,
     num_sms: int,
     dtype: torch.dtype,
+    *,
+    rubin_reservations: bool = False,
 ) -> tuple:
     """Tall-batch engine launcher in the main-family ABI ``fn(logits, pre_idx, out, ws, *pre,
     kv_lens, *tail)`` with ``pre`` = (grid, npad, rows, aim_base, sfac, sd_en): one persistent
     launch of ``grid_of(rows, num_sms)`` CTAs with the sampling ladder of K, which reads neither
     the hints nor the workspace."""
     tall = _tallws()
-    fn = tall.get_compiled__tallws(_DTYPE_TAG[dtype], k, next_n=next_n, cr_shift=cr_shift)
+    fn = tall.get_compiled__tallws(
+        _DTYPE_TAG[dtype],
+        k,
+        next_n=next_n,
+        cr_shift=cr_shift,
+        rubin_reservations=rubin_reservations,
+    )
 
     def launch(logits, pre_idx, out, workspace, grid, npad_, rows, aim_base, sfac, sd_en, kv_lens):
         fn(logits, out, kv_lens, grid, npad_, rows, aim_base, sfac, sd_en)
@@ -2587,30 +2733,78 @@ def _route_fp32_varlen(
     *,
     det: bool = False,
     r_cap: int = 0,
+    device_index: int | None = None,
+    use_rubin_tuning: bool = True,
 ) -> dict:
     """Apply Rubin tuning to FP32 variable-length dispatch."""
-    if sm_version == 107 and not det and r_cap == 0:
-        from tensorrt_llm._torch.kernels.rubin.top_k.gvr_topk_rubin_dispatch import (
-            make_plan,
-            select_tuning,
+    if not is_rubin_sm(sm_version):
+        return route(
+            num_rows,
+            n,
+            npad,
+            k,
+            num_sms,
+            sm_version,
+            det=det,
+            r_cap=r_cap,
+            device_index=device_index,
         )
+    from tensorrt_llm._torch.kernels.rubin.top_k.gvr_topk_rubin_dispatch import (
+        fit_streaming_wave,
+        make_plan,
+        select_tuning,
+    )
 
-        tuning = select_tuning(num_rows, n, k, num_sms, sm_version)
-        if tuning is not None:
-            return make_plan(
-                tuning, num_rows, n, npad, k, num_sms, route, route_streaming, route_dynamic
-            )
-    return route(num_rows, n, npad, k, num_sms, sm_version, det=det, r_cap=r_cap)
+    tuned = use_rubin_tuning and not det and not r_cap and k in (512, 1024, 2048)
+    tuning = (
+        select_tuning(num_rows, n, k, num_sms, sm_version, device_index=device_index)
+        if tuned
+        else None
+    )
+    args = (num_rows, n, npad, k, num_sms, route, route_streaming, route_dynamic)
+    plan = (
+        make_plan(tuning, *args, device_index=device_index)
+        if tuning
+        else route(
+            num_rows,
+            n,
+            npad,
+            k,
+            num_sms,
+            sm_version,
+            det=det,
+            r_cap=r_cap,
+            device_index=device_index,
+        )
+    )
+    if not cluster_fits(plan["cluster"], num_rows, num_sms, sm_version, device_index=device_index):
+        plan = route_streaming(
+            num_rows, n, npad, k, True, num_sms, sm_version, r_cap=r_cap, device_index=device_index
+        )
+    if not tuned:
+        return plan
+    fit = fit_streaming_wave(plan, num_rows, n, num_sms, device_index=device_index)
+    if fit is None:
+        return plan
+    fitted = make_plan(fit, *args, device_index=device_index)
+    if fit.family == "main":
+        fitted["_rubin_options"] = plan.get("_rubin_options", {})
+        fitted["_rubin_runtime"] = plan.get("_rubin_runtime", {})
+    return fitted
 
 
-class _LowpLauncher(tuple):
+class _VarlenLauncher(tuple):
     """Tuple-compatible launcher carrying its actual CUDA cluster requirement."""
 
     cluster_size: int
+    needs_workspace: bool
 
-    def __new__(cls, launcher: tuple, cluster_size: int) -> "_LowpLauncher":
+    def __new__(
+        cls, launcher: tuple, cluster_size: int, needs_workspace: bool = False
+    ) -> "_VarlenLauncher":
         result = super().__new__(cls, launcher)
         result.cluster_size = cluster_size
+        result.needs_workspace = needs_workspace
         return result
 
 
@@ -2631,13 +2825,17 @@ def _varlen_launcher(
     pdl: bool = False,
     r_cap: int = 0,
     use_rubin_tuning: bool = True,
-) -> tuple:
+    populate_cache: bool = True,
+    domain_persistent_rows: bool | None = None,
+) -> _VarlenLauncher:
     """Capture-time varlen plan + compiled launcher for one logits dtype.
 
     FP32 picks the family with ``_route_fp32_varlen``; the 16-bit dtypes pick it with ``_route_16bit`` and add
     their own plans, compile options and tuning scalars (many of them per dtype) and a near-K
-    ``complement`` launcher. Batches ``_tallws_gate`` admits run the tall-batch engine. Every
-    choice is a function of capture-stable quantities only.
+    ``complement`` launcher. Eligible batches run the tall-batch engine if the caller
+    allows persistent rows for its assigned resources. A domain may prefer the
+    regular kernel even when the full device would stream. None denotes the full-device
+    route. All choices are capture-stable.
     ``pdl`` (FP32): the main and clus families wait, then release.
     """
     if dtype not in _DTYPE_TAG:
@@ -2652,39 +2850,90 @@ def _varlen_launcher(
             raise RuntimeError("16-bit launcher requires a device index")
         key = (num_rows, npad, k, n_env, next_n, cr, device_index, profile)
     else:
-        key = (num_rows, npad, k, n_env, next_n, cr, profile) + _varlen_key_flags(
+        if device_index is None:
+            device_index = torch.cuda.current_device()
+        key = (num_rows, npad, k, n_env, next_n, cr, device_index, profile) + _varlen_key_flags(
             det, wide_cta_rows, pdl, r_cap
         )
-    if not use_rubin_tuning:
+    if domain_persistent_rows is not None:
+        key += (("domain_persistent_rows", domain_persistent_rows),)
+    original_route = not use_rubin_tuning
+    if original_route:
         key += ("original_route",)
+    use_rubin_tuning = use_rubin_tuning and k in (512, 1024, 2048)
+    rubin_fp32 = use_rubin_tuning and is_rubin_sm(sm_version) and not low and not det and not r_cap
     cache = _varlen_cache_for(dtype)
     hit = cache.get(key)
     if hit is not None:
         return hit
+
+    def bind(arguments: tuple, cluster: int = 1, needs_workspace: bool = False) -> _VarlenLauncher:
+        launcher = _VarlenLauncher(arguments, cluster, needs_workspace)
+        if populate_cache:
+            cache[key] = launcher
+        return launcher
+
     lowp_tuning = None
     cluster_size = 1
+    needs_workspace = False
     # The device envelope never exceeds the physical row stride. The router
     # needs a k+1 floor to select a family even when every row is short.
     n_kernel = min(n_env, npad)
     n_route = max(n_kernel, k + 1)
-    if low and use_rubin_tuning and sm_version == 107:
+    if low and use_rubin_tuning and is_rubin_sm(sm_version):
         from tensorrt_llm._torch.kernels.rubin.top_k.gvr_topk_rubin_dispatch import (
             select_lowp_tuning,
         )
 
-        lowp_tuning = select_lowp_tuning(num_rows, n_kernel, npad, k, num_sms, sm_version)
+        lowp_tuning = select_lowp_tuning(
+            num_rows, n_kernel, npad, k, num_sms, sm_version, device_index=device_index
+        )
     tuned_lowp_options = sm_version in _TUNED_SM_VERSIONS or lowp_tuning is not None
     cr_shift = 0 if cr == 1 else 2
-    if _tallws_gate(num_rows, n_kernel, k, num_sms, sm_version, dtype, det):
-        lc = _tallws_launcher(num_rows, npad, k, next_n, cr_shift, num_sms, dtype)
-        cache[key] = lc
-        return lc
+    if (
+        domain_persistent_rows is not False
+        and not (is_rubin_sm(sm_version) and (original_route or pdl or r_cap))
+        and _tallws_gate(
+            num_rows, n_kernel, k, num_sms, sm_version, dtype, det, device_index=device_index
+        )
+    ):
+        lc = _tallws_launcher(
+            num_rows,
+            npad,
+            k,
+            next_n,
+            cr_shift,
+            num_sms,
+            dtype,
+            rubin_reservations=is_rubin_sm(sm_version),
+        )
+        return bind(lc)
     dev = _device()
     dtype_options = {"dtype": _DTYPE_TAG[dtype]} if low else {}
+    if rubin_fp32 and not pdl and npad % 4 == 0 and 0 < n_kernel - k <= 3:
+        fn = dev.get_compiled_complement(
+            k,
+            n_kernel,
+            next_n,
+            cr_shift,
+            dtype="f32",
+            block_threads=min(k // 4, 256) if num_rows < num_sms else 128,
+        )
+        return bind(("complement", fn, n_kernel))
     # Near-K envelopes (k < n <= k + 3): the complement kernel finds the at most three
     # excluded indices of each row and emits all the others.
     if low and k in (512, 1024, 2048) and 0 < n_kernel - k <= 3:
-        if dtype is torch.bfloat16 and num_rows >= 256 and n_kernel == k + 3:
+        if lowp_tuning is not None:
+            fn = dev.get_compiled_complement(
+                k,
+                n_kernel,
+                next_n,
+                cr_shift,
+                block_threads=max(128, k // 8),
+                aligned_head=True,
+                **dtype_options,
+            )
+        elif dtype is torch.bfloat16 and num_rows >= 256 and n_kernel == k + 3:
             fn = dev.get_compiled_complement(
                 k, n_kernel, next_n, cr_shift, packed_bf16_keys=True, **dtype_options
             )
@@ -2693,18 +2942,27 @@ def _varlen_launcher(
             fn = dev.get_compiled_complement(
                 k, n_kernel, next_n, cr_shift, block_threads=complement_threads, **dtype_options
             )
-        lc = ("complement", fn, n_kernel)
-        lc = _LowpLauncher(lc, 1)
-        cache[key] = lc
-        return lc
+        return bind(("complement", fn, n_kernel))
     if low:
-        plan_free = _route_16bit(num_rows, n_route, npad, k, num_sms, sm_version, dtype=dtype)
+        plan_free = _route_16bit(
+            num_rows, n_route, npad, k, num_sms, sm_version, dtype=dtype, device_index=device_index
+        )
     else:
-        router = _route_fp32_varlen if use_rubin_tuning else route
-        plan_free = router(num_rows, n_route, npad, k, num_sms, sm_version, det=det, r_cap=r_cap)
-        # Select host options without changing the compilation target.
-        if plan_free.get("_rubin_blackwell_options", False):
-            sm_version = 100
+        plan_free = _route_fp32_varlen(
+            num_rows,
+            n_route,
+            npad,
+            k,
+            num_sms,
+            sm_version,
+            det=det,
+            r_cap=r_cap,
+            device_index=device_index,
+            use_rubin_tuning=use_rubin_tuning,
+        )
+    # Some Rubin plans reuse Blackwell tuning flags. Hardware checks and
+    # fallback routing still use the target device architecture.
+    options_sm = 100 if plan_free.get("_rubin_blackwell_options", False) else sm_version
     if (
         dtype is torch.float16
         and k == 2048
@@ -2776,19 +3034,35 @@ def _varlen_launcher(
             "ws": False,
             "cr2_large": True,
         }
-    crc = (
-        _code_radix_cluster_plan_fp16(k, n_kernel, num_rows, num_sms, sm_version)
-        if dtype is torch.float16
+    crc = None
+    if (
+        dtype is torch.float16
         and _REG_CODE_RADIX_16BIT
         and _REG_CODE_RADIX_FORCE is not False
         and plan_free["kernel"] in ("reg", "reg_clus", "main", "clus")
         and n_kernel > k
         and tuned_lowp_options
-        else None
-    )
+    ):
+        if lowp_tuning is not None and lowp_tuning.three_rank_fp16:
+            crc = (1024, 1, 3, True)
+        if crc is None:
+            crc = _code_radix_cluster_plan_fp16(
+                k, n_kernel, num_rows, num_sms, sm_version, device_index=device_index
+            )
+    if (
+        lowp_tuning is not None
+        and dtype is torch.bfloat16
+        and _REG_CODE_RADIX_16BIT
+        and _REG_CODE_RADIX_FORCE is not False
+    ):
+        from tensorrt_llm._torch.kernels.rubin.top_k.gvr_topk_rubin_dispatch import (
+            bf16_radix_cluster,
+        )
+
+        crc = bf16_radix_cluster(num_rows, n_kernel, k, num_sms, device_index, plan_free["kernel"])
     if crc is not None:
         crc_blk, crc_vpt, crc_cs, crc_list = crc
-        if lowp_tuning is not None:
+        if lowp_tuning is not None and dtype is torch.float16:
             crc_blk, crc_vpt = lowp_tuning.crc_geometry(crc_blk, crc_vpt, crc_cs)
         crc_blk, crc_vpt, _ = _fit_row_window_16bit(crc_blk, crc_vpt, 1, n_kernel, crc_cs)
         fn = dev.get_compiled__reg(
@@ -2807,11 +3081,27 @@ def _varlen_launcher(
         )
         crc_words = 1024 + 512 * crc_cs + (6 * crc_blk * crc_vpt + crc_blk if crc_list else 0)
         lc = ("reg", fn, (n_kernel, 0, 0, 4 * crc_words))
-        lc = _LowpLauncher(lc, crc_cs)
-        cache[key] = lc
-        return lc
+        return bind(lc, crc_cs)
+    if low and is_rubin_sm(sm_version) and plan_free["kernel"] in ("reg_clus", "clus"):
+        rank_slot = 2 if plan_free["kernel"] == "reg_clus" else 4
+        if not cluster_fits(
+            plan_free["tpl"][rank_slot], num_rows, num_sms, sm_version, device_index=device_index
+        ):
+            plan_free = _route_streaming_16bit(
+                num_rows,
+                n_route,
+                npad,
+                k,
+                True,
+                dtype,
+                num_sms,
+                sm_version,
+                device_index=device_index,
+            )
     if plan_free["kernel"] == "reg_clus":
         cluster_options = dict(dtype_options)
+        if rubin_fp32:
+            cluster_options["fused_scan_fp32"] = True
         if low:
             cluster_options["nbh"] = (
                 512 if k > 1024 or (k in (512, 1024) and n_env >= 65536) else 1024
@@ -2895,6 +3185,8 @@ def _varlen_launcher(
         if dtype is torch.bfloat16:
             cluster_options["push_merge_bf16"] = True
         cluster_tpl = tuple(plan_free["tpl"])
+        if rubin_fp32 and cluster_tpl[2] != 16 and 8 * num_rows <= num_sms and n_kernel <= 131072:
+            cluster_options["early_pf"] = True
         if dtype is torch.float16 and k == 512 and tuple(cluster_tpl[:3]) == (BLKC, 1, 4):
             cluster_options["nbh"] = 512
         if dtype is torch.float16 and k == 2048 and tuple(cluster_tpl[:3]) == (BLKC, 2, 8):
@@ -3091,6 +3383,8 @@ def _varlen_launcher(
                 )
             )
             if pcw:
+                if lowp_tuning is not None:
+                    reg_options["pack_sample_pairs"] = True
                 reg_options["code_radix"] = False
                 if k == 2048 and n_kernel > 8256 and 8 * num_rows > num_sms:
                     plan_free["tpl"] = (512, 8, 1, 2, True, False, False, 1024)
@@ -3245,6 +3539,11 @@ def _varlen_launcher(
                 reg_parts = 4
             elif 2 * num_rows <= num_sms:
                 reg_parts = 2
+        if reg_parts > 1 and not pcw and is_rubin_sm(sm_version):
+            while reg_parts > 1 and not cluster_fits(
+                reg_parts, num_rows, num_sms, sm_version, device_index=device_index
+            ):
+                reg_parts //= 2
         if (
             dtype is torch.bfloat16
             and pcw
@@ -3341,26 +3640,39 @@ def _varlen_launcher(
                 and not reg_options.get("cr2", False)
             ):
                 reg_options["fp16_radix_impl"] = 2
+                if lowp_tuning is None:
+                    reg_options.pop("static_n", None)
+                if lowp_tuning is not None and k == 512 and not stage_output:
+                    stage_output = True
+                    reg_options["vector_output"] = True
+            rubin_lookahead = lowp_tuning is not None and k == 2048
+            prefetch_wave = num_sms if rubin_lookahead else wave
             if (
                 dtype is torch.bfloat16
-                and sm_version not in _BLACKWELL_SM_VERSIONS
-                and num_sms not in _HOPPER_BLACKWELL_BANDWIDTH_SMS
+                and (rubin_lookahead or options_sm not in _BLACKWELL_SM_VERSIONS)
+                and not _high_bandwidth_hopper(num_sms, sm_version, device_index)
                 and reg_options.get("code_radix", False)
                 and not pcw
                 and int(plan_free["tpl"][0]) * int(plan_free["tpl"][2]) <= 1024
-                and num_rows > wave * int(plan_free["tpl"][2])
+                and num_rows > prefetch_wave * int(plan_free["tpl"][2])
             ):
                 # A batch taller than one wave of co-resident one-row CTAs runs kern_cr in lock-step
                 # waves that alternate row loads with an SM-bound select: once its row has landed,
                 # each CTA's BF16 window prefetches the row one wave ahead into L2, so the next
                 # wave's loads overlap this wave's select. Plans at the 32-register wall (blk * minb
                 # = 2048 threads per SM) keep it off: there it gained nothing (up to 5 % slower).
-                reg_options["succ_la"] = wave * int(plan_free["tpl"][2])
+                reg_options["succ_la"] = prefetch_wave * int(plan_free["tpl"][2])
             pcw_cluster = (
                 pcw
                 and reg_parts > 1
                 and (reg_parts < 8 or reg_parts * num_rows <= 64)
-                and sm_version in _BLACKWELL_SM_VERSIONS
+                and options_sm in _BLACKWELL_SM_VERSIONS
+                and (
+                    not is_rubin_sm(sm_version)
+                    or cluster_fits(
+                        reg_parts, num_rows, num_sms, sm_version, device_index=device_index
+                    )
+                )
             )
             fn = dev.get_compiled__reg(
                 tuple(plan_free["tpl"]),
@@ -3390,20 +3702,20 @@ def _varlen_launcher(
                 k == 2048
                 and n_kernel > k
                 and num_rows <= num_sms
-                and sm_version in _TUNED_SM_VERSIONS
+                and options_sm in _TUNED_SM_VERSIONS
             ):
                 stage_output = True
             small_k_resident = (
                 k == 512
                 and num_rows > num_sms
                 and n_kernel > 4096
-                and sm_version in _TUNED_SM_VERSIONS
+                and options_sm in _TUNED_SM_VERSIONS
             )
             static_k = None if k <= 512 and tuple(plan_free["tpl"][:2]) == (1024, 1) else k
             # Hopper runs K=1024 batches beyond two waves of rows above 4K scores faster with the
             # row stride read at run time than compiled in
             runtime_npad = (
-                sm_version not in _BLACKWELL_SM_VERSIONS
+                options_sm not in _BLACKWELL_SM_VERSIONS
                 and k == 1024
                 and num_rows > 2 * num_sms
                 and n_kernel > 4096
@@ -3424,7 +3736,7 @@ def _varlen_launcher(
                     or (k == 1024 and num_rows in (512, 1024) and 1536 < (n_kernel >> 2) <= 2048)
                 )
                 and n_kernel > k
-                and sm_version in _TUNED_SM_VERSIONS
+                and options_sm in _TUNED_SM_VERSIONS
                 and not runtime_npad
                 else None,
                 dense_bracket=k <= 512,
@@ -3433,20 +3745,22 @@ def _varlen_launcher(
                 warp_rank=(
                     ((k == 2048 and num_rows <= num_sms) or small_k_resident or k == 1024)
                     and n_kernel > k
-                    and sm_version in _TUNED_SM_VERSIONS
+                    and options_sm in _TUNED_SM_VERSIONS
                 ),
                 rematerialize_bins=(
                     small_k_resident and (num_rows > 2 * num_sms or n_kernel <= 8192)
                 )
                 or (k == 1024 and num_rows in (512, 1024) and 1536 < (n_kernel >> 2) <= 2048)
                 or (
-                    sm_version in _TUNED_SM_VERSIONS
+                    options_sm in _TUNED_SM_VERSIONS
                     and k == 2048
                     and num_rows > 6 * num_sms
                     and tuple(plan_free["tpl"][:3]) == (256, 5, 4)
                 ),
             )
             fp32_options.update(plan_free.get("_rubin_options", {}))
+            if rubin_fp32 and k == 512 and n_kernel <= 32768:
+                fp32_options["early_pf"] = True
             stage_output = fp32_options["stage_output"]
             fn = dev.get_compiled__reg(tuple(plan_free["tpl"]), **fp32_options)
         rt_f = plan_free["rt"]
@@ -3486,7 +3800,7 @@ def _varlen_launcher(
             low
             and int(plan_free["tpl"][4]) == 2
             and k == 2048
-            and sm_version not in _BLACKWELL_SM_VERSIONS
+            and options_sm not in _BLACKWELL_SM_VERSIONS
         ):
             # the Hopper 2-CTA fallback of 32-row K=2048 batches samples like the 4-CTA K=2048 rung
             clus_options["sample_floor"] = 3072
@@ -3494,7 +3808,13 @@ def _varlen_launcher(
             # 3-CTA clusters take the cs != 2 sampling factor with a row split over only three
             # CTAs; below 3072 samples their first attempt misses K on many rows
             clus_options["sample_floor"] = 3072
-        if dtype is torch.bfloat16:
+        rubin_half_cluster = lowp_tuning is not None and dtype is torch.float16 and k <= 1024
+        if dtype is torch.bfloat16 or (
+            (rubin_fp32 or rubin_half_cluster)
+            and n_kernel >= 131072
+            and 2 * num_rows <= num_sms
+            and int(plan_free["tpl"][4]) in (2, 4)
+        ):
             clus_options["envf"] = True
         if dtype is torch.bfloat16:
             clus_options["async_refine_bf16"] = True
@@ -3539,20 +3859,56 @@ def _varlen_launcher(
         )
         cluster_size = int(plan_free["tpl"][4])
     else:
+        physical_lowp_wave = lowp_tuning is not None and lowp_tuning.stream_wave is not None
         if low:
+            stream_wave = lowp_tuning.stream_wave if lowp_tuning is not None else None
+            if (
+                lowp_tuning is not None
+                and dtype is torch.float16
+                and plan_free["rt"].get("R", 1) > 1
+            ):
+                stream_wave = num_sms
             plan = _route_streaming_16bit(
-                num_rows, n_route, npad, k, True, dtype, num_sms, sm_version
+                num_rows,
+                n_route,
+                npad,
+                k,
+                True,
+                dtype,
+                num_sms,
+                sm_version,
+                wave_budget=stream_wave,
+                device_index=device_index,
             )
         else:
             plan = (
                 plan_free
                 if plan_free.get("_rubin_tuning", False)
-                else route_streaming(num_rows, n_route, npad, k, True, num_sms, sm_version)
+                else route_streaming(
+                    num_rows,
+                    n_route,
+                    npad,
+                    k,
+                    True,
+                    num_sms,
+                    sm_version,
+                    r_cap=r_cap,
+                    device_index=device_index,
+                )
             )
         tpl = tuple(plan["tpl"])  # (BLK, U, MINB, SNB, KPT, SPLIT, TSHG)
         rt = plan["rt"]
         r_const = rt["R"]
         main_options = dict(dtype_options)
+        if domain_persistent_rows is not None and is_rubin_sm(sm_version) and not (det or tpl[5]):
+            main_options["lane_reservations"] = True
+        if low and dtype is torch.float16:
+            l2_bytes = (
+                getattr(_get_device_properties(device_index), "L2_cache_size", 0)
+                if lowp_tuning is not None
+                else 96 << 20
+            )
+            fp16_batch_fits_l2 = 2 * n_kernel * num_rows <= l2_bytes
         if low:
             if plan.get("vec4"):
                 main_options["vector_elems"] = 4
@@ -3561,20 +3917,21 @@ def _varlen_launcher(
                 main_options["dense"] = k == 2048 or (
                     dtype is torch.bfloat16 and (k >= 1024 or int(tpl[0]) == 256)
                 )
+                tuning_rows = lowp_tuning.reference_rows if lowp_tuning is not None else num_rows
                 if dtype is torch.bfloat16 and (
                     (
                         k == 512
                         and (
-                            (8190 < n_kernel <= 8200 and num_rows == 512)
-                            or (16380 < n_kernel <= 16400 and num_rows in (512, 1024))
+                            (8190 < n_kernel <= 8200 and tuning_rows == 512)
+                            or (16380 < n_kernel <= 16400 and tuning_rows in (512, 1024))
                         )
                     )
                     or (
                         k == 1024
                         and (
-                            (65530 < n_kernel <= 65545 and num_rows == 1024)
-                            or (131070 < n_kernel <= 131080 and num_rows in (512, 1024))
-                            or (262100 < n_kernel <= 262144 and num_rows in (8, 16))
+                            (65530 < n_kernel <= 65545 and tuning_rows == 1024)
+                            or (131070 < n_kernel <= 131080 and tuning_rows in (512, 1024))
+                            or (262100 < n_kernel <= 262144 and tuning_rows in (8, 16))
                         )
                     )
                 ):
@@ -3589,19 +3946,18 @@ def _varlen_launcher(
                     if (
                         r_const == 1
                         and (k == 2048 or main_options["v16"])
-                        and (k >= 1024 or sm_version in _BLACKWELL_SM_VERSIONS)
+                        and (k >= 1024 or options_sm in _BLACKWELL_SM_VERSIONS)
                     ):
                         main_options["staged_k"] = k
                 if dtype is torch.float16 and not tpl[5]:
                     # 256-thread slabs of 132-SM Hopper parts skip the p2 pass, which re-reads
                     # the staged survivors' values after their L2 has dropped them
-                    rereads_cheap = (
-                        sm_version in _BLACKWELL_SM_VERSIONS
-                        or num_sms in _HOPPER_BLACKWELL_BANDWIDTH_SMS
+                    rereads_cheap = options_sm in _BLACKWELL_SM_VERSIONS or _high_bandwidth_hopper(
+                        num_sms, sm_version, device_index
                     )
                     main_options["p2"] = (int(tpl[0]) < 512 and rereads_cheap) or (
                         int(tpl[0]) >= 512
-                        and n_kernel * num_rows <= 48 * 1024 * 1024
+                        and fp16_batch_fits_l2
                         and (
                             rereads_cheap
                             or num_rows > 2 * wave
@@ -3618,11 +3974,13 @@ def _varlen_launcher(
                         ):
                             main_options["staged_k"] = k
         else:
-            if k == 512 and num_rows > 2 * num_sms and sm_version in _TUNED_SM_VERSIONS:
+            if k == 512 and num_rows > 2 * num_sms and options_sm in _TUNED_SM_VERSIONS:
                 n4 = n_route >> 2
                 if 2048 < n4 <= 3072 or (num_rows <= 6 * num_sms and 1536 < n4 <= 2048):
                     tpl = (256, 4, 4, tpl[3], 2, False, False)
-            wide_min, wide_max = _WIDE_CTA_ROWS
+            wide_min, wide_max = (
+                (num_sms + 1, 2 * num_sms) if is_rubin_sm(sm_version) else _WIDE_CTA_ROWS
+            )
             if (
                 wide_cta_rows
                 and wide_min <= num_rows <= wide_max
@@ -3630,23 +3988,24 @@ def _varlen_launcher(
                 and not tpl[5]
                 # The 1,024-thread slab skips sampling up to 16K columns for K <= 1,024.
                 # Rubin keeps the sampling slab for those shorter envelopes.
-                and (sm_version != 107 or k > 1024 or n_kernel > 16384)
+                and (not is_rubin_sm(sm_version) or k > 1024 or n_kernel > 16384)
             ):
                 kpt = 1 if k <= 1024 else (2 if k <= 2048 else (4 if k <= 4096 else 8))
                 tpl = (1024, tpl[1], 1, tpl[3], kpt, tpl[5], tpl[6])
             main_options.update(
                 det=det,
                 fused_k=k,
-                warp_rank=k == 2048 and sm_version in _TUNED_SM_VERSIONS,
+                warp_rank=k == 2048 and options_sm in _TUNED_SM_VERSIONS,
                 staged_k=k
-                if k == 2048 and r_const == 1 and sm_version in _TUNED_SM_VERSIONS
+                if k == 2048 and r_const == 1 and options_sm in _TUNED_SM_VERSIONS
                 else 0,
                 pdl=pdl and not det,
             )
-        big = num_rows * r_const <= wave
+        sample_wave = num_sms if physical_lowp_wave and not tpl[5] else wave
+        big = num_rows * r_const <= sample_wave
         if (
-            sm_version not in _BLACKWELL_SM_VERSIONS
-            and num_sms not in _HOPPER_BLACKWELL_BANDWIDTH_SMS
+            options_sm not in _BLACKWELL_SM_VERSIONS
+            and not _high_bandwidth_hopper(num_sms, sm_version, device_index)
             and not tpl[5]
             and not det
             and n_kernel >= 32 * k
@@ -3666,6 +4025,20 @@ def _varlen_launcher(
             # streamed lines; BF16 rows that select from registers re-read none up to two waves
             main_options["l2ef"] = True
         if low:
+            if lowp_tuning is not None and r_const == 1 and not tpl[5]:
+                if (
+                    physical_lowp_wave
+                    and dtype is torch.float16
+                    and not main_options.get("dense", False)
+                ):
+                    main_options["warp_rank"] = True
+                long_regsel = k == 2048 and n_kernel >= 65536 and main_options.get("regsel", False)
+                if lowp_tuning.stream_evict_first or long_regsel:
+                    main_options["l2ef"] = True
+                if lowp_tuning.stage_survivors:
+                    main_options.update(warp_rank=True, staged_k=k)
+                    if dtype is torch.float16:
+                        main_options["p2"] = False
             if r_const > 2 and k > 1024:
                 split_aim = 13 * k // 8 if num_rows > 8 else 7 * k // 4
                 split_sfac = 48
@@ -3701,7 +4074,7 @@ def _varlen_launcher(
             long_row = k == 1024 and n_kernel >= (65536 if main_options.get("regsel") else 131072)
         else:
             long_row = k <= 1024 and n_kernel >= 65536
-        if long_row and not big and sm_version not in _BLACKWELL_SM_VERSIONS:
+        if long_row and not big and options_sm not in _BLACKWELL_SM_VERSIONS:
             # A retried attempt re-reads the row from DRAM; Hopper's lower bandwidth makes long
             # rows sample with the full staging headroom (the kernel clamps aim to SCAP / 2).
             # Below 128K scores, rows at K < 1024 sample with 2k, the aim of their big batches.
@@ -3727,7 +4100,38 @@ def _varlen_launcher(
         if lowp_tuning is not None and r_const == 1 and lowp_tuning.unsplit_aim is not None:
             aim_base = lowp_tuning.unsplit_aim
         sfac = split_sfac if r_const > 1 else 64 if k >= 1024 else 32
-        sd_en = 1 if k > 1024 and not big else 0
+        sample_short_dense = (
+            physical_lowp_wave
+            and big
+            and r_const == 1
+            and dtype is torch.bfloat16
+            and main_options.get("dense", False)
+        )
+        if (
+            lowp_tuning is not None
+            and dtype is torch.bfloat16
+            and main_options.get("dense")
+            and not tpl[5]
+        ):
+            main_options["dense_bounds"] = True
+        if (
+            lowp_tuning is not None
+            and dtype is torch.float16
+            and k == 2048
+            and r_const == 1
+            and not tpl[5]
+            and main_options.get("dense")
+            and main_options.get("p2")
+            and tpl[:2] == (512, 4)
+            and num_sms < num_rows <= 2 * num_sms
+        ):
+            # Reuse saved by the second scan matters when its active wave fits in L2,
+            # while the traffic from both scans over the full batch exceeds capacity.
+            l2_bytes = getattr(_get_device_properties(device_index), "L2_cache_size", 0)
+            two_scans_per_row = 4 * n_kernel
+            if two_scans_per_row * num_sms <= l2_bytes <= two_scans_per_row * num_rows:
+                main_options["sampled_l2"] = True
+        sd_en = int((k > 1024 and not big) or sample_short_dense)
         if dtype is torch.float16:
             main_options["samp_rounds"] = _main_samp_rounds_fp16(
                 n_kernel,
@@ -3744,7 +4148,7 @@ def _varlen_launcher(
             if int(tpl[0]) >= 512 and num_rows > 2 * wave:
                 # Hopper's 512-thread slabs of batches beyond two waves (``_wide_slab``) issue
                 # the sample loads first up to the batch size that takes p2
-                env_first = n_kernel * num_rows <= 48 * 1024 * 1024
+                env_first = fp16_batch_fits_l2
             else:
                 env_first = int(tpl[0]) == 256 or (
                     k <= 1024
@@ -3765,6 +4169,12 @@ def _varlen_launcher(
 
         if not low:
             main_options.update(plan_free.get("_rubin_options", {}))
+            if rubin_fp32 and n_kernel >= 65536:
+                if k <= 1024 and r_const == 1 and not tpl[5] and num_rows <= num_sms * int(tpl[2]):
+                    cache_bytes = getattr(_get_device_properties(device_index), "L2_cache_size", 0)
+                    input_bytes = num_rows * n_kernel * 4
+                    if cache_bytes and cache_bytes <= 2 * input_bytes <= 4 * cache_bytes:
+                        main_options["l2ef"] = True
             overrides = plan_free.get("_rubin_runtime", {})
             if "aim_num" in overrides:
                 aim_base = overrides["aim_num"] * k // 2
@@ -3773,13 +4183,9 @@ def _varlen_launcher(
             sfac = overrides.get("sfac", sfac)
             sd_en = overrides.get("sd_en", sd_en)
             tsh_en = overrides.get("tsh_en", tsh_en)
+            if rubin_fp32 and r_const == 1 and k <= 1024 and n_kernel >= 65536:
+                aim_base = max(aim_base, 2 * k)
 
-        # TSHG (tpl[6]) is dead under varlen; normalize it out of the compile key.
-        fn = dev.get_compiled(
-            tpl[:6] + (False,) + (next_n, cr_shift, r_const),
-            hint_free=True,
-            **main_options,
-        )
         pre = (
             n_kernel if main_options.get("env_first", False) else 0,
             npad,
@@ -3793,32 +4199,83 @@ def _varlen_launcher(
             0,
             0,
         )
-        if main_options.get("envf", False):
+        if (
+            lowp_tuning is not None
+            and dtype is torch.float16
+            and r_const == 1
+            and not tpl[5]
+            and main_options.get("p2")
+        ):
+            narrow_ctas = tpl[0] == 256 and tpl[2] == 4 and num_rows > 2 * num_sms
+            single_wave = tpl[0] == 1024 and num_rows <= num_sms
+            if main_options.get("dense") and (single_wave or narrow_ctas):
+                # Coalesce the selected indices in shared memory before writing the output.
+                main_options.update(staged_k=k, warp_rank=True)
+            elif narrow_ctas and num_rows <= tpl[2] * num_sms:
+                # Full-length rows reuse the host ladder. Short rows resolve their own length.
+                main_options.update(envf=True, env_first=False)
+        fp16_ladder = (
+            lowp_tuning is not None
+            and dtype is torch.float16
+            and num_rows <= 2 * num_sms
+            and main_options.get("vector_elems", 8) == 8
+        )
+        if rubin_fp32 or fp16_ladder or main_options.get("envf", False):
             blk_m, kpt_m, split_m = int(tpl[0]), int(tpl[4]), bool(tpl[5])
             scpb_m = _gvr_main_gate(blk_m, kpt_m, split_m)[0]
+            if dtype is torch.float16 and blk_m >= 1024 and main_options.get("dense", False):
+                # The dense FP16 histogram and staged output share the row's survivor storage.
+                scpb_m = _fp16_dense_sampling_capacity(
+                    scpb_m, int(tpl[3]), main_options.get("staged_k", 0)
+                )
             e_smp, e_tgt, e_ss2, e_tgt2 = _main_env_samples(
                 n_kernel, k, aim_base, sfac, amin, sd_en, scpb_m, r_const
             )
-            e_q = ((n_kernel >> 3) + r_const - 1) // r_const if split_m else 0
-            pre = (
-                n_kernel,
-                npad,
-                k,
-                rt["SCAP_"],
-                rt["CMP_"],
-                r_const,
-                e_smp,
-                e_tgt,
-                e_q,
-                e_ss2,
-                e_tgt2,
-            )
+            if (
+                lowp_tuning is not None
+                and dtype is torch.bfloat16
+                and k == 512
+                and not split_m
+                and main_options.get("staged_k")
+                and not main_options.get("dense")
+                and 2 * e_smp >= blk_m
+            ):
+                # Keep a margin above the second rung before trimming the staged survivor list.
+                e_tgt = min(e_tgt, max(3 * e_tgt2 + 4, (3 * e_tgt + 2) // 4))
+            if fp16_ladder and not split_m and e_smp:
+                # Keep two sampled K-ranks of headroom and sample the center of each interval.
+                target = max(2 * e_tgt2 + 2, (5 * e_tgt + 4) // 8)
+                if target < e_tgt:
+                    main_options["sample_center"] = True
+                    e_tgt = target
+            if (rubin_fp32 or fp16_ladder) and e_smp:
+                main_options["envf"] = True
+            if main_options.get("envf", False):
+                vec_shift = 2 if dtype is torch.float32 else 3
+                e_q = ((n_kernel >> vec_shift) + r_const - 1) // r_const if split_m else 0
+                pre = (
+                    n_kernel,
+                    npad,
+                    k,
+                    rt["SCAP_"],
+                    rt["CMP_"],
+                    r_const,
+                    e_smp,
+                    e_tgt,
+                    e_q,
+                    e_ss2,
+                    e_tgt2,
+                )
+        # TSHG (tpl[6]) is dead under varlen; normalize it out of the compile key.
+        fn = dev.get_compiled(
+            tpl[:6] + (False,) + (next_n, cr_shift, r_const),
+            hint_free=True,
+            **main_options,
+        )
         tail = (aim_base, sfac, amin, sd_en, tsh_en)
         lc = ("main", fn, pre, tail)
-    if low:
-        lc = _LowpLauncher(lc, cluster_size)
-    cache[key] = lc
-    return lc
+        needs_workspace = r_const > 1
+    return bind(lc, cluster_size, needs_workspace)
 
 
 def route_bands(
@@ -3829,6 +4286,8 @@ def route_bands(
     n_hi: int | None = None,
     num_sms: int = 148,
     sm_version: int = 100,
+    *,
+    device_index: int | None = None,
 ) -> list[tuple[int, int, dict[str, object]]]:
     """Enumerate maximal n-intervals on which route_static is constant.
     Dense O(n_hi - n_lo) scan of the pure host dispatch — an offline /
@@ -3839,7 +4298,7 @@ def route_bands(
     bands = []
     cur_key, cur_lo, cur_plan = None, lo, None
     for n in range(lo, hi + 1):
-        st = route_static(b, n, npad, k, num_sms, sm_version)
+        st = route_static(b, n, npad, k, num_sms, sm_version, device_index=device_index)
         key = repr(st)
         if key != cur_key:
             if cur_key is not None:
@@ -3923,15 +4382,34 @@ def default_workspace(ref: torch.Tensor) -> torch.Tensor:
 
 
 def validate_run_ws(workspace: torch.Tensor, logits: torch.Tensor) -> None:
-    """run_ws() workspace hardening, in a fixed predicate order:
-    CUDA + same device as logits; numel*element_size >= workspace_bytes();
-    base 16-byte aligned (the DSL workspace fake declares assumed_align=16)."""
+    """Require contiguous, aligned scratch of sufficient size on the logits device."""
     if not (workspace.is_cuda and workspace.get_device() == logits.get_device()):
         raise RuntimeError("workspace must be a CUDA tensor on the same device")
+    if not workspace.is_contiguous():
+        raise RuntimeError("workspace must be contiguous")
     if workspace.numel() * workspace.element_size() < WS_BYTES:
         raise RuntimeError(f"workspace too small: need {WS_BYTES} bytes")
     if workspace.data_ptr() & 15:
         raise RuntimeError("workspace must be 16-byte aligned")
+
+
+def _byte_span(tensor: torch.Tensor) -> tuple[int, int]:
+    start = tensor.data_ptr()
+    elements = tensor.numel()
+    if not tensor.is_contiguous():
+        elements = 1 + sum((n - 1) * stride for n, stride in zip(tensor.shape, tensor.stride()))
+    return start, start + elements * tensor.element_size()
+
+
+def _check_aliases(out: torch.Tensor, inputs: tuple[torch.Tensor, ...]) -> None:
+    if not out.numel():
+        return
+    start, end = _byte_span(out)
+    for tensor in inputs:
+        if tensor.device == out.device and tensor.numel():
+            other_start, other_end = _byte_span(tensor)
+            if start < other_end and other_start < end:
+                raise ValueError("output/workspace must not overlap other arguments")
 
 
 def kernel_view(workspace: torch.Tensor) -> torch.Tensor:
@@ -4077,8 +4555,10 @@ def _device_prefill_wave_sms(dev_index: int) -> int:
 # ---------------------------------------------------------------------------
 # per-family launcher builders (cold path: once per distinct shape key)
 # ---------------------------------------------------------------------------
-def _build_launcher(b, n, npad, k, num_sms, sm_version=100, det=False):
-    rd = route(b, n, npad, k, num_sms, sm_version, det=det)
+def _build_launcher(
+    b, n, npad, k, num_sms, sm_version=100, det=False, *, device_index: int | None = None
+):
+    rd = route(b, n, npad, k, num_sms, sm_version, det=det, device_index=device_index)
     fam = rd["kernel"]
     tpl = tuple(rd["tpl"])
     rt = rd["rt"]
@@ -4260,11 +4740,14 @@ def _run_impl(logits, pre_idx, n_valid, indices, ws, values=None, det=False, sor
 
     dev_index = logits.get_device()
     profile = _device_profile_key(dev_index)
-    key = (b, n, npad, k, profile) + ((True,) if det else ())
+    key = (b, n, npad, k, dev_index, profile) + ((True,) if det else ())
     lc = _LAUNCH_CACHE.get(key)
     if lc is None:
         num_sms, sm_version = _unpack_device_profile(profile)
-        lc = _build_launcher(b, n, npad, k, num_sms, sm_version, **({"det": True} if det else {}))
+        with torch.cuda.device(dev_index):
+            lc = _build_launcher(
+                b, n, npad, k, num_sms, sm_version, det=det, device_index=dev_index
+            )
         _LAUNCH_CACHE[key] = lc
     fn, args, needs_ws = lc
     try:
@@ -4334,6 +4817,52 @@ def run_ws(
     _run_impl(logits, pre_idx, n_valid, indices, kernel_view(workspace), values, det, sorting)
 
 
+def _decode_pitch(logits: torch.Tensor) -> int:
+    width = logits.shape[1]
+    pitch = logits.stride(0)
+    if logits.shape[0] == 1 and pitch != width:
+        # PyTorch permits arbitrary outer strides on a singleton dimension.
+        available = (
+            logits.untyped_storage().nbytes() // logits.element_size() - logits.storage_offset()
+        )
+        if pitch < width or pitch > available:
+            return width
+    return pitch
+
+
+def _decode_view(
+    logits: torch.Tensor, pitch: int, *, error_type: type[Exception] = RuntimeError
+) -> torch.Tensor:
+    rows, width = logits.shape
+    if pitch < width:
+        raise error_type("logits row stride must cover the logical width")
+    if pitch == width and logits.stride(0) == pitch:
+        return logits
+    need = logits.storage_offset() + rows * pitch
+    if logits.untyped_storage().nbytes() // logits.element_size() < need:
+        raise error_type("logits view storage too small to widen to its row stride")
+    return logits.as_strided((rows, pitch), (pitch, 1))
+
+
+def _decode_envelope(
+    logits: torch.Tensor, kv_lens: torch.Tensor, max_seq_len: int | None, cr: int, pitch: int
+) -> int:
+    width = logits.shape[1]
+    if max_seq_len is None:
+        if _is_capturing():
+            raise RuntimeError("run_varlen needs max_seq_len under CUDA graph capture")
+        tokens = int(kv_lens.max().item())
+    else:
+        tokens = int(max_seq_len)
+    # A wider pitch exposes padding; the logical width bounds valid reads.
+    if pitch > width and tokens > width * cr:
+        raise ValueError("decode envelope exceeds the logical scores width")
+    columns = max(tokens // cr, 1)
+    if max_seq_len is None:
+        columns = 1 << max(columns - 1, 1).bit_length()
+    return min(columns, width)
+
+
 def run_varlen(
     logits: torch.Tensor,
     kv_lens: torch.Tensor,
@@ -4374,6 +4903,9 @@ def run_varlen(
       hint on the accept path); ``k`` comes from
       ``indices.shape[1]``;
       per-row ``n_r <= k`` takes the short path (identity + ``-1`` tail).
+
+    Optional FP32 ``values`` are packed in the first ``num_rows * k`` elements
+    of the contiguous output buffer. Row ``r`` starts at element ``r * k``.
 
     The per-row in-kernel engine launches once for the whole batch. Each CTA
     reads its row's kv_len on device and re-derives the sampling ladder (route_dynamic
@@ -4473,13 +5005,8 @@ def run_varlen(
     # the tail columns are never classified (per-row n gates all reads).
     if logits.stride(1) != 1:
         raise RuntimeError("logits inner stride must be 1")
-    npad = logits.stride(0) if num_rows > 1 else logits.shape[1]
-    lg = logits
-    if not logits.is_contiguous():
-        need = logits.storage_offset() + num_rows * npad
-        if logits.untyped_storage().size() // 4 < need:
-            raise RuntimeError("logits view storage too small to widen to its row stride")
-        lg = logits.as_strided((num_rows, npad), (npad, 1), logits.storage_offset())
+    npad = _decode_pitch(logits)
+    lg = _decode_view(logits, npad)
     if npad & 3:
         raise RuntimeError(f"npad (logits row stride) must be a multiple of 4, got {npad}")
     if lg.data_ptr() & 15:
@@ -4496,27 +5023,22 @@ def run_varlen(
             raise RuntimeError(
                 f"values must be contiguous [num_rows={num_rows}, >=k], got {tuple(values.shape)}"
             )
-    cshift = 0 if cr == 1 else 2
-    if max_seq_len is not None:
-        n_env = int(max_seq_len) >> cshift
-    else:
-        if _is_capturing():
-            raise RuntimeError(
-                "run_varlen without max_seq_len reads kv_lens.max() on "
-                "host — pass max_seq_len (a capture-stable engine "
-                "constant) under CUDA graph capture"
-            )
-        n_env = int(kv_lens.max().item()) >> cshift
-        # eager mode: quantize the data-dependent envelope up to the next
-        # power of two so a growing decode does not recompile at every
-        # R increment (bounded plans, bounded _VARLEN_CACHE)
-        n_env = 1 << max(n_env - 1, 1).bit_length()
-    n_env = min(max(n_env, 1), npad)
+    if kv_lens.device != logits.device or indices.device != logits.device:
+        raise RuntimeError("logits, kv_lens and indices must be on the same CUDA device")
+    if values is not None and values.device != logits.device:
+        raise RuntimeError("values must be on the same CUDA device as logits")
+    _check_aliases(indices, (lg, kv_lens))
+    if values is not None:
+        values = values.view(-1)[: indices.numel()].view_as(indices)
+        _check_aliases(values, (lg, kv_lens, indices))
+    if workspace is not None:
+        _check_aliases(ws, (lg, kv_lens, indices) + (() if values is None else (values,)))
+    n_env = _decode_envelope(logits, kv_lens, max_seq_len, cr, npad)
     det = _check_det_args(deterministic, sorting)
     pdl = bool(pdl) and not det
     r_cap = max(0, int(r_cap))
     profile = _device_profile_key(d)
-    key = (num_rows, npad, k, n_env, nn, cr, profile) + _varlen_key_flags(
+    key = (num_rows, npad, k, n_env, nn, cr, d, profile) + _varlen_key_flags(
         det, wide_cta_rows, pdl, r_cap
     )
     lc = _VARLEN_CACHE.get(key)
@@ -4526,29 +5048,28 @@ def run_varlen(
                 "varlen launcher not compiled for this shape — warm up before CUDA graph capture"
             )
         num_sms, sm_version = _unpack_device_profile(profile)
-        lc = _varlen_launcher(
-            num_rows,
-            npad,
-            k,
-            n_env,
-            nn,
-            cr,
-            num_sms,
-            sm_version,
-            det=det,
-            wide_cta_rows=wide_cta_rows,
-            pdl=pdl,
-            r_cap=r_cap,
-        )
+        with torch.cuda.device(d):
+            lc = _varlen_launcher(
+                num_rows,
+                npad,
+                k,
+                n_env,
+                nn,
+                cr,
+                num_sms,
+                sm_version,
+                device_index=d,
+                det=det,
+                wide_cta_rows=wide_cta_rows,
+                pdl=pdl,
+                r_cap=r_cap,
+            )
     idx = indices
     if idx.shape[1] != k:
         idx = idx.reshape(-1)[: num_rows * k].view(num_rows, k)
-    vals = values
-    if vals is not None and vals.shape[1] != k:
-        vals = vals.reshape(-1)[: num_rows * k].view(num_rows, k)
     # Hint-free engines do not read the compiled kernel's pre_idx ABI slot.
     pre_arg = idx
-    if lc[0] == "reg_clus":
+    if lc[0] in ("reg_clus", "complement"):
         # compiled ABI: (logits, pre_idx, kv_lens, out, n_envelope)
         lc[1](lg, pre_arg, kv_lens, idx, lc[2])
     elif lc[0] == "reg":
@@ -4589,10 +5110,10 @@ def run_varlen(
         fn(lg, pre_arg, idx, ws, *pre, kv_lens, *tail)
     if sorting == "ascending":
         _sort_rows(idx)
-    if vals is not None:
+    if values is not None:
         idx64 = idx.to(torch.int64)
-        vals.copy_(lg.gather(1, idx64.clamp_min(0)))
-        vals.masked_fill_(idx < 0, torch.finfo(_F32).min)
+        values.copy_(lg.gather(1, idx64.clamp_min(0)))
+        values.masked_fill_(idx < 0, torch.finfo(_F32).min)
     return
 
 
@@ -4669,13 +5190,8 @@ def _run_varlen_16bit(
         raise RuntimeError("indices base must be 16-byte aligned")
     if logits.stride(1) != 1:
         raise RuntimeError("logits inner stride must be 1")
-    npad = logits.stride(0) if num_rows > 1 else logits.shape[1]
-    lg = logits
-    if not logits.is_contiguous():
-        need = logits.storage_offset() + num_rows * npad
-        if logits.untyped_storage().size() // logits.element_size() < need:
-            raise RuntimeError("logits view storage too small to widen to its row stride")
-        lg = logits.as_strided((num_rows, npad), (npad, 1), logits.storage_offset())
+    npad = _decode_pitch(logits)
+    lg = _decode_view(logits, npad)
     if npad & 7:
         raise RuntimeError(f"npad (logits row stride) must be a multiple of 8, got {npad}")
     if lg.data_ptr() & 15:
@@ -4692,18 +5208,13 @@ def _run_varlen_16bit(
             raise RuntimeError(
                 f"values must be contiguous [num_rows={num_rows}, >=k], got {tuple(values.shape)}"
             )
-    cshift = 0 if cr == 1 else 2
-    if max_seq_len is not None:
-        n_env = int(max_seq_len) >> cshift
-    else:
-        if _is_capturing():
-            raise RuntimeError(
-                "run_varlen (16-bit logits) without max_seq_len reads kv_lens.max() on host; "
-                "pass max_seq_len (a capture-stable engine constant)"
-            )
-        n_env = int(kv_lens.max().item()) >> cshift
-        n_env = 1 << max(n_env - 1, 1).bit_length()
-    n_env = min(max(n_env, 1), npad)
+    _check_aliases(indices, (lg, kv_lens))
+    if values is not None:
+        values = values.view(-1)[: indices.numel()].view_as(indices)
+        _check_aliases(values, (lg, kv_lens, indices))
+    if workspace is not None:
+        _check_aliases(ws, (lg, kv_lens, indices) + (() if values is None else (values,)))
+    n_env = _decode_envelope(logits, kv_lens, max_seq_len, cr, npad)
     profile = _device_profile_key(d)
     key = (num_rows, npad, k, n_env, nn, cr, d, profile)
     lc = _varlen_cache_for(logits.dtype).get(key)
@@ -4731,9 +5242,6 @@ def _run_varlen_16bit(
     idx = indices
     if idx.shape[1] != k:
         idx = idx.reshape(-1)[: num_rows * k].view(num_rows, k)
-    vals = values
-    if vals is not None and vals.shape[1] != k:
-        vals = vals.reshape(-1)[: num_rows * k].view(num_rows, k)
     pre_arg = idx
     if lc[0] in ("reg_clus", "complement"):
         lc[1](lg, pre_arg, kv_lens, idx, lc[2])
@@ -4744,10 +5252,10 @@ def _run_varlen_16bit(
     else:
         _, fn, pre, tail = lc
         fn(lg, pre_arg, idx, ws, *pre, kv_lens, *tail)
-    if vals is not None:
+    if values is not None:
         idx64 = idx.to(torch.int64)
-        vals.copy_(lg.gather(1, idx64.clamp_min(0)))
-        vals.masked_fill_(idx < 0, torch.finfo(_F32).min)
+        values.copy_(lg.gather(1, idx64.clamp_min(0)))
+        values.masked_fill_(idx < 0, torch.finfo(_F32).min)
     return
 
 
@@ -4814,7 +5322,7 @@ def run_prefill(
     if logits.stride(1) != 1:
         raise RuntimeError("logits inner stride must be 1")
     # key on stride(0) for every row count: DeepGEMM prefill rows are 1024B-aligned
-    # with slack, and the varlen 1-row shape[1] rule would reject odd-width tiles.
+    # with slack, including single-row odd-width tiles.
     npad = logits.stride(0)
     if npad % elems16:
         raise RuntimeError(
@@ -4831,9 +5339,11 @@ def run_prefill(
         if logits.untyped_storage().size() // logits.element_size() < need:
             raise RuntimeError("logits view storage too small to widen to its row stride")
         lg = logits.as_strided((num_rows, npad), (npad, 1), logits.storage_offset())
+    _check_aliases(indices, (lg, row_starts, row_ends))
     if workspace is not None:
         validate_run_ws(workspace, logits)
         ws = kernel_view(workspace)
+        _check_aliases(ws, (lg, row_starts, row_ends, indices))
     else:
         ws = _ws_hot.get(d)
         if ws is None:
@@ -4928,14 +5438,16 @@ def varlen_ready(
     d = logits.get_device()
     if nn < 1 or num_rows % nn or cr not in (1, 4) or not 0 <= d < _GVR_MAX_DEV:
         return False
-    npad = logits.stride(0) if num_rows > 1 else logits.shape[1]
-    n_env = min(max(int(max_seq_len) >> (0 if cr == 1 else 2), 1), npad)
+    npad = _decode_pitch(logits)
+    if npad > logits.shape[1] and max_seq_len > logits.shape[1] * cr:
+        return False
+    n_env = min(max(int(max_seq_len) // cr, 1), logits.shape[1])
     k = indices.shape[1]
     profile = _device_profile_key(d)
     if low:
         key = (num_rows, npad, k, n_env, nn, cr, d, profile)
     else:
-        key = (num_rows, npad, k, n_env, nn, cr, profile) + _varlen_key_flags(
+        key = (num_rows, npad, k, n_env, nn, cr, d, profile) + _varlen_key_flags(
             deterministic, wide_cta_rows, bool(pdl) and not deterministic, max(0, int(r_cap))
         )
     return key in _varlen_cache_for(logits.dtype) and d in _ws_hot
@@ -4969,7 +5481,7 @@ __all__ = [
 # and warmup_cute_dsl_radix_topk). Idempotent per (device, geometry) key.
 # CUDA-graph capture warmup naturally compiles the captured batch sizes;
 # this covers the eager/first-touch path (num_rows defaults to (1,)).
-_VARLEN_WARMUP_DONE: set = set()
+_VARLEN_WARMUP_DONE: dict[tuple, int] = {}  # Largest successfully warmed FP32 row per geometry.
 _VARLEN_WARMUP_DONE_BF16: set = set()
 _VARLEN_WARMUP_DONE_FP16: set = set()
 _VARLEN_WARMUP_LOCK = threading.Lock()
@@ -5064,80 +5576,98 @@ def warmup_varlen(
         # rows) even when CUDA-graph batch lists reach thousands of rows.
         n_env_c = max(1, int(max_seq_len) // int(compress_ratio))
         npad_c = (n_env_c + 63) // 64 * 64 if row_stride is None else int(row_stride)
-        seen_keys = set()
-        rows_list = []
-        r = nn
-        r_max = req_rows[-1]
-        while r <= r_max:
-            plan_free = route(
-                r,
-                max(min(n_env_c, npad_c), int(top_k) + 1),
-                npad_c,
-                int(top_k),
-                num_sms,
-                sm_version,
-                det=bool(deterministic),
+        if npad_c < n_env_c or npad_c % 4:
+            raise RuntimeError(
+                f"row_stride must be a float4-multiple >= n_env={n_env_c}, got {npad_c}"
             )
-            if _tallws_gate(
-                r,
-                min(n_env_c, npad_c),
-                int(top_k),
-                num_sms,
-                sm_version,
-                dtype,
-                bool(deterministic),
-            ):
-                # one tall-batch engine per (K, next_n, compression): its first row count
-                ekey = ("tallws", int(top_k), nn, int(compress_ratio))
-            elif plan_free["kernel"] == "reg_clus":
-                ekey = ("reg_clus", tuple(plan_free["tpl"]))
-            elif plan_free["kernel"] in ("reg", "regimg"):
-                ekey = ("reg", tuple(plan_free["tpl"]))
-            else:
-                p = route_streaming(
-                    r,
-                    max(min(n_env_c, npad_c), int(top_k) + 1),
-                    npad_c,
-                    int(top_k),
-                    True,
-                    num_sms,
-                    sm_version,
-                )
-                ekey = ("main", tuple(p["tpl"][:6]), p["rt"]["R"])
-            if ekey not in seen_keys:
-                seen_keys.add(ekey)
-                rows_list.append(r)
-            r += nn
-        if not rows_list:
-            return
-        n_env = max(1, int(max_seq_len) // int(compress_ratio))
-        if row_stride is None:
-            npad = (n_env + 63) // 64 * 64
-        else:
-            npad = int(row_stride)
-            if npad < n_env or npad % 4:
-                raise RuntimeError(
-                    f"row_stride must be a float4-multiple >= n_env={n_env}, got {row_stride}"
-                )
+        npad = npad_c
+        r_max = req_rows[-1]
         key = (
             dev,
             int(top_k),
             int(max_seq_len),
             int(compress_ratio),
             nn,
-            tuple(rows_list),
             npad,
             profile,
             bool(deterministic),
             bool(wide_cta_rows),
         )
-        # The done key covers the GPU band launches only (one per engine compile
-        # key). The exact-row launcher population below is keyed by the requested
-        # row counts, which the band key does not see, so it always runs: a later
-        # call with a new row count inside an already-warmed band must still
-        # create that row count's entry, or capture at it raises not-compiled.
         with _VARLEN_WARMUP_LOCK:
-            bands_done = key in _VARLEN_WARMUP_DONE
+            warmed_rows = _VARLEN_WARMUP_DONE.get(key, 0) if dev in _ws_hot else 0
+        rows_list = []
+        seen_keys = set()
+        # A completed warmup covers every band through warmed_rows. Extending
+        # it launches only binaries whose first representative lies above that row.
+        candidates = range(nn, r_max + 1, nn) if warmed_rows < r_max else ()
+        for r in candidates:
+            if is_rubin_sm(sm_version):
+                # The executable identifies all compile options, including options chosen
+                # after routing. Tallws wraps one binary in a new Python closure per row.
+                lc = _varlen_launcher(
+                    r,
+                    npad_c,
+                    int(top_k),
+                    n_env_c,
+                    nn,
+                    int(compress_ratio),
+                    num_sms,
+                    sm_version,
+                    device_index=dev,
+                    det=deterministic,
+                    wide_cta_rows=wide_cta_rows,
+                    populate_cache=False,
+                )
+                if lc[0] == "tallws":
+                    ekey = ("tallws",)
+                elif lc[0] == "main":
+                    ekey = ("main", lc[1], lc[3])
+                else:
+                    ekey = (lc[0], lc[1])
+            else:
+                plan_free = route(
+                    r,
+                    max(min(n_env_c, npad_c), int(top_k) + 1),
+                    npad_c,
+                    int(top_k),
+                    num_sms,
+                    sm_version,
+                    det=bool(deterministic),
+                    device_index=dev,
+                )
+                if _tallws_gate(
+                    r,
+                    min(n_env_c, npad_c),
+                    int(top_k),
+                    num_sms,
+                    sm_version,
+                    dtype,
+                    bool(deterministic),
+                    device_index=dev,
+                ):
+                    # one tall-batch engine per (K, next_n, compression): its first row count
+                    ekey = ("tallws", int(top_k), nn, int(compress_ratio))
+                elif plan_free["kernel"] == "reg_clus":
+                    ekey = ("reg_clus", tuple(plan_free["tpl"]))
+                elif plan_free["kernel"] in ("reg", "regimg"):
+                    ekey = ("reg", tuple(plan_free["tpl"]))
+                else:
+                    p = route_streaming(
+                        r,
+                        max(min(n_env_c, npad_c), int(top_k) + 1),
+                        npad_c,
+                        int(top_k),
+                        True,
+                        num_sms,
+                        sm_version,
+                        device_index=dev,
+                    )
+                    ekey = ("main", tuple(p["tpl"][:6]), p["rt"]["R"])
+            if ekey not in seen_keys:
+                seen_keys.add(ekey)
+                if r > warmed_rows:
+                    rows_list.append(r)
+        bands_done = not rows_list
     if not bands_done:
         rows_max = rows_list[-1]
         # one allocation at the largest geometry; smaller row counts run on
@@ -5176,12 +5706,13 @@ def warmup_varlen(
             int(compress_ratio),
             num_sms,
             sm_version,
+            device_index=dev,
             det=deterministic,
             wide_cta_rows=wide_cta_rows,
         )
-    if not bands_done:
+    if r_max > warmed_rows:
         with _VARLEN_WARMUP_LOCK:
-            _VARLEN_WARMUP_DONE.add(key)
+            _VARLEN_WARMUP_DONE[key] = max(r_max, _VARLEN_WARMUP_DONE.get(key, 0))
 
 
 _PREFILL_WARMUP_DONE: set = set()

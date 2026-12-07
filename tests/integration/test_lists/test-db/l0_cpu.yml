@@ -14,6 +14,8 @@ l0_cpu:
       backend: generic
       orchestrator: mpi
   tests:
+  # GVR host routing, allocation validation and mocked locality resource lifecycle.
+  - unittest/_torch/kernels/parallel/test_gvr_selfsampling_topk_rubin.py
   - unittest/_torch/sampler/test_beam_search.py
   - unittest/_torch/modeling_v2/models/minimax_m3/test_reporting.py
   - unittest/_torch/modeling_v2/models/minimax_m3/test_prefill_fullgraph.py

@@ -31,6 +31,7 @@ Checks per case:
 """
 
 import itertools
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -62,7 +63,7 @@ _DEV = "cuda"
 
 def _varlen_cache_key(*parts: int) -> tuple[int, ...]:
     device = torch.cuda.current_device()
-    return (*parts, ss_host._device_profile_key(device))
+    return (*parts, device, ss_host._device_profile_key(device))
 
 
 def _device_wave() -> int:
@@ -1105,20 +1106,41 @@ def test_selfsampling_route_sm103_large_batch_k2048_register_rung() -> None:
 
 
 def test_selfsampling_wave_budget_per_target() -> None:
-    """Blackwell keeps the 148-SM streaming and clustered wave budget on every SKU; Hopper
-    sizes those waves by its own SM count."""
+    """Blackwell keeps the 148-SM streaming and clustered wave budget on every SKU. Hopper
+    and Rubin size those waves by their own SM counts."""
     assert ss_host.SUPPORTED_SM_VERSIONS == (90, 100, 103, 107)
     for num_sms in (132, 148, 160):
         assert ss_host.wave_sms(num_sms, 100) == 148
         assert ss_host.wave_sms(num_sms, 103) == 148
         assert ss_host.wave_sms(num_sms, 90) == num_sms
-        assert ss_host.wave_sms(num_sms, 107) == 148
+        assert ss_host.wave_sms(num_sms, 107) == num_sms
         assert ss_host._prefill_wave_sms(num_sms, 107) == num_sms
     # one deep single-row slab: a split CTA per SM of the target
     assert ss_host.route(1, 1 << 20, 1 << 20, 1024, 132, 90)["rt"]["R"] == 132
     assert ss_host.route(1, 1 << 20, 1 << 20, 1024, 160, 103)["rt"]["R"] == 148
 
 
+@pytest.fixture
+def hopper_profiles(monkeypatch):
+    # Reproduce the devices used for these routing cases, including their GPC packing.
+    capacities = {
+        78: (39, 18, 15, 10, 8, 7, 7, 3, 3, 1, 1, 0, 0, 0, 0),
+        132: (66, 39, 30, 22, 17, 15, 15, 9, 7, 7, 7, 7, 7, 7, 7),
+        114: (57, 33, 25, 19, 14, 12, 12, 0, 0, 0, 0, 0, 0, 0, 0),
+    }
+    monkeypatch.setattr(
+        ss_host,
+        "hopper_cluster_rows",
+        lambda ranks, sms, device_index=None: capacities[sms][ranks - 2],
+    )
+    monkeypatch.setattr(
+        ss_host,
+        "_high_bandwidth_hopper",
+        lambda sms, arch, device_index: arch == 90 and sms == 78,
+    )
+
+
+@pytest.mark.usefixtures("hopper_profiles")
 def test_selfsampling_hopper_split_plans_fit_one_wave() -> None:
     """On a 132-SM Hopper every plan that splits a row over CTAs launches at most one CTA
     per SM, and the factored route stays lossless."""
@@ -1139,13 +1161,14 @@ def test_selfsampling_hopper_split_plans_fit_one_wave() -> None:
                 assert ss_host.route_split(b, n, n, k, num_sms, 90) == plan
 
 
+@pytest.mark.usefixtures("hopper_profiles")
 def test_selfsampling_hopper_clusters_are_coresident() -> None:
     """Hopper clustered plans launch no more clusters than the GPU co-schedules (H100 / H200 SXM:
     132 SMs, H20: 78 SMs); Blackwell keeps its tuned cluster rungs (32 rows of 4-CTA clusters)."""
     assert ss_host.cluster_fits(4, 30, 132, 90) and not ss_host.cluster_fits(4, 32, 132, 90)
     assert ss_host.cluster_fits(4, 15, 78, 90) and not ss_host.cluster_fits(4, 16, 78, 90)
     assert ss_host.cluster_fits(12, 1, 78, 90) and not ss_host.cluster_fits(16, 1, 78, 90)
-    # other Hopper SM counts scale the 132-SM row and launch no non-portable clusters
+    # A third synthetic topology has fewer resident 8-rank clusters and lacks 10-rank clusters.
     assert ss_host.cluster_fits(8, 12, 114, 90) and not ss_host.cluster_fits(8, 13, 114, 90)
     assert not ss_host.cluster_fits(10, 1, 114, 90)
     assert ss_host.cluster_fits(4, 32, 148, 100) and ss_host.cluster_fits(4, 32, 148, 103)
@@ -1206,6 +1229,7 @@ def test_selfsampling_hopper_clusters_are_coresident() -> None:
         assert plan["cluster"] == 4, (n, plan)
 
 
+@pytest.mark.usefixtures("hopper_profiles")
 def test_selfsampling_hopper_three_cta_clusters() -> None:
     """132-SM Hopper parts co-schedule 39 three-CTA clusters but only 30 four-CTA ones, so 31- and
     32-row batches split a row over three CTAs rather than two where the third rank pays for its
@@ -1243,6 +1267,7 @@ def test_selfsampling_hopper_three_cta_clusters() -> None:
         assert ss_host.route(32, 262127, 262127, 1024, num_sms, sm_version)["cluster"] == cs
 
 
+@pytest.mark.usefixtures("hopper_profiles")
 def test_selfsampling_hopper_bf16_rows_past_coresident_register_clusters() -> None:
     """BF16 rows whose register clusters a Hopper GPU does not co-schedule (H20: 8 rows of 8-CTA
     clusters, any 16-CTA cluster) stream through 4-CTA clusters at K <= 1024 and take twice the
@@ -1262,7 +1287,8 @@ def test_selfsampling_hopper_bf16_rows_past_coresident_register_clusters() -> No
             assert plan["tpl"] == (ss_host.BLKC, 2, 8, k), (k, num_sms, plan)
 
 
-def test_selfsampling_hopper_wide_slab_from_sm_count_threshold() -> None:
+@pytest.mark.usefixtures("hopper_profiles")
+def test_selfsampling_hopper_wide_slab_from_memory_bandwidth() -> None:
     """Hopper streams the K = 512 rows of batches beyond two waves with 512-thread slabs from 64K
     scores per row on 132 SMs and from 128K on the 78-SM H20 (BF16 K = 1024 batches that read
     their survivors from registers start at 128K on both); Blackwell keeps 256 threads."""
@@ -1311,7 +1337,7 @@ def _record_compile_requests(monkeypatch) -> list:
 def _without_tall_ws(monkeypatch) -> None:
     """Switch the tall-batch engine off, so the main-slab rules can be checked on the 132-SM
     Hopper shapes it serves."""
-    monkeypatch.setattr(ss_host, "_tallws_gate", lambda *args: False)
+    monkeypatch.setattr(ss_host, "_tallws_gate", lambda *args, **kwargs: False)
 
 
 def _varlen_plan(rows, n, k, num_sms, sm_version, dtype=torch.float32):
@@ -1321,6 +1347,7 @@ def _varlen_plan(rows, n, k, num_sms, sm_version, dtype=torch.float32):
     )
 
 
+@pytest.mark.usefixtures("hopper_profiles")
 def test_selfsampling_bf16_partitioned_rows_cluster_on_blackwell_only(monkeypatch) -> None:
     """BF16 rows split over CTAs launch each row's parts as one cluster on Blackwell; Hopper
     launches them as plain CTAs (the cluster only co-schedules the parts, and 32 rows of 4-CTA
@@ -1335,6 +1362,7 @@ def test_selfsampling_bf16_partitioned_rows_cluster_on_blackwell_only(monkeypatc
             assert partitioned[-1]["pcw_cluster"] is clustered, (rows, sm_version, partitioned[-1])
 
 
+@pytest.mark.usefixtures("hopper_profiles")
 def test_selfsampling_hopper_long_rows_sample_with_staging_headroom(monkeypatch) -> None:
     """Hopper samples the long rows of tall batches with the full staging headroom (aim 4K, which
     the kernel clamps to SCAP / 2): FP32 rows of 64K or more scores at K <= 1024 (2K below 128K
@@ -1377,6 +1405,7 @@ def test_selfsampling_hopper_long_rows_sample_with_staging_headroom(monkeypatch)
     assert slab(1024, 65539, torch.bfloat16, 148, 100) == slab(1024, 65539, torch.float16, 148, 100)
 
 
+@pytest.mark.usefixtures("hopper_profiles")
 def test_selfsampling_split_k2048_rows_sample_with_one_factor(monkeypatch) -> None:
     """FP32 rows above K = 1024 split over CTAs sample with the same factor at every split: 32-row
     K=2048 batches split each row in two on the 78-SM H20 and in four on 132- and 148-SM GPUs."""
@@ -1393,6 +1422,7 @@ def test_selfsampling_split_k2048_rows_sample_with_one_factor(monkeypatch) -> No
         assert split_and_sfac(n, 132, 90) == split_and_sfac(n, 148, 100) == (4, 48), n
 
 
+@pytest.mark.usefixtures("hopper_profiles")
 def test_selfsampling_hopper_reads_shape_constants_at_run_time(monkeypatch) -> None:
     """Kernels that compile a shape constant in keep it at run time on Hopper where that is
     faster: the row stride of FP32 K=1024 register kernels in batches beyond two waves of rows
@@ -1428,6 +1458,7 @@ def test_selfsampling_hopper_reads_shape_constants_at_run_time(monkeypatch) -> N
         assert staged_k(rows, n, 1024, 132, 90) == 1024, (rows, n)
 
 
+@pytest.mark.usefixtures("hopper_profiles")
 def test_selfsampling_hopper_fp16_wide_slabs_issue_samples_first(monkeypatch) -> None:
     """FP16 batches beyond two waves that Hopper streams on 512-thread slabs issue the sample
     loads before the row prologue (env_first) up to 48M scores per batch, the bound of p2.
@@ -1451,6 +1482,7 @@ def test_selfsampling_hopper_fp16_wide_slabs_issue_samples_first(monkeypatch) ->
         assert env_first(256, 131075, k, 148, 100), k
 
 
+@pytest.mark.usefixtures("hopper_profiles")
 def test_selfsampling_hopper_fp16_skips_survivor_rereads(monkeypatch) -> None:
     """Hopper FP16 avoids re-reading staged survivors' values, which its L2 no longer holds:
     K = 2048 rows of 64K or more scores in batches beyond two waves take the 512-thread slab
@@ -1484,6 +1516,7 @@ def test_selfsampling_hopper_fp16_skips_survivor_rereads(monkeypatch) -> None:
     assert p2(512, 65551, 2048, 132, 90)  # 512-thread slab, n x rows <= 48M scores
 
 
+@pytest.mark.usefixtures("hopper_profiles")
 def test_selfsampling_hopper_fp16_ranks_survivors_per_warp(monkeypatch) -> None:
     """FP16 main slabs of 132-SM Hopper parts rank survivors per warp with a compile-time K and
     an smem-staged output row, as BF16 does, except in batches beyond two waves that keep the p2
@@ -1508,6 +1541,7 @@ def test_selfsampling_hopper_fp16_ranks_survivors_per_warp(monkeypatch) -> None:
         assert options(256, 131075, 1024, num_sms, sm_version) == (False, 0, True), num_sms
 
 
+@pytest.mark.usefixtures("hopper_profiles")
 def test_selfsampling_hopper_one_wave_row_pass_evicts_first(monkeypatch) -> None:
     """Main slabs of Hopper parts other than the H20 load their row pass L2 evict_first when every
     CTA of the batch is co-resident and the row holds 32 * K scores or more (128 * K at one CTA
@@ -1554,6 +1588,7 @@ def _succ_la(monkeypatch, requests, rows, n, k, dtype, num_sms=132, sm_version=9
     return reg[-1].get("succ_la", 0) if reg else None
 
 
+@pytest.mark.usefixtures("hopper_profiles")
 def test_selfsampling_hopper_multiwave_lookahead(monkeypatch) -> None:
     """BF16 code-radix register plans of Hopper parts other than the H20 prefetch the row one wave
     of co-resident CTAs (SMs x minb) ahead when the batch is taller than that wave, except plans
@@ -1628,6 +1663,7 @@ def test_selfsampling_hopper_multiwave_lookahead_exact(
     _check_low_varlen_exact(logits, indices, lengths)
 
 
+@pytest.mark.usefixtures("hopper_profiles")
 def test_selfsampling_hopper_tall_batches_run_ws_engine(monkeypatch) -> None:
     """132-SM Hopper parts run tall decode batches on the persistent tall-batch engine: one launch
     of G = ceil(rows / R) CTAs of R = ceil(rows / 132) rows with the sampling ladder of K. A band
@@ -1711,9 +1747,13 @@ def test_selfsampling_hopper_tall_batches_run_ws_engine(monkeypatch) -> None:
                 continue
             npad, grid = (n + 63) // 64 * 64, -(-rows // -(-rows // 132))
             assert lc[2] == (grid, npad, rows, *ladder[k]), (dtype, k, rows, n, lc[2])
-            assert requests == [("get_compiled__tallws", {"next_n": 1, "cr_shift": 2})]
+            assert requests == [
+                ("get_compiled__tallws", {"next_n": 1, "cr_shift": 2, "rubin_reservations": False})
+            ]
             assert launcher(rows, n, k, dtype, next_n=2)[0] == "tallws"
-            assert requests == [("get_compiled__tallws", {"next_n": 2, "cr_shift": 2})]
+            assert requests == [
+                ("get_compiled__tallws", {"next_n": 2, "cr_shift": 2, "rubin_reservations": False})
+            ]
             for profile in ((148, 100), (148, 103), (160, 103), (78, 90)):
                 assert launcher(rows, n, k, dtype, *profile)[0] != "tallws", (dtype, k, profile)
                 assert all(name != "get_compiled__tallws" for name, _ in requests)
@@ -1726,8 +1766,9 @@ def test_selfsampling_hopper_tall_batches_run_ws_engine(monkeypatch) -> None:
 
     # FP32 warmup launches one row count per engine: the first one the tall-batch engine serves
     profile = ss_host._pack_device_profile(132, 90)
+    monkeypatch.setattr(ss_host, "_high_bandwidth_hopper", lambda *args: False)
     monkeypatch.setattr(ss_host, "_device_profile_key", lambda device: profile)
-    monkeypatch.setattr(ss_host, "_VARLEN_WARMUP_DONE", set())
+    monkeypatch.setattr(ss_host, "_VARLEN_WARMUP_DONE", {})
     launched = []
     monkeypatch.setattr(
         ss_host, "run_varlen", lambda logits, *a, **kw: launched.append(len(logits))
@@ -1739,7 +1780,7 @@ def test_selfsampling_hopper_tall_batches_run_ws_engine(monkeypatch) -> None:
         ss_host.warmup_varlen(k, 65551, num_rows_list=(64, 264), row_stride=65600)
         assert [rows for rows in launched if rows >= first] == [first], (k, launched)
         for rows in (64, 264):
-            family = ss_host._VARLEN_CACHE[(rows, 65600, k, 65551, 1, 1, profile)][0]
+            family = ss_host._VARLEN_CACHE[_varlen_cache_key(rows, 65600, k, 65551, 1, 1)][0]
             assert (family == "tallws") is (rows >= first), (k, rows, family)
     # the 16-bit warmup launches every requested row count
     launched.clear()
@@ -1780,10 +1821,12 @@ def test_selfsampling_hopper_tall_ws_exact(
     once-launched (FP32) batch captures into a CUDA graph and replays exactly on new rows and
     lengths."""
     profile = ss_host._pack_device_profile(132, 90)
+    monkeypatch.setattr(ss_host, "_high_bandwidth_hopper", lambda *args: False)
     monkeypatch.setattr(ss_host, "_device_profile_key", lambda device: profile)
     for name in ("_VARLEN_CACHE", "_VARLEN_CACHE_BF16", "_VARLEN_CACHE_FP16"):
         monkeypatch.setattr(ss_host, name, {})
-    for name in ("_VARLEN_WARMUP_DONE", "_VARLEN_WARMUP_DONE_BF16", "_VARLEN_WARMUP_DONE_FP16"):
+    monkeypatch.setattr(ss_host, "_VARLEN_WARMUP_DONE", {})
+    for name in ("_VARLEN_WARMUP_DONE_BF16", "_VARLEN_WARMUP_DONE_FP16"):
         monkeypatch.setattr(ss_host, name, set())
     stride = (ncols + 63) // 64 * 64
     arena = torch.empty((rows, stride), dtype=dtype, device=_DEV)
@@ -1842,10 +1885,8 @@ def test_selfsampling_hopper_tall_ws_exact(
     values = torch.full((rows, top_k + 13), 7.0, dtype=torch.float32, device=_DEV)
     ss_host.run_varlen(logits, kv_lens, indices, values=values, **options)
     torch.cuda.synchronize()
-    key = (rows, stride, top_k, ncols, next_n, 1)
-    if dtype is not torch.float32:
-        key += (torch.cuda.current_device(),)
-    assert ss_host._varlen_cache_for(dtype)[(*key, profile)][0] == "tallws"
+    key = _varlen_cache_key(rows, stride, top_k, ncols, next_n, 1)
+    assert ss_host._varlen_cache_for(dtype)[key][0] == "tallws"
     _check_low_varlen_exact(logits, indices, lengths, values)
 
     graph = torch.cuda.CUDAGraph()
@@ -1859,22 +1900,21 @@ def test_selfsampling_hopper_tall_ws_exact(
         _check_low_varlen_exact(logits, indices, lengths)
 
 
-@pytest.mark.skipif(
-    getSMVersion() != 90
-    or torch.cuda.get_device_properties(0).multi_processor_count
-    not in ss_host._HOPPER_CLUSTER_ROWS,
-    reason="requires a Hopper GPU of a measured SM count (H100 / H200 SXM, H20)",
-)
-def test_selfsampling_hopper_cluster_table_within_device_occupancy() -> None:
-    """The cluster rows of this GPU's SM count never exceed the clusters it co-schedules at one
-    CTA per SM."""
+@pytest.mark.skipif(getSMVersion() != 90, reason="requires Hopper cluster occupancy")
+def test_selfsampling_hopper_cluster_rows_within_device_occupancy() -> None:
+    """Check the one-wave capacity against the physical GPU."""
     from cutlass.utils import HardwareInfo
 
-    hardware = HardwareInfo(torch.cuda.current_device())
-    num_sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    device = torch.cuda.current_device()
+    # A standalone occupancy query needs a current CUDA context, just like a real tensor launch.
+    torch.empty(1, device=device)
+    hardware = HardwareInfo(device)
+    num_sms = torch.cuda.get_device_properties(device).multi_processor_count
     for cluster_size in range(2, 17):
-        rows = ss_host.hopper_cluster_rows(cluster_size, num_sms)
-        assert rows <= hardware.get_max_active_clusters(cluster_size), (cluster_size, rows)
+        rows = ss_host.hopper_cluster_rows(cluster_size, num_sms, device)
+        measured = hardware.get_max_active_clusters(cluster_size)
+        assert rows == min(num_sms // cluster_size, measured)
+    assert ss_host.hopper_cluster_rows(2, num_sms, device) > 0
 
 
 def test_selfsampling_prefill_tiers_follow_wave() -> None:
@@ -1891,11 +1931,9 @@ def test_selfsampling_prefill_tiers_follow_wave() -> None:
 
 @pytest.mark.skipif(getSMVersion() not in (100, 103), reason="requires an SM100 or SM103 GPU")
 def test_selfsampling_sm103_b512_k2048_cuda_graph() -> None:
-    """Exercise the shared 148-SM SM100/SM103 plan through warmup and graph replay."""
+    """Exercise the shared SM100/SM103 register path through warmup and graph replay."""
     rows, n, npad, top_k = 512, 4111, 4160, 2048
     properties = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if properties.multi_processor_count != 148:
-        pytest.skip("requires an SM100 or SM103 GPU with 148 SMs")
     plan = ss_host.route(
         rows,
         n,
@@ -1905,7 +1943,6 @@ def test_selfsampling_sm103_b512_k2048_cuda_graph() -> None:
         properties.major * 10 + properties.minor,
     )
     assert plan["kernel"] == "reg"
-    assert tuple(plan["tpl"][:3]) == (256, 5, 4)
 
     ss_host.warmup_varlen(
         top_k,
@@ -1993,10 +2030,14 @@ def test_selfsampling_launcher_cache_identity_includes_device_profile(monkeypatc
         top_k: int,
         num_sms: int,
         sm_version: int,
+        *,
+        det: bool = False,
+        device_index: int | None = None,
     ) -> tuple:
         builds.append((batch_size, n_valid, npad, top_k, num_sms, sm_version))
         return (lambda *args: None, (), False)
 
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
     monkeypatch.setattr(ss_host, "_LAUNCH_CACHE", {})
     monkeypatch.setattr(
         ss_host,
@@ -2019,12 +2060,17 @@ def test_selfsampling_launcher_cache_identity_includes_device_profile(monkeypatc
         (160, 8192, 8192, 512, 148, 103),
         (160, 8192, 8192, 512, 160, 100),
     ]
+    monkeypatch.setattr(logits, "get_device", lambda: 1)
+    ss_host._run_impl(logits, pre_idx, 8192, indices, None)
+    assert len(builds) == 4
     assert set(ss_host._LAUNCH_CACHE) == {
-        (160, 8192, 8192, 512, ss_host._pack_device_profile(148, 100)),
-        (160, 8192, 8192, 512, ss_host._pack_device_profile(148, 103)),
-        (160, 8192, 8192, 512, ss_host._pack_device_profile(160, 100)),
+        (160, 8192, 8192, 512, 1, ss_host._pack_device_profile(160, 100)),
+        (160, 8192, 8192, 512, 0, ss_host._pack_device_profile(148, 100)),
+        (160, 8192, 8192, 512, 0, ss_host._pack_device_profile(148, 103)),
+        (160, 8192, 8192, 512, 0, ss_host._pack_device_profile(160, 100)),
     }
 
+    monkeypatch.setattr(logits, "get_device", lambda: 0)
     shape = (160, 8192, 512, 8192, 1, 1)
     launcher_sm100 = ("sm100",)
     launcher_sm103 = ("sm103",)
@@ -2032,8 +2078,16 @@ def test_selfsampling_launcher_cache_identity_includes_device_profile(monkeypatc
         ss_host,
         "_VARLEN_CACHE",
         {
-            (*shape, ss_host._pack_device_profile(148, 100)): launcher_sm100,
-            (*shape, ss_host._pack_device_profile(148, 103)): launcher_sm103,
+            (
+                *shape,
+                torch.cuda.current_device(),
+                ss_host._pack_device_profile(148, 100),
+            ): launcher_sm100,
+            (
+                *shape,
+                torch.cuda.current_device(),
+                ss_host._pack_device_profile(148, 103),
+            ): launcher_sm103,
         },
     )
     assert ss_host._varlen_launcher(*shape, num_sms=148) is launcher_sm100
@@ -3424,8 +3478,8 @@ def _make_low_varlen_case(
     dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
     """16-bit varlen case in an arena of ``dtype`` (RNE cast of the fp32 construction): aligned
-    storage offset, odd logical width (rounded up to a multiple of 8 for a single row, whose
-    width is its npad), per-request windows (full row, shortened row, short path, empty).
+    storage offset, odd logical width (rounded up to a multiple of 8 for a single row),
+    per-request windows (full row, shortened row, short path, empty).
     Patterns: the generic ones (ties / infinities / crosszero) and the fp16 edge patterns --
     subnormal band 2^-24..2^-14 with the K-th inside it, zero band (0, 2^-25] -> +-0 and
     (2^-25, 2^-24] -> 0x0001 with the K-th inside it, the K-th exactly +0.0 or -0.0, more than K
@@ -3481,7 +3535,7 @@ def _make_low_varlen_case(
         arena[:, 5 : 5 + top_k + top_k // 4] = 65504.0
     else:
         raise ValueError(f"unknown test pattern: {pattern}")
-    # A single row has no row stride: the host takes its logical width as npad (multiple of 8).
+    # Keep an eight-element aligned logical slice for single-row low-precision tests.
     logits = arena[:, : ncols if rows > 1 else (ncols + 7) // 8 * 8]
     kv_pattern = [ncols * compress_ratio, (ncols - 7) * compress_ratio, top_k - 3, 0]
     kv = [kv_pattern[request % len(kv_pattern)] for request in range(rows // next_n)]
@@ -3531,12 +3585,20 @@ def _routes_as_picked() -> bool:
 
 
 def _picked_family(family: str, rows: int, n: int, top_k: int, dtype: torch.dtype) -> str:
-    """The family a fixed test shape picked for ``family`` runs on this GPU: 132-SM Hopper parts
-    run the tall batches the tall-batch engine takes (its routing test checks the bands)."""
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    """Resolve architecture-specific launch families for the edge-pattern fixtures."""
+    device = torch.cuda.current_device()
+    props = torch.cuda.get_device_properties(device)
     sm_version = props.major * 10 + props.minor
+    if sm_version == 107 and dtype == torch.float16 and family == "clus":
+        from tensorrt_llm._torch.kernels.rubin.top_k.gvr_topk_rubin_dispatch import cluster_capacity
+
+        # Rubin can keep these 64K rows in registers if three ranks per row fit in one wave.
+        if 3 * rows <= props.multi_processor_count < 4 * rows and rows <= cluster_capacity(
+            device, 3
+        ):
+            return "reg"
     tall = ss_host._tallws_gate(
-        rows, n, top_k, props.multi_processor_count, sm_version, dtype, False
+        rows, n, top_k, props.multi_processor_count, sm_version, dtype, False, device_index=device
     )
     return "tallws" if tall else family
 
@@ -3552,7 +3614,7 @@ def _launcher_family(
     """Family of the cached 16-bit launcher a ``run_varlen`` call used (the launcher key layout
     of ``_run_varlen_16``: rows, row stride, K, clamped envelope, next_n, cr, device, profile)."""
     rows = logits.shape[0]
-    npad = logits.stride(0) if rows > 1 else logits.shape[1]
+    npad = logits.stride(0)
     key = _varlen_cache_key(
         rows,
         npad,
@@ -3560,7 +3622,6 @@ def _launcher_family(
         min(max(n_env, 1), npad),
         next_n,
         compress_ratio,
-        torch.cuda.current_device(),
     )
     return str(ss_host._varlen_cache_for(dtype)[key][0])
 
@@ -3700,9 +3761,7 @@ def test_selfsampling_topk_varlen_fp16_main_clus_smoke(
         max_seq_len=ncols * compress_ratio,
     )
     torch.cuda.synchronize()
-    key = _varlen_cache_key(
-        rows, ncols, top_k, ncols, 1, compress_ratio, torch.cuda.current_device()
-    )
+    key = _varlen_cache_key(rows, ncols, top_k, ncols, 1, compress_ratio)
     if _routes_as_picked():
         assert ss_host._VARLEN_CACHE_FP16[key][0] == family
     _check_low_varlen_exact(logits, indices, lengths, values)
@@ -3839,7 +3898,7 @@ def test_selfsampling_topk_varlen_fp16_reg_exactness(
         max_seq_len=ncols * compress_ratio,
     )
     torch.cuda.synchronize()
-    npad = logits.stride(0) if rows > 1 else ncols
+    npad = logits.stride(0)
     families = {
         key: launcher[0]
         for key, launcher in ss_host._VARLEN_CACHE_FP16.items()
@@ -3966,7 +4025,7 @@ def test_selfsampling_topk_varlen_fp16_dense_window_exactness(
     values = torch.full((rows, top_k + 13), 7.0, dtype=torch.float32, device=_DEV)
     ss_host.run_varlen(logits, kv_lens, indices, values=values, max_seq_len=ncols)
     torch.cuda.synchronize()
-    key = _varlen_cache_key(rows, stride, top_k, ncols, 1, 1, torch.cuda.current_device())
+    key = _varlen_cache_key(rows, stride, top_k, ncols, 1, 1)
     if _routes_as_picked():
         assert ss_host._VARLEN_CACHE_FP16[key][0] == "main"
     _check_low_varlen_exact(logits, indices, lengths, values)
@@ -4120,10 +4179,8 @@ def test_selfsampling_topk_varlen_fp16_regclus_exactness(
         max_seq_len=ncols * compress_ratio,
     )
     torch.cuda.synchronize()
-    npad = logits.stride(0) if rows > 1 else ncols
-    key = _varlen_cache_key(
-        rows, npad, top_k, ncols, next_n, compress_ratio, torch.cuda.current_device()
-    )
+    npad = logits.stride(0)
+    key = _varlen_cache_key(rows, npad, top_k, ncols, next_n, compress_ratio)
     if _routes_as_picked():
         assert ss_host._VARLEN_CACHE_FP16[key][0] == "reg_clus"
     _check_low_varlen_exact(logits, indices, lengths, values)
@@ -4206,7 +4263,7 @@ def _launcher_entry(
     compress_ratio: int,
 ) -> tuple:
     rows = logits.shape[0]
-    npad = logits.stride(0) if rows > 1 else logits.shape[1]
+    npad = logits.stride(0)
     key = _varlen_cache_key(
         rows,
         npad,
@@ -4214,7 +4271,6 @@ def _launcher_entry(
         min(max(n_env, 1), npad),
         next_n,
         compress_ratio,
-        torch.cuda.current_device(),
     )
     return ss_host._varlen_cache_for(dtype)[key]
 
@@ -4283,7 +4339,8 @@ def test_selfsampling_topk_varlen_bf16_unpadded_single_row(pattern: str, monkeyp
     logits, kv_lens, lengths = _make_low_varlen_case(
         rows, ncols, top_k, 1, 4, pattern, torch.bfloat16
     )
-    assert logits.shape[1] % 64 != 0
+    logits = logits.flatten().clone().view(1, -1)
+    assert logits.stride(0) % 64 != 0
     indices = torch.full((rows, top_k), -7, dtype=torch.int32, device=_DEV)
     values = torch.full((rows, top_k + 13), 7.0, dtype=torch.float32, device=_DEV)
     ss_host.run_varlen(
@@ -4359,6 +4416,7 @@ def _register_window(name: str, args: tuple, kwargs: dict) -> tuple[str, int] | 
     return build, _device_row_window(blk, vpt, clus)
 
 
+@pytest.mark.usefixtures("hopper_profiles")
 def test_selfsampling_16bit_register_row_window_covers_envelope(monkeypatch) -> None:
     """Every 16-bit register plan the varlen router compiles classifies the whole envelope.
 
@@ -4647,15 +4705,19 @@ def test_selfsampling_topk_varlen_cache_dtype_device_isolation(
         (*shape, 1, profile_sm100): ("device1_sm100",),
         (*shape, 0, profile_sm103): ("device0_sm103",),
     }
-    fp32 = ("fp32_sm100",)
+    fp32 = {
+        (*shape, 0, profile_sm100): ("device0_sm100_fp32",),
+        (*shape, 1, profile_sm100): ("device1_sm100_fp32",),
+    }
     fp16 = {
         (*shape, 0, profile_sm100): ("device0_sm100_fp16",),
         (*shape, 1, profile_sm100): ("device1_sm100_fp16",),
     }
-    monkeypatch.setattr(ss_host, "_VARLEN_CACHE", {(*shape, profile_sm100): fp32})
+    monkeypatch.setattr(ss_host, "_VARLEN_CACHE", fp32)
     monkeypatch.setattr(ss_host, "_VARLEN_CACHE_BF16", launchers)
     monkeypatch.setattr(ss_host, "_VARLEN_CACHE_FP16", fp16)
-    assert ss_host._varlen_launcher(*shape, 148, 100) is fp32
+    for key, launcher in fp32.items():
+        assert ss_host._varlen_launcher(*shape, 148, 100, device_index=key[-2]) is launcher
     for key, launcher in fp16.items():
         assert (
             ss_host._varlen_launcher(*shape, 148, 100, dtype=torch.float16, device_index=key[-2])
@@ -4674,7 +4736,6 @@ def test_selfsampling_topk_varlen_cache_dtype_device_isolation(
             )
             is launcher
         )
-    assert ss_host._varlen_launcher(*shape, 148, 100, dtype=torch.float32) is fp32
 
 
 @pytest.mark.parametrize(
@@ -4701,7 +4762,8 @@ def test_selfsampling_topk_varlen_mixed_dtype_warmup_capture(
     interleaved."""
     for name in ("_VARLEN_CACHE", "_VARLEN_CACHE_BF16", "_VARLEN_CACHE_FP16"):
         monkeypatch.setattr(ss_host, name, {})
-    for name in ("_VARLEN_WARMUP_DONE", "_VARLEN_WARMUP_DONE_BF16", "_VARLEN_WARMUP_DONE_FP16"):
+    monkeypatch.setattr(ss_host, "_VARLEN_WARMUP_DONE", {})
+    for name in ("_VARLEN_WARMUP_DONE_BF16", "_VARLEN_WARMUP_DONE_FP16"):
         monkeypatch.setattr(ss_host, name, set())
 
     generator = torch.Generator(device=_DEV).manual_seed(8173)

@@ -12,7 +12,7 @@ from cuda.bindings import driver as cuda
 
 from tensorrt_llm._torch.kernels.blackwell.top_k import gvr_topk_decode_self_sampling_host as gvr
 
-from .gvr_topk_locality_policy import COSCHEDULED_SM_COUNT, choose_locality
+from .gvr_topk_locality_policy import choose_locality, is_rubin_sm
 
 
 class _CudaError(RuntimeError):
@@ -69,26 +69,53 @@ class _Domain:
     stream: torch.cuda.ExternalStream | None = None
 
 
+def _rows_fit_resources(counts, sm_counts, next_n):
+    """Require SM coverage and ownership balanced to one complete request."""
+    if len(counts) != len(sm_counts) or next_n < 1 or not sm_counts:
+        return False
+    if any(c < 0 or c % next_n for c in counts) or any(s <= 0 for s in sm_counts):
+        return False
+    rows, sms = sum(counts), sum(sm_counts)
+    return (
+        rows >= sms
+        and sum(c > 0 for c in counts) > 1
+        and all(abs(c * sms - rows * s) <= next_n * sms for c, s in zip(counts, sm_counts))
+    )
+
+
 class LocalityDomainExecutor:
     """Own dynamically queried domain green contexts; prepare outside capture.
 
     Grouping bounds cluster scheduling, not total domain SMs. BACKFILL preserves
     budget proportions but does not guarantee physical locality of added SMs.
+
+    With ``row_counts``, admission checks coverage and whole-request balance
+    before creating domain resources. A rejected allocation returns an open,
+    closable executor with ``domains == []``. Check ``domains`` before lending
+    such an executor to ``PreparedRowTopK``. ``next_n`` is the rows per request.
     """
 
     def __init__(
         self,
         device: int = 0,
-        coscheduled_sm_count: int = COSCHEDULED_SM_COUNT,
+        coscheduled_sm_count: int | None = None,
         sm_counts: tuple[int, ...] | None = None,
         *,
         backfill: bool = True,
+        row_counts: tuple[int, ...] | None = None,
+        next_n: int = 1,
     ) -> None:
+        if row_counts is not None:
+            row_counts = tuple(operator.index(c) for c in row_counts)
+            next_n = operator.index(next_n)
+            if next_n < 1:
+                raise ValueError("next_n must be positive")
         self.device = device
         properties = torch.cuda.get_device_properties(device)
         self.sm_version = properties.major * 10 + properties.minor
+        if not is_rubin_sm(self.sm_version):
+            raise ValueError("Locality resources require a supported Rubin SM107 device")
         self.physical_sm_count = properties.multi_processor_count
-        self.coscheduled_sm_count = coscheduled_sm_count
         self.domains: list[_Domain] = []
         self.closed = False
         self.backfill_requested = backfill
@@ -116,6 +143,8 @@ class LocalityDomainExecutor:
                 cuda.cuDeviceGetDevResource(device, cuda.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM),
                 "device SM resource",
             )
+            if coscheduled_sm_count is None:
+                coscheduled_sm_count = int(resource.sm.smCoscheduledAlignment)
             params = []
             for ordinal in range(count):
                 param = cuda.CU_DEV_SM_RESOURCE_GROUP_PARAMS()
@@ -129,9 +158,18 @@ class LocalityDomainExecutor:
             resources, remainder = _check(
                 cuda.cuDevSmResourceSplit(count, resource, 0, params), "split SM resources"
             )
+            # Use the guarantee CUDA returned for every partition. An ungrouped
+            # partition can run a single CTA but cannot promise clustered CTAs.
+            self.coscheduled_sm_count = min(
+                max(1, int(r.sm.smCoscheduledAlignment)) for r in resources
+            )
             if backfill and sm_counts is None and remainder.sm.smCount > 0:
                 resources, remainder = self._try_backfill(resources, remainder, params)
             self.remainder_sms = int(remainder.sm.smCount)
+            if row_counts is not None and not _rows_fit_resources(
+                row_counts, tuple(int(r.sm.smCount) for r in resources), next_n
+            ):
+                return
             try:
                 for ordinal, partition in enumerate(resources):
                     self._add_domain(ordinal, partition)
@@ -179,7 +217,7 @@ class LocalityDomainExecutor:
         if (
             tuple(int(r.sm.smCount) for r in filled) != requested
             or any(int(r.sm.smCoscheduledAlignment) < self.coscheduled_sm_count for r in filled)
-            or sum(requested) + int(rest.sm.smCount) != self.physical_sm_count
+            or sum(requested) + int(rest.sm.smCount) != int(root.sm.smCount)
         ):
             return resources, remainder
         self.backfill_applied = True
@@ -249,26 +287,74 @@ class LocalityDomainExecutor:
         self.close()
 
 
+def _allow_domain_persistent_rows(
+    dtype: torch.dtype, k: int, n: int, rows: int, sms: int, l2_bytes: int
+) -> bool:
+    """Estimate whether off-cache rows can amortize the persistent CTA's selection work."""
+    # FP32 consumes the streamed values directly. The 16-bit path also unpacks
+    # survivors. Budget one wave per consumer's share of the K selected values.
+    waves = 1
+    if dtype != torch.float32:
+        threads = gvr.TALL_WS_CONSUMER_THREADS
+        waves = (k + threads - 1) // threads
+    return (rows - waves * sms) * n * dtype.itemsize >= l2_bytes
+
+
 class _Bound:
-    def __init__(self, x, lengths, output, n, cr, rows, sms, sm, next_n):
-        self.workspace = torch.zeros(gvr.workspace_bytes(), device=x.device, dtype=torch.uint8)
+    def __init__(
+        self,
+        x,
+        lengths,
+        output,
+        n,
+        cr,
+        rows,
+        sms,
+        sm,
+        next_n,
+        *,
+        domain_sms=None,
+        domain_cluster_limit=None,
+        allow_persistent_rows=True,
+    ):
         self.logits, self.lengths, self.output = x, lengths, output
         compile_guard = gvr._COMPILE_LOCK_16BIT if x.dtype != torch.float32 else nullcontext()
+        args = (rows, x.shape[1], output.shape[1], n, next_n, cr, sms, sm)
         with compile_guard, torch.cuda.device(x.device):
+            device_index = x.get_device()
             self.launcher = gvr._varlen_launcher(
-                rows,
-                x.shape[1],
-                output.shape[1],
-                n,
-                next_n,
-                cr,
-                sms,
-                sm,
+                *args,
                 dtype=x.dtype,
-                device_index=x.get_device(),
+                device_index=device_index,
+                domain_persistent_rows=allow_persistent_rows if domain_sms is not None else None,
             )
-        self.ws = gvr.kernel_view(self.workspace)
-        self.cluster_size = getattr(self.launcher, "cluster_size", None)
+            if (
+                not allow_persistent_rows
+                and domain_cluster_limit is not None
+                and self.launcher.cluster_size > domain_cluster_limit
+            ):
+                # A single-CTA persistent launch may fit even when the preferred
+                # regular kernel needs more co-scheduled ranks than this domain owns.
+                self.launcher = gvr._varlen_launcher(
+                    *args, dtype=x.dtype, device_index=device_index
+                )
+        self.cluster_size = self.launcher.cluster_size
+        self.workspace = None
+        if self.launcher.needs_workspace:
+            self.workspace = torch.zeros(gvr.workspace_bytes(), device=x.device, dtype=torch.uint8)
+            self.ws = gvr.kernel_view(self.workspace)
+        else:
+            # Unsplit main keeps the tensor ABI but never touches scratch; other
+            # families either omit this argument or ignore it entirely.
+            self.ws = output.view(-1)
+        if self.launcher[0] == "tallws":
+            self.tallws_args = self.launcher[2]
+            if domain_sms is not None:
+                # Select the kernel for the batch, but size its grid for this green context.
+                _, stride, _, *sampling = self.tallws_args
+                local_rows = x.shape[0]
+                grid = gvr._tallws().grid_of(local_rows, domain_sms)
+                self.tallws_args = (grid, stride, local_rows, *sampling)
 
     def __call__(self):
         lc = self.launcher
@@ -277,6 +363,8 @@ class _Bound:
             lc[1](x, out, lengths, out, lc[2])
         elif lc[0] in ("reg", "clus"):
             lc[1](x, out, lengths, out, *lc[2])
+        elif lc[0] == "tallws":
+            lc[1](x, out, out, self.ws, *self.tallws_args, lengths)
         else:
             lc[1](x, out, out, self.ws, *lc[2], lengths, *lc[3])
 
@@ -361,6 +449,7 @@ class PreparedRowTopK:
     Use CUDA Graph replay for domain performance. Prepare and warm before capture.
     Retain allocations and the executor until the graphs are destroyed. Values and
     lengths may change while the addresses and row ownership stay fixed.
+    Ownership is queried only when the workload passes the cheap locality precheck.
     ``mode`` reports the selected execution path.
     Each request supplies one uncompressed KV length for its ``next_n`` consecutive
     logits rows, as in ``run_varlen``. Domain splits must fall between requests.
@@ -447,21 +536,22 @@ class PreparedRowTopK:
             raise ValueError("Output base must be 16-byte aligned")
         max_seq_len = operator.index(max_seq_len)
         compress_ratio = operator.index(compress_ratio)
-        if compress_ratio not in (1, 4) or max_seq_len < 0:
-            raise ValueError("Invalid uncompressed envelope or compression ratio")
+        if compress_ratio not in (1, 4):
+            raise ValueError("compress_ratio must be 1 or 4")
+        if not 1 <= max_seq_len <= width * compress_ratio:
+            raise ValueError("max_seq_len must be positive and fit the logical scores width")
         max_seq_len = max(max_seq_len // compress_ratio, 1)
-        if k not in (512, 1024, 2048) or width < 1:
-            raise ValueError("Invalid K, compressed envelope, or compression ratio")
-        stride = logits.stride(0) if rows > 1 else width
+        if k not in (512, 1024, 2048):
+            raise ValueError("K must be 512, 1024 or 2048")
+        stride = gvr._decode_pitch(logits)
         if stride < width or stride % (16 // logits.element_size()) or logits.data_ptr() % 16:
             raise ValueError("Logits require a nonoverlapping, vector-aligned row layout")
-        need = logits.storage_offset() + rows * stride
-        if need * logits.element_size() > logits.untyped_storage().nbytes():
-            raise ValueError("Backing storage must cover the padded row layout")
-        max_seq_len = min(max_seq_len, stride)
-        x = logits.as_strided((rows, stride), (stride, 1))
+        x = gvr._decode_view(logits, stride, error_type=ValueError)
+        gvr._check_aliases(indices, (x, kv_lens))
         props = torch.cuda.get_device_properties(self.device)
         sm = props.major * 10 + props.minor
+        if sm not in gvr.SUPPORTED_SM_VERSIONS:
+            raise ValueError("Prepared GVR requires a supported GPU architecture")
         sms = props.multi_processor_count
         self.mode = "tuned"
         self.executor = None
@@ -472,84 +562,81 @@ class PreparedRowTopK:
         counts = None if row_counts is None else tuple(operator.index(c) for c in row_counts)
         if counts is not None and (any(c < 0 for c in counts) or sum(counts) != rows):
             raise ValueError("row_counts must cover logits exactly")
+        # Reject small or unsupported workloads before querying every mapped row.
+        eligible = co_local is True and choose_locality(
+            logits.dtype, k, max_seq_len, rows, None, sm, l2_bytes=props.L2_cache_size
+        )
         verified = None
-        if co_local is True and sm >= 107:
+        if eligible:
             verified = _allocation_rows(x, self.device)
         if verified is not None and counts is not None and counts != verified:
             verified = None
         counts = verified
         self.locality_allocation = verified is not None
-        choice = (
-            choose_locality(logits.dtype, k, max_seq_len, rows, sms, sm)
-            if counts is not None and all(count % next_n == 0 for count in counts)
-            else None
+        candidate = (
+            eligible
+            and counts is not None
+            and sum(count > 0 for count in counts) > 1
+            and all(count % next_n == 0 for count in counts)
         )
-        if choice is not None and counts is not None:
-            mode, budget = choice
-            if executor is None:
-                try:
-                    executor = LocalityDomainExecutor(self.device, budget)
-                except _CudaError as error:
-                    if not (
-                        error.operation == "split SM resources"
-                        and error.status == cuda.CUresult.CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION
-                    ):
-                        raise
-                else:
-                    self.owns_executor = True
-                    self.executor = executor
-        if choice is not None and counts is not None and executor is not None:
-            mode, budget = choice
+        if candidate and executor is None:
+            try:
+                executor = LocalityDomainExecutor(self.device, row_counts=counts, next_n=next_n)
+            except _CudaError as error:
+                if not (
+                    error.operation == "split SM resources"
+                    and error.status == cuda.CUresult.CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION
+                ):
+                    raise
+            else:
+                self.owns_executor = True
+                self.executor = executor
+                candidate = bool(executor.domains)
+        if candidate and executor is not None:
             if executor.closed or executor.device != self.device:
                 raise ValueError("Executor is closed or on another device")
             if len(counts) != len(executor.domains):
                 raise ValueError("row_counts needs one entry for every queried domain")
             self.executor = executor
-            if executor.coscheduled_sm_count == budget:
-                # Row ownership must match the domain resource proportions.
-                total = sum(d.sm_count for d in executor.domains)
-                balanced = all(
-                    abs(c - rows * d.sm_count / total) <= 1
-                    for c, d in zip(counts, executor.domains)
-                )
-                if balanced:
-                    offset = 0
-                    prepared = []
-                    for domain, count in zip(executor.domains, counts):
-                        if count:
-                            plan = None
-                            if logits.dtype == torch.float32:
-                                plan = gvr._route_fp32_varlen(
-                                    rows, max(max_seq_len, k + 1), stride, k, sms, sm
-                                )
-                                if plan["cluster"] > executor.coscheduled_sm_count:
-                                    prepared = []
-                                    break
-                            bound = _Bound(
-                                x[offset : offset + count],
-                                kv_lens[offset // next_n : (offset + count) // next_n],
-                                indices[offset : offset + count],
+            if _rows_fit_resources(counts, tuple(d.sm_count for d in executor.domains), next_n):
+                offset = 0
+                prepared = []
+                # Apportion the device-wide L2 estimate over the assigned SM budgets.
+                assigned_sms = sum(d.sm_count for d in executor.domains)
+                for domain, count in zip(executor.domains, counts):
+                    if count:
+                        bound = _Bound(
+                            x[offset : offset + count],
+                            kv_lens[offset // next_n : (offset + count) // next_n],
+                            indices[offset : offset + count],
+                            max_seq_len,
+                            compress_ratio,
+                            rows,
+                            sms,
+                            sm,
+                            next_n,
+                            domain_sms=domain.sm_count,
+                            domain_cluster_limit=executor.coscheduled_sm_count,
+                            allow_persistent_rows=_allow_domain_persistent_rows(
+                                logits.dtype,
+                                k,
                                 max_seq_len,
-                                compress_ratio,
-                                rows,
-                                sms,
-                                sm,
-                                next_n,
-                            )
-                            if plan is None:
-                                # Check the final cluster size after native dispatch overrides.
-                                if bound.cluster_size is None:
-                                    raise RuntimeError("Native launcher has no cluster metadata")
-                                plan = {"kernel": bound.launcher[0], "cluster": bound.cluster_size}
-                                if plan["cluster"] > executor.coscheduled_sm_count:
-                                    prepared = []
-                                    break
-                            prepared.append((domain, bound, torch.cuda.Event()))
-                            self.plans.append(plan)
-                        offset += count
-                    if prepared:
-                        self.mode = mode
-                        self.parts = prepared
+                                count,
+                                domain.sm_count,
+                                props.L2_cache_size * domain.sm_count // assigned_sms,
+                            ),
+                        )
+                        # The bound launcher carries the final native dispatch metadata.
+                        plan = {"kernel": bound.launcher[0], "cluster": bound.cluster_size}
+                        if plan["cluster"] > executor.coscheduled_sm_count:
+                            prepared = []
+                            break
+                        prepared.append((domain, bound, torch.cuda.Event()))
+                        self.plans.append(plan)
+                    offset += count
+                if prepared:
+                    self.mode = "local_preserve"
+                    self.parts = prepared
         if not self.parts:
             if self.owns_executor and self.executor is not None:
                 self.executor.close()

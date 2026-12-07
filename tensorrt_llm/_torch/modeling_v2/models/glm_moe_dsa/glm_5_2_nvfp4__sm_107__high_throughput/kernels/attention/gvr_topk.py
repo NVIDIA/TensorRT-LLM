@@ -21,9 +21,21 @@ _launchers: dict[tuple[int, int, int, int], tuple] = {}
 
 
 @lru_cache(maxsize=None)
-def _supported_device(device: int) -> bool:
+def _cta_budget(device: int) -> int:
     props = torch.cuda.get_device_properties(device)
-    return (props.major, props.minor, props.multi_processor_count) == (10, 7, 212)
+    return props.multi_processor_count if (props.major, props.minor) == (10, 7) else 0
+
+
+def _grid_ctas(device: int, rows: int, next_n: int) -> int:
+    """Balanced rows share one wave. Fixed splits need all their CTAs in that wave."""
+    shape = (rows, next_n)
+    if shape in _BALANCED_SHAPES:
+        budget = _cta_budget(device)
+        return budget if rows <= budget else 0
+    if shape in _SPLITS:
+        required = rows * _SPLITS[shape]
+        return required if required <= _cta_budget(device) else 0
+    return 0
 
 
 def supports(
@@ -35,9 +47,8 @@ def supports(
 ) -> bool:
     return (
         scores.is_cuda
-        and _supported_device(scores.get_device())
         and scores.ndim == 2
-        and ((scores.shape[0], next_n) in _SPLITS or (scores.shape[0], next_n) in _BALANCED_SHAPES)
+        and _grid_ctas(scores.get_device(), scores.shape[0], next_n) > 0
         and scores.dtype == torch.float32
         and max_seq_len is not None
         and _ENVELOPE <= max_seq_len <= _ENVELOPE + 256
@@ -84,6 +95,9 @@ def run(
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Warm Rubin GVR TopK before CUDA graph capture")
         rows = scores.shape[0]
+        grid = _grid_ctas(scores.get_device(), rows, next_n)
+        if not grid:
+            raise ValueError("Rubin GVR needs a supported row layout that fits in one wave")
         if (rows, next_n) in _BALANCED_SHAPES:
             from .gvr_balanced import get_compiled
 
@@ -91,32 +105,25 @@ def run(
                 (1024, 8, 1, 256, 2, True, False, next_n, 0, 3, (rows + 31) // 32),
                 hf=True,
             )
-            pre = (0, stride, 2048, 8192, 4096, 212, 0, 0, 0, 0, 0)
+            pre = (0, stride, 2048, 8192, 4096, grid, 0, 0, 0, 0, 0)
             tail = (4096, 48, 7168, 0, 0)
-            policy = "balanced, CTAs=212"
+            policy = f"balanced, CTAs={grid}"
         else:
             from tensorrt_llm._torch.kernels.blackwell.top_k.gvr_topk_decode_self_sampling import (
                 get_compiled,
             )
 
             split = _SPLITS[(rows, next_n)]
-            assert rows * split <= 212 and split * 2048 <= 16384
+            assert split * 2048 <= 16384
             fn = get_compiled(
                 (1024, 8, 1, 256, 2, True, False, next_n, 0, split),
                 hint_free=True,
                 fused_k=2048,
             )
-            # Match the shared varlen launcher's tail parameters for this grid.
-            big = rows * split <= 148
+            # These fixed splits use four CTAs per row and a 2,816-element sampling target.
             pre = (0, stride, 2048, 8192, 4096, split, 0, 0, 0, 0, 0)
-            tail = (
-                4096 if big else 2816,
-                32 if split == 2 else 48,
-                6144 if split == 2 else 7168,
-                0 if big else 1,
-                0,
-            )
-            policy = f"R={split}, CTAs={rows * split}"
+            tail = (2816, 48, 7168, 1, 0)
+            policy = f"R={split}, CTAs={grid}"
         launcher = (fn, pre, tail)
         _launchers[key] = launcher
         logger.info(f"Rubin GVR TopK: rows={rows}, next_n={next_n}, {policy}, stride={stride}")

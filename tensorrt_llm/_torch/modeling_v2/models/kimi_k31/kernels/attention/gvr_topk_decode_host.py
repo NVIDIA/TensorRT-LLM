@@ -256,9 +256,7 @@ def route(
             if k == 2048 and sm_version in (100, 103) and n4 <= 1536:
                 return _reg(512, 3, 1, 2 * NB)
             return _reg(1024, 2, 1, 2 * NB)
-        sm103_large_batch_k2048 = (
-            sm_version in (100, 103) and num_sms == 148 and 512 <= b <= 1024 and k == 2048
-        )
+        sm103_large_batch_k2048 = sm_version in (100, 103) and 512 <= b <= 1024 and k == 2048
         if b <= 2 * num_sms or sm103_large_batch_k2048:
             if n4 <= 1536:
                 if sm_version in (100, 103) and k == 2048 and n4 <= 1280 and b > 2 * num_sms:
