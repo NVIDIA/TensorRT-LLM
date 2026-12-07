@@ -9737,10 +9737,8 @@ def _claimed_context_run(manager: KVCacheManagerV2, request: LlmRequest, *, clai
         assert manager.prepare_context(request)
         assert manager._claims == {}
         reused = request.context_current_position
-        request.context_remaining_length = request.prompt_len - reused
         assert manager.resize_context(request, num_tokens=request.context_remaining_length)
         request.context_current_position = request.prompt_len
-        request.context_remaining_length = 0
         _update_context_resources(manager, batch)
         index = manager.index_mapper.get_index(request.py_request_id)
         pages = manager.host_kv_cache_block_offsets[0, index * manager.max_beam_width, 0]

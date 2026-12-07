@@ -869,6 +869,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
             for buffer in self._get_recurrent_buffer_configs(layer_id)
         )
 
+    @override
     def committed_prompt_depth(self, prompt_len: int) -> int:
         """A later prompt reuses a finished prefill up to a recurrent-state snapshot: the
         deepest aligned one its from-end offsets place (``mamba_state_config``); 0 without one (a

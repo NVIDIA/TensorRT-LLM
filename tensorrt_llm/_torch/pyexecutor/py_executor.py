@@ -9242,11 +9242,13 @@ class PyExecutor:
         # next batch's preparation.
         defer_kv_close = self._defer_generation_only_release
         if defer_kv_close:
+            exec_cfg = getattr(self, "_execution_config", None)
             self.kv_cache_manager.enable_deferred_close(
                 True,
-                context_only=self._execution_config.defer_context_only_release,
-                generation_only=self._execution_config.
-                defer_generation_only_release)
+                context_only=(exec_cfg.defer_context_only_release
+                              if exec_cfg is not None else False),
+                generation_only=(exec_cfg.defer_generation_only_release
+                                 if exec_cfg is not None else True))
         helper = self._start_kv_host_helper()
         # Deferred closes the helper has not started by the end of a forward run
         # here instead once this many are queued.
@@ -13510,7 +13512,10 @@ class PyExecutor:
         """Start the KV cache manager's host helper for the overlap loop, or None."""
         if not self._is_kv_manager_v2:
             return None
-        config = self._execution_config
+        config = getattr(self, "_execution_config", None)
+        if config is None:
+            self._kv_host_helper = None
+            return None
         releases = (config.deferred_release_thread
                     and self._defer_generation_only_release)
         claim_ahead = config.context_claim_ahead
