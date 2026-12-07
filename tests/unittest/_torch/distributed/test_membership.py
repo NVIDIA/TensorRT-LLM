@@ -1875,6 +1875,46 @@ def test_transaction_summary_spans_propose_to_commit():
     assert summary.ended_unix_ms - summary.ready_unix_ms == pytest.approx(50.0)
 
 
+def test_replacement_failing_during_its_admission_is_no_admission():
+    """A replacement that disconnects before its admission commits adds nothing, and keeps its cause."""
+    cluster = Cluster()
+    cluster.alive.discard(2)
+    cluster.run(1.0)
+    _join(cluster, 2)
+    cluster.run_until(MembershipState.INSTALL)
+    cluster.alive.discard(2)
+    record = cluster.run(1.0)
+    assert record.state == MembershipState.COMMITTED
+    assert not record.is_active(2)
+    summary = cluster.authority.last_transaction
+    assert (summary.removed_ranks, summary.added_ranks) == ((), ())
+    assert summary.causes == {2: "disconnected"}
+    assert summary.changes == {"failover": 1}
+
+
+def test_survivor_failing_during_an_admission_counts_both_changes():
+    """A survivor that disconnects during an admission makes the transaction a failover too.
+
+    The transaction is detected at the survivor's failure, not at the replacement's readiness.
+    """
+    cluster = Cluster()
+    cluster.alive.discard(2)
+    cluster.run(1.0)
+    _join(cluster, 2)
+    cluster.run_until(MembershipState.INSTALL)
+    cluster.install_reply[1] = Reply.READY  # holds the install
+    cluster.run(1.0)
+    cluster.alive.discard(3)
+    cluster.install_reply[1] = Reply.INSTALLED
+    record = cluster.run(1.0)
+    assert record.state == MembershipState.COMMITTED
+    summary = cluster.authority.last_transaction
+    assert (summary.removed_ranks, summary.added_ranks) == ((3,), (2,))
+    assert summary.causes == {3: "disconnected"}
+    assert summary.changes == {"failover": 2, "admission": 1}
+    assert summary.detected_unix_ms - summary.began_unix_ms >= 1000.0
+
+
 def _interleave(cluster, rng):
     """Apply a random crash, hang, join, readiness or install outcome, and delay random reports."""
     record, r = cluster.authority.record, rng.randrange(1, cluster.authority.world_size)

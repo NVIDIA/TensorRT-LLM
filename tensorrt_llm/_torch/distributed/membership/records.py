@@ -322,15 +322,18 @@ class TransactionSummary(_Message):
     generation: int
     outcome: Literal["COMMITTED", "ABORTED"]
     removed_ranks: tuple[int, ...]
-    # Why each removed rank was removed: "disconnected" (its liveness connection closed) or "hung".
+    # Why each rank that disconnected or hung during the transaction did: "disconnected" (its
+    # liveness connection closed) or "hung". A replacement among them joins neither rank list.
     causes: dict[int, str] = {}
     added_ranks: tuple[int, ...]
-    # When the first removed rank stalled or disconnected, or when the first replacement was ready.
+    # When the first removed rank stalled or disconnected or, if none was removed, when the first
+    # replacement was ready.
     detected_unix_ms: float
     began_unix_ms: float
     ready_unix_ms: Optional[float] = None
     ended_unix_ms: float
-    # Ended transactions per kind (failover, admission or abort), this one included.
+    # Ended changes per kind, this transaction's included: a failover removes ranks and an
+    # admission adds them, so one transaction can be both; an abort ends the deployment.
     changes: dict[str, int] = {}
     # Why the deployment aborted, for an aborted transaction.
     reason: str = ""

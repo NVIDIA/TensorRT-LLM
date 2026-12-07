@@ -176,9 +176,11 @@ class Authority:
         self._failed_in: dict[int, int] = {}
         # Resume epoch of an INSTALL that a newer change replaced before it committed, or 0.
         self._replaced_install_epoch = 0
-        # When the pending change's first failure began, or its first replacement was ready.
+        # The tick that started the pending change: its first failure or its first replacement ready.
         self._detected_s: Optional[float] = None
+        # Each rank that failed during the pending change: why, and since when.
         self._causes: dict[int, str] = {}
+        self._failed_since_s: dict[int, float] = {}
         # Since when the active ranks have waited on a rank that makes no progress, for longer than
         # a report interval.
         self.stalled_since_s: Optional[float] = None
@@ -243,18 +245,22 @@ class Authority:
 
         began_s = self._transaction_began_s
         removed = tuple(_ranks(committed & ~record.active_mask))
+        added = tuple(_ranks(record.active_mask & ~committed))
         if record.state == MembershipState.ABORTED:
-            kind = "abort"
+            kinds = ["abort"]
         else:
-            kind = "failover" if removed else "admission"
-        self._changes[kind] = self._changes.get(kind, 0) + 1
+            kinds = [kind for kind, ranks in (("failover", removed), ("admission", added)) if ranks]
+        for kind in kinds:
+            self._changes[kind] = self._changes.get(kind, 0) + 1
+        failed_s = [self._failed_since_s[r] for r in removed if r in self._failed_since_s]
+        detected_s = min(failed_s) if failed_s else self._detected_s
         self.last_transaction = TransactionSummary(
             generation=record.generation,
             outcome=record.state.name,
             removed_ranks=removed,
-            causes={r: self._causes[r] for r in removed if r in self._causes},
-            added_ranks=tuple(_ranks(record.active_mask & ~committed)),
-            detected_unix_ms=unix_ms(began_s if self._detected_s is None else self._detected_s),
+            causes=dict(self._causes),
+            added_ranks=added,
+            detected_unix_ms=unix_ms(began_s if detected_s is None else detected_s),
             began_unix_ms=unix_ms(began_s),
             ready_unix_ms=unix_ms(self._ready_s),
             ended_unix_ms=now_unix_ms,
@@ -263,6 +269,7 @@ class Authority:
         )
         self._detected_s = None
         self._causes = {}
+        self._failed_since_s = {}
 
     def _decide(
         self,
@@ -427,6 +434,7 @@ class Authority:
         self._hung_since.clear()
         self._detected_s = None
         self._causes = {}
+        self._failed_since_s = {}
         return self._new_record(MembershipState.COMMITTED, everyone)
 
     def _waits_for_replacements_of_same_failure(
@@ -572,6 +580,7 @@ class Authority:
         failed = active_mask & ~connected
         for r in _ranks(failed):
             self._causes.setdefault(r, "disconnected")
+            self._failed_since_s.setdefault(r, now_s)
         self.stalled_since_s = None
         for r in active:
             report = reports.get(r, RankReport())
@@ -607,8 +616,7 @@ class Authority:
                 if now_s - since_s > limit_s:
                     failed |= 1 << r
                     self._causes.setdefault(r, "hung")
-                    if self._detected_s is None or since_s < self._detected_s:
-                        self._detected_s = since_s
+                    self._failed_since_s.setdefault(r, since_s)
                     logger.warning(
                         f"Rank {r} is hung. It made no progress for {now_s - since_s:.1f} s while "
                         "active ranks wait for it. Last reports: "
