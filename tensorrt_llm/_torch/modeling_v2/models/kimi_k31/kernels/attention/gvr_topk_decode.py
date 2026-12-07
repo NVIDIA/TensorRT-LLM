@@ -38,6 +38,7 @@ and clus: per-warp staging segments in program order; SPLIT merge CTA: bitmap / 
 canonicalizer).
 """
 
+import operator
 import sys
 from typing import Any
 
@@ -2347,7 +2348,7 @@ class GvrMainKernel:
         self.bitmap_log_width = (
             bitmap_log_width if (8 * blk << bitmap_log_width) <= self.dyn_bytes else 0
         )
-        self.guard_bitmap_width = guard_bitmap_width and self.bitmap_log_width > 0
+        self.wide_bitmap_rows = guard_bitmap_width and self.bitmap_log_width > 0
         self.lb = self.nbs.bit_length() - 1  # log2(NBS)=8
         # degen B (no prefill window): ``tie_degen_row`` over the blob, minus the output alias at
         # its end.
@@ -2865,7 +2866,7 @@ class GvrMainKernel:
             plim4 = n4 - cutlass.Int32(1)
             if plim4 < cutlass.Int32(0):
                 plim4 = cutlass.Int32(0)
-        elif cutlass.const_expr(self.guard_bitmap_width):
+        elif cutlass.const_expr(self.wide_bitmap_rows):
             # Masked lanes can reuse the last float4 of this SPLIT slice. A padded
             # row may end much farther away. Vector zero is safe for an empty row.
             plim4 = max(Int32(0), c1 - Int32(1))
@@ -5142,7 +5143,7 @@ class GvrMainKernel:
                             BLK,
                             NBS,
                             self.tie_stg_bytes,
-                            2 if self.guard_bitmap_width else TIE_VU,
+                            2 if self.wide_bitmap_rows else TIE_VU,
                             True,
                         )
                     if tie_done == Int32(0):
@@ -5405,7 +5406,8 @@ class GvrMainKernel:
                         ):  # bitmap + prefix table
                             if lbm_W <= cutlass.Int32(8):
                                 lbm_use = cutlass.Int32(1)
-                                if cutlass.const_expr(self.guard_bitmap_width):
+                                # A replay can use more of the physical row than the capture envelope.
+                                if cutlass.const_expr(self.bitmap_log_width):
                                     lbm_use = cutlass.Int32(
                                         n <= cutlass.Int32((32 * self.blk) << self.bitmap_log_width)
                                     )
@@ -5668,6 +5670,11 @@ class GvrMainKernel:
         )
 
 
+GvrMainKernel.kern.set_name_prefix(
+    GvrMainKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 # ---------------------------------------------------------------------------
 # compile cache + torch-facing entry
 # ---------------------------------------------------------------------------
@@ -5688,11 +5695,17 @@ def get_compiled(
     (the TSHG slot is ignored: the TSH machinery is compiled in whenever SPLIT
     and gated per row at runtime).
 
-    A fitting decode envelope can fix the bitmap width. Other builds choose the
-    bitmap at runtime when the row fits it (decode rows under a
-    1M envelope: 1.3-1.7 us faster up to 262k scores per row, +0.1 us above;
-    the same bits, both emits are ascending). A remap launch takes the EARLY
-    RELEASE build when ``enable_early_release`` is on at the call."""
+    A log width of 0 selects the bitmap at runtime. Fixed log widths of 2 and 3
+    check each live row before use. ``guard_bitmap_width`` selects the prefetch
+    and tie-scan settings for envelopes wider than the fixed bitmap. Under a
+    1M envelope the bitmap saves 1.3-1.7 us up to 262k scores per row and
+    costs 0.1 us above that range. Both emitters return the same ascending
+    indices. A remap launch takes the EARLY RELEASE build when
+    ``enable_early_release`` is on at the call."""
+
+    bitmap_log_width = operator.index(bitmap_log_width)
+    if bitmap_log_width not in (0, 2, 3):
+        raise ValueError(f"bitmap_log_width must be 0, 2, or 3, got {bitmap_log_width}")
 
     def dispatch(*args):
         return _get_compiled_main(

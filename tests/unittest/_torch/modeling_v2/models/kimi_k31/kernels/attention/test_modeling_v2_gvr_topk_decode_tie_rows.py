@@ -42,21 +42,21 @@ def _fill(row: torch.Tensor, n: int, pattern: str, k: int, gen: torch.Generator)
         pos = torch.randperm(n - 1, generator=gen, device="cuda")[: 2 * k - 1] + 1
         row[pos] = 1.0
         row[pos[::4]] = 2.0
-        row[-1] = 3.0
+        row[n - 1] = 3.0
 
 
 @pytest.mark.parametrize("pattern", ["equal", "zero_prefix", "few_above", "scattered_high"])
 @pytest.mark.parametrize(
-    "kv,next_n,cr,k",
+    "kv,next_n,cr,k,single_cta",
     [
-        ([180000] * 8, 5, 1, 2048),  # one CTA per row
-        ([180000], 5, 1, 2048),  # SPLIT: the last CTA runs the whole-row path
-        ([1048512] * 16, 2, 4, 512),  # four-CTA cooperative tie path
-        ([1048512] * 32, 2, 4, 1024),  # 2-CTA clusters
+        ([180000] * 10, 5, 1, 2048, True),  # one CTA per row
+        ([180000], 5, 1, 2048, False),  # SPLIT: the last CTA runs the whole-row path
+        ([1048512] * 16, 2, 4, 512, None),  # four-CTA cooperative tie path
+        ([1048512] * 32, 2, 4, 1024, None),  # 2-CTA clusters
     ],
-    ids=["k2048_rows40", "k2048_split", "k512_clus4", "k1024_clus2"],
+    ids=["k2048_rows50", "k2048_split", "k512_clus4", "k1024_clus2"],
 )
-def test_tie_heavy_rows(kv, next_n, cr, k, pattern):
+def test_tie_heavy_rows(kv, next_n, cr, k, single_cta, pattern):
     rows = len(kv) * next_n
     n_r = [(kv[r // next_n] - next_n + r % next_n + 1) // cr for r in range(rows)]
     max_seq_len = max(kv)
@@ -72,6 +72,13 @@ def test_tie_heavy_rows(kv, next_n, cr, k, pattern):
         gvr.run_varlen(logits, kv_lens, indices, max_seq_len, next_n=next_n, compress_ratio=cr)
         out.append(indices)
     torch.cuda.synchronize()
+    if single_cta is not None:
+        profile = gvr._device_profile_key(logits.get_device())
+        key = (rows, npad, k, max_seq_len // cr, next_n, cr, profile)
+        launcher = gvr._VARLEN_CACHE[key]
+        assert launcher[0] == "main"
+        ctas_per_row = launcher[2][5]  # R in the main kernel's launch arguments.
+        assert (ctas_per_row == 1) == single_cta
     assert torch.equal(out[0], out[1]), "the second launch changed the output"
     for r in range(rows):
         n = n_r[r]
@@ -94,13 +101,32 @@ def test_tie_probe_above_kth():
     assert torch.equal(out.sort(dim=1).values, expected.expand_as(out))
 
 
-def test_split_bitmap_replay_and_remap():
+def test_split_bitmap_compile_width():
+    get_compiled = gvr._device().get_compiled
+    tpl = (1024, 4, 1, 256, 2, True, False, 1, 0, 2)
+    for width in (-1, 1, 4):
+        with pytest.raises(ValueError, match="bitmap_log_width"):
+            get_compiled(tpl, fused_k=2048, bitmap_log_width=width)
+    for width in (0, 2, 3):
+        assert callable(get_compiled(tpl, fused_k=2048, bitmap_log_width=width))
+
+
+@pytest.mark.parametrize(
+    "envelope,max_live",
+    [(131087, 131087), (262145, 262145), (262144, 262145)],
+    ids=["mixed_scores", "bitmap_boundary", "padded_replay"],
+)
+def test_split_bitmap_replay_and_remap(envelope, max_live):
     """The envelope fixes the bitmap width while device row lengths vary on replay."""
-    k, envelope, width = 2048, 131087, 131136
+    k = 2048
+    width = (max_live + 63) // 64 * 64
     logits = torch.zeros((1, width), device="cuda")
-    logits[:, 7::47] = 1
-    logits[:, envelope - 15 : envelope] = 3
-    logits[:, envelope:] = float("inf")
+    if max_live == 262145:
+        logits[:, max_live - 1] = 1  # Only the longer row includes this winner.
+    else:
+        logits[:, 7::47] = 1
+        logits[:, envelope - 15 : envelope] = 3
+    logits[:, max_live:] = float("inf")
     lens = torch.tensor([envelope], dtype=torch.int32, device="cuda")
     local = torch.empty((1, k), dtype=torch.int32, device="cuda")
     pool = torch.empty_like(local)
@@ -116,8 +142,10 @@ def test_split_bitmap_replay_and_remap():
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         run()
-    for n in (envelope, 32783, k + 3, k - 1):
+    for n in (max_live - 1, max_live, 32783, k + 3, k - 1):
         lens.fill_(n)
+        local.fill_(-7)
+        pool.fill_(-7)
         graph.replay()
         count = min(k, n)
         ids = torch.argsort(logits[0, :n], descending=True, stable=True)[:count].sort().values
