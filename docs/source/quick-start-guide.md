@@ -20,7 +20,9 @@ trtllm-serve "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
 ```
 
 If the model is not already in the Hugging Face cache, it will be downloaded
-before generation. To perform the download in a CPU-only job, run:
+before generation. This example uses TinyLlama, a small model; pre-downloading
+is more useful for large models, whose downloads take longer. To perform the
+download in a CPU-only job, run:
 
 ```bash
 hf download TinyLlama/TinyLlama-1.1B-Chat-v1.0 --revision main
