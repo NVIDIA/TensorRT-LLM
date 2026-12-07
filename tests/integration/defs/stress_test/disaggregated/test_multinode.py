@@ -94,19 +94,15 @@ class _Workload:
 @dataclass(frozen=True)
 class _AccuracyConfig:
     model_name: str
-    concurrency: int = 512
     request_count: int = 1319
     max_retries: int = 3
-    max_gen_toks: int = 256
-    max_length: int = 4096
     quant_algo: str | None = None
     scores_filter: str | None = None
     min_acceptance_length: float | None = None
 
     def __post_init__(self) -> None:
-        for name in ("concurrency", "request_count", "max_gen_toks", "max_length"):
-            if type(getattr(self, name)) is not int or getattr(self, name) <= 0:
-                raise ValueError(f"Accuracy {name} must be a positive integer")
+        if type(self.request_count) is not int or self.request_count <= 0:
+            raise ValueError("Accuracy request_count must be a positive integer")
         if type(self.max_retries) is not int or self.max_retries < 0:
             raise ValueError("Accuracy max_retries must be a nonnegative integer")
 
@@ -327,6 +323,7 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
     from tensorrt_llm.tokenizer import load_custom_tokenizer, load_hf_tokenizer
 
     config = cluster.config.accuracy
+    workload = cluster.config.stress
     worker = _worker_config(cluster.config, generation=True)
     custom_tokenizer = worker.get("custom_tokenizer")
     tokenizer = (
@@ -350,8 +347,8 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
     ):
         monkeypatch.setenv("INTEGRATION_TEST", "0")
         monkeypatch.delenv("TRTLLM_ACCURACY_NO_REFERENCE", raising=False)
-        monkeypatch.setenv("TLLM_EVAL_MAX_IN_FLIGHT", str(config.concurrency))
-        pool = ThreadPoolExecutor(max_workers=config.concurrency)
+        monkeypatch.setenv("TLLM_EVAL_MAX_IN_FLIGHT", str(workload.concurrency))
+        pool = ThreadPoolExecutor(max_workers=workload.concurrency)
         generation_stats: list[tuple[int, int]] = []
         submitted = 0
 
@@ -370,17 +367,21 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
                 stop=sampling_params.stop,
                 n=1,
                 stream=False,
-                extra_body={"add_special_tokens": sampling_params.add_special_tokens},
+                extra_body={
+                    "add_special_tokens": sampling_params.add_special_tokens,
+                    "truncate_prompt_tokens": workload.input_len_mean,
+                },
                 timeout=max(0.001, remaining - 10) / (config.max_retries + 1),
             )
             assert len(response.choices) == 1
             choice = response.choices[0]
             assert choice.finish_reason in ("stop", "length"), choice
             assert response.usage is not None
-            assert response.usage.prompt_tokens == len(
+            prompt_tokens = len(
                 tokenizer.encode(prompt, add_special_tokens=sampling_params.add_special_tokens)
             )
-            assert 0 < response.usage.completion_tokens <= config.max_gen_toks
+            assert response.usage.prompt_tokens == min(prompt_tokens, workload.input_len_mean)
+            assert 0 < response.usage.completion_tokens <= workload.output_len_mean
             if config.min_acceptance_length is not None:
                 stats = getattr(choice, "speculative_decoding", None)
                 if stats is not None:
@@ -411,18 +412,26 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
         try:
             task = GSM8K(config.model_name)
             task.NUM_SAMPLES = config.request_count
-            task.MAX_OUTPUT_LEN = config.max_gen_toks
-            task.MAX_INPUT_LEN = config.max_length
+            task.MAX_OUTPUT_LEN = workload.output_len_mean
+            task.MAX_INPUT_LEN = workload.input_len_mean
             task.EVALUATE_KWARGS = {**task.EVALUATE_KWARGS, "scores_filter": config.scores_filter}
             evaluator = task.create_evaluator(
                 config.request_count,
                 dict(num_fewshot=5, log_samples=True, output_path=str(cluster.artifacts / "gsm8k")),
             )
+            gsm8k_task = evaluator.task_dict["gsm8k"]
+            gsm8k_task.set_config(
+                key="generation_kwargs",
+                value={
+                    **gsm8k_task.config.generation_kwargs,
+                    "max_gen_toks": workload.output_len_mean,
+                },
+            )
             score = task.evaluate(
                 SimpleNamespace(args=args, tokenizer=tokenizer, generate_async=generate_async),
                 sampling_params=SamplingParams(
-                    max_tokens=config.max_gen_toks,
-                    truncate_prompt_tokens=config.max_length,
+                    max_tokens=workload.output_len_mean,
+                    truncate_prompt_tokens=workload.input_len_mean,
                     temperature=0,
                 ),
                 prepared_evaluator=evaluator,
@@ -430,7 +439,14 @@ def _check_accuracy(cluster: _Cluster, server_url: str) -> None:
             assert submitted == config.request_count, (submitted, config.request_count)
             if time.monotonic() >= deadline:
                 raise TimeoutError("GSM8K evaluation exceeded its configured timeout")
-            summary = dict(score=score, request_count=submitted, concurrency=config.concurrency)
+            summary = dict(
+                score=score,
+                request_count=submitted,
+                concurrency=workload.concurrency,
+                batch_size=worker["max_batch_size"],
+                max_input_tokens=workload.input_len_mean,
+                max_output_tokens=workload.output_len_mean,
+            )
             if config.min_acceptance_length is not None:
                 assert generation_stats, "Missing speculative decoding counters"
                 acceptance_length = sum(tokens for tokens, _ in generation_stats) / sum(
