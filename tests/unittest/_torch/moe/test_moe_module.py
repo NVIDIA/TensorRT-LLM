@@ -1799,6 +1799,9 @@ def test_w4a8_reference_sm89_rounding(
 @pytest.mark.parametrize(
     "dtype,gate_scale,up_scale,input_scale,pre_quant_scale,expected_fused,expected_separate",
     [
+        # BF16 unit guards early SwiGLU narrowing; combined guards separately rounded scales.
+        # BF16 separate guards backbone-rounded reciprocal multiplication. FP16 rows are
+        # dtype/shape controls, not division-versus-reciprocal rounding counterexamples.
         pytest.param(torch.bfloat16, 0.4375, 0.125, 1.0, 1.0, 0.03515625, 0.03125, id="bf16-unit"),
         pytest.param(
             torch.float16, 0.4375, 0.125, 1.0, 1.0, 0.03515625, 0.03515625, id="fp16-unit"

@@ -3638,8 +3638,9 @@ class W4A8_AWQ_LinearMethod(LinearMethodBase):
                     assert weight_scale_2 == w["weight_scale_2"][
                         ...], "The weight_scale_2 should be same for all the weights"
 
+        weight_scale_2 = weight_scale_2.float()
         # Compute scaling factor and alpha required by GEMM kernels (rescale the gemm output in fp8)
-        alpha = (input_scale.float() * weight_scale_2.float())
+        alpha = (input_scale.float() * weight_scale_2)
 
         return input_scale, weight_scale, alpha, weight_scale_2
 
