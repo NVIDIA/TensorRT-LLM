@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fused CSA2 sparse decode: kernel contract, CUDA graph replay and module generation routing."""
 
+import math
+
 import pytest
 import torch
 
@@ -832,3 +834,164 @@ def test_ratio2_group_large_decode_on_gen_fmha(monkeypatch, large_decode_cache):
         for layer_idx, (expected, actual) in enumerate(zip(eager, replayed)):
             assert torch.equal(actual, expected), layer_idx
     torch.cuda.synchronize()
+
+
+def _sm103_exact_inputs(tokens: int, max_keys: int, seed: int):
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    bank_rows = max_keys + 64
+    q_fp8 = (torch.randn(tokens, HEADS, DIM, device="cuda", generator=gen) * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    bank = (torch.randn(bank_rows, DIM, device="cuda", generator=gen) * 0.5).to(torch.float8_e4m3fn)
+    bank[0].zero_()
+    spike = bank_rows - 17
+    bank[spike] = (q_fp8[0, 0].float() * 4.0).clamp(-448, 448).to(torch.float8_e4m3fn)
+    idx = torch.randint(
+        1, bank_rows - 32, (tokens, max_keys), device="cuda", generator=gen, dtype=torch.int32
+    )
+    idx[:, -3] = spike
+    lens = torch.full((tokens,), max_keys, device="cuda", dtype=torch.int32)
+    lens[1] = max(1, max_keys // 3)
+    bmm1 = torch.tensor([SCALE, SCALE * 1.4426950408889634], device="cuda", dtype=torch.float32)
+    bmm2 = torch.ones(1, device="cuda", dtype=torch.float32)
+    sinks = torch.randn(HEADS, device="cuda", generator=gen, dtype=torch.float32)
+    return bank, q_fp8, idx, lens, bmm1, bmm2, sinks
+
+
+def _snr_db(actual: torch.Tensor, ref: torch.Tensor) -> float:
+    diff = (actual.float() - ref.float()).pow(2).sum().item()
+    sig = ref.float().pow(2).sum().item()
+    return float("inf") if diff == 0.0 else 10.0 * math.log10(sig / diff)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not gen_fmha.gen_fmha_device_supported(torch.cuda.current_device()),
+    reason="SM103 exact-softmax Sparse MLA engine required",
+)
+@pytest.mark.parametrize("max_keys", [128, 2048], ids=["swa128", "full2048"])
+@torch.inference_mode()
+def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(max_keys):
+    """Spiky logits verify exact FP32 softmax (SNR > 100 dB), FP8/MXFP8 epilogues, and CUDA Graph replay."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.projection import inverse_rope_mxfp8
+
+    assert torch.ops.trtllm.csa2_sparse_gen_fmha_supported()
+    tokens = 64
+    bank, q, idx, lens, bmm1, bmm2, sinks = _sm103_exact_inputs(tokens, max_keys, 103 + max_keys)
+    q_ref, unit = q.to(torch.bfloat16), torch.ones(1, device="cuda", dtype=torch.float32)
+    pos = torch.arange(tokens, device="cuda", dtype=torch.int32)
+    ang = pos.float()[:, None] / (
+        10000.0 ** (torch.arange(0, 64, 2, device="cuda", dtype=torch.float32) / 64.0)
+    )
+    cs = torch.cat((ang.cos(), ang.sin()), dim=1).contiguous()
+    ctx_op, gen_op = torch.ops.trtllm.csa2_sparse_context, torch.ops.trtllm.csa2_sparse_gen_fmha
+
+    ref = torch.empty(tokens, HEADS, DIM, device="cuda", dtype=torch.bfloat16)
+    ctx_out, dec_out = torch.empty_like(ref), torch.empty_like(ref)
+    ctx_op(bank, q_ref, unit, idx, lens, bmm1, bmm2, sinks, ref)
+    ctx_op(bank, q, None, idx, lens, bmm1, bmm2, sinks, ctx_out)
+    gen_op(bank, q, idx, lens, bmm1, bmm2, sinks, dec_out)
+
+    ref_fp8 = torch.empty((8, tokens, 4096), device="cuda", dtype=torch.float8_e4m3fn)
+    ref_s = torch.full((8, 32, (tokens + 3) // 4 * 4), -1.0, device="cuda", dtype=torch.float32)
+    ctx_fp8, ctx_s = torch.empty_like(ref_fp8), torch.full_like(ref_s, -1.0)
+    ctx_op(bank, q_ref, unit, idx, lens, bmm1, bmm2, sinks, ref_fp8, ref_s, pos, cs)
+    ctx_op(bank, q, None, idx, lens, bmm1, bmm2, sinks, ctx_fp8, ctx_s, pos, cs)
+
+    mx_out = torch.empty_like(ref_fp8)
+    mx_s = torch.full(
+        (8 * ((tokens + 127) // 128) * 128 * 128,), 0xFF, device="cuda", dtype=torch.uint8
+    )
+    dec_lens = lens.clone()
+    dec_lens[-1] = 0
+    dec_zero = torch.full_like(ref, 7.0)
+    gen_op(bank, q, idx, dec_lens, bmm1, bmm2, sinks, dec_zero)
+    gen_op(bank, q, idx, dec_lens, bmm1, bmm2, sinks, mx_out, mx_s, pos, cs, True)
+    torch.cuda.synchronize()
+
+    assert _snr_db(ctx_out, ref) > 100.0 and _snr_db(dec_out, ref) > 100.0
+    assert torch.equal(ctx_s, ref_s)
+    ctx_deq = (
+        ctx_fp8.float().view(8, tokens, 32, 128) * ctx_s[:, :, :tokens].transpose(1, 2)[..., None]
+    )
+    ref_deq = (
+        ref_fp8.float().view(8, tokens, 32, 128) * ref_s[:, :, :tokens].transpose(1, 2)[..., None]
+    )
+    assert _snr_db(ctx_deq, ref_deq) > 100.0
+
+    assert (dec_zero[-1] == 0).all()
+    exp_fp8, exp_sf = inverse_rope_mxfp8(dec_zero.flatten(1), pos, cs, 8)
+    assert torch.equal(mx_out[:, :-1].view(torch.uint8), exp_fp8[:, :-1].view(torch.uint8))
+    assert (mx_out[:, -1].view(torch.uint8) == 0).all() and torch.equal(mx_s, exp_sf)
+
+    cg_fp8, cg_s = torch.empty_like(ctx_fp8), torch.empty_like(ctx_s)
+    cg_dec, cg_mx, cg_mx_s = (
+        torch.empty_like(dec_out),
+        torch.empty_like(mx_out),
+        torch.empty_like(mx_s),
+    )
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ctx_op(bank, q, None, idx, lens, bmm1, bmm2, sinks, cg_fp8, cg_s, pos, cs)
+        gen_op(bank, q, idx, lens, bmm1, bmm2, sinks, cg_dec)
+        gen_op(bank, q, idx, dec_lens, bmm1, bmm2, sinks, cg_mx, cg_mx_s, pos, cs, True)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(cg_fp8.view(torch.uint8), ctx_fp8.view(torch.uint8)) and torch.equal(
+        cg_s, ctx_s
+    )
+    assert torch.equal(cg_dec.view(torch.int16), dec_out.view(torch.int16))
+    assert torch.equal(cg_mx.view(torch.uint8), mx_out.view(torch.uint8)) and torch.equal(
+        cg_mx_s, mx_s
+    )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not gen_fmha.gen_fmha_device_supported(torch.cuda.current_device()),
+    reason="SM103 exact-softmax Sparse MLA engine required",
+)
+@torch.inference_mode()
+def test_sm103_gen_fmha_dynamic_counter_reset_and_all_empty():
+    """Dynamic launches (>= 1536 tokens) self-reset work counters and handle all-empty batches."""
+    tokens = 1600
+    bank, q, idx, lens, bmm1, bmm2, sinks = _sm103_exact_inputs(tokens, 640, 707)
+    lens[::5] = 0
+    out1 = torch.full((tokens, HEADS, DIM), 3.0, device="cuda", dtype=torch.bfloat16)
+    out2, out_empty = torch.full_like(out1, 5.0), torch.full_like(out1, 9.0)
+    gen_op = torch.ops.trtllm.csa2_sparse_gen_fmha
+    gen_op(bank, q, idx, lens, bmm1, bmm2, sinks, out1)
+    gen_op(bank, q, idx, lens, bmm1, bmm2, sinks, out2)
+    gen_op(bank, q, idx, torch.zeros_like(lens), bmm1, bmm2, sinks, out_empty)
+    torch.cuda.synchronize()
+    assert torch.equal(out1.view(torch.int16), out2.view(torch.int16))
+    assert (out1[::5] == 0).all() and (out_empty == 0).all()
+
+
+@torch.inference_mode()
+def test_sm103_gen_fmha_non_sm103_fail_closed(monkeypatch):
+    """Non-SM103 devices fail closed in both the Python dispatch helper and the C++ op."""
+    dev = torch.cuda.current_device()
+    if torch.cuda.get_device_capability(dev) != (10, 3):
+        assert not torch.ops.trtllm.csa2_sparse_gen_fmha_supported()
+        assert not gen_fmha._gen_fmha_sm103_op_supported(dev)
+        with pytest.raises(RuntimeError, match="SM103"):
+            torch.ops.trtllm.csa2_sparse_gen_fmha(
+                torch.zeros((128, DIM), device="cuda", dtype=torch.float8_e4m3fn),
+                torch.zeros((4, HEADS, DIM), device="cuda", dtype=torch.float8_e4m3fn),
+                torch.zeros((4, 128), device="cuda", dtype=torch.int32),
+                torch.ones((4,), device="cuda", dtype=torch.int32),
+                torch.ones((2,), device="cuda", dtype=torch.float32),
+                torch.ones((1,), device="cuda", dtype=torch.float32),
+                None,
+                torch.empty((4, HEADS, DIM), device="cuda", dtype=torch.bfloat16),
+            )
+    gen_fmha.gen_fmha_device_supported.cache_clear()
+    gen_fmha._gen_fmha_sm103_op_supported.cache_clear()
+    try:
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args, **_kw: (10, 0))
+        assert not gen_fmha.gen_fmha_device_supported(dev)
+        assert not gen_fmha._gen_fmha_sm103_op_supported(dev)
+    finally:
+        gen_fmha.gen_fmha_device_supported.cache_clear()
+        gen_fmha._gen_fmha_sm103_op_supported.cache_clear()

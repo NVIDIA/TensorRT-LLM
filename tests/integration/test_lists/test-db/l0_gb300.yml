@@ -63,6 +63,9 @@ l0_gb300:
   - unittest/_torch/attention/sparse/csa2/test_module.py::test_native_chunked_compression
   - unittest/_torch/attention/sparse/csa2/test_cache_manager.py::test_prefix_reuse_preserves_combined_records
   - unittest/_torch/attention/sparse/csa2/test_cache_manager.py::test_partial_page_copy_on_write_and_state
+  - unittest/_torch/attention/sparse/csa2/test_fused_decode.py::test_sm103_exact_softmax_spiky_snr_and_cuda_graph
+  - unittest/_torch/attention/sparse/csa2/test_fused_decode.py::test_sm103_gen_fmha_dynamic_counter_reset_and_all_empty
+  - unittest/_torch/attention/sparse/csa2/test_fused_decode.py::test_sm103_gen_fmha_non_sm103_fail_closed
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8_Flash_Next::test_fp8_adp4_mtp3_trtllm_ple_offload
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8_Flash_Next::test_nvfp4_adp4_mtp3_trtllm
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8_Flash_Next::test_nvfp4_adp4_megamoe_cutedsl_ple_offload

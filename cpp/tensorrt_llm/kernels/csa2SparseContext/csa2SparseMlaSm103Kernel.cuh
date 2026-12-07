@@ -1,0 +1,1472 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// SM103 (Blackwell Ultra, sm_103a) exact-softmax Sparse MLA engine for CSA2 context and decode.
+// Strictly exact FP32 online softmax (kPScale=448.0, ex2.approx.ftz.f32, minNaN clamp, tcgen05.ld.red):
+//   - csa2Sm103HalfRingKernel<kOutputMode, kDynamic12w>: 6x32 KiB half-slot SMEM ring for decode gen_fmha
+//     (maxKeys > 128; 12w dynamic PACE=1 @ 768t or 10w static PACE=2 @ 640t; BF16 / grouped MXFP8).
+//   - csa2Sm103Swa2EpiKernel<kOutputMode, kZeroOnEmpty>: static 2-epilogue-WG SWA-128 kernel (512t) for
+//     maxKeys <= 128 (context FP8-128 & decode BF16/MXFP8).
+// Dynamic work counters are reset by the last exiting CTA for allocation-free CUDA-graph safety.
+
+#pragma once
+
+#include "tensorrt_llm/kernels/csa2SparseContext/csa2SparseContext.h"
+#include "tensorrt_llm/kernels/csa2SparseContext/csa2SparseContextKernel.cuh"
+
+#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH_FEAT_SM103_ALL) || (defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH_SPECIFIC__ == 1030)
+#define CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED 1
+#endif
+#endif
+
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels::csa2SparseContext
+{
+
+namespace sm103Detail
+{
+
+using namespace detail;
+
+constexpr int kNumHalfSlots = 6;
+constexpr int kHalfSlotBytes = 32768;
+constexpr int kTokQueue = 16;
+constexpr int kPace12w = 1;
+constexpr int kPace10w = 2;
+constexpr uint64_t kL2EvictFirst = 0x12F0000000000000ULL;
+
+// Per-device work-stealing [0] and completion [1] counters; zero at load and reset by the last exiting CTA.
+__device__ int32_t csa2Sm103WorkCounters[2];
+
+struct SharedStorageHalfRing
+{
+    uint8_t half[kNumHalfSlots][kHalfSlotBytes]; // 192 KiB (6 x 32 KiB)
+    uint8_t p[2][kPBytes];                       // 16 KiB
+    float rowMax[2][128], alpha[2][64], rowSum[2][128], rowMaxFinal[2][64];
+    int32_t tokId[kTokQueue], tokKeys[kTokQueue];
+    uint64_t tokFull[kTokQueue], tokEmpty[kTokQueue], prodReq[kTokQueue];
+    uint64_t halfFull[kNumHalfSlots][2], halfEmpty[kNumHalfSlots];
+    uint64_t sFull[2], sEmpty[2], pFull[2], pEmpty[2], alphaFull[2], alphaEmpty[2];
+    uint64_t oReady[2][2], pvDone[2][2], oEmpty[2], statsFull[2], statsEmpty[2];
+    uint32_t tmemBase;
+};
+
+struct SharedStorageSwaStat
+{
+    uint8_t slot[kNumSlots][kSlotBytes]; // 192 KiB (3 x 64 KiB)
+    uint8_t p[2][kPBytes];               // 16 KiB
+    float rowMax[2][128], rowSum[2][128], rowMaxFinal[2][64];
+    uint64_t slotFull[kNumSlots][4], slotEmpty[kNumSlots];
+    uint64_t sFull[2], sEmpty[2], pFull[2], pEmpty[2];
+    uint64_t pvDone[2][2], oEmpty[2][2], statsFull[2], statsEmpty[2];
+    uint32_t tmemBase;
+};
+
+constexpr size_t kSmemBytesHalfRing = sizeof(SharedStorageHalfRing) + 1024;
+constexpr size_t kSmemBytesSwaStat = sizeof(SharedStorageSwaStat) + 1024;
+
+#if defined(CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED)
+
+__device__ __forceinline__ void pdlWait()
+{
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+}
+
+__device__ __forceinline__ void pdlLaunchDependents()
+{
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+}
+
+__device__ __forceinline__ float fmax3f(float a, float b, float c)
+{
+    float r;
+    asm("max.f32 %0, %1, %2, %3;" : "=f"(r) : "f"(a), "f"(b), "f"(c));
+    return r;
+}
+
+__device__ __forceinline__ float2 mulFtzF32x2(float2 a, float2 b)
+{
+    float2 c;
+    asm("mul.ftz.f32x2 %0, %1, %2;"
+        : "=l"(reinterpret_cast<uint64_t&>(c))
+        : "l"(reinterpret_cast<uint64_t const&>(a)), "l"(reinterpret_cast<uint64_t const&>(b)));
+    return c;
+}
+
+#define CSA2_SM103_TMEM_LD_RED32(OP_SUFFIX, ADDR, V_PTR, OUT_MAX)                                                      \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        uint32_t* r = reinterpret_cast<uint32_t*>(V_PTR);                                                              \
+        asm volatile("tcgen05.ld.red.sync.aligned.32x32b.x32." OP_SUFFIX                                               \
+                     " {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"                                        \
+                     "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, [%33];"                   \
+                     : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]), \
+                     "=r"(r[8]), "=r"(r[9]), "=r"(r[10]), "=r"(r[11]), "=r"(r[12]), "=r"(r[13]), "=r"(r[14]),          \
+                     "=r"(r[15]), "=r"(r[16]), "=r"(r[17]), "=r"(r[18]), "=r"(r[19]), "=r"(r[20]), "=r"(r[21]),        \
+                     "=r"(r[22]), "=r"(r[23]), "=r"(r[24]), "=r"(r[25]), "=r"(r[26]), "=r"(r[27]), "=r"(r[28]),        \
+                     "=r"(r[29]), "=r"(r[30]), "=r"(r[31]), "=f"(OUT_MAX)                                              \
+                     : "r"(ADDR));                                                                                     \
+    } while (false)
+
+__device__ __forceinline__ float tmemLoadRed32Max(uint32_t address, float* v)
+{
+    float m;
+    CSA2_SM103_TMEM_LD_RED32("f32.max", address, v, m);
+    return m;
+}
+
+__device__ __forceinline__ void tmemLoadRed32MaxAbs(uint32_t address, float* v, float& maxAbs)
+{
+    CSA2_SM103_TMEM_LD_RED32("max.abs.f32", address, v, maxAbs);
+}
+
+#undef CSA2_SM103_TMEM_LD_RED32
+
+__device__ __forceinline__ void tmaLoad3dHint(
+    CUtensorMap const* map, uint64_t* bar, void* dst, int c0, int c1, int c2, uint64_t hint)
+{
+    asm volatile(
+        "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1, {%2, "
+        "%3, %4}], [%5], %6;" ::"r"(smemAddress(dst)),
+        "l"(map), "r"(c0), "r"(c1), "r"(c2), "r"(smemAddress(bar)), "l"(hint)
+        : "memory");
+}
+
+template <typename SmemT>
+__device__ __forceinline__ void initCommonMbars(SmemT& sm)
+{
+    for (int i = 0; i < 2; ++i)
+    {
+        mbarInit(&sm.sFull[i], 1);
+        mbarInit(&sm.sEmpty[i], 128);
+        mbarInit(&sm.pFull[i], 128);
+        mbarInit(&sm.pEmpty[i], 1);
+        mbarInit(&sm.pvDone[i][0], 1);
+        mbarInit(&sm.pvDone[i][1], 1);
+        mbarInit(&sm.statsFull[i], 128);
+        mbarInit(&sm.statsEmpty[i], 128);
+    }
+}
+
+__device__ __forceinline__ void publishRowStats(float (*rowSum)[128], float (*rowMaxFinal)[64], uint64_t* statsEmpty,
+    uint64_t* statsFull, int item, int t, int head, int keyHalf, float lRun, float mRun)
+{
+    int const slot = item & 1;
+    if (item >= 2)
+    {
+        mbarWait(&statsEmpty[slot], ((item >> 1) - 1) & 1);
+    }
+    rowSum[slot][t] = lRun;
+    if (keyHalf == 0)
+    {
+        rowMaxFinal[slot][head] = mRun;
+    }
+    mbarArrive(&statsFull[slot]);
+}
+
+template <typename SmemT>
+__device__ __forceinline__ uint32_t allocTmemAndSync(SmemT& sm, int tid, int warp, int prefetchTid,
+    CUtensorMap const& tmapBank, CUtensorMap const& tmapQ, CUtensorMap const& tmapTile)
+{
+    if (warp == 0)
+    {
+        asm volatile(
+            "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;" ::"r"(smemAddress(&sm.tmemBase)),
+            "r"(kTmemCols));
+        asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
+    }
+    if (tid == prefetchTid)
+    {
+        asm volatile("prefetch.tensormap [%0];" ::"l"(&tmapBank) : "memory");
+        asm volatile("prefetch.tensormap [%0];" ::"l"(&tmapQ) : "memory");
+        asm volatile("prefetch.tensormap [%0];" ::"l"(&tmapTile) : "memory");
+    }
+    tcFenceBefore();
+    __syncthreads();
+    tcFenceAfter();
+    pdlWait();
+    return sm.tmemBase;
+}
+
+__device__ __forceinline__ void deallocTmem(int warp, uint32_t tmemBase)
+{
+    tcFenceBefore();
+    __syncthreads();
+    if (warp == 0)
+    {
+        tcFenceAfter();
+        asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;" ::"r"(tmemBase), "r"(kTmemCols));
+    }
+}
+
+__device__ __forceinline__ void issueQkBlock(uint32_t tmemBase, int sb, uint32_t qOff, uint32_t kAddr)
+{
+    constexpr uint32_t kQkDesc = mmaDescriptorF8(64, 128, 0, 0);
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+    {
+        mmaWsTmemA(tmemBase + kTmemS + 64 * sb, tmemBase + kTmemQ + qOff + 8 * j,
+            smemDescriptor(kAddr + j * 32, 16, 1024), kQkDesc, (qOff == 0U && j == 0) ? 0U : 1U);
+    }
+}
+
+__device__ __forceinline__ void issuePvHalf(
+    uint32_t tmemBase, int h, uint32_t pAddress, uint32_t vAddress, bool firstBlock)
+{
+    constexpr uint32_t kPvDesc = mmaDescriptorF8(64, 256, 0, 1);
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+    {
+        mmaWsSmemA(tmemBase + kTmemO + 128 * h, smemDescriptor(pAddress + j * 32, 16, 1024),
+            smemDescriptor(vAddress + j * 4096, kKvChunkBytes, 1024), kPvDesc, (firstBlock && j == 0) ? 0U : 1U);
+    }
+}
+
+__device__ __forceinline__ void copyQChunkToTmem(uint32_t tmemBase, uint32_t qAddr, int c)
+{
+#pragma unroll
+    for (int s = 0; s < 8; ++s)
+    {
+        tmemCopy64x128Dup(
+            tmemBase + kTmemQ + 32 * c + 4 * s, smemDescriptor(qAddr + c * kQChunkBytes + s * 16, 16, 1024));
+    }
+}
+
+template <bool kZeroOnEmpty>
+__device__ __forceinline__ int tokenKeyCount(KernelParams const& p, int token)
+{
+    int const len = __ldg(p.lens + token);
+    if constexpr (kZeroOnEmpty)
+    {
+        return len <= 0 ? 0 : (len > p.maxKeys ? p.maxKeys : len);
+    }
+    return len < 1 ? 1 : (len > p.maxKeys ? p.maxKeys : len);
+}
+
+__device__ __forceinline__ int4 loadBankRows(KernelParams const& p, int token, int kBlock, int keys, int lane)
+{
+    int32_t const* const rowIndices = p.indices + static_cast<int64_t>(token) * p.indexStride;
+    int const pos = kBlock * kBlockKeys + lane * 4;
+    if (pos + 3 < keys)
+    {
+        return __ldg(reinterpret_cast<int4 const*>(rowIndices + pos));
+    }
+    return make_int4((pos + 0 < keys) ? __ldg(rowIndices + pos + 0) : 0,
+        (pos + 1 < keys) ? __ldg(rowIndices + pos + 1) : 0, (pos + 2 < keys) ? __ldg(rowIndices + pos + 2) : 0,
+        (pos + 3 < keys) ? __ldg(rowIndices + pos + 3) : 0);
+}
+
+__device__ __forceinline__ bool sanitizeAndCheckContiguous(int4& r, int bankRows, int lane, int& base)
+{
+    bool const rawOk = (r.x >= 0 && r.x < bankRows);
+    r.x = (r.x < 0 || r.x >= bankRows) ? 0 : r.x;
+    r.y = (r.y < 0 || r.y >= bankRows) ? 0 : r.y;
+    r.z = (r.z < 0 || r.z >= bankRows) ? 0 : r.z;
+    r.w = (r.w < 0 || r.w >= bankRows) ? 0 : r.w;
+    base = __shfl_sync(0xFFFFFFFFU, r.x, 0);
+    bool const mine = rawOk && (r.x == base + 4 * lane) && (r.y == r.x + 1) && (r.z == r.x + 2) && (r.w == r.x + 3)
+        && (base + kBlockKeys - 1 < bankRows);
+    return __all_sync(0xFFFFFFFFU, mine);
+}
+
+__device__ __forceinline__ uint32_t float2ToBf16x2(float2 v)
+{
+    __nv_bfloat162 const b = __floats2bfloat162_rn(v.x, v.y);
+    return *reinterpret_cast<uint32_t const*>(&b);
+}
+
+__device__ __forceinline__ uint32_t mxfp8Exponent(float amax, float& factor)
+{
+    float const scale = amax * (1.0F / 448.0F);
+    uint32_t const bits = __float_as_uint(scale);
+    uint32_t exponent = ((bits >> 23) & 255U) + ((bits & 0x7FFFFFU) != 0U ? 1U : 0U);
+    exponent = scale <= 0x1p-127F ? 0U : min(exponent, 254U);
+    factor = (amax == 0.0F) ? 0.0F : __uint_as_float((254U - exponent) << 23);
+    return exponent;
+}
+
+__device__ __forceinline__ int64_t mxfp8ScaleWordOffset(int group, int row, int word, int sfRows)
+{
+    return static_cast<int64_t>(group) * sfRows * 128 + static_cast<int64_t>(row / 128) * 16384
+        + static_cast<int64_t>(row & 31) * 16 + static_cast<int64_t>((row & 127) >> 5) * 4
+        + static_cast<int64_t>(word) * 512;
+}
+
+template <OutputMode kOutputMode>
+__device__ __forceinline__ void zeroPaddingOnce(KernelParams const& p, int t)
+{
+    if constexpr (kOutputMode == OutputMode::kFp8Block128)
+    {
+        int const blocksPerGroup = 4 * p.headsPerGroup;
+        for (int row = p.numTokens + static_cast<int>(blockIdx.x); row < p.fp8ScaleRows;
+             row += static_cast<int>(gridDim.x))
+        {
+            for (int block = t; block < kHeads * 4; block += 128)
+            {
+                p.fp8Scale[(block / blocksPerGroup) * p.fp8ScaleGroupStride
+                    + (block % blocksPerGroup) * p.fp8ScaleBlockStride + row]
+                    = 0.0F;
+            }
+        }
+    }
+    else if constexpr (kOutputMode == OutputMode::kMxfp8)
+    {
+        for (int row = p.numTokens + static_cast<int>(blockIdx.x); row < p.mxfp8ScaleRows;
+             row += static_cast<int>(gridDim.x))
+        {
+            for (int i = t; i < kMxfp8OutputGroups * 32; i += 128)
+            {
+                *reinterpret_cast<uint32_t*>(p.mxfp8Scale + mxfp8ScaleWordOffset(i >> 5, row, i & 31, p.mxfp8ScaleRows))
+                    = 0U;
+            }
+        }
+    }
+}
+
+template <int kHalf>
+__device__ __forceinline__ void storeBf16Half(
+    KernelParams const& p, float const (&o)[128], float oScale, int head, int oHalf, int token)
+{
+    uint16_t* const dst = p.out + static_cast<int64_t>(token) * p.outTokenStride
+        + static_cast<int64_t>(head) * p.outHeadStride + 256 * kHalf + 128 * oHalf;
+    float2 const s2 = make_float2(oScale, oScale);
+#pragma unroll
+    for (int i = 0; i < 16; ++i)
+    {
+        uint32_t w[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            int const idx = 8 * i + 2 * j;
+            w[j] = float2ToBf16x2(mulF32x2(make_float2(o[idx], o[idx + 1]), s2));
+        }
+        asm volatile("st.global.L1::no_allocate.v4.b32 [%0], {%1, %2, %3, %4};" ::"l"(dst + 8 * i), "r"(w[0]),
+                     "r"(w[1]), "r"(w[2]), "r"(w[3])
+                     : "memory");
+    }
+}
+
+template <int kHalf>
+__device__ __forceinline__ void storeFp8Half(
+    KernelParams const& p, float const (&o)[128], float oScale, int head, int oHalf, int token, float const* cosSin)
+{
+    uint32_t v[64];
+    float2 const s2 = make_float2(oScale, oScale);
+#pragma unroll
+    for (int j = 0; j < 64; ++j)
+    {
+        v[j] = float2ToBf16x2(mulF32x2(make_float2(o[2 * j], o[2 * j + 1]), s2));
+    }
+    storeFp8Block128<kHalf>(p, v, head, oHalf, token, cosSin);
+}
+
+//! Writes one O half (128 channels = 4 x 32-channel MXFP8 blocks), bit-exact to projection.inverse_rope_mxfp8.
+template <int kHalf>
+__device__ __forceinline__ void storeMxfp8Half(KernelParams const& p, float const (&o)[128], float const (&oMax)[4],
+    float oScale, int head, int oHalf, int token, float const* cosSin)
+{
+    constexpr int kHeadsPerGroup = kHeads / kMxfp8OutputGroups;
+    int const group = head / kHeadsPerGroup, headInGroup = head - group * kHeadsPerGroup;
+    uint8_t* const dst = p.mxfp8Out + (static_cast<int64_t>(group) * p.numTokens + token) * (kHeadsPerGroup * kDim)
+        + headInGroup * kDim + 256 * kHalf + 128 * oHalf;
+    float2 const oScale2 = make_float2(oScale, oScale);
+    uint32_t exponents = 0U;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+    {
+        float2 x[16];
+#pragma unroll
+        for (int e = 0; e < 16; ++e)
+        {
+            x[e] = bf16PairToFloat2(
+                float2ToBf16x2(mulF32x2(make_float2(o[j * 32 + 2 * e], o[j * 32 + 2 * e + 1]), oScale2)));
+        }
+        bool const doRope = (kHalf == 1) && (oHalf == 1) && (j >= 2);
+        float amax = doRope ? 0.0F : __bfloat162float(__float2bfloat16_rn(oMax[j] * fabsf(oScale)));
+        if (doRope)
+        {
+#pragma unroll
+            for (int e = 0; e < 16; e += 4)
+            {
+                float4 const c = __ldg(reinterpret_cast<float4 const*>(cosSin + (j - 2) * 16 + e));
+                float4 const sn = __ldg(reinterpret_cast<float4 const*>(cosSin + 32 + (j - 2) * 16 + e));
+                float const cs[4] = {c.x, c.y, c.z, c.w}, ss[4] = {sn.x, sn.y, sn.z, sn.w};
+#pragma unroll
+                for (int k = 0; k < 4; ++k)
+                {
+                    x[e + k] = bf16PairToFloat2(float2ToBf16x2(inverseRopePair(x[e + k].x, x[e + k].y, cs[k], ss[k])));
+                    amax = fmax3f(amax, fabsf(x[e + k].x), fabsf(x[e + k].y));
+                }
+            }
+        }
+        float factor;
+        exponents |= mxfp8Exponent(amax, factor) << (8 * j);
+        float2 const factor2 = make_float2(factor, factor);
+        uint32_t q[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+        {
+            float2 const a = mulFtzF32x2(x[2 * i], factor2), b = mulFtzF32x2(x[2 * i + 1], factor2);
+            q[i] = toE4m3x2(a.x, a.y) | (toE4m3x2(b.x, b.y) << 16);
+        }
+        asm volatile("st.global.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};" ::"l"(dst + 32 * j), "r"(q[0]),
+                     "r"(q[1]), "r"(q[2]), "r"(q[3]), "r"(q[4]), "r"(q[5]), "r"(q[6]), "r"(q[7])
+                     : "memory");
+    }
+    *reinterpret_cast<uint32_t*>(
+        p.mxfp8Scale + mxfp8ScaleWordOffset(group, token, headInGroup * 4 + 2 * kHalf + oHalf, p.mxfp8ScaleRows))
+        = exponents;
+}
+
+template <OutputMode kOutputMode>
+__device__ __forceinline__ void zeroEmptyToken(KernelParams const& p, int head, int oHalf, int token)
+{
+    if constexpr (kOutputMode == OutputMode::kBf16)
+    {
+        uint16_t* const base
+            = p.out + static_cast<int64_t>(token) * p.outTokenStride + static_cast<int64_t>(head) * p.outHeadStride;
+#pragma unroll
+        for (int half = 0; half < 2; ++half)
+        {
+#pragma unroll
+            for (int i = 0; i < 16; ++i)
+            {
+                asm volatile("st.global.L1::no_allocate.v4.b32 [%0], {0, 0, 0, 0};" ::"l"(
+                    base + 256 * half + 128 * oHalf + 8 * i)
+                             : "memory");
+            }
+        }
+    }
+    else if constexpr (kOutputMode == OutputMode::kMxfp8)
+    {
+        constexpr int kHeadsPerGroup = kHeads / kMxfp8OutputGroups;
+        int const group = head / kHeadsPerGroup, headInGroup = head - group * kHeadsPerGroup;
+        uint8_t* const base = p.mxfp8Out + (static_cast<int64_t>(group) * p.numTokens + token) * (kHeadsPerGroup * kDim)
+            + headInGroup * kDim;
+#pragma unroll
+        for (int half = 0; half < 2; ++half)
+        {
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+            {
+                asm volatile(
+                    "st.global.v8.b32 [%0], {0, 0, 0, 0, 0, 0, 0, 0};" ::"l"(base + 256 * half + 128 * oHalf + 32 * j)
+                    : "memory");
+            }
+            *reinterpret_cast<uint32_t*>(
+                p.mxfp8Scale + mxfp8ScaleWordOffset(group, token, headInGroup * 4 + 2 * half + oHalf, p.mxfp8ScaleRows))
+                = 0U;
+        }
+    }
+}
+
+template <OutputMode kOutputMode>
+__device__ __forceinline__ float const* prefetchCosSin(KernelParams const& p, int oHalf, int token, int lane)
+{
+    if constexpr (kOutputMode != OutputMode::kBf16)
+    {
+        if (oHalf == 1)
+        {
+            float const* const cosSin = p.ropeCosSin + ropePosition(p, token) * 64;
+            if (lane < 2)
+            {
+                asm volatile("prefetch.global.L1 [%0];" ::"l"(cosSin + 32 * lane));
+            }
+            return cosSin;
+        }
+    }
+    return nullptr;
+}
+
+template <OutputMode kOutputMode, int kHalf>
+__device__ __forceinline__ void loadAndStoreOutputHalf(KernelParams const& p, uint32_t oBase, uint64_t* oEmptyBar,
+    float oScale, int head, int oHalf, int token, float const* cosSin)
+{
+    float o[128];
+    float oMax[4] = {};
+#pragma unroll
+    for (int c = 0; c < 4; ++c)
+    {
+        if constexpr (kOutputMode == OutputMode::kMxfp8)
+        {
+            tmemLoadRed32MaxAbs(oBase + 128 * kHalf + 32 * c, o + 32 * c, oMax[c]);
+        }
+        else
+        {
+            tmemLoad32(oBase + 128 * kHalf + 32 * c, o + 32 * c);
+        }
+    }
+    tmemLoadWait();
+    tcFenceBefore();
+    mbarArrive(oEmptyBar);
+    if constexpr (kOutputMode == OutputMode::kBf16)
+    {
+        storeBf16Half<kHalf>(p, o, oScale, head, oHalf, token);
+    }
+    else if constexpr (kOutputMode == OutputMode::kFp8Block128)
+    {
+        storeFp8Half<kHalf>(p, o, oScale, head, oHalf, token, cosSin);
+    }
+    else
+    {
+        storeMxfp8Half<kHalf>(p, o, oMax, oScale, head, oHalf, token, cosSin);
+    }
+}
+
+template <OutputMode kOutputMode, typename SmemT>
+__device__ __forceinline__ void finalizeAndStoreOutput(SmemT& sm, KernelParams const& p, uint32_t oBase, int statsSlot,
+    int statsPar, int pvSlot, int pvPar, uint64_t* oEmpty0, uint64_t* oEmpty1, float bmm2, float sinkLog2, int head,
+    int oHalf, int token, int lane, bool prefetchEarly)
+{
+    float const* cosSin = prefetchEarly ? prefetchCosSin<kOutputMode>(p, oHalf, token, lane) : nullptr;
+    mbarWait(&sm.statsFull[statsSlot], statsPar);
+    float const l = sm.rowSum[statsSlot][head] + sm.rowSum[statsSlot][head + 64];
+    float const m = sm.rowMaxFinal[statsSlot][head];
+    mbarArrive(&sm.statsEmpty[statsSlot]);
+    float const denom = l + kPScale * exp2Approx(sinkLog2 - m);
+    float const oScale = (denom > 0.0F) ? (bmm2 / denom) : 0.0F;
+
+    mbarWait(&sm.pvDone[pvSlot][0], pvPar);
+    tcFenceAfter();
+    loadAndStoreOutputHalf<kOutputMode, 0>(p, oBase, oEmpty0, oScale, head, oHalf, token, cosSin);
+
+    if (!prefetchEarly)
+    {
+        cosSin = prefetchCosSin<kOutputMode>(p, oHalf, token, lane);
+    }
+    mbarWait(&sm.pvDone[pvSlot][1], pvPar);
+    tcFenceAfter();
+    loadAndStoreOutputHalf<kOutputMode, 1>(p, oBase, oEmpty1, oScale, head, oHalf, token, cosSin);
+}
+
+template <bool kDynamic>
+__device__ __forceinline__ bool pushNextToken(SharedStorageHalfRing& sm, KernelParams const& p, int pushItem)
+{
+    int const qi = pushItem & (kTokQueue - 1);
+    if (pushItem >= kTokQueue)
+    {
+        mbarWait(&sm.tokEmpty[qi], ((pushItem >> 4) - 1) & 1);
+    }
+    int const span = static_cast<int>(gridDim.x);
+    int const tok = (!kDynamic)
+        ? (static_cast<int>(blockIdx.x) + pushItem * span)
+        : ((pushItem == 0) ? static_cast<int>(blockIdx.x) : (span + atomicAdd(&csa2Sm103WorkCounters[0], 1)));
+    bool const valid = tok < p.numTokens;
+    sm.tokId[qi] = valid ? tok : p.numTokens;
+    sm.tokKeys[qi] = valid ? tokenKeyCount<true>(p, tok) : 0;
+    mbarArrive(&sm.tokFull[qi]);
+    return valid;
+}
+
+template <bool kRelease = true, bool kSyncWarp = true>
+__device__ __forceinline__ void waitToken(SharedStorageHalfRing& sm, int item, int& tok, int& keys, bool releaseLeader)
+{
+    int const qi = item & (kTokQueue - 1);
+    mbarWait(&sm.tokFull[qi], (item >> 4) & 1);
+    tok = sm.tokId[qi];
+    keys = sm.tokKeys[qi];
+    if constexpr (kRelease)
+    {
+        if constexpr (kSyncWarp)
+        {
+            __syncwarp();
+        }
+        if (releaseLeader)
+        {
+            mbarArrive(&sm.tokEmpty[qi]);
+        }
+    }
+}
+
+__device__ __forceinline__ void rescaleStepExact(
+    SharedStorageHalfRing& sm, uint32_t oBase, int head, int g, int& ag, int& r)
+{
+    int const asb = ag & 1;
+    mbarWait(&sm.alphaFull[asb], (ag >> 1) & 1);
+    float const a = sm.alpha[asb][head];
+    bool const rescale = __any_sync(0xFFFFFFFFU, a != 1.0F);
+    mbarArrive(&sm.alphaEmpty[asb]);
+    ++ag;
+    if (rescale)
+    {
+        float2 const a2 = make_float2(a, a);
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+        {
+            mbarWait(&sm.pvDone[(g - 1) & 1][h], ((g - 1) >> 1) & 1);
+            tcFenceAfter();
+#pragma unroll
+            for (int c0 = 0; c0 < 128; c0 += 64)
+            {
+                float o[64];
+                tmemLoad32(oBase + 128 * h + c0, o);
+                tmemLoad32(oBase + 128 * h + c0 + 32, o + 32);
+                tmemLoadWait();
+#pragma unroll
+                for (int j = 0; j < 64; j += 2)
+                {
+                    float2 const v = mulF32x2(make_float2(o[j], o[j + 1]), a2);
+                    o[j] = v.x;
+                    o[j + 1] = v.y;
+                }
+                tmemStore32(oBase + 128 * h + c0, o);
+                tmemStore32(oBase + 128 * h + c0 + 32, o + 32);
+            }
+            tmemStoreWait();
+            tcFenceBefore();
+            mbarArrive(&sm.oReady[r & 1][h]);
+        }
+        ++r;
+    }
+    else
+    {
+        mbarArrive(&sm.oReady[r & 1][0]);
+        mbarArrive(&sm.oReady[r & 1][1]);
+        ++r;
+        mbarWait(&sm.pvDone[(g - 1) & 1][0], ((g - 1) >> 1) & 1);
+        mbarWait(&sm.pvDone[(g - 1) & 1][1], ((g - 1) >> 1) & 1);
+    }
+}
+
+//! Exact FP32 softmax row-max reduction using SM103 tcgen05.ld.red when all 64 keys in the lane-half are valid.
+__device__ __forceinline__ float exactRowMax64(float s[64], float mA, float mB, int valid)
+{
+    if (valid < 64)
+    {
+        float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY, m3 = -INFINITY;
+#pragma unroll
+        for (int j = 0; j < 64; j += 4)
+        {
+            s[j + 0] = j + 0 < valid ? s[j + 0] : -INFINITY;
+            s[j + 1] = j + 1 < valid ? s[j + 1] : -INFINITY;
+            s[j + 2] = j + 2 < valid ? s[j + 2] : -INFINITY;
+            s[j + 3] = j + 3 < valid ? s[j + 3] : -INFINITY;
+            m0 = fmaxf(m0, s[j + 0]);
+            m1 = fmaxf(m1, s[j + 1]);
+            m2 = fmaxf(m2, s[j + 2]);
+            m3 = fmaxf(m3, s[j + 3]);
+        }
+        return fmaxf(fmaxf(m0, m1), fmaxf(m2, m3));
+    }
+    return fmaxf(mA, mB);
+}
+
+//! Exact FP32 exp2 + E4M3 P store (kPScale = 448.0, minNaN clamp).
+__device__ __forceinline__ float exactSoftmaxWriteP(
+    float const s[64], float scaleLog2, float mNew, uint8_t* pRow, int keyHalf, int hSwiz)
+{
+    float const negM = kLog2PScale - mNew;
+    float2 const scale2 = make_float2(scaleLog2, scaleLog2);
+    float2 const negM2 = make_float2(negM, negM);
+    float2 sums = make_float2(0.0F, 0.0F);
+#pragma unroll
+    for (int blk = 0; blk < 4; ++blk)
+    {
+        uint32_t pk[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+        {
+            int const j = blk * 16 + q * 4;
+            float2 const x01 = fmaF32x2(make_float2(s[j + 0], s[j + 1]), scale2, negM2);
+            float2 const x23 = fmaF32x2(make_float2(s[j + 2], s[j + 3]), scale2, negM2);
+            float const p0 = exp2Approx(minNaN(x01.x, kLog2PScale));
+            float const p1 = exp2Approx(minNaN(x01.y, kLog2PScale));
+            float const p2 = exp2Approx(minNaN(x23.x, kLog2PScale));
+            float const p3 = exp2Approx(minNaN(x23.y, kLog2PScale));
+            sums = addF32x2(sums, addF32x2(make_float2(p0, p2), make_float2(p1, p3)));
+            pk[q] = toE4m3x2(p0, p1) | (toE4m3x2(p2, p3) << 16);
+        }
+        int const unit = keyHalf * 4 + blk;
+        *reinterpret_cast<uint4*>(pRow + ((unit ^ hSwiz) * 16)) = make_uint4(pk[0], pk[1], pk[2], pk[3]);
+    }
+    return sums.x + sums.y;
+}
+
+template <typename SmemT>
+__device__ __forceinline__ float loadSAndReduceMax(SmemT& sm, uint32_t tmemBase, uint32_t laneOffset, int sb, int par,
+    int valid, float scaleLog2, int t, int warp, float s[64])
+{
+    mbarWait(&sm.sFull[sb], par);
+    tcFenceAfter();
+    float const mA = tmemLoadRed32Max(tmemBase + laneOffset + kTmemS + 64 * sb, s);
+    float const mB = tmemLoadRed32Max(tmemBase + laneOffset + kTmemS + 64 * sb + 32, s + 32);
+    tmemLoadWait();
+    tcFenceBefore();
+    mbarArrive(&sm.sEmpty[sb]);
+
+    float mx = exactRowMax64(s, mA, mB, valid);
+    sm.rowMax[sb][t] = mx;
+    namedBarrierSync(kSoftmaxBarrier + (warp & 1), 64);
+    return fmaxf(mx, sm.rowMax[sb][t ^ 64]) * scaleLog2;
+}
+
+#endif // CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED
+
+} // namespace sm103Detail
+
+// ============================================================================================================
+// KERNEL 1: SM103 Exact-Softmax Half-Slot Ring Kernel (Decode gen_fmha: 12w dynamic PACE=1 & 10w static PACE=2)
+// ============================================================================================================
+template <OutputMode kOutputMode, bool kDynamic12w>
+__global__ void __launch_bounds__((kDynamic12w ? 768 : 640), 1)
+    csa2Sm103HalfRingKernel(__grid_constant__ CUtensorMap const tmapBank, __grid_constant__ CUtensorMap const tmapQ,
+        __grid_constant__ CUtensorMap const tmapTile, __grid_constant__ KernelParams const p)
+{
+#if defined(CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED)
+    using namespace sm103Detail;
+    constexpr int kProdWarps = kDynamic12w ? 12 : 10;
+    constexpr uint32_t kSmRegs = kDynamic12w ? 112U : 128U;
+    constexpr uint32_t kEpiRegs = kDynamic12w ? 192U : 184U;
+    constexpr uint32_t kCtrlRegs = 32U;
+    constexpr uint32_t kProdRegs = kDynamic12w ? 48U : 56U;
+    // Empty decode tokens bypass QK/PV/softmax, so one leader per consumer warp arrives on tokEmpty.
+    constexpr uint32_t kTokEmptyArrivals = 10U + kProdWarps;
+    static_assert(
+        (kDynamic12w ? (kSmRegs + kEpiRegs + kCtrlRegs + 3U * kProdRegs) : (kSmRegs + kEpiRegs + 3U * kProdRegs))
+            <= 480U,
+        "CTA register budget exceeded");
+
+    extern __shared__ __align__(1024) uint8_t smemRaw[];
+    SharedStorageHalfRing& sm
+        = *reinterpret_cast<SharedStorageHalfRing*>(smemRaw + ((1024U - (smemAddress(smemRaw) & 1023U)) & 1023U));
+    int const tid = threadIdx.x;
+    int const warp = tid / 32;
+    int const lane = tid % 32;
+
+    if (tid == 0)
+    {
+        for (int i = 0; i < kNumHalfSlots; ++i)
+        {
+            mbarInit(&sm.halfFull[i][0], 1);
+            mbarInit(&sm.halfFull[i][1], kProdWarps);
+            mbarInit(&sm.halfEmpty[i], 1);
+        }
+        initCommonMbars(sm);
+        for (int i = 0; i < 2; ++i)
+        {
+            mbarInit(&sm.alphaFull[i], 128);
+            mbarInit(&sm.alphaEmpty[i], 128);
+            mbarInit(&sm.oReady[i][0], 128);
+            mbarInit(&sm.oReady[i][1], 128);
+            mbarInit(&sm.oEmpty[i], 128);
+        }
+        for (int i = 0; i < kTokQueue; ++i)
+        {
+            mbarInit(&sm.tokFull[i], 1);
+            mbarInit(&sm.tokEmpty[i], kTokEmptyArrivals);
+            if constexpr (kDynamic12w)
+            {
+                mbarInit(&sm.prodReq[i], 1);
+            }
+        }
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    uint32_t const tmemBase
+        = allocTmemAndSync(sm, tid, warp, kDynamic12w ? 32 * 12 : 32 * 9, tmapBank, tmapQ, tmapTile);
+
+    if (warp < 4)
+    {
+        setMaxRegistersInc<kSmRegs>();
+        int const t = tid, head = t & 63, keyHalf = t >> 6, pRowOff = (head >> 3) * 1024 + (head & 7) * 128,
+                  hSwiz = head & 7;
+        uint32_t const laneOffset = static_cast<uint32_t>(32 * warp) << 16;
+        float const scaleLog2 = __ldg(p.bmm1Scale + 1);
+        int g = 0, ag = 0, nzItem = 0;
+        for (int item = 0;; ++item)
+        {
+            int token, keys;
+            waitToken<true>(sm, item, token, keys, lane == 0);
+            if (token >= p.numTokens)
+            {
+                break;
+            }
+            int const blocks = blockCount(keys);
+            if (blocks == 0)
+            {
+                continue;
+            }
+            float mRun = -INFINITY, lRun = 0.0F;
+            for (int k = 0; k < blocks; ++k, ++g)
+            {
+                int const sb = g & 1;
+                int const valid = max(0, min(64, keys - k * kBlockKeys - keyHalf * 64));
+                float s[64];
+                float const mx
+                    = loadSAndReduceMax(sm, tmemBase, laneOffset, sb, (g >> 1) & 1, valid, scaleLog2, t, warp, s);
+
+                float mNew = mx;
+                if (k > 0)
+                {
+                    mNew = fmaxf(mRun, mx);
+                    float const alpha = exp2Approx(mRun - mNew);
+                    lRun *= alpha;
+                    int const asb = ag & 1;
+                    if (ag >= 2)
+                    {
+                        mbarWait(&sm.alphaEmpty[asb], ((ag >> 1) - 1) & 1);
+                    }
+                    if (keyHalf == 0)
+                    {
+                        sm.alpha[asb][head] = alpha;
+                    }
+                    mbarArrive(&sm.alphaFull[asb]);
+                    ++ag;
+                }
+                if (g >= 2)
+                {
+                    mbarWait(&sm.pEmpty[sb], ((g >> 1) - 1) & 1);
+                }
+                lRun += exactSoftmaxWriteP(s, scaleLog2, mNew, sm.p[sb] + pRowOff, keyHalf, hSwiz);
+                fenceProxyAsyncSmem();
+                mbarArrive(&sm.pFull[sb]);
+                mRun = mNew;
+            }
+            publishRowStats(
+                sm.rowSum, sm.rowMaxFinal, sm.statsEmpty, sm.statsFull, nzItem, t, head, keyHalf, lRun, mRun);
+            ++nzItem;
+        }
+    }
+    else if (warp < 8)
+    {
+        setMaxRegistersInc<kEpiRegs>();
+        int const t = tid - 128, head = t & 63, oHalf = t >> 6;
+        uint32_t const oBase = tmemBase + (static_cast<uint32_t>(32 * (warp - 4)) << 16) + kTmemO;
+        float const bmm2 = __ldg(p.bmm2Scale);
+        float const sinkLog2 = p.attnSinks != nullptr ? __ldg(p.attnSinks + head) * kLog2e : -INFINITY;
+        zeroPaddingOnce<kOutputMode>(p, t);
+
+        int g = 0, ag = 0, r = 0, nzItem = 0;
+        for (int item = 0;; ++item)
+        {
+            int token, keys;
+            waitToken<false>(sm, item, token, keys, false);
+            if (token >= p.numTokens)
+            {
+                break;
+            }
+            int const blocks = blockCount(keys);
+            if (blocks == 0)
+            {
+                zeroEmptyToken<kOutputMode>(p, head, oHalf, token);
+            }
+            else
+            {
+                ++g;
+                for (int k = 1; k < blocks; ++k, ++g)
+                {
+                    rescaleStepExact(sm, oBase, head, g, ag, r);
+                }
+                int const gLast = g - 1;
+                finalizeAndStoreOutput<kOutputMode>(sm, p, oBase, nzItem & 1, (nzItem >> 1) & 1, gLast & 1,
+                    (gLast >> 1) & 1, &sm.oEmpty[0], &sm.oEmpty[1], bmm2, sinkLog2, head, oHalf, token, lane, false);
+                ++nzItem;
+            }
+            __syncwarp();
+            if (lane == 0)
+            {
+                mbarArrive(&sm.tokEmpty[item & (kTokQueue - 1)]);
+            }
+        }
+    }
+    else
+    {
+        if constexpr (kDynamic12w)
+        {
+            if (warp < 12)
+            {
+                setMaxRegistersDec<kCtrlRegs>();
+            }
+            else
+            {
+                setMaxRegistersDec<kProdRegs>();
+            }
+        }
+        else
+        {
+            setMaxRegistersDec<kProdRegs>();
+        }
+
+        if (warp == 8)
+        {
+            if (electOne())
+            {
+                int hSlot = 0, g = 0;
+                uint32_t hPar = 0;
+                auto advH = [&]()
+                {
+                    if (++hSlot == kNumHalfSlots)
+                    {
+                        hSlot = 0;
+                        hPar ^= 1U;
+                    }
+                };
+                for (int item = 0;; ++item)
+                {
+                    int token, keys;
+                    waitToken<true, false>(sm, item, token, keys, true);
+                    if (token >= p.numTokens)
+                    {
+                        break;
+                    }
+                    int const blocks = blockCount(keys);
+                    if (blocks == 0)
+                    {
+                        continue;
+                    }
+                    uint32_t const qAddr = smemAddress(sm.half[hSlot]);
+#pragma unroll
+                    for (int half = 0; half < 2; ++half)
+                    {
+                        mbarWait(&sm.halfFull[hSlot][half], hPar);
+                        tcFenceAfter();
+                        copyQChunkToTmem(tmemBase, qAddr, 2 * half);
+                        copyQChunkToTmem(tmemBase, qAddr, 2 * half + 1);
+                    }
+                    tcCommit(&sm.halfEmpty[hSlot]);
+                    advH();
+
+                    for (int k = 0; k < blocks; ++k, ++g)
+                    {
+                        int const sb = g & 1;
+                        mbarWait(&sm.sEmpty[sb], ((g >> 1) & 1) ^ 1);
+#pragma unroll
+                        for (int halfIdx = 0; halfIdx < 2; ++halfIdx)
+                        {
+                            uint32_t const kAddr = smemAddress(sm.half[hSlot]);
+#pragma unroll
+                            for (int sub = 0; sub < 2; ++sub)
+                            {
+                                mbarWait(&sm.halfFull[hSlot][sub], hPar);
+                                tcFenceAfter();
+                                issueQkBlock(tmemBase, sb, (2 * halfIdx + sub) * 32U, kAddr + sub * kKvChunkBytes);
+                            }
+                            advH();
+                        }
+                        tcCommit(&sm.sFull[sb]);
+                    }
+                }
+            }
+        }
+        else if (warp == (kDynamic12w ? 9 : 12))
+        {
+            if (electOne())
+            {
+                int hSlot = 0, g = 0, r = 0, nzItem = 0;
+                for (int item = 0;; ++item)
+                {
+                    int token, keys;
+                    waitToken<true, false>(sm, item, token, keys, true);
+                    if (token >= p.numTokens)
+                    {
+                        break;
+                    }
+                    int const blocks = blockCount(keys);
+                    if (blocks == 0)
+                    {
+                        continue;
+                    }
+                    hSlot = (hSlot + 1 == kNumHalfSlots) ? 0 : (hSlot + 1);
+                    for (int k = 0; k < blocks; ++k, ++g)
+                    {
+                        int const sb = g & 1;
+                        bool const first = (k == 0);
+                        mbarWait(&sm.pFull[sb], (g >> 1) & 1);
+                        uint32_t const pAddress = smemAddress(sm.p[sb]);
+#pragma unroll
+                        for (int h = 0; h < 2; ++h)
+                        {
+                            if (first)
+                            {
+                                if (nzItem > 0)
+                                {
+                                    mbarWait(&sm.oEmpty[h], (nzItem - 1) & 1);
+                                }
+                            }
+                            else
+                            {
+                                mbarWait(&sm.oReady[r & 1][h], (r >> 1) & 1);
+                            }
+                            tcFenceAfter();
+                            issuePvHalf(tmemBase, h, pAddress, smemAddress(sm.half[hSlot]), first);
+                            tcCommit(&sm.pvDone[sb][h]);
+                            tcCommit(&sm.halfEmpty[hSlot]);
+                            hSlot = (hSlot + 1 == kNumHalfSlots) ? 0 : (hSlot + 1);
+                        }
+                        r += first ? 0 : 1;
+                        tcCommit(&sm.pEmpty[sb]);
+                    }
+                    ++nzItem;
+                }
+            }
+        }
+        else if (kDynamic12w && warp < 12)
+        {
+            if (warp == 10 && lane == 0)
+            {
+                for (int pushItem = 0;; ++pushItem)
+                {
+                    if (pushItem >= kPace12w)
+                    {
+                        int const reqIdx = pushItem - kPace12w;
+                        mbarWait(&sm.prodReq[reqIdx & (kTokQueue - 1)], (reqIdx >> 4) & 1);
+                    }
+                    if (!pushNextToken<true>(sm, p, pushItem))
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        else
+        {
+            int const pw = kDynamic12w ? (warp - 12) : (warp < 12 ? warp - 9 : warp - 10);
+            bool const isP0 = (pw == 0 && lane == 0);
+            int const gatherIdx = lane * kProdWarps + pw;
+            int pushItem = 0, hState = 0;
+            auto pushOneSync = [&]()
+            {
+                if constexpr (!kDynamic12w)
+                {
+                    if (isP0 && pushItem >= 0)
+                    {
+                        pushItem = pushNextToken<false>(sm, p, pushItem) ? (pushItem + 1) : -1;
+                    }
+                }
+            };
+            if constexpr (!kDynamic12w)
+            {
+                for (int i = 0; i < kPace10w; ++i)
+                {
+                    pushOneSync();
+                }
+            }
+            auto advHalf
+                = [&]() { hState = ((hState & 7) == (kNumHalfSlots - 1)) ? ((hState & 8) ^ 8) : (hState + 1); };
+            auto advanceNonEmpty = [&](int& curItem, int& curTok, int& curKeys)
+            {
+                while (true)
+                {
+                    waitToken<true>(sm, curItem, curTok, curKeys, lane == 0);
+                    if (curTok >= p.numTokens || blockCount(curKeys) > 0)
+                    {
+                        break;
+                    }
+                    if constexpr (kDynamic12w)
+                    {
+                        if (isP0)
+                        {
+                            mbarArrive(&sm.prodReq[curItem & (kTokQueue - 1)]);
+                        }
+                    }
+                    else
+                    {
+                        pushOneSync();
+                    }
+                    ++curItem;
+                }
+            };
+
+            int item = 0, token = p.numTokens, keys = 0;
+            advanceNonEmpty(item, token, keys);
+            if (token < p.numTokens)
+            {
+                int k = 0;
+                int4 rows = loadBankRows(p, token, 0, keys, lane);
+                while (token < p.numTokens)
+                {
+                    if constexpr (kDynamic12w)
+                    {
+                        if (k == 0 && isP0)
+                        {
+                            mbarArrive(&sm.prodReq[item & (kTokQueue - 1)]);
+                        }
+                    }
+                    int const blocks = blockCount(keys);
+                    int nextToken = token, nextKeys = keys, nextItem = item, nextK = k + 1;
+                    if (nextK == blocks)
+                    {
+                        nextItem = item + 1;
+                        nextK = 0;
+                        advanceNonEmpty(nextItem, nextToken, nextKeys);
+                    }
+                    int4 const nextRows = nextToken < p.numTokens ? loadBankRows(p, nextToken, nextK, nextKeys, lane)
+                                                                  : make_int4(0, 0, 0, 0);
+                    if (k == 0)
+                    {
+                        int const hs = hState & 7;
+                        mbarWait(&sm.halfEmpty[hs], static_cast<uint32_t>((hState >> 3) & 1) ^ 1U);
+                        __syncwarp();
+                        if (pw != 0 && lane == 0)
+                        {
+                            mbarArrive(&sm.halfFull[hs][1]);
+                        }
+                        if (isP0)
+                        {
+                            mbarArriveExpectTx(&sm.halfFull[hs][0], 2 * kQChunkBytes);
+                            mbarArriveExpectTx(&sm.halfFull[hs][1], 2 * kQChunkBytes);
+#pragma unroll
+                            for (int c = 0; c < 4; ++c)
+                            {
+                                tmaLoad3dHint(&tmapQ, &sm.halfFull[hs][c >> 1], sm.half[hs] + c * kQChunkBytes, 128 * c,
+                                    0, token, kL2EvictFirst);
+                            }
+                            pushOneSync();
+                        }
+                        advHalf();
+                    }
+
+                    int base = 0;
+                    bool const contiguous = sanitizeAndCheckContiguous(rows, p.bankRows, lane, base);
+                    int const rg = gatherIdx & 31;
+                    rows = make_int4(__shfl_sync(0xFFFFFFFFU, rows.x, rg), __shfl_sync(0xFFFFFFFFU, rows.y, rg),
+                        __shfl_sync(0xFFFFFFFFU, rows.z, rg), __shfl_sync(0xFFFFFFFFU, rows.w, rg));
+
+#pragma unroll
+                    for (int halfIdx = 0; halfIdx < 2; ++halfIdx)
+                    {
+                        int const hs = hState & 7;
+                        mbarWait(&sm.halfEmpty[hs], static_cast<uint32_t>((hState >> 3) & 1) ^ 1U);
+                        __syncwarp();
+                        if (isP0)
+                        {
+                            mbarArriveExpectTx(&sm.halfFull[hs][0], kKvChunkBytes);
+                            mbarArriveExpectTx(&sm.halfFull[hs][1], kKvChunkBytes);
+                        }
+                        if (pw != 0 && lane == 0)
+                        {
+                            mbarArrive(&sm.halfFull[hs][1]);
+                        }
+                        if (contiguous)
+                        {
+                            if (pw == 0 && lane < 2)
+                            {
+                                tmaLoad2d(&tmapTile, &sm.halfFull[hs][lane], sm.half[hs] + lane * kKvChunkBytes,
+                                    (2 * halfIdx + lane) * 128, base);
+                            }
+                        }
+                        else if (gatherIdx < 64)
+                        {
+                            int const subCh = gatherIdx >> 5;
+                            tmaGather4(&tmapBank, &sm.halfFull[hs][subCh],
+                                sm.half[hs] + subCh * kKvChunkBytes + rg * 512, (2 * halfIdx + subCh) * 128, rows);
+                        }
+                        advHalf();
+                    }
+
+                    token = nextToken;
+                    k = nextK;
+                    keys = nextKeys;
+                    item = nextItem;
+                    rows = nextRows;
+                }
+            }
+        }
+    }
+
+    deallocTmem(warp, tmemBase);
+    if constexpr (kDynamic12w)
+    {
+        if (tid == 0)
+        {
+            __threadfence();
+            if (atomicAdd(&csa2Sm103WorkCounters[1], 1) == static_cast<int>(gridDim.x) - 1)
+            {
+                atomicExch(&csa2Sm103WorkCounters[0], 0);
+                atomicExch(&csa2Sm103WorkCounters[1], 0);
+                __threadfence();
+                pdlLaunchDependents();
+            }
+        }
+    }
+    else
+    {
+        pdlLaunchDependents();
+    }
+#else
+    asm volatile("trap;");
+#endif
+}
+
+// ============================================================================================================
+// KERNEL 2: SM103 Exact-Softmax Static 2-Epilogue-WG SWA-128 Kernel (maxKeys <= 128, 512t)
+// ============================================================================================================
+template <OutputMode kOutputMode, bool kZeroOnEmpty>
+__global__ void __launch_bounds__(512, 1)
+    csa2Sm103Swa2EpiKernel(__grid_constant__ CUtensorMap const tmapBank, __grid_constant__ CUtensorMap const tmapQ,
+        __grid_constant__ CUtensorMap const tmapTile, __grid_constant__ KernelParams const p)
+{
+#if defined(CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED)
+    using namespace sm103Detail;
+    extern __shared__ __align__(1024) uint8_t smemRaw[];
+    SharedStorageSwaStat& sm
+        = *reinterpret_cast<SharedStorageSwaStat*>(smemRaw + ((1024U - (smemAddress(smemRaw) & 1023U)) & 1023U));
+    int const tid = threadIdx.x;
+    int const warp = tid / 32;
+    int const lane = tid % 32;
+
+    if (tid == 0)
+    {
+        for (int i = 0; i < kNumSlots; ++i)
+        {
+            for (int c = 0; c < 4; ++c)
+            {
+                mbarInit(&sm.slotFull[i][c], c == 3 ? 2 : 1);
+            }
+            mbarInit(&sm.slotEmpty[i], 1);
+        }
+        initCommonMbars(sm);
+        for (int i = 0; i < 2; ++i)
+        {
+            mbarInit(&sm.oEmpty[i][0], 128);
+            mbarInit(&sm.oEmpty[i][1], 128);
+        }
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    uint32_t const tmemBase = allocTmemAndSync(sm, tid, warp, 32 * 14, tmapBank, tmapQ, tmapTile);
+
+    if (warp < 4)
+    {
+        setMaxRegistersDec<120>();
+        int const t = tid, head = t & 63, keyHalf = t >> 6;
+        uint32_t const laneOffset = static_cast<uint32_t>(32 * warp) << 16;
+        float const scaleLog2 = __ldg(p.bmm1Scale + 1);
+        int const pRowOff = (head >> 3) * 1024 + (head & 7) * 128, hSwiz = head & 7;
+        int item = 0;
+        for (int token = static_cast<int>(blockIdx.x); token < p.numTokens; token += static_cast<int>(gridDim.x))
+        {
+            int const keys = tokenKeyCount<kZeroOnEmpty>(p, token);
+            if (keys == 0)
+            {
+                continue;
+            }
+            int const sb = item & 1;
+            int valid = keys - keyHalf * 64;
+            valid = valid < 0 ? 0 : (valid > 64 ? 64 : valid);
+            float s[64];
+            float const mx
+                = loadSAndReduceMax(sm, tmemBase, laneOffset, sb, (item >> 1) & 1, valid, scaleLog2, t, warp, s);
+            if (item >= 2)
+            {
+                mbarWait(&sm.pEmpty[sb], ((item >> 1) - 1) & 1);
+            }
+            float const rowSum = exactSoftmaxWriteP(s, scaleLog2, mx, sm.p[sb] + pRowOff, keyHalf, hSwiz);
+            fenceProxyAsyncSmem();
+            mbarArrive(&sm.pFull[sb]);
+            publishRowStats(sm.rowSum, sm.rowMaxFinal, sm.statsEmpty, sm.statsFull, item, t, head, keyHalf, rowSum, mx);
+            ++item;
+        }
+    }
+    else if (warp < 12)
+    {
+        setMaxRegistersInc<176>();
+        int const epiGrp = (warp < 8) ? 0 : 1;
+        int const t = tid - (epiGrp == 0 ? 128 : 256);
+        int const head = t & 63, oHalf = t >> 6;
+        uint32_t const oBase = tmemBase + (static_cast<uint32_t>(32 * ((warp - 4) & 3)) << 16) + kTmemO;
+        float const bmm2 = __ldg(p.bmm2Scale);
+        float const sinkLog2 = p.attnSinks != nullptr ? __ldg(p.attnSinks + head) * kLog2e : -INFINITY;
+        if (epiGrp == 0)
+        {
+            zeroPaddingOnce<kOutputMode>(p, t);
+        }
+
+        int nzItem = 0;
+        for (int token = static_cast<int>(blockIdx.x); token < p.numTokens; token += static_cast<int>(gridDim.x))
+        {
+            int const keys = tokenKeyCount<kZeroOnEmpty>(p, token);
+            if constexpr (kZeroOnEmpty)
+            {
+                if (keys == 0)
+                {
+                    if (epiGrp == 0)
+                    {
+                        zeroEmptyToken<kOutputMode>(p, head, oHalf, token);
+                    }
+                    continue;
+                }
+            }
+            if ((nzItem & 1) == epiGrp)
+            {
+                int const par = (nzItem >> 1) & 1;
+                finalizeAndStoreOutput<kOutputMode>(sm, p, oBase, epiGrp, par, epiGrp, par, &sm.oEmpty[epiGrp][0],
+                    &sm.oEmpty[epiGrp][1], bmm2, sinkLog2, head, oHalf, token, lane, true);
+            }
+            ++nzItem;
+        }
+    }
+    else
+    {
+        setMaxRegistersDec<40>();
+        if (warp == 12)
+        {
+            if (electOne())
+            {
+                int it = 0, item = 0;
+                for (int token = static_cast<int>(blockIdx.x); token < p.numTokens;
+                     token += static_cast<int>(gridDim.x))
+                {
+                    if (tokenKeyCount<kZeroOnEmpty>(p, token) == 0)
+                    {
+                        continue;
+                    }
+                    int const qSlot = it % kNumSlots;
+                    uint32_t const qAddress = smemAddress(sm.slot[qSlot]);
+#pragma unroll
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        mbarWait(&sm.slotFull[qSlot][c], (it / kNumSlots) & 1);
+                        tcFenceAfter();
+                        copyQChunkToTmem(tmemBase, qAddress, c);
+                    }
+                    tcCommit(&sm.slotEmpty[qSlot]);
+                    ++it;
+
+                    int const kSlot = it % kNumSlots, sb = item & 1;
+                    mbarWait(&sm.sEmpty[sb], ((item >> 1) & 1) ^ 1);
+                    uint32_t const kAddress = smemAddress(sm.slot[kSlot]);
+#pragma unroll
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        mbarWait(&sm.slotFull[kSlot][c], (it / kNumSlots) & 1);
+                        tcFenceAfter();
+                        issueQkBlock(tmemBase, sb, static_cast<uint32_t>(32 * c), kAddress + c * kKvChunkBytes);
+                    }
+                    tcCommit(&sm.sFull[sb]);
+                    ++it;
+                    ++item;
+                }
+            }
+        }
+        else if (warp == 13)
+        {
+            if (electOne())
+            {
+                int it = 0, item = 0;
+                for (int token = static_cast<int>(blockIdx.x); token < p.numTokens;
+                     token += static_cast<int>(gridDim.x))
+                {
+                    if (tokenKeyCount<kZeroOnEmpty>(p, token) == 0)
+                    {
+                        continue;
+                    }
+                    ++it;
+                    int const slot = it % kNumSlots, sb = item & 1, par = (item >> 1) & 1;
+                    mbarWait(&sm.pFull[sb], par);
+                    uint32_t const pAddress = smemAddress(sm.p[sb]), vAddress = smemAddress(sm.slot[slot]);
+#pragma unroll
+                    for (int h = 0; h < 2; ++h)
+                    {
+                        if (item > 0)
+                        {
+                            mbarWait(&sm.oEmpty[(item - 1) & 1][h], ((item - 1) >> 1) & 1);
+                        }
+                        tcFenceAfter();
+                        issuePvHalf(tmemBase, h, pAddress, vAddress + (2 * h) * kKvChunkBytes, true);
+                        tcCommit(&sm.pvDone[sb][h]);
+                    }
+                    tcCommit(&sm.slotEmpty[slot]);
+                    tcCommit(&sm.pEmpty[sb]);
+                    ++it;
+                    ++item;
+                }
+            }
+        }
+        else
+        {
+            int const pw = warp - 14, producerThread = pw * 32 + lane;
+            int it = 0;
+            for (int token = static_cast<int>(blockIdx.x); token < p.numTokens; token += static_cast<int>(gridDim.x))
+            {
+                int const keys = tokenKeyCount<kZeroOnEmpty>(p, token);
+                if (keys == 0)
+                {
+                    continue;
+                }
+                int const qSlot = it % kNumSlots;
+                mbarWait(&sm.slotEmpty[qSlot], ((it / kNumSlots) & 1) ^ 1);
+                __syncwarp();
+                if (pw == 1 && lane == 0)
+                {
+                    mbarArrive(&sm.slotFull[qSlot][3]);
+                }
+                if (producerThread == 0)
+                {
+#pragma unroll
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        mbarArriveExpectTx(&sm.slotFull[qSlot][c], kQChunkBytes);
+                        tmaLoad3dHint(&tmapQ, &sm.slotFull[qSlot][c], sm.slot[qSlot] + c * kQChunkBytes, 128 * c, 0,
+                            token, kL2EvictFirst);
+                    }
+                }
+                ++it;
+
+                int const kSlot = it % kNumSlots;
+                int4 r = loadBankRows(p, token, 0, keys, lane);
+                int base = 0;
+                bool const contiguous = sanitizeAndCheckContiguous(r, p.bankRows, lane, base);
+                mbarWait(&sm.slotEmpty[kSlot], ((it / kNumSlots) & 1) ^ 1);
+                __syncwarp();
+                if (producerThread == 0)
+                {
+#pragma unroll
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        mbarArriveExpectTx(&sm.slotFull[kSlot][c], kKvChunkBytes);
+                    }
+                }
+                if (pw == 1 && lane == 0)
+                {
+                    mbarArrive(&sm.slotFull[kSlot][3]);
+                }
+                if (contiguous)
+                {
+                    if (pw == 0 && lane < 4)
+                    {
+                        tmaLoad2d(&tmapTile, &sm.slotFull[kSlot][lane], sm.slot[kSlot] + lane * kKvChunkBytes,
+                            lane * 128, base);
+                    }
+                }
+                else
+                {
+#pragma unroll
+                    for (int g = 0; g < 2; ++g)
+                    {
+                        int const gi = g * 64 + producerThread, rg = gi & 31, ch = gi >> 5;
+                        int4 const gr = make_int4(__shfl_sync(0xFFFFFFFFU, r.x, rg), __shfl_sync(0xFFFFFFFFU, r.y, rg),
+                            __shfl_sync(0xFFFFFFFFU, r.z, rg), __shfl_sync(0xFFFFFFFFU, r.w, rg));
+                        tmaGather4(&tmapBank, &sm.slotFull[kSlot][ch], sm.slot[kSlot] + ch * kKvChunkBytes + rg * 512,
+                            ch * 128, gr);
+                    }
+                }
+                ++it;
+            }
+        }
+    }
+
+    deallocTmem(warp, tmemBase);
+    pdlLaunchDependents();
+#else
+    asm volatile("trap;");
+#endif
+}
+
+} // namespace kernels::csa2SparseContext
+
+TRTLLM_NAMESPACE_END
