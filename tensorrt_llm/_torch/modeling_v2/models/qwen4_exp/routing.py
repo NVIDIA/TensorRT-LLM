@@ -12,6 +12,7 @@ does not run, so `auto` falls back to the built-in implementation instead of fai
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Optional, Tuple
 
 from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
@@ -39,6 +40,19 @@ _LAYOUTS = {
 }
 
 
+TEP8_ENV = "TRTLLM_QWEN4_EXP_TEP8"
+
+
+def _tep8_enabled() -> bool:
+    """`TEP8_ENV`: True for 1 / true / on (case-insensitive), False unset or empty."""
+    raw = os.environ.get(TEP8_ENV, "").strip().lower()
+    if raw in ("", "0", "false", "off"):
+        return False
+    if raw in ("1", "true", "on"):
+        return True
+    raise ValueError(f"{TEP8_ENV}={raw!r}: expected 0 or 1")
+
+
 def layout(mapping: Mapping) -> Optional[str]:
     """The layout ``mapping`` describes, or None.
 
@@ -59,8 +73,16 @@ def layout(mapping: Mapping) -> Optional[str]:
         return None
     if mapping.is_multi_node():
         expert_split = mapping.moe_tp_size == 1 and mapping.moe_ep_size == mapping.world_size
-        dep8 = mapping.world_size == 8 and mapping.enable_attention_dp and expert_split
-        return "dep8" if dep8 else None
+        if mapping.world_size == 8 and mapping.enable_attention_dp and expert_split:
+            return "dep8"
+        if (
+            not mapping.enable_attention_dp
+            and expert_split
+            and mapping.world_size == 8
+            and _tep8_enabled()
+        ):
+            return "tep8"
+        return None
     return _LAYOUTS.get(
         (mapping.world_size, mapping.enable_attention_dp, mapping.moe_tp_size, mapping.moe_ep_size)
     )
