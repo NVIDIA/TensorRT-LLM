@@ -241,6 +241,17 @@ def _validate_progress_modes(executor: PyExecutor) -> None:
     # channels are process state that contract does not carry.
     if executor.checkpoint is not None:
         raise ValueError("Idle notification does not support checkpoint mode")
+    # Without attention DP, a staged benchmark schedule can leave one rank idle
+    # before the others (a rank that retires a timed-out request alone, as the
+    # executor's fetch notes), so the ranks would not enter the idle vote together.
+    if (
+        executor._benchmark_sweep
+        and executor.is_benchmark_disagg
+        and not executor.enable_attention_dp
+    ):
+        raise ValueError(
+            "Idle notification does not support a benchmark request schedule without attention DP"
+        )
     _validate_speculative_progress(executor)
     # Synchronous item scheduling has no independent wakeup source. Preserve
     # enabled model features, but reject inconsistent scheduler ownership.
@@ -261,8 +272,9 @@ def _validate_progress_modes(executor: PyExecutor) -> None:
 # the ready bit, bits 1-8 the epoch modulo _NODE_NOTICE_EPOCHS, and bits 9-29
 # the count plus one, where 0 means the count follows by the resumed count
 # collective. The protocol never has more than one notice outstanding (the next
-# idle vote's allgather fences each one), so the epoch field only has to tell
-# consecutive notices apart. Values stay within [1, 2**30].
+# idle vote's allgather fences each one), and the epoch advances once per notice,
+# so the epoch field only has to tell consecutive notices apart. Values stay
+# within [1, 2**30].
 _NODE_NOTICE_EPOCHS = 1 << 8
 _NODE_NOTICE_COUNT_SHIFT = 9
 _NODE_NOTICE_COUNT_CODES = 1 << 21
@@ -1756,6 +1768,26 @@ class IdleNotificationRuntime:
                             f"({why}), and follower {stranded[0]} has no socket address for "
                             "ZeroMqQueue"
                         )
+                    else:
+                        # The leader's ZeroMqQueue dials each remote follower's socket
+                        # address by the main table: screen that route as the TCP path
+                        # does, and agree before any queue opens.
+                        addresses = self._comm.gather(
+                            self._address if rank in followers else None, root=0
+                        )
+                        refused = None
+                        if rank == 0:
+                            for follower in followers:
+                                why = remote_wake.refused_egress(
+                                    addresses[follower], None, self._allow_frontend
+                                )
+                                if why is not None:
+                                    refused = (
+                                        f"remote follower {follower} has no socket path for "
+                                        f"ZeroMqQueue ({_LEADER_PATH}: {why})"
+                                    )
+                                    break
+                        inactive = self._comm.bcast(refused, root=0)
             if inactive is not None:
                 from tensorrt_llm.logger import logger
 
