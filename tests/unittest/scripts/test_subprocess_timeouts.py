@@ -135,7 +135,9 @@ def test_benchmark_results_survive_unavailable_git_metadata(
     monkeypatch.syspath_prepend(str(_TESTS_ROOT / "microbenchmarks"))
     benchmark = importlib.import_module("bench_block_causal_attention")
 
-    def git_metadata(command, *, timeout, **kwargs):
+    def git_metadata(
+        command: list[str], *, timeout: float, **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
         assert 0 < timeout < float("inf")
         if not git_available:
             raise subprocess.TimeoutExpired(command, timeout)
