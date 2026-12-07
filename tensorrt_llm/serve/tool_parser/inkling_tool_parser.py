@@ -65,8 +65,8 @@ class InklingToolParser(BaseToolParser):
     after that token is output again; a `<` outside a string, which starts every control token,
     shows such a payload. A complete payload at the end of the output is a call even without an end
     token. An invocation the output leaves unfinished is dropped, with what follows its marker;
-    after generation ended with `<|content_model_end_sampling|>`, one such payload per response
-    ends at its first `<|end_message|>` instead.
+    after generation ended with `<|content_model_end_sampling|>`, or once the payload was shown
+    malformed, one such payload per response ends at its first `<|end_message|>` instead.
 
     Text before, between and after the invocations is content. Message headers and control tokens
     are framing and are removed from it, from each text segment on its own and in one pass. The

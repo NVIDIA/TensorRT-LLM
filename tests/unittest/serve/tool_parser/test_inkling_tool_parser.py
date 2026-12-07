@@ -629,8 +629,8 @@ def test_a_cut_off_call_already_malformed_ends_at_its_first_end_token():
     """A payload that a `<` outside a string shows malformed is not kept whole when cut off.
 
     The unescaped quote before `<|content_text|>` closes the argument's string, so the payload
-    ends at its first `<|end_message|>` once another one arrives, and the text after it is output,
-    as for a payload that a backslash outside a string shows malformed.
+    ends at its first `<|end_message|>` there and then, and the text after it is output, as for a
+    payload that a backslash outside a string shows malformed.
     """
     tools = _tools("write_file")
     raw = (
@@ -641,3 +641,51 @@ def test_a_cut_off_call_already_malformed_ends_at_its_first_end_token():
     for splits in ([], range(1, len(raw))):
         assert _through_both_parsers(raw, tools, splits) == ('"The answer', [])
     assert _check_streaming_equals_one_shot(raw, tools) == ('\\"\\nTEXT = ""The answer', [])
+
+
+# A call whose argument quotes `<|end_message|>` and then closes its string.
+_CALL_ENDING_IN_A_QUOTE = f'{MM}f{IT}{{"name":"f","args":{{"a":"x{EM}"'
+
+
+@pytest.mark.parametrize(
+    "call",
+    [_CALL_ENDING_IN_A_QUOTE, _CALL_ENDING_IN_A_QUOTE + "}}"],
+    ids=["braces_open", "braces_closed"],
+)
+def test_the_block_after_a_malformed_call_survives_a_cut_off(call):
+    """A call shown malformed ends at its first end token even when the output is cut off later.
+
+    With a brace open, the `<` of the next control token ends it at once. With every brace closed,
+    that `<` could start the final end of sampling, so the end of the output decides.
+    """
+    tools = _tools("f")
+    raw = call + f"{MM}{CT}The partial ans"
+    assert _through_both_parsers_one_shot(raw, tools) == ("The partial ans", [])
+    for splits in ([], range(1, len(raw))):
+        assert _through_both_parsers(raw, tools, splits) == ("The partial ans", [])
+
+
+def test_the_answer_after_a_malformed_call_streams_at_once():
+    """The block after a call shown malformed is not held back until its own end token."""
+    tools = _tools("f")
+    prefix = _CALL_ENDING_IN_A_QUOTE + f"{MM}{CT}"
+    raw = prefix + "The answer. " * 100 + EM
+    reasoning = ReasoningParserFactory.create_reasoning_parser("inkling")
+    parser = ToolParserFactory.create_tool_parser("inkling")
+    first_text_at = None
+    for start in range(0, len(raw), 4):
+        content = reasoning.parse_delta(raw[start : start + 4]).content
+        normal = parser.parse_streaming_increment(content, tools).normal_text
+        if normal and first_text_at is None:
+            first_text_at = start + 4
+    assert first_text_at is not None and first_text_at <= len(prefix) + 8
+
+
+def test_a_complete_call_quoting_an_end_token_stays_a_call_at_the_end_of_sampling():
+    """A `<` after every bracket has closed may start the final end of sampling, so it waits."""
+    tools = _tools("f")
+    raw = _CALL_ENDING_IN_A_QUOTE + "}}" + EOS
+    expected = ("", [(0, "f", json.dumps({"a": f"x{EM}"}))])
+    assert _through_both_parsers_one_shot(raw, tools) == expected
+    for splits in ([], range(1, len(raw))):
+        assert _through_both_parsers(raw, tools, splits) == expected
