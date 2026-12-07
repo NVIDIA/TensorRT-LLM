@@ -371,8 +371,22 @@ def _is_lora_conflict_error(exc: BaseException) -> bool:
 
 
 def _is_real_base_llm(llm: object) -> bool:
-    """Return True when ``llm`` exposes the ``BaseLLM`` preprocessing interface."""
-    return callable(getattr(llm, "_preprocess", None))
+    """Return True when ``llm`` is (or delegates to) a ``BaseLLM`` without importing ``llmapi``."""
+    llm_mod = sys.modules.get("tensorrt_llm.llmapi.llm")
+    base_cls = vars(llm_mod).get("BaseLLM") if llm_mod is not None else None
+    if isinstance(base_cls, type):
+        if isinstance(llm, base_cls):
+            return True
+        preprocess_fn = getattr(llm, "_preprocess", None)
+        bound_self = getattr(preprocess_fn, "__self__", None) if callable(preprocess_fn) else None
+        if bound_self is not None and isinstance(bound_self, base_cls):
+            return True
+    # Fallback for test doubles or BaseLLM-like wrappers when tensorrt_llm.llmapi.llm is not loaded:
+    # check class attributes across the MRO rather than dynamic instance attributes (e.g. MagicMock).
+    for cls in type(llm).__mro__:
+        if "_preprocess" in cls.__dict__ and callable(cls.__dict__["_preprocess"]):
+            return True
+    return False
 
 
 def _resolve_preprocessed_inputs_factory(
@@ -382,11 +396,26 @@ def _resolve_preprocessed_inputs_factory(
     """Resolve a ``PreprocessedInputs`` constructor without importing ``tensorrt_llm.llmapi``."""
     if explicit_factory is not None:
         return explicit_factory
-    for cls in type(llm).__mro__:
-        mod = sys.modules.get(cls.__module__)
+    candidates: list[type[object]] = list(type(llm).__mro__)
+    preprocess_fn = getattr(llm, "_preprocess", None)
+    bound_self = getattr(preprocess_fn, "__self__", None) if callable(preprocess_fn) else None
+    if bound_self is not None and bound_self is not llm:
+        candidates.extend(type(bound_self).__mro__)
+    seen_mods: set[str] = set()
+    for cls in candidates:
+        mod_name = cls.__module__
+        if mod_name in seen_mods:
+            continue
+        seen_mods.add(mod_name)
+        mod = sys.modules.get(mod_name)
         if mod is None:
             continue
-        factory = getattr(mod, "PreprocessedInputs", None)
+        factory = vars(mod).get("PreprocessedInputs")
+        if callable(factory):
+            return factory
+    llm_mod = sys.modules.get("tensorrt_llm.llmapi.llm")
+    if llm_mod is not None:
+        factory = vars(llm_mod).get("PreprocessedInputs")
         if callable(factory):
             return factory
     return None

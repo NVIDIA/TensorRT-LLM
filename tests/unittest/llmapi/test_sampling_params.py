@@ -717,6 +717,7 @@ def test_reused_sampling_params_clears_string_stop_and_bad_words_when_reset_to_n
     sp._explicit_bad_word_ids = [[20, 21]]
     assert sp._get_stop_words() == [[10, 11]]
     assert sp._get_bad_words() == [[20, 21]]
+    assert sp._get_stop_reasons_and_words() == [(None, [10, 11])]
 
     # Setting new string stop/bad combines with explicit token sequences and clearing
     # the string fields again drops only the string-derived caches.
@@ -725,8 +726,10 @@ def test_reused_sampling_params_clears_string_stop_and_bad_words_when_reset_to_n
     sp = _prepare_sampling_params(sp, _WordTokenizer())
     assert sp._get_stop_words() == [[3], [10, 11]]
     assert sp._get_bad_words() == [[4], [20, 21]]
+    assert sp._get_stop_reasons_and_words() == [("STOP", [3]), (None, [10, 11])]
 
     sp.stop = None
     sp.bad = None
     assert sp._get_stop_words() == [[10, 11]]
     assert sp._get_bad_words() == [[20, 21]]
+    assert sp._get_stop_reasons_and_words() == [(None, [10, 11])]

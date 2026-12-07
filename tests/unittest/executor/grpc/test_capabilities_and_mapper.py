@@ -16,19 +16,6 @@ from types import ModuleType
 
 import pytest
 
-from tensorrt_llm.contracts.engine.v1 import bindings as pb
-from tensorrt_llm.contracts.engine.v1 import wire_codec
-from tensorrt_llm.executor.grpc.blob_store import BlobStore
-from tensorrt_llm.executor.grpc.capabilities import (
-    CapabilitiesBuilder,
-    build_capabilities,
-    build_session_limits,
-    filter_capabilities_for_minor,
-    validate_request,
-)
-from tensorrt_llm.executor.grpc.control_servicer import LoraRegistry
-from tensorrt_llm.executor.grpc.request_mapper import map_request
-
 
 def _load_local_conftest() -> ModuleType:
     name = "_trtllm_executor_grpc_conftest"
@@ -47,6 +34,19 @@ _local_conftest = _load_local_conftest()
 FakeLLM = _local_conftest.FakeLLM
 make_basic_request = _local_conftest.make_basic_request
 run_async = _local_conftest.run_async
+
+from tensorrt_llm.contracts.engine.v1 import bindings as pb  # noqa: E402
+from tensorrt_llm.contracts.engine.v1 import wire_codec  # noqa: E402
+from tensorrt_llm.executor.grpc.blob_store import BlobStore  # noqa: E402
+from tensorrt_llm.executor.grpc.capabilities import (  # noqa: E402
+    CapabilitiesBuilder,
+    build_capabilities,
+    build_session_limits,
+    filter_capabilities_for_minor,
+    validate_request,
+)
+from tensorrt_llm.executor.grpc.control_servicer import LoraRegistry  # noqa: E402
+from tensorrt_llm.executor.grpc.request_mapper import map_request  # noqa: E402
 
 pytestmark = pytest.mark.cpu_only
 
@@ -3085,3 +3085,50 @@ def test_streaming_beam_generation_logits_rejected() -> None:
         ),
     )
     assert validate_request(req_stream_single, caps_no_beam) is None
+
+
+def test_cap18_tracing_override_and_runtime_module_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit tracing_enabled overrides args, and loaded llmapi.tracing is probed without import."""
+    llm_with_endpoint = FakeLLM(otlp_traces_endpoint="http://127.0.0.1:4318")
+    llm_without_endpoint = FakeLLM(otlp_traces_endpoint=None)
+
+    # Explicit tracing_enabled=False prevents false-positive engine_spans when init_tracer failed.
+    assert (
+        CapabilitiesBuilder(llm_with_endpoint, tracing_enabled=False).build().trace.engine_spans
+        is False
+    )
+    # Explicit tracing_enabled=True advertises spans even when args.otlp_traces_endpoint is None.
+    assert (
+        CapabilitiesBuilder(llm_without_endpoint, tracing_enabled=True).build().trace.engine_spans
+        is True
+    )
+
+    # Direct callers (tracing_enabled=None) still observe loaded llmapi.tracing.is_tracing_enabled().
+    stub_tracing = types.ModuleType("tensorrt_llm.llmapi.tracing")
+    stub_tracing.is_tracing_enabled = lambda: True  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.llmapi.tracing", stub_tracing)
+    assert CapabilitiesBuilder(llm_without_endpoint).build().trace.engine_spans is True
+
+
+def test_mapped_sampling_params_explicit_stop_and_bad_word_helpers() -> None:
+    """MappedSamplingParams exposes _get_stop_words/_get_bad_words for explicit token sequences."""
+    from tensorrt_llm.executor.grpc.request_mapper import MappedSamplingParams
+
+    sp = MappedSamplingParams(
+        stop_token_ids=[5],
+        bad_token_ids=[6],
+        _stop_word_ids=[[99, 100]],
+        _bad_word_ids=[[88, 89]],
+        _explicit_stop_word_ids=[[10, 11]],
+        _explicit_bad_word_ids=[[20, 21]],
+    )
+    # Stale _stop_word_ids/_bad_word_ids are ignored when stop/bad strings are None.
+    assert sp._get_stop_words() == [[5], [10, 11]]
+    assert sp._get_bad_words() == [[6], [20, 21]]
+
+    sp.stop = ["STOP"]
+    sp.bad = ["BAD"]
+    assert sp._get_stop_words() == [[5], [99, 100], [10, 11]]
+    assert sp._get_bad_words() == [[6], [88, 89], [20, 21]]

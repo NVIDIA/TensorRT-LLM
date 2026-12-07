@@ -862,7 +862,7 @@ def _encode_stop_params(sp: object, msg: Optional[ProtoMessage] = None) -> Proto
     ignore_eos = bool(getattr(sp, "ignore_eos", False))
     msg.ignore_eos = ignore_eos
 
-    # Stop sequences: prefer _get_stop_words() if callable, else stop_token_ids + _stop_word_ids
+    # Stop sequences: prefer _get_stop_words() if callable, else stop_token_ids + word lists
     stop_seqs: list[list[int]] = []
     if not ignore_eos:
         explicit_seqs = getattr(sp, "stop_sequences", None)
@@ -874,6 +874,8 @@ def _encode_stop_params(sp: object, msg: Optional[ProtoMessage] = None) -> Proto
             for tid in getattr(sp, "stop_token_ids", None) or ():
                 stop_seqs.append([int(tid)])
             for seq in getattr(sp, "_stop_word_ids", None) or ():
+                stop_seqs.append([int(t) for t in seq])
+            for seq in getattr(sp, "_explicit_stop_word_ids", None) or ():
                 stop_seqs.append([int(t) for t in seq])
     for seq in stop_seqs:
         msg.sequences.append(pb.common_pb2.TokenSeq(tokens=seq))
@@ -889,6 +891,8 @@ def _encode_stop_params(sp: object, msg: Optional[ProtoMessage] = None) -> Proto
         for tid in getattr(sp, "bad_token_ids", None) or ():
             bad_seqs.append([int(tid)])
         for seq in getattr(sp, "_bad_word_ids", None) or ():
+            bad_seqs.append([int(t) for t in seq])
+        for seq in getattr(sp, "_explicit_bad_word_ids", None) or ():
             bad_seqs.append([int(t) for t in seq])
     for seq in bad_seqs:
         msg.bad_sequences.append(pb.common_pb2.TokenSeq(tokens=seq))

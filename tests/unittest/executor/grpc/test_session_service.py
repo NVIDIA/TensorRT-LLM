@@ -19,10 +19,6 @@ import grpc
 import pytest
 from google.protobuf.message import Message as ProtoMessage
 
-from tensorrt_llm.contracts.engine.v1 import bindings as pb
-from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
-from tensorrt_llm.executor.grpc import EngineGrpcServer
-
 
 def _load_local_conftest() -> ModuleType:
     name = "_trtllm_executor_grpc_conftest"
@@ -46,6 +42,10 @@ FakeResult = _local_conftest.FakeResult
 make_basic_request = _local_conftest.make_basic_request
 make_raw_tensor_dict = _local_conftest.make_raw_tensor_dict
 run_async = _local_conftest.run_async
+
+from tensorrt_llm.contracts.engine.v1 import bindings as pb  # noqa: E402
+from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec  # noqa: E402
+from tensorrt_llm.executor.grpc import EngineGrpcServer  # noqa: E402
 
 # grpc.aio's CyGRPC poller thread (_poll_wrapper) outlives individual asyncio.run() loops.
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
@@ -4837,3 +4837,90 @@ def test_context_only_finally_releases_handoff_on_suspended_cancel_and_post_hand
             await server.stop()
 
     run_async(_run())
+
+
+def test_base_llm_detection_delegation_magicmock_and_factory_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _is_real_base_llm and _resolve_preprocessed_inputs_factory edge cases."""
+    from unittest import mock
+
+    from tensorrt_llm.executor.grpc import session_servicer as ss
+    from tensorrt_llm.executor.grpc.request_mapper import MappedRequest
+
+    class _StubPreprocessedInputs:
+        def __init__(self, **kwargs: object) -> None:
+            self.kwargs = kwargs
+
+    class _StubBaseLLM:
+        def _preprocess(self, *_a: object, **_kw: object) -> object:
+            return None
+
+    class _DelegatingProxy:
+        def __init__(self, inner: object) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._inner, name)
+
+    # Module with a throwing __getattr__ (like ray/stub.py) must not crash MRO resolution.
+    throwing_mod = types.ModuleType("_test_throwing_getattr_mod")
+
+    def _boom(name: str) -> object:
+        raise RuntimeError(f"unexpected dynamic attribute access: {name}")
+
+    throwing_mod.__getattr__ = _boom  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, throwing_mod.__name__, throwing_mod)
+
+    stub_llm_mod = types.ModuleType("tensorrt_llm.llmapi.llm")
+    _StubBaseLLM.__module__ = "tensorrt_llm.llmapi.llm"
+    stub_llm_mod.BaseLLM = _StubBaseLLM  # type: ignore[attr-defined]
+    stub_llm_mod.PreprocessedInputs = _StubPreprocessedInputs  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.llmapi.llm", stub_llm_mod)
+
+    class _SubInThrowingMod(_StubBaseLLM):
+        pass
+
+    _SubInThrowingMod.__module__ = throwing_mod.__name__
+
+    # 1) MagicMock must NOT be misclassified as a real BaseLLM.
+    assert ss._is_real_base_llm(mock.MagicMock()) is False
+
+    # 2) Delegating wrapper around BaseLLM is detected and resolves PreprocessedInputs.
+    proxy = _DelegatingProxy(_StubBaseLLM())
+    assert ss._is_real_base_llm(proxy) is True
+    assert ss._resolve_preprocessed_inputs_factory(proxy) is _StubPreprocessedInputs
+
+    # 3) Subclass in a module with throwing __getattr__ safely resolves base-class factory.
+    sub_llm = _SubInThrowingMod()
+    assert ss._is_real_base_llm(sub_llm) is True
+    assert ss._resolve_preprocessed_inputs_factory(sub_llm) is _StubPreprocessedInputs
+
+    # 4) Missing PreprocessedInputs raises clear RuntimeError when BaseLLM lacks a factory.
+    delattr(stub_llm_mod, "PreprocessedInputs")
+    mapped_enc = MappedRequest(
+        handle=1,
+        request_id="enc-missing-factory",
+        prompt_tokens=[1, 2],
+        encoder_input_tokens=[10, 20],
+        phase=pb.common_pb2.PHASE_AGGREGATED,
+        streaming=True,
+        queue_age_us=None,
+        sampling_params=None,
+        effective_max_tokens=4,
+        max_tokens_clamped=False,
+        stop_sequences=[],
+        bad_sequences=[],
+        end_id=2,
+        pad_id=0,
+        ignore_eos=False,
+    )
+    with pytest.raises(RuntimeError, match="PreprocessedInputs factory is required"):
+        ss._build_engine_inputs(mapped_enc, llm=_StubBaseLLM())
+    # Explicit factory still works even if module lacks PreprocessedInputs.
+    out = ss._build_engine_inputs(
+        mapped_enc,
+        llm=_StubBaseLLM(),
+        preprocessed_inputs_factory=_StubPreprocessedInputs,
+    )
+    assert isinstance(out, _StubPreprocessedInputs)

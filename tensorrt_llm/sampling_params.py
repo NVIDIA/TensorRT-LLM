@@ -689,8 +689,10 @@ class SamplingParams:
 
         return words
 
-    def _get_stop_reasons_and_words(self) -> List[Tuple[Union[str, int], List[List[int]]]]:
-        stop_reasons = []
+    def _get_stop_reasons_and_words(
+        self,
+    ) -> List[Tuple[Optional[Union[str, int]], List[int]]]:
+        stop_reasons: List[Optional[Union[str, int]]] = []
         if self.stop_token_ids is not None:
             stop_reasons.extend(self.stop_token_ids)
         if self.stop is not None:
@@ -698,6 +700,11 @@ class SamplingParams:
                 stop_reasons.append(self.stop)
             else:
                 stop_reasons.extend(self.stop)
+        if self._explicit_stop_word_ids:
+            # Explicit multi-token stop sequences have no source string or single
+            # token id, so pair them with None to keep 1:1 alignment with
+            # _get_stop_words() for stop-token trimming in result.py.
+            stop_reasons.extend([None] * len(self._explicit_stop_word_ids))
         stop_words = self._get_stop_words()
         return list(zip(stop_reasons, stop_words))
 

@@ -22,10 +22,6 @@ import grpc
 import pytest
 from google.protobuf.message import Message as ProtoMessage
 
-from tensorrt_llm.contracts.engine.v1 import bindings as pb
-from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
-from tensorrt_llm.executor.grpc import EngineGrpcServer
-
 
 def _load_local_conftest() -> ModuleType:
     name = "_trtllm_executor_grpc_conftest"
@@ -43,6 +39,10 @@ def _load_local_conftest() -> ModuleType:
 _local_conftest = _load_local_conftest()
 FakeLLM = _local_conftest.FakeLLM
 run_async = _local_conftest.run_async
+
+from tensorrt_llm.contracts.engine.v1 import bindings as pb  # noqa: E402
+from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec  # noqa: E402
+from tensorrt_llm.executor.grpc import EngineGrpcServer  # noqa: E402
 
 # grpc.aio's CyGRPC poller thread (_poll_wrapper) outlives individual asyncio.run() loops.
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]

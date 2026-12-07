@@ -21,13 +21,6 @@ import pytest
 from google.protobuf.message import Message as ProtoMessage
 from grpc_health.v1 import health_pb2, health_pb2_grpc
 
-from tensorrt_llm.commands.serve_cli._engine_grpc import launch_engine_grpc_server
-from tensorrt_llm.contracts.engine.v1 import bindings as pb
-from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
-from tensorrt_llm.executor.grpc import EngineGrpcServer, NativeEngineTransport, is_native_available
-from tensorrt_llm.executor.grpc.blob_store import BlobServiceServicer, BlobStore
-from tensorrt_llm.executor.grpc.session_servicer import _SessionState
-
 
 def _load_local_conftest() -> ModuleType:
     name = "_trtllm_executor_grpc_conftest"
@@ -47,6 +40,17 @@ FakeLLM = _local_conftest.FakeLLM
 FakeOutput = _local_conftest.FakeOutput
 FakeRequestHandle = _local_conftest.FakeRequestHandle
 FakeResult = _local_conftest.FakeResult
+
+from tensorrt_llm.commands.serve_cli._engine_grpc import launch_engine_grpc_server  # noqa: E402
+from tensorrt_llm.contracts.engine.v1 import bindings as pb  # noqa: E402
+from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec  # noqa: E402
+from tensorrt_llm.executor.grpc import (  # noqa: E402
+    EngineGrpcServer,
+    NativeEngineTransport,
+    is_native_available,
+)
+from tensorrt_llm.executor.grpc.blob_store import BlobServiceServicer, BlobStore  # noqa: E402
+from tensorrt_llm.executor.grpc.session_servicer import _SessionState  # noqa: E402
 
 # grpc.aio's CyGRPC poller thread (_poll_wrapper) outlives individual asyncio.run() loops.
 pytestmark = [

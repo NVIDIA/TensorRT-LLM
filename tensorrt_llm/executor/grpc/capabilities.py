@@ -21,6 +21,7 @@ import json
 import logging
 import math
 import os
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from urllib.parse import urlparse
@@ -422,6 +423,14 @@ def _is_engine_tracing_active(args: object, *, tracing_enabled: bool | None = No
     """Return whether OpenTelemetry engine span emission is enabled."""
     if tracing_enabled is not None:
         return bool(tracing_enabled)
+    tracing_mod = sys.modules.get("tensorrt_llm.llmapi.tracing")
+    if tracing_mod is not None:
+        try:
+            is_enabled = vars(tracing_mod).get("is_tracing_enabled")
+            if callable(is_enabled) and bool(is_enabled()):
+                return True
+        except Exception:
+            pass
     return bool(getattr(args, "otlp_traces_endpoint", None))
 
 

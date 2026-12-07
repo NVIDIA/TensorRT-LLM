@@ -19,11 +19,6 @@ import grpc
 import pytest
 from grpc_health.v1 import health_pb2, health_pb2_grpc
 
-from tensorrt_llm.contracts.engine.v1 import bindings as pb
-from tensorrt_llm.contracts.engine.v1 import grpc_stubs
-from tensorrt_llm.executor.grpc import EngineGrpcServer
-from tensorrt_llm.executor.grpc.control_servicer import _convert_iteration_stat, _convert_kv_event
-
 
 def _load_local_conftest() -> ModuleType:
     name = "_trtllm_executor_grpc_conftest"
@@ -44,6 +39,14 @@ FakeLLM = _local_conftest.FakeLLM
 FakeRequestHandle = _local_conftest.FakeRequestHandle
 FakeResult = _local_conftest.FakeResult
 run_async = _local_conftest.run_async
+
+from tensorrt_llm.contracts.engine.v1 import bindings as pb  # noqa: E402
+from tensorrt_llm.contracts.engine.v1 import grpc_stubs  # noqa: E402
+from tensorrt_llm.executor.grpc import EngineGrpcServer  # noqa: E402
+from tensorrt_llm.executor.grpc.control_servicer import (  # noqa: E402
+    _convert_iteration_stat,
+    _convert_kv_event,
+)
 
 # grpc.aio's CyGRPC poller thread (_poll_wrapper) outlives individual asyncio.run() loops.
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]

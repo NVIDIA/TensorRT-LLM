@@ -27,16 +27,26 @@ from types import FrameType
 from tensorrt_llm.executor.grpc.server import EngineGrpcServer
 
 
-def _is_llmapi_tracing_enabled() -> bool:
+def _is_llmapi_tracing_enabled() -> bool | None:
     try:
         from tensorrt_llm.llmapi import tracing as _tracing
-
+    except (ImportError, ModuleNotFoundError):
+        return None
+    try:
         is_enabled = getattr(_tracing, "is_tracing_enabled", None)
         if callable(is_enabled):
             return bool(is_enabled())
     except Exception:
-        pass
-    return False
+        return None
+    return None
+
+
+def _resolve_llmapi_preprocessed_inputs() -> Callable[..., object] | None:
+    try:
+        from tensorrt_llm.llmapi.llm import PreprocessedInputs
+    except (ImportError, ModuleNotFoundError):
+        return None
+    return PreprocessedInputs
 
 
 def launch_engine_grpc_server(
@@ -68,7 +78,6 @@ def launch_engine_grpc_server(
 
     async def _serve() -> None:
         from tensorrt_llm import LLM as PyTorchLLM
-        from tensorrt_llm.llmapi.llm import PreprocessedInputs
 
         args_copy = dict(llm_args)
         args_copy.pop("build_config", None)
@@ -106,7 +115,8 @@ def launch_engine_grpc_server(
             llm = PyTorchLLM(**args_copy)  # type: ignore[arg-type]
             if startup_cancelled.is_set() or stop_event.is_set():
                 return
-            tracing_enabled = True if _is_llmapi_tracing_enabled() else None
+            tracing_enabled = _is_llmapi_tracing_enabled()
+            preprocessed_inputs_factory = _resolve_llmapi_preprocessed_inputs()
             server = EngineGrpcServer(
                 host=host,
                 port=port,
@@ -121,7 +131,7 @@ def launch_engine_grpc_server(
                 allowed_profile_dir=allowed_profile_dir,
                 allowed_lora_dir=allowed_lora_dir,
                 tracing_enabled=tracing_enabled,
-                preprocessed_inputs_factory=PreprocessedInputs,
+                preprocessed_inputs_factory=preprocessed_inputs_factory,
             )
             if startup_cancelled.is_set() or stop_event.is_set():
                 return

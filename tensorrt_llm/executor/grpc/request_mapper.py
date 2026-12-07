@@ -159,6 +159,26 @@ class MappedSamplingParams:
     def _set_request_provided_fields(self, field_names: Iterable[str]) -> None:
         self._request_provided_fields = frozenset(field_names)
 
+    def _get_bad_words(self) -> list[list[int]]:
+        words: list[list[int]] = []
+        if self.bad_token_ids:
+            words.extend([i] for i in self.bad_token_ids)
+        if self.bad is not None and self._bad_word_ids:
+            words.extend(list(seq) for seq in self._bad_word_ids)
+        if self._explicit_bad_word_ids:
+            words.extend(list(seq) for seq in self._explicit_bad_word_ids)
+        return words
+
+    def _get_stop_words(self) -> list[list[int]]:
+        words: list[list[int]] = []
+        if self.stop_token_ids:
+            words.extend([i] for i in self.stop_token_ids)
+        if self.stop is not None and self._stop_word_ids:
+            words.extend(list(seq) for seq in self._stop_word_ids)
+        if self._explicit_stop_word_ids:
+            words.extend(list(seq) for seq in self._explicit_stop_word_ids)
+        return words
+
 
 @dataclasses.dataclass
 class MappedGuidedDecoding:
