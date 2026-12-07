@@ -425,8 +425,9 @@ class ADPRouter(ABC):
             iter_stats_enabled: Whether iteration stats are collected. It must be
                 identical on every rank (config-derived, not "a payload is
                 pending"), because it picks the collective.
-            num_pending_request_id_releases: Retirements awaiting the response
-                exchange; CP replicas combine this count before deciding intake.
+            num_pending_request_id_releases: Retirements or dispatched IDs
+                awaiting owner agreement; CP replicas combine this count before
+                deciding intake.
             local_request_id_releases: Ready-to-send records piggybacked on the
                 existing CP load exchange when their IDs fit int64.
             num_retiring_request_id_holds: Outstanding batch holds on a rank

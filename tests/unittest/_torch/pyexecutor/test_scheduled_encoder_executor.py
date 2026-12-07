@@ -1065,6 +1065,39 @@ def test_a_crashed_loop_wakes_waiters_with_its_error():
         assert h.executor.await_responses(timeout=WAIT) == []
 
 
+def test_closed_encoder_queue_releases_reserved_ids_after_loop_crash(monkeypatch):
+    monkeypatch.setattr(
+        scheduled_encoder_executor, "start_rank_crash_kill_watchdog", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        scheduled_encoder_executor, "hard_kill_on_rank_crash", lambda *args, **kwargs: None
+    )
+    with _harness() as h:
+        request_id = h.submit(disagg_request_id=1 << 40)
+        h.executor._response_channel.register([request_id], Mock())
+        released_after_shutdown = []
+        release = h.executor._response_channel.release
+
+        def record_release(released_id):
+            released_after_shutdown.append(h.executor.shutdown_event.is_set())
+            release(released_id)
+
+        monkeypatch.setattr(h.executor._response_channel, "release", record_release)
+        h.executor._request_queue.enqueue_shutdown_request()
+        monkeypatch.setattr(
+            h.executor, "_receive", Mock(side_effect=RuntimeError("encoder loop stopped"))
+        )
+        h.executor.start_worker()
+        assert h.executor.shutdown_event.wait(timeout=10)
+        worker_thread = h.executor._worker_thread
+        assert worker_thread is not None
+        worker_thread.join(timeout=10)
+        assert not worker_thread.is_alive()
+        assert released_after_shutdown == [True]
+        assert h.executor._request_queue._inflight_request_ids == set()
+        assert request_id not in h.executor._response_channel.result_wait_queues
+
+
 @pytest.mark.parametrize("release_during_drain", [True, False], ids=["drains", "times-out"])
 def test_host_crash_finishes_response_publication_before_shutdown(
     monkeypatch: pytest.MonkeyPatch, release_during_drain: bool

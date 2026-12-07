@@ -628,6 +628,7 @@ def _worker(args: argparse.Namespace) -> None:
     )
     executor.dist = transceiver._dist
     executor.enable_attention_dp = not context_first
+    executor.control_requests = []
     executor._is_kv_manager_v2 = True
     executor.gather_all_responses = False
     executor._disagg_pp_termination_handler = None
@@ -1199,7 +1200,11 @@ def _exercise_live_session(
         executor._maybe_advance_benchmark_stage = Mock()
 
         def deliver_retirement_vote(*_args, **kwargs):
-            assert kwargs["request_id_vote_needed"]
+            root_vote = executor.dist.broadcast(
+                kwargs["request_id_vote_needed"] if executor.dist.rank == 0 else None,
+                root=0,
+            )
+            assert root_vote
             executor._handle_special_queue_items(
                 [RequestQueueItem(REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID)]
             )

@@ -107,6 +107,23 @@ def test_batch_rejects_duplicate_request_id_without_partial_enqueue(
         _native_request(request_id)) == request_id
 
 
+@pytest.mark.parametrize("supplied_id", [-1, -7, False, True])
+def test_invalid_supplied_request_id_is_rejected_before_reservation(
+        integration_queue: ExecutorRequestQueue, supplied_id: int) -> None:
+    native = _native_request()
+    request = types.SimpleNamespace(
+        disagg_request_id=supplied_id,
+        sampling_config=native.sampling_config,
+        num_input_tokens=native.num_input_tokens,
+        client_id=native.client_id,
+    )
+    with pytest.raises(ValueError, match="non-negative integer"):
+        integration_queue.enqueue_request(request)
+    assert integration_queue._inflight_request_ids == set()
+    assert integration_queue.request_queue.empty()
+    assert integration_queue.enqueue_request(_native_request(0)) >= 0
+
+
 def test_supplied_request_id_does_not_collide_with_allocated_ids(
         integration_queue: ExecutorRequestQueue) -> None:
     supplied_id = integration_queue.next_request_id
@@ -288,7 +305,7 @@ def test_failure_reason_survives_repeated_cleanup(
 
 def test_enqueue_requests(executor_queue):
     """Test enqueuing multiple requests."""
-    mock_requests = [Mock(), Mock(), Mock()]
+    mock_requests = [Mock(disagg_request_id=0) for _ in range(3)]
 
     with (patch('time.time', return_value=1234.5),
           patch.object(executor_queue, '_generate_child_request_ids')):
@@ -306,7 +323,7 @@ def test_enqueue_requests(executor_queue):
 
 def test_enqueue_request_single(executor_queue):
     """Test enqueuing a single request."""
-    mock_request = Mock()
+    mock_request = Mock(disagg_request_id=0)
 
     with (patch('time.time', return_value=1234.5),
           patch.object(executor_queue, '_generate_child_request_ids')):
@@ -320,7 +337,7 @@ def test_enqueue_request_single(executor_queue):
 @pytest.mark.parametrize("n_children", [0, 1, 2])
 def test_enqueue_request_with_child_ids(executor_queue, n_children):
     """Test enqueuing a request with child request ids."""
-    mock_request = Mock()
+    mock_request = Mock(disagg_request_id=0)
     with patch(
             'tensorrt_llm._torch.pyexecutor.executor_request_queue.get_num_child_requests'
     ) as mock_children:

@@ -389,10 +389,15 @@ class ExecutorRequestQueue:
             staged_ids: set[int] = set()
             supplied_ids: list[Optional[int]] = []
             for request in requests:
-                supplied_id = (request.disagg_request_id
-                               if request and request.disagg_request_id
-                               and isinstance(request.disagg_request_id, int)
-                               else None)
+                supplied_id = request.disagg_request_id if request else None
+                if supplied_id is not None:
+                    if (isinstance(supplied_id, bool)
+                            or not isinstance(supplied_id, int)
+                            or supplied_id < 0):
+                        raise ValueError(
+                            "disagg_request_id must be a non-negative integer")
+                    if supplied_id == 0:
+                        supplied_id = None
                 if supplied_id is not None:
                     if (supplied_id in self._inflight_request_ids
                             or supplied_id in staged_ids):

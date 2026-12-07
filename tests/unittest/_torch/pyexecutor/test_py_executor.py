@@ -45,6 +45,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.encoder_decoder import Encode
 from tensorrt_llm._torch.pyexecutor.engine.runners.interface import ScheduledModelRunner
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     SHUTDOWN_REQUEST_ID,
+    ExecutorRequestQueue,
     RequestQueueItem,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -83,7 +84,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler import (
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
     split_encoder_from_decoder_context_requests,
 )
-from tensorrt_llm.bindings.executor import KvCacheRetentionConfig, RequestType
+from tensorrt_llm.bindings.executor import KvCacheRetentionConfig, Request, RequestType
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
 from tensorrt_llm.llmapi import DisaggScheduleStyle
 from tensorrt_llm.llmapi.llm_args import (
@@ -3614,6 +3615,43 @@ class TestExecutorLoopCleanup:
 
         assert stub.is_shutdown is True
         assert "notify_all" in stub._events
+
+    def test_crashed_closed_queue_releases_reservations_after_notify(self):
+        stub = _CleanupStub()
+        stub.dist = types.SimpleNamespace(rank=0)
+        stub._event_loop_completed = False
+        request_queue = ExecutorRequestQueue(
+            dist=stub.dist,
+            max_batch_size=8,
+            enable_iter_perf_stats=False,
+            batch_wait_timeout_ms=0,
+        )
+        request_id = 1 << 40
+        request_queue.enqueue_request(
+            Request(
+                input_token_ids=[1],
+                max_tokens=2,
+                sampling_config=SamplingConfig(),
+                disagg_request_id=request_id,
+            )
+        )
+        stub._response_channel.register([request_id], Mock())
+        release = stub._response_channel.release
+
+        def record_release(released_id):
+            stub._events.append("release")
+            release(released_id)
+
+        stub._response_channel.release = record_release
+        stub.executor_request_queue = request_queue
+        request_queue.enqueue_shutdown_request()
+
+        stub._executor_loop_cleanup()
+
+        assert stub._events.index("notify_all") < stub._events.index("release")
+        assert stub.shutdown_event.is_set()
+        assert request_queue._inflight_request_ids == set()
+        assert request_id not in stub._response_channel.result_wait_queues
 
 
 _STATE_GENERATION_IN_PROGRESS = LlmRequestState.GENERATION_IN_PROGRESS

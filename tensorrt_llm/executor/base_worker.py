@@ -498,6 +498,12 @@ class BaseWorker(GenerationExecutor):
             ), "kv_cache_transceiver is disabled, please set 'cache_transceiver_config: backend:<backend_type>` in config file for disaggregated serving"
             request_type = request.disaggregated_params.get_request_type()
             disagg_request_id = request.disaggregated_params.disagg_request_id
+            if (disagg_request_id is not None
+                    and (isinstance(disagg_request_id, bool)
+                         or not isinstance(disagg_request_id, int)
+                         or disagg_request_id < 0)):
+                raise RequestError(
+                    "disagg_request_id must be a non-negative integer")
             if request_type == tllm.RequestType.REQUEST_TYPE_GENERATION_ONLY:
                 context_phase_params = request.disaggregated_params.get_context_phase_params(
                 )

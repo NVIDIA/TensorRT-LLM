@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Executor ownership of connector loads through cancellation and completion."""
 
+import datetime
 from contextlib import nullcontext
 from copy import deepcopy
 from types import MethodType, SimpleNamespace
@@ -504,6 +505,16 @@ def test_completion_envelope_reaches_every_rank_without_a_compute_batch() -> Non
         executor._fetch_and_enqueue_requests(waiting_queue, total_num_live_requests=0)
         executor.kv_connector_manager.finish_prefix_loads.assert_called_once_with([17])
         waiting_queue.add_requests.assert_called_once_with([])
+    assert executors[0].executor_request_queue.get_from_request_queue.call_args.args[0] == (
+        datetime.timedelta(0)
+    )
+    assert (
+        executors[0].executor_request_queue.get_from_request_queue.call_args.kwargs[
+            "wait_for_batch"
+        ]
+        is False
+    )
+    executors[0].kv_connector_manager.take_finished_prefix_loads.assert_called_once_with()
     executors[1].kv_connector_manager.take_finished_prefix_loads.assert_not_called()
 
 

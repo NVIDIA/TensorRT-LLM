@@ -1101,6 +1101,35 @@ def multimodal_enqueue_case(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("supplied_id", [-7, -1, False, True, "12", 1.5])
+def test_enqueue_rejects_disagg_id_before_native_conversion(
+    multimodal_enqueue_case: tuple[BaseWorker, GenerationRequest,
+                                   ExecutorRequestQueue],
+    supplied_id: object,
+) -> None:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    worker, request, queue = multimodal_enqueue_case
+    worker.engine.kv_cache_transceiver = None
+    request.disaggregated_params = DisaggregatedParams(
+        request_type="context_and_generation", disagg_request_id=supplied_id)
+
+    with patch(
+            "tensorrt_llm.executor.base_worker.tllm.Request") as native_request:
+        with pytest.raises(
+                RequestError,
+                match="disagg_request_id must be a non-negative integer"):
+            worker._enqueue_request(request)
+    native_request.assert_not_called()
+    assert queue.request_queue.empty()
+    assert queue._inflight_request_ids == set()
+
+    request.disaggregated_params.disagg_request_id = 17
+    assert worker._enqueue_request(request) == 17
+    assert queue.request_queue.get_nowait().id == 17
+
+
+@pytest.mark.cpu_only
 def test_enqueue_transfers_media_ownership(
     multimodal_enqueue_case: tuple[BaseWorker, GenerationRequest,
                                    ExecutorRequestQueue],

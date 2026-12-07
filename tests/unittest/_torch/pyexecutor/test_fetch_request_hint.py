@@ -61,6 +61,7 @@ def _make_stub_executor(rank=0, queued_items=None):
     stub.async_transfer_manager = SimpleNamespace(requests_in_transfer=lambda: {})
     stub.enable_attention_dp = False
     stub._idle_kv_transfer_poll_timeout = lambda: PyExecutor._idle_kv_transfer_poll_timeout(stub)
+    stub._num_inflight_kv_transfers = MethodType(PyExecutor._num_inflight_kv_transfers, stub)
     # No KV connector attached.
     stub.kv_connector_manager = None
     stub._has_pending_connector_transfers = lambda: False
@@ -176,6 +177,7 @@ def test_idle_with_tracked_context_transfer_polls_instead_of_blocking():
     # the transfer is reaped when it completes and the transfer timeout
     # measures transfer time, not idle time.
     stub = _with_tracked_transfers(_make_stub_executor(), local_inflight=True)
+    stub.dist.world_size = 1
     waiting_queue = FCFSWaitingQueue()
 
     _fetch(stub, waiting_queue, total_num_active_requests=0, new_requests_hint=None)

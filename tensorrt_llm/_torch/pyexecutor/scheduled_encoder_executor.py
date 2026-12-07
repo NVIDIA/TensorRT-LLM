@@ -569,6 +569,11 @@ class ScheduledEncoderExecutor:
                     self.is_shutdown = True
                     self._response_channel.response_cv.notify_all()
                 self.shutdown_event.set()
+                if self.dist.rank == 0 and not self._request_queue.active:
+                    for (
+                        request_id
+                    ) in self._request_queue.release_remaining_request_ids_at_shutdown():
+                        self._response_channel.release(request_id)
             finally:
                 if crashed:
                     deadline = None

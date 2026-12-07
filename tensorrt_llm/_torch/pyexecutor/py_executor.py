@@ -401,6 +401,8 @@ class _KvConnectorTransferDeadline:
 BENCHMARK_REQ_QUEUES_SIZE_ENV_VAR_NAME = "TLLM_BENCHMARK_REQ_QUEUES_SIZE"
 # Idle seconds before a benchmark stage below its budget is reported.
 _BENCHMARK_STAGE_STALL_WARN_SECONDS = 120
+_REQUEST_ID_RETIREMENT_POLL_INTERVAL_S = 0.05
+_PP_REQUEST_ID_RETIREMENT_POLL_INTERVAL_S = 0.2
 
 # How long the benchmark-disagg fill gate may retry without making ANY
 # transfer progress before the rank gives up. Generous by default: a fill that
@@ -1519,6 +1521,7 @@ class PyExecutor:
         # loop avoids the mismatch.
         self._pending_transfer_responses: List[Tuple[int, LlmResponse]] = []
         self._pending_request_id_releases: List[Tuple[int, Optional[int]]] = []
+        self._next_request_id_vote_time = 0.0
         self._pending_pp_request_id_releases: List[Tuple[int,
                                                          Optional[int]]] = []
         self._pp_retired_request_ids: Dict[Tuple[int, Optional[int]],
@@ -4927,13 +4930,6 @@ class PyExecutor:
         # Responses held for the next GPU wait go out first.
         self._stage_responses = False
         self._flush_staged_responses()
-        request_queue = getattr(self, "executor_request_queue", None)
-        if (request_queue is not None and not request_queue.active
-                and getattr(self, "_event_loop_completed", False)
-                and self.dist.rank == 0):
-            for request_id in request_queue.release_remaining_request_ids_at_shutdown(
-            ):
-                self._response_channel.release(request_id)
         # Wake any waiters in await_responses BEFORE potentially-blocking
         # work below. If wait_on_pp_send_handles hangs (e.g. after a
         # crash leaves PP send handles in a bad state), the await loop
@@ -4944,6 +4940,12 @@ class PyExecutor:
         # A request-intake thread waiting for a GPU wait parses now.
         self._intake_window.set()
         self.shutdown_event.set()
+        request_queue = getattr(self, "executor_request_queue", None)
+        if (request_queue is not None and not request_queue.active
+                and self.dist.rank == 0):
+            for request_id in request_queue.release_remaining_request_ids_at_shutdown(
+            ):
+                self._response_channel.release(request_id)
 
         # A loop that exited between the packed post-schedule exchange and
         # the end-of-pass clear must not leave a stash behind: the cuda-graph
@@ -10299,15 +10301,16 @@ class PyExecutor:
                 self._pending_rank_observations.update(changed)
 
     def _idle_kv_transfer_poll_timeout(self) -> Optional[datetime.timedelta]:
-        """Idle request-queue wait bound while context KV transfers are tracked.
+        """Request-queue wait bound while context KV transfers are tracked.
 
-        Returns the KV-transfer poll interval to use as the idle wait when
+        Returns the KV-transfer poll interval to use as the wait bound when
         any rank of this engine still tracks a context-only request in the
         AsyncTransferManager, else None. Under attention DP the ranks own
         different requests, so the per-rank flags are combined with a TP-wide
         max; every rank calls this on the (rank-consistent) idle path, so the
         collective is symmetric. Without attention DP all TP ranks track the
-        same requests and the local flag is authoritative.
+        same requests and the local flag is authoritative, including on the
+        transfer-only non-idle path.
         """
         transceiver = getattr(self, "kv_cache_transceiver", None)
         transfer_manager = getattr(self, "async_transfer_manager", None)
@@ -10369,13 +10372,14 @@ class PyExecutor:
                                     new_requests_hint: Optional[int] = None,
                                     pending_request_id_releases: bool = False,
                                     request_id_vote_needed: bool = False,
+                                    wait_for_request_id_vote: bool = False,
                                     skip_batch_fill: bool = False) -> None:
         """Fetch requests from request_queue and enqueue to waiting_queue.
 
         Args:
             waiting_queue: Queue of fetched-but-unscheduled requests.
-            total_num_live_requests: Active plus retiring requests across all
-                DP ranks (or on this rank when attention DP is off).
+            total_num_live_requests: Active plus retiring requests across DP
+                ranks (or on this rank without attention DP).
             new_requests_hint: Rank 0's pending-request count, snapshotted
                 before the ADP rank-state allgather and shared through it so
                 all ranks hold the same value. On the busy path, 0 skips the
@@ -10386,10 +10390,12 @@ class PyExecutor:
                 one iteration later — the same timing window the probe has.
                 None (attention DP off, PP/CP, or non-ADP callers) keeps the
                 probe path unchanged.
-            pending_request_id_releases: Whether an ID retirement needs an
-                additional executor pass before an otherwise idle fetch.
+            pending_request_id_releases: Whether an ID reservation or retirement
+                needs another executor pass before an otherwise idle fetch.
             request_id_vote_needed: Whether rank zero requests a retirement
                 exchange in this broadcast slot.
+            wait_for_request_id_vote: Whether rank zero is awaiting a peer's
+                retirement rather than having local work ready to advance.
             skip_batch_fill: Whether retiring-only work may bypass batch filling
                 when no requests are already waiting for admission.
         """
@@ -10409,6 +10415,9 @@ class PyExecutor:
                     or transceiver.supports_idle_request_cancellation()
                     is not True):
                 return
+        completed_prefix_loads = (
+            connector.take_finished_prefix_loads() if connector is not None
+            and not self.enable_attention_dp and self.dist.rank == 0 else [])
 
         # Calculate timeout. Never wait once the shutdown sentinel has been
         # consumed: no further item will arrive to wake a blocking get(), so
@@ -10424,12 +10433,26 @@ class PyExecutor:
         pending_cancel_holds_vote = (
             self.canceled_req_ids and self.kv_cache_transceiver is not None
             and self.disagg.requires_gen_cancellation_consensus)
+        transfer_only = (not self.enable_attention_dp
+                         and self.dist.world_size > 1 and not self.dist.has_pp
+                         and not total_num_live_requests and not waiting_queue
+                         and not control_pending
+                         and not pending_cancel_holds_vote
+                         and not pending_retirement and not self.is_shutdown
+                         and (self._num_inflight_kv_transfers() > 0
+                              or self._has_pending_connector_transfers()))
+        pp_termination_handler = getattr(self, "_disagg_pp_termination_handler",
+                                         None)
+        pp_termination_ready = (
+            pp_termination_handler is not None and self.dist.rank == 0
+            and not total_num_live_requests and not waiting_queue
+            and pp_termination_handler.has_pending_termination is True)
         releases_only = (pending_request_id_releases
                          and total_num_live_requests == 0
                          and len(waiting_queue) == 0)
         idle = (not control_pending and total_num_live_requests == 0
                 and len(waiting_queue) == 0 and not pending_cancel_holds_vote
-                and not self.is_shutdown
+                and not self.is_shutdown and not transfer_only
                 and not self._has_pending_connector_transfers()
                 and not pending_retirement and not pending_request_id_releases)
         ray_transport = (self._disable_mpi and not self.enable_attention_dp
@@ -10473,6 +10496,33 @@ class PyExecutor:
                 timeout, idle_tick = self._plan_idle_heartbeat_wait(timeout)
         else:
             timeout = datetime.timedelta(0)
+            poll_timeout = None
+            if transfer_only:
+                poll_timeout = self._idle_kv_transfer_poll_timeout()
+            if self.dist.rank == 0:
+                if (wait_for_request_id_vote and not request_id_vote_needed and
+                        not (self.is_shutdown or control_pending or
+                             pending_cancel_holds_vote or pending_retirement)):
+                    timeout = datetime.timedelta(seconds=min(
+                        _REQUEST_ID_RETIREMENT_POLL_INTERVAL_S,
+                        max(
+                            0.0,
+                            getattr(self, '_next_request_id_vote_time', 0.0) -
+                            time.monotonic())))
+                    if poll_timeout is not None:
+                        timeout = min(timeout, poll_timeout)
+                    elif (not self.enable_attention_dp
+                          and self.kv_cache_transceiver is not None):
+                        timeout = min(
+                            timeout,
+                            datetime.timedelta(milliseconds=getattr(
+                                self.kv_cache_transceiver,
+                                'kv_transfer_poll_interval_ms', None) or 1000))
+                elif transfer_only and not pending_request_id_releases:
+                    timeout = poll_timeout or datetime.timedelta(seconds=1)
+
+        if completed_prefix_loads or pp_termination_ready:
+            timeout = datetime.timedelta(0)
 
         # Don't block while a benchmark stage drains; wake up periodically
         # to report a stage that never reaches its budget.
@@ -10506,7 +10556,8 @@ class PyExecutor:
             fetch_kwargs = {
                 "wait_for_batch":
                 not (pending_retirement or releases_only or skip_batch_fill
-                     or self.is_shutdown or
+                     or transfer_only or completed_prefix_loads
+                     or pp_termination_ready or self.is_shutdown or
                      (self._benchmark_sweep and self._benchmark_stage_draining))
             }
             if idle_tick is not None:
@@ -10524,19 +10575,22 @@ class PyExecutor:
             finally:
                 self._fetch_may_block = False
 
-        if connector is not None and not self.enable_attention_dp and self.dist.rank == 0:
-            completed = connector.take_finished_prefix_loads()
-            if completed:
-                # Apply completions even when a shutdown or control item stops
-                # consumption of the rest of this request envelope.
-                new_requests.insert(
-                    0,
-                    RequestQueueItem(PREFIX_LOAD_COMPLETION_REQUEST_ID,
-                                     finished_prefix_load_ids=completed))
+        if completed_prefix_loads:
+            # Apply completions even when a shutdown or control item stops
+            # consumption of the rest of this request envelope.
+            new_requests.insert(
+                0,
+                RequestQueueItem(
+                    PREFIX_LOAD_COMPLETION_REQUEST_ID,
+                    finished_prefix_load_ids=completed_prefix_loads))
 
         if self.dist.rank == 0 and request_id_vote_needed:
             new_requests.insert(
                 0, RequestQueueItem(REQUEST_ID_RETIREMENT_VOTE_REQUEST_ID))
+            poll_interval = (_PP_REQUEST_ID_RETIREMENT_POLL_INTERVAL_S
+                             if self.enable_attention_dp else
+                             _REQUEST_ID_RETIREMENT_POLL_INTERVAL_S)
+            self._next_request_id_vote_time = time.monotonic() + poll_interval
 
         first_token_timer = getattr(self, "_first_token_timer", None)
         if first_token_timer is not None:
@@ -10583,10 +10637,17 @@ class PyExecutor:
         # Validate and filter requests
         new_requests = self._handle_special_queue_items(new_requests)
 
-        if (new_requests and not self.enable_attention_dp
-                and self.dist.rank == 0 and self.dist.world_size > 1):
+        if (new_requests and self.dist.rank == 0 and self.dist.world_size > 1
+                and (not self.enable_attention_dp or self.dist.pp_size > 1)):
+            first_pp_dispatch = (
+                self.enable_attention_dp and
+                not self.executor_request_queue.has_dispatched_request_ids())
             self.executor_request_queue.mark_dispatched_request_ids(
                 new_requests)
+            if first_pp_dispatch:
+                self._next_request_id_vote_time = (
+                    time.monotonic() +
+                    _PP_REQUEST_ID_RETIREMENT_POLL_INTERVAL_S)
         waiting_queue.add_requests(new_requests)
         if (idle and not new_requests and not self.control_requests
                 and self.enable_iter_perf_stats):
@@ -11227,6 +11288,9 @@ class PyExecutor:
 
         replica_retirement_pending = False
         if self.enable_attention_dp:
+            root_dispatched_request_id = (
+                self.dist.pp_size > 1 and self.dist.rank == 0
+                and self.executor_request_queue.has_dispatched_request_ids())
             if self.dist.pp_size > 1:
                 replica_retirement_pending = bool(
                     self._pending_pp_request_id_releases
@@ -11304,6 +11368,7 @@ class PyExecutor:
                     iter_stats_enabled=self.enable_iter_perf_stats,
                     num_pending_request_id_releases=int(
                         replica_retirement_pending) +
+                    int(root_dispatched_request_id) +
                     len(self._pending_request_id_releases) +
                     len(self._cp_ready_request_id_releases) + len(
                         getattr(self, "_overlap_deferred_request_id_releases",
@@ -11381,32 +11446,54 @@ class PyExecutor:
 
         # 2. Fetch and enqueue to waiting queue
         retiring_only = False
+        wait_for_request_id_vote = False
         if self.enable_attention_dp:
             votes_pending = any(state.num_pending_request_id_releases
                                 for state in all_rank_states)
             retiring_only = (not total_num_active_requests
                              and bool(total_num_live_requests))
             pending_request_id_releases = votes_pending or retiring_only
-            request_id_vote_needed = (self.dist.pp_size > 1 and votes_pending)
+            request_id_vote_needed = False
+            if self.dist.pp_size > 1 and self.dist.rank == 0:
+                request_id_vote_needed = bool(
+                    self._pending_pp_request_id_releases
+                    or (root_dispatched_request_id and time.monotonic()
+                        >= getattr(self, '_next_request_id_vote_time', 0.0)))
         else:
             root_has_unfinished_id = (
                 self.dist.world_size > 1 and self.dist.rank == 0
                 and not total_num_live_requests and not len(waiting_queue)
+                and not self.control_requests
+                and not self._num_inflight_kv_transfers()
+                and not self._has_pending_connector_transfers()
                 and self.executor_request_queue.has_dispatched_request_ids())
             pending_request_id_releases = replica_retirement_pending or bool(
                 getattr(self, "_overlap_deferred_request_id_releases",
                         {})) or bool(
                             getattr(self, "_overlap_request_id_holds",
                                     {})) or root_has_unfinished_id
-            request_id_vote_needed = (self.dist.world_size > 1
-                                      and (replica_retirement_pending
-                                           or root_has_unfinished_id))
+            request_id_vote_needed = (
+                self.dist.world_size > 1 and self.dist.rank == 0 and bool(
+                    self._pending_request_id_releases or
+                    ((root_has_unfinished_id or self._cp_retired_request_ids)
+                     and time.monotonic() >= getattr(
+                         self, '_next_request_id_vote_time', 0.0))))
+            wait_for_request_id_vote = bool(
+                self.dist.world_size > 1 and self.dist.pp_size == 1
+                and self.dist.rank == 0 and not total_num_live_requests
+                and not waiting_queue and self._cp_retired_request_ids
+                and not self.canceled_req_ids and not self.is_shutdown
+                and not self._pending_request_id_releases
+                and not self._cp_ready_request_id_releases
+                and not self._overlap_deferred_request_id_releases
+                and not self._overlap_request_id_holds)
         self._fetch_and_enqueue_requests(
             waiting_queue,
             total_num_live_requests,
             new_requests_hint=new_requests_hint,
             pending_request_id_releases=pending_request_id_releases,
             request_id_vote_needed=request_id_vote_needed,
+            wait_for_request_id_vote=wait_for_request_id_vote,
             skip_batch_fill=retiring_only and not waiting_queue)
         self._cancel_queued_requests(waiting_queue)
 
