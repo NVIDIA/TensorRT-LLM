@@ -104,7 +104,7 @@ class _StressConfig:
     generation_config: dict[str, object]
     env: dict[str, str]
     stress: _Workload
-    model_family: Literal["deepseek_v41", "kimi_k31"] = "deepseek_v41"
+    model_family: Literal["deepseek_v41", "kimi_k31"]
 
     @classmethod
     def from_yaml(cls, path: Path) -> "_StressConfig":

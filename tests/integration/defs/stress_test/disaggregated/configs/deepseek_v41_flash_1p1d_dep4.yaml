@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 model: DeepSeek-V4.1-Flash-NVFP4
+model_family: deepseek_v41
 
 # All timeouts are in seconds. Phase limits share the case budget, including
 # cleanup. The pytest safety limit leaves 30 minutes before the 4-hour job limit.
