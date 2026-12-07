@@ -353,13 +353,14 @@ async def _raw_body_has_prompt_embeds(raw_request: Optional[Request]) -> bool:
 
     Validated messages can hide content behind a single-pass iterator (e.g. a
     tool message with ``tool_call_id``), so the raw JSON is checked as well;
-    the request already parsed it, and ``Request.json`` returns that parse.
+    the request already parsed it, and ``Request.json`` returns that parse. A
+    request without a readable body counts as having none.
     """
     if raw_request is None:
         return False
     try:
         messages = (await raw_request.json()).get("messages")
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, RuntimeError):
         return False
     return has_prompt_embeds_parts(messages)
 
