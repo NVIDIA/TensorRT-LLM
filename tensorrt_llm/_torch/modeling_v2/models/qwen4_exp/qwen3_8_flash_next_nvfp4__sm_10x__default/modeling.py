@@ -1505,10 +1505,10 @@ def _out_proj_build(core, device) -> dict | None:
     if not _dp_decode_rank(core, device) or bad:
         if os.environ.get(DP_OUT_PROJ_BF16_ENV, "").strip():
             logger.warning(
-            f"{DP_OUT_PROJ_BF16_ENV} is set but ignored: it serves a dep4 / dep8 rank on SM103 "
-            f"whose output projections are bf16 {_OUT_PROJ_GEOM[0]} x {_OUT_PROJ_GEOM[1]} "
-            f"weights without another decode copy ({len(bad)} are not)"
-        )
+                f"{DP_OUT_PROJ_BF16_ENV} is set but ignored: it serves a dep4 / dep8 rank on SM103 "
+                f"whose output projections are bf16 {_OUT_PROJ_GEOM[0]} x {_OUT_PROJ_GEOM[1]} "
+                f"weights without another decode copy ({len(bad)} are not)"
+            )
         return None
     gdn = {}
     for rows in _graph_rows(core, _OUT_PROJ_TABLE[0][0], _OUT_PROJ_TABLE[-1][1]):
@@ -4483,9 +4483,9 @@ def _dp_router_front_build(core, layers, device) -> "_DpRouterFront | None":
     if errors or not (rows or release):
         if os.environ.get(DP_ROUTER_FRONT_ENV, "").strip():
             logger.warning(
-            f"{DP_ROUTER_FRONT_ENV} is set but not engaged at rank {core.dp_rank}: "
-            f"{errors[0] if errors else 'no CUDA-graph row count in either range'}"
-        )
+                f"{DP_ROUTER_FRONT_ENV} is set but not engaged at rank {core.dp_rank}: "
+                f"{errors[0] if errors else 'no CUDA-graph row count in either range'}"
+            )
         return None
     logger.info(
         f"DP router front: rank {core.dp_rank} of {core.dp_size}, bf16 router at gathered rows "
@@ -4607,9 +4607,7 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
     try:
         ensure_cutedsl_torch_distributed(_TEP_FINAR.WORLD)
         if not dist.is_initialized() or dist.get_world_size() != _TEP_FINAR.WORLD:
-            raise RuntimeError(
-                f"{TEP_FINAR_ENV} found no {_TEP_FINAR.WORLD}-rank torch group"
-            )
+            raise RuntimeError(f"{TEP_FINAR_ENV} found no {_TEP_FINAR.WORLD}-rank torch group")
         if dist.get_rank() != rank:
             raise RuntimeError(
                 f"{TEP_FINAR_ENV}: the torch WORLD rank order differs from the TP one"
@@ -4620,9 +4618,7 @@ def _tep_finar_build(core, device) -> "_TepFinar | None":
                 _tep_finar_selfcheck(core, op, device, r, i % _TEP_FINAR.SLOTS)
                 for i, r in enumerate(rows)
             ]
-            ok = torch.tensor(
-                [int(all(v[0] for v in verdicts))], dtype=torch.int32, device=device
-            )
+            ok = torch.tensor([int(all(v[0] for v in verdicts))], dtype=torch.int32, device=device)
             dist.all_reduce(ok, op=dist.ReduceOp.MIN)
         if not int(ok.item()):
             raise RuntimeError(

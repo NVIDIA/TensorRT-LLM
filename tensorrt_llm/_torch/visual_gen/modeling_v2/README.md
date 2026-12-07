@@ -3,7 +3,13 @@
 
 # VisualGen Modeling V2
 
-Keep changes for one deployment local to its pipeline so developers can merge work on different deployments independently. A **target** is a pipeline for a checkpoint or deployment. A **family** owns the code its targets share. The public VisualGen API and CLI work across implementations. [LLM Modeling V2 guide](../../modeling_v2/README.md)
+VisualGen Modeling V2 inherits the idea of [LLM Modeling V2](../../modeling_v2/README.md) by decoupling modeling code per model family for engineering efficiency, while the public VisualGen API and CLI work across implementations.
+
+Keep changes for one deployment local to its pipeline so developers can merge work on different deployments independently. Three concepts organize the tree:
+
+- A **target** is a pipeline (such as `XyzPipeline.forward()`) for a checkpoint or deployment scenario like NVFP4 or parallelism.
+- A **family** owns the router and shared components, ops, or kernels reused by its sibling targets.
+- The **catalog** holds model-agnostic operations with explicit inputs, a reference implementation, and unit tests so different families can reuse them unchanged.
 
 ## Architecture
 
@@ -13,7 +19,7 @@ Keep changes for one deployment local to its pipeline so developers can merge wo
 | --- | --- |
 | `visual_gen/modeling_v2/models/<family>/<target>/` | The pipeline and the parts of loading or execution specific to that target. |
 | `visual_gen/modeling_v2/models/<family>/` | The checkpoint router and components, ops or kernels that sibling targets import from the family. |
-| `visual_gen/modeling_v2/catalog/` | **Model-agnostic operations only.** Another family can pass its own tensors to the same op unchanged. Each entry defines its inputs and results, provides a reference and tests its implementations. |
+| `visual_gen/modeling_v2/catalog/` | **Model-agnostic operations only.** Another family can pass its own tensors to the same op unchanged. Each entry defines its inputs and results, provides a reference and tests its implementations. A dense attention entry that a family selects by backend declares in `key_padding()` which padded keys it excludes under a given configuration; the family reads its padding support from there. |
 
 #### When to split or merge a target
 
@@ -36,11 +42,11 @@ Keep parallel rules with their caller. Create a component when several operation
 
 ### Routing
 
-**The family router selects one pipeline before model construction.** Use the checkpoint and the deployment settings that distinguish its targets. Return the selected target class directly so CI can identify its tests. The pipeline constructs its components, and each component or op selects its implementation for the hardware and inputs.
+**The family router selects one pipeline before model construction.** Use the checkpoint and the deployment settings that distinguish its targets. Each rank runs the router on its own, so read only inputs every rank shares, such as the checkpoint and `pipeline_config`; ranks that select different pipelines hang at their first collective. Return the selected target class directly so CI can identify its tests. The pipeline constructs its components, and each component or op selects its implementation for the hardware and inputs.
 
-- **V2-only family.** Register the pipeline through the usual VisualGen entry point. Users need no version switch.
-- **Full migration with a short V1 rollout.** A temporary family switch can select V2 while V1 remains the default. Within V2, use the functional target for the same checkpoint when a deployment specialization does not match. [H3 rollout](models/minimax_h3/README.md#run-a-target)
-- **Partial migration with ongoing V1 support.** A family can route deployments covered by a V2 target to V2 and keep the existing V1 pipeline for the others. Make the choice at load time and test both routes.
+- **V2-only family.** Register the pipeline with `register_pipeline` in the family package and import that package from `register_pipelines()` in `modeling_v2/__init__.py`. Users need no version switch.
+- **Full migration with a short V1 rollout.** A temporary family switch can select V2 while V1 remains the default. Implement the switch in the family router passed to `register_pipeline(..., router=...)`. Within V2, use the functional target for the same checkpoint when a deployment specialization does not match.
+- **Partial migration with ongoing V1 support.** A family can route deployments covered by a V2 target to V2 and keep the existing V1 pipeline for the others. Pass the router to the `register_pipeline(...)` call of the V1 pipeline, the one V1 line the route changes. Make the choice at load time and test both routes.
 
 ### Allowed dependencies
 
@@ -54,11 +60,12 @@ Keep parallel rules with their caller. Create a component when several operation
 - **New model families use V2.** Discuss exceptions with the model owner case by case.
 - **For an existing model, develop in the implementation its family uses.** A V1-only family can keep developing in V1, and its owner decides when to migrate. Check the [V2 families](models/) and the family’s migration plan.
 
-When V1 is retiring soon, as in MiniMax-H3, **add new features only in V2**. When V1 and V2 will both remain in active use, **support important family-wide features on every supported V1 and V2 target**. A deployment-specific optimization can stay in its own target.
+When V1 is retiring soon, **add new features only in V2**. When V1 and V2 will both remain in active use, **support important family-wide features on every supported V1 and V2 target**. A deployment-specific optimization can stay in its own target.
 
 ## Test a change
 
 - **Test the affected code.** Check optimized ops and fallbacks against the same reference, including output layouts and in-place writes. Test each target that consumes changed shared code. Mirror source ownership in unit and quality tests and register them with CI. Test each router match and fallback through the public loading path.
+- **Run multi-GPU CI on parallel changes.** PRs limited to `visual_gen/modeling_v2/` do not automatically schedule multi-GPU stages (`getMultiGpuFileChanged` in `jenkins/L0_MergeRequest.groovy`); pass `/bot run --add-multi-gpu-test` when changing distributed code or multi-GPU tests.
 - **Keep matching tests in V1 and V2 during migration.** Give each V2 target its own coverage of supported behavior so its tests can run after V1 retires.
 - **Verify opt-in features during migration.** For each migrating target, list the opt-in features V1 supports for that checkpoint and deployment. Map each feature to a test that enables it, confirms the requested path ran and checks the behavior users rely on. Include combinations that take a distinct implementation path. Record the result or the remaining gap in the PR. An existing test or end-to-end run can cover several features.
 - **Compare generation separately.** Run V1 and V2 in separate processes on the same GPUs. Match the checkpoint, inputs, seed, precision, attention backend, parallel layout, compile settings and actual denoising schedule. Compare decoded media and warmed latency. For bit-exact compiled comparisons, prewarm the caches with both versions and restore the same snapshot at the same path before each run.

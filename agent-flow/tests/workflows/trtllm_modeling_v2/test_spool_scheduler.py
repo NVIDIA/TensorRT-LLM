@@ -20,12 +20,7 @@ import pytest
 import yaml
 
 from agent_flow.workflows.trtllm_modeling_v2.infra.compute import executor as priority
-from agent_flow.workflows.trtllm_modeling_v2.infra.compute import (
-    placement,
-    rebuild,
-    sessions,
-    spoolctl,
-)
+from agent_flow.workflows.trtllm_modeling_v2.infra.compute import placement, sessions, spoolctl
 from agent_flow.workflows.trtllm_modeling_v2.infra.compute import (
     scheduler as _spool_scheduler_scheduler,
 )
@@ -972,29 +967,6 @@ def test_gate_jobs_reach_any_sessions_but_not_work_ones():
     )
     executor = priority.select_command_executor(env)
     assert executor.pool == [Path("/s/main"), Path("/s/shared"), Path("/s/gates")]
-
-
-def test_a_fresh_inode_leaves_a_mapped_library_untouched(tmp_path):
-    lib = tmp_path / "libs" / "libth_common.so"
-    lib.parent.mkdir()
-    lib.write_bytes(b"old-library-bytes")
-    os.chmod(lib, 0o755)
-    held = lib.open("rb")  # a running process's mapping
-    before = os.stat(lib).st_ino
-    try:
-        refreshed = rebuild.refresh_inodes(tmp_path)
-        assert refreshed == [lib]
-        assert os.stat(lib).st_ino != before
-        assert lib.read_bytes() == b"old-library-bytes"
-        assert os.stat(lib).st_mode & 0o777 == 0o755
-        # The build then rewrites the file in place -- the new inode, not the held one.
-        with lib.open("r+b") as handle:
-            handle.write(b"NEW")
-        held.seek(0)
-        assert held.read() == b"old-library-bytes"
-    finally:
-        held.close()
-    assert not list(lib.parent.glob(".*.tmp"))
 
 
 class _Stage(CheckRunner):

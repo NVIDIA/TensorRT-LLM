@@ -84,9 +84,10 @@ class Scenario:
 class CUDAGraphTestScenario:
     batch_size: int
     num_heads: int
-    num_kv_heads: int
+    num_kv_heads: Union[int, List[int]]
     head_dim: int
     dtype: torch.dtype
+    backend: str = "fa2"
 
 
 class TestFlashInferAttention(unittest.TestCase):
@@ -1356,10 +1357,21 @@ class TestFlashInferAttention(unittest.TestCase):
             head_dim=128,
             dtype=torch.bfloat16,
         ),
+        CUDAGraphTestScenario(
+            batch_size=2,
+            num_heads=8,
+            num_kv_heads=[4, 2],
+            head_dim=128,
+            dtype=torch.bfloat16,
+            backend="trtllm-gen",
+        ),
     ], lambda testcase_func, param_num, param:
                           f"{testcase_func.__name__}[{param.args[0]}]")
     def test_attention_with_cuda_graphs(
             self, test_scenario: CUDAGraphTestScenario) -> None:
+        if test_scenario.backend == "trtllm-gen" and torch.cuda.get_device_capability(
+        ) not in ((10, 0), (10, 3)):
+            self.skipTest("FlashInfer trtllm-gen requires SM100 or SM103")
         # This test exercises our CUDAGraph metadata class and makes sure
         # that the flashinfer attention layer is compatible with graph capture/replay.
         # We compare the CUDA graph results to the results without CUDA graph.
@@ -1412,6 +1424,7 @@ class TestFlashInferAttention(unittest.TestCase):
             gen_vs = []
 
             for i in range(num_layers):
+                kv_cache_manager.get_buffers(i).normal_()
                 gen_qs.append([
                     torch.randn(1,
                                 num_heads * head_dim,
@@ -1445,6 +1458,7 @@ class TestFlashInferAttention(unittest.TestCase):
                         head_dim=head_dim,
                         num_heads=num_heads,
                         num_kv_heads=kv_heads,
+                        flashinfer_backend=test_scenario.backend,
                     ))
 
             seq_lens = torch.ones((batch_size, ), dtype=torch.int)
@@ -1477,17 +1491,14 @@ class TestFlashInferAttention(unittest.TestCase):
                 request_ids=request_ids,
             )
 
-            attn_metadata_ref.prepare()
+            # Reorder the requests after warmup so reusing stale page tables or lengths
+            # produces a different result from eager attention.
+            attn_metadata_cuda_graph.request_ids = list(reversed(request_ids))
+            graph_kv_params = attn_metadata_cuda_graph.kv_cache_params
+            graph_kv_params.num_cached_tokens_per_seq = list(
+                reversed(past_seen_tokens))
             attn_metadata_cuda_graph.prepare()
-
             results_ref = []
-
-            for i in range(num_layers):
-                q = torch.cat(gen_qs[i])
-                k = torch.cat(gen_ks[i])
-                v = torch.cat(gen_vs[i])
-                layer = layers[i]
-                results_ref.append(layer.forward(q, k, v, attn_metadata_ref))
 
             graph = torch.cuda.CUDAGraph()
             for i in range(num_layers):
@@ -1495,9 +1506,18 @@ class TestFlashInferAttention(unittest.TestCase):
                 q = torch.cat(gen_qs[i])
                 k = torch.cat(gen_ks[i])
                 v = torch.cat(gen_vs[i])
-                # Warmup run, required by PT
-                for _ in range(2):
-                    layer.forward(q, k, v, attn_metadata_cuda_graph)
+                layer.forward(q, k, v, attn_metadata_cuda_graph)
+
+            attn_metadata_cuda_graph.request_ids = request_ids
+            graph_kv_params.num_cached_tokens_per_seq = past_seen_tokens
+            attn_metadata_cuda_graph.prepare()
+            attn_metadata_ref.prepare()
+            for i in range(num_layers):
+                q = torch.cat(gen_qs[i])
+                k = torch.cat(gen_ks[i])
+                v = torch.cat(gen_vs[i])
+                layer = layers[i]
+                results_ref.append(layer.forward(q, k, v, attn_metadata_ref))
 
             results_actual = []
             with torch.cuda.graph(graph):
