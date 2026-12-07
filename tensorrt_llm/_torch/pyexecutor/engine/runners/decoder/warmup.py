@@ -637,8 +637,8 @@ class DecoderWarmup:
             self._prewarm_fp8_low_m_gemms()
         with self._warmup_timer.phase("cuda_graph_capture"):
             # KV-cache estimation always uses both passes, so the KV-cache size ignores the
-            # single-pass switch. TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=1 drops the eager forward
-            # each shape runs right before its capture, in this executor and the other.
+            # single-pass switch. TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1 drops the eager
+            # forward each shape runs right before its capture, in this executor and the other.
             self._graphs.warmup_and_capture(
                 resource_manager,
                 allow_single_pass=not getattr(kv_cache_manager, "is_estimating_kv_cache", False),

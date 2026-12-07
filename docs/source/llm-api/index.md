@@ -231,13 +231,13 @@ engine skip the warmup-only pass:
 
 ### Skipping the Capture Pass's Eager Forwards (Prototype)
 
-Setting `TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=1` keeps both passes but drops the eager forward that
-the capture pass runs right before each shape's capture, in the KV cache estimation executor and the
-final one alike, since the warmup-only pass already ran every shape. A capture still runs one when
-that pass did not run the kernels the capture will: when it ran in the autotuner's tuning mode (LoRA
-CUDA graphs), or when the ranks' agreement at its end still changed some of the tactics it tuned. It
-also runs one on every rank when a rank of the forward group runs without the switch, or when the
-ranks cannot agree on skipping it (DWDP).
+Setting `TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1` keeps both passes but drops the eager
+forward that the capture pass runs right before each shape's capture, in the KV cache estimation
+executor and the final one alike, since the warmup-only pass already ran every shape. A capture
+still runs one when that pass did not run the kernels the capture will: when it ran in the
+autotuner's tuning mode (LoRA CUDA graphs), or when the ranks' agreement at its end still changed
+some of the tactics it tuned. It also runs one on every rank when a rank of the forward group runs
+without the switch, or when the ranks cannot agree on skipping it (DWDP).
 
 - The switch is an alternative to `TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1`: the model engine raises an
   error at construction when both are set.

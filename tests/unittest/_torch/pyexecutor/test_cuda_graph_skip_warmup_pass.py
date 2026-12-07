@@ -15,7 +15,8 @@
 """The decode CUDA graph capture switches on a real model: the same tokens either way.
 
 TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1 captures in one pass and falls back to two passes safely;
-TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=1 captures each shape without an eager forward right before it.
+TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1 captures each shape without an eager forward right
+before it.
 """
 
 import datetime
@@ -80,7 +81,7 @@ def _generate(
 ) -> _Run:
     """Generate greedily; ``move_workspace`` regrows the shared workspace before the second
     capture of the single pass, as a smaller shape needing more workspace would;
-    ``skip_capture_warmup`` sets TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=1."""
+    ``skip_capture_warmup`` sets TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1."""
     passes: list[list[bool]] = []
     capture_timeouts: list[set[tuple[bool, bool]]] = []
     capture_eager_counts: list[int] = []
@@ -165,9 +166,9 @@ def _generate(
         else:
             patch.delenv("TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS", raising=False)
         if skip_capture_warmup:
-            patch.setenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP", "1")
+            patch.setenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD", "1")
         else:
-            patch.delenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP", raising=False)
+            patch.delenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD", raising=False)
         patch.setattr(moe_comm_timeout_guard, "_DEFAULT_GUARD", guard)
         patch.setattr(DecoderCudaGraphs, "warmup_and_capture", record_executor)
         patch.setattr(DecoderCudaGraphs, "run_cuda_graph_warmup", record_pass)

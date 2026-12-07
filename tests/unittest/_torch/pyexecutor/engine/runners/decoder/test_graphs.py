@@ -1389,13 +1389,13 @@ def test_skip_capture_warmup_on_a_single_rank(
 def test_skip_capture_warmup_is_opt_in(
     monkeypatch: pytest.MonkeyPatch, value: str | None, expected: bool
 ) -> None:
-    """Only TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=1 asks the capture passes to skip their eager
-    forwards; by default both executors run them."""
+    """Only TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1 asks the capture passes to skip their
+    eager forwards; by default both executors run them."""
     monkeypatch.delenv("TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS", raising=False)
     if value is None:
-        monkeypatch.delenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP", raising=False)
+        monkeypatch.delenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD", raising=False)
     else:
-        monkeypatch.setenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP", value)
+        monkeypatch.setenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD", value)
     assert decoder_graphs(decoder_config()).skip_capture_warmup_requested is expected
 
 
@@ -1403,12 +1403,12 @@ def test_skip_capture_warmup_is_opt_in(
 def test_skip_capture_warmup_rejects_the_single_pass_switch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=1 and TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1 are
+    """TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1 and TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1 are
     alternatives: building the CUDA graph component with both raises, either alone does not."""
     monkeypatch.setenv("TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS", "1")
-    monkeypatch.delenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP", raising=False)
+    monkeypatch.delenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD", raising=False)
     assert decoder_graphs(decoder_config()).skip_capture_warmup_requested is False
-    monkeypatch.setenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP", "1")
+    monkeypatch.setenv("TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD", "1")
     with pytest.raises(ValueError, match="cannot be set together"):
         decoder_graphs(decoder_config())
 

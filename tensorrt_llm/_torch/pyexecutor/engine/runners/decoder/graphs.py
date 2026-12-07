@@ -87,19 +87,20 @@ def _skip_warmup_pass_requested() -> bool:
 
 
 def _skip_capture_warmup_requested() -> bool:
-    """Whether TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=1 asks the capture pass to capture each shape
-    without an eager forward of it first.
+    """Whether TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1 asks the capture pass to capture each
+    shape without an eager forward of it first.
 
     Raises:
         ValueError: TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1 is set as well. The two switches are
             alternatives, so at most one of them may be set.
     """
-    requested = os.environ.get("TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP", "0") == "1"
+    requested = os.environ.get("TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD", "0") == "1"
     if requested and _skip_warmup_pass_requested():
         raise ValueError(
-            "TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=1 and TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1 cannot be "
-            "set together: the first keeps the warmup-only pass and skips the eager forward before "
-            "each decode CUDA graph capture, the second skips the warmup-only pass. Unset one of them."
+            "TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1 and TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1 "
+            "cannot be set together: the first keeps the warmup-only pass and skips the eager "
+            "forward before each decode CUDA graph capture, the second skips the warmup-only pass. "
+            "Unset one of them."
         )
     return requested
 
@@ -260,8 +261,8 @@ class DecoderCudaGraphs:
     _inforward_split_warmed: bool = False
     # Whether TLLM_CUDA_GRAPH_SKIP_WARMUP_PASS=1 may capture these graphs in one pass.
     supports_single_pass_capture: ClassVar[bool] = True
-    # Whether TLLM_CUDA_GRAPH_SKIP_CAPTURE_WARMUP=1 asks both executors' capture passes to skip
-    # their eager forwards; read once at construction.
+    # Whether TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1 asks both executors' capture passes
+    # to skip their eager forwards; read once at construction.
     skip_capture_warmup_requested: bool = False
 
     def __init__(
