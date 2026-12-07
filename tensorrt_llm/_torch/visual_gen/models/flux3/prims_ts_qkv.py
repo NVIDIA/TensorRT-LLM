@@ -73,6 +73,7 @@ class PrimsTsQKV(nn.Module):
         if not all(math.isfinite(s) and s > 0 for s in (input_scale, *weight_global_scales)):
             raise ValueError("Prims-TS QKV requires finite positive NVFP4 global scales")
         # TRT-LLM's input_scale is the quantize multiplier; the GEMM takes its inverse.
+        # FlashInfer requires both, but qkv_scale (per-plane alpha) replaces them in its epilogue.
         self.input_global_scale = 1.0 / input_scale
         self.weight_global_scale = weight_global_scales[0]
         self.num_heads = attn.local_num_attention_heads
