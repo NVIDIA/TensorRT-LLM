@@ -1305,6 +1305,114 @@ def test_a_benchmark_schedule_without_attention_dp_keeps_the_existing_wait(atten
             _validate_progress_modes(executor)
 
 
+@pytest.mark.parametrize("attention_dp", [False, True])
+def test_a_two_rank_benchmark_transition_with_different_local_live_counts(attention_dp) -> None:
+    """Two ranks of a staged benchmark schedule go idle one iteration apart.
+
+    Rank 1 retires its last request an iteration after rank 0, so the local live counts are
+    (0, 1), then (0, 0). With attention DP the fetch reads every rank's live count, so both
+    ranks enter the idle vote together, on the second iteration. Without it each rank reads its
+    own, and rank 0 would reach the vote alone, so admission keeps the existing wait on both
+    ranks. The fetch, vote and broadcast bodies are the real ones. Fail-before: the mode was
+    admitted, and rank 0 entered the vote's allgather while rank 1 broadcast the count.
+    """
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    barrier = threading.Barrier(2, timeout=5)
+    slots = [None, None]
+    kinds = ([], [])
+
+    def collective(rank, kind, value):
+        kinds[rank].append(kind)
+        slots[rank] = (kind, value)
+        barrier.wait()
+        pair = list(slots)
+        barrier.wait()
+        assert pair[0][0] == pair[1][0], f"collective mismatch: {pair[0][0]} != {pair[1][0]}"
+        return [value for _, value in pair]
+
+    item = object()
+    local_live = [(0, 1), (0, 0)]
+    parked = threading.Event()
+    notices = queue.Queue()
+
+    def run(rank):
+        executor = _ordinary_executor()
+        executor._benchmark_sweep = True
+        executor.is_benchmark_disagg = True
+        executor.enable_attention_dp = attention_dp
+        executor.is_warmup = False
+        executor._benchmark_stage_draining = False
+        executor._benchmark_stage_started = False
+        # Admission's progress-mode check, which every rank runs on the same settings.
+        try:
+            _validate_progress_modes(executor)
+            refused = None
+        except ValueError as error:
+            refused = str(error)
+        executor.dist.rank = rank
+        executor.dist.has_pp = False
+        executor.dist.supports_single_round_broadcast = False
+        executor.dist.allgather = lambda value: collective(rank, "allgather", value)
+        executor.dist.broadcast_int64 = lambda header, **kw: collective(rank, "count", header)[0]
+        executor.dist.broadcast = lambda payload, root=0: collective(rank, "payload", payload)[0]
+        executor.is_shutdown = False
+        executor._idle_notification_runtime = None if refused else object()
+        executor.hang_detector = SimpleNamespace(pause=nullcontext)
+        batches = iter([[], [item]])
+
+        def get_from_request_queue(timeout, *, wait_for_batch=True):
+            batch = next(batches)
+            if batch and not refused:
+                # The follower already waits on its notice when work arrives.
+                assert parked.wait(5)
+                parked.clear()
+            return batch
+
+        executor.executor_request_queue = SimpleNamespace(
+            get_from_request_queue=get_from_request_queue,
+            can_fetch_without_waiting=lambda **kwargs: False,
+        )
+        executor._handle_special_queue_items = lambda items: items
+
+        def receive():
+            parked.set()
+            return notices.get(timeout=5)
+
+        broadcaster = RequestBroadcaster(executor.dist, executor.hang_detector)
+        if not refused:
+            broadcaster.idle_notification = IdleRequestNotification(
+                notices.put, receive, runtime.NODE_NOTICE_MAX_COUNT
+            )
+        executor.request_broadcaster = broadcaster
+        added = []
+        waiting = Mock()
+        waiting.__len__ = Mock(return_value=0)
+        waiting.add_requests = added.append
+        for live in local_live:
+            # The caller's live count: every rank's with attention DP, else this rank's own.
+            total = sum(live) if attention_dp else live[rank]
+            PyExecutor._fetch_and_enqueue_requests(executor, waiting, total)
+        return refused, added
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        outcomes = list(workers.map(run, (0, 1)))
+
+    assert [added for _, added in outcomes] == [[[], [item]]] * 2
+    if attention_dp:
+        assert [refused for refused, _ in outcomes] == [None, None]
+        # Both ranks vote on the second iteration, then park and wake on its notice.
+        assert kinds[0] == kinds[1] == ["count", "allgather", "count", "payload"]
+    else:
+        assert [refused for refused, _ in outcomes] == [
+            "Idle notification does not support a benchmark request schedule without attention DP"
+        ] * 2
+        # The existing wait: no vote and no notice on either rank.
+        assert kinds[0] == kinds[1] == ["count", "count", "payload"]
+    assert notices.empty()
+
+
 @pytest.mark.parametrize("clean", [False, True])
 def test_worker_owns_transport_and_never_frees_communicator_on_failure(monkeypatch, clean) -> None:
     import zmq
@@ -2051,6 +2159,132 @@ def test_equal_notices_with_ordinary_counts_between_still_wake_node_followers() 
         notice()
 
     assert leader.epoch == follower.epoch == 2
+
+
+class _SignalledNodeGroup:
+    """A follower's real node wake group that flags each wait as it begins."""
+
+    def __init__(self, group, waiting: threading.Event) -> None:
+        self._group = group
+        self._waiting = waiting
+
+    def wait(self, last: int, timeout: float | None = None) -> int:
+        self._waiting.set()
+        return self._group.wait(last, timeout)
+
+    def __getattr__(self, name):
+        return getattr(self._group, name)
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+@pytest.mark.parametrize("impl", ["python", "native"])
+def test_a_full_notice_cycle_wakes_a_real_node_follower_into_each_payload_broadcast(
+    monkeypatch, impl, overflow
+) -> None:
+    """Every notice through a wrap of the node word's epoch field wakes a real waiter.
+
+    The leader's runtime publishes on a real node wake group and the follower's runtime waits
+    on it, both under the real broadcaster, for 260 notices, so the epoch field wraps.
+    Count-only rounds sit between some notices (255 between the first two), and most notices
+    carry the same count. After each wake the follower must reach the payload broadcast that
+    carries the leader's requests; with ``overflow`` no notice carries its count, so every rank
+    first runs the resumed count collective. Fail-before: the epoch advanced on every count, the
+    second notice repeated the first one's word, and the follower went back to sleep while the
+    leader waited in the payload broadcast.
+    """
+    from tensorrt_llm._torch.pyexecutor import cpu_wake
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+
+    if not cpu_wake.node_wake_supported(impl):
+        pytest.skip(f"needs Linux futexes, /dev/shm and the {impl} node wake implementation")
+    if overflow:
+        monkeypatch.setattr(runtime, "NODE_NOTICE_MAX_COUNT", 0)
+    notices = runtime._NODE_NOTICE_EPOCHS + 4
+    gaps = [runtime._NODE_NOTICE_EPOCHS - 1] + [k % 4 for k in range(notices - 2)] + [0]
+    schedule = []
+    for k in range(notices):
+        schedule.append(("notice", 2 if k % 5 == 4 else 1))
+        schedule += [("count", 1 + j % 2) for j in range(gaps[k])]
+    expected = []
+    for kind, _ in schedule:
+        resumed = ["count"] if kind == "notice" and overflow else []
+        expected += ["count"] + resumed + ["payload"]
+    barrier = threading.Barrier(2, timeout=5)
+    slots = [None, None]
+    kinds = ([], [])
+
+    def collective(rank, kind, value):
+        kinds[rank].append(kind)
+        slots[rank] = (kind, value)
+        barrier.wait()
+        pair = list(slots)
+        barrier.wait()
+        assert pair[0][0] == pair[1][0], f"collective mismatch: {pair[0][0]} != {pair[1][0]}"
+        return pair[0][1]
+
+    leader_group = cpu_wake.NodeWakeGroup.create(impl=impl)
+    try:
+        follower_group = cpu_wake.NodeWakeGroup.attach(
+            leader_group.name, leader_group.nonce, impl=impl
+        )
+        leader_group.unlink()
+        waiting = threading.Event()
+        groups = [leader_group, _SignalledNodeGroup(follower_group, waiting)]
+        tiers = [runtime.WakeTier.REMOTE, runtime.WakeTier.NODE]
+
+        def run(rank):
+            dist = SimpleNamespace(
+                rank=rank,
+                world_size=2,
+                has_pp=False,
+                supports_single_round_broadcast=False,
+                broadcast_int64=lambda header, **kwargs: collective(rank, "count", header),
+                broadcast=lambda payload, root=0: collective(rank, "payload", payload),
+            )
+            executor = SimpleNamespace(
+                dist=dist,
+                request_broadcaster=RequestBroadcaster(dist, SimpleNamespace(pause=nullcontext)),
+                _event_loop_completed=False,
+            )
+            comm = SimpleNamespace(
+                gather=Mock(return_value=[None, None] if rank == 0 else None), Free=Mock()
+            )
+            received = []
+            with IdleNotificationRuntime(comm, None, tiers, groups[rank]).worker(executor):
+                broadcaster = executor.request_broadcaster
+                for kind, size in schedule:
+                    if rank:
+                        received.append(broadcaster.broadcast([], prefer_cpu=True))
+                        continue
+                    requests = [object() for _ in range(size)]
+
+                    def fetch(requests=requests, kind=kind):
+                        if kind == "notice":
+                            # Work arrives once the follower waits on the word.
+                            assert waiting.wait(5)
+                            waiting.clear()
+                        return requests
+
+                    received.append(
+                        broadcaster.broadcast(
+                            [],
+                            prefer_cpu=True,
+                            idle_fetch=fetch,
+                            idle_ready=lambda kind=kind: kind == "count",
+                        )
+                    )
+                epoch = broadcaster.idle_notification.epoch
+            return received, epoch
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            (sent, leader_epoch), (got, follower_epoch) = workers.map(run, (0, 1))
+    finally:
+        leader_group.close()
+
+    assert kinds[0] == kinds[1] == expected
+    # Each round's payload broadcast gave the follower the leader's own requests.
+    assert got == sent and [len(requests) for requests in sent] == [size for _, size in schedule]
+    assert leader_epoch == follower_epoch == notices
 
 
 def test_leader_rejects_tiers_that_disagree_with_endpoints() -> None:
