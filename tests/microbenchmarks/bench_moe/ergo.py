@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Amazon Ergo's routed-expert output normalization for the NVFP4 benchmark."""
 
+from collections.abc import Callable
+from typing import Any
+
 import torch
 import triton
 import triton.language as tl
@@ -14,9 +17,10 @@ from .specs import ModelSpec
 
 
 class ErgoRoutingMethod(DeepSeekV3MoeRoutingMethod):
+    """Keep the selected expert IDs and routing weights available to Ergo's finalizer."""
+
     @property
     def requires_separated_routing(self) -> bool:
-        # Finalization needs both the selected expert ids and their routing weights.
         return True
 
 
@@ -80,7 +84,15 @@ def _sum_on_group(value: torch.Tensor, group: list[int]) -> torch.Tensor:
 
 
 class ErgoPostNormMoE(torch.nn.Module):
-    def __init__(self, mapping: Mapping, model: ModelSpec, device: torch.device):
+    """Apply Ergo's per-expert RMSNorm and channel gains before the weighted sum.
+
+    Args:
+        mapping: MoE parallel groups and this rank's placement.
+        model: Expert dimensions, top-k, and RMSNorm epsilon for the benchmark.
+        device: Device on which to create the local experts' synthetic channel gains.
+    """
+
+    def __init__(self, mapping: Mapping, model: ModelSpec, device: torch.device) -> None:
         super().__init__()
         self.mapping = mapping
         self.hidden = model.hidden_size
@@ -94,14 +106,16 @@ class ErgoPostNormMoE(torch.nn.Module):
         gain = 0.875 + ((experts[:, None] * 7 + channels) % 33).float() / 128
         self.register_buffer("gain", gain)
 
-    def finalize_callback(self):
+    def finalize_callback(self) -> Callable[..., torch.Tensor]:
+        """Return the callback registered with the MoE scheduler."""
         return self.finalize
 
-    def attach_experts(self, moe):
+    def attach_experts(self, moe: torch.nn.Module) -> "ErgoPostNormMoE":
+        """Attach the routed expert module and return this wrapper."""
         self.moe = moe
         return self
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> Any:
         try:
             return super().__getattr__(name)
         except AttributeError:
@@ -110,12 +124,27 @@ class ErgoPostNormMoE(torch.nn.Module):
     def finalize(
         self,
         *,
-        gemm2_output,
-        expanded_idx_to_permuted_idx,
-        token_selected_slots,
-        routing_weights,
-        num_tokens,
-    ):
+        gemm2_output: torch.Tensor,
+        expanded_idx_to_permuted_idx: torch.Tensor,
+        token_selected_slots: torch.Tensor | None,
+        routing_weights: torch.Tensor,
+        num_tokens: int,
+    ) -> torch.Tensor:
+        """Finalize dispatched expert rows before the scheduler's communication combine.
+
+        Args:
+            gemm2_output: FC2 output of shape ``[rows, padded_hidden]``, with at least
+                ``hidden`` channels per row.
+            expanded_idx_to_permuted_idx: One FC2 row index per token and top-k slot
+                (``num_tokens * top_k`` entries). Out-of-range indices such as ``-1``
+                mark a missing local row.
+            token_selected_slots: Dispatched global expert IDs, one per slot. Required by Ergo.
+            routing_weights: Dispatched weights for the same slots.
+            num_tokens: Number of dispatched tokens on this rank.
+
+        Returns:
+            This rank's weighted expert contributions of shape ``[num_tokens, hidden]``.
+        """
         if token_selected_slots is None:
             raise ValueError("Ergo output normalization requires the dispatched expert ids.")
         ids = token_selected_slots.reshape(num_tokens, self.top_k).contiguous()
@@ -165,7 +194,8 @@ class ErgoPostNormMoE(torch.nn.Module):
                 )
         return out
 
-    def forward(self, x, router_logits, **kwargs):
+    def forward(self, x: torch.Tensor, router_logits: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        """Route hidden states using the supplied logits and pass kwargs to the wrapped MoE."""
         kwargs.update(do_finalize=False, output_dtype=x.dtype, use_dp_padding=False)
         combined = self.moe(x, router_logits, **kwargs)
         if not self.mapping.enable_attention_dp:
