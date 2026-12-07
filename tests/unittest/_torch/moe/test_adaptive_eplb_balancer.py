@@ -10,7 +10,7 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier, local
+from threading import Barrier, Event, local
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -175,6 +175,27 @@ def test_every_rank_leaves_a_step_uncounted_when_any_rank_runs_context_tokens():
     _observe(balancer, 2)
     balancer.observe_step_contexts(None)
     assert balancer.recording
+
+
+def test_a_counted_forward_gives_the_runtime_its_launch_rows():
+    """The decoder runner hands the balancer every rank's tokens of the forward's MoE launch: a
+    forward that counts gives the runtime its busiest rank's tokens times top-k, the rows that size
+    its launch bucket; a forward that counts nothing, or comes without the tokens, gives none."""
+    balancer, _ = _replica_layer()
+    launched = []
+    balancer.runtime = SimpleNamespace(
+        observe_step=lambda requests: None,
+        observe_launch=launched.append,
+        wants_request_progress=False,
+        failure=None,
+    )
+    _observe(balancer, 2)
+    balancer.observe_step_contexts([0, 0, 0, 0], tokens=[60, 4, 0, 4])
+    _observe(balancer, 2)
+    balancer.observe_step_contexts([0, 3, 0, 0], tokens=[60, 64, 0, 4])  # a peer's prefill
+    _observe(balancer, 2)
+    balancer.observe_step_contexts([0, 0, 0, 0])  # attention TP: no token exchange
+    assert launched == [60 * TOP_K]
 
 
 def _preparer(promoted: int):
@@ -565,6 +586,7 @@ def _prepare(monkeypatch, tokens=(8, 16), domain=(None, 1), others=(), *, captur
             top_k=2,
             tactics={str(n): tactic(n) for n in t if n <= fake.get("top", 8192)},
             tile_rows={str(n): fake.get("tiles", {}).get(n, 8) for n in t},
+            **fake.get("launches", {}),
         ),
         slot_id_dtype=torch.int32,
         slot_weight_planes=lambda: [("w", 16)],
@@ -670,6 +692,20 @@ def test_a_cached_calibration_prices_every_decode_bucket_at_its_own_scale(monkey
     # A bucket's read cost from the calibration's held-out checks also solves its shares by time.
     assert model.scales == ((16, 0.8, 0.0, 1.5, True, 8, True), (32, 1.1, 1.0, 0.0, False, 8, True))
     assert model.route_us == 0.0 and not model.time_shares
+    assert model.launch_rows == ()  # a backend that names no launch ladder: priced by bucket alone
+
+
+def test_a_time_model_knows_the_launches_that_run_each_buckets_kernel(monkeypatch):
+    """The bucket of 8 tokens launches the 8-token kernel, that of 16 the 32-token one: launches of up
+    to 8 tokens run the first, of 9 to 32 the second (rows: tokens times top-k 2)."""
+    launches = dict(launch_ladder=[8, 32, 4096], launch_buckets={"8": 8, "16": 32})
+    cached = _calibration(**launches)
+    _, _, seen, warnings = _prepare(monkeypatch, cached=cached, capture=True, launches=launches)
+    model = seen["start"][0]
+    assert not warnings and model.launch_rows == ((0.0, 16.0), (16.0, 64.0))
+    # 30 rows (15 tokens) run the second bucket's kernel, and 18 rows too, past the first bucket's
+    # 16 rows and below the second's 32; 70 rows no calibrated kernel.
+    assert [model.launch_bucket(rows) for rows in (10, 16, 18, 30, 64, 70)] == [0, 0, 1, 1, 1, None]
 
 
 @pytest.mark.parametrize(
@@ -1460,6 +1496,40 @@ def test_a_timed_launch_that_cannot_be_prepared_after_the_probes_stops_every_ran
     assert results[0].startswith("AgreedFailure") and backends[0].kernels == backends[1].kernels
 
 
+def test_a_shutdown_whose_runtime_close_is_incomplete_keeps_it_and_retries_without_a_vote():
+    """bo-nv's lifecycle: the shutdown stays incomplete (False, everything kept) while the runtime's
+    worker lives, and a retry succeeds once it ended, without a second vote."""
+    balancer, votes = _balancer(), []
+    outcomes = [False, True]
+
+    def close(*owed):
+        runtime.leave.set()  # what an incomplete close leaves
+        return outcomes.pop(0)
+
+    runtime = SimpleNamespace(leave=Event(), owed_gathers=lambda: (0, ()), close=close)
+    balancer.runtime, balancer.transport = (
+        runtime,
+        SimpleNamespace(allgather=lambda v: votes.append(v) or [v]),
+    )
+    balancer.copy_stream = SimpleNamespace(synchronize=lambda: None)
+    assert balancer.shutdown() is False and not balancer.is_shutdown and balancer.runtime is runtime
+    assert balancer.shutdown() is True and balancer.is_shutdown and len(votes) == 1
+
+
+def test_a_generation_balancer_under_balance_off_reads_no_generation_rows(monkeypatch):
+    from tensorrt_llm._torch.pyexecutor import py_executor
+
+    reads = []
+    monkeypatch.setattr(py_executor, "get_draft_token_length", lambda r: reads.append(r) or 0)
+    mixed = SimpleNamespace(context_requests=[_request()], generation_requests=[_request()] * 32)
+    off = _balancer(server_role="generation", balance="off")
+    off.prepare_runtime(torch.nn.Module())
+    py_executor._observe_scheduled_batch(off, mixed, 5, False)
+    assert reads == [] and not off.recording
+    py_executor._observe_scheduled_batch(_balancer(server_role="generation"), mixed, 5, False)
+    assert len(reads) == 32
+
+
 def _fit_settings():
     return calibrate.Settings(designs=32, fixed_designs=4, reps=3, iters=1, warmup=0, holdout_z=3.0)
 
@@ -2023,6 +2093,6 @@ def test_a_close_leaves_no_all_gather_its_peer_never_joins_to_the_groups_teardow
                 process.kill()
                 process.communicate()
     out, err = outputs[0]
-    assert "left RuntimeError" in out, f"{out[-2000:]} {err[-4000:]}"
+    assert "left LeftAllGather" in out, f"{out[-2000:]} {err[-4000:]}"  # with its pending work
     teardown = float(out.split("teardown", 1)[1].split()[0])
     assert teardown < 20.0, f"the group's teardown waited {teardown} s for the peer"

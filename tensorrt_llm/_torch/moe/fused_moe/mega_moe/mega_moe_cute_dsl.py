@@ -1333,8 +1333,9 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         combine format, and per decode step of each of ``tokens`` tokens per GPU its launch bucket,
         its tactic (:meth:`_decode_tactic`; ``autotune`` while unresolved) and that tactic's token
         tile rows (``megamoe_token_tile_rows``: the MMA tile's N times the cluster's N; None while
-        unresolved). A bucket of more tokens than the largest launch takes runs in no single launch:
-        it has none of them."""
+        unresolved), and the launch buckets of the ladder (``launch_ladder``), which tell the kernel
+        of a launch of any size. A bucket of more tokens than the largest launch takes runs in no
+        single launch: it has none of them."""
         from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
 
         tactics, buckets, tiles = {}, {}, {}
@@ -1365,6 +1366,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
             else [self._shared_expert[k] for k in ("intermediate_size", "gate_up_clamp")],
             tactics=tactics,
             launch_buckets=buckets,
+            launch_ladder=[int(bucket) for bucket in self._maxt_buckets],
             tile_rows=tiles,
         )
         # The SM107 plain-TMA SF transport (opt-in; the op's unique_id) is another kernel of the

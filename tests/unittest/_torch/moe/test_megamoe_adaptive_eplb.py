@@ -106,6 +106,7 @@ def test_a_calibration_prices_any_gpu_and_its_identity_resolves_tactics_without_
         expand_intermediate_size_per_partition=64,
         intermediate_size_per_partition=32,
         _select_launch_max_tokens=ladder,
+        _maxt_buckets=[256, 1024, 4096],
         _use_in_kernel_fc2_reduce=lambda max_tokens: False,
         apply_topk_in_fc1=False,
         combine_format="16e2m1xbf16",
@@ -133,6 +134,7 @@ def test_a_calibration_prices_any_gpu_and_its_identity_resolves_tactics_without_
     assert (identity["num_experts"], identity["expand_intermediate_size"]) == (6, 64)  # geometry
     assert identity["top_k"] == 6
     assert identity["launch_buckets"] == dict(zip(map(str, tokens), (256, 1024, 4096, 4096)))
+    assert identity["launch_ladder"] == [256, 1024, 4096]  # the kernel of a launch of any size
     # The fused FP8 shared expert is another kernel: another identity, so another cache file.
     backend._shared_expert = dict(intermediate_size=128, gate_up_clamp=None)
     fused = IMPL.decode_calibration_identity(backend, tokens)

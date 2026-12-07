@@ -3,9 +3,10 @@
 """Runtime of adaptive EPLB: statistics windows, the decision process and installs.
 
 The main thread advances the runtime once per executor step and never waits; a worker thread runs
-the blocking work (the requests' progress at a close, the all-gathers, the decision process's
-messages, the expert copies). A window below the most rows per forward the run counted counts on
-past checkpoints, closing at the first that has a decision's rows. Every rank decides alike in its
+the blocking work (the all-gathers, the decision process's messages, the expert copies). The
+requests' progress at a close is read on the main thread, at the call it is given for. A window
+below the most rows per forward the run counted counts on past checkpoints, closing at the first
+that has a decision's rows. Every rank decides alike in its
 own decision process. An install copies new replicas into free slots, and its route tables take
 effect from the call after every rank's copies finished; ranks whose decisions differ stop the run
 before that. The decision process imports this module with only torch, numpy and this package
@@ -86,6 +87,16 @@ class _Deadline:
         return self.leave.is_set() or time.monotonic() > self.until
 
 
+class LeftAllGather(RuntimeError):
+    """An all-gather that its caller left (``leave`` set) while it was still pending in the group
+    (``balancer.ep_gather``). ``work`` completes once every peer posted it, or fails once its
+    timeout passed or the group's connection closed; until then the group must not be torn down."""
+
+    def __init__(self, work) -> None:
+        super().__init__("left an all-gather that is still pending in its group")
+        self.work = work
+
+
 FIELDS = (
     "remaining",
     "requests",
@@ -97,6 +108,8 @@ FIELDS = (
     # This rank's StepTimes.summary: its steps' wall times since the tables last applied, and before.
     *(f"step_{name}" for name in ("epoch", "base_ms", "post_ms", "compared", "base", "post")),
     "step_spread_ms",
+    "launch_rows_min",
+    "launch_rows_max",
 )
 """tuple: The values at the end of a rank's window statistics, the float32 array the ranks
 all-gather, which holds ``rows [L, E] | forwards [L] | applied window [L] | FIELDS``. The applied
@@ -105,7 +118,10 @@ windows, ``applied`` and ``step_epoch`` are window numbers, sent as their :func:
 ``remaining``, ``requests`` and ``accepted`` sum the tokens the generation requests still have to
 produce, the requests, and the tokens they accept per step. ``stats_copy_ms`` is the GPU time of
 copying the statistics; ``applied``, ``applied_layers`` and ``applied_ms`` are the window, layer
-count and GPU time of the last route tables applied.
+count and GPU time of the last route tables applied. ``launch_rows_min`` and ``launch_rows_max``
+are the fewest and most rows a GPU's MoE launch took in the forwards the rank counted in the window
+(the busiest rank's tokens of each forward times top-k, which size its CUDA graph bucket), both 0
+when it recorded none (:meth:`AdaptiveRuntime.observe_launch`).
 """
 ROW = ("copied_call", "moved", "copy_ms", "digest")
 """tuple: The float64 values a rank all-gathers after its copies of an update ran: the call they
@@ -119,10 +135,14 @@ REASONS = (
     "shares_only",
     "install",
     "rollback",
+    "beyond_calibration",
+    "mixed_buckets",
 )
 """tuple: Why a window installs or not: a rank counted no forward of some layer, the window only
-sized the next one, no calibrated time model at this batch, no layer repays its copy, new shares on
-the installed layouts (no copy), new layouts, or a rollback after slower steps (``_Decider.verdict``)."""
+sized the next one, no calibrated time model at this batch or on the kernel its forwards launched,
+no layer repays its copy, new shares on the installed layouts (no copy), new layouts, a rollback
+after slower steps (``_Decider.verdict``), a counted forward's launch beyond the largest calibrated
+bucket, or counted forwards whose launches ran in different calibrated buckets."""
 CHECK = ("window_rows", "window_forwards", "recent_rows", "recent_forwards")
 """tuple: The float64 values a rank all-gathers at a checkpoint of its open window, as many as a
 :data:`ROW`: the mean over the layers of the rows it counted since the window opened and its fewest
@@ -455,6 +475,11 @@ class _Decider:
         # so many forwards and the rows a checkpoint closes it at (decide), or None.
         self.most_rows = 0.0
         self.checkpoint: tuple[int, float] | None = None
+        # Whether a window had a decision's rows, and until one did, the most rows a forward can
+        # route (every rank at the largest calibrated bucket): no window counted the service's batch.
+        self.sampled = False
+        sizes = [size for size, *_ in config.model.scales]
+        self.largest_rows = float(config.geometry.ep_size * max(sizes, default=0.0))
         # The latest window with a decision's rows (its rows per forward and time model) and its close:
         # what a window short of them is priced against.
         self.full: tuple[np.ndarray, TimeModel] | None = None
@@ -542,10 +567,14 @@ class _Decider:
             # most rows per forward of any window need counts on past checkpoints that many
             # forwards apart, and closes at the first whose rows make a decision
             # (checkpoint_verdict). At a steady batch none closes it: its decision is this one's.
+            # Before any window had a decision's rows, the first rows (a server's first requests) are
+            # no measure of its batch: the most a forward can route stands in for the most counted.
             self.most_rows = max(self.most_rows, per_forward)
             self.checkpoint = None
-            if per_forward < self.most_rows:  # else no window needs fewer forwards than this one
-                every = window_forwards(self.most_rows, experts, cfg.rows_per_expert)
+            self.sampled |= counted + per_forward >= cfg.rows_per_expert * experts
+            most = self.most_rows if self.sampled else max(self.most_rows, self.largest_rows)
+            if per_forward < most:  # else no window needs fewer forwards than this one
+                every = window_forwards(most, experts, cfg.rows_per_expert)
                 if self.next_forwards > every:
                     self.checkpoint = (every, float(cfg.rows_per_expert * experts))
         gpu_rows = slot_rows(rows, self.layout, self.shares).reshape(layers, geometry.ep_size, -1)
@@ -580,8 +609,31 @@ class _Decider:
         # average. The launches the ranks recorded give the buckets the counted forwards ran in,
         # which an average misses when the busiest rank changes from forward to forward: the window
         # is priced at their bucket, and decides nothing past the largest calibrated bucket (a
-        # forward of more launches than one) or when they ran in different buckets.
+        # forward of more launches than one) or when they ran in different buckets. With the
+        # kernels of the buckets known, a bucket prices only launches of its own kernel: an eager
+        # forward between two calibrated buckets launches the kernel of its own rows, which may be
+        # the smaller bucket's or one no bucket was calibrated on (no model there).
         bucket_rows = float((routed.sum(2) / forwards).mean(1).max())
+        launched = tail["launch_rows_max"] > 0.0
+        if launched.any():
+            sizes = [size for size, *_ in cfg.model.scales]
+            fewest = float(tail["launch_rows_min"][launched].min())
+            bucket_rows = float(tail["launch_rows_max"][launched].max())
+            if sizes and bucket_rows > sizes[-1]:
+                update.reason = "beyond_calibration"
+                return update
+            if cfg.model.launch_rows:
+                index = cfg.model.launch_bucket(bucket_rows)
+                if index is None:
+                    update.reason = "untrusted_calibration"
+                    return update
+                if cfg.model.launch_bucket(fewest) != index:
+                    update.reason = "mixed_buckets"
+                    return update
+                bucket_rows = sizes[index]  # the rows of the bucket that prices them
+            elif bisect_left(sizes, fewest) != bisect_left(sizes, bucket_rows):
+                update.reason = "mixed_buckets"
+                return update
         model = cfg.model.at(bucket_rows)
         if not model.trusted:  # a bucket without a calibrated model: no decision, the layouts stay
             update.reason = "untrusted_calibration"
@@ -1036,6 +1088,10 @@ class AdaptiveRuntime:
         self.gather = gather
         self.leave = threading.Event()
         self.gathers_posted = self._gathers_run = 0  # all-gathers posted to / completed by worker
+        # The all-gathers left pending in the group (LeftAllGather): a close is complete once they end.
+        self._left: list = []
+        # What a close whose worker outlived it still owes its peers (gathers, owed records), or None.
+        self._unpadded: tuple[int, list[tuple[int, str]]] | None = None
         self._closed = False
         self.call = -1
         self.window = 0
@@ -1101,6 +1157,11 @@ class AdaptiveRuntime:
         # The steps' wall times, which check the layouts' changes, and the requests of this step.
         self.steps = StepTimes()
         self._step_key: int | None = None
+        # This call's launch rows (observe_launch), and the fewest and most of the forwards counted
+        # since the window opened and since its latest checkpoint.
+        self._launch: float | None = None
+        self._window_launch = [math.inf, 0.0]
+        self._recent_launch = [math.inf, 0.0]
         # Last, so a construction that fails leaves no thread or exit hook behind. Closed before
         # the interpreter finalizes even without a shutdown: a daemon worker that returns from a
         # collective while the interpreter finalizes ends inside the C++ call, and that aborts the
@@ -1108,45 +1169,92 @@ class AdaptiveRuntime:
         self.worker = _WorkerThread()
         atexit.register(self.close)
 
-    def close(self, gathers: int = 0, owed: Sequence[tuple[int, str]] = ()) -> None:
-        """End the worker thread after its jobs, then the decision process; once, from the balancer's
-        shutdown or at interpreter exit. ``gathers`` and ``owed`` are the most all-gathers any EP
-        rank owes and the ``(index, kind)`` records of every rank's (:meth:`owed_gathers`)."""
-        if self._closed:
-            return
-        self._closed = True
-        atexit.unregister(self.close)
+    def close(self, gathers: int = 0, owed: Sequence[tuple[int, str]] = ()) -> bool:
+        """End the worker thread after its jobs, then the decision process, from the balancer's
+        shutdown or at interpreter exit; whether the worker ended. ``gathers`` and ``owed`` are the
+        most all-gathers any EP rank owes and the ``(index, kind)`` records of every rank's
+        (:meth:`owed_gathers`). A worker alive after both joins, or an all-gather it left that is
+        still pending in the group, leaves it incomplete (False): the runtime keeps what it holds, the
+        group included, and a later close (``leave`` set) only joins and waits for them again."""
         from tensorrt_llm.logger import logger
 
+        if not self._closed and self.leave.is_set():
+            self.worker.join(timeout=CLOSE_WAIT_S)
+            if not self.worker.is_alive() and self._unpadded is not None:
+                count, records = self._unpadded  # the zeros its first close could not send yet
+                self._pad(count, records, logger)
+            if not self.worker.is_alive():
+                self._left_pending(CLOSE_WAIT_S)
+        elif not self._closed:
+            self._close(gathers, owed, logger)
+        if not self._closed and self.worker.is_alive():
+            logger.warning("adaptive EPLB: the worker thread did not end at its close")
+            return False
+        if not self._closed and self._left:
+            logger.warning(
+                "adaptive EPLB: an all-gather of its statistics group is still pending at its close "
+                "(no peer posted it); the group must stay until it ends"
+            )
+            return False
+        if not self._closed:
+            self._closed = True
+            atexit.unregister(self.close)
+        return True
+
+    def _close(self, gathers, owed, logger) -> None:
         try:
             self.worker.jobs.put(None)
             self.worker.join(timeout=CLOSE_WAIT_S)
-            # Zeros of its kind for every all-gather its stopped worker owes, its own and those only
-            # peers posted. One that fails (no peer pads it within PAD_WAIT_S, or the group's
-            # connection closed) leaves the rest: nothing waits for them on that group any more.
-            kinds = dict(self.owed_gathers()[1])
-            kinds.update(owed)
-            try:
-                for index in range(self._gathers_run, 0 if self.worker.is_alive() else gathers):
-                    if index not in kinds:  # no rank recorded it: no size to send
-                        raise RuntimeError(f"no EP rank recorded the kind of all-gather {index}")
-                    send = (
-                        torch.zeros(len(ROW), dtype=torch.float64)
-                        if kinds[index] == "row"
-                        else torch.zeros_like(self._own_stats)
-                    )
-                    rows = [torch.empty_like(send) for _ in self._gathered]
-                    self.gather(send, rows, _Deadline(self.leave, PAD_WAIT_S))
-            except Exception as error:  # noqa: BLE001 - shutdown goes on without the peers
-                logger.warning(f"adaptive EPLB: an all-gather of its close failed: {error!r}")
             if self.worker.is_alive():
                 self.leave.set()  # an all-gather leaves, and closing the decision process ends
                 self.decision.close()  # a wait for its answer
                 self.worker.join(timeout=CLOSE_WAIT_S)
-            if self.worker.is_alive():
-                logger.warning("adaptive EPLB: the worker thread did not end at its close")
+            if self.worker.is_alive():  # it may still post: its zeros wait for a later close
+                self._unpadded = (gathers, list(owed))
+                return
+            self._pad(gathers, owed, logger)
+            # A peer's zeros complete what the worker left, after the peer's own join.
+            self._left_pending(PAD_WAIT_S)
         finally:
             self.decision.close()
+
+    def _pad(self, gathers, owed, logger) -> None:
+        """Zeros of its kind for every all-gather its stopped worker owes, its own and those only
+        peers posted: from the first it never posted (one it left is posted, and pending) to the
+        most any rank owes, whether the worker ended at the first join or once it left (a worker
+        that waited for its decision while a peer waits in the install's all-gather). One that fails
+        (no peer pads it within PAD_WAIT_S, or the group's connection closed) leaves the rest:
+        nothing waits for them on that group any more."""
+        self._unpadded = None
+        kinds = dict(self.owed_gathers()[1])
+        kinds.update(owed)
+        try:
+            for index in range(self._gathers_run, gathers):
+                if index not in kinds:  # no rank recorded it: no size to send
+                    raise RuntimeError(f"no EP rank recorded the kind of all-gather {index}")
+                send = (
+                    torch.zeros(len(ROW), dtype=torch.float64)
+                    if kinds[index] == "row"
+                    else torch.zeros_like(self._own_stats)
+                )
+                rows = [torch.empty_like(send) for _ in self._gathered]
+                try:
+                    self.gather(send, rows, _Deadline(threading.Event(), PAD_WAIT_S))
+                except LeftAllGather as left:  # its own timeout ends it in the group
+                    self._left.append(left.work)
+                    raise
+                self._gathers_run += 1
+        except Exception as error:  # noqa: BLE001 - shutdown goes on without the peers
+            logger.warning(f"adaptive EPLB: an all-gather of its close failed: {error!r}")
+
+    def _left_pending(self, seconds: float) -> bool:
+        """Wait up to ``seconds`` for the all-gathers left pending in the group to end; whether any
+        is still pending."""
+        until = time.monotonic() + seconds
+        while any(not work.is_completed() for work in self._left) and time.monotonic() < until:
+            time.sleep(0.01)
+        self._left = [work for work in self._left if not work.is_completed()]
+        return bool(self._left)
 
     def owed_gathers(self) -> tuple[int, tuple[tuple[int, str], ...]]:
         """What the balancer's shutdown vote carries: how many all-gathers this rank owes its EP
@@ -1169,7 +1277,12 @@ class AdaptiveRuntime:
             owed.popleft()
 
     def _gather(self, send: torch.Tensor, rows: list[torch.Tensor]) -> None:
-        self.gather(send, rows, self.leave)
+        try:
+            self.gather(send, rows, self.leave)
+        except LeftAllGather as left:  # posted and pending: its close waits for it, pads after it
+            self._left.append(left.work)
+            self._gathers_run += 1
+            raise
         self._gathers_run += 1  # completed: a failed all-gather is one its close still owes
 
     def counters(self) -> dict[str, int | float]:
@@ -1210,7 +1323,8 @@ class AdaptiveRuntime:
         :attr:`wants_request_progress` when that call may close a window or reach a checkpoint.
         ``progress(start, stop)`` gives the tokens the requests ``[start, stop)`` still have to
         produce, how many of them are requests and the tokens they accept per step. A close or
-        checkpoint at that call hands it to the worker thread; the runtime keeps none past it."""
+        checkpoint at that call reads it then, before the sampler moves the requests on, and hands
+        the totals to the worker thread; the runtime keeps no request past that call."""
         self._progress = (num_requests, progress)
         self.wants_request_progress = False
 
@@ -1255,6 +1369,11 @@ class AdaptiveRuntime:
             "stay as they are"
         )
 
+    def observe_launch(self, rows: float) -> None:
+        """The rows a GPU's MoE launch takes in the forward about to run, which the balancer gives
+        for a forward that counts: the busiest rank's tokens times top-k, alike on every rank."""
+        self._launch = float(rows)
+
     def observe_step(self, requests: int | None) -> None:
         """The generation requests of the step about to run, ``None`` for a step that is not a
         steady generation step (warmup, context requests, or none counted): the steps of the same
@@ -1263,6 +1382,7 @@ class AdaptiveRuntime:
 
     def _boundary(self) -> None:
         key, self._step_key = self._step_key, None
+        launch, self._launch = self._launch, None
         # The requests' progress given for this call: a close or checkpoint at it takes it.
         progress, self._progress = self._progress, None
         self.steps.call(time.perf_counter(), key)
@@ -1336,6 +1456,9 @@ class AdaptiveRuntime:
         # while a verdict is on its way can make a checkpoint, or the close, due at once.
         if self.checking or call + 1 in (self.close_at, self.next_checkpoint):
             self.wants_request_progress = True
+        if launch is not None and self.close_at is not None:  # this call's forward counts
+            for seen in (self._window_launch, self._recent_launch):
+                seen[:] = min(seen[0], launch), max(seen[1], launch)
 
     def _event(self, event: str, **data: object) -> None:
         """Log an event of the windows, decisions and installs at debug level: its scalars and
@@ -1345,11 +1468,31 @@ class AdaptiveRuntime:
         shown = {k: v for k, v in data.items() if not isinstance(v, (dict, np.ndarray))}
         logger.debug(f"adaptive EPLB {event}: {', '.join(f'{k}={v}' for k, v in shown.items())}")
 
+    @staticmethod
+    def _launch_range(seen: list[float]) -> tuple[float, float]:
+        """``(fewest, most)`` launch rows of ``seen``, ``(0, 0)`` without any."""
+        return (seen[0], seen[1]) if seen[1] > 0.0 else (0.0, 0.0)
+
     def _open_window(self) -> None:
         """Zero the statistics and start counting."""
         self._storage.zero_()
+        self._window_launch[:] = self._recent_launch[:] = math.inf, 0.0
         if self.on_window is not None:
             self.on_window(True)
+
+    @staticmethod
+    def _progress_totals(progress: tuple | None) -> tuple | BaseException:
+        """The requests' ``progress`` summed at this call (zeros without it), read on the calling
+        thread while the requests are as this call left them; a failure to read it is returned, for
+        the worker thread to send as its failed statistics row, so the peers' all-gather completes."""
+        if progress is None:
+            return (0, 0, 0)
+        try:
+            return tuple(progress[1](0, progress[0]))
+        except Exception as error:  # noqa: BLE001 - voted in the window's all-gather
+            # A new error, not the provider's: its traceback and attributes (an AttributeError's
+            # ``obj``) can hold the requests, which the runtime keeps once it stops on it.
+            return RuntimeError(f"the progress read failed: {error!r}")
 
     def _close_window(self, progress: tuple | None) -> None:
         """Copy the statistics into this rank's window statistics, timing the copies, and have the
@@ -1365,8 +1508,10 @@ class AdaptiveRuntime:
         self.close_at = self.next_checkpoint = None
         window, steps = self.window, self.steps.summary()
         # A partial, not a closure: a failed job's traceback keeps a closure's cells, and so the
-        # requests, alive through its frame's function; clearing the frames drops a partial's.
-        job = functools.partial(self._gather_window, progress, window, steps=steps)
+        # requests, alive through its frame's function; dropping the traceback drops a partial's.
+        totals = self._progress_totals(progress)
+        launch = self._launch_range(self._window_launch)
+        job = functools.partial(self._gather_window, totals, window, steps=steps, launch=launch)
         self.worker.post(job)
         self.gathers_posted += 1
         self._owe("stats")
@@ -1390,7 +1535,12 @@ class AdaptiveRuntime:
         target = self.checkpoint_target
         # The step times as of this checkpoint: a decision here closes the window with them.
         steps = self.steps.summary()
-        job = functools.partial(self._checkpoint, progress, window, calls, first, target, steps)
+        totals = self._progress_totals(progress)
+        launch = (self._launch_range(self._window_launch), self._launch_range(self._recent_launch))
+        self._recent_launch[:] = math.inf, 0.0
+        job = functools.partial(
+            self._checkpoint, totals, window, calls, first, target, steps, launch
+        )
         self.worker.post(job)  # a partial, as a close's
         self.gathers_posted += 1
         self._owe("row")
@@ -1405,12 +1555,13 @@ class AdaptiveRuntime:
 
     def _checkpoint(
         self,
-        progress: tuple | None,
+        totals: tuple | BaseException,
         window: int,
         calls: int,
         first: bool,
         target: float,
         steps: tuple = (),
+        launch: tuple = ((0.0, 0.0), (0.0, 0.0)),
     ) -> tuple:
         """Worker thread: all-gather this rank's CHECK row of the statistics a checkpoint copied;
         go on counting, or get the decision of the rows since the previous checkpoint or since the
@@ -1441,21 +1592,31 @@ class AdaptiveRuntime:
         if verdict == "recent":  # the decision takes the rows since the previous checkpoint
             self._raw_rows[:] = recent[0].reshape(-1)
             self._raw_forwards[:] = recent[1]
-        return self._gather_window(progress, window, calls, steps)
+        return self._gather_window(
+            totals, window, calls, steps, launch[1] if verdict == "recent" else launch[0]
+        )
 
     def _gather_window(
-        self, progress: tuple | None, window: int, calls: int | None = None, steps: tuple = ()
+        self,
+        totals: tuple | BaseException | None,
+        window: int,
+        calls: int | None = None,
+        steps: tuple = (),
+        launch: tuple = (0.0, 0.0),
     ) -> tuple:
-        """Worker thread: read the requests' progress, complete this rank's window statistics,
-        all-gather them and get the decision. A rank that fails to complete them sends a negative
-        ``stats_copy_ms`` instead, and every rank stops on it."""
+        """Worker thread: complete this rank's window statistics with the requests' progress
+        ``totals`` (read at the call that posted this job), all-gather them and get the decision. A
+        rank that fails to complete them sends a negative ``stats_copy_ms`` instead, and every rank
+        stops on it."""
         n = len(self.layers)
         experts = self.layers[0].expert_count
         own = self._own_stats.numpy()
         failed_at = n * (experts + 2) + FIELDS.index("stats_copy_ms")
         error = None
         try:
-            totals = (0, 0, 0) if progress is None else progress[1](0, progress[0])
+            if isinstance(totals, BaseException):  # the progress read at the call failed
+                raise totals
+            totals = (0, 0, 0) if totals is None else totals  # a job given no progress
             self._stats_copy_end.synchronize()
             while self._apply_events and self._apply_events[0][3].query():
                 applied, layers, begin, end = self._apply_events.popleft()
@@ -1474,6 +1635,7 @@ class AdaptiveRuntime:
                 *timing,
                 window_code(epoch),
                 *step_values,
+                *launch,
             )
         except Exception as exc:  # the peers wait in the all-gather: they learn of it there
             error = exc

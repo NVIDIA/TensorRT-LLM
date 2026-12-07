@@ -1006,10 +1006,13 @@ class DecoderRunner(ScheduledModelRunner):
             observe_step_contexts = getattr(moe_load_balancer, "observe_step_contexts", None)
             if observe_step_contexts is not None:
                 # Every rank's context requests from this forward's count exchange (promoted final
-                # contexts included) and this rank's promoted ones, before the balancer's iteration
-                # begins and before any MoE layer runs.
+                # contexts included), this rank's promoted ones and every rank's tokens as the MoE
+                # launch takes them, before the balancer's iteration begins and before any MoE
+                # layer runs.
                 observe_step_contexts(
-                    self._inputs.step_contexts, promoted=len(execution_promoted_context_ids)
+                    self._inputs.step_contexts,
+                    promoted=len(execution_promoted_context_ids),
+                    tokens=getattr(attn_metadata, "all_rank_num_tokens", None),
                 )
             if self._step_pack is not None and self._step_pack.issue_after_prepare:
                 # The model's pack is issued here, before the input-copy event below (no-op when it is not open).

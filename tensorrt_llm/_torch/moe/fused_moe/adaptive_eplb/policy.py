@@ -69,7 +69,9 @@ class TimeModel:
     trusted[, replica_us]]])`` per calibrated CUDA graph bucket, ascending by the rows a GPU's
     tokens route per forward in it (:meth:`at`), a bucket's tile rows those of its kernels' tactic;
     an untrusted bucket failed its hold-out check, so nothing is decided there. Empty, the fields
-    hold at every size.
+    hold at every size. ``launch_rows`` holds, per bucket of ``scales``, the ``(fewest, most]`` rows
+    per GPU of the MoE launches that run that bucket's kernel (:meth:`launch_bucket`); empty, a
+    launch is priced by the bucket alone.
     """
 
     per_active_slot_us: float
@@ -83,6 +85,7 @@ class TimeModel:
     time_shares: bool = False
     trusted: bool = True  # False: the bucket failed its calibration's hold-out check
     replica_us: float = 0.0
+    launch_rows: tuple[tuple[float, float], ...] = ()
 
     def at(self, rows: float) -> TimeModel:
         """The model of the smallest bucket of at least ``rows`` rows per GPU per forward, the
@@ -98,7 +101,16 @@ class TimeModel:
         k = tile / self.tile_rows  # a tile costs its rows
         bucket.update(tile_rows=tile, per_extra_tile_us=k * self.per_extra_tile_us)
         bucket.update(hot_slot_extra_tile_us=k * self.hot_slot_extra_tile_us)
-        return replace(self, scale=scale, scales=(), **bucket)
+        return replace(self, scale=scale, scales=(), launch_rows=(), **bucket)
+
+    def launch_bucket(self, rows: float) -> int | None:
+        """The index in ``scales`` of the bucket that prices forwards whose MoE launches take ``rows``
+        rows per GPU, by ``launch_rows``: among the buckets calibrated on the kernel such a launch
+        runs, the smallest of at least ``rows`` rows (the bucket its step pads to), else the largest
+        (an eager step past it, on the same kernel); None when no bucket was calibrated on that
+        kernel."""
+        same = [i for i, (fewest, most) in enumerate(self.launch_rows) if fewest < rows <= most]
+        return next((i for i in same if self.scales[i][0] >= rows), same[-1] if same else None)
 
     @property
     def slope_us(self) -> float:

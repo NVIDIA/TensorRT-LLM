@@ -274,6 +274,7 @@ class K31Dep16AdaptiveBackend(AdaptiveEplbBackendModule):
             top_k=int(ws.top_k),
             tactics=tactics,
             launch_buckets=buckets,
+            launch_ladder=[int(bucket.max_tokens) for bucket in ws.buckets],
             tile_rows=tiles,
         )
 

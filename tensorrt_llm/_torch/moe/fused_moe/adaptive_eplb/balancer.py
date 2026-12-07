@@ -41,7 +41,7 @@ from .policy import (
     build_route_tables,
     statistics_buffers,
 )
-from .runtime import GATHER_SLICE_S, AdaptiveRuntime, DecisionConfig, DecisionProcess
+from .runtime import GATHER_SLICE_S, AdaptiveRuntime, DecisionConfig, DecisionProcess, LeftAllGather
 from .transport import (
     PeerSlotTransport,
     _plan_layer,
@@ -237,7 +237,27 @@ def load_time_model(
     _, scale, read, route, timed, *_ = by_rows[-1]
     replica = float(bucket_of[max(bucket_of)].get(TERMS[2], 0.0))
     fields.update(scale=scale, per_active_slot_us=read, replica_us=replica)
-    return TimeModel(**fields, scales=by_rows, route_us=route, time_shares=timed), None
+    launches = launch_kernel_rows(identity, sorted(bucket_of))
+    model = TimeModel(
+        **fields, scales=by_rows, route_us=route, time_shares=timed, launch_rows=launches
+    )
+    return model, None
+
+
+def launch_kernel_rows(identity: dict, tokens: Sequence[int]) -> tuple[tuple[float, float], ...]:
+    """Per decode bucket of ``tokens``, the ``(fewest, most]`` rows per GPU of the MoE launches that run its
+    kernel: those of more tokens than the backend's next smaller launch bucket (``launch_ladder``) up to the
+    bucket's own (``launch_buckets``), times top-k. Empty when the backend names no launch ladder."""
+    ladder = sorted(int(rung) for rung in identity.get("launch_ladder") or ())
+    if not ladder:
+        return ()
+    top_k, buckets = int(identity["top_k"]), identity["launch_buckets"]
+    rows = []
+    for t in tokens:
+        launch = int(buckets[str(int(t))])
+        below = max((rung for rung in ladder if rung < launch), default=0)
+        rows.append((float(below * top_k), float(launch * top_k)))
+    return tuple(rows)
 
 
 def note_decode_launches(backend: object, on: bool) -> None:
@@ -282,7 +302,8 @@ def ep_gather(group: dist.ProcessGroup) -> Callable:
     """``gather(send, rows, leave)`` on ``group``, waiting in slices until done or ``leave`` is set.
 
     Leaving ends the caller's wait only: gloo keeps the all-gather under the group's timeout, and
-    tearing the group down waits for it. A ``leave`` with ``seconds`` (a close's ``_Deadline``) gives
+    tearing the group down waits for it, so a pending one leaves with :class:`~.runtime.LeftAllGather`,
+    which hands its work to the caller. A ``leave`` with ``seconds`` (a close's ``_Deadline``) gives
     the all-gather that timeout too, so gloo ends one that a peer never joins by then."""
 
     def gather(send: torch.Tensor, rows: list[torch.Tensor], leave: threading.Event) -> None:
@@ -296,9 +317,9 @@ def ep_gather(group: dist.ProcessGroup) -> Callable:
         while not work.is_completed():
             try:
                 work.wait(timeout=timedelta(seconds=GATHER_SLICE_S))
-            except RuntimeError:  # the slice timed out, or the all-gather failed
+            except RuntimeError as error:  # the slice timed out, or the all-gather failed
                 if leave.is_set() and not work.is_completed():
-                    raise
+                    raise LeftAllGather(work) from error
         work.wait()  # raises the all-gather's error
 
     return gather
@@ -647,6 +668,7 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
         self.num_slots = int(config.num_slots)
         self.num_local_slots = self.num_slots // self.ep_size
         self.layers: list[AdaptiveMoeLayerLoadBalancer] = []
+        self.top_k: int | None = None  # the first balanced layer's: a launch's rows per token
         self.next_layer_repeated_count: int | None = None
         self.in_iter = False
         self.is_shutdown = False
@@ -721,6 +743,8 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
         )
         self.next_layer_repeated_count = None
         self.layers.append(layer)
+        if self.top_k is None:
+            self.top_k = int(top_k)
         return layer
 
     def _nothing_before_runtime(self, *args: object, **kwargs: object) -> None:
@@ -1120,7 +1144,12 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
         if self.runtime is not None and self.runtime.wants_request_progress:
             self.runtime.add_request_progress(num_generation_requests, generation_progress)
 
-    def observe_step_contexts(self, contexts: Sequence[int] | None, promoted: int = 0) -> None:
+    def observe_step_contexts(
+        self,
+        contexts: Sequence[int] | None,
+        promoted: int = 0,
+        tokens: Sequence[int] | None = None,
+    ) -> None:
         """Every rank's context requests in the forward about to run, which the decoder runner
         exchanges with the token counts of an attention-DP forward (under attention TP the ranks
         run one batch, so this rank's count is every rank's), or None without them; ``promoted``
@@ -1130,7 +1159,11 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
         On an aggregated server a context request on any rank leaves the step uncounted on every
         rank alike, and so does one in this rank's batch whatever ``contexts`` says. A generation
         server ignores ``contexts``; a decode graph counts every row it replays, so there a batch
-        with promoted contexts records nothing on this rank rather than count them."""
+        with promoted contexts records nothing on this rank rather than count them.
+
+        ``tokens`` are every rank's tokens in the forward's MoE launch (the decoder's
+        ``all_rank_num_tokens``, padded as the launch takes them): a forward that counts gives the
+        runtime its busiest rank's tokens times top-k, the rows that size its launch bucket."""
         generations, generation_only, is_warmup, rows = self._step
         if self.generation_steps_only:
             if contexts is not None:
@@ -1140,6 +1173,9 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
         elif promoted and self.counted_rows is not None:
             self._step = (generations, generation_only, is_warmup, None)
             self._classify_step(True)
+        observe = getattr(self.runtime, "observe_launch", None)
+        if tokens and self.recording and observe is not None and self.top_k is not None:
+            observe(max(int(count) for count in tokens) * self.top_k)
 
     def _classify_step(self, context: bool) -> None:
         """Set the recording, counted rows and step timing of the observed batch, whose step runs
@@ -1180,8 +1216,8 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
     def counts_generation_rows(self) -> bool:
         """Whether a batch with context requests counts the rows of its generation tokens, so
         that :meth:`observe_scheduled_batch` needs its ``generation_rows``: on a generation server
-        only (an aggregated server counts no such batch)."""
-        return not self.generation_steps_only
+        only (an aggregated server counts no such batch), while it can record (not off)."""
+        return not self.generation_steps_only and self.off_reason is None
 
     def iteration_stats(self) -> dict[str, int | float] | None:
         """The runtime's counters (:meth:`~.runtime.AdaptiveRuntime.counters`) once it runs."""
@@ -1204,6 +1240,9 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
         """Stop the runtime once every EP rank is safe, else return ``False``. Collective over EP."""
         if self.is_shutdown:
             return True
+        leave = getattr(self.runtime, "leave", None)
+        if leave is not None and leave.is_set():  # a runtime close left incomplete
+            return self.runtime.close() and self._shut_down()  # retried without the peers' vote
         local_safe = bool(local_safe and not self.in_iter)
         # And the all-gathers each runtime owes, with their kinds: a rank whose worker stopped
         # completes those its peers wait in, at their sizes (AdaptiveRuntime.close).
@@ -1214,8 +1253,11 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
             owed = (max(v[1][0] for v in votes), [record for v in votes for record in v[1][1]])
         if not local_safe:
             return False
-        if self.runtime is not None:
-            self.runtime.close(*owed)
+        if self.runtime is not None and self.runtime.close(*owed) is False:
+            return False  # keeps the runtime, the transport and the copy stream for a retry
+        return self._shut_down()
+
+    def _shut_down(self) -> bool:
         if self.transport is not None:
             self.copy_stream.synchronize()
         self.is_shutdown = True

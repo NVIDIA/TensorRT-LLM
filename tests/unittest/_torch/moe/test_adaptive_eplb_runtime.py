@@ -261,7 +261,15 @@ def close_ranks(ranks) -> None:
     """Close every rank's runtime as the balancer's shutdown does: concurrently, each owing the
     all-gathers every rank owes, so that every worker thread ends."""
     owed = shutdown_vote(ranks)
-    closers = [threading.Thread(target=runtime.close, args=owed, daemon=True) for runtime in ranks]
+    raised = []
+
+    def close(runtime) -> None:
+        try:
+            runtime.close(*owed)
+        except BaseException as error:  # noqa: BLE001 - raised in the test's thread below
+            raised.append(error)
+
+    closers = [threading.Thread(target=close, args=(runtime,), daemon=True) for runtime in ranks]
     for closer in closers:
         closer.start()
     deadline = time.monotonic() + CLOSE_DEADLINE_S
@@ -269,6 +277,28 @@ def close_ranks(ranks) -> None:
         closer.join(max(deadline - time.monotonic(), 0.0))
     assert not any(closer.is_alive() for closer in closers), "a close did not return"
     assert not any(runtime.worker.is_alive() for runtime in ranks), "a worker outlived its close"
+    if raised:  # a close that ended its worker and then failed: not a hang, but no clean close
+        raise raised[0]
+
+
+def test_close_ranks_raises_what_a_close_raised():
+    """A close that raises on its thread fails the test that closes the ranks, after the joins."""
+    worker = SimpleNamespace(is_alive=lambda: False)
+
+    class Runtime:
+        def __init__(self, fails: bool) -> None:
+            self.fails, self.worker = fails, worker
+
+        def owed_gathers(self):
+            return 0, ()
+
+        def close(self, gathers, owed) -> None:
+            if self.fails:
+                raise RuntimeError("the decision process did not close")
+
+    close_ranks([Runtime(False), Runtime(False)])
+    with pytest.raises(RuntimeError, match="did not close"):
+        close_ranks([Runtime(False), Runtime(True)])
 
 
 def closes_runtimes(test):
@@ -1433,8 +1463,145 @@ def test_a_window_prices_at_the_scale_of_the_bucket_its_busiest_rank_pads_to(mon
     scales = ((100.0, 2.0, read, 0.0, False), (200.0, 3.0, read, 0.0, False, 8, False))
     decider = measured_decider(model=dataclasses.replace(MODEL, scales=scales))
     _uneven_window_stats(decider.stats)
+    layout, shares = decider.layout.copy(), decider.shares.copy()
     update = decider.decide(0)
-    assert update.moved == [] and not update.copy_items
+    # Nothing publishes, not even shares solved again on the layouts in use.
+    assert update.reason == "untrusted_calibration" and update.empty and not update.copy_items
+    assert np.array_equal(decider.layout, layout) and np.array_equal(decider.shares, shares)
+
+
+def _launched_window(decider, launches) -> rt._Decider:
+    """:func:`window_stats` (100.75 rows per forward on every rank, the 120-row bucket below) with
+    each rank's ``(fewest, most)`` launch rows of its counted forwards."""
+    window_stats(decider.stats)
+    at = L * (E + 2) + rt.FIELDS.index("launch_rows_min")
+    decider.stats[:, at : at + 2] = launches
+    return decider
+
+
+_SMALL = (120.0, 2.0, MODEL.per_active_slot_us, 0.0, False)
+_LARGE = (200.0, 3.0, MODEL.per_active_slot_us, 0.0, False)
+
+
+def test_a_window_prices_at_the_bucket_its_forwards_launched_in(monkeypatch):
+    """Regression: the busiest rank alternates (each forward one rank runs 60 requests, the other 4),
+    so every rank averages 100.75 rows per forward, the 120-row bucket, while every forward
+    launched 200 rows, the busiest rank's. The window is priced on the 200-row bucket its forwards
+    ran in (a rank that recorded no launch does not count), and decides nothing where that bucket is
+    untrusted; without recorded launches it is priced on the average as before."""
+    gains = []
+    for launches in ((0.0, 0.0), [(0.0, 0.0)] + [(200.0, 200.0)] * (R - 1)):
+        seen = {}
+        spy(monkeypatch, seen)
+        model = dataclasses.replace(MODEL, scales=(_SMALL, _LARGE))
+        _launched_window(measured_decider(model=model), launches).decide(0)
+        gains.append(seen["gains"][0])
+    assert gains[0]
+    assert gains[1] == pytest.approx({layer: 1.5 * gain for layer, gain in gains[0].items()})
+    untrusted = dataclasses.replace(MODEL, scales=(_SMALL, (*_LARGE, 8, False)))
+    averaged = _launched_window(measured_decider(model=untrusted), (0.0, 0.0)).decide(0)
+    assert averaged.reason != "untrusted_calibration"  # the average's 120-row bucket is trusted
+    decider = _launched_window(measured_decider(model=untrusted), (200.0, 200.0))
+    layout, shares = decider.layout.copy(), decider.shares.copy()
+    update = decider.decide(0)
+    assert update.reason == "untrusted_calibration" and update.empty and not update.copy_items
+    assert np.array_equal(decider.layout, layout) and np.array_equal(decider.shares, shares)
+
+
+@pytest.mark.parametrize(
+    ("launches", "reason"),
+    [((120.0, 200.0), "mixed_buckets"), ((200.0, 240.0), "beyond_calibration")],
+)
+def test_a_window_whose_forwards_launched_across_or_past_the_buckets_decides_nothing(
+    launches, reason
+):
+    """Forwards that launched in different calibrated buckets have no one time model, and a forward
+    past the largest calibrated bucket (more launches than one) none: the window decides nothing and
+    the layouts in use stay."""
+    model = dataclasses.replace(MODEL, scales=(_SMALL, _LARGE))
+    decider = _launched_window(measured_decider(model=model), launches)
+    layout, shares = decider.layout.copy(), decider.shares.copy()
+    update = decider.decide(0)
+    assert update.reason == reason and update.empty and not update.copy_items
+    assert np.array_equal(decider.layout, layout) and np.array_equal(decider.shares, shares)
+    assert rt.REASONS[-2:] == ("beyond_calibration", "mixed_buckets")  # appended: indexes stay
+
+
+@pytest.mark.parametrize("case", ["untrusted_bucket", "no_bucket_on_the_kernel", "two_kernels"])
+def test_a_window_is_priced_on_the_bucket_calibrated_on_the_kernel_its_forwards_launched(
+    monkeypatch, case
+):
+    """Regression (review example): SM103's MegaMoE launch ladder, buckets of 32 and 512 tokens, top-k
+    6. Forwards of 192 tokens launch the 256-token kernel, the 32-token bucket's; the 512-token
+    bucket ran the 1024-token kernel. With the 32-token fit untrusted and the 512-token one trusted,
+    the smallest bucket of at least the launch rows (``TimeModel.at(192 * 6)``) is the trusted
+    512-token fit, which a window priced by rows alone takes. By the kernel it launched the window
+    decides nothing (``untrusted_calibration``); with the 32-token fit trusted it is priced on it
+    (scale 2, not the 512-token bucket's 3: its gains are 1 / 1.5 of the rows-alone window's).
+    ``no_bucket_on_the_kernel`` and ``two_kernels`` take a model of two hand-made kernels, the 120-row
+    bucket's of up to 160 rows and the 200-row bucket's of 160 to 400: forwards that launched a
+    kernel no bucket was calibrated on decide nothing, and forwards that launched both are mixed."""
+    if case != "untrusted_bucket":
+        launch_rows, launches, reason = {
+            "no_bucket_on_the_kernel": (
+                ((0.0, 120.0), (160.0, 400.0)),
+                (150.0, 150.0),
+                "untrusted_calibration",
+            ),
+            "two_kernels": (((0.0, 160.0), (160.0, 400.0)), (150.0, 170.0), "mixed_buckets"),
+        }[case]
+        model = dataclasses.replace(MODEL, scales=(_SMALL, _LARGE), launch_rows=launch_rows)
+        decider = _launched_window(measured_decider(model=model), launches)
+        layout, shares = decider.layout.copy(), decider.shares.copy()
+        update = decider.decide(0)
+        assert update.reason == reason and update.empty and not update.copy_items
+        assert np.array_equal(decider.layout, layout) and np.array_equal(decider.shares, shares)
+        return
+    from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.balancer import launch_kernel_rows
+    from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_cute_dsl as mm
+
+    monkeypatch.setattr(mm, "get_sm_version", lambda: 103)
+    ladder = mm.TrtllmCutedslMegaMoeNvfp4Impl._resolve_maxt_buckets(4096)
+    backend = SimpleNamespace(_maxt_buckets=ladder, tactic_autotune=False)
+    select = functools.partial(mm.TrtllmCutedslMegaMoeNvfp4Impl._select_launch_max_tokens, backend)
+    assert ladder == [256, 1024, 4096] and [select(t) for t in (32, 192, 512)] == [256, 256, 1024]
+    top_k, rows = 6, 192.0 * 6
+    identity = dict(top_k=top_k, launch_ladder=ladder, launch_buckets={"32": 256, "512": 1024})
+    kernels = launch_kernel_rows(identity, [32, 512])
+    assert kernels == ((0.0, 256.0 * top_k), (256.0 * top_k, 1024.0 * top_k))
+    read, tile = MODEL.per_active_slot_us, MODEL.tile_rows
+
+    def model(small_trusted: bool, launch_rows=kernels) -> TimeModel:
+        small = (32.0 * top_k, 2.0, read, 0.0, False, tile, small_trusted)
+        large = (512.0 * top_k, 3.0, read, 0.0, False, tile, True)
+        return dataclasses.replace(MODEL, scales=(small, large), launch_rows=launch_rows)
+
+    assert model(False).at(rows).trusted and model(False).at(rows).scale == 3.0
+    assert model(False).launch_bucket(rows) == 0
+    priced, gains = {}, {}
+    for name, time_model in (
+        ("untrusted", model(False)),
+        ("trusted", model(True)),
+        ("rows_alone", model(False, launch_rows=())),  # the lookup before launch_rows
+    ):
+        seen = {}
+        spy(monkeypatch, seen)
+        decider = _launched_window(measured_decider(model=time_model), (rows, rows))
+        layout, shares = decider.layout.copy(), decider.shares.copy()
+        update = decider.decide(0)
+        priced[name] = (update.reason, decider.evaluations.model.scale)
+        if name == "untrusted":
+            assert update.empty and not update.copy_items
+            assert np.array_equal(decider.layout, layout) and np.array_equal(decider.shares, shares)
+        else:
+            gains[name] = seen["gains"][0]
+    assert priced["untrusted"][0] == "untrusted_calibration"
+    assert priced["trusted"][0] != "untrusted_calibration" and priced["trusted"][1] == 2.0
+    assert priced["rows_alone"][0] != "untrusted_calibration" and priced["rows_alone"][1] == 3.0
+    assert gains["trusted"]
+    assert gains["rows_alone"] == pytest.approx(
+        {layer: 1.5 * gain for layer, gain in gains["trusted"].items()}
+    )
 
 
 def test_a_window_whose_ranks_admit_a_request_at_every_call_still_decides(monkeypatch):
@@ -1740,6 +1907,320 @@ def test_a_stopped_runtime_keeps_no_requests(host_cuda):
     assert finished() is None, "a stopped runtime's failure holds the requests"
 
 
+@closes_runtimes
+def test_a_close_prices_the_progress_as_its_call_left_the_requests(host_cuda):
+    """The requests' progress is read at the call that closes the window, on the thread that runs
+    the call: a request the sampler moves on after that call, before the worker's all-gather,
+    leaves the priced progress as it was."""
+    clock, _, ranks, _, sent, counting = checkpointed_ranks(4, 1e12)
+    left, on_main = [100], []
+
+    def progress(call):
+        def read(start, stop):
+            on_main.append(threading.current_thread() is threading.main_thread())
+            return (left[0], 1, 1)
+
+        return read
+
+    serve_calls(ranks, clock, counting, 2, progress=progress, wait=False)  # window 0 closes at 1
+    left[0] = 7  # the sampler moves the requests on
+    settle(ranks)
+    assert on_main and all(on_main), "the progress was read off the call's thread"
+    priced = [[float(t[REMAINING]) for t in s if t.dtype == torch.float32][0] for s in sent]
+    assert priced == [100.0] * 2
+
+
+@closes_runtimes
+def test_a_window_carries_the_launch_rows_of_the_forwards_it_counted(host_cuda):
+    """The balancer gives each counted forward's launch rows (``observe_launch``); a rank's window
+    statistics carry the fewest and most of the forwards its window counted, through checkpoints
+    that count on, and none of a forward outside the window or of an earlier window."""
+    clock, _, ranks, posts, sent, counting = checkpointed_ranks(4, 1e12)
+    given = [[] for _ in ranks]  # per rank: (call, launch rows, whether the window counted it)
+    for _ in range(40):
+        for rank, runtime in enumerate(ranks):
+            if runtime.wants_request_progress:
+                runtime.add_request_progress(1, lambda start, stop: (1, 1, 1))
+            rows = 8.0 * (runtime.call + 1)  # grows every call: each window's range is its own
+            runtime.observe_launch(rows)
+            runtime.boundary()
+            given[rank].append((runtime.call, rows, counting[rank]))
+        for rank, runtime in enumerate(ranks):
+            if counting[rank]:
+                for layer in runtime.layers:
+                    layer.statistics.rows.add_(1.0)
+                    layer.statistics.forwards.add_(1)
+        clock[0] = ranks[0].call
+        settle(ranks)
+    at = L * (E + 2) + rt.FIELDS.index("launch_rows_min")
+    checked = 0
+    for rank in range(R):
+        closes = [call for kind, call in posts[rank] if kind == "STATS"]
+        stats = [t for t in sent[rank] if t.dtype == torch.float32]
+        for close, sent_stats in zip(closes, stats):
+            counted = []  # the forwards counted up to the close, back to the window's open
+            for call, rows, counts in reversed([g for g in given[rank] if g[0] < close]):
+                if not counts:
+                    break
+                counted.append(rows)
+            expected = (min(counted), max(counted)) if counted else (0.0, 0.0)
+            assert tuple(sent_stats[at : at + 2].tolist()) == expected, (rank, close)
+            checked += bool(counted)
+    assert checked >= 2 * R, "windows with counted forwards were checked"
+
+
+def _failing_read(request):
+    """A progress read that fails with an error holding ``request``, as an ``AttributeError`` from
+    ``generation_progress`` holds the object in ``obj``."""
+
+    def progress(call):
+        def read(start, stop, request=request):
+            raise AttributeError("generation_progress", name="generation_progress", obj=request)
+
+        return read
+
+    return progress
+
+
+@closes_runtimes
+def test_a_failed_progress_read_stops_every_rank_and_keeps_no_request(host_cuda):
+    """A close whose progress read fails sends a failed statistics row, and every rank stops on it.
+    Neither the failure a rank keeps nor its causes hold the request the read's error referred to."""
+    clock, _, ranks, _, _, counting = checkpointed_ranks(4, 1e12)
+    request = _Request()
+    finished = weakref.ref(request)
+    serve_calls(ranks, clock, counting, 2, progress=_failing_read(request), wait=False)
+    for runtime in ranks:
+        runtime.worker.join(timeout=30)
+        assert not runtime.worker.is_alive() and runtime.worker.failure is not None
+    serve_calls(ranks, clock, counting, 1, wait=False)
+    assert all(runtime.failure is not None for runtime in ranks)
+    del request
+    gc.collect()
+    assert finished() is None, "a failed progress read's error holds the request"
+    assert "the progress read failed: AttributeError" in str(ranks[0].worker.failure.__cause__)
+
+
+@closes_runtimes
+def test_a_closes_zero_all_gathers_give_up_on_peers_that_never_pad(host_cuda, monkeypatch):
+    """The statistics group's all-gathers wait longer than any idle period, so a close's zero
+    all-gather for a peer that never pads it gives up after ``PAD_WAIT_S`` (before, the group's
+    30-minute timeout ended it), and the close completes."""
+    monkeypatch.setattr(rt, "PAD_WAIT_S", 0.3)
+    runtime = make_ranks([FakeDecision(rank) for rank in range(R)], [0])[0]
+    looked = []
+
+    def gather(send, rows, leave):  # a peer that never posts: wait while the close's leave is clear
+        start = time.monotonic()
+        while not leave.is_set():
+            assert time.monotonic() - start < 10, "the close's all-gather never gave up"
+            time.sleep(0.01)
+        looked.append(time.monotonic() - start)
+        raise RuntimeError("left the all-gather")
+
+    runtime.gather = gather
+    start = time.monotonic()
+    assert runtime.close(1, [(0, "row")]) is True
+    assert len(looked) == 1 and 0.2 < looked[0] < 5 and time.monotonic() - start < 10
+
+
+@pytest.mark.parametrize("pending", ["gpu_event", "all_gather"])
+@closes_runtimes
+def test_a_close_whose_worker_outlives_it_stays_incomplete_until_the_worker_ends(
+    host_cuda, monkeypatch, pending
+):
+    """A worker still waiting past both joins leaves the close incomplete (False, the exit hook
+    kept); a later close succeeds once the worker ended. ``gpu_event``: the worker waits on a GPU
+    event that never completes (here one the test holds). ``all_gather``: the worker left an
+    all-gather no peer posted (the gather raises ``LeftAllGather`` with its work), which stays
+    pending in the group, so the group is not torn down under it; no zeros are posted for it, and
+    the close stays incomplete until the work completes (a peer posted it, or the group's
+    connection closed)."""
+    monkeypatch.setattr(rt, "CLOSE_WAIT_S", 0.2)
+    ranks = make_ranks([FakeDecision(rank) for rank in range(R)], [0])
+    runtime, unhooked = ranks[0], []
+    monkeypatch.setattr(rt.atexit, "unregister", unhooked.append)
+    if pending == "gpu_event":
+        held = threading.Event()
+        runtime.worker.post(lambda: held.wait(30))
+    else:
+        monkeypatch.setattr(rt, "PAD_WAIT_S", 0.3)
+        work = SimpleNamespace(done=False)
+        work.is_completed = lambda: work.done
+
+        def gather(send, rows, leave):  # a peer that never posts: pending until completed
+            while not leave.is_set():
+                time.sleep(0.01)
+            raise rt.LeftAllGather(work)
+
+        runtime.gather = gather
+        runtime.worker.post(
+            lambda: runtime._gather(torch.zeros(4), [torch.empty(4) for _ in range(R)])
+        )
+    assert runtime.close() is False and not runtime._closed and unhooked == []
+    if pending == "all_gather":
+        # The worker ended on its posted gather, and no zeros were posted for it.
+        assert not runtime.worker.is_alive() and runtime._gathers_run == 1
+        assert runtime.close() is False  # still pending
+        work.done = True  # a peer posted it, or the group's connection closed
+    else:
+        held.set()
+        runtime.worker.join(timeout=30)
+    assert runtime.close() is True and unhooked == [runtime.close]
+
+
+_PEER_SCRIPT = """
+import contextlib, gc, os, sys, threading, time
+from datetime import timedelta
+
+rank, store, files, unittest, late = sys.argv[1:6]
+rank, late = int(rank), late == "late"
+sys.path.insert(0, unittest)
+import torch
+import torch.distributed as dist
+from _torch.moe import test_adaptive_eplb_runtime as t
+from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb import balancer, runtime as rt
+
+torch.cuda.Event = t.fake_event
+torch.cuda.Stream = lambda *args, **kwargs: t.STREAM
+torch.cuda.stream = lambda stream: contextlib.nullcontext()
+torch.cuda.is_current_stream_capturing = lambda: False
+rt.CLOSE_WAIT_S = 1.0
+if late:
+    rt.PAD_WAIT_S = 3.0
+
+
+def touch(name):
+    open(os.path.join(files, name), "w").close()
+
+
+def wait_file(name, seconds):
+    deadline = time.monotonic() + seconds
+    while not os.path.exists(os.path.join(files, name)):
+        assert time.monotonic() < deadline, f"rank {rank}: no {name}"
+        time.sleep(0.05)
+
+
+class Hung(t.FakeDecision):  # its answer comes only when the close ends the decision process
+    def __init__(self, rank):
+        super().__init__(rank)
+        self.asked, self.closed = threading.Event(), threading.Event()
+
+    def ask(self, message):
+        self.asked.set()
+        self.closed.wait(120)
+        raise RuntimeError("adaptive EPLB decision process exited (-15)")
+
+    def close(self):
+        self.closed.set()
+
+
+dist.init_process_group("gloo", store=dist.FileStore(store, 2), rank=rank, world_size=2,
+                        timeout=timedelta(seconds=120))
+group = balancer.statistics_group([0, 1])
+clock = [0]
+decision = Hung(rank) if rank == 0 else t.FakeDecision(rank)
+buffers = t.statistics_buffers(t.L, t.E, "cpu")
+layers = [t.FakeLayer(clock, buffers, index) for index in range(t.L)]
+transport = t.FakeTransport(clock)
+tables = torch.zeros(t.L, t.TABLE, dtype=torch.int32)
+runtime = rt.AdaptiveRuntime(layers, transport, t.STREAM, decision, balancer.ep_gather(group),
+                             "cpu", tables, buffers, None, rank == 0)
+runtime._event = t.Events(rank)
+transport.runtime = runtime
+dist.barrier()
+
+
+def call():
+    if runtime.wants_request_progress:
+        runtime.add_request_progress(*t.executor_progress([]))
+    runtime.boundary()
+    clock[0] = runtime.call
+
+
+call()  # call 0 opens window 0
+call()  # call 1 closes it: the workers all-gather its statistics, then ask for their decisions
+if rank == 0:
+    assert decision.asked.wait(60), "rank 0 did not ask for its decision"
+else:
+    t.wait_for(lambda: runtime.worker.inbox or runtime.worker.failure, "rank 1 did not decide")
+    transport.released.set()  # its copies end at once
+    call()  # call 2 posts the install's all-gather, which rank 0 never posts
+votes = [None, None]
+dist.all_gather_object(votes, runtime.owed_gathers())  # the balancer's shutdown vote
+print("vote", votes, flush=True)
+gathers, owed = max(c for c, _ in votes), [r for _, records in votes for r in records]
+if rank == 0:  # it keeps its group and stays alive until rank 1 is done
+    if late:
+        wait_file("closed1", 60)
+    print("close", runtime.close(gathers, owed), flush=True)
+    wait_file("done", 60)
+    os._exit(0)
+print("close", runtime.close(gathers, owed), flush=True)
+if late:
+    touch("closed1")
+    deadline = time.monotonic() + 60
+    while not runtime.close():  # retried, as the balancer's shutdown retries an incomplete close
+        assert time.monotonic() < deadline, "the close stayed incomplete"
+    print("close", True, flush=True)
+start = time.monotonic()  # the engine's teardown: destroy the group, then drop the runtime that holds it
+dist.destroy_process_group(group)
+transport.runtime = None
+del runtime, group
+gc.collect()
+print(f"teardown {time.monotonic() - start:.1f}", flush=True)
+touch("done")
+os._exit(0)
+"""
+
+
+@pytest.mark.parametrize("peer", ["at_once", "late"])
+def test_a_close_completes_the_all_gather_a_peer_waits_in_before_its_group_is_torn_down(
+    tmp_path, peer
+):
+    """Regression, in two processes on a gloo statistics group: at shutdown rank 0's worker still
+    waits for its decision while rank 1's waits in the install's all-gather, which rank 0 never
+    posts. Rank 0's close skipped its zeros because its worker outlived the first join, so rank 1's
+    close left that all-gather pending in gloo and reported success, and tearing rank 1's group down
+    waited for rank 0, which keeps its group and stays alive (here until rank 1 is done, at most
+    60 s). Rank 0 now sends its zeros once its worker left, and a close that left an all-gather
+    pending stays incomplete until a peer completes it: ``late`` closes rank 0 only after rank 1's
+    first close, which reports False and keeps the group, and a retry succeeds."""
+    script = tmp_path / "peer.py"
+    script.write_text(_PEER_SCRIPT)
+    files = tmp_path / "files"
+    files.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PMIX", "PMI_", "OMPI_"))}
+    env["TLLM_DISABLE_MPI"] = "1"
+    unittest = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    args = [str(tmp_path / "store"), str(files), unittest, peer]
+    ranks = []
+    try:
+        for rank in range(2):
+            ranks.append(
+                subprocess.Popen(
+                    [sys.executable, str(script), str(rank), *args],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            )
+        outputs = [rank.communicate(timeout=300) for rank in ranks]
+    finally:  # a launch failure or a timeout kills and reaps the ranks started
+        for process in ranks:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+    (out0, err0), (out1, err1) = outputs
+    closes = [line for line in out1.splitlines() if line.startswith("close")]
+    expected = ["close False", "close True"] if peer == "late" else ["close True"]
+    assert "close True" in out0, f"{out0[-2000:]} {err0[-4000:]}"
+    assert closes == expected and "teardown" in out1, f"{out1[-2000:]} {err1[-4000:]}"
+    teardown = float(out1.split("teardown", 1)[1].split()[0])
+    assert teardown < 20.0, f"rank 1's teardown waited {teardown} s for rank 0"
+
+
 # ------ Window checkpoints on two ranks -----------------------------------------------------------
 # test_adaptive_eplb_window_bound.py tests the decider's schedules of these windows.
 
@@ -1750,6 +2231,8 @@ CHECKPOINT_ROWS = 512
 FULL, PART, TAIL = 64, 16, 1
 # One calibrated bucket of a GPU's rows per forward, 4 x the full batch's: never filled.
 BUCKETED = dataclasses.replace(MODEL, scales=((4 * FULL * (E + 3), 1.0, 1.0, 0.0, False),))
+# One calibrated bucket the full batch fills.
+FILLED = dataclasses.replace(MODEL, scales=((FULL * (E + 3), 1.0, 1.0, 0.0, False),))
 
 
 def per_forward(per_expert: float) -> float:
@@ -1856,6 +2339,41 @@ def test_drain_tail_window_closes_at_first_checkpoint(host_cuda, even_shares, mo
     early = [a for a in asked if len(a) == 2]
     assert early and deciders[0].most_rows == pytest.approx(per_forward(FULL))
     assert deciders[0].checkpoint is None and deciders[0].next_forwards == every
+
+
+def test_cold_start_closes_at_a_checkpoint_into_the_batch(host_cuda, even_shares, monkeypatch):
+    """A server whose first forwards run a few requests, then its full batch: the window the first
+    forward sized would outlast the run; its checkpoints, a full bucket's forwards apart, close it
+    within two of them of the batch, and the next window has the full batch's length."""
+    batch_from = 3
+    load = [TAIL] * batch_from + [FULL] * 100
+    closes, asked, checkpoints, deciders = serve(load, FILLED)
+    with monkeypatch.context() as m:
+        no_checkpoints(m)
+        stock_closes, _, _, _ = serve(load, FILLED)
+    every = needed(FULL)
+    in_batch = [call for _, call, *_ in closes if call >= batch_from]
+    stock_in_batch = [call for _, call, *_ in stock_closes if call >= batch_from]
+    assert in_batch and in_batch[0] <= batch_from + 2 * every + 2
+    assert not stock_in_batch, "the stock window outlasts the run"
+    assert checkpoints > 0 and any(len(a) == 2 for a in asked)
+    assert deciders[0].checkpoint is None and deciders[0].next_forwards == every
+
+
+def test_below_largest_bucket_keeps_default_windows(host_cuda, even_shares, monkeypatch):
+    """A service that runs a steady batch and never fills its largest calibrated bucket (or ever
+    ran a larger batch) keeps every window as without checkpoints: only the window its first
+    forward sized checks, at every forward a full bucket needs (one), and counts on to its close."""
+    load = [PART] * 200
+    closes, asked, checkpoints, _ = serve(load, BUCKETED)
+    with monkeypatch.context() as m:
+        no_checkpoints(m)
+        stock_closes, _, _, _ = serve(load, BUCKETED)
+    assert needed(4 * FULL) == 1
+    assert closes == stock_closes and checkpoints == needed(PART) - 1
+    assert all(len(a) == 1 for a in asked), "every decision at its window's close"
+    # Windows of the stock length (and the calls from a close to the next open): no more closes.
+    assert 10 < len(closes) <= len(load) // needed(PART) + 1
 
 
 # ------ Decision records (was test_adaptive_eplb_decision_records.py) -----------------------------

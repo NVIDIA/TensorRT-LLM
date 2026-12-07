@@ -4,8 +4,10 @@
 
 A window lasts the forwards the previous window's rows per forward need for ``rows_per_expert``
 rows per expert. A window sized on a light batch (the tail of a burst) would outlast the next full
-batch, so it gets checkpoints and closes at the first one with a decision's rows. A steady batch
-below the largest calibrated bucket keeps its windows uncut.
+batch, so it gets checkpoints and closes at the first one with a decision's rows. Until a window has
+had a decision's rows, the largest calibrated bucket stands in for the most rows a window counted (a
+server's first forward may hold only its first requests). A steady batch below the largest calibrated
+bucket keeps its windows uncut.
 
 These tests run the decider alone; test_adaptive_eplb_runtime.py runs the same windows on two
 ranks."""
@@ -33,6 +35,8 @@ MODEL = TimeModel(1.0, 1.0, 1.0, 0.5, 1.0, 128)
 FULL, PART, TAIL = 64, 16, 1
 # One calibrated bucket of a GPU's rows per forward, 4 x the full batch's: never filled.
 BUCKETED = dataclasses.replace(MODEL, scales=((4 * FULL * (E + 3), 1.0, 1.0, 0.0, False),))
+# One calibrated bucket the full batch fills.
+FILLED = dataclasses.replace(MODEL, scales=((FULL * (E + 3), 1.0, 1.0, 0.0, False),))
 
 
 def per_forward(per_expert: float) -> float:
@@ -89,21 +93,52 @@ def test_a_checkpoint_closes_on_the_recent_rows_first_then_the_windows():
     # A rank that counted no forward of some layer since the previous checkpoint: not the recent rows.
     rows = np.array([row(half, 3, half, 0), row(half, 3, half, 1)])
     assert rt.checkpoint_verdict(rows, TARGET) == "window"
+    # Nor the window's when that rank counted none in the whole window either: no decision.
+    rows = np.array([row(half, 0, half, 0), row(half, 3, half, 1)])
+    assert rt.checkpoint_verdict(rows, TARGET) is None
     assert len(rt.CHECK) == len(rt.ROW)  # shutdown's zero rows complete either all-gather
 
 
-@pytest.mark.parametrize(
-    "model, per_expert", [(MODEL, FULL), (BUCKETED, PART)], ids=["full", "below-largest-bucket"]
-)
-def test_a_steady_batch_window_has_no_checkpoint(model, per_expert):
-    """A steady batch, full or below a calibrated bucket it never fills, keeps the default windows."""
-    decider = make_decider(model)
+def test_full_batch_window_has_no_checkpoint():
+    decider = make_decider()
     window_forwards = 1
     for window in range(6):
-        update, schedule = close(decider, window, per_expert, window_forwards)
+        _, schedule = close(decider, window, FULL, window_forwards)
         window_forwards = schedule[5]
-        assert len(schedule) == 6 and window_forwards == needed(per_expert)
+        assert len(schedule) == 6, "no checkpoints: the stock schedule"
+        assert window_forwards == needed(FULL)
+
+
+def test_steady_batch_below_max_bucket_checks_only_first_window():
+    """The largest calibrated bucket (4 x the batch the service runs) stands in for the most rows a
+    window counted only until a window has a decision's rows: a steady batch that never fills it
+    keeps the stock windows, and only the window its first forward sized has checkpoints."""
+    decider = make_decider(BUCKETED)
+    window_forwards = 1
+    for window in range(6):
+        update, schedule = close(decider, window, PART, window_forwards)
+        window_forwards = schedule[5]
+        assert window_forwards == needed(PART)
         assert update.reason != "sizing" or window == 0
+        if window == 0:
+            assert schedule[6] == (needed(4 * FULL), TARGET)
+        else:
+            assert len(schedule) == 6, "no checkpoints once a window had a decision's rows"
+
+
+def test_first_window_of_few_rows_checkpoints_at_largest_bucket():
+    """A server's first forward of a few requests sizes the next window for hundreds of forwards:
+    it checkpoints at the forwards a full largest bucket needs. Once a window has a decision's rows
+    the counted rows alone set checkpoints, and without a calibrated bucket they always do."""
+    decider = make_decider(FILLED)
+    _, schedule = close(decider, 0, TAIL, 1)
+    assert schedule[5] == needed(TAIL) > 100 and schedule[6] == (needed(FULL), TARGET)
+    # A checkpoint closed it on the batch's rows.
+    _, schedule = close(decider, 1, FULL, needed(FULL))
+    assert len(schedule) == 6 and schedule[5] == needed(FULL)
+    decider = make_decider()
+    _, schedule = close(decider, 0, TAIL, 1)
+    assert len(schedule) == 6 and schedule[5] == needed(TAIL)
 
 
 def test_drain_tail_window_checkpoints_at_full_batch_length():
@@ -307,3 +342,242 @@ def test_the_records_of_the_owed_all_gathers_stay_bounded():
     assert runtime.owed_gathers()[1] == ((20000, "stats"),)  # the last reservation
     runtime._gathers_run += 1
     assert runtime.owed_gathers() == (20000, ())
+
+
+def test_dep4_speculative_burst_outlasts_cold_start_checkpoints():
+    """Regression (#4714 PM-2): on DEP4 (384 experts, 400 slots, 4 ranks) with DSpark (max_draft_len
+    5, up to 6 tokens/step) and max_batch_size 64 (9,216 routed rows/forward, 22 forwards per
+    window), an early bs=1 forward (36 launch rows, 256-token kernel) closes window 0 as ``sizing``
+    and opens window 1 with ``checkpoint_every=22`` while ``_window_launch`` keeps ``fewest=36``.
+    Interleaved prefill calls make checkpoint 1 (22 calls) count on. Under a 256-token burst with
+    unpadded graphs (33 buckets ``[1..32, 64]``), fast requests finish by step 43, leaving
+    checkpoint 2 short of ``recent_rows >= target`` so ``checkpoint_verdict`` falls back to
+    ``window`` (``launch=(36, 2304)``, ``mixed_buckets``), and draining steps across ``[1..32]``
+    stay ``mixed_buckets`` (0 installs). A 1024-token burst with padded graphs (11 buckets) keeps
+    the full batch through checkpoint 2 (``recent``, ``launch=(2304, 2304)``) and installs."""
+    from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.balancer import launch_kernel_rows
+    from tensorrt_llm.llmapi.llm_args import CudaGraphConfig
+
+    dep4 = ExpertGeometry(384, 400, 4)
+    top_k, tokens_per_req, target = 6, 6, float(ROWS * dep4.num_experts)
+
+    def run_burst(max_tokens: int, enable_padding: bool) -> tuple[list[str], int, bool]:
+        cfg = CudaGraphConfig(max_batch_size=64, enable_padding=enable_padding)
+        decode_tokens = [b * tokens_per_req for b in cfg.batch_sizes]
+        identity = dict(
+            top_k=top_k,
+            launch_ladder=[256, 1024, 4096],
+            launch_buckets={str(t): (256 if t <= 256 else 1024) for t in decode_tokens},
+        )
+        scales = tuple(
+            (float(t * top_k), 0.01, 150.0, 0.0, False, 256, True) for t in decode_tokens
+        )
+        launches = launch_kernel_rows(identity, decode_tokens)
+        tm = dataclasses.replace(
+            TimeModel(150.0, 256.0, 1.0, 128.0, 0.01, 256), scales=scales, launch_rows=launches
+        )
+        stats = np.zeros(
+            (dep4.ep_size, rt.window_stats_size(L, dep4.num_experts)), dtype=np.float32
+        )
+        homes = np.tile(dep4.home_layout(), (L, 1))
+        decider = rt._Decider(rt.DecisionConfig(dep4, tm, homes, 0, 4, ROWS, copy_ms=0.08), stats)
+        skew = np.ones(dep4.num_experts)
+        skew[:6] = 12.0
+        skew /= skew.sum()
+
+        def fill(
+            window: int,
+            forwards: int,
+            rows_per_fwd: float,
+            launch: tuple[float, float],
+            left: float,
+        ) -> None:
+            per_rank = skew * (rows_per_fwd / dep4.ep_size) * forwards
+            stats.fill(0.0)
+            stats[:, : L * dep4.num_experts] = np.tile(per_rank, L)
+            stats[:, L * dep4.num_experts : L * (dep4.num_experts + 1)] = forwards
+            stats[:, L * (dep4.num_experts + 1) : L * (dep4.num_experts + 2)] = window - 1
+            totals = L * (dep4.num_experts + 2) + rt.FIELDS.index("remaining")
+            reqs = 64.0
+            stats[:, totals : totals + 3] = [left * 4.5 * reqs, reqs, 4.5 * reqs]
+            at = L * (dep4.num_experts + 2) + rt.FIELDS.index("launch_rows_min")
+            stats[:, at : at + 2] = launch
+
+        # Window 0: early 1-request decode forward (36 launch rows) before full prefill finishes.
+        fill(0, 1, 144.0, (36.0, 36.0), max_tokens / 4.5)
+        u0 = decider.decide(0)
+        s0 = decider.schedule(0, np.array([[2, 0, 0.01, 0]] * dep4.ep_size))
+        assert u0.reason == "sizing" and s0[6] == (22, target)
+
+        # Window 1 checkpoint 1 (calls=22): 1 bs=1 step + 3 context steps + 18 full bs=64 steps.
+        cp1_rows = (144.0 + 18.0 * 9216.0) / dep4.ep_size
+        check1 = np.array([[cp1_rows, 19.0, cp1_rows, 19.0]] * dep4.ep_size)
+        assert rt.checkpoint_verdict(check1, target) is None
+
+        # Checkpoint 2 (calls=44): fastest requests (6 tok/step) exit at max_tokens // 6 steps
+        # (22 decode steps ran by checkpoint 1: window 0, its apply gap, and checkpoint 1's 19).
+        full_steps = max_tokens // tokens_per_req
+        steady_in_cp2 = min(22, max(0, full_steps - 22))
+        drain_in_cp2 = 22 - steady_in_cp2
+        cp2_recent_total = steady_in_cp2 * 9216.0 + drain_in_cp2 * (40.0 * 4 * 36.0)
+        cp2_recent = cp2_recent_total / dep4.ep_size
+        check2 = np.array([[cp1_rows + cp2_recent, 41.0, cp2_recent, 22.0]] * dep4.ep_size)
+        verdict = rt.checkpoint_verdict(check2, target)
+        assert verdict == ("recent" if max_tokens >= 1024 else "window")
+        cp2_launch = (2304.0, 2304.0) if verdict == "recent" else (36.0, 2304.0)
+        steps_left = max(1.0, (max_tokens - 44 * 4.5) / 4.5)
+        fill(1, 22 if verdict == "recent" else 41, 9216.0, cp2_launch, steps_left)
+        u1 = decider.decide(1, calls=44)
+        decider.schedule(1, np.array([[46, len(u1.moved), 0.08, 0]] * dep4.ep_size))
+        reasons = [u0.reason, u1.reason]
+
+        # Tail window across 25 -> 24 requests (150 vs 144 tokens, both on the 256-token kernel):
+        # unpadded [1..32, 64] splits them into two buckets; padded [.., 24, 32, ..] pads 25 to 32.
+        tail_launch = (144.0 * top_k, (32.0 if enable_padding else 25.0) * tokens_per_req * top_k)
+        if not enable_padding:
+            fill(2, 22, 24.5 * 4 * 36.0, tail_launch, 15.0)
+            reasons.append(decider.decide(2).reason)
+        else:
+            # 58..64 requests all pad to the 64-request graph (2304 launch rows).
+            fill(2, 22, 60.0 * 4 * 36.0, (2304.0, 2304.0), 120.0)
+            reasons.append(decider.decide(2).reason)
+        installed = (decider.layout != homes).any()
+        return reasons, len(decode_tokens), bool(installed)
+
+    # Negative control (#4714 PM-2): 256-token burst + unpadded 33 buckets installs nothing.
+    neg_reasons, neg_buckets, neg_installed = run_burst(max_tokens=256, enable_padding=False)
+    assert neg_buckets == 33 and not neg_installed
+    assert neg_reasons == ["sizing", "mixed_buckets", "mixed_buckets"]
+
+    # Fix: 1024-token burst + padded 11 buckets installs at checkpoint 2 and holds across 57..64.
+    pos_reasons, pos_buckets, pos_installed = run_burst(max_tokens=1024, enable_padding=True)
+    assert pos_buckets == 11 and pos_installed
+    assert pos_reasons[0] == "sizing" and pos_reasons[1] == "install"
+    assert pos_reasons[2] != "mixed_buckets"
+
+
+def test_integration_adaptive_eplb_burst_and_calibration_order():
+    """The GSM8K adaptive-EPLB harness sizes its burst for speculative decoding, enables CUDA-graph
+    padding for balanced runs, validates the cached calibration before the burst and status checks,
+    and requires an installed replica layout only on wide-EP runs (>=64 rows/expert)."""
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[4]
+    source = (root / "tests/integration/defs/accuracy/test_llm_api_pytorch.py").read_text()
+    tree = ast.parse(source)
+    assigns = {
+        node.targets[0].id: ast.unparse(node.value)
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+    }
+    assert assigns.get("_ADAPTIVE_EPLB_BURST_TOKENS") == "4 * GSM8K.MAX_OUTPUT_LEN"
+    helper = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_gsm8k_dep4_megamoe_cutedsl"
+    )
+    body_src = ast.unparse(helper)
+    assert "enable_padding=load_balancer is not None" in body_src
+    assert "require_install=ep_size >= 16" in body_src
+    calls = [
+        ast.unparse(node.func)
+        for node in sorted(
+            (
+                n
+                for n in ast.walk(helper)
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+            ),
+            key=lambda n: (n.lineno, n.col_offset),
+        )
+    ]
+    assert calls.index("_assert_adaptive_eplb_calibration_cached") < calls.index(
+        "_adaptive_eplb_decode_burst"
+    )
+    assert calls.index("_adaptive_eplb_decode_burst") < calls.index(
+        "_assert_adaptive_eplb_installed"
+    )
+
+    kimi_path = (
+        root
+        / "tests/integration/defs/accuracy/modeling_v2/kimi_k31"
+        / "kimi_k31_pro_nvfp4__sm_107__dep16/test_accuracy.py"
+    )
+    kimi_calls = [
+        node
+        for node in ast.walk(ast.parse(kimi_path.read_text()))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_assert_adaptive_eplb_installed"
+    ]
+    assert len(kimi_calls) == 1 and not kimi_calls[0].keywords
+
+
+def test_assert_adaptive_eplb_installed_light_vs_wide_load():
+    """Light-load natural GSM8K runs (<=32 rows/expert) verify every DP rank keeps the balancer on
+    with completed windows and decisions even when ``no_payback`` installs 0 replicas; wide-EP runs
+    additionally require ``installs > 0``."""
+    import ast
+    from pathlib import Path
+    from typing import Any
+
+    path = (
+        Path(__file__).resolve().parents[4]
+        / "tests/integration/defs/accuracy/test_llm_api_pytorch.py"
+    )
+    fn_node = next(
+        n
+        for n in ast.parse(path.read_text()).body
+        if isinstance(n, ast.FunctionDef) and n.name == "_assert_adaptive_eplb_installed"
+    )
+    module = ast.fix_missing_locations(ast.Module(body=[fn_node], type_ignores=[]))
+    ns: dict[str, Any] = {}
+    exec(compile(module, str(path), "exec"), ns)  # noqa: S102 - the repository's own source
+    check = ns["_assert_adaptive_eplb_installed"]
+
+    def make_stats(ranks: int = 4, **overrides: dict[str, int]) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = [{"attentionDpRank": 0}]
+        for r in range(ranks):
+            sample = {
+                "enabled": 1,
+                "windows": 15,
+                "decisions": 15,
+                "installs": 0,
+                "decisionReason": 3,
+            }
+            sample.update(overrides.get(str(r), {}))
+            rows.append({"attentionDpRank": r, "moeLoadBalancerStats": sample})
+        rows.append({"attentionDpRank": 1})
+        return rows
+
+    # Light-load natural GSM8K (require_install=False by default): no_payback (installs=0) passes
+    # when all ranks remain enabled and complete windows and decisions.
+    no_payback_stats = make_stats()
+    check("dspark_dep4", no_payback_stats, 4)
+
+    # Negative control: wide-EP (require_install=True) rejects 0 installs.
+    with pytest.raises(AssertionError, match=r"no layout installed \(rank 0\)"):
+        check("wide_ep16", no_payback_stats, 4, require_install=True)
+
+    # Wide-EP passes once every rank installed a replica layout, and fails if one rank did not.
+    installed_stats = make_stats(**{str(r): {"installs": 2} for r in range(4)})
+    check("wide_ep16", installed_stats, 4, require_install=True)
+    with pytest.raises(AssertionError, match=r"no layout installed \(rank 2\)"):
+        check(
+            "wide_ep16",
+            make_stats(**{str(r): {"installs": 0 if r == 2 else 2} for r in range(4)}),
+            4,
+            require_install=True,
+        )
+
+    # Negative controls on runtime health invariants (enforced even when require_install=False).
+    with pytest.raises(AssertionError, match=r"attention DP ranks \[3\]"):
+        check("dspark_dep4", make_stats(ranks=3), 4)
+    with pytest.raises(AssertionError, match=r"adaptive EPLB is not on \(rank 2\)"):
+        check("dspark_dep4", make_stats(**{"2": {"enabled": 0, "installs": 1}}), 4)
+    with pytest.raises(AssertionError, match=r"no statistics window closed \(rank 1\)"):
+        check("dspark_dep4", make_stats(**{"1": {"windows": 0}}), 4)
+    with pytest.raises(AssertionError, match=r"no balancer decision recorded \(rank 3\)"):
+        check("dspark_dep4", make_stats(**{"3": {"decisions": 0}}), 4)

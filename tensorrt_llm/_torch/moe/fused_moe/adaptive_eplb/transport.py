@@ -287,7 +287,9 @@ class AdaptiveEplbBackend(Protocol):
 
     def decode_calibration_identity(self, tokens: list[int]) -> dict:
         """What a calibration of :meth:`decode_time_model` holds for: the kernels' geometry and, per
-        decode step of each of ``tokens`` tokens per GPU, its launch bucket, tactic and tile rows."""
+        decode step of each of ``tokens`` tokens per GPU, its launch bucket, tactic and tile rows;
+        optionally ``launch_ladder``, the ascending launch buckets of every size, without which a
+        window's launches are priced by the calibrated bucket alone, not by their kernel."""
 
     def route_staging(self, num_tokens: int, top_k: int, device: torch.device) -> object | None:
         """The staging of the next run's launch bucket that the route op fills, or None when that
