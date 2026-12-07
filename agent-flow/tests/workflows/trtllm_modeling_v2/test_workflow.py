@@ -75,6 +75,11 @@ def test_a_survey_that_writes_what_the_tree_has_is_sent_back_once(tmp_path, task
         workflow._prior_art_block = prior_art.survey_block(workflow._prior_art, [])
 
     monkeypatch.setattr(bootstrap, "_take_prior_art", take)
+    # This survey rehearsal has a scripted HEAD, not a checkout with executed tests.
+    monkeypatch.setattr(
+        "agent_flow.workflows.trtllm_modeling_v2.run.validation.completion.tests_check",
+        lambda *args, **kwargs: None,
+    )
     workspace = tmp_path / "ws"
     prompts = []
 
