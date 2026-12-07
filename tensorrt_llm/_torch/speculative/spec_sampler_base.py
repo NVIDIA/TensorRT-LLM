@@ -51,8 +51,27 @@ from ..pyexecutor.sampler.sampler_common import _request_get_sampling_params, to
 from ..pyexecutor.sampler.sampler_features import max_token_room, meet_stop_token_criteria
 from ..pyexecutor.sampler.watermark import request_carries_watermark
 from ..pyexecutor.scheduler import ScheduledRequests
-from . import logit_edits
+from . import logit_edits, spec_host
 from .spec_store_scatter import spec_store_scatter
+
+
+def _add_tokens_with_stop_words(
+    request: LlmRequest, tokens: list[int], num_new_tokens: int, room: int
+) -> None:
+    beam_idx, end_id = DEFAULT_BEAM_IDX, request.py_end_id
+    for i in range(num_new_tokens):
+        new_token = tokens[i]
+        request.add_new_token(new_token, beam_idx)
+        if new_token == end_id:
+            request.finish_by(FinishReason.END_ID, beam_idx)
+            break
+        if i + 1 >= room:
+            request.finish_by(FinishReason.LENGTH, beam_idx)
+            break
+        if meet_stop_token_criteria(request, new_token, beam_idx):
+            request.finish_by(FinishReason.STOP_WORDS, beam_idx)
+            break
+
 
 # Rejection messages for the sampling features the one-model speculative path
 # cannot honor. They are module constants because two places raise them: the
@@ -644,6 +663,8 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         assert isinstance(state, SampleStateSpec)
 
         state.sampler_event.synchronize()
+        if state.host.verify_lens is None and self._update_requests_native(state):
+            return
         new_tokens = state.host.new_tokens.tolist()
         new_tokens_lens_list = state.host.new_tokens_lens.tolist()
         token_windows = (
@@ -712,6 +733,61 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             req.py_rewind_len = verified_len - num_accepted
             req.py_draft_tokens = next_draft_tokens_list[seq_slot][:runtime_draft_len]
             req.py_decoding_iter += 1
+
+    def _update_requests_native(self, state: SampleStateSpec) -> bool:
+        mod = spec_host.get(spec_host.SPEC_HOST_FUSED_UPDATE_ENV_VAR)
+        if mod is None or type(state.requests) is not list:
+            return False
+        if not state.requests:
+            return True
+        nt, lens, drafts = (
+            state.host.new_tokens,
+            state.host.new_tokens_lens,
+            state.host.next_draft_tokens,
+        )
+        rlen = getattr(state, "runtime_draft_len", self.draft_len)
+        if not (
+            nt.dtype is lens.dtype is drafts.dtype is torch.int32
+            and nt.device.type == lens.device.type == drafts.device.type == "cpu"
+            and nt.dim() == 3
+            and lens.dim() == 1
+            and drafts.dim() == 2
+            and nt.is_contiguous()
+            and lens.is_contiguous()
+            and drafts.is_contiguous()
+            and nt.shape[2] == 1
+            and nt.shape[0] == self.max_accepted_path_len
+            and lens.shape[0] == nt.shape[1] == drafts.shape[0]
+            and type(rlen) is int
+            and rlen >= 0
+        ):
+            spec_host.log_declined(
+                "fused_update", "host snapshot is not contiguous int32 [path, slots, 1]"
+            )
+            return False
+        done, reason = mod.fused_update(
+            state.requests,
+            nt.data_ptr(),
+            lens.data_ptr(),
+            drafts.data_ptr(),
+            nt.shape[1],
+            nt.shape[0],
+            drafts.shape[1],
+            rlen,
+            state.draft_lens,
+            self.max_seq_len,
+            self.max_accepted_path_len,
+            LlmRequestState.GENERATION_COMPLETE,
+            FinishReason.END_ID,
+            FinishReason.LENGTH,
+            _add_tokens_with_stop_words,
+            DEFAULT_BEAM_IDX,
+        )
+        if not done:
+            spec_host.log_declined("fused_update", reason)
+            return False
+        spec_host.log_engaged("fused_update", "SpecSampler.update_requests")
+        return True
 
     def _scatter_to_stores(
         self, outputs: dict[str, torch.Tensor], num_skip: int, slots: list[int]
@@ -847,16 +923,36 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         # graphs before the forward, so prefer the pre-padding count the
         # drafter recorded; min() guards against a stale count when the
         # buffer was since cleared (e.g. speculation dynamically disabled).
-        draft_lens = [
-            min(r.py_draft_tokens_effective_len, get_draft_token_length(r))
-            if r.py_draft_tokens_effective_len is not None
-            else get_draft_token_length(r)
-            for r in sampling_requests
-        ]
-
-        num_sampling_requests = len(sampling_requests)
         o_verify_lens = outputs.get("verify_lens")
         native_uniform = outputs.get("native_uniform_verify", False)
+        scan_mod = (
+            spec_host.get(spec_host.SPEC_HOST_SCAN_SAMPLE_ENV_VAR)
+            if type(sampling_requests) is list
+            else None
+        )
+        scanned = None
+        if scan_mod is not None:
+            try:
+                scanned = scan_mod.scan_sample2(
+                    sampling_requests,
+                    check_verify_len=(o_verify_lens is None and not native_uniform),
+                )
+            except AttributeError:
+                scanned = None
+            else:
+                spec_host.log_engaged("scan_sample2", "SpecSampler.sample_async")
+        if scanned is not None:
+            draft_lens, slot_ids, any_verify_len = scanned
+        else:
+            draft_lens = [
+                min(r.py_draft_tokens_effective_len, get_draft_token_length(r))
+                if r.py_draft_tokens_effective_len is not None
+                else get_draft_token_length(r)
+                for r in sampling_requests
+            ]
+            slot_ids, any_verify_len = None, None
+
+        num_sampling_requests = len(sampling_requests)
         host_snapshot = outputs.get("host_policy_windows_snapshot", False)
         output_order = outputs.get("verify_lens_in_output_order", False)
         if any(
@@ -870,8 +966,10 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         if output_order != (o_verify_lens is not None):
             raise ValueError("verify_lens requires an explicit output-row layout declaration")
         if o_verify_lens is None:
-            if not native_uniform and any(
-                getattr(r, "py_verify_len", None) is not None for r in sampling_requests
+            if not native_uniform and (
+                any_verify_len
+                if any_verify_len is not None
+                else any(getattr(r, "py_verify_len", None) is not None for r in sampling_requests)
             ):
                 raise ValueError("ragged producers must publish executed output-row verify_lens")
         else:
@@ -892,7 +990,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             o_verify_lens = o_verify_lens[num_skip : num_skip + num_sampling_requests]
 
         runtime_draft_len = outputs["next_draft_tokens"].shape[1]
-        slots = [r.py_seq_slot for r in sampling_requests]
+        slots = slot_ids if slot_ids is not None else [r.py_seq_slot for r in sampling_requests]
         step_fold = self.spec_step_fold
         stores_ready, rows = None, None
         scattered = False
