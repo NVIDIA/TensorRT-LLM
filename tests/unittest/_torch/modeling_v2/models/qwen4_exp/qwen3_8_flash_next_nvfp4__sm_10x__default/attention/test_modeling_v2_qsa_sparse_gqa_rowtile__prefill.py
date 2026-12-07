@@ -477,22 +477,32 @@ def test_group_plan_checks_an_int64_request_index_before_narrowing(monkeypatch) 
     assert torch.equal(got.view(torch.int16), want.view(torch.int16)), "attn_out"
 
 
-def test_both_passes_write_into_a_supplied_out(launches) -> None:
+def test_both_passes_write_into_a_supplied_out(monkeypatch, launches) -> None:
     """`out` given: a launch with row-tile groups and a lone group (rows of two requests)
     writes both passes' rows into the supplied slice of a sentinel-filled buffer and returns
     it; the rows around the slice keep the sentinel. An `out` that passes the layout check but
     is `q` itself is refused by the overlap check before any kernel is launched."""
-    args = _build(_with([(3000, 50), (7000, 50)], slots=8), seed=7702)
+    spec = _with([(3000, 50), (7000, 50)], slots=8)
+    args = _build(spec, seed=7702)
     q = args["q"]
     rows, heads, dim = q.shape
     sentinel = -1234.0
     buffer = torch.full((rows + 4, heads, dim), sentinel, dtype=q.dtype, device=q.device)
     out = buffer[2 : 2 + rows]
-    got = op(**args, out=out)
+    with monkeypatch.context() as m:
+        capture = _PlanCapture(m, group_plan=True)
+        got = op(**args, out=out)
     torch.cuda.synchronize()
     assert got is out
     names = [name for name, _ in launches]
     assert "_rowtile_lone_kernel" in names and "_rowtile_attention_cute" in names, names
+    assert capture.out, "plan stage did not run"
+    assert bool((capture.out["group_plan"][:, 0] > 0).any()), capture.out["group_plan"]
+    group_rows = rows_per_group(spec["q_heads"] // spec["kv_heads"])
+    mixed = 50 // group_rows
+    mixed_rows = set(range(mixed * group_rows, min(rows, (mixed + 1) * group_rows)))
+    lone = set(capture.out["lone"][: int(capture.out["lone_count"][0])].tolist())
+    assert mixed_rows <= lone, (mixed_rows, lone)
     _compare(out, op.reference(**args))
     assert bool((buffer[:2] == sentinel).all()) and bool((buffer[2 + rows :] == sentinel).all())
     launches.clear()

@@ -1203,7 +1203,6 @@ class TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
         prompt, key = _passkey_prompts(tokenizer, (3000,))[0]
         turn1 = tokenizer.encode(prompt)
         greedy = SamplingParams(max_tokens=48, temperature=0)
-        end_of_turn = tokenizer.convert_tokens_to_ids("<|im_end|>")
         follow_up = tokenizer.encode(
             "<|im_end|>\n<|im_start|>user\nRepeat the secret pass key once more, digits only."
             "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
@@ -1289,7 +1288,6 @@ class TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
         prompt, key = _passkey_prompts(tokenizer, (3000,))[0]
         turn1 = tokenizer.encode(prompt)
         greedy = SamplingParams(max_tokens=48, temperature=0)
-        end_of_turn = tokenizer.convert_tokens_to_ids("<|im_end|>")
         follow_up = tokenizer.encode(
             "<|im_end|>\n<|im_start|>user\nRepeat the secret pass key once more, digits only."
             "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
@@ -1319,9 +1317,7 @@ class TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault(LlmapiAccuracyTestHarness):
             n = len(turn1)
             turn1_steps = [(begin, end) for length, begin, end in steps if length == n]
             assert turn1_steps == [(0, n - 128), (n - 128, n)], (turn1_steps, n)
-            second = llm.generate(
-                {"prompt_token_ids": turn1 + follow_up}, greedy, use_tqdm=False
-            )
+            second = llm.generate({"prompt_token_ids": turn1 + follow_up}, greedy, use_tqdm=False)
         # The last snapshot turn one committed: the prompt end with `[0, 128]`, else L - 128.
         restored = n if 0 in offsets else n - 128
         assert second.cached_tokens == restored, (second.cached_tokens, restored, n)
