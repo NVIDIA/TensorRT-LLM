@@ -48,7 +48,7 @@ top-level directories when the configured include patterns name literal top-leve
 ## When it runs
 
 `jenkins/L0_MergeRequest.groovy` decides pipeline-level eligibility and propagates it through
-`testFilter[cbts_coverage]`: `ENABLE_CBTS_COVERAGE` and the official post-merge pipeline gate.
+`testFilter[cbts_coverage]`: the `ENABLE_CBTS_COVERAGE` switch.
 
 `isCbtsStage()` in `jenkins/L0_Test.groovy` gates each stage on that flag plus:
 
