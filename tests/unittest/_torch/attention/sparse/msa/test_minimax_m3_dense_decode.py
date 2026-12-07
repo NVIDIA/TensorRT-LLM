@@ -410,6 +410,7 @@ def test_standalone_graph_workspace_never_moves(monkeypatch):
 
     monkeypatch.setattr(standalone, "_EAGER_WORKSPACES", {})
     monkeypatch.setattr(standalone, "_GRAPH_WORKSPACES", {})
+    monkeypatch.setattr(standalone, "_CAPTURED_GRAPH_WORKSPACES", set())
     monkeypatch.setattr(standalone, "_RETIRED_GRAPH_WORKSPACES", [])
     device_index = torch.cuda.current_device()
 
@@ -421,8 +422,12 @@ def test_standalone_graph_workspace_never_moves(monkeypatch):
         workspace(True)
 
     eager = workspace(False)
-    eager.resize_(1024)  # what the native op does on an eager call that needs more
+    eager.resize_(512)
     standalone._sync_graph_workspace(device_index, eager)
+    # Growth before any capture replaces the uncaptured buffer without retiring it.
+    eager.resize_(1024)
+    standalone._sync_graph_workspace(device_index, eager)
+    assert standalone._RETIRED_GRAPH_WORKSPACES == []
     graph = workspace(True)
     assert graph is not eager and graph.numel() == 1024
     assert workspace(True) is graph

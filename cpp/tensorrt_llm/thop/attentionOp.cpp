@@ -1721,9 +1721,11 @@ size_t MLA::getGenerationWorkspaceSize(
 
     size_t const cu_seqlens_size = sizeof(int) * (max_num_seq + 1);
     size_t const fmha_scheduler_counter = sizeof(uint32_t);
-    size_t const fmha_multi_ctas_kv_scratch_size = needsMultiCtasKvScratch
-        ? TrtllmGenFmha<MLA>::getMultiCtasKvScratchSize(mMLAParams.kv_lora_rank, mMultiProcessorCount)
-        : 0;
+    int const smCount = p.prepared_query.has_value() && p.multi_processor_count > 0
+        ? std::max(mMultiProcessorCount, static_cast<int>(p.multi_processor_count))
+        : mMultiProcessorCount;
+    size_t const fmha_multi_ctas_kv_scratch_size
+        = needsMultiCtasKvScratch ? TrtllmGenFmha<MLA>::getMultiCtasKvScratchSize(mMLAParams.kv_lora_rank, smCount) : 0;
 
     int const NUM_BUFFERS = 5;
     size_t workspaces[NUM_BUFFERS];

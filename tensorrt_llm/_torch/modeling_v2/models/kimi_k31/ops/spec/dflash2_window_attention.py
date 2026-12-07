@@ -141,23 +141,51 @@ class K31DFlash2WindowAttention(OpWrapper):
         from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared import (
             trtllm_gen_mla_decode,
         )
+        from tensorrt_llm._torch.attention.backends.fmha.utils import pdl_wait_barrier
 
         num_heads, head_dim = query.shape[1], query.shape[2]
+        page_size = int(pool.shape[1])
+        page_numel = page_size * head_dim
+        mult, rem = divmod(int(pool.stride(0)), page_numel)
+        if rem != 0 or mult <= 0:
+            raise ValueError(
+                "dflash2_window_attention requires whole-page pool stride(0), "
+                f"got stride={pool.stride(0)} for page numel={page_numel}."
+            )
+        if mult > 1:
+            # Map logical row r = page * page_size + offset onto the physical strided pool and
+            # present a packed 1-page-stride view from pool.data_ptr().
+            phys_rows = torch.where(
+                rows >= 0,
+                rows + (rows // page_size) * ((mult - 1) * page_size),
+                rows,
+            )
+            num_phys_pages = (int(pool.shape[0]) - 1) * mult + 1
+            kv_view = torch.as_strided(
+                pool,
+                (num_phys_pages, 1, page_size, head_dim),
+                (page_numel, page_numel, head_dim, 1),
+            )
+            pdl_wait_barrier(phys_rows)
+        else:
+            phys_rows = rows
+            kv_view = pool.unsqueeze(1)
+
         q = query
         heads = padded_heads(num_heads)
         if heads != num_heads:
             q = F.pad(q, (0, 0, 0, heads - num_heads))
         out = trtllm_gen_mla_decode(
             query=q.unsqueeze(1),
-            kv_cache=pool.unsqueeze(1),
+            kv_cache=kv_view,
             workspace_buffer=workspace,
             qk_nope_head_dim=_NOPE,
             kv_lora_rank=latent_dim,
             qk_rope_head_dim=head_dim - latent_dim,
-            block_tables=rows.unsqueeze(1),
+            block_tables=phys_rows.unsqueeze(1),
             seq_lens=lengths,
-            max_seq_len=rows.shape[1],
-            sparse_mla_top_k=rows.shape[1],
+            max_seq_len=phys_rows.shape[1],
+            sparse_mla_top_k=phys_rows.shape[1],
             bmm1_scale=softmax_scale,
             bmm2_scale=1.0,
             multi_ctas_kv_counter_buffer=counter,

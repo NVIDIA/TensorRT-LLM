@@ -33,6 +33,7 @@ from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
 from .phased import FmhaParams
 from .trtllm_gen import TrtllmGenFmha
+from .utils import pdl_wait_barrier
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
@@ -226,10 +227,71 @@ def _mla_attention(
     return attn, TrtllmGenFmha(attn)
 
 
-def _expand_shared_gqa_block_table(block_tables: torch.Tensor) -> torch.Tensor:
-    """Convert shared [B, max_pages] page ids over HND [P, 2, Hkv, page, D] to [B, 2, max_pages]."""
-    k_pages = block_tables * 2
-    return torch.stack((k_pages, k_pages + 1), dim=1).contiguous()
+def _gqa_pool_layout(
+    kv_cache: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+) -> Tuple[int, int, int, torch.dtype, int, int]:
+    """Return ``(base_ptr, num_kv_heads, tokens_per_block, dtype, page_mult, v_offset)`` for an HND pool.
+
+    Validates that K and V share one backing storage with whole-page strides so logical page ``p``
+    maps to K sub-page ``p * page_mult`` and V sub-page ``p * page_mult + v_offset``.
+    """
+    if isinstance(kv_cache, tuple):
+        k_pool, v_pool = kv_cache
+    else:
+        k_pool, v_pool = kv_cache[:, 0], kv_cache[:, 1]
+    if k_pool.dim() != 4 or v_pool.dim() != 4:
+        raise ValueError(
+            f"trtllm_gen_gqa_decode expects 4-D HND K/V views, got {k_pool.shape} and {v_pool.shape}."
+        )
+    sub = k_pool[0].numel()
+    mult, rem = divmod(int(k_pool.stride(0)), sub)
+    v_off, rem_v = divmod((v_pool.data_ptr() - k_pool.data_ptr()) // k_pool.element_size(), sub)
+    if (
+        rem != 0
+        or rem_v != 0
+        or mult <= 0
+        or v_off < 0
+        or v_pool.untyped_storage().data_ptr() != k_pool.untyped_storage().data_ptr()
+        or v_pool.stride() != k_pool.stride()
+        or k_pool.dtype != v_pool.dtype
+        or not k_pool[0].is_contiguous()
+        or not v_pool[0].is_contiguous()
+    ):
+        raise ValueError(
+            "trtllm_gen_gqa_decode needs K and V page views of one pool with whole-page strides."
+        )
+    return (
+        k_pool.data_ptr(),
+        int(k_pool.shape[1]),
+        int(k_pool.shape[2]),
+        k_pool.dtype,
+        mult,
+        v_off,
+    )
+
+
+def _mla_pool_page_mult(kv_cache: torch.Tensor) -> int:
+    """Whole-page stride multiple of ``kv_cache``'s leading page dimension."""
+    if kv_cache.dim() < 3 or not kv_cache[0].is_contiguous():
+        raise ValueError(
+            f"trtllm_gen_mla_decode expects contiguous pages of shape [P, ..., page, D], got {kv_cache.shape}."
+        )
+    sub = kv_cache[0].numel()
+    mult, rem = divmod(int(kv_cache.stride(0)), sub)
+    if rem != 0 or mult <= 0:
+        raise ValueError(
+            "trtllm_gen_mla_decode requires a whole-page stride(0), "
+            f"got stride={kv_cache.stride(0)} for page numel={sub}."
+        )
+    return mult
+
+
+def _expand_shared_gqa_block_table(
+    block_tables: torch.Tensor, page_mult: int, v_offset: int
+) -> torch.Tensor:
+    """Convert shared [B, max_pages] page ids to [B, 2, max_pages] using the pool's actual page stride."""
+    k_pages = block_tables.to(torch.int32) * page_mult
+    return torch.stack((k_pages, k_pages + v_offset), dim=1).contiguous()
 
 
 def trtllm_gen_gqa_decode(
@@ -255,17 +317,9 @@ def trtllm_gen_gqa_decode(
     Supports both single-token (including folded-head) and multi-token causal/windowed decode,
     returning base-2 LSE when ``return_lse`` is True.
     """
-    if isinstance(kv_cache, tuple):
-        k_pool, _ = kv_cache
-        kv_pool_ptr = k_pool.data_ptr()
-        num_kv_heads = int(k_pool.shape[1])
-        tokens_per_block = int(k_pool.shape[2])
-        kv_dtype = k_pool.dtype
-    else:
-        kv_pool_ptr = kv_cache.data_ptr()
-        num_kv_heads = int(kv_cache.shape[2])
-        tokens_per_block = int(kv_cache.shape[3])
-        kv_dtype = kv_cache.dtype
+    kv_pool_ptr, num_kv_heads, tokens_per_block, kv_dtype, page_mult, v_offset = _gqa_pool_layout(
+        kv_cache
+    )
 
     batch = int(seq_lens.shape[0])
     num_tokens = batch * int(q_len_per_req)
@@ -277,7 +331,7 @@ def trtllm_gen_gqa_decode(
     if out is None:
         out_dtype = torch.bfloat16 if kv_dtype == torch.float8_e4m3fn else q_3d.dtype
         out = torch.empty(query.shape, dtype=out_dtype, device=q_3d.device)
-    out_3d = out.reshape(num_tokens, num_heads_q, head_dim)
+    out_3d = out.view(num_tokens, num_heads_q, head_dim)
 
     fp8_kv = kv_dtype == torch.float8_e4m3fn
     if fp8_kv:
@@ -285,14 +339,24 @@ def trtllm_gen_gqa_decode(
         prepared_bmm2_scale = _fp8_bmm2_scale_tensor(bmm2_scale, device_index)
         q_scaling = 1.0
     else:
+        if isinstance(bmm1_scale, torch.Tensor) or isinstance(bmm2_scale, torch.Tensor):
+            raise ValueError(
+                "trtllm_gen_gqa_decode requires Python float bmm1_scale/bmm2_scale for non-FP8 caches."
+            )
         prepared_bmm1_scale = None
         prepared_bmm2_scale = None
         q_scaling = 1.0 / (float(bmm1_scale) * math.sqrt(head_dim))
 
+    built_metadata = False
     if block_tables.dim() == 2 and uses_shared_paged_kv_idx:
-        kv_table = _expand_shared_gqa_block_table(block_tables.to(torch.int32))
+        kv_table = _expand_shared_gqa_block_table(block_tables, page_mult, v_offset)
+        built_metadata = True
     else:
         kv_table = block_tables.to(torch.int32).contiguous()
+        built_metadata = kv_table is not block_tables
+    seq_lens_i32 = seq_lens.to(torch.int32)
+    if seq_lens_i32 is not seq_lens:
+        built_metadata = True
 
     # Keep the op key's base head count within the generation probe's 32x ratio; pass the actual
     # (possibly folded) head count via FmhaParams.num_heads_q.
@@ -321,6 +385,9 @@ def trtllm_gen_gqa_decode(
     cyclic_window = int(window_left) + 1 if int(window_left) >= 0 else max_window
     activation = q_3d if q_3d.dtype in (torch.bfloat16, torch.float16) else out_3d
 
+    if built_metadata:
+        pdl_wait_barrier(kv_table)
+
     fmha.run_generation(
         FmhaParams(
             attn=attn,
@@ -333,8 +400,8 @@ def trtllm_gen_gqa_decode(
             workspace=workspace_buffer.view(torch.uint8).reshape(-1),
             qkv_input=activation.reshape(num_tokens, -1),
             output=out_3d,
-            sequence_lengths=seq_lens.to(torch.int32),
-            context_lengths=seq_lens.to(torch.int32),
+            sequence_lengths=seq_lens_i32,
+            context_lengths=seq_lens_i32,
             host_total_kv_lens=_KV_TOTALS,
             input_seq_length=int(q_len_per_req),
             max_past_kv_length=int(max_seq_len),
@@ -356,8 +423,8 @@ def trtllm_gen_gqa_decode(
             softmax_lse=lse_buf,
         )
     )
-    if not fp8_kv and bmm2_scale != 1.0:
-        out_3d.mul_(bmm2_scale)
+    if not fp8_kv and float(bmm2_scale) != 1.0:
+        out_3d.mul_(float(bmm2_scale))
     if return_lse:
         assert lse_buf is not None
         return out, lse_buf
@@ -400,6 +467,7 @@ def trtllm_gen_mla_decode(
     else:
         raise ValueError(f"Expected 3D or 4D MLA query, got shape {tuple(query.shape)}.")
 
+    page_mult = _mla_pool_page_mult(kv_cache)
     num_tokens = batch * q_len_per_req
     q_3d = query.reshape(num_tokens, num_heads, head_dim).contiguous()
     device_index = _device_index(q_3d.device)
@@ -409,37 +477,55 @@ def trtllm_gen_mla_decode(
     if out is None:
         out_dtype = torch.bfloat16 if fp8_kv else q_3d.dtype
         out = torch.empty(out_shape, dtype=out_dtype, device=q_3d.device)
-    out_3d = out.reshape(num_tokens, num_heads, int(kv_lora_rank))
+    out_3d = out.view(num_tokens, num_heads, int(kv_lora_rank))
 
     if fp8_kv:
         prepared_bmm1_scale = _fp8_bmm1_scale_tensor(bmm1_scale, device_index)
         prepared_bmm2_scale = _fp8_bmm2_scale_tensor(bmm2_scale, device_index)
         q_scaling = 1.0
     else:
+        if isinstance(bmm1_scale, torch.Tensor) or isinstance(bmm2_scale, torch.Tensor):
+            raise ValueError(
+                "trtllm_gen_mla_decode requires Python float bmm1_scale/bmm2_scale for non-FP8 caches."
+            )
         prepared_bmm1_scale = None
         prepared_bmm2_scale = None
         q_scaling = 1.0 / (
             float(bmm1_scale) * math.sqrt(int(qk_nope_head_dim) + int(qk_rope_head_dim))
         )
 
+    built_metadata = False
     bt_i32 = block_tables.to(torch.int32).contiguous()
+    if bt_i32 is not block_tables:
+        built_metadata = True
+    seq_lens_i32 = seq_lens.to(torch.int32)
+    if seq_lens_i32 is not seq_lens:
+        built_metadata = True
     if int(sparse_mla_top_k) > 0:
+        if page_mult != 1:
+            raise ValueError(
+                f"trtllm_gen_mla_decode sparse MLA requires a packed pool (page_mult=1), got page_mult={page_mult}."
+            )
         sparse_indices = bt_i32.reshape(batch, -1)
         kv_table = sparse_indices.unsqueeze(1)
+        sparse_lens_i32: Optional[torch.Tensor] = None
+        if sparse_mla_top_k_lens is not None:
+            sparse_lens_i32 = sparse_mla_top_k_lens.to(torch.int32).contiguous()
+            if sparse_lens_i32 is not sparse_mla_top_k_lens:
+                built_metadata = True
         sparse_runtime = SparseRuntimeParams(
             sparse_attn_indices=sparse_indices,
-            sparse_attn_kv_lens=(
-                sparse_mla_top_k_lens.to(torch.int32).contiguous()
-                if sparse_mla_top_k_lens is not None
-                else None
-            ),
+            sparse_attn_kv_lens=sparse_lens_i32,
         )
     else:
         if bt_i32.dim() == 3 and bt_i32.shape[1] == 2:
             kv_table = bt_i32
         else:
             bt_2d = bt_i32.reshape(batch, -1)
+            if page_mult != 1:
+                bt_2d = bt_2d * page_mult
             kv_table = torch.stack((bt_2d, bt_2d), dim=1).contiguous()
+            built_metadata = True
         sparse_runtime = SparseRuntimeParams()
 
     attn, fmha = _mla_attention(
@@ -472,6 +558,9 @@ def trtllm_gen_mla_decode(
     max_window = max(int(kv_table.shape[-1]) * tokens_per_block, int(max_seq_len), 1)
     activation = q_3d if q_3d.dtype in (torch.bfloat16, torch.float16) else out_3d
 
+    if built_metadata:
+        pdl_wait_barrier(kv_table)
+
     fmha.run_mla_generation(
         FmhaParams(
             attn=attn,
@@ -485,8 +574,8 @@ def trtllm_gen_mla_decode(
             workspace=workspace_buffer.view(torch.uint8).reshape(-1),
             qkv_input=activation.reshape(num_tokens, -1),
             output=out_3d,
-            sequence_lengths=seq_lens.to(torch.int32),
-            context_lengths=seq_lens.to(torch.int32),
+            sequence_lengths=seq_lens_i32,
+            context_lengths=seq_lens_i32,
             host_total_kv_lens=_KV_TOTALS,
             input_seq_length=q_len_per_req,
             max_past_kv_length=int(max_seq_len),
@@ -508,8 +597,8 @@ def trtllm_gen_mla_decode(
             softmax_lse=lse_buf,
         )
     )
-    if not fp8_kv and bmm2_scale != 1.0:
-        out_3d.mul_(bmm2_scale)
+    if not fp8_kv and float(bmm2_scale) != 1.0:
+        out_3d.mul_(float(bmm2_scale))
     if return_lse:
         assert lse_buf is not None
         return out, lse_buf
@@ -528,6 +617,7 @@ def trtllm_gen_batch_decode_with_kv_cache(
     bmm2_scale: Union[float, torch.Tensor] = 1.0,
     window_left: int = -1,
     out: Optional[torch.Tensor] = None,
+    enable_pdl: Optional[bool] = None,
     q_len_per_req: int = 1,
     uses_shared_paged_kv_idx: bool = True,
     return_lse: bool = False,
@@ -535,7 +625,13 @@ def trtllm_gen_batch_decode_with_kv_cache(
     multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None,
     **_unused: object,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-    """Drop-in native replacement for ``flashinfer.decode.trtllm_batch_decode_with_kv_cache``."""
+    """Drop-in native replacement for ``flashinfer.decode.trtllm_batch_decode_with_kv_cache``.
+
+    Native launches take their PDL setting from ``TRTLLM_ENABLE_PDL`` (inserting a 1-CTA wait
+    barrier whenever this helper builds a page table); ``enable_pdl`` is accepted for caller
+    compatibility.
+    """
+    del enable_pdl
     return trtllm_gen_gqa_decode(
         query=query,
         kv_cache=kv_cache,
@@ -570,13 +666,20 @@ def trtllm_gen_batch_decode_with_kv_cache_mla(
     bmm1_scale: Union[float, torch.Tensor] = 1.0,
     bmm2_scale: Union[float, torch.Tensor] = 1.0,
     *_unused: object,
+    enable_pdl: Optional[bool] = None,
     sparse_mla_top_k_lens: Optional[torch.Tensor] = None,
     lse: Optional[torch.Tensor] = None,
     return_lse: bool = False,
     multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None,
     **_unused_kw: object,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-    """Drop-in native replacement for ``flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla``."""
+    """Drop-in native replacement for ``flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla``.
+
+    Native launches take their PDL setting from ``TRTLLM_ENABLE_PDL`` (inserting a 1-CTA wait
+    barrier whenever this helper builds a page table); ``enable_pdl`` is accepted for caller
+    compatibility.
+    """
+    del enable_pdl
     return trtllm_gen_mla_decode(
         query=query,
         kv_cache=kv_cache,

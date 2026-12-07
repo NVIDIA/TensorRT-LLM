@@ -94,6 +94,7 @@ class GlmKpoolNativeDecode:
         bmm1_scale: float | torch.Tensor | None = None,
     ) -> torch.Tensor:
         from ...fmha.trtllm_gen_prepared import trtllm_gen_mla_decode
+        from ...fmha.utils import pdl_wait_barrier
 
         packed, lengths, nonempty = compact_sparse_rows(topk_rows)
         fp8 = kv_rows.dtype == torch.float8_e4m3fn
@@ -103,6 +104,7 @@ class GlmKpoolNativeDecode:
             query = q.clamp(min=-bound, max=bound).to(kv_rows.dtype)
         else:
             query = q
+        pdl_wait_barrier(packed)
         output = trtllm_gen_mla_decode(
             query=query.unsqueeze(1),
             kv_cache=kv_rows.view(-1, 1, 32, 512),

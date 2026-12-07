@@ -19,7 +19,10 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Optional
 
 import torch
+import triton
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm.bindings.internal import thop
@@ -248,3 +251,19 @@ def get_bmm1_scale(attn: "TrtllmAttention") -> float:
 
 def get_attention_chunk_size(attn: "TrtllmAttention") -> int:
     return attn.attention_chunk_size if attn.attention_chunk_size is not None else 0
+
+
+@triton.jit
+def _pdl_wait_kernel(_anchor):
+    gdc_wait_with_memory_clobber()
+
+
+def pdl_wait_barrier(anchor: torch.Tensor) -> None:
+    """Flush preceding grid writes before a PDL-enabled trtllm-gen FMHA reads tables/lengths.
+
+    No-op when ``TRTLLM_ENABLE_PDL`` is off; otherwise launches a 1-CTA wait kernel so the
+    preceding producer grid's global-memory writes are visible before the FMHA reads metadata ahead
+    of its own ``griddepcontrol.wait``.
+    """
+    if get_env_enable_pdl():
+        _pdl_wait_kernel[(1,)](anchor, num_warps=1, launch_pdl=True)

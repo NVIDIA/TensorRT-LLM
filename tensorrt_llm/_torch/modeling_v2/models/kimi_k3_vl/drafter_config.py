@@ -14,12 +14,10 @@ read the TensorRT-LLM bindings, and `checkpoint_quant_algo` the engine's model c
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping
-from functools import lru_cache
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    import torch
     from transformers import PretrainedConfig
 
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -362,24 +360,12 @@ def mla_unknown_attention_backend(backend: str) -> str | None:
     return None
 
 
-@lru_cache(maxsize=1)
-def mla_paged_decode_kernel() -> Callable[..., torch.Tensor] | None:
-    """Native TrtllmGenFmha<MLA> absorbed-MLA paged decode for `K3MLADSparkDrafter`'s TRTLLM block decode."""
+def mla_paged_decode_unavailability_reason() -> str | None:
+    """Why this build cannot run `K3MLADSparkDrafter`'s TRTLLM block decode, or None."""
     from tensorrt_llm.bindings.internal import thop
 
     if not hasattr(thop, "trtllm_gen_run_generation"):
-        return None
-    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared import (
-        trtllm_gen_batch_decode_with_kv_cache_mla,
-    )
-
-    return trtllm_gen_batch_decode_with_kv_cache_mla
-
-
-def mla_paged_decode_unavailability_reason() -> str | None:
-    """Why this build cannot run `K3MLADSparkDrafter`'s TRTLLM block decode, or None."""
-    if mla_paged_decode_kernel() is None:
-        return "flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla is not importable"
+        return "native thop.trtllm_gen_run_generation is not available"
     return None
 
 

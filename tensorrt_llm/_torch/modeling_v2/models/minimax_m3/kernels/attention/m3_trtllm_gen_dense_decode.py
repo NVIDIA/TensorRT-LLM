@@ -207,7 +207,9 @@ def _multi_ctas_kv_counter(
 _EAGER_WORKSPACES: Dict[int, torch.Tensor] = {}
 # Per device: the workspace of calls under CUDA graph capture, allocated outside capture and never moved.
 _GRAPH_WORKSPACES: Dict[int, torch.Tensor] = {}
-# Graph workspaces a larger one replaced; the graphs captured on them still read them.
+# Ids of graph workspaces handed to at least one capture; only those need retiring on growth.
+_CAPTURED_GRAPH_WORKSPACES: set[int] = set()
+# Graph workspaces a larger one replaced after capture; the graphs captured on them still read them.
 _RETIRED_GRAPH_WORKSPACES: List[torch.Tensor] = []
 
 
@@ -228,6 +230,7 @@ def _standalone_workspace(device_index: int) -> torch.Tensor:
                 "The MiniMax-M3 dense decode graph workspace must be allocated before CUDA graph "
                 "capture: run the call eagerly first."
             )
+        _CAPTURED_GRAPH_WORKSPACES.add(id(graph))
         return graph
     eager = _EAGER_WORKSPACES.get(device_index)
     if eager is None:
@@ -242,7 +245,7 @@ def _sync_graph_workspace(device_index: int, eager: torch.Tensor) -> None:
         return
     graph = _GRAPH_WORKSPACES.get(device_index)
     if graph is None or graph.numel() < eager.numel():
-        if graph is not None:
+        if graph is not None and id(graph) in _CAPTURED_GRAPH_WORKSPACES:
             _RETIRED_GRAPH_WORKSPACES.append(graph)
         _GRAPH_WORKSPACES[device_index] = torch.empty_like(eager)
 
@@ -294,9 +297,12 @@ def minimax_m3_trtllm_gen_dense_decode(
             f"MiniMax-M3 dense decode got a {q.dtype} query for a {kv_pool.dtype} KV pool; "
             "a non-FP8 pool is read with a query of its own dtype."
         )
+    from tensorrt_llm._torch.attention.backends.fmha.utils import pdl_wait_barrier
+
     subpage_table = subpage_block_table(
         block_table, subpages_per_slot, torch.cuda.is_current_stream_capturing()
     )
+    pdl_wait_barrier(subpage_table)
 
     from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams
     from tensorrt_llm._torch.attention.backends.interface import (

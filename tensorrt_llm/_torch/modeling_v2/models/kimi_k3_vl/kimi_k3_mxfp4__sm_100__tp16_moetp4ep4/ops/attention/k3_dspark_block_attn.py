@@ -235,7 +235,7 @@ class K3DSparkBlockAttn(OpWrapper):
     (HND), then per chunk of folded_decode_chunk_size block rows
     trtllm_batch_decode_with_kv_cache with the chunk's rows folded into the
     query heads (one query per request, window_left -1, bmm1_scale D^-0.5,
-    shared paged KV index, no sinks, PDL off). The cells' blocks fit one
+    shared paged KV index, no sinks; PDL follows TRTLLM_ENABLE_PDL). The cells' blocks fit one
     chunk. Page size 64, head dim 64. seq_lens already counts the block
     (context + T).
 
@@ -308,7 +308,6 @@ class K3DSparkBlockAttn(OpWrapper):
                 window_left=-1,
                 out=out_folded,
                 sinks=None,
-                enable_pdl=False,
                 kv_layout="HND",
                 backend="trtllm-gen",
                 q_len_per_req=1,

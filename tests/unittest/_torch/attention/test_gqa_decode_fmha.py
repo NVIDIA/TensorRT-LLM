@@ -652,6 +652,108 @@ def test_run_preprocessed_grows_workspace_before_preprocess(
     assert workspace_ptrs
 
 
+def test_trtllm_gen_prepared_strided_v1_pool_matches_packed() -> None:
+    """trtllm_gen_gqa_decode and trtllm_gen_mla_decode honor page-major V1 pool strides without copying."""
+    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared import (
+        trtllm_gen_gqa_decode,
+        trtllm_gen_mla_decode,
+        trtllm_gen_mla_workspace_bytes,
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(2026)
+    num_pages, num_layers, layer_idx = 12, 4, 2
+    batch, h_q, h_kv, page_size, head_dim = 2, 8, 1, 32, 128
+    ws = torch.zeros(
+        trtllm_gen_mla_workspace_bytes(
+            512, torch.cuda.get_device_properties(0).multi_processor_count
+        ),
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    block_tables = torch.tensor([[1, 5, 9], [2, 6, 10]], dtype=torch.int32, device="cuda")
+    seq_lens = torch.tensor([70, 90], dtype=torch.int32, device="cuda")
+
+    # GQA: page-major [P, L, 2, Hkv, page, D] strided slice vs packed copy.
+    gqa_pool = torch.randn(
+        (num_pages, num_layers, 2, h_kv, page_size, head_dim),
+        generator=gen,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    strided_gqa = gqa_pool[:, layer_idx]
+    packed_gqa = strided_gqa.contiguous()
+    q_gqa = torch.randn((batch, h_q, head_dim), generator=gen, device="cuda", dtype=torch.bfloat16)
+    out_strided = trtllm_gen_gqa_decode(
+        q_gqa,
+        (strided_gqa[:, 0], strided_gqa[:, 1]),
+        ws,
+        block_tables,
+        seq_lens,
+        max_seq_len=96,
+        bmm1_scale=head_dim**-0.5,
+    )
+    out_packed = trtllm_gen_gqa_decode(
+        q_gqa,
+        (packed_gqa[:, 0], packed_gqa[:, 1]),
+        ws,
+        block_tables,
+        seq_lens,
+        max_seq_len=96,
+        bmm1_scale=head_dim**-0.5,
+    )
+    assert isinstance(out_strided, torch.Tensor) and isinstance(out_packed, torch.Tensor)
+    torch.testing.assert_close(out_strided, out_packed, rtol=1e-3, atol=1e-3)
+
+    # Separate K/V storages must raise rather than silently reading V from K.
+    with pytest.raises(ValueError, match="one pool"):
+        trtllm_gen_gqa_decode(
+            q_gqa,
+            (packed_gqa[:, 0].clone(), packed_gqa[:, 1].clone()),
+            ws,
+            block_tables,
+            seq_lens,
+            max_seq_len=96,
+            bmm1_scale=head_dim**-0.5,
+        )
+
+    # MLA: page-major [P, L, 1, page, 576] strided slice vs packed copy.
+    mla_pool = torch.randn(
+        (num_pages, num_layers, 1, page_size, 576),
+        generator=gen,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    strided_mla = mla_pool[:, layer_idx]
+    packed_mla = strided_mla.contiguous()
+    q_mla = torch.randn((batch, 1, 8, 576), generator=gen, device="cuda", dtype=torch.bfloat16)
+    mla_strided = trtllm_gen_mla_decode(
+        q_mla,
+        strided_mla,
+        ws,
+        128,
+        512,
+        64,
+        block_tables,
+        seq_lens,
+        max_seq_len=96,
+        bmm1_scale=192**-0.5,
+    )
+    mla_packed = trtllm_gen_mla_decode(
+        q_mla,
+        packed_mla,
+        ws,
+        128,
+        512,
+        64,
+        block_tables,
+        seq_lens,
+        max_seq_len=96,
+        bmm1_scale=192**-0.5,
+    )
+    assert isinstance(mla_strided, torch.Tensor) and isinstance(mla_packed, torch.Tensor)
+    torch.testing.assert_close(mla_strided, mla_packed, rtol=1e-3, atol=1e-3)
+
+
 def test_min_kv_split_batch_is_the_largest_captured_graph_batch() -> None:
     """ModelConfig.cuda_graph_batch_sizes (whose largest size bounds the forced split's scratch) holds the decode graph
     sizes the engine captures: none above max_batch_size or max_num_tokens // tokens per request (plan_cuda_graphs)."""

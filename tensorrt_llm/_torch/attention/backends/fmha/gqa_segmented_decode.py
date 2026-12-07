@@ -33,18 +33,12 @@ from tensorrt_llm.bindings.internal import thop
 
 from ....modules.fla.op import gdc_wait_with_memory_clobber
 from .phased import FmhaParams
+from .utils import pdl_wait_barrier
 
 LOG2E = 1.4426950408889634
 # [context, generation] KV totals for segment_attention: only context attention reads them, and supplying
 # them keeps MHA::prepareInputs from summing meta.kv_lens_runtime over b * segments rows.
 _KV_TOTALS = torch.zeros(2, dtype=torch.int32)
-
-
-@triton.jit
-def _seg_pdl_wait_kernel(_anchor):
-    """Ensure the preceding prep grid's seg_table / seg_lens writes are visible before the PDL-launched
-    trtllm-gen FMHA reads them ahead of its own griddepcontrol.wait."""
-    gdc_wait_with_memory_clobber()
 
 
 @triton.jit
@@ -317,7 +311,7 @@ def segment_attention(
     assert counter.numel() * counter.element_size() >= 4 * num_requests * num_heads, (
         "multi-CTA counter buffer too small for the segment attention call"
     )
-    _seg_pdl_wait_kernel[(1,)](seg_lens, num_warps=1, launch_pdl=True)
+    pdl_wait_barrier(seg_lens)
     thop.trtllm_gen_run_generation(
         dataclasses.replace(
             params,

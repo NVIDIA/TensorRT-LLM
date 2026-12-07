@@ -522,7 +522,7 @@ def test_decode_rejects_out_of_contract(case_name) -> None:
 
 
 # --------------------------------------------------------------------------------------------------------------
-# k3_dspark_mla_paged_decode: flashinfer TRTLLM-Gen, the built-in TRTLLM backend.
+# k3_dspark_mla_paged_decode: native TrtllmGenFmha<MLA>, the built-in TRTLLM backend.
 # --------------------------------------------------------------------------------------------------------------
 
 _PAGED_REASON = _mla.mla_paged_decode_unavailability_reason()
@@ -558,13 +558,15 @@ def _paged_args(case: _DecodeCase, workspace: torch.Tensor):
 
 
 def _builtin_paged_decode(case: _DecodeCase, workspace: torch.Tensor):
-    """The built-in flashinfer call in ``MLADSparkForCausalLM._mla_paged_attention``, positionally as the built-in
-    drafter makes it."""
-    import flashinfer
+    """The built-in native TrtllmGenFmha<MLA> call in ``MLADSparkForCausalLM._mla_paged_attention``,
+    positionally as the built-in drafter makes it."""
+    from tensorrt_llm._torch.models.modeling_dspark import MLADSparkForCausalLM
 
+    decode = MLADSparkForCausalLM._mla_decode_op()
+    assert decode is not None
     out = torch.empty(case.b, case.t, case.heads, LATENT, dtype=torch.bfloat16, device="cuda")
     lse = torch.empty(case.b * case.t, case.heads, dtype=torch.float32, device="cuda")
-    flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+    decode(
         case.query,
         case.layer_cache[:, 0],
         workspace,
@@ -615,7 +617,7 @@ def test_k3_dspark_mla_paged_decode(cell) -> None:
 
         builtin_out, builtin_lse = _builtin_paged_decode(case, _paged_workspace())
         assert torch.equal(_bits(got), _bits(builtin_out)), (
-            "the entry differs from the built-in flashinfer call"
+            "the entry differs from the built-in native TrtllmGenFmha<MLA> call"
         )
         assert torch.equal(got_lse, builtin_lse), "the entry's LSE differs from the built-in call's"
 
