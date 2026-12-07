@@ -357,6 +357,15 @@ _Link = tuple[int, remote_wake.Channel, bytes]
 _UNMET_MEETINGS: list[MPI.Request] = []
 
 
+class IdleNotificationUndelivered(RuntimeError):
+    """The leader of a completed loop could not confirm its last notices to remote followers.
+
+    Not every rank reached teardown either, so such a follower may still be
+    waiting for a notice. The executor treats this error as a crashed loop, so
+    its rank-crash kill ends the world instead of leaving the follower parked.
+    """
+
+
 def _error_name(error: OSError) -> str:
     """A short, address-free description of a setup error."""
     return (
@@ -1901,6 +1910,8 @@ class IdleNotificationRuntime:
             completed = executor._event_loop_completed
             cleanup_error: zmq.ZMQError | OSError | RuntimeError | None = None
             met = True
+            # The remote followers whose last notices the leader could not confirm.
+            unconfirmed: list[int] = []
             try:
                 check_owner()
                 # A completed loop first waits, within a bound, until the
@@ -1911,8 +1922,9 @@ class IdleNotificationRuntime:
                 # loop closes at once.
                 if completed and direct:
                     until = time.monotonic() + _REMOTE_FLUSH_S
-                    for _, channel, _ in direct:
-                        channel.flush(until)
+                    unconfirmed = [
+                        follower for follower, channel, _ in direct if not channel.flush(until)
+                    ]
                 # A follower that destroys its queue pair while the leader's
                 # flush is still under way fails that flush, so no rank of a
                 # completed loop closes until every rank is here: the leader
@@ -1965,6 +1977,15 @@ class IdleNotificationRuntime:
             finally:
                 if completed and met:
                     self._comm.Free()
+            # If not every rank reached teardown, a follower whose last notices
+            # the leader could not confirm may still be waiting for them, and
+            # nothing ends an RDMA follower's wait. Fail as a crashed loop does,
+            # so that the executor's rank-crash kill ends the world.
+            if unconfirmed and not met:
+                raise IdleNotificationUndelivered(
+                    "MPI idle notification: could not confirm the last notices to remote "
+                    f"followers {unconfirmed}, and not every rank reached teardown"
+                ) from cleanup_error
             if cleanup_error is not None:
                 raise cleanup_error
 
