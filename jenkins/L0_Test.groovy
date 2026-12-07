@@ -6373,8 +6373,8 @@ def checkKitmakerWheelDryRun(pipeline, kitmakerDryRunMetadata)
 
 // Apply the branch's latest promoted BOLT profile bundle to a freshly built
 // wheel, in place. Mirrors Build.groovy's premerge applyLatestBolt (same
-// llvm-bolt staging, same apply_latest.sh, same exit-code contract), but for a
-// standalone .whl rather than a packed tarball.
+// apply_latest.sh, which also stages llvm-bolt, same exit-code contract), but for
+// a standalone .whl rather than a packed tarball.
 //
 // Every failure is fatal, including a missing bundle. The caller only reaches
 // here when the pipeline asked for BOLT, and this wheel is what the release job

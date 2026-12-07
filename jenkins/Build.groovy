@@ -731,9 +731,9 @@ def runLLMBuild(
     }
 }
 
-// Premerge consumption helper: stage llvm-bolt if needed, then run the OSS
-// engine's apply_latest.sh (pull-latest + apply_bolt) to replace <tarName> with
-// its bolted equivalent. Runs inside the build pod after packing.
+// Premerge consumption helper: run the OSS engine's apply_latest.sh (pull-latest,
+// llvm-bolt staging, apply_bolt) to replace <tarName> with its bolted
+// equivalent. Runs inside the build pod after packing.
 def applyLatestBolt(pipeline, tarName, is_linux_x86_64, artifacts=null)
 {
     // Resolved here rather than passed down, so it must agree with the branch the
@@ -748,9 +748,8 @@ def applyLatestBolt(pipeline, tarName, is_linux_x86_64, artifacts=null)
     def branch = BOLT_PINNED_BRANCH ?: (env.gitlabTargetBranch ?: env.branch_name ?: "main")
     def triple = is_linux_x86_64 ? "x86_64-linux-gnu" : "aarch64-linux-gnu"
     // An architecture outside the parent's consume scope has nothing to apply, so
-    // stop before staging llvm-bolt and asking the profile store for a bundle that
-    // is not there. Only aarch64 has a profile producer today, and this job runs
-    // for both.
+    // stop before asking the profile store for a bundle that is not there. Only
+    // aarch64 has a profile producer today, and this job runs for both.
     //
     // The scope is its own fact, not something read off the pin: an unresolvable
     // pin is deliberately non-fatal, so deciding the architecture from the pin

@@ -25,7 +25,10 @@
 #   bash scripts/bolt/internal/stage_llvm_bolt.sh       # executed: prints bin dir
 #
 # Env:
-#   BOLT_LLVM_STAGE_DIR  where to unpack (default ./.bolt-llvm)
+#   BOLT_LLVM_STAGE_DIR  where to unpack. The default, ./.bolt-llvm, belongs to
+#                        this script: a ./.bolt-llvm without llvm-bolt is replaced.
+#                        A directory named here is never deleted; if it exists
+#                        without llvm-bolt, staging fails and leaves it alone.
 #   GITHUB_MIRROR        mirror base in place of https://github.com, matching
 #                        docker/common/install_ccache.sh and install_cmake.sh so
 #                        this works inside an image build; GitHub itself is the
@@ -57,7 +60,8 @@ _bolt_stage_llvm() {
     local tb="LLVM-${LLVM_BOLT_VERSION}-Linux-${arch}.tar.xz"
     local release="llvm/llvm-project/releases/download/llvmorg-${LLVM_BOLT_VERSION}/${tb}"
     # "<curl retries> <url>" per source, in order. A mirror gets a short retry
-    # budget so that GitHub, the last resort, is reached within minutes.
+    # budget so that GitHub, the last resort, is reached within minutes; a
+    # source that stalls below 1 KiB/s for two minutes counts as failed.
     local sources=()
     [ "$base" != "https://github.com" ] && sources+=("3 ${base}/${release}")
     sources+=("10 https://github.com/${release}")
@@ -71,23 +75,27 @@ _bolt_stage_llvm() {
     local candidate staged=0
     for candidate in "${sources[@]}"; do
         rm -rf "$stage"; mkdir -p "$stage"
-        if curl -fSL --retry "${candidate%% *}" --retry-all-errors --retry-delay 15 --connect-timeout 60 \
-                -o "$archive" "${candidate#* }" \
-                && tar -xJf "$archive" -C "$stage" --strip-components=1 \
-                && [ -x "$stage/bin/llvm-bolt" ]; then
+        if ! curl -fSL --retry "${candidate%% *}" --retry-all-errors --retry-delay 15 --connect-timeout 60 \
+                --speed-limit 1024 --speed-time 120 -o "$archive" "${candidate#* }"; then
+            echo "[stage-llvm-bolt] download failed: ${candidate#* }" >&2
+        elif ! tar -xJf "$archive" -C "$stage" --strip-components=1; then
+            echo "[stage-llvm-bolt] extraction failed: ${candidate#* }" >&2
+        elif [ ! -x "$stage/bin/llvm-bolt" ]; then
+            echo "[stage-llvm-bolt] no bin/llvm-bolt in the archive from ${candidate#* }" >&2
+        else
             staged=1
             break
         fi
-        echo "[stage-llvm-bolt] download or extraction failed: ${candidate#* }" >&2
     done
     rm -f "$archive"
     if [ "$staged" != 1 ]; then
         rm -rf "$stage"
         return 1
     fi
-    # A directory without llvm-bolt, such as one an earlier, interrupted staging
-    # left behind, would block the rename, so replace it.
-    if [ -e "$dir" ] && [ ! -x "$dir/bin/llvm-bolt" ]; then
+    # A default directory without llvm-bolt, such as one an interrupted staging
+    # left behind, would block the rename, so replace it. A directory the caller
+    # named is never deleted: the rename below fails on it if it is not empty.
+    if [ -z "${BOLT_LLVM_STAGE_DIR:-}" ] && [ -e "$dir" ] && [ ! -x "$dir/bin/llvm-bolt" ]; then
         rm -rf "$dir"
     fi
     mv -T "$stage" "$dir" 2>/dev/null || rm -rf "$stage"
