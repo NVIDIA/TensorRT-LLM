@@ -40,6 +40,7 @@ class MoEStaticCapability:
 
     # Legacy gate: ``moe.backend.__class__ == CutlassFusedMoE`` in MoEScheduler.
     supports_moe_lora: bool = False
+    supports_graph_padding_trim: bool = False
     # Legacy gate: CuteDslFusedMoE isinstance check in ConfigurableMoE DWDP.
     supports_dwdp: bool = False
     # Legacy gate: ``assert moe_cls in supported_load_balancer_backends`` in
@@ -735,6 +736,9 @@ class MoECommPlan:
     recv_expert_count: Optional[torch.Tensor] = None
     deep_ep_expert_capacity: Optional[int] = None
     use_deep_ep_direct_metadata: bool = False
+    # True when dispatch avoids worst-case all-to-all row padding (eager DeepEP
+    # requests compact receives with num_worst_tokens=0).
+    compact_dispatch_output: bool = False
 
 
 @dataclass(frozen=True)

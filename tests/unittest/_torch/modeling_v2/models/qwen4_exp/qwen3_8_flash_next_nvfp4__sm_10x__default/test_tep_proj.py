@@ -24,7 +24,12 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "value, tep_fast, expected, warns",
-    [(None, True, True, False), ("0", True, False, False), ("1", True, True, False), ("1", False, False, True)],
+    [
+        (None, True, True, False),
+        ("0", True, False, False),
+        ("1", True, True, False),
+        ("1", False, False, True),
+    ],
 )
 def test_switch(monkeypatch, value, tep_fast, expected, warns):
     warned = []
@@ -78,7 +83,12 @@ def test_shared_expert(monkeypatch, tep_proj, decode, rows, expected):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "value, tep_proj, expected, warns",
-    [(None, True, True, False), ("0", True, False, False), ("1", True, True, False), ("1", False, False, True)],
+    [
+        (None, True, True, False),
+        ("0", True, False, False),
+        ("1", True, True, False),
+        ("1", False, False, True),
+    ],
 )
 def test_rows32_switch(monkeypatch, value, tep_proj, expected, warns):
     warned = []

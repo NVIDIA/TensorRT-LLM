@@ -1024,7 +1024,9 @@ def test_fc12_mxfp8_identity_round_trips_through_registry():
         assert name in vars(impl)
     assert not impl.__abstractmethods__
     assert impl.scheduler_kind is MoESchedulerKind.EXTERNAL_COMM
-    assert impl.capabilities == MoEStaticCapability(supports_apply_router_weight_on_input=True)
+    assert impl.capabilities == MoEStaticCapability(
+        supports_graph_padding_trim=True, supports_apply_router_weight_on_input=True
+    )
     assert impl.activation_support == MoEActivationSupport(
         kinds=frozenset({ActivationType.Swiglu}),
         limit=ActivationParamShape.UNIFORM_SCALAR,
@@ -2389,6 +2391,7 @@ _CUTEDSL_DECLARATIONS = (
         QuantAlgo.NVFP4,
         {100, 103, 107},
         MoEStaticCapability(
+            supports_graph_padding_trim=True,
             supports_dwdp=True,
             supports_eplb=True,
             supports_apply_router_weight_on_input=True,
@@ -2406,7 +2409,11 @@ _CUTEDSL_DECLARATIONS = (
         TrtllmCutedslGroupedGemmBf16Impl,
         None,
         {107},
-        MoEStaticCapability(supports_eplb=True, supports_apply_router_weight_on_input=True),
+        MoEStaticCapability(
+            supports_graph_padding_trim=True,
+            supports_eplb=True,
+            supports_apply_router_weight_on_input=True,
+        ),
         MoEActivationSupport(kinds=frozenset({ActivationType.Swiglu})),
         id="none",
     ),
@@ -2414,7 +2421,11 @@ _CUTEDSL_DECLARATIONS = (
         TrtllmCutedslGroupedGemmNvfp4PlusImpl,
         QuantAlgo.NVFP4_PLUS,
         {107},
-        MoEStaticCapability(supports_eplb=True, supports_apply_router_weight_on_input=True),
+        MoEStaticCapability(
+            supports_graph_padding_trim=True,
+            supports_eplb=True,
+            supports_apply_router_weight_on_input=True,
+        ),
         MoEActivationSupport(
             kinds=frozenset({ActivationType.Swiglu}),
             limit=ActivationParamShape.UNIFORM_SCALAR,
