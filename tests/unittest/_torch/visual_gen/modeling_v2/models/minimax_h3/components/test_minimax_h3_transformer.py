@@ -2213,3 +2213,132 @@ def test_partial_exclusion_of_a_fused_linear_is_rejected() -> None:
 
     with pytest.raises(ValueError, match="only part of the fused Linear"):
         h3.MiniMaxH3Transformer3DModel(config)
+
+
+@pytest.mark.parametrize("majority", [QuantAlgo.NVFP4, QuantAlgo.FP8])
+def test_mixed_precision_checkpoint_requires_matching_serving_precision(
+    majority: QuantAlgo,
+) -> None:
+    names = _checkpoint_linear_names(h3.MiniMaxH3Transformer3DModel(_make_static_model_config()))
+    nvfp4, fp8 = (names, []) if majority == QuantAlgo.NVFP4 else ([], names)
+    other = QuantAlgo.FP8 if majority == QuantAlgo.NVFP4 else QuantAlgo.NVFP4
+
+    with pytest.raises(ValueError, match=f"majority precision {majority.name}"):
+        h3.MiniMaxH3Transformer3DModel(
+            _make_static_model_config(
+                other, quantization_config=_mixed_precision_config(nvfp4, fp8)
+            )
+        )
+    model = h3.MiniMaxH3Transformer3DModel(
+        _make_static_model_config(majority, quantization_config=_mixed_precision_config(nvfp4, fp8))
+    )
+    assert model.context_embedder.quant_algo == majority
+
+
+@pytest.mark.parametrize("table", ["config_groups", "quantized_layers"])
+def test_mixed_precision_checkpoint_rejects_unknown_targets(table: str) -> None:
+    names = _checkpoint_linear_names(h3.MiniMaxH3Transformer3DModel(_make_static_model_config()))
+    config = _mixed_precision_config(names, [])
+    unknown = "transformer_blocks.99.attn.to_q"
+    if table == "config_groups":
+        config[table]["group_0"]["targets"].append(unknown)
+    else:
+        config[table] = {unknown: {"quant_algo": "NVFP4", "group_size": 16}}
+
+    with pytest.raises(ValueError, match=f"unknown Linear names: {unknown}"):
+        h3.MiniMaxH3Transformer3DModel(_make_static_model_config(quantization_config=config))
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_mixed_precision_load_weights_preserves_checkpoint_layouts(
+    monkeypatch: pytest.MonkeyPatch, deferred: bool
+) -> None:
+    """Load a complete Diffusers checkpoint, including fused weights and calibrated scales."""
+    pack_scales = projection_weights.pack_nvfp4_weight_scales.reference
+    monkeypatch.setattr(projection_weights, "pack_nvfp4_weight_scales", pack_scales)
+    names = _checkpoint_linear_names(h3.MiniMaxH3Transformer3DModel(_make_static_model_config()))
+    ignore = [name for name in names if "." not in name]
+    fp8 = [name for name in names if ".ff." in name]
+    nvfp4 = [name for name in names if name not in ignore and name not in fp8]
+    config = _make_static_model_config(
+        quantization_config=_mixed_precision_config(nvfp4, fp8, ignore)
+    )
+    config.skip_create_weights_in_init = deferred
+    model = h3.MiniMaxH3Transformer3DModel(config)
+    checkpoint: dict[str, torch.Tensor] = {}
+    expected_weights: dict[str, torch.Tensor] = {}
+    expected_biases: dict[str, torch.Tensor] = {}
+    precisions = set()
+    for name, module in model.named_modules():
+        if not isinstance(module, h3.Linear):
+            for key, param in module.named_parameters(recurse=False):
+                checkpoint[f"{name}.{key}"] = torch.full_like(param, 0.125)
+            continue
+        precisions.add(module.quant_algo)
+        members = model._checkpoint_linear_names(name)
+        rows = module.out_features // len(members)
+        cols = module.in_features // 2 if module.has_nvfp4 else module.in_features
+        dtype = (
+            torch.uint8
+            if module.has_nvfp4
+            else torch.float8_e4m3fn
+            if module.has_fp8_qdq
+            else module.dtype
+        )
+        weights, biases = [], []
+        for index, member in enumerate(members):
+            value = (
+                (torch.arange(rows).unsqueeze(1) + torch.arange(cols).unsqueeze(0) + index) % 7
+            ).to(dtype)
+            checkpoint[f"{member}.weight"] = value
+            weights.append(value)
+            if module.has_bias:
+                bias = (torch.arange(rows) % 7).to(module.dtype)
+                checkpoint[f"{member}.bias"] = bias
+                biases.append(bias)
+            if module.has_nvfp4:
+                checkpoint[f"{member}.weight_scale"] = torch.ones(
+                    rows, module.in_features // 16, dtype=torch.float8_e4m3fn
+                )
+                checkpoint[f"{member}.weight_scale_2"] = torch.tensor(0.5)
+                checkpoint[f"{member}.input_scale"] = torch.tensor(0.25)
+            elif module.has_fp8_qdq:
+                checkpoint[f"{member}.weight_scale"] = torch.tensor(0.5)
+                checkpoint[f"{member}.input_scale"] = torch.tensor(0.25)
+        expected = torch.cat(weights)
+        if name.endswith(".gate_up_proj"):
+            up, gate = expected.chunk(2)
+            expected = torch.cat((gate, up))
+        expected_weights[name] = expected
+        if biases:
+            expected_bias = torch.cat(biases)
+            if name.endswith(".gate_up_proj"):
+                up, gate = expected_bias.chunk(2)
+                expected_bias = torch.cat((gate, up))
+            expected_biases[name] = expected_bias
+
+    assert precisions == {None, QuantAlgo.NVFP4, QuantAlgo.FP8}
+    model.load_weights(checkpoint)
+
+    for name, module in model.named_modules():
+        if not isinstance(module, h3.Linear):
+            for key, param in module.named_parameters(recurse=False):
+                torch.testing.assert_close(param, checkpoint[f"{name}.{key}"], rtol=0, atol=0)
+            continue
+        assert module.weight.dtype == expected_weights[name].dtype
+        torch.testing.assert_close(
+            module.weight.float(), expected_weights[name].float(), rtol=0, atol=0
+        )
+        if module.has_bias:
+            torch.testing.assert_close(module.bias, expected_biases[name], rtol=0, atol=0)
+        if module.has_nvfp4:
+            assert module.has_static_input_scale
+            torch.testing.assert_close(module.input_scale, torch.tensor([4.0]))
+            torch.testing.assert_close(module.alpha, torch.tensor([0.125]))
+            scales = torch.ones(
+                module.out_features, module.in_features // 16, dtype=torch.float8_e4m3fn
+            )
+            torch.testing.assert_close(module.weight_scale, pack_scales(scales), rtol=0, atol=0)
+        elif module.has_fp8_qdq:
+            torch.testing.assert_close(module.weight_scale, torch.tensor(0.5))
+            torch.testing.assert_close(module.input_scale, torch.tensor(0.25))

@@ -484,7 +484,13 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
                     "A MiniMax-H3 MIXED_PRECISION checkpoint holds pre-quantized NVFP4 / FP8 "
                     "weights; serve it with quant_config {quant_algo: NVFP4, dynamic: false}."
                 )
-            layers, ignore, _ = load_mixed_precision_quant_configs(checkpoint_quant)
+            layers, ignore, dominant = load_mixed_precision_quant_configs(checkpoint_quant)
+            if quant_algo != dominant:
+                raise ValueError(
+                    f"MiniMax-H3 MIXED_PRECISION checkpoint has majority precision {dominant.name}, "
+                    f"but the serving quant_config selects {quant_algo.name}; "
+                    f"serve it with quant_config {{quant_algo: {dominant.name}, dynamic: false}}."
+                )
             self._layer_quant_configs = layers
             self._checkpoint_exclusions = QuantConfig(exclude_modules=ignore)
         # The dynamic loader does not initialize NVFP4's static activation scale.
@@ -705,6 +711,19 @@ class MiniMaxH3Transformer3DModel(BaseDiffusionModel):
         if quant_config is None or quant_config.quant_algo is None:
             return census
         layered = self._layer_quant_configs is not None
+        if layered:
+            known_names = {
+                member
+                for name, module in self.named_modules()
+                if isinstance(module, Linear)
+                for member in self._checkpoint_linear_names(name)
+            }
+            unknown = sorted(self._layer_quant_configs.keys() - known_names)
+            if unknown:
+                raise ValueError(
+                    "MiniMax-H3 MIXED_PRECISION checkpoint targets unknown Linear names: "
+                    + ", ".join(unknown)
+                )
         for name, module in self.named_modules():
             if not isinstance(module, Linear) or not module.has_any_quant:
                 continue
