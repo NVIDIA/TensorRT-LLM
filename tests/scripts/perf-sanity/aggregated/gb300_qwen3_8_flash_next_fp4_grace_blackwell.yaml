@@ -75,6 +75,7 @@ server_configs:
     backend: openai
 - name: qwen3_8_flash_next_fp4_mv2_tp1_mtp3_8k1k_tower
   server_env_var: >-
+    TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS=3
     TRTLLM_QWEN4_EXP_PLE_HOST_OFFLOAD=1
     TRTLLM_MODELING_V2_DENSE_FP8=1
     TRTLLM_MODELING_V2_GDN_INPROJ_NVFP4=1
