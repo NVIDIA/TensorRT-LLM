@@ -140,6 +140,7 @@ FP4_MODEL_GEOMETRIES = {
     ),
     "deepseek_v4_1_flash": bench_moe_geometry("deepseek_v4_1_flash"),
     "kimi_k3_1_pro": bench_moe_geometry("kimi_k3_1_pro"),
+    "glm_5_3": bench_moe_geometry("glm_5_3"),
     "glm_5_3_flash": bench_moe_geometry("glm_5_3_flash"),
     "minimax_m3_1_flash": bench_moe_geometry("minimax_m3_1_flash"),
     "reflection_beam": bench_moe_geometry("reflection_beam"),
