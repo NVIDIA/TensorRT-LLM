@@ -822,9 +822,12 @@ def _resolve_donor_numa_node(donor: "RemoteMemDonor") -> Optional[int]:
 class AgentDonorTransport(DonorTransport):
     """Anonymous memory registered with the donor's own transfer agent, through the ``BaseTransferAgent`` interface
     only (``make_agent``, default a NIXL agent); ``donor.<name>.desc`` holds the agent's ``AgentDesc``.
-    ``ucx_devices`` (``{GPU}`` and ``{SIBLING_GPU}`` resolved at start) selects the agent's UCX devices. On
-    multi-NUMA hosts, memory is strictly bound to an explicit ``donor.numa_node`` or automatically placed with
-    ``MPOL_PREFERRED`` on the GPU's host NUMA node before fault-in."""
+    ``ucx_devices`` (``{GPU}`` and ``{SIBLING_GPU}`` resolved at start) selects the agent's UCX devices. Before
+    fault-in, an explicit ``donor.numa_node`` is bound with ``MPOL_BIND``; otherwise, on multi-NUMA hosts when
+    ``donor.prefer_gpu_numa_node`` is true and ``_launcher_allows_auto_numa`` permits it (default policy or a
+    full-allowed-host ``MPOL_BIND`` / ``MPOL_PREFERRED_MANY`` mask), memory is placed with ``MPOL_PREFERRED`` on
+    the GPU's host NUMA node. When disabled, when preserving an explicit launcher memory policy, or when NUMA
+    calls are unavailable, placement falls back to first touch."""
 
     kind = "nixl"
     ucx_devices: Optional[str] = None

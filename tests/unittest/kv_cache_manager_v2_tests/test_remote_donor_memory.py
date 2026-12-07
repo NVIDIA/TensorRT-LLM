@@ -231,6 +231,7 @@ class TestAgentDonorPlacement(unittest.TestCase):
 
         # Independent Linux <linux/mempolicy.h> UAPI constants.
         mpol_default, mpol_preferred, mpol_bind, mpol_interleave, mpol_local = 0, 1, 2, 3, 4
+        mpol_preferred_many = 5
         mpol_f_relative_nodes = 1 << 14
         mpol_f_mems_allowed = 4
 
@@ -384,15 +385,18 @@ class TestAgentDonorPlacement(unittest.TestCase):
             if expected_mode is None or mbind_rc != 0:
                 self.assertFalse(any("numa=" in msg for msg in logs), logs)
 
-        # Partial --membind, single-node --membind, --preferred, --localalloc (both MPOL_LOCAL on
-        # Linux >= 5.14 and empty-mask MPOL_PREFERRED on older kernels), and relative masks are
-        # preserved; --membind=0,1 matching a multi-tenant cpuset.mems=0,1 on a 4-node host allows
-        # auto-NUMA.
+        # Partial --membind / --preferred-many, single-node --membind, --preferred, --localalloc
+        # (both MPOL_LOCAL on Linux >= 5.14 and empty-mask MPOL_PREFERRED on older kernels), and
+        # relative masks are preserved; --membind / --preferred-many covering all cpuset-allowed
+        # host nodes (full host or multi-tenant cpuset.mems=0,1 on a 4-node host) allow auto-NUMA.
         for policy_mode, policy_bits, allowed_bits, host_nodes, expected_allow in (
             (mpol_bind, 0b11, 0b1111, [0, 1, 2, 3], False),
             (mpol_bind, 0b11, 0b11, [0, 1, 2, 3], True),
             (mpol_bind | mpol_f_relative_nodes, 0b11, 0b11, [0, 1], False),
             (mpol_bind, 1 << 1, 0b11, [0, 1], False),
+            (mpol_preferred_many, 0b11, 0b1111, [0, 1, 2, 3], False),
+            (mpol_preferred_many, 0b11, 0b11, [0, 1, 2, 3], True),
+            (mpol_preferred_many, 0b11, 0b11, [0, 1], True),
             (mpol_preferred, 1 << 0, 0b11, [0, 1], False),
             (mpol_local, 0, 0b11, [0, 1], False),
             (mpol_preferred, 0, 0b11, [0, 1], False),
