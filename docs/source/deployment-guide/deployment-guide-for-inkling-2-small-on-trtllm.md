@@ -219,6 +219,10 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 
 At `none`, the model answers without reasoning, and `reasoning_content` is empty. The OpenAI API's request-level `reasoning_effort` field is accepted but does not reach this model's chat template; use `chat_template_kwargs`.
 
+A thinking budget is not supported: a request that sets `thinking_token_budget`, or an Anthropic Messages request with `thinking.budget_tokens`, is rejected, because a tool call can follow the thought where a budget expects the answer. Anthropic clients send `thinking` as `adaptive` or set the effort in `output_config`; `disabled` changes nothing, since the chat template reads only the reasoning effort.
+
+Structured output (a `response_format` other than a structural tag, a Responses `text.format`, or an Anthropic `output_config.format`) constrains the answer, which follows a thinking block, so such a request opens with one even at reasoning effort `none`.
+
 ### Tool Calling Test
 
 ```shell
@@ -270,6 +274,8 @@ Streaming returns the call in `delta.tool_calls`. To continue, append the assist
 ```
 
 The model then answers from the result; in our run: `Paris is currently sunny and 18°C.`
+
+Without `tools` in the request, Chat Completions does not run the tool parser. If the model writes a tool invocation anyway, `content` returns each complete one with its framing (`<|message_model|>`, `<|content_invoke_tool_json|>` and `<|end_message|>` around the JSON payload). Send `tools` to get the calls in `tool_calls`; the Responses API removes the framing either way.
 
 ## Accuracy
 
