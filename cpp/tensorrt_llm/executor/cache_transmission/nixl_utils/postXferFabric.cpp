@@ -222,7 +222,7 @@ bool mapAddress(PeerMapping const& peer, std::uint64_t dst, std::uint64_t len, s
 std::uint64_t findLocalRegionKey(VramRegionMap const& localRegions, std::uint64_t addr, std::uint64_t len,
     std::uint64_t& hintBase, std::uint64_t& hintEnd) noexcept
 {
-    if (hintBase != 0 && addr >= hintBase && addr <= hintEnd && len <= hintEnd - addr)
+    if (hintBase != 0 && addr >= hintBase && addr < hintEnd && len <= hintEnd - addr)
     {
         return hintBase;
     }

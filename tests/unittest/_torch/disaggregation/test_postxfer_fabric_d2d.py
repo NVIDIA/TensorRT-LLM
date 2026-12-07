@@ -226,6 +226,10 @@ def _two_proc_worker(
         aux_desc = RegMemoryDescs("VRAM", [(aux_vram.data_ptr(), 4096, dev, "aux_vram")])
         agent.register_memory(aux_desc)
         transceiver._transfer_worker._registered_mem.append(aux_desc)
+        # Refresh cached AgentDesc so peer exchange genuinely exercises mixed VMM + non-VMM export.
+        transceiver._transfer_worker._rank_info.transfer_engine_info = bytes(
+            agent.get_local_agent_desc()
+        )
         req_type = (
             LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY
             if role == "ctx"
@@ -264,17 +268,20 @@ def _two_proc_worker(
                 gen_vram_base = ack[1]
                 manager.free_resources(req)
             peer = next(iter(transceiver._transfer_worker._sender._loaded_remote_agents))
-            # Verify OOB address AND valid address with wrong remote device_id both return False.
+            # Verify ScopedCudaContext restores caller's active device even when on another GPU.
+            other_dev = 1 - dev
+            torch.cuda.set_device(other_dev)
             assert agent.check_remote_descs(
                 peer, MemoryDescs(MemoryType.VRAM, [(gen_vram_base, 4096, 1)])
             )
+            assert torch.cuda.current_device() == other_dev
+            torch.cuda.set_device(dev)
             assert not agent.check_remote_descs(
                 peer, MemoryDescs(MemoryType.VRAM, [(gen_vram_base, 4096, 99)])
             )
             assert not agent.check_remote_descs(
                 peer, MemoryDescs(MemoryType.VRAM, [(0x1000, 4096, 1)])
             )
-            assert torch.cuda.current_device() == dev
             was_peer_fabric = agent.peer_supports_fabric_d2d(peer)
             agent.invalidate_remote_agent(peer)
             assert not agent.peer_supports_fabric_d2d(peer)
