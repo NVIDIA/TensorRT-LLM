@@ -908,6 +908,9 @@ class MultimodalDataTracker:
         # `add_data` (skipping `is_embedding=True` items — the interleave
         # manifest addresses raw payload only).
         self._item_order: list[dict[str, Union[str, int]]] = []
+        # The same entries for every item, embeddings included, in send
+        # order; `index` counts both kinds. Placeholder insertion follows it.
+        self._placeholder_order: list[dict[str, Union[str, int]]] = []
         # Base64 characters of the request's embeddings parts so far.
         self._embedding_payload_chars = 0
         # Off when the request's media is discarded, not decoded.
@@ -1028,6 +1031,11 @@ class MultimodalDataTracker:
                 "index": len(self._data[media_type]),
                 "placeholder": placeholder,
             })
+        self._placeholder_order.append({
+            "modality": media_type,
+            "index": current_count - 1,
+            "placeholder": placeholder,
+        })
         (self._embeddings
          if is_embedding else self._data)[media_type].append(data)
         if placeholder:
@@ -1058,13 +1066,23 @@ class MultimodalDataTracker:
         actually emits — preserving per-modality send order as the tie
         break.
         """
+        return self._in_prompt_order(self._item_order)
+
+    def placeholder_order(self) -> List[Dict[str, Union[str, int]]]:
+        """`item_order` over every item, embeddings included."""
+        return self._in_prompt_order(self._placeholder_order)
+
+    def _in_prompt_order(
+        self, entries: List[Dict[str, Union[str, int]]]
+    ) -> List[Dict[str, Union[str, int]]]:
+        """Sort entries by the template's modality order, if it declares one."""
         prompt_order = MULTIMODAL_PLACEHOLDER_REGISTRY.get_prompt_modality_order(
             self._model_type)
         if not prompt_order:
-            return list(self._item_order)
+            return list(entries)
         rank = {m: i for i, m in enumerate(prompt_order)}
         return sorted(
-            self._item_order,
+            entries,
             key=lambda e:
             (rank.get(e["modality"], len(prompt_order)), e["index"]),
         )
@@ -1614,7 +1632,7 @@ def apply_mm_placeholders(
     placeholder_counts: Dict[str, int],
     mm_data_tracker: "MultimodalDataTracker",
     *,
-    item_order_start: int = 0,
+    placeholder_order_start: int = 0,
     content_format: Optional[ContentFormat] = None,
 ) -> None:
     """Insert this message's multimodal placeholders into its text, in place.
@@ -1651,7 +1669,8 @@ def apply_mm_placeholders(
             model_type,
             message["content"],
             placeholder_counts,
-            item_order=mm_data_tracker.item_order()[item_order_start:],
+            item_order=mm_data_tracker.placeholder_order()
+            [placeholder_order_start:],
         )
 
 

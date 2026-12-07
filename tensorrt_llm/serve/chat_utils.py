@@ -660,9 +660,9 @@ def parse_chat_messages_coroutines(
 
             # Track placeholders added for this message only.
             msg_placeholder_counts = {}
-            # Snapshot the tracker's item_order length so we can slice off just
-            # the entries this message contributed.
-            item_order_start = len(mm_data_tracker.item_order())
+            # Snapshot the tracker's placeholder_order length so we can slice
+            # off just the entries this message contributed.
+            placeholder_order_start = len(mm_data_tracker.placeholder_order())
             if parsed_msg["media"]:
                 for mdata in parsed_msg["media"]:
                     placeholder = mm_data_tracker.add_data(
@@ -674,12 +674,13 @@ def parse_chat_messages_coroutines(
                             placeholder] = msg_placeholder_counts.get(
                                 placeholder, 0) + 1
 
-            apply_mm_placeholders(model_type,
-                                  parsed_msg,
-                                  msg_placeholder_counts,
-                                  mm_data_tracker,
-                                  item_order_start=item_order_start,
-                                  content_format=content_format)
+            apply_mm_placeholders(
+                model_type,
+                parsed_msg,
+                msg_placeholder_counts,
+                mm_data_tracker,
+                placeholder_order_start=placeholder_order_start,
+                content_format=content_format)
             mm_placeholder_counts.append(msg_placeholder_counts)
     except BaseException:
         # Nothing will await the loads parked so far, nor this message's loads

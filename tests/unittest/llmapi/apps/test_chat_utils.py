@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1417,6 +1418,45 @@ class TestEmbedsParts:
         assert all(inspect.getcoroutinestate(load) == inspect.CORO_CLOSED for load in loads)
         decoder.assert_not_called()
         assert not [w for w in caught if "never awaited" in str(w.message)]
+
+    @pytest.mark.asyncio
+    async def test_mixed_embeds_keep_send_order(self, monkeypatch):
+        import torch
+
+        monkeypatch.setattr(_chat_utils, "async_load_base64_tensor", AsyncMock())
+        data = _b64_tensor(torch.zeros(4, 8))
+
+        def video():
+            return {
+                "type": "video_embeds",
+                "video_embeds": {"data": data, "video_grid_thw": [1, 4, 4]},
+            }
+
+        image = {
+            "type": "image_embeds",
+            "image_embeds": {"data": data, "image_grid_thw": [1, 4, 4]},
+        }
+        messages = [
+            {
+                "role": "user",
+                "content": [video(), image, video(), {"type": "text", "text": "In order?"}],
+            }
+        ]
+        conversation, mm_coroutines, _, _ = parse_chat_messages_coroutines(
+            messages, MagicMock(), None, model_type_override=_MM_MODEL_TYPE
+        )
+        await mm_coroutines
+        content = conversation[0]["content"]
+        found = sorted(
+            (match.start(), placeholder)
+            for placeholder in (_IMG_PLACEHOLDER, _VIDEO_PLACEHOLDER)
+            for match in re.finditer(re.escape(placeholder), content)
+        )
+        assert [placeholder for _, placeholder in found] == [
+            _VIDEO_PLACEHOLDER,
+            _IMG_PLACEHOLDER,
+            _VIDEO_PLACEHOLDER,
+        ]
 
     @pytest.mark.asyncio
     async def test_failed_load_cancels_loads_still_running(self):
