@@ -250,8 +250,6 @@ tokens; MTP-Eagle reuses the checkpoint's single MTP layer. When `enable_attenti
 saturate all ranks. Tune `--max_batch_size`, `--max_num_tokens`, `--concurrency`, maximum draft tokens, and the
 KV cache memory fraction for the target ISL/OSL distribution.
 
-To compare HALO-Q prefill throughput across builds on 16 GB200 GPUs, use the
-[DeepSeek-V4-Pro NVFP4 regression benchmark](halo_q_benchmark/README.md).
 
 ## Evaluation
 
