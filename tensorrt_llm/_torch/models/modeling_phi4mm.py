@@ -39,6 +39,8 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        ExtraProcessedInputs, MultimodalPlaceholderMetadata,
                        MultimodalPlaceholderPlacement, TextPrompt,
                        register_input_processor)
+from ...inputs.multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+                                  MultimodalItemMetadata)
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
@@ -825,30 +827,6 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
                             dtype=torch.int32,
                             device=self.device)
 
-    def get_num_tokens_per_image(
-        self,
-        *,
-        image: torch.Tensor,
-        **kwargs,
-    ):
-        images = [image]
-        # Dynamic HD
-        base_resolution = _BASE_RESOLUTION
-        mask_resolution = _MASK_RESOLUTION
-        image_attention_masks = []
-        for im in images:
-            _, attention_mask = self.processor.image_processor.dynamic_preprocess(
-                image=im,
-                max_num=self.processor.image_processor.dynamic_hd,
-                image_size=base_resolution,
-                mask_size=mask_resolution,
-                return_image=False,
-            )
-            image_attention_masks.append(attention_mask)
-        _, num_img_tokens = _reshape_attention_masks(image_attention_masks,
-                                                     mask_resolution)
-        return num_img_tokens[0]
-
     def _post_process(self, image_inputs: BatchFeature,
                       audio_inputs: BatchFeature,
                       text_prompt: str) -> Dict[str, torch.Tensor]:
@@ -935,6 +913,14 @@ class Phi4MMInputProcessor(BaseMultimodalInputProcessor,
         multimodal_data['audio_attention_mask'] = inputs['audio_attention_mask']
         multimodal_data['audio_projection_mode'] = inputs[
             'audio_projection_mode']
+        if (images is None) != (audios is None):
+            modality, counts = (("image", image_inputs["num_img_tokens"])
+                                if images is not None else
+                                ("audio", audio_inputs["audio_embed_sizes"]))
+            multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = (
+                MultimodalItemMetadata(
+                    [(modality, i) for i in range(len(counts))],
+                    output_embedding_lengths=counts.tolist()))
         return inputs['input_ids'][0].to(torch.int32).tolist(), {
             "multimodal_data": multimodal_data,
         }

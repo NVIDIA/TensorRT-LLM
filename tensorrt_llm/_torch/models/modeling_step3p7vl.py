@@ -23,17 +23,20 @@ single bf16 Linear from ``4 * width`` to ``text_config.hidden_size``.
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
-from PIL import Image
 from torch import nn
 from transformers import AutoProcessor, AutoTokenizer, PretrainedConfig
 from transformers.activations import ACT2FN
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import (
+    MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+    MultimodalItemMetadata,
+    MultimodalParams,
+)
 from tensorrt_llm.mapping import Mapping
 
 from ..._utils import nvtx_range, prefer_pinned
@@ -1112,25 +1115,6 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
     def get_vocab_size(self) -> int:
         return self._vocab_size
 
-    def get_num_tokens_per_image(
-        self,
-        *,
-        image: Union[Image.Image, torch.Tensor],
-        **kwargs,
-    ) -> int:
-        """Total prompt tokens for one image, framing tokens included.
-
-        Delegates to the remote processor's ``get_num_image_tokens`` (which
-        accounts for ``<patch_start>``/``<patch_end>``/``<patch_newline>`` per
-        tile and ``<im_start>``/``<im_end>`` for the global features), so the
-        count matches the contiguous span produced by ``call_with_text_prompt``.
-        """
-        if isinstance(image, torch.Tensor):
-            height, width = int(image.shape[-2]), int(image.shape[-1])
-        else:
-            width, height = image.width, image.height
-        return int(self._processor.get_num_image_tokens(width, height))
-
     def get_mm_token_ids(self) -> Optional[torch.Tensor]:
         """Token ids forming one logical image unit (embed slots + framing).
 
@@ -1193,6 +1177,15 @@ class Step3p7VLInputProcessor(BaseMultimodalInputProcessor):
         if "patch_newline_mask" in processed:
             image_dict["patch_newline_mask"] = processed["patch_newline_mask"]
 
+        if self._mm_special_token_ids:
+            # Each item ends with its full image, after any local patch blocks.
+            image_ends = input_ids == self._mm_special_token_ids[1]
+            cumulative = (input_ids == sentinel).cumsum(0)[image_ends]
+            if len(cumulative) == len(images):
+                counts = cumulative.diff(prepend=cumulative.new_zeros(1)).tolist()
+                multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+                    [("image", i) for i in range(len(images))], output_embedding_lengths=counts
+                )
         return input_ids.to(torch.int32).tolist(), {"multimodal_data": multimodal_data}
 
 
