@@ -602,3 +602,6 @@ l0_cpu:
   - unittest/visual_gen/test_output.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_nvfp4_producers.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_fp8_qkv.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_fp8_u4_block_ops.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_fp8_u4_vae_opt.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_fp8_u4_transport.py
