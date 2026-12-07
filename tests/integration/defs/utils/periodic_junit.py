@@ -30,13 +30,15 @@ import threading
 import time
 import traceback
 import xml.etree.ElementTree as ET
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from datetime import datetime
 from types import FrameType
-from typing import Optional, TextIO
+from typing import Any, Optional, TextIO
 
 import pytest
+from _pytest._code.code import ExceptionRepr
+from pluggy import Result
 from pytest import Item
 from test_common.disagg_timeout import can_supervise, is_supervised
 
@@ -329,8 +331,11 @@ class PeriodicJUnitXML:
         self.config = None
         self._termination_signals: list[int] = []
         self._session: Optional[pytest.Session] = None
+        self._session_started = False
         self._session_finishing = False
         self._tearing_down = False
+        self._cancelled_setup_error: Optional[BaseException] = None
+        self._cancelled_setup_reports: dict[int, tuple[TestReport, str]] = {}
 
         # Seconds spent on per-test report files, summarized at session end.
         self._file_io_seconds = {
@@ -381,6 +386,10 @@ class PeriodicJUnitXML:
         if not hasattr(config.option, 'junit_logging'):
             config.option.junit_logging = 'out-err'
 
+        config.add_cleanup(
+            config.pluginmanager.add_hookcall_monitoring(
+                self._before_pytest_hook, self._after_pytest_hook))
+
         # Register signal handlers for graceful shutdown
         self._register_signal_handlers()
 
@@ -391,6 +400,54 @@ class PeriodicJUnitXML:
 
         self._log_info(f"PeriodicJUnitXML: Initialized at {self.xmlpath} "
                        "(lightweight mode - fast collection, batch processing)")
+
+    def _before_pytest_hook(self, hook_name: str, hook_impls: Sequence[object],
+                            kwargs: Mapping[str, Any]) -> None:
+        """Track active startup and closing cleanup before enclosing wrappers."""
+        if hook_name == "pytest_sessionstart":
+            self._session_started = False
+            self._session = kwargs["session"]
+            self._session_finishing = False
+        elif hook_name in {"pytest_sessionfinish", "pytest_unconfigure"}:
+            self._session_finishing = True
+            if hook_name == "pytest_sessionfinish":
+                self._session_started = False
+
+    def _after_pytest_hook(self, outcome: Result[Any], hook_name: str,
+                           hook_impls: Sequence[object],
+                           kwargs: Mapping[str, Any]) -> None:
+        """Observe final startup, cleanup and setup-report outcomes."""
+        if hook_name == "pytest_sessionstart":
+            self._session_started = outcome.excinfo is None
+            if self._termination_signals:
+                outcome.force_exception(
+                    pytest.exit.Exception("Test session interrupted",
+                                          returncode=128 +
+                                          self._termination_signals[0]))
+        elif hook_name == "pytest_sessionfinish" and self._termination_signals:
+            session = kwargs["session"]
+            session.exitstatus = 128 + self._termination_signals[0]
+            if outcome.excinfo is not None:
+                exception = outcome.excinfo[1]
+                if isinstance(exception, pytest.exit.Exception):
+                    exception.returncode = session.exitstatus
+        elif (hook_name == "pytest_runtest_makereport"
+              and self._cancelled_setup_error is not None):
+            call = kwargs["call"]
+            if call.when == "setup":
+                cancelled_error = self._cancelled_setup_error
+                self._cancelled_setup_error = None
+                if (outcome.excinfo is None and call.excinfo is not None
+                        and call.excinfo.value is cancelled_error):
+                    report = outcome.get_result()
+                    self._cancelled_setup_reports[id(report)] = (
+                        report, str(cancelled_error))
+        elif hook_name == "pytest_unconfigure":
+            self.config = None
+            self._session = None
+            self._session_started = False
+            self._cancelled_setup_error = None
+            self._cancelled_setup_reports.clear()
 
     def _init_logxml(self):
         """Initialize or re-initialize the LogXML plugin."""
@@ -445,7 +502,7 @@ class PeriodicJUnitXML:
                                                           start)
 
     def pytest_runtest_logreport(self, report: TestReport):
-        """Handle test reports and trigger periodic saving."""
+        """Collect reports; keep outcome filtering in the JUnit consumer."""
         # The teardown report lands after every fixture finalizer, so the item is
         # genuinely done. Disarm first: otherwise the timer stays armed until the
         # next test starts and a slow gap dumps a bogus hang for a passing test.
@@ -480,17 +537,6 @@ class PeriodicJUnitXML:
                             f"Error generating periodic report: {error}")
 
     @pytest.hookimpl(hookwrapper=True, tryfirst=True)
-    def pytest_sessionstart(self, session):
-        self._session = session
-        self._session_finishing = False
-        outcome = yield
-        if self._termination_signals:
-            outcome.force_exception(
-                pytest.exit.Exception("Test session interrupted",
-                                      returncode=128 +
-                                      self._termination_signals[0]))
-
-    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
     def pytest_runtest_teardown(self) -> Iterator[None]:
         self._tearing_down = True
         try:
@@ -498,20 +544,33 @@ class PeriodicJUnitXML:
         finally:
             self._tearing_down = False
 
-    def pytest_unconfigure(self):
-        self.config = None
-        self._session = None
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_unconfigure(self) -> Iterator[None]:
+        """Finish cancelled startup before plugins unconfigure, even on errors."""
+        try:
+            session = self._session
+            if (session is not None and self._session_started
+                    and self._termination_signals):
+                try:
+                    session.config.hook.pytest_sessionfinish(
+                        session=session,
+                        exitstatus=128 + self._termination_signals[0])
+                except pytest.exit.Exception:
+                    pass
+        finally:
+            yield
 
     @pytest.hookimpl(hookwrapper=True, tryfirst=True)
-    def pytest_sessionfinish(self, session):
+    def pytest_sessionfinish(self, session: pytest.Session) -> Iterator[None]:
         """Generate final report at session end."""
         self._session_finishing = True
+        self._cancelled_setup_error = None
         initial_error = None
         try:
             self._generate_report(is_final=True)
         except Exception as error:
             initial_error = error
-        outcome = yield
+        yield
         self._cancel_hang_timer()
         try:
             self._generate_report(is_final=True)
@@ -536,11 +595,6 @@ class PeriodicJUnitXML:
             f"(XML serialization {io_seconds['report_serialize']:.1f}s), "
             f"unfinished-list clears {io_seconds['unfinished_clear']:.1f}s")
         if self._termination_signals:
-            session.exitstatus = 128 + self._termination_signals[0]
-            if outcome.excinfo is not None:
-                exception = outcome.excinfo[1]
-                if isinstance(exception, pytest.exit.Exception):
-                    exception.returncode = session.exitstatus
             signal_name = signal.Signals(self._termination_signals[0]).name
             self._log_warning(
                 f"Received {signal_name} signal. Progress publication was attempted "
@@ -551,8 +605,6 @@ class PeriodicJUnitXML:
         if not self.pending_reports:
             return
 
-        self._report_dirty = True
-
         # Initialize LogXML if not already done
         if self.logxml is None:
             self._init_logxml()
@@ -560,6 +612,23 @@ class PeriodicJUnitXML:
         # Process all collected reports
         for report in self.pending_reports:
             if self.logxml:
+                cancelled_report = self._cancelled_setup_reports.get(id(report))
+                message = cancelled_report[
+                    1] if cancelled_report is not None else None
+                if (message is not None and report.when == "setup"
+                        and report.outcome in {"failed", "rerun", "skipped"}):
+                    longrepr = report.longrepr
+                    if ((isinstance(longrepr, str) and longrepr == message) or
+                        (isinstance(longrepr, ExceptionRepr)
+                         and longrepr.reprcrash is not None and
+                         longrepr.reprcrash.message == f"Failed: {message}")):
+                        continue
+                if (self._cancelled_setup_reports and report.when == "teardown"
+                        and report.passed
+                        and (report.nodeid, getattr(report, "node", None))
+                        not in self.logxml.node_reporters):
+                    continue
+                self._report_dirty = True
                 xml_report = report
                 if report.outcome == "rerun":
                     # A rerun is a failed attempt. Keep the shared report intact
@@ -580,7 +649,8 @@ class PeriodicJUnitXML:
             signum = self._termination_signals[0]
             pytest.exit(f"Received {signal.Signals(signum).name}",
                         returncode=128 + signum)
-        raise KeyboardInterrupt
+        if self._session_started:
+            raise KeyboardInterrupt
 
     def _generate_report(self, is_final: bool = False) -> None:
         """
@@ -830,10 +900,11 @@ class PeriodicJUnitXML:
         irrelevant: any phase overrunning the timeout dumps.
         """
         if self._termination_signals:
-            pytest.fail(
+            self._cancelled_setup_error = pytest.fail.Exception(
                 "Session cancelled by "
                 f"{signal.Signals(self._termination_signals[0]).name}",
                 pytrace=False)
+            raise self._cancelled_setup_error
         # Armed even when the sidecar could not be opened: the dump still goes to
         # stderr.
         if not self.dump_hang_traceback:

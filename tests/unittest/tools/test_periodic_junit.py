@@ -26,6 +26,7 @@ by directory the same way ``test_test_to_stage_mapping.py`` imports from
 import faulthandler
 import json
 import os
+import runpy
 import signal
 import subprocess
 import sys
@@ -1092,6 +1093,18 @@ def test_cancellation_prevents_rerun_fixture_setup(tmp_path: Path) -> None:
     assert (tmp_path / "session-cleaned").exists()
     assert not (tmp_path / "next-test-ran").exists()
     assert ET.parse(tmp_path / "results.xml").find(".//testcase/failure") is not None
+    merger = runpy.run_path(
+        str(Path(__file__).resolve().parents[3] / "jenkins/scripts/test_rerun.py")
+    )
+    merger["merge_junit_xmls"](
+        str(tmp_path / "merged.xml"), [str(tmp_path / "results.xml")], deduplicate=True
+    )
+    retained = ET.parse(tmp_path / "merged.xml").find(".//testcase[@name='test_failure']")
+    assert retained is not None
+    failure = retained.find("failure")
+    assert failure is not None
+    assert "failed attempt before cancellation" in "".join(failure.itertext())
+    assert retained.find("error") is None
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires fork signal inheritance")
@@ -1753,12 +1766,15 @@ def test_diagnostics_do_not_block_first_signal(tmp_path: Path, phase: str) -> No
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="requires POSIX signal delivery")
-@pytest.mark.parametrize("exit_point", ["notice", "summary", "no-signal"])
+@pytest.mark.parametrize(
+    "exit_point", ["notice", "summary", "no-signal", "outer-finish", "outer-finish-no-signal"]
+)
 def test_deferred_diagnostic_exit_preserves_cancellation(tmp_path: Path, exit_point: str) -> None:
     (tmp_path / "conftest.py").write_text(
         dedent("""
         import json
         import os
+        import signal
         from collections.abc import Iterator
         from pathlib import Path
         import pytest
@@ -1766,6 +1782,8 @@ def test_deferred_diagnostic_exit_preserves_cancellation(tmp_path: Path, exit_po
 
         def diagnostic(message: str) -> None:
             exit_point = os.environ['DIAGNOSTIC_EXIT_POINT']
+            if exit_point.startswith('outer-finish'):
+                return
             prefix = 'Received ' if exit_point == 'notice' else 'Report file I/O'
             if message.startswith(prefix):
                 Path('diagnostic-cleanup.json').write_text(json.dumps({
@@ -1775,9 +1793,24 @@ def test_deferred_diagnostic_exit_preserves_cancellation(tmp_path: Path, exit_po
                 pytest.exit('explicit diagnostic exit',
                             returncode=3 if exit_point == 'no-signal' else 0)
 
+        class OuterFinish:
+            @pytest.hookimpl(wrapper=True, tryfirst=True)
+            def pytest_sessionfinish(self, session: pytest.Session) -> Iterator[None]:
+                yield
+                exit_point = os.environ['DIAGNOSTIC_EXIT_POINT']
+                if exit_point.startswith('outer-finish'):
+                    Path('diagnostic-cleanup.json').write_text(json.dumps({
+                        'fixture': Path('fixture-cleaned').exists(),
+                        'session': Path('session-cleaned').exists(),
+                    }))
+                    if exit_point == 'outer-finish':
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    pytest.exit('explicit enclosing finish exit', returncode=3)
+
         def pytest_configure(config: pytest.Config) -> None:
             config.pluginmanager.register(PeriodicJUnitXML('results.xml', batch_size=10,
                 logger={'info': diagnostic, 'warning': diagnostic}), 'periodic-junit')
+            config.pluginmanager.register(OuterFinish(), 'outer-finish')
 
         @pytest.fixture
         def resource() -> Iterator[None]:
@@ -1800,7 +1833,7 @@ def test_deferred_diagnostic_exit_preserves_cancellation(tmp_path: Path, exit_po
             pass
 
         def test_active(resource) -> None:
-            if os.environ['DIAGNOSTIC_EXIT_POINT'] != 'no-signal':
+            if os.environ['DIAGNOSTIC_EXIT_POINT'] in {'notice', 'summary'}:
                 os.kill(os.getpid(), signal.SIGTERM)
 
         def test_not_after_cancel() -> None:
@@ -1816,11 +1849,717 @@ def test_deferred_diagnostic_exit_preserves_cancellation(tmp_path: Path, exit_po
         timeout=_POLL_TIMEOUT,
     )
     output = result.stdout + result.stderr
-    assert result.returncode == (3 if exit_point == "no-signal" else 143), output
+    no_signal = exit_point in {"no-signal", "outer-finish-no-signal"}
+    assert result.returncode == (3 if no_signal else 143), output
     assert json.loads((tmp_path / "diagnostic-cleanup.json").read_text()) == {
         "fixture": True,
         "session": True,
     }, output
     report = ET.parse(tmp_path / "results.xml")
     assert any(case.get("name") == "test_completed" for case in report.iter("testcase")), output
-    assert (tmp_path / "next-test-ran").exists() == (exit_point == "no-signal"), output
+    assert (tmp_path / "next-test-ran").exists() == (
+        exit_point == "no-signal" or exit_point.startswith("outer-finish")
+    ), output
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires POSIX signal delivery")
+@pytest.mark.parametrize(
+    "phase",
+    [
+        "start-hook",
+        "outer-start-wrapper",
+        "outer-start-entry",
+        "no-signal",
+        "post-start-gap",
+        "start-hook-exit",
+        "start-hook-error",
+    ],
+)
+def test_startup_cancellation_runs_session_cleanup(tmp_path: Path, phase: str) -> None:
+    (tmp_path / "conftest.py").write_text(
+        dedent("""
+        import os
+        import signal
+        from collections.abc import Iterator
+        from pathlib import Path
+        import pytest
+        from periodic_junit import PeriodicJUnitXML
+
+        class Resource:
+            @pytest.hookimpl(tryfirst=True)
+            def pytest_sessionstart(self, session: pytest.Session) -> None:
+                Path('startup-resource').mkdir()
+
+            def pytest_sessionfinish(self, session: pytest.Session) -> None:
+                with Path('session-finishes').open('a') as stream:
+                    stream.write('finish\\n')
+                Path('startup-resource').rmdir()
+                Path('resource-cleaned').touch()
+
+            def pytest_collection(self, session: pytest.Session) -> None:
+                Path('collection-started').touch()
+
+        class LaterStart:
+            @pytest.hookimpl(trylast=True)
+            def pytest_sessionstart(self, session: pytest.Session) -> None:
+                Path('later-start-ran').touch()
+                if os.environ['STARTUP_PHASE'].startswith('start-hook'):
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    Path('signal-returned').touch()
+
+        class OuterStart:
+            @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+            def pytest_sessionstart(self, session: pytest.Session) -> Iterator[None]:
+                if os.environ['STARTUP_PHASE'] == 'outer-start-entry':
+                    Path('outer-start-resource').mkdir()
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    Path('signal-returned').touch()
+                yield
+                if os.environ['STARTUP_PHASE'] == 'outer-start-wrapper':
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    Path('signal-returned').touch()
+
+            def pytest_sessionfinish(self, session: pytest.Session) -> None:
+                if os.environ['STARTUP_PHASE'] == 'outer-start-entry':
+                    Path('outer-start-resource').rmdir()
+                    Path('outer-resource-cleaned').touch()
+
+        class FinishOutcome:
+            @pytest.hookimpl(trylast=True)
+            def pytest_sessionfinish(self, session: pytest.Session) -> None:
+                phase = os.environ['STARTUP_PHASE']
+                if phase == 'start-hook-exit':
+                    pytest.exit('explicit startup cleanup exit', returncode=3)
+                if phase == 'start-hook-error':
+                    raise RuntimeError('real startup finish failure')
+
+        def after_hook(outcome, hook_name, hook_impls, kwargs) -> None:
+            if (hook_name == 'pytest_sessionstart'
+                    and os.environ['STARTUP_PHASE'] == 'post-start-gap'):
+                Path('post-start-gap-entered').touch()
+                os.kill(os.getpid(), signal.SIGTERM)
+                Path('signal-returned').touch()
+
+        def pytest_configure(config: pytest.Config) -> None:
+            config.pluginmanager.register(PeriodicJUnitXML('results.xml',
+                logger={'info': lambda message: None, 'warning': lambda message: None}),
+                'periodic-junit')
+            config.pluginmanager.register(Resource(), 'startup-resource')
+            config.pluginmanager.register(LaterStart(), 'later-start')
+            config.pluginmanager.register(OuterStart(), 'outer-start')
+            config.pluginmanager.register(FinishOutcome(), 'finish-outcome')
+            config.add_cleanup(config.pluginmanager.add_hookcall_monitoring(
+                lambda *arguments: None, after_hook))
+
+        def pytest_unconfigure(config: pytest.Config) -> None:
+            Path('plugins-unconfigured').touch()
+        """)
+    )
+    (tmp_path / "test_child.py").write_text(
+        "from pathlib import Path\ndef test_body() -> None:\n    Path('test-ran').touch()\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-s", "test_child.py"],
+        cwd=tmp_path,
+        env=dict(_reporter_child_environment(), STARTUP_PHASE=phase),
+        capture_output=True,
+        text=True,
+        timeout=_POLL_TIMEOUT,
+    )
+    output = result.stdout + result.stderr
+    cancelled = phase != "no-signal"
+    if phase == "start-hook-error":
+        assert result.returncode == 1, output
+        assert "real startup finish failure" in output, output
+    else:
+        assert result.returncode == (143 if cancelled else 0), output
+    assert (tmp_path / "later-start-ran").exists(), output
+    assert (tmp_path / "resource-cleaned").exists(), output
+    assert not (tmp_path / "startup-resource").exists(), output
+    assert (tmp_path / "collection-started").exists() == (not cancelled), output
+    assert (tmp_path / "test-ran").exists() == (not cancelled), output
+    if phase != "post-start-gap":
+        assert (tmp_path / "signal-returned").exists() == cancelled, output
+    assert not (tmp_path / "outer-start-resource").exists(), output
+    assert (tmp_path / "outer-resource-cleaned").exists() == (phase == "outer-start-entry"), output
+    assert (tmp_path / "session-finishes").read_text().splitlines() == ["finish"], output
+    assert (tmp_path / "plugins-unconfigured").exists(), output
+    assert (tmp_path / "post-start-gap-entered").exists() == (phase == "post-start-gap"), output
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires POSIX signal delivery")
+@pytest.mark.parametrize("phase", ["hook", "outer-entry", "outer-return", "no-signal"])
+def test_unconfigure_cancellation_runs_plugin_cleanup(tmp_path: Path, phase: str) -> None:
+    (tmp_path / "conftest.py").write_text(
+        dedent("""
+        import os
+        import signal
+        from collections.abc import Iterator
+        from pathlib import Path
+        import pytest
+        from periodic_junit import PeriodicJUnitXML
+
+        def cancel() -> None:
+            os.kill(os.getpid(), signal.SIGTERM)
+            Path('signal-returned').touch()
+
+        def cleanup_config() -> None:
+            Path('config-resource').rmdir()
+            Path('config-cleaned').touch()
+
+        class Cleanup:
+            def pytest_unconfigure(self, config: pytest.Config) -> None:
+                if os.environ['UNCONFIGURE_PHASE'] == 'hook':
+                    cancel()
+                Path('plugin-resource').rmdir()
+                Path('plugin-cleaned').touch()
+
+        class OuterCleanup:
+            @pytest.hookimpl(wrapper=True, tryfirst=True)
+            def pytest_unconfigure(self, config: pytest.Config) -> Iterator[None]:
+                if os.environ['UNCONFIGURE_PHASE'] == 'outer-entry':
+                    cancel()
+                yield
+                if os.environ['UNCONFIGURE_PHASE'] == 'outer-return':
+                    cancel()
+                Path('outer-resource').rmdir()
+                Path('outer-cleaned').touch()
+
+        def pytest_configure(config: pytest.Config) -> None:
+            for resource in ('plugin-resource', 'outer-resource', 'config-resource'):
+                Path(resource).mkdir()
+            config.pluginmanager.register(PeriodicJUnitXML('results.xml'), 'periodic-junit')
+            config.pluginmanager.register(Cleanup(), 'plugin-cleanup')
+            config.pluginmanager.register(OuterCleanup(), 'outer-cleanup')
+            config.add_cleanup(cleanup_config)
+
+        def pytest_sessionfinish(session: pytest.Session) -> None:
+            Path('session-finished').touch()
+        """)
+    )
+    (tmp_path / "test_child.py").write_text("def test_body() -> None:\n    pass\n")
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-s", "test_child.py"],
+        cwd=tmp_path,
+        env=dict(_reporter_child_environment(), UNCONFIGURE_PHASE=phase),
+        capture_output=True,
+        text=True,
+        timeout=_POLL_TIMEOUT,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == (0 if phase == "no-signal" else 143), output
+    assert (tmp_path / "signal-returned").exists() == (phase != "no-signal"), output
+    assert (tmp_path / "session-finished").exists(), output
+    for owner in ("plugin", "outer", "config"):
+        assert (tmp_path / f"{owner}-cleaned").exists(), output
+        assert not (tmp_path / f"{owner}-resource").exists(), output
+    cases = ET.parse(tmp_path / "results.xml").findall(".//testcase")
+    assert len(cases) == 1, output
+    assert cases[0].get("name") == "test_body", output
+    assert all(cases[0].find(outcome) is None for outcome in ("failure", "error", "skipped")), (
+        output
+    )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires POSIX signal delivery")
+@pytest.mark.parametrize("invocation,expected_status", [("help", 0), ("bad-config", 4)])
+@pytest.mark.parametrize("phase", ["hook", "outer-entry", "outer-return", "no-signal"])
+def test_unconfigure_without_session_finishes_cleanup(
+    tmp_path: Path, invocation: str, expected_status: int, phase: str
+) -> None:
+    (tmp_path / "conftest.py").write_text(
+        dedent("""
+        import os
+        import signal
+        from collections.abc import Iterator
+        from pathlib import Path
+        import pytest
+        from periodic_junit import PeriodicJUnitXML
+
+        def cancel() -> None:
+            os.kill(os.getpid(), signal.SIGTERM)
+            Path('signal-returned').touch()
+
+        def cleanup_config() -> None:
+            Path('config-resource').rmdir()
+            Path('config-cleaned').touch()
+
+        class Cleanup:
+            def pytest_unconfigure(self, config: pytest.Config) -> None:
+                if os.environ['UNCONFIGURE_PHASE'] == 'hook':
+                    cancel()
+                Path('plugin-resource').rmdir()
+                Path('plugin-cleaned').touch()
+
+        class OuterCleanup:
+            @pytest.hookimpl(wrapper=True, tryfirst=True)
+            def pytest_unconfigure(self, config: pytest.Config) -> Iterator[None]:
+                Path('unconfigure-entered').touch()
+                if os.environ['UNCONFIGURE_PHASE'] == 'outer-entry':
+                    cancel()
+                yield
+                if os.environ['UNCONFIGURE_PHASE'] == 'outer-return':
+                    cancel()
+                Path('outer-resource').rmdir()
+                Path('outer-cleaned').touch()
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_configure(config: pytest.Config) -> None:
+            for resource in ('plugin-resource', 'outer-resource', 'config-resource'):
+                Path(resource).mkdir()
+            config.add_cleanup(cleanup_config)
+            config.pluginmanager.register(PeriodicJUnitXML('results.xml'), 'periodic-junit')
+            config.pluginmanager.register(Cleanup(), 'plugin-cleanup')
+            config.pluginmanager.register(OuterCleanup(), 'outer-cleanup')
+
+        def pytest_sessionstart(session: pytest.Session) -> None:
+            Path('session-started').touch()
+
+        def pytest_sessionfinish(session: pytest.Session) -> None:
+            Path('session-finished').touch()
+        """)
+    )
+    (tmp_path / "test_child.py").write_text(
+        "from pathlib import Path\ndef test_body() -> None:\n    Path('test-ran').touch()\n"
+    )
+    arguments = ["--help"] if invocation == "help" else ["--log-level", "NO_SUCH_LEVEL"]
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-s", *arguments, "test_child.py"],
+        cwd=tmp_path,
+        env=dict(_reporter_child_environment(), UNCONFIGURE_PHASE=phase),
+        capture_output=True,
+        text=True,
+        timeout=_POLL_TIMEOUT,
+    )
+    output = result.stdout + result.stderr
+    assert (tmp_path / "unconfigure-entered").exists(), output
+    assert (tmp_path / "config-cleaned").exists(), output
+    for owner in ("plugin", "outer", "config"):
+        assert (tmp_path / f"{owner}-cleaned").exists(), output
+        assert not (tmp_path / f"{owner}-resource").exists(), output
+    assert (tmp_path / "signal-returned").exists() == (phase != "no-signal"), output
+    assert not (tmp_path / "session-started").exists(), output
+    assert not (tmp_path / "session-finished").exists(), output
+    assert not (tmp_path / "test-ran").exists(), output
+    assert result.returncode == expected_status, output
+    if invocation == "help":
+        assert "usage:" in output, output
+    else:
+        assert "'NO_SUCH_LEVEL' is not recognized as a logging level" in output, output
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires POSIX signal delivery")
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "normal-retry",
+        "cleanup-error",
+        "late-report",
+        "setup-error",
+        "replacement-report",
+        "mutated-report",
+        "string-guard-report",
+        "interleaved-teardown",
+        "interleaved-teardown-flush",
+        "strict-xpass",
+        "xfail-raises",
+        "replacement-skip",
+        "mutated-skip",
+    ],
+)
+def test_rerun_results_keep_real_outcomes(tmp_path: Path, mode: str) -> None:
+    pytest.importorskip("pytest_rerunfailures")
+    (tmp_path / "conftest.py").write_text(
+        dedent("""
+        import os
+        import signal
+        from collections.abc import Generator, Iterator
+        from pathlib import Path
+        import pytest
+        from _pytest.reports import TestReport
+        from periodic_junit import PeriodicJUnitXML
+
+        prior_teardown: pytest.TestReport | None = None
+        replayed = False
+        active_config: pytest.Config
+        original_replace = os.replace
+
+        def observed_replace(source, destination) -> None:
+            original_replace(source, destination)
+            if Path(destination).name == 'results.xml':
+                with Path('publications').open('a') as stream:
+                    stream.write('xml\\n')
+
+        def pytest_configure(config: pytest.Config) -> None:
+            global active_config
+            active_config = config
+            batch_size = 1 if os.environ['RERUN_MODE'] == 'interleaved-teardown-flush' else 10
+            if batch_size == 1:
+                os.replace = observed_replace
+            config.pluginmanager.register(PeriodicJUnitXML('results.xml', batch_size=batch_size,
+                save_unfinished_test=True), 'periodic-junit')
+
+        def pytest_unconfigure(config: pytest.Config) -> None:
+            os.replace = original_replace
+
+        @pytest.hookimpl(wrapper=True, tryfirst=True)
+        def pytest_runtest_makereport(
+                item: pytest.Item, call: pytest.CallInfo
+        ) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+            global prior_teardown
+            report = yield
+            if item.name == 'test_retry':
+                if call.when == 'teardown' and prior_teardown is None:
+                    prior_teardown = report
+                if call.when == 'setup' and Path('cancelled').exists():
+                    mode = os.environ['RERUN_MODE']
+                    if mode == 'replacement-report':
+                        def diagnostic() -> None:
+                            raise RuntimeError('real makereport replacement failure')
+                        report = pytest.TestReport.from_item_and_call(item,
+                            pytest.CallInfo.from_call(diagnostic, when='setup'))
+                        Path('maker-replacement-created').touch()
+                    elif mode == 'mutated-report':
+                        report.longrepr = 'real makereport mutation failure'
+                        Path('maker-replacement-created').touch()
+                    elif mode == 'string-guard-report':
+                        report.longrepr = report.longreprtext
+                        Path('guard-string-created').touch()
+                    elif mode in {'replacement-skip', 'mutated-skip'}:
+                        def independent_skip() -> None:
+                            pytest.skip('genuine independent setup skip')
+                        skipped = pytest.TestReport.from_item_and_call(item,
+                            pytest.CallInfo.from_call(independent_skip, when='setup'))
+                        if mode == 'replacement-skip':
+                            report = skipped
+                        else:
+                            report.outcome = skipped.outcome
+                            report.longrepr = skipped.longrepr
+                        Path('maker-skip-created').touch()
+            return report
+
+        @pytest.hookimpl(wrapper=True, tryfirst=True)
+        def pytest_runtest_setup(item: pytest.Item) -> Iterator[None]:
+            try:
+                yield
+            finally:
+                if os.environ['RERUN_MODE'] == 'setup-error' and Path('cancelled').exists():
+                    raise RuntimeError('real replacement setup failure') from None
+
+        @pytest.hookimpl(tryfirst=True)
+        def pytest_runtest_logreport(report: pytest.TestReport) -> None:
+            global replayed
+            if (report.when == 'setup' and report.failed
+                    and 'real replacement setup failure' in report.longreprtext):
+                Path('real-setup-reported').touch()
+            if report.when == 'setup' and report.failed and Path('cancelled').exists():
+                if 'real makereport' in report.longreprtext:
+                    Path('maker-replacement-observed').touch()
+                if (os.environ['RERUN_MODE'].startswith('interleaved-teardown')
+                        and prior_teardown is not None and not replayed):
+                    replayed = True
+                    Path('prior-teardown-replayed').touch()
+                    active_config.hook.pytest_runtest_logreport(report=prior_teardown)
+
+        @pytest.fixture(scope='session', autouse=True)
+        def session_resource() -> Iterator[None]:
+            yield
+            Path('session-cleaned').touch()
+            if os.environ['RERUN_MODE'] == 'cleanup-error':
+                raise RuntimeError('real session cleanup failure')
+
+        @pytest.fixture
+        def resource() -> Iterator[None]:
+            with Path('setups').open('a') as stream:
+                stream.write('setup\\n')
+            yield
+            if os.environ['RERUN_MODE'] != 'normal-retry' and not Path('cancelled').exists():
+                Path('cancelled').touch()
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        def pytest_sessionfinish(session: pytest.Session) -> None:
+            if os.environ['RERUN_MODE'] == 'late-report':
+                for phase, outcome, details in (
+                        ('setup', 'failed', 'real late cleanup report'),
+                        ('teardown', 'passed', None)):
+                    report = TestReport(nodeid='test_child.py::test_retry',
+                        location=('test_child.py', 0, 'test_retry'), keywords={},
+                        outcome=outcome, longrepr=details, when=phase, sections=[], duration=0.01)
+                    session.config.hook.pytest_runtest_logreport(report=report)
+        """)
+    )
+    (tmp_path / "test_child.py").write_text(
+        dedent("""
+        import os
+        from pathlib import Path
+
+        import pytest
+
+        @pytest.mark.xfail(os.environ['RERUN_MODE'] == 'strict-xpass',
+                           strict=True, reason='strict retry outcome')
+        @pytest.mark.xfail(os.environ['RERUN_MODE'] == 'xfail-raises',
+                           raises=pytest.fail.Exception, reason='explicit failures only')
+        def test_retry(resource) -> None:
+            with Path('calls').open('a') as stream:
+                stream.write('call\\n')
+            if os.environ['RERUN_MODE'] == 'strict-xpass':
+                return
+            if os.environ['RERUN_MODE'] == 'xfail-raises':
+                raise ValueError('unrelated first attempt failure')
+            assert len(Path('calls').read_text().splitlines()) == 2, 'first attempt failed'
+
+        def test_next(request: pytest.FixtureRequest) -> None:
+            Path('next-test-ran').touch()
+            if pytest.version_tuple >= (9,):
+                with request.getfixturevalue('subtests').test(msg='native subtest report'):
+                    assert Path('next-test-ran').exists()
+                    Path('native-subtest-ran').touch()
+        """)
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "pytest_rerunfailures", "--reruns", "1"],
+        cwd=tmp_path,
+        env=dict(_reporter_child_environment(), RERUN_MODE=mode),
+        capture_output=True,
+        text=True,
+        timeout=_POLL_TIMEOUT,
+    )
+    output = result.stdout + result.stderr
+    cancelled = mode != "normal-retry"
+    assert result.returncode == (143 if cancelled else 0), output
+    expected_count = 1 if cancelled else 2
+    assert (tmp_path / "setups").read_text().splitlines() == ["setup"] * expected_count, output
+    assert (tmp_path / "calls").read_text().splitlines() == ["call"] * expected_count, output
+    assert (tmp_path / "session-cleaned").exists(), output
+    assert (tmp_path / "next-test-ran").exists() == (not cancelled), output
+    assert (tmp_path / "native-subtest-ran").exists() == (
+        not cancelled and pytest.version_tuple >= (9,)
+    ), output
+    assert (tmp_path / "unfinished_test.txt").read_text() == "", output
+    assert (tmp_path / "real-setup-reported").exists() == (mode == "setup-error"), output
+    assert (tmp_path / "maker-replacement-created").exists() == (
+        mode in {"replacement-report", "mutated-report"}
+    ), output
+    assert (tmp_path / "maker-replacement-observed").exists() == (
+        mode in {"replacement-report", "mutated-report"}
+    ), output
+    assert (tmp_path / "guard-string-created").exists() == (mode == "string-guard-report"), output
+    assert (tmp_path / "maker-skip-created").exists() == (
+        mode in {"replacement-skip", "mutated-skip"}
+    ), output
+    assert (tmp_path / "prior-teardown-replayed").exists() == mode.startswith(
+        "interleaved-teardown"
+    ), output
+    merger = runpy.run_path(
+        str(Path(__file__).resolve().parents[3] / "jenkins/scripts/test_rerun.py")
+    )
+    merger["merge_junit_xmls"](
+        str(tmp_path / "merged.xml"), [str(tmp_path / "results.xml")], deduplicate=True
+    )
+    report = ET.parse(tmp_path / "merged.xml")
+    retained = report.find(".//testcase[@name='test_retry']")
+    assert retained is not None
+    if cancelled:
+        if mode in {"strict-xpass", "xfail-raises"}:
+            message = {
+                "strict-xpass": "[XPASS(strict)] strict retry outcome",
+                "xfail-raises": "ValueError: unrelated first attempt failure",
+            }[mode]
+            assert retained.find("failure") is not None, output
+            assert message in "".join(retained.itertext()), output
+            assert retained.find("skipped") is None and retained.find("error") is None, output
+            raw = ET.parse(tmp_path / "results.xml")
+            assert len(raw.findall(".//testcase")) == 1, output
+            assert "Session cancelled" not in "".join(raw.getroot().itertext()), output
+        elif mode in {"replacement-skip", "mutated-skip"}:
+            assert retained.find("skipped") is not None, output
+            assert "genuine independent setup skip" in "".join(retained.itertext()), output
+            raw = ET.parse(tmp_path / "results.xml")
+            assert raw.find(".//testcase/failure") is not None, output
+            assert "Session cancelled" not in "".join(raw.getroot().itertext()), output
+        elif mode == "string-guard-report" or mode.startswith("interleaved-teardown"):
+            assert retained.find("failure") is not None, output
+            assert "first attempt failed" in "".join(retained.itertext()), output
+            assert retained.find("error") is None, output
+            raw = ET.parse(tmp_path / "results.xml")
+            assert len(raw.findall(".//testcase")) == 1, output
+            assert "Session cancelled" not in "".join(raw.getroot().itertext()), output
+            if mode == "interleaved-teardown-flush":
+                assert (tmp_path / "publications").read_text().splitlines() == ["xml"], output
+        else:
+            message = {
+                "cleanup-error": "real session cleanup failure",
+                "late-report": "real late cleanup report",
+                "setup-error": "real replacement setup failure",
+                "replacement-report": "real makereport replacement failure",
+                "mutated-report": "real makereport mutation failure",
+            }[mode]
+            assert message in "".join(retained.itertext()), output
+            assert retained.find("error") is not None, output
+            raw = ET.parse(tmp_path / "results.xml")
+            assert any(message in "".join(error.itertext()) for error in raw.iter("error")), output
+    else:
+        assert retained.find("failure") is None and retained.find("error") is None, output
+        assert report.find(".//testcase[@name='test_next']") is not None, output
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires POSIX signal delivery")
+@pytest.mark.parametrize(
+    "collector,cancelled",
+    [
+        ("firstresult", True),
+        ("fixtures", True),
+        ("firstresult", False),
+        ("fixtures", False),
+        ("pyargs", True),
+        ("pyargs-startup", True),
+        ("pyargs", False),
+    ],
+)
+def test_cancellation_after_alternative_collection(
+    tmp_path: Path, collector: str, cancelled: bool
+) -> None:
+    (tmp_path / "conftest.py").write_text(
+        dedent("""
+        import os
+        import signal
+        from collections.abc import Iterator
+        from pathlib import Path
+        import pytest
+        from periodic_junit import PeriodicJUnitXML
+
+        class FirstCollector:
+            @pytest.hookimpl(tryfirst=True)
+            def pytest_collection(self, session: pytest.Session) -> bool:
+                Path('replacement-collected').touch()
+                session.perform_collect()
+                return True
+
+        def pytest_configure(config: pytest.Config) -> None:
+            config.pluginmanager.register(PeriodicJUnitXML('results.xml',
+                logger={'info': lambda message: None, 'warning': lambda message: None}),
+                'periodic-junit')
+            if os.environ['COLLECTOR'] == 'firstresult':
+                config.pluginmanager.register(FirstCollector(), 'first-collector')
+
+        def pytest_sessionstart(session: pytest.Session) -> None:
+            global active_session
+            active_session = session
+            Path('session-resource').mkdir()
+            if os.environ['COLLECTOR'] == 'pyargs-startup':
+                os.kill(os.getpid(), signal.SIGTERM)
+                Path('startup-signal-returned').touch()
+
+        def pytest_sessionfinish(session: pytest.Session) -> None:
+            Path('session-resource').rmdir()
+            Path('session-cleaned').touch()
+
+        def pytest_unconfigure(config: pytest.Config) -> None:
+            Path('session-status').write_text(str(active_session.exitstatus))
+
+        @pytest.fixture
+        def resource() -> Iterator[None]:
+            Path('fixture-started').touch()
+            yield
+            Path('fixture-cleaned').touch()
+        """)
+    )
+    (tmp_path / "test_child.py").write_text(
+        dedent("""
+        import os
+        import signal
+        from pathlib import Path
+
+        if os.environ['COLLECTOR'] == 'fixtures':
+            Path('collection-active').touch()
+            if os.environ['CANCELLED'] == '1':
+                os.kill(os.getpid(), signal.SIGTERM)
+                Path('signal-returned').touch()
+                os.read(0, 1)
+
+        def test_active(resource) -> None:
+            try:
+                Path('test-active').touch()
+                if os.environ['CANCELLED'] == '1':
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    Path('signal-returned').touch()
+                    os.read(0, 1)
+            finally:
+                Path('test-unwound').touch()
+        """)
+    )
+    command = [sys.executable, "-m", "pytest", "-q", "-s"]
+    if collector.startswith("pyargs"):
+        package = tmp_path / "sample_package"
+        package.mkdir()
+        (package / "__init__.py").write_text(
+            dedent("""
+            import os
+            import signal
+            from pathlib import Path
+
+            Path('package-imported').touch()
+            if os.environ['CANCELLED'] == '1':
+                if os.environ['COLLECTOR'] != 'pyargs-startup':
+                    os.kill(os.getpid(), signal.SIGTERM)
+                Path('signal-returned').touch()
+                os.read(0, 1)
+            """)
+        )
+        (package / "test_child.py").write_text(
+            "from pathlib import Path\ndef test_body(resource):\n    Path('test-active').touch()\n"
+        )
+        command.extend(["--fixtures", "--pyargs", "sample_package.test_child"])
+    elif collector == "fixtures":
+        command.append("--fixtures")
+        command.append("test_child.py")
+    else:
+        command.append("test_child.py")
+    with (tmp_path / "child.log").open("w") as child_output:
+        with subprocess.Popen(
+            command,
+            cwd=tmp_path,
+            env=dict(
+                _reporter_child_environment(), COLLECTOR=collector, CANCELLED=str(int(cancelled))
+            ),
+            stdin=subprocess.PIPE,
+            stdout=child_output,
+            stderr=subprocess.STDOUT,
+        ) as process:
+            try:
+                completed = _wait_until(
+                    lambda: process.poll() is not None or (tmp_path / "signal-returned").exists()
+                )
+                returned_before_release = (tmp_path / "signal-returned").exists()
+                cleaned_before_release = (tmp_path / "session-cleaned").exists()
+                fixture_cleaned_before_release = (tmp_path / "fixture-cleaned").exists()
+            finally:
+                try:
+                    process.communicate(input=b"x", timeout=_POLL_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate(timeout=_POLL_TIMEOUT)
+    output = (tmp_path / "child.log").read_text()
+    assert completed, output
+    assert process.returncode == (143 if cancelled and collector == "firstresult" else 0), output
+    assert (tmp_path / "session-status").read_text() == ("143" if cancelled else "0"), output
+    assert not returned_before_release, output
+    assert cleaned_before_release, output
+    assert not (tmp_path / "session-resource").exists(), output
+    if collector == "firstresult":
+        assert (tmp_path / "replacement-collected").exists(), output
+        assert (tmp_path / "test-active").exists(), output
+        assert (tmp_path / "test-unwound").exists(), output
+        assert (tmp_path / "fixture-started").exists(), output
+        assert fixture_cleaned_before_release, output
+    elif collector == "fixtures":
+        assert (tmp_path / "collection-active").exists(), output
+        assert not (tmp_path / "test-active").exists(), output
+        assert not (tmp_path / "fixture-started").exists(), output
+    else:
+        assert (tmp_path / "package-imported").exists() == (collector != "pyargs-startup"), output
+        assert (tmp_path / "startup-signal-returned").exists() == (collector == "pyargs-startup"), (
+            output
+        )
+        assert not (tmp_path / "test-active").exists(), output
+        assert not (tmp_path / "fixture-started").exists(), output
