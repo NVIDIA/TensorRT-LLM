@@ -99,19 +99,28 @@ class TestEagerWorkspaceReclaimer(unittest.TestCase):
         self.current_stream.assert_called_once_with(0)
         previous = weakref.ref(self.metadata.workspace)
         pointer = self.metadata.workspace.data_ptr()
-        for remaining in (2, 1, 3):
-            with self.reclaimer.forward(self.metadata):
-                self.assertEqual(self.metadata.workspace.numel(), 0)
-                for required in (8192, 4096):
-                    self.size_layer(required)
-                self.assertEqual(self.metadata.workspace.numel(), 8192)
-                self.assertEqual(self.metadata.workspace.data_ptr(), pointer)
-                self.assertEqual(self.metadata.workspace.untyped_storage().nbytes(), 16384)
-                # Simulate a cached per-forward context plan referencing the eager workspace.
-                self.metadata.context_plan = SimpleNamespace(workspace=self.metadata.workspace)
-            self.assertEqual(self.reclaimer.policy.remaining, remaining)
-            if remaining != 3:
-                self.assertIsNotNone(self.metadata.context_plan)
+        real_empty = torch.empty
+        alloc_observations: list[tuple[bool, bool]] = []
+
+        def checked_empty(*args, **kwargs):
+            alloc_observations.append((self.metadata.context_plan is None, previous() is None))
+            return real_empty(*args, **kwargs)
+
+        with patch("torch.empty", side_effect=checked_empty):
+            for remaining in (2, 1, 3):
+                with self.reclaimer.forward(self.metadata):
+                    self.assertEqual(self.metadata.workspace.numel(), 0)
+                    for required in (8192, 4096):
+                        self.size_layer(required)
+                    self.assertEqual(self.metadata.workspace.numel(), 8192)
+                    self.assertEqual(self.metadata.workspace.data_ptr(), pointer)
+                    self.assertEqual(self.metadata.workspace.untyped_storage().nbytes(), 16384)
+                    # Simulate a cached per-forward context plan referencing the eager workspace.
+                    self.metadata.context_plan = SimpleNamespace(workspace=self.metadata.workspace)
+                self.assertEqual(self.reclaimer.policy.remaining, remaining)
+                if remaining != 3:
+                    self.assertIsNotNone(self.metadata.context_plan)
+        self.assertEqual(alloc_observations, [(True, True)])
         self.assertIsNone(self.metadata.context_plan)
         self.assertIsNone(previous())
         self.assertEqual(self.metadata.workspace.dtype, torch.int8)
