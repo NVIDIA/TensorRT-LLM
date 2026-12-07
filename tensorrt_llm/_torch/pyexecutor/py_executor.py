@@ -10795,9 +10795,6 @@ class PyExecutor:
         # Bound through the class: it reads only optional executor attributes,
         # so validation also works on executors that do not define it.
         PyExecutor._validate_context_only_connector(self, request)
-        if getattr(request, "multimodal_hashes", None) is not None:
-            # A Helix generation rank holds a prompt slice; runs use full-prompt positions.
-            llm_request._check_mm_identity(request, request.total_input_len_cp)
 
         if getattr(self.model_engine, "_dspark_context_worker", False) is True:
             # Overlap can schedule another step before the context KV is sent.
@@ -10818,6 +10815,9 @@ class PyExecutor:
 
         _validate_connector_admission(
             getattr(self, "kv_connector_manager", None), request)
+        if getattr(request, "multimodal_hashes", None) is not None:
+            # A Helix generation rank holds a prompt slice; runs use full-prompt positions.
+            llm_request._check_mm_identity(request, request.total_input_len_cp)
         # GUARANTEED_NO_EVICT rejects an impossible request on arrival through
         # `_validate_request_budget`; the manager checks it again at admission.
         if self._is_kv_manager_v2 and getattr(self.kv_cache_manager,
