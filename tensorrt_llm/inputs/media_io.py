@@ -1181,6 +1181,8 @@ def _load_video_by_cv2(
             target = seek_plan.get(frame_idx) if seek_plan is not None else None
             if target is not None:
                 if not _cv2_seek_and_grab(vidcap, target, first_pts, first_msec, original_fps):
+                    if decoded_memory_reservation is not None:
+                        decoded_memory_reservation.check_cancelled()
                     logger.warning_once(
                         f"Video seek to frame {target} failed its position check. "
                         "Decoding the video sequentially.",

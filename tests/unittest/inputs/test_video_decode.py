@@ -48,11 +48,15 @@ def sample_video_path(tmp_path_factory: pytest.TempPathFactory) -> str:
 
 
 class _SparseVideoCapture:
-    """A constant-rate capture with deterministic frames and seek positions."""
+    """A constant-rate capture with deterministic frames and seek positions.
 
-    def __init__(self, frame_count: int, bad_position: bool) -> None:
+    `mismatch` misreports one value: "position", "pts" or "msec" after the
+    second seek, or "grid" for the PTS of frame 1.
+    """
+
+    def __init__(self, frame_count: int, mismatch: str | None) -> None:
         self.frame_count = frame_count
-        self.bad_position = bad_position
+        self.mismatch = mismatch
         self.next_frame = 0
         self.grabbed: list[int] = []
         self.seeks: list[int] = []
@@ -62,16 +66,23 @@ class _SparseVideoCapture:
 
     def get(self, prop: int) -> float:
         last_frame = self.next_frame - 1
-        position = self.next_frame
-        if self.bad_position and len(self.seeks) == 2 and self.seeks[-1] == last_frame:
-            position -= 1
+        position, pts, msec = self.next_frame, last_frame, last_frame * 1000 / 30.0
+        if len(self.seeks) == 2 and self.seeks[-1] == last_frame:
+            if self.mismatch == "position":
+                position -= 1
+            elif self.mismatch == "pts":
+                pts += 1
+            elif self.mismatch == "msec":
+                msec += 2  # beyond the 1 ms tolerance
+        elif self.mismatch == "grid" and last_frame == 1:
+            pts += 1
         return {
             cv2.CAP_PROP_FRAME_COUNT: self.frame_count,
             cv2.CAP_PROP_FPS: 30.0,
             cv2.CAP_PROP_BACKEND: cv2.CAP_FFMPEG,
             cv2.CAP_PROP_POS_FRAMES: position,
-            cv2.CAP_PROP_POS_MSEC: last_frame * 1000 / 30.0,
-            cv2.CAP_PROP_PTS: last_frame,
+            cv2.CAP_PROP_POS_MSEC: msec,
+            cv2.CAP_PROP_PTS: pts,
         }[prop]
 
     def grab(self) -> bool:
@@ -96,14 +107,51 @@ class _SparseVideoCapture:
         pass
 
 
-def _sample_sparse_video(
-    monkeypatch: pytest.MonkeyPatch, *, with_sync_table: bool = True, bad_position: bool = False
-) -> tuple[VideoData, list[_SparseVideoCapture]]:
+class _ReservationLog:
+    """A decoded-memory reserver and reservation that records each call."""
+
+    def __init__(self) -> None:
+        self.events: list[str] = []
+        self.cancelled = False
+
+    def __call__(self, _peak_bytes: int, _retained_bytes: int) -> _ReservationLog:
+        self.events.append("reserve")
+        self.check_cancelled()
+        return self
+
+    def check_cancelled(self) -> None:
+        if self.cancelled:
+            raise ValueError("decoded media loading was cancelled")
+
+    def release(self) -> None:
+        self.events.append("release")
+
+    def commit(self, _retained_bytes: int) -> None:
+        self.events.append("commit")
+
+
+def _sparse_mp4_index(
+    frame_count: int,
+    *,
+    with_sync_table: bool = True,
+    composition: tuple[int, list[tuple[int, int]]] | None = None,
+) -> bytes:
+    """Build the MP4 boxes the seek planner reads.
+
+    The video track has a sync sample every 8 frames. `composition` is a `ctts`
+    version and its (sample count, offset in frames) runs.
+    """
+
     def box(tag: bytes, payload: bytes) -> bytes:
         return (len(payload) + 8).to_bytes(4, "big") + tag + payload
 
-    frame_count = 1024
-    table = box(b"stts", np.array([0, 1, frame_count, 512], dtype=">u4").tobytes())
+    delta = 512
+    table = box(b"stts", np.array([0, 1, frame_count, delta], dtype=">u4").tobytes())
+    if composition is not None:
+        version, runs = composition
+        entries = (np.array(runs) * [1, delta]).astype(">i4")
+        header = bytes([version, 0, 0, 0]) + len(runs).to_bytes(4, "big")
+        table += box(b"ctts", header + entries.tobytes())
     if with_sync_table:
         sync_samples = list(range(1, frame_count + 1, 8))
         table += box(
@@ -111,18 +159,34 @@ def _sample_sparse_video(
         )
     handler = box(b"hdlr", bytes(8) + b"vide")
     media = box(b"mdia", handler + box(b"minf", box(b"stbl", table)))
-    metadata = box(b"ftyp", b"isom" + bytes(4)) + box(b"moov", box(b"trak", media))
+    return box(b"ftyp", b"isom" + bytes(4)) + box(b"moov", box(b"trak", media))
+
+
+def _sample_sparse_video(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    with_sync_table: bool = True,
+    mismatch: str | None = None,
+    decoded_memory_reserver: _ReservationLog | None = None,
+) -> tuple[VideoData, list[_SparseVideoCapture]]:
+    frame_count = 1024
     captures: list[_SparseVideoCapture] = []
 
     def open_capture(*_args: Any) -> _SparseVideoCapture:
-        capture = _SparseVideoCapture(frame_count, bad_position and not captures)
+        capture = _SparseVideoCapture(frame_count, None if captures else mismatch)
         captures.append(capture)
         return capture
 
     # The fake capture supplies PTS independently of the installed OpenCV build.
     monkeypatch.setattr(cv2, "CAP_PROP_PTS", getattr(cv2, "CAP_PROP_PTS", -1), raising=False)
     monkeypatch.setattr(cv2, "VideoCapture", open_capture)
-    video = _load_video_by_cv2(metadata, num_frames=3, fps=-1, cv2_backend=cv2.CAP_FFMPEG)
+    video = _load_video_by_cv2(
+        _sparse_mp4_index(frame_count, with_sync_table=with_sync_table),
+        num_frames=3,
+        fps=-1,
+        cv2_backend=cv2.CAP_FFMPEG,
+        decoded_memory_reserver=decoded_memory_reserver,
+    )
     return video, captures
 
 
@@ -131,34 +195,77 @@ def test_sparse_seek_matches_sequential_frames(monkeypatch: pytest.MonkeyPatch) 
     actual, [capture] = _sample_sparse_video(monkeypatch)
 
     assert capture.seeks == [511, 1023]
+    assert capture.grabbed == [0, 1, 511, 1023]
     assert (
         actual.metadata["frames_indices"] == expected.metadata["frames_indices"] == [0, 511, 1023]
     )
     np.testing.assert_array_equal(actual.frames, expected.frames)
 
 
-def test_sparse_video_without_sync_table_stays_sequential(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("composition", "anchors"),
+    [
+        # I/P/B/B decode order: each sync frame keeps its presentation slot.
+        ((0, [(1, 1), (1, 3), (2, 0)] * 256), [-1, 488, 1000]),
+        # Signed offsets swap each frame pair, so sync frames show one slot later.
+        ((1, [(1, 1), (1, -1)] * 512), [-1, 489, 1001]),
+        # Two frames share presentation slot 2, so there is no contiguous grid.
+        ((0, [(1, 2), (1023, 0)]), None),
+    ],
+)
+def test_seek_anchors_use_presentation_order(
+    composition: tuple[int, list[tuple[int, int]]], anchors: list[int] | None
+) -> None:
+    index = BytesIO(_sparse_mp4_index(1024, composition=composition))
+    assert media_io._iso_video_seek_anchors(index, 1024, [0, 511, 1023]) == anchors
+
+
+@pytest.mark.parametrize("options", [{"with_sync_table": False}, {"mismatch": "grid"}])
+def test_sparse_video_without_sync_table_or_frame_grid_stays_sequential(
+    monkeypatch: pytest.MonkeyPatch, options: dict[str, Any]
+) -> None:
     _, [capture] = _sample_sparse_video(monkeypatch)
     assert capture.seeks
 
-    actual, [capture] = _sample_sparse_video(monkeypatch, with_sync_table=False)
+    actual, [capture] = _sample_sparse_video(monkeypatch, **options)
     assert capture.seeks == []
     assert capture.grabbed == list(range(capture.frame_count))
     assert actual.metadata["frames_indices"] == [0, 511, 1023]
 
 
-def test_sparse_seek_position_mismatch_restarts_sequentially(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("mismatch", ["position", "pts", "msec"])
+def test_sparse_seek_mismatch_restarts_sequentially(
+    monkeypatch: pytest.MonkeyPatch, mismatch: str
 ) -> None:
     expected, _ = _sample_sparse_video(monkeypatch, with_sync_table=False)
-    actual, [initial, replay] = _sample_sparse_video(monkeypatch, bad_position=True)
+    reservations = _ReservationLog()
+    actual, [initial, replay] = _sample_sparse_video(
+        monkeypatch, mismatch=mismatch, decoded_memory_reserver=reservations
+    )
 
     assert initial.seeks == [511, 1023]
     assert initial.grabbed[-1] == 1023
     assert replay.seeks == []
     assert replay.grabbed == list(range(replay.frame_count))
+    # The partial decode returns its reservation before the replay takes one.
+    assert reservations.events == ["reserve", "release", "reserve", "commit"]
     assert actual.metadata["frames_indices"] == expected.metadata["frames_indices"]
     np.testing.assert_array_equal(actual.frames, expected.frames)
+
+
+def test_cancelled_sparse_seek_does_not_restart(monkeypatch: pytest.MonkeyPatch) -> None:
+    reservations = _ReservationLog()
+    seek_and_grab = media_io._cv2_seek_and_grab
+
+    def cancel_on_failed_seek(*args: Any) -> bool:
+        landed = seek_and_grab(*args)
+        reservations.cancelled = not landed
+        return landed
+
+    monkeypatch.setattr(media_io, "_cv2_seek_and_grab", cancel_on_failed_seek)
+    with pytest.raises(ValueError, match="cancelled"):
+        _sample_sparse_video(monkeypatch, mismatch="position", decoded_memory_reserver=reservations)
+    assert reservations.events == ["reserve", "release"]
 
 
 def test_np_format_returns_stacked_uint8_ndarray(sample_video_path: str) -> None:
