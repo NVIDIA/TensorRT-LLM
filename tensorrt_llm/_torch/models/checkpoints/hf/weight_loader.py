@@ -36,6 +36,8 @@ from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm._torch.mmap_utils import populate_file_pages
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import (
     BaseWeightLoader, ConsumableWeightsDict)
+from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import \
+    BaseWeightMapper
 from tensorrt_llm._torch.models.checkpoints.checkpoint_catalog import \
     CheckpointCatalog
 from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_catalog import (
@@ -522,12 +524,16 @@ class HfWeightLoader(BaseWeightLoader):
                             checkpoint_dir: str,
                             mapping: Mapping,
                             use_consolidated: bool = False,
+                            *,
+                            weight_mapper: BaseWeightMapper | None = None,
                             **kwargs) -> Iterator[dict[str, Any]]:
         """Keep opt-in read-ahead alive through model materialization.
 
         Copy the yielded weights into the model inside the ``with`` block.
         Every rank must enter and leave the block, because starting and
-        finishing read-ahead are collective. Afterwards,
+        finishing read-ahead are collective. A rank that starts alone
+        (``Distributed.starts_alone``) reads ahead by itself instead, and only
+        the tensors that ``weight_mapper``'s load plan selects. Afterwards,
         `last_checkpoint_io_status` reports the policy that took effect and
         how long the session took to start and to finish.
         """
@@ -542,6 +548,15 @@ class HfWeightLoader(BaseWeightLoader):
                                                 use_consolidated, **kwargs)
             status.effective = CheckpointIOPolicy.NATIVE
             self._log_checkpoint_io_status()
+        elif Distributed.starts_alone():
+            weights, session = self._start_rank_striped_read_ahead(
+                checkpoint_dir,
+                mapping,
+                use_consolidated,
+                active_communicator=None,
+                weight_mapper=weight_mapper,
+                **kwargs,
+            )
         else:
             active_communicator = self._active_communicator()
             mapping_error = None
@@ -712,6 +727,41 @@ class HfWeightLoader(BaseWeightLoader):
                      f"checkpoint files that hold {key_prefixes} keys.")
         return selected
 
+    @staticmethod
+    def _load_plan_ranges(
+        weight_files: list[str], weight_mapper: BaseWeightMapper | None
+    ) -> list[tuple[str, int, int]] | None:
+        """Return the ``(path, offset, length)`` byte ranges of the tensors that
+        ``weight_mapper``'s load plan selects, joining tensors adjacent in the
+        file.
+
+        The SafeTensors catalog lists its tensors in file and offset order, so
+        tensors adjacent in a file come one after the other.
+
+        Returns None without a mapper or when its plan selects no exact tensor
+        set.
+        """
+        if weight_mapper is None:
+            return None
+        catalog = build_safetensors_checkpoint_catalog(weight_files)
+        selected = weight_mapper.build_weight_load_plan(
+            catalog).selected_tensor_names
+        if selected is None:
+            return None
+        paths = {os.path.basename(path): path for path in weight_files}
+        ranges: list[tuple[str, int, int]] = []
+        for tensor in catalog.select_tensors(selected):
+            for extent in tensor.extents:
+                path = paths[extent.object_id]
+                if (ranges and ranges[-1][0] == path
+                        and sum(ranges[-1][1:]) == extent.offset_bytes):
+                    ranges[-1] = (path, ranges[-1][1],
+                                  ranges[-1][2] + extent.length_bytes)
+                else:
+                    ranges.append(
+                        (path, extent.offset_bytes, extent.length_bytes))
+        return ranges
+
     def build_checkpoint_catalog(
             self,
             checkpoint_dir: str,
@@ -795,8 +845,9 @@ class HfWeightLoader(BaseWeightLoader):
                      or active_communicator.Get_size() == 1)):
             fallback_communicator = active_communicator
         if allow_native_prefetch is None:
-            allow_native_prefetch = not (mapping.world_size > 1
-                                         and fallback_communicator is None)
+            # The node collectives of a rank that starts alone hold only itself.
+            allow_native_prefetch = Distributed.starts_alone() or not (
+                mapping.world_size > 1 and fallback_communicator is None)
 
         def load_native() -> dict[str, Any]:
             return self._load_weights_native(
@@ -854,9 +905,18 @@ class HfWeightLoader(BaseWeightLoader):
         mapping: Mapping,
         use_consolidated: bool,
         active_communicator,
+        *,
+        weight_mapper: BaseWeightMapper | None = None,
         **kwargs,
     ) -> tuple[dict[str, Any], RankStripedReadAheadSession | None]:
-        """Load weights via rank-striped read-ahead, or fall back to native."""
+        """Load weights via rank-striped read-ahead, or fall back to native.
+
+        A rank that starts alone passes no ``active_communicator`` and reads
+        ahead only the tensors that ``weight_mapper``'s load plan selects, or
+        falls back to native if the plan selects no exact tensor set. The
+        selection only directs read-ahead: the weights still map every file,
+        so a tensor that the plan misses is read by its page faults.
+        """
         node_communicator = None
         split_error = None
         try:
@@ -881,6 +941,7 @@ class HfWeightLoader(BaseWeightLoader):
 
         weight_files = []
         stats = []
+        ranges = []
         available_memory = 0
         eligibility_reason = None
         preflight_error = None
@@ -902,6 +963,17 @@ class HfWeightLoader(BaseWeightLoader):
             elif (self._partial_model_loading
                   or int(os.environ.get("TLLM_OVERRIDE_LAYER_NUM", "0")) != 0):
                 eligibility_reason = "partial model loading was requested"
+            ranges = [(path, 0, stat.st_size) for path, stat in stats]
+            if Distributed.starts_alone() and eligibility_reason is None:
+                selected_ranges = self._load_plan_ranges(
+                    weight_files, weight_mapper)
+                if selected_ranges is None:
+                    eligibility_reason = (
+                        "a rank that starts alone reads ahead only an exact "
+                        "load plan selection, and the weight mapper's load "
+                        "plan has none")
+                else:
+                    ranges = selected_ranges
             available_memory = effective_available_host_memory()
         except Exception as error:
             preflight_error = error
@@ -950,7 +1022,7 @@ class HfWeightLoader(BaseWeightLoader):
                                             active_communicator, **kwargs), None
 
         file_sizes = [(path, stat.st_size) for path, stat in stats]
-        checkpoint_bytes = sum(size for _, size in file_sizes)
+        checkpoint_bytes = sum(length for _, _, length in ranges)
         admitted, headroom = memory_admission(checkpoint_bytes,
                                               available_memory)
         if eligibility_reason is None and not admitted:
@@ -989,7 +1061,7 @@ class HfWeightLoader(BaseWeightLoader):
         session = None
         setup_error = None
         try:
-            plan = build_local_plan(file_sizes, local_rank, local_size)
+            plan = build_local_plan(ranges, local_rank, local_size)
             session = RankStripedReadAheadSession(
                 active_communicator,
                 node_communicator,

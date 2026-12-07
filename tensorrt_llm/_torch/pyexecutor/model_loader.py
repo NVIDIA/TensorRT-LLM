@@ -922,7 +922,8 @@ def _load_checkpoint_into_model(
         # read ahead, and copy the weights inside the weight loader's session
         weight_loader = checkpoint_loader.weight_loader
         with weight_loader.open_weight_session(
-                checkpoint_dir, **load_weights_kwargs) as weights:
+                checkpoint_dir, weight_mapper=weight_mapper,
+                **load_weights_kwargs) as weights:
             _copy_weights_into_model(
                 model_load_weights,
                 model_hooks.select_draft_weights(weights, key_prefixes),

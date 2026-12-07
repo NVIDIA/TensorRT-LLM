@@ -181,6 +181,19 @@ def test_replacement_replays_rank_0_results():
     assert "in _startup" in str(failure.value)
 
 
+def test_only_a_replaying_replacement_starts_alone(monkeypatch):
+    monkeypatch.setattr(communicator.Distributed, "startup_record", None)
+    assert not communicator.Distributed.starts_alone()
+    monkeypatch.setattr(communicator.Distributed, "startup_record", StartupRecord())
+    assert not communicator.Distributed.starts_alone()
+    _rank_0()
+    assert not communicator.Distributed.starts_alone()
+    _replacement(_publish())
+    assert communicator.Distributed.starts_alone()
+    _record().close()
+    assert not communicator.Distributed.starts_alone()
+
+
 def test_active_only_gathers_skip_absent_ranks():
     """Check that the gathers of a vote return only the active ranks' values."""
     dist = _dist(1, FakeHostExchange(1, active_mask=0b0111))

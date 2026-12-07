@@ -307,34 +307,19 @@ def test_startup_turns_off_rank_crash_kill(store, monkeypatch, grace, warned):
     assert len(named) == int(warned)
 
 
-@pytest.mark.parametrize(
-    "requested, logged",
-    [
-        (CheckpointIOPolicy.RANK_STRIPED_READ_AHEAD, "warning"),
-        (CheckpointIOPolicy.AUTO, "info"),
-        (CheckpointIOPolicy.NATIVE, None),
-    ],
-)
-def test_replacement_starts_alone(monkeypatch, requested, logged):
-    """Check that a replacement loads its checkpoint alone and skips the KV cache estimation."""
+@pytest.mark.parametrize("requested", list(CheckpointIOPolicy))
+def test_replacement_starts_alone(monkeypatch, requested):
+    """Check that a replacement skips the KV cache estimation and keeps its checkpoint I/O policy.
+
+    Its weight loader reads ahead alone, as ``Distributed.starts_alone`` tells it.
+    """
     monkeypatch.setenv("TRTLLM_SKIP_KV_CACHE_ESTIMATION", "0")
-    logs = {level: Mock() for level in ("warning", "info")}
-    for level, log in logs.items():
-        monkeypatch.setattr(startup_module.logger, level, log)
     llm_args = Mock(checkpoint_io_policy=requested, env_overrides=None)
     worker_main_args = {"llm_args": llm_args}
     startup_module._start_alone(worker_main_args)
-    llm_args.model_copy.assert_called_once_with(
-        update={"checkpoint_io_policy": CheckpointIOPolicy.NATIVE}
-    )
+    llm_args.model_copy.assert_called_once_with(update={})
     assert worker_main_args["llm_args"] is llm_args.model_copy.return_value
     assert os.environ["TRTLLM_SKIP_KV_CACHE_ESTIMATION"] == "1"
-    for level, log in logs.items():
-        if level == logged:
-            message = log.call_args.args[0]
-            assert f"requested={requested.value}, selected=native, reason=a replacement" in message
-        else:
-            log.assert_not_called()
 
 
 def test_replacement_drops_startup_variable_overrides(monkeypatch):
@@ -860,7 +845,6 @@ def _rank_0_args(**fields):
 class _LlmArgs:
     """Rank 0's LLM arguments, whose copies keep their update."""
 
-    checkpoint_io_policy = CheckpointIOPolicy.NATIVE
     env_overrides = None
 
     def __init__(self, update=None, speculative_config=None):
@@ -920,8 +904,7 @@ def test_rank_takes_flag_from_rank0_args(store, launched, monkeypatch, replaceme
     """Check that a rank other than 0 runs with rank 0's arguments, which enable fault tolerance."""
     _publish_tactics(monkeypatch)
     args, started = _start_rank_2(monkeypatch, replacement)
-    native = _LlmArgs({"checkpoint_io_policy": CheckpointIOPolicy.NATIVE})
-    assert started == [{**args, "llm_args": native} if replacement else args]
+    assert started == [{**args, "llm_args": _LlmArgs({})} if replacement else args]
     assert os.environ["TRTLLM_SKIP_KV_CACHE_ESTIMATION"] == ("1" if replacement else "0")
 
 
