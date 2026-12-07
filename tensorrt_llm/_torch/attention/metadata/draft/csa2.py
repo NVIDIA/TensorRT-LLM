@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from ..base import UnsupportedMetadataConfiguration
 from ..csa2 import CSA2Metadata
 from .base import DraftMetadata
 from .linear_lengths import LinearDraftLengthsMetadata
@@ -31,6 +32,8 @@ class CSA2DraftMetadata(DraftMetadata):
     requires = (LinearDraftLengthsMetadata, CSA2Metadata)
 
     def begin_draft_step(self, step: int) -> None:
+        if step > 0:
+            raise UnsupportedMetadataConfiguration("CSA2 linear draft beyond step 0")
         request_state = self.draft_set.get_metadata(CSA2Metadata)
         if request_state._csa2_ready_for_kv_update:
             request_state._refresh_live_endpoints()

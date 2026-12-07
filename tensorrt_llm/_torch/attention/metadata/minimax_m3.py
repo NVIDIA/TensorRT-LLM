@@ -251,10 +251,11 @@ class MiniMaxM3MsaMetadata(Metadata):
             self._build_msa_fields()
             self._check_capture_is_pure_decode()
             self._build_step_plans()
-        # A new forward: the first dense layer that reads the sub-page table expands it again (msa_subpage_rows).
-        self._msa_subpage_expanded = False
-        self._fill_tail_in_forward()
-        self._update_kv_lens()
+        else:
+            # A new forward: the first dense layer that reads the sub-page table expands it again (msa_subpage_rows).
+            self._msa_subpage_expanded = False
+            self._fill_tail_in_forward()
+            self._update_kv_lens()
 
     def _generation_block_offsets_need_capacity(self) -> bool:
         """Whether generation block-offset rows need their configured capacity."""

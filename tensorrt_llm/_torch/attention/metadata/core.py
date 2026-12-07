@@ -52,6 +52,7 @@ class TrtllmCoreMetadata(Metadata):
     cu_q_seqlens = None
     cu_kv_seqlens = None
     max_context_q_len_override = None
+    zero_fill_attention_output = False
     host_uploader = None
     helix_position_offsets = None
     helix_is_inactive_rank = None
@@ -59,6 +60,7 @@ class TrtllmCoreMetadata(Metadata):
     helix_local_slots = None
     helix_kv_bounds = None
     _helix_spec_tokens_valid = False
+    helix_spec_tokens_valid = False
     block_ids_per_seq = None
     flash_mla_tile_scheduler_metadata = None
     flash_mla_num_splits = None
@@ -118,6 +120,8 @@ class TrtllmCoreMetadata(Metadata):
         self.workspace_reclaimable = True
         # Plan caches of the FMHA libraries, keyed by library.
         self.fmha_plan_caches: Dict[str, dict] = {}
+        # Per-step device tensors FMHA libraries derive once per forward, keyed by library.
+        self.fmha_step_caches: Dict[str, dict] = {}
         # Context-only plan shared by the layers of one forward.
         self.context_plan = None
         self._cute_dsl_mla_split_plan: Optional[torch.Tensor] = None
@@ -236,6 +240,13 @@ class TrtllmCoreMetadata(Metadata):
         return self.kv_cache_manager.tokens_per_block
 
     @property
+    def uses_trtllm_gen_only_page_size(self) -> bool:
+        """Whether the KV page size is one only the trtllm-gen kernels outside the native op read."""
+        return self.tokens_per_block in getattr(
+            self.kv_cache_manager, "trtllm_gen_extra_tokens_per_block", ()
+        )
+
+    @property
     def page_size(self) -> int:
         return self.kv_cache_manager.tokens_per_block
 
@@ -282,6 +293,7 @@ class TrtllmCoreMetadata(Metadata):
     def invalidate_step_caches(self) -> None:
         """Drop what the layers cached from the step's rows and lengths."""
         self.context_plan = None
+        self.fmha_step_caches = {}
         self._mla_scheduler_buffers_valid = False
         self._mla_ctx_cu_seqlens_valid = False
         self._cute_dsl_mla_split_plan_key = None

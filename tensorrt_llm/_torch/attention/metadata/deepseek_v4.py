@@ -198,8 +198,6 @@ class DeepseekV4Metadata(Metadata):
 
     def _stage_host(self, inputs: "BatchInputs") -> None:
         """Copy this batch's page tables and host lengths to the device."""
-        from ..backends.sparse.dsa.indexer import Indexer
-
         core = self.get_metadata(TrtllmCoreMetadata)
         manager = core.kv_cache_manager
         request_ids = core.request_ids
@@ -243,7 +241,7 @@ class DeepseekV4Metadata(Metadata):
             # slots still compute addresses from them, so map them to block 0.
             self.indexer_k_cache_block_offsets.clamp_(min=0)
             self.prepare_dsl_split(kv_lens)
-            Indexer.prepare(metadata=core)
+            self.prepare_indexer_host()
 
         # Context compressed-row counts as host ints, so that no device
         # scalar is read for the size of the context position ids.

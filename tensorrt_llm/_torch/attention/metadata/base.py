@@ -266,7 +266,7 @@ def build_metadata(metadata_types: Sequence[Type[Metadata]], inputs: "BatchInput
         construct(metadata_type)
     registry.sealed = True
     # Dependencies first; the sort is stable, so equals keep construction order.
-    registry.ordered.sort(key=_depth)
+    registry.ordered.sort(key=lambda metadata: _depth(metadata, registry.by_type))
     return registry.by_type[metadata_types[0]]
 
 
@@ -278,10 +278,13 @@ def _requires(metadata_type: Type[Metadata], required_type: Type[Metadata]) -> b
     )
 
 
-def _depth(metadata: Metadata) -> int:
+def _depth(metadata: Metadata, by_type: Dict[type, Metadata]) -> int:
     """Length of the longest ``requires`` chain below ``metadata``."""
 
     def depth(metadata_type: Type[Metadata]) -> int:
-        return 1 + max((depth(required) for required in metadata_type.requires), default=0)
+        return 1 + max(
+            (depth(type(by_type[required])) for required in metadata_type.requires),
+            default=0,
+        )
 
     return depth(type(metadata))
